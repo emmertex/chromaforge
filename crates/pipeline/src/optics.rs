@@ -570,9 +570,104 @@ pub(crate) fn fingerprint(img: &Rgb32f) -> u64 {
     h
 }
 
+/// Long edge (px) the lateral CA is estimated at. A bigger picture is shrunk to it first (box filter), so the
+/// estimate is the same whatever the size the render holds: the displacement the estimator can measure is bounded
+/// in pixels ([`CA_MAX_SHIFT`]), and the shift a given CA makes grows with the picture (`α · r`), so on the full-size
+/// frame a corner fringe of 3 px or more was beyond it and read as none, while the 2560 px preview of the same photo
+/// measured it: a preview that corrected what the export left. A picture smaller than this is analysed as it is.
+pub const CA_ANALYSIS_LONG: usize = 1024;
+/// The smallest side (px) the estimator works on; a smaller picture has no estimate. (It also keeps the borders below
+/// off each other: the scan runs from [`CA_BORDER`] px in.)
+const CA_MIN_SIDE: usize = 32;
+/// Margin (px, at the analysis size) the edge scan stays off the frame by.
+const CA_BORDER: usize = 6;
+/// Profile half length (px), samples per px of the displacement search, and the largest displacement (px) it accepts.
+const CA_HALF: i32 = 4;
+const CA_SUB: i32 = 20;
+const CA_MAX_SHIFT: i32 = 3;
+/// A match is accepted when the normalized sum of squared differences of the two profiles is below this share of
+/// its sample count (`2n (1 − corr)`: a correlation of 0.85).
+const CA_MATCH_SSD: f32 = 0.3;
+/// The fewest accepted observations a fit is made from.
+const CA_MIN_OBSERVATIONS: usize = 12;
+
 fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
+    if img.width.max(img.height) > CA_ANALYSIS_LONG {
+        return estimate_lateral_ca_at(&lcc_raster::resample::fit(img, CA_ANALYSIS_LONG, CA_ANALYSIS_LONG, lcc_raster::resample::Filter::Box));
+    }
+    estimate_lateral_ca_at(img)
+}
+
+/// Zero-mean, unit-variance copy of a profile in place; `false` (profile left as it was) when it has no contrast.
+fn znorm(v: &mut [f32]) -> bool {
+    let n = v.len() as f32;
+    let m = v.iter().sum::<f32>() / n;
+    let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt();
+    if !(sd >= 1e-5) {
+        return false;
+    }
+    v.iter_mut().for_each(|x| *x = (*x - m) / sd);
+    true
+}
+
+/// How far (px, along the profile) a plane's edge profile `fine` sits from the green one `reference`.
+///
+/// `reference` is the green profile at `2 · CA_HALF + 1` integer positions about the edge point, normalized
+/// ([`znorm`]); `fine` the other plane's samples every `1 / CA_SUB` px over `±(CA_HALF + CA_MAX_SHIFT)` px about it.
+/// The displacement `d / CA_SUB` whose window of `fine` best matches `reference`, when the match is good
+/// ([`CA_MATCH_SSD`]) and the displacement is inside the search (a best match on its edge, [`CA_MAX_SHIFT`] px, may
+/// be a better one outside it: rejected, not clipped).
+fn best_displacement(reference: &[f32], fine: &[f32]) -> Option<f64> {
+    let reach = CA_HALF + CA_MAX_SHIFT;
+    if reference.len() != (2 * CA_HALF + 1) as usize || fine.len() != (2 * reach * CA_SUB + 1) as usize {
+        return None;
+    }
+    let mut best = (f32::MAX, 0i32);
+    for d in -CA_MAX_SHIFT * CA_SUB..=CA_MAX_SHIFT * CA_SUB {
+        let mut prof: Vec<f32> = (-CA_HALF..=CA_HALF).filter_map(|t| fine.get(((t + reach) * CA_SUB + d) as usize).copied()).collect();
+        if prof.len() != reference.len() || !znorm(&mut prof) {
+            continue;
+        }
+        let ssd: f32 = prof.iter().zip(reference).map(|(a, b)| (a - b) * (a - b)).sum();
+        if ssd < best.0 {
+            best = (ssd, d);
+        }
+    }
+    let n = (2 * CA_HALF + 1) as f32;
+    (best.0 < CA_MATCH_SSD * n && best.1.abs() < CA_MAX_SHIFT * CA_SUB).then(|| best.1 as f64 / CA_SUB as f64)
+}
+
+/// The radial scale `α` of displacement = α · r from observations `(r, displacement, weight)`: a weighted least
+/// squares through the origin, refit twice without the residuals beyond 2.5 median deviations. `0` (no correction)
+/// from fewer than [`CA_MIN_OBSERVATIONS`] observations, and when the trimming would leave under 8.
+fn fit_scale(o: &[(f64, f64, f64)]) -> f64 {
+    if o.len() < CA_MIN_OBSERVATIONS {
+        return 0.0;
+    }
+    let solve = |o: &[&(f64, f64, f64)]| {
+        let (num, den) = o.iter().fold((0.0, 0.0), |(n, d), (r, dd, wt)| (n + wt * dd * r, d + wt * r * r));
+        if den > 0.0 { num / den } else { 0.0 }
+    };
+    let all: Vec<&(f64, f64, f64)> = o.iter().collect();
+    let mut a = solve(&all);
+    for _ in 0..2 {
+        let mut res: Vec<f64> = o.iter().map(|(r, d, _)| (d - a * r).abs()).collect();
+        res.sort_by(f64::total_cmp);
+        let mad = res.get(res.len() / 2).copied().unwrap_or(0.0).max(0.05);
+        let keep: Vec<&(f64, f64, f64)> = o.iter().filter(|(r, d, _)| (d - a * r).abs() <= 2.5 * mad).collect();
+        if keep.len() < 8 {
+            break;
+        }
+        a = solve(&keep);
+    }
+    a
+}
+
+/// [`estimate_lateral_ca`] on `img` as it is (at most [`CA_ANALYSIS_LONG`] on its long edge, for the numbers in px).
+fn estimate_lateral_ca_at(img: &Rgb32f) -> [f64; 2] {
     let (w, h) = (img.width, img.height);
-    if w < 32 || h < 32 {
+    // (a smaller picture has no estimate; the scan below needs a border's worth of rows and columns either side)
+    if w < CA_MIN_SIDE || h < CA_MIN_SIDE {
         return [0.0; 2];
     }
     let plane = |c: usize| -> Plane { img.map(|p| p[c]) };
@@ -584,9 +679,9 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     const CELLS: usize = 24;
     const PER_CELL: usize = 12;
     let mut cells: Vec<Vec<(f32, usize, usize)>> = vec![Vec::new(); CELLS * CELLS];
-    let at = |x: usize, y: usize| g.data[y * w + x];
-    for y in (6..h - 6).step_by(2) {
-        for x in (6..w - 6).step_by(2) {
+    let at = |x: usize, y: usize| g.data.get(y * w + x).copied().unwrap_or(0.0);
+    for y in (CA_BORDER..h - CA_BORDER).step_by(2) {
+        for x in (CA_BORDER..w - CA_BORDER).step_by(2) {
             let gx = at(x + 1, y) - at(x - 1, y);
             let gy = at(x, y + 1) - at(x, y - 1);
             let mag = gx.hypot(gy);
@@ -595,7 +690,8 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             if rel < 0.2 {
                 continue;
             }
-            let (vx, vy) = (x as f64 - cx, y as f64 - cy);
+            // (the pixel's centre, in the same coordinates as the frame's centre)
+            let (vx, vy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
             let rr = vx.hypot(vy);
             if rr < 0.2 * hd {
                 continue;
@@ -617,84 +713,30 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     }
     let pts: Vec<(f32, usize, usize)> = cells.into_iter().flatten().collect();
     // sub-pixel displacement of R and B against G along the radial direction
-    const HALF: i32 = 4; // profile half length (px)
-    const SUB: i32 = 20; // samples per px
-    const MAXD: i32 = 3; // max displacement (px)
-    let sample = |p: &Plane, x: f64, y: f64| -> f32 {
-        let fx = x.clamp(0.0, (w - 1) as f64);
-        let fy = y.clamp(0.0, (h - 1) as f64);
-        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-        let (tx, ty) = ((fx - x0 as f64) as f32, (fy - y0 as f64) as f32);
-        let a = p.data[y0 * w + x0] + (p.data[y0 * w + x1] - p.data[y0 * w + x0]) * tx;
-        let b = p.data[y1 * w + x0] + (p.data[y1 * w + x1] - p.data[y1 * w + x0]) * tx;
-        a + (b - a) * ty
-    };
-    let znorm = |v: &mut [f32]| -> bool {
-        let n = v.len() as f32;
-        let m = v.iter().sum::<f32>() / n;
-        let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt();
-        if sd < 1e-5 {
-            return false;
-        }
-        v.iter_mut().for_each(|x| *x = (*x - m) / sd);
-        true
-    };
     let mut obs: [Vec<(f64, f64, f64)>; 2] = [Vec::new(), Vec::new()];
     for &(wt, x, y) in &pts {
-        let (vx, vy) = (x as f64 - cx, y as f64 - cy);
+        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+        let (vx, vy) = (px - cx, py - cy);
         let rr = vx.hypot(vy);
         let (ux, uy) = (vx / rr, vy / rr);
-        let (px, py) = (x as f64, y as f64);
-        let mut gp: Vec<f32> = (-HALF..=HALF).map(|t| sample(g, px + ux * t as f64, py + uy * t as f64)).collect();
+        let mut gp: Vec<f32> = (-CA_HALF..=CA_HALF).map(|t| crate::geometry::bilinear_plane(g, px + ux * t as f64, py + uy * t as f64)).collect();
         if !znorm(&mut gp) {
             continue;
         }
         for (k, ch) in [0usize, 2].into_iter().enumerate() {
-            let reach = HALF + MAXD;
-            let fine: Vec<f32> =
-                (-reach * SUB..=reach * SUB).map(|i| sample(&planes[ch], px + ux * i as f64 / SUB as f64, py + uy * i as f64 / SUB as f64)).collect();
-            let mut best = (f32::MAX, 0i32);
-            for d in -MAXD * SUB..=MAXD * SUB {
-                let mut prof: Vec<f32> = (-HALF..=HALF).map(|t| fine[((t + reach) * SUB + d) as usize]).collect();
-                if !znorm(&mut prof) {
-                    continue;
-                }
-                let ssd: f32 = prof.iter().zip(&gp).map(|(a, b)| (a - b) * (a - b)).sum();
-                if ssd < best.0 {
-                    best = (ssd, d);
-                }
-            }
-            // normalized SSD = 2n(1 − corr): require a good match
-            let n = (2 * HALF + 1) as f32;
-            if best.0 < 0.3 * n && best.1.abs() < MAXD * SUB {
-                obs[k].push((rr, best.1 as f64 / SUB as f64, wt as f64));
+            let reach = CA_HALF + CA_MAX_SHIFT;
+            let fine: Vec<f32> = (-reach * CA_SUB..=reach * CA_SUB)
+                .map(|i| {
+                    let t = i as f64 / CA_SUB as f64;
+                    crate::geometry::bilinear_plane(&planes[ch], px + ux * t, py + uy * t)
+                })
+                .collect();
+            if let Some(d) = best_displacement(&gp, &fine) {
+                obs[k].push((rr, d, wt as f64));
             }
         }
     }
-    let fit = |o: &[(f64, f64, f64)]| -> f64 {
-        if o.len() < 12 {
-            return 0.0;
-        }
-        let solve = |o: &[&(f64, f64, f64)]| {
-            let (num, den) = o.iter().fold((0.0, 0.0), |(n, d), (r, dd, wt)| (n + wt * dd * r, d + wt * r * r));
-            if den > 0.0 { num / den } else { 0.0 }
-        };
-        let all: Vec<&(f64, f64, f64)> = o.iter().collect();
-        let mut a = solve(&all);
-        for _ in 0..2 {
-            let mut res: Vec<f64> = o.iter().map(|(r, d, _)| (d - a * r).abs()).collect();
-            res.sort_by(f64::total_cmp);
-            let mad = res[res.len() / 2].max(0.05);
-            let keep: Vec<&(f64, f64, f64)> = o.iter().filter(|(r, d, _)| (d - a * r).abs() <= 2.5 * mad).collect();
-            if keep.len() < 8 {
-                break;
-            }
-            a = solve(&keep);
-        }
-        a
-    };
-    [fit(&obs[0]), fit(&obs[1])]
+    [fit_scale(&obs[0]), fit_scale(&obs[1])]
 }
 
 // ------------------------------------------------------------------------------------------ defringe
@@ -1207,6 +1249,168 @@ mod tests {
         let s1 = embedded_stage(&r.stages[0].unwrap(), m(p), 0, 200.0, 300.0);
         assert!(s1.dist(m(s0)) < 1e-6, "{s1:?} vs {:?}", m(s0));
         assert_eq!(reorient_lens(&lens, Orientation::Normal, 300.0, 200.0), lens);
+    }
+
+    // ---- lateral CA estimation
+
+    /// The green profile `reference` (normalized, `2 · CA_HALF + 1` samples) of a soft edge and the other plane's `fine`
+    /// samples (every `1 / CA_SUB` px over `±(CA_HALF + CA_MAX_SHIFT)` px) of `shape(position)`.
+    fn profiles(shape: impl Fn(f64) -> f64, reference_shape: impl Fn(f64) -> f64) -> (Vec<f32>, Vec<f32>) {
+        let mut reference: Vec<f32> = (-CA_HALF..=CA_HALF).map(|t| reference_shape(t as f64) as f32).collect();
+        assert!(znorm(&mut reference));
+        let reach = CA_HALF + CA_MAX_SHIFT;
+        let fine = (-reach * CA_SUB..=reach * CA_SUB).map(|i| shape(i as f64 / CA_SUB as f64) as f32).collect();
+        (reference, fine)
+    }
+
+    fn soft_step(t: f64) -> f64 {
+        1.0 / (1.0 + (-t / 0.8).exp())
+    }
+
+    /// The displacement search finds an edge shifted by `s` px, in sign and size (a positive shift: the plane's edge sits
+    /// further out along the profile), exactly at the search's resolution.
+    #[test]
+    fn the_displacement_search_recovers_a_shifted_edge() {
+        for s in [0.0, 0.05, 1.0, -1.7, 2.45, -2.45] {
+            let (reference, fine) = profiles(|t| soft_step(t - s), soft_step);
+            let got = best_displacement(&reference, &fine).expect("a clean match");
+            assert!((got - s).abs() < 1e-9, "shift {s}: found {got}");
+        }
+    }
+
+    /// The search's reach: a displacement of `CA_MAX_SHIFT` px is rejected (the best match is on the edge of the search,
+    /// where a better one may lie outside it), one step inside it is accepted. Both signs.
+    #[test]
+    fn the_displacement_search_rejects_a_shift_at_its_limit() {
+        let step = 1.0 / CA_SUB as f64;
+        for sign in [1.0, -1.0] {
+            let limit = sign * f64::from(CA_MAX_SHIFT);
+            let (reference, fine) = profiles(|t| soft_step(t - limit), soft_step);
+            assert_eq!(best_displacement(&reference, &fine), None, "a shift of {limit} px");
+            let (reference, fine) = profiles(|t| soft_step(t - (limit - sign * step)), soft_step);
+            let got = best_displacement(&reference, &fine).expect("one step inside the limit");
+            assert!((got - (limit - sign * step)).abs() < 1e-9, "{got}");
+        }
+    }
+
+    /// The match gate: a plane whose profile is not the green one's (here a thin line where green has an edge: the colour
+    /// is not the same structure) is not measured, however it is shifted, instead of being taken as the nearest shift.
+    #[test]
+    fn the_displacement_search_gives_no_displacement_for_a_profile_that_does_not_match() {
+        for s in [0.0, 0.7, -1.3] {
+            let (reference, fine) = profiles(|t| (-(t - s) * (t - s) / (2.0 * 0.5 * 0.5)).exp(), soft_step);
+            assert_eq!(best_displacement(&reference, &fine), None, "thin line at {s}");
+        }
+        // an edge with the same shape but the other way round is not a match either (anti-correlated)
+        let (reference, fine) = profiles(|t| 1.0 - soft_step(t), soft_step);
+        assert_eq!(best_displacement(&reference, &fine), None);
+        // a flat plane has no profile to measure
+        let (reference, fine) = profiles(|_| 0.4, soft_step);
+        assert_eq!(best_displacement(&reference, &fine), None);
+        // and wrong-sized inputs are none, not a panic
+        assert_eq!(best_displacement(&reference[..3], &fine), None);
+        assert_eq!(best_displacement(&reference, &fine[..10]), None);
+    }
+
+    /// The fit takes `n` observations of displacement = `a · r` (with a little spread in r) and gives `a` back from
+    /// [`CA_MIN_OBSERVATIONS`] of them, nothing from one fewer.
+    #[test]
+    fn the_fit_needs_a_dozen_observations() {
+        let a = 0.0017;
+        let obs = |n: usize| -> Vec<(f64, f64, f64)> { (0..n).map(|i| (150.0 + 20.0 * i as f64, a * (150.0 + 20.0 * i as f64), 1.0)).collect() };
+        assert_eq!(fit_scale(&obs(CA_MIN_OBSERVATIONS - 1)), 0.0, "one fewer than the minimum");
+        assert_eq!(fit_scale(&[]), 0.0);
+        assert_eq!(fit_scale(&obs(1)), 0.0, "a single point is not a fit");
+        let got = fit_scale(&obs(CA_MIN_OBSERVATIONS));
+        assert!((got - a).abs() < 1e-12, "{got}");
+        assert!((fit_scale(&obs(CA_MIN_OBSERVATIONS + 1)) - a).abs() < 1e-12);
+    }
+
+    /// Outliers (a wrongly matched edge, a moving object) do not pull the fit: 24 observations on `a · r` with 5 wild ones
+    /// give `a` back to a hair; the same observations with no trimming would not. Opposite signs of `a` too.
+    #[test]
+    fn the_fit_trims_outliers() {
+        for a in [0.0017, -0.0021] {
+            let mut obs: Vec<(f64, f64, f64)> = (0..24).map(|i| (150.0 + 15.0 * i as f64, a * (150.0 + 15.0 * i as f64), 1.0)).collect();
+            for (i, d) in [(3, 2.9), (9, -2.9), (14, 2.5), (18, -2.7), (21, 2.8)] {
+                obs[i].1 += d;
+            }
+            let got = fit_scale(&obs);
+            assert!((got - a).abs() < 0.00005, "a {a}: fit {got}");
+        }
+    }
+
+    /// Trimming never leaves fewer than 8 observations: with 12 of which 5 are wild (7 agree), dropping them would leave 7,
+    /// so the fit stays the plain least squares of all twelve rather than a fit of seven.
+    #[test]
+    fn the_fit_does_not_trim_down_to_fewer_than_eight() {
+        let a = 0.002;
+        let mut obs: Vec<(f64, f64, f64)> = (0..12).map(|i| (200.0 + 25.0 * i as f64, a * (200.0 + 25.0 * i as f64), 1.0)).collect();
+        for (i, off) in [(1, 6.0), (3, -6.0), (5, 6.0), (8, -6.0), (10, 6.0)] {
+            obs[i].1 += off;
+        }
+        let plain = obs.iter().map(|(r, d, _)| d * r).sum::<f64>() / obs.iter().map(|(r, _, _)| r * r).sum::<f64>();
+        assert!((plain - a).abs() > 0.0005, "the outliers do pull the plain fit ({plain})");
+        let got = fit_scale(&obs);
+        assert!((got - plain).abs() < 1e-12, "fit {got}, plain {plain}");
+        // eight agreeing among 12 can be trimmed to: 4 wild ones (balanced, so the first fit is not off) go
+        let mut obs8: Vec<(f64, f64, f64)> = (0..12).map(|i| (200.0 + 25.0 * i as f64, a * (200.0 + 25.0 * i as f64), 1.0)).collect();
+        for (i, off) in [(1, 6.0), (3, -6.0), (5, 6.0), (8, -6.0)] {
+            obs8[i].1 += off;
+        }
+        assert!((fit_scale(&obs8) - a).abs() < 1e-9, "{}", fit_scale(&obs8));
+    }
+
+    /// The estimator recovers the CA of a disc grid whose red plane is magnified by 0.004 and blue by −0.003 (red edges
+    /// at `r (1 + α_R)`), and finds none in a grid without any (the test the cleanup of 48a277e97 deleted).
+    #[test]
+    fn ca_estimate_recovers_scale() {
+        let img = crate::tests_geometry::ca_grid(600, 400, 0.004, -0.003);
+        let [r, b] = estimate_lateral_ca_uncached(&img);
+        assert!((r - 0.004).abs() < 0.0008, "red {r}");
+        assert!((b + 0.003).abs() < 0.0008, "blue {b}");
+        let clean = crate::tests_geometry::ca_grid(600, 400, 0.0, 0.0);
+        let [r, b] = estimate_lateral_ca_uncached(&clean);
+        assert!(r.abs() < 0.0005 && b.abs() < 0.0005, "{r} {b}");
+    }
+
+    /// The estimate does not depend on the size the render holds the photo at: the same scene drawn at 1200, 2400 and
+    /// 4800 px on its long edge (a preview, the photo's full size, and above) gives the same CA. The estimator's
+    /// numbers are in pixels, and a fringe of `α · r` px grows with the picture: at 2400 px a corner fringe of 0.004 is
+    /// 5.8 px, beyond what it can measure, so the full-size render left uncorrected what the preview corrected.
+    #[test]
+    fn the_ca_estimate_is_the_same_at_every_size_of_the_photo() {
+        let truth = [0.004, -0.003];
+        let mut estimates = Vec::new();
+        for w in [1200usize, 2400, 4800] {
+            let img = crate::tests_geometry::ca_grid(w, w * 2 / 3, truth[0], truth[1]);
+            let est = estimate_lateral_ca_uncached(&img);
+            assert!((est[0] - truth[0]).abs() < 0.0008 && (est[1] - truth[1]).abs() < 0.0008, "{w} px: {est:?}");
+            estimates.push(est);
+        }
+        for e in &estimates {
+            assert!((e[0] - estimates[0][0]).abs() < 0.0004 && (e[1] - estimates[0][1]).abs() < 0.0004, "{estimates:?}");
+        }
+        // a fringe the manual slider can reach (±0.003) at the full size of a big sensor is measured too
+        let big = crate::tests_geometry::ca_grid(6000, 4000, 0.003, -0.003);
+        let est = estimate_lateral_ca_uncached(&big);
+        assert!((est[0] - 0.003).abs() < 0.0008 && (est[1] + 0.003).abs() < 0.0008, "6000 px: {est:?}");
+    }
+
+    /// Hostile sizes: a picture under [`CA_MIN_SIDE`] on a side (down to nothing at all) has no estimate and no panic (the
+    /// scan from the border would run `(6..h − 6)` past its end), at the boundary and a thousand pixels the other way.
+    #[test]
+    fn the_ca_estimate_of_a_tiny_picture_is_none() {
+        for (w, h) in [(0, 0), (1, 1), (5, 5), (6, 6), (12, 12), (31, 31), (31, 1000), (1000, 31), (3, 4000), (4000, 5)] {
+            let img = Rgb32f::from_fn(w, h, |x, y| [(x % 7) as f32 / 7.0, (y % 5) as f32 / 5.0, ((x + y) % 3) as f32 / 3.0]);
+            assert_eq!(estimate_lateral_ca_uncached(&img), [0.0; 2], "{w}×{h}");
+            assert_eq!(estimate_lateral_ca(&img), [0.0; 2], "{w}×{h} (cached path)");
+        }
+        // the boundary itself: 32 px on each side is analysed (no panic; a flat picture has nothing to measure)
+        let flat = Rgb32f::filled(CA_MIN_SIDE, CA_MIN_SIDE, [0.4; 3]);
+        assert_eq!(estimate_lateral_ca_uncached(&flat), [0.0; 2]);
+        let busy = Rgb32f::from_fn(CA_MIN_SIDE, CA_MIN_SIDE, |x, y| [((x * 7 + y * 3) % 11) as f32 / 11.0; 3]);
+        assert!(estimate_lateral_ca_uncached(&busy).iter().all(|v| v.is_finite()));
     }
 
     /// A bright | dark edge in OkLab lightness (`l_hi` left of x = 20, `l_lo` right of it) with one fringe pixel on it

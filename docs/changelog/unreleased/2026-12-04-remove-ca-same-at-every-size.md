@@ -1,0 +1,4 @@
+## Fixes
+
+- **Remove Chromatic Aberration finds the same colour shift in a preview and in the full-size export:** the shift was measured in pixels on whatever size the render held the photo at, and the larger the picture the larger the shift it has to measure; on a 24 MP frame a fringe past about 3 px at the corners was beyond what it could read, so a 4800 px frame with a 0.004 fringe was corrected by less than half of it (0.0019) while the 2560 px preview of the same photo was corrected in full. The measurement is now made on a copy of at most 1024 px on the long edge, so every size gives the same answer. Photos with a larger fringe than before get a larger correction in the export than they used to.
+- **Extend Past the Edge keeps its crop when Remove Chromatic Aberration is on:** the shift that was estimated from the photo pulled the extended crop back inside the picture, undoing the extension and its fill.

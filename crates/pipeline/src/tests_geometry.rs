@@ -848,3 +848,58 @@ fn the_sampling_entry_points_give_the_same_pixels() {
         }
     }
 }
+
+/// The mean colour fringe of an image: how far the red and blue channels are from the green one.
+fn fringe(img: &Rgba8) -> f64 {
+    img.data.iter().map(|p| (f64::from(p[0]) - f64::from(p[1])).abs() + (f64::from(p[2]) - f64::from(p[1])).abs()).sum::<f64>() / img.len() as f64
+}
+
+/// Remove CA takes the colour fringes of a grid with lateral CA out, in the right direction (the test the cleanup of
+/// 48a277e97 deleted): a render with it has under a third of the fringe the render without it has, and the manual
+/// sliders at the same amounts do the same. A correction of the wrong sign would double the fringe instead.
+#[test]
+fn remove_ca_aligns_colour_planes() {
+    let (w, h) = (640usize, 420usize);
+    let (ar, ab) = (0.005, -0.004);
+    let src = ca_grid(w, h, ar, ab);
+    let before = render(&src, &SourceInfo::default(), &DevelopSettings::default(), &RenderRequest::fit(w, h)).image;
+    let mut s = DevelopSettings::default();
+    s.optics.remove_ca = true;
+    let after = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).image;
+    let (fb, fa) = (fringe(&before), fringe(&after));
+    assert!(fb > 4.0, "the grid has a fringe to take out: {fb:.2}");
+    assert!(fa < fb * 0.35, "fringing {fb:.2} → {fa:.2}");
+    // the manual sliders (±100 = ±0.003 of radial scale) at the same amounts do the same
+    let mut m = DevelopSettings::default();
+    m.optics.ca_red = ar / 0.003 * 100.0;
+    m.optics.ca_blue = ab / 0.003 * 100.0;
+    let manual = render(&src, &SourceInfo::default(), &m, &RenderRequest::fit(w, h)).image;
+    assert!(fringe(&manual) < fb * 0.35, "manual {:.2}", fringe(&manual));
+    // the estimate lands on the warp the sliders would make: red and blue scales, with the signs of the grid's
+    let est = crate::frame_for(&src, &SourceInfo::default(), &s, true).warp.expect("a warp").ca;
+    assert!(est[0] > 0.0 && est[2] < 0.0 && est[1] == 0.0, "{est:?}");
+    assert!((est[0] - ar).abs() < 0.0008 && (est[2] - ab).abs() < 0.0008, "{est:?}");
+}
+
+/// An estimated CA adds to the manual one (red and blue each), it does not replace or subtract from it.
+#[test]
+fn the_estimated_ca_adds_to_the_manual_one() {
+    let mut s = DevelopSettings::default();
+    s.optics.ca_red = 30.0; // 0.0009
+    s.optics.ca_blue = -10.0; // −0.0003
+    let mut f = crate::geometry::Frame::new(300, 200, &s, true);
+    let manual = f.warp.as_ref().expect("a manual CA warps").ca;
+    f.add_lateral_ca([0.002, -0.001]);
+    let ca = f.warp.as_ref().expect("a warp").ca;
+    assert!((ca[0] - (manual[0] + 0.002)).abs() < 1e-12 && (ca[2] - (manual[2] - 0.001)).abs() < 1e-12, "{ca:?} on {manual:?}");
+    assert_eq!(ca[1], 0.0, "green is the reference");
+    // nothing estimated: the frame is as it was
+    let before = f.clone();
+    f.add_lateral_ca([0.0; 2]);
+    assert_eq!(f, before);
+    // an estimate on a frame with no warp makes one
+    let mut plain = crate::geometry::Frame::new(300, 200, &DevelopSettings::default(), true);
+    assert!(plain.warp.is_none());
+    plain.add_lateral_ca([0.001, 0.0]);
+    assert_eq!(plain.warp.as_ref().map(|w| w.ca), Some([0.001, 0.0, 0.0]));
+}
