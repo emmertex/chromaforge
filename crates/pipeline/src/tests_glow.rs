@@ -370,8 +370,7 @@ fn the_hv_ratio_holds_in_a_small_window() {
 #[test]
 fn a_windows_room_is_the_halos_widest_axis_at_both_ends_of_the_ratio() {
     let room = |ratio: f64| {
-        let mut s = DevelopSettings::default();
-        s.glow = Glow { amount: 100.0, spread: 40.0, ratio, ..Glow::default() };
+        let s = DevelopSettings { glow: Glow { amount: 100.0, spread: 40.0, ratio, ..Glow::default() }, ..DevelopSettings::default() };
         crate::glow::reach(&s, 1000.0)
     };
     let (tall, even, wide) = (room(0.0), room(50.0), room(100.0));

@@ -1358,7 +1358,7 @@ mod tests {
         let (w, h) = (61usize, 61usize);
         let clean = Rgb32f::from_fn(w, h, |x, _| if x < 30 { [0.03, 0.02, 0.01] } else { [0.02, 0.03, 0.012] });
         let input = noisy(&clean, 0x2545_f491_4f6c_dd1d, 0.003);
-        let noise = noise_of_tiles(&[input.clone()]);
+        let noise = noise_of_tiles(std::slice::from_ref(&input));
         let guide = |img: &Rgb32f| {
             let mut original = img.map(yuv);
             despeck(&mut original, &noise, speck_brake(1.0));
