@@ -498,11 +498,21 @@ mod tests {
         for g in [200u16, 1000, 2000] {
             let m: Vec<u16> = (0..w * h).map(|i| if (i / w) % 2 == 1 && i % 2 == 0 { g } else { 2 * g }).collect();
             let (rgb, white) = cygm_to_rgb(&m, w, h, [5, 3, 1, 4]).unwrap();
-            assert!(white > 0.0);
             let first = [rgb[0], rgb[1], rgb[2]];
-            assert!(first[0] > 0);
+            assert!(first[0] > 0, "g = {g}");
+            // neutral: red, green and blue are one level, everywhere
             for px in rgb.chunks(3) {
+                assert!(px[0] == px[1] && px[1] == px[2], "g = {g}: {px:?}");
                 assert_eq!(px, &first);
+            }
+            assert!(white > f32::from(first[0]), "a mid-grey patch is below the white level it reports");
+        }
+        // a clipped neutral patch (Y = C = M = 4095) reaches the white level in all three channels
+        let clipped: Vec<u16> = (0..w * h).map(|i| if (i / w) % 2 == 1 && i % 2 == 0 { 2048 } else { 4095 }).collect();
+        let (rgb, white) = cygm_to_rgb(&clipped, w, h, [5, 3, 1, 4]).unwrap();
+        for px in rgb.chunks(3) {
+            for c in px {
+                assert!((f32::from(*c) - white).abs() <= 1.0, "{px:?} vs {white}");
             }
         }
     }
