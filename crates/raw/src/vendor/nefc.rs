@@ -157,8 +157,7 @@ pub(crate) fn parse_table(t: &[u8], order: ByteOrder, bits: u32) -> Result<Decod
                 }
                 let step = range / (n - 1);
                 let mut curve = Vec::with_capacity(range + 1);
-                for pair in points.windows(2) {
-                    let &[a, b] = pair else { continue };
+                for (&a, &b) in points.iter().zip(points.iter().skip(1)) {
                     let (a, b) = (a as u32, b as u32);
                     for k in 0..step as u32 {
                         let s = step as u32;
@@ -301,7 +300,12 @@ pub(crate) fn decode_rows(src: &[u8], w: usize, h: usize, rows: usize, bits: u32
             };
             let v = p.clamp(0, max);
             clipped += (v != p && (table.split == 0 || y < table.split)) as usize;
-            *o = if lut.is_empty() { v as u16 } else { lut.get(v as usize).copied().unwrap_or(0) };
+            *o = if lut.is_empty() {
+                v as u16
+            } else {
+                // `v` is clamped to the curve's last index above, so this holds; an error rather than a black sample if it ever does not
+                lut.get(v as usize).copied().ok_or_else(|| RawError::Corrupt(format!("NEF: curve index {v} outside {} points", lut.len())))?
+            };
         }
         // the camera pads the strip; reading more than a few bytes past its end means truncated or corrupt data
         if stream.consumed_bits() > src.len() * 8 + 64 {
