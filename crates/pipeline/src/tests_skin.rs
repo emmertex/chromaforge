@@ -13,11 +13,17 @@ const SKIN: [f32; 3] = [0.42, 0.27, 0.20];
 /// Settings with Smooth Skin at `k`, its skin `inside(x, y)` (normalized) on a 256 grid, one face
 /// at the centre with eyes `eyes` of the long edge apart.
 pub(crate) fn settings(k: SkinSmoothing, eyes: f64, inside: impl Fn(f64, f64) -> bool) -> DevelopSettings {
+    settings_soft(k, eyes, |x, y| if inside(x, y) { 12.0 } else { -12.0 })
+}
+
+/// [`settings`] with the segmentation's logit at `(x, y)` given (a real model's edge is soft: -4..+4 and beyond), one
+/// face at the centre with eyes `eyes` of the long edge apart.
+pub(crate) fn settings_soft(k: SkinSmoothing, eyes: f64, logit: impl Fn(f64, f64) -> f32) -> DevelopSettings {
     let side = 256;
     let logits: Vec<f32> = (0..side * side)
         .map(|i| {
             let (x, y) = (((i % side) as f64 + 0.5) / side as f64, ((i / side) as f64 + 0.5) / side as f64);
-            if inside(x, y) { 12.0 } else { -12.0 }
+            logit(x, y)
         })
         .collect();
     let seg = SegMask::from_logits(side, &logits);
@@ -82,6 +88,27 @@ fn the_middle_band_softens_while_pores_and_the_faces_shape_stay() {
     assert!(middle < 0.5, "the middle band is softened: {middle:.3}");
     assert!((0.85..1.15).contains(&pores), "pores stay: {pores:.3}");
     assert!((0.93..1.07).contains(&shape), "the face's shape stays: {shape:.3}");
+}
+
+/// Texture is a two-way slider on the pores (the fine band): above 0 it brings them out, below 0 it softens them,
+/// at 0 it keeps them as they are (Amount does not touch them).
+#[test]
+fn texture_softens_pores_below_zero_and_brings_them_out_above() {
+    let (w, h, d) = (1200, 300, 300.0);
+    let before = banded(w, h, d, &[(0.006, 0.04)]);
+    let (y, x0, x1) = (h / 2, 300, 900);
+    let pores = |texture: f64| {
+        let s = settings(SkinSmoothing { texture, ..Default::default() }, d / w as f64, |_, _| true);
+        let mut after = before.clone();
+        smooth(&mut after, &s);
+        amplitude(&after, y, x0, x1, 0.006 * d) / amplitude(&before, y, x0, x1, 0.006 * d)
+    };
+    let (soft, plain, sharp) = (pores(-100.0), pores(0.0), pores(100.0));
+    assert!(soft < 0.3 * plain, "Texture -100 takes the pores out: {soft:.3} vs {plain:.3}");
+    assert!(sharp > 1.4 * plain, "Texture +100 brings the pores out: {sharp:.3} vs {plain:.3}");
+    // and it is a slider: half way is between
+    let half = pores(-50.0);
+    assert!(soft < half && half < plain, "-100 {soft:.3} < -50 {half:.3} < 0 {plain:.3}");
 }
 
 #[test]
