@@ -227,7 +227,7 @@ pub fn spot_reads(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> O
 const AUTO_DAB_REACH: f64 = 2.5;
 
 /// [`window_for_reads`], or `None` when holding everything the window reads would take more than
-/// [`MAX_SPOT_SPAN`] pixels along an axis: a caller that can show something else (the loupe's
+/// [`MAX_SPOT_SPAN`] pixels along an axis, or an Auto Mask stroke holds more than [`MAX_DABS_CONSIDERED`] dabs: a caller that can show something else (the loupe's
 /// whole-frame render) must, because the window alone would come out wrong.
 pub fn window_for_reads_checked(
     s: &lcc_develop::DevelopSettings,
@@ -261,8 +261,10 @@ pub fn window_for_reads_checked(
         // One more than the window takes, so a stroke past it is still recognised as past it
         // without the other 1.8 million dabs being built first (#1520).
         let dabs = crate::masks::brush_dabs_within(st, frame, full_w, full_h, MAX_DABS_CONSIDERED + 1);
+        // (a stroke too long to look at dab by dab cannot be held by a window we know the size of: no answer, never a
+        // window that cuts it at its edge)
         if dabs.dabs.len() > MAX_DABS_CONSIDERED {
-            continue;
+            return None;
         }
         let reach = (AUTO_DAB_REACH * dabs.r).max(dabs.r + 6.0 * f64::from(crate::masks::auto_stroke_sigma(&dabs)) + 2.0);
         for d in &dabs.dabs {
@@ -1488,5 +1490,38 @@ mod tests {
         apply_skipping(&mut avoided, std::slice::from_ref(&spot), &frame, frame.px_per_long(w), &[], &[[0.0, 0.0, w as f32, h as f32]]);
         assert!(spread(&row(&avoided)) < 0.25, "{:?}", row(&avoided));
         assert!(avoided.data.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    /// An Auto Mask stroke of more than 200,000 dabs is not looked at dab by dab, so a window cannot be sized to hold it:
+    /// the answer is none (the caller draws the whole frame), never a window that cuts the stroke at its edge. One just
+    /// under the limit is held as any other.
+    #[test]
+    fn a_window_refuses_an_auto_mask_stroke_too_long_to_hold() {
+        use crate::PixelWindow;
+        use lcc_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (40_000usize, 30_000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        // a zigzag over the frame, a pixel-wide brush: `passes` passes of 30,000 px of path, about a dab a pixel
+        let settings = |passes: usize| {
+            let points: Vec<Point> = (0..=passes).map(|k| Point::new(0.02 + 0.96 * (k % 2) as f64, 0.02 + 0.96 * (k as f64 / passes.max(1) as f64))).collect();
+            let stroke = BrushStroke { points, size: 0.00002, auto_mask: true, ..Default::default() };
+            let mask = Mask {
+                components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape: MaskShape::Brush { strokes: vec![stroke] } }],
+                ..Default::default()
+            };
+            DevelopSettings { masks: vec![mask], ..Default::default() }
+        };
+        let dabs_of = |s: &DevelopSettings| {
+            let lcc_develop::MaskShape::Brush { strokes } = &s.masks[0].components[0].shape else { return 0 };
+            crate::masks::brush_dabs_within(&strokes[0], &frame, fw, fh, MAX_DABS_CONSIDERED + 1).dabs.len()
+        };
+        let long = settings(40);
+        assert!(dabs_of(&long) > MAX_DABS_CONSIDERED, "the fixture is a stroke of {} dabs", dabs_of(&long));
+        assert_eq!(window_for_reads_checked(&long, &frame, fw, fh, ppl, win), None);
+        let short = settings(2);
+        assert!(dabs_of(&short) < MAX_DABS_CONSIDERED, "{} dabs", dabs_of(&short));
+        assert!(window_for_reads_checked(&short, &frame, fw, fh, ppl, win).is_some());
     }
 }
