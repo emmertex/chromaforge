@@ -226,22 +226,28 @@ fn a_global_drag_keeps_the_mask_planes_of_a_photo_with_an_ai_mask() {
     let cache = crate::StageCache::default();
     let req = RenderRequest::fit(W, H);
     let info = SourceInfo::default();
-    let alphas = |c: &crate::StageCache| {
+    // The planes the cache holds, with the automatic selections (the analysis of the photo) they were evaluated with. That
+    // analysis comes from a process-wide cache of 16 photos, evicted oldest first by whatever the tests beside this one
+    // render: a render that finds it evicted analyses the photo again, and its masks are new, rightly. So the planes are
+    // held to being kept only between two renders that evaluated them with the very same selections.
+    let planes = |c: &crate::StageCache| {
         let e = c.entries.lock().unwrap();
-        e.first().and_then(|e| e.planes.masks.clone()).expect("mask planes kept").alphas
+        let m = e.first().and_then(|e| e.planes.masks.clone()).expect("mask planes kept");
+        (m.alphas, m.mattes.and_then(|m| m.auto.clone()).expect("the render's mattes carry the automatic selections"))
     };
     crate::render_cached(&src, &info, &s, &req, &cache);
-    let mut first = alphas(&cache);
+    let (mut first, mut first_auto) = planes(&cache);
     let mut compared = 0;
     for ev in [0.3, 0.6, -0.4, 0.1, 0.9] {
         s.light.exposure = ev;
         let generation = crate::auto_mask::model_generation();
         let cached = crate::render_cached(&src, &info, &s, &req, &cache).image;
         let fresh = render(&src, &info, &s, &req).image;
-        let now = alphas(&cache);
-        // (a test running alongside installed or removed a model: the selections are new, rightly)
-        if crate::auto_mask::model_generation() != generation {
-            first = now;
+        let (now, now_auto) = planes(&cache);
+        // (a test running alongside installed or removed a model, or rendered enough photos to evict this one's
+        // selections: they are new, rightly)
+        if crate::auto_mask::model_generation() != generation || !std::sync::Arc::ptr_eq(&first_auto, &now_auto) {
+            (first, first_auto) = (now, now_auto);
             continue;
         }
         assert!(cached.data == fresh.data, "exposure {ev}: the cached render differs");
@@ -251,5 +257,5 @@ fn a_global_drag_keeps_the_mask_planes_of_a_photo_with_an_ai_mask() {
         }
         compared += 1;
     }
-    assert!(compared > 0, "every step raced a model change");
+    assert!(compared > 0, "every step raced a model change or an eviction of the photo's selections");
 }
