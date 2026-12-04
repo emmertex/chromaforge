@@ -450,8 +450,10 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     }
 
     let c = &raw.color;
+    // the illuminant of calibration `i` belongs to every matrix of that calibration (the reader takes it for any of the families),
+    // so it is written when any of them is
     for (i, tag) in [t::CALIBRATION_ILLUMINANT_1, t::CALIBRATION_ILLUMINANT_2].into_iter().enumerate() {
-        if c.color_matrix[i].is_some() {
+        if c.color_matrix[i].is_some() || c.forward_matrix[i].is_some() || c.camera_calibration[i].is_some() {
             ifd.set(tag, Value::Short(vec![c.illuminant[i]]));
         }
     }
@@ -1311,6 +1313,35 @@ mod tests {
         assert_eq!(lifted.info(), crate::decode_unlifted(&dng).expect("decodes").info(), "nothing else differs");
         // a file that is not a DNG: the same answer as decode (the vendor decoders never lift)
         assert!(crate::decode_unlifted(b"not a raw file").is_err());
+    }
+
+    /// The calibration illuminants travel with whichever matrices of that calibration there are: any of the colour, forward
+    /// and calibration matrices makes the writer state the illuminant (a forward matrix alone used to lose it), and with none
+    /// of them there is none to state.
+    #[test]
+    fn a_calibrations_illuminant_is_written_for_any_of_its_matrices() {
+        let m = || Some(Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]));
+        let illuminants = |color: crate::ColorData| {
+            let raw = RawImage { color, ..tiny_raw() };
+            let dng = write_dng(&raw, &DngWriteOptions::default()).expect("writes");
+            let tiff = lcc_tiff::Tiff::parse(&dng).expect("parses");
+            let back = crate::decode(&dng).expect("decodes").color.illuminant;
+            let tags = [t::CALIBRATION_ILLUMINANT_1, t::CALIBRATION_ILLUMINANT_2].map(|tag| tiff.ifds[0].u32(tag));
+            (tags, back)
+        };
+        let with = |f: &dyn Fn(&mut crate::ColorData, usize)| {
+            let mut c = crate::ColorData { illuminant: [17, 21], ..Default::default() };
+            f(&mut c, 1);
+            c
+        };
+        assert_eq!(illuminants(with(&|c, i| c.color_matrix[i] = m())), ([None, Some(21)], [0, 21]), "a colour matrix");
+        assert_eq!(illuminants(with(&|c, i| c.forward_matrix[i] = m())), ([None, Some(21)], [0, 21]), "a forward matrix");
+        assert_eq!(illuminants(with(&|c, i| c.camera_calibration[i] = m())), ([None, Some(21)], [0, 21]), "a camera calibration");
+        assert_eq!(illuminants(with(&|_, _| {})), ([None, None], [0, 0]), "no matrix of either calibration");
+        let mut both = crate::ColorData { illuminant: [17, 21], ..Default::default() };
+        both.color_matrix = [m(), m()];
+        both.forward_matrix[0] = m();
+        assert_eq!(illuminants(both), ([Some(17), Some(21)], [17, 21]));
     }
 
     /// An 8×8 linear 12-bit raw.
