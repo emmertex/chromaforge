@@ -576,4 +576,147 @@ mod tests {
         let square = hull(vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.5, 0.5)]);
         assert_eq!(square.len(), 4, "{square:?}");
     }
+
+    /// Cheek positions (face sizes from the centre) that are clear of the eye, brow, nose and mouth cut-outs.
+    fn cheek_dots(n: usize) -> Vec<(f64, f64)> {
+        [-0.42, -0.32, -0.22, 0.22, 0.32, 0.42].iter().flat_map(|&dx| (0..4).map(move |j| (dx, 0.08 * j as f64))).take(n).collect()
+    }
+
+    fn count(img: &Rgba8, face: &FaceBox, opts: &Options) -> usize {
+        detect(img, std::slice::from_ref(face), None, opts).len()
+    }
+
+    /// A face is searched from [`MIN_FACE_PX`] wide (the oval's width, 0.96 of the scene's `fw`) and not under it.
+    #[test]
+    fn faces_are_searched_from_the_size_floor_up() {
+        let at = |oval_px: f64| {
+            let (img, face) = scene(800, 600, oval_px / 0.96, &[(-0.28, 0.08), (0.3, 0.12)]);
+            count(&img, &face, &Options::default())
+        };
+        assert_eq!(at(MIN_FACE_PX - 1.0), 0, "a pixel under the floor");
+        assert_eq!(at(MIN_FACE_PX + 1.0), 2, "a pixel over it");
+        assert_eq!(at(MIN_FACE_PX * 1.5), 2);
+        assert_eq!(MIN_FACE_PX, 160.0);
+    }
+
+    /// A face is blemishes up to [`MAX_CANDIDATES_PER_FACE`] candidates and texture past it; of the blemishes at most
+    /// `max_per_face` are kept, the strongest first.
+    #[test]
+    fn the_candidate_cap_and_max_per_face_are_pinned() {
+        let all = Options { max_per_face: 50, ..Options::default() };
+        for (n, want) in [(13, 13), (14, 14), (15, 0), (16, 0)] {
+            let (img, face) = scene(800, 600, 300.0, &cheek_dots(n));
+            assert_eq!(count(&img, &face, &all), want, "{n} spots on one face");
+        }
+        // the default keeps six, and the strongest six: spots of rising depth, the weakest left out
+        let (mut img, face) = scene(800, 600, 300.0, &cheek_dots(8));
+        let dots = cheek_dots(8);
+        for (k, (dx, dy)) in dots.iter().enumerate() {
+            // (a darker spot is a stronger one: redo each spot with its own depth)
+            let (cx, cy) = (400.0 + dx * 300.0, 300.0 + dy * 390.0);
+            let g = 150 - 6 * k as i32;
+            for y in 0..600 {
+                for x in 0..800 {
+                    if (x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2) <= 3.6f64.powi(2) {
+                        img.data[y * 800 + x] = [g as u8, (g - 60) as u8, (g - 65) as u8, 255];
+                    }
+                }
+            }
+        }
+        for (max, want) in [(0usize, 0usize), (1, 1), (6, 6), (7, 7), (8, 8), (9, 8)] {
+            let found = detect(&img, std::slice::from_ref(&face), None, &Options { max_per_face: max, ..Options::default() });
+            assert_eq!(found.len(), want, "max_per_face {max}");
+            assert!(found.windows(2).all(|w| w[0].strength >= w[1].strength), "strongest first: {found:?}");
+        }
+        assert_eq!(MAX_PER_FACE, 6);
+        assert_eq!(Options::default().max_per_face, MAX_PER_FACE);
+    }
+
+    /// The same for the skin outside the faces: ten spots are blemishes, eleven are freckles or moles.
+    #[test]
+    fn the_body_candidate_cap_is_pinned() {
+        let body = |n: usize| {
+            let (w, h) = (800, 1000);
+            let (mut img, face) = scene_at(w, h, 400.0, 250.0, 240.0, &[]);
+            for y in 650..1000 {
+                for x in 100..700 {
+                    img.data[y * w + x] = [222, 180, 160, 255];
+                }
+            }
+            for k in 0..n {
+                spot(&mut img, 150.0 + 100.0 * (k % 5) as f64, 700.0 + 100.0 * (k / 5) as f64, 4.0);
+            }
+            let skin = skin_of(&img);
+            detect(&img, &[face], Some(&skin), &Options { body: true, max_per_face: 50, ..Options::default() }).len()
+        };
+        assert_eq!((body(9), body(10), body(11), body(12)), (9, 10, 0, 0));
+    }
+
+    /// A streak is not a blemish: a dark line several times longer than wide is left alone, a roundish spot of the
+    /// same darkness is found.
+    #[test]
+    fn a_streak_is_not_a_blemish() {
+        let (mut img, face) = scene(800, 600, 300.0, &[]);
+        assert_eq!(count(&img, &face, &Options::default()), 0);
+        let put = |img: &mut Rgba8, x0: usize, y0: usize, w: usize, h: usize| {
+            for y in y0..y0 + h {
+                for x in x0..x0 + w {
+                    img.data[y * 800 + x] = [150, 90, 85, 255];
+                }
+            }
+        };
+        // 4 x 4: a spot
+        put(&mut img, 316, 330, 4, 4);
+        assert_eq!(count(&img, &face, &Options::default()), 1);
+        // 26 x 3: a streak, on the other cheek
+        put(&mut img, 440, 330, 26, 3);
+        assert_eq!(count(&img, &face, &Options::default()), 1, "the streak is not counted");
+    }
+
+    /// The sensitivity moves the threshold: a faint spot is found at 100 and not at 0.
+    #[test]
+    fn sensitivity_sets_how_faint_a_spot_may_be() {
+        let (mut img, face) = scene(800, 600, 300.0, &[]);
+        // a spot a little darker than the skin
+        for y in 329..335 {
+            for x in 313..319 {
+                img.data[y * 800 + x] = [200, 156, 138, 255];
+            }
+        }
+        let at = |sensitivity: f32| count(&img, &face, &Options { sensitivity, ..Options::default() });
+        assert_eq!(at(0.0), 0, "not at the least sensitive");
+        assert_eq!(at(100.0), 1, "at the most");
+        assert_eq!(at(-50.0), 0, "below the range is the least sensitive");
+        assert_eq!(at(500.0), 1, "above it the most");
+    }
+
+    /// Skin is searched where the models' coverage, softened, is at least [`SKIN_CORE`]: a spot a few pixels inside the
+    /// edge of the skin mask (the hairline, a hand) is left alone, one well inside it is found.
+    #[test]
+    fn a_spot_on_the_soft_edge_of_the_skin_is_left_alone() {
+        let (img, face) = scene(800, 600, 300.0, &[(-0.28, 0.08)]);
+        // the spot is at x = 316, y = 331: the mask ends 5 px to its right, then 60 px
+        for (edge, want) in [(321usize, 0usize), (376, 1)] {
+            let skin = Plane::from_fn(800, 600, |x, _| if x < edge { 1.0 } else { 0.0 });
+            assert_eq!(detect(&img, std::slice::from_ref(&face), Some(&skin), &Options::default()).len(), want, "mask edge at {edge}");
+        }
+    }
+
+    /// A region of the image under 16 pixels (with its margin) either way is not searched at all.
+    #[test]
+    fn a_crop_under_sixteen_pixels_is_not_searched() {
+        let mut img = Rgba8::filled(100, 100, [222, 180, 160, 255]);
+        for y in 49..52 {
+            for x in 49..52 {
+                img.data[y * 100 + x] = [150, 90, 85, 255];
+            }
+        }
+        let opts = Options::default();
+        // a face 30 px wide: the margin is 3 px a side
+        let at = |half: f64| search(&img, None, [50.5 - half, 50.5 - half, 50.5 + half, 50.5 + half], 30.0, &opts, |_| true, 0, false);
+        assert!(at(4.0).is_empty(), "8 + 6 = 14 px");
+        assert!(at(4.4).is_empty(), "8.8 + 6 -> 14 px");
+        assert_eq!(at(5.0).len(), 1, "10 + 6 = 16 px is searched");
+        assert!(at(5.0).iter().all(|b| b.x.is_finite() && !b.body));
+    }
 }
