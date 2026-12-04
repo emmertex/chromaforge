@@ -2726,7 +2726,7 @@
   "Rebuild": "Reconstruir",
   "Rebuild All Embeddings": "Reconstruir todas las representaciones",
   "Rebuild Named Faces": "Reconstruir rostros con nombre",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Reconstruir caras con nombre actualiza a las personas ya entrenadas; no entrena a nadie nuevo.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Reconstruir caras con nombre vuelve a generar los embeddings de todas las caras con nombre y actualiza los prototipos ya entrenados.",
   "Rebuild embeddings for selected confirmed faces": "Reconstruir los embeddings de las caras confirmadas seleccionadas",
   "Recall Dialog Choices": "Recuperar opciones de diálogo",
   "Recheck Preview-Only Raws": "Volver a comprobar RAW con solo vista previa",

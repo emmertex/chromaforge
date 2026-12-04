@@ -2768,7 +2768,7 @@
   "Rebuild All Embeddings": "Rakenna kaikki upotukset uudelleen",
   "Rebuild Hot Pixel Map": "Rakenna kuumien pikselien kartta uudelleen",
   "Rebuild Named Faces": "Rakenna nimetyt kasvot uudelleen",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Nimettyjen kasvojen uudelleenrakennus päivittää jo koulutetut henkilöt; se ei kouluta ketään uutta.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Nimettyjen kasvojen uudelleenrakennus laskee uudelleen kaikkien nimettyjen kasvojen upotukset ja päivittää jo koulutetut prototyypit.",
   "Rebuild Sensor Dust Map": "Rakenna anturin pölykartta uudelleen",
   "Rebuild embeddings for selected confirmed faces": "Rakenna upotukset uudelleen valituille vahvistetuille kasvoille",
   "Rebuilds the painted area from small pieces of its surroundings, continuing lines and edges through it. For larger objects. No source to choose.": "Rakentaa maalatun alueen uudelleen pienistä paloista sen ympäristöä ja jatkaa viivoja ja reunoja sen läpi. Suuremmille kohteille. Lähdettä ei tarvitse valita.",

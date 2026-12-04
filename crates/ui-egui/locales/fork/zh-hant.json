@@ -2728,7 +2728,7 @@
   "Rebuild": "重建",
   "Rebuild All Embeddings": "重建所有嵌入向量",
   "Rebuild Named Faces": "重建已命名人臉",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "重建已命名人臉會重新整理已訓練的人物，不會訓練新的人物。",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "重建已命名人臉會重新嵌入所有已命名人臉，並更新已訓練的原型。",
   "Rebuild embeddings for selected confirmed faces": "重建選取之已確認人臉的嵌入",
   "Recall Dialog Choices": "叫用對話框選擇",
   "Recheck Preview-Only Raws": "重新檢查僅有預覽的 RAW",

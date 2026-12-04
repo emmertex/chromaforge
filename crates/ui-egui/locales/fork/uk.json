@@ -2621,7 +2621,7 @@
   "Rebuild": "Відновити",
   "Rebuild All Embeddings": "Перебудувати всі вектори",
   "Rebuild Named Faces": "Перебудувати іменовані обличчя",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Перебудова іменованих облич оновлює вже навчених людей; нових вона не навчає.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Перебудова іменованих облич заново обчислює ембеддинги всіх іменованих облич та оновлює вже навчені прототипи.",
   "Rebuild embeddings for selected confirmed faces": "Відновити ембедінги вибраних підтверджених облич",
   "Recall Dialog Choices": "Згадати вибір у діалогах",
   "Recheck Preview-Only Raws": "Перевірити ще раз RAW лише з переглядом",

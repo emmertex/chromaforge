@@ -2649,7 +2649,7 @@
   "Rebuild All Embeddings": "Znovu vytvořit všechna vektorová data",
   "Rebuild Hot Pixel Map": "Znovu vytvořit mapu horkých pixelů",
   "Rebuild Named Faces": "Znovu vytvořit pojmenované obličeje",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Přestavba pojmenovaných tváří aktualizuje lidi, kteří už byli trénováni; nikoho nového netrénuje.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Přestavba pojmenovaných tváří znovu vytvoří embeddingy všech pojmenovaných tváří a obnoví již natrénované prototypy.",
   "Rebuild Sensor Dust Map": "Znovu vytvořit mapu prachu na snímači",
   "Rebuild embeddings for selected confirmed faces": "Znovu vytvořit embeddingy pro vybrané potvrzené obličeje",
   "Recall Dialog Choices": "Načíst zapamatované volby dialogů",

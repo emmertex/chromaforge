@@ -44,7 +44,8 @@ pub(crate) struct PersonPrototype {
     pub selected: usize,
     pub samples: Vec<PrototypeSample>,
     /// Confirmed faces the training left out of matching (a per-person cap, or a picked subset). A face named
-    /// after training is not here, so it teaches recognition immediately.
+    /// after training is not here, so it teaches recognition immediately. Kept to [`MAX_SAMPLES_PER_PERSON`] like
+    /// `samples`: past that many, the faces beyond the cap are forgotten and count towards matching again.
     pub excluded: Vec<PrototypeSample>,
     /// `YYYY-MM-DD` when this prototype was last trained.
     pub trained_at: String,
@@ -127,6 +128,8 @@ impl Prototypes {
             return;
         }
         proto.samples.truncate(MAX_SAMPLES_PER_PERSON);
+        // a person with more left-out faces than the cap keeps the first ones only: the rest are forgotten, so they
+        // join matching again (10 000 per person, far past what one identity's faces can keep apart)
         proto.excluded.truncate(MAX_SAMPLES_PER_PERSON);
         if self.people.len() >= MAX_PEOPLE && !self.people.contains_key(&key) {
             return;

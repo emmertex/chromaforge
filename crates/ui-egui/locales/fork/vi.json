@@ -2948,7 +2948,7 @@
   "Rebuild All Embeddings": "Tạo lại mọi véc-tơ đặc trưng",
   "Rebuild Hot Pixel Map": "Dựng lại bản đồ điểm ảnh nóng",
   "Rebuild Named Faces": "Tạo lại khuôn mặt đã đặt tên",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Dựng lại khuôn mặt đã đặt tên làm mới những người đã được huấn luyện; nó không huấn luyện ai mới.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Dựng lại khuôn mặt đã đặt tên tính lại embedding cho mọi khuôn mặt đã đặt tên và làm mới các nguyên mẫu đã huấn luyện.",
   "Rebuild Sensor Dust Map": "Dựng lại bản đồ bụi cảm biến",
   "Rebuild embeddings for selected confirmed faces": "Dựng lại embedding cho các khuôn mặt đã xác nhận đang chọn",
   "Rebuilds the painted area from small pieces of its surroundings, continuing lines and edges through it. For larger objects. No source to choose.": "Dựng lại vùng đã tô từ các mảnh nhỏ của vùng xung quanh, nối tiếp đường nét và cạnh xuyên qua nó. Dành cho vật thể lớn hơn. Không cần chọn nguồn.",

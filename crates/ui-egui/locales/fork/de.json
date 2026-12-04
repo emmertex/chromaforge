@@ -2545,7 +2545,7 @@
   "Rebuild": "Rekonstruieren",
   "Rebuild All Embeddings": "Alle Einbettungen neu erstellen",
   "Rebuild Named Faces": "Benannte Gesichter neu erstellen",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Benannte Gesichter neu aufbauen frischt die bereits trainierten Personen auf; es trainiert niemanden neu.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Benannte Gesichter neu aufbauen bettet alle benannten Gesichter neu ein und frischt die bereits trainierten Prototypen auf.",
   "Rebuild embeddings for selected confirmed faces": "Einbettungen für ausgewählte bestätigte Gesichter neu berechnen",
   "Recall Dialog Choices": "Dialogauswahl abrufen",
   "Recipe": "Rezept",

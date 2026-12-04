@@ -983,8 +983,8 @@ fn person(s: &mut Session, p: &Value) -> Result<Value> {
     confirmed.truncate(MAX_CONFIRMED);
     let confirmed: Vec<Value> =
         confirmed.iter().map(|f| json!({"photo": f.photo, "index": f.index, "rect": rect_json(&f.rect), "view": rect_json(&f.view)})).collect();
-    let similar = if total > 0 { imp::similar(s, &key, limit, &scope) } else { Similar { items: Vec::new(), ready: false, pending: 0 } };
-    let prototype = imp::person_prototype_json(s, &key);
+    // one walk of the library serves the look-alikes and the prototype's staleness (issue #1886)
+    let (similar, prototype) = imp::person_page(s, &key, limit, &scope, total > 0);
     Ok(
         json!({"name": shown, "total": total, "confirmed": confirmed, "more": similar.items, "ready": similar.ready, "pendingPhotos": similar.pending, "prototype": prototype}),
     )
@@ -1550,9 +1550,9 @@ mod imp {
         }
     }
 
-    pub fn person_prototype_json(s: &mut Session, key: &str) -> Value {
-        let _ = current_manifest(s, "faces.person", false);
-        let stale = crate::face_gallery::stale(s).contains(key);
+    /// One person's prototype as `faces.person` reports it; `stale` is worked out by the caller from the gallery it
+    /// already built ([`crate::face_gallery::people`]), so a page walks the library once.
+    pub fn person_prototype_json(s: &Session, key: &str, stale: bool) -> Value {
         match s.faces.prototypes.get(key) {
             Some(p) => json!({
                 "faces": p.faces,
@@ -2049,11 +2049,13 @@ mod imp {
                 None => mode == FaceScanMode::TrainPrototypes,
                 Some(v) => v.as_bool().ok_or_else(|| bad(C, "`recognizeAfter` must be true or false"))?,
             };
-            let (mut confirmed_targets, scope) = resolve_confirmed_targets(s, C, p)?;
-            // `rebuildNamed` refreshes the people who were trained already (their embeddings changed under them):
-            // it touches only their faces, so it neither rebuilds anyone else's nor trains a new prototype
+            let (confirmed_targets, scope) = resolve_confirmed_targets(s, C, p)?;
+            // `rebuildNamed` re-embeds every named face in scope (a model or alignment change makes all of them
+            // stale), but it must not hand a prototype — and a change of how recognition scores someone — to a
+            // person who was never trained: only the prototype plan is narrowed, the rebuild and the queue are not
+            let mut plan_faces = confirmed_targets.clone();
             if mode == FaceScanMode::RebuildNamed {
-                confirmed_targets.retain(|(photo, index, _)| {
+                plan_faces.retain(|(photo, index, _)| {
                     s.catalog
                         .photo(PhotoId(*photo))
                         .and_then(|ph| ph.meta.regions.get(*index))
@@ -2097,8 +2099,8 @@ mod imp {
                 min_score: crate::faces_worker::REGION_SCORE,
                 named_only: true,
                 selected_regions: Some(selected_regions),
-                prototype_plan: (!confirmed_targets.is_empty()).then_some(PrototypePlan {
-                    faces: confirmed_targets,
+                prototype_plan: (!plan_faces.is_empty()).then_some(PrototypePlan {
+                    faces: plan_faces,
                     rebuild_embeddings,
                     replace: replace_prototypes,
                     merge: false,
@@ -2893,11 +2895,41 @@ mod imp {
         let none = Similar { items: Vec::new(), ready: false, pending: 0 };
         let Some(_) = s.face_models_dir.clone() else { return none };
         let Ok(manifest) = current_manifest(s, "faces.person", false) else { return none };
+        // who recognition knows, and how (issue #1886, the same gallery the scan ranks against)
+        let known = crate::face_gallery::people(s);
+        let top = top_faces(s);
+        similar_among(s, key, limit, scope, &known, &manifest, top)
+    }
+
+    /// What a person's page needs from recognition — the unnamed faces that look like them, and their prototype as
+    /// stored — from one walk of the library: [`similar`] and the prototype's staleness both read the gallery, so
+    /// it is built once here. `looking` is false when no face carries the name, so the page says "none yet" rather
+    /// than "not looking".
+    pub fn person_page(s: &mut Session, key: &str, limit: usize, scope: &super::Scope, looking: bool) -> (Similar, Value) {
+        let none = Similar { items: Vec::new(), ready: false, pending: 0 };
+        let manifest = if s.face_models_dir.is_some() { current_manifest(s, "faces.person", false).ok() } else { None };
+        let known = crate::face_gallery::people(s);
+        let stale = known.iter().find(|(who, _)| who == key).is_some_and(|(_, person)| person.stale);
+        let top = top_faces(s);
+        let similar = match (&manifest, looking) {
+            (Some(manifest), true) => similar_among(s, key, limit, scope, &known, manifest, top),
+            _ => none,
+        };
+        (similar, person_prototype_json(s, key, stale))
+    }
+
+    /// [`similar`], matching against people the caller already walked and the model's manifest it already read.
+    fn similar_among(
+        s: &Session,
+        key: &str,
+        limit: usize,
+        scope: &super::Scope,
+        known: &[(String, crate::face_gallery::PersonFaces)],
+        manifest: &lcc_faces::ModelManifest,
+        top: usize,
+    ) -> Similar {
         let pending = s.faces.queue.len() + s.faces.in_flight.len();
         let ready = Similar { items: Vec::new(), ready: true, pending };
-        // who recognition knows, and how: this person's own faces (the ones their training chose, the ones
-        // confirmed since), and every other person's (issue #1886, the same gallery the scan ranks against)
-        let known = crate::face_gallery::people(s);
         let me = person_key(key);
         let Some(mine) = known.iter().find(|(who, _)| *who == me).map(|(_, person)| person) else { return ready };
         let gallery: Vec<Arc<[f32]>> = mine.embeddings();
@@ -2931,7 +2963,6 @@ mod imp {
             if skip_odd { matching::typical(&all) } else { all }
         }
         let refs: Vec<&[f32]> = faces_of(&gallery, skip_odd);
-        let top = top_faces(s);
         // every unnamed face against every face of theirs: hundreds of millions of comparisons in a large
         // library, so on every core (minutes on one)
         let mut scored: Vec<(f32, u64, usize, Rect, Arc<[f32]>)> = candidates
@@ -3816,7 +3847,11 @@ mod imp {
         Err(bad("faces.clearPrototypes", "this build cannot run face recognition"))
     }
 
-    pub fn person_prototype_json(_: &mut Session, _: &str) -> Value {
+    pub fn person_page(_: &mut Session, _: &str, _: usize, _: &super::Scope, _: bool) -> (super::Similar, Value) {
+        (super::Similar { items: Vec::new(), ready: false, pending: 0 }, Value::Null)
+    }
+
+    pub fn person_prototype_json(_: &Session, _: &str, _: bool) -> Value {
         Value::Null
     }
 

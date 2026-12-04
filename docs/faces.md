@@ -96,7 +96,7 @@ The actions are:
   embed any existing face boxes that still need it. Already-searched photos are skipped.
 - **Rebuild All Embeddings** / **Rebuild Named Faces**: forget and recompute the selected model's embeddings for all
   face regions / the named face regions in scope. These do not change names. **Rebuild Named Faces** also refreshes the
-  people who were already trained and trains nobody new.
+  prototypes of the people who were already trained, and trains nobody new.
 - **Rescan and Merge**: run detection again, even where boxes already exist. **Replace** removes only earlier automatic
   detections before adding the new ones; **Merge** keeps them. Named, ignored and manually drawn faces, plus non-face
   regions, are preserved in either mode.

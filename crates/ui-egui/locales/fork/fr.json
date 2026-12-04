@@ -2509,7 +2509,7 @@
   "Rebuild": "Reconstruire",
   "Rebuild All Embeddings": "Reconstruire tous les vecteurs",
   "Rebuild Named Faces": "Reconstruire les visages nommés",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Reconstruire les visages nommés actualise les personnes déjà entraînées ; cela n'en entraîne aucune nouvelle.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Reconstruire les visages nommés recalcule les empreintes de tous les visages nommés et actualise les prototypes déjà entraînés.",
   "Rebuild embeddings for selected confirmed faces": "Reconstruire les embeddings des visages confirmés sélectionnés",
   "Recall Dialog Choices": "Rappeler les choix des dialogues",
   "Recipe": "Recette",

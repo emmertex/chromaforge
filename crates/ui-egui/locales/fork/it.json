@@ -2651,7 +2651,7 @@
   "Rebuild All Embeddings": "Ricrea tutti gli embedding",
   "Rebuild Hot Pixel Map": "Ricrea la mappa dei pixel caldi",
   "Rebuild Named Faces": "Ricrea i volti nominati",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Ricostruisci volti con nome aggiorna le persone già addestrate; non ne addestra di nuove.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Ricostruisci volti con nome ricalcola gli embedding di tutti i volti con nome e aggiorna i prototipi già addestrati.",
   "Rebuild Sensor Dust Map": "Ricrea la mappa della polvere del sensore",
   "Rebuild embeddings for selected confirmed faces": "Ricostruisci gli embeddings dei volti confermati selezionati",
   "Recall Dialog Choices": "Richiama le scelte delle finestre di dialogo",

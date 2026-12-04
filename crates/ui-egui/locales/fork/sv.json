@@ -2836,7 +2836,7 @@
   "Rebuild All Embeddings": "Bygg om alla inbäddningar",
   "Rebuild Hot Pixel Map": "Bygg om kartan över heta pixlar",
   "Rebuild Named Faces": "Bygg om namngivna ansikten",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Bygg om namngivna ansikten uppdaterar de personer som redan tränats; den tränar ingen ny.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Bygg om namngivna ansikten räknar om inbäddningarna för alla namngivna ansikten och uppdaterar de redan tränade prototyperna.",
   "Rebuild Sensor Dust Map": "Bygg om kartan över sensordamm",
   "Rebuild embeddings for selected confirmed faces": "Återskapa embeddingarna för de markerade bekräftade ansiktena",
   "Rebuilds the painted area from small pieces of its surroundings, continuing lines and edges through it. For larger objects. No source to choose.": "Återskapar det målade området av små bitar från omgivningen och för linjer och kanter vidare genom det. För större objekt. Ingen källa att välja.",

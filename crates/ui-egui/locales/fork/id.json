@@ -2784,7 +2784,7 @@
   "Rebuild All Embeddings": "Bangun Ulang Semua Embedding",
   "Rebuild Hot Pixel Map": "Bangun ulang peta piksel panas",
   "Rebuild Named Faces": "Bangun Ulang Wajah Bernama",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Bangun Ulang Wajah Bernama menyegarkan orang yang sudah dilatih; tidak melatih orang baru.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Bangun Ulang Wajah Bernama menyematkan ulang semua wajah bernama dan menyegarkan prototipe yang sudah dilatih.",
   "Rebuild Sensor Dust Map": "Bangun ulang peta debu sensor",
   "Rebuild embeddings for selected confirmed faces": "Bangun ulang embedding untuk wajah terkonfirmasi yang dipilih",
   "Rebuilds the painted area from small pieces of its surroundings, continuing lines and edges through it. For larger objects. No source to choose.": "Membangun ulang area yang disapu dari potongan kecil di sekitarnya, melanjutkan garis dan tepi melewatinya. Untuk objek yang lebih besar. Tidak perlu memilih sumber.",

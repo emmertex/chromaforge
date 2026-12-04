@@ -2825,7 +2825,7 @@
   "Rebuild All Embeddings": "Odbuduj wszystkie wektory",
   "Rebuild Hot Pixel Map": "Odbuduj mapę gorących pikseli",
   "Rebuild Named Faces": "Odbuduj nazwane twarze",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Przebudowa nazwanych twarzy odświeża osoby już wytrenowane; nie trenuje nikogo nowego.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Przebudowa nazwanych twarzy ponownie wylicza osadzenia wszystkich nazwanych twarzy i odświeża już wytrenowane prototypy.",
   "Rebuild Sensor Dust Map": "Odbuduj mapę kurzu na matrycy",
   "Rebuild embeddings for selected confirmed faces": "Odbuduj osadzenia zaznaczonych potwierdzonych twarzy",
   "Recall Dialog Choices": "Przywołaj wybory w oknach dialogowych",

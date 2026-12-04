@@ -2915,7 +2915,7 @@
   "Rebuild All Embeddings": "ყველა ჩაშენებული ვექტორის ხელახლა შექმნა",
   "Rebuild Hot Pixel Map": "ცხელი პიქსელების რუკის ხელახლა შედგენა",
   "Rebuild Named Faces": "დასახელებული სახეების ხელახლა შექმნა",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "დასახელებული სახეების ხელახლა აწყობა აახლებს უკვე გაწვრთნილ პირებს; ახალს არავის წვრთნის.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "დასახელებული სახეების ხელახლა აწყობა ხელახლა ითვლის ყველა დასახელებული სახის ჩანერგვას და აახლებს უკვე გაწვრთნილ პროტოტიპებს.",
   "Rebuild Sensor Dust Map": "სენსორის მტვრის რუკის ხელახლა შედგენა",
   "Rebuild embeddings for selected confirmed faces": "არჩეული დადასტურებული სახეების embedding-ების აღდგენა",
   "Rebuilds the painted area from small pieces of its surroundings, continuing lines and edges through it. For larger objects. No source to choose.": "მოხატულ არეს აღადგენს მისი გარემოს პატარა ნაწილებისგან და ხაზებსა და კიდეებს მასში აგრძელებს. დიდი ობიექტებისთვის. წყაროს არჩევა საჭირო არ არის.",

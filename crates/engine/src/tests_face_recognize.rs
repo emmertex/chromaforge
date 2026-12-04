@@ -489,6 +489,18 @@ fn unit64(parts: &[(usize, f32)]) -> Vec<f32> {
     v.iter().map(|x| x / n).collect()
 }
 
+/// Run a scoped maintenance pass to its end on the shared worker, and return the scan status afterwards.
+fn pump_maintenance(s: &mut Session) -> Value {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.faces.maintenance.is_some() {
+        assert!(std::time::Instant::now() < deadline, "the maintenance pass did not finish in time");
+        s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    s.execute("faces.pump", &json!({"pace": "full"})).unwrap();
+    s.execute("faces.status", &json!({})).unwrap()
+}
+
 /// Wait for the background grouping worker; queries may initially return an ungrouped page.
 fn clustered(s: &mut Session, params: Value) -> Value {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
@@ -1764,6 +1776,28 @@ fn a_trained_person_and_an_untrained_one_are_scored_the_same_way() {
     assert!((score("Ann") - by_faces).abs() < 1e-6, "scored on their faces: {} vs {by_faces}", score("Ann"));
     let by_centroid = lcc_faces::matching::cosine(&query, &centroid).expect("comparable");
     assert!((score("Ann") - by_centroid).abs() > 1e-3, "and not on their centroid: {} vs {by_centroid}", score("Ann"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn rebuilding_named_faces_re_embeds_every_named_face_but_trains_only_the_trained() {
+    let d = temp("prototypes-rebuild-embeds");
+    let (mut s, _) = setup(&d, 64);
+    let (a, b) = two_photos(&s);
+    set_regions(&mut s, a, vec![region(0.1, Some("Ann"))]);
+    set_regions(&mut s, b, vec![region(0.1, Some("Bea"))]);
+    s.execute("faces.index", &json!({"budgetMs": 60_000})).unwrap();
+    s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
+    // a model or alignment change makes every named embedding stale: their photos are queued for the rebuild
+    s.faces.index.forget_region(a.0, &region(0.1, None).rect);
+    s.faces.index.forget_region(b.0, &region(0.1, None).rect);
+    let r = s.execute("faces.maintain", &json!({"mode": "rebuildNamed", "scope": "all"})).unwrap();
+    assert_eq!(r["total"], 2, "every named face in scope is rebuilt, trained or not: {r}");
+    pump_maintenance(&mut s);
+    assert!(!s.faces.index.needs(a.0, &region(0.1, None).rect), "the trained person's face is re-embedded");
+    assert!(!s.faces.index.needs(b.0, &region(0.1, None).rect), "and so is the untrained person's");
+    assert!(s.faces.prototypes.get("Bea").is_none(), "a rebuild trains nobody new");
+    assert_eq!(s.faces.prototypes.get("Ann").expect("trained").faces, 1, "and refreshes the person it does train");
     let _ = std::fs::remove_dir_all(&d);
 }
 

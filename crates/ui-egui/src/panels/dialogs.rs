@@ -676,7 +676,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     });
                     if mode == "rebuildNamed" {
                         ui.add_space(6.0);
-                        let why = crate::i18n::tr("Rebuild Named Faces refreshes the people who were trained already; it trains no one new.");
+                        let why = crate::i18n::tr("Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.");
                         crate::dialog_frame::note(ui, egui::RichText::new(why).color(t.text_dim));
                     }
                     if mode == "reset" {

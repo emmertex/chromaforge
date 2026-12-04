@@ -2726,7 +2726,7 @@
   "Rebuild": "Восстановить",
   "Rebuild All Embeddings": "Перестроить все векторы",
   "Rebuild Named Faces": "Перестроить именованные лица",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "Пересборка именованных лиц обновляет уже обученных людей; новых она не обучает.",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "Пересборка именованных лиц заново вычисляет эмбеддинги всех именованных лиц и обновляет уже обученные прототипы.",
   "Rebuild embeddings for selected confirmed faces": "Восстановить эмбеддинги выбранных подтверждённых лиц",
   "Recall Dialog Choices": "Вспомнить выбор в диалогах",
   "Recent": "Недавние",

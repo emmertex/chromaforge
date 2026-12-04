@@ -2730,7 +2730,7 @@
   "Rebuild": "再構築",
   "Rebuild All Embeddings": "すべての埋め込みを再構築",
   "Rebuild Named Faces": "名前付きの顔を再構築",
-  "Rebuild Named Faces refreshes the people who were trained already; it trains no one new.": "名前付きの顔の再構築は、すでに学習した人物を更新します。新しい人物は学習しません。",
+  "Rebuild Named Faces re-embeds every named face and refreshes the prototypes already trained.": "名前付きの顔を再構築は、すべての名前付きの顔を再埋め込みし、すでに学習したプロトタイプを更新します。",
   "Rebuild embeddings for selected confirmed faces": "選択した確定済みの顔の埋め込みを再構築",
   "Recall Dialog Choices": "ダイアログの選択を呼び出す",
   "Recheck Preview-Only Raws": "プレビューのみの RAW を再確認",
