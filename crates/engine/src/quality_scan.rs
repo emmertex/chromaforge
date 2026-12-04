@@ -1153,8 +1153,12 @@ mod tests {
     /// A portrait for the face-aware tests: a smooth gradient background (the bokeh) with a
     /// fine-detail face box — the only sharp part of the frame.
     fn portrait(face: Rect, sharp: bool) -> lcc_raster::Rgb32f {
-        let (x0, y0, x1, y1) =
-            ((face.x0 * 256.0).round() as usize, (face.y0 * 256.0).round() as usize, (face.x1 * 256.0).round() as usize, (face.y1 * 256.0).round() as usize);
+        let (x0, y0, x1, y1) = (
+            (face.x0 * 256.0).round() as usize,
+            (face.y0 * 256.0).round() as usize,
+            (face.x1 * 256.0).round() as usize,
+            (face.y1 * 256.0).round() as usize,
+        );
         let mut data = vec![[0f32; 3]; 256 * 256];
         for y in 0..256 {
             for x in 0..256 {

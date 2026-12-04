@@ -2934,7 +2934,18 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             app.caches.faces_next_pump = 0.0;
             Ok(result)
         }
-        Dialog::QualityScanner { scope, accepted, rejected, apply_flags, rescan, weights, face_aware, auto_rate, overwrite_metadata, star_breaks } => {
+        Dialog::QualityScanner {
+            scope,
+            accepted,
+            rejected,
+            apply_flags,
+            rescan,
+            weights,
+            face_aware,
+            auto_rate,
+            overwrite_metadata,
+            star_breaks,
+        } => {
             let settings = QualityScanSettings {
                 scope: scope.clone(),
                 accepted: *accepted,

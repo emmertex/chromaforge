@@ -649,7 +649,8 @@ mod tests {
 
     /// Whether pixel (x, y) of a 256 × 256 photo lies in `r` (the same rounding the measure uses).
     fn in_box(x: usize, y: usize, r: Rect) -> bool {
-        let (x0, y0, x1, y1) = ((r.x0 * 256.0).round() as usize, (r.y0 * 256.0).round() as usize, (r.x1 * 256.0).round() as usize, (r.y1 * 256.0).round() as usize);
+        let (x0, y0, x1, y1) =
+            ((r.x0 * 256.0).round() as usize, (r.y0 * 256.0).round() as usize, (r.x1 * 256.0).round() as usize, (r.y1 * 256.0).round() as usize);
         x >= x0 && x < x1 && y >= y0 && y < y1
     }
 
