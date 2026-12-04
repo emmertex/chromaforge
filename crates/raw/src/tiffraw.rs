@@ -582,10 +582,14 @@ fn unpack_chunk(
         (_, Packing::Lsb) => ((row_n * bits as usize).div_ceil(8), 3),
         (_, Packing::Words32Msb) => ((row_n * bits as usize).div_ceil(32) * 4, 4),
     };
-    for y in 0..ch {
-        let s = src.get(y * row_bytes..).unwrap_or(&[]);
+    if row_n == 0 {
+        return Ok(ChunkPx::U16(out));
+    }
+    // rows are independent (the predictor runs along a row), so a single big chunk, a phone's or a Nikon's whole-image
+    // strip, still unpacks on every core
+    out.par_chunks_mut(row_n).enumerate().for_each(|(y, row)| {
+        let s = y.checked_mul(row_bytes).and_then(|at| src.get(at..)).unwrap_or(&[]);
         let s = &s[..s.len().min(row_bytes)];
-        let row = &mut out[y * row_n..(y + 1) * row_n];
         match kind {
             0 => row.iter_mut().zip(s).for_each(|(o, &b)| *o = b as u16),
             1 => read_u16s(s, order, row),
@@ -609,7 +613,7 @@ fn unpack_chunk(
                 }
             }
         }
-    }
+    });
     Ok(ChunkPx::U16(out))
 }
 
@@ -1015,6 +1019,54 @@ mod lossy_tests {
         let px = |x: usize, y: usize| &v[(y * 16 + x) * 3..(y * 16 + x) * 3 + 3];
         assert!((px(3, 3)[0] as i32 - 30).abs() <= 3 && (px(3, 3)[2] as i32 - 150).abs() <= 3, "covered rows: {:?}", px(3, 3));
         assert!(px(3, 12).iter().all(|&s| s == 0), "rows below the JPEG stay zero: {:?}", px(3, 12));
+    }
+
+    /// A whole-image strip unpacks on every core (its rows are independent), and gives what a row-by-row read would:
+    /// each row at its own offset, predictor sums per row, the rows a cut-off file lacks left zero.
+    #[test]
+    fn a_single_uncompressed_strip_unpacks_row_by_row_in_parallel() {
+        let (w, h) = (40usize, 300usize);
+        let sample = |x: usize, y: usize| ((y * 131 + x * 17 + x * y * 7) & 0xfff) as u16;
+        let rows: Vec<Vec<u16>> = (0..h).map(|y| (0..w).map(|x| sample(x, y)).collect()).collect();
+        let pack_row = |vals: &[u16]| -> Vec<u8> {
+            vals.chunks(2).flat_map(|p| [(p[0] >> 4) as u8, (((p[0] & 0xf) << 4) | (p[1] >> 8)) as u8, p[1] as u8]).collect()
+        };
+        let info = |predictor: u16, bytes: usize| ImageInfo {
+            width: w as u32,
+            height: h as u32,
+            bits_per_sample: vec![12],
+            samples_per_pixel: 1,
+            compression: 1,
+            photometric: 32803,
+            planar: 1,
+            predictor,
+            sample_format: 1,
+            new_subfile_type: 0,
+            layout: Layout::Strips { rows_per_strip: h as u32 },
+            offsets: vec![0],
+            byte_counts: vec![bytes as u64],
+        };
+        let flat: Vec<u16> = rows.concat();
+        let plain: Vec<u8> = rows.iter().flat_map(|r| pack_row(r)).collect();
+        let read = |data: &[u8], predictor| read_image(data, &info(predictor, data.len()), ByteOrder::Little, Packing::Msb).unwrap();
+        assert_eq!(read(&plain, 1), RawData::U16(flat.clone()));
+        // horizontal differencing: each row stores its steps modulo 4096, starting again at every row
+        let diffed: Vec<u8> = rows
+            .iter()
+            .flat_map(|r| {
+                pack_row(&r.iter().enumerate().map(|(i, &v)| if i == 0 { v } else { v.wrapping_sub(r[i - 1]) & 0xfff }).collect::<Vec<_>>())
+            })
+            .collect();
+        // (the predictor belongs to compressed data: a deflated strip, which is one chunk through the same row unpacker)
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(&diffed, 6);
+        let deflated = ImageInfo { compression: comp::ADOBE_DEFLATE, byte_counts: vec![zlib.len() as u64], ..info(2, 0) };
+        assert_eq!(read_image(&zlib, &deflated, ByteOrder::Little, Packing::Msb).unwrap(), RawData::U16(flat.clone()));
+        // a file cut inside row 150: the rows before it are whole, the rest are zero
+        let row_bytes = plain.len() / h;
+        let cut = &plain[..row_bytes * 150 + row_bytes / 2];
+        let RawData::U16(got) = read_image(cut, &info(1, plain.len()), ByteOrder::Little, Packing::Msb).unwrap() else { panic!() };
+        assert_eq!(&got[..w * 150], &flat[..w * 150]);
+        assert!(got[w * 151..].iter().all(|&v| v == 0));
     }
 
     /// A deflated tile is refused when its packed bytes are too few for deflate to have produced
