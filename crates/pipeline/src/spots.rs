@@ -1340,6 +1340,26 @@ mod tests {
         assert_eq!(reads(cap + 1000), None);
     }
 
+    /// The radius floor, the cap and the brushed test, at each side of their boundary.
+    #[test]
+    fn radius_and_brushed_boundaries() {
+        // never under a pixel, whatever the size (or if it is not a number)
+        assert_eq!(radius_px(0.0, 1000.0), 1.0);
+        assert_eq!(radius_px(0.0004, 1000.0), 1.0);
+        assert_eq!(radius_px(f64::NAN, 1000.0), 1.0);
+        assert_eq!(radius_px(0.0015, 1000.0), 1.5);
+        // never past two long edges
+        assert_eq!(radius_px(2.0, 1000.0), 2000.0);
+        assert_eq!(radius_px(2.5, 1000.0), 2000.0);
+        assert_eq!(radius_px(f64::INFINITY, 1000.0), 2000.0);
+        assert_eq!(radius_px(1.5, 1000.0), 1500.0);
+        // a stroke is brushed when its points spread further than its radius: exactly the radius is a click
+        let stroke = |dx: f64| Spot { points: vec![Point::new(0.25, 0.5), Point::new(0.25 + dx, 0.5)], size: 0.125, ..Default::default() };
+        assert!(!brushed(&stroke(0.0625)), "under the radius");
+        assert!(!brushed(&stroke(0.125)), "exactly the radius");
+        assert!(brushed(&stroke(0.1875)), "past the radius");
+        assert!(!brushed(&Spot { points: vec![], ..Default::default() }));
+    }
 
     /// Fallback and candidates stay on the rings the window growth reads its reach from.
     #[test]
