@@ -339,6 +339,98 @@ fn a_window_matches_the_whole_render_across_a_strong_edge_within_the_bands_reach
     assert!(error <= 1, "the window left of the step differs from the whole render by {error} levels");
 }
 
+/// Texture works on faces of every size, down to the 40 px between the eyes of a group photo at fit view (the fine
+/// band was 0.01 of the eye distance wide: under about 58 px that is under the narrowest blur there is, the band was
+/// empty and Texture did nothing; at 58 px and more it is untouched).
+#[test]
+fn texture_acts_on_small_faces_too() {
+    let (w, h) = (1200usize, 200usize);
+    let before = banded(w, h, 3.0, &[(1.0, 0.04)]);
+    let wave = |eyes_px: f64, k: SkinSmoothing| {
+        let s = settings(k, eyes_px / w as f64, |_, _| true);
+        let mut after = before.clone();
+        smooth(&mut after, &s);
+        amplitude(&after, h / 2, 300, 900, 3.0) / amplitude(&before, h / 2, 300, 900, 3.0)
+    };
+    for eyes in [40.0, 58.0, 116.0] {
+        let (soft, sharp) =
+            (wave(eyes, SkinSmoothing { texture: -100.0, ..Default::default() }), wave(eyes, SkinSmoothing { texture: 100.0, ..Default::default() }));
+        assert!(soft < 0.9, "{eyes} px between the eyes: Texture -100 softens the finest detail: {soft:.3}");
+        assert!(sharp > 1.1, "{eyes} px between the eyes: Texture +100 brings it out: {sharp:.3}");
+    }
+}
+
+/// A preview of a small face is a smaller export of it. A skin texture of the finest detail (noise, pixel to pixel), an
+/// export three times the preview's size, shrunk 3 × 3: the preview's retouch agrees with it better than "the band is
+/// empty" does (which has Texture do nothing and Amount soften what the export keeps: 100 % and more of the export's
+/// change at 40 px between the eyes).
+#[test]
+fn a_small_faces_preview_agrees_with_its_export_in_the_finest_detail() {
+    let hash = |x: usize, y: usize| -> f32 {
+        let mut v = (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        v ^= v >> 29;
+        v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v ^= v >> 32;
+        (v & 0xffff) as f32 / 65535.0 - 0.5
+    };
+    let (bw, bh) = (1200usize, 900usize);
+    let export = Rgb32f::from_fn(bw, bh, |x, y| SKIN.map(|c| c * (1.0 + 0.10 * hash(x, y) + 0.05 * (x as f32 / 25.0).sin())));
+    let preview = Rgb32f::from_fn(bw / 3, bh / 3, |x, y| {
+        let mut a = [0f32; 3];
+        for p in (0..9).map(|i| export.data[(y * 3 + i / 3) * bw + x * 3 + i % 3]) {
+            a = std::array::from_fn(|k| a[k] + p[k] / 9.0);
+        }
+        a
+    });
+    let eyes = 40.0; // px between the eyes in the preview, 120 in the export
+    for (name, k) in [
+        ("Amount", SkinSmoothing { amount: 100.0, ..Default::default() }),
+        ("Texture +100", SkinSmoothing { texture: 100.0, ..Default::default() }),
+        ("Texture -100", SkinSmoothing { texture: -100.0, ..Default::default() }),
+    ] {
+        let (mut big, mut small) = (export.clone(), preview.clone());
+        smooth(&mut big, &settings(k, 3.0 * eyes / bw as f64, |_, _| true));
+        smooth(&mut small, &settings(k, eyes / preview.width as f64, |_, _| true));
+        let (mut error, mut change) = (0.0f64, 0.0f64);
+        for y in 8..preview.height - 8 {
+            for x in 8..preview.width - 8 {
+                let shrunk = (0..9).map(|i| f64::from(big.data[(y * 3 + i / 3) * bw + x * 3 + i % 3][1]) / 9.0).sum::<f64>();
+                error += (shrunk - f64::from(small.data[y * preview.width + x][1])).abs();
+                change += (shrunk - f64::from(preview.data[y * preview.width + x][1])).abs();
+            }
+        }
+        assert!(change > 10.0, "{name}: the export is retouched ({change:.1})");
+        assert!(error < 0.8 * change, "{name}: the preview's retouch agrees with the export's: error {error:.1} of a change of {change:.1}");
+    }
+}
+
+/// The fine band's blur by the face's size: [`FINE`]·d as it is from 58 px between the eyes on (as always), and below
+/// that the narrowest blur at the share that keeps the variance, growing with the face and never past 1.
+#[test]
+fn the_fine_bands_blur_follows_the_faces_size() {
+    let bucket = |d: f64| skin::Bucket { members: vec![0], all: true, d, region: [0, 0, 1, 1] };
+    // the narrowest blur's standard deviation is what `gaussian` really makes
+    assert!((lcc_raster::blur::box_sigma(0.6) as f64 - skin::NARROWEST_BLUR).abs() < 1e-3);
+    for d in [58.0, 60.0, 116.0, 400.0, 3000.0] {
+        let (sigma, share) = bucket(d).fine();
+        assert_eq!((f64::from(sigma) - skin::FINE * d).abs() < 1e-4 * sigma as f64, share == 1.0, "{d}");
+        assert_eq!(share, 1.0, "{d} px between the eyes: the band is blurred by {sigma}");
+    }
+    let mut last = 0.0f32;
+    for d in [1.0, 5.0, 20.0, 40.0, 50.0, 57.0] {
+        let (sigma, share) = bucket(d).fine();
+        assert!(f64::from(sigma) > 0.58, "the blur is one that blurs: {sigma}");
+        let wanted = (skin::FINE * d / skin::NARROWEST_BLUR).powi(2) as f32;
+        assert!((share - wanted).abs() < 1e-6 && share > last && share < 1.0, "{d}: share {share}, wanted {wanted}, last {last}");
+        last = share;
+    }
+    // a degenerate face: no fine band, no NaN
+    for d in [0.0, f64::NAN, -3.0] {
+        let (sigma, share) = bucket(d).fine();
+        assert!(sigma.is_finite() && share == 0.0, "{d}: {sigma} {share}");
+    }
+}
+
 /// A real segmentation's edge is soft (logits -4 to +4): the retouch fades out with the skin's coverage down to the
 /// cells whose logit is -4 (2 %), it does not stop at a hard edge where the coverage is still a quarter.
 #[test]
@@ -411,7 +503,7 @@ fn pixels_below_the_coverage_floor_are_left_alone_and_those_above_it_are_retouch
 /// ([`skin::NO_FACE_EYES`] of the long edge), the skin is smoothed at that scale and a window reads that scale's room.
 #[test]
 fn skin_without_a_face_is_smoothed_at_an_average_portraits_scale() {
-    // 1000 px wide: the assumed eye distance is 40 px (0.04). Bumps of 0.1 d (4 px) are the middle band, blotches of
+    // 1000 px wide: the assumed eye distance is 40 px (0.04). Bumps of 0.2 d (8 px) are the middle band, blotches of
     // 0.5 d (20 px) the low band, which Amount leaves alone
     let (w, h, d) = (1000usize, 300usize, 40.0);
     let amount = SkinSmoothing { amount: 100.0, ..Default::default() };
@@ -425,7 +517,10 @@ fn skin_without_a_face_is_smoothed_at_an_average_portraits_scale() {
         smooth(&mut after, &faceless);
         amplitude(&after, h / 2, 300, 700, wl * d) / amplitude(&before, h / 2, 300, 700, wl * d)
     };
-    let (bumps, blotches) = (kept(0.1), kept(0.5));
+    for wl in [0.1, 0.15, 0.2, 0.25, 0.35, 0.5, 0.8] {
+        eprintln!("DBG wl {wl}: {:.3}", kept(wl));
+    }
+    let (bumps, blotches) = (kept(0.2), kept(0.5));
     assert!(bumps < 0.5, "the middle band is softened without a face too: {bumps:.3}");
     assert!(blotches > 0.75, "a face this size keeps blotches of its own size: {blotches:.3}");
     // a windowed render asks for room around the window

@@ -87,6 +87,8 @@ fn smooth_skin_on_the_gpu_matches_the_cpu() {
     check("every slider", &src, &skin(every, &[(0.5, 0.45, 0.06)]), &req);
     let more_texture = SkinSmoothing { texture: 40.0, ..every };
     check("texture up", &src, &skin(more_texture, &[(0.5, 0.45, 0.06)]), &req);
+    // a face under 58 px between the eyes (here 24 px), whose fine band is a share of the narrowest blur (`Bucket::fine`)
+    check("texture on a small face", &src, &skin(more_texture, &[(0.5, 0.45, 0.02)]), &req);
     // a couple close up and a guest far behind: two buckets, pixels owned by their nearest face
     let group = [(0.35, 0.4, 0.07), (0.55, 0.42, 0.065), (0.85, 0.5, 0.015)];
     check("faces of two sizes", &src, &skin(every, &group), &req);

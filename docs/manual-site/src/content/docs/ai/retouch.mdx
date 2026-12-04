@@ -16,7 +16,7 @@ These are beyond Lightroom and use the open MediaPipe people and face models (Ap
 - **Teeth**: Whiten and Brighten, all or one person.
 - **Eye focus strip**: View ▸ **Eye Focus Strip** shows each person's sharper eye judged sharp, soft or blurry, with closed eyes and sunglasses marked.
 - Runs in the background with an activity row; the analysis is stored with the photo and sliders copy and sync, but never another photo's skin.
-- Sliders are measured against each face's eye distance, so previews and exports match.
+- Sliders are measured against each face's eye distance, so previews and exports match. On a face under about 58 px between the eyes (a group at fit view) the pore band is narrower than a pixel; Smooth Skin then keeps the share of it the pixels can show, so Texture still works there, more weakly than on a larger face.
 
 <NeedsImage what="Retouch section with Skin expanded and a before/after of smoothed skin on a portrait" />
 

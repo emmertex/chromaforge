@@ -1448,7 +1448,8 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
         p.extend([skin::MIN_COVER, kr, kg, kb, eps].map(f32::to_bits));
         let lab = cx.gpu.buffer(rw * rh * 4);
         cx.run("skin_lab", &p, &[Some(img), Some(&cov), Some(&lab), None, None, None], groups);
-        let fine = gaussian(cx, &lab, rw, rh, 4, b.fine_sigma());
+        let (fine_sigma, fine_share) = b.fine();
+        let fine = gaussian(cx, &lab, rw, rh, 4, fine_sigma);
         // the wide bands on reduced copies (`skin::Reduced`)
         let band = |cx: &mut Cx<'_>, sigma: f64| -> (Buf, usize, usize, usize) {
             let (f, blur) = skin::reduction(sigma);
@@ -1480,7 +1481,7 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
         p.extend([mf, mw, mh, lf, lw, lh].map(|v| v as u32));
         p.extend([b.all as u32, faces as u32, mask[0], mask[1]]);
         p.extend(consts.map(f32::to_bits));
-        p.extend([skin::MIN_COVER, skin::SHINE[0], skin::SHINE[1], kr, kg, kb, eps].map(f32::to_bits));
+        p.extend([skin::MIN_COVER, skin::SHINE[0], skin::SHINE[1], kr, kg, kb, eps, fine_share].map(f32::to_bits));
         p.extend(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
         cx.run("skin_combine", &p, &[Some(img), Some(&cov), Some(&lab), Some(&fine), Some(&mid), Some(&low)], groups);
     }

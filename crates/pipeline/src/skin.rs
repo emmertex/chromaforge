@@ -5,8 +5,8 @@
 //! The image is split, in log luminance and two log colour ratios (`R/G`, `B/G`), into four
 //! bands measured in each face's eye distance `d` (so a preview and an export look alike):
 //!
-//! - **fine** (below [`FINE`]·d): pores and fine texture — kept as they are (Texture moves them
-//!   only on request, and never by default: no plastic skin);
+//! - **fine** (below [`FINE`]·d, as far as a pixel grid holds it): pores and fine texture — kept as they
+//!   are (Texture moves them only on request, and never by default: no plastic skin);
 //! - **middle** ([`FINE`]..[`MIDDLE`]·d): uneven texture, small bumps, fine lines — softened by
 //!   Amount, the classic "invisible" retouch band. Small swings go, strong edges (the nose, a
 //!   jawline, a laugh line) stay: the softening fades out with the band's own contrast;
@@ -31,6 +31,8 @@ use crate::masks::SegGrid;
 
 /// Top of the fine band (pores), in eye distances.
 pub const FINE: f64 = 0.010;
+/// The standard deviation (px) of the narrowest blur [`gaussian`] makes: one 3-px box per axis, √(2/3).
+pub const NARROWEST_BLUR: f64 = 0.816_496_580_927_726;
 /// Top of the middle band (uneven texture), in eye distances.
 pub const MIDDLE: f64 = 0.05;
 /// Top of the low band (blotches); above it is the face's shape, never touched.
@@ -258,6 +260,13 @@ fn norm(v: [f32; 4], fallback: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// The fine band's blurred value: `blurred` (the normalized blur) for a `share` of 1, else `share` of the way from the
+/// pixel's own value `v0` to it (see [`Bucket::fine`]).
+#[inline]
+fn fine_band(blurred: [f32; 3], v0: [f32; 3], share: f32) -> [f32; 3] {
+    if share >= 1.0 { blurred } else { std::array::from_fn(|k| v0[k] + share * (blurred[k] - v0[k])) }
+}
+
 /// A face in output pixels: centre and eye distance.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FacePx {
@@ -316,9 +325,22 @@ pub struct Bucket {
 }
 
 impl Bucket {
-    /// The blur of the fine band (pixels of the image).
-    pub fn fine_sigma(&self) -> f32 {
-        (FINE * self.d).max(0.0) as f32
+    /// The fine band's blur: `(sigma, share)`, the sigma ([`gaussian`]'s, pixels of the image) and the share of the
+    /// band's input that the blurred copy replaces (the rest stays as it is). [`FINE`]·d is the sigma wanted. Where it
+    /// is under about 0.58 px (an eye distance under 58 px: a group photo at fit view, a draft preview) there is no blur
+    /// that narrow: [`gaussian`] returns its input, the band would be empty, Texture would do nothing and Amount would
+    /// soften the pixel-scale detail that an export keeps as pores. There the band keeps [`gaussian`]'s narrowest blur
+    /// (one 3-px box, standard deviation [`NARROWEST_BLUR`]) at a share of `(wanted / narrowest)²`: the variance
+    /// of the blur wanted, as the fraction of the detail finer than 0.01 d that the pixel grid can hold.
+    pub fn fine(&self) -> (f32, f32) {
+        let wanted = FINE * self.d;
+        if wanted.is_nan() || wanted <= 0.0 {
+            (NARROWEST_BLUR as f32, 0.0)
+        } else if lcc_raster::blur::box_sigma(wanted as f32) > 0.0 {
+            (wanted as f32, 1.0)
+        } else {
+            (NARROWEST_BLUR as f32, (wanted / NARROWEST_BLUR).powi(2).min(1.0) as f32)
+        }
     }
 
     /// The middle and low bands' blurs (pixels of the image).
@@ -532,7 +554,8 @@ fn smooth_bucket(img: &mut Rgb32f, work: &Work, b: &Bucket) {
     if let Some(t) = t {
         eprintln!("    skin bands' input ({rw}×{rh}): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
     }
-    let fine = crate::timed("skin fine band", || gaussian(&lab, b.fine_sigma()));
+    let (fine_sigma, fine_share) = b.fine();
+    let fine = crate::timed("skin fine band", || gaussian(&lab, fine_sigma));
     let mid = crate::timed("skin middle band", || Reduced::of(&lab, b.mid_sigma()));
     let low = crate::timed("skin low band", || Reduced::of(&lab, b.low_sigma()));
     let [_, k_mid, k_low, k_chroma, tex, even, even_c, _, _] = combine_constants(&p);
@@ -554,7 +577,7 @@ fn smooth_bucket(img: &mut Rgb32f, work: &Work, b: &Bucket) {
             }
             let r = 1.0 / v[3];
             let v0 = [v[0] * r, v[1] * r, v[2] * r];
-            let v1 = norm(fine.data.get(y * rw + x).copied().unwrap_or_default(), v0);
+            let v1 = fine_band(norm(fine.data.get(y * rw + x).copied().unwrap_or_default(), v0), v0, fine_share);
             let v2 = norm(mid.at(x, y), v1);
             let v3 = norm(low.at(x, y), v2);
             // luminance: the middle band's small swings softened, the low band's evened, the fine band kept

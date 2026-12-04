@@ -242,7 +242,8 @@ fn owner(x: f32, y: f32, n: u32, base: u32) -> u32 {
 // The combine step over the region, in place on `img` (`skin::smooth_bucket`). P: w, rx0, ry0,
 // rw, rh, ox, oy, cw, ch, mid f, mid w, mid h, low f, low w, low h, all, faces, members' mask (2
 // words), then floats from word 19: amount, k_mid, k_low, k_chroma, tex, even, even_c, red,
-// shine, min coverage, shine margin, shine strength, KR, KG, KB, EPS; then the faces (x, y, d).
+// shine, min coverage, shine margin, shine strength, KR, KG, KB, EPS, the fine band's share (`Bucket::fine`); then
+// the faces (x, y, d).
 @compute @workgroup_size(16, 16)
 fn skin_combine(@builtin(global_invocation_id) g: vec3<u32>) {
     let w = pu(0u);
@@ -259,7 +260,7 @@ fn skin_combine(@builtin(global_invocation_id) g: vec3<u32>) {
         return;
     }
     if (pu(15u) == 0u) {
-        let o = owner(f32(gx) + 0.5, f32(gy) + 0.5, pu(16u), f0 + 16u);
+        let o = owner(f32(gx) + 0.5, f32(gy) + 0.5, pu(16u), f0 + 17u);
         if (o >= SKIN_FACES) {
             return;
         }
@@ -288,7 +289,10 @@ fn skin_combine(@builtin(global_invocation_id) g: vec3<u32>) {
     let k = vec4<f32>(pf(f0 + 12u), pf(f0 + 13u), pf(f0 + 14u), pf(f0 + 15u));
     let r = 1.0 / v.w;
     let v0 = vec3<f32>(v.x * r, v.y * r, v.z * r);
-    let v1 = norm(fine4(ri), v0);
+    // (`skin::fine_band`: a share of the way from the pixel's own value to the blurred one, under a pixel's blur)
+    let fine_share = pf(f0 + 16u);
+    let blurred = norm(fine4(ri), v0);
+    let v1 = select(v0 + fine_share * (blurred - v0), blurred, fine_share >= 1.0);
     let v2 = norm(band_at(0u, g.x, g.y, pu(9u), pu(10u), pu(11u)), v1);
     let v3 = norm(band_at(1u, g.x, g.y, pu(12u), pu(13u), pu(14u)), v2);
     let hi = v0.x - v1.x;
