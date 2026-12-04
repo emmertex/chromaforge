@@ -1785,9 +1785,7 @@ mod imp {
             let mut samples = collected.samples;
             // a merged training keeps what the person was trained on before, as far as the faces still hold it
             let mut kept_excluded: Vec<PrototypeSample> = Vec::new();
-            if merge
-                && let Some(existing) = s.faces.prototypes.get(&key)
-            {
+            if merge && let Some(existing) = s.faces.prototypes.get(&key) {
                 for sample in &existing.samples {
                     if chosen.contains(&(sample.photo, sample.index)) {
                         continue;

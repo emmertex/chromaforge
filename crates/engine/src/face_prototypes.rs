@@ -55,9 +55,7 @@ impl PersonPrototype {
     /// `present` is the person's named faces now, by photo and region index. A renamed, moved or removed face
     /// makes the prototype stale (the caller then matches their faces as the library holds them).
     pub fn is_current(&self, present: &std::collections::HashMap<(u64, usize), Rect>) -> bool {
-        self.samples
-            .iter()
-            .all(|sample| present.get(&(sample.photo, sample.index)).is_some_and(|rect| *rect == sample.rect))
+        self.samples.iter().all(|sample| present.get(&(sample.photo, sample.index)).is_some_and(|rect| *rect == sample.rect))
     }
 }
 

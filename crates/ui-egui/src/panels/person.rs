@@ -541,9 +541,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, name: &str) {
             badge.on_hover_text(tip);
             if proto.stale {
                 let mark = ui.label(RichText::new(crate::i18n::tr("Stale")).color(t.caution));
-                let hint = crate::i18n::tr(
-                    "A face it was trained on has since been renamed, moved or removed: retrain to match the faces as they are now",
-                );
+                let hint =
+                    crate::i18n::tr("A face it was trained on has since been renamed, moved or removed: retrain to match the faces as they are now");
                 mark.on_hover_text(hint);
             }
         }
@@ -925,10 +924,7 @@ mod tests {
         assert_eq!(page.confirmed.len(), 1, "a face without a box or a photo is dropped");
         assert_eq!((page.confirmed[0].photo, page.confirmed[0].index), (3, 0));
         assert_eq!((page.more.len(), page.more[0].score), (1, 0.5));
-        assert_eq!(
-            page.prototype,
-            Some(PrototypeInfo { faces: 12, selected: 15, excluded: 3, trained_at: "2026-12-04".to_string(), stale: true })
-        );
+        assert_eq!(page.prototype, Some(PrototypeInfo { faces: 12, selected: 15, excluded: 3, trained_at: "2026-12-04".to_string(), stale: true }));
         // a prototype trained before `excluded` and `stale` existed still reads: nothing left out, and current
         let older = parse(&json!({"prototype": {"faces": 4, "selected": 4, "trainedAt": "2026-12-01"}}));
         assert_eq!(older.prototype.map(|p| (p.excluded, p.stale)), Some((0, false)));

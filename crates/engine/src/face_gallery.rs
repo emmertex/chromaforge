@@ -35,11 +35,7 @@ impl PersonFaces {
     /// The embeddings [`matching::rank_top`] takes for this person: their faces, or the centroid when the
     /// faces have no embeddings left.
     pub fn embeddings(&self) -> Vec<Arc<[f32]>> {
-        if !self.faces.is_empty() {
-            self.faces.iter().map(|(_, _, e)| e.clone()).collect()
-        } else {
-            self.centroid.iter().cloned().collect()
-        }
+        if !self.faces.is_empty() { self.faces.iter().map(|(_, _, e)| e.clone()).collect() } else { self.centroid.iter().cloned().collect() }
     }
 }
 
@@ -60,8 +56,7 @@ pub(crate) fn people(s: &Session) -> Vec<(String, PersonFaces)> {
     for (key, (name, mut faces)) in named {
         faces.sort_by_key(|((photo, index), _, _)| (*photo, *index));
         let prototype = s.faces.prototypes.get(&key);
-        let excluded: HashSet<(u64, usize)> =
-            prototype.map(|p| p.excluded.iter().map(|x| (x.photo, x.index)).collect()).unwrap_or_default();
+        let excluded: HashSet<(u64, usize)> = prototype.map(|p| p.excluded.iter().map(|x| (x.photo, x.index)).collect()).unwrap_or_default();
         let stale = prototype.is_some_and(|p| {
             let present: HashMap<(u64, usize), Rect> = faces.iter().map(|((photo, index), rect, _)| ((*photo, *index), *rect)).collect();
             !p.is_current(&present)
