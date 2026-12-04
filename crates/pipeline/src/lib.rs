@@ -1778,6 +1778,8 @@ mod tests_cpu_only_cost;
 #[cfg(test)]
 mod tests_curve_space;
 #[cfg(test)]
+mod tests_dead_controls;
+#[cfg(test)]
 mod tests_dehaze;
 #[cfg(test)]
 mod tests_draft_nr;
