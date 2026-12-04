@@ -1475,6 +1475,48 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     Rendered { image, histogram, deep: None, warnings, coverage, alpha: None }
 }
 
+/// The pixels the masks are evaluated on in a render of `plan`: the resample with the film dust filled, the Source
+/// plug-in filters, the scene-linear stage ([`lin_cpu`]), the noise reduction, then Smooth Skin, the retouch of people's
+/// parts, the Tone Equalizer and Lens Blur: the image [`render`] hands to `local::prepare`, without its caches. The
+/// Colour Range and Luminance Range pickers read it, so a colour or a luminance picked on the photo is the one the mask
+/// tests (they used to stop after [`lin_cpu`], so a Tone Equalizer band that moved a tone by 2 EV, Smooth Skin, Lens Blur
+/// or the noise reduction left the pick on tones the mask never saw).
+fn masked_image(src: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>, quality: Quality) -> Rgb32f {
+    let s = &*plan.settings;
+    let mut img = plan.frame.sample(src, plan.w, plan.h);
+    if film_dust::active(info, s) {
+        film_dust::stage(&mut img, src, info, s, &plan.frame);
+    }
+    if !plan.source_filters.is_empty() {
+        img = Arc::unwrap_or_clone(source_stage::run(src, info, plan, &img, false, 0, &mut Vec::new()).1);
+    }
+    lin_cpu(&mut img, info, plan);
+    let noise = colour_noise(src, info, plan);
+    local::denoise_with(&mut img, s, plan.detail_scale, quality == Quality::Draft, noise.as_ref());
+    retouch_people(&mut img, s, &plan.frame, plan.px_per_long);
+    lens_blur::apply(&mut img, plan);
+    img
+}
+
+/// The image the masks are measured on when a measurement takes a fixed-size proxy of the whole frame rather than the
+/// render ([`mask_tone`]'s Whites / Blacks fit, [`recolor::measure`]'s mask alphas): `frame`'s resample at `w × h` with
+/// the camera's local tone map, the white balance, Smooth Skin, the retouch of people's parts and the Tone Equalizer, so
+/// the tones fitted and the pixels a Colour Range mask selects are the ones the render's masks test (they were the
+/// white-balanced resample alone). Spots, defringe, the noise reduction and Lens Blur are left out: they move no tone
+/// the fit or the selection could tell, and a proxy of this size is the cheap part of the measurement.
+pub(crate) fn reference_proxy(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &geometry::Frame, w: usize, h: usize) -> Rgb32f {
+    let mut img = Rgb32f::clone(&local::frame_proxy(src, frame, w, h));
+    local_tone::apply_frame(&mut img, info, s, frame);
+    local::white_balance(&mut img, info, s);
+    retouch_people(&mut img, s, frame, frame.px_per_long(w));
+    img
+}
+
+/// What [`reference_proxy`] depends on beyond the frame and the white balance: the keys of its measurements.
+pub(crate) fn reference_proxy_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
+    hash_of((local_tone::enabled(info, s), skin::key(s), retouch::key(s), tone_eq::key(s)))
+}
+
 /// The colour a colour-range mask would sample at normalized image point `p` (OkLab of the
 /// exposed scene colours, as [`MaskShape::ColorRange`](lcc_develop::MaskShape) compares
 /// them), averaged over 3 × 3 pixels of a render fitting `req`. `None` outside the image.
@@ -1488,11 +1530,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     let effective = s.effective();
     let rendition = settings_for(&effective, req);
     let plan = plan(src, info, &rendition, req);
-    let mut img = plan.frame.sample(src, plan.w, plan.h);
-    if !plan.source_filters.is_empty() {
-        img = Arc::unwrap_or_clone(source_stage::run(src, info, &plan, &img, false, 0, &mut Vec::new()).1);
-    }
-    lin_cpu(&mut img, info, &plan);
+    let img = masked_image(src, info, &plan, req.quality);
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
     // (a finite point can still map to NaN or infinity: `NaN as i64` is 0, the photo's top-left pixel, not nothing)
     if !(o.x.is_finite() && o.y.is_finite()) {
@@ -1535,8 +1573,7 @@ pub fn range_area_pixels(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, r
     if plan.w == 0 || plan.h == 0 {
         return None;
     }
-    let mut img = plan.frame.sample(src, plan.w, plan.h);
-    lin_cpu(&mut img, info, &plan);
+    let img = masked_image(src, info, &plan, req.quality);
     let to = plan.frame.norm_to_out(plan.w, plan.h);
     let (a, b) = (to.apply(lcc_geom::Point::new(area[0], area[1])), to.apply(lcc_geom::Point::new(area[2], area[3])));
     let (mut x0, mut x1) = (a.x.min(b.x).floor() as i64, a.x.max(b.x).floor() as i64);
@@ -1734,6 +1771,8 @@ mod tests_mask_geometry;
 mod tests_mask_point_color;
 #[cfg(test)]
 mod tests_mask_ranges;
+#[cfg(test)]
+mod tests_mask_reference;
 #[cfg(test)]
 mod tests_nr_scale;
 #[cfg(test)]
