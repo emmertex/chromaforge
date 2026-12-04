@@ -918,7 +918,7 @@ mod tests {
             let view = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 };
             Face { photo, index: 0, rect: view, region_rect: region, score: 0.0 }
         };
-        let confirmed = vec![make(1, 0.1), make(2, 0.5), make(3, 0.2), make(4, 0.6), make(5, 0.3)];
+        let confirmed = [make(1, 0.1), make(2, 0.5), make(3, 0.2), make(4, 0.6), make(5, 0.3)];
         select_confirmed(&mut app, &confirmed, 1, false);
         select_confirmed(&mut app, &confirmed, 3, true);
         assert_eq!(app.ui.person_confirmed_selected.len(), 3);

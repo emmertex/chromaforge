@@ -3429,7 +3429,7 @@ fn face_maintenance_dialog_takes_train_prototypes_scoped_to_people() {
     };
     assert_eq!(mode, "trainPrototypes");
     assert_eq!(scope, "confirmed", "selected people train their confirmed faces");
-    assert_eq!(people, &vec!["Ann".to_string(), "Bea".to_string()], "blank names are dropped");
+    assert_eq!(people, &["Ann".to_string(), "Bea".to_string()], "blank names are dropped");
     assert!(confirmed_faces.is_empty());
     assert_eq!(*confirmed_count, 31);
     assert_eq!(*max_per_person, 25);

@@ -1121,7 +1121,7 @@ mod tests {
             photo: lcc_catalog::PhotoId(photo),
             face: lcc_geom::Rect { x0: 0.1, y0: 0.1, x1: 0.5, y1: 0.5 },
         };
-        let people = vec![make("Alice", 12, 1), make("Bob", 140, 2), make("Carol", 5, 3), make("Dave", 85, 4)];
+        let people = [make("Alice", 12, 1), make("Bob", 140, 2), make("Carol", 5, 3), make("Dave", 85, 4)];
         let listed: Vec<&Person> = people.iter().collect();
         select_confirmed_person(&mut app, &listed, 0, false);
         select_confirmed_person(&mut app, &listed, 2, true);
