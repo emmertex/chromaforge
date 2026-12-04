@@ -503,17 +503,24 @@ fn displayed(mut w: u32, mut h: u32, ts: &[Transform]) -> Result<(u32, u32)> {
     Ok((w, h))
 }
 
+/// The size of the primary item: its `ispe`, or a grid's output size. A grid whose `ispe` says
+/// something else than its own header is refused, so the header and the decode cannot disagree.
 fn primary_size(c: &Container) -> Result<(u32, u32)> {
     let id = c.primary;
-    match c.item_type(id) {
-        Some(t) if &t == b"av01" || &t == b"grid" => {}
+    let ty = match c.item_type(id) {
+        Some(t) if &t == b"av01" || &t == b"grid" => t,
         Some(_) => return Err(Error::Unsupported(F, "the primary item is not an AV1 image or a grid")),
         None => return Err(bad("the primary item is not described")),
-    }
-    let (w, h) = match c.ispe(id) {
-        Some(s) => s,
-        None if c.item_type(id) == Some(*b"grid") => grid_header(&c.data(id)?)?.2,
-        None => return Err(bad("the primary item has no size (ispe)")),
+    };
+    let ispe = c.ispe(id);
+    let (w, h) = if &ty == b"grid" {
+        let (_, _, size) = grid_header(&c.data(id)?)?;
+        if ispe.is_some_and(|s| s != size) {
+            return Err(bad("the grid's ispe differs from its output size"));
+        }
+        size
+    } else {
+        ispe.ok_or_else(|| bad("the primary item has no size (ispe)"))?
     };
     if w == 0 || h == 0 {
         return Err(bad("zero dimension"));
@@ -531,21 +538,38 @@ pub(crate) fn gain_map(bytes: &[u8]) -> Option<(Vec<u8>, usize, usize, Vec<u8>)>
     let c = parse(bytes).ok()?;
     // as libavif reads it: the first `dimg` input of the `tmap` item is the base, the second the gain map
     let (tmap, gain_id) = c.types.iter().filter(|t| &t.ty == b"tmap").find_map(|t| {
-        let id = &t.id;
-        let inputs = c.refs_from(b"dimg", *id);
+        let inputs = c.refs_from(b"dimg", t.id);
         let [base, gain] = inputs.as_slice() else { return None };
-        (*base == c.primary && c.item_type(*gain) == Some(*b"av01")).then_some((*id, *gain))
+        (*base == c.primary && c.item_type(*gain) == Some(*b"av01")).then_some((t.id, *gain))
     })?;
-    let p = decode_av1(&c, gain_id).ok()?;
+    // refuse by the declared size before decoding anything
+    if c.ispe(gain_id).is_some_and(|(w, h)| u64::from(w) * u64::from(h) > MAX_GAIN_MAP_PIXELS) {
+        return None;
+    }
+    let p = decode_item(&c, gain_id).ok()?;
     let (w, h) = (p.w, p.h);
     let luma = p.planes.first()?;
     if w == 0 || h == 0 || w as u64 * h as u64 > MAX_GAIN_MAP_PIXELS || luma.len() < w * h {
         return None;
     }
-    // the luma plane's code, full range, brought to 8 bits
-    let max = ((1u32 << p.bits.min(16)) - 1) as f32;
-    let codes = luma[..w * h].iter().map(|&v| (f32::from(v) / max * 255.0).round().clamp(0.0, 255.0) as u8).collect();
+    // the item's own colour description (or the AV1 header's) says whether its samples are full or limited range
+    let full_range = c.props_of(gain_id).find_map(|q| if let Prop::Nclx(n) = q { Some(n.full_range) } else { None }).unwrap_or(p.nclx.full_range);
+    let codes = luma.get(..w * h)?.iter().map(|&v| gain_code(v, p.bits, full_range)).collect();
     Some((c.data(tmap).ok()?.into_owned(), w, h, codes))
+}
+
+/// A gain map luma sample of `bits` bits brought to an 8-bit code: 0..max for full range, the
+/// 16..235 (scaled up for more bits) of limited range stretched to 0..255.
+fn gain_code(v: u16, bits: u8, full_range: bool) -> u8 {
+    let bits = bits.clamp(8, 16);
+    let max = ((1u32 << bits) - 1) as f32;
+    let (lo, span) = if full_range {
+        (0.0, max)
+    } else {
+        let scale = f32::from(1u16 << (bits - 8));
+        (16.0 * scale, 219.0 * scale)
+    };
+    ((f32::from(v) - lo) / span * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// The displayed size (container transforms applied, so orientation 1), from the boxes alone.
@@ -559,13 +583,15 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
 /// (rows, columns, output size) of a `grid` item.
 fn grid_header(d: &[u8]) -> Result<(u32, u32, (u32, u32))> {
     let mut r = Rd::new(d);
-    r.u8()?; // version
+    if r.u8()? != 0 {
+        return Err(Error::Unsupported(F, "a grid version"));
+    }
     let flags = r.u8()?;
     let rows = u32::from(r.u8()?) + 1;
     let cols = u32::from(r.u8()?) + 1;
     let n = if flags & 1 != 0 { 4 } else { 2 };
-    let w = r.uint(n)? as u32;
-    let h = r.uint(n)? as u32;
+    let (w, h) = (r.uint(n)?, r.uint(n)?);
+    let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) else { return Err(bad("grid output too large")) };
     Ok((rows, cols, (w, h)))
 }
 
@@ -600,7 +626,7 @@ fn decode_av1(c: &Container, id: u32) -> Result<Pic> {
     let (w, h) = (p.width as usize, p.height as usize);
     let (ssx, ssy) = (usize::from(p.subsampling_x.min(1)), usize::from(p.subsampling_y.min(1)));
     let need = w.checked_mul(h).ok_or_else(|| bad("picture too large"))?;
-    let cneed = ((w + ssx) >> ssx) * ((h + ssy) >> ssy);
+    let cneed = ((w + ssx) >> ssx).checked_mul((h + ssy) >> ssy).ok_or_else(|| bad("picture too large"))?;
     if need == 0 || p.planes[0].len() < need || (!p.mono_chrome && (p.planes[1].len() < cneed || p.planes[2].len() < cneed)) {
         return Err(bad("AV1 picture planes are short"));
     }
@@ -799,107 +825,203 @@ fn apply_transforms<T: Copy + Default + Send + Sync>(mut v: Vec<T>, mut w: usize
     Ok((v, w, h))
 }
 
+/// Decode one image item and check its picture against the item's `ispe`: AV1 has no coded
+/// padding, so a size that differs is a malformed file, not something to crop.
+fn decode_item(c: &Container, id: u32) -> Result<Pic> {
+    let p = decode_av1(c, id)?;
+    if let Some((w, h)) = c.ispe(id)
+        && (u64::from(w), u64::from(h)) != (p.w as u64, p.h as u64)
+    {
+        return Err(bad(format!("an item says it is {w}×{h} (ispe) but its AV1 picture is {}×{}", p.w, p.h)));
+    }
+    Ok(p)
+}
+
+/// The least a decode of a picture of the declared size holds: RGB at 16 bits.
+const MIN_BYTES_PER_PIXEL: u64 = 6;
+/// The most an AV1 picture's three planes hold per pixel (4:4:4 at 16 bits a sample).
+const PLANE_BYTES_PER_PIXEL: u64 = 6;
+/// The most tiles a grid may have. Real grids have tens to a few hundred.
+const MAX_GRID_TILES: usize = 1 << 12;
+/// How many times `max_pixels` the distinct tiles of a grid may hold together: tiles cover the
+/// canvas rounded up to whole tiles, so legitimate grids sit near 1. As in the HEIF decoder.
+const GRID_BUDGET: u64 = 2;
+
+/// A grid item's layout.
+struct Grid {
+    cols: usize,
+    gw: usize,
+    gh: usize,
+    /// The tile items, row by row.
+    tiles: Vec<u32>,
+}
+
+fn grid_layout(c: &Container) -> Result<Grid> {
+    let (rows, cols, (gw, gh)) = grid_header(&c.data(c.primary)?)?;
+    let tiles = c.refs_from(b"dimg", c.primary);
+    if tiles.is_empty() || tiles.len() as u64 != u64::from(rows) * u64::from(cols) {
+        return Err(bad("grid tile count doesn't match its rows and columns"));
+    }
+    if tiles.len() > MAX_GRID_TILES {
+        return Err(bad(format!("the grid has {} tiles, over the {MAX_GRID_TILES}-tile limit", tiles.len())));
+    }
+    if tiles.iter().any(|&t| c.item_type(t) != Some(*b"av01")) {
+        return Err(bad("a grid tile is not an AV1 image"));
+    }
+    Ok(Grid { cols: cols as usize, gw: gw as usize, gh: gh as usize, tiles })
+}
+
+/// Check a decoded picture against the options: `max_pixels`, and its planes plus one converted
+/// picture of `T` against `max_bytes`.
+fn check_picture<T: Sample>(p: &Pic, opts: &DecodeOptions) -> Result<()> {
+    crate::convert::check_budget(F, p.w as u64, p.h as u64, PLANE_BYTES_PER_PIXEL + 3 * std::mem::size_of::<T>() as u64, opts)
+}
+
+/// The converted pixels, transforms applied, and the bit depth of the source: one picture, or a
+/// grid whose `first` tile has been decoded.
+fn pixels<T: Sample>(c: &Container, grid: Option<&Grid>, first: Pic, nclx: Nclx, ts: &[Transform], opts: &DecodeOptions) -> Result<(Vec<T>, usize, usize, u8)> {
+    let bits = first.bits;
+    let (rgb, w, h) = match grid {
+        None => {
+            check_picture::<T>(&first, opts)?;
+            let rgb = to_rgb::<T>(&first, nclx)?;
+            (rgb, first.w, first.h)
+        }
+        Some(g) => grid_canvas::<T>(c, g, first, nclx, opts)?,
+    };
+    let (rgb, w, h) = apply_transforms(rgb, w, h, ts)?;
+    Ok((rgb, w, h, bits))
+}
+
+/// Compose a grid. Each distinct tile is decoded once (a grid may list one tile at every
+/// cell), tiles wholly outside the canvas are not decoded, the tiles must cover the canvas, and
+/// the distinct tiles together hold at most [`GRID_BUDGET`] times `max_pixels` and no more item
+/// data than the file has bytes.
+fn grid_canvas<T: Sample>(c: &Container, g: &Grid, first: Pic, nclx: Nclx, opts: &DecodeOptions) -> Result<(Vec<T>, usize, usize)> {
+    let (tw, th, bits) = (first.w, first.h, first.bits);
+    check_picture::<T>(&first, opts)?;
+    let (gw, gh) = (g.gw, g.gh);
+    if g.cols.saturating_mul(tw) < gw || (g.tiles.len() / g.cols).saturating_mul(th) < gh {
+        return Err(bad("the grid's tiles do not cover its output size"));
+    }
+    // the visible cells of each distinct tile, in order of first appearance
+    let mut order: Vec<u32> = Vec::new();
+    let mut cells: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+    for (i, &t) in g.tiles.iter().enumerate() {
+        let (ox, oy) = ((i % g.cols) * tw, (i / g.cols) * th);
+        if ox >= gw || oy >= gh {
+            continue;
+        }
+        let at = cells.entry(t).or_default();
+        if at.is_empty() {
+            order.push(t);
+        }
+        at.push((ox, oy));
+    }
+    let work = (order.len() as u64).saturating_mul(tw as u64 * th as u64);
+    if work > opts.max_pixels.saturating_mul(GRID_BUDGET) {
+        return Err(bad(format!("the grid's tiles hold {work} pixels, over the {}-pixel limit", opts.max_pixels.saturating_mul(GRID_BUDGET))));
+    }
+    let mut item_bytes = 0usize;
+    for &t in &order {
+        item_bytes = item_bytes.saturating_add(c.data_len(t)?);
+        if item_bytes > c.file.len() {
+            return Err(bad("the grid's tiles hold more item data than the file has bytes"));
+        }
+    }
+    crate::convert::check_budget(F, gw as u64, gh as u64, 3 * std::mem::size_of::<T>() as u64, opts)?;
+    let mut out = crate::convert::try_filled(crate::checked_samples(gw, gh, 3)?, T::default(), (gw, gh))?;
+    let mut first = Some(first);
+    for &t in &order {
+        let p = match first.take() {
+            Some(p) => p,
+            None => {
+                let p = decode_item(c, t)?;
+                if (p.w, p.h, p.bits) != (tw, th, bits) {
+                    return Err(bad("grid tiles differ in size or bit depth"));
+                }
+                p
+            }
+        };
+        let tile = to_rgb::<T>(&p, nclx)?;
+        drop(p);
+        for &(ox, oy) in cells.get(&t).map_or(&[][..], Vec::as_slice) {
+            let n = tw.min(gw - ox);
+            for y in 0..th.min(gh - oy) {
+                let (d, s) = (((oy + y) * gw + ox) * 3, y * tw * 3);
+                let dst = out.get_mut(d..d + n * 3);
+                let src = tile.get(s..s + n * 3);
+                let (Some(dst), Some(src)) = (dst, src) else { return Err(bad("a grid tile falls outside the canvas")) };
+                dst.copy_from_slice(src);
+            }
+        }
+    }
+    Ok((out, gw, gh))
+}
+
+/// PQ / HLG samples (non-linear, in place) to linear light with SDR white at 1.0, kept above it.
+fn to_linear(rgb: &mut [f32], width: usize, transfer: u16) {
+    if transfer == 16 {
+        lcc_raster::par_rows(rgb, width * 3, |_, row| {
+            for e in row {
+                *e = crate::encode::pq_decode(*e) / crate::encode::HDR_REFERENCE_WHITE_NITS;
+            }
+        });
+    } else {
+        let k = lcc_color::LUMA_2020;
+        lcc_raster::par_rows(rgb, width * 3, |_, row| {
+            for c3 in row.as_chunks_mut::<3>().0 {
+                // inverse OETF, then the OOTF (system gamma 1.2 on luminance), display light / SDR white
+                let s = (*c3).map(|e| lcc_color::transfer::hlg_decode(f64::from(e.clamp(0.0, 1.0))) as f32);
+                let ys = k[0] * s[0] + k[1] * s[1] + k[2] * s[2];
+                let g = if ys > 0.0 { ys.powf(0.2) } else { 0.0 };
+                let f = crate::encode::HLG_REFERENCE_PEAK_NITS / crate::encode::HDR_REFERENCE_WHITE_NITS;
+                *c3 = s.map(|e| e * g * f);
+            }
+        });
+    }
+}
+
 pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
     let c = parse(bytes)?;
     let (sw, sh) = primary_size(&c)?;
-    if u64::from(sw).saturating_mul(u64::from(sh)) > opts.max_pixels {
-        return Err(Error::TooLarge(u64::from(sw), u64::from(sh)));
-    }
     let id = c.primary;
     let ts = c.transforms(id)?;
     displayed(sw, sh, &ts)?; // an impossible clap is refused before anything is decoded
+    // by the declared size, before any picture is decoded or buffer allocated
+    crate::convert::check_budget(F, u64::from(sw), u64::from(sh), MIN_BYTES_PER_PIXEL, opts)?;
     let file_nclx = c.props_of(id).find_map(|p| if let Prop::Nclx(n) = p { Some(*n) } else { None });
     let icc = c.props_of(id).find_map(|p| if let Prop::Icc(b) = p { Some(b.clone()) } else { None });
-    let check = |p: &Pic| -> Result<()> {
-        if (p.w as u64).saturating_mul(p.h as u64) > opts.max_pixels {
-            return Err(Error::TooLarge(p.w as u64, p.h as u64));
-        }
-        Ok(())
-    };
-
-    let (rgb, w, h, bits, nclx) = if c.item_type(id) == Some(*b"grid") {
-        let (rows, cols, (gw, gh)) = grid_header(&c.data(id)?)?;
-        let tiles = c.refs_from(b"dimg", id);
-        if tiles.len() as u64 != u64::from(rows) * u64::from(cols) || tiles.is_empty() {
-            return Err(bad("grid tile count doesn't match its rows and columns"));
-        }
-        let (gw, gh) = (gw as usize, gh as usize);
-        if gw == 0 || gh == 0 || (gw as u64).saturating_mul(gh as u64) > opts.max_pixels {
-            return Err(Error::TooLarge(gw as u64, gh as u64));
-        }
-        let mut out = vec![0f32; crate::checked_samples(gw, gh, 3)?];
-        let (mut tw, mut th, mut bits, mut nclx) = (0usize, 0usize, 8u8, None);
-        for (i, &t) in tiles.iter().enumerate() {
-            let p = decode_av1(&c, t)?;
-            check(&p)?;
-            if i == 0 {
-                (tw, th, bits) = (p.w, p.h, p.bits);
-                nclx = Some(file_nclx.unwrap_or(p.nclx));
-            } else if (p.w, p.h) != (tw, th) {
-                return Err(bad("grid tiles differ in size"));
-            }
-            let Some(n) = nclx else { return Err(bad("grid without tiles")) };
-            let tile = to_rgb::<f32>(&p, n)?;
-            let (r, col) = (i / cols as usize, i % cols as usize);
-            for y in 0..th {
-                let oy = r * th + y;
-                if oy >= gh {
-                    break;
-                }
-                for x in 0..tw {
-                    let ox = col * tw + x;
-                    if ox >= gw {
-                        break;
-                    }
-                    let (d, s) = ((oy * gw + ox) * 3, (y * tw + x) * 3);
-                    out[d..d + 3].copy_from_slice(&tile[s..s + 3]);
-                }
-            }
-        }
-        let n = nclx.ok_or_else(|| bad("grid without tiles"))?;
-        (out, gw, gh, bits, n)
-    } else {
-        let p = decode_av1(&c, id)?;
-        check(&p)?;
-        let n = file_nclx.unwrap_or(p.nclx);
-        (to_rgb::<f32>(&p, n)?, p.w, p.h, p.bits, n)
-    };
-    let (rgb, w, h) = apply_transforms(rgb, w, h, &ts)?;
+    let grid = if c.item_type(id) == Some(*b"grid") { Some(grid_layout(&c)?) } else { None };
+    // the picture, or the grid's first tile, tells the colour description when the file has none
+    let first = decode_item(&c, grid.as_ref().and_then(|g| g.tiles.first().copied()).unwrap_or(id))?;
+    let nclx = file_nclx.unwrap_or(first.nclx);
+    // PQ and HLG decode to linear light; with an ICC profile the profile describes the samples
+    // and the colour management reads them through it, so they stay as they are.
+    let hdr = icc.is_none() && matches!(nclx.transfer, 16 | 18);
 
     // EXIF and XMP: the same reader the catalogue uses (`lcc_meta`'s HEIF items, iPhone prefixes and
-    // grid tiles included), so a decode and an import agree.
+    // grid tiles included). It is more lenient than the box walk above about a damaged tail, so a
+    // file that imports can still be refused here.
     let lcc_meta::Embedded { exif, xmp, .. } = lcc_meta::embedded(bytes);
 
-    let hdr = icc.is_none() && matches!(nclx.transfer, 16 | 18);
-    let (buf, meta) = if hdr {
-        // PQ / HLG: linear light with SDR white at 1.0, kept above it.
-        let k = (lcc_color::LUMA_2020[0], lcc_color::LUMA_2020[2]);
-        let lin: Vec<f32> = if nclx.transfer == 16 {
-            rgb.iter().map(|&e| crate::encode::pq_decode(e) / crate::encode::HDR_REFERENCE_WHITE_NITS).collect()
-        } else {
-            let mut v = Vec::with_capacity(rgb.len());
-            for c3 in rgb.as_chunks::<3>().0 {
-                // inverse OETF, then the OOTF (system gamma 1.2 on luminance), display light / SDR white
-                let s = [c3[0], c3[1], c3[2]].map(|e| lcc_color::transfer::hlg_decode(f64::from(e.clamp(0.0, 1.0))) as f32);
-                let ys = k.0 * s[0] + (1.0 - k.0 - k.1) * s[1] + k.1 * s[2];
-                let g = if ys > 0.0 { ys.powf(0.2) } else { 0.0 };
-                let f = crate::encode::HLG_REFERENCE_PEAK_NITS / crate::encode::HDR_REFERENCE_WHITE_NITS;
-                v.extend(s.map(|e| e * g * f));
-            }
-            v
-        };
+    let (buf, meta, w, h, bits) = if hdr {
+        let (mut rgb, w, h, bits) = pixels::<f32>(&c, grid.as_ref(), first, nclx, &ts, opts)?;
+        to_linear(&mut rgb, w, nclx.transfer);
         let space = crate::space::SourceSpace::from_cicp(nclx.primaries, 8)
             .or_else(|| crate::space::SourceSpace::from_cicp(9, 8))
             .ok_or_else(|| bad("no linear colour space"))?;
-        (Buf::F32(lin), Meta { exif, xmp, orientation: Some(1), already_linear: Some(space), ..Default::default() })
+        (Buf::F32(rgb), Meta { exif, xmp, orientation: Some(1), already_linear: Some(space), ..Default::default() }, w, h, bits)
     } else {
-        let v: Vec<u16> = rgb.iter().map(|&e| (e.clamp(0.0, 1.0) * 65535.0 + 0.5) as u16).collect();
+        let (rgb, w, h, bits) = pixels::<u16>(&c, grid.as_ref(), first, nclx, &ts, opts)?;
         let hint = crate::space::SourceSpace::from_cicp(nclx.primaries, nclx.transfer);
-        (Buf::U16(v), Meta { icc, exif, xmp, orientation: Some(1), hint, ..Default::default() })
+        (Buf::U16(rgb), Meta { icc, exif, xmp, orientation: Some(1), hint, ..Default::default() }, w, h, bits)
     };
+    // the size the file declared and the picture agree ([`decode_item`], [`primary_size`]), so
+    // the buffer's size is the source size
+    let source = (u32::try_from(w).map_err(|_| Error::TooLarge(w as u64, h as u64))?, u32::try_from(h).map_err(|_| Error::TooLarge(w as u64, h as u64))?);
     let raw = Raw { width: w, height: h, model: Model::Rgb, alpha: false, premultiplied: false, buf, bit_depth: bits };
-    let (dw, dh) = displayed(sw, sh, &ts)?;
-    finish(F, raw, meta, (dw, dh), opts)
+    finish(F, raw, meta, source, opts)
 }
 
 #[cfg(all(test, feature = "avif", not(target_arch = "wasm32")))]
@@ -1247,7 +1369,10 @@ mod tests {
     fn malformed(r: Result<impl std::fmt::Debug>, what: &str) {
         match r {
             Err(Error::Malformed(Format::Avif, m)) => assert!(m.contains(what), "{m:?} does not mention {what:?}"),
-            other => panic!("expected a malformed-file error mentioning {what:?}, got {other:?}"),
+            other => {
+                let shown = format!("{other:?}");
+                panic!("expected a malformed-file error mentioning {what:?}, got {}", shown.chars().take(200).collect::<String>())
+            }
         }
     }
 
@@ -1404,10 +1529,12 @@ mod tests {
         data: Vec<u8>,
         /// 1-based indices into the property list
         props: Vec<u8>,
+        /// Share the bytes of the item at this position of the list instead of having any of its own.
+        reuse: Option<usize>,
     }
 
     fn item(id: u16, ty: &[u8; 4], data: &[u8], props: &[u8]) -> ItemSpec {
-        ItemSpec { id, ty: *ty, data: data.to_vec(), props: props.to_vec() }
+        ItemSpec { id, ty: *ty, data: data.to_vec(), props: props.to_vec(), reuse: None }
     }
 
     /// A whole file: `items` (each one extent in `mdat`), the property boxes, and `iref` entries
@@ -1437,22 +1564,26 @@ mod tests {
         );
         let iprp = bx(b"iprp", &[bx(b"ipco", &props.concat()), ipma].concat());
         let ftyp = bx(b"ftyp", b"avif\0\0\0\0avif");
+        let len_of = |i: &ItemSpec| i.reuse.and_then(|j| items.get(j)).map_or(i.data.len(), |j| j.data.len()) as u32;
         let meta = |offsets: &[u32]| {
-            let ex: Vec<[(u32, u32); 1]> = items.iter().zip(offsets).map(|(i, &o)| [(o, i.data.len() as u32)]).collect();
+            let ex: Vec<[(u32, u32); 1]> = items.iter().zip(offsets).map(|(i, &o)| [(o, len_of(i))]).collect();
             let locs: Vec<(u16, u16, &[(u32, u32)])> = items.iter().zip(&ex).map(|(i, e)| (i.id, 0u16, &e[..])).collect();
             let kids = [pitm(primary), iinf.clone(), iloc4(&locs), iref.clone(), iprp.clone()].concat();
             bx(b"meta", &[&[0u8; 4][..], &kids].concat())
         };
         // every iloc field has a fixed width, so the size of meta does not depend on the offsets
         let mut at = (ftyp.len() + meta(&vec![0; items.len()]).len() + 8) as u32;
-        let offsets: Vec<u32> = items
-            .iter()
-            .map(|i| {
-                let o = at;
-                at += i.data.len() as u32;
-                o
-            })
-            .collect();
+        let mut offsets: Vec<u32> = Vec::new();
+        for i in items {
+            offsets.push(match i.reuse.and_then(|j| offsets.get(j)) {
+                Some(&o) => o,
+                None => {
+                    let o = at;
+                    at += i.data.len() as u32;
+                    o
+                }
+            });
+        }
         [ftyp, meta(&offsets), bx(b"mdat", &items.iter().flat_map(|i| i.data.clone()).collect::<Vec<_>>())].concat()
     }
 
@@ -1518,6 +1649,223 @@ mod tests {
             malformed(header(&f), "impossible rectangle");
             malformed(crate::decode(&f, opts()), "impossible rectangle");
         }
+    }
+
+    fn ispe_box(w: u32, h: u32) -> Vec<u8> {
+        bx(b"ispe", &[&[0u8; 4][..], &w.to_be_bytes(), &h.to_be_bytes()].concat())
+    }
+
+    /// A `grid` payload: version 0, 16-bit output size.
+    fn grid_payload(rows: usize, cols: usize, gw: u16, gh: u16) -> Vec<u8> {
+        [&[0u8, 0, (rows - 1) as u8, (cols - 1) as u8][..], &gw.to_be_bytes(), &gh.to_be_bytes()].concat()
+    }
+
+    /// A grid of the donor's picture: `cells` names the tile item of each cell, row by row (an id
+    /// may repeat), `ispe` is the grid item's own, if any.
+    fn grid_of(d: &Donor, rows: usize, cols: usize, (gw, gh): (u16, u16), cells: &[u16], ispe: Option<(u32, u32)>) -> Vec<u8> {
+        let mut props = d.props.clone();
+        let k = props.len() as u8;
+        let ix: Vec<u8> = (1..=k).collect();
+        let mut items = vec![];
+        if let Some((w, h)) = ispe {
+            props.push(ispe_box(w, h));
+            items.push(item(1, b"grid", &grid_payload(rows, cols, gw, gh), &[k + 1]));
+        } else {
+            items.push(item(1, b"grid", &grid_payload(rows, cols, gw, gh), &[]));
+        }
+        let mut seen: Vec<u16> = vec![];
+        for &t in cells {
+            if !seen.contains(&t) {
+                seen.push(t);
+                items.push(item(t, b"av01", &d.data, &ix));
+            }
+        }
+        container(1, &items, &props, &[(*b"dimg", 1, cells.to_vec())])
+    }
+
+    fn pixel(d: &Decoded, x: usize, y: usize) -> [f32; 3] {
+        d.image.data[y * d.width as usize + x]
+    }
+
+    #[test]
+    fn a_grid_places_its_tiles_and_crops_to_the_output_size() {
+        let d = donor(16, 16);
+        let one = crate::decode(&single(&d, &[]), opts()).unwrap();
+        // four distinct tiles, 32 × 32
+        let f = grid_of(&d, 2, 2, (32, 32), &[2, 3, 4, 5], Some((32, 32)));
+        assert_eq!(header(&f).unwrap(), (32, 32, 1));
+        let g = crate::decode(&f, opts()).unwrap();
+        assert_eq!((g.width, g.height, g.source_width, g.source_height), (32, 32, 32, 32));
+        for (x, y) in [(0, 0), (5, 9), (16, 0), (20, 3), (0, 16), (31, 31), (17, 25)] {
+            assert_eq!(pixel(&g, x, y), pixel(&one, x % 16, y % 16), "({x}, {y})");
+        }
+        // the output cut to 24 × 20 (tiles cover it rounded up): the last pixel is the tile's (7, 3)
+        let f = grid_of(&d, 2, 2, (24, 20), &[2, 3, 4, 5], None);
+        let g = crate::decode(&f, opts()).unwrap();
+        assert_eq!((g.width, g.height), (24, 20));
+        assert_eq!(pixel(&g, 23, 19), pixel(&one, 7, 3));
+    }
+
+    #[test]
+    fn a_grid_may_repeat_a_tile_and_decodes_it_once_per_item() {
+        let d = donor(16, 16);
+        let distinct = crate::decode(&grid_of(&d, 2, 2, (32, 32), &[2, 3, 4, 5], None), opts()).unwrap();
+        let repeated = crate::decode(&grid_of(&d, 2, 2, (32, 32), &[2, 2, 2, 2], None), opts()).unwrap();
+        assert_eq!(distinct.image.data, repeated.image.data);
+        // 4 096 cells of one tile: the cell limit is met and the work is one tile
+        let cells = vec![2u16; MAX_GRID_TILES];
+        let f = grid_of(&d, 64, 64, (1024, 1024), &cells, None);
+        let g = crate::decode(&f, DecodeOptions { max_pixels: 1024 * 1024, ..opts() }).unwrap();
+        assert_eq!((g.width, g.height), (1024, 1024));
+        // one cell more: 17 × 241 = 4 097
+        let f = grid_of(&d, 17, 241, (241 * 16, 17 * 16), &vec![2u16; 17 * 241], None);
+        malformed(crate::decode(&f, opts()), "tile limit");
+    }
+
+    #[test]
+    fn a_grid_is_held_to_the_pixel_budget_by_its_distinct_tiles() {
+        let d = donor(16, 16);
+        // 17 × 17 canvas under four 16 × 16 tiles: 1 024 tile pixels. The budget is twice max_pixels, so 512 passes and 511 does not.
+        let distinct = grid_of(&d, 2, 2, (17, 17), &[2, 3, 4, 5], None);
+        crate::decode(&distinct, DecodeOptions { max_pixels: 512, ..opts() }).unwrap();
+        malformed(crate::decode(&distinct, DecodeOptions { max_pixels: 511, ..opts() }), "limit");
+        // the same four cells over two items are 512 tile pixels: 511 passes
+        let repeated = grid_of(&d, 2, 2, (17, 17), &[2, 3, 2, 3], None);
+        crate::decode(&repeated, DecodeOptions { max_pixels: 511, ..opts() }).unwrap();
+        // a grid of 4 096 distinct tiles over one file's worth of data (every item shares the first's bytes) is more item data than the file has
+        let mut props = d.props.clone();
+        let ix: Vec<u8> = (1..=props.len() as u8).collect();
+        let mut items = vec![item(1, b"grid", &grid_payload(64, 64, 1024, 1024), &[])];
+        let mut first = item(2, b"av01", &d.data, &ix);
+        first.reuse = None;
+        items.push(first);
+        for id in 3..2 + MAX_GRID_TILES as u16 {
+            items.push(ItemSpec { id, ty: *b"av01", data: Vec::new(), props: ix.clone(), reuse: Some(1) });
+        }
+        props.truncate(props.len());
+        let cells: Vec<u16> = (2..2 + MAX_GRID_TILES as u16).collect();
+        let f = container(1, &items, &props, &[(*b"dimg", 1, cells)]);
+        malformed(crate::decode(&f, opts()), "item data");
+    }
+
+    #[test]
+    fn a_grid_must_cover_its_output_size() {
+        let d = donor(16, 16);
+        let ok = |rows: usize, cols: usize, size: (u16, u16)| crate::decode(&grid_of(&d, rows, cols, size, &vec![2; rows * cols], None), opts());
+        // exactly covered, then one column or row short
+        assert_eq!(ok(1, 1, (16, 16)).unwrap().width, 16);
+        malformed(ok(1, 1, (17, 16)), "do not cover");
+        malformed(ok(1, 1, (16, 17)), "do not cover");
+        assert_eq!(ok(2, 1, (16, 32)).unwrap().height, 32);
+        malformed(ok(2, 1, (16, 33)), "do not cover");
+        assert_eq!(ok(1, 3, (48, 16)).unwrap().width, 48);
+        malformed(ok(1, 3, (49, 16)), "do not cover");
+        // a tiny file declaring a huge canvas under one tile is refused before any of it is allocated
+        malformed(ok(1, 1, (22000, 22000)), "do not cover");
+    }
+
+    #[test]
+    fn tiles_outside_the_output_are_not_decoded() {
+        let d = donor(16, 16);
+        // the output is one tile; the other three cells name items with no AV1 data in them
+        let mut props = d.props.clone();
+        let ix: Vec<u8> = (1..=props.len() as u8).collect();
+        props.truncate(props.len());
+        let items = vec![
+            item(1, b"grid", &grid_payload(2, 2, 16, 16), &[]),
+            item(2, b"av01", &d.data, &ix),
+            item(3, b"av01", &[0xff; 4], &[]),
+            item(4, b"av01", &[0xff; 4], &[]),
+            item(5, b"av01", &[0xff; 4], &[]),
+        ];
+        let f = container(1, &items, &props, &[(*b"dimg", 1, vec![2, 3, 4, 5])]);
+        let g = crate::decode(&f, opts()).unwrap();
+        assert_eq!((g.width, g.height), (16, 16));
+        // ... but one that is visible must decode
+        let f = container(1, &items, &props, &[(*b"dimg", 1, vec![3, 2, 4, 5])]);
+        assert!(crate::decode(&f, opts()).is_err());
+    }
+
+    #[test]
+    fn grid_tiles_that_differ_are_refused() {
+        let (a, b) = (donor(16, 16), donor(32, 16));
+        let mut props = a.props.clone();
+        props.extend(b.props.clone());
+        let ka = a.props.len() as u8;
+        let ia: Vec<u8> = (1..=ka).collect();
+        let ib: Vec<u8> = (ka + 1..=ka + b.props.len() as u8).collect();
+        let items = vec![item(1, b"grid", &grid_payload(1, 2, 32, 16), &[]), item(2, b"av01", &a.data, &ia), item(3, b"av01", &b.data, &ib)];
+        let f = container(1, &items, &props, &[(*b"dimg", 1, vec![2, 3])]);
+        malformed(crate::decode(&f, opts()), "differ");
+        // a tile that is not an AV1 image
+        let items = vec![item(1, b"grid", &grid_payload(1, 2, 32, 16), &[]), item(2, b"av01", &a.data, &ia), item(3, b"hvc1", &a.data, &ia)];
+        let f = container(1, &items, &props, &[(*b"dimg", 1, vec![2, 3])]);
+        malformed(crate::decode(&f, opts()), "not an AV1");
+        // the tile count must be rows × columns
+        let f = container(1, &items[..2], &props, &[(*b"dimg", 1, vec![2])]);
+        malformed(crate::decode(&f, opts()), "tile count");
+    }
+
+    #[test]
+    fn the_declared_size_must_match_the_picture() {
+        let d = donor(32, 16);
+        let with_ispe = |w: u32, h: u32| {
+            let props: Vec<Vec<u8>> = d.props.iter().map(|p| if p.get(4..8) == Some(b"ispe") { ispe_box(w, h) } else { p.clone() }).collect();
+            let ix: Vec<u8> = (1..=props.len() as u8).collect();
+            container(1, &[item(1, b"av01", &d.data, &ix)], &props, &[])
+        };
+        let f = with_ispe(32, 16);
+        assert_eq!(crate::decode(&f, opts()).unwrap().width, 32);
+        for (w, h) in [(33, 16), (32, 17), (16, 32), (64, 64)] {
+            let f = with_ispe(w, h);
+            // the header reads the declared size; the decode refuses it
+            assert_eq!(header(&f).unwrap().0, w);
+            malformed(crate::decode(&f, opts()), "ispe");
+        }
+        // a grid whose ispe disagrees with its header is refused by both
+        let d = donor(16, 16);
+        let f = grid_of(&d, 1, 1, (16, 16), &[2], Some((16, 15)));
+        malformed(header(&f), "grid's ispe");
+        malformed(crate::decode(&f, opts()), "grid's ispe");
+        // and a tile whose ispe disagrees with its picture
+        let props: Vec<Vec<u8>> = d.props.iter().map(|p| if p.get(4..8) == Some(b"ispe") { ispe_box(8, 8) } else { p.clone() }).collect();
+        let ix: Vec<u8> = (1..=props.len() as u8).collect();
+        let f = container(1, &[item(1, b"grid", &grid_payload(1, 1, 16, 16), &[]), item(2, b"av01", &d.data, &ix)], &props, &[(*b"dimg", 1, vec![2])]);
+        malformed(crate::decode(&f, opts()), "ispe");
+    }
+
+    #[test]
+    fn the_byte_budget_and_pixel_limit_hold_at_their_boundaries() {
+        let d = donor(16, 16);
+        let f = single(&d, &[]);
+        let at = |max_pixels: u64, max_bytes: u64| crate::decode(&f, DecodeOptions { max_pixels, max_bytes, ..opts() });
+        // 256 pixels: strictly more than the limit is refused, the limit itself is not
+        assert!(at(256, u64::MAX).is_ok());
+        assert!(matches!(at(255, u64::MAX), Err(Error::TooLarge(16, 16))));
+        // the planes (6 bytes a pixel at most) and one 16-bit RGB picture (6): 12 a pixel
+        assert!(at(u64::MAX, 256 * 12).is_ok());
+        assert!(matches!(at(u64::MAX, 256 * 12 - 1), Err(Error::TooLarge(16, 16))));
+        // a grid's canvas at 16 bits: 6 bytes a pixel over 32 × 32
+        let g = grid_of(&d, 2, 2, (32, 32), &[2, 3, 4, 5], None);
+        let gat = |max_bytes: u64| crate::decode(&g, DecodeOptions { max_bytes, ..opts() });
+        assert!(gat(32 * 32 * 6).is_ok());
+        assert!(matches!(gat(32 * 32 * 6 - 1), Err(Error::TooLarge(32, 32))));
+        // an HDR picture is held as f32: 12 bytes a pixel for the result, 18 with the planes
+        let rgb: Vec<f32> = (0..16 * 16 * 3).map(|i| (i % 7) as f32 * 0.1).collect();
+        let hdr = encode_avif_hdr(16, 16, &rgb, 90, 10, &EncodeMeta::default(), HdrTransfer::Pq).unwrap();
+        let hat = |max_bytes: u64| crate::decode(&hdr, DecodeOptions { max_bytes, ..opts() });
+        assert!(hat(256 * 18).is_ok());
+        assert!(matches!(hat(256 * 18 - 1), Err(Error::TooLarge(16, 16))));
+    }
+
+    #[test]
+    fn gain_map_codes_follow_the_items_range() {
+        // full range: the whole sample range is 0..255
+        assert_eq!([0u16, 128, 255].map(|v| gain_code(v, 8, true)), [0, 128, 255]);
+        assert_eq!([0u16, 512, 1023].map(|v| gain_code(v, 10, true)), [0, 128, 255]);
+        // limited range: 16..235 (64..940 at 10 bits) is the whole 0..255, outside it clamps
+        assert_eq!([0u16, 16, 126, 235, 255].map(|v| gain_code(v, 8, false)), [0, 0, 128, 255, 255]);
+        assert_eq!([0u16, 64, 502, 940, 1023].map(|v| gain_code(v, 10, false)), [0, 0, 128, 255, 255]);
     }
 
     #[test]
