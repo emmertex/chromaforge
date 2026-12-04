@@ -15,6 +15,19 @@
 
 use lcc_raster::Rgb32f;
 
+/// The long edge (px) the factors are measured at: a photo is box-filtered to fit it, and a JPEG's 8-pixel block grid of
+/// a source longer than this is narrower than a pixel there, so its blockiness cannot be seen (`compression` is `None`
+/// for it: [`blockiness_visible`]). The scanner reads thumbnail-level sources, of at most this edge.
+pub const MEASURE_EDGE: usize = crate::cull::EDGE;
+
+/// Whether the JPEG block grid of a source `width` × `height` px survives the measure size: its long edge is at most
+/// [`MEASURE_EDGE`]. (A thumbnail of a larger photo shows no grid either: the caller that reads one passes the photo's own
+/// size, not the thumbnail's.)
+#[must_use]
+pub fn blockiness_visible(width: usize, height: usize) -> bool {
+    width.max(height) <= MEASURE_EDGE
+}
+
 /// Display-ish luminance (sRGB-encoded, 0..1) at the measure size: assisted culling's own
 /// luminance ([`crate::cull::luma`]), box filtered to fit 512 px — the size it measures at — so a
 /// scan and a cull of one photo measure the same picture.
@@ -72,12 +85,13 @@ pub struct QualityFactors {
 
 impl QualityFactors {
     /// Measure `img` (a decoded source, any size, any number of pixels) with `weights`. `jpeg`:
-    /// the source's encoded form is JPEG (or was derived from one), so blockiness is measured.
-    /// Never panics on a hostile buffer: an empty or one-pixel image measures cleanly.
+    /// the source's encoded form is JPEG (or was derived from one), so blockiness is measured, unless `img` is longer
+    /// than [`MEASURE_EDGE`], where it is scaled down past seeing the block grid: `compression` is then `None` (not
+    /// measured), not a clean 100. Never panics on a hostile buffer: an empty or one-pixel image measures cleanly.
     #[must_use]
     pub fn measure(img: &Rgb32f, weights: QualityWeights, jpeg: bool) -> QualityFactors {
         let (l, w, h) = luma(img);
-        factors_from_luma(&l, w, h, weights, jpeg)
+        factors_from_luma(&l, w, h, weights, jpeg && blockiness_visible(img.width, img.height))
     }
 
     /// The combined score again from other weights (the factors are stored as measured, so a
@@ -252,6 +266,11 @@ fn exposure_luma(l: &[f32]) -> f32 {
 /// transform blocks meet) beyond what the photo's other columns carry, against that ordinary
 /// energy (a photo with strong real edges tolerates a larger step). A re-compressed or heavily
 /// compressed JPEG reads lower than a mild one; a photo without blocks reads near 100.
+///
+/// Not measured past [`MEASURE_EDGE`]: the plane is the 512 px copy, where a larger photo's 8-pixel JPEG grid is narrower
+/// than a pixel, so a source longer than that gets no compression factor at all ([`QualityFactors::measure`]; the scanner,
+/// which reads thumbnails, asks per photo with [`blockiness_visible`]) rather than the clean 100 this measure would give it.
+/// A full-resolution read is not done (docs/gaps.md, gap 39).
 fn compression_luma(l: &[f32], w: usize, h: usize) -> f32 {
     if w < 32 || h < 32 {
         return 100.0;
@@ -392,6 +411,30 @@ mod tests {
         assert!(b < s, "blocky {b} vs smooth {s}");
         let raw = QualityFactors::measure(&smooth, QualityWeights::default(), false);
         assert_eq!(raw.compression, None, "a raw is not measured for JPEG blocks");
+    }
+
+    /// A source longer than the measure size is scaled past seeing its JPEG blocks: its blockiness is not measured
+    /// (`None`), not scored as a clean 100; at the measure size exactly it is. The same blocky picture at 512 and 513 px
+    /// (the long edge, either way round), and the score of the factors that are measured is not pulled up by the missing one.
+    #[test]
+    fn a_jpeg_longer_than_the_measure_size_has_no_compression_factor() {
+        let blocky = |w: usize, h: usize| image(w, h, |x, y| 0.30 + 0.20 * (x as f32 / w as f32) + 0.08 * ((x / 8 + y / 8) % 2) as f32);
+        let weights = QualityWeights::default();
+        let at = QualityFactors::measure(&blocky(MEASURE_EDGE, 64), weights, true);
+        assert!(at.compression.is_some_and(|c| c < 100.0), "at the measure size the blocks are seen: {at:?}");
+        for (w, h) in [(MEASURE_EDGE + 1, 64), (64, MEASURE_EDGE + 1), (MEASURE_EDGE + 1, MEASURE_EDGE + 1)] {
+            let over = QualityFactors::measure(&blocky(w, h), weights, true);
+            assert_eq!(over.compression, None, "{w}x{h}");
+            assert!(over.score.is_some(), "the other factors still score it");
+        }
+        let below = QualityFactors::measure(&blocky(MEASURE_EDGE - 1, 64), weights, true);
+        assert!(below.compression.is_some());
+        assert!(blockiness_visible(MEASURE_EDGE, 1) && !blockiness_visible(MEASURE_EDGE + 1, 1) && !blockiness_visible(1, MEASURE_EDGE + 1));
+        // a missing factor is left out of the mean (as a raw's is), not read as 0 or 100: the score is that of the other three
+        let three = QualityWeights { compression: 0.0, ..weights };
+        let big = blocky(MEASURE_EDGE + 8, 64);
+        assert_eq!(QualityFactors::measure(&big, weights, true).score, QualityFactors::measure(&big, three, true).score);
+        assert_eq!(QualityFactors::measure(&big, weights, true).rescore(weights), QualityFactors::measure(&big, three, true).score);
     }
 
     /// Weights: a factor switched off stays measured but doesn't move the score, and weights that

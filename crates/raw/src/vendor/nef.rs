@@ -661,6 +661,11 @@ fn packed(bytes: &[u8], info: &ImageInfo, rows: usize) -> Result<RawData> {
     let len = usize::try_from(c.len).unwrap_or(usize::MAX);
     let src = bytes.get(start..).ok_or_else(|| RawError::Corrupt("NEF: image data outside the file".into()))?;
     let src = src.get(..len).unwrap_or(src);
+    // ...but a big strip may not be mostly missing: `packed_layout` goes by the strip length the file claims, so a few
+    // hundred kilobytes naming 2^30 samples would otherwise open as a black 32768 x 32768 picture
+    if crate::tiffraw::truncated_beyond_salvage(src.len() as u64, c.len) {
+        return Err(RawError::Corrupt(format!("NEF: {} of the {} bytes of packed image data are in the file", src.len(), c.len)));
+    }
     Ok(RawData::U16(unpack_packed(src, w, rows.min(h), bits, layout)))
 }
 
@@ -2019,6 +2024,38 @@ mod tests {
             file.truncate(200);
             assert!(crate::decode(&file).is_err());
         }
+    }
+
+    /// A table-less 34713 NEF naming 32768 x 32768 12-bit samples (a 1.6 GB strip) with a 600 KB file is refused:
+    /// the strip length is the file's own claim, and the missing rows were left black, so it opened as a 2 GiB picture.
+    #[test]
+    fn packed_strip_claiming_gigabytes_from_a_small_file_is_refused() {
+        let (w, h) = (32768u32, 32768u32);
+        // 600 KB is enough for `check_image`'s 2048-samples-per-byte bound to pass 2^30 samples
+        let mut bytes = nef(34713, 12, vec![vec![0x55; 600_000]], w, h, h);
+        // the strip's byte count names the whole picture (12 bits a sample) though the file holds 600 KB of it
+        let tiff = Tiff::parse(&bytes).unwrap();
+        let raw = raw_ifd(&tiff).unwrap();
+        let entry = raw.get(t::STRIP_BYTE_COUNTS).unwrap().offset as usize;
+        let claimed = w as u64 * h as u64 * 12 / 8;
+        bytes[entry..entry + 4].copy_from_slice(&(claimed as u32).to_be_bytes());
+        for mode in [Mode::Header, Mode::Full] {
+            let e = decode(&bytes, mode);
+            assert!(e.is_err(), "{mode:?}: {:?}", e.map(|i| (i.width, i.height)));
+        }
+    }
+
+    /// The rule's boundary: up to 256 MiB of claimed data is salvaged however little is present, above it a quarter
+    /// must be.
+    #[test]
+    fn salvage_threshold_is_exact() {
+        use crate::tiffraw::{SALVAGE_FREE_BYTES as FREE, truncated_beyond_salvage as beyond};
+        assert!(!beyond(0, FREE), "256 MiB claimed, nothing present: still salvaged");
+        assert!(beyond(0, FREE + 1), "one byte over");
+        let need = FREE + 4;
+        assert!(!beyond(need / 4, need), "exactly a quarter");
+        assert!(beyond(need / 4 - 1, need), "one byte short of a quarter");
+        assert!(!beyond(u64::MAX, u64::MAX));
     }
 
     #[test]

@@ -49,6 +49,25 @@ pub(crate) struct TileEntry {
 
 /// Most tiles a strip may hold (real files have 1 or 4).
 const MAX_TILES: usize = 16;
+/// Most samples an ARW6 image may have (the biggest Sony sensors are about 100 MP): the shared `MAX_SAMPLES` of 2^30
+/// would let a 1 MB file ask for about 10 GB (retained lines, i32 band planes, three reconstructed planes and the
+/// output) because an all-zero residual line costs a few bits per thousand samples. The cap in force is the lower of
+/// this and `MAX_SAMPLES` (2^27 on a 32-bit target).
+const MAX_ARW6_SAMPLES: usize = 200_000_000;
+/// Most samples a tile may claim per byte of its data, and the samples it may claim whatever its size. A hostile-input
+/// bound, not a measured one: a real stream spends over a bit a sample (8 samples a byte at most), so this is 30 times
+/// looser than that. A perfectly flat or clipped picture (every residual line zero) costs far less and can exceed it;
+/// no camera writes one, and refusing it is the price of not sizing a decode from a header alone.
+const MAX_SAMPLES_PER_TILE_BYTE: usize = 256;
+const FREE_TILE_SAMPLES: usize = 1 << 20;
+
+/// Refuses a tile of `samples` whose `data_len` bytes cannot be the picture it claims (see
+/// [`MAX_SAMPLES_PER_TILE_BYTE`]).
+fn check_plausible(samples: usize, data_len: usize) -> Result<()> {
+    crate::check_samples_fit_bytes(samples as u64, data_len as u64, MAX_SAMPLES_PER_TILE_BYTE as u64, FREE_TILE_SAMPLES as u64, || {
+        corrupt("tile data is too short for its size")
+    })
+}
 
 /// Parse the tile table at the start of the strip (file structure, *Container*): `u32` count, `u32` 0, then
 /// 24-byte entries `u64` offset (relative to the strip), `u32` x, y, width, height, all little-endian.
@@ -514,6 +533,13 @@ pub(crate) fn decode_tile(tile: &[u8], tw: usize, th: usize) -> Result<Vec<u16>>
 pub(crate) fn decode(strip: &[u8], width: usize, height: usize, mode: crate::Mode) -> Result<Vec<u16>> {
     let tiles = parse_tile_table(strip, width, height)?;
     let bytes = |i: usize| tile_bytes(strip, &tiles, i).ok_or_else(|| corrupt("tile outside strip"));
+    // before anything is sized from the tile table: the claimed sizes must be plausible for the data present
+    if width.saturating_mul(height) > crate::MAX_SAMPLES.min(MAX_ARW6_SAMPLES) {
+        return Err(RawError::Limit("ARW6 image too large"));
+    }
+    for (i, t) in tiles.iter().enumerate() {
+        check_plausible(t.width.saturating_mul(t.height), bytes(i)?.len())?;
+    }
     if mode == crate::Mode::Header {
         for (i, t) in tiles.iter().enumerate() {
             let tile = bytes(i)?;
@@ -554,6 +580,69 @@ mod tests {
     use lcc_tiff::Tiff;
     use lcc_tiff::image::chunk_bytes;
     use lcc_tiff::tags as t;
+
+    /// A strip holding only a one-tile table (so `width x height` is one tile) and `data` bytes after it.
+    fn table_only_strip(width: u32, height: u32, data: usize) -> Vec<u8> {
+        let mut s = Vec::new();
+        s.extend(1u32.to_le_bytes());
+        s.extend(0u32.to_le_bytes());
+        s.extend(32u64.to_le_bytes());
+        for v in [0, 0, width, height] {
+            s.extend(v.to_le_bytes());
+        }
+        s.extend(vec![0u8; data]);
+        s
+    }
+
+    /// A strip of a few dozen bytes whose table names 8192 x 131070 samples (about 2^30) is refused before the
+    /// tile is decoded: it used to be taken for a picture and force about 10 GB of planes.
+    #[test]
+    fn a_tile_table_naming_far_more_samples_than_the_data_holds_is_refused() {
+        let strip = table_only_strip(8192, 131_070, 64);
+        for mode in [crate::Mode::Header, crate::Mode::Full] {
+            let e = decode(&strip, 8192, 131_070, mode).unwrap_err();
+            assert!(matches!(&e, RawError::Limit(_)), "{mode:?}: {e:?}");
+        }
+        // under the sample cap but with no data to hold them
+        let strip = table_only_strip(16384, 8192, 64);
+        for mode in [crate::Mode::Header, crate::Mode::Full] {
+            let e = decode(&strip, 16384, 8192, mode).unwrap_err();
+            assert!(matches!(&e, RawError::Corrupt(m) if m.contains("too short for its size")), "{mode:?}: {e:?}");
+        }
+    }
+
+    /// The image cap, at the cap and either side of it, with data enough for the plausibility rule so that only the cap
+    /// decides: the cap in force (the lower of `MAX_ARW6_SAMPLES` and `MAX_SAMPLES`) is allowed, 32 more
+    /// samples is a `Limit`. (A tile of that size is refused later, in `Header` mode, as the garbage it is.)
+    #[test]
+    fn the_arw6_sample_cap_is_exact() {
+        let cap = crate::MAX_SAMPLES.min(MAX_ARW6_SAMPLES);
+        assert_eq!(cap % 32, 0, "a 16-sample-wide tile of an even height");
+        // bytes the plausibility rule needs for `cap` samples, plus one: it must not be what refuses these
+        let data = (cap - FREE_TILE_SAMPLES) / MAX_SAMPLES_PER_TILE_BYTE + 1;
+        // which check refuses the sample over the cap depends on which cap is in force: ARW6's own, the image check after
+        // the tile table (64-bit: 200 M < 2^30), or, where `MAX_SAMPLES` is the lower cap (32-bit: 2^27), the tile table's
+        // own bound on one tile, which it meets first
+        let refusal = if MAX_ARW6_SAMPLES < crate::MAX_SAMPLES { "ARW6 image too large" } else { "ARW6 tile too large" };
+        for (samples, over) in [(cap - 32, false), (cap, false), (cap + 32, true)] {
+            let (w, h) = (16usize, samples / 16);
+            let strip = table_only_strip(w as u32, h as u32, data);
+            let e = decode(&strip, w, h, crate::Mode::Header).unwrap_err();
+            assert_eq!(matches!(&e, RawError::Limit(m) if *m == refusal), over, "{samples} samples: {e:?}");
+            assert!(!matches!(&e, RawError::Corrupt(m) if m.contains("too short for its size")), "{samples} samples: {e:?}");
+        }
+    }
+
+    /// The boundary of the rule: 256 samples a byte plus 2^20 are allowed, one more is not.
+    #[test]
+    fn the_plausibility_allowance_is_exact() {
+        // literals: 256 samples a byte on top of 1,048,576 for any tile
+        for (data, allowed) in [(0usize, 1_048_576usize), (1, 1_048_832), (100, 1_074_176), (4096, 2_097_152)] {
+            assert!(check_plausible(allowed, data).is_ok(), "{data} bytes allow {allowed}");
+            assert!(check_plausible(allowed + 1, data).is_err(), "{data} bytes, one over {allowed}");
+        }
+        assert!(check_plausible(usize::MAX, 1).is_err());
+    }
 
     fn planes(w2: usize, h2: usize, seed: u64) -> (Plane, Plane, Plane, Plane) {
         let mut x = seed.max(1);

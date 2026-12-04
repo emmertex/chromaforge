@@ -287,6 +287,13 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     let before = d.masks.clone();
     let mut active = s.active_mask;
     f(&mut d.masks, &mut active)?;
+    // what this edit made or changed is held to the ranges the renderer uses (a `lo: 1e300` from MCP, the control channel or
+    // a plug-in would otherwise reach per-pixel arithmetic as infinity); masks it left alone are as they were
+    for m in d.masks.iter_mut().filter(|m| before.iter().find(|b| b.id == m.id) != Some(&**m)) {
+        for c in &mut m.components {
+            c.shape.keep_in_range();
+        }
+    }
     // automatic names follow what the masks select (until the photographer names one)
     s.refresh_mask_names(id, &before, &mut d.masks);
     s.set_develop(id, d, label)?;
@@ -1971,49 +1978,8 @@ pub(super) fn pick_source(s: &mut Session, id: crate::PhotoId, d: &lcc_develop::
     lcc_pipeline::spots::pick_source(aux.as_deref().unwrap_or(&src), &info, d, spot, avoid)
 }
 
-pub(crate) fn clamp_local(mut a: LocalAdjustments) -> LocalAdjustments {
-    let c = |v: &mut f64, lo: f64, hi: f64| *v = if v.is_finite() { v.clamp(lo, hi) } else { 0.0 };
-    c(&mut a.exposure, -4.0, 4.0);
-    for v in [
-        &mut a.temp,
-        &mut a.tint,
-        &mut a.contrast,
-        &mut a.highlights,
-        &mut a.shadows,
-        &mut a.whites,
-        &mut a.blacks,
-        &mut a.texture,
-        &mut a.clarity,
-        &mut a.dehaze,
-        &mut a.saturation,
-        &mut a.sharpness,
-        &mut a.noise,
-        &mut a.moire,
-        &mut a.defringe,
-    ] {
-        c(v, -100.0, 100.0);
-    }
-    c(&mut a.lens_blur, 0.0, 100.0);
-    c(&mut a.lens_blur_boost, 0.0, 100.0);
-    c(&mut a.hue, -lcc_develop::LOCAL_HUE_MAX, lcc_develop::LOCAL_HUE_MAX);
-    c(&mut a.color_hue, 0.0, 360.0);
-    c(&mut a.color_sat, 0.0, 100.0);
-    for v in [&mut a.grade_shadows_hue, &mut a.grade_midtones_hue, &mut a.grade_highlights_hue, &mut a.grade_global_hue] {
-        c(v, 0.0, 360.0);
-    }
-    for v in [&mut a.grade_shadows_sat, &mut a.grade_midtones_sat, &mut a.grade_highlights_sat, &mut a.grade_global_sat] {
-        c(v, 0.0, 100.0);
-    }
-    for v in [&mut a.grade_shadows_lum, &mut a.grade_midtones_lum, &mut a.grade_highlights_lum, &mut a.grade_global_lum] {
-        c(v, -100.0, 100.0);
-    }
-    c(&mut a.recolor, 0.0, 100.0);
-    c(&mut a.recolor_range, -100.0, 100.0);
-    for v in [&mut a.recolor_r, &mut a.recolor_g, &mut a.recolor_b, &mut a.recolor_from_r, &mut a.recolor_from_g, &mut a.recolor_from_b] {
-        c(v, 0.0, 1.0);
-    }
-    c(&mut a.amount, 0.0, 200.0);
-    a
+pub(crate) fn clamp_local(a: LocalAdjustments) -> LocalAdjustments {
+    a.clamped()
 }
 
 /// `"#7a3fb0"` (or `null`) from a command parameter: `Ok(None)` when absent or null.

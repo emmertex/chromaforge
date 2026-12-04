@@ -21,6 +21,41 @@
 //!   difference lengths updated like 32770's.
 use crate::{RawError, Result};
 
+/// How a coding lays the picture out in the buffer it decodes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Rows {
+    /// Rows of the stored width (32772's [`decode_v1`]).
+    Stored,
+    /// Rows padded to whole [`ROW_BLOCK`]-sample blocks, cut back to the stored width afterwards (32770's [`decode_v0`]
+    /// and 32773's [`decode_v2`]).
+    Blocks,
+}
+
+/// The samples of a block of the row-block codings (the width a row is padded to a multiple of).
+const ROW_BLOCK: usize = 16;
+
+/// The one rule of what a decode allocates for a `width` x `height` picture: its row stride and total samples, or a
+/// `Limit` error past [`crate::MAX_SAMPLES`] (or on overflow). Every decoder here sizes its buffer through it, and the
+/// container reader's plausibility bound (`srw::Coding::allocated_samples`) asks the same function, so what is bounded
+/// is what is allocated.
+pub(crate) fn buffer_shape(rows: Rows, width: usize, height: usize) -> Result<(usize, usize)> {
+    let stride = match rows {
+        Rows::Stored => width,
+        Rows::Blocks => width.checked_next_multiple_of(ROW_BLOCK).ok_or(RawError::Limit("image too large"))?,
+    };
+    let len = crate::checked_samples(&[stride, height])?;
+    #[cfg(test)]
+    ALLOCATED_FOR_TEST.with(|a| a.set(Some(len)));
+    Ok((stride, len))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The samples of the last buffer [`buffer_shape`] sized on this thread (what a decoder allocated), for the test that
+    /// holds the container reader's bound to the decoders.
+    pub(super) static ALLOCATED_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// MSB-first bits from little-endian 32-bit words, loaded only when needed (so a row's end position is a word
 /// boundary after its last used bit).
 struct Words<'a> {
@@ -76,8 +111,8 @@ pub(crate) fn decode_v0(bytes: &[u8], strip: usize, table: usize, width: usize, 
         return Err(RawError::Corrupt(format!("Samsung compressed raw {width}x{h}")));
     }
     // rows are whole 16-sample blocks: decode into rows padded to that, keep the stored width
-    let w = width.checked_next_multiple_of(16).ok_or(RawError::Limit("image too large"))?;
-    let mut d = vec![0u16; crate::checked_samples(&[w, h])?];
+    let (w, len) = buffer_shape(Rows::Blocks, width, h)?;
+    let mut d = vec![0u16; len];
     for row in 0..h {
         let off = table
             .checked_add(row.saturating_mul(4))
@@ -124,7 +159,22 @@ pub(crate) fn decode_v0(bytes: &[u8], strip: usize, table: usize, width: usize, 
             d.swap(row * w + col + 1, (row + 1) * w + col);
         }
     }
-    Ok(d.chunks_exact(w).flat_map(|r| &r[..width]).copied().collect())
+    Ok(trim_rows(d, w, width))
+}
+
+/// `d`, rows of `w` samples, with each row cut to its first `width` (the padding the block codings decode past the
+/// stored width), done in place: no second picture-sized buffer beside the first, and nothing indexed by `width`.
+fn trim_rows(mut d: Vec<u16>, w: usize, width: usize) -> Vec<u16> {
+    if w == 0 || w == width {
+        return d;
+    }
+    let mut i = 0usize;
+    d.retain(|_| {
+        let keep = i % w < width;
+        i += 1;
+        keep
+    });
+    d
 }
 
 /// The 32772 code table: (code length, difference length) in code order.
@@ -144,7 +194,7 @@ pub(crate) fn decode_v1(src: &[u8], w: usize, h: usize, bits_per_sample: u32) ->
             n += 1;
         }
     }
-    let mut d = vec![0u16; crate::checked_samples(&[w, h])?];
+    let mut d = vec![0u16; buffer_shape(Rows::Stored, w, h)?.1];
     let (mut pos, mut buf, mut have) = (0usize, 0u64, 0u32);
     let mut vpred = [[0i32; 2]; 2];
     let limit = 1i64 << bits_per_sample.clamp(8, 16);
@@ -186,7 +236,7 @@ pub(crate) fn decode_v1(src: &[u8], w: usize, h: usize, bits_per_sample: u32) ->
 }
 
 /// Compression 32773: the strip at `src`. Returns the samples and the header's bit depth.
-pub(crate) fn decode_v2(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, u32)> {
+pub(crate) fn decode_v2(src: &[u8], width: usize, h: usize) -> Result<(Vec<u16>, u32)> {
     let header = src.get(..16).ok_or_else(|| RawError::Corrupt("SRW compressed header truncated".into()))?;
     let depth = u32::from(header[1] & 15) + 1;
     let opt = u32::from(header[9] & 15);
@@ -195,7 +245,10 @@ pub(crate) fn decode_v2(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, u32
         return Err(RawError::Unsupported(format!("Samsung compressed raw with {depth}-bit samples")));
     }
     let max = (1i32 << depth) - 1;
-    let mut d = vec![0u16; crate::checked_samples(&[w, h])?];
+    // rows are whole 16-sample blocks, as in `decode_v0`: decode into rows padded to that, keep the stored width (the
+    // last `width % 16` columns of every row used to be left zero, and a row under 16 wide decoded nothing)
+    let (w, len) = buffer_shape(Rows::Blocks, width, h)?;
+    let mut d = vec![0u16; len];
     let mut pos = 16usize;
     for row in 0..h {
         pos = pos.next_multiple_of(16);
@@ -252,13 +305,14 @@ pub(crate) fn decode_v2(src: &[u8], w: usize, h: usize) -> Result<(Vec<u16>, u32
                 };
                 let n = len[c >> 2];
                 let diff = signed(bits.bits(n)?, n);
-                let v = pred + diff * (mag * 2 + 1) + mag;
-                d[row * w + col] = v.clamp(0, max) as u16;
+                // in i64: `diff * (mag * 2 + 1)` passes 2^31 for a row of 2^21 columns whose `mag` has drifted up
+                let v = i64::from(pred) + i64::from(diff) * (i64::from(mag) * 2 + 1) + i64::from(mag);
+                d[row * w + col] = v.clamp(0, i64::from(max)) as u16;
             }
         }
         pos = bits.pos;
     }
-    Ok((d, depth))
+    Ok((trim_rows(d, w, width), depth))
 }
 
 /// The four Bayer layouts (colour of each 2x2 site, row-major from the stored array's first sample).
@@ -510,6 +564,77 @@ mod tests {
             out.extend(b.finish());
         }
         out
+    }
+
+    /// A row 2^21 columns wide whose `mag` has drifted up (it starts at 4095 and grows by 2 every 64 columns) and whose
+    /// every difference is +16383: `diff * (mag * 2 + 1)` passes 2^31 from about column 1.97 M, where an `i32` product
+    /// wraps (or panics, with overflow checks) and the sample comes out 0 instead of the clamped maximum.
+    #[test]
+    fn a_wide_row_with_a_drifted_quantizer_clamps_instead_of_overflowing() {
+        let (w, h) = (1usize << 21, 1usize);
+        let mut out = vec![0u8; 16];
+        out[1] = 13; // 14-bit samples: maximum 16383
+        out[9] = 3; // explicit lengths, a pmode bit, and the quantizer left to the stream (bit 2 clear)
+        out[12..14].copy_from_slice(&100u16.to_le_bytes());
+        let mut b = Writer::default();
+        for tab in (0..w.saturating_sub(15)).step_by(16) {
+            if tab % 64 == 0 {
+                if tab == 0 {
+                    b.put(3, 2); // mag = the next 12 bits
+                    b.put(4095, 12);
+                } else {
+                    b.put(2, 2); // mag + 2
+                }
+            }
+            b.put(0, 1); // pmode 7: predicts from the sample 16 columns back
+            for _ in 0..4 {
+                b.put(3, 2); // each length is given in 4 bits
+            }
+            for _ in 0..4 {
+                b.put(15, 4);
+            }
+            for _ in 0..16 {
+                b.put(0x3fff, 15); // +16383
+            }
+        }
+        out.extend(b.finish());
+        let (d, depth) = decode_v2(&out, w, h).unwrap();
+        assert_eq!((d.len(), depth), (w, 14));
+        let wrong = d.iter().position(|&v| v != 16383);
+        assert_eq!(wrong, None, "every sample is clamped to the maximum; the first that is not is column {wrong:?}");
+    }
+
+    /// A width that is not a multiple of 16 is coded in whole blocks: the last `width % 16` columns of each row decode (they
+    /// stayed zero, and shifted every row after the first), and a row under 16 wide decodes (it came back all zero).
+    /// The padding cut off each row: the first `width` samples of every row of `w`, whatever the two are (the row at its
+    /// full width, one short, one sample, none, and a width over the row, which keeps all of it).
+    #[test]
+    fn trimming_rows_keeps_the_first_width_samples_of_each() {
+        let d: Vec<u16> = (0..12).collect(); // 3 rows of 4
+        assert_eq!(trim_rows(d.clone(), 4, 4), d, "nothing to trim");
+        assert_eq!(trim_rows(d.clone(), 4, 3), [0, 1, 2, 4, 5, 6, 8, 9, 10]);
+        assert_eq!(trim_rows(d.clone(), 4, 1), [0, 4, 8]);
+        assert!(trim_rows(d.clone(), 4, 0).is_empty());
+        assert_eq!(trim_rows(d.clone(), 4, 5), d, "a width past the row keeps the row");
+        assert!(trim_rows(Vec::new(), 0, 3).is_empty() && trim_rows(Vec::new(), 16, 3).is_empty());
+    }
+
+    #[test]
+    fn a_width_that_is_not_a_whole_number_of_blocks_decodes_every_column() {
+        for width in [10usize, 15, 16, 17, 50, 63] {
+            let (h, padded) = (5, width.next_multiple_of(16));
+            let img = image(width, h);
+            let mut wide = vec![0u16; padded * h];
+            for r in 0..h {
+                wide[r * padded..r * padded + width].copy_from_slice(&img[r * width..(r + 1) * width]);
+            }
+            let (d, depth) = decode_v2(&encode_v2(&wide, padded, h), width, h).unwrap();
+            assert_eq!(depth, 14);
+            assert_eq!(d.len(), width * h, "{width} wide");
+            assert_eq!(d, img, "{width} wide");
+            // the picture is not all zero (so a decode that stopped at the last whole block is told from a flat one)
+            assert!(d.iter().any(|&v| v != 0));
+        }
     }
 
     #[test]

@@ -48,10 +48,11 @@ fn wants(m: &Mask) -> bool {
     m.adjust.whites != 0.0 || m.adjust.blacks != 0.0
 }
 
-/// One range per visible mask (the order [`masks::evaluate`] uses), or nothing when no visible mask has Whites or
-/// Blacks. A mask without them, or with too little under it to measure, keeps [`DEFAULT_MASK_TONE`].
-pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>) -> Vec<[f32; 4]> {
-    let visible: Vec<&Mask> = s.masks.iter().filter(|m| m.visible && !m.components.is_empty()).collect();
+/// One range per kept mask (the first `cap` visible masks with components, [`masks::kept_within`]: the order
+/// [`masks::evaluate_capped`] uses), or nothing when no kept mask has Whites or Blacks. A mask without them, or with
+/// too little under it to measure, keeps [`DEFAULT_MASK_TONE`].
+pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, mattes: Option<&Mattes>, cap: usize) -> Vec<[f32; 4]> {
+    let visible: Vec<&Mask> = masks::kept_within(&s.masks, cap).collect();
     if !visible.iter().any(|m| wants(m)) {
         return Vec::new();
     }

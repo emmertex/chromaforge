@@ -9,6 +9,7 @@ use serde_json::json;
 use super::edit::apply_slider_out;
 use crate::LccApp;
 use crate::icons::{Icon, paint};
+use crate::state::BrushPreset;
 use crate::theme::Tokens;
 use crate::widgets::{divider, flyout_row, icon_button, one_line, register, slider, text_button};
 
@@ -1042,6 +1043,23 @@ fn component_controls(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId, mask:
     }
 }
 
+/// The Refine Edges slider of a mask (its Feather slider is the same range): `lcc_develop`'s range check holds
+/// `Mask::refine` and `Mask::feather` to it (`the_brush_and_refine_sliders_are_the_ranges_settings_keep`).
+fn refine_spec() -> ControlSpec {
+    ControlSpec {
+        id: "refine",
+        label: "Refine Edges",
+        section: Section::Light,
+        min: 0.0,
+        max: 100.0,
+        default: 0.0,
+        step: 1.0,
+        decimals: 0,
+        track: Track::Plain,
+        shade: lcc_develop::Shade::Plain,
+    }
+}
+
 /// The selected mask's Add / Subtract / Intersect / Invert bar, then Refine Edges and Feather.
 fn combine_and_refine(app: &mut LccApp, ui: &mut egui::Ui, cur_m: &lcc_develop::Mask) {
     ui.add_space(6.0);
@@ -1062,18 +1080,7 @@ fn combine_and_refine(app: &mut LccApp, ui: &mut egui::Ui, cur_m: &lcc_develop::
         }
     });
     ui.add_space(6.0);
-    let refine = ControlSpec {
-        id: "refine",
-        label: "Refine Edges",
-        section: Section::Light,
-        min: 0.0,
-        max: 100.0,
-        default: 0.0,
-        step: 1.0,
-        decimals: 0,
-        track: Track::Plain,
-        shade: lcc_develop::Shade::Plain,
-    };
+    let refine = refine_spec();
     let out = slider(ui, &refine, cur_m.refine, true, None);
     apply_slider_out(app, &refine, out, |app, v| app.run("mask.refine", json!({"value": v})));
     let feather = ControlSpec { id: "maskFeather", label: "Feather", ..refine };
@@ -2442,38 +2449,49 @@ fn brush_settings(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     });
     let set = app.ui.brush_set(erasing);
-    for (id, label, min, max, get) in [
-        ("ui.brushSize", "Size", 1.0, 100.0, set.size as f64),
-        ("ui.brushFeather", "Feather", 0.0, 100.0, set.feather as f64),
-        ("ui.brushFlow", "Flow", 1.0, 100.0, set.flow as f64),
-        ("ui.brushDensity", "Density", 0.0, 100.0, set.density as f64),
-    ] {
+    for row in BRUSH_SLIDERS {
         let s = ControlSpec {
-            id,
-            label,
+            id: row.id,
+            label: row.label,
             section: Section::Light,
-            min,
-            max,
-            default: min,
+            min: row.min,
+            max: row.max,
+            default: row.min,
             step: 1.0,
             decimals: 0,
             track: Track::Plain,
             shade: lcc_develop::Shade::Plain,
         };
-        let out = slider(ui, &s, get, true, None);
+        let out = slider(ui, &s, (row.get)(&set), true, None);
         if let Some(v) = out.value {
             let mut s = app.ui.brush_set(erasing);
-            let v = v as f32;
-            match id {
-                "ui.brushSize" => s.size = v,
-                "ui.brushFeather" => s.feather = v,
-                "ui.brushDensity" => s.density = v,
-                _ => s.flow = v,
-            }
+            (row.set)(&mut s, v as f32);
             app.ui.set_brush_set(erasing, s);
         }
     }
 }
+
+/// One of the brush's sliders: its id, label and range, and how it reads and writes the brush settings it shows (no row's
+/// place in the table is a contract).
+struct BrushSlider {
+    id: &'static str,
+    label: &'static str,
+    min: f64,
+    max: f64,
+    get: fn(&BrushPreset) -> f64,
+    set: fn(&mut BrushPreset, f32),
+}
+
+/// The brush's sliders. Size is Lightroom's 1..100; the others are percentages. What a saved stroke is held to
+/// (`BrushStroke::keep_in_range`: Feather, Flow and Density 0..100) is checked against these by
+/// `the_brush_and_refine_sliders_are_the_ranges_settings_keep`: Flow's slider starts at 1 (a brush that paints nothing is
+/// not offered), while a stroke may hold 0 (a Lightroom import, a script), which paints nothing, so settings keep it.
+const BRUSH_SLIDERS: [BrushSlider; 4] = [
+    BrushSlider { id: "ui.brushSize", label: "Size", min: 1.0, max: 100.0, get: |b| f64::from(b.size), set: |b, v| b.size = v },
+    BrushSlider { id: "ui.brushFeather", label: "Feather", min: 0.0, max: 100.0, get: |b| f64::from(b.feather), set: |b, v| b.feather = v },
+    BrushSlider { id: "ui.brushFlow", label: "Flow", min: 1.0, max: 100.0, get: |b| f64::from(b.flow), set: |b, v| b.flow = v },
+    BrushSlider { id: "ui.brushDensity", label: "Density", min: 0.0, max: 100.0, get: |b| f64::from(b.density), set: |b, v| b.density = v },
+];
 
 /// A masks-panel icon button named `label` (translated; also its hover text), addressable as
 /// `button:{id}` like the text button it replaced, and `icon:{id}`.
@@ -2763,6 +2781,115 @@ mod tests {
         for s in LOCAL.iter().filter(|s| s.id != "hue") {
             let n = local_spec(s, false);
             assert_eq!((n.min, n.max), (s.min, s.max), "{}", s.id);
+        }
+    }
+
+    /// The Mask panel's slider ranges and what `LocalAdjustments::clamped` keeps are one range: a value the slider can
+    /// reach at either end is kept as it is, and one just past it is held to it (a slider that offered more than is
+    /// kept would be a control that quietly stops short; one that offered less would be a limit nobody reaches).
+    #[test]
+    fn the_mask_sliders_ranges_are_the_ranges_clamped_keeps() {
+        use crate::panels::{lens_blur::MASK_LENS_BLUR, mask_recolor::amount_range_specs};
+        let mut specs: Vec<(ControlSpec, &str)> = LOCAL.iter().map(|s| (*s, s.id)).collect();
+        specs.extend(TINT.iter().map(|s| (*s, s.id)));
+        for zone in GRADE_ZONES {
+            specs.extend(grade_specs(zone.0).into_iter().map(|s| (s, s.id)));
+        }
+        specs.extend(MASK_LENS_BLUR.iter().map(|s| (*s, s.id)));
+        specs.extend(amount_range_specs());
+        assert!(specs.len() >= 17 + 2 + 12 + 2 + 2, "every panel is covered: {}", specs.len());
+        let kept = |field: &str, v: f64| {
+            let mut j = serde_json::to_value(LocalAdjustments::default()).unwrap();
+            j[field] = serde_json::json!(v);
+            let a: LocalAdjustments = serde_json::from_value(j).unwrap();
+            serde_json::to_value(a.clamped()).unwrap()[field].as_f64().unwrap_or(0.0)
+        };
+        for (s, field) in specs {
+            assert_eq!(kept(field, s.min), s.min, "{field}: the slider's minimum is kept");
+            assert_eq!(kept(field, s.max), s.max, "{field}: the slider's maximum is kept");
+            // (a zero minimum is held to itself and not written to the JSON, so it reads back as 0 either way)
+            assert_eq!(kept(field, s.min - 1.0), s.min, "{field}: just below the minimum is held to it");
+            assert_eq!(kept(field, s.max + 1.0), s.max, "{field}: just above the maximum is held to it");
+        }
+    }
+
+    /// Each brush slider reads and writes its own field of the brush settings, whatever its place in the table: a value
+    /// written through one row is read back by that row and by no other, and changes no other field.
+    #[test]
+    fn each_brush_slider_reads_and_writes_its_own_field() {
+        let base = BrushPreset { size: 11.0, feather: 22.0, flow: 33.0, density: 44.0 };
+        let expected = [("ui.brushSize", 11.0), ("ui.brushFeather", 22.0), ("ui.brushFlow", 33.0), ("ui.brushDensity", 44.0)];
+        assert_eq!(BRUSH_SLIDERS.len(), expected.len());
+        for row in &BRUSH_SLIDERS {
+            let want = expected.iter().find(|e| e.0 == row.id).unwrap_or_else(|| panic!("{}", row.id)).1;
+            assert_eq!((row.get)(&base), want, "{}: reads its own field", row.id);
+            let mut written = base;
+            (row.set)(&mut written, 77.0);
+            assert_eq!((row.get)(&written), 77.0, "{}: reads back what it wrote", row.id);
+            for other in BRUSH_SLIDERS.iter().filter(|o| o.id != row.id) {
+                assert_eq!((other.get)(&written), (other.get)(&base), "{} changed {}", row.id, other.id);
+            }
+        }
+    }
+
+    /// The brush sliders and the Refine Edges / Feather sliders are inside what a settings document is held to when it
+    /// arrives as JSON, and reach its ends: a value the slider can reach is kept as it is, one past the slider's top is held to it
+    /// (a slider widened without the range check would be a control that quietly stops short on the next load). The brush's
+    /// Size is stored as the core's fraction of the photo's long edge: at Fit, Size 1..100 is `size_to_core`, far inside 0..2.
+    #[test]
+    fn the_brush_and_refine_sliders_are_the_ranges_settings_keep() {
+        use lcc_develop::{BrushStroke, DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape, brush_model::size_to_core};
+        let kept_stroke = |f: &dyn Fn(&mut BrushStroke)| {
+            let mut stroke = BrushStroke::default();
+            f(&mut stroke);
+            let mask = Mask {
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
+                ..Default::default()
+            };
+            let kept = DevelopSettings::default().merged(&DevelopSettings { masks: vec![mask], ..Default::default() }.to_json()).unwrap();
+            match &kept.masks[0].components[0].shape {
+                MaskShape::Brush { strokes } => strokes[0].clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        // (what a stroke is held to: 0..100 for each; a slider may cover less of it, never more)
+        let held_range = (0.0, 100.0);
+        let fields: [(&str, fn(&mut BrushStroke) -> &mut f64); 3] =
+            [("ui.brushFeather", |s| &mut s.feather), ("ui.brushFlow", |s| &mut s.flow), ("ui.brushDensity", |s| &mut s.density)];
+        for (id, field) in fields {
+            let row = BRUSH_SLIDERS.iter().find(|s| s.id == id).unwrap();
+            let (min, max) = (row.min, row.max);
+            let held = |v: f64| *field(&mut kept_stroke(&|s| *field(s) = v));
+            assert!(min >= held_range.0 && max <= held_range.1, "{id}: the slider {min}..{max} is inside what settings keep");
+            assert_eq!(held(min), min, "{id}: the slider's minimum is kept");
+            assert_eq!(held(max), max, "{id}: the slider's maximum is kept");
+            assert_eq!(held(max + 1.0), max, "{id}: past the slider's maximum is held to it");
+            // below the minimum: held to the ends of what settings keep (a slider whose own minimum is above it, Flow's 1,
+            // leaves 0 to a stroke that holds it)
+            assert_eq!(held(min - 1.0), (min - 1.0).max(held_range.0), "{id}: just below the slider's minimum");
+            assert_eq!(held(held_range.0), held_range.0, "{id}: the lowest value settings keep");
+            assert_eq!(held(held_range.0 - 1.0), held_range.0, "{id}: below it is held to it");
+        }
+        // Size: the stored fraction for the smallest and the largest Size is kept as it is
+        let size = BRUSH_SLIDERS.iter().find(|s| s.id == "ui.brushSize").unwrap();
+        let (size_min, size_max) = (size.min, size.max);
+        for size in [size_min, size_max] {
+            let fraction = size_to_core(size);
+            assert!(fraction > 0.0 && fraction < 2.0, "Size {size} is {fraction} of the long edge");
+            assert_eq!(kept_stroke(&|s| s.size = fraction).size, fraction, "Size {size}");
+        }
+        // Refine Edges and Feather of the mask
+        let spec = refine_spec();
+        for (value, want) in [(spec.min, spec.min), (spec.max, spec.max), (spec.max + 1.0, spec.max), (spec.min - 1.0, spec.min)] {
+            let mask = Mask { refine: value, feather: value, ..Default::default() };
+            let kept = DevelopSettings::default().merged(&DevelopSettings { masks: vec![mask], ..Default::default() }.to_json()).unwrap();
+            assert_eq!((kept.masks[0].refine, kept.masks[0].feather), (want, want), "{value}");
         }
     }
 
