@@ -54,6 +54,8 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/surface-icons/", &["lcc-surface"]),
     ("brand.toml", &["lcc-brand"]),
     ("docs/whats-new.md", &["lcc-ui-egui"]),
+    // `tests_gpu_text.rs` checks the LR-BEHAV-GPU row against the code
+    ("docs/parity-checklist.md", &["lcc-engine"]),
     ("docs/midi/smc-mixer.toml", &["lcc-engine", "lcc-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lcc-raw"]),
     ("docs/raf-corpus.sha256", &["lcc-raw"]),
