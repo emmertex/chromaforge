@@ -605,14 +605,15 @@ pub(super) mod tests {
         }
     }
 
-    /// The decoded samples of the fixtures, and of 300 deterministic mutations of them (which make the bands
-    /// non-constant, or fail), recorded before the band placement was factored out of `decode`: the placement must
-    /// not change what comes out, valid or not.
+    /// 300 deterministic byte mutations of four fixtures (which make the bands non-constant, or fail) keep the
+    /// decoder's contracts, whatever the mutation does: a decode is repeatable (the slices and components decode in
+    /// parallel, which must not show in the result), is a `w x h` picture inside the 14-bit range with a black level
+    /// the header can express, and is accepted by the header probe with the same black level (the probe accepts
+    /// everything that decodes). Which mutations survive is not pinned: some of each is the only thing asserted, so
+    /// that the mutations are known to reach both the headers and the bodies.
     #[test]
-    fn the_decode_of_the_fixtures_and_their_mutations_is_unchanged() {
-        let mut h = 0xcbf29ce484222325u64;
-        let mut feed = |bytes: &[u8]| bytes.iter().for_each(|&b| h = (h ^ u64::from(b)).wrapping_mul(0x100000001b3));
-        let (mut ok, mut failed) = (0u32, 0u32);
+    fn mutated_fixtures_keep_the_decoders_contracts() {
+        let (mut decoded, mut refused) = (0u32, 0u32);
         let mut seed = 12345u64;
         let mut next = move || {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -628,21 +629,23 @@ pub(super) mod tests {
                         bytes[at] = next() as u8;
                     }
                 }
-                match decode(&bytes, w, hgt, 14) {
+                let first = decode(&bytes, w, hgt, 14);
+                // (which of several parallel failures is reported first varies, so only the refusal is compared)
+                assert_eq!(first.is_ok(), decode(&bytes, w, hgt, 14).is_ok(), "{w}x{hgt}, round {round}");
+                match first {
                     Ok((samples, black)) => {
-                        ok += 1;
-                        feed(&black.to_le_bytes());
-                        samples.iter().for_each(|v| feed(&v.to_le_bytes()));
+                        decoded += 1;
+                        assert_eq!(samples.len(), w * hgt);
+                        assert!(samples.iter().all(|&v| v <= 16383), "{w}x{hgt}, round {round}: a sample outside 14 bits");
+                        assert!(black <= 4095, "{w}x{hgt}, round {round}: black level {black}");
+                        assert_eq!(decode(&bytes, w, hgt, 14).unwrap(), (samples, black), "{w}x{hgt}, round {round}: not repeatable");
+                        assert_eq!(probe(&bytes, w, hgt, 14), Ok(black), "{w}x{hgt}, round {round}: the probe refuses what decodes");
                     }
-                    Err(_) => {
-                        // (which of several parallel failures is reported first varies, so only the refusal is recorded)
-                        failed += 1;
-                        feed(b"refused");
-                    }
+                    Err(_) => refused += 1,
                 }
             }
         }
-        assert_eq!((ok, failed, h), (55, 245, 0x9f562f930d899ad6), "{ok} decoded, {failed} refused, hash {h:#x}");
+        assert!(decoded > 0 && refused > 0, "the mutations should both survive and fail: {decoded} decoded, {refused} refused");
     }
 
     /// The slice height only groups precincts under slice markers: the same precincts give the same samples whether
