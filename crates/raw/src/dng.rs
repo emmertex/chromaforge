@@ -1381,4 +1381,77 @@ mod tests {
         let three = [(t::CFA_PLANE_COLOR, Value::Byte(vec![0, 1, 2, 3])), (t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]))];
         assert!(decode_as(&cfa_dng(8, 6, &stored, &three), Mode::Full, RawFormat::Dng).is_ok());
     }
+
+    /// The reduced copy `reduced_ifd` picks (its width) for a LinearRaw main of `main_w` x `main_h` with `main_tags` and the
+    /// copies `copies` (width, height), asked for a crop long edge of `min_long`. Only tags: the pick never reads pixels.
+    fn reduced_pick(main_size: (u32, u32), main_tags: &[(u16, lcc_tiff::Value)], copies: &[(u32, u32)], min_long: usize) -> Option<u64> {
+        use lcc_tiff::{IfdBuilder, TiffWriter, Value};
+        let linear = |subfile: u32, (w, h): (u32, u32)| {
+            let mut ifd = IfdBuilder::new();
+            for (tag, v) in [
+                (t::NEW_SUBFILE_TYPE, Value::Long(vec![subfile])),
+                (t::IMAGE_WIDTH, Value::Long(vec![w])),
+                (t::IMAGE_LENGTH, Value::Long(vec![h])),
+                (t::PHOTOMETRIC, Value::Short(vec![photometric::LINEAR_RAW])),
+                (t::SAMPLES_PER_PIXEL, Value::Short(vec![3])),
+            ] {
+                ifd.set(tag, v);
+            }
+            ifd
+        };
+        let mut main_ifd = linear(0, main_size);
+        for (tag, v) in main_tags {
+            main_ifd.set(*tag, v.clone());
+        }
+        let mut ifd0 = linear(1, (4, 2));
+        ifd0.set(t::PHOTOMETRIC, Value::Short(vec![photometric::RGB]));
+        ifd0.add_sub_ifd(main_ifd);
+        for &c in copies {
+            ifd0.add_sub_ifd(linear(1, c));
+        }
+        let bytes = TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap();
+        let tiff = Tiff::parse(&bytes).unwrap();
+        let main = raw_ifd(&tiff).unwrap();
+        assert_eq!(main.u64(t::IMAGE_WIDTH), Some(u64::from(main_size.0)), "the main image is the biggest");
+        reduced_ifd(&tiff, main, min_long).and_then(|i| i.u64(t::IMAGE_WIDTH))
+    }
+
+    /// Which reduced copy a thumbnail decodes, at the edges of each condition: the copy must be smaller than the main in both
+    /// sides, within 1 % of its aspect ratio (inclusive), and still give the asked long edge of the default crop (inclusive);
+    /// the smallest such copy wins.
+    #[test]
+    fn the_reduced_copy_is_the_smallest_one_that_covers_the_crop_within_one_percent_of_the_aspect() {
+        use lcc_tiff::Value;
+        let sq = (1000, 1000);
+        // the aspect tolerance is 1 %: a 500-wide copy may be 495 high (|500 - 495| * 100 = 500 = the width), not 494
+        assert_eq!(reduced_pick(sq, &[], &[(500, 495)], 500), Some(500), "exactly 1 %");
+        assert_eq!(reduced_pick(sq, &[], &[(500, 494)], 500), None, "just over 1 %");
+        assert_eq!(reduced_pick(sq, &[], &[(500, 505)], 500), Some(500), "exactly 1 % the other way");
+        assert_eq!(reduced_pick(sq, &[], &[(500, 506)], 500), None);
+        // the copy covers the asked long edge of the crop: 500 px copy of a 1000 px image gives 500 of the crop's 1000
+        assert_eq!(reduced_pick(sq, &[], &[(500, 500)], 500), Some(500), "covers exactly");
+        assert_eq!(reduced_pick(sq, &[], &[(500, 500)], 501), None, "one short");
+        // it is the crop's long edge that counts: a main with a 500 px default crop is covered by a 500 px copy for 250
+        let crop = [(t::DEFAULT_CROP_SIZE, Value::Long(vec![500, 500]))];
+        assert_eq!(reduced_pick(sq, &crop, &[(500, 500)], 250), Some(500));
+        assert_eq!(reduced_pick(sq, &crop, &[(500, 500)], 251), None);
+        // a crop larger than the main image counts as the image's own long edge
+        let huge = [(t::DEFAULT_CROP_SIZE, Value::Long(vec![3000, 3000]))];
+        assert_eq!(reduced_pick(sq, &huge, &[(500, 500)], 500), Some(500));
+        assert_eq!(reduced_pick(sq, &huge, &[(500, 500)], 501), None);
+        // a copy must be smaller than the main, on both sides
+        assert_eq!(reduced_pick(sq, &[], &[(999, 999)], 1), Some(999));
+        assert_eq!(reduced_pick(sq, &[], &[(1000, 999)], 1), None, "as wide as the main");
+        assert_eq!(reduced_pick(sq, &[], &[(999, 1000)], 1), None, "as high as the main");
+        // the smallest copy that covers wins
+        let copies = [(800, 800), (256, 256), (512, 512)];
+        assert_eq!(reduced_pick(sq, &[], &copies, 100), Some(256));
+        assert_eq!(reduced_pick(sq, &[], &copies, 257), Some(512));
+        assert_eq!(reduced_pick(sq, &[], &copies, 513), Some(800));
+        assert_eq!(reduced_pick(sq, &[], &copies, 801), None);
+        // a main with anything in full-size pixel coordinates has no usable copy
+        for tag in [t::OPCODE_LIST_1, t::OPCODE_LIST_2, t::OPCODE_LIST_3, t::LINEARIZATION_TABLE, t::BLACK_LEVEL_DELTA_H, t::BLACK_LEVEL_DELTA_V] {
+            assert_eq!(reduced_pick(sq, &[(tag, Value::Short(vec![1]))], &[(500, 500)], 100), None, "tag {tag}");
+        }
+    }
 }
