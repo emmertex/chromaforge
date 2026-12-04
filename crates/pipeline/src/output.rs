@@ -356,18 +356,23 @@ impl DeepImage {
     pub fn to_rgba8(&self) -> lcc_raster::Rgba8 {
         let mut out = lcc_raster::Rgba8::new(self.width, self.height);
         let trc = self.space.trc();
-        match &self.samples {
+        let w = self.width;
+        // (rows in parallel: the float arm is a `powf` per channel; samples fewer than the size
+        // claims convert what is there and leave the rest of the row, and the rows after it, as they are)
+        lcc_raster::par_rows(&mut out.data, w, |y, row| match &self.samples {
             DeepSamples::U16(v) => {
-                for (p, c) in out.data.iter_mut().zip(v.as_chunks::<3>().0) {
+                let from = v.get(y.saturating_mul(w).saturating_mul(3)..).unwrap_or_default();
+                for (p, c) in row.iter_mut().zip(from.as_chunks::<3>().0) {
                     *p = [c[0], c[1], c[2]].map(|x| ((x as u32 * 255 + 32767) / 65535) as u8).into_rgba();
                 }
             }
             DeepSamples::F32(v) => {
-                for (p, c) in out.data.iter_mut().zip(v.as_chunks::<3>().0) {
+                let from = v.get(y.saturating_mul(w).saturating_mul(3)..).unwrap_or_default();
+                for (p, c) in row.iter_mut().zip(from.as_chunks::<3>().0) {
                     *p = [c[0], c[1], c[2]].map(|x| (trc.encode(x) * 255.0 + 0.5) as u8).into_rgba();
                 }
             }
-        }
+        });
         out
     }
 
@@ -587,6 +592,30 @@ mod tests {
         assert!(deep_u16(0, 0, Vec::new()).to_rgba8().data.is_empty());
     }
 
+    /// Rows convert side by side but each pixel lands where it came from: a many-row image of
+    /// distinct pixels, 16-bit and float, matches a plain pixel-by-pixel reduction.
+    #[test]
+    fn deep_rows_convert_into_their_own_pixels() {
+        let (w, h) = (37usize, 29usize);
+        let u: Vec<u16> = (0..w * h * 3).map(|i| ((i * 2749) % 65536) as u16).collect();
+        let out = deep_u16(w, h, u.clone()).to_rgba8();
+        assert_eq!((out.width, out.height), (w, h));
+        for (i, p) in out.data.iter().enumerate() {
+            for k in 0..3 {
+                assert_eq!(p[k], (u[i * 3 + k] as f64 / 257.0).round() as u8, "pixel {i} channel {k}");
+            }
+        }
+        let f: Vec<f32> = (0..w * h * 3).map(|i| ((i * 31) % 1000) as f32 / 999.0).collect();
+        let img = DeepImage { width: w, height: h, space: OutputSpace::AdobeRgb, samples: DeepSamples::F32(f.clone()) };
+        let trc = OutputSpace::AdobeRgb.trc();
+        for (i, p) in img.to_rgba8().data.iter().enumerate() {
+            for k in 0..3 {
+                let exact = trc.encode(f[i * 3 + k]) * 255.0;
+                assert!((p[k] as f32 - exact).abs() <= 0.5 + 1e-3, "pixel {i} channel {k}: {} for {exact}", p[k]);
+            }
+        }
+    }
+
     /// 6 × 4, each sample its own pixel's coordinates: `x * 100 + y` in every channel.
     fn coords() -> DeepImage {
         let samples = (0..4).flat_map(|y| (0..6).flat_map(move |x| [x * 100 + y; 3])).collect::<Vec<u16>>();
@@ -646,5 +675,34 @@ mod tests {
         }
         // a short sample buffer is no worse
         assert_eq!(deep_u16(6, 4, vec![1; 10]).crop(0, 0, 6, 4).width, 6);
+    }
+
+    /// Cost of the 8-bit companion of a deep render at 24 MP (budget: an export ≤ 1 s per 24 MP):
+    /// `cargo test -p lcc-pipeline --release to_rgba8_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing only; run by hand in release"]
+    fn to_rgba8_cost() {
+        let (w, h) = (6000usize, 4000usize);
+        let f: Vec<f32> = (0..w * h * 3).map(|i| ((i % 9973) as f32) / 9972.0).collect();
+        let u: Vec<u16> = (0..w * h * 3).map(|i| ((i * 7) % 65536) as u16).collect();
+        let median = |img: &DeepImage| {
+            let mut t: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(img.to_rgba8());
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            t[2]
+        };
+        for (name, img) in [
+            ("f32 sRGB", DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::F32(f.clone()) }),
+            ("f32 gamma", DeepImage { width: w, height: h, space: OutputSpace::ProPhoto, samples: DeepSamples::F32(f.clone()) }),
+            ("f32 rec709", DeepImage { width: w, height: h, space: OutputSpace::Rec2020, samples: DeepSamples::F32(f) }),
+            ("u16", DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::U16(u) }),
+        ] {
+            eprintln!("to_rgba8 24 MP {name}: {:.0} ms", median(&img));
+        }
     }
 }
