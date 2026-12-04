@@ -1691,6 +1691,32 @@ pub(crate) mod tests {
         assert_eq!(trailing_masked_columns(&frame(128, 600, 0, 8), 128, 14), 120);
     }
 
+    /// How many of the top rows the masked-column test averages, pinned by the share of masked rows that tips a
+    /// column under a tenth of an interior of 600: the tail is dark on the first `n` rows and 600 below them, so its
+    /// mean over R rows is 600 * (R - n) / R, under 60 only when `n` is over 0.9 R. 116 of 128 rows tip it, and
+    /// would not tip 129 rows; 115 do not tip 128 and would tip 127.
+    #[test]
+    fn masked_columns_average_exactly_the_first_128_rows() {
+        let (w, rows) = (256usize, 200usize);
+        let tail_dark_for = |n: usize| -> Vec<u16> { (0..w * rows).map(|i| if i % w >= w - 8 && i / w < n { 0 } else { 600 }).collect() };
+        assert_eq!(trailing_masked_columns(&tail_dark_for(116), w, 14), w - 8, "116 of the first 128 rows dark");
+        assert_eq!(trailing_masked_columns(&tail_dark_for(115), w, 14), w, "115 of the first 128 rows dark");
+        // the rows below the 128th are not looked at at all: all dark down there changes nothing
+        let late_dark: Vec<u16> = (0..w * rows).map(|i| if i % w >= w - 8 && i / w >= 128 { 0 } else { 600 }).collect();
+        assert_eq!(trailing_masked_columns(&late_dark, w, 14), w);
+    }
+
+    /// The nominal white the 1% threshold takes is the depth's, but never beyond 16 bits (a depth over 16 is refused
+    /// elsewhere; here it must not shift out of range or raise the threshold with it).
+    #[test]
+    fn masked_column_white_is_capped_at_16_bits() {
+        let frame = |tail: u16| -> Vec<u16> { (0..256 * 4).map(|i| if i % 256 >= 248 { tail } else { 60000 }).collect() };
+        // 1% of 65535 is 655.35, a tenth of the interior 6000: 700 is image, 600 is masked
+        assert_eq!(trailing_masked_columns(&frame(700), 256, 16), 256);
+        assert_eq!(trailing_masked_columns(&frame(600), 256, 16), 248);
+        assert_eq!(trailing_masked_columns(&frame(700), 256, 20), 256, "a depth over 16 takes the 16-bit white");
+    }
+
     /// A measured body's crop is used when it fits the trimmed active width, at equality included: the D7000's area
     /// ends at column 4936, so 56 masked columns (active width 4936) keep it and 58 (4934) lose it.
     #[test]
