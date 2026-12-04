@@ -1035,6 +1035,7 @@
   "Drag and Drop": "გადათრევა და ჩაგდება",
   "Drag cells on the page to move them.": "გადასატანად გადაათრიეთ უჯრები გვერდზე.",
   "Drag the centre to move the location and the handle on its edge to change the radius.": "ცენტრის გადათრევით მდებარეობა გადაადგილდება, კიდეზე არსებული სახელურით კი რადიუსი იცვლება.",
+  "Drag to resize; double-click for the usual height": "გადაათრიეთ ზომის შესაცვლელად; ორჯერ დააწკაპუნეთ ჩვეული სიმაღლისთვის",
   "Drag to trim the end": "გადაათრიეთ ბოლოს მოსაჭრელად",
   "Drag to trim the start": "გადაათრიეთ დასაწყისის მოსაჭრელად",
   "Draw Face Regions": "სახის არეების დახაზვა",
