@@ -471,6 +471,30 @@ pub(crate) struct Prepared {
     pub mask_cap: usize,
 }
 
+impl Prepared {
+    /// A point-wise-only preparation: no blurred planes, masks or airlight, `base` the image's own
+    /// log luminance (so Highlights / Shadows see each pixel as flat). What a LUT bake or a test
+    /// that never reaches a spatial stage needs; one place to add a field's neutral value.
+    pub(crate) fn point_wise(img: Arc<Rgb32f>, log_l: Arc<Plane>, px_per_long: f64, mask_cap: usize) -> Prepared {
+        Prepared {
+            img,
+            base: log_l.clone(),
+            log_l,
+            clarity_blur: None,
+            texture_blur: None,
+            sharpen_blur: None,
+            dark: None,
+            chroma_blur: None,
+            air: 1.0,
+            masks: Vec::new(),
+            mask_tone: Vec::new(),
+            recolor: Vec::new(),
+            px_per_long,
+            mask_cap,
+        }
+    }
+}
+
 /// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`. `lens` is the
 /// source's embedded lens ([`SourceInfo::lens`]; `None` for a source without one): the render's
 /// frame shrinks the crop inside the corrected photo, so a size asked without the lens would be the

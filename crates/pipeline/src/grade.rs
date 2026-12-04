@@ -258,22 +258,7 @@ impl GradeLut {
         let mut lin = lattice;
         crate::lin_cpu(&mut lin, &info, &plan);
         let log_l = std::sync::Arc::new(lin.map(crate::local::log_lum));
-        let prep = crate::Prepared {
-            img: std::sync::Arc::new(lin),
-            log_l: log_l.clone(),
-            base: log_l,
-            clarity_blur: None,
-            texture_blur: None,
-            sharpen_blur: None,
-            dark: None,
-            chroma_blur: None,
-            air: 1.0,
-            masks: Vec::new(),
-            mask_tone: Vec::new(),
-            recolor: Vec::new(),
-            px_per_long: plan.px_per_long,
-            mask_cap: plan.mask_cap(),
-        };
+        let prep = crate::Prepared::point_wise(std::sync::Arc::new(lin), log_l, plan.px_per_long, plan.mask_cap());
         // (a grading LUT for video: no plug-in filters)
         let none = crate::plugin_filters::Stack::empty();
         let mut warnings = Vec::new();
@@ -546,6 +531,23 @@ mod tests {
         let (mean, p99) = lut_error(&s);
         eprintln!("LUT ΔE (point-wise controls): mean {mean:.2}, p99 {p99:.2}");
         assert!(mean < 1.0 && p99 < 3.0, "mean {mean}, p99 {p99}");
+    }
+
+    /// Highlights / Shadows enter the LUT with the pixel's own luminance as their base: exact on a flat area,
+    /// so a flat frame graded through the LUT matches the real pipeline (a bake whose base plane were wrong
+    /// would not).
+    #[test]
+    fn lut_is_exact_on_flat_areas_for_highlights_and_shadows() {
+        let mut s = allowed();
+        s.light.highlights = -60.0;
+        s.light.shadows = 60.0;
+        let lut = GradeLut::bake(&s).unwrap();
+        for colour in [[0.03, 0.05, 0.08], [0.18, 0.18, 0.18], [0.6, 0.5, 0.4], [0.9, 0.85, 0.8]] {
+            let flat = Rgb32f::filled(8, 8, colour);
+            let (a, b) = (lut.apply(&flat, Quality::Full), grade_frame(&flat, &s, Quality::Full));
+            let de = delta_e(a.data[0], b.data[0]);
+            assert!(de < 1.5, "{colour:?}: ΔE {de} (LUT {:?}, real {:?})", a.data[0], b.data[0]);
+        }
     }
 
     #[test]
