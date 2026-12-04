@@ -46,7 +46,8 @@ pub enum Overlay {
     HdrRange,
     /// Shows clipped pixels. `Some(true)` (shadows): white background with the clipped shadow
     /// channels shown. `Some(false)` (highlights): black background with the clipped highlight
-    /// channels shown. `None`: the image with clipped highlights pure red and crushed shadows pure blue.
+    /// channels shown. `None`: the image itself, with solid red where all three channels clip at the highlights
+    /// (a lighter red where only some do) and solid blue where they all clip at the shadows (a lighter blue for some).
     Clipping(Option<bool>),
     /// Sharpening's diagnostic view, shown while ⌥/Alt is held on one of its sliders
     /// ([`SharpenView`]): the mask and the detail band the render sharpens.
