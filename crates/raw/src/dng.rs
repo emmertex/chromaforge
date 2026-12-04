@@ -20,6 +20,13 @@ pub(crate) fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
         .max_by_key(|i| i.u64(t::IMAGE_WIDTH).unwrap_or(0).saturating_mul(i.u64(t::IMAGE_LENGTH).unwrap_or(0)))
 }
 
+/// The white balance multipliers (red, 1, blue relative to green) of a DNG's `AsShotNeutral`: the reciprocals of the neutral,
+/// normalised to green. `None` without a neutral, or when the ratios overflow.
+fn neutral_multipliers(color: &ColorData) -> Option<[f32; 3]> {
+    let n = color.as_shot_neutral?; // (`vec3` has already made it three positive finite numbers)
+    Some([(n[1] / n[0]) as f32, 1.0, (n[1] / n[2]) as f32]).filter(|m| m.iter().all(|v| v.is_finite()))
+}
+
 /// The newest DNG specification (major, minor) this reader implements: 1.7, the one whose JPEG XL coding and interleave tags
 /// it reads. A file whose `DNGBackwardVersion` is newer says that a reader older than that must not read it: its raw data may
 /// be coded by a structure this reader has no code for, and what would come out is a wrong picture, not an error.
@@ -543,12 +550,15 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         // balance multipliers, no colour matrices: the starting look is fitted to its preview, the camera profile and
         // the white balance scale are as for the camera's raw). The colour tags (and the baseline exposure) stay in the
         // file for other converters; this reader ignores them.
-        if format == RawFormat::Dng && cpp == 3 && cfa.is_none() {
-            wb_multipliers = color
-                .as_shot_neutral
-                .filter(|n| n.iter().all(|v| *v > 0.0 && v.is_finite()))
-                .map(|n| [(n[1] / n[0]) as f32, 1.0, (n[1] / n[2]) as f32])
-                .filter(|m| m.iter().all(|v| v.is_finite()));
+        // (The white balance has to be there as `AsShotNeutral`: a merge whose source had only `AsShotWhiteXY` (the writer then
+        // writes only that) would read as a raw with no white balance at all, so it stays the DNG it is, colour tags
+        // included.)
+        if format == RawFormat::Dng
+            && cpp == 3
+            && cfa.is_none()
+            && let Some(multipliers) = neutral_multipliers(&color)
+        {
+            wb_multipliers = Some(multipliers);
             color = ColorData {
                 kelvin_presets: metadata.model.as_deref().and_then(|model| crate::kelvin_builtin::find(metadata.make.as_deref(), model)),
                 ..Default::default()
