@@ -558,6 +558,9 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
     }
     metadata.width = Some(developed.0 as u32);
     metadata.height = Some(developed.1 as u32);
+    // the library's own reading (`lcc_meta::from_tiff`: IFD 0's Orientation when it is 1 to 8, else the XMP packet's
+    // `tiff:Orientation`), the one the embedded-preview path and Update DNG turn the preview by; upright when neither says
+    let orientation = metadata.orientation.unwrap_or(Orientation::Normal);
     let img = RawImage {
         format,
         width: w,
@@ -570,7 +573,7 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         white,
         active_area,
         crop,
-        orientation: Orientation::from_exif(ifd0.u16(t::ORIENTATION).unwrap_or(1)),
+        orientation,
         color,
         wb_multipliers,
         linearized,
@@ -1264,5 +1267,41 @@ mod tests {
         }
         // no tag at all (what a plain TIFF raw has)
         assert!(decode_as(&cfa_dng(8, 6, &stored, &[]), Mode::Full, RawFormat::Dng).is_ok());
+    }
+
+    /// A DNG's orientation is the library's own reading of it: IFD 0's `Orientation` (1 to 8) first, the XMP packet's
+    /// `tiff:Orientation` when IFD 0 has none, upright when neither does. Checked against `lcc_meta::extract`, which the
+    /// embedded-preview path and Update DNG use, for every combination.
+    #[test]
+    fn the_raw_is_turned_as_the_library_reads_the_files_orientation() {
+        use lcc_tiff::Value;
+        let stored: Vec<u16> = (0..48).collect();
+        let xmp = |o: &str| {
+            format!(
+                "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\
+                 <rdf:Description rdf:about=\"\" xmlns:tiff=\"http://ns.adobe.com/tiff/1.0/\" tiff:Orientation=\"{o}\"/></rdf:RDF></x:xmpmeta>"
+            )
+            .into_bytes()
+        };
+        let cases: Vec<(&str, Option<u16>, Option<Vec<u8>>, Orientation)> = vec![
+            ("neither", None, None, Orientation::Normal),
+            ("IFD 0 only", Some(6), None, Orientation::Rotate90),
+            ("XMP only (no IFD 0 tag)", None, Some(xmp("8")), Orientation::Rotate270),
+            ("both: IFD 0 wins", Some(3), Some(xmp("8")), Orientation::Rotate180),
+            ("IFD 0 out of range: the XMP stands", Some(9), Some(xmp("6")), Orientation::Rotate90),
+            ("IFD 0 zero: the XMP stands", Some(0), Some(xmp("6")), Orientation::Rotate90),
+            ("XMP out of range", None, Some(xmp("9")), Orientation::Normal),
+            ("XMP not a packet", None, Some(b"not xml at all".to_vec()), Orientation::Normal),
+            ("XMP mirrored", None, Some(xmp("2")), Orientation::FlipH),
+        ];
+        for (what, ifd0, packet, want) in cases {
+            let mut tags = Vec::new();
+            tags.extend(ifd0.map(|o| (t::ORIENTATION, Value::Short(vec![o]))));
+            tags.extend(packet.map(|p| (t::XMP, Value::Byte(p))));
+            let bytes = cfa_dng(8, 6, &stored, &tags);
+            let img = decode_as(&bytes, Mode::Full, RawFormat::Dng).unwrap();
+            assert_eq!(img.orientation, want, "{what}");
+            assert_eq!(Some(img.orientation), Some(lcc_meta::extract(&bytes).orientation.unwrap_or(Orientation::Normal)), "{what}: the library's reading");
+        }
     }
 }
