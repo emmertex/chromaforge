@@ -258,4 +258,30 @@ mod tests {
         let (x, y) = ctx.to_photo((0.2, 0.3));
         assert!((x - 0.2).abs() < 1e-12 && (y - 0.3).abs() < 1e-12);
     }
+
+    /// What `choose` returns matches what the render does with a spot: an Even Out spot carries no source (and the
+    /// plan, which asks `reads_a_source`, does not pick one for it), a Heal carries the one it found (the plan has
+    /// nothing left to pick). A soft dust shadow on a smooth gradient is the first, a hard black blot on a fine
+    /// stripe pattern the second.
+    #[test]
+    fn a_made_spot_carries_a_source_exactly_when_its_mode_reads_one() {
+        let (w, h) = (200usize, 150usize);
+        let soft = Rgb32f::from_fn(w, h, |x, y| {
+            let d2 = (x as f32 - 100.0).powi(2) + (y as f32 - 75.0).powi(2);
+            let v = (0.3 + 0.001 * x as f32) * (1.0 - 0.08 * (-d2 / (2.0 * 36.0)).exp());
+            [v; 3]
+        });
+        let flat = make_spot(&soft, 0.5, 0.5, 6.0 / 200.0, AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 });
+        assert_eq!(flat.mode, SpotMode::Flat);
+        assert!(flat.source_offset.is_none());
+        assert!(!lcc_pipeline::spots::reads_a_source(&flat) && !lcc_pipeline::spots::needs_picked_source(&flat));
+        let blot = Rgb32f::from_fn(w, h, |x, y| {
+            let d = ((x as f32 - 100.0).powi(2) + (y as f32 - 75.0).powi(2)).sqrt();
+            if d < 5.0 { [0.0; 3] } else if (x / 3) % 2 == 0 { [0.2; 3] } else { [0.7; 3] }
+        });
+        let heal = make_spot(&blot, 0.5, 0.5, 6.0 / 200.0, AutoSpot { kind: AutoSpotKind::Dust, confirmed: false, confidence: 0.9 });
+        assert_eq!(heal.mode, SpotMode::Heal);
+        assert!(heal.source_offset.is_some());
+        assert!(lcc_pipeline::spots::reads_a_source(&heal) && !lcc_pipeline::spots::needs_picked_source(&heal));
+    }
 }

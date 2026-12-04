@@ -406,6 +406,51 @@ fn a_fill_whose_box_reaches_the_window_edge_matches_the_whole_render() {
     }
 }
 
+// Given a Clone or Heal spot without a stored source, the whole render, an export and a window choose the same one:
+// it used to be chosen from the whole frame's pixels (at output size, as earlier spots left them) when the whole frame
+// was drawn and from a small render of the original when a window was, so a zoomed view and the export of one edit
+// could differ
+#[test]
+fn a_clone_or_heal_without_a_source_picks_it_the_same_way_in_a_window_and_the_whole_render() {
+    use lcc_develop::SpotMode;
+    let mut checked = 0;
+    for mode in [SpotMode::Heal, SpotMode::Clone] {
+        for at in [(0.30, 0.40), (0.50, 0.50), (0.72, 0.60), (0.45, 0.25)] {
+            let s = with_spot(mode, at, None);
+            let (cx, cy) = ((at.0 * W as f64) as usize, (at.1 * H as f64) as usize);
+            let win = PixelWindow { x: cx - 110, y: cy - 90, w: 220, h: 180 };
+            check_whole(&format!("{mode:?} at {at:?}"), &s, win, 1, 0.1);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 8);
+    // and the picked source is in the settings the render uses, whatever the request: the same offset with and without a window
+    let s = with_spot(SpotMode::Heal, (0.5, 0.5), None);
+    let src = scene();
+    let offset = |window: Option<PixelWindow>| {
+        let p = crate::plan(&src, &SourceInfo::default(), &s, &RenderRequest { window, ..RenderRequest::fit(W, H) });
+        p.settings.spots[0].source_offset
+    };
+    let (whole, windowed) = (offset(None), offset(Some(MID)));
+    assert!(whole.is_some(), "the whole render picks a source too");
+    assert_eq!(whole, windowed);
+}
+
+// Given an Even Out (Flat) spot, which reads no source, the plan neither picks one for it nor keeps it from the whole
+// render's settings (the dust finder makes most of its spots Flat, and a loupe pan used to score 48 candidates for each)
+#[test]
+fn an_even_out_spot_is_not_given_a_source() {
+    use lcc_develop::SpotMode;
+    let src = scene();
+    for window in [None, Some(MID)] {
+        for (mode, picks) in [(SpotMode::Flat, false), (SpotMode::Fill, false), (SpotMode::Remove, false), (SpotMode::Heal, true), (SpotMode::Clone, true)] {
+            let s = with_spot(mode, (0.5, 0.5), None);
+            let p = crate::plan(&src, &SourceInfo::default(), &s, &RenderRequest { window, ..RenderRequest::fit(W, H) });
+            assert_eq!(p.settings.spots[0].source_offset.is_some(), picks, "{mode:?}, window {window:?}");
+        }
+    }
+}
+
 // Given a 16-bit or HDR window, the effects that read beyond it grow the window as they do at 8 bits: a spot whose
 // source lies outside the window used to be cut at the edge, because only 8-bit windows were grown
 #[test]

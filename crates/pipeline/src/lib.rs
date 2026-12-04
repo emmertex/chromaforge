@@ -745,16 +745,17 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         Cow::Owned(o) => Cow::Owned(upright::resolve(if upright::pending(&o) { aux() } else { src }, info, &o).into_owned()),
     };
     visualize::adjust_settings(req.overlay, &mut settings);
-    // a window must not choose a spot's source from the pixels it happens to hold: fix them
-    // from a fixed-size render of the whole frame first
-    // (a Remove spot without a source is rebuilt from its surroundings, not copied from a source: giving it one here
-    // turned it into a Heal in the window while the whole render, and the export, kept the fill)
-    let wants_source = |sp: &lcc_develop::Spot| sp.source_offset.is_none() && !spots::synthesises(sp);
-    if req.window.is_some() && settings.spots.iter().any(wants_source) {
+    // A Clone or Heal spot without a source gets one chosen here, from a fixed-size render of the whole frame, in every
+    // render of the edit: a window must not choose from the pixels it happens to hold, and the whole render and the
+    // export must choose the way the window does, or a zoomed view and the export of one edit would differ
+    // (a Remove spot without a source is rebuilt from its surroundings, not copied from a source: giving it one turned
+    // it into a Heal in the window while the whole render, and the export, kept the fill; an Even Out spot reads no
+    // source either, so it is not asked for one: `spots::needs_picked_source`)
+    if settings.spots.iter().any(spots::needs_picked_source) {
         let picked: Vec<Option<lcc_geom::Point>> = settings
             .spots
             .iter()
-            .map(|sp| sp.source_offset.or_else(|| wants_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten()))
+            .map(|sp| sp.source_offset.or_else(|| spots::needs_picked_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten()))
             .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;

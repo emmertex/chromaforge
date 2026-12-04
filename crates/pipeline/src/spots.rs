@@ -317,6 +317,19 @@ pub fn synthesises(spot: &Spot) -> bool {
     matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && spot.source_offset.is_none())
 }
 
+/// Whether `spot` copies its pixels from a source patch: Clone, Heal and a Remove with a source. Fill and Generate
+/// rebuild from the box around them, Even Out ([`SpotMode::Flat`]) rescales its own pixels, and a Remove without a
+/// source is a fill ([`synthesises`]): none of those has a source to read or to choose.
+pub fn reads_a_source(spot: &Spot) -> bool {
+    !synthesises(spot) && spot.mode != SpotMode::Flat
+}
+
+/// Whether `spot` reads a source patch and has not been given one: the app chooses it ([`pick_source`]) before the
+/// render, the same way for every render of the edit (a window, the whole frame, an export).
+pub fn needs_picked_source(spot: &Spot) -> bool {
+    reads_a_source(spot) && spot.source_offset.is_none()
+}
+
 /// Whether a Remove spot's stroke is brushed (its points spread further than its radius): one
 /// source rarely fits such an area, so Remove rebuilds it from its surroundings instead.
 pub fn brushed(spot: &Spot) -> bool {
@@ -395,7 +408,7 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
     pts.first()?;
     let fill = synthesises(spot);
     let flat = spot.mode == SpotMode::Flat;
-    let offset = if fill || flat {
+    let offset = if !reads_a_source(spot) {
         Some((0.0, 0.0))
     } else {
         spot.source_offset.map(|o| {
