@@ -17,28 +17,131 @@ use lcc_raster::{Rgb32f, Rgba8};
 /// The widest frame a draft (playback) grade renders.
 pub const DRAFT_MAX_WIDTH: usize = 960;
 
-/// The controls video honours, everything else at its default: white balance (relative),
-/// Light (exposure, contrast, highlights, shadows, whites, blacks), tone curve, colour
+/// What a clip does with one [`DevelopSettings`] field ([`VIDEO_FIELDS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoUse {
+    /// Graded on every frame ([`video_settings`]).
+    Grade,
+    /// Frames the clip ([`video_framing`]): crop, lens corrections, perspective.
+    Framing,
+    /// Both: the section on/off switches apply to the grade and to the framing.
+    Switches,
+    /// Photo-only: dropped for video.
+    Dropped,
+}
+
+impl VideoUse {
+    /// [`video_settings`] keeps the field.
+    pub const fn in_grade(self) -> bool {
+        matches!(self, VideoUse::Grade | VideoUse::Switches)
+    }
+    /// [`video_framing`] keeps the field.
+    pub const fn in_framing(self) -> bool {
+        matches!(self, VideoUse::Framing | VideoUse::Switches)
+    }
+}
+
+/// One row of [`VIDEO_FIELDS`].
+#[derive(Clone, Copy, Debug)]
+pub struct VideoField {
+    /// The [`DevelopSettings`] field.
+    pub field: &'static str,
+    pub video: VideoUse,
+    /// The Edit-panel section ids and develop-control id families (the part of a control id before
+    /// its first `.`) that edit the field, for [`video_takes_panel`].
+    pub panels: &'static [&'static str],
+}
+
+/// The one table of what video does with `DevelopSettings`: [`video_settings`], [`video_framing`]
+/// and [`video_develop`] are generated from it, and the Edit panel's greying
+/// ([`video_takes_panel`]) reads it, so the three cannot disagree. The macro also destructures
+/// `DevelopSettings` without `..`: a new field has no decision until it gets a row here, and the
+/// crate does not compile until it does (the default for an unlisted field would be a silent drop).
+macro_rules! video_fields {
+    ($( $field:ident : $use:ident [$($panel:literal),*] ),* $(,)?) => {
+        /// Every `DevelopSettings` field with its decision for video.
+        pub const VIDEO_FIELDS: &[VideoField] = &[
+            $( VideoField { field: stringify!($field), video: VideoUse::$use, panels: &[$($panel),*] }, )*
+        ];
+
+        /// `s` reduced to the fields `keep` selects, the rest at their defaults.
+        #[allow(clippy::clone_on_copy)]
+        fn video_subset(s: &DevelopSettings, keep: fn(VideoUse) -> bool) -> DevelopSettings {
+            let mut out = DevelopSettings::default();
+            $( if keep(VideoUse::$use) { out.$field = s.$field.clone(); } )*
+            out
+        }
+
+        /// Compile-time exhaustiveness: names every field of `DevelopSettings`.
+        #[allow(dead_code)]
+        fn every_field_has_a_decision(s: &DevelopSettings) {
+            let DevelopSettings { $( $field: _ ),* } = s;
+        }
+    };
+}
+
+video_fields! {
+    version: Grade [],
+    process: Grade [],
+    profile: Grade ["profile"],
+    treatment: Grade [],
+    wb: Grade ["wb"],
+    light: Grade ["light"],
+    hdr: Dropped ["hdr"],
+    curve: Grade ["curve"],
+    color: Grade ["color"],
+    mixer: Grade ["mixer"],
+    point_colors: Dropped ["pointColor"],
+    bw_mix: Grade ["bw"],
+    grading: Grade ["grading"],
+    primaries: Dropped ["primaries"],
+    levels: Dropped ["levels"],
+    tone_eq: Dropped ["toneEq"],
+    hsl_curves: Dropped ["hsl"],
+    effects: Dropped ["effects"],
+    vignette: Dropped ["vignette"],
+    glow: Dropped ["glow"],
+    grain: Dropped ["grain"],
+    detail: Dropped ["detail"],
+    optics: Framing ["optics"],
+    geometry: Framing ["geometry"],
+    crop: Framing ["crop"],
+    orientation: Dropped [],
+    masks: Dropped [],
+    spots: Dropped [],
+    red_eye: Dropped ["redEye"],
+    lens_blur: Dropped ["lensBlur"],
+    enhance: Dropped ["enhance"],
+    calibration: Dropped ["calibration"],
+    skin: Dropped ["skin"],
+    skin_analysis: Dropped [],
+    retouch: Dropped ["retouch"],
+    retouch_analysis: Dropped [],
+    sensor: Dropped ["sensor"],
+    film_dust: Dropped ["filmDust"],
+    disabled_sections: Switches [],
+    plugin_filters: Dropped ["pluginFilters"],
+    edge_fill: Dropped [],
+}
+
+/// Whether video takes the Edit-panel section or develop-control family `id` ([`VIDEO_FIELDS`]'s
+/// `panels`): the panel greys out every other one for a clip. A control id counts by the part
+/// before its first `.`.
+pub fn video_takes_panel(id: &str) -> bool {
+    let family = id.split('.').next().unwrap_or(id);
+    VIDEO_FIELDS.iter().any(|f| f.video != VideoUse::Dropped && f.panels.contains(&family))
+}
+
+/// The controls video grades, everything else at its default ([`VIDEO_FIELDS`]): white balance
+/// (relative), Light (exposure, contrast, highlights, shadows, whites, blacks), tone curve, colour
 /// (vibrance, saturation, HSL), colour mixer and B&W mix, colour grading, profile and treatment.
 /// Section on/off toggles are kept. Dropped: effects (texture, clarity, dehaze), vignette, grain,
-/// detail (sharpening, noise reduction), optics, geometry, crop, orientation, masks, spots, red
-/// eye, lens blur, enhance, point colour, calibration and HDR.
+/// detail (sharpening, noise reduction), orientation, masks, spots, red eye, lens blur, enhance,
+/// point colour, calibration, HDR, and the beyond-Lightroom sections (Tone Equalizer, Levels,
+/// Primaries, HSL curves, Glow, Smooth Skin, Retouch, film dust, plug-in filters, edge fill);
+/// the crop, optics and geometry are framing ([`video_framing`]), not grade.
 pub fn video_settings(s: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings {
-        version: s.version,
-        process: s.process,
-        profile: s.profile.clone(),
-        treatment: s.treatment,
-        wb: s.wb,
-        light: s.light,
-        curve: s.curve.clone(),
-        color: s.color,
-        mixer: s.mixer,
-        bw_mix: s.bw_mix,
-        grading: s.grading,
-        disabled_sections: s.disabled_sections.clone(),
-        ..DevelopSettings::default()
-    }
+    video_subset(s, VideoUse::in_grade)
 }
 
 /// What a clip keeps of `s`: [`video_settings`] plus its framing ([`video_framing`]: crop, flips,
@@ -46,7 +149,7 @@ pub fn video_settings(s: &DevelopSettings) -> DevelopSettings {
 /// Posters, thumbnails and the stored settings use it; frames are graded by `video_settings`
 /// and framed by `video_framing` separately.
 pub fn video_develop(s: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings { crop: s.crop, optics: s.optics.clone(), geometry: s.geometry.clone(), ..video_settings(s) }
+    video_subset(s, |u| u.in_grade() || u.in_framing())
 }
 
 /// The part of `s` that frames a video clip: the crop (with its straighten angle and aspect), the
@@ -54,13 +157,7 @@ pub fn video_develop(s: &DevelopSettings) -> DevelopSettings {
 /// Transform sliders), with the section switches. Orientation stays photo-only. Upright's
 /// correction is analysed once (on the poster frame) and stored, so every frame takes the same one.
 pub fn video_framing(s: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings {
-        crop: s.crop,
-        optics: s.optics.clone(),
-        geometry: s.geometry.clone(),
-        disabled_sections: s.disabled_sections.clone(),
-        ..DevelopSettings::default()
-    }
+    video_subset(s, VideoUse::in_framing)
 }
 
 /// Whether [`video_framing`] changes the frame at all (a full-frame, unflipped crop with no lens
@@ -311,6 +408,106 @@ mod tests {
         assert!(v.masks.is_empty() && v.spots.is_empty());
         let img = frame();
         assert_eq!(grade_frame(&img, &s, Quality::Full), grade_frame(&img, &allowed(), Quality::Full));
+    }
+
+    /// `DevelopSettings::default()` with the one field `name` set to a non-default value.
+    /// (A new field needs a sample here, and a row in [`VIDEO_FIELDS`], before the tests pass.)
+    fn with_field(name: &str) -> DevelopSettings {
+        use lcc_develop::{FilterStage, PointColor, RedEye, SkinAnalysis, Treatment};
+        use lcc_geom::Orientation;
+        /// The first control of the family, set to a value other than its default.
+        fn bump(s: &mut DevelopSettings, family: &str) {
+            let spec = lcc_develop::CONTROLS.iter().find(|c| c.id.split('.').next() == Some(family)).unwrap_or_else(|| panic!("no control {family}"));
+            let v = if spec.max != spec.default { spec.max } else { spec.min };
+            assert!(lcc_develop::controls::set(s, spec.id, v), "{}", spec.id);
+        }
+        let mut s = DevelopSettings::default();
+        match name {
+            "version" => s.version += 1,
+            "process" => s.process = lcc_develop::ProcessVersion::legacy(),
+            "profile" => s.profile.id = "lc.vivid".into(),
+            "treatment" => s.treatment = Treatment::Bw,
+            "wb" | "hdr" | "curve" | "color" | "mixer" | "grading" | "primaries" | "levels" | "effects" | "vignette" | "glow" | "grain"
+            | "detail" | "optics" | "geometry" | "enhance" | "calibration" | "skin" | "retouch" | "sensor" | "light" => bump(&mut s, name),
+            "tone_eq" => bump(&mut s, "toneEq"),
+            "lens_blur" => bump(&mut s, "lensBlur"),
+            "film_dust" => bump(&mut s, "filmDust"),
+            "bw_mix" => bump(&mut s, "bw"),
+            "crop" => s.crop.flip_h = true,
+            "orientation" => s.orientation = Orientation::Rotate90,
+            "point_colors" => s.point_colors.push(PointColor { hue_shift: 40.0, ..serde_json::from_str("{}").unwrap() }),
+            "hsl_curves" => s.hsl_curves.hue.push(lcc_geom::Point::new(0.5, 0.6)),
+            "masks" => s.masks.push(Mask::default()),
+            "spots" => s.spots.push(Spot::default()),
+            "red_eye" => s.red_eye.push(RedEye::default()),
+            "skin_analysis" => {
+                s.skin_analysis = Some(SkinAnalysis {
+                    area: s.skin.area,
+                    person: 0,
+                    orientation: Orientation::Normal,
+                    seg: lcc_develop::SegMask::from_logits(2, &[1.0; 4]),
+                    faces: Vec::new(),
+                })
+            }
+            "retouch_analysis" => s.retouch_analysis = Some(lcc_develop::RetouchAnalysis { orientation: Orientation::Normal, masks: Vec::new() }),
+            "disabled_sections" => s.disabled_sections.push("light".into()),
+            "plugin_filters" => {
+                s.plugin_filters.push(lcc_develop::PluginFilter { uid: 1, plugin: "t.p".into(), stage: FilterStage::Source, ..Default::default() })
+            }
+            "edge_fill" => s.edge_fill = Some(lcc_develop::EdgeFill::default()),
+            other => panic!("video test: no sample for DevelopSettings::{other}"),
+        }
+        assert_ne!(s, DevelopSettings::default(), "the sample for {name} must change the field");
+        s
+    }
+
+    /// The contract of the module docs, spelled out apart from [`VIDEO_FIELDS`]: every field is
+    /// either graded, framing, both (the switches) or dropped, and a field set alone shows up in
+    /// exactly the stages that keep it. Deleting a field from the grade (or adding one to it) fails here.
+    #[test]
+    fn every_field_goes_where_the_contract_says() {
+        const GRADED: &[&str] =
+            &["version", "process", "profile", "treatment", "wb", "light", "curve", "color", "mixer", "bw_mix", "grading", "disabled_sections"];
+        const FRAMING: &[&str] = &["crop", "optics", "geometry", "disabled_sections"];
+        let none = DevelopSettings::default();
+        let mut seen = 0;
+        for f in VIDEO_FIELDS {
+            seen += 1;
+            let s = with_field(f.field);
+            let (g, fr) = (GRADED.contains(&f.field), FRAMING.contains(&f.field));
+            assert_eq!(video_settings(&s) != none, g, "{}: graded", f.field);
+            assert_eq!(video_framing(&s) != none, fr, "{}: framing", f.field);
+            assert_eq!(video_develop(&s) != none, g || fr, "{}: develop", f.field);
+            // (and the table's own reading of it)
+            assert_eq!((f.video.in_grade(), f.video.in_framing()), (g, fr), "{}: table", f.field);
+        }
+        assert!(seen >= GRADED.len() + FRAMING.len() - 1, "the table lists the fields");
+        // a kept field keeps its value, not just "something"
+        let s = DevelopSettings { treatment: lcc_develop::Treatment::Bw, ..allowed() };
+        let v = video_settings(&s);
+        assert_eq!((v.treatment, v.wb, v.curve.clone(), v.color, v.grading), (s.treatment, s.wb, s.curve.clone(), s.color, s.grading));
+    }
+
+    /// The Edit panel greys exactly what the grade drops: every develop control, set alone, reaches a
+    /// clip if and only if its family is one video takes ([`video_takes_panel`]).
+    #[test]
+    fn the_panel_greying_follows_the_grade() {
+        let none = DevelopSettings::default();
+        for spec in lcc_develop::CONTROLS {
+            let mut s = DevelopSettings::default();
+            let v = if spec.max != spec.default { spec.max } else { spec.min };
+            assert!(lcc_develop::controls::set(&mut s, spec.id, v), "{}", spec.id);
+            assert_ne!(s, none, "{} changes nothing", spec.id);
+            assert_eq!(video_develop(&s) != none, video_takes_panel(spec.id), "{}", spec.id);
+        }
+        for dropped in
+            ["detail", "effects", "primaries", "levels", "toneEq", "hsl", "pointColor", "hdr", "calibration", "lensBlur", "retouch", "unknown", ""]
+        {
+            assert!(!video_takes_panel(dropped), "{dropped}");
+        }
+        for kept in ["light", "wb.temp", "color", "curve", "mixer", "grading", "profile", "optics", "geometry", "crop.angle"] {
+            assert!(video_takes_panel(kept), "{kept}");
+        }
     }
 
     /// CIE76 ΔE between two sRGB 8-bit colours (D65).
