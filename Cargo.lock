@@ -5599,6 +5599,7 @@ dependencies = [
  "candle-nn",
  "lcc-brand",
  "lcc-fetch",
+ "lcc-pipeline",
  "lcc-scenes",
  "lcc-testkit",
  "lcc-tflite",
