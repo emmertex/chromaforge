@@ -1374,7 +1374,7 @@ fn external_edit_copy_is_stacked() {
     let new = lcc_catalog::PhotoId(r["id"].as_u64().unwrap());
     assert_eq!(s.active(), Some(new));
     let st = s.catalog.stack_of(new).expect("stacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (new, true));
+    assert_eq!((st.top(), st.photos.contains(&orig)), (Some(new), true));
     let r2 = s.execute("photo.editExternal", &json!({"colorSpace": "proPhoto"})).unwrap();
     assert!(r2["path"].as_str().unwrap().ends_with("beach-Edit-Edit.tif") || r2["path"].as_str().unwrap().contains("-2"), "{r2}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -1430,7 +1430,7 @@ fn external_edit_again_after_the_copy_was_trashed_keeps_the_file_the_restored_co
     assert_eq!(photo.source, lcc_catalog::Source::File { path: path.to_string() }, "and its file is there");
     // it left the stack when it was deleted: it is stacked on the original again
     let st = s.catalog.stack_of(id).expect("restacked");
-    assert_eq!((st.top(), st.photos.contains(&orig)), (id, true));
+    assert_eq!((st.top(), st.photos.contains(&orig)), (Some(id), true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1449,12 +1449,12 @@ fn external_edit_again_puts_a_hidden_copy_back_on_top_of_its_stack() {
     // the original on top, the stack collapsed: the copy is hidden under it
     s.execute("stack.group", &json!({"ids": [orig.0, copy.0], "top": orig.0, "collapsed": true})).unwrap();
     let hidden = s.catalog.stack_of(copy).expect("stacked");
-    assert_eq!((hidden.top(), hidden.collapsed), (orig, true));
+    assert_eq!((hidden.top(), hidden.collapsed), (Some(orig), true));
     s.execute("library.select", &json!({"ids": [orig.0]})).unwrap();
     let again = s.execute("photo.editExternal", &json!({})).unwrap();
     assert_eq!(again["id"].as_u64(), Some(copy.0), "the same copy");
     let st = s.catalog.stack_of(copy).expect("still stacked");
-    assert_eq!((st.top(), st.collapsed, st.photos.contains(&orig)), (copy, false, true));
+    assert_eq!((st.top(), st.collapsed, st.photos.contains(&orig)), (Some(copy), false, true));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1536,7 +1536,7 @@ fn external_edit_copies_every_selected_photo() {
         assert!(copy["path"].as_str().unwrap().ends_with("-Edit.tif"), "{copy}");
         let new = lcc_catalog::PhotoId(copy["id"].as_u64().unwrap());
         let st = s.catalog.stack_of(new).expect("stacked");
-        assert_eq!((st.top(), st.photos.contains(&lcc_catalog::PhotoId(*orig))), (new, true));
+        assert_eq!((st.top(), st.photos.contains(&lcc_catalog::PhotoId(*orig))), (Some(new), true));
         assert!(s.selection.contains(new), "the copies are selected");
     }
     assert_eq!(r["path"], copies[0]["path"], "the single-copy fields name the first copy");
@@ -1583,7 +1583,7 @@ fn external_edit_copy_as_psd_round_trips() {
         all_metadata["xmp"].as_array().unwrap().iter().any(|row| row["name"] == "dc:title" && row["value"] == "Dated original"),
         "{all_metadata}"
     );
-    assert_eq!(s.catalog.stack_of(new).map(|st| (st.top(), st.photos.contains(&orig))), Some((new, true)));
+    assert_eq!(s.catalog.stack_of(new).map(|st| (st.top(), st.photos.contains(&orig))), Some((Some(new), true)));
     // the editor saves the document back over the same file: Reload shows its pixels
     let before = s.render_now(new, 16, 16).unwrap().image.data;
     let (w, h) = (d.width as u32, d.height as u32);
