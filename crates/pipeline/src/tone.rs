@@ -1127,4 +1127,37 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn the_hdr_lift_starts_one_and_a_half_stops_over_grey_and_not_before() {
+        // The lift is documented to start at 1.5 EV over grey (`ToneMap::hdr`, `ToneMap::camera_hdr`: "midtones match the
+        // SDR render up to 1.5 EV"): equal to the SDR table just below it and above it from just past it, in every builder.
+        let curve = CameraTone::new(knots()).unwrap();
+        for peak in [2.0f32, 4.0, 8.0] {
+            let builders: [(&str, ToneMap, ToneMap); 4] = [
+                ("hdr", ToneMap::hdr(0.0, 0.0, 0.0, 1.0), ToneMap::hdr(0.0, 0.0, 0.0, peak)),
+                ("rolloff_hdr", ToneMap::rolloff_hdr(0.0, 0.0, 0.0, 1.0), ToneMap::rolloff_hdr(0.0, 0.0, 0.0, peak)),
+                ("camera_hdr", ToneMap::camera_hdr(&curve, 0.0, 0.0, 0.0, 1.0), ToneMap::camera_hdr(&curve, 0.0, 0.0, 0.0, peak)),
+                (
+                    "camera_rolloff_hdr",
+                    ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, 1.0),
+                    ToneMap::camera_rolloff_hdr(&curve, 0.0, 0.0, 0.0, peak),
+                ),
+            ];
+            for (name, sdr, hdr) in builders {
+                for i in 0..LUT_N {
+                    let ev = lut_ev(i);
+                    let (s, h) = (sdr.lut()[i], hdr.lut()[i]);
+                    if ev <= 1.45 {
+                        assert_eq!(h, s, "{name} peak {peak}: {ev} EV is under 1.5 EV and must match the SDR table");
+                    } else if (1.6..=3.0).contains(&ev) {
+                        assert!(h > s + 1e-4, "{name} peak {peak}: {ev} EV is past 1.5 EV and must be lifted ({h} vs {s})");
+                    }
+                }
+            }
+        }
+        // the function itself, with the number written out
+        assert_eq!(hdr_lift(0.8, 4.0, 5.0, 1.49), 0.8);
+        assert!(hdr_lift(0.8, 4.0, 5.0, 1.6) > 0.8);
+    }
 }
