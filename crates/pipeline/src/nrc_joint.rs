@@ -1305,4 +1305,31 @@ mod tests {
         let (fa, fb, top) = robust_line(&dim);
         assert!((fa - a).abs() < 0.05 * a && (fb - b).abs() < 0.2 * b && top == 0.95f32, "{fa} {fb} {top}");
     }
+
+    /// The samples of the noise fit are spread over both parities of the columns and rows, whatever the size: an even
+    /// stride on an even-width plane would read one parity only (the CPU and the GPU take the same pixels).
+    #[test]
+    fn the_noise_samples_are_odd_strides_apart_and_cover_both_parities() {
+        let s = crate::local::NRC_SAMPLES;
+        assert_eq!(noise_sample_stride(0), 1);
+        assert_eq!(noise_sample_stride(1), 1);
+        assert_eq!(noise_sample_stride(s), 1);
+        assert_eq!(noise_sample_stride(s + 1), 3, "two per sample would be even");
+        assert_eq!(noise_sample_stride(2 * s), 3);
+        assert_eq!(noise_sample_stride(3 * s), 3);
+        assert_eq!(noise_sample_stride(3 * s + 1), 5);
+        for len in [s - 1, s, s + 1, 2 * s, 5 * s + 17, 32 * s, 33 * s, 64 * s + 1] {
+            let stride = noise_sample_stride(len);
+            assert!(stride % 2 == 1 && stride >= len.div_ceil(s) && stride <= len.div_ceil(s) + 1, "{len}: {stride}");
+        }
+        // a 2048 × 2048 plane (32 per sample: even): columns and rows of both parities are read
+        let (w, len) = (2048usize, 2048 * 2048);
+        let stride = noise_sample_stride(len);
+        let sampled: Vec<usize> = (0..len).step_by(stride).collect();
+        assert!(sampled.len() <= s);
+        for parity in [0, 1] {
+            assert!(sampled.iter().any(|i| (i % w) % 2 == parity), "no sample in a column of parity {parity}");
+            assert!(sampled.iter().any(|i| (i / w) % 2 == parity), "no sample in a row of parity {parity}");
+        }
+    }
 }
