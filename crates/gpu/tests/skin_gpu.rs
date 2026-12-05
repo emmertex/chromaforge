@@ -41,6 +41,7 @@ fn skin(k: SkinSmoothing, faces: &[(f64, f64, f64)]) -> DevelopSettings {
         area: s.skin.area,
         person: s.skin.person,
         orientation: s.orientation,
+        frame: lcc_develop::AnalysisFrame::Photo,
         seg: blobs(256, &ellipses),
         faces: faces.iter().map(|(x, y, eyes)| SkinFace { x: *x, y: *y, eyes: *eyes }).collect(),
     });

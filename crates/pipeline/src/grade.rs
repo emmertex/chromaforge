@@ -431,11 +431,18 @@ mod tests {
                     area: s.skin.area,
                     person: 0,
                     orientation: Orientation::Normal,
+                    frame: lcc_develop::AnalysisFrame::Photo,
                     seg: lcc_develop::SegMask::from_logits(2, &[1.0; 4]),
                     faces: Vec::new(),
                 })
             }
-            "retouch_analysis" => s.retouch_analysis = Some(lcc_develop::RetouchAnalysis { orientation: Orientation::Normal, masks: Vec::new() }),
+            "retouch_analysis" => {
+                s.retouch_analysis = Some(lcc_develop::RetouchAnalysis {
+                    orientation: Orientation::Normal,
+                    frame: lcc_develop::AnalysisFrame::Photo,
+                    masks: Vec::new(),
+                })
+            }
             "disabled_sections" => s.disabled_sections.push("light".into()),
             "plugin_filters" => {
                 s.plugin_filters.push(lcc_develop::PluginFilter { uid: 1, plugin: "t.p".into(), stage: FilterStage::Source, ..Default::default() })

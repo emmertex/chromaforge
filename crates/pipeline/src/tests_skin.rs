@@ -33,6 +33,7 @@ pub(crate) fn settings_soft(k: SkinSmoothing, eyes: f64, logit: impl Fn(f64, f64
             area: k.area,
             person: k.person,
             orientation: Orientation::Normal,
+            frame: lcc_develop::AnalysisFrame::Photo,
             seg,
             faces: vec![SkinFace { x: 0.5, y: 0.5, eyes }],
         }),

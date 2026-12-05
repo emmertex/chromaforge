@@ -24,12 +24,13 @@ const MIN_COVERAGE: f32 = 1.0 / 256.0;
 /// Cells whose logit is above this bound the work (sigmoid ≈ 0.02).
 const MIN_LOGIT: f32 = -4.0;
 
-/// The stored analysis, when it is for the photo as it is turned now and the section is on.
+/// The stored analysis, when it is for the photo as it is turned now (in the coordinates read here: older ones are found
+/// again, never applied) and the section is on.
 fn analysis(s: &DevelopSettings) -> Option<&RetouchAnalysis> {
     if !s.section_enabled("retouch") || s.retouch.is_default() {
         return None;
     }
-    s.retouch_analysis.as_ref().filter(|a| a.orientation == s.orientation)
+    s.retouch_analysis.as_ref().filter(|a| a.is_for(s.orientation))
 }
 
 /// The parts this render retouches, each with its stored segmentation (none when off, its eye is

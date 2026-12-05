@@ -1234,6 +1234,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.retouch.teeth = lcc_develop::RetouchTeeth { person: 0, whiten: 80.0, brighten: 60.0 };
             s.retouch_analysis = Some(lcc_develop::RetouchAnalysis {
                 orientation: Orientation::Normal,
+                frame: lcc_develop::AnalysisFrame::Photo,
                 masks: vec![lcc_develop::RetouchMask {
                     part: lcc_develop::RetouchPart::Teeth,
                     person: 0,
@@ -1257,6 +1258,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 area: s.skin.area,
                 person: s.skin.person,
                 orientation: s.orientation,
+                frame: lcc_develop::AnalysisFrame::Photo,
                 seg: lcc_develop::SegMask::from_logits(side, &logits),
                 faces: vec![lcc_develop::SkinFace { x: 0.5, y: 0.45, eyes: 0.06 }],
             });

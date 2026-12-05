@@ -508,23 +508,31 @@ fn clicks_of(include: &[Point], exclude: &[Point]) -> Vec<Click> {
     include.iter().map(|p| Click { at: *p, include: true }).chain(exclude.iter().map(|p| Click { at: *p, include: false })).collect()
 }
 
+/// `d` as the models see the photo: on the photo, without the flips and the lens, perspective, Upright and Transform
+/// corrections. Masks live on the photo so (`Mask::on_photo`), and so does everything else the models find (the skin, faces and
+/// parts of [`AnalysisFrame::Photo`](lcc_develop::AnalysisFrame)): whatever the photo is flipped or corrected with
+/// later moves the render under it, the way it moves a mask. The one place the model input's frame is decided: every
+/// producer of model output stored on the photo takes its render settings through it.
+pub(super) fn on_photo(d: &mut lcc_develop::DevelopSettings) {
+    d.crop.flip_h = false;
+    d.crop.flip_v = false;
+    d.geometry = Default::default();
+    d.optics.lens_profile = false;
+    d.optics.distortion = 0.0;
+    d.optics.remove_ca = false;
+    d.optics.ca_red = 0.0;
+    d.optics.ca_blue = 0.0;
+}
+
 impl Session {
-    /// The key and settings of photo `id` as the model sees it: its look without masks, uncropped.
+    /// The key and settings of photo `id` as the model sees it: its look without masks, uncropped, on the photo
+    /// ([`on_photo`]).
     #[cfg_attr(not(feature = "sam"), allow(dead_code))]
     fn segment_key(&self, id: PhotoId) -> Option<(u64, lcc_develop::DevelopSettings)> {
         let p = self.catalog.photo(id)?;
         let mut d = (*p.develop).clone();
         d.masks.clear();
-        // masks live on the photo before lens corrections, Upright, Transform and the flips
-        // (`Mask::on_photo`): the model sees it so, and its selections stay on the content
-        d.crop.flip_h = false;
-        d.crop.flip_v = false;
-        d.geometry = Default::default();
-        d.optics.lens_profile = false;
-        d.optics.distortion = 0.0;
-        d.optics.remove_ca = false;
-        d.optics.ca_red = 0.0;
-        d.optics.ca_blue = 0.0;
+        on_photo(&mut d);
         let content = crate::media::content_key(p);
         let mut h = mix(0xcbf2_9ce4_8422_2325, d.hash64());
         h = mix(h, id.0);

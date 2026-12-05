@@ -297,7 +297,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Where the Retouch sections stand on photo `id`, for `retouch.status` and the commands' replies.
 fn retouch_status(s: &Session, id: PhotoId) -> Value {
     let Some(d) = s.develop_of(id) else { return Value::Null };
-    let a = d.retouch_analysis.as_ref().filter(|a| a.orientation == d.orientation);
+    let a = d.retouch_analysis.as_ref().filter(|a| a.is_for(d.orientation));
     let mut sections = serde_json::Map::new();
     for key in Retouch::SECTIONS {
         let parts: Vec<Value> = d
