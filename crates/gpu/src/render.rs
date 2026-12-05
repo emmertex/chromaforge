@@ -625,39 +625,34 @@ fn affine_bits(a: &lcc_geom::Affine) -> [u32; 6] {
     a.0.map(|v| (v as f32).to_bits())
 }
 
-/// How many words [`warp_params`] writes: the length of the `sample_warp` block, written into the kernels as `WP_N`.
-pub(crate) const WARP_PARAMS: usize = 68;
-
-/// The `sample_warp` kernel's parameters (layout documented in `geom.wgsl`).
+/// The `sample_warp` kernel's parameters: the block of [`crate::layout::WARP`], filled by field name, so the kernel's
+/// offsets (`WP_*`, injected from the same table) and this writer cannot drift apart.
 fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usize, usize), o2t: &lcc_geom::Affine, sx: f64, sy: f64) -> Vec<u32> {
     let f = |v: f64| (v as f32).to_bits();
-    let mut p = vec![base.0 as u32, base.1 as u32, out.0 as u32, out.1 as u32];
-    p.extend(affine_bits(o2t));
-    p.extend([f(sx), f(sy), f(wp.w), f(wp.h)]);
-    let persp = wp.persp != lcc_geom::Homography::IDENTITY;
-    p.push(persp as u32);
-    p.extend(wp.persp_inv.0.map(f));
-    p.push(f(wp.k1));
-    p.extend(wp.ca.map(f));
-    p.push(f(wp.lens_dist));
+    let mut b = crate::layout::WARP.writer();
+    b.put("BASE_W", &[base.0 as u32]).put("BASE_H", &[base.1 as u32]).put("W", &[out.0 as u32]).put("H", &[out.1 as u32]);
+    b.put("AFFINE", &affine_bits(o2t));
+    b.put("SX", &[f(sx)]).put("SY", &[f(sy)]).put("FRAME_W", &[f(wp.w)]).put("FRAME_H", &[f(wp.h)]);
+    b.put("PERSP", &[(wp.persp != lcc_geom::Homography::IDENTITY) as u32]);
+    b.put("PERSP_INV", &wp.persp_inv.0.map(f));
+    b.put("K1", &[f(wp.k1)]).put("CA", &wp.ca.map(f)).put("LENS_DIST", &[f(wp.lens_dist)]);
     let warp = wp.lens.and_then(|l| l.warp);
-    p.push(warp.is_some() as u32);
+    b.put("EMBEDDED", &[warp.is_some() as u32]);
     let w = warp.unwrap_or_default();
-    p.extend(w.planes.iter().flatten().map(|v| f(*v)));
-    p.extend([f(w.center.x), f(w.center.y), f(w.radius)]);
-    p.extend([f(wp.vig_stops), f(wp.vig_power), f(wp.lens_vig)]);
+    b.put("PLANES", &w.planes.iter().flatten().map(|v| f(*v)).collect::<Vec<u32>>());
+    b.put("EMB_CX", &[f(w.center.x)]).put("EMB_CY", &[f(w.center.y)]).put("EMB_R", &[f(w.radius)]);
+    b.put("VIG_STOPS", &[f(wp.vig_stops)]).put("VIG_POWER", &[f(wp.vig_power)]).put("LENS_VIG", &[f(wp.lens_vig)]);
     let vig = wp.lens.and_then(|l| l.vignette);
-    p.push(vig.is_some() as u32);
+    b.put("VIGNETTE", &[vig.is_some() as u32]);
     let v = vig.unwrap_or_default();
-    p.extend(v.k.map(f));
-    p.extend([f(v.center.x), f(v.center.y), f(v.radius)]);
-    p.push(wp.per_channel() as u32);
-    p.push(wp.has_gain() as u32);
+    b.put("VIG_K", &v.k.map(f));
+    b.put("VIG_CX", &[f(v.center.x)]).put("VIG_CY", &[f(v.center.y)]).put("VIG_R", &[f(v.radius)]);
+    b.put("PER_CHANNEL", &[wp.per_channel() as u32]).put("GAIN", &[wp.has_gain() as u32]);
     // the flat-field gain (`Warp::field`): on?, amount, nodes per side; its EV grid is the `field` binding
     let amount = wp.field_amount();
-    p.extend([(amount != 0.0) as u32, amount.to_bits(), lcc_pipeline::vignetting_calibration::FIELD_NODES as u32]);
-    debug_assert_eq!(p.len(), WARP_PARAMS);
-    p
+    b.put("FIELD", &[(amount != 0.0) as u32]).put("FIELD_AMOUNT", &[amount.to_bits()]);
+    b.put("FIELD_NODES", &[lcc_pipeline::vignetting_calibration::FIELD_NODES as u32]);
+    b.finish()
 }
 
 /// The largest source (bytes on the device) a view's stages keep uploaded between renders.
@@ -1444,8 +1439,11 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
     for b in &work.buckets {
         let [rx0, ry0, rw, rh] = b.region;
         let groups = groups2(rw, rh, [16, 16]);
-        let mut p = vec![w as u32, rx0 as u32, ry0 as u32, rw as u32, rh as u32, ox as u32, oy as u32, cw as u32, ch as u32];
-        p.extend([skin::MIN_COVER, kr, kg, kb, eps].map(f32::to_bits));
+        let mut blk = crate::layout::SKIN_LAB.writer();
+        blk.put("W", &[w as u32]).put("RX0", &[rx0 as u32]).put("RY0", &[ry0 as u32]).put("RW", &[rw as u32]).put("RH", &[rh as u32]);
+        blk.put("OX", &[ox as u32]).put("OY", &[oy as u32]).put("CW", &[cw as u32]).put("CH", &[ch as u32]);
+        blk.put_f("MIN_COVER", &[skin::MIN_COVER]).put_f("LAB_K", &[kr, kg, kb, eps]);
+        let p = blk.finish();
         let lab = cx.gpu.buffer(rw * rh * 4);
         cx.run("skin_lab", &p, &[Some(img), Some(&cov), Some(&lab), None, None, None], groups);
         let (fine_sigma, fine_share) = b.fine();
@@ -1460,12 +1458,9 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
             let small = cx.gpu.buffer(dw * dh * 4);
             // (the unused writable binding gets a buffer of its own: the shared placeholder is bound read-only too)
             let scratch = cx.gpu.buffer(1);
-            cx.run(
-                "skin_reduce",
-                &[rw as u32, rh as u32, f as u32, dw as u32, dh as u32],
-                &[Some(&scratch), None, Some(&small), Some(&lab), None, None],
-                groups2(dw, dh, [16, 16]),
-            );
+            let mut blk = crate::layout::SKIN_REDUCE.writer();
+            blk.put("SW", &[rw as u32]).put("SH", &[rh as u32]).put("F", &[f as u32]).put("DW", &[dw as u32]).put("DH", &[dh as u32]);
+            cx.run("skin_reduce", &blk.finish(), &[Some(&scratch), None, Some(&small), Some(&lab), None, None], groups2(dw, dh, [16, 16]));
             (gaussian(cx, &small, dw, dh, 4, blur), f, dw, dh)
         };
         let (mid, mf, mw, mh) = band(cx, b.mid_sigma());
@@ -1477,12 +1472,19 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
             }
         }
         let faces = work.faces.len().min(lcc_develop::MAX_SKIN_FACES);
-        let mut p = vec![w as u32, rx0 as u32, ry0 as u32, rw as u32, rh as u32, ox as u32, oy as u32, cw as u32, ch as u32];
-        p.extend([mf, mw, mh, lf, lw, lh].map(|v| v as u32));
-        p.extend([b.all as u32, faces as u32, mask[0], mask[1]]);
-        p.extend(consts.map(f32::to_bits));
-        p.extend([skin::MIN_COVER, skin::SHINE[0], skin::SHINE[1], kr, kg, kb, eps, fine_share].map(f32::to_bits));
-        p.extend(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
+        let mut blk = crate::layout::SKIN_COMBINE.writer();
+        blk.put("W", &[w as u32]).put("RX0", &[rx0 as u32]).put("RY0", &[ry0 as u32]).put("RW", &[rw as u32]).put("RH", &[rh as u32]);
+        blk.put("OX", &[ox as u32]).put("OY", &[oy as u32]).put("CW", &[cw as u32]).put("CH", &[ch as u32]);
+        blk.put("MID_F", &[mf as u32]).put("MID_W", &[mw as u32]).put("MID_H", &[mh as u32]);
+        blk.put("LOW_F", &[lf as u32]).put("LOW_W", &[lw as u32]).put("LOW_H", &[lh as u32]);
+        blk.put("ALL", &[b.all as u32]).put("FACES_N", &[faces as u32]).put("MEMBERS", &mask);
+        let [amount, k_mid, k_low, k_chroma, tex, even, even_c, red, shine] = consts;
+        blk.put_f("AMOUNT", &[amount]).put_f("K_MID", &[k_mid]).put_f("K_LOW", &[k_low]).put_f("K_CHROMA", &[k_chroma]);
+        blk.put_f("TEX", &[tex]).put_f("EVEN", &[even]).put_f("EVEN_C", &[even_c]).put_f("RED", &[red]).put_f("SHINE", &[shine]);
+        blk.put_f("MIN_COVER", &[skin::MIN_COVER]).put_f("MARGIN", &[skin::SHINE[0]]).put_f("STRENGTH", &[skin::SHINE[1]]);
+        blk.put_f("LAB_K", &[kr, kg, kb, eps]).put_f("FINE_SHARE", &[fine_share]);
+        blk.tail(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
+        let p = blk.finish();
         cx.run("skin_combine", &p, &[Some(img), Some(&cov), Some(&lab), Some(&fine), Some(&mid), Some(&low)], groups);
     }
     if let Some(t) = t {
@@ -1534,9 +1536,13 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         let pts = cx.gpu.upload(&l.pts.iter().flat_map(|p| [p.0, p.1]).collect::<Vec<f32>>());
         let nb = l.bw * l.bh;
         let (al, sp, df, wt) = (cx.gpu.buffer(nb), cx.gpu.buffer(3 * nb), cx.gpu.buffer(3 * nb), cx.gpu.buffer(nb));
-        let mut p = vec![w as u32, h as u32, l.bx as u32, l.by as u32, l.bw as u32, l.bh as u32, l.pts.len() as u32];
-        p.extend([l.r, l.inner, l.opacity, offset.0, offset.1].map(f32::to_bits));
-        p.extend([l.heal as u32, l.flat as u32]);
+        let mut b = crate::layout::SPOT.writer();
+        b.put("W", &[w as u32]).put("H", &[h as u32]).put("BX", &[l.bx as u32]).put("BY", &[l.by as u32]);
+        b.put("BW", &[l.bw as u32]).put("BH", &[l.bh as u32]).put("NPTS", &[l.pts.len() as u32]);
+        b.put_f("R", &[l.r]).put_f("INNER", &[l.inner]).put_f("OPACITY", &[l.opacity]);
+        b.put_f("OFFX", &[offset.0]).put_f("OFFY", &[offset.1]);
+        b.put("HEAL", &[l.heal as u32]).put("FLAT", &[l.flat as u32]);
+        let p = b.finish();
         let groups = groups2(l.bw, l.bh, [16, 16]);
         cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt)], groups);
         // Heal: the tone correction is the masked difference's normalized blur
@@ -1568,8 +1574,10 @@ fn auto_source(cx: &mut Cx<'_>, img: &Buf, w: usize, h: usize, target: (f32, f32
     data.extend(spots::ring_dirs().iter().flat_map(|d| [d.0, d.1]));
     let pts = cx.gpu.upload(&data);
     let [around, within] = spots::score_radii(r);
-    let mut p = vec![w as u32, h as u32];
-    p.extend([target.0, target.1].iter().chain(&around).chain(&within).map(|v| v.to_bits()));
+    let mut b = crate::layout::SCORE.writer();
+    b.put("W", &[w as u32]).put("H", &[h as u32]).put_f("TX", &[target.0]).put_f("TY", &[target.1]);
+    b.put_f("AROUND", &around).put_f("WITHIN", &within);
+    let p = b.finish();
     let scores = cx.gpu.buffer(cands.len());
     cx.run("spot_score", &p, &[Some(img), Some(&pts), Some(&scores), None, None, None], [cands.len().div_ceil(64) as u32, 1, 1]);
     let scores: Vec<f32> = cx.read(&scores, cands.len());
@@ -2664,17 +2672,26 @@ mod tests {
     use super::*;
     use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
 
-    /// `warp_params` writes exactly the block the `sample_warp` kernel reads (`WP_N`, injected from `WARP_PARAMS`), with a
-    /// plain warp and with every optional part present: its `debug_assert` is gone in a release build, where a shorter
-    /// block would be silently misread.
+    /// `warp_params` fills the block of `layout::WARP` completely (the writer holds every field set once and the right
+    /// length: a debug assertion in these tests), with a plain warp and with every optional part present, and each value
+    /// lands where the layout (the kernel's `WP_*` constants) says.
     #[test]
-    fn the_warp_block_has_the_length_the_kernel_reads() {
+    fn the_warp_block_is_filled_as_the_layout_says() {
         use lcc_pipeline::optics::Warp;
         let o2t = lcc_geom::Affine::IDENTITY;
         let plain = Warp::identity(400.0, 300.0);
-        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), WARP_PARAMS);
+        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), crate::layout::WARP.words());
         let busy = Warp { k1: 0.1, vig_stops: 1.0, ca: [0.001, 0.0, -0.001], lens_dist: 1.0, lens_vig: 1.0, ..Warp::identity(400.0, 300.0) };
-        assert_eq!(warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), WARP_PARAMS);
+        let p = warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0);
+        assert_eq!(p.len(), crate::layout::WARP.words());
+        let at = |name: &str, k: usize| crate::layout::WARP.span(name).and_then(|(i, _)| p.get(i + k)).copied();
+        assert_eq!(at("BASE_W", 0), Some(400));
+        assert_eq!(at("H", 0), Some(150));
+        assert_eq!(at("K1", 0), Some(0.1f32.to_bits()));
+        assert_eq!(at("CA", 2), Some((-0.001f32).to_bits()));
+        assert_eq!(at("VIG_STOPS", 0), Some(1.0f32.to_bits()));
+        assert_eq!(at("SX", 0), Some(2.0f32.to_bits()));
+        assert_eq!(at("FIELD_NODES", 0), Some(lcc_pipeline::vignetting_calibration::FIELD_NODES as u32));
     }
 
     fn dabs_of(n: usize, r: f64) -> lcc_pipeline::masks::BrushDabs {

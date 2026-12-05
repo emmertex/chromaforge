@@ -69,17 +69,14 @@ fn sample_affine(@builtin(global_invocation_id) g: vec3<u32>) {
 }
 
 // --- the lens / perspective warp (`lcc_pipeline::optics::Warp`), in oriented-source px.
-// P layout (see `geom_warp_params`): 0 bw, 1 bh, 2 w, 3 h, 4..10 output → transformed affine,
-// 10 sx, 11 sy, 12 W, 13 H, 14 persp?, 15..24 persp_inv, 24 k1, 25..28 ca, 28 lens_dist,
-// 29 warp?, 30..48 warp planes (3 × 6), 48 warp centre x, 49 y, 50 warp radius, 51 vig_stops,
-// 52 vig_power, 53 lens_vig, 54 vignette?, 55..60 vignette k, 60 vignette centre x, 61 y,
-// 62 vignette radius, 63 per-channel?, 64 gain?, 65 flat field?, 66 its amount, 67 its nodes per side
-// (the `field` binding: nodes × nodes EV values, row-major, from the frame's top-left corner to its bottom-right).
-// (WP_N, the length of this block, is `warp_params`' own count, written into the prelude by `constants()`.)
+// P layout: `layout::WARP` on the host, written into the prelude by `constants()` as `WP_<FIELD>` (offset) and
+// `WP_<FIELD>_LEN` (words), `WP_N` the block's length. The host fills the block by the same table (`warp_params`), so
+// nothing here types a word index. The first ten words (BASE_W, BASE_H, W, H, AFFINE) are also `sample_affine`'s.
+// (The `field` binding: nodes × nodes EV values, row-major, from the frame's top-left corner to its bottom-right.)
 
 // `FieldGain::ev_at`: the flat field's EV at normalised frame position `t`, bilinear between nodes, clamped.
 fn field_ev(t: vec2<f32>) -> f32 {
-    let nodes = pu(67u);
+    let nodes = pu(WP_FIELD_NODES);
     let n = f32(nodes - 1u);
     let x = clamp(t.x * n, 0.0, n);
     let y = clamp(t.y * n, 0.0, n);
@@ -94,31 +91,31 @@ fn field_ev(t: vec2<f32>) -> f32 {
 }
 
 fn centre() -> vec2<f32> {
-    return vec2<f32>(pf(12u) / 2.0, pf(13u) / 2.0);
+    return vec2<f32>(pf(WP_FRAME_W) / 2.0, pf(WP_FRAME_H) / 2.0);
 }
 
 fn to_corrected(p: vec2<f32>) -> vec2<f32> {
-    if (pu(14u) == 0u) {
+    if (pu(WP_PERSP) == 0u) {
         return p;
     }
     let c = centre();
-    let l = max(pf(12u), pf(13u)) / 2.0;
+    let l = max(pf(WP_FRAME_W), pf(WP_FRAME_H)) / 2.0;
     let q = (p - c) / l;
-    var wq = pf(21u) * q.x + pf(22u) * q.y + pf(23u);
+    var wq = pf(WP_PERSP_INV + 6u) * q.x + pf(WP_PERSP_INV + 7u) * q.y + pf(WP_PERSP_INV + 8u);
     if (abs(wq) < 1e-30) {
         wq = 1e-30;
     }
-    let x = (pf(15u) * q.x + pf(16u) * q.y + pf(17u)) / wq;
-    let y = (pf(18u) * q.x + pf(19u) * q.y + pf(20u)) / wq;
+    let x = (pf(WP_PERSP_INV) * q.x + pf(WP_PERSP_INV + 1u) * q.y + pf(WP_PERSP_INV + 2u)) / wq;
+    let y = (pf(WP_PERSP_INV + 3u) * q.x + pf(WP_PERSP_INV + 4u) * q.y + pf(WP_PERSP_INV + 5u)) / wq;
     return c + vec2<f32>(x, y) * l;
 }
 
 fn embedded_warp(p: vec2<f32>, ch: u32) -> vec2<f32> {
-    let w = pf(12u);
-    let h = pf(13u);
-    let cc = vec2<f32>(pf(48u) * w, pf(49u) * h);
-    let m = max(pf(50u) * max(w, h), 1e-9);
-    let o = 30u + 6u * min(ch, 2u);
+    let w = pf(WP_FRAME_W);
+    let h = pf(WP_FRAME_H);
+    let cc = vec2<f32>(pf(WP_EMB_CX) * w, pf(WP_EMB_CY) * h);
+    let m = max(pf(WP_EMB_R) * max(w, h), 1e-9);
+    let o = WP_PLANES + WP_PLANE_STRIDE * min(ch, 2u);
     let d = (p - cc) / m;
     let r2 = d.x * d.x + d.y * d.y;
     let f = pf(o) + r2 * (pf(o + 1u) + r2 * (pf(o + 2u) + r2 * pf(o + 3u)));
@@ -131,20 +128,20 @@ fn embedded_warp(p: vec2<f32>, ch: u32) -> vec2<f32> {
 
 fn corrected_to_source(p: vec2<f32>, ch: u32) -> vec2<f32> {
     let c = centre();
-    let hd = max(sqrt(pf(12u) * pf(12u) + pf(13u) * pf(13u)) / 2.0, 1e-9);
+    let hd = max(sqrt(pf(WP_FRAME_W) * pf(WP_FRAME_W) + pf(WP_FRAME_H) * pf(WP_FRAME_H)) / 2.0, 1e-9);
     var q = p;
-    let k1 = pf(24u);
+    let k1 = pf(WP_K1);
     if (k1 != 0.0) {
         let d = q - c;
         let r2 = (d.x * d.x + d.y * d.y) / (hd * hd);
         q = c + d * (1.0 + k1 * r2);
     }
-    let ld = pf(28u);
-    if (ld != 0.0 && pu(29u) != 0u) {
+    let ld = pf(WP_LENS_DIST);
+    if (ld != 0.0 && pu(WP_EMBEDDED) != 0u) {
         let s = embedded_warp(q, ch);
         q = q + (s - q) * ld;
     }
-    let k = pf(25u + ch);
+    let k = pf(WP_CA + ch);
     if (k != 0.0) {
         q = c + (q - c) * (1.0 + k);
     }
@@ -153,50 +150,54 @@ fn corrected_to_source(p: vec2<f32>, ch: u32) -> vec2<f32> {
 
 fn warp_gain(s: vec2<f32>) -> f32 {
     var g = 1.0;
-    let stops = pf(51u);
-    let w = pf(12u);
-    let h = pf(13u);
+    let stops = pf(WP_VIG_STOPS);
+    let w = pf(WP_FRAME_W);
+    let h = pf(WP_FRAME_H);
     if (stops != 0.0) {
         let hd = max(sqrt(w * w + h * h) / 2.0, 1e-9);
         let r = min(length(s - centre()) / hd, 1.5);
-        g *= exp2(stops * pow(r, pf(52u)));
+        g *= exp2(stops * pow(r, pf(WP_VIG_POWER)));
     }
-    let lv = pf(53u);
-    if (lv != 0.0 && pu(54u) != 0u) {
-        let cc = vec2<f32>(pf(60u) * w, pf(61u) * h);
-        let m = max(pf(62u) * max(w, h), 1e-9);
+    let lv = pf(WP_LENS_VIG);
+    if (lv != 0.0 && pu(WP_VIGNETTE) != 0u) {
+        let cc = vec2<f32>(pf(WP_VIG_CX) * w, pf(WP_VIG_CY) * h);
+        let m = max(pf(WP_VIG_R) * max(w, h), 1e-9);
         let d = s - cc;
         let r2 = (d.x * d.x + d.y * d.y) / (m * m);
         var vg = 1.0;
         var rp = r2;
-        for (var k = 0u; k < 5u; k++) {
-            vg += pf(55u + k) * rp;
+        for (var k = 0u; k < WP_VIG_K_LEN; k++) {
+            vg += pf(WP_VIG_K + k) * rp;
             rp *= r2;
         }
         g *= 1.0 + (vg - 1.0) * lv;
     }
-    if (pu(65u) != 0u) {
-        g *= exp2(pf(66u) * field_ev(vec2<f32>(s.x / w, s.y / h)));
+    if (pu(WP_FIELD) != 0u) {
+        g *= exp2(pf(WP_FIELD_AMOUNT) * field_ev(vec2<f32>(s.x / w, s.y / h)));
     }
     return g;
 }
 
 @compute @workgroup_size(16, 16)
 fn sample_warp(@builtin(global_invocation_id) g: vec3<u32>) {
-    let w = pu(2u);
-    let h = pu(3u);
+    let w = pu(WP_W);
+    let h = pu(WP_H);
     if (g.x >= w || g.y >= h) {
         return;
     }
-    let bw = pu(0u);
-    let bh = pu(1u);
+    let bw = pu(WP_BASE_W);
+    let bh = pu(WP_BASE_H);
     let px = f32(g.x) + 0.5;
     let py = f32(g.y) + 0.5;
-    let t = vec2<f32>(pf(4u) * px + pf(6u) * py + pf(8u), pf(5u) * px + pf(7u) * py + pf(9u));
+    // (the affine's words are column-major: x's and y's terms alternate)
+    let t = vec2<f32>(
+        pf(WP_AFFINE) * px + pf(WP_AFFINE + 2u) * py + pf(WP_AFFINE + 4u),
+        pf(WP_AFFINE + 1u) * px + pf(WP_AFFINE + 3u) * py + pf(WP_AFFINE + 5u),
+    );
     let c = to_corrected(t);
     let s = corrected_to_source(c, 1u);
-    let sx = pf(10u);
-    let sy = pf(11u);
+    let sx = pf(WP_SX);
+    let sy = pf(WP_SY);
     // CPU reference coverage avoids an f32 rounding discontinuity at the edge.
     let word = g.y * ((w + 31u) / 32u) + g.x / 32u;
     if ((coverage[word] & (1u << (g.x % 32u))) == 0u) {
@@ -204,13 +205,13 @@ fn sample_warp(@builtin(global_invocation_id) g: vec3<u32>) {
         return;
     }
     var v = bilinear(bw, bh, s.x * sx, s.y * sy);
-    if (pu(63u) != 0u) {
+    if (pu(WP_PER_CHANNEL) != 0u) {
         let qr = corrected_to_source(c, 0u);
         v.x = bilinear(bw, bh, qr.x * sx, qr.y * sy).x;
         let qb = corrected_to_source(c, 2u);
         v.z = bilinear(bw, bh, qb.x * sx, qb.y * sy).z;
     }
-    if (pu(64u) != 0u) {
+    if (pu(WP_GAIN) != 0u) {
         v = v * warp_gain(s);
     }
     put(g.y * w + g.x, v);

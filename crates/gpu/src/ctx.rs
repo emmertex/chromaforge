@@ -896,7 +896,9 @@ fn constants() -> String {
             GAIN_RANGE[0], GAIN_RANGE[1]
         );
     }
-    s += &format!("const WP_N: u32 = {}u;\n", crate::render::WARP_PARAMS);
+    // where each word of the warp, spot, spot-score and skin-combine blocks lives (`layout`: the host's writers fill the
+    // blocks by the same table)
+    s += &crate::layout::wgsl();
     s += &format!(
         "const AUTO_LRC_EV0: f32 = {:?};\nconst AUTO_LRC_EV1: f32 = {:?};\nconst AUTO_LRC_CH0: f32 = {:?};\nconst AUTO_LRC_CH1: f32 = {:?};\n",
         AUTO_LRC_EV.0, AUTO_LRC_EV.1, AUTO_LRC_CHROMA.0, AUTO_LRC_CHROMA.1
@@ -1916,7 +1918,7 @@ mod tests {
         // (a sample count typed into the score kernel: 24 spokes of 3 radii)
         assert!(!spot.contains("72"), "a ring sample count is typed in spot.wgsl");
         assert!(consts.contains(&format!("const RING_N: u32 = {}u;", lcc_pipeline::spots::ring_dirs().len() * 3)));
-        assert!(consts.contains(&format!("const WP_N: u32 = {}u;", crate::render::WARP_PARAMS)));
+        assert!(consts.contains(&format!("const WP_N: u32 = {}u;", crate::layout::WARP.words())));
         // the numbers the CPU draws with are the ones written
         assert!(consts.contains(&format!("const EYE_PET_BLACK: f32 = {:?};", lcc_pipeline::redeye::PET_BLACK)));
     }
@@ -2207,6 +2209,121 @@ mod tests {
         assert!(!sstep.is_empty(), "sstep moved");
         for part in ["width == 0.0", "is_nan(width)", "x < e1", "is_nan(x)"] {
             assert!(sstep.contains(part), "sstep lost its guard `{part}`");
+        }
+    }
+
+    /// The identifiers and numbers of WGSL `code` (split at everything that is not a letter, digit or underscore).
+    fn tokens(code: &str) -> std::collections::HashSet<&str> {
+        code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|t| !t.is_empty()).collect()
+    }
+
+    /// Word indices typed into `code`: `pu(<digits>u...` / `pf(<digits>u...` and `P[<digits>`. A block read goes by an
+    /// injected `<PREFIX>_<FIELD>` (`layout`), never by a number.
+    fn literal_indices(code: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for key in ["pu(", "pf(", "P["] {
+            for (at, _) in code.match_indices(key) {
+                let rest = &code[at + key.len()..];
+                if rest.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
+                    found.push(code[at..].lines().next().unwrap_or_default().trim().to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// The arguments (split at top-level commas) of every call of function `name` in `code`, definitions excluded.
+    fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
+        let mut calls = Vec::new();
+        for (at, _) in code.match_indices(&format!("{name}(")) {
+            let before = code[..at].trim_end();
+            if before.ends_with("fn") || code[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let (mut depth, mut args, mut cur) = (0usize, Vec::new(), String::new());
+            for c in code[at + name.len() + 1..].chars() {
+                match c {
+                    '(' => {
+                        depth += 1;
+                        cur.push(c);
+                    }
+                    ')' if depth == 0 => break,
+                    ')' => {
+                        depth -= 1;
+                        cur.push(c);
+                    }
+                    ',' if depth == 0 => args.push(std::mem::take(&mut cur).trim().to_string()),
+                    _ => cur.push(c),
+                }
+            }
+            args.push(cur.trim().to_string());
+            calls.push(args);
+        }
+        calls
+    }
+
+    /// The warp, spot, spot-score and Smooth Skin kernels read their parameter blocks by the offsets `layout` injects
+    /// (`WP_*`, `SP_*`, `SC_*`, `SKL_*`, `SKR_*`, `SK_*`), the host's writers fill the same tables by name, and the
+    /// constants add up to the block the writer makes. Read from the code with comments removed: a name that only a
+    /// comment mentions is not used, and a word index typed back in (which agrees by luck until a field moves) is caught.
+    /// (`sample_affine` and `orient`, in the first half of `geom.wgsl`, read their ten-word block by number.)
+    #[test]
+    fn the_kernels_read_their_parameter_blocks_by_the_injected_offsets() {
+        let consts = super::constants();
+        let code = |first_entry: &str| {
+            let m = super::MODULES.iter().find(|m| m.entries.contains(&first_entry)).map(|m| m.src).unwrap_or_default();
+            code_only(m)
+        };
+        let geom = code("sample_warp");
+        let warp_part = geom.split("fn field_ev(").nth(1).unwrap_or_default().to_string();
+        assert!(!warp_part.is_empty(), "the warp kernel moved");
+        let uses: [(&crate::layout::Layout, String); 5] = [
+            (&crate::layout::WARP, warp_part),
+            (&crate::layout::SPOT, code("spot_prep")),
+            (&crate::layout::SCORE, code("spot_score")),
+            (&crate::layout::SKIN_LAB, code("skin_lab")),
+            (&crate::layout::SKIN_COMBINE, code("skin_combine")),
+        ];
+        for (layout, kernel) in &uses {
+            let toks = tokens(kernel);
+            for (name, at, len) in layout.spans() {
+                assert!(consts.contains(&format!("const {}_{name}: u32 = {at}u;", layout.prefix)), "{}_{name} is not injected", layout.prefix);
+                // (the score kernel reads the image's size through the helpers it shares with `spot_prep`, as `SP_W` / `SP_H`:
+                // `layout`'s test holds the two blocks' W and H together)
+                if layout.prefix == "SC" && (name == "W" || name == "H") {
+                    continue;
+                }
+                assert!(
+                    toks.contains(format!("{}_{name}", layout.prefix).as_str()),
+                    "the {} kernel does not read {}_{name} ({len} words)",
+                    layout.prefix,
+                    layout.prefix
+                );
+            }
+            assert_eq!(literal_indices(kernel), Vec::<String>::new(), "a word index is typed into a {} kernel", layout.prefix);
+        }
+        // (a block offset passed to a helper is a name too: `ring_fits(src, 7u)` reads a literal that no `pu(7u)` shows)
+        for (kernel, call, last, prefix) in
+            [(&uses[2].1, "ring_fits", true, "SC_"), (&uses[2].1, "ring_sample", true, "SC_"), (&uses[4].1, "owner", true, "SK_")]
+        {
+            let calls = call_args(kernel, call);
+            assert!(!calls.is_empty(), "{call} is not called any more");
+            for args in calls {
+                let arg = if last { args.last() } else { args.first() }.cloned().unwrap_or_default();
+                assert!(arg.starts_with(prefix) || arg == "radii", "{call}(..) is given `{arg}`, not a {prefix}* offset");
+            }
+        }
+        // skin_reduce shares skin.wgsl with the two above
+        let reduce = code("skin_reduce");
+        let toks = tokens(&reduce);
+        for (name, _, _) in crate::layout::SKIN_REDUCE.spans() {
+            assert!(toks.contains(format!("SKR_{name}").as_str()), "skin_reduce does not read SKR_{name}");
+        }
+        assert_eq!(literal_indices(&reduce), Vec::<String>::new(), "a word index is typed into skin.wgsl");
+        // the constants carry the blocks' lengths: the writers' blocks are exactly that long (`layout`'s tests fill each
+        // writer completely; `warp_params`' test checks the real one)
+        for l in crate::layout::ALL {
+            assert!(consts.contains(&format!("const {}_N: u32 = {}u;", l.prefix, l.words())), "{}_N", l.prefix);
         }
     }
 

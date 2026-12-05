@@ -2,8 +2,11 @@
 // Bindings: img (rgb, read-write), pts (f32 data: see each kernel), al / sp / df / wt (work buffers
 // over the spot's box: alpha, source patch, masked difference, weights).
 //
-// Parameters of spot_prep / spot_apply: W, H, BX, BY, BW, BH, NPTS, R, INNER, OPACITY, OFFX, OFFY,
-// HEAL, FLAT (Even Out: `spots::flat_gain`). `pts`: the stroke's points (x, y; output pixels).
+// Parameters of spot_prep / spot_apply: `layout::SPOT` (`SP_<FIELD>`: W, H, BX, BY, BW, BH, NPTS, R, INNER, OPACITY,
+// OFFX, OFFY, HEAL, FLAT (Even Out: `spots::flat_gain`)); of spot_score: `layout::SCORE` (`SC_<FIELD>`). Both are
+// written into the prelude by `constants()` and filled by name on the host, so no word index is typed here (the image's
+// size, `SP_W` / `SP_H`, is `SC_W` / `SC_H` too: a test holds the two blocks' first words together).
+// `pts`: the stroke's points (x, y; output pixels).
 // SPOT_OUTSIDE_ALPHA, SPOT_WEIGHT_FLOOR, SPOT_GAIN_RANGE and SPOT_GAIN_FLOOR are `spots`' own numbers, written into
 // the prelude by `constants()`; the blur sigmas come from `spots::surround_sigma` / `own_sigma` on the host.
 
@@ -15,8 +18,8 @@ fn f32_max() -> f32 {
 
 // `Rgb32f::get_clamped`.
 fn px_at(x: i32, y: i32) -> vec3<f32> {
-    let w = i32(pu(0u));
-    let h = i32(pu(1u));
+    let w = i32(pu(SP_W));
+    let h = i32(pu(SP_H));
     let i = u32(clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1));
     return vec3<f32>(img[3u * i], img[3u * i + 1u], img[3u * i + 2u]);
 }
@@ -24,8 +27,8 @@ fn px_at(x: i32, y: i32) -> vec3<f32> {
 // `Rgb32f::sample_bilinear` (pixel centres at +0.5).
 fn bilinear(x: f32, y: f32) -> vec3<f32> {
     // (clamped like the CPU's: a coordinate past the edge reads the edge pixel)
-    let fx = clamp(x, -1.0, f32(pu(0u)) + 1.0) - 0.5;
-    let fy = clamp(y, -1.0, f32(pu(1u)) + 1.0) - 0.5;
+    let fx = clamp(x, -1.0, f32(pu(SP_W)) + 1.0) - 0.5;
+    let fy = clamp(y, -1.0, f32(pu(SP_H)) + 1.0) - 0.5;
     let x0 = floor(fx);
     let y0 = floor(fy);
     let tx = fx - x0;
@@ -44,33 +47,33 @@ fn bilinear(x: f32, y: f32) -> vec3<f32> {
 // Alpha, source patch and (Heal) the difference outside the stroke, over the box.
 @compute @workgroup_size(16, 16)
 fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let bw = pu(4u);
-    let bh = pu(5u);
+    let bw = pu(SP_BW);
+    let bh = pu(SP_BH);
     if (gid.x >= bw || gid.y >= bh) {
         return;
     }
     let i = gid.y * bw + gid.x;
-    let gx = pu(2u) + gid.x;
-    let gy = pu(3u) + gid.y;
+    let gx = pu(SP_BX) + gid.x;
+    let gy = pu(SP_BY) + gid.y;
     let px = f32(gx) + 0.5;
     let py = f32(gy) + 0.5;
     var d = f32_max();
-    for (var k = 0u; k < pu(6u); k++) {
+    for (var k = 0u; k < pu(SP_NPTS); k++) {
         let ex = px - pts[2u * k];
         let ey = py - pts[2u * k + 1u];
         d = min(d, sqrt(ex * ex + ey * ey));
     }
-    let alpha = (1.0 - sstep(pf(8u), pf(7u), d)) * pf(9u);
+    let alpha = (1.0 - sstep(pf(SP_INNER), pf(SP_R), d)) * pf(SP_OPACITY);
     al[i] = alpha;
-    let s = bilinear(px + pf(10u), py + pf(11u));
+    let s = bilinear(px + pf(SP_OFFX), py + pf(SP_OFFY));
     sp[3u * i] = s.x;
     sp[3u * i + 1u] = s.y;
     sp[3u * i + 2u] = s.z;
-    let gi = gy * pu(0u) + gx;
+    let gi = gy * pu(SP_W) + gx;
     let t = vec3<f32>(img[3u * gi], img[3u * gi + 1u], img[3u * gi + 2u]);
     let outside = select(0.0, 1.0, alpha < SPOT_OUTSIDE_ALPHA);
     var m = (t - s) * outside;
-    if (pu(13u) != 0u) {
+    if (pu(SP_FLAT) != 0u) {
         // Even Out: the target itself (its own smooth tone, once blurred) and the target outside the stroke
         sp[3u * i] = t.x;
         sp[3u * i + 1u] = t.y;
@@ -86,8 +89,8 @@ fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
 // Blend the (healed) patch into the image (df, wt: the blurred difference and weights).
 @compute @workgroup_size(16, 16)
 fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let bw = pu(4u);
-    let bh = pu(5u);
+    let bw = pu(SP_BW);
+    let bh = pu(SP_BH);
     if (gid.x >= bw || gid.y >= bh) {
         return;
     }
@@ -97,13 +100,13 @@ fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     var v = vec3<f32>(sp[3u * i], sp[3u * i + 1u], sp[3u * i + 2u]);
-    if (pu(12u) != 0u) {
+    if (pu(SP_HEAL) != 0u) {
         let m = max(wt[i], SPOT_WEIGHT_FLOOR);
         v = v + vec3<f32>(df[3u * i] / m, df[3u * i + 1u] / m, df[3u * i + 2u] / m);
     }
-    let gi = (pu(3u) + gid.y) * pu(0u) + pu(2u) + gid.x;
+    let gi = (pu(SP_BY) + gid.y) * pu(SP_W) + pu(SP_BX) + gid.x;
     let t = vec3<f32>(img[3u * gi], img[3u * gi + 1u], img[3u * gi + 2u]);
-    if (pu(13u) != 0u) {
+    if (pu(SP_FLAT) != 0u) {
         // Even Out (`spots::flat_gain`): sp is the target's own smooth tone, df / wt the blurred
         // surroundings and their weight; the gain lifts the one to the other
         let m = max(wt[i], SPOT_WEIGHT_FLOOR);
@@ -133,7 +136,7 @@ fn ring_sample(c: vec2<f32>, k: u32, radii: u32) -> vec4<f32> {
     let o = 2u * NCAND + 2u * spoke;
     let x = c.x + pts[o] * rr;
     let y = c.y + pts[o + 1u] * rr;
-    if (x < 0.0 || y < 0.0 || x >= f32(pu(0u)) || y >= f32(pu(1u))) {
+    if (x < 0.0 || y < 0.0 || x >= f32(pu(SP_W)) || y >= f32(pu(SP_H))) {
         return vec4<f32>(0.0);
     }
     return vec4<f32>(bilinear(x, y), 1.0);
@@ -153,7 +156,7 @@ fn sq(v: f32) -> f32 {
 }
 
 // `spots::score` of every candidate source (one invocation each) into `al`.
-// Parameters: W, H, TX, TY, then the surroundings' radii (3) and the inside's (3).
+// Parameters: `layout::SCORE`: W, H, TX, TY, then the surroundings' radii and the inside's (`SC_AROUND`, `SC_WITHIN`).
 // `pts`: NCAND candidate offsets (x, y), then the RING_SPOKES spoke directions (cos, sin).
 @compute @workgroup_size(64)
 fn spot_score(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -161,31 +164,31 @@ fn spot_score(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (j >= NCAND) {
         return;
     }
-    let tgt = vec2<f32>(pf(2u), pf(3u));
+    let tgt = vec2<f32>(pf(SC_TX), pf(SC_TY));
     let src = tgt + vec2<f32>(pts[2u * j], pts[2u * j + 1u]);
-    if (!ring_fits(tgt, 4u) || !ring_fits(src, 4u)) {
+    if (!ring_fits(tgt, SC_AROUND) || !ring_fits(src, SC_AROUND)) {
         al[j] = f32_max();
         return;
     }
     var s = 0.0;
     for (var k = 0u; k < RING_N; k++) {
-        let p = ring_sample(tgt, k, 4u).xyz;
-        let q = ring_sample(src, k, 4u).xyz;
+        let p = ring_sample(tgt, k, SC_AROUND).xyz;
+        let q = ring_sample(src, k, SC_AROUND).xyz;
         for (var c = 0u; c < 3u; c++) {
             let u = sq(p[c]);
             let v = sq(q[c]);
             s += (u - v) * (u - v);
         }
     }
-    if (ring_fits(src, 7u)) {
+    if (ring_fits(src, SC_WITHIN)) {
         var mean_a = 0.0;
         for (var k = 0u; k < RING_N; k++) {
-            mean_a += sq(ring_sample(tgt, k, 4u).y);
+            mean_a += sq(ring_sample(tgt, k, SC_AROUND).y);
         }
         mean_a = mean_a / f32(RING_N);
         var var_ = 0.0;
         for (var k = 0u; k < RING_N; k++) {
-            let e = sq(ring_sample(src, k, 7u).y) - mean_a;
+            let e = sq(ring_sample(src, k, SC_WITHIN).y) - mean_a;
             var_ += e * e;
         }
         var_ = var_ / f32(RING_N);
