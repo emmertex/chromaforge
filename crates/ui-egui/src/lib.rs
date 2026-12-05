@@ -519,6 +519,8 @@ mod tests_thumb_churn;
 #[cfg(test)]
 mod tests_titlebar;
 #[cfg(test)]
+mod tests_toast_sites;
+#[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
 mod tests_tool_pan;
