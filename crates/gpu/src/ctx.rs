@@ -819,6 +819,16 @@ fn constants() -> String {
         s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
     }
     s += &format!("const CURVE_SPACE_GAMMA: f32 = {:?};\n", lcc_pipeline::finish::CURVE_SPACE_GAMMA);
+    // mid grey (`tone::GREY`), the hue clip's fade (`finish::hue_fade`) and the colour map's chroma fade (`colour_map`): the
+    // CPU's numbers, read by `common.wgsl` and the finish kernel by name
+    s += &format!(
+        "const GREY: f32 = {:?};\nconst HUE_FADE_FROM: f32 = {:?};\nconst HUE_FADE_EV: f32 = {:?};\nconst COLOUR_MAP_FADE = vec2<f32>({:?}, {:?});\n",
+        lcc_pipeline::tone::GREY,
+        lcc_pipeline::finish::HUE_FADE_FROM,
+        lcc_pipeline::finish::HUE_FADE_EV,
+        lcc_pipeline::colour_map::FADE_FROM,
+        lcc_pipeline::colour_map::FADE_TO
+    );
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\nconst RGB_CONTRAST_N: u32 = {RGB_CONTRAST_N}u;\n"
     );
@@ -1998,6 +2008,40 @@ mod tests {
             );
         }
         assert!(!src.contains("1e-3"), "the band weight floor is typed into skin.wgsl");
+    }
+
+    /// Mid grey, the hue clip's fade and the colour map's chroma fade are the pipeline's constants (`tone::GREY`,
+    /// `finish::HUE_FADE_*`, `colour_map::FADE_*`), injected, and the kernels use them by name: the typed copies
+    /// (`const GREY = 0.18` in `common.wgsl`, `HUE_FADE_FROM` in `finish.wgsl`, 0.18 and 0.008 / 0.035 in the code) are gone.
+    /// Read from the code, comments removed.
+    #[test]
+    fn grey_the_hue_fade_and_the_colour_map_fade_are_injected_and_used_by_name() {
+        use lcc_pipeline::{colour_map, finish, tone};
+        let consts = super::constants();
+        let finish_code = code_only(include_str!("wgsl/finish.wgsl"));
+        let common_code = code_only(include_str!("wgsl/common.wgsl"));
+        assert!(consts.contains(&format!("const GREY: f32 = {:?};", tone::GREY)));
+        assert!(consts.contains(&format!("const HUE_FADE_FROM: f32 = {:?};", finish::HUE_FADE_FROM)));
+        assert!(consts.contains(&format!("const HUE_FADE_EV: f32 = {:?};", finish::HUE_FADE_EV)));
+        assert!(consts.contains(&format!("const COLOUR_MAP_FADE = vec2<f32>({:?}, {:?});", colour_map::FADE_FROM, colour_map::FADE_TO)));
+        for (name, code) in [
+            ("GREY", &finish_code),
+            ("GREY", &common_code),
+            ("HUE_FADE_FROM", &finish_code),
+            ("HUE_FADE_EV", &finish_code),
+            ("COLOUR_MAP_FADE", &finish_code),
+        ] {
+            assert!(tokens(code).contains(name), "the kernel code does not use {name}");
+        }
+        // no definition of their own, and the numbers are not typed beside the names
+        for (name, code) in [("finish.wgsl", &finish_code), ("common.wgsl", &common_code)] {
+            for def in ["const GREY", "const HUE_FADE_FROM", "const HUE_FADE_EV", "const COLOUR_MAP_FADE"] {
+                assert!(!code.contains(def), "{name} defines {def} itself");
+            }
+            for typed in [format!("{:?}", tone::GREY), format!("{:?}", colour_map::FADE_FROM), format!("{:?}", colour_map::FADE_TO)] {
+                assert!(!code.contains(&typed), "{name} types {typed}");
+            }
+        }
     }
 
     /// The joint colour NR's median of 8 (`med8` in `nrcj.wgsl`, written on plain variables a to h) is the CPU's sorting

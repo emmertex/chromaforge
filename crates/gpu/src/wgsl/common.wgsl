@@ -41,7 +41,6 @@ fn rem_euclid(a: f32, b: f32) -> f32 {
 
 const PI: f32 = 3.14159265358979323846;
 const TAU: f32 = 6.28318530717958647692;
-const GREY: f32 = 0.18;
 
 fn wrap_angle(a: f32) -> f32 {
     return rem_euclid(a + PI, TAU) - PI;
