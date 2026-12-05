@@ -704,6 +704,29 @@ fn dust_is_not_analysed_on_a_photo_whose_automatic_upright_is_pending() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A batch dust run names every photo it left out: one the catalog holds no size for has a 1 x 1 frame, every position on
+/// it wrong, so it is refused (alone) or listed (in a batch) instead of being analysed or dropped without a word.
+#[test]
+fn a_dust_batch_lists_the_photos_it_left_out() {
+    let _maps = crate::sensor_maps::change_generation();
+    let mut s = Session::new();
+    let mut ids = Vec::new();
+    for k in 0..2 {
+        let id = s.catalog.alloc_photo_id();
+        let p = lcc_catalog::Photo::new(id, lcc_catalog::Source::Demo { scene: 0 }, &format!("_U9_{k:04}.dng"), "DNG", 0, 0, "now");
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        ids.push(id.0);
+    }
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    let e = s.execute("spot.findDust", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("no size"), "{e}");
+    let j = s.execute("spot.findDust", &json!({"ids": ids, "wait": true})).unwrap();
+    assert_eq!((j["total"].as_u64(), j["done"].as_u64(), j["failed"].as_u64()), (Some(2), Some(2), Some(2)), "{j}");
+    let listed: Vec<(u64, bool)> =
+        j["errors"].as_array().unwrap().iter().map(|e| (e[0].as_u64().unwrap(), e[1].as_str().unwrap().contains("no size"))).collect();
+    assert_eq!(listed, ids.iter().map(|i| (*i, true)).collect::<Vec<_>>(), "{j}");
+}
+
 /// Settings → Import → Remove dust on import: an import starts Remove Dust on the new raws in the background (off
 /// by default; a PNG is never included).
 #[test]
