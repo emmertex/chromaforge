@@ -152,6 +152,18 @@ fn tile_edge(tile: u32, unit: u32, past_max: PastMax) -> Result<usize> {
     Ok(aligned as usize)
 }
 
+/// `edge` (a [`tile_edge`], a multiple of `unit`) held to what the reader accepts over a `w × h` raster of `cpp` samples a pixel
+/// ([`crate::tiffraw::tile_edge_is_readable`]): stepped down by `unit` until the grid and its smallest tile are within the
+/// reader's limits, at least `unit`. A tile past the image only pads it, so the picture is the same; without this a three-sample
+/// or long thin image written with a large edge is a DNG this app refuses to read back.
+fn readable_tile_edge(edge: usize, unit: usize, w: usize, h: usize, cpp: usize) -> usize {
+    let mut edge = edge.max(unit);
+    while edge > unit && !crate::tiffraw::tile_edge_is_readable(w, h, cpp, edge) {
+        edge -= unit;
+    }
+    edge
+}
+
 /// Tiles of `tile` pixels a side over a `w × h` raster: columns, and in all.
 fn tile_grid(w: usize, h: usize, tile: usize) -> (usize, usize) {
     let across = w.div_ceil(tile);
@@ -306,6 +318,25 @@ fn exif_ifd(m: &lcc_meta::Metadata) -> Option<IfdBuilder> {
 
 fn srat_mat(m: &Mat3) -> Value {
     Value::SRational(m.0.iter().flatten().map(|&v| srational(v)).collect())
+}
+
+/// The vertical `DefaultScale` of a pixel aspect: the short rational ([`rational`], so `2.0` is `2/1`) when the reader gets
+/// the same `f32` back from it, else the exact binary fraction of the `f32` (a ratio like `5/3` rounded to six decimals is
+/// one `f32` step off, and the stretch of a tall picture can then differ by a row). Every finite `f32` of 1.5 to 4 is a
+/// whole number over a power of two that fits a `u32`, so the second form always exists; anything else (not written at all)
+/// falls to the rounded one.
+fn aspect_rational(aspect: f32) -> (u32, u32) {
+    let (n, d) = rational(f64::from(aspect));
+    if d != 0 && (f64::from(n) / f64::from(d)) as f32 == aspect {
+        return (n, d);
+    }
+    for k in 0..=31u32 {
+        let n = f64::from(aspect) * (1u64 << k) as f64;
+        if n.fract() == 0.0 && n <= f64::from(u32::MAX) {
+            return (n as u32, 1u32 << k);
+        }
+    }
+    (n, d)
 }
 
 fn rat_vec(v: &[f64]) -> Value {
@@ -570,7 +601,7 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
         }
         (RawData::U16(v), DngCompression::LossyJpeg { tile, quality, .. }) => {
             // `lossy_source` made 3-sample 8-bit codes
-            let tile = tile_edge(tile, 16, PastMax::Clamp)?;
+            let tile = readable_tile_edge(tile_edge(tile, 16, PastMax::Clamp)?, 16, w, h, cpp);
             ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![8; cpp]));
             ifd.set(t::COMPRESSION, Value::Short(vec![compression::LOSSY_JPEG]));
             ifd.set(t::LINEARIZATION_TABLE, Value::Short(lossy_linearization()));
@@ -622,7 +653,7 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
                     ifd.set_image(ImageData::Strips { rows_per_strip: rows as u32, strips });
                 }
                 DngCompression::Deflate { tile, .. } => {
-                    let tile = tile_edge(tile, 16, PastMax::Clamp)?;
+                    let tile = readable_tile_edge(tile_edge(tile, 16, PastMax::Clamp)?, 16, w, h, cpp);
                     ifd.set(t::COMPRESSION, Value::Short(vec![compression::ADOBE_DEFLATE]));
                     ifd.set(t::PREDICTOR, Value::Short(vec![2]));
                     let (across, count) = tile_grid(w, h, tile);
@@ -645,7 +676,7 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
                 // handled above (the data is converted first)
                 DngCompression::LossyJpeg { .. } => return Err(RawError::Unsupported("lossy DNG of this data".into())),
                 DngCompression::Lj92 { tile } => {
-                    let tile = tile_edge(tile, 2, PastMax::Refuse)?;
+                    let tile = readable_tile_edge(tile_edge(tile, 2, PastMax::Refuse)?, 2, w, h, cpp);
                     ifd.set(t::COMPRESSION, Value::Short(vec![compression::JPEG]));
                     let (across, count) = tile_grid(w, h, tile);
                     let tiles: Vec<Vec<u8>> = (0..count)
@@ -788,6 +819,21 @@ pub fn write_rendered_dng(
 mod tests {
     use super::*;
     use crate::{BlackLevel, OpcodeLists, RawData, RawFormat, RawImage, Rect};
+
+    /// A pixel aspect is written as the short rational when the reader gets the same `f32` back from it, else as the exact
+    /// binary fraction: whole and dyadic ratios keep their short form, `5/3` and `1.6` come back to the bit, and the range
+    /// ends are exact (`1.6` as an `f32` is not 1.6, so it takes `rational`'s six-decimal form, which reads back the same).
+    #[test]
+    fn an_aspect_is_written_as_a_rational_that_reads_back_the_same_f32() {
+        assert_eq!(aspect_rational(2.0), (2, 1));
+        assert_eq!(aspect_rational(4.0), (4, 1));
+        assert_eq!(aspect_rational(1.5), (15, 10), "the short form is `rational`'s, not reduced");
+        for a in [1.5f32, 4.0, 1.6, 5.0f32 / 3.0, 1.0 / 0.6, 1.5000001, 3.9999998, 2.718_281_7] {
+            let (n, d) = aspect_rational(a);
+            assert!(d != 0, "{a}");
+            assert_eq!((f64::from(n) / f64::from(d)) as f32, a, "{a} as {n}/{d}");
+        }
+    }
 
     /// Deflate tiles of `tile × tile` pad into a square buffer that grows with the square: a
     /// caller-supplied edge of `u32::MAX` would make the writer pad an 8 × 8 image into billions of
@@ -1079,11 +1125,14 @@ mod tests {
             ifd.u32(t::TILE_WIDTH).expect("tiled")
         };
         let raw = tiny_raw();
+        let fit = |want: u32, unit: usize| readable_tile_edge(want as usize, unit, raw.width, raw.height, raw.cpp) as u32;
+        assert_eq!((fit(2048, 16), fit(2032, 16), fit(1024, 16), fit(1040, 16), fit(2048, 2), fit(1026, 2)), (1024, 1024, 1024, 1024, 1024, 1024));
         let deflate = |raw: &RawImage, tile, half| {
             let opts = DngWriteOptions { compression: DngCompression::Deflate { tile, half }, ..DngWriteOptions::default() };
             write_dng(raw, &opts).expect("writes")
         };
         for (tile, want) in [(0, 16), (15, 16), (16, 16), (17, 16), (2047, 2032), (2048, 2048), (2049, 2048), (4096, 2048)] {
+            let want = fit(want, 16);
             assert_eq!(tile_width(&deflate(&raw, tile, false)), want, "deflate, integer, tile {tile}");
             assert_eq!(tile_width(&deflate(&float_raw(), tile, true)), want, "deflate, half float, tile {tile}");
         }
@@ -1091,17 +1140,20 @@ mod tests {
         let lj92 = |tile| write_dng(&raw, &DngWriteOptions { compression: DngCompression::Lj92 { tile }, ..DngWriteOptions::default() });
         for (tile, want) in [(0, 2), (1, 2), (2, 2), (3, 2), (4, 4), (2046, 2046), (2047, 2046), (2048, 2048), (2049, 2048)] {
             let dng = lj92(tile).unwrap_or_else(|e| panic!("lj92 tile {tile}: {e}"));
-            assert_eq!(tile_width(&dng), want, "lj92, tile {tile}");
+            assert_eq!(tile_width(&dng), fit(want, 2), "lj92, tile {tile}");
             assert_eq!(crate::decode(&dng).expect("decodes").data, raw.data, "lj92 tile {tile}: the samples");
         }
         for tile in [2050, 2051, 65534, u32::MAX] {
             assert!(matches!(lj92(tile), Err(RawError::Limit("tile too large"))), "lj92, tile {tile}");
         }
         let mosaic = RawImage { cfa: Some(crate::Cfa::bayer("RGGB").expect("a Bayer pattern")), ..tiny_raw() };
+        // a lossy DNG stores the developed picture: three 8-bit samples a pixel, so the reader's padding limit bites sooner
+        let lossy_fit = |want: u32| readable_tile_edge(want as usize, 16, 8, 8, 3) as u32;
+        assert_eq!(lossy_fit(2048), 592);
         for (tile, want) in [(15, 16), (17, 16), (2047, 2032), (2049, 2048), (4096, 2048)] {
             let opts =
                 DngWriteOptions { compression: DngCompression::LossyJpeg { tile, quality: 90, long_edge: None }, ..DngWriteOptions::default() };
-            assert_eq!(tile_width(&write_dng(&mosaic, &opts).expect("writes")), want, "lossy, tile {tile}");
+            assert_eq!(tile_width(&write_dng(&mosaic, &opts).expect("writes")), lossy_fit(want), "lossy, tile {tile}");
         }
     }
 

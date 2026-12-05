@@ -87,7 +87,7 @@ pub fn check_image(data: &[u8], info: &ImageInfo) -> Result<usize> {
     // its samples (or one tile of more than TILE_SAMPLES_FLOOR on a tiny image) is no picture (issue #2554).
     let ccpp = if info.planar == 2 { 1 } else { cpp as u64 };
     let nominal = chunks.iter().fold(0u64, |sum, c| sum.saturating_add(u64::from(c.width).saturating_mul(u64::from(c.height)).saturating_mul(ccpp)));
-    if nominal > (total as u64).saturating_mul(4).max(TILE_SAMPLES_FLOOR) {
+    if nominal > grid_budget(total as u64) {
         return Err(RawError::Limit("image data chunks far larger than the image"));
     }
     // Plausibility bound before allocating: no supported coding stores more than MAX_SAMPLES_PER_BYTE (2048) samples per byte (8-bit samples;
@@ -180,6 +180,34 @@ pub(crate) fn read_image_in(mode: crate::Mode, data: &[u8], info: &ImageInfo, or
 
 /// The nominal samples of all chunks [`check_image`] allows whatever the image size: one 2048 × 2048 tile.
 const TILE_SAMPLES_FLOOR: u64 = 1 << 22;
+
+/// The most nominal samples all the chunks of an image of `total` samples may add up to ([`check_image`]): four times the
+/// image, or [`TILE_SAMPLES_FLOOR`] where that is more.
+fn grid_budget(total: u64) -> u64 {
+    total.saturating_mul(4).max(TILE_SAMPLES_FLOOR)
+}
+
+/// The most nominal samples a deflated chunk may have for `visible` samples of it inside the image: [`MAX_PADDING_FACTOR`]
+/// times that, plus 1 Mi samples of slack.
+fn padding_limit(visible: usize) -> usize {
+    visible.saturating_mul(MAX_PADDING_FACTOR).saturating_add(1 << 20)
+}
+
+/// Whether the reader accepts a grid of square tiles of `edge` pixels over a `w × h` raster of `cpp` samples a pixel: the
+/// grid's nominal samples within [`grid_budget`], and the smallest tile (the corner one, mostly padding when the edge is far
+/// past the image) within [`padding_limit`]. The writer holds its tile edge to this, so what it writes reads back whatever
+/// edge a caller asked for: the same two rules, not a copy of them.
+pub(crate) fn tile_edge_is_readable(w: usize, h: usize, cpp: usize, edge: usize) -> bool {
+    if edge == 0 || w == 0 || h == 0 {
+        return false;
+    }
+    let (across, down) = (w.div_ceil(edge), h.div_ceil(edge));
+    let nominal_each = (edge as u64).saturating_mul(edge as u64).saturating_mul(cpp as u64);
+    let nominal = nominal_each.saturating_mul(across as u64).saturating_mul(down as u64);
+    let total = (w as u64).saturating_mul(h as u64).saturating_mul(cpp as u64);
+    let (corner_w, corner_h) = (w - (across - 1) * edge, h - (down - 1) * edge);
+    nominal <= grid_budget(total) && nominal_each <= padding_limit(corner_w.saturating_mul(corner_h).saturating_mul(cpp)) as u64
+}
 
 /// Decode all chunks of `info` into one buffer of `width × height × cpp` samples.
 pub fn read_image(data: &[u8], info: &ImageInfo, order: ByteOrder, packing: Packing) -> Result<RawData> {
@@ -451,7 +479,7 @@ fn decode_chunk(data: &[u8], info: &ImageInfo, c: &Chunk, order: ByteOrder, pack
             // inflated and predicted, which padding-only work would make gigabytes.
             // Nor may the nominal chunk be mostly padding outside the image (a tile far larger than the picture):
             // its allocation and predictor pass would be spent on samples nobody reads.
-            if n > vw.saturating_mul(vh).saturating_mul(cpp).saturating_mul(MAX_PADDING_FACTOR).saturating_add(1 << 20) {
+            if n > padding_limit(vw.saturating_mul(vh).saturating_mul(cpp)) {
                 return Err(RawError::Limit("deflated chunk is mostly padding outside the image"));
             }
             if (src.len() as u64).saturating_mul(2048) < inflate_len {
