@@ -189,7 +189,8 @@ credit. They are downloaded separately after consent and read by our own Rust ex
 are bundled. No GPL decoder or neural runtime code is included. Model metadata is in
 `crates/denoise-core/src/known.rs`.
 
-Installation checks the manifest, model hash and size, then runs a synthetic self-test:
+Installation checks the manifest and, when the manifest names one, the model's SHA-256 (a model file whose manifest has
+no `sha256` is only as checked as the self-test below), then runs a synthetic self-test:
 finite output of the promised shape, repeatability, the declared scale and reduced
 noise. Unsupported operators, malformed files and a failed self-test return errors.
 The UI performs copying, extraction, hashing, parsing and CPU/GPU self-tests on one
@@ -201,7 +202,11 @@ The synchronous command remains available for scripts that require the result im
 The current contract is `bayerToRgb`: normalized, black-subtracted, non-white-balanced
 RGGB planes `[1, 4, tile, tile]` produce camera RGB `[1, 3, 2*tile, 2*tile]`.
 RawNIND uses a 512-cell tile, 64-cell overlap and a mean-matched nominal gain of 1e6.
-See `DenoiserManifest` for the validated JSON schema.
+See `DenoiserManifest` for the validated JSON schema. Its keys are camelCase (`sizeBytes`, `gain.maxDeviation`; an
+installed copy written by an earlier version may still say `max_deviation`, which is read), and a key the manifest does
+not have is an error that names it, so a misspelled `sha256` or `licence` cannot silently switch the hash check off or
+blank the terms. Text shown to the user (name, version, licence, notice, provenance) may not contain invisible or
+text-direction characters, and only the notice and provenance may span lines.
 
 ## Photos, previews and exports
 
@@ -352,9 +357,14 @@ the tile's samples as little-endian half floats, byte-shuffled (low bytes, then 
 → {"v":1,"token":"…","op":"hello"}
 ← {"ok":true,"v":1,"device":"GPU: …","model":{"id":"…","version":"…","sha256":"…"},"tile":T}
 → {"v":1,"token":"…","op":"run","model":"<sha256>","tile":T,"bytes":N}   + N bytes (4 planes of T × T cells)
-← {"ok":true,"tile":T,"bytes":N}                                        + N bytes (3 planes of 2T × 2T pixels)
+← {"ok":true,"tile":T,"bytes":N,"scale":S}                              + N bytes (3 planes of 2T × 2T pixels)
 ← {"ok":false,"error":"…"}
 ```
+
+A half float stops at 65504 while a model answers in its own scale (a million times the picture's, for the default raw
+model), so a payload may carry `scale`: a power of two, at most 2^64, that every sample is divided by before it is
+packed and multiplied by after it is unpacked. It is left out when it is 1, which is also what a peer that does not know
+it sends and assumes. A payload holding the half-float patterns of infinity or NaN is refused, not read as a number.
 
 ## Commands and limits
 
