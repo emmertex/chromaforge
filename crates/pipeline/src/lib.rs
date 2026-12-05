@@ -788,11 +788,14 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     // it into a Heal in the window while the whole render, and the export, kept the fill; an Even Out spot reads no
     // source either, so it is not asked for one: `spots::needs_picked_source`)
     if settings.spots.iter().any(spots::needs_picked_source) {
+        // (every spot is picked on one 512 px picture of the frame, made once: not one resample of the whole source per spot)
+        let basis = spots::PickBasis::new(aux(), info, &settings);
         let picked: Vec<Option<lcc_geom::Point>> = settings
             .spots
             .iter()
             .map(|sp| {
-                sp.source_offset.or_else(|| spots::needs_picked_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten())
+                sp.source_offset
+                    .or_else(|| spots::needs_picked_source(sp).then(|| basis.as_ref().and_then(|b| spots::pick_source_in(b, sp, None))).flatten())
             })
             .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {

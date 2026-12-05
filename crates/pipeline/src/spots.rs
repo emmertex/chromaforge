@@ -140,16 +140,39 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
     ranked_sources(img, target, r).first().copied().unwrap_or_else(|| fallback_source(r))
 }
 
+/// The fixed-size picture of the whole frame a source is picked on ([`pick_source_in`]): the photo resampled to 512 px
+/// under `s`'s framing. Built once for every spot of a plan that needs one.
+pub struct PickBasis {
+    frame: Frame,
+    w: usize,
+    h: usize,
+    img: Rgb32f,
+}
+
+impl PickBasis {
+    /// The picture of `src` developed with `s`; `None` when the frame has no pixels.
+    pub fn new(src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_develop::DevelopSettings) -> Option<PickBasis> {
+        let frame = crate::frame_for(src, info, s, true);
+        let (w, h) = frame.fit(512, 512);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let img = frame.sample(src, w, h);
+        Some(PickBasis { frame, w, h, img })
+    }
+}
+
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
 /// away from it ("refresh source"). `None` when no candidate fits in the image.
 pub fn pick_source(src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_develop::DevelopSettings, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
-    let frame = crate::frame_for(src, info, s, true);
-    let (w, h) = frame.fit(512, 512);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let img = frame.sample(src, w, h);
+    pick_source_in(&PickBasis::new(src, info, s)?, spot, avoid)
+}
+
+/// [`pick_source`] on a picture already made ([`PickBasis::new`]): the plan's spots share one.
+pub fn pick_source_in(basis: &PickBasis, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
+    let PickBasis { frame, w, h, img } = basis;
+    let (w, h) = (*w, *h);
     let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
     let t = to_out.apply(*spot.points.first()?);
     let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
@@ -158,7 +181,7 @@ pub fn pick_source(src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_develop::Deve
         ((b.x - a.x) as f32, (b.y - a.y) as f32)
     });
     let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
-    let d = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
+    let d = ranked_sources(img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
     let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
     Some(Point::new(n1.x - n0.x, n1.y - n0.y))
 }

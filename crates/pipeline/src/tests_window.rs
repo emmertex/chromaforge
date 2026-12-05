@@ -1619,3 +1619,27 @@ fn a_window_that_cannot_be_held_is_rendered_as_the_whole_frame() {
     let (max, mean) = compare_inset(&whole, &part, win, 0);
     assert!(max == 0 && mean == 0.0, "the window is the whole render's pixels: max {max}, mean {mean}");
 }
+
+// Given several Clone / Heal spots without a source, the plan gives each the source a pick of that spot alone gives (the
+// pick is made on one picture of the frame, shared by the spots of a plan, not on one made per spot)
+#[test]
+fn every_sourceless_spot_of_a_plan_gets_the_source_its_own_pick_gives() {
+    let src = scene();
+    let info = SourceInfo::default();
+    let mut s = DevelopSettings::default();
+    for (i, at) in [(0.2, 0.3), (0.55, 0.5), (0.8, 0.7)].into_iter().enumerate() {
+        let mut sp = clone_spot(at);
+        sp.source_offset = None;
+        sp.mode = if i == 1 { lcc_develop::SpotMode::Heal } else { lcc_develop::SpotMode::Clone };
+        s.spots.push(sp);
+    }
+    let plan = crate::plan(&src, &info, &s, &RenderRequest::fit(W, H));
+    let mut picks = Vec::new();
+    for (given, asked) in plan.settings.spots.iter().zip(&s.spots) {
+        let alone = crate::spots::pick_source(&src, &info, &s, asked, None);
+        assert!(alone.is_some(), "the fixture's spot has a source to pick");
+        assert_eq!(given.source_offset, alone, "{:?}", asked.points);
+        picks.push(alone);
+    }
+    assert!(picks.windows(2).any(|p| p[0] != p[1]), "the spots do not all pick the same offset (the test sees a difference): {picks:?}");
+}
