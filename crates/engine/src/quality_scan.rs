@@ -442,6 +442,9 @@ pub struct QualityScanRun {
     total: u64,
     /// The activity row: dropped, the row goes.
     task: TaskGuard,
+    /// A background run (rank 3, `crate::sched`): no new batch starts while an export, an import or the photo on
+    /// screen needs the machine. A run asked to `wait` is not paced.
+    paced: bool,
 }
 
 impl QualityScanRun {
@@ -561,7 +564,16 @@ impl Session {
                     Err(e) => json!({"active": false, "done": true, "error": e.to_string()}),
                 };
             }
-            // 3. the next batch
+            // 3. the next batch, once there is spare capacity for it (the batch measuring finishes on its own)
+            if run.paced
+                && let Some(why) = self.spare_held()
+            {
+                run.task.progress(run.measured, run.total);
+                let mut progress = run.progress();
+                progress["heldBy"] = json!(why);
+                self.quality_scan = Some(run);
+                return progress;
+            }
             let next: Vec<PhotoId> = run.queue.drain(..LANES.min(run.queue.len())).collect();
             let handle = run.task.handle();
             match self.quality_scan_batch(next, run.options, handle) {
@@ -742,6 +754,7 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
             clips,
             total,
             task,
+            paced: false,
         });
         // run the state machine to the end right here: the frame it ends on is the summary
         return Ok(s.wait_for_quality_scan(WAIT_LIMIT));
@@ -769,6 +782,7 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
         clips,
         total,
         task,
+        paced: true,
     });
     Ok(json!({"started": true, "done": false, "photos": total, "skipped": skipped, "clips": clips}))
 }
