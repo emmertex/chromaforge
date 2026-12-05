@@ -2152,7 +2152,9 @@ impl Session {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
         };
-        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
+        // (a clip never takes an orientation, its frames are shown as they were shot: nothing of it turns with a paste or
+        // sync that carries one, as Rotate refuses it)
+        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation)).filter(|_| !self.is_clip(id));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
             let kept_frame = before.as_ref().and_then(|b| self.attach_frame(id, b).ok());
             let new_frame = self.attach_frame(id, &settings).ok();

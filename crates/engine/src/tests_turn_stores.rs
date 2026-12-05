@@ -205,3 +205,22 @@ fn a_clip_is_not_rotated() {
     assert_ne!(s.develop_of(photo).unwrap().orientation, lcc_geom::Orientation::Normal);
     assert_eq!(s.develop_of(clip).unwrap().crop.geometry.rect, d.crop.geometry.rect);
 }
+
+/// A paste or sync that carries another orientation onto a clip turns nothing of the clip (Rotate refuses clips because
+/// its frames are never turned): its own Transform and Upright stay as they were.
+#[test]
+fn a_sync_that_turns_a_photo_does_not_turn_a_clips_stores() {
+    let mut s = Session::with_demo();
+    let clip = clip_in(&mut s);
+    let mut own = DevelopSettings::default();
+    own.geometry.vertical = 30.0;
+    own.geometry.guides = vec![(Point::new(0.1, 0.2), Point::new(0.15, 0.9))];
+    s.set_develop(clip, own.clone(), "Transform").unwrap();
+    let mut synced = own.clone();
+    synced.orientation = own.orientation.rotated(true);
+    s.set_develop(clip, synced, "Sync Settings").unwrap();
+    let now = (*s.develop_of(clip).unwrap()).clone();
+    assert!((now.geometry.vertical - 30.0).abs() < 1e-9 && now.geometry.horizontal == 0.0, "the Transform stays: {now:?}");
+    assert!(near(now.geometry.guides[0].0, own.geometry.guides[0].0), "the guides stay");
+    assert_eq!(now.orientation, lcc_geom::Orientation::Normal, "a clip takes no orientation");
+}
