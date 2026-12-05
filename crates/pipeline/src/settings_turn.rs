@@ -90,8 +90,7 @@ impl Turn {
         // `transform::manual` builds them: a tilt about an axis turns to a tilt about that axis' image, by the same
         // angle with the handedness of the turn
         let (alpha, beta) = (g.horizontal, -g.vertical);
-        let (sx, sy) = if self.swaps { (c, b) } else { (a, d) };
-        let (new_alpha, new_beta) = if self.swaps { (det * sx * beta, det * sy * alpha) } else { (det * sy * alpha, det * sx * beta) };
+        let (new_alpha, new_beta) = if self.swaps { (det * c * beta, det * b * alpha) } else { (det * d * alpha, det * a * beta) };
         g.horizontal = new_alpha;
         g.vertical = -new_beta;
         g.rotate *= det;
