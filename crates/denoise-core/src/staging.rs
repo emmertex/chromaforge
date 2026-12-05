@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// The temporary name `dest` is staged under: its own name with `.tmp` appended.
-pub(crate) fn temp_name(dest: &Path) -> PathBuf {
+pub fn temp_name(dest: &Path) -> PathBuf {
     let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".tmp");
     dest.with_file_name(name)
