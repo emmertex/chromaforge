@@ -84,6 +84,8 @@ fn a_fader_a_knob_and_a_button_drive_the_photo() {
     p.base.insert("midi.cc.1.16".into(), Binding::value("light.contrast"));
     p.base.insert("midi.note.1.46".into(), Binding::command("library.next"));
     s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: "Knob 1".into() });
+    // the fader sets the value from wherever it stands (pickup has its own test below)
+    s.midi.pickup = false;
     let mut h = demo(s);
     open_photo(&mut h);
     // a fader to the top: Exposure to its top
@@ -123,6 +125,64 @@ fn a_fader_a_knob_and_a_button_drive_the_photo() {
     }
     let r = midi(&mut h, &[0xF8]);
     assert_eq!((r["ok"].clone(), r["result"]["effects"].clone()), (json!(true), json!(0)));
+}
+
+/// Pitch bend at `p` (0…1) on channel 1.
+fn bend(p: f64) -> [u8; 3] {
+    let v = (p * 16383.0).round() as u16;
+    [0xE0, (v & 0x7F) as u8, (v >> 7) as u8]
+}
+
+fn exposure(h: &Headless) -> f64 {
+    develop(h).light.exposure
+}
+
+#[test]
+fn a_fader_takes_over_exposure_once_it_reaches_the_value() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    s.profiles.iter_mut().find(|p| p.name == profile).unwrap().base.insert("midi.pb.1".into(), Binding::value("light.exposure"));
+    let mut h = demo(s);
+    open_photo(&mut h);
+    assert!(h.app.surface.settings().midi.pickup, "on by default");
+    // Exposure 0 sits in the middle; the fader stands at the bottom: the photo keeps its value
+    // and the readout shows where the fader is
+    midi(&mut h, &bend(0.0));
+    h.step();
+    assert_eq!(exposure(&h), 0.0);
+    let state = h.request("engine.execute", json!({"command": "surface.state"}), T);
+    assert_eq!(state["result"]["osd"]["pickup"], "light.exposure", "{state}");
+    assert_eq!(state["result"]["osd"]["at"], 0.0, "{state}");
+    midi(&mut h, &bend(0.3));
+    h.step();
+    assert_eq!(exposure(&h), 0.0, "still below the value");
+    // it reaches the value: from there it moves Exposure
+    midi(&mut h, &bend(0.49));
+    h.step();
+    midi(&mut h, &bend(0.7));
+    h.step();
+    rest(&mut h);
+    let up = exposure(&h);
+    assert!(up > 0.5, "the fader took over: {up}");
+    // the moves before it took over left no undo step of their own
+    assert_eq!(h.request("engine.execute", json!({"command": "edit.undo"}), T)["ok"], true);
+    h.settle(T);
+    assert_eq!(exposure(&h), 0.0, "one undo puts the photo back");
+    // a quick move from above the value to below it takes over in one step
+    midi(&mut h, &bend(0.2));
+    h.step();
+    rest(&mut h);
+    assert!(exposure(&h) < -0.5, "{}", exposure(&h));
+    // off: the fader sets the value from wherever it is
+    let r = h.request("engine.execute", json!({"command": "surface.midiPickup", "params": {"on": false}}), T);
+    assert_eq!(r["result"]["pickup"], false, "{r}");
+    midi(&mut h, &bend(1.0));
+    h.step();
+    rest(&mut h);
+    let top = lcc_develop::controls::find("light.exposure").unwrap().max;
+    assert!((exposure(&h) - top).abs() < 1e-6, "{}", exposure(&h));
+    let r = h.request("engine.execute", json!({"command": "surface.midiPickup", "params": {}}), T);
+    assert_eq!(r["ok"], false, "{r}");
 }
 
 #[test]
