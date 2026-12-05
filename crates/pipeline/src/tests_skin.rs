@@ -500,6 +500,47 @@ fn pixels_below_the_coverage_floor_are_left_alone_and_those_above_it_are_retouch
     assert!(changed_in_the_band >= in_the_band * 95 / 100, "and those just above it: {changed_in_the_band} of {in_the_band}");
 }
 
+/// A skin coverage of exactly the floor (1/256, [`skin::MIN_COVER`]) is retouched, the next float below it is not, and the next
+/// above it is: the contract is `coverage < floor` leaves a pixel alone. All three places that apply the floor (the box
+/// of the pixels a group changes, the bands' input, the combine step) hold it, since a pixel the bands' input leaves out
+/// has no weight and is not retouched at all.
+#[test]
+fn a_coverage_of_exactly_the_floor_is_retouched_and_just_under_it_is_not() {
+    let (w, h, d) = (200usize, 120usize, 40.0);
+    let before = banded(w, h, d, &[(0.2, 0.08), (0.06, 0.06)]);
+    let p = skin::Params::of(&SkinSmoothing { amount: 100.0, ..Default::default() });
+    let floor = skin::MIN_COVER;
+    let below = f32::from_bits(floor.to_bits() - 1);
+    let above = f32::from_bits(floor.to_bits() + 1);
+    let changed_with = |coverage: f32| {
+        let cover = lcc_raster::Plane::from_fn(w, h, |_, _| coverage);
+        let faces = vec![skin::FacePx { x: w as f64 / 2.0, y: h as f64 / 2.0, d }];
+        let work = skin::work_of(cover, (0, 0), faces, p, w, h);
+        let mut after = before.clone();
+        skin::apply_work(&mut after, &work);
+        after.data.iter().zip(&before.data).filter(|(a, b)| a != b).count()
+    };
+    assert_eq!(changed_with(below), 0, "a coverage just under the floor leaves everything alone");
+    assert!(changed_with(floor) > w * h / 2, "a coverage of exactly the floor is retouched");
+    assert!(changed_with(above) > w * h / 2, "and one just above it");
+}
+
+/// Faces whose eye distances are within the ratio share their bands: a face exactly the ratio larger than the smallest
+/// is in its bucket, one float more is not.
+#[test]
+fn faces_exactly_the_bucket_ratio_apart_share_their_bands_and_one_float_more_do_not() {
+    let face = |d: f64| skin::FacePx { x: 0.0, y: 0.0, d };
+    let small = 40.0;
+    let exactly = small * skin::BUCKET_RATIO;
+    let more = f64::from_bits(exactly.to_bits() + 1);
+    let less = f64::from_bits(exactly.to_bits() - 1);
+    assert_eq!(skin::buckets(&[face(small), face(exactly)]), vec![vec![0, 1]], "exactly the ratio: one bucket");
+    assert_eq!(skin::buckets(&[face(small), face(less)]), vec![vec![0, 1]], "just under it: one bucket");
+    assert_eq!(skin::buckets(&[face(small), face(more)]), vec![vec![0], vec![1]], "one float over it: two");
+    // (the order faces are given in does not matter, the smallest anchors the group)
+    assert_eq!(skin::buckets(&[face(exactly), face(small)]), vec![vec![1, 0]]);
+}
+
 /// Skin without a face (somebody facing away): the bands are measured by an average portrait's eye distance
 /// ([`skin::NO_FACE_EYES`] of the long edge), the skin is smoothed at that scale and a window reads that scale's room.
 #[test]

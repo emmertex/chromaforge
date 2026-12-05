@@ -45,7 +45,7 @@ const SHINE_MARGIN: f32 = 0.06;
 /// Shine at 100: the share of a hot spot's excess brightness taken away.
 const SHINE_STRENGTH: f32 = 0.8;
 /// Faces whose eye distances are within this ratio share their bands.
-const BUCKET_RATIO: f64 = 1.5;
+pub(crate) const BUCKET_RATIO: f64 = 1.5;
 /// Pixels with less skin coverage than this are left alone.
 const MIN_COVERAGE: f32 = 1.0 / 256.0;
 /// Skin (and part) cells whose logit is above this bound the work (sigmoid ≈ 0.02): Smooth Skin and the retouch of people's parts.
@@ -295,7 +295,7 @@ fn owner(faces: &[FacePx], x: f64, y: f64) -> Option<usize> {
 }
 
 /// Faces grouped by size: each group's members are within [`BUCKET_RATIO`] of its smallest.
-fn buckets(faces: &[FacePx]) -> Vec<Vec<usize>> {
+pub(crate) fn buckets(faces: &[FacePx]) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..faces.len()).collect();
     order.sort_by(|a, b| faces[*a].d.total_cmp(&faces[*b].d));
     let mut out: Vec<Vec<usize>> = Vec::new();
@@ -462,9 +462,14 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
         // skin without a face: measured as an average portrait's
         faces.push(FacePx { x: w as f64 / 2.0, y: h as f64 / 2.0, d: (NO_FACE_EYES * ppl).max(1.0) });
     }
-    let origin = (sx0, sy0);
+    Some(work_of(cover, (sx0, sy0), faces, p, w, h))
+}
+
+/// The work for skin coverage `cover` (over the box at `origin` of a `w × h` image) and the faces `faces` that measure it:
+/// the faces' groups with the region each reads and writes. What [`plan`] does once it knows where the skin and the faces are.
+pub(crate) fn work_of(cover: Plane, origin: (usize, usize), faces: Vec<FacePx>, params: Params, w: usize, h: usize) -> Work {
     let buckets = buckets(&faces).into_iter().filter_map(|members| bucket(&cover, origin, &faces, members, w, h)).collect();
-    Some(Work { cover, origin, faces, params: p, buckets })
+    Work { cover, origin, faces, params, buckets }
 }
 
 /// The bucket of `members`: its size and the region it reads and writes (`None` when none of
@@ -516,8 +521,13 @@ fn bucket(cover: &Plane, (ox, oy): (usize, usize), faces: &[FacePx], members: Ve
 /// `None` or the stored skin is damaged.
 pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
     let Some(work) = plan(img.width, img.height, s, frame, ppl) else { return };
+    apply_work(img, &work);
+}
+
+/// Smooth the skin of `work` (what [`plan`] made for `img`) into `img`.
+pub(crate) fn apply_work(img: &mut Rgb32f, work: &Work) {
     for b in &work.buckets {
-        smooth_bucket(img, &work, b);
+        smooth_bucket(img, work, b);
     }
 }
 
