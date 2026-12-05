@@ -378,3 +378,10 @@ and X11-style licences) and libxcb-xkb (https://xcb.freedesktop.org, X11 licence
 as Ubuntu 22.04 builds them, in usr/lib/chromaforge/, with their copyright files beside them as
 LICENSE-libxkbcommon.txt and LICENSE-libxcb.txt. winit opens them at run time for the keyboard;
 the AppImage carries them for desktops that do not have them installed.
+
+MIDI controllers
+----------------
+crates/surface/src/midi.rs and the MIDI controller page of Settings ▸ Controls were written with
+MIDI2LR (https://github.com/rsjaffe/MIDI2LR, Copyright (c) Rory Jaffe and contributors, GNU General
+Public License version 3) read as a reference for behaviour: which kinds of relative encoding
+controllers send and how MIDI learn reads them.
