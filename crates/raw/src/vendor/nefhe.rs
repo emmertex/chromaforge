@@ -20,6 +20,14 @@ const PRECINCT_ROWS: usize = 4;
 /// picture than its bytes could code must not make [`decode`] reserve buffers of the size it names from a few
 /// kilobytes of headers (NEFDNG-13). A bound, not a rate: it refuses only what no codestream can be.
 const MAX_SAMPLES_PER_BYTE: u64 = 64;
+/// The most pixels a High Efficiency picture may have (64 Mi; the largest Nikon body writing the format has 45.7 MP). The
+/// shared [`crate::MAX_SAMPLES`] bounds buffers of `u16`, but [`decode`] builds its bands, planes and output as `i32` with
+/// plain allocations that abort when they fail, and a header may name a picture far larger than the 64 samples a byte
+/// bound lets a small strip carry: at 2^30 samples a 16 MiB strip would make it reserve several GiB. That ceiling was
+/// 64 Mi pixels until NEFDNG-13 replaced it with the shared one; this restores it, so such a header is a limit error
+/// from [`probe`] and [`decode`] before anything is allocated.
+const MAX_PIXELS: usize = 64 * 1024 * 1024;
+const _: () = assert!(MAX_PIXELS <= crate::MAX_SAMPLES);
 /// The layout of a precinct as the entropy decoder reads it: a 12-byte header (`Lprc`, `Q`, `R`, the predictor
 /// modes, `Fs` flags: `fixture` writes these fields), then eight packets (two precinct lines of four components,
 /// [`geometry`]) of at least their seven-byte long header each. A slice starts with a six-byte marker segment and the
@@ -208,11 +216,14 @@ fn shortest_data(height: usize, slice_height: usize) -> usize {
         .saturating_add(END_MARKER_BYTES)
 }
 
-/// The sample count of a `width × height` picture the profile can hold, or why not: over the shared sample cap is
-/// `Limit` and a zero-sized picture the shared no-samples error; anything but a 14-bit picture with an even width of at
+/// The sample count of a `width × height` picture the profile can hold, or why not: over the shared sample cap or
+/// [`MAX_PIXELS`] is `Limit` and a zero-sized picture the shared no-samples error; anything but a 14-bit picture with an even width of at
 /// least [`MIN_WIDTH`] and a height that is a multiple of four (so at least four) is unsupported.
 fn dimensions(width: usize, height: usize, bits: u32) -> Result<usize> {
     let count = checked_nonzero_samples(&[width, height])?;
+    if count > MAX_PIXELS {
+        return Err(RawError::Limit("image too large"));
+    }
     if bits != 14 || width < MIN_WIDTH || !width.is_multiple_of(2) || !height.is_multiple_of(PRECINCT_ROWS) {
         return Err(unsupported("requires a 14-bit image with even width >= 64 and height divisible by four"));
     }
@@ -961,14 +972,31 @@ pub(super) mod tests {
         for (w, h) in [(0usize, 8usize), (64, 0), (0, 0)] {
             assert_eq!(dimensions(w, h, 14), Err(crate::no_samples()), "{w}x{h}");
         }
-        // the sample cap is the shared one, `Limit` and not damage: the largest legal picture passes it, four rows more
-        // (the next legal height) do not, and a product that overflows is a limit too
+        // the caps are `Limit`, not damage: the largest legal picture passes, four rows more (the next legal height) do
+        // not, a product that overflows is a limit too, and so is a picture inside the shared sample cap but past the
+        // HE pixel cap (its i32 buffers are four times the size the shared cap was set for)
         let wide = 4096;
-        let rows = crate::MAX_SAMPLES / wide;
-        assert_eq!(dimensions(wide, rows, 14), Ok(crate::MAX_SAMPLES));
+        let rows = MAX_PIXELS / wide;
+        assert_eq!(dimensions(wide, rows, 14), Ok(MAX_PIXELS));
         assert!(matches!(dimensions(wide, rows + PRECINCT_ROWS, 14), Err(RawError::Limit(_))));
+        assert!(matches!(dimensions(wide, crate::MAX_SAMPLES / wide, 14), Err(RawError::Limit(_))));
         assert!(matches!(dimensions(usize::MAX, 4, 14), Err(RawError::Limit(_))));
         assert!(matches!(dimensions(usize::MAX / 2 + 2, 4, 14), Err(RawError::Limit(_))));
+    }
+
+    /// A header naming a picture over the pixel cap is refused by `probe` and `decode` alike, as a limit and before any
+    /// buffer is reserved, whatever the codestream's own size: 2^30 samples (the shared cap) from a few kilobytes of
+    /// headers, and from a strip long enough to pass the samples-per-byte bound.
+    #[test]
+    fn a_picture_over_the_pixel_cap_is_a_limit_before_anything_is_allocated() {
+        let bytes = fixture(64, 4);
+        for (w, h) in [(32768usize, 32768usize), (65536, 16384), (16384, 8192)] {
+            assert!((w as u64) * (h as u64) > MAX_PIXELS as u64, "{w}x{h} is meant to be over the cap");
+            assert!(matches!(probe(&bytes, w, h, 14), Err(RawError::Limit(_))), "probe {w}x{h}");
+            assert!(matches!(decode(&bytes, w, h, 14), Err(RawError::Limit(_))), "decode {w}x{h}");
+            let long = vec![0u8; ((w as u64 * h as u64) / MAX_SAMPLES_PER_BYTE) as usize + 1];
+            assert!(matches!(probe(&long, w, h, 14), Err(RawError::Limit(_))), "probe of a long strip, {w}x{h}");
+        }
     }
 
     /// `probe` and `decode` are one preflight: for every picture size and bit depth tried against a fixture, from
