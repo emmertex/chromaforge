@@ -2635,6 +2635,8 @@ mod thumbnail_tests {
         let mut raw = (*photo()).clone();
         raw.id = id;
         raw.kind = lcc_catalog::MediaKind::Raw;
+        // (browsed: only a photo not imported stands in with its camera JPEG)
+        raw.local = true;
         raw.develop = Arc::new(raw.camera_defaults());
         session.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let p = session.catalog.photo(id).unwrap().clone();
@@ -2944,6 +2946,8 @@ mod thumbnail_tests {
         let raw = |id: u64| {
             let mut p = Photo::new(PhotoId(id), Source::File { path: format!("r{id}.cr3") }, &format!("r{id}.cr3"), "CR3", 6000, 4000, "2026-01-01");
             p.kind = lcc_catalog::MediaKind::Raw;
+            // (browsed: only a photo not imported stands in with its camera JPEG)
+            p.local = true;
             p.develop = Arc::new(p.camera_defaults());
             p
         };
@@ -3218,6 +3222,8 @@ mod thumbnail_tests {
         s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        // (browsed: only a photo not imported stands in with its camera JPEG)
+        raw.local = true;
         let mut d = raw.camera_defaults();
         d.light.exposure = 0.3;
         raw.develop = Arc::new(d);
@@ -3255,6 +3261,8 @@ mod thumbnail_tests {
         s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        // (browsed: only a photo not imported stands in with its camera JPEG)
+        raw.local = true;
         raw.develop = Arc::new(raw.camera_defaults());
         let (mut app, work, ctx) = fixture_with(s, raw);
         app.renderer.pool = JobPool::new(0); // deterministic: no quick job starts until run_inline
@@ -3441,6 +3449,8 @@ mod thumbnail_tests {
         }));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        // (browsed: only a photo not imported stands in with its camera JPEG)
+        raw.local = true;
         raw.develop = Arc::new(raw.camera_defaults());
         let (mut app, _, ctx) = fixture_with(s, raw);
         app.renderer.set_offload(Box::new(Blocked));
@@ -3470,6 +3480,8 @@ mod thumbnail_tests {
         // an edit takes the embedded preview out of the picture: the real thumbnail is rendered then
         let mut edited = (*photo()).clone();
         edited.kind = lcc_catalog::MediaKind::Raw;
+        // (browsed: only a photo not imported stands in with its camera JPEG)
+        edited.local = true;
         edited.develop = Arc::new({
             let mut d = edited.camera_defaults();
             d.light.exposure = 0.5;
@@ -4186,6 +4198,8 @@ mod thumbnail_tests {
         s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        // (browsed: only a photo not imported stands in with its camera JPEG)
+        raw.local = true;
         raw.develop = Arc::new(raw.camera_defaults());
         let (mut app, work, ctx) = fixture_with(s, raw);
         app.renderer.pool = JobPool::new(0);
