@@ -771,6 +771,16 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
                 _ => (false, tr("Left for other programs").to_string()),
             };
             ui.label(RichText::new(text).size(11.0).color(if ok { ok_color() } else { t.text_dim }));
+            // a controller we know: its layout, and a button to add it again
+            if let Some(layout) = ls::midi_layouts::for_port(&port.name) {
+                ui.label(RichText::new(crate::i18n::tr_format!("Built-in layout: {name}", name = layout.name)).size(11.0).color(t.text_dim));
+                if crate::widgets::text_button(ui, &format!("surfaceMidiLayout-{i}"), tr("Add its layout again"), false)
+                    .on_hover_text(tr("Names its controls and binds the ones that have nothing bound."))
+                    .clicked()
+                {
+                    let _ = crate::surface_midi::layout_command(app, &json!({"layout": layout.id}));
+                }
+            }
         });
     }
     ui.add_space(4.0);

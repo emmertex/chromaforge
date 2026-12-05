@@ -1108,6 +1108,7 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
         "surface.midiPort" => crate::surface_midi::port_command(app, p),
         "surface.midiPickup" => crate::surface_midi::pickup_command(app, p),
         "surface.midiFeedback" => crate::surface_midi::feedback_command(app, p),
+        "surface.midiLayout" => crate::surface_midi::layout_command(app, p),
         "surface.midiControl" => crate::surface_midi::control_command(app, p),
         "surface.midiInput" => crate::surface_midi::input_command(app, p),
         "surface.import" => import(app, p),

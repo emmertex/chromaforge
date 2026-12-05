@@ -1,6 +1,6 @@
 # Control surfaces
 
-> **Last updated:** 2026-12-05 · **Change:** minor (feedback: values go back to MIDI controllers, motor faders move and button lights show toggles, `surface.midiFeedback`); previously minor (pickup: MIDI faders and knobs with ends take over a value once they reach it, the readout marks where they are, `surface.midiPickup`); previously minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-05 · **Change:** minor (built-in MIDI layouts: the Behringer X-Touch Mini works as soon as it is plugged in, `surface.midiLayout`); previously minor (feedback: values go back to MIDI controllers, motor faders move and button lights show toggles, `surface.midiFeedback`); previously minor (pickup: MIDI faders and knobs with ends take over a value once they reach it, the readout marks where they are, `surface.midiPickup`); previously minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
 
 Hardware dials, keys and buttons that drive Chromaforge: the **Logitech MX Creative Console** (Keypad + Dialpad), the
 **Loupedeck+** and **MIDI controllers**; Tangent panels later. Chromaforge owns the whole engine — layouts, what each control does, dial
@@ -354,10 +354,27 @@ input, how each control sends, which ports), `crates/ui-egui/src/surface_midi.rs
   whose name holds it, as Windows sometimes names them `MIDIOUT2 (…)`); a port that opens again gets everything again.
 - **Learn.** Touch to find takes MIDI controls like any other: the control touched is selected (the device bar
   switches to MIDI controllers) and added to the list with its guessed mode; the photo doesn't change meanwhile.
+- **Built-in layouts** (`lcc_surface::midi_layouts`). A controller we know is used as soon as it is plugged in (no
+  tick needed), and the first time it shows up its layout goes into the active profile: its controls are named and
+  get how they send, and the ones with nothing bound get starting bindings (a binding the user made stays).
+  `midi.layouts` records the layouts added, so removing a binding later sticks; **Add its layout again** (Settings,
+  beside the port) or `surface.midiLayout {layout}` adds the missing ones back. A message says when a controller is
+  set up.
+  - **Behringer X-Touch Mini**, Standard mode as it ships (Behringer's Quick Start Guide MIDI map; channel 11). Both
+    layers are bound at once, as layer B sends other numbers. Layer A: knobs Exposure, Contrast, Highlights, Shadows,
+    Whites, Blacks, Temp, Tint (CC 1–8, absolute), each push resets its knob's value (notes 0–7); top buttons
+    Previous, Next, Pick, Reject, Unflag, Before/After, Undo, Redo (notes 8–15); bottom buttons 1–5 stars, Copy,
+    Paste, Auto Sync (notes 16–23); fader Exposure (CC 9). Layer B: knobs Texture, Clarity, Dehaze, Vibrance,
+    Saturation, Sharpening, Noise Reduction, Sharpening Masking (CC 11–18), pushes reset them (notes 24–31); top
+    buttons Edit, Crop, Masking, Remove, Brush, Linear, Radial, Black & White (notes 32–39); bottom buttons Paste from
+    Previous, Reset, Clipping, Mask Overlay, Filmstrip, three free (notes 40–47); fader Saturation (CC 10). The
+    knobs are absolute, so pickup and feedback apply: feedback sends each knob its value on channel 11, which the
+    device takes as its knob's new place (its ring follows; not yet tried on a device). MC mode (Mackie Control)
+    waits for a check on a device.
 - **`midi.toml`** ([midi.md](midi.md)) still works: the ports it names are opened too, and a message it binds does what
   the map says and never reaches the surface.
-- **Commands**: `surface.midi` (ports, controls, pickup, feedback, the last control touched), `surface.midiPort {port, use}`,
-  `surface.midiPickup {on}`, `surface.midiFeedback {on}`,
+- **Commands**: `surface.midi` (ports, controls, layouts, pickup, feedback, the last control touched), `surface.midiPort {port, use}`,
+  `surface.midiPickup {on}`, `surface.midiFeedback {on}`, `surface.midiLayout {layout}`,
   `surface.midiControl {control, mode?, name?, forget?}`, `surface.midiInput {port?, bytes: [status, data1, data2]}` (one
   raw message as if a controller sent it: scripts and tests drive MIDI surfaces without hardware). Junk bytes are
   refused or ignored, never acted on; at most 512 controls and 64 ports are remembered.
