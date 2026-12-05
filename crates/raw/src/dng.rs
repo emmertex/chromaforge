@@ -103,7 +103,7 @@ fn deinterleave(data: &mut RawData, w: usize, h: usize, cpp: usize, rows: usize,
     if rows <= 1 && cols <= 1 {
         return Ok(());
     }
-    let (map_r, map_c) = (field_map(h, rows), field_map(w, cols));
+    let (map_r, map_c) = (field_map(h, rows)?, field_map(w, cols)?);
     match data {
         RawData::U16(v) => permute(v, w, h, cpp, &map_r, &map_c),
         RawData::F32(v) => permute(v, w, h, cpp, &map_r, &map_c),
@@ -115,8 +115,9 @@ fn deinterleave(data: &mut RawData, w: usize, h: usize, cpp: usize, rows: usize,
 /// consecutively, so field `g` starts at stored line `offs[g]` and its `k`-th line is image line
 /// `g + n*k`. Field sizes follow from the round-robin split — field `g` has `ceil((len - g) / n)`
 /// lines — so when `n` does not divide `len` the trailing fields are short, and when `n` exceeds
-/// `len` the trailing fields are empty.
-fn field_map(len: usize, n: usize) -> Vec<usize> {
+/// `len` the trailing fields are empty. The table is one `usize` per line, far more than the samples of a narrow image, so
+/// it is allocated as a fallible request ([`alloc_samples`]): a hostile height must end in an error, not an abort.
+fn field_map(len: usize, n: usize) -> Result<Vec<usize>> {
     let mut offs = Vec::with_capacity(n + 1);
     let mut acc = 0usize;
     for g in 0..=n {
@@ -125,13 +126,13 @@ fn field_map(len: usize, n: usize) -> Vec<usize> {
             acc += (len - 1 - g) / n + 1;
         }
     }
-    let mut map = vec![0usize; len];
+    let mut map = alloc_samples::<usize>(len)?;
     for g in 0..n {
         for (k, i) in (offs[g]..offs[g + 1]).enumerate() {
             map[i] = g + n * k;
         }
     }
-    map
+    Ok(map)
 }
 
 /// `n` default-valued samples, or [`RawError::Limit`] when the allocator refuses: a file's own size claim must not abort the
@@ -154,23 +155,23 @@ fn permute<T: Copy + Default + Send + Sync>(v: &mut Vec<T>, w: usize, h: usize, 
     if n == 0 {
         return Ok(());
     }
-    // image row -> the stored row that holds it
-    let mut stored_of = vec![0usize; h];
+    // image row -> the stored row that holds it (a fallible allocation: one `usize` per row, beside the samples)
+    let mut stored_of = alloc_samples::<usize>(h)?;
     for (stored, &image) in map_r.iter().enumerate() {
         *stored_of.get_mut(image).ok_or_else(|| RawError::Corrupt("interleave map outside the image".into()))? = stored;
     }
     let row_len = w * cpp;
-    let stored_rows: Vec<&[T]> = v.chunks_exact(row_len).collect();
+    let stored = v.as_slice();
     let mut out = alloc_samples::<T>(n)?;
-    out.par_chunks_exact_mut(row_len).zip(stored_of.par_iter()).for_each(|(row, &stored)| {
-        let Some(src) = stored_rows.get(stored) else { return };
+    out.par_chunks_exact_mut(row_len).zip(stored_of.par_iter()).for_each(|(row, &stored_row)| {
+        // the stored row by position, not through a per-row table of slices (16 B a row on top of `stored_of`)
+        let Some(src) = stored_row.checked_mul(row_len).and_then(|from| stored.get(from..from.checked_add(row_len)?)) else { return };
         for (pixel, &to) in src.chunks_exact(cpp).zip(map_c) {
             if let Some(dst) = row.get_mut(to * cpp..to * cpp + cpp) {
                 dst.copy_from_slice(pixel);
             }
         }
     });
-    drop(stored_rows);
     *v = out;
     Ok(())
 }
@@ -931,8 +932,8 @@ mod tests {
             assert_eq!(samples(&data), image, "{w} × {h} with factors {rows} × {cols}");
         }
         // the field maps themselves: one line per field then empty ones
-        assert_eq!(field_map(3, 8), vec![0, 1, 2]);
-        assert_eq!(field_map(1, 16), vec![0]);
+        assert_eq!(field_map(3, 8).unwrap(), vec![0, 1, 2]);
+        assert_eq!(field_map(1, 16).unwrap(), vec![0]);
     }
 
     /// Whole pixels move, whatever their sample count, and floating-point rasters take the same permutation.
@@ -964,6 +965,10 @@ mod tests {
         assert!(matches!(deinterleave(&mut short, 8, 6, 1, 2, 2), Err(RawError::Corrupt(_))));
         assert!(matches!(alloc_samples::<u16>(usize::MAX), Err(RawError::Limit(_))));
         assert_eq!(alloc_samples::<u16>(3).unwrap(), vec![0, 0, 0]);
+        // the per-row tables are as fallible as the raster: a line count no allocator can serve (a hostile height) ends in a
+        // limit error, where `vec![0usize; len]` aborted the process
+        assert!(matches!(field_map(usize::MAX, 2), Err(RawError::Limit(_))));
+        assert!(matches!(field_map(usize::MAX / 8, 2), Err(RawError::Limit(_))));
     }
 
     /// A 16-bit RGGB CFA DNG of `w` x `h` whose strip holds `stored`, with `extra` tags on the raw IFD.
