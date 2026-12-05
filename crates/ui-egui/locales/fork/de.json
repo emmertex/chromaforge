@@ -1081,6 +1081,8 @@
   "Eye focus ahead": "Augenschärfe vorausberechnen",
   "Eye focus needs the face AI model": "Augenschärfe benötigt das KI-Gesichtsmodell",
   "Eyebrows": "Augenbrauen",
+  "Eyes Open was not scored: the face model can't be used here.": "„Offene Augen“ wurde nicht bewertet: Das Gesichtsmodell kann hier nicht verwendet werden.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "„Offene Augen“ wurde nicht bewertet: Das Gesichtsmodell ist nicht heruntergeladen (Einstellungen → KI-Modelle).",
   "Eyes not visible": "Augen nicht sichtbar",
   "F: the full-quality image is here": "F: Das Bild in voller Qualität ist hier",
   "FP16 (half precision)": "FP16 (halbe Genauigkeit)",

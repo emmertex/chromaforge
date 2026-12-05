@@ -159,6 +159,37 @@ fn focus_box_follows_the_crop_and_drops_a_point_cropped_away() {
     assert!(crate::panels::detail::focus_box(&z).is_some());
 }
 
+/// The focus box is placed through the frame the render uses: a raw shown from its embedded preview has no lens warp (a
+/// rendered JPEG carries none), so a lens stored for it moves nothing; a raw developed from its sensor data does apply it.
+/// (The overlays of the loupe, compare view and slideshow build their frame through the same `render_lens` rule.)
+#[test]
+fn the_focus_box_uses_the_lens_the_render_applies() {
+    // (a lens correction pulls the crop in about its centre where it would show blank past the photo's edge: which sign of
+    // the warp does that is not the test's business, so both are tried)
+    let lens = |k: f64| lcc_develop::EmbeddedLens {
+        warp: Some(lcc_develop::EmbeddedWarp { planes: [[1.0, k, 0.0, 0.0, 0.0, 0.0]; 3], center: lcc_geom::Point::new(0.5, 0.5), radius: 0.6 }),
+        ..Default::default()
+    };
+    let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.dng", "DNG", 6000, 4000, "2026-10-13T00:00:00");
+    p.kind = lcc_catalog::MediaKind::Raw;
+    p.meta.focus = Some(focus(0.80, 0.70, 0.90, 0.80));
+    let mut d = (*p.develop).clone();
+    d.optics.lens_profile = true;
+    p.develop = Arc::new(d);
+    let without = crate::panels::detail::focus_box(&p).expect("box");
+    let moved = |a: lcc_geom::Rect, b: lcc_geom::Rect| (a.x0 - b.x0).abs() > 1e-3 || (a.y0 - b.y0).abs() > 1e-3;
+    let mut developed_moves = false;
+    for k in [-0.3, 0.3] {
+        p.preview_only = None;
+        p.embedded_lens = Some(Box::new(lens(k)));
+        developed_moves |= moved(crate::panels::detail::focus_box(&p).expect("box"), without);
+        p.preview_only = Some("no sensor data".into());
+        let preview = crate::panels::detail::focus_box(&p).expect("box");
+        assert_eq!(preview, without, "a preview-only raw has no lens warp, whatever is stored for it (k {k})");
+    }
+    assert!(developed_moves, "a raw developed from its sensor data applies its lens: the box moves for one sign of the warp");
+}
+
 /// A photo imported before focus points were read gets its point from the background reader the frame loop drives
 /// (`focus.pump`, started by itself once the library is open), and Photo ▸ Read Focus Points runs it on demand.
 #[test]

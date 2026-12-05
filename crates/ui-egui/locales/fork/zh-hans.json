@@ -1147,6 +1147,8 @@
   "Eye focus ahead": "预先分析眼睛对焦",
   "Eye focus needs the face AI model": "眼睛对焦需要面部 AI 模型",
   "Eyebrows": "眉毛",
+  "Eyes Open was not scored: the face model can't be used here.": "未评估睁眼情况：此处无法使用人脸模型。",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "未评估睁眼情况：尚未下载人脸模型（设置 → AI 模型）。",
   "Eyes not visible": "看不到眼睛",
   "F: the full-quality image is here": "F: 完整质量的图像在此",
   "FP16 (half precision)": "FP16（半精度）",

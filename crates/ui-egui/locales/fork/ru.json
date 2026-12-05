@@ -1170,6 +1170,8 @@
   "Eye focus ahead": "Фокус на глаза заранее",
   "Eye focus needs the face AI model": "Для фокуса глаз нужна модель ИИ для лиц",
   "Eyebrows": "Брови",
+  "Eyes Open was not scored: the face model can't be used here.": "Открытые глаза не оценивались: модель лиц здесь недоступна.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Открытые глаза не оценивались: модель лиц не загружена (Настройки → Модели ИИ).",
   "Eyes not visible": "Глаза не видны",
   "F: the full-quality image is here": "F: изображение в полном качестве здесь",
   "FP16 (half precision)": "FP16 (половинная точность)",

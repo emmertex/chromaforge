@@ -1172,6 +1172,8 @@
   "Eye focus ahead": "先読みする瞳フォーカス",
   "Eye focus needs the face AI model": "目のフォーカスには顔の AI モデルが必要です",
   "Eyebrows": "眉毛",
+  "Eyes Open was not scored: the face model can't be used here.": "開眼は評価されませんでした：この環境では顔モデルを使えません。",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "開眼は評価されませんでした：顔モデルがダウンロードされていません（設定 → AI モデル）。",
   "Eyes not visible": "目が見えません",
   "F: the full-quality image is here": "F: フル画質の画像がここにあります",
   "FP16 (half precision)": "FP16 (半精度)",

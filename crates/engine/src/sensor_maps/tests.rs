@@ -324,3 +324,74 @@ fn dust_windows_close_when_the_spot_is_gone_and_reopen_when_it_is_back() {
     assert_eq!(m.dust_for(t(10_200), Some(11.0)).len(), 1);
     assert!(m.dust_for(t(5000), Some(11.0)).is_empty(), "between the windows");
 }
+
+/// A map with `n` photos of dust at (0.3, 0.4) learnt on it, as the producer makes one.
+fn dusty_map(body: &str, n: u64) -> BodyMap {
+    let mut m = BodyMap::new(body, "", "M", [100, 100]);
+    m.aspect = 1.5;
+    for k in 0..n {
+        assert!(m.record_dust(&shot(900 + k, 40 * k as i64, 0.01, 100), &[seen(0.30, 0.40, 0.003, 0.08)], |_, _, _| None));
+    }
+    m
+}
+
+/// `m` as a file written before the dust positions meant true sensor positions: the same JSON without `dustFrame`.
+fn as_an_old_file(m: &BodyMap) -> Vec<u8> {
+    let mut v = serde_json::to_value(m).unwrap();
+    assert_eq!(v["dustFrame"], DUST_FRAME, "a new map says which convention its dust is in");
+    assert!(v.as_object_mut().unwrap().remove("dustFrame").is_some());
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// Maps learnt before PIPE1-23 hold positions of the renders their photos were drawn as (mirrored by a flip, displaced by a
+/// correction), which cannot be told from sensor positions in the file. Such a map is read and kept as it is, but its dust is
+/// not given to any photo and no photo is added to it, until it is cleared (the rebuild does) and learnt again.
+#[test]
+fn a_map_learnt_under_the_old_dust_convention_is_kept_but_neither_used_nor_added_to() {
+    let body = "old-dust-convention";
+    let d = dir().unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    let fresh = dusty_map(body, 3);
+    assert!(fresh.dust[0].confirmed && !fresh.dust_stale() && !fresh.dust_for(None, Some(8.0)).is_empty());
+    let file = as_an_old_file(&fresh);
+    std::fs::write(d.join(file_name(body)), &file).unwrap();
+    // read from its file: valid, all its dust there, and stale
+    let old = get(body).expect("an old map still reads");
+    assert!(old.valid() && old.dust.len() == fresh.dust.len() && old.dust_photos == 3);
+    assert!(old.dust_stale());
+    assert_eq!(old.summary()["dust"]["stale"], true);
+    assert!(old.dust_for(None, Some(8.0)).is_empty(), "its positions are not given to a photo");
+    // a photo is not added to it, and nothing about it changes
+    let learnt =
+        update(body, "", "M", [100, 100], |m| m.record_dust(&shot(5000, 500, 0.01, 100), &[seen(0.7, 0.2, 0.003, 0.08)], |_, _, _| None)).unwrap();
+    assert!(!learnt, "sensor positions are never mixed into positions of the other kind");
+    let kept = get(body).unwrap();
+    assert_eq!((kept.dust.len(), kept.dust_photos, kept.dust_seen.len()), (old.dust.len(), 3, old.dust_seen.len()));
+    // cleared (what camera.dustMap.rebuild does), it is a map of the new kind and learns
+    clear(body, false, true).unwrap();
+    let cleared = get(body).unwrap();
+    assert!(!cleared.dust_stale() && cleared.dust_frame == DUST_FRAME && cleared.dust.is_empty());
+    let learnt =
+        update(body, "", "M", [100, 100], |m| m.record_dust(&shot(5001, 500, 0.01, 100), &[seen(0.7, 0.2, 0.003, 0.08)], |_, _, _| None)).unwrap();
+    assert!(learnt);
+    assert_eq!(get(body).unwrap().dust.len(), 1);
+    clear(body, true, true).unwrap();
+}
+
+/// An old file with no dust has nothing of the other kind to mix with: it is not stale and its first dust is stamped with
+/// the new convention (a map with only hot pixels is the common case).
+#[test]
+fn an_old_map_with_no_dust_is_not_stale_and_learns_in_the_new_convention() {
+    let mut m = BodyMap::new("old-pixels-only", "Sony", "ILCE-9", [6048, 4024]);
+    m.record_pixels(&shot(1, 0, 0.01, 100), &[hot(1, 2)]);
+    m.dust_frame = 0;
+    assert!(!m.dust_stale() && m.summary()["dust"]["stale"] == false);
+    m.aspect = 1.5;
+    assert!(m.record_dust(&shot(2, 0, 0.01, 100), &[seen(0.3, 0.4, 0.003, 0.08)], |_, _, _| None));
+    assert_eq!(m.dust_frame, DUST_FRAME);
+    // and one with a single photo counted but no spot found is stale all the same: photos were counted under the old rule
+    let mut counted = BodyMap::new("old-counted", "", "M", [100, 100]);
+    counted.dust_frame = 0;
+    counted.dust_photos = 1;
+    assert!(counted.dust_stale());
+}

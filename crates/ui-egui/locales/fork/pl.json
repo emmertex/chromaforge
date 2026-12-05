@@ -1198,6 +1198,8 @@
   "Eye focus ahead": "Ostrość oczu w kolejnych zdjęciach",
   "Eye focus needs the face AI model": "Ostrość oczu wymaga modelu AI twarzy",
   "Eyebrows": "Brwi",
+  "Eyes Open was not scored: the face model can't be used here.": "Nie oceniono otwartych oczu: modelu twarzy nie można tu użyć.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Nie oceniono otwartych oczu: model twarzy nie jest pobrany (Ustawienia → Modele AI).",
   "Eyes not visible": "Oczy niewidoczne",
   "F: the full-quality image is here": "F: obraz w pełnej jakości jest tutaj",
   "FP16 (half precision)": "FP16 (połowiczna precyzja)",

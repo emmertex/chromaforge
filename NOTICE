@@ -137,6 +137,26 @@ Lightroom's frame, the camera JPEG's size, within 0.5 px mean. Sample set: 14-bi
 zjqc/photographing-art repository, with Lightroom Classic exports of them (DSC_1316, DSC_2763 and DSC_1486 give the
 fit). Only the offsets ship: no Adobe or Lightroom files, assets, rendered images or the photographs themselves.
 
+The Eboda Colour profile (lc.eboda in crates/pipeline/src/profiles.rs) is a black-box fit to Adobe Lightroom Classic's
+default colour rendering. Method: a Nelder-Mead search over this app's own develop sliders (Exposure, Contrast,
+Highlights, Shadows, Whites, Blacks, Saturation, Vibrance and four tone-curve regions) against rendered output only
+(mean CIE dE 12.2 before the fit, 1.2 after). Sample set: Lightroom Classic's Adobe Color export of one Leica SL
+photograph (a DNG, through the Adobe Standard camera profile). Only the fitted slider deltas ship: no Adobe or
+Lightroom files, curves, tables, profiles, assets or rendered images, and not the photograph. The repository does
+not record who owns the Leica SL photograph or that its owner agreed to this measurement; AGENTS.md allows black-box
+measurement on synthetic charts or on photos whose owner agrees, so whether this fit meets that rule is open (see
+docs/license-status.md, "Open questions").
+
+The Whites and Blacks response tables (WHITES_UP, WHITES_DOWN, BLACKS_UP and BLACKS_DOWN in crates/pipeline/src/tone.rs,
+issue #1371) are black-box measurements of Adobe Lightroom Classic's slider response. Method: Lightroom's exports of
+one raw with each slider at +100 and -100, measured as the mean change of export luminance per tonal band, with our
+own response curves fitted to the result (one knot per band). Sample set: one Sony A7 V raw. The same measurement
+also fitted the Highlights and Shadows tonal weights in crates/pipeline/src/finish.rs (and the kernel's
+copy of them). Only the fitted numbers ship: no Adobe or Lightroom files, assets, rendered images or the photograph.
+The repository does not record who owns the Sony A7 V raw or that its owner agreed to this measurement, nor the
+measured samples; whether it meets the rule that a photo's owner agrees is open (see docs/license-status.md,
+"Open questions").
+
 The Nikon small raw (sRAW) colour constants (SMALL_RAW_R_GAIN, SMALL_RAW_B_GAIN and SMALL_RAW_WHITE in
 crates/raw/src/vendor/nef.rs) come with the sRAW decoder ported from storytold/lightcraft pull request #673
 (contributed by radialmonster to LightCraft, licensed under the MIT License or the Apache License 2.0). The gains
@@ -339,6 +359,16 @@ defaults; Copyright The TensorFlow Authors, Apache License 2.0) and the document
 its builtin operators; no TensorFlow code was copied. Its MediaPipe landmark index lists are data
 from MediaPipe's face_landmarks_connections (Copyright 2023 The MediaPipe Authors, Apache License
 2.0). Ported into Chromaforge from OneSlips' fork.
+
+crates/pipeline/src/mask_space.rs (OneSlips' own design, ported into Chromaforge from OneSlips' fork of the
+upstream app in November 2026 with OneSlips as co-author, commits 422c4a663 and 1f6754186; the later review
+fixes of the second commit are adapted from upstream pull request #3550) moves a mask's coordinates when the
+photo is turned or its corrections change. The fork it comes from is MIT-licensed like the upstream app (see
+the upstream attribution above); neither the file nor the commits record any other licence for it, and none
+is claimed here. The file is marked "Ambiguous" in docs/license-status.md: it is not recorded whether it is original
+work that may be licensed GPL-3.0-or-later or an MIT port that AGENTS.md allows only as a complete, isolated module;
+the review fixes adapted from upstream pull request #3550 are upstream code, taken before the 2026-11-30 rule that
+upstream is ideas-only. None of this is resolved by this notice.
 
 crates/camprof (lcc-camprof) ports the camera-profiling engine of RADcamProfiles
 (https://github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine), Copyright (c) 2026 RAD Films -

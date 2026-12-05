@@ -1073,6 +1073,8 @@
   "Eye focus ahead": "Mise au point des yeux à l’avance",
   "Eye focus needs the face AI model": "La netteté des yeux nécessite le modèle d’IA des visages",
   "Eyebrows": "Sourcils",
+  "Eyes Open was not scored: the face model can't be used here.": "« Yeux ouverts » n'a pas été évalué : le modèle de visages est inutilisable ici.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "« Yeux ouverts » n'a pas été évalué : le modèle de visages n'est pas téléchargé (Réglages → Modèles IA).",
   "Eyes not visible": "Yeux non visibles",
   "F: the full-quality image is here": "F: l’image en pleine qualité est ici",
   "FP16 (half precision)": "FP16 (demi-précision)",

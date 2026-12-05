@@ -1110,6 +1110,8 @@
   "Eye focus ahead": "Фокус очей наперед",
   "Eye focus needs the face AI model": "Для фокуса очей потрібна модель ШІ для облич",
   "Eyebrows": "Брови",
+  "Eyes Open was not scored: the face model can't be used here.": "Відкриті очі не оцінювалися: модель облич тут недоступна.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Відкриті очі не оцінювалися: модель облич не завантажена (Налаштування → Моделі ШІ).",
   "Eyes not visible": "Очі не видно",
   "F: the full-quality image is here": "F: зображення в повній якості тут",
   "FP16 (half precision)": "FP16 (половинна точність)",

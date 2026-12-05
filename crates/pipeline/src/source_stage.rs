@@ -339,17 +339,28 @@ pub const AUX_EDGE: usize = 2048;
 /// Filtered sources by source pixels and stack.
 static AUX: Mutex<Vec<(u64, Arc<Rgb32f>)>> = Mutex::new(Vec::new());
 
+/// The Source filter stack [`aux_source`] applies: `None` when it applies nothing (no Source filter renders, or none of
+/// them resolves). The one place that says so; [`aux_key`] reads it too.
+fn aux_stack(info: &SourceInfo, s: &DevelopSettings) -> Option<Stack> {
+    s.active_plugin_filters(FilterStage::Source).next()?;
+    let stack = Stack::resolve(info, s, FilterStage::Source);
+    (!stack.is_empty()).then_some(stack)
+}
+
+/// What [`aux_source`] turns the source with, as a key (the stack's, which includes film dust): `None` when it leaves
+/// the source as it is. A helper that reads [`aux_source`] and keeps its result by something other than the filtered
+/// pixels (the Upright analysis basis) keys on this.
+pub fn aux_key(info: &SourceInfo, s: &DevelopSettings) -> Option<u64> {
+    aux_stack(info, s).map(|stack| stack.key)
+}
+
 /// `src` as the Source filters of `s` turn it (whole, at most [`AUX_EDGE`] px), for the helpers
 /// that analyse the photo itself; `src` unchanged when no Source filter is active. Cached by the
 /// source's pixels and the stack, so the helpers' own caches (keyed by the pixels they get) follow
 /// a change of the filters. (A pixel-scale filter runs at this size here, not at the native one: the
 /// helpers look at tones and shapes, not at pixel detail.)
 pub fn aux_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Arc<Rgb32f>> {
-    s.active_plugin_filters(FilterStage::Source).next()?;
-    let stack = Stack::resolve(info, s, FilterStage::Source);
-    if stack.is_empty() {
-        return None;
-    }
+    let stack = aux_stack(info, s)?;
     let key = hash_of((stack.key, crate::optics::fingerprint(src), src.width, src.height));
     if let Some((_, a)) = AUX.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key) {
         return Some(a.clone());

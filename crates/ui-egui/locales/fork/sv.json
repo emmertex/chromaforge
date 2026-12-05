@@ -1189,6 +1189,8 @@
   "Eye focus ahead": "Ögonfokus i förväg",
   "Eye focus needs the face AI model": "Ögonfokus kräver AI-modellen för ansikten",
   "Eyebrows": "Ögonbryn",
+  "Eyes Open was not scored: the face model can't be used here.": "Öppna ögon bedömdes inte: ansiktsmodellen kan inte användas här.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Öppna ögon bedömdes inte: ansiktsmodellen är inte nedladdad (Inställningar → AI-modeller).",
   "Eyes not visible": "Ögonen syns inte",
   "F: the full-quality image is here": "F: bilden i full kvalitet finns här",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill och borttagning av objekt via ett konto där du betalar per användning. Upp till 2048 px per begäran.",

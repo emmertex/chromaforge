@@ -12,24 +12,19 @@
 //! Sources: own design (OneSlips), per-pixel shifts in log colour ratios.
 
 use lcc_develop::{DevelopSettings, PartRequest, Retouch, RetouchAnalysis, RetouchPart, SegMask};
-use lcc_geom::Point;
 use lcc_raster::{Plane, Rgb32f, par_rows};
 
 use crate::geometry::Frame;
 use crate::masks::SegGrid;
-use crate::skin::{fast_exp2, shifted, to_lab};
+use crate::skin::{MIN_COVER, shifted, to_lab};
 
-/// Pixels with less coverage than this are left alone.
-const MIN_COVERAGE: f32 = 1.0 / 256.0;
-/// Cells whose logit is above this bound the work (sigmoid ≈ 0.02).
-const MIN_LOGIT: f32 = -4.0;
-
-/// The stored analysis, when it is for the photo as it is turned now and the section is on.
+/// The stored analysis, when it is for the photo as it is turned now (in the coordinates read here: older ones are found
+/// again, never applied) and the section is on.
 fn analysis(s: &DevelopSettings) -> Option<&RetouchAnalysis> {
     if !s.section_enabled("retouch") || s.retouch.is_default() {
         return None;
     }
-    s.retouch_analysis.as_ref().filter(|a| a.orientation == s.orientation)
+    s.retouch_analysis.as_ref().filter(|a| a.is_for(s.orientation))
 }
 
 /// The parts this render retouches, each with its stored segmentation (none when off, its eye is
@@ -96,7 +91,7 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
         par_rows(rows, w, |y, row| {
             for x in 0..cw {
                 let m = cover.data.get(y * cw + x).copied().unwrap_or(0.0);
-                if m < MIN_COVERAGE {
+                if m < MIN_COVER {
                     continue;
                 }
                 let Some(px) = row.get(x0 + x).copied() else { continue };
@@ -113,29 +108,9 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
 
 /// The coverage of `grid` over the output pixels it touches: the box's top-left corner and the
 /// coverage there (`None` when it covers nothing of the output).
-fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Option<(usize, usize, Plane)> {
-    let b = grid.bounds_above(MIN_LOGIT)?;
-    let to_out = frame.norm_to_out(w, h);
-    let corners = [Point::new(b[0], b[1]), Point::new(b[2], b[1]), Point::new(b[0], b[3]), Point::new(b[2], b[3])].map(|c| to_out.apply(c));
-    let (bx0, bx1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.x), hi.max(c.x)));
-    let (by0, by1) = corners.iter().fold((f64::MAX, f64::MIN), |(lo, hi), c| (lo.min(c.y), hi.max(c.y)));
-    let cx = |v: f64| lcc_develop::clamp_finite(v, 0.0, w as f64, 0.0) as usize;
-    let cy = |v: f64| lcc_develop::clamp_finite(v, 0.0, h as f64, 0.0) as usize;
-    let (x0, x1, y0, y1) = (cx(bx0.floor() - 1.0), cx(bx1.ceil() + 1.0), cy(by0.floor() - 1.0), cy(by1.ceil() + 1.0));
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    let to_norm = frame.out_to_norm(w, h);
-    let (mw, mh) = (x1 - x0, y1 - y0);
-    let mut cover = Plane::new(mw, mh);
-    par_rows(&mut cover.data, mw, |y, row| {
-        let p0 = to_norm.apply(Point::new(x0 as f64 + 0.5, (y0 + y) as f64 + 0.5));
-        let p1 = to_norm.apply(Point::new(x0 as f64 + 1.5, (y0 + y) as f64 + 0.5));
-        let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
-        for (x, v) in row.iter_mut().enumerate() {
-            let n = Point::new(p0.x + dx * x as f64, p0.y + dy * x as f64);
-            *v = if grid.contains(n) { 1.0 / (1.0 + fast_exp2(-grid.logit(n) * std::f32::consts::LOG2_E)) } else { 0.0 };
-        }
-    });
-    Some((x0, y0, cover))
+pub(crate) fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Option<(usize, usize, Plane)> {
+    // the stored grid is on the photo before the warp: its coordinates go through the frame's mask seam
+    let b = grid.bounds_above(crate::skin::MIN_LOGIT)?;
+    let (x0, x1, y0, y1) = crate::skin::photo_box_in_output(frame, b, w, h)?;
+    Some((x0, y0, crate::skin::grid_coverage(grid, frame, w, h, (x0, x1, y0, y1))))
 }

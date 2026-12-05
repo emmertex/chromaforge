@@ -65,6 +65,8 @@ mod helper;
 mod init;
 #[cfg(not(target_arch = "wasm32"))]
 mod instance;
+#[cfg(not(target_arch = "wasm32"))]
+mod layout;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1836,10 +1838,8 @@ fn try_render_inner(
         // memory, while a view renders and while the window asked for room. Views never wait.
         let out_px = match req.window {
             Some(w) => w.w.saturating_mul(w.h),
-            None => {
-                let (w, h) = lcc_pipeline::output_size(src.width, src.height, s, req);
-                w.saturating_mul(h)
-            }
+            // (the plan's own size: the frame the render draws, lens and all, not a second sizing of it)
+            None => plan.w.saturating_mul(plan.h),
         };
         let vram = gpu.vram.unwrap_or(gpu.max_buffer);
         let enter = || gate::enter(gate::job_bytes(src.width.saturating_mul(src.height), out_px), vram, &shutting_down);

@@ -3245,6 +3245,21 @@ fn assisted_culling_asks_about_the_eyes() {
     assert!(blurry_eyes && soft_eyes && everyone && !closed_eyes);
 }
 
+/// Assisted Culling without a usable face model still scores, and says so: a toast names that Eyes Open was not scored
+/// (the answer's `eyesUnavailable`, which the dialog used to throw away).
+#[test]
+fn assisted_culling_says_when_the_eyes_were_not_scored() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    exec(&mut h, "dialog.cull", json!({}));
+    click(&mut h, "button:dialogOk");
+    assert!(h.app.ui.dialog.is_none(), "the dialog closes after the run");
+    assert!(
+        h.app.ui.toasts.iter().any(|t| t.text.contains("Eyes Open was not scored")),
+        "no face model in a test session, and the toast says Eyes Open was not scored: {:?}",
+        h.app.ui.toasts
+    );
+}
+
 /// View ▸ Space Zooms To: the choice is kept with the settings, turns Zoom to Focus Point on, and
 /// a word it doesn't know is refused. Without a camera focus point Space zooms to the eyes; "eyes
 /// first" prefers them to the point.

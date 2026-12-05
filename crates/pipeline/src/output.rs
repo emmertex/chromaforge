@@ -145,8 +145,10 @@ impl OutputSpace {
 /// (`lcc_codecs::display`). Exports never use it.
 #[derive(Clone, Copy, Debug)]
 pub struct DisplaySpace {
-    /// Linear Rec.2020 → linear display RGB, and back.
+    /// Linear display RGB ← linear Rec.2020 (the inverse of the matrix [`DisplaySpace::new`] takes).
     pub from_working: [[f32; 3]; 3],
+    /// Linear Rec.2020 ← linear display RGB (the matrix [`DisplaySpace::new`] took): what reads a pixel drawn
+    /// into the display's primaries back as a working-space colour.
     pub to_working: [[f32; 3]; 3],
     /// Luminance weights of the display's linear RGB (gamut mapping).
     pub luma: [f32; 3],
@@ -252,11 +254,17 @@ const PROOF_PROFILES_KEPT: usize = 8;
 pub fn register_proof_profile(id: u64, lut: ProofLut) -> u64 {
     let id = id.max(1);
     let mut v = PROOF_PROFILES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    insert_proof_profile(&mut v, id, lut);
+    id
+}
+
+/// `lut` as `id` (the newest), replacing a table already there under `id`, and only the newest
+/// [`PROOF_PROFILES_KEPT`] kept.
+fn insert_proof_profile(v: &mut Vec<(u64, std::sync::Arc<ProofLut>)>, id: u64, lut: ProofLut) {
     v.retain(|(k, _)| *k != id);
     v.push((id, std::sync::Arc::new(lut)));
     let extra = v.len().saturating_sub(PROOF_PROFILES_KEPT);
     v.drain(..extra);
-    id
 }
 
 /// The table registered as `id`.
@@ -350,18 +358,23 @@ impl DeepImage {
     pub fn to_rgba8(&self) -> lcc_raster::Rgba8 {
         let mut out = lcc_raster::Rgba8::new(self.width, self.height);
         let trc = self.space.trc();
-        match &self.samples {
+        let w = self.width;
+        // (rows in parallel: the float arm is a `powf` per channel; samples fewer than the size
+        // claims convert what is there and leave the rest of the row, and the rows after it, as they are)
+        lcc_raster::par_rows(&mut out.data, w, |y, row| match &self.samples {
             DeepSamples::U16(v) => {
-                for (p, c) in out.data.iter_mut().zip(v.as_chunks::<3>().0) {
+                let from = v.get(y.saturating_mul(w).saturating_mul(3)..).unwrap_or_default();
+                for (p, c) in row.iter_mut().zip(from.as_chunks::<3>().0) {
                     *p = [c[0], c[1], c[2]].map(|x| ((x as u32 * 255 + 32767) / 65535) as u8).into_rgba();
                 }
             }
             DeepSamples::F32(v) => {
-                for (p, c) in out.data.iter_mut().zip(v.as_chunks::<3>().0) {
+                let from = v.get(y.saturating_mul(w).saturating_mul(3)..).unwrap_or_default();
+                for (p, c) in row.iter_mut().zip(from.as_chunks::<3>().0) {
                     *p = [c[0], c[1], c[2]].map(|x| (trc.encode(x) * 255.0 + 0.5) as u8).into_rgba();
                 }
             }
-        }
+        });
         out
     }
 
@@ -420,6 +433,278 @@ mod tests {
                 assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-4, "{o:?}");
             }
             assert!((o.luma().iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        }
+    }
+
+    // ---- ProofLut ----
+
+    fn zeros(n: usize) -> Vec<[f32; 4]> {
+        vec![[0.0; 4]; n * n * n]
+    }
+
+    /// The size bounds: a table is 2..=129 entries a side (a 1-entry cube has nothing to
+    /// interpolate; 129 is the largest cube a profile builder makes), `n³` entries, all finite.
+    #[test]
+    fn a_proof_table_takes_two_to_129_entries_a_side() {
+        assert!(ProofLut::new(0, Vec::new()).is_none(), "0 a side");
+        assert!(ProofLut::new(1, zeros(1)).is_none(), "1 a side");
+        assert!(ProofLut::new(2, zeros(2)).is_some(), "2 a side");
+        assert!(ProofLut::new(129, zeros(129)).is_some(), "129 a side");
+        assert!(ProofLut::new(130, zeros(130)).is_none(), "130 a side");
+        // the entry count must be n³
+        let mut short = zeros(3);
+        short.pop();
+        assert!(ProofLut::new(3, short).is_none(), "one entry short");
+        let mut long = zeros(3);
+        long.push([0.0; 4]);
+        assert!(ProofLut::new(3, long).is_none(), "one entry over");
+        // and finite
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut d = zeros(3);
+            d[13][3] = bad;
+            assert!(ProofLut::new(3, d).is_none(), "{bad} entry");
+        }
+    }
+
+    /// A table whose entry at node `(i, j, k)` is `[r, g / 2, b / 4, r]` of the node's code values
+    /// (`i / (n - 1)` …): trilinear sampling of it gives back those linear functions of the code value.
+    fn ramp(n: usize) -> ProofLut {
+        let m = (n - 1) as f32;
+        let mut d = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                for k in 0..n {
+                    let (r, g, b) = (i as f32 / m, j as f32 / m, k as f32 / m);
+                    d.push([r, g * 0.5, b * 0.25, r]);
+                }
+            }
+        }
+        ProofLut::new(n, d).expect("a valid table")
+    }
+
+    /// Sampling is trilinear over the sRGB-encoded working colour: each output channel follows its
+    /// own input channel (not another's), between nodes too, whatever the table's size.
+    #[test]
+    fn sampling_a_proof_table_follows_each_channel_between_the_nodes() {
+        let enc = |v: f32| lcc_color::transfer::linear_to_srgb(v);
+        for n in [2usize, 3, 5, 17] {
+            let lut = ramp(n);
+            for rgb in [[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.18, 0.5, 0.9], [0.9, 0.02, 0.33], [0.5, 0.5, 0.5]] {
+                let (c, gamut) = lut.sample(rgb);
+                let want = [enc(rgb[0]), enc(rgb[1]) * 0.5, enc(rgb[2]) * 0.25];
+                for k in 0..3 {
+                    assert!((c[k] - want[k]).abs() < 1e-4, "n {n} {rgb:?} channel {k}: {} vs {}", c[k], want[k]);
+                }
+                assert!((gamut - enc(rgb[0])).abs() < 1e-4, "n {n} {rgb:?} gamut distance {gamut}");
+            }
+        }
+        // outside 0..1 is held at the edge, not read past the table
+        let lut = ramp(4);
+        assert_eq!(lut.sample([2.0, -1.0, 0.5]), lut.sample([1.0, 0.0, 0.5]));
+        // a hostile sample point still answers (no panic)
+        let _ = lut.sample([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    }
+
+    /// The registry keeps the newest eight tables: the ninth drops the oldest, registering an id again
+    /// replaces its table and makes it the newest.
+    #[test]
+    fn the_proof_registry_keeps_the_newest_eight() {
+        let tiny = |x: f32| ProofLut::new(2, vec![[x; 4]; 8]).expect("a valid table");
+        let mut v = Vec::new();
+        for id in 1..=8u64 {
+            insert_proof_profile(&mut v, id, tiny(id as f32));
+        }
+        let ids = |v: &Vec<(u64, std::sync::Arc<ProofLut>)>| v.iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        assert_eq!(ids(&v), (1..=8).collect::<Vec<_>>(), "eight tables all stay");
+        insert_proof_profile(&mut v, 9, tiny(9.0));
+        assert_eq!(ids(&v), (2..=9).collect::<Vec<_>>(), "the ninth drops the oldest only");
+        // an id registered again is replaced, not added twice, and becomes the newest
+        insert_proof_profile(&mut v, 5, tiny(50.0));
+        assert_eq!(ids(&v), vec![2, 3, 4, 6, 7, 8, 9, 5]);
+        assert_eq!(v.last().map(|(_, l)| l.sample([0.0; 3]).1), Some(50.0), "the new table is the one kept");
+        insert_proof_profile(&mut v, 10, tiny(10.0));
+        assert_eq!(ids(&v), vec![3, 4, 6, 7, 8, 9, 5, 10], "the re-registered id outlives the older ones");
+        // id 0 means "none": it registers as 1 and is never found as 0
+        assert_eq!(register_proof_profile(0, tiny(1.0)), 1);
+        assert!(proof_profile(0).is_none());
+    }
+
+    // ---- DeepImage ----
+
+    fn deep_u16(w: usize, h: usize, samples: Vec<u16>) -> DeepImage {
+        DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::U16(samples) }
+    }
+
+    /// 16-bit samples reduce to 8 bits by rounding to the nearest code (65535 / 255 = 257 steps a
+    /// code), over every 16-bit value; the companion is opaque.
+    #[test]
+    fn sixteen_bit_samples_round_to_the_nearest_eight_bit_code() {
+        let mut v: Vec<u16> = (0..=u16::MAX).collect();
+        while !v.len().is_multiple_of(3) {
+            v.push(0);
+        }
+        let n = v.len() / 3;
+        let img = deep_u16(n, 1, v.clone());
+        let out = img.to_rgba8();
+        assert_eq!(out.data.len(), n);
+        for (p, c) in out.data.iter().zip(v.chunks(3)) {
+            for k in 0..3 {
+                let want = (c[k] as f64 / 257.0).round() as u8;
+                assert_eq!(p[k], want, "16-bit {}", c[k]);
+            }
+            assert_eq!(p[3], 255, "opaque");
+        }
+    }
+
+    /// Float samples are display-encoded with the space's curve and rounded to the nearest code,
+    /// in every output space; out-of-range samples hold at the ends.
+    #[test]
+    fn float_samples_encode_and_round_to_the_nearest_eight_bit_code() {
+        for space in OutputSpace::ALL {
+            let trc = space.trc();
+            let xs: Vec<f32> = (0..=2000).map(|i| i as f32 / 2000.0).collect();
+            let mut samples: Vec<f32> = xs.iter().flat_map(|x| [*x, *x, *x]).collect();
+            // out of range and not a number
+            samples.extend([2.0, 2.0, 2.0, -1.0, -1.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+            let n = samples.len() / 3;
+            let img = DeepImage { width: n, height: 1, space, samples: DeepSamples::F32(samples) };
+            let out = img.to_rgba8();
+            for (p, x) in out.data.iter().zip(&xs) {
+                let exact = trc.encode(*x) * 255.0;
+                assert!((p[0] as f32 - exact).abs() <= 0.5 + 1e-3, "{space:?} {x}: code {} for {exact}", p[0]);
+                assert_eq!(p[0], p[1]);
+                assert_eq!(p[3], 255);
+            }
+            let tail = &out.data[xs.len()..];
+            assert_eq!(tail[0][0], 255, "{space:?}: above 1 is white");
+            assert_eq!(tail[1][0], 0, "{space:?}: below 0 is black");
+            assert_eq!(out.data[0][0], 0);
+            assert_eq!(out.data[xs.len() - 1][0], 255);
+        }
+    }
+
+    /// Samples fewer than the size claims convert what is there and leave the rest, without panicking.
+    #[test]
+    fn a_short_deep_image_converts_what_it_has() {
+        let img = deep_u16(4, 2, vec![65535; 3 * 5]);
+        let out = img.to_rgba8();
+        assert_eq!(out.data.len(), 8);
+        assert!(out.data[..5].iter().all(|p| p[..3] == [255, 255, 255]));
+        assert!(out.data[5..].iter().all(|p| p[..3] == [0, 0, 0]));
+        assert!(deep_u16(0, 0, Vec::new()).to_rgba8().data.is_empty());
+    }
+
+    /// Rows convert side by side but each pixel lands where it came from: a many-row image of
+    /// distinct pixels, 16-bit and float, matches a plain pixel-by-pixel reduction.
+    #[test]
+    fn deep_rows_convert_into_their_own_pixels() {
+        let (w, h) = (37usize, 29usize);
+        let u: Vec<u16> = (0..w * h * 3).map(|i| ((i * 2749) % 65536) as u16).collect();
+        let out = deep_u16(w, h, u.clone()).to_rgba8();
+        assert_eq!((out.width, out.height), (w, h));
+        for (i, p) in out.data.iter().enumerate() {
+            for k in 0..3 {
+                assert_eq!(p[k], (u[i * 3 + k] as f64 / 257.0).round() as u8, "pixel {i} channel {k}");
+            }
+        }
+        let f: Vec<f32> = (0..w * h * 3).map(|i| ((i * 31) % 1000) as f32 / 999.0).collect();
+        let img = DeepImage { width: w, height: h, space: OutputSpace::AdobeRgb, samples: DeepSamples::F32(f.clone()) };
+        let trc = OutputSpace::AdobeRgb.trc();
+        for (i, p) in img.to_rgba8().data.iter().enumerate() {
+            for k in 0..3 {
+                let exact = trc.encode(f[i * 3 + k]) * 255.0;
+                assert!((p[k] as f32 - exact).abs() <= 0.5 + 1e-3, "pixel {i} channel {k}: {} for {exact}", p[k]);
+            }
+        }
+    }
+
+    /// 6 × 4, each sample its own pixel's coordinates: `x * 100 + y` in every channel.
+    fn coords() -> DeepImage {
+        let samples = (0..4).flat_map(|y| (0..6).flat_map(move |x| [x * 100 + y; 3])).collect::<Vec<u16>>();
+        deep_u16(6, 4, samples)
+    }
+
+    fn pixels(d: &DeepImage) -> Vec<u16> {
+        match &d.samples {
+            DeepSamples::U16(v) => v.iter().step_by(3).copied().collect(),
+            DeepSamples::F32(v) => v.iter().step_by(3).map(|f| *f as u16).collect(),
+        }
+    }
+
+    /// A crop inside the image is those pixels; one reaching past an edge is cut to the image; one
+    /// that starts outside, or asks for nothing, is empty.
+    #[test]
+    fn crop_takes_the_window_and_clamps_it_to_the_image() {
+        let c = coords().crop(2, 1, 3, 2);
+        assert_eq!((c.width, c.height), (3, 2));
+        assert_eq!(pixels(&c), vec![201, 301, 401, 202, 302, 402]);
+        // past the right and bottom edges
+        let c = coords().crop(4, 3, 10, 10);
+        assert_eq!((c.width, c.height), (2, 1));
+        assert_eq!(pixels(&c), vec![403, 503]);
+        // the whole image, and nothing
+        assert_eq!(coords().crop(0, 0, 6, 4), coords());
+        for (x, y, w, h) in [(6, 0, 3, 3), (0, 4, 3, 3), (1, 1, 0, 3), (1, 1, 3, 0), (99, 99, 1, 1)] {
+            let c = coords().crop(x, y, w, h);
+            assert_eq!(c.samples, DeepSamples::U16(Vec::new()), "crop {x},{y} {w}x{h}");
+            assert_eq!(c.width * c.height, 0);
+        }
+    }
+
+    /// A hostile crop rectangle (offsets and sizes at the top of `usize`) is clamped, not an
+    /// underflow or an overflow, for 16-bit and float images alike.
+    #[test]
+    fn a_hostile_crop_rectangle_is_clamped_not_a_panic() {
+        let f32_image =
+            DeepImage { width: 6, height: 4, space: OutputSpace::Srgb, samples: DeepSamples::F32((0..6 * 4 * 3).map(|i| i as f32).collect()) };
+        for img in [coords(), f32_image] {
+            for (x, y, w, h) in [
+                (usize::MAX, usize::MAX, usize::MAX, usize::MAX),
+                (usize::MAX, 0, 1, 1),
+                (0, usize::MAX, 1, 1),
+                (0, 0, usize::MAX, usize::MAX),
+                (3, 2, usize::MAX, usize::MAX),
+                (usize::MAX - 1, 1, 2, usize::MAX),
+            ] {
+                let c = img.crop(x, y, w, h);
+                assert!(c.width <= 6 && c.height <= 4, "crop {x},{y} {w}x{h} is {}x{}", c.width, c.height);
+                let n = match &c.samples {
+                    DeepSamples::U16(v) => v.len(),
+                    DeepSamples::F32(v) => v.len(),
+                };
+                assert_eq!(n, c.width * c.height * 3, "samples match the size");
+            }
+        }
+        // a short sample buffer is no worse
+        assert_eq!(deep_u16(6, 4, vec![1; 10]).crop(0, 0, 6, 4).width, 6);
+    }
+
+    /// Cost of the 8-bit companion of a deep render at 24 MP (budget: an export ≤ 1 s per 24 MP):
+    /// `cargo test -p lcc-pipeline --release to_rgba8_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing only; run by hand in release"]
+    fn to_rgba8_cost() {
+        let (w, h) = (6000usize, 4000usize);
+        let f: Vec<f32> = (0..w * h * 3).map(|i| ((i % 9973) as f32) / 9972.0).collect();
+        let u: Vec<u16> = (0..w * h * 3).map(|i| ((i * 7) % 65536) as u16).collect();
+        let median = |img: &DeepImage| {
+            let mut t: Vec<f64> = (0..5)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(img.to_rgba8());
+                    t0.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            t.sort_by(f64::total_cmp);
+            t[2]
+        };
+        for (name, img) in [
+            ("f32 sRGB", DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::F32(f.clone()) }),
+            ("f32 gamma", DeepImage { width: w, height: h, space: OutputSpace::ProPhoto, samples: DeepSamples::F32(f.clone()) }),
+            ("f32 rec709", DeepImage { width: w, height: h, space: OutputSpace::Rec2020, samples: DeepSamples::F32(f) }),
+            ("u16", DeepImage { width: w, height: h, space: OutputSpace::Srgb, samples: DeepSamples::U16(u) }),
+        ] {
+            eprintln!("to_rgba8 24 MP {name}: {:.0} ms", median(&img));
         }
     }
 }
