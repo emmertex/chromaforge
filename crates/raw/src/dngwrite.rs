@@ -439,8 +439,11 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     ifd.set(t::DEFAULT_CROP_SIZE, Value::Long(vec![raw.crop.width as u32, raw.crop.height as u32]));
     // a tall pixel (a D1X/D1H frame is stored squashed 2:1): the reader takes `pixel_aspect` from this tag alone, so a file
     // without it re-reads as the squashed picture. `DefaultScale` is (horizontal, vertical), the vertical scale the ratio.
-    if raw.pixel_aspect.is_finite() && !crate::is_square_pixel(raw.pixel_aspect) {
-        ifd.set(t::DEFAULT_SCALE, rat_vec(&[1.0, f64::from(raw.pixel_aspect)]));
+    // Only a tall pixel ([`crate::tall_pixel_ratio`], 1.5 to 4) is written: it is all the reader keeps, so a tag for any other
+    // ratio (a wide pixel, 1.01 to 1.49, above 4) would be dropped on reading and only look like it carried the shape. No
+    // reader produces such an aspect today; a file written from one has square pixels, as the reader sees it.
+    if crate::tall_pixel_ratio(f64::from(raw.pixel_aspect)).is_some() {
+        ifd.set(t::DEFAULT_SCALE, Value::Rational(vec![(1, 1), aspect_rational(raw.pixel_aspect)]));
     }
 
     let c = &raw.color;
@@ -526,7 +529,7 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
 
     match (&raw.data, opts.compression) {
         (RawData::F32(v), DngCompression::Deflate { tile, half }) => {
-            let tile = tile_edge(tile, 16, PastMax::Clamp)?;
+            let tile = readable_tile_edge(tile_edge(tile, 16, PastMax::Clamp)?, 16, w, h, cpp);
             let bp = if half { 2 } else { 4 };
             ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![(bp * 8) as u16; cpp]));
             ifd.set(t::SAMPLE_FORMAT, Value::Short(vec![3; cpp]));
@@ -1064,7 +1067,9 @@ mod tests {
     }
 
     /// The tile width written to the file for each coding and each requested edge, and (for the lossless codings) the samples
-    /// read back unchanged: the policy is one, whichever tile coder takes it.
+    /// read back unchanged: the policy is one, whichever tile coder takes it. `tile_edge` gives the edge, then the reader's own
+    /// limits hold it down over this 8 x 8 picture ([`readable_tile_edge`]: a tile past the image is mostly padding, which the
+    /// reader refuses past 1 Mi samples of it, so 1024 is the most it accepts here).
     #[test]
     fn every_tile_coding_writes_the_edge_the_rule_gives() {
         let tile_width = |dng: &[u8]| {
