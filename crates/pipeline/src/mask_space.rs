@@ -172,8 +172,20 @@ fn turn_recipe(shape: &mut MaskShape, flip: bool, quarters: u8, fwd: &dyn Fn(Poi
                 std::mem::swap(rx, ry);
             }
         }
-        // (only gradients are placed through a box)
-        _ => {}
+        // (only gradients are placed through a box; every other shape is named, so a new one does not compile until it
+        // says whether its recipe holds coordinates of the box)
+        MaskShape::Brush { .. }
+        | MaskShape::ColorRange { .. }
+        | MaskShape::LuminanceRange { .. }
+        | MaskShape::DepthRange { .. }
+        | MaskShape::Subject
+        | MaskShape::Sky
+        | MaskShape::Background
+        | MaskShape::Landscape { .. }
+        | MaskShape::Object { .. }
+        | MaskShape::Prompt { .. }
+        | MaskShape::People { .. }
+        | MaskShape::Concept { .. } => {}
     }
 }
 
