@@ -1195,7 +1195,7 @@ impl crate::Session {
         );
         let (sw, sh) = (f64::from(layer.info.source_w.max(1)), f64::from(layer.info.source_h.max(1)));
         // its centre, oriented (lens corrections and perspective left out: the spot only marks the place)
-        let (cx, cy) = frame.orient.map((x0 + x1) / 2.0, (y0 + y1) / 2.0, 1.0, 1.0);
+        let Point { x: cx, y: cy } = frame.source_to_photo(Point::new((x0 + x1) / 2.0, (y0 + y1) / 2.0));
         let fin = |v: f64, lo: f64, hi: f64, or: f64| if v.is_finite() { v.clamp(lo, hi) } else { or };
         let at = GenStroke {
             points: vec![Point::new(fin(cx, 0.0, 1.0, 0.5), fin(cy, 0.0, 1.0, 0.5))],
