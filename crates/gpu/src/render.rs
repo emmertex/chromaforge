@@ -2734,6 +2734,34 @@ mod tests {
         Mask { id, components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
     }
 
+    /// The HDR peak the finish kernel is given is the one rule every CPU reader takes (`tone::sane_peak`): a NaN, an
+    /// infinity and anything below SDR white give 1, at and just above 1 pass through.
+    #[test]
+    fn the_finish_blocks_peak_is_the_pipelines_sane_peak() {
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let info = lcc_pipeline::SourceInfo::default();
+        let s = DevelopSettings::default();
+        let plan = lcc_pipeline::plan(&src, &info, &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let mut fp = finish_params(&plan, &info, 0.0, lcc_pipeline::OutputSpace::Srgb, false);
+        let present = crate::params::Present { clarity: false, texture: false, sharpen: false, dark: false, chroma: false };
+        let at = crate::params::index("PEAK").unwrap_or(usize::MAX);
+        for (peak, want) in [
+            (f32::NAN, 1.0f32),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+            (-3.0, 1.0),
+            (0.5, 1.0),
+            (1.0, 1.0),
+            (f32::from_bits(1.0f32.to_bits() + 1), f32::from_bits(1.0f32.to_bits() + 1)),
+            (4.0, 4.0),
+        ] {
+            fp.peak = peak;
+            let (block, _) = crate::params::finish_block(&fp, &[], &[], &present);
+            assert_eq!(block.get(at).copied(), Some(want.to_bits()), "peak {peak}");
+            assert_eq!(lcc_pipeline::tone::sane_peak(peak).to_bits(), want.to_bits(), "peak {peak}");
+        }
+    }
+
     /// What the host got wrong fails the render but not the device (REVIEW2 low 8): a copy past a buffer, and a curve table
     /// of the wrong length (it would shift every later offset of the parameter block), are the caller's mistakes.
     #[test]

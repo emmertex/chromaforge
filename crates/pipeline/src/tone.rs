@@ -199,8 +199,9 @@ fn lut_ev(i: usize) -> f32 {
     LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32
 }
 
-/// An HDR peak as the builders read it: a broken one (NaN, infinite) or one below SDR white is SDR white (1).
-fn sane_peak(peak: f32) -> f32 {
+/// An HDR peak as every reader takes it (the table builders, `sdr_rolloff`, the brightness stage and the GPU's `PEAK`
+/// word): a broken one (NaN, infinite) or one below SDR white is SDR white (1).
+pub fn sane_peak(peak: f32) -> f32 {
     if peak.is_finite() { peak.max(1.0) } else { 1.0 }
 }
 
@@ -452,7 +453,7 @@ impl ToneMap {
     /// gradation and each stop of HDR highlight takes a share of the SDR range. `peak ≤ 1` (or
     /// non-finite) leaves the table unchanged.
     pub fn sdr_rolloff(mut self, peak: f32) -> ToneMap {
-        if !peak.is_finite() || peak <= 1.0 {
+        if sane_peak(peak) <= 1.0 {
             return self;
         }
         let k = ROLLOFF_KNEE;
