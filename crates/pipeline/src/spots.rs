@@ -289,7 +289,7 @@ pub fn window_for_reads_checked_with(
         if dabs.dabs.len() > MAX_DABS_CONSIDERED {
             return None;
         }
-        let reach = (AUTO_DAB_REACH * dabs.r).max(dabs.r + 6.0 * f64::from(crate::masks::auto_stroke_sigma(&dabs)) + 2.0);
+        let reach = (AUTO_DAB_REACH * dabs.r).max(dabs.r + crate::masks::auto_stroke_margin(&dabs));
         for d in &dabs.dabs {
             let b = Rect::from_center(*d, 2.0 * reach, 2.0 * reach);
             if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) {
@@ -1495,6 +1495,41 @@ mod tests {
         assert!(g.x <= win.x && g.y <= win.y && g.y + g.h >= win.y + win.h, "{g:?}");
         // one 3 radii past the edge cannot reach the window: nothing to hold
         assert_eq!(window_for_reads_checked(&lrc(1400.0 + 3.0 * radius), &frame, fw, fh, ppl, win), Some(win));
+    }
+
+    /// A window holds everything the refine of an Auto Mask stroke works on: the rectangle `auto_stroke_reach_in` gives the
+    /// stroke (its dabs and the refine's margin) lies inside the window grown for a dab that reaches into it, for the
+    /// ordinary model (where the refine's blur sets the reach) and the Lightroom model (which has no refine).
+    #[test]
+    fn a_window_holds_the_rectangle_the_refine_of_an_auto_mask_stroke_works_on() {
+        use crate::PixelWindow;
+        use lcc_develop::{BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (4000usize, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        for (name, model) in [("ordinary", BRUSH_MODEL_LEGACY), ("Lightroom", BRUSH_MODEL_LRC)] {
+            let stroke = BrushStroke { points: vec![Point::new(0.0, 1150.0 / fh as f64)], size: 0.01, auto_mask: true, model, ..Default::default() };
+            let r = crate::masks::brush_dabs_within(&BrushStroke { points: vec![Point::new(0.35, 0.4)], ..stroke.clone() }, &frame, fw, fh, 8).r;
+            // a dab 1.5 radii past the window's right edge reaches into it (the window's own pixels are within its reach)
+            let at = 1400.0 + 1.5 * r;
+            let stroke = BrushStroke { points: vec![Point::new(at / fw as f64, 1150.0 / fh as f64)], ..stroke };
+            let dabs = crate::masks::brush_dabs_within(&stroke, &frame, fw, fh, 8);
+            let (_, _, rect_x1, _) = crate::masks::auto_stroke_reach_in(&dabs, (0.0, 0.0), fw, fh).expect("on the plane");
+            let mask = Mask {
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
+                ..Default::default()
+            };
+            let s = DevelopSettings { masks: vec![mask], ..Default::default() };
+            let g = window_for_reads_checked(&s, &frame, fw, fh, ppl, win).expect("held");
+            assert!(g.x + g.w >= rect_x1, "{name}: the refine works on to x = {rect_x1}, the window ends at {}", g.x + g.w);
+        }
     }
 
     /// The dab boxes are clipped to the frame before the cap is asked: a stroke at the frame's edge whose reach hangs
