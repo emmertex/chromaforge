@@ -933,7 +933,8 @@ fn a_stopped_sync_sends_the_rest_next_time() {
     // each update takes a while, so the stop lands while the first is out: in the push, between pairs
     state.lock().unwrap().slow_update_ms = 400;
     assert_eq!(s.execute("immich.sync", &json!({"background": true})).unwrap()["started"], true);
-    let row = s.activity.list().into_iter().find(|t| t.kind == "immich").expect("the sync has a row");
+    // (by its label: another Immich job, such as a lookup of new photos, can hold a row of its own)
+    let row = s.activity.list().into_iter().find(|t| t.label == "Syncing metadata with Immich").expect("the sync has a row");
     assert!(row.cancellable, "its row has a ✕");
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while state.lock().unwrap().updates_started == 0 {
