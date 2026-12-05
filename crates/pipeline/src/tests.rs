@@ -1045,10 +1045,31 @@ fn a_cube_header_is_read_exactly() {
     // the range keywords change the mapping: refused, naming the keyword, wherever they stand
     // the keywords real files use are among them, whatever else the list holds
     for kw in ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE"] {
-        assert!(Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{kw} 0.0 1.0"))).is_err(), "{kw}");
+        assert!(Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{kw} 0.0 0.5"))).is_err(), "{kw}");
+    }
+    // the input range this reader applies anyway, spelled out, is not a change of mapping: read, in either order
+    for line in ["LUT_3D_INPUT_RANGE 0.0 1.0", "  LUT_3D_INPUT_RANGE\t0 1  ", "LUT_3D_INPUT_RANGE 0.000 1.000"] {
+        for header in [format!("LUT_3D_SIZE 2\n{line}"), format!("{line}\nLUT_3D_SIZE 2")] {
+            assert_eq!(Lut3d::parse_cube(&cube(&header)).map(|l| l.size), Ok(2), "{line:?}");
+        }
+    }
+    // just off the default, in either end, and the video-range flags even at 0 1, are refused
+    for line in [
+        "LUT_3D_INPUT_RANGE 0.0 1.0001",
+        "LUT_3D_INPUT_RANGE 0.0001 1.0",
+        "LUT_3D_INPUT_RANGE 0 1 2",
+        "LUT_3D_INPUT_RANGE 0",
+        "LUT_3D_INPUT_RANGE 1.0 0.0",
+        "LUT_3D_INPUT_RANGE a b",
+        "LUT_3D_INPUT_RANGE NaN 1",
+        "LUT_IN_VIDEO_RANGE 0.0 1.0",
+        "LUT_OUT_VIDEO_RANGE 0 1",
+    ] {
+        let e = Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{line}"))).unwrap_err();
+        assert!(e.contains(line.split(' ').next().unwrap_or("")), "{line:?}: {e}");
     }
     for kw in RANGE_KEYWORDS {
-        for line in [format!("{kw} 0.0 1.0"), kw.to_string(), format!("  {kw}\t16 235")] {
+        for line in [kw.to_string(), format!("  {kw}\t16 235")] {
             let e = Lut3d::parse_cube(&cube(&format!("LUT_3D_SIZE 2\n{line}"))).unwrap_err();
             assert!(e.contains(kw), "{line:?}: {e}");
             let before = Lut3d::parse_cube(&cube(&format!("{line}\nLUT_3D_SIZE 2"))).unwrap_err();
