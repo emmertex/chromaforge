@@ -3,13 +3,13 @@
 //! The engine installs one ([`set_depth_model`]) when its weights are in place (Depth Anything
 //! V2 Small); without it a Depth Range selects nothing. This layer only calls the model: given
 //! the whole uncropped, oriented photo as 8-bit sRGB, it returns a `0..1` distance grid over the
-//! same frame (0 = nearest, 1 = farthest). Results are cached per photo (pixels and framing;
-//! white balance left out, so a WB drag never re-runs the model), and the model runs only for
+//! same frame (0 = nearest, 1 = farthest). Results are cached per photo ([`crate::auto_mask::photo_key`]: the
+//! photo's identity, else its pixels, and its framing; white balance and the flips left out, so a WB drag never
+//! re-runs the model, nor does decoding the photo at another size), and the model runs only for
 //! photos that have a Depth Range mask.
 //!
 //! Sources: own design (the same hook as the scene model's, [`crate::scene_model`]).
 
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use lcc_develop::{DevelopSettings, MaskShape};
@@ -97,7 +97,10 @@ fn depth_with(stamp: u64, model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s
 /// process-wide memory: `now` is when the call was made (what a remembered failure's age is read against), and `clock`
 /// is read when a failure happens, so the failure is stamped with the time it was made, after the lock wait and the run
 /// that failed, not with the time the call started (a run of 20 s that fails would otherwise be remembered for 10).
-/// What is kept follows [`crate::auto_mask::keep`]: nothing of a run that a model install overtook.
+/// What is kept follows [`crate::auto_mask::keep`]: nothing of a run that a model install overtook. The photo is keyed
+/// and framed as the scene and Subject models' are ([`crate::auto_mask::photo_key`], [`crate::auto_mask::analysis_frame`]:
+/// the whole unflipped, uncropped photo; the grid is over the same frame), so one photo decoded at another size does not
+/// run the model again.
 #[allow(clippy::too_many_arguments)]
 fn depth_in(
     cache: &Mutex<Memory>,
@@ -109,17 +112,8 @@ fn depth_in(
     info: &SourceInfo,
     s: &DevelopSettings,
 ) -> Option<Plane> {
-    let mut frame = crate::frame_for(src, info, s, false);
-    // stored unflipped: sampling applies the render's flips (as the other automatic grids)
-    frame.flip_h = false;
-    frame.flip_v = false;
-    let mut hs = std::collections::hash_map::DefaultHasher::new();
-    (src.width, src.height, format!("{frame:?}")).hash(&mut hs);
-    let step = (src.data.len() / 4096).max(1);
-    for c in src.data.iter().step_by(step) {
-        c.map(f32::to_bits).hash(&mut hs);
-    }
-    let key = hs.finish();
+    let frame = crate::auto_mask::analysis_frame(src, info, s);
+    let key = crate::auto_mask::photo_key(src, info, s, "depth", ());
     // `Some(grid)`, `Some(None)` (it failed lately), `None` (not run, or the failure is old)
     let cached = || {
         let c = cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -410,5 +404,29 @@ mod tests {
             assert_eq!(newer_runs.load(Ordering::SeqCst), 1, "old_fails {old_fails}: the replaced model's outcome was kept");
             assert!(second.data.iter().all(|v| *v == 0.5));
         }
+    }
+
+    /// One photo decoded at another size (the loupe's preview, a 1:1 window, an export) is one question: the model runs
+    /// once, as the scene and Subject models do (D70), and the grid it gave comes back unchanged. Another photo (another
+    /// identity) is its own.
+    #[test]
+    fn one_photo_decoded_at_two_sizes_runs_the_model_once() {
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let memory = Mutex::new(Memory::new());
+        let (calls, working) = counting(true);
+        let s = DevelopSettings::default();
+        let t0 = std::time::Instant::now();
+        let stamp = crate::auto_mask::model_generation();
+        let info = |key| SourceInfo { identity: Some(crate::SourceIdentity { key, size: [640, 480] }), ..SourceInfo::default() };
+        let at = |w, h, key| {
+            let src = Rgb32f::from_fn(w, h, |x, y| [x as f32 / w as f32, y as f32 / h as f32, 0.2]);
+            depth_in(&memory, stamp, t0, &|| t0, &working, &src, &info(key), &s)
+        };
+        let small = at(64, 48, 7).expect("grid");
+        let large = at(256, 192, 7).expect("grid");
+        assert_eq!(runs(&calls), 1, "the second decode size ran the model again");
+        assert_eq!(small, large);
+        assert!(at(64, 48, 8).is_some());
+        assert_eq!(runs(&calls), 2, "another photo is its own run");
     }
 }
