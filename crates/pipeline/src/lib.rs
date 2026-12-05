@@ -1781,8 +1781,9 @@ pub fn before_settings(s: &DevelopSettings) -> DevelopSettings {
     b
 }
 
-pub(crate) fn is_bw(s: &DevelopSettings) -> bool {
-    s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.")
+/// Whether the edit is Black & White: its treatment, or a profile whose look turns it to B&W ([`profiles::is_bw_look`]).
+pub fn is_bw(s: &DevelopSettings) -> bool {
+    s.treatment == Treatment::Bw || profiles::is_bw_look(&s.profile.id)
 }
 
 thread_local! {
