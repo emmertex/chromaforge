@@ -1624,7 +1624,7 @@ fn denoise_colour(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Opti
     let n = w * h;
     let (_, col) = local::nr_params(&plan.settings, plan.detail_scale);
     let mut img = img;
-    if col.is_some() && local::joint_colour_nr(&plan.settings) {
+    if local::joint_colour_nr_runs(&plan.settings, plan.detail_scale) {
         let Some(p) = local::nrc_params(&plan.settings, plan.detail_scale) else { return img };
         let (detail, amount) = local::nrc_sliders(&plan.settings);
         if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, None) {

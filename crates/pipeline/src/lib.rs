@@ -922,6 +922,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid)));
     // a draft's colour NR may take the half-resolution blur: its result is never a final render's
     // (the joint colour NR of V8 has no draft form)
+    // (the process's filter, not whether it runs at this size: the key moves with the process even where nothing is drawn)
     let joint_nr = local::joint_colour_nr(s);
     let draft_nr = req.quality == Quality::Draft && d.nr_color > 0.0 && !joint_nr;
     // a draft's luminance NR runs on the colour-NR'd image with half-resolution coefficients

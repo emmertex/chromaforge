@@ -600,7 +600,7 @@ fn denoise_parts(
     draft: bool,
     colour_noise: Option<&crate::nrc_joint::JointNoise>,
 ) {
-    if col.is_some() && joint_colour_nr(s) {
+    if joint_colour_nr_runs(s, scale) {
         apply_nr(img, lum, None, draft);
         if let Some(p) = nrc_params(s, scale) {
             let _t = crate::profiling().then(std::time::Instant::now);
@@ -1553,6 +1553,24 @@ mod nrc_tests {
         for (a, b) in img.data.iter().zip(&v8.data) {
             assert!((luminance_2020(*a) - luminance_2020(*b)).abs() < 1e-6);
         }
+    }
+
+    /// The one rule `joint_colour_nr_runs` says is the rule the denoise itself follows: at each scale (full size down to one
+    /// where the colour NR's blur is faded out) colour NR at V8 changes the pixels exactly when the rule says it runs.
+    #[test]
+    fn the_joint_colour_nr_runs_exactly_when_the_rule_says_so() {
+        let img = noisy_halves(96, 64);
+        let mut s = DevelopSettings { process: Process::V8.version(), ..Default::default() };
+        s.detail.nr_color = 50.0;
+        let mut ran = Vec::new();
+        for scale in [1.0f32, 0.5, 0.2, 0.1, 0.02, 0.005] {
+            let mut o = img.clone();
+            denoise(&mut o, &s, scale);
+            let changed = o.data != img.data;
+            assert_eq!(changed, joint_colour_nr_runs(&s, scale), "scale {scale}");
+            ran.push(changed);
+        }
+        assert!(ran.first() == Some(&true) && ran.last() == Some(&false), "the scales span both sides of the rule: {ran:?}");
     }
 
     /// Hostile sizes, slider values and pixels: the joint colour NR returns without a panic, keeps the
