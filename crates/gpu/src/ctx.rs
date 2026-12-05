@@ -802,6 +802,22 @@ pub struct Gpu {
     pub window: bool,
 }
 
+/// `const NAME = array<vec3<f32>, 3>(row, row, row);` for a 3 x 3 matrix.
+fn mat3_const(name: &str, m: &[[f32; 3]; 3]) -> String {
+    let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
+    format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "))
+}
+
+/// `const NAME = vec2<f32>(a, b);`: a pair of the CPU's numbers (the two edges of a smoothstep, as a rule).
+fn vec2_const(name: &str, v: [f32; 2]) -> String {
+    format!("const {name} = vec2<f32>({:?}, {:?});\n", v[0], v[1])
+}
+
+/// `const NAME = vec4<f32>(a, b, c, d);`
+fn vec4_const(name: &str, v: [f32; 4]) -> String {
+    format!("const {name} = vec4<f32>({:?}, {:?}, {:?}, {:?});\n", v[0], v[1], v[2], v[3])
+}
+
 /// WGSL constants shared by every module (generated from the CPU pipeline's values).
 fn constants() -> String {
     use lcc_pipeline::finish::{GRAIN_HASH, MASK_SUMS, MASK_TERMS, MASK_TONE, SRGB_LUT_N};
@@ -809,26 +825,23 @@ fn constants() -> String {
     let mut s = String::new();
     let [to_lms, from_lms, to_lab, from_lab] = lcc_color::perceptual::oklab_matrices();
     for (name, m) in [("OK_TO_LMS", to_lms), ("OK_FROM_LMS", from_lms), ("OK_TO_LAB", to_lab), ("OK_FROM_LAB", from_lab)] {
-        let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
-        s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
+        s += &mat3_const(name, &m);
     }
     // the base curve's per-channel share (`ToneMap::colour`) runs in linear Rec.709: BT.2087 matrices and the process-V10
     // wide curve space's gamma (`finish::CURVE_SPACE_GAMMA`), one source with the CPU's
     for (name, m) in [("TO_709", lcc_pipeline::tone::TO_709), ("FROM_709", lcc_pipeline::tone::FROM_709)] {
-        let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
-        s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
+        s += &mat3_const(name, &m);
     }
     s += &format!("const CURVE_SPACE_GAMMA: f32 = {:?};\n", lcc_pipeline::finish::CURVE_SPACE_GAMMA);
     // mid grey (`tone::GREY`), the hue clip's fade (`finish::hue_fade`) and the colour map's chroma fade (`colour_map`): the
     // CPU's numbers, read by `common.wgsl` and the finish kernel by name
     s += &format!(
-        "const GREY: f32 = {:?};\nconst HUE_FADE_FROM: f32 = {:?};\nconst HUE_FADE_EV: f32 = {:?};\nconst COLOUR_MAP_FADE = vec2<f32>({:?}, {:?});\n",
+        "const GREY: f32 = {:?};\nconst HUE_FADE_FROM: f32 = {:?};\nconst HUE_FADE_EV: f32 = {:?};\n",
         lcc_pipeline::tone::GREY,
         lcc_pipeline::finish::HUE_FADE_FROM,
-        lcc_pipeline::finish::HUE_FADE_EV,
-        lcc_pipeline::colour_map::FADE_FROM,
-        lcc_pipeline::colour_map::FADE_TO
+        lcc_pipeline::finish::HUE_FADE_EV
     );
+    s += &vec2_const("COLOUR_MAP_FADE", [lcc_pipeline::colour_map::FADE_FROM, lcc_pipeline::colour_map::FADE_TO]);
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\nconst RGB_CONTRAST_N: u32 = {RGB_CONTRAST_N}u;\n"
     );
@@ -842,20 +855,13 @@ fn constants() -> String {
     );
     // Recolor's constants (`lcc_pipeline::recolor`), shared with the kernel's `recolor_one`
     use lcc_pipeline::recolor::{DARK_FADE, GREY_CHROMA, HUE_ONLY_CHROMA, LIGHT_FADE, MAX_CHROMA_RATIO, MAX_HUE_OFFSET, MIN_CHROMA, MIN_REF_L};
+    s += &vec2_const("GREY_CHROMA", GREY_CHROMA);
+    s += &vec2_const("MIN_CHROMA", MIN_CHROMA);
+    s += &vec4_const("HUE_ONLY", HUE_ONLY_CHROMA);
+    s += &vec2_const("DARK_FADE", DARK_FADE);
+    s += &vec2_const("LIGHT_FADE", LIGHT_FADE);
     s += &format!(
-        "const GREY_CHROMA = vec2<f32>({:?}, {:?});\nconst MIN_CHROMA = vec2<f32>({:?}, {:?});\nconst HUE_ONLY = vec4<f32>({:?}, {:?}, {:?}, {:?});\nconst DARK_FADE = vec2<f32>({:?}, {:?});\nconst LIGHT_FADE = vec2<f32>({:?}, {:?});\nconst MAX_CHROMA_RATIO: f32 = {MAX_CHROMA_RATIO:?};\nconst MAX_HUE_OFFSET: f32 = {MAX_HUE_OFFSET:?};\nconst MIN_REF_L: f32 = {MIN_REF_L:?};\n",
-        GREY_CHROMA[0],
-        GREY_CHROMA[1],
-        MIN_CHROMA[0],
-        MIN_CHROMA[1],
-        HUE_ONLY_CHROMA[0],
-        HUE_ONLY_CHROMA[1],
-        HUE_ONLY_CHROMA[2],
-        HUE_ONLY_CHROMA[3],
-        DARK_FADE[0],
-        DARK_FADE[1],
-        LIGHT_FADE[0],
-        LIGHT_FADE[1]
+        "const MAX_CHROMA_RATIO: f32 = {MAX_CHROMA_RATIO:?};\nconst MAX_HUE_OFFSET: f32 = {MAX_HUE_OFFSET:?};\nconst MIN_REF_L: f32 = {MIN_REF_L:?};\n"
     );
     s += &format!("const POINT_WORDS: u32 = {}u;\n", lcc_pipeline::colorops::POINT_WORDS);
     // the HSL curves' table length and Smooth Skin's face limit: one source with the CPU's (`HslK`, the settings' limit)
@@ -875,18 +881,20 @@ fn constants() -> String {
     // the fitted numbers of the red / pet eye, shared with `redeye::eye_pixel`
     {
         use lcc_pipeline::redeye::{CATCH_EDGE, CATCH_LEVEL, PET_BLACK, PET_DARKEN, PET_DISC, RED_DARKEN, RED_DISC, RED_GATE};
+        s += &vec2_const("EYE_RED_DISC", RED_DISC);
+        s += &vec2_const("EYE_PET_DISC", PET_DISC);
+        s += &vec2_const("EYE_RED_GATE", RED_GATE);
+        s += &vec2_const("EYE_CATCH_EDGE", CATCH_EDGE);
         s += &format!(
-            "const EYE_RED_DISC = vec2<f32>({:?}, {:?});\nconst EYE_PET_DISC = vec2<f32>({:?}, {:?});\nconst EYE_RED_GATE = vec2<f32>({:?}, {:?});\nconst EYE_CATCH_EDGE = vec2<f32>({:?}, {:?});\nconst EYE_PET_BLACK: f32 = {PET_BLACK:?};\nconst EYE_PET_DARKEN: f32 = {PET_DARKEN:?};\nconst EYE_RED_DARKEN: f32 = {RED_DARKEN:?};\nconst EYE_CATCH_LEVEL: f32 = {CATCH_LEVEL:?};\n",
-            RED_DISC[0], RED_DISC[1], PET_DISC[0], PET_DISC[1], RED_GATE[0], RED_GATE[1], CATCH_EDGE[0], CATCH_EDGE[1]
+            "const EYE_PET_BLACK: f32 = {PET_BLACK:?};\nconst EYE_PET_DARKEN: f32 = {PET_DARKEN:?};\nconst EYE_RED_DARKEN: f32 = {RED_DARKEN:?};\nconst EYE_CATCH_LEVEL: f32 = {CATCH_LEVEL:?};\n"
         );
     }
     // defringe's decision numbers (`optics::defringe`), shared with the kernel's `fringe_apply`
     {
         use lcc_pipeline::optics::{DEFRINGE_CHROMA, DEFRINGE_EDGE, DEFRINGE_HUE_FEATHER};
-        s += &format!(
-            "const DEFRINGE_EDGE = vec2<f32>({:?}, {:?});\nconst DEFRINGE_CHROMA = vec2<f32>({:?}, {:?});\nconst DEFRINGE_FEATHER: f32 = {DEFRINGE_HUE_FEATHER:?};\n",
-            DEFRINGE_EDGE[0], DEFRINGE_EDGE[1], DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1]
-        );
+        s += &vec2_const("DEFRINGE_EDGE", DEFRINGE_EDGE);
+        s += &vec2_const("DEFRINGE_CHROMA", DEFRINGE_CHROMA);
+        s += &format!("const DEFRINGE_FEATHER: f32 = {DEFRINGE_HUE_FEATHER:?};\n");
     }
     use lcc_pipeline::masks::{AUTO_LRC_CHROMA, AUTO_LRC_EV, AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
@@ -902,17 +910,18 @@ fn constants() -> String {
     // the joint colour NR's own numbers (`nrc_joint`), read by the `nrcj` kernels by name
     {
         use lcc_pipeline::nrc_joint::{ALONE_REACH, BRAKE_REACH, COMPACT_FROM, COMPACT_SPAN, DISTANCE_ALLOWANCE, NOISE_FLOOR, PILOT_FADE};
+        s += &format!("const NRCJ_NOISE_FLOOR: f32 = {:?};\nconst NRCJ_ALLOWANCE: f32 = {DISTANCE_ALLOWANCE:?};\n", NOISE_FLOOR as f32);
+        s += &vec2_const("NRCJ_PILOT_FADE", [PILOT_FADE.0, PILOT_FADE.1]);
         s += &format!(
-            "const NRCJ_NOISE_FLOOR: f32 = {:?};\nconst NRCJ_ALLOWANCE: f32 = {DISTANCE_ALLOWANCE:?};\nconst NRCJ_PILOT_FADE = vec2<f32>({:?}, {:?});\nconst NRCJ_ALONE_REACH: f32 = {ALONE_REACH:?};\nconst NRCJ_COMPACT_FROM: f32 = {COMPACT_FROM:?};\nconst NRCJ_COMPACT_SPAN: f32 = {COMPACT_SPAN:?};\nconst NRCJ_BRAKE_REACH: f32 = {BRAKE_REACH:?};\n",
-            NOISE_FLOOR as f32, PILOT_FADE.0, PILOT_FADE.1
+            "const NRCJ_ALONE_REACH: f32 = {ALONE_REACH:?};\nconst NRCJ_COMPACT_FROM: f32 = {COMPACT_FROM:?};\nconst NRCJ_COMPACT_SPAN: f32 = {COMPACT_SPAN:?};\nconst NRCJ_BRAKE_REACH: f32 = {BRAKE_REACH:?};\n"
         );
     }
     {
         use lcc_pipeline::spots::{GAIN_OWN_FLOOR, GAIN_RANGE, OUTSIDE_ALPHA, WEIGHT_FLOOR};
         s += &format!(
-            "const SPOT_OUTSIDE_ALPHA: f32 = {OUTSIDE_ALPHA:?};\nconst SPOT_WEIGHT_FLOOR: f32 = {WEIGHT_FLOOR:?};\nconst SPOT_GAIN_FLOOR: f32 = {GAIN_OWN_FLOOR:?};\nconst SPOT_GAIN_RANGE = vec2<f32>({:?}, {:?});\n",
-            GAIN_RANGE[0], GAIN_RANGE[1]
+            "const SPOT_OUTSIDE_ALPHA: f32 = {OUTSIDE_ALPHA:?};\nconst SPOT_WEIGHT_FLOOR: f32 = {WEIGHT_FLOOR:?};\nconst SPOT_GAIN_FLOOR: f32 = {GAIN_OWN_FLOOR:?};\n"
         );
+        s += &vec2_const("SPOT_GAIN_RANGE", GAIN_RANGE);
     }
     // where each word of the warp, spot, spot-score and skin-combine blocks lives (`layout`: the host's writers fill the
     // blocks by the same table)
