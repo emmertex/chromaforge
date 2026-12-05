@@ -218,7 +218,10 @@ fn hdr_top(white_ev: f32, peak: f32) -> f32 {
 
 /// The HDR lift: above SDR (`peak` > 1) an SDR display value `o` gains up to `peak − 1` more along a smoothstep in scene
 /// EV `ev`, from [`HDR_FROM_EV`] to `top` ([`hdr_top`]), and stays within 0..=`peak`; at `peak` 1 it is `o`. The one
-/// definition of the lift, so the generic, camera and base-curve tables (and an HDR display table) lift alike.
+/// definition of the lift, so the generic, camera and base-curve tables lift alike. Each builder passes the scene EV its
+/// curve sees: the camera and base-curve tables the table's own `ev`, the generic table `ev * slope` (the EV after its
+/// Contrast), so with Contrast away from 0 its lift starts at a different table EV by design. `display_hdr` does not use
+/// the lift: its sources are display-referred, and it has its own exponential shoulder towards `peak`.
 fn hdr_lift(o: f32, peak: f32, top: f32, ev: f32) -> f32 {
     if peak > 1.0 { (o + (peak - 1.0) * smooth(HDR_FROM_EV, top, ev)).clamp(0.0, peak) } else { o }
 }
