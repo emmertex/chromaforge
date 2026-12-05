@@ -166,6 +166,6 @@ fn the_proxy_and_the_pickers_image_hold_the_same_tones() {
     let ev = |i: &Rgb32f| i.data.iter().map(|p| f64::from(crate::local::log_lum(*p))).sum::<f64>() / i.data.len() as f64;
     let worst =
         picker.data.iter().zip(&proxy.data).map(|(a, b)| (crate::local::log_lum(*a) - crate::local::log_lum(*b)).abs()).fold(0.0f32, f32::max);
-    assert!((ev(&picker) - ev(&proxy)).abs() < 0.05, "mean {} EV against {} EV", ev(&picker), ev(&proxy));
-    assert!(worst < 0.5, "no pixel is more than half a stop apart: {worst}");
+    assert!((ev(&picker) - ev(&proxy)).abs() < 0.005, "mean {} EV against {} EV", ev(&picker), ev(&proxy));
+    assert!(worst < 0.02, "no pixel is more than a fiftieth of a stop apart: {worst}");
 }
