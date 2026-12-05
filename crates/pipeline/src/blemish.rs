@@ -96,10 +96,11 @@ pub struct Blemish {
 
 impl Blemish {
     /// This blemish (found on the render of `frame`: its centre is a fraction of that picture) in spot coordinates: where
-    /// a spot is stored, on the transformed image, the render without its flips.
-    pub fn in_spots(self, frame: &crate::geometry::Frame) -> Blemish {
+    /// a spot is stored, on the transformed image, the render without its flips. `None` when that is not a place (a frame
+    /// that gives no finite position): nothing not finite is stored as a heal spot.
+    pub fn in_spots(self, frame: &crate::geometry::Frame) -> Option<Blemish> {
         let at = frame.out_to_norm(1, 1).apply(lcc_geom::Point::new(self.x, self.y));
-        Blemish { x: at.x, y: at.y, ..self }
+        (at.x.is_finite() && at.y.is_finite()).then_some(Blemish { x: at.x, y: at.y, ..self })
     }
 }
 
@@ -818,7 +819,8 @@ mod tests {
             let seg = SegMask::from_logits(side, &logits);
             let plane = skin_plane(&seg, &frame, w, h).expect("a skin plane");
             let faces = [stored.in_render(&frame)];
-            let found: Vec<Blemish> = detect(&img, &faces, Some(&plane), &Options::default()).into_iter().map(|b| b.in_spots(&frame)).collect();
+            let found: Vec<Blemish> =
+                detect(&img, &faces, Some(&plane), &Options::default()).into_iter().filter_map(|b| b.in_spots(&frame)).collect();
             assert_eq!(found.len(), 3, "{name}: {found:?}");
             for (dx, dy) in dots {
                 let at = lcc_geom::Point::new((cx + dx * fw) / pw as f64, (cy + dy * fw * 1.3) / ph as f64);
@@ -901,6 +903,25 @@ mod tests {
         s.crop.flip_h = true;
         let flipped = face.in_render(&Frame::new(400, 300, &s, false));
         assert!(flipped.keypoints[0].0 > flipped.keypoints[1].0, "{:?}", flipped.keypoints);
+    }
+
+    /// A heal spot is only stored where it is a place: a frame that gives no finite position gives no spot.
+    #[test]
+    fn a_blemish_is_stored_only_where_the_frame_gives_a_finite_place() {
+        let b = Blemish { face: 0, x: 0.25, y: 0.5, radius: 0.01, strength: 0.5, body: false };
+        let mut frame = crate::geometry::Frame::new(400, 300, &lcc_develop::DevelopSettings::default(), false);
+        let at = b.in_spots(&frame).expect("a spot");
+        assert!((at.x - 0.25).abs() < 1e-9 && (at.y - 0.5).abs() < 1e-9 && at.face == 0 && at.radius == 0.01, "{at:?}");
+        for (what, poke) in [
+            ("no width", (|f: &mut crate::geometry::Frame| f.ow = f64::NAN) as fn(&mut crate::geometry::Frame)),
+            ("no height", |f| f.oh = f64::INFINITY),
+        ] {
+            poke(&mut frame);
+            assert!(b.in_spots(&frame).is_none(), "{what}");
+            frame = crate::geometry::Frame::new(400, 300, &lcc_develop::DevelopSettings::default(), false);
+        }
+        let outside = Blemish { x: f64::NAN, ..b };
+        assert!(outside.in_spots(&frame).is_none(), "a centre that is not a number");
     }
 
     /// A region of the image under 16 pixels (with its margin) either way is not searched at all.

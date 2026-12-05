@@ -69,7 +69,8 @@ pub(crate) fn add_blemishes_with(s: &mut Session, id: PhotoId, found: &SkinFound
     let img = job.run().rendered.map_err(|e| bad(c, e))?.image;
     let skin = found.seg.as_ref().and_then(|seg| blemish::skin_plane(seg, &frame, img.width, img.height));
     let faces = boxes(found, &frame);
-    let found_spots: Vec<blemish::Blemish> = blemish::detect(&img, &faces, skin.as_ref(), opts).into_iter().map(|b| b.in_spots(&frame)).collect();
+    let found_spots: Vec<blemish::Blemish> =
+        blemish::detect(&img, &faces, skin.as_ref(), opts).into_iter().filter_map(|b| b.in_spots(&frame)).collect();
     let out: Vec<Value> = found_spots.iter().map(|b| json!({"x": b.x, "y": b.y, "size": b.radius, "face": b.face, "body": b.body})).collect();
     let with_landmarks = faces.iter().filter(|f| f.mesh.is_some()).count();
     let summary = |added: usize| json!({"faces": faces.len(), "facesWithLandmarks": with_landmarks, "spots": out, "added": added, "detector": "MediaPipe Face Landmarker"});
