@@ -230,11 +230,11 @@ fn edit_panel_greys_out_for_video_only() {
 fn panel_sections_follow_what_the_grade_keeps() {
     for id in ["light", "color", "curve", "mixer", "grading", "optics", "geometry"] {
         assert!(section_allowed(id), "{id}");
-        assert!(control_allowed(&format!("{id}.x")), "{id}");
+        assert!(section_allowed(&format!("{id}.x")), "a control of {id}");
     }
     for id in ["detail", "effects", "primaries", "levels", "toneEq", "hsl", "glow", "lensBlur", "retouch", "calibration", "pluginFilters", "custom"] {
         assert!(!section_allowed(id), "{id}");
-        assert!(!control_allowed(&format!("{id}.x")), "{id}");
+        assert!(!section_allowed(&format!("{id}.x")), "a control of {id}");
     }
 }
 

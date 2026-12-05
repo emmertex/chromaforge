@@ -329,15 +329,9 @@ pub fn spoken_suffix(p: &Photo) -> String {
 /// Edit panel sections video can take (global grading, lens corrections and Transform; plan §7).
 /// The others are greyed out. One table with the grade itself
 /// ([`lcc_pipeline::grade::VIDEO_FIELDS`]), so a section is enabled exactly when its settings reach a clip.
+/// A develop control (by spec id, `light.exposure`) counts by its section: the part before the first `.`.
 pub fn section_allowed(section: &str) -> bool {
     lcc_pipeline::grade::video_takes_panel(section)
-}
-
-/// Develop controls (by spec id, or a panel row key) that video can take: the global Light and
-/// Color controls, lens corrections and Transform (HDR editing and Point Color stay photo-only).
-/// The same table as [`section_allowed`].
-pub fn control_allowed(id: &str) -> bool {
-    lcc_pipeline::grade::video_takes_panel(id)
 }
 
 /// UI and engine commands that a clip can't take: the Remove, Masking and Red Eye panels,
