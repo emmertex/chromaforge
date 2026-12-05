@@ -131,7 +131,8 @@ fn nth_in_bin(bin: &[usize], k: usize) -> Option<&usize> {
     if k >= len {
         return None;
     }
-    let stride = [7usize, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97].into_iter().find(|s| !len.is_multiple_of(*s))?;
+    let stride =
+        [7usize, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97].into_iter().find(|s| !len.is_multiple_of(*s))?;
     bin.get(k * stride % len)
 }
 
