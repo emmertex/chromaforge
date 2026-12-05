@@ -33,7 +33,7 @@ const NOT_SHOWN: &[(&str, &str)] = &[
 ];
 
 /// A scene with colour, tone, edges and sensor-like noise, so that every kind of stage has something to act on.
-fn scene() -> Rgb32f {
+pub(crate) fn scene() -> Rgb32f {
     Rgb32f::from_fn(96, 64, |x, y| {
         let (u, v) = (x as f32 / 95.0, y as f32 / 63.0);
         let hash = |k: u32| {
@@ -141,10 +141,10 @@ fn black_and_white() -> DevelopSettings {
 }
 
 /// One way to render the scene: the settings and the source facts (what an embedded lens, a scanner or an analysis adds).
-struct Context {
-    name: &'static str,
-    s: DevelopSettings,
-    info: SourceInfo,
+pub(crate) struct Context {
+    pub(crate) name: &'static str,
+    pub(crate) s: DevelopSettings,
+    pub(crate) info: SourceInfo,
 }
 
 fn context(name: &'static str, s: DevelopSettings) -> Context {
@@ -152,7 +152,7 @@ fn context(name: &'static str, s: DevelopSettings) -> Context {
 }
 
 /// Every context a control may show in (see the module doc).
-fn contexts() -> Vec<Context> {
+pub(crate) fn contexts() -> Vec<Context> {
     use lcc_develop::{RetouchPart, SkinSmoothing};
     // an embedded lens profile, read when the lens profile is on
     let mut lens = DevelopSettings::default();
@@ -211,7 +211,7 @@ fn shown(s: &DevelopSettings, info: &SourceInfo) -> Rgba8 {
 }
 
 /// The value to try: the end of the range farthest from the control's current value.
-fn farthest(spec: &ControlSpec, s: &DevelopSettings) -> f64 {
+pub(crate) fn farthest(spec: &ControlSpec, s: &DevelopSettings) -> f64 {
     let cur = controls::get(s, spec.id).unwrap_or(spec.default);
     if (spec.max - cur).abs() >= (spec.min - cur).abs() { spec.max } else { spec.min }
 }

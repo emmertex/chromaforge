@@ -169,3 +169,116 @@ fn the_proxy_and_the_pickers_image_hold_the_same_tones() {
     assert!((ev(&picker) - ev(&proxy)).abs() < 0.005, "mean {} EV against {} EV", ev(&picker), ev(&proxy));
     assert!(worst < 0.02, "no pixel is more than a fiftieth of a stop apart: {worst}");
 }
+
+// Given a Source plug-in filter (here an invert) and a mask the render evaluates on the filtered image, the Whites / Blacks fit
+// and Recolor's measurement read that same image: the plan of the filtered photo is the plan of the photo the filter makes,
+// handed over with no filter. (Recolor read the unfiltered photo for its mask alphas, the Whites / Blacks fit the filtered
+// one.)
+#[test]
+fn a_source_filter_is_the_image_the_fit_and_the_recolor_measurement_both_read() {
+    use lcc_develop::FilterStage;
+    // a bright left half and a dark right half, tinted so that the recolor has a main colour: the filter swaps which is brighter
+    let (w, h) = (96usize, 64usize);
+    let src = Rgb32f::from_fn(w, h, |x, _| if x < w / 2 { [0.9, 0.6, 0.6] } else { [0.12, 0.2, 0.3] });
+    let inverted = Rgb32f::from_fn(w, h, |x, y| src.get(x, y).map(|v| 1.0 - v));
+    let mut mask = one_mask(MaskShape::LuminanceRange { lo: 0.58, hi: 1.0, lo_feather: 0.0, hi_feather: 0.0 });
+    (mask.adjust.whites, mask.adjust.recolor, mask.adjust.recolor_r, mask.adjust.recolor_g, mask.adjust.recolor_b) = (60.0, 100.0, 0.2, 0.6, 0.3);
+    let mut filtered = crate::tests_plugin_filters::with(&[FilterStage::Source], "t.invert");
+    filtered.masks.push(mask.clone());
+    let plain = DevelopSettings { masks: vec![mask], ..Default::default() };
+    let req = RenderRequest::fit(w, h);
+    let through_the_filter = crate::plan(&src, &crate::tests_plugin_filters::info(), &filtered, &req);
+    let made_by_hand = crate::plan(&inverted, &SourceInfo::default(), &plain, &req);
+    // (the mask picks the bright half of what the render shows: the right half after the filter, the left half of the unfiltered photo)
+    assert_eq!((through_the_filter.recolor.len(), made_by_hand.recolor.len()), (1, 1), "both plans measure the mask's main colour");
+    let (a, b) = (&through_the_filter.recolor[0].1, &made_by_hand.recolor[0].1);
+    for (name, x, y) in [("lightness", a.l, b.l), ("chroma", a.c, b.c), ("hue cos", a.h[0], b.h[0]), ("hue sin", a.h[1], b.h[1])] {
+        assert!((x - y).abs() < 0.02, "{name}: {x} through the filter, {y} for the photo made by hand");
+    }
+    assert_eq!(through_the_filter.mask_tone.len(), 1);
+    for (k, (x, y)) in through_the_filter.mask_tone[0].iter().zip(&made_by_hand.mask_tone[0]).enumerate() {
+        assert!((x - y).abs() < 0.1, "Whites range edge {k}: {x} through the filter, {y} for the photo made by hand");
+    }
+}
+
+// Given a stage of the render the pickers did not get, the pickers read another image than the masks do. Every control moved
+// at once, in each of the contexts that arm a family of them, then: the image the render evaluates its masks on and the
+// pickers' image are the same pixels. (A stage added to the render and not to the chain they share fails here.)
+#[test]
+fn the_pickers_image_is_the_image_the_render_evaluates_the_masks_on() {
+    use crate::tests_dead_controls::{contexts, farthest, scene};
+    use lcc_develop::controls::{self, CONTROLS};
+    let src = scene();
+    let req = RenderRequest::fit(96, 64);
+    for c in contexts() {
+        // (the context as armed, and every control moved to the far end of its range, which also puts out what was armed)
+        let mut moved = c.s.clone();
+        for spec in CONTROLS {
+            let to = farthest(spec, &moved);
+            controls::set(&mut moved, spec.id, to);
+        }
+        for (how, s) in [("as armed", &c.s), ("every control moved", &moved)] {
+            let _ = render(&src, &c.info, s, &req);
+            let rendered = crate::MASKED_IMAGE.with(|m| m.borrow_mut().take()).expect("the render stored the image its masks are evaluated on");
+            let plan = crate::plan(&src, &c.info, s, &req);
+            let picked = crate::masked_image(&src, &c.info, &plan, req.quality);
+            assert_eq!((picked.width, picked.height), (rendered.width, rendered.height), "{} {how}", c.name);
+            let same = picked.data.iter().zip(&rendered.data).all(|(p, q)| p.iter().zip(q).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert!(same, "{} {how}: the pickers' image is not the image the masks are evaluated on", c.name);
+        }
+    }
+}
+
+// Given any control moved, the proxy the Whites / Blacks fit and Recolor measure on changes only if its key (with the frame
+// and the white balance, which the callers key too) changes: the key is a list of what the proxy reads, kept beside it.
+#[test]
+fn every_control_that_changes_the_reference_proxy_changes_its_key() {
+    use crate::tests_dead_controls::{contexts, farthest, scene};
+    use lcc_develop::controls::{self, CONTROLS};
+    let src = scene();
+    let (lt_info, lt_s) = local_tone_scene();
+    let mut all = contexts();
+    all.push(crate::tests_dead_controls::Context { name: "camera local tone map", s: lt_s, info: lt_info });
+    all.push(crate::tests_dead_controls::Context {
+        name: "a Source filter",
+        s: crate::tests_plugin_filters::with(&[lcc_develop::FilterStage::Source], "t.invert"),
+        info: crate::tests_plugin_filters::info(),
+    });
+    let observe = |info: &SourceInfo, s: &DevelopSettings| {
+        let frame = crate::frame_for(&src, info, s, true);
+        let proxy = crate::reference_proxy(&src, info, s, &frame, 96, 64);
+        let bits: Vec<u32> = proxy.data.iter().flatten().map(|v| v.to_bits()).collect();
+        let (t, tint) = crate::local::effective_wb(info, s);
+        let key = crate::hash_of((
+            format!("{frame:?}"),
+            [t, tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+            crate::reference_proxy_key(info, s),
+        ));
+        (key, bits)
+    };
+    let mut stale = Vec::new();
+    // the settings that are not controls: the Source filter and the camera's local tone map, on and off
+    let (filtered_info, filtered) =
+        (crate::tests_plugin_filters::info(), crate::tests_plugin_filters::with(&[lcc_develop::FilterStage::Source], "t.invert"));
+    let (on, off) = (observe(&filtered_info, &filtered), observe(&filtered_info, &DevelopSettings::default()));
+    assert!(on.1 != off.1, "the fixture's filter changes the proxy");
+    assert!(on.0 != off.0, "the Source filter changes the proxy and not its key");
+    let (lt_info, lt_on) = local_tone_scene();
+    let (on, off) = (observe(&lt_info, &lt_on), observe(&lt_info, &DevelopSettings::default()));
+    assert!(on.1 != off.1, "the fixture's tone map changes the proxy");
+    assert!(on.0 != off.0, "the camera's local tone map changes the proxy and not its key");
+    for c in &all {
+        let before = observe(&c.info, &c.s);
+        for spec in CONTROLS {
+            let mut s = c.s.clone();
+            if !controls::set(&mut s, spec.id, farthest(spec, &c.s)) || s == c.s {
+                continue;
+            }
+            let after = observe(&c.info, &s);
+            if after.1 != before.1 && after.0 == before.0 {
+                stale.push(format!("{} in `{}`", spec.id, c.name));
+            }
+        }
+    }
+    assert!(stale.is_empty(), "these controls change the proxy and not its key: {stale:?}");
+}

@@ -974,7 +974,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     } else {
         info.mattes.clone()
     };
-    let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let mask_tone = mask_tone::ranges(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     Plan {
         settings,
@@ -1253,6 +1253,13 @@ thread_local! {
     pub(crate) static COLOUR_NOISE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+// The image the masks of this thread's last render were evaluated on ([`render_impl`] before `local::prepare`), for the tests
+// that say the pickers read that same image.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MASKED_IMAGE: std::cell::RefCell<Option<Rgb32f>> = const { std::cell::RefCell::new(None) };
+}
+
 // Times this thread's renders ran the film dust stage on a resample (a hit on the cached dusted copy does not), for
 // the tests that say a frame reused it.
 #[cfg(test)]
@@ -1385,18 +1392,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                             // Without a cache (or filters) the resampled buffer is ours: work on it in place.
                             let mut img =
                                 if shared.is_some() || filtered.is_some() { (**base).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-                            lin_cpu(&mut img, info, &plan);
-                            if colour_noise.is_none() {
-                                colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
-                            }
-                            let noise = colour_noise.as_ref().map(|c| &c.1);
-                            if let Some(k) = col_key {
-                                local::denoise_colour_only(&mut img, s, detail_scale, noise);
-                                let col = Arc::new(img.clone());
-                                local::denoise_lum_draft(&mut img, s, detail_scale);
+                            let col = lin_and_nr(&mut img, info, &plan, src_img, req.quality == Quality::Draft, col_key.is_some(), &mut colour_noise);
+                            if let (Some(k), Some(col)) = (col_key, col) {
                                 draft_col = Some((k, col));
-                            } else {
-                                local::denoise_with(&mut img, s, detail_scale, req.quality == Quality::Draft, noise);
                             }
                             Arc::new(img)
                         }
@@ -1407,8 +1405,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                 (nr.clone(), Some(nr))
             } else {
                 let mut img = (*nr).clone();
-                retouch_people(&mut img, s, frame, px_per_long);
-                timed("lens blur", || lens_blur::apply(&mut img, &plan));
+                after_nr(&mut img, &plan);
                 (Arc::new(img), Some(nr))
             }
         }
@@ -1423,6 +1420,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
         _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
     };
+    // (what the masks of this render are evaluated on: the tests compare it with the pickers' image)
+    #[cfg(test)]
+    MASKED_IMAGE.with(|c| *c.borrow_mut() = Some((*lin).clone()));
     let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, &mut planes, plan.mattes.as_ref(), plan.full_size);
     if let Some(a) = plan.fixed_air {
         prep.air = a;
@@ -1537,31 +1537,70 @@ fn masked_image(src: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>, quality: Quali
     if !plan.source_filters.is_empty() {
         img = Arc::unwrap_or_clone(source_stage::run(src, info, plan, &img, false, 0, &mut Vec::new()).1);
     }
-    lin_cpu(&mut img, info, plan);
-    let noise = colour_noise(src, info, plan);
-    local::denoise_with(&mut img, s, plan.detail_scale, quality == Quality::Draft, noise.as_ref());
-    retouch_people(&mut img, s, &plan.frame, plan.px_per_long);
-    lens_blur::apply(&mut img, plan);
+    lin_and_nr(&mut img, info, plan, src, quality == Quality::Draft, false, &mut None);
+    after_nr(&mut img, plan);
     img
 }
 
+/// The stages [`render`] and [`masked_image`] share between the resample (with the film dust and the Source filters
+/// done) and the masks, in two pieces so that the render can keep what lies between them: this one runs the scene-linear
+/// stage ([`lin_cpu`]) and the noise reduction, using (and filling) `colour_noise`, the whole frame's noise model, when the
+/// joint colour NR needs one. `split` (a draft with luminance NR) takes the colour NR first and returns that
+/// image, for the luminance NR to be redone on top of it ([`local::denoise_lum_draft`]). [`after_nr`] is the rest.
+fn lin_and_nr(
+    img: &mut Rgb32f,
+    info: &SourceInfo,
+    plan: &Plan<'_>,
+    src: &Rgb32f,
+    draft: bool,
+    split: bool,
+    colour_noise: &mut Option<(u64, nrc_joint::JointNoise)>,
+) -> Option<Arc<Rgb32f>> {
+    let (s, detail_scale) = (&*plan.settings, plan.detail_scale);
+    lin_cpu(img, info, plan);
+    if colour_noise.is_none() {
+        *colour_noise = self::colour_noise(src, info, plan).map(|n| (plan.noise_key, n));
+    }
+    let noise = colour_noise.as_ref().map(|c| &c.1);
+    if split {
+        local::denoise_colour_only(img, s, detail_scale, noise);
+        let col = Arc::new(img.clone());
+        local::denoise_lum_draft(img, s, detail_scale);
+        Some(col)
+    } else {
+        local::denoise_with(img, s, detail_scale, draft, noise);
+        None
+    }
+}
+
+/// The stages after the noise reduction, on the scene-linear image: Smooth Skin, the retouch of people's parts, the Tone
+/// Equalizer, then Lens Blur. The one place that says so, for the render and for [`masked_image`].
+fn after_nr(img: &mut Rgb32f, plan: &Plan<'_>) {
+    retouch_people(img, &plan.settings, &plan.frame, plan.px_per_long);
+    timed("lens blur", || lens_blur::apply(img, plan));
+}
+
 /// The image the masks are measured on when a measurement takes a fixed-size proxy of the whole frame rather than the
-/// render ([`mask_tone`]'s Whites / Blacks fit, [`recolor::measure`]'s mask alphas): `frame`'s resample at `w × h` with
-/// the camera's local tone map, the white balance, Smooth Skin, the retouch of people's parts and the Tone Equalizer, so
-/// the tones fitted and the pixels a Colour Range mask selects are the ones the render's masks test (they were the
-/// white-balanced resample alone). Spots, defringe, the noise reduction and Lens Blur are left out: they move no tone
-/// the fit or the selection could tell, and a proxy of this size is the cheap part of the measurement.
+/// render ([`mask_tone`]'s Whites / Blacks fit, [`recolor::measure`]'s mask alphas): `frame`'s resample of the photo as
+/// the Source plug-in filters turn it ([`source_stage::aux_source`]: the image the render's masks test; `src` itself when
+/// there are none) at `w × h`, with the camera's local tone map, the white balance, Smooth Skin, the retouch of people's
+/// parts and the Tone Equalizer, so the tones fitted and the pixels a Colour Range mask selects are the ones the render's
+/// masks test. `src` is always the photo as the render is handed it: the one place that picks the filtered basis is here,
+/// for both measurements. Spots, defringe, the noise reduction and Lens Blur are left out: they move no tone the fit or
+/// the selection could tell, and a proxy of this size is the cheap part of the measurement.
 pub(crate) fn reference_proxy(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &geometry::Frame, w: usize, h: usize) -> Rgb32f {
-    let mut img = Rgb32f::clone(&local::frame_proxy(src, frame, w, h));
+    let filtered = source_stage::aux_source(src, info, s);
+    let mut img = Rgb32f::clone(&local::frame_proxy(filtered.as_deref().unwrap_or(src), frame, w, h));
     local_tone::apply_frame(&mut img, info, s, frame);
     local::white_balance(&mut img, info, s);
     retouch_people(&mut img, s, frame, frame.px_per_long(w));
     img
 }
 
-/// What [`reference_proxy`] depends on beyond the frame and the white balance: the keys of its measurements.
+/// What [`reference_proxy`] depends on beyond the frame and the white balance: the keys of its measurements (the Source
+/// filters it draws the photo through, the camera's local tone map, Smooth Skin, the retouch and the Tone Equalizer).
 pub(crate) fn reference_proxy_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
-    hash_of((local_tone::enabled(info, s), skin::key(s), retouch::key(s), tone_eq::key(s)))
+    hash_of((source_stage::aux_key(info, s), local_tone::enabled(info, s), skin::key(s), retouch::key(s), tone_eq::key(s)))
 }
 
 /// The colour a colour-range mask would sample at normalized image point `p` (OkLab of the
