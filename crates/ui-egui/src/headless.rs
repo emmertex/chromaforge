@@ -102,6 +102,17 @@ fn marketplace_busy() -> bool {
     false
 }
 
+/// Whether an update check is out: its answer changes the Updates dialog's rows under a click.
+fn update_checking(session: &lcc_engine::Session) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return session.updater.checking();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = session;
+        false
+    }
+}
+
 impl HeadlessView {
     pub fn new() -> Self {
         let ctx = egui::Context::default();
@@ -447,6 +458,7 @@ impl Headless {
             || self.app.session.segmenter.busy()
             || self.app.session.segmenter.analyzing()
             || self.app.session.genfill.running()
+            || update_checking(&self.app.session)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
             || !self.events.is_empty()

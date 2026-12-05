@@ -464,8 +464,8 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
         log::warn!("synchronize {name}: not saved: {e}");
     }
     // what a new file's import or a sidecar read could not carry over whole is kept as an import's is (File ▸ More Imports ▸
-    // Import Warnings…), logged, and counted in the toast
-    let warned = (!r.warnings.is_empty()).then(|| crate::import_report::record(app, r.imported, &r.warnings, false));
+    // Import Warnings…; added to the last report, not replacing it), logged, and counted in the toast
+    let warned = (!r.warnings.is_empty()).then(|| crate::import_report::record_sync(app, r.imported, &r.warnings));
     let mut parts: Vec<String> =
         [("Imported", r.imported), ("Relinked", r.relinked), ("Removed", r.removed), ("Metadata read", r.read), ("Failed", r.failed.len())]
             .into_iter()

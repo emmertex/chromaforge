@@ -465,6 +465,11 @@ impl Activity {
         lock(&self.inner.tasks).iter().any(|e| e.parent.is_none() && e.kind == kind)
     }
 
+    /// The kind of the first top-level task in flight whose kind is one of `kinds`, or `None` ([`crate::sched`]).
+    pub fn running_kind(&self, kinds: &[&str]) -> Option<&'static str> {
+        lock(&self.inner.tasks).iter().find(|e| e.parent.is_none() && kinds.contains(&e.kind)).map(|e| e.kind)
+    }
+
     /// Register a task; it is listed until the returned guard is dropped. `label` is English (the frontend
     /// translates it).
     pub fn start(&self, kind: &'static str, label: &str, cancel: Cancel) -> TaskGuard {

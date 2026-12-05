@@ -82,8 +82,13 @@ impl crate::Session {
     /// The aspect (width / height) photo `id` shows at: cropped, straightened, lens-corrected.
     pub fn slide_photo_aspect(&self, id: PhotoId) -> Option<f64> {
         let p = self.catalog.photo(id)?;
-        let frame =
-            lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, true, p.embedded_lens.as_deref());
+        let frame = lcc_pipeline::geometry::Frame::with_lens(
+            p.width.max(1) as usize,
+            p.height.max(1) as usize,
+            &p.develop,
+            true,
+            crate::media::render_lens(p),
+        );
         let a = frame.aspect();
         Some(if a.is_finite() && a > 0.0 { a } else { 1.5 })
     }

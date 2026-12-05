@@ -868,10 +868,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         out_bits
     };
 
-    let cfa = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        _ => Cfa::bayer_static("RGGB"),
-    };
+    let cfa = super::cfa_2x2(raw).unwrap_or_else(|| Cfa::bayer_static("RGGB"));
     // ARW1 strips have the black level subtracted in camera: the darkest samples of the A200 sample are 0 in every
     // CFA channel (1st percentile 0-4)
     let arw1 = info.compression == 32767 && bits == 12 && !one_byte_per_sample && !packed12;

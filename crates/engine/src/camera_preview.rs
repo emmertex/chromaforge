@@ -608,6 +608,8 @@ pub(crate) fn dng_colour(tags: &ColorData, declared: &crate::files::DngWhite, t:
         baseline_sharpness: tags.baseline_sharpness,
         kelvin_presets: None,
         balanced_as_shot: None,
+        // the DNG is a developed picture, not the camera's mosaic: its noise model and green split do not describe it
+        passthrough: Vec::new(),
         profile: ProfileLook {
             hue_sat_map: [look.and_then(|l| l.hue_sat.clone()), None],
             tone_curve: look.and_then(|l| dng_tone_curve(&l.tone)),

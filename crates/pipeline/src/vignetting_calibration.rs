@@ -170,4 +170,4 @@ pub fn field_for(info: &crate::SourceInfo, s: &DevelopSettings, user: Orientatio
 
 #[cfg(test)]
 #[path = "tests_vignetting_calibration.rs"]
-mod tests;
+pub(crate) mod tests;

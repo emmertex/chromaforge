@@ -1,5 +1,5 @@
 //! The Presets Manager (LR-PRE-MANAGE): every develop preset in one list, built-in ones too, by
-//! group, the user's own groups first. Ported from OneSlips' Presets Manager: its table
+//! group, in the Presets panel's order ([`crate::preset_order`]). Ported from OneSlips' Presets Manager: its table
 //! look ([`super::manager_table`]), drag and drop and the way it asks before a delete.
 //!
 //! Per preset: Favorite, At Import (the import pickers list it first, LR-PRE-ONIMPORT), Rename
@@ -9,7 +9,9 @@
 //! Hide / Show all, and Delete for groups of the user's own (asked at the group: delete its
 //! presets, or move them to another group first). Click, Ctrl/⌘-click and Shift-click select
 //! presets; drag them onto a group's header (or onto any preset of that group) to move them
-//! there; drag a group onto another to put it inside. Import, Import Folder, Export, Export for
+//! there; drag a group above or below another to reorder them (the Presets panel follows), or out
+//! of the group it sits in; a drag never puts a group inside another, and the list scrolls when the
+//! pointer nears its top or bottom edge (and with the wheel). Import, Import Folder, Export, Export for
 //! Lightroom, New Group and Restore Built-ins sit above the list. A search over names and groups
 //! opens what it finds; groups start folded.
 //!
@@ -119,15 +121,30 @@ enum Row {
     Preset { ix: usize, n: usize, hidden: bool, at_import: bool },
 }
 
-/// What the rows were built from.
-type RowsKey = (u64, String, usize, usize, usize, Option<String>);
+/// What the rows were built from (the order's hash and the User-first option last).
+type RowsKey = (u64, String, usize, usize, usize, Option<String>, u64, bool);
 
 fn fold_key(g: &str) -> String {
     format!("presetsManager:{g}")
 }
 
-/// The list's rows for `needle` (lowercase): the groups holding the user's own presets first,
-/// then the built-in ones, each in list order; `confirm`: the group asking before a delete.
+/// Every group, in the order the Presets panel lists them (a group, then the groups inside it).
+fn ordered_groups(app: &LccApp) -> Vec<String> {
+    let s = &app.session;
+    let mut flags: std::collections::BTreeMap<String, (bool, bool)> = std::collections::BTreeMap::new();
+    for p in s.presets.iter() {
+        let f = flags.entry(p.group.clone()).or_insert((false, false));
+        f.0 |= p.builtin;
+        f.1 |= !p.builtin;
+    }
+    for f in &s.preset_folders {
+        flags.entry(f.clone()).or_insert((false, true));
+    }
+    crate::preset_order::ordered(&flags, &app.ui.settings.preset_group_order, app.ui.settings.user_presets_first)
+}
+
+/// The list's rows for `needle` (lowercase), the groups in the Presets panel's order;
+/// `confirm`: the group asking before a delete.
 fn build_rows(app: &LccApp, needle: &str, confirm: Option<&str>) -> Vec<Row> {
     let s = &app.session;
     let hidden: HashSet<&str> = s.preset_hidden.iter().map(String::as_str).collect();
@@ -158,10 +175,12 @@ fn build_rows(app: &LccApp, needle: &str, confirm: Option<&str>) -> Vec<Row> {
             }
         }
     }
-    // the user's own groups first (a stable sort keeps each part's order)
-    groups.sort_by_key(|g| !g.2);
+    // in the Presets panel's order
+    let mut groups: Vec<Option<(String, Vec<usize>, bool)>> = groups.into_iter().map(Some).collect();
+    let in_order: Vec<(String, Vec<usize>, bool)> =
+        ordered_groups(app).iter().filter_map(|g| place.get(g).and_then(|k| groups.get_mut(*k)).and_then(Option::take)).collect();
     let mut out = Vec::new();
-    for (g, list, _) in groups {
+    for (g, list, _) in in_order {
         // a search opens what it finds
         let open = !needle.is_empty() || app.ui.group_is_open(&fold_key(&g), false);
         let builtin = list.iter().any(|i| s.presets.get(*i).is_some_and(|p| p.builtin));
@@ -190,6 +209,8 @@ fn rows(ui: &egui::Ui, app: &LccApp, needle: &str, confirm: Option<&str>) -> Arc
         open.values().filter(|v| **v).count(),
         app.session.preset_folders.len(),
         confirm.map(str::to_string),
+        crate::preset_order::hash(&app.ui.settings.preset_group_order),
+        app.ui.settings.user_presets_first,
     );
     let id = egui::Id::new("presetsManagerRows");
     if let Some((k, rows)) = ui.ctx().data(|d| d.get_temp::<(RowsKey, Arc<Vec<Row>>)>(id))
@@ -226,6 +247,8 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     let t = Tokens::get(ui.ctx());
     let mut st: State = ui.ctx().data(|m| m.get_temp(state_id())).unwrap_or_default();
     let mut actions: Vec<(&'static str, Value)> = Vec::new();
+    // a group dropped above or below another: (moved, onto, below it)
+    let mut place: Option<(String, String, bool)> = None;
     toolbar(app, ui, &t, confirm, rename, &mut actions);
     // the search, and how many there are
     ui.horizontal_wrapped(|ui| {
@@ -240,7 +263,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
     ui.add(
         egui::Label::new(
             egui::RichText::new(tr(
-                "Hidden presets leave the Presets panel and the pickers; At Import ones come first when importing. Drag presets onto a group to move them there (Ctrl-click or Shift-click picks several); double-click a name to rename it.",
+                "Hidden presets leave the Presets panel and the pickers; At Import ones come first when importing. Drag presets onto a group to move them there (Ctrl-click or Shift-click picks several). Drag a group above or below another to reorder; the Presets panel follows. Double-click a name to rename it.",
             ))
             .color(t.text_dim)
             .size(11.5),
@@ -285,6 +308,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
                     all_hidden: *all_hidden,
                     deletable: !*builtin,
                     renamable: true,
+                    paths: true,
                 };
                 let mut renaming = rename.as_ref().and_then(|(k, text)| k.strip_prefix("group:").map(|g| (g.to_string(), text.clone())));
                 let was = renaming.clone();
@@ -296,8 +320,10 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
                     Some(GroupAction::Fold(o)) => {
                         app.ui.group_open.insert(fold_key(name), o);
                     }
-                    Some(GroupAction::Hide(h)) => actions.push(("preset.hideGroup", json!({"group": name, "hidden": h}))),
-                    Some(GroupAction::Rename(n)) => actions.push(("preset.renameGroup", json!({"group": name, "name": n}))),
+                    // (its own presets: a group inside it keeps its own eye)
+                    Some(GroupAction::Hide(h)) => actions.push(("preset.hideGroup", json!({"group": name, "hidden": h, "own": true}))),
+                    // the whole path: a rename can also take the group out of the one it sits in
+                    Some(GroupAction::Rename(n)) => actions.push(("preset.renameGroup", json!({"group": name, "path": n}))),
                     Some(GroupAction::Delete) => {
                         *confirm = Some(format!("group:{name}"));
                         st.move_to = None;
@@ -305,8 +331,8 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
                     Some(GroupAction::DropItems(ids)) => {
                         actions.extend(ids.into_iter().map(|id| ("preset.move", json!({"id": id, "group": name}))));
                     }
-                    Some(GroupAction::DropGroup(g)) => actions.push(("preset.moveGroup", json!({"group": g, "parent": name}))),
-                    None => {}
+                    Some(GroupAction::PlaceGroup { group, after }) => place = Some((group, name.clone(), after)),
+                    Some(GroupAction::DropGroup(_)) | None => {}
                 }
             }
             Row::Confirm(g) => {
@@ -347,6 +373,13 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
         Dragged::Group(g) => g.clone(),
     });
     ui.ctx().data_mut(|m| m.insert_temp(state_id(), st));
+    if let Some((moved, onto, after)) = place {
+        match place_group(app, &moved, &onto, after) {
+            Ok(Some(msg)) => app.toast(ui.ctx(), msg),
+            Ok(None) => {}
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
     for (cmd, p) in actions {
         if matches!(cmd, "preset.delete" | "preset.restoreBuiltins") {
             *confirm = None;
@@ -363,6 +396,30 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, query: &mut String, confirm: &m
             }
         }
     }
+}
+
+/// Group `moved` dropped on `onto`'s header, above it or below (`after`): it goes there in the
+/// shared order. A group inside another dropped next to a group outside it comes out to that
+/// level; a drop never puts a group inside another. `Some`: what to tell the user.
+pub fn place_group(app: &mut LccApp, moved: &str, onto: &str, after: bool) -> Result<Option<String>, String> {
+    use crate::preset_order::{drop_place, leaf, parent};
+    let Some(target) = drop_place(moved, onto) else { return Ok(None) };
+    let mut moved = moved.to_string();
+    if parent(target) != parent(&moved) {
+        let new = match parent(target) {
+            Some(p) => format!("{p}/{}", leaf(&moved)),
+            None => leaf(&moved).to_string(),
+        };
+        if ordered_groups(app).contains(&new) {
+            return Err(tr_format!("A group named “{name}” is already there", name = new));
+        }
+        let r = app.run("preset.moveGroup", json!({"group": moved, "parent": parent(target)}))?;
+        moved = r.get("group").and_then(Value::as_str).map(str::to_string).unwrap_or(new);
+    }
+    let level: Vec<String> = ordered_groups(app).into_iter().filter(|g| parent(g) == parent(target)).collect();
+    let target = target.to_string();
+    crate::preset_order::place(&mut app.ui.settings.preset_group_order, &level, &moved, &target, after);
+    Ok(None)
 }
 
 /// Import, Export, New Group and Restore Built-ins, wrapped to the window's width.

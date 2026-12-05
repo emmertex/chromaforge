@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="lens-corrections" alt="The Lens Corrections section with Remove Chromatic Aberration and Enable Lens Corrections" />
 
 - **Enable Lens Corrections** applies the profile for the lens (partial, see below).
-- **Remove Chromatic Aberration** and **Defringe**: Purple and Green Amount with hue low and high. No fringe eyedropper.
+- **Remove Chromatic Aberration** and **Defringe**: Purple and Green Amount with hue low and high. No fringe eyedropper. Remove Chromatic Aberration measures the colour shift from the photo itself (on a copy of at most 1024 px on the long edge, so a preview and the full-size export find the same shift); a photo under 32 px on a side has none to measure. With Extend Past the Edge the crop stays where it was drawn.
 - **Manual**: **Distortion**, **Vignetting** and its midpoint.
 - **Save as default**: stores the Optics settings as the start for photos imported from now on, per camera.
 - When nothing applies, the panel says why: no lens database, no lens in the metadata, or no profile for the lens.

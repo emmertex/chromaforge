@@ -113,7 +113,9 @@ fast (below), not about leaving photos on disk.
   0/0) is let through: it is written as `null` and reads back as "not known", as before;
 - redb panics on some damaged files: every call into it is wrapped (`guarded`), so a damaged store is an error
   ("restore it from a backup"), never a crash (`tests_v4::damaged_or_missing_store_is_an_error_not_a_crash` flips and
-  truncates bytes).
+  truncates bytes). A store whose format or version value reads as another app's or a newer format is first checked for
+  damage, on a private copy (redb checks page checksums only on a writable handle, which rewrites the file; opening must
+  not): a copy that fails is reported as damaged, not as foreign or newer (`tests_damaged_format`).
 
 The web build (OPFS) and in-memory libraries keep the JSON snapshot (`Store::dir` is `None` for them); both formats
 carry the same catalog (format version 13, listed in `crates/catalog/src/journal.rs`; 5 adds the keyword list and folder records, kept in the `meta` table's head record; 6 adds saved map locations; 7 adds saved creations, a layout document on an album).
@@ -203,7 +205,10 @@ My Catalog/
   what changed), and everything that rewrites the store whole from memory, which would delete it, is refused while
   `CatalogDb::unreadable` is non-zero: `CatalogDb::rewrite` (Optimise), and the full rewrite of a checkpoint that
   finds the store changed by another writer (its changes stay in the log). `backup_if_due` makes the backup and
-  leaves out its optimise. Skipped photo records also fail the integrity test (`stored_photos != photos`).
+  leaves out its optimise. Skipped photo records also fail the integrity test (`stored_photos != photos`); records of any
+  kind are counted in `IntegrityReport::unreadable_records`, which `catalog.checkIntegrity` answers as `unreadableRecords`
+  and fails on (`ok: false`), with a message of its own in the app. `IntegrityReport::ok()` is not changed by them: the
+  backup's integrity test goes by it, and a library whose only damage is a collection it can't read is still backed up.
 
 - **Damaged log**: a record that fails its checksum with a good record after it ends the replay there (a record can't
   follow a missing one); the whole log is kept as `catalog.log.damaged-<seq>` and the library carries on from the last
