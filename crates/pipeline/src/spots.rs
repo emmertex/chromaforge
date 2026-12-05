@@ -1181,6 +1181,30 @@ mod tests {
         assert!(window_for_reads(&with_spots(vec![edge]), &frame, 4000, 3000, ppl, win).x < win.x);
     }
 
+    /// A spot that reaches into another spot's box or source pulls that spot in too, and so on down the chain until the
+    /// window settles: spot A (in the window) reads from 300 px to the right, which reaches spot B's box (not the
+    /// window's), and B reads from 400 px further on. A single pass held A and cut B at the window's edge, with its source
+    /// read edge-clamped there.
+    #[test]
+    fn a_window_follows_a_chain_of_spots_that_reach_into_each_other() {
+        use crate::PixelWindow;
+        let frame = Frame::new(4000, 3000, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(4000);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        let a = spot_at(0.30, 0.38, 0.01, Some(Point::new(0.075, 0.0)));
+        // (1650 px: its box, 1550..1751, is clear of the window (ends at 1400), inside A's source box (1399..1601))
+        let b = spot_at(0.4125, 0.38, 0.01, Some(Point::new(0.1, 0.0)));
+        let only_a = window_for_reads(&with_spots(vec![a.clone()]), &frame, 4000, 3000, ppl, win);
+        assert!(only_a.x + only_a.w < 1700, "A alone ends at its source: {only_a:?}");
+        // B alone is no business of the window
+        assert_eq!(window_for_reads(&with_spots(vec![b.clone()]), &frame, 4000, 3000, ppl, win), win);
+        // together, in either order, the window holds B's source too (the box of B at 1650 + 400 = 2050, 100 px each way)
+        for spots in [vec![a.clone(), b.clone()], vec![b, a]] {
+            let g = window_for_reads(&with_spots(spots), &frame, 4000, 3000, ppl, win);
+            assert!(g.x <= win.x && g.x + g.w >= 2150, "the chain is held to the end: {g:?}");
+        }
+    }
+
     #[test]
     fn spot_windows_are_bounded_and_survive_hostile_spots() {
         use crate::PixelWindow;
@@ -1400,6 +1424,114 @@ mod tests {
         assert_eq!(reads(cap - 151).map(|g| g.w), Some(cap), "exactly the cap is granted");
         assert_eq!(reads(cap - 150), None, "one pixel over the cap is refused");
         assert_eq!(reads(cap + 1000), None);
+    }
+
+    /// The cap counts the height as it counts the width: a read that takes the window to just under it is granted, one just
+    /// over it is refused, on the vertical axis too (the width test never moved the height).
+    #[test]
+    fn a_window_may_grow_to_8192_pixels_tall_and_no_further() {
+        use crate::PixelWindow;
+        let cap = MAX_SPOT_SPAN;
+        let (fw, fh) = (32768usize, 32768usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        // a clone of radius 20 px at y = 1100 (its box spans 1049..1151 high), its source `dy` px below it
+        let spot = |dy: usize| Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(1100.0 / fw as f64, 1100.0 / fh as f64)],
+            size: 20.0 / fw as f64,
+            source_offset: Some(Point::new(0.0, dy as f64 / fh as f64)),
+            ..Default::default()
+        };
+        let reads = |dy: usize| window_for_reads_checked(&with_spots(vec![spot(dy)]), &frame, fw, fh, ppl, win);
+        let below = reads(cap - 152).unwrap_or_else(|| panic!("{} px is granted", cap - 1));
+        assert_eq!(below.h, cap - 1);
+        assert_eq!(reads(cap - 151).map(|g| g.h), Some(cap), "exactly the cap is granted");
+        assert_eq!(reads(cap - 150), None, "one pixel over the cap is refused");
+        assert_eq!(reads(cap + 1000), None);
+    }
+
+    /// An Auto Mask dab reaches `2.5` of its radii around it (the contract, typed here on purpose: the stroke weighs
+    /// each dab against its surroundings that far). For a stroke of the ordinary model the blur of the refine always
+    /// reaches farther, so the number only binds for a Lightroom-model stroke, which keeps its pixel-sharp cut: a window
+    /// that a dab 2 radii outside it reaches into grows to hold the dab's whole reach, one it cannot reach is left.
+    #[test]
+    fn a_window_holds_the_reach_of_a_lightroom_model_auto_mask_dab() {
+        use crate::PixelWindow;
+        use lcc_develop::{BRUSH_MODEL_LRC, BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (4000usize, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        let one_dab = |x: f64, model| {
+            let stroke =
+                BrushStroke { points: vec![Point::new(x / fw as f64, 1150.0 / fh as f64)], size: 0.01, auto_mask: true, model, ..Default::default() };
+            let mask = Mask {
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
+                ..Default::default()
+            };
+            DevelopSettings { masks: vec![mask], ..Default::default() }
+        };
+        let lrc = |x: f64| one_dab(x, BRUSH_MODEL_LRC);
+        let radius = {
+            let s = lrc(1500.0);
+            let MaskShape::Brush { strokes } = &s.masks[0].components[0].shape else { panic!("a brush") };
+            let dabs = crate::masks::brush_dabs_within(&strokes[0], &frame, fw, fh, 8);
+            assert_eq!(dabs.dabs.len(), 1, "one dab");
+            assert!(dabs.lrc.is_some() && crate::masks::auto_stroke_sigma(&dabs) == 0.0, "no refine to read around it");
+            dabs.r
+        };
+        // a dab centred 2 radii past the window's right edge reaches into it (2.5 radii) and the window takes in its whole reach
+        let at = 1400.0 + 2.0 * radius;
+        let g = window_for_reads_checked(&lrc(at), &frame, fw, fh, ppl, win).expect("held");
+        assert!(g.x + g.w >= (at + 2.5 * radius).floor() as usize, "the dab's reach is held: {g:?} for a dab at {at} of radius {radius}");
+        assert!(g.x <= win.x && g.y <= win.y && g.y + g.h >= win.y + win.h, "{g:?}");
+        // one 3 radii past the edge cannot reach the window: nothing to hold
+        assert_eq!(window_for_reads_checked(&lrc(1400.0 + 3.0 * radius), &frame, fw, fh, ppl, win), Some(win));
+    }
+
+    /// The dab boxes are clipped to the frame before the cap is asked: a stroke at the frame's edge whose reach hangs
+    /// over it counts only the part inside, so a window that is exactly as wide as the cap and the frame is granted.
+    #[test]
+    fn dabs_hanging_over_the_frames_edge_do_not_count_toward_the_cap() {
+        use crate::PixelWindow;
+        use lcc_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (MAX_SPOT_SPAN, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 0, y: 1000, w: fw, h: 300 };
+        let stroke =
+            BrushStroke { points: vec![Point::new(100.0 / fw as f64, 1150.0 / fh as f64)], size: 0.01, auto_mask: true, ..Default::default() };
+        let mask = Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Brush { strokes: vec![stroke] },
+            }],
+            ..Default::default()
+        };
+        let s = DevelopSettings { masks: vec![mask], ..Default::default() };
+        // (the dab's reach, more than its 100 px of distance from the edge, hangs over it)
+        let hang = crate::masks::brush_dabs_within(&stroke_of(&s), &frame, fw, fh, 8).r * 2.5 - 100.0;
+        assert!(hang > 0.0, "the fixture's dab hangs {hang} px over the edge");
+        let g = window_for_reads_checked(&s, &frame, fw, fh, ppl, win);
+        let g = g.expect("the frame's own width is granted, whatever hangs over its edge");
+        assert_eq!((g.x, g.w), (0, fw), "the window spans the frame, no more");
+        assert!(g.h > win.h, "and it did grow to hold the dab: {g:?}");
+    }
+
+    fn stroke_of(s: &DevelopSettings) -> lcc_develop::BrushStroke {
+        let lcc_develop::MaskShape::Brush { strokes } = &s.masks[0].components[0].shape else { panic!("a brush") };
+        strokes[0].clone()
     }
 
     /// A window that touches a generated patch's box holds it whole (the grain is fitted from the whole rectangle), one that
