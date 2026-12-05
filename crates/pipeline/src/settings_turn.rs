@@ -1,25 +1,31 @@
 //! Following a turn or flip of the photo (Rotate Left / Right, Auto Orient, a sync or paste that
 //! changes the orientation) in every store of coordinates the settings keep on the oriented photo.
 //!
-//! [`turn_stores`] is the one place that lists them; a store that is added to the settings and keeps
-//! places of the oriented frame has to be turned here, and the test next to it sets every one to a
-//! value no turn leaves alone and checks each against what the render shows:
+//! The `stores!` table below is the one place that lists them: every field of `DevelopSettings` has a row, either
+//! `none` (it keeps no place of the oriented frame) or the pair of functions that turn it ([`turn_stores`]) and that
+//! keep it through a sync or paste ([`follow_kept`]). The table destructures `DevelopSettings` without `..`, so a field
+//! added to the settings does not compile until it has a row; `Crop`, `Geometry` and `LensBlur` are destructured the
+//! same way in their own functions. The tests iterate the table ([`STORES`]): each field marked as turned must be set to
+//! a value a turn changes in the test's settings, each one marked `none` must be left alone by a turn.
 //!
-//! - the crop (rectangle, locked aspect, straighten angle);
+//! What is turned:
+//!
+//! - the crop (rectangle, locked aspect, straighten angle, and the two output flips, which swap when the axes do);
 //! - the masks ([`crate::mask_space::turn`]);
 //! - the spots (target points and the stroke their generated fills were made for, the source offset);
 //! - the red-eye corrections (centre, radii, pet-eye catchlight);
 //! - Lens Blur's focus point and brush strokes;
-//! - Guided Upright's guides, the stored Upright homography (Lightroom's too) and the Transform
-//!   sliders, which act along the axes of the oriented image.
+//! - Guided Upright's guides, the stored Upright homography (Lightroom's too) and the Transform sliders, which act
+//!   along the axes of the oriented image.
 //!
-//! What is not here keeps no place of the oriented frame: the skin and retouch analyses name the
-//! orientation they were made for and are made again, a generated fill's pixels are placed on the
-//! EXIF-oriented source ([`crate::genpatch`]), and the output flips come after the orientation.
+//! What is not (`none` rows): the skin and retouch analyses name the orientation they were made for and are made again,
+//! a generated fill's pixels (and the edge fill's rectangle) are placed on the EXIF-oriented source
+//! ([`crate::genpatch`]), and the orientation itself is the caller's. A sync's crop (and so its flips) and masks are
+//! moved by the caller ([`follow_kept`] does not look at them).
 //!
 //! Sources: own design.
 
-use lcc_develop::{BrushStroke, DevelopSettings, Geometry};
+use lcc_develop::{BrushStroke, Crop, DevelopSettings, Geometry, LensBlur, Mask, RedEye, Spot};
 use lcc_geom::{Homography, Orientation, Point};
 
 /// A turn or flip of the oriented photo, as the maps its stores need.
@@ -111,41 +117,201 @@ fn turn_strokes(strokes: &mut [BrushStroke], t: &Turn) {
     }
 }
 
+/// The crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts
+/// the photo); a locked aspect swaps with the sides, a straighten angle reverses through a mirror. The output flips are
+/// applied to the cropped output after the orientation ([`crate::geometry::Frame::out_to_oriented`]), so what the
+/// photo showed, turned, is shown by the flip `T F T⁻¹`: a turn that swaps the axes (a quarter turn, a transpose)
+/// makes a horizontal flip a vertical one and the other way round, the others (a half turn, a mirror) leave each flip
+/// as it is.
+fn turn_crop(c: &mut Crop, t: &Turn) {
+    let Crop { geometry, aspect, flip_h, flip_v, extend: _ } = c;
+    geometry.rect = t.o.map_norm_rect(geometry.rect);
+    geometry.angle *= t.det();
+    if t.swaps {
+        *aspect = aspect.map(|(w, h)| (h, w));
+        std::mem::swap(flip_h, flip_v);
+    }
+}
+
+fn turn_masks(masks: &mut [Mask], t: &Turn) {
+    for m in masks {
+        crate::mask_space::turn(m, t.o);
+    }
+}
+
+fn turn_spots(spots: &mut [Spot], t: &Turn) {
+    for s in spots {
+        s.map_points(|p| t.point(p));
+        s.source_offset = s.source_offset.map(|v| t.vector(v));
+    }
+}
+
+fn turn_red_eye(eyes: &mut [RedEye], t: &Turn) {
+    for e in eyes {
+        e.center = t.point(e.center);
+        if t.swaps {
+            std::mem::swap(&mut e.rx, &mut e.ry);
+        }
+        e.catchlight = e.catchlight.map(|v| t.vector(v));
+    }
+}
+
+fn turn_lens_blur(l: &mut LensBlur, t: &Turn) {
+    let LensBlur { enabled: _, amount: _, focal_distance: _, focal_range: _, focus, focus_size: _, bokeh: _, boost: _, focus_strokes, blur_strokes } =
+        l;
+    *focus = focus.map(|p| t.point(p));
+    turn_strokes(focus_strokes, t);
+    turn_strokes(blur_strokes, t);
+}
+
+fn turn_geometry(g: &mut Geometry, t: &Turn) {
+    for (a, b) in &mut g.guides {
+        (*a, *b) = (t.point(*a), t.point(*b));
+    }
+    // (a stored homography that cannot be turned is dropped: the analysis is made again)
+    g.upright_transform = g.upright_transform.and_then(|h| t.homography_centred(&h));
+    g.lrc_upright = g.lrc_upright.and_then(|h| t.homography_normalized(&h));
+    t.transform(g);
+}
+
+/// `after` keeps `before`'s value of a store (`before == after`: the edit did not bring one): it follows the turn.
+fn keep_if_same<T: PartialEq + Clone>(before: &T, after: &mut T, turned: &T) {
+    if after == before {
+        after.clone_from(turned);
+    }
+}
+
+fn keep_geometry(before: &Geometry, after: &mut Geometry, turned: &Geometry) {
+    // (every field is named: a new one has to be given a rule here as well as in `turn_geometry`)
+    let Geometry {
+        upright: _,
+        guides,
+        upright_transform,
+        lrc_upright,
+        vertical,
+        horizontal,
+        rotate,
+        aspect,
+        scale,
+        offset_x,
+        offset_y,
+        constrain_crop: _,
+    } = after;
+    keep_if_same(&before.guides, guides, &turned.guides);
+    keep_if_same(&before.upright_transform, upright_transform, &turned.upright_transform);
+    keep_if_same(&before.lrc_upright, lrc_upright, &turned.lrc_upright);
+    // (the sliders go together: a turn mixes them)
+    let bits = |v: [f64; 7]| v.map(f64::to_bits);
+    if bits([*vertical, *horizontal, *rotate, *aspect, *scale, *offset_x, *offset_y])
+        == bits([before.vertical, before.horizontal, before.rotate, before.aspect, before.scale, before.offset_x, before.offset_y])
+    {
+        (*vertical, *horizontal, *rotate, *aspect, *scale, *offset_x, *offset_y) =
+            (turned.vertical, turned.horizontal, turned.rotate, turned.aspect, turned.scale, turned.offset_x, turned.offset_y);
+    }
+}
+
+/// What a turn does to a field of `DevelopSettings` ([`STORES`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreRule {
+    /// It keeps no place of the oriented frame: a turn leaves it alone.
+    Unchanged,
+    /// [`turn_stores`] turns it; a sync or paste's caller moves it ([`follow_kept`] does not look at it).
+    Caller,
+    /// [`turn_stores`] turns it, and [`follow_kept`] turns it where the edit kept the photo's own.
+    Followed,
+}
+
+/// The table of stores. `field: none` keeps no place of the oriented frame; `field: [turn, keep]` names the function
+/// that turns it and the one that keeps it through a sync or paste (`caller`: the caller moves it). It destructures
+/// `DevelopSettings` without `..`, as `grade::video_fields!` does: a new field has no rule until it gets a row here, and
+/// the crate does not compile until it does.
+macro_rules! stores {
+    ($( $field:ident : $rule:tt ),* $(,)?) => {
+        /// Every `DevelopSettings` field with its rule.
+        pub const STORES: &[(&str, StoreRule)] = &[ $( (stringify!($field), stores!(@rule $rule)) ),* ];
+
+        /// Compile-time exhaustiveness: names every field of `DevelopSettings`.
+        #[allow(dead_code)]
+        fn every_field_has_a_rule(s: &DevelopSettings) {
+            let DevelopSettings { $( $field: _ ),* } = s;
+        }
+
+        fn turn_each(d: &mut DevelopSettings, t: &Turn) {
+            $( stores!(@turn d, t, $field, $rule); )*
+        }
+
+        fn keep_each(before: &DevelopSettings, after: &mut DevelopSettings, turned: &DevelopSettings) {
+            $( stores!(@keep before, after, turned, $field, $rule); )*
+        }
+    };
+    (@rule none) => { StoreRule::Unchanged };
+    (@rule [$turn:path, caller]) => { StoreRule::Caller };
+    (@rule [$turn:path, $keep:path]) => { StoreRule::Followed };
+    (@turn $d:ident, $t:ident, $f:ident, none) => {};
+    (@turn $d:ident, $t:ident, $f:ident, [$turn:path, $keep:tt]) => { $turn(&mut $d.$f, $t) };
+    (@keep $b:ident, $a:ident, $u:ident, $f:ident, none) => {};
+    (@keep $b:ident, $a:ident, $u:ident, $f:ident, [$turn:path, caller]) => {};
+    (@keep $b:ident, $a:ident, $u:ident, $f:ident, [$turn:path, $keep:path]) => { $keep(&$b.$f, &mut $a.$f, &$u.$f) };
+}
+
+stores! {
+    version: none,
+    process: none,
+    profile: none,
+    treatment: none,
+    wb: none,
+    light: none,
+    hdr: none,
+    curve: none,
+    color: none,
+    mixer: none,
+    point_colors: none,
+    bw_mix: none,
+    grading: none,
+    primaries: none,
+    levels: none,
+    tone_eq: none,
+    hsl_curves: none,
+    effects: none,
+    vignette: none,
+    glow: none,
+    grain: none,
+    detail: none,
+    optics: none,
+    geometry: [turn_geometry, keep_geometry],
+    crop: [turn_crop, caller],
+    // the orientation itself is the caller's: it is `d.orientation.then(o)`
+    orientation: none,
+    masks: [turn_masks, caller],
+    spots: [turn_spots, keep_if_same],
+    red_eye: [turn_red_eye, keep_if_same],
+    lens_blur: [turn_lens_blur, keep_if_same],
+    enhance: none,
+    calibration: none,
+    skin: none,
+    // (the analyses name the orientation they were made for and are made again)
+    skin_analysis: none,
+    retouch: none,
+    retouch_analysis: none,
+    sensor: none,
+    film_dust: none,
+    disabled_sections: none,
+    plugin_filters: none,
+    // (the fill's rectangle is of the EXIF-oriented source)
+    edge_fill: none,
+}
+
 /// `after` is `before` edited (a paste or sync) so that its orientation is `before`'s turned by `o`: the stores it kept
-/// from `before` (equal to `before`'s) follow the turn, the ones the edit brought in are left as they came. The crop,
-/// which comes with the orientation, and the masks ([`crate::mask_space::turn`], moved by the caller, whose kept test
-/// is per mask) are not looked at.
+/// from `before` (equal to `before`'s) follow the turn, the ones the edit brought in are left as they came. The crop
+/// (with its flips), which comes with the orientation, and the masks ([`crate::mask_space::turn`], moved by the caller,
+/// whose kept test is per mask) are not looked at.
 pub fn follow_kept(before: &DevelopSettings, after: &mut DevelopSettings, o: Orientation) {
     if o == Orientation::Normal {
         return;
     }
     let mut turned = before.clone();
     turn_stores(&mut turned, o);
-    if after.spots == before.spots {
-        after.spots = turned.spots;
-    }
-    if after.red_eye == before.red_eye {
-        after.red_eye = turned.red_eye;
-    }
-    if after.lens_blur == before.lens_blur {
-        after.lens_blur = turned.lens_blur;
-    }
-    let (a, b, t) = (&mut after.geometry, &before.geometry, &turned.geometry);
-    if a.guides == b.guides {
-        a.guides.clone_from(&t.guides);
-    }
-    if a.upright_transform == b.upright_transform {
-        a.upright_transform = t.upright_transform;
-    }
-    if a.lrc_upright == b.lrc_upright {
-        a.lrc_upright = t.lrc_upright;
-    }
-    // (the sliders go together: a turn mixes them)
-    let sliders = |g: &Geometry| [g.vertical, g.horizontal, g.rotate, g.aspect, g.scale, g.offset_x, g.offset_y].map(f64::to_bits);
-    if sliders(a) == sliders(b) {
-        (a.vertical, a.horizontal, a.rotate, a.aspect, a.scale, a.offset_x, a.offset_y) =
-            (t.vertical, t.horizontal, t.rotate, t.aspect, t.scale, t.offset_x, t.offset_y);
-    }
+    keep_each(before, after, &turned);
 }
 
 /// Follow the turn or flip `o` of the oriented photo in every store of `d` that keeps coordinates of it
@@ -154,39 +320,7 @@ pub fn turn_stores(d: &mut DevelopSettings, o: Orientation) {
     if o == Orientation::Normal {
         return;
     }
-    let t = Turn::new(o);
-    // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height
-    // and cuts the photo); a locked aspect swaps with the sides, a straighten angle reverses through a mirror
-    d.crop.geometry.rect = o.map_norm_rect(d.crop.geometry.rect);
-    d.crop.geometry.angle *= t.det();
-    if t.swaps {
-        d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
-    }
-    for m in &mut d.masks {
-        crate::mask_space::turn(m, o);
-    }
-    for s in &mut d.spots {
-        s.map_points(|p| t.point(p));
-        s.source_offset = s.source_offset.map(|v| t.vector(v));
-    }
-    for e in &mut d.red_eye {
-        e.center = t.point(e.center);
-        if t.swaps {
-            std::mem::swap(&mut e.rx, &mut e.ry);
-        }
-        e.catchlight = e.catchlight.map(|v| t.vector(v));
-    }
-    d.lens_blur.focus = d.lens_blur.focus.map(|p| t.point(p));
-    turn_strokes(&mut d.lens_blur.focus_strokes, &t);
-    turn_strokes(&mut d.lens_blur.blur_strokes, &t);
-    let g = &mut d.geometry;
-    for (a, b) in &mut g.guides {
-        (*a, *b) = (t.point(*a), t.point(*b));
-    }
-    // (a stored homography that cannot be turned is dropped: the analysis is made again)
-    g.upright_transform = g.upright_transform.and_then(|h| t.homography_centred(&h));
-    g.lrc_upright = g.lrc_upright.and_then(|h| t.homography_normalized(&h));
-    t.transform(g);
+    turn_each(d, &Turn::new(o));
 }
 
 #[cfg(test)]
@@ -258,6 +392,8 @@ mod tests {
         d.crop.geometry.rect = Rect::new(0.1, 0.2, 0.6, 0.9);
         d.crop.geometry.angle = 7.0;
         d.crop.aspect = Some((300, 200));
+        // (one flip only: a turn that swaps the axes then changes which one is set)
+        d.crop.flip_h = true;
         d.masks = vec![lcc_develop::Mask {
             id: 1,
             components: vec![comp(MaskShape::Radial { center: Point::new(0.2, 0.3), rx: 0.2, ry: 0.05, angle: 10.0, feather: 50.0, invert: false })],
@@ -320,6 +456,8 @@ mod tests {
         );
         let want_aspect = if swaps(o) { before.crop.aspect.map(|(w, h)| (h, w)) } else { before.crop.aspect };
         assert_eq!(d.crop.aspect, want_aspect, "{}", what("aspect"));
+        let want_flips = if swaps(o) { (before.crop.flip_v, before.crop.flip_h) } else { (before.crop.flip_h, before.crop.flip_v) };
+        assert_eq!((d.crop.flip_h, d.crop.flip_v), want_flips, "{}", what("flips"));
         let sign = if mirrors(o) { -1.0 } else { 1.0 };
         assert!((d.crop.geometry.angle - sign * before.crop.geometry.angle).abs() < 1e-9, "{}", what("straighten angle"));
         // masks
@@ -561,6 +699,168 @@ mod tests {
         for (o, _) in places(Point::new(0.0, 0.0)) {
             let d = drift(&s, o);
             assert!(d < 1e-4, "turned {o:?}: the content moved by {d}");
+        }
+    }
+
+    fn json_of(d: &DevelopSettings) -> serde_json::Value {
+        serde_json::to_value(d).unwrap()
+    }
+
+    /// The table lists exactly the fields of the settings, the ones it marks as turned are set to something a turn
+    /// moves in `every_store()`, and the ones it marks as left alone are. A new field is a compile error in the table
+    /// until it has a row; a row that says "turned" for a field the test does not set fails here.
+    #[test]
+    fn the_table_of_stores_matches_what_a_turn_does() {
+        let (before, default) = (every_store(), json_of(&DevelopSettings::default()));
+        let (jb, mut turned) = (json_of(&before), before.clone());
+        turn_stores(&mut turned, Orientation::Rotate90);
+        let jt = json_of(&turned);
+        let get = |v: &serde_json::Value, f: &str| v.get(f).cloned().unwrap_or(serde_json::Value::Null);
+        let names: Vec<&str> = STORES.iter().map(|(f, _)| *f).collect();
+        for key in default.as_object().unwrap().keys() {
+            assert!(names.contains(&key.as_str()), "{key} is a setting without a row in the table of stores");
+        }
+        for (field, rule) in STORES {
+            match rule {
+                StoreRule::Unchanged => {
+                    assert_eq!(get(&jb, field), get(&jt, field), "{field}: a turn changed a store the table says it leaves alone")
+                }
+                StoreRule::Caller | StoreRule::Followed => {
+                    assert_ne!(get(&jb, field), get(&default, field), "{field}: every_store() leaves it at its default: add a value");
+                    assert_ne!(get(&jb, field), get(&jt, field), "{field}: the table says a turn moves it and a turn left it alone");
+                }
+            }
+        }
+    }
+
+    /// `d` with the store `field` set to something an edit could bring in (not what `every_store()` holds).
+    fn bring(d: &mut DevelopSettings, field: &str) {
+        match field {
+            "spots" => d.spots = vec![Spot { points: vec![Point::new(0.9, 0.9)], ..Default::default() }],
+            "red_eye" => d.red_eye = vec![RedEye { center: Point::new(0.8, 0.1), ..Default::default() }],
+            "lens_blur" => d.lens_blur.focus = Some(Point::new(0.05, 0.95)),
+            "geometry" => {
+                d.geometry.guides = vec![(Point::new(0.9, 0.9), Point::new(0.8, 0.1))];
+                d.geometry.upright_transform = Some(Homography([1.0, 0.02, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
+                d.geometry.lrc_upright = Some(Homography([1.0, 0.0, 0.0, 0.01, 1.0, 0.0, 0.0, 0.0, 1.0]));
+                d.geometry.vertical = -12.0;
+            }
+            other => panic!("{other}: the table says a sync's kept copy follows the turn: say what an edit brings in for it here"),
+        }
+    }
+
+    /// A sync or paste that turns the photo ([`follow_kept`]): for every store the table says follows, the photo's own
+    /// kept copy is what the turn makes of it, and a copy the edit brought is left as it came.
+    #[test]
+    fn follow_kept_turns_every_followed_store_that_was_kept_and_none_that_was_brought() {
+        let before = every_store();
+        for (o, _) in places(Point::new(0.0, 0.0)) {
+            let mut turned = before.clone();
+            turn_stores(&mut turned, o);
+            let mut kept = before.clone();
+            kept.orientation = before.orientation.then(o);
+            follow_kept(&before, &mut kept, o);
+            let (jk, jt) = (json_of(&kept), json_of(&turned));
+            for (field, _) in STORES.iter().filter(|(_, r)| *r == StoreRule::Followed) {
+                assert_eq!(jk[field], jt[field], "{o:?}: kept {field} did not follow the turn");
+            }
+            // what the caller moves (the crop with its flips, the masks) is not looked at
+            for field in ["crop", "masks"] {
+                assert_eq!(jk[field], json_of(&before)[field], "{o:?}: follow_kept moved {field}");
+            }
+            for (field, _) in STORES.iter().filter(|(_, r)| *r == StoreRule::Followed) {
+                let mut brought = before.clone();
+                bring(&mut brought, field);
+                let mut after = brought.clone();
+                follow_kept(&before, &mut after, o);
+                assert_eq!(json_of(&after)[field], json_of(&brought)[field], "{o:?}: {field} the edit brought was turned");
+            }
+        }
+    }
+
+    /// Each of the stored Upright's parts is kept or brought on its own: the guides, the stored homography, Lightroom's,
+    /// and the Transform sliders (which go together).
+    #[test]
+    fn follow_kept_decides_each_part_of_the_geometry_on_its_own() {
+        let before = every_store();
+        let o = Orientation::Rotate90;
+        let mut turned = before.clone();
+        turn_stores(&mut turned, o);
+        let brought = {
+            let mut b = before.clone();
+            bring(&mut b, "geometry");
+            b.geometry
+        };
+        let parts: [(&str, fn(&mut Geometry, &Geometry)); 4] = [
+            ("guides", |a, b| a.guides.clone_from(&b.guides)),
+            ("stored Upright", |a, b| a.upright_transform = b.upright_transform),
+            ("Lightroom's Upright", |a, b| a.lrc_upright = b.lrc_upright),
+            ("Transform sliders", |a, b| a.vertical = b.vertical),
+        ];
+        for (name, take) in parts {
+            // this part brought in, the others kept
+            let mut after = before.clone();
+            take(&mut after.geometry, &brought);
+            follow_kept(&before, &mut after, o);
+            let (g, t, b) = (&after.geometry, &turned.geometry, &brought);
+            let is = |part: &str| part == name;
+            let pick = |part: &str, kept: bool, a: serde_json::Value, from_t: serde_json::Value, from_b: serde_json::Value| {
+                let want = if kept { from_t } else { from_b };
+                assert_eq!(a, want, "{name} brought in: the {part} should be {}", if kept { "turned" } else { "left as brought" });
+            };
+            let v = |x: &Option<Homography>| serde_json::to_value(x).unwrap();
+            pick(
+                "guides",
+                !is("guides"),
+                serde_json::to_value(&g.guides).unwrap(),
+                serde_json::to_value(&t.guides).unwrap(),
+                serde_json::to_value(&b.guides).unwrap(),
+            );
+            pick("stored Upright", !is("stored Upright"), v(&g.upright_transform), v(&t.upright_transform), v(&b.upright_transform));
+            pick("Lightroom's Upright", !is("Lightroom's Upright"), v(&g.lrc_upright), v(&t.lrc_upright), v(&b.lrc_upright));
+            let sl = |g: &Geometry| serde_json::json!([g.vertical, g.horizontal, g.rotate, g.aspect, g.scale, g.offset_x, g.offset_y]);
+            pick("Transform sliders", !is("Transform sliders"), sl(g), sl(t), sl(b));
+        }
+    }
+
+    /// The numbers of an image of position-coded colour: red grows to the right, green downward.
+    fn coded() -> lcc_raster::Rgb32f {
+        lcc_raster::Rgb32f::from_fn(160, 120, |x, y| [0.1 + 0.8 * x as f32 / 160.0, 0.1 + 0.8 * y as f32 / 120.0, 0.4])
+    }
+
+    /// Rotate (and every other turn or mirror): the render of the turned settings is the picture the old settings
+    /// rendered, turned: each pixel of the old render is found where the turn takes it, for a crop with a straighten
+    /// angle, each of the four flip combinations, and photos already turned or mirrored. (A flip that did not swap with
+    /// the axes showed the photo mirrored the wrong way after a quarter turn.)
+    #[test]
+    fn a_turned_photo_renders_what_it_rendered_turned_whatever_its_flips() {
+        use crate::{RenderRequest, SourceInfo, render};
+        let src = coded();
+        let req = |(w, h): (usize, usize)| RenderRequest { exact_size: true, ..RenderRequest::fit(w, h) };
+        for start in [Orientation::Normal, Orientation::Rotate90, Orientation::FlipH] {
+            for (fh, fv) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut s = DevelopSettings { orientation: start, ..Default::default() };
+                s.crop.geometry.rect = Rect::new(0.1, 0.15, 0.7, 0.9);
+                s.crop.geometry.angle = 3.0;
+                (s.crop.flip_h, s.crop.flip_v) = (fh, fv);
+                let old = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(64, 64)).image;
+                let (w, h) = (old.width, old.height);
+                for (o, _) in places(Point::new(0.0, 0.0)) {
+                    let d = turned(&s, o);
+                    let size = if swaps(o) { (h, w) } else { (w, h) };
+                    let new = render(&src, &SourceInfo::default(), &d, &req(size)).image;
+                    assert_eq!((new.width, new.height), size, "{start:?} flips {fh} {fv} turned {o:?}: the size");
+                    let mut worst = 0u8;
+                    for y in 3..h - 3 {
+                        for x in 3..w - 3 {
+                            let (nx, ny) = o.map(x as f64 + 0.5, y as f64 + 0.5, w as f64, h as f64);
+                            let (a, b) = (old.data[y * w + x], new.data[(ny.floor() as usize) * new.width + nx.floor() as usize]);
+                            worst = worst.max((0..3).map(|c| a[c].abs_diff(b[c])).max().unwrap_or(0));
+                        }
+                    }
+                    assert!(worst < 12, "{start:?} flips {fh} {fv} turned {o:?}: the render is not the old one turned (off by {worst})");
+                }
+            }
         }
     }
 }

@@ -29,6 +29,8 @@ fn stored() -> DevelopSettings {
     let mut d = DevelopSettings::default();
     d.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.2, 0.6, 0.9);
     d.crop.aspect = Some((300, 200));
+    // (the flips are applied to the output after the orientation: a quarter turn swaps which one is set)
+    d.crop.flip_h = true;
     let target = vec![Point::new(0.2, 0.3), Point::new(0.25, 0.4)];
     let mut spot =
         Spot { mode: SpotMode::Generate, points: target.clone(), size: 0.02, source_offset: Some(Point::new(0.1, -0.05)), ..Default::default() };
@@ -69,6 +71,7 @@ fn assert_turned(before: &DevelopSettings, now: &DevelopSettings, map: impl Fn(P
         "{what}: crop"
     );
     assert_eq!(now.crop.aspect, Some((200, 300)), "{what}: the locked aspect swaps with the sides");
+    assert!(now.crop.flip_v && !now.crop.flip_h, "{what}: a horizontal flip becomes a vertical one with the quarter turn");
     assert!(near(now.spots[0].points[0], map(before.spots[0].points[0])), "{what}: spot");
     assert!(now.spots[0].shown_gen().is_some(), "{what}: the spot's fill still shows");
     assert!(near(now.red_eye[0].center, map(before.red_eye[0].center)), "{what}: red eye");
@@ -116,6 +119,7 @@ fn rotate_turns_every_store_of_the_oriented_photo_once_and_back() {
         assert!(near(d.spots[0].points[0], before.spots[0].points[0]), "{name} four times");
         assert!(near(d.lens_blur.focus.unwrap(), before.lens_blur.focus.unwrap()), "{name} four times");
         assert!(near(d.red_eye[0].center, before.red_eye[0].center), "{name} four times");
+        assert!(d.crop.flip_h && !d.crop.flip_v, "{name} four times: the flip is where it was");
         assert!((d.geometry.vertical - 30.0).abs() < 1e-9 && d.geometry.horizontal.abs() < 1e-9, "{name} four times");
         assert_eq!(d.orientation, before.orientation);
     }
@@ -141,6 +145,22 @@ fn a_sync_that_turns_the_photo_turns_the_stores_it_kept_only() {
     assert!(near(now.lens_blur.focus.unwrap(), cw(before.lens_blur.focus.unwrap())));
     assert!(near(now.geometry.guides[0].0, cw(before.geometry.guides[0].0)));
     assert!((now.geometry.horizontal + 30.0).abs() < 1e-9);
+    // the crop comes with the sync's orientation, flips included: they are not turned again
+    assert!(now.crop.flip_h && !now.crop.flip_v);
+}
+
+/// Auto Orient turns by 1, 2 or 3 quarter turns through the same function as Rotate Right: the flips swap with each
+/// quarter turn and are back after two.
+#[test]
+fn quarter_turns_swap_the_flips_once_each() {
+    let s = Session::with_demo();
+    let id = s.active().unwrap();
+    let before = stored();
+    for (turns, swapped) in [(1u8, true), (2, false), (3, true), (4, false)] {
+        let d = crate::cmd::library::turned(&s, id, &before, true, turns);
+        let (h, v) = if swapped { (false, true) } else { (true, false) };
+        assert_eq!((d.crop.flip_h, d.crop.flip_v), (h, v), "{turns} quarter turns");
+    }
 }
 
 fn clip_in(s: &mut Session) -> lcc_catalog::PhotoId {
