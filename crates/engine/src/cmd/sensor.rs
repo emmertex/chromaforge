@@ -284,7 +284,6 @@ fn learn_pixels(path: &str, only: Option<&str>, clear: bool, cleared: &Mutex<Has
 struct DustItem {
     id: PhotoId,
     job: RenderJob,
-    user: lcc_geom::Orientation,
     shot: Shot,
     /// The render's geometry (uncropped, with its flips and its lens and perspective correction): where positions on it
     /// lie on the photo ([`PhotoContext::frame`]).
@@ -315,7 +314,7 @@ fn dust_items(s: &mut Session, ids: &[PhotoId]) -> (Vec<DustItem>, Vec<(PhotoId,
             left_out.push((id, "the photo cannot be rendered".to_string()));
             continue;
         };
-        items.push((ph.captured.clone(), DustItem { id, job, user: settings.orientation, shot: shot_of_photo(&ph), frame: Some(frame) }));
+        items.push((ph.captured.clone(), DustItem { id, job, shot: shot_of_photo(&ph), frame: Some(frame) }));
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
     (items.into_iter().map(|(_, i)| i).collect(), left_out)
@@ -342,12 +341,11 @@ fn analyse_item(
             model: px.model.clone(),
             sensor: px.sensor,
             exif: px.orientation,
-            user: item.user,
             developed: px.developed,
             shot: item.shot,
             frame: item.frame,
         },
-        None => PhotoContext { user: item.user, shot: item.shot, frame: item.frame, ..Default::default() },
+        None => PhotoContext { shot: item.shot, frame: item.frame, ..Default::default() },
     };
     let body = ctx.body.clone();
     let learn = learn && only.is_none_or(|o| body.as_deref() == Some(o));
@@ -467,6 +465,7 @@ fn find_dust(s: &mut Session, p: &Value) -> Result<Value> {
         "skippedOnDetail": dust.skipped,
         "body": body,
         "learnt": dust.learnt,
+        "unplaced": dust.unplaced,
     }))
 }
 
@@ -672,7 +671,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Dust",
             ["Photo", "Develop Settings"],
             None,
-            "{sensitivity?: 0..100 (50), add?: bool (true), useMap?: bool (true: add the camera body's known dust, re-checked on this photo), replace?: bool (true: earlier auto-dust spots go), ids?: [photoId] (several: in the background, activity row \"Removing dust\"; default: the selection when more than one, else the active photo), wait?: bool} → one photo: {spots: [{x, y, size, mode, confirmed, confidence}], added, found, confirmed, fromMap, skippedOnDetail, body, learnt}; several: job. Find sensor dust (small soft dark spots on smooth areas) and heal each (or even it out: large faint ones); the spots are tagged auto dust; the photo also teaches its body's dust map",
+            "{sensitivity?: 0..100 (50), add?: bool (true), useMap?: bool (true: add the camera body's known dust, re-checked on this photo), replace?: bool (true: earlier auto-dust spots go), ids?: [photoId] (several: in the background, activity row \"Removing dust\"; default: the selection when more than one, else the active photo), wait?: bool} → one photo: {spots: [{x, y, size, mode, confirmed, confidence}], added, found, confirmed, fromMap, skippedOnDetail, unplaced, body, learnt}; several: job. Find sensor dust (small soft dark spots on smooth areas) and heal each (or even it out: large faint ones); the spots are tagged auto dust; the photo also teaches its body's dust map",
             has_active,
             find_dust
         ),

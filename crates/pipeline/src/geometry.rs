@@ -342,6 +342,15 @@ impl Frame {
         Affine::scale(1.0 / self.ow, 1.0 / self.oh) * self.out_to_oriented(out_w, out_h)
     }
 
+    /// A position read off a render of this frame, as a fraction (0..1) of that render → the same place as a fraction of
+    /// the transformed image (the render without its flips: where spots, red eye and the crop live). `None` where that is
+    /// not a place (a frame that gives no finite position). The one definition of "render fraction → spot coordinates":
+    /// [`Frame::out_to_source`] goes on from here to the source, and dust and blemish positions are stored through it.
+    pub fn out_to_transformed(&self, p: Point) -> Option<Point> {
+        let q = self.out_to_norm(1, 1).apply(p);
+        (q.x.is_finite() && q.y.is_finite()).then_some(q)
+    }
+
     /// Normalized oriented coords → output pixel (inverse of `out_to_norm`).
     pub fn norm_to_out(&self, out_w: usize, out_h: usize) -> Affine {
         self.out_to_norm(out_w, out_h).inverse().unwrap_or(Affine::IDENTITY)

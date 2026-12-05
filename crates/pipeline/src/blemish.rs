@@ -99,8 +99,8 @@ impl Blemish {
     /// a spot is stored, on the transformed image, the render without its flips. `None` when that is not a place (a frame
     /// that gives no finite position): nothing not finite is stored as a heal spot.
     pub fn in_spots(self, frame: &crate::geometry::Frame) -> Option<Blemish> {
-        let at = frame.out_to_norm(1, 1).apply(lcc_geom::Point::new(self.x, self.y));
-        (at.x.is_finite() && at.y.is_finite()).then_some(Blemish { x: at.x, y: at.y, ..self })
+        let at = frame.out_to_transformed(lcc_geom::Point::new(self.x, self.y))?;
+        Some(Blemish { x: at.x, y: at.y, ..self })
     }
 }
 
