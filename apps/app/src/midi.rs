@@ -149,8 +149,9 @@ fn spawn_output(rx: Receiver<(String, Vec<u8>)>) {
                             }
                         }
                     }
+                    // one message at a time (an NRPN value is four control changes)
                     if let Some(c) = conns.get_mut(&port)
-                        && let Err(e) = c.send(&bytes)
+                        && let Err(e) = bytes.chunks(3).try_for_each(|m| c.send(m))
                     {
                         log::info!("MIDI output to {port}: {e}");
                         conns.remove(&port);
