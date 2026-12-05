@@ -492,9 +492,9 @@ impl SpeckBrake {
 }
 
 /// The comparators of the 19-comparator sorting network of 8 values (an optimal one): each `(i, j)` puts the smaller of
-/// element `i` and `j` into `i`, the larger into `j`, in this order. The speck brake's CPU ([`median8`]) and the GPU kernel
-/// (`med8` in `nrcj.wgsl`, written on plain variables a to h = elements 0 to 7) run exactly these; the gpu crate's tests
-/// read the kernel's comparators against this table without an adapter.
+/// element `i` and `j` into `i`, the larger into `j`, in this order. The speck brake's CPU ([`median8`]) runs these in a
+/// loop; the GPU's `med8` is generated from this table (`lcc-gpu`'s `median8_wgsl`, unrolled on plain variables a to h =
+/// elements 0 to 7), so there is no second copy to drift.
 pub const MEDIAN8_NETWORK: [(usize, usize); 19] = [
     (0, 2),
     (1, 3),
@@ -519,8 +519,9 @@ pub const MEDIAN8_NETWORK: [(usize, usize); 19] = [
 /// The two elements of the sorted 8 whose mean is the median.
 pub const MEDIAN8_MIDDLE: (usize, usize) = (3, 4);
 
-/// The median (mean of the middle two) of 8 values, by the sorting network [`MEDIAN8_NETWORK`].
-fn median8(v: [f32; 8]) -> f32 {
+/// The median (mean of the middle two) of 8 values, by the sorting network [`MEDIAN8_NETWORK`]. Public for the GPU's
+/// parity tests (the kernel's `med8` against this).
+pub fn median8(v: [f32; 8]) -> f32 {
     let mut v = v;
     for (i, j) in MEDIAN8_NETWORK {
         let (a, b) = (v[i], v[j]);

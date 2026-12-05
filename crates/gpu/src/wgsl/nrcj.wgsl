@@ -119,76 +119,9 @@ fn nrcj_samples(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgr
     dst[o + 1u] = max(brightness, 0.0);
 }
 
-// `nrc_joint::median8`: the same 19-comparator network, on plain variables (a private array indexed in a
-// loop ends up in slow local memory on some GPUs).
-fn med8(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7: f32) -> f32 {
-    var a = v0;
-    var b = v1;
-    var c = v2;
-    var d = v3;
-    var e = v4;
-    var f = v5;
-    var g = v6;
-    var h = v7;
-    let t0 = min(a, c);
-    c = max(a, c);
-    a = t0;
-    let t1 = min(b, d);
-    d = max(b, d);
-    b = t1;
-    let t2 = min(e, g);
-    g = max(e, g);
-    e = t2;
-    let t3 = min(f, h);
-    h = max(f, h);
-    f = t3;
-    let t4 = min(a, e);
-    e = max(a, e);
-    a = t4;
-    let t5 = min(b, f);
-    f = max(b, f);
-    b = t5;
-    let t6 = min(c, g);
-    g = max(c, g);
-    c = t6;
-    let t7 = min(d, h);
-    h = max(d, h);
-    d = t7;
-    let t8 = min(a, b);
-    b = max(a, b);
-    a = t8;
-    let t9 = min(c, d);
-    d = max(c, d);
-    c = t9;
-    let t10 = min(e, f);
-    f = max(e, f);
-    e = t10;
-    let t11 = min(g, h);
-    h = max(g, h);
-    g = t11;
-    let t12 = min(c, e);
-    e = max(c, e);
-    c = t12;
-    let t13 = min(d, f);
-    f = max(d, f);
-    d = t13;
-    let t14 = min(b, e);
-    e = max(b, e);
-    b = t14;
-    let t15 = min(d, g);
-    g = max(d, g);
-    d = t15;
-    let t16 = min(b, c);
-    c = max(b, c);
-    b = t16;
-    let t17 = min(d, e);
-    e = max(d, e);
-    d = t17;
-    let t18 = min(f, g);
-    g = max(f, g);
-    f = t18;
-    return 0.5 * (d + e);
-}
+// `med8(v0 .. v7)`, `nrc_joint::median8`: the CPU's sorting network on plain variables, is written into the prelude by
+// `constants()` from `nrc_joint::MEDIAN8_NETWORK` (a private array indexed in a loop ends up in slow local memory on
+// some GPUs, and a hand-written copy could drift from the table).
 
 // The farther of a value's distances to the least and largest of 8 (`speck_share`'s pre-test).
 fn reach8(p: f32, v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7: f32) -> f32 {

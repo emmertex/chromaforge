@@ -950,6 +950,26 @@ fn constants() -> String {
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
     }
+    s += &median8_wgsl();
+    s
+}
+
+/// `med8`: the joint colour NR's median of 8, generated from the CPU's sorting network
+/// (`nrc_joint::MEDIAN8_NETWORK`, `MEDIAN8_MIDDLE`) on plain variables a to h (elements 0 to 7): a private array indexed in
+/// a loop ends up in slow local memory on some GPUs, so the network is unrolled here rather than written by hand a
+/// second time. Each comparator reads `let tN = min(X, Y); Y = max(X, Y); X = tN;`.
+fn median8_wgsl() -> String {
+    use lcc_pipeline::nrc_joint::{MEDIAN8_MIDDLE, MEDIAN8_NETWORK};
+    let letter = |i: usize| ["a", "b", "c", "d", "e", "f", "g", "h"].get(i).copied().unwrap_or("a");
+    let mut s = String::from("fn med8(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7: f32) -> f32 {\n");
+    for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+        s += &format!("    var {name} = v{i};\n");
+    }
+    for (k, &(i, j)) in MEDIAN8_NETWORK.iter().enumerate() {
+        let (x, y) = (letter(i), letter(j));
+        s += &format!("    let t{k} = min({x}, {y});\n    {y} = max({x}, {y});\n    {x} = t{k};\n");
+    }
+    s += &format!("    return 0.5 * ({} + {});\n}}\n", letter(MEDIAN8_MIDDLE.0), letter(MEDIAN8_MIDDLE.1));
     s
 }
 
@@ -2079,29 +2099,78 @@ mod tests {
         }
     }
 
-    /// The joint colour NR's median of 8 (`med8` in `nrcj.wgsl`, written on plain variables a to h) is the CPU's sorting
-    /// network, comparator for comparator and in order (`nrc_joint::MEDIAN8_NETWORK`): a pair edited on one side only
-    /// (which the equivalence test sees only with an adapter, and only if it changes a pixel it happens to compare) fails
-    /// here. Each comparator reads `let tN = min(X, Y); Y = max(X, Y); X = tN;`, the result is the mean of the middle two.
+    /// 300 deterministic 8-tuples of the kinds a median meets: spread, tied, all equal, negative and already sorted.
+    fn median_inputs() -> Vec<[f32; 8]> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as u32 % 2001) as f32 / 1000.0 - 1.0
+        };
+        let mut v: Vec<[f32; 8]> = (0..280).map(|_| std::array::from_fn(|_| next())).collect();
+        v.push([0.5; 8]);
+        v.push([0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+        v.push([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        v.push([8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]);
+        v.push([-1.0, -1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        v.push([0.0, f32::INFINITY, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        v
+    }
+
+    /// The joint colour NR's median of 8 is written into the prelude from the CPU's comparator table
+    /// (`nrc_joint::MEDIAN8_NETWORK`), and the kernel defines none of its own. Without an adapter the generated text is
+    /// run line by line (`var`, `let tN = min`, `Y = max`, `X = tN`, `return`) and gives the CPU's `median8` bit for bit on
+    /// every input; the adapter test below runs the compiled function.
     #[test]
-    fn the_kernels_median_network_is_the_cpus() {
-        use lcc_pipeline::nrc_joint::{MEDIAN8_MIDDLE, MEDIAN8_NETWORK};
-        let src = include_str!("wgsl/nrcj.wgsl");
-        let body = src.split("fn med8(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap_or_default();
-        assert!(!body.is_empty(), "med8 moved");
-        let letter = |i: usize| ["a", "b", "c", "d", "e", "f", "g", "h"].get(i).copied().unwrap_or("?");
-        let lines: Vec<&str> = body.lines().map(str::trim).collect();
-        let at = |k: usize| lines.iter().position(|l| l.starts_with(&format!("let t{k} = min(")));
-        for (k, &(i, j)) in MEDIAN8_NETWORK.iter().enumerate() {
-            let (x, y) = (letter(i), letter(j));
-            let Some(p) = at(k) else { panic!("comparator {k} is missing from med8") };
-            assert_eq!(lines.get(p).copied(), Some(format!("let t{k} = min({x}, {y});").as_str()), "comparator {k}");
-            assert_eq!(lines.get(p + 1).copied(), Some(format!("{y} = max({x}, {y});").as_str()), "comparator {k}");
-            assert_eq!(lines.get(p + 2).copied(), Some(format!("{x} = t{k};").as_str()), "comparator {k}");
+    fn the_median_of_8_is_generated_from_the_cpus_network() {
+        let code = code_only(include_str!("wgsl/nrcj.wgsl"));
+        assert!(!code.contains("fn med8"), "nrcj.wgsl defines its own med8");
+        assert!(code.contains("med8("), "nrcj.wgsl no longer calls med8");
+        let text = super::median8_wgsl();
+        assert!(super::constants().contains(&text), "med8 is not in the prelude");
+        for input in median_inputs() {
+            let mut vars = std::collections::HashMap::new();
+            let mut temps = std::collections::HashMap::new();
+            let mut result = None;
+            for line in text.lines().map(str::trim) {
+                let get = |vars: &std::collections::HashMap<String, f32>, n: &str| vars.get(n).copied().expect("variable");
+                if let Some(rest) = line.strip_prefix("var ") {
+                    let (name, src) = rest.trim_end_matches(';').split_once(" = v").expect("var line");
+                    vars.insert(name.to_string(), input[src.parse::<usize>().expect("index")]);
+                } else if let Some(rest) = line.strip_prefix("let t") {
+                    let (k, call) = rest.trim_end_matches(';').split_once(" = min(").expect("min line");
+                    let (x, y) = call.trim_end_matches(')').split_once(", ").expect("args");
+                    temps.insert(k.to_string(), get(&vars, x).min(get(&vars, y)));
+                } else if let Some((y, call)) = line.split_once(" = max(") {
+                    let (x, y2) = call.trim_end_matches(");").split_once(", ").expect("args");
+                    assert_eq!(y, y2, "a comparator puts the larger into its second element");
+                    let m = get(&vars, x).max(get(&vars, y));
+                    vars.insert(y.to_string(), m);
+                } else if let Some((x, t)) = line.split_once(" = t") {
+                    vars.insert(x.to_string(), temps[t.trim_end_matches(';')]);
+                } else if let Some(rest) = line.strip_prefix("return 0.5 * (") {
+                    let (m, n) = rest.trim_end_matches(");").split_once(" + ").expect("mean");
+                    result = Some(0.5 * (get(&vars, m) + get(&vars, n)));
+                }
+            }
+            let want = lcc_pipeline::nrc_joint::median8(input);
+            assert_eq!(result.map(f32::to_bits), Some(want.to_bits()), "median of {input:?}");
         }
-        assert!(at(MEDIAN8_NETWORK.len()).is_none(), "med8 has more comparators than the CPU's table");
-        let (m, n) = (letter(MEDIAN8_MIDDLE.0), letter(MEDIAN8_MIDDLE.1));
-        assert!(lines.contains(&format!("return 0.5 * ({m} + {n});").as_str()), "the median is not the mean of {m} and {n}");
+    }
+
+    /// On the adapter: the compiled `med8` answers as the CPU's `median8` on every input.
+    #[test]
+    fn the_kernels_med8_is_the_cpus_median8() {
+        let inputs = median_inputs();
+        let params: Vec<u32> = inputs.iter().flatten().map(|v| v.to_bits()).collect();
+        let body = "let o = 8u * g.x; if (g.x < arrayLength(&out)) { out[g.x] = med8(pf(o), pf(o + 1u), pf(o + 2u), pf(o + 3u), pf(o + 4u), pf(o + 5u), pf(o + 6u), pf(o + 7u)); }";
+        let Some(got) = run_snippet(body, &params, inputs.len()) else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        for (input, g) in inputs.iter().zip(&got) {
+            let want = lcc_pipeline::nrc_joint::median8(*input);
+            assert_eq!(g.to_bits(), want.to_bits(), "median of {input:?}: kernel {g}, CPU {want}");
+        }
     }
 
     /// The WGSL of `src` without its comments (`//` to the end of the line, `/* */` blocks): what the compiler sees. A
