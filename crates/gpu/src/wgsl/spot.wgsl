@@ -128,7 +128,7 @@ fn spot_apply(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // `spots::ring_stats`: sample k (spoke-major, RING_RADII radii each) of the rings around c, or a NaN-free
-// flag in .w = 0 when it falls outside the image. RING_SPOKES, RING_RADII, RING_N and SCORE_INSIDE_WEIGHT are
+// flag in .w = 0 when it falls outside the image. RING_RADII, RING_N (spokes x radii) and SCORE_INSIDE_WEIGHT are
 // `spots`' own numbers, written into the prelude by `constants()`.
 fn ring_sample(c: vec2<f32>, k: u32, radii: u32) -> vec4<f32> {
     let spoke = k / RING_RADII;
@@ -157,7 +157,7 @@ fn sq(v: f32) -> f32 {
 
 // `spots::score` of every candidate source (one invocation each) into `al`.
 // Parameters: `layout::SCORE`: W, H, TX, TY, then the surroundings' radii and the inside's (`SC_AROUND`, `SC_WITHIN`).
-// `pts`: NCAND candidate offsets (x, y), then the RING_SPOKES spoke directions (cos, sin).
+// `pts`: NCAND candidate offsets (x, y), then the spoke directions (cos, sin; `spots::ring_dirs`).
 @compute @workgroup_size(64)
 fn spot_score(@builtin(global_invocation_id) gid: vec3<u32>) {
     let j = gid.x;

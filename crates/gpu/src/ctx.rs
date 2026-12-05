@@ -885,7 +885,7 @@ fn constants() -> String {
     {
         use lcc_pipeline::spots::{RING_RADII, RING_SPOKES, SCORE_INSIDE_WEIGHT};
         s += &format!(
-            "const RING_SPOKES: u32 = {RING_SPOKES}u;\nconst RING_RADII: u32 = {RING_RADII}u;\nconst RING_N: u32 = {}u;\nconst SCORE_INSIDE_WEIGHT: f32 = {SCORE_INSIDE_WEIGHT:?};\n",
+            "const RING_RADII: u32 = {RING_RADII}u;\nconst RING_N: u32 = {}u;\nconst SCORE_INSIDE_WEIGHT: f32 = {SCORE_INSIDE_WEIGHT:?};\n",
             RING_SPOKES * RING_RADII
         );
     }
@@ -1893,30 +1893,21 @@ mod tests {
     #[test]
     fn the_eye_the_spot_score_and_the_warp_block_numbers_are_injected_and_used_by_name() {
         let consts = super::constants();
-        let kernel = |entry: &str| super::MODULES.iter().find(|m| m.entries.contains(&entry)).map(|m| m.src).unwrap_or_default();
+        let kernel = |entry: &str| code_only(super::MODULES.iter().find(|m| m.entries.contains(&entry)).map(|m| m.src).unwrap_or_default());
         let eye = kernel("redeye_k");
         for name in
             ["EYE_RED_DISC", "EYE_PET_DISC", "EYE_RED_GATE", "EYE_CATCH_EDGE", "EYE_PET_BLACK", "EYE_PET_DARKEN", "EYE_RED_DARKEN", "EYE_CATCH_LEVEL"]
         {
             assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
-            assert!(eye.contains(name), "redeye_k does not use {name}");
+            assert!(tokens(&eye).contains(name), "redeye_k does not use {name} in its code");
         }
         let spot = kernel("spot_score");
-        for name in [
-            "RING_SPOKES",
-            "RING_RADII",
-            "RING_N",
-            "SCORE_INSIDE_WEIGHT",
-            "SPOT_OUTSIDE_ALPHA",
-            "SPOT_WEIGHT_FLOOR",
-            "SPOT_GAIN_FLOOR",
-            "SPOT_GAIN_RANGE",
-        ] {
+        for name in ["RING_RADII", "RING_N", "SCORE_INSIDE_WEIGHT", "SPOT_OUTSIDE_ALPHA", "SPOT_WEIGHT_FLOOR", "SPOT_GAIN_FLOOR", "SPOT_GAIN_RANGE"] {
             assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
-            assert!(spot.contains(name), "spot.wgsl does not use {name}");
+            assert!(tokens(&spot).contains(name), "spot.wgsl does not use {name} in its code (a comment naming it does not count)");
         }
         // (a sample count typed into the score kernel: 24 spokes of 3 radii)
-        assert!(!spot.contains("72"), "a ring sample count is typed in spot.wgsl");
+        assert!(!tokens(&spot).contains("72u") && !tokens(&spot).contains("72"), "a ring sample count is typed in spot.wgsl");
         assert!(consts.contains(&format!("const RING_N: u32 = {}u;", lcc_pipeline::spots::ring_dirs().len() * 3)));
         assert!(consts.contains(&format!("const WP_N: u32 = {}u;", crate::layout::WARP.words())));
         // the numbers the CPU draws with are the ones written
@@ -1941,13 +1932,13 @@ mod tests {
     fn defringes_decision_numbers_are_injected_and_used_by_name() {
         use lcc_pipeline::optics::{DEFRINGE_CHROMA, DEFRINGE_EDGE, DEFRINGE_HUE_FEATHER};
         let consts = super::constants();
-        let src = super::MODULES.iter().find(|m| m.entries.contains(&"fringe_apply")).map(|m| m.src).unwrap_or_default();
+        let src = code_only(super::MODULES.iter().find(|m| m.entries.contains(&"fringe_apply")).map(|m| m.src).unwrap_or_default());
         // (the defringe kernels are the tail of their module, from the hue weight on)
         let fringe = src.split("fn fringe_hue_weight").nth(1).unwrap_or_default();
         assert!(!fringe.is_empty(), "the defringe kernels moved");
         for name in ["DEFRINGE_EDGE", "DEFRINGE_CHROMA", "DEFRINGE_FEATHER"] {
             assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
-            assert!(fringe.contains(name), "the defringe kernel does not use {name}");
+            assert!(tokens(fringe).contains(name), "the defringe kernel does not use {name} in its code");
         }
         for typed in [DEFRINGE_EDGE[0], DEFRINGE_EDGE[1], DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1], DEFRINGE_HUE_FEATHER] {
             assert!(!fringe.contains(&format!("{typed:?}")), "the number {typed:?} is typed into the defringe kernel");
@@ -1962,10 +1953,10 @@ mod tests {
     #[test]
     fn the_709_matrices_and_the_curve_space_gamma_are_injected_and_used_by_name() {
         let consts = super::constants();
-        let src = include_str!("wgsl/finish.wgsl");
+        let src = code_only(include_str!("wgsl/finish.wgsl"));
         for name in ["TO_709", "FROM_709", "CURVE_SPACE_GAMMA"] {
             assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
-            assert!(src.contains(name), "finish.wgsl does not use {name}");
+            assert!(tokens(&src).contains(name), "finish.wgsl does not use {name} in its code");
         }
         let gamma = lcc_pipeline::finish::CURVE_SPACE_GAMMA;
         assert!(consts.contains(&format!("const CURVE_SPACE_GAMMA: f32 = {gamma:?};")));
@@ -1988,7 +1979,7 @@ mod tests {
     fn smooth_skins_combine_numbers_are_injected_and_used_by_name() {
         use lcc_pipeline::skin::{AMOUNT_COLOUR, MIN_BAND_WEIGHT, SHINE_COLOUR, SHINE_RAMP};
         let consts = super::constants();
-        let src = include_str!("wgsl/skin.wgsl");
+        let src = code_only(include_str!("wgsl/skin.wgsl"));
         for (name, value) in [
             ("SKIN_SHINE_RAMP", SHINE_RAMP),
             ("SKIN_SHINE_COLOUR", SHINE_COLOUR),
@@ -1996,7 +1987,7 @@ mod tests {
             ("SKIN_MIN_BAND_WEIGHT", MIN_BAND_WEIGHT),
         ] {
             assert!(consts.contains(&format!("const {name}: f32 = {value:?};")), "{name} is not injected");
-            assert!(src.contains(name), "skin.wgsl does not use {name}");
+            assert!(tokens(&src).contains(name), "skin.wgsl does not use {name} in its code");
             // (a literal of the number in a line that holds the combine step's other terms)
             let typed = format!("{value:?}");
             assert!(
