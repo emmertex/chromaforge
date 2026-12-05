@@ -1018,8 +1018,7 @@ pub fn sharpen_sigma(raw: f32) -> f32 {
 /// How much of the sharpening survives at a raw sigma: none at or below 0.3 px, all from 0.5 px
 /// (a blur that small cannot tell detail from the pixel grid, so it fades instead of aliasing).
 pub fn sharpen_fade(raw: f32) -> f32 {
-    let t = ((raw - SHARPEN_SIGMA_MIN) / (0.5 - SHARPEN_SIGMA_MIN)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    smooth(SHARPEN_SIGMA_MIN, 0.5, raw)
 }
 
 /// Texture band radius as a fraction of the long edge.

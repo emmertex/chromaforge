@@ -166,7 +166,7 @@ pub fn range_alpha(d: f32, lo: f32, hi: f32, feather: f32) -> f32 {
     let f = if feather.is_finite() { feather.clamp(1e-3, 1.0) } else { 1e-3 };
     let rise = ((d - (lo - f)) / f).clamp(0.0, 1.0);
     let fall = (((hi + f) - d) / f).clamp(0.0, 1.0);
-    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let s = |t: f32| lcc_raster::smoothstep(0.0, 1.0, t);
     s(rise) * s(fall)
 }
 
