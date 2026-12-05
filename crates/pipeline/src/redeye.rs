@@ -492,4 +492,33 @@ mod tests {
         let at = |n: usize| resolve(&src, &vec![RedEye::default(); n], &frame, 40, 20, 40.0).len();
         assert_eq!((at(0), at(1), at(63), at(64), at(65), at(5_000)), (0, 1, 63, 64, 64, 64));
     }
+
+    /// The ellipse is on the transformed image, and a keystone puts the transformed image's corners past the photo's edge:
+    /// those points are blank canvas and have no pixel. An eye drawn in such a corner counts only the samples that lie on
+    /// the photo (the others would read the photo's edge pixels again, here a red frame round the photo, as a red pupil).
+    #[test]
+    fn detection_ignores_samples_the_warp_puts_past_the_photo() {
+        let (w, h) = (400usize, 200usize);
+        let mut s = lcc_develop::DevelopSettings::default();
+        s.geometry.vertical = 70.0;
+        s.geometry.rotate = 8.0;
+        let frame = Frame::new(w, h, &s, false);
+        // a red frame one pixel wide round the photo, skin inside
+        let src = Rgb32f::from_fn(w, h, |x, y| if x == 0 || y == 0 || x == w - 1 || y == h - 1 { RED } else { [0.45, 0.3, 0.22] });
+        let eye = RedEye { center: Point::new(0.03, 0.03), rx: 0.03, ry: 0.015, ..Default::default() };
+        // the precondition: most of the ellipse is past the photo's edge, on the transformed image
+        let past = (0..40)
+            .flat_map(|j| {
+                (0..40).map(move |i| Point::new(0.03 + 0.03 * ((f64::from(i) + 0.5) / 20.0 - 1.0), 0.03 + 0.03 * ((f64::from(j) + 0.5) / 20.0 - 1.0)))
+            })
+            .filter(|n| (0.0..1.0).contains(&n.x) && (0.0..1.0).contains(&n.y))
+            .filter(|n| {
+                let q = frame.transformed_to_source(*n);
+                !(0.0..1.0).contains(&q.x) || !(0.0..1.0).contains(&q.y)
+            })
+            .count();
+        assert!(past > 400, "only {past} of the samples are past the photo's edge");
+        let p = detect(&src, &frame, &eye);
+        assert!(!p.found && p.center == eye.center, "the blank canvas is no pupil: {p:?}");
+    }
 }
