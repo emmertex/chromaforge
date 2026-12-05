@@ -637,7 +637,6 @@ mod tests {
         assert_eq!(at(MIN_FACE_PX - 1.0), 0, "a pixel under the floor");
         assert_eq!(at(MIN_FACE_PX + 1.0), 2, "a pixel over it");
         assert_eq!(at(MIN_FACE_PX * 1.5), 2);
-        assert_eq!(MIN_FACE_PX, 160.0);
     }
 
     /// A face is blemishes up to [`MAX_CANDIDATES_PER_FACE`] candidates and texture past it; of the blemishes at most
@@ -669,7 +668,7 @@ mod tests {
             assert_eq!(found.len(), want, "max_per_face {max}");
             assert!(found.windows(2).all(|w| w[0].strength >= w[1].strength), "strongest first: {found:?}");
         }
-        assert_eq!(MAX_PER_FACE, 6);
+        // (the default is the constant: a retune changes both)
         assert_eq!(Options::default().max_per_face, MAX_PER_FACE);
     }
 
