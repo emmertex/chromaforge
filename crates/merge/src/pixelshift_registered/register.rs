@@ -10,7 +10,7 @@
 //! A series that cannot be measured (too few tiles, no texture, no start) is refused with the reason.
 
 use super::coarse::nominal_positions;
-use super::gain::{Gains, TileGainReport, global_gains, normalise_green, tile_gains};
+use super::gain::{Gains, TileGainReport, measure_global_gains, normalise_green, tile_gains};
 use super::gate::{GateResult, GateVerdict, gate};
 use super::measure::EarlyStop;
 use super::positions::{MeasureError, Options, Progress, SeriesFit, Start, measure_series, quick_nominal_check};
@@ -19,7 +19,8 @@ use super::series::GreenSeries;
 use super::tiles::{Tile, select_tiles};
 use std::time::Instant;
 
-/// Fewest converged tiles for a measurement to be trusted.
+/// Fewest converged tiles for a measurement to be trusted (the registration's own bar; the model fit needs only
+/// [`super::positions::MIN_CONVERGED_TILES`] and the per-tile gain [`super::gain::GAIN_MIN_TILES`]).
 pub const MIN_TILES: usize = 8;
 /// Largest share of the usable tiles that may fail to converge in the nominal result.
 pub const MAX_DROPPED: f64 = 0.10;
@@ -30,7 +31,8 @@ pub enum FallbackReason {
     FrameCount(usize),
     /// No tile of the series has enough texture to measure.
     NoTexture,
-    /// No start positions could be found (the frames do not look alike).
+    /// No start positions could be found (the frames do not look alike), or a frame is dead: black, dropped or
+    /// lens-capped, at under half or over twice the brightness of the series' mean.
     NoStart,
     /// Fewer converged tiles than needed.
     TooFewTiles { usable: usize, needed: usize },
@@ -132,8 +134,13 @@ fn register_with(
         return fallback(FallbackReason::FrameCount(n.max(samples.frame_count())), &None, tm);
     }
     let t = Instant::now();
-    let global = global_gains(samples);
+    let global = measure_global_gains(samples);
     tm.gains_ms = ms(t);
+    if global.as_ref().is_some_and(|g| !g.is_plausible()) {
+        // a frame at a fraction of the others' brightness (or none at all) cannot be reconstructed with: dividing
+        // its samples by its gain would put infinities and NaN into every kernel that reads them
+        return fallback(FallbackReason::NoStart, &None, tm);
+    }
     let normalised = global.as_ref().is_some_and(Gains::significant);
     if let (true, Some(g)) = (normalised, &global) {
         normalise_green(series, g);
@@ -336,5 +343,42 @@ mod tests {
         let r = run(spec, 8);
         let Outcome::Fallback { reason, .. } = r.outcome else { panic!() };
         assert_eq!(reason, FallbackReason::FrameCount(8));
+    }
+
+    #[test]
+    fn the_registration_needs_exactly_eight_converged_tiles() {
+        for (n, registers) in [(7, false), (8, true), (9, true)] {
+            let r = run(Spec { positions: Some(nominal_positions()), ..spec() }, n);
+            match (r.outcome, registers) {
+                (Outcome::Registered(_), true) => {}
+                (Outcome::Fallback { reason, .. }, false) => {
+                    assert_eq!(reason, FallbackReason::TooFewTiles { usable: n, needed: MIN_TILES }, "{n} tiles")
+                }
+                (other, _) => panic!("{n} tiles: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_nominal_measurement_may_drop_a_tenth_of_its_tiles_and_no_more() {
+        // The camera followed the table, so the nominal start is the one used while at most 10 % of the usable tiles
+        // failed to converge; past that the series is measured again from the coarse start.
+        let sp = Spec { positions: Some(nominal_positions()), ..spec() };
+        for (dropped, start) in [(2usize, Start::Nominal), (3, Start::Coarse)] {
+            let m = mosaics(&sp).unwrap();
+            let mut s = green_series(&sp).unwrap();
+            let report = |s: &GreenSeries, t: &[Tile], start: Start, o: &Options| {
+                let mut fit = measure_series(s, t, start, o)?;
+                if start == Start::Nominal {
+                    // 20 usable tiles, `dropped` of them not converged: the share is dropped / 20 (0.10, 0.15)
+                    fit.usable = 20;
+                    fit.dropped = dropped;
+                }
+                Ok(fit)
+            };
+            let r = register_with(&mut s, &m, &tiles(10), &RegisterOptions::default(), None, &report);
+            let Outcome::Registered(reg) = r.outcome else { panic!("{dropped} dropped: {:?}", r.outcome) };
+            assert_eq!(reg.fit.start, start, "{dropped} of 20 dropped");
+        }
     }
 }

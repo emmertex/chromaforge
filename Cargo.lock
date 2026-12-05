@@ -4915,7 +4915,9 @@ dependencies = [
 name = "lcc-denoise-core"
 version = "26.49.3"
 dependencies = [
+ "crc32fast",
  "dhat",
+ "half",
  "lcc-brand",
  "lcc-raster",
  "miniz_oxide 0.8.9",
