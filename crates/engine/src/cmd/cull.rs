@@ -46,6 +46,29 @@ impl EyesGap {
     }
 }
 
+/// Why eyes-open is missing from a run's answer, and for how many photos.
+struct EyesGapRun {
+    reason: EyesGap,
+    /// The model's (or the install's) own message: the first one when several photos failed.
+    message: String,
+    /// The photos it cost the eyes of: every photo of the run when there is no usable model, those the model failed on
+    /// for [`EyesGap::DetectFailed`].
+    photos: usize,
+}
+
+/// What the face model gave for one photo (`None`: there is no model to ask): its eyes-open value, which is `None` when
+/// it found no face. A failure keeps the first message and counts every photo it failed on in `gap`.
+fn note_eyes(outcome: Option<std::result::Result<Option<f32>, String>>, gap: &mut Option<EyesGapRun>) -> Option<f32> {
+    match outcome {
+        Some(Ok(eyes)) => eyes,
+        Some(Err(message)) => {
+            gap.get_or_insert_with(|| EyesGapRun { reason: EyesGap::DetectFailed, message, photos: 0 }).photos += 1;
+            None
+        }
+        None => None,
+    }
+}
+
 /// Eyes-open from the face model's landmarks: `Ok(None)` when the model found no face (or no
 /// landmarks) in the picture, `Err` with the model's own message when it failed. Never a guess from
 /// a stored face box: an eye position made up from fractions of a box is not a measurement, and
@@ -83,8 +106,8 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     // (a missing or broken face model is reported with the answer, not hidden: culling still runs, without eyes)
     let (detector, mut eyes_gap) = match super::face_detect::detector(s) {
         Ok(d) => (Some(d), None),
-        Err(NoDetector::NotInstalled(why)) => (None, Some((EyesGap::ModelNotInstalled, why, 0usize))),
-        Err(NoDetector::Unusable(why)) => (None, Some((EyesGap::ModelUnusable, why, 0usize))),
+        Err(NoDetector::NotInstalled(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelNotInstalled, message, photos: 0 })),
+        Err(NoDetector::Unusable(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelUnusable, message, photos: 0 })),
     };
     let mut rows: Vec<(PhotoId, Option<i64>, f32, f32, [f32; 64], Option<f32>, f32)> = Vec::new();
     let mut failed = Vec::new();
@@ -94,23 +117,15 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 let photo = s.catalog.photo(id);
                 let t = photo.and_then(|p| p.captured.as_deref().and_then(secs));
                 use lcc_pipeline::cull;
-                let eyes = match detector.as_deref().map(|det| eyes_open_for(&src, det)) {
-                    Some(Ok(eyes)) => eyes,
-                    Some(Err(why)) => {
-                        // the first failure's message is kept, every one is counted
-                        eyes_gap.get_or_insert((EyesGap::DetectFailed, why, 0)).2 += 1;
-                        None
-                    }
-                    None => None,
-                };
+                let eyes = note_eyes(detector.as_deref().map(|det| eyes_open_for(&src, det)), &mut eyes_gap);
                 rows.push((id, t, cull::sharpness(&src), cull::clipped(&src), cull::signature(&src), eyes, cull::aesthetic(&src)));
             }
             Err(e) => failed.push(json!([id.0, e])),
         }
     }
     // with no model, no photo's eyes were measured
-    if let Some(gap) = eyes_gap.as_mut().filter(|g| g.0 != EyesGap::DetectFailed) {
-        gap.2 = rows.len();
+    if let Some(gap) = eyes_gap.as_mut().filter(|g| g.reason != EyesGap::DetectFailed) {
+        gap.photos = rows.len();
     }
     // bursts: consecutive (by capture time) look-alike shots
     rows.sort_by_key(|r| (r.1.unwrap_or(i64::MAX), r.0));
@@ -204,7 +219,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         s.commit("Assisted Culling", Op::Batch { ops })?;
     }
     // why eyes-open is missing, when something other than "no face in the photo" is the reason
-    let eyes_unavailable = eyes_gap.map(|(reason, message, photos)| json!({"reason": reason.as_str(), "message": message, "photos": photos}));
+    let eyes_unavailable = eyes_gap.map(|g| json!({"reason": g.reason.as_str(), "message": g.message, "photos": g.photos}));
     Ok(json!({
         "photos": out, "groups": best.len(), "rejected": rejected, "picked": picked, "rated": rated, "flagged": flagged, "failed": failed,
         "eyesUnavailable": eyes_unavailable,
@@ -331,7 +346,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93)}: score the selected photos (else all in view) for focus (0..100), clipping, classical aesthetic and eyes-open when the face model is installed and finds a face (otherwise `eyesOpen` is absent and `eyesUnavailable` says why); group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; suggest 1–5 stars (none when a measure is not a number) and a Pick / Reject flag from the scores (issue #489: focus, exposure and quality together), and with `applyRatings` / `applyFlags` write them onto photos the user has not rated or flagged themselves; optionally reject blurry photos and pick each group's best; one undo step → {photos: [{id, sharpness, clipped, group, best, eyesOpen?, aesthetic, cullScore?, suggestedStars?, suggestedFlag}], groups, rejected, picked, rated, flagged, failed, eyesUnavailable?: {reason: modelNotInstalled|modelUnusable|detectFailed, message, photos}}",
+            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93)}: score the selected photos (else all in view) for focus (0..100), clipping, classical aesthetic and eyes-open when the face model is installed and finds a face (otherwise `eyesOpen` is null and `eyesUnavailable` says why); group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; suggest 1–5 stars (none when a measure is not a number) and a Pick / Reject flag from the scores (issue #489: focus, exposure and quality together), and with `applyRatings` / `applyFlags` write them onto photos the user has not rated or flagged themselves; optionally reject blurry photos and pick each group's best; one undo step → {photos: [{id, sharpness, clipped, group, best, eyesOpen: number | null, aesthetic, cullScore: number | null, suggestedStars: number | null, suggestedFlag: pick | reject | \"\"}], groups, rejected, picked, rated, flagged, failed, eyesUnavailable: null | {reason: modelNotInstalled|modelUnusable|detectFailed, message, photos} (null when the eyes were measured or no photo had a face; `photos`: those whose eyes went unmeasured)}",
             always,
             analyze
         ),
@@ -340,6 +355,25 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use super::{EyesGap, EyesGapRun, note_eyes};
+
+    /// A face model that fails on photos: the first message is kept and every failed photo is counted; photos it
+    /// handled (a face with eyes, or none) add nothing, and no model adds nothing here (the run counts those itself).
+    #[test]
+    fn a_failing_face_model_is_counted_by_photo_and_keeps_its_first_message() {
+        let mut gap = None;
+        assert_eq!(note_eyes(Some(Ok(Some(0.8))), &mut gap), Some(0.8));
+        assert_eq!(note_eyes(Some(Ok(None)), &mut gap), None, "no face is not a failure");
+        assert_eq!(note_eyes(None, &mut gap), None, "no model is not a failure of the model");
+        assert!(gap.is_none(), "nothing went wrong yet");
+        assert_eq!(note_eyes(Some(Err("first".into())), &mut gap), None);
+        assert_eq!(note_eyes(Some(Ok(Some(0.4))), &mut gap), Some(0.4), "a later photo it handles still has its eyes");
+        assert_eq!(note_eyes(Some(Err("second".into())), &mut gap), None);
+        assert_eq!(note_eyes(Some(Err("third".into())), &mut gap), None);
+        let EyesGapRun { reason, message, photos } = gap.expect("failures are reported");
+        assert_eq!((reason, message.as_str(), photos), (EyesGap::DetectFailed, "first", 3));
+    }
+
     /// A photo with no score (a measure was not a number) has no suggested stars and no flag, so
     /// `applyRatings` / `applyFlags` have nothing to write; a score suggests both.
     #[test]
