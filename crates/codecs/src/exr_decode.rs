@@ -25,12 +25,21 @@ fn malformed(e: impl std::fmt::Display) -> Error {
     Error::Malformed(F, e.to_string())
 }
 
-/// (width, height, sample bits) of the first layer, from the header alone.
+/// The first layer the decode reads, by the reader's own rule: of the headers, the first one the `exr` reader builds for (a
+/// layer with deep data, or without exact `R`, `G` and `B` channels, is skipped, as `first_valid_layer` skips it). Asked of
+/// the reader itself, so the layer the geometry, alpha, chromaticities and sample depth come from is always the layer the
+/// pixels come from: a file whose first header is a depth or AOV part is read, and sized, from its beauty part.
+fn first_valid_header(meta: &MetaData) -> Option<&exr::meta::header::Header> {
+    let reader = exr::prelude::read().no_deep_data().largest_resolution_level().rgba_channels(|_, _| (), |_: &mut (), _, _: (f32, f32, f32, f32)| {});
+    meta.headers.iter().find(|h| reader.create_channels_reader(h).is_ok())
+}
+
+/// (width, height, sample bits) of the first valid layer ([`first_valid_header`]), from the header alone.
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(malformed)?;
-    let h = meta.headers.first().ok_or_else(|| malformed("the file has no layer"))?;
-    let (w, h) = dims(h.layer_size.0, h.layer_size.1)?;
-    Ok((w, h, sample_bits(&meta)))
+    let h = first_valid_header(&meta).ok_or_else(|| malformed("the file has no layer with R, G and B channels"))?;
+    let (w, ht) = dims(h.layer_size.0, h.layer_size.1)?;
+    Ok((w, ht, sample_bits(h)))
 }
 
 /// Bytes a pixel the decode holds at its peak, counted against [`DecodeOptions::max_bytes`]: the colour (`Rgb32f`, 12) and
@@ -51,11 +60,12 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 /// (production passes `usize::MAX`; a test passes a small cap to stand in for a machine that cannot give the memory).
 fn decode_capped(bytes: &[u8], opts: &DecodeOptions, alloc_cap_px: usize) -> Result<Decoded> {
     let meta = MetaData::read_from_buffered(&mut Cursor::new(bytes), true).map_err(malformed)?;
-    let hdr = meta.headers.first().ok_or_else(|| malformed("the file has no layer"))?;
+    let hdr = first_valid_header(&meta).ok_or_else(|| malformed("the file has no layer with R, G and B channels"))?;
     let (w, h) = dims(hdr.layer_size.0, hdr.layer_size.1)?;
     check_budget(F, u64::from(w), u64::from(h), EXR_PEAK_BYTES_PER_PIXEL, opts)?;
-    let bits = sample_bits(&meta);
-    let has_alpha = hdr.channels.list.iter().any(|c| c.name.to_string().eq_ignore_ascii_case("a"));
+    let bits = sample_bits(hdr);
+    // the reader's own alpha: a channel named exactly `A` (a lower-case `a` is a channel it does not read)
+    let has_alpha = hdr.channels.list.iter().any(|c| c.name.to_string() == "A");
     let space = space_of(hdr.shared_attributes.chromaticities);
 
     let total = (w as usize).saturating_mul(h as usize);
@@ -131,9 +141,10 @@ fn dims(w: usize, h: usize) -> Result<(u32, u32)> {
     u32::try_from(w).ok().zip(u32::try_from(h).ok()).ok_or_else(|| malformed("the image is too large"))
 }
 
-/// The file's sample format (half or float; a u32 channel is read as float either way).
-fn sample_bits(meta: &MetaData) -> u16 {
-    let half = meta.headers.iter().any(|h| h.channels.list.iter().any(|c| c.sample_type == SampleType::F16));
+/// The sample format of the layer's colour and alpha channels (half or float; a u32 channel is read as float either way):
+/// the channels the decode reads, not a depth or AOV channel beside them.
+fn sample_bits(layer: &exr::meta::header::Header) -> u16 {
+    let half = layer.channels.list.iter().any(|c| matches!(c.name.to_string().as_str(), "R" | "G" | "B" | "A") && c.sample_type == SampleType::F16);
     if half { 16 } else { 32 }
 }
 
@@ -269,5 +280,52 @@ mod tests {
         let px3: Vec<[f32; 3]> = vec![[0.1, 0.2, 0.3]; 6];
         let bytes = crate::encode_exr(3, 2, 3, bytemuck::cast_slice(&px3), &options).unwrap();
         assert!(decode(&bytes, &DecodeOptions::default()).unwrap().alpha.is_none());
+    }
+
+    /// A multipart file whose first part is a depth (Z) part of another size and whose second is the half-float RGBA beauty
+    /// part: the decode reads the beauty part and takes its size, its alpha and its sample depth from it, where the first
+    /// header's were used (a 3 x 2 buffer for a 4 x 3 layer, no alpha, 32 bits). The header probe says the same.
+    #[test]
+    fn a_file_whose_first_part_is_not_colour_is_sized_from_the_part_it_reads() {
+        use exr::prelude::*;
+        let attrs = ImageAttributes::new(IntegerBounds::from_dimensions((4, 3)));
+        let depth = Layer::new(
+            (3, 2),
+            LayerAttributes::named("depth"),
+            Encoding::UNCOMPRESSED,
+            AnyChannels::sort(SmallVec::from_vec(vec![AnyChannel::new("Z", FlatSamples::F32(vec![0.5; 6]))])),
+        );
+        let beauty = Layer::new(
+            (4, 3),
+            LayerAttributes::named("beauty"),
+            Encoding::UNCOMPRESSED,
+            SpecificChannels::rgba(|p: Vec2<usize>| {
+                let v = (p.y() * 4 + p.x()) as f32 / 16.0;
+                (f16::from_f32(v), f16::from_f32(0.25), f16::from_f32(0.5), f16::from_f32(0.75))
+            }),
+        );
+        let mut image = Image::empty(attrs).with_layer(depth).with_layer(beauty);
+        image.attributes.chromaticities = None;
+        let mut out = Cursor::new(Vec::new());
+        image.write().non_parallel().to_buffered(&mut out).unwrap();
+        let bytes = out.into_inner();
+        assert_eq!(header(&bytes).unwrap(), (4, 3, 16), "the probe reads the beauty part's header");
+        let d = decode(&bytes, &DecodeOptions::default()).unwrap();
+        assert_eq!((d.width, d.height, d.bit_depth, d.has_alpha), (4, 3, 16, true));
+        let a = d.alpha.as_ref().expect("the beauty part's alpha");
+        assert_eq!((a.width, a.height), (4, 3));
+        assert!(a.data.iter().all(|v| (v - 0.75).abs() < 1e-3), "{:?}", a.data);
+        assert!((d.image.data[5][0] - 5.0 / 16.0).abs() < 1e-3 && (d.image.data[5][1] - 0.25).abs() < 1e-3, "{:?}", d.image.data[5]);
+        // a file with no colour part at all is refused, not read from its depth part
+        let only_depth = Image::empty(ImageAttributes::new(IntegerBounds::from_dimensions((3, 2)))).with_layer(Layer::new(
+            (3, 2),
+            LayerAttributes::named("depth"),
+            Encoding::UNCOMPRESSED,
+            AnyChannels::sort(SmallVec::from_vec(vec![AnyChannel::new("Z", FlatSamples::F32(vec![0.5; 6]))])),
+        ));
+        let mut out = Cursor::new(Vec::new());
+        only_depth.write().non_parallel().to_buffered(&mut out).unwrap();
+        assert!(matches!(decode(&out.get_ref().clone(), &DecodeOptions::default()), Err(crate::Error::Malformed(..))));
+        assert!(header(out.get_ref()).is_err());
     }
 }
