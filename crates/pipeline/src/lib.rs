@@ -722,7 +722,7 @@ pub struct Plan<'a> {
     /// empty when no mask has Recolor on. A mask without an entry here recolors nothing.
     pub recolor: Vec<(u32, recolor::Reference)>,
     /// A windowed render works on a larger window when spots reach into it (see
-    /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
+    /// [`render_window`]); this is the requested window inside the rendered one, which
     /// the result is cut to.
     pub keep: Option<PixelWindow>,
     /// The source's segmentation mattes ([`SourceInfo::mattes`]).

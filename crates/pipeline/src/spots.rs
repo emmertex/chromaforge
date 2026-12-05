@@ -99,7 +99,7 @@ pub fn ranked_sources(img: &Rgb32f, target: (f32, f32), r: f32) -> Vec<(f32, f32
 }
 
 /// The rings (in spot radii) the candidate sources lie on: the one table [`candidates`] is built from and
-/// [`source_reach`], and so the window growth of [`window_for_reads_checked`], is read from.
+/// [`source_reach`], and so the window growth of [`window_for_reads_checked_with`], is read from.
 const SOURCE_RINGS: [f32; 3] = [2.4, 3.2, 4.2];
 /// Directions on each ring of [`SOURCE_RINGS`].
 const SOURCE_DIRECTIONS: usize = 16;
@@ -191,12 +191,14 @@ const MAX_SPOT_SPAN: usize = if cfg!(target_arch = "wasm32") { 4096 } else { 819
 /// Strokes with more dabs than this are not examined dab by dab (the render would be too slow anyway).
 const MAX_DABS_CONSIDERED: usize = 200_000;
 
+/// (A convenience of the tests: the render asks [`window_for_reads_checked_with`] through [`crate::render_window`].)
 /// `win` (a window of the `full_w × full_h` output of `frame`) grown to hold, for every spot (or
 /// Auto Mask stroke) that reaches into it, the whole spot and the patch it reads from: [`apply`] works on the pixels it
 /// is given, so a spot cut by the window's edge, or whose source lies outside it, would come out
 /// different from the same spot in the whole render. The boxes come from [`spot_reads`], that is from
 /// [`layout`] and the candidate rings, not from a copy of their numbers. Growth that would pass
 /// [`MAX_SPOT_SPAN`] pixels is not done (the window comes back as asked; see [`window_for_reads_checked`] to know).
+#[cfg(test)]
 pub fn window_for_reads(
     s: &lcc_develop::DevelopSettings,
     frame: &Frame,
@@ -210,6 +212,7 @@ pub fn window_for_reads(
 
 /// [`window_for_reads`] that also holds every box of `patches` (output pixels: [`crate::genpatch::patch_boxes`]) it
 /// touches, whole.
+#[cfg(test)]
 pub fn window_for_reads_with(
     s: &lcc_develop::DevelopSettings,
     frame: &Frame,
@@ -257,6 +260,7 @@ const AUTO_DAB_REACH: f64 = 2.5;
 /// [`window_for_reads`], or `None` when holding everything the window reads would take more than
 /// [`MAX_SPOT_SPAN`] pixels along an axis, or an Auto Mask stroke holds more than [`MAX_DABS_CONSIDERED`] dabs: a caller that can show something else (the loupe's
 /// whole-frame render) must, because the window alone would come out wrong.
+#[cfg(test)]
 pub fn window_for_reads_checked(
     s: &lcc_develop::DevelopSettings,
     frame: &Frame,
@@ -360,7 +364,7 @@ pub fn window_for_reads_checked_with(
 
 /// The padding around a spot's stroke box that [`apply`] works in, in spot radii. Content-aware
 /// fill reads the spot's surroundings (2 radii); clone, heal and remove read their tone ring (1.5 radii).
-/// [`layout`] adds it to the box, and [`spot_reads`] (so the window growth of [`window_for_reads_checked`]) takes the box from there.
+/// [`layout`] adds it to the box, and [`spot_reads`] (so the window growth of [`window_for_reads_checked_with`]) takes the box from there.
 fn box_pad(spot: &Spot) -> f32 {
     if synthesises(spot) { 2.0 } else { 1.5 }
 }
