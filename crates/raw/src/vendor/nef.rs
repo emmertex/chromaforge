@@ -1907,6 +1907,32 @@ pub(crate) mod tests {
         assert_eq!(r.data, RawData::U16(px));
     }
 
+    /// The NRW block selects 32-bit word packing only for a row whose 12-bit bytes are a whole number of words, and a strip's
+    /// padding reaches 13 bits a sample (an unknown layout) at two bytes a row: pinned as the code stands, so a change to
+    /// either rule shows up. 16 samples are 24 bytes a row (a multiple of 4); 10 are 15 (not); 13 bits of 16 is 26.
+    #[test]
+    fn nrw_word_packing_needs_whole_words_and_padding_stops_at_two_bytes_a_row() {
+        let decode = |w: usize, bytes: Vec<u8>, nrw: bool| {
+            crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![bytes], w as u32, 6, 6, nrw.then(|| nrw_note(0))))
+        };
+        // 10 samples a row = 15 bytes, not whole words: the NRW block changes nothing, it is the byte stream either way
+        let stream: Vec<u8> = (0..15 * 6).map(|i| (i * 37 % 251) as u8).collect();
+        let (with, without) = (decode(10, stream.clone(), true).unwrap(), decode(10, stream, false).unwrap());
+        assert_eq!(with.data, without.data, "15 bytes a row is not 32-bit words even with the NRW block");
+        // 16 samples a row = 24 bytes: whole words. Eleven padding bytes (25 bytes a row over six rows) still read as words;
+        // twelve make 26, which is 13 bits a sample: refused as an unknown layout, with the block or without
+        let px: Vec<u16> = (0..16 * 6).map(|i| (200 + i * 131 % 3800) as u16).collect();
+        let padded = |pad: usize| {
+            let mut b = words32(&px, 16, ByteOrder::Little);
+            b.extend(std::iter::repeat_n(0u8, pad));
+            b
+        };
+        assert_eq!(decode(16, padded(11), true).unwrap().data, RawData::U16(px.clone()));
+        assert!(matches!(decode(16, padded(12), true), Err(RawError::Unsupported(_))));
+        assert!(matches!(decode(16, padded(12), false), Err(RawError::Unsupported(_))));
+        assert!(decode(16, padded(11), false).is_ok(), "without the block the same 25-byte rows are a byte stream");
+    }
+
     #[test]
     fn nrw_block_selects_32_bit_word_packing_and_supplies_the_black_level() {
         let (w, h) = (16usize, 6usize);
@@ -2215,22 +2241,56 @@ pub(crate) mod tests {
         assert!(r.data == RawData::U16(as_stored), "the stored rows, converted");
     }
 
+    /// A maker note whose NRW block holds colour-temperature entry 0 = (kelvin, r, g1, g2, b) and, in its sixteenth entry,
+    /// `mirror` (the kelvin again unless said otherwise).
+    fn nrw_wb_note(kelvin: u32, r: u32, g1: u32, g2: u32, b: u32, mirror: Option<u32>) -> IfdBuilder {
+        let mut block = b"NRW 0101".to_vec();
+        block.resize(0x34, 0);
+        for v in [kelvin, r, g1, g2, b] {
+            block.extend_from_slice(&v.to_le_bytes());
+        }
+        block.resize(0x34 + 60, 0);
+        block.extend_from_slice(&mirror.unwrap_or(kelvin).to_le_bytes());
+        block.resize(0x80, 0);
+        let mut mn = IfdBuilder::new();
+        mn.set(NRW_DATA, Value::Undefined(block));
+        mn
+    }
+
+    /// The white-balance multipliers a file with maker note `mn` (and no `0x000c`) decodes to.
+    fn nrw_decoded_wb(mn: IfdBuilder) -> Option<[f32; 3]> {
+        crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![vec![0; 144]], 16, 6, 6, Some(mn))).unwrap().wb_multipliers
+    }
+
+    /// Every gate of `nrw_wb` at, below and above its edge: kelvin 2000..=12000, red and blue 64..=2560, the first green
+    /// exactly 512, the second within 8 of it either way. Each inclusive end is in and one past it is out.
+    #[test]
+    fn nrw_white_balance_gates_are_pinned_at_each_edge() {
+        let ok = |kelvin, r, g1, g2, b| nrw_decoded_wb(nrw_wb_note(kelvin, r, g1, g2, b, None)).is_some();
+        assert!(ok(5236, 430, 512, 510, 567), "the fixture is a white balance");
+        for (kelvin, accepted) in [(1999, false), (2000, true), (2001, true), (11999, true), (12000, true), (12001, false)] {
+            assert_eq!(ok(kelvin, 430, 512, 510, 567), accepted, "kelvin {kelvin}");
+        }
+        for (v, accepted) in [(63, false), (64, true), (65, true), (2559, true), (2560, true), (2561, false)] {
+            assert_eq!(ok(5236, v, 512, 510, 567), accepted, "red {v}");
+            assert_eq!(ok(5236, 430, 512, 510, v), accepted, "blue {v}");
+        }
+        for (g1, accepted) in [(511, false), (512, true), (513, false)] {
+            assert_eq!(ok(5236, 430, g1, 510, 567), accepted, "first green {g1}");
+        }
+        for (g2, accepted) in [(503, false), (504, true), (505, true), (519, true), (520, true), (521, false)] {
+            assert_eq!(ok(5236, 430, 512, g2, 567), accepted, "second green {g2}");
+        }
+        // the mirror slot must equal entry 0's kelvin exactly: one kelvin off is the P7100 layout
+        assert!(nrw_decoded_wb(nrw_wb_note(5236, 430, 512, 510, 567, Some(5236))).is_some());
+        assert_eq!(nrw_decoded_wb(nrw_wb_note(5236, 430, 512, 510, 567, Some(5237))), None);
+        assert_eq!(nrw_decoded_wb(nrw_wb_note(5236, 430, 512, 510, 567, Some(5235))), None);
+    }
+
     #[test]
     fn nrw_block_supplies_the_as_shot_white_balance_when_the_maker_note_has_none() {
-        let note = |kelvin: u32, r: u32, g1: u32, g2: u32, b: u32, mirror: Option<u32>| {
-            let mut block = b"NRW 0101".to_vec();
-            block.resize(0x34, 0);
-            for v in [kelvin, r, g1, g2, b] {
-                block.extend_from_slice(&v.to_le_bytes());
-            }
-            block.resize(0x34 + 60, 0);
-            block.extend_from_slice(&mirror.unwrap_or(kelvin).to_le_bytes());
-            block.resize(0x80, 0);
-            let mut mn = IfdBuilder::new();
-            mn.set(NRW_DATA, Value::Undefined(block));
-            mn
-        };
-        let wb = |mn| crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![vec![0; 144]], 16, 6, 6, Some(mn))).unwrap().wb_multipliers;
+        let note = nrw_wb_note;
+        let wb = nrw_decoded_wb;
         assert_eq!(wb(note(5236, 430, 512, 510, 567, None)), Some([430.0 / 256.0, 1.0, 567.0 / 256.0]));
         // an implausible entry is not a white balance
         assert_eq!(wb(note(0, 430, 512, 510, 567, None)), None);

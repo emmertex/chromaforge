@@ -19,19 +19,31 @@ pub mod sample;
 
 pub use coverage::Coverage;
 
+/// The largest finite half float, 65504: the brightest a half-float file or an EXR can say, and what the rules below bound
+/// a sample to. (`half::f16::MAX`, pinned equal to it in the tests of the crates that depend on `half`.)
+pub const HALF_MAX: f32 = 65504.0;
+
 /// A float sample the working space can hold: NaN and negative infinity are 0 (as the 8-bit path reads them), positive
-/// infinity is the largest finite half float, 65504 (as bright as an EXR can say). The one "finite, else bound" rule for float
-/// samples of a picture: `lcc_codecs` (re-exported there, with the table of what each stage does to NaN and infinity),
-/// the merges and the DNG writers all take it from here, so none keeps a copy that could disagree.
+/// infinity is the largest finite half float, [`HALF_MAX`] (as bright as an EXR can say). The one "finite, else bound" rule
+/// for float samples of a picture: `lcc_codecs` (re-exported there, with the table of what each stage does to NaN and
+/// infinity), the merges and the DNG writers all take it from here, so none keeps a copy that could disagree.
 pub fn finite_sample(v: f32) -> f32 {
     if v.is_finite() {
         v
     } else if v == f32::INFINITY {
-        65504.0
+        HALF_MAX
     } else {
         0.0
     }
 }
+
+/// A float sample as a half-float file stores it: [`finite_sample`], then held to [`HALF_MAX`] either side (a value past
+/// it would round to infinity, which no reader treats as a number). Negative values within the range stay (black-subtracted
+/// raw data); callers whose data has none hold it to 0 as well. NaN and -infinity are 0, not -[`HALF_MAX`]: the one rule.
+pub fn half_range_sample(v: f32) -> f32 {
+    finite_sample(v).clamp(-HALF_MAX, HALF_MAX)
+}
+
 /// Smoothstep: 0 at and below `e0`, 1 at and above `e1`, the cubic `3t² − 2t³` of the position between them. The one
 /// definition the pipeline's masks, weights and tone curves share; the kernels' `sstep` (`common.wgsl`) is its twin and
 /// `lcc-gpu`'s parity test holds the two together at every case below.
