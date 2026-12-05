@@ -1559,6 +1559,19 @@ pub fn shared_source_bytes() -> usize {
     }
 }
 
+/// Whole-frame colour noise models the GPU renders worked out so far (a diagnostic: the windows and
+/// tiles of one zoomed frame share one).
+pub fn colour_noise_models() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        render::noise_models()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Big sources uploaded to the shared copy so far (a diagnostic: one big photo is uploaded once, not once per window).
 pub fn source_uploads() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1582,6 +1595,56 @@ pub fn stage_bytes(stages: &StageCache) -> usize {
         let _ = stages;
         0
     }
+}
+
+/// Drop a view's device stages (its CPU stages stay): to keep the views within the card's share
+/// ([`stage_vram_budget`]), and after the card ran out of memory or its device was replaced
+/// ([`take_memory_pressure`]). The view renders them again when it next needs them.
+pub fn drop_stages(stages: &StageCache) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(g) = stages.peek_extension::<GpuStages>() {
+        g.clear();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = stages;
+}
+
+/// The views' device stages may hold together at most 1/n of the editing card's memory.
+const STAGE_VRAM_SHARE: u64 = 5;
+
+/// Device bytes the views' stage caches may hold together: a fifth of the editing card's memory
+/// (`None` while it is not known). Their budget used to follow the RAM budget alone (a quarter of
+/// it, 4.3 GB with 64 GB of RAM, and the open photo's views up to four times that): on a 12 GB card
+/// with the pool, the renders in flight and the window's own textures beside them, a 1:1 view of a
+/// 45 MP raw with masks took the card to 9.9 GB and renders ran out of memory (2026-11-28).
+pub fn stage_vram_budget() -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        slot::existing().and_then(|g| g.vram).map(|v| usize::try_from(v / STAGE_VRAM_SHARE).unwrap_or(usize::MAX))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// The editing card ran out of memory, or its device was replaced (see [`take_memory_pressure`]).
+static MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the card ran out of memory, or its device was replaced, since the last call: the views'
+/// device stages should go ([`drop_stages`]), as they hold memory the next render needs (or memory
+/// of a device no longer used).
+pub fn take_memory_pressure() -> bool {
+    MEMORY_PRESSURE.swap(false, Ordering::AcqRel)
+}
+
+/// Free what the renderer keeps between renders beyond the views' stages (the shared original, the
+/// Auto Mask strokes) and ask the views to drop theirs ([`take_memory_pressure`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn release_kept() {
+    render::release_shared_source();
+    strokes::clear();
+    MEMORY_PRESSURE.store(true, Ordering::Release);
 }
 
 /// Render `src` with `s` on the GPU, reusing the device-resident stages kept with `stages` (the
@@ -1855,6 +1918,8 @@ fn try_render_inner(
                         }
                         ctx::FailKind::OutOfMemory => {
                             gpu.trim(0);
+                            // (the views' stages and the shared original too: what the next try needs)
+                            release_kept();
                             budget.out_of_memory();
                             if !alone {
                                 fault = fault.filter(|f| *f != Fault::OutOfMemory);
