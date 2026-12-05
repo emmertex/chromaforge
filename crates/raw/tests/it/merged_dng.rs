@@ -54,7 +54,10 @@ fn provenance() -> Provenance {
 }
 
 fn written(merged: bool, preview: Option<DngPreview>) -> Vec<u8> {
-    let raw = linear_raw();
+    written_from(linear_raw(), merged, preview)
+}
+
+fn written_from(raw: RawImage, merged: bool, preview: Option<DngPreview>) -> Vec<u8> {
     let xmp = lcc_meta::write_xmp(&raw.metadata, None);
     let xmp = if merged { provenance().add_to_packet(&xmp) } else { xmp };
     write_dng(&raw, &DngWriteOptions { xmp: Some(xmp), preview, ..Default::default() }).unwrap()
@@ -181,4 +184,36 @@ fn mutated_provenance_packets_never_panic() {
         }
         let _ = lcc_raw::merge_provenance::is_valid(s.as_bytes());
     });
+}
+
+/// The merge relies on the neutral being filled in by its engine; a source with only `AsShotWhiteXY` is written with only
+/// that. Such a file is not relabelled as the camera's raw (which would have no white balance at all): it reads as the DNG
+/// it is, its colour tags and white point kept. With a neutral, the neutral decides, whatever else is stated.
+#[test]
+fn a_merged_dng_without_a_neutral_is_not_read_as_a_raw_without_white_balance() {
+    let xy = lcc_color::Xy::new(0.3127, 0.3290);
+    let with = |neutral: Option<[f64; 3]>, white_xy: Option<lcc_color::Xy>| {
+        let mut raw = linear_raw();
+        raw.color.as_shot_neutral = neutral;
+        raw.color.as_shot_white_xy = white_xy;
+        decode(&written_from(raw, true, None)).unwrap()
+    };
+    // xy only: a DNG, with the white point and the matrices it was written with
+    let only_xy = with(None, Some(xy));
+    assert_eq!(only_xy.format, RawFormat::Dng);
+    assert!(only_xy.wb_multipliers.is_none());
+    let read = only_xy.color.as_shot_white_xy.expect("the white point is kept");
+    assert!((read.x - xy.x).abs() < 1e-4 && (read.y - xy.y).abs() < 1e-4, "{read:?}");
+    assert!(lcc_raw::color::has_matrix(&only_xy.color), "the colour matrices are kept");
+    // still marked as this app's merge
+    assert_eq!(only_xy.metadata.software, Some(lcc_raw::merge_provenance::software()));
+    // a neutral: the camera's raw, whether or not an xy was stated beside it
+    for xy in [None, Some(xy)] {
+        let merged = with(Some([0.5, 1.0, 0.7]), xy);
+        assert_eq!(merged.format, RawFormat::Nef, "{xy:?}");
+        assert!(merged.wb_multipliers.is_some());
+    }
+    // neither: no white balance to be had in either reading, and the file is the DNG it is
+    let neither = with(None, None);
+    assert_eq!((neither.format, neither.wb_multipliers), (RawFormat::Dng, None));
 }

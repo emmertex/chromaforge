@@ -129,6 +129,35 @@ The Levels tool's midtone table (crates/develop/src/levels_table.rs) and its sta
 measurements of Capture One's Levels response, taken by rendering an original synthetic grey ramp; only the
 measured numbers ship, no Capture One files, assets or rendered photos.
 
+The Nikon D7100 image-area rows of MEASURED_BODIES (crates/raw/src/vendor/nef.rs: (18, 10, 6000, 4000) for the
+6036 x 4020 data and (6, 6, 4800, 3200) for the 4812 x 3212 crop-mode data, issue #1248) are black-box
+measurements of Adobe Lightroom Classic's exports. Method: renders of the full sensor data were fitted to
+Lightroom Classic's exported JPEGs of the same photos (feature matching, then a homography), which places
+Lightroom's frame, the camera JPEG's size, within 0.5 px mean. Sample set: 14-bit D7100 NEFs published in the
+zjqc/photographing-art repository, with Lightroom Classic exports of them (DSC_1316, DSC_2763 and DSC_1486 give the
+fit). Only the offsets ship: no Adobe or Lightroom files, assets, rendered images or the photographs themselves.
+
+The Nikon small raw (sRAW) colour constants (SMALL_RAW_R_GAIN, SMALL_RAW_B_GAIN and SMALL_RAW_WHITE in
+crates/raw/src/vendor/nef.rs) come with the sRAW decoder ported from storytold/lightcraft pull request #673
+(contributed by radialmonster to LightCraft, licensed under the MIT License or the Apache License 2.0). The gains
+are regression slopes of the cameras' own full-size JPEGs against the decoded sRAW chroma (mid-tone pixels; D810
+4.92 / 5.09 and D4S 3.52 / 3.73, the gains being the rounded means). Only the fitted numbers ship, no camera JPEG
+or sample photograph; which sample files were used is not recorded in the port.
+
+Nikon High Efficiency (HE and HE*) NEF decoding (crates/raw/src/vendor/nefhe.rs, docs/nikon-he.md) is an original
+adapter around the oxideav-jpegxs 0.0.8 crate (https://github.com/OxideAV/oxideav-jpegxs), licensed under the MIT
+License, a complete pure-Rust library used as a dependency (default features off): its entropy, 5/3 wavelet and
+Star-Tetrix primitives are called, none is copied; the row-parallel Star-Tetrix in nefhe.rs is our own, tested
+against the crate's. The final integer transfer rule (the fixed-point gain, its rounding, the pivot and the bias
+of the 14-bit output, `Transfer` in nefhe.rs) follows the behavioural rule RdWing published on 2026-09-11 in the
+discussion of LibRaw pull request 826 (https://github.com/LibRaw/LibRaw/pull/826); no code from LibRaw or from that
+pull request is included. The reference sample arrays the decoder was checked against were produced by running
+redlamp-libraw (https://github.com/pdcgomes/redlamp-libraw, commit b9fd8fc63c5e323595c32ae5cefe0098d0c3d178) as a
+separate black-box executable; none of its code was read, translated, linked or copied. Fenny's Z6 III HE* photograph
+and its DNG (https://discuss.pixls.us/t/beating-nikon-high-efficieny-nefs/59347, CC BY-SA 4.0) were local comparison
+inputs only, to check the decoded samples: neither is committed or shipped, and nothing derived from them but the
+agreement is included. The CC0 Z 50 II samples of raw.pixls.us are fetched on demand into the gitignored corpus.
+
 crates/inpaint (lightcraft-inpaint) ports the inpainting (PatchMatch completion) and Poisson membrane
 fill code of PhotoCraft (https://github.com/storytold/photocraft, crates/algo/src/inpaint.rs and
 poisson.rs), Copyright the PhotoCraft contributors, licensed under the MIT License or the Apache

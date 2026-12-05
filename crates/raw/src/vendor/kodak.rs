@@ -23,7 +23,7 @@
 //!   `0x84a`, `0x84c`, `0x84d`). Against the thumbnail's neutral pixels (370 pixels with R, G and B within 6 of
 //!   each other) the raw G/R is 0.94 and G/B 1.96; `0x848` (1913, 1834, 921) gives 0.96 and 1.99, the others
 //!   0.77..1.25 and 2.08..2.96, so its green over red and over blue are the gains.
-use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result, ljpeg};
+use crate::{BlackLevel, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result, ljpeg};
 use lcc_geom::Orientation;
 use lcc_tiff::image::chunk_bytes;
 use lcc_tiff::{Ifd, Tiff, tags as t};
@@ -65,11 +65,8 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     let raw = raw_ifd(&tiff, bytes).ok_or_else(|| RawError::Unsupported("Kodak raw image not found".into()))?;
     let info = raw.image()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let n = w.checked_mul(h).filter(|n| *n > 0 && *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
-    let cfa = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        _ => return Err(RawError::Unsupported("Kodak raw without a 2x2 CFAPattern".into())),
-    };
+    let n = crate::checked_nonzero_samples(&[w, h])?;
+    let cfa = super::cfa_2x2(raw).ok_or_else(|| RawError::Unsupported("Kodak raw without a 2x2 CFAPattern".into()))?;
     let curve: Vec<u16> = raw
         .u64s(RESPONSE_CURVE)
         .filter(|c| c.len() == CURVE_LEN && c.windows(2).all(|p| p[0] <= p[1]) && c.iter().all(|&v| v < CURVE_LEN as u64))

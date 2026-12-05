@@ -10,6 +10,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 uppgift kan inte stoppas och kan avbrytas om du avslutar nu: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": {accepted} accepterade, {pending} att granska, {rejected} refuserade",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} med en tid som zonen inte kan placera",
+  "A group named “{name}” is already there": "Det finns redan en grupp som heter ”{name}” där",
   "A profile “{name}” is already there.": "Det finns redan en profil ”{name}”.",
   "A saved location named “{name}” already exists": "Det finns redan en sparad plats som heter ”{name}”",
   "A test information message. It stays {secs} s.": "Ett informationsmeddelande för test. Det visas i {secs} s.",
