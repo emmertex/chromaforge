@@ -905,13 +905,144 @@ fn the_colour_noise_key_is_what_the_model_is_measured_from() {
         assert_ne!(key(&s, None), whole, "{name}");
     };
     differs("luminance NR", &|s| s.detail.nr_luminance = 30.0);
-    differs("luminance NR detail", &|s| s.detail.nr_detail = 80.0);
+    // (whether there is a model at all: the joint colour NR runs, or the colour NR is off or an older process's)
+    differs("colour NR off", &|s| s.detail.nr_color = 0.0);
+    differs("an older process", &|s| s.process = lcc_develop::Process::V7.version());
+    // (the detail slider matters once there is luminance NR to make detailed or not)
+    let mut lum = nr.clone();
+    lum.detail.nr_luminance = 30.0;
+    let mut lum_detail = lum.clone();
+    lum_detail.detail.nr_detail = 80.0;
+    assert_ne!(key(&lum_detail, None), key(&lum, None), "luminance NR detail");
+    assert_eq!(
+        key(&nr, None),
+        {
+            let mut s = nr.clone();
+            s.detail.nr_detail = 80.0;
+            key(&s, None)
+        },
+        "with no luminance NR the detail slider reads nothing the model is measured from"
+    );
     differs("white balance", &|s| {
         s.wb.mode = lcc_develop::WbMode::Custom;
         s.wb.temp = 3200.0;
     });
     differs("the frame (crop)", &|s| s.crop.geometry.rect = Rect { x0: 0.1, y0: 0.1, x1: 0.9, y1: 0.9 });
     differs("the frame (flip)", &|s| s.crop.flip_h = true);
+    // the camera's local tone map is applied to the tiles when the source has one and the option is on
+    let (lt_info, lt_on) = crate::tests_mask_reference::local_tone_scene();
+    let tone_key = |camera_local_tone: bool, window: Option<PixelWindow>| {
+        let mut s = nr.clone();
+        s.profile.camera_local_tone = camera_local_tone;
+        crate::plan(&src, &lt_info, &s, &RenderRequest { window, ..req }).noise_key
+    };
+    assert!(lt_on.profile.camera_local_tone, "the fixture arms the option");
+    assert_ne!(tone_key(true, None), tone_key(false, None), "the camera's local tone map, switched on or off");
+    // (a source without a tone map has no such switch: the option alone changes nothing the tiles see)
+    let without = |camera_local_tone: bool| {
+        let mut s = nr.clone();
+        s.profile.camera_local_tone = camera_local_tone;
+        key(&s, None)
+    };
+    assert_eq!(without(true), without(false), "no tone map to apply");
+}
+
+// Given a view that renders one source at two output sizes (a loupe zoomed past 100 %), the two sizes do not share a
+// colour noise model: the tiles are resampled to the output's size, and the detail scale is at its ceiling of 1 for both,
+// so the size itself is what tells them apart.
+#[test]
+fn one_source_at_two_output_sizes_does_not_share_a_noise_model() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let (w, h) = (768usize, 128usize);
+    let src = Arc::new(crate::tests::colour_noise_scene(w, h, w * 2 / 3));
+    let info = SourceInfo::default();
+    let s = v8_colour_nr();
+    let at = |k: usize| RenderRequest { window: Some(PixelWindow { x: 600 * k, y: 32 * k, w: 96, h: 64 }), ..RenderRequest::fit(w * k, h * k) };
+    let (one, two) = (crate::plan(&src, &info, &s, &at(1)), crate::plan(&src, &info, &s, &at(2)));
+    assert_eq!((one.detail_scale, two.detail_scale), (1.0, 1.0), "both sizes are at the original's or past it");
+    assert_ne!(one.noise_key, two.noise_key, "the output's size is part of what the tiles are");
+    let model = |p: &crate::Plan<'_>| format!("{:?}", crate::colour_noise(&src, &info, p).expect("a windowed render has a model"));
+    assert_ne!(model(&one), model(&two), "and the two sizes do measure different noise (else this test pins nothing)");
+    // through one cache, the second size is rendered as it is on its own
+    let cache = StageCache::default();
+    let _ = render_cached(&src, &info, &s, &at(1), &cache);
+    let shared = render_cached(&src, &info, &s, &at(2), &cache).image;
+    let fresh = render(&src, &info, &s, &at(2)).image;
+    assert!(shared.data == fresh.data, "a window of the bigger size, after the smaller one, through the shared cache is the fresh render");
+}
+
+// Given a Source plug-in filter switched on in a view whose windows already measured the noise, the cached model (measured
+// on the unfiltered tiles, which the tiles cannot take filters into) is not reused: with the filters the noise is measured
+// on the rendered pixels (`colour_noise` is `None`).
+#[test]
+fn a_source_filter_switched_on_does_not_reuse_the_noise_model_measured_without_it() {
+    use crate::{StageCache, render_cached};
+    use lcc_develop::FilterStage;
+    use std::sync::Arc;
+    let (w, h) = (768usize, 128usize);
+    let src = Arc::new(crate::tests::colour_noise_scene(w, h, w * 2 / 3));
+    let info = crate::tests_plugin_filters::info();
+    let plain = v8_colour_nr();
+    let mut filtered = crate::tests_plugin_filters::with(&[FilterStage::Source], "t.invert");
+    (filtered.process, filtered.detail) = (plain.process, plain.detail);
+    let req = RenderRequest { window: Some(PixelWindow { x: 600, y: 32, w: 96, h: 64 }), ..RenderRequest::fit(w, h) };
+    let (a, b) = (crate::plan(&src, &info, &plain, &req), crate::plan(&src, &info, &filtered, &req));
+    assert!(crate::colour_noise(&src, &info, &a).is_some(), "without the filter the frame has a model");
+    assert!(crate::colour_noise(&src, &info, &b).is_none(), "with it the tiles cannot be measured");
+    assert_ne!(a.noise_key, b.noise_key, "the filter is part of what the model is measured from");
+    let cache = StageCache::default();
+    let _ = render_cached(&src, &info, &plain, &req, &cache);
+    let shared = render_cached(&src, &info, &filtered, &req, &cache).image;
+    let fresh = render(&src, &info, &filtered, &req).image;
+    assert!(shared.data == fresh.data, "the filtered render through the shared cache is the fresh render");
+}
+
+// Every control, against the model itself: whatever setting changes the whole frame's noise model changes its key. The key
+// is a list of what `colour_noise` reads, kept beside it; this is what stops a stage added to the function and not to the
+// list (a stale model reused, as for the Source filters and the output size before).
+#[test]
+fn every_control_that_changes_the_colour_noise_model_changes_its_key() {
+    use lcc_develop::{FilterStage, controls::CONTROLS};
+    let (w, h) = (768usize, 128usize);
+    let src = crate::tests::colour_noise_scene(w, h, w * 2 / 3);
+    let req = RenderRequest { window: Some(PixelWindow { x: 600, y: 32, w: 96, h: 64 }), ..RenderRequest::fit(w, h) };
+    let (lt_info, lt_on) = crate::tests_mask_reference::local_tone_scene();
+    let mut with_lt = v8_colour_nr();
+    with_lt.profile.camera_local_tone = lt_on.profile.camera_local_tone;
+    let mut filtered = crate::tests_plugin_filters::with(&[FilterStage::Source], "t.invert");
+    (filtered.process, filtered.detail) = (with_lt.process, with_lt.detail);
+    let contexts = [
+        ("process 8 with colour NR", SourceInfo::default(), v8_colour_nr()),
+        ("with the camera's local tone map", lt_info, with_lt),
+        ("with a Source filter", crate::tests_plugin_filters::info(), filtered),
+    ];
+    let observe = |info: &SourceInfo, s: &DevelopSettings| {
+        let p = crate::plan(&src, info, s, &req);
+        (p.noise_key, crate::colour_noise(&src, info, &p).map(|n| format!("{n:?}")))
+    };
+    let mut stale = Vec::new();
+    for (name, info, base) in &contexts {
+        let before = observe(info, base);
+        let mut moved = 0;
+        for spec in CONTROLS {
+            let cur = controls::get(base, spec.id).unwrap_or(spec.default);
+            let to = if (spec.max - cur).abs() >= (spec.min - cur).abs() { spec.max } else { spec.min };
+            let mut s = base.clone();
+            if !controls::set(&mut s, spec.id, to) || s == *base {
+                continue;
+            }
+            let after = observe(info, &s);
+            if after.1 != before.1 {
+                moved += 1;
+                if after.0 == before.0 {
+                    stale.push(format!("{} in `{name}`", spec.id));
+                }
+            }
+        }
+        assert!(moved > 0 || *name == "with a Source filter", "`{name}`: no control moved the model, so the sweep checks nothing");
+    }
+    assert!(stale.is_empty(), "these controls change the noise model and not its key: {stale:?}");
 }
 
 // Given a frame of many noise tiles, a window of it and the whole frame measure the same noise model, a spot or no spot

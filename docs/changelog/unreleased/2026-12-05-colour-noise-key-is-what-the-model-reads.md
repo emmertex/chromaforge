@@ -1,0 +1,3 @@
+## Fixes
+
+- **The colour noise model's key is what `colour_noise` reads:** the key (`noise_key`) hand-listed the white balance, the local tone map, the luminance NR and the detail scale, left out whether Source plug-in filters run (which make `colour_noise` return `None`) and relied on the frame's Debug text for the output size, so a model measured without the filters, or at another output size past 100 %, was reused. `colour_noise_key` now sits beside `colour_noise`, asks its two questions (the joint colour NR runs here, Source filters are empty), and hashes the output size and the luminance NR's computed parameters; a sweep of every control against the model itself fails when a setting changes the model and not the key.

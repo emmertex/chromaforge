@@ -946,19 +946,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks the colour filter (Update to Current Process, undo)
         joint_nr,
     ));
-    // What `colour_noise` measures, and nothing else: the whole output frame's tiles (the frame, not the window, so every window
-    // of it shares the model), as the camera's local tone map, the white balance and the luminance NR leave them. The
-    // retouching (spots, red eye, film dust, generated patches, defringe, the faces to avoid) is left out of the tiles, so
-    // moving a spot does not make the model be measured again.
-    let noise_key = hash_of((
-        format!("{whole_frame:?}"),
-        (full_w, full_h),
-        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
-        format!("{:?}", s.wb),
-        local_tone::enabled(info, s),
-        [d.nr_luminance, d.nr_detail].map(f64::to_bits),
-        detail_scale.to_bits(),
-    ));
+    let noise_key = colour_noise_key(info, s, &whole_frame, (full_w, full_h), detail_scale, &source_filters);
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
     let lens_depth = lens_blur::resolve(aux(), info, s);
     let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
@@ -1070,6 +1058,37 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
         eprintln!("    nr colour noise model ({} tiles): {:.0} ms", tiles.len(), t.elapsed().as_secs_f64() * 1e3);
     }
     Some(noise)
+}
+
+/// The key of [`colour_noise`]'s model: what it is measured from, and nothing else, in the order [`colour_noise`] reads
+/// it. It asks the same questions the function asks before it measures (whether the joint colour NR runs here at all
+/// ([`local::joint_colour_nr_runs`]), and whether Source plug-in filters run, which the tiles cannot take), then hashes
+/// the whole output frame's tiles (the frame and its size, not the window, so every window of it shares the model), as the
+/// camera's local tone map, the white balance and the luminance NR leave them. The retouching (spots, red eye, film dust,
+/// generated patches, defringe, the faces to avoid) is left out of the tiles, so moving a spot does not make the model be
+/// measured again. `tests_window` sweeps every control against [`colour_noise`] itself: a setting that changes the model
+/// without changing this key fails there.
+fn colour_noise_key(
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    whole_frame: &geometry::Frame,
+    (full_w, full_h): (usize, usize),
+    detail_scale: f32,
+    source_filters: &plugin_filters::Stack,
+) -> u64 {
+    let (wb_t, wb_tint) = local::effective_wb(info, s);
+    let lum = local::nr_params(s, detail_scale).0.map(|n| [n.sigma, n.eps, n.k].map(f32::to_bits));
+    hash_of((
+        local::joint_colour_nr_runs(s, detail_scale),
+        source_filters.is_empty(),
+        format!("{whole_frame:?}"),
+        (full_w, full_h),
+        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        format!("{:?}", s.wb),
+        local_tone::enabled(info, s),
+        lum,
+        detail_scale.to_bits(),
+    ))
 }
 
 /// `win` grown by `reach` pixels on every side, inside the `full_w × full_h` output.

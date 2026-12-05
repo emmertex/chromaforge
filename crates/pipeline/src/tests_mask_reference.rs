@@ -12,7 +12,7 @@ use lcc_raster::Rgb32f;
 use crate::{MaskView, Overlay, RenderRequest, SourceInfo, render};
 
 /// A raw whose camera local tone map is a constant gain of 4 (+2 EV) everywhere, with the option on.
-fn local_tone_scene() -> (SourceInfo, DevelopSettings) {
+pub(crate) fn local_tone_scene() -> (SourceInfo, DevelopSettings) {
     use lcc_raw::gaintable::{GainTableMap, SourcePlacement};
     let map = GainTableMap {
         points_v: 1,
