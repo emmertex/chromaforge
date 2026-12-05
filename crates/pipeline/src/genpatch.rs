@@ -20,7 +20,7 @@ use lcc_genfill::patch::{SourcePos, composite};
 use lcc_geom::Point;
 use lcc_raster::Rgb32f;
 
-use crate::geometry::Frame;
+use crate::geometry::{Frame, MappedRect};
 
 /// Where a render finds the patch files of a photo (the engine reads them from the library).
 pub trait PatchSource: Send + Sync {
@@ -80,39 +80,34 @@ fn mapper(frame: &Frame, w: usize, h: usize, past_edge: bool) -> impl Fn(usize, 
     }
 }
 
+/// A rectangle of the EXIF-oriented source (normalized `[x0, y0, x1, y1]`) as it shows in a `w × h` render of `frame`: the
+/// rectangle goes through the user orientation (which keeps it a rectangle) and then through [`Frame::photo_rect_in_output`],
+/// the one definition of the box a photo rectangle covers (its sides are walked: a lens or a perspective correction bends
+/// them). `None` when the rectangle is not a number or no point of its outline can be placed.
+fn source_rect_in_output(frame: &Frame, r: [f64; 4], w: usize, h: usize) -> Option<MappedRect> {
+    let (a, b) = (frame.source_to_photo(Point::new(r[0], r[1])), frame.source_to_photo(Point::new(r[2], r[3])));
+    if ![a.x, a.y, b.x, b.y].iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    frame.photo_rect_in_output([a.x.min(b.x), a.y.min(b.y), a.x.max(b.x), a.y.max(b.y)], w, h)
+}
+
 /// The boxes of the `w × h` output of `frame` (output pixels) that the generated patches `s` shows occupy, with the
 /// fill of a crop's area past the photo: what a render must hold whole when it holds any of a patch, because the grain a
 /// patch is given is fitted from the photo's own pixels over the patch's whole rectangle ([`apply`]: the pixels of the
 /// rectangle the patch leaves unchanged, and their neighbours). A window that held only some of them fitted other noise (none,
 /// when it lay inside the filled area), where the whole render and the export fit the same. The rectangle's edges are
-/// walked (a lens bends them); a point the warp cannot place makes the whole output the box.
+/// walked (a lens bends them: [`source_rect_in_output`]); a point the warp cannot place makes the whole output the box.
 pub fn patch_boxes(s: &lcc_develop::DevelopSettings, store: Option<&GenStore>, frame: &Frame, w: usize, h: usize) -> Vec<lcc_geom::Rect> {
-    const STEPS: usize = 16;
     let mut layers: Vec<Arc<PatchLayer>> = shown(&s.spots, store).into_iter().flatten().collect();
     layers.extend(edge_fill(s, store));
-    if layers.is_empty() {
-        return Vec::new();
-    }
-    let to_out = frame.source_to_out(w, h);
     let all = lcc_geom::Rect::new(0.0, 0.0, w as f64, h as f64);
     layers
         .iter()
-        .map(|layer| {
-            let [x0, y0, x1, y1] = layer.info.rect;
-            let mut pts = Vec::with_capacity(4 * (STEPS + 1));
-            for i in 0..=STEPS {
-                let t = i as f64 / STEPS as f64;
-                let (x, y) = (x0 + (x1 - x0) * t, y0 + (y1 - y0) * t);
-                pts.extend([Point::new(x, y0), Point::new(x, y1), Point::new(x0, y), Point::new(x1, y)]);
-            }
-            let placed: Vec<Point> = pts.iter().filter_map(|p| to_out(*p)).collect();
-            if placed.len() < pts.len() {
-                return all;
-            }
-            let (lx, hx) = placed.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
-            let (ly, hy) = placed.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+        .map(|layer| match source_rect_in_output(frame, layer.info.rect, w, h) {
             // (a pixel and the 3 x 3 neighbourhood the fit reads, and a pixel of slack for the rounding of the edges)
-            lcc_geom::Rect::new(lx, ly, hx, hy).inflate(2.0, 2.0)
+            Some(MappedRect { bounds: [x0, y0, x1, y1], complete: true }) => lcc_geom::Rect::new(x0, y0, x1, y1).inflate(2.0, 2.0),
+            _ => all,
         })
         .collect()
 }
@@ -187,19 +182,17 @@ pub fn seed_of(id: &str, variant: u32) -> u64 {
 }
 
 /// Boxes normalized to the EXIF-oriented source (faces) as boxes in output pixels of a `w × h`
-/// render of `frame`, a little larger: each corner goes where the frame puts that place of the source, through the user
-/// orientation, the lens and perspective warp (a strong Upright or Transform moves a face further than the margin, so
-/// the warp is not left out), the crop and the flips ([`Frame::source_to_out`]). A box with a corner the warp cannot place is left out.
+/// render of `frame`, a little larger: each box, grown by a tenth of its size on every side, goes where the frame puts that
+/// place of the source ([`source_rect_in_output`]), through the user orientation, the lens and perspective warp (a strong
+/// Upright or Transform moves a face further than the margin, so the warp is not left out), the crop and the flips. A
+/// face the warp cannot place completely keeps the box of the part it can place (the fill still keeps off what shows of
+/// it); a face none of which it can place shows nowhere in the render and has no box.
 pub fn avoid_boxes(boxes: &[[f64; 4]], frame: &Frame, w: usize, h: usize) -> Vec<[f32; 4]> {
-    let to_out = frame.source_to_out(w, h);
     boxes
         .iter()
         .filter_map(|b| {
             let (mx, my) = ((b[2] - b[0]) * 0.1, (b[3] - b[1]) * 0.1);
-            let corners = [(b[0] - mx, b[1] - my), (b[2] + mx, b[1] - my), (b[0] - mx, b[3] + my), (b[2] + mx, b[3] + my)];
-            let pts: Vec<Point> = corners.iter().map(|(x, y)| to_out(Point::new(*x, *y))).collect::<Option<_>>()?;
-            let (x0, x1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.x), b.max(p.x)));
-            let (y0, y1) = pts.iter().fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.y), b.max(p.y)));
+            let [x0, y0, x1, y1] = source_rect_in_output(frame, [b[0] - mx, b[1] - my, b[2] + mx, b[3] + my], w, h)?.bounds;
             [x0, y0, x1, y1].iter().all(|v| v.is_finite()).then_some([x0 as f32, y0 as f32, x1 as f32, y1 as f32])
         })
         .collect()
@@ -574,5 +567,83 @@ mod tests {
         let p = img.get(21, 21);
         assert!(p[0] > 0.5 && p[1] < 0.3, "the patch is drawn: {p:?}");
         assert_eq!(img.get(40, 40), [0.18; 3], "and nothing far from it");
+    }
+
+    /// A render whose lens correction cannot be inverted at the photo's corners (the corners of a strongly corrected
+    /// photo are pushed out of the output: no output pixel shows them), the output it is `w × h`, and its source mapping.
+    fn corners_the_lens_cannot_place() -> (Frame, usize, usize) {
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        let frame = Frame::new(400, 300, &s, true);
+        let to_out = frame.source_to_out(400, 300);
+        // the precondition of the tests below: the corner is not placed, the middle is
+        assert!(to_out(Point::new(0.0, 0.0)).is_none() && to_out(Point::new(0.5, 0.5)).is_some());
+        (frame, 400, 300)
+    }
+
+    /// A patch whose rectangle the warp cannot place completely is read whole: its box is the whole output (a box of only
+    /// the part that can be placed would hide the rest of the rectangle the grain is fitted over), where the same patch
+    /// away from the corners gets a box that is just its rectangle.
+    #[test]
+    fn a_patch_the_warp_cannot_place_completely_has_the_whole_output_as_its_box() {
+        let (frame, w, h) = corners_the_lens_cannot_place();
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        let all = lcc_geom::Rect::new(0.0, 0.0, w as f64, h as f64);
+        // a patch in the top-left corner: its rectangle (5..85, 0..80 px) has an edge point the lens cannot place
+        let (_, store, spot) = scene_at(45.0, 40.0);
+        s.spots = vec![spot];
+        let to_out = frame.source_to_out(w, h);
+        assert!(to_out(Point::new(0.05, 0.0)).is_none(), "the corner patch's top edge is not placed");
+        let boxes = patch_boxes(&s, Some(&store), &frame, w, h);
+        assert_eq!(boxes, vec![all]);
+        // the same patch in the middle of the photo is placed whole: a box smaller than the output, holding its edge
+        let (_, store, spot) = scene_at(200.0, 150.0);
+        s.spots = vec![spot];
+        let boxes = patch_boxes(&s, Some(&store), &frame, w, h);
+        assert_eq!(boxes.len(), 1);
+        let b = boxes[0];
+        assert!(b.x1 - b.x0 < 0.5 * w as f64 && b.y1 - b.y0 < 0.5 * h as f64, "{b:?}");
+        let edge = to_out(Point::new(0.4, 0.5)).expect("placed");
+        assert!(edge.x >= b.x0 && edge.x <= b.x1, "{edge:?} in {b:?}");
+    }
+
+    /// A face the warp can only partly place keeps the box of the part it can (the fill keeps off what shows of it:
+    /// the face used to lose its protection altogether when one corner of its box was not placed); a face no part of which
+    /// is placed shows nowhere, so has no box.
+    #[test]
+    fn an_avoided_face_the_warp_places_in_part_keeps_the_box_of_that_part() {
+        let (frame, w, h) = corners_the_lens_cannot_place();
+        let to_out = frame.source_to_out(w, h);
+        // a face in the corner, reaching in: its far corner is placed, its near one (the photo's corner) is not
+        let face = [0.0, 0.0, 0.3, 0.3];
+        assert!(to_out(Point::new(0.0, 0.0)).is_none() && to_out(Point::new(0.33, 0.33)).is_some());
+        let out = avoid_boxes(&[face], &frame, w, h);
+        assert_eq!(out.len(), 1, "a face partly placed keeps a box: {out:?}");
+        let o = out[0];
+        assert!(o.iter().all(|v| v.is_finite()) && o[0] < o[2] && o[1] < o[3], "{o:?}");
+        // the box holds the far corner of the face (grown by a tenth) where the warp puts it
+        let far = to_out(Point::new(0.33, 0.33)).expect("placed");
+        assert!(f64::from(o[0]) <= far.x && far.x <= f64::from(o[2]) && f64::from(o[1]) <= far.y && far.y <= f64::from(o[3]), "{far:?} in {o:?}");
+        // a face wholly in the part the warp cannot place has no box (the unplaceable part is ragged, so find a face in it: a
+        // tiny box (0.0004 of the photo) none of whose outline, grown by a tenth and walked in 24 steps a side, the warp can place)
+        let outline_placed = |b: &[f64; 4]| {
+            let (mx, my) = ((b[2] - b[0]) * 0.1, (b[3] - b[1]) * 0.1);
+            let g = [b[0] - mx, b[1] - my, b[2] + mx, b[3] + my];
+            (0..=24).any(|i| {
+                let t = f64::from(i) / 24.0;
+                let (x, y) = (g[0] + (g[2] - g[0]) * t, g[1] + (g[3] - g[1]) * t);
+                [Point::new(x, g[1]), Point::new(x, g[3]), Point::new(g[0], y), Point::new(g[2], y)].iter().any(|p| to_out(*p).is_some())
+            })
+        };
+        let nowhere = (0..30)
+            .flat_map(|j| (0..30).map(move |i| (f64::from(i) * 0.01, f64::from(j) * 0.01)))
+            .map(|(x, y)| [x - 0.0002, y - 0.0002, x + 0.0002, y + 0.0002])
+            .find(|b| !outline_placed(b))
+            .expect("the corner has a tiny box the warp cannot place at all");
+        let out = avoid_boxes(&[nowhere, [0.45, 0.45, 0.55, 0.55]], &frame, w, h);
+        assert_eq!(out.len(), 1, "{out:?}");
+        let c = ((f64::from(out[0][0]) + f64::from(out[0][2])) / 2.0, (f64::from(out[0][1]) + f64::from(out[0][3])) / 2.0);
+        assert!((c.0 - 200.0).abs() < 5.0 && (c.1 - 150.0).abs() < 5.0, "the middle face's box: {out:?}");
     }
 }
