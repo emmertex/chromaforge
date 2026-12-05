@@ -825,38 +825,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
                 fixed_air = Some(local::frame_airlight(aux(), info, s, &frame, pw, ph));
             }
-            // (spots grow the rendered window, and so do the effects below; every depth is cut back to the request by
-            // `keep`: 8-bit only was the rule before the deep path cut its window back, and left a zoomed HDR or 16-bit
-            // window with its spots, Smooth Skin, Tone Equalizer and Lens Blur cut off at its edge)
-            // (and the generated patches it touches, whole: the grain a patch is given is fitted from its whole rectangle)
-            let patches = genpatch::patch_boxes(s, info.generated.as_ref(), &frame, full_w, full_h);
-            // The stages that read the image AFTER the spots (the joint colour NR of process V8, which reads a chain of
-            // neighbours across its scales; Smooth Skin, which reads the skin around what it changes; the retouch of
-            // people's parts, which is per pixel (`retouch::reach` is 0); the Tone Equalizer, whose mask is smoothed; Lens
-            // Blur, which gathers from up to its largest radius away; and Glow, whose halos reach into the window from
-            // outside it) read the spot-applied pixels across their whole reach: the window those stages read is
-            // grown first, then the spots are looked for in THAT, so a spot that touches only the reach ring is held
-            // whole with its source (grown the other way round, such a spot was cut at the grown window's edge and read its
-            // source edge-clamped there, so the ring the stages read differed from the whole render's).
-            let after_spots = |w: PixelWindow| {
-                let w = grow_window(w, skin::reach(s, px_per_long), full_w, full_h);
-                let w = grow_window(w, retouch::reach(s, px_per_long), full_w, full_h);
-                let w = grow_window(w, tone_eq::reach(s, px_per_long), full_w, full_h);
-                let w = grow_window(w, lens_blur::reach(s, px_per_long, mask_cap), full_w, full_h);
-                let w = grow_window(w, joint_nr_reach(s, detail_scale), full_w, full_h);
-                let w = grow_window(w, glow::reach(s, px_per_long), full_w, full_h);
-                // and a diagnostic overlay that blurs the finished image (Visualize Spots)
-                grow_window(w, visualize::reach(req.overlay, px_per_long), full_w, full_h)
-            };
-            let spots_window = |w: PixelWindow| spots::window_for_reads_checked_with(s, &frame, full_w, full_h, px_per_long, w, &patches);
-            // (a stroke or span too wide for the spot growth gives no answer in the grown window: the order a window
-            // that is held by its spots first was grown in before, so what worked still does)
-            let work = spots_window(after_spots(win)).unwrap_or_else(|| after_spots(spots_window(win).unwrap_or(win)));
-            // and film dust, which fills a mark from the pixels around it, ring after ring (it runs BEFORE the spots, on
-            // the resample they read, so it grows what the spots grew), and Defringe, which reads the edge contrast
-            // around a pixel (a min / max filter), also before them
-            let work = grow_window(work, film_dust::reach(s, info), full_w, full_h);
-            let work = grow_window(work, optics::defringe_reach(s, px_per_long / optics::DEFRINGE_REF_LONG), full_w, full_h);
+            // (the window the stages read, grown as `render_window` says: a render it cannot hold is the whole frame, cut back to
+            // the request, whose own allocation says so when the machine cannot hold it)
+            let reads = WindowReads { s, info, frame: &frame, full: (full_w, full_h), px_per_long, detail_scale, overlay: req.overlay };
+            let work = render_window(&reads, win).unwrap_or(PixelWindow { x: 0, y: 0, w: full_w, h: full_h });
             if work != win {
                 keep = Some(PixelWindow { x: win.x - work.x, y: win.y - work.y, ..win });
             }
@@ -1090,6 +1062,75 @@ fn colour_noise_key(
         lum,
         detail_scale.to_bits(),
     ))
+}
+
+/// What a render of a window of the output reads, for [`render_window`]: the edit, the source's facts, the frame of the
+/// whole output (`full` is its size) and the scales the stages' radii are taken at.
+#[derive(Clone, Copy)]
+pub struct WindowReads<'a> {
+    pub s: &'a DevelopSettings,
+    pub info: &'a SourceInfo,
+    pub frame: &'a geometry::Frame,
+    /// The whole output frame's size in pixels.
+    pub full: (usize, usize),
+    /// Output pixels per unit of the long edge ([`Plan::px_per_long`]).
+    pub px_per_long: f64,
+    /// Output pixels per pixel of the original, at most 1 ([`Plan::detail_scale`]).
+    pub detail_scale: f32,
+    pub overlay: Overlay,
+}
+
+/// Where a stage that reads a ring of pixels around each one sits against the stages that change pixels ([`RINGS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingSide {
+    /// Reads the image after the spots (the noise reduction, Smooth Skin, Lens Blur, Glow, an overlay): the ring is grown
+    /// first, then the spots and patches that touch the grown window are held whole.
+    AfterSpots,
+    /// Reads the image the spots read, after the generated patches are in it (Defringe): grown after the spots are held,
+    /// and the patches that touch the ring are held whole.
+    BeforeSpots,
+    /// Reads the resample before anything is drawn on it (film dust): grown last.
+    BeforePatches,
+}
+
+/// One stage of [`RINGS`]: its name, its side and how far (px) it reads around a pixel for `WindowReads`.
+pub struct Ring {
+    pub stage: &'static str,
+    pub side: RingSide,
+    pub reach: fn(&WindowReads<'_>) -> f64,
+}
+
+/// Every stage that reads a ring of pixels around each one, as a window must hold it: the one table [`render_window`]
+/// folds, so a stage is added by a row here, and `tests_window` arms every row. (The side is the stage's place in the
+/// render: [`lin_cpu`]'s order and then the stages after it.)
+pub const RINGS: &[Ring] = &[
+    Ring { stage: "smooth skin", side: RingSide::AfterSpots, reach: |c| skin::reach(c.s, c.px_per_long) },
+    Ring { stage: "retouch", side: RingSide::AfterSpots, reach: |c| retouch::reach(c.s, c.px_per_long) },
+    Ring { stage: "tone equalizer", side: RingSide::AfterSpots, reach: |c| tone_eq::reach(c.s, c.px_per_long) },
+    Ring { stage: "lens blur", side: RingSide::AfterSpots, reach: |c| lens_blur::reach(c.s, c.px_per_long, masks::max_masks(c.full.0, c.full.1)) },
+    Ring { stage: "colour noise reduction", side: RingSide::AfterSpots, reach: |c| joint_nr_reach(c.s, c.detail_scale) },
+    Ring { stage: "glow", side: RingSide::AfterSpots, reach: |c| glow::reach(c.s, c.px_per_long) },
+    Ring { stage: "spots overlay", side: RingSide::AfterSpots, reach: |c| visualize::reach(c.overlay, c.px_per_long) },
+    Ring { stage: "defringe", side: RingSide::BeforeSpots, reach: |c| optics::defringe_reach(c.s, c.px_per_long / optics::DEFRINGE_REF_LONG) },
+    Ring { stage: "film dust", side: RingSide::BeforePatches, reach: |c| film_dust::reach(c.s, c.info) },
+];
+
+/// The window a render of `win` (a window of the output) works on, so that every pixel of `win` comes out as in the whole
+/// render: `win` grown backwards through the stages in the order they run: the rings of the stages after the spots
+/// ([`RingSide::AfterSpots`]), then every spot, Auto Mask stroke and generated patch that touches it held whole with what
+/// it reads ([`spots::window_for_reads_checked_with`]), then the ring Defringe reads and the patches in it, then the
+/// ring film dust reads. The one composition: [`plan`] renders what it says and the engine's region gate asks it too.
+/// `None` when something a window reads (a spot's source, an Auto Mask stroke, a patch) cannot be held in
+/// [`spots::window_for_reads_checked_with`]'s span: [`plan`] then renders the whole frame (cut back to the request) and the
+/// engine keeps the loupe's whole-frame render instead of a window.
+pub fn render_window(c: &WindowReads<'_>, win: PixelWindow) -> Option<PixelWindow> {
+    let (full_w, full_h) = c.full;
+    let ring = |side: RingSide, w: PixelWindow| RINGS.iter().filter(|r| r.side == side).fold(w, |w, r| grow_window(w, (r.reach)(c), full_w, full_h));
+    let patches = genpatch::patch_boxes(c.s, c.info.generated.as_ref(), c.frame, full_w, full_h);
+    let hold = |w: PixelWindow| spots::window_for_reads_checked_with(c.s, c.frame, full_w, full_h, c.px_per_long, w, &patches);
+    let w = hold(ring(RingSide::AfterSpots, win))?;
+    let w = hold(ring(RingSide::BeforeSpots, w))?;
+    Some(ring(RingSide::BeforePatches, w))
 }
 
 /// `win` grown by `reach` pixels on every side, inside the `full_w × full_h` output.

@@ -1498,3 +1498,124 @@ fn a_preview_the_colour_nr_fades_out_of_measures_no_noise_and_reserves_no_reach(
         assert_eq!(runs() - before, usize::from(runs_the_filter), "noise measurements, native long edge {native_long:?}");
     }
 }
+
+// ---- The window a render works on is one composition (RINGS, render_window) ----------------------------
+
+/// A window in the middle of a 4000 x 3000 frame, with 1800 px to every side of it for a stage's ring to grow into.
+const RING_WIN: PixelWindow = PixelWindow { x: 1800, y: 1300, w: 400, h: 400 };
+
+/// The window `render_window` gives `RING_WIN` for `s` of `info` at 4000 x 3000.
+fn ring_window(info: &SourceInfo, s: &DevelopSettings, overlay: crate::Overlay, win: PixelWindow) -> Option<PixelWindow> {
+    let frame = crate::geometry::Frame::new(4000, 3000, s, true);
+    let ppl = frame.px_per_long(4000);
+    let reads = crate::WindowReads { s, info, frame: &frame, full: (4000, 3000), px_per_long: ppl, detail_scale: 1.0, overlay };
+    crate::render_window(&reads, win)
+}
+
+/// Every row of `RINGS` is folded: in some edit that arms its stage, the window grows by at least that stage's reach on every
+/// side, and a stage that reads no ring (the retouch of people's parts is per pixel) is the one row that never grows.
+/// Adding a row to the table without an edit here that arms it fails this test, and so does a table that is not folded.
+#[test]
+fn every_ring_of_the_table_grows_the_window_by_its_reach() {
+    use crate::{Overlay, RINGS, WindowReads};
+    let mut edits: Vec<(&str, SourceInfo, DevelopSettings, Overlay)> = Vec::new();
+    for c in crate::tests_dead_controls::contexts() {
+        edits.push((c.name, c.info, c.s, Overlay::None));
+    }
+    // (the controls that need another one moved first: the colourist wheels, the Tone Equalizer's bands, Glow, Defringe)
+    let mut armed = v8_colour_nr();
+    for (id, v) in [("toneEq.ev2", 0.8), ("toneEq.ev4", -0.8), ("glow.amount", 60.0), ("optics.defringePurple", 4.0)] {
+        assert!(controls::set(&mut armed, id, v), "{id}");
+    }
+    armed.optics.defringe_purple_amount = 8.0;
+    edits.push(("colour NR, tone equalizer, glow, defringe", SourceInfo::default(), armed, Overlay::None));
+    edits.push(("the spots overlay", SourceInfo::default(), DevelopSettings::default(), Overlay::Spots(70)));
+    let mut grew = vec![false; RINGS.len()];
+    for (name, info, s, overlay) in &edits {
+        let frame = crate::geometry::Frame::new(4000, 3000, s, true);
+        let reads =
+            WindowReads { s, info, frame: &frame, full: (4000, 3000), px_per_long: frame.px_per_long(4000), detail_scale: 1.0, overlay: *overlay };
+        for (i, ring) in RINGS.iter().enumerate() {
+            let reach = (ring.reach)(&reads);
+            if reach < 1.0 {
+                continue;
+            }
+            // (the stage alone in the edit's settings may be one of several: the window grows by at least this one's reach)
+            let w = crate::render_window(&reads, RING_WIN).expect("no spots: the window is always held");
+            let margin = reach.min(1800.0) as usize;
+            assert!(
+                w.x + margin <= RING_WIN.x && w.y + margin <= RING_WIN.y && w.x + w.w >= RING_WIN.x + RING_WIN.w + margin,
+                "`{}` in `{name}` reads {reach} px around a pixel, the window {RING_WIN:?} became {w:?}",
+                ring.stage
+            );
+            grew[i] = true;
+        }
+    }
+    for (ring, grew) in RINGS.iter().zip(&grew) {
+        let per_pixel = ring.stage == "retouch";
+        assert!(
+            *grew != per_pixel,
+            "`{}`: {}",
+            ring.stage,
+            if per_pixel { "reads no ring (per pixel) and should not grow the window" } else { "no edit here arms this row: add one" }
+        );
+    }
+}
+
+// Given a generated patch that lies clear of the window but inside the ring Defringe reads, the window holds the whole patch:
+// Defringe reads the pixels the patch is drawn on, so a patch cut at the ring's edge gives the ring other pixels than the whole
+// render does (the rings were grown after the patches were held, which cut such a patch at the ring's edge).
+#[test]
+fn a_patch_in_the_ring_defringe_reads_is_held_whole() {
+    let store = crate::genpatch::GenStore(std::sync::Arc::new(Patches(vec![("00000000000000aa", round_patch(0.5, 0.5, 80, [0.55, 0.2, 0.2]))])));
+    let mut s = DevelopSettings::default();
+    s.optics.defringe_purple_amount = 8.0;
+    // a spot too small to reach the window by itself: its patch is what matters
+    let mut spot =
+        lcc_develop::Spot { mode: lcc_develop::SpotMode::Generate, points: vec![lcc_geom::Point::new(0.5, 0.5)], size: 0.004, ..Default::default() };
+    spot.generated =
+        Some(lcc_develop::GenFill { id: "00000000000000aa".into(), variants: 1, stroke: spot.stroke_key(), scale: 1.0, ..Default::default() });
+    s.spots.push(spot);
+    let info = SourceInfo { generated: Some(store), ..Default::default() };
+    let frame = crate::geometry::Frame::new(4000, 3000, &s, true);
+    let boxes = crate::genpatch::patch_boxes(&s, info.generated.as_ref(), &frame, 4000, 3000);
+    assert_eq!(boxes.len(), 1, "the patch is shown");
+    let patch = boxes[0];
+    let ring = crate::optics::defringe_reach(&s, frame.px_per_long(4000) / crate::optics::DEFRINGE_REF_LONG);
+    assert!(ring >= 1.0, "Defringe reads a ring ({ring} px)");
+    // a window whose right edge is the patch's left edge (or just before it), so the ring and not the window touches the patch
+    let x1 = patch.x0.floor();
+    let win = PixelWindow { x: x1 as usize - 200, y: (patch.y0 + patch.height() / 2.0) as usize - 100, w: 200, h: 200 };
+    let ring_only = ring_window(&info, &s, crate::Overlay::None, win).expect("held");
+    assert!(
+        (ring_only.x + ring_only.w) as f64 >= patch.x1 && ring_only.x as f64 <= patch.x0.floor(),
+        "the whole patch {patch:?} is held, not the part the ring reaches: {ring_only:?}"
+    );
+    // (without Defringe the same window does not touch the patch: nothing to hold)
+    s.optics.defringe_purple_amount = 0.0;
+    assert_eq!(ring_window(&info, &s, crate::Overlay::None, win), Some(win));
+}
+
+// Given a spot whose source lies further than one render can hold, the window cannot be held: the pipeline renders the whole
+// frame, cut back to the request, never a window that cuts the spot at its edge, and the render is the window of the whole one.
+#[test]
+fn a_window_that_cannot_be_held_is_rendered_as_the_whole_frame() {
+    // a frame wider than the span a window may hold (8192, 4096 on wasm32): the spot reads from 9000 px to its right
+    let (w, h) = (10_000usize, 64usize);
+    let src = Rgb32f::from_fn(w, h, |x, y| [0.2 + 0.5 * (x % 17) as f32 / 17.0, 0.3 + 0.2 * (y % 5) as f32 / 5.0, 0.4]);
+    let mut s = DevelopSettings::default();
+    let mut spot = clone_spot((0.01, 0.5));
+    spot.size = 0.002;
+    spot.source_offset = Some(lcc_geom::Point::new(0.9, 0.0));
+    s.spots.push(spot);
+    let win = PixelWindow { x: 0, y: 0, w: 300, h: 64 };
+    let req = RenderRequest { window: Some(win), ..RenderRequest::exact(w, h) };
+    let plan = crate::plan(&src, &SourceInfo::default(), &s, &req);
+    assert_eq!((plan.w, plan.h), (w, h), "the whole frame is what is rendered");
+    assert_eq!(plan.keep, Some(win), "and the request is cut out of it");
+    let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::exact(w, h)).image;
+    let part = render(&src, &SourceInfo::default(), &s, &req).image;
+    assert_eq!((part.width, part.height), (win.w, win.h));
+    let (max, mean) = compare_inset(&whole, &part, win, 0);
+    assert!(max == 0 && mean == 0.0, "the window is the whole render's pixels: max {max}, mean {mean}");
+}

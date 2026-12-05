@@ -2872,14 +2872,26 @@ impl crate::Session {
         before: bool,
     ) -> Option<RenderJob> {
         let mut job = self.render_job(id, full_w, full_h, before, apply_crop)?;
-        // what the window's spots and Auto Mask strokes read must fit in one render: else the
-        // caller keeps the whole-frame render (a window alone would come out wrong)
+        // The window a render reads is the one the pipeline's `render_window` says (what its spots, Auto Mask strokes, patches and
+        // stages that read a ring of pixels hold): when that cannot be held in one render, the caller keeps the whole-frame
+        // render (a window alone would come out wrong). The window is asked as the render clamps it, so two windows that
+        // clamp to one render are one job.
+        let window = window.clamped(full_w, full_h);
         let p = self.catalog.photo(id)?;
-        let frame =
-            lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &job.settings, apply_crop, render_lens(p));
+        let (src_w, src_h) = (p.width.max(1) as usize, p.height.max(1) as usize);
+        let frame = lcc_pipeline::geometry::Frame::with_lens(src_w, src_h, &job.settings, apply_crop, render_lens(p));
         let ppl = frame.px_per_long(full_w);
-        let patches = lcc_pipeline::genpatch::patch_boxes(&job.settings, job.info.generated.as_ref(), &frame, full_w, full_h);
-        lcc_pipeline::spots::window_for_reads_checked_with(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h), &patches)?;
+        let native_long = job.info.native_long.unwrap_or(0).max(src_w.max(src_h)).max(1);
+        let reads = lcc_pipeline::WindowReads {
+            s: &job.settings,
+            info: &job.info,
+            frame: &frame,
+            full: (full_w, full_h),
+            px_per_long: ppl,
+            detail_scale: lcc_pipeline::local::detail_scale(ppl, native_long),
+            overlay: job.request.overlay,
+        };
+        lcc_pipeline::render_window(&reads, window)?;
         job.request.window = Some(window);
         job.key = Hasher128::new()
             .u64(job.key)
@@ -4716,6 +4728,50 @@ mod tests {
         assert!(s.region_job(id, w, h, win, true).is_none());
         // a window elsewhere is fine
         assert!(s.region_job(id, w, h, PixelWindow { x: 5000, y: 5000, w: 400, h: 300 }, true).is_some());
+    }
+
+    // the gate asks the window the render works on (the stages' rings grown, then the spots held), not the bare window the
+    // request names: a window that fits bare and not with the ring the Glow stage reads around it is refused, as the render
+    // would not hold it either (the gate said yes where the render could not grow)
+    #[test]
+    fn a_region_job_is_refused_when_the_rings_the_stages_read_take_it_past_what_fits() {
+        use lcc_pipeline::PixelWindow;
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let p = s.catalog.photo(id).unwrap().clone();
+        let (w, h) = (p.width as usize * 8, p.height as usize * 8);
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        // a small spot inside the window, reading from beside itself
+        let cx = 6000.0 / w as f64;
+        d.spots.push(lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(cx, 0.5)],
+            size: 0.0005,
+            source_offset: Some(lcc_geom::Point::new(0.0006, 0.0)),
+            auto: None,
+            ..Default::default()
+        });
+        s.set_develop(id, d.clone(), "Spot").unwrap();
+        // (8000 px wide: under the 8192 a window may hold, on every target but wasm32's 4096)
+        let win = PixelWindow { x: 2000, y: h / 2 - 150, w: 8000, h: 300 };
+        assert!(s.region_job(id, w, h, win, true).is_some(), "the window and its spot fit");
+        d.glow.amount = 100.0;
+        let ring = lcc_pipeline::glow::reach(&d, lcc_pipeline::geometry::Frame::new(w, h, &d, true).px_per_long(w));
+        assert!(ring > 200.0, "Glow reads a ring of {ring} px");
+        s.set_develop(id, d, "Glow").unwrap();
+        assert!(s.region_job(id, w, h, win, true).is_none(), "with Glow's ring around it the window is past what fits");
+    }
+
+    // Two windows that clamp to the same render are one job: the window is asked, and keyed, as the render clamps it
+    #[test]
+    fn windows_that_clamp_to_one_render_share_a_job() {
+        use lcc_pipeline::PixelWindow;
+        let (mut s, id, w, h) = camera_sized();
+        let inside = PixelWindow { x: w - 100, y: h - 80, w: 100, h: 80 };
+        let hanging = PixelWindow { w: 400, h: 300, ..inside };
+        let (a, b) = (s.region_job(id, w, h, inside, true).unwrap(), s.region_job(id, w, h, hanging, true).unwrap());
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.request.window, b.request.window);
+        assert_eq!(a.request.window, Some(inside));
     }
 
     // Issue #323: the Before side of a Before/After view at 1:1 is a window too, of the photo
