@@ -3599,6 +3599,7 @@
   "The checked settings of the current edit are applied to each snapshot of the photo": "Nykyisen muokkauksen valitut asetukset otetaan käyttöön kuvan jokaisessa tilannevedoksessa",
   "The console shows this page while you edit it. When you close Settings it shows the page for what {app} shows again.": "Konsoli näyttää tätä sivua, kun muokkaat sitä. Kun suljet Asetukset, se näyttää taas sivun sen mukaan, mitä {app} näyttää.",
   "The console's Hue, Sat, Lum and Col/BW buttons switch what P1–P8 send.": "Konsolin Hue-, Sat-, Lum- ja Col/BW-painikkeet vaihtavat sen, mitä P1–P8 lähettävät.",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Säädin kattaa tämän osan arvon alueesta, jotta askeleet ovat hienompia. Laita ensimmäinen luku toista suuremmaksi, niin suunta kääntyy.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Muunnos tai DNG:n kirjoitus epäonnistui (loki kertoo syyn): kukin tuotiin raakakopionaan.",
   "The corners are too far from the chart to align: drag them closer": "Kulmat ovat liian kaukana värikartasta kohdistusta varten: vedä ne lähemmäs",
   "The crop guides that Cycle Crop Overlay steps through.": "Rajausapuviivat, joiden läpi ”Vaihda rajauspeite” kulkee.",

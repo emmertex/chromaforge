@@ -3529,6 +3529,7 @@
   "The catalog passed the integrity test": "目錄已通過完整性測試",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "所選設定將從目前相片複製到其主相片和虛擬副本",
   "The checked settings of the current edit are applied to each snapshot of the photo": "所選設定將從目前編輯套用到相片的每個快照",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "控制項只涵蓋數值範圍的這一部分，調整更精細。把第一個數設得比第二個大，方向就會反過來。",
   "The control port (`--control`) closes a connection as soon as it receives anything that isn't a JSON request": "控制端口（`--control`）一旦收到任何不是 JSON 請求的內容就會關閉連接",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "轉換或寫入 DNG 失敗（原因見記錄檔）：每個都以其 raw 複本匯入。",
   "The crop guides that Cycle Crop Overlay steps through.": "「循環裁切疊加層」依序切換的裁切參考線。",

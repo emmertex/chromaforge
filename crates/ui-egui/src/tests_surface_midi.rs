@@ -83,7 +83,7 @@ fn a_fader_a_knob_and_a_button_drive_the_photo() {
     p.base.insert("midi.pb.1".into(), Binding::value("light.exposure"));
     p.base.insert("midi.cc.1.16".into(), Binding::value("light.contrast"));
     p.base.insert("midi.note.1.46".into(), Binding::command("library.next"));
-    s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: "Knob 1".into() });
+    s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: "Knob 1".into(), ..Default::default() });
     // the fader sets the value from wherever it stands (pickup has its own test below)
     s.midi.pickup = false;
     let mut h = demo(s);
@@ -225,6 +225,44 @@ fn an_nrpn_knob_sets_a_value_with_14_bits_and_gets_it_back() {
 }
 
 #[test]
+fn a_fader_covering_half_the_range_sets_and_shows_values_there() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    s.profiles.iter_mut().find(|p| p.name == profile).unwrap().base.insert("midi.cc.1.7".into(), Binding::value("light.exposure"));
+    s.midi.ports.insert("Studio Keyboard".into(), true);
+    s.midi.pickup = false;
+    let mut h = demo(s);
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "Studio Keyboard".into(), open: true, error: None }];
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.surface.midi.out = Some(tx);
+    open_photo(&mut h);
+    let set = |h: &mut Headless, p: Value| h.request("engine.execute", json!({"command": "surface.midiControl", "params": p}), T);
+    // the upper half of Exposure's range: Exposure 0 (the middle) is the fader's bottom
+    let r = set(&mut h, json!({"control": "midi.cc.1.7", "mode": "absolute", "from": 0.5, "to": 1.0}));
+    assert_eq!(r["ok"], true, "{r}");
+    frames(&mut h, 5);
+    let first = sent(&rx);
+    assert!(first.contains(&("Studio Keyboard".to_string(), vec![0xB0, 7, 0])), "{first:?}");
+    let spec = lcc_surface::targets::target_spec("light.exposure").unwrap();
+    midi(&mut h, &[0xB0, 7, 127]);
+    rest(&mut h);
+    assert!((develop(&h).light.exposure - spec.max).abs() < 1e-6, "{}", develop(&h).light.exposure);
+    // the fader's middle is three quarters of the range
+    midi(&mut h, &[0xB0, 7, 64]);
+    rest(&mut h);
+    let want = spec.value_at(0.5 + 0.5 * 64.0 / 127.0);
+    assert!((develop(&h).light.exposure - want).abs() < 0.02, "{} vs {want}", develop(&h).light.exposure);
+    // a range too small or out of 0…1 is refused, and the one set stays
+    for bad in [json!({"from": 0.5, "to": 0.5}), json!({"from": -0.1}), json!({"to": "all"})] {
+        let mut p = bad.clone();
+        p["control"] = json!("midi.cc.1.7");
+        assert_eq!(set(&mut h, p)["ok"], false, "{bad}");
+    }
+    let c = h.app.surface.settings().midi.controls["midi.cc.1.7"].clone();
+    assert_eq!((c.from, c.to), (0.5, 1.0));
+}
+
+#[test]
 fn values_and_lights_go_back_to_the_controller() {
     let mut s = settings();
     let profile = s.profile.clone();
@@ -233,8 +271,8 @@ fn values_and_lights_go_back_to_the_controller() {
     p.base.insert("midi.cc.1.7".into(), Binding::value("light.contrast"));
     p.base.insert("midi.cc.1.16".into(), Binding::value("effects.clarity"));
     p.base.insert("midi.note.1.10".into(), Binding::command("develop.autoSync"));
-    s.midi.controls.insert("midi.cc.1.7".into(), MidiControl { mode: CcMode::Absolute, name: String::new() });
-    s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: String::new() });
+    s.midi.controls.insert("midi.cc.1.7".into(), MidiControl { mode: CcMode::Absolute, name: String::new(), ..Default::default() });
+    s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: String::new(), ..Default::default() });
     s.midi.ports.insert("Studio Keyboard".into(), true);
     s.midi.pickup = false;
     let mut h = demo(s);

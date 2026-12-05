@@ -389,7 +389,10 @@ fn set_position(app: &mut LccApp, control: &str, target: &str, position: f64) {
     // pickup: the control takes over once it reaches the value; until then the readout shows where it is
     if app.surface.settings().midi.pickup {
         let now_ms = app.surface.now() * 1000.0;
-        if app.surface.midi.pickup.take(control, target, position, spec.position(now), now_ms) == ls::pickup::Take::Wait {
+        // a control covering part of the range takes over at its near end when the value is outside
+        let current = spec.position(now);
+        let current = app.surface.settings().midi.controls.get(control).map_or(current, |c| c.reach(current));
+        if app.surface.midi.pickup.take(control, target, position, current, now_ms) == ls::pickup::Take::Wait {
             app.surface.runtime.show_pickup(target, position, now_ms);
             return;
         }

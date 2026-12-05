@@ -3398,6 +3398,7 @@
   "The catalog passed the integrity test": "Каталог пройшов перевірку цілісності",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "Позначені налаштування активного фото копіюються в його оригінал і віртуальні копії",
   "The checked settings of the current edit are applied to each snapshot of the photo": "Позначені налаштування поточного редагування застосовуються до кожного знімка стану фото",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Регулятор охоплює цю частину діапазону значення, для дрібніших кроків. Зробіть перше число більшим за друге, щоб розвернути його.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Перетворення або запис DNG не вдалися (причина в журналі): кожен імпортовано як його raw-копію.",
   "The crop guides that Cycle Crop Overlay steps through.": "Напрямні кадрування, якими перемикає «Змінити накладку кадрування».",
   "The desktop app keeps a log file: `logs/{cli}.log` in its settings folder (Linux `~/.config/<settings_dir>/logs/`),": "Настільний застосунок веде файл журналу: `logs/{cli}.log` у своїй теці налаштувань (Linux `~/.config/<settings_dir>/logs/`),",

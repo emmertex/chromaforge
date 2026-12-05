@@ -3523,6 +3523,7 @@
   "The catalog passed the integrity test": "Каталог прошёл проверку целостности",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "Отмеченные настройки активного фото копируются в его оригинал и виртуальные копии",
   "The checked settings of the current edit are applied to each snapshot of the photo": "Отмеченные настройки текущей правки применяются к каждому снимку состояния фото",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Регулятор охватывает эту часть диапазона значения, для более мелких шагов. Сделайте первое число больше второго, чтобы развернуть его.",
   "The control port (`--control`) closes a connection as soon as it receives anything that isn't a JSON request": "Управляющий порт (`--control`) закрывает соединение, как только получает что-либо, что не является JSON-запросом",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Преобразование или запись DNG не удались (причина в журнале): каждый импортирован как его raw-копия.",
   "The crop guides that Cycle Crop Overlay steps through.": "Направляющие кадрирования, по которым переключает «Сменить накладку кадрирования».",

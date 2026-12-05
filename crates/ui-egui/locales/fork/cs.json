@@ -3413,6 +3413,7 @@
   "The chart photo isn't read yet": "Fotografie terče ještě není načtená",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "Zaškrtnutá nastavení aktivní fotografie se zkopírují do její hlavní fotografie a virtuálních kopií",
   "The checked settings of the current edit are applied to each snapshot of the photo": "Zaškrtnutá nastavení aktuální úpravy se použijí na každý snímek stavu fotografie",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Ovladač pokrývá tuto část rozsahu hodnoty, pro jemnější kroky. Zadejte první číslo vyšší než druhé a směr se obrátí.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Převod nebo zápis DNG selhal (důvod je v protokolu): každý byl importován jako jeho raw kopie.",
   "The corners are too far from the chart to align: drag them closer": "Rohy jsou od terče příliš daleko, aby šly zarovnat: přetáhněte je blíž",
   "The crop guides that Cycle Crop Overlay steps through.": "Pomocné linie oříznutí, kterými prochází „Přepnout překryv oříznutí“.",

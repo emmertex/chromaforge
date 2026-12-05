@@ -3786,6 +3786,7 @@
   "The checked settings of the active photo are copied to its master photo and virtual copies": "აქტიური ფოტოს მონიშნული პარამეტრები კოპირდება მის მთავარ ფოტოსა და ვირტუალურ ასლებზე",
   "The checked settings of the current edit are applied to each snapshot of the photo": "მიმდინარე რედაქტირების მონიშნული პარამეტრები გამოიყენება ფოტოს თითოეულ სნეპშოტზე",
   "The console's Hue, Sat, Lum and Col/BW buttons switch what P1–P8 send.": "კონსოლის Hue, Sat, Lum და Col/BW ღილაკები ცვლის, რას აგზავნის P1–P8.",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "კონტროლი მნიშვნელობის დიაპაზონის ამ ნაწილს ფარავს, უფრო წვრილი ნაბიჯებისთვის. მიმართულების შესაბრუნებლად პირველი რიცხვი მეორეზე მეტი გახადეთ.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "გადაყვანა ან DNG-ის ჩაწერა ვერ მოხერხდა (მიზეზი ჟურნალშია): თითოეული იმპორტირდა მისი raw ასლის სახით.",
   "The corners are too far from the chart to align: drag them closer": "კუთხეები ცხრილიდან ზედმეტად შორსაა გასასწორებლად: მიიტანეთ ახლოს",
   "The crop guides that Cycle Crop Overlay steps through.": "ამოჭრის სახელმძღვანელო ხაზები, რომლებზეც „ამოჭრის გადაფარვის შეცვლა“ გადადის.",

@@ -3606,6 +3606,7 @@
   "The checked settings of the current edit are applied to each snapshot of the photo": "Pengaturan yang dicentang dari suntingan saat ini diterapkan ke setiap snapshot foto",
   "The console shows this page while you edit it. When you close Settings it shows the page for what {app} shows again.": "Konsol menampilkan halaman ini selama Anda mengeditnya. Saat Pengaturan ditutup, konsol kembali menampilkan halaman sesuai yang ditampilkan {app}.",
   "The console's Hue, Sat, Lum and Col/BW buttons switch what P1–P8 send.": "Tombol Hue, Sat, Lum, dan Col/BW pada konsol mengganti apa yang dikirim P1–P8.",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Kontrol mencakup bagian rentang nilai ini, untuk langkah yang lebih halus. Buat angka pertama lebih besar dari angka kedua untuk membaliknya.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Konversi atau penulisan DNG gagal (log menyebutkan alasannya): masing-masing diimpor sebagai salinan raw-nya.",
   "The corners are too far from the chart to align: drag them closer": "Sudut terlalu jauh dari bagan untuk diselaraskan: seret lebih dekat",
   "The crop guides that Cycle Crop Overlay steps through.": "Panduan pemotongan yang dilalui oleh \"Ganti Overlay Pemotongan\".",

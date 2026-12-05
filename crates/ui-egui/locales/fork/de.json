@@ -3284,6 +3284,7 @@
   "The catalog passed the integrity test": "Der Katalog hat die Integritätsprüfung bestanden",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "Die angekreuzten Einstellungen des aktiven Fotos werden auf das Originalfoto und die virtuellen Kopien übertragen",
   "The checked settings of the current edit are applied to each snapshot of the photo": "Die angekreuzten Einstellungen der aktuellen Bearbeitung werden auf jeden Schnappschuss des Fotos angewendet",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Der Regler deckt diesen Teil des Wertebereichs ab, für feinere Schritte. Ist die erste Zahl größer als die zweite, arbeitet er umgekehrt.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Die Konvertierung oder das Schreiben des DNG ist fehlgeschlagen (das Protokoll nennt den Grund): Jedes wurde als seine Raw-Kopie importiert.",
   "The crop guides that Cycle Crop Overlay steps through.": "Die Zuschnitt-Hilfslinien, die „Zuschnitt-Überlagerung wechseln“ durchläuft.",
   "The denoise model is installed and in use: the AI Denoise Amount slider under Detail now works": "Das Entrauschungsmodell ist installiert und in Verwendung: Der Regler „KI-Entrauschen-Stärke“ unter „Details“ funktioniert jetzt",

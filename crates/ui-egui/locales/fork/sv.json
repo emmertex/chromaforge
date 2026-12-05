@@ -3671,6 +3671,7 @@
   "The checked settings of the current edit are applied to each snapshot of the photo": "De markerade inställningarna för den aktuella redigeringen tillämpas på varje ögonblicksbild av fotot",
   "The console shows this page while you edit it. When you close Settings it shows the page for what {app} shows again.": "Konsolen visar den här sidan medan du redigerar den. När du stänger Inställningar visar den åter sidan för det som {app} visar.",
   "The console's Hue, Sat, Lum and Col/BW buttons switch what P1–P8 send.": "Konsolens knappar Hue, Sat, Lum och Col/BW växlar vad P1–P8 skickar.",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Kontrollen täcker den här delen av värdets intervall, för finare steg. Sätt det första talet över det andra för att vända den.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Konverteringen eller skrivningen av DNG-filen misslyckades (loggen säger varför): var och en importerades som sin råkopia.",
   "The corners are too far from the chart to align: drag them closer": "Hörnen ligger för långt från färgkartan för att kunna justeras: dra dem närmare",
   "The crop guides that Cycle Crop Overlay steps through.": "De beskärningshjälplinjer som ”Växla beskärningsöverlägg” går igenom.",

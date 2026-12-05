@@ -3826,6 +3826,7 @@
   "The checked settings of the current edit are applied to each snapshot of the photo": "Các cài đặt đã chọn của lần chỉnh sửa hiện tại được áp dụng cho từng ảnh chụp nhanh của ảnh",
   "The console shows this page while you edit it. When you close Settings it shows the page for what {app} shows again.": "Bàn điều khiển hiện trang này khi bạn chỉnh sửa nó. Khi bạn đóng Cài đặt, nó lại hiện trang ứng với những gì {app} đang hiển thị.",
   "The console's Hue, Sat, Lum and Col/BW buttons switch what P1–P8 send.": "Các nút Hue, Sat, Lum và Col/BW trên bàn điều khiển chuyển đổi tín hiệu mà P1–P8 gửi đi.",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Điều khiển bao phủ phần này của khoảng giá trị, cho bước chỉnh mịn hơn. Đặt số thứ nhất lớn hơn số thứ hai để đảo chiều.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "Việc chuyển đổi hoặc ghi DNG đã thất bại (nhật ký cho biết lý do): mỗi tệp được nhập dưới dạng bản sao raw của nó.",
   "The corners are too far from the chart to align: drag them closer": "Các góc quá xa bảng màu để căn chỉnh: hãy kéo chúng lại gần hơn",
   "The crop guides that Cycle Crop Overlay steps through.": "Các đường chỉ dẫn cắt mà \"Chuyển lớp phủ cắt\" lần lượt đi qua.",

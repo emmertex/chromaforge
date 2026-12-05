@@ -3249,6 +3249,7 @@
   "The catalog passed the integrity test": "Le catalogue a réussi le test d’intégrité",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "Les réglages cochés de la photo active sont copiés vers sa photo maîtresse et ses copies virtuelles",
   "The checked settings of the current edit are applied to each snapshot of the photo": "Les réglages cochés de la retouche actuelle sont appliqués à chaque instantané de la photo",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "La commande couvre cette partie de la plage de la valeur, pour des pas plus fins. Mettez le premier nombre au-dessus du second pour l'inverser.",
   "The control port (`--control`) closes a connection as soon as it receives anything that isn't a JSON request": "Le port de contrôle (`--control`) ferme une connexion dès qu’il reçoit quelque chose qui n’est pas une requête JSON",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "La conversion ou l’écriture du DNG a échoué (le journal indique pourquoi) : chacun a été importé sous forme de sa copie raw.",
   "The crop guides that Cycle Crop Overlay steps through.": "Les repères de recadrage que « Changer l'incrustation de recadrage » parcourt.",

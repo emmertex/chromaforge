@@ -3420,6 +3420,7 @@
   "The chart photo isn't read yet": "La foto della tavola non è ancora stata letta",
   "The checked settings of the active photo are copied to its master photo and virtual copies": "Le impostazioni selezionate della foto attiva vengono copiate nella foto originale e nelle copie virtuali",
   "The checked settings of the current edit are applied to each snapshot of the photo": "Le impostazioni selezionate della modifica corrente vengono applicate a ogni istantanea della foto",
+  "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.": "Il controllo copre questa parte dell'intervallo del valore, per passi più fini. Metti il primo numero sopra il secondo per invertirlo.",
   "The conversion or the DNG's write failed (the log says why): each was imported as its raw copy.": "La conversione o la scrittura del DNG non è riuscita (il registro indica il motivo): ciascuno è stato importato come copia raw.",
   "The corners are too far from the chart to align: drag them closer": "Gli angoli sono troppo lontani dalla tavola per allinearla: trascinali più vicino",
   "The crop guides that Cycle Crop Overlay steps through.": "Le guide di ritaglio che «Cambia sovrapposizione di ritaglio» scorre.",

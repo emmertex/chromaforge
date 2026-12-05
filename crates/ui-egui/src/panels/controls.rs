@@ -886,6 +886,37 @@ fn midi_control_editor(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             });
             hint(ui, t, "Turning moves the wrong way or jumps? Try another type.");
         }
+        // a control that sets a place can cover part of the value's range
+        let own = known.clone().unwrap_or_default();
+        let sets_place = match ls::midi::parse_id(&control) {
+            Some(("pb" | "nrpn", _, _)) => true,
+            Some(("cc", _, _)) => {
+                known.as_ref().map(|c| c.mode).or_else(|| app.surface.midi.decoder.guessed(&control)).unwrap_or_default()
+                    == ls::midi::CcMode::Absolute
+            }
+            _ => false,
+        };
+        if sets_place {
+            let (mut from, mut to) = (own.from * 100.0, own.to * 100.0);
+            let mut moved = false;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(tr("Range")).color(t.text_label));
+                let a = ui.add(egui::DragValue::new(&mut from).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix(" %"));
+                register(ui.ctx(), "drag:surfaceMidiFrom", a.rect);
+                ui.label("–");
+                let b = ui.add(egui::DragValue::new(&mut to).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix(" %"));
+                register(ui.ctx(), "drag:surfaceMidiTo", b.rect);
+                moved = a.changed() || b.changed();
+            });
+            if moved && (to - from).abs() >= ls::midi::MIN_SPAN * 100.0 {
+                let _ = crate::surface_midi::control_command(app, &json!({"control": control, "from": from / 100.0, "to": to / 100.0}));
+            }
+            hint(
+                ui,
+                t,
+                "The control covers this part of the value's range, for finer steps. Put the first number above the second to turn it round.",
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(tr("Name")).color(t.text_label));
             let mut name = known.as_ref().map(|c| c.name.clone()).unwrap_or_default();

@@ -1,6 +1,6 @@
 # Control surfaces
 
-> **Last updated:** 2026-12-05 · **Change:** minor (NRPN controls: 14-bit knobs and faders, `midi.nrpn.<channel>.<parameter>`); previously minor (built-in layouts for the Korg nanoKONTROL2 and Akai MIDImix); previously minor (built-in MIDI layouts: the Behringer X-Touch Mini works as soon as it is plugged in, `surface.midiLayout`); previously minor (feedback: values go back to MIDI controllers, motor faders move and button lights show toggles, `surface.midiFeedback`); previously minor (pickup: MIDI faders and knobs with ends take over a value once they reach it, the readout marks where they are, `surface.midiPickup`); previously minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-05 · **Change:** minor (a MIDI fader or knob with ends can cover part of a value's range, or run turned round: `midi.controls.<id>.from` / `to`); previously minor (NRPN controls: 14-bit knobs and faders, `midi.nrpn.<channel>.<parameter>`); previously minor (built-in layouts for the Korg nanoKONTROL2 and Akai MIDImix); previously minor (built-in MIDI layouts: the Behringer X-Touch Mini works as soon as it is plugged in, `surface.midiLayout`); previously minor (feedback: values go back to MIDI controllers, motor faders move and button lights show toggles, `surface.midiFeedback`); previously minor (pickup: MIDI faders and knobs with ends take over a value once they reach it, the readout marks where they are, `surface.midiPickup`); previously minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
 
 Hardware dials, keys and buttons that drive Chromaforge: the **Logitech MX Creative Console** (Keypad + Dialpad), the
 **Loupedeck+** and **MIDI controllers**; Tangent panels later. Chromaforge owns the whole engine — layouts, what each control does, dial
@@ -343,6 +343,13 @@ input, how each control sends, which ports), `crates/ui-egui/src/surface_midi.rs
 - **Absolute controls** (a fader, a knob with ends, pitch bend) put the value at the same place in its range
   (`Input::Position` → `Effect::Set`; the frame's last position wins, the move is one gesture and one undo step).
   Relative ones turn it by ticks, like a dial. Buttons run their binding.
+- **Range** (`midi.controls.<id>.from` / `to`, shares 0–1 of the value's range; 0 and 1 by default, and then not
+  written). An absolute control (a fader, a knob with ends, pitch bend, NRPN) can cover part of the value's range, for
+  finer steps: from 0.5 to 1, a fader's bottom is Exposure 0 and its top +5. `from` above `to` turns it round. At
+  least 1 % apart; anything else in a file reads as the whole range. Pickup takes over at the near end when the value
+  is outside the part covered, and feedback puts the control at that end. Settings ▸ Controls: **Range** under the
+  control, in percent; `surface.midiControl {control, from?, to?}`. As MIDI2LR's per-control limits (read as a
+  reference).
 - **Pickup** (`midi.pickup`, on by default; `lcc_surface::pickup`). A fader stands wherever it was left, and the
   photo's value may be elsewhere (another photo, an undo, a mouse drag). The fader takes over the value once it comes
   within 3 % of its range of it, or moves past it in one step; until then the photo keeps its value and the readout
@@ -398,7 +405,7 @@ input, how each control sends, which ports), `crates/ui-egui/src/surface_midi.rs
   the map says and never reaches the surface.
 - **Commands**: `surface.midi` (ports, controls, layouts, pickup, feedback, the last control touched), `surface.midiPort {port, use}`,
   `surface.midiPickup {on}`, `surface.midiFeedback {on}`, `surface.midiLayout {layout}`,
-  `surface.midiControl {control, mode?, name?, forget?}`, `surface.midiInput {port?, bytes: [status, data1, data2]}` (one
+  `surface.midiControl {control, mode?, name?, from?, to?, forget?}`, `surface.midiInput {port?, bytes: [status, data1, data2]}` (one
   raw message as if a controller sent it: scripts and tests drive MIDI surfaces without hardware). Junk bytes are
   refused or ignored, never acted on; at most 512 controls and 64 ports are remembered.
 
