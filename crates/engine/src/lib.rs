@@ -2172,7 +2172,7 @@ impl Session {
             lcc_pipeline::settings_turn::follow_kept(b, &mut settings, t);
         }
         // a clip takes only the global grading controls and the crop: presets, paste and sync drop the rest
-        let settings = Arc::new(if p.kind == lcc_catalog::MediaKind::Video { lcc_pipeline::grade::video_develop(&settings) } else { settings });
+        let settings = Arc::new(if self.is_clip(id) { lcc_pipeline::grade::video_develop(&settings) } else { settings });
         // An edit made at a past History step (not a move between steps) rewrites the history:
         // the later groups are kept and replayed on top (see `history_groups::rewrite`).
         if let Some(c) = p.history_cursor.filter(|c| c.saturating_add(1) < p.history.len())
@@ -2226,7 +2226,7 @@ impl Session {
 
     /// Whether photo `id` is a video clip.
     pub(crate) fn is_clip(&self, id: PhotoId) -> bool {
-        self.catalog.photo(id).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Video)
+        crate::video::adapter::is_video(self, id)
     }
 
     /// [`Session::mask_frame`] to attach old masks through (`Err`: they stay on the corrected frame for now). Not
