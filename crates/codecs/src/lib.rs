@@ -257,7 +257,8 @@ impl Decoded {
     /// no alpha: opaque). Read each alpha sample through [`alpha_weight`]. The colour samples are cleaned by each reader
     /// in its own single pass over the picture, never in a copy made for the purpose: a float source's NaN and infinity
     /// through [`finite_sample`] (see the table in the crate docs), and what a colour matrix produces through
-    /// [`after_matrix`] (a float source only: the samples of any other source are bounded and cannot overflow it).
+    /// [`after_matrix`] (every source: a float source's finite samples near `f32::MAX` overflow in the multiply, and any
+    /// other source's samples are bounded, but a profile's unclamped parametric curve can hand the matrix an infinity).
     pub fn finite_alpha(&self) -> Option<&Plane> {
         self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height)
     }
@@ -272,7 +273,7 @@ impl Decoded {
         // (the cases are chosen once, here, so no pixel tests them)
         match (self.float, ident) {
             (false, true) => encode_rows(&mut out, self, alpha, |p| p),
-            (false, false) => encode_rows(&mut out, self, alpha, |p| mat_apply(&m, p)),
+            (false, false) => encode_rows(&mut out, self, alpha, |p| after_matrix(mat_apply(&m, p))),
             (true, true) => encode_rows(&mut out, self, alpha, |p| p.map(finite_sample)),
             (true, false) => encode_rows(&mut out, self, alpha, |p| after_matrix(mat_apply(&m, p.map(finite_sample)))),
         }
@@ -508,7 +509,10 @@ pub fn to_working(d: &Decoded) -> Rgb32f {
             // (cleaned after the matrix as well: finite samples near f32::MAX overflow in the multiply)
             d.image.map(|p| after_matrix(mat_apply(&m, p.map(finite_sample))))
         } else {
-            d.image.map(|p| mat_apply(&m, p))
+            // a source that is not float has no NaN or infinity of its own, but the matrix can still hand one over: a
+            // profile's parametric curve is not bounded (`(a·x + b)^g` with a large exponent is +infinity for an 8- or
+            // 16-bit sample), so what comes out of the matrix is cleaned for every source
+            d.image.map(|p| after_matrix(mat_apply(&m, p)))
         }
     };
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
@@ -818,6 +822,30 @@ mod working_space_tests {
             overflowed_without_the_clean |= patterns.iter().any(|p| mat_apply(&mat, *p).iter().any(|c| !c.is_finite()));
         }
         assert!(overflowed_without_the_clean, "the fixture reaches the overflow it is about");
+    }
+
+    /// A source that is not float is not safe from an infinity: a profile's parametric curve (`valid_trc` asks only that its
+    /// parameters are finite) gives +infinity for a bounded sample (`(a·x + b)^g` with a large exponent), and the colour
+    /// matrix then makes NaN of infinity - infinity. What the matrix gives is cleaned for every source: a NaN reaching the
+    /// working space blacks out the rest of its row and column in every blur after it.
+    #[test]
+    fn a_source_that_is_not_float_is_cleaned_after_the_matrix_too() {
+        // the premise: a bounded sample through a finite-parameter curve is infinite
+        let hostile = space::Trc::Parametric(vec![300.0, 1.0, 1.0]);
+        assert!(hostile.to_linear(1.0).is_infinite(), "the curve is not bounded: {}", hostile.to_linear(1.0));
+        // (and on a sample below 1 as well as at it: the exponent decides)
+        let inf = hostile.to_linear(0.9);
+        for named in [NamedSpace::DisplayP3, NamedSpace::AdobeRgb, NamedSpace::ProPhoto] {
+            for pixel in [[inf, inf, inf], [inf, 0.0, 0.0], [inf, -inf, inf], [0.0, inf, 0.5], [0.2, 0.4, 0.6]] {
+                let mut d = float_image(&[pixel]);
+                d.float = false;
+                d.space = SourceSpace::named(named, space::SpaceOrigin::Container);
+                let w = d.to_working();
+                assert!(w.data[0].iter().all(|c| c.is_finite()), "{named:?} {pixel:?}: working {:?}", w.data[0]);
+                // (the 8-bit copy reads the same samples without a panic and keeps its alpha)
+                assert_eq!(d.to_srgb8().data[0][3], 255, "{named:?} {pixel:?}");
+            }
+        }
     }
 
     /// A float file decoded to a size has no non-finite sample spread by the resize: `normalize_float` makes each finite
