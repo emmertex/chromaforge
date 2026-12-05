@@ -1169,6 +1169,8 @@
   "Eye focus ahead": "Enfoque de ojos por adelantado",
   "Eye focus needs the face AI model": "El enfoque de ojos necesita el modelo de IA de caras",
   "Eyebrows": "Cejas",
+  "Eyes Open was not scored: the face model can't be used here.": "No se evaluaron los ojos abiertos: el modelo de rostros no se puede usar aquí.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "No se evaluaron los ojos abiertos: el modelo de rostros no está descargado (Ajustes → Modelos de IA).",
   "Eyes not visible": "Ojos no visibles",
   "F: the full-quality image is here": "F: la imagen en calidad completa está aquí",
   "FP16 (half precision)": "FP16 (media precisión)",

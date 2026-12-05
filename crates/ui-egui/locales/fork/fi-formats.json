@@ -93,6 +93,7 @@
   "Exporting {done}/{total}": "Viedään {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "Viennit, esikatselut ja pikkukuvat käyttävät myös: {card}.",
   "Eye focus: {}": "Silmien tarkennus: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Avoimia silmiä ei voitu arvioida joissakin kuvissa ({photos}): kasvomalli epäonnistui.",
   "Faces {first}–{last} of {total}": "Kasvot {first}–{last} / {total}",
   "Faces: {spec}": "Kasvot: {spec}",
   "Fill Edges failed: {e}": "Reunojen täyttö epäonnistui: {e}",

@@ -90,6 +90,7 @@
   "Exporting {done}/{total}": "正在輸出 {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "輸出、預覽和縮圖也使用 {card}。",
   "Eye focus: {}": "眼睛對焦：{}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "有些照片（{photos} 張）無法評估睜眼情況：人臉模型執行失敗。",
   "Faces {first}–{last} of {total}": "人臉 {first}–{last}，共 {total} 個",
   "Faces: {spec}": "人臉：{spec}",
   "Fill Edges failed: {e}": "填充邊緣失敗：{e}",

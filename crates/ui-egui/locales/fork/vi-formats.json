@@ -108,6 +108,7 @@
   "Exporting {done}/{total}": "Đang xuất {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "Xuất, bản xem trước và hình thu nhỏ cũng dùng {card}.",
   "Eye focus: {}": "Lấy nét mắt: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Không thể chấm điểm Mắt mở ở một số ảnh ({photos}): mô hình khuôn mặt bị lỗi.",
   "Faces {first}–{last} of {total}": "Khuôn mặt {first}–{last} trong {total}",
   "Faces: {spec}": "Khuôn mặt: {spec}",
   "Fill Edges failed: {e}": "Lấp đầy mép thất bại: {e}",

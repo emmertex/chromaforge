@@ -92,6 +92,7 @@
   "Exporting {done}/{total}": "Mengekspor {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "Ekspor, pratinjau, dan gambar mini juga memakai {card}.",
   "Eye focus: {}": "Fokus mata: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Mata terbuka tidak dapat dinilai pada beberapa foto ({photos}): model wajah gagal.",
   "Faces {first}–{last} of {total}": "Wajah {first}–{last} dari {total}",
   "Faces: {spec}": "Wajah: {spec}",
   "Fill Edges failed: {e}": "Isi tepi gagal: {e}",

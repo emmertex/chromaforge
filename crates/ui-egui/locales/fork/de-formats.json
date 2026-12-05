@@ -90,6 +90,7 @@
   "Exporting {done}/{total}": "Exportiere {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "Exporte, Vorschauen und Miniaturen nutzen auch {card}.",
   "Eye focus: {}": "Augenschärfe: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "„Offene Augen“ konnte bei einigen Fotos ({photos}) nicht bewertet werden: Das Gesichtsmodell ist fehlgeschlagen.",
   "Faces {first}–{last} of {total}": "Gesichter {first}–{last} von {total}",
   "Faces: {spec}": "Gesichter: {spec}",
   "Fill Edges failed: {e}": "Ränder füllen fehlgeschlagen: {e}",

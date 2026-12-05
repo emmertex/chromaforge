@@ -1114,6 +1114,8 @@
   "Eye focus ahead": "Zaostření očí předem",
   "Eye focus needs the face AI model": "Zaostření očí vyžaduje model AI pro obličeje",
   "Eyebrows": "Obočí",
+  "Eyes Open was not scored: the face model can't be used here.": "Otevřené oči nebyly vyhodnoceny: model obličejů zde nelze použít.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Otevřené oči nebyly vyhodnoceny: model obličejů není stažen (Nastavení → Modely AI).",
   "Eyes not visible": "Oči nejsou vidět",
   "F: the full-quality image is here": "F: obrázek v plné kvalitě je zde",
   "FP16 (half precision)": "FP16 (poloviční přesnost)",

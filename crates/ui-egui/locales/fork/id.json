@@ -1162,6 +1162,8 @@
   "Eye focus ahead": "Fokus mata berikutnya",
   "Eye focus needs the face AI model": "Fokus mata memerlukan model AI wajah",
   "Eyebrows": "Alis",
+  "Eyes Open was not scored: the face model can't be used here.": "Mata terbuka tidak dinilai: model wajah tidak dapat digunakan di sini.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Mata terbuka tidak dinilai: model wajah belum diunduh (Pengaturan → Model AI).",
   "Eyes not visible": "Mata tidak terlihat",
   "F: the full-quality image is here": "F: gambar kualitas penuh ada di sini",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill dan penghapusan objek melalui satu akun bayar sesuai pemakaian. Hingga 2048 px per permintaan.",

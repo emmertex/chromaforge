@@ -1164,6 +1164,8 @@
   "Eye focus ahead": "Silmätarkennus etukäteen",
   "Eye focus needs the face AI model": "Silmätarkennus tarvitsee kasvojen tekoälymallin",
   "Eyebrows": "Kulmakarvat",
+  "Eyes Open was not scored: the face model can't be used here.": "Avoimia silmiä ei arvioitu: kasvomallia ei voi käyttää täällä.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Avoimia silmiä ei arvioitu: kasvomallia ei ole ladattu (Asetukset → Tekoälymallit).",
   "Eyes not visible": "Silmät eivät näy",
   "F: the full-quality image is here": "F: täyslaatuinen kuva on täällä",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill ja kohteiden poisto yhden käytön mukaan laskutettavan tilin kautta. Enintään 2048 px pyyntöä kohden.",

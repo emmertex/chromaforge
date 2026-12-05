@@ -90,6 +90,7 @@
   "Exporting {done}/{total}": "書き出し中 {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "書き出し、プレビュー、サムネイルには {card} も使います。",
   "Eye focus: {}": "目のフォーカス：{}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "一部の写真（{photos} 枚）で開眼を評価できませんでした：顔モデルが失敗しました。",
   "Faces {first}–{last} of {total}": "顔 {first}–{last} / {total}",
   "Faces: {spec}": "顔：{spec}",
   "Fill Edges failed: {e}": "端の塗りつぶしに失敗しました: {e}",

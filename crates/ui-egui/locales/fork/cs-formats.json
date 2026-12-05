@@ -91,6 +91,7 @@
   "Exporting {done}/{total}": "Exportuje se {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "Exporty, náhledy a miniatury používají také {card}.",
   "Eye focus: {}": "Zaostření na oči: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "U některých fotografií ({photos}) se nepodařilo vyhodnotit otevřené oči: model obličejů selhal.",
   "Faces {first}–{last} of {total}": "Tváře {first}–{last} z {total}",
   "Faces: {spec}": "Obličeje: {spec}",
   "Fill Edges failed: {e}": "Vyplnění okrajů selhalo: {e}",

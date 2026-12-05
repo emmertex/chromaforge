@@ -1251,6 +1251,8 @@
   "Eye focus ahead": "Tìm điểm lấy nét mắt trước",
   "Eye focus needs the face AI model": "Lấy nét mắt cần mô hình AI khuôn mặt",
   "Eyebrows": "Lông mày",
+  "Eyes Open was not scored: the face model can't be used here.": "Chưa chấm điểm Mắt mở: không thể dùng mô hình khuôn mặt ở đây.",
+  "Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).": "Chưa chấm điểm Mắt mở: mô hình khuôn mặt chưa được tải xuống (Cài đặt → Mô hình AI).",
   "Eyes not visible": "Không thấy mắt",
   "F: the full-quality image is here": "F: ảnh chất lượng đầy đủ ở đây",
   "FLUX Fill and object removal through one pay-as-you-go account. Up to 2048 px per request.": "FLUX Fill và xóa đối tượng qua một tài khoản trả theo mức dùng. Tối đa 2048 px mỗi yêu cầu.",

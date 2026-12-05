@@ -91,6 +91,7 @@
   "Exporting {done}/{total}": "Esportazione {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "Esportazioni, anteprime e miniature usano anche {card}.",
   "Eye focus: {}": "Messa a fuoco occhi: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Non è stato possibile valutare gli occhi aperti in alcune foto ({photos}): il modello dei volti ha avuto un errore.",
   "Faces {first}–{last} of {total}": "Volti {first}–{last} di {total}",
   "Faces: {spec}": "Volti: {spec}",
   "Fill Edges failed: {e}": "Riempimento dei bordi non riuscito: {e}",

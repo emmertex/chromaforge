@@ -88,6 +88,7 @@
   "Exporting {done}/{total}": "Експорт {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "Експорт, попередні перегляди й мініатюри також використовують {card}.",
   "Eye focus: {}": "Фокус очей: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "Не вдалося оцінити відкриті очі на деяких фото ({photos}): модель облич дала збій.",
   "Faces {first}–{last} of {total}": "Обличчя {first}–{last} із {total}",
   "Faces: {spec}": "Обличчя: {spec}",
   "Fill Edges failed: {e}": "Не вдалося заповнити краї: {e}",

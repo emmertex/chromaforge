@@ -109,6 +109,7 @@
   "Exporting {done}/{total}": "ექსპორტი {done}/{total}",
   "Exports, previews and thumbnails also use {card}.": "ექსპორტი, გადახედვები და მინიატურები ასევე იყენებს {card}-ს.",
   "Eye focus: {}": "თვალებზე ფოკუსი: {}",
+  "Eyes Open could not be scored for some photos ({photos}): the face model failed.": "ზოგიერთ ფოტოზე ({photos}) ღია თვალების შეფასება ვერ მოხერხდა: სახეების მოდელი ჩავარდა.",
   "Faces {first}–{last} of {total}": "სახეები {first}–{last} სულ {total}",
   "Faces: {spec}": "სახეები: {spec}",
   "Fill Edges failed: {e}": "კიდეების შევსება ვერ მოხერხდა: {e}",
