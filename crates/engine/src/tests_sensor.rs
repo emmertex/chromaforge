@@ -572,6 +572,70 @@ fn a_body_dust_map_learned_under_some_edits_finds_the_dust_under_others() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A body's dust map learnt before dust positions were true sensor positions is kept, and a photo says so: it neither
+/// uses the map nor adds to it, and the reply and the job name the reason (an old map used to be applied as if correct, and
+/// a photo that learnt nothing looked the same as "nothing to learn"). The rebuild, which clears the dust, relearns it.
+#[test]
+fn a_dust_map_of_the_old_convention_is_reported_and_relearnt_by_a_rebuild() {
+    let _maps = crate::sensor_maps::change_generation();
+    let dir = temp_dir("sensor-dustmap-stale");
+    let (w, h) = (600usize, 400usize);
+    let photo = |seed: u64, depth: f32| {
+        let mut n = seed.wrapping_add(7);
+        (0..w * h)
+            .map(|i| {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let d2 = (x - 420.0).powi(2) + (y - 130.0).powi(2);
+                let t = 1.0 - depth * (-d2 / (2.0 * 5.0 * 5.0)).exp();
+                (256.0 + (2600.0 + 2.0 * y) * t + ((n >> 40) % 9) as f32) as u16
+            })
+            .collect::<Vec<u16>>()
+    };
+    let mut paths = Vec::new();
+    for k in 0..4u32 {
+        let p = dir.join(format!("_U8_{k:04}.dng"));
+        std::fs::write(&p, synthetic_dng_of(w, h, "RGGB", photo(u64::from(k), 0.16), None, meta(k * 40, None))).unwrap();
+        paths.push(p);
+    }
+    let faint = dir.join("_U8_0100.dng");
+    std::fs::write(&faint, synthetic_dng_of(w, h, "RGGB", photo(50, 0.03), None, meta(300, None))).unwrap();
+    let mut s = Session::new().with_fs();
+    let all: Vec<String> = paths.iter().chain([&faint]).map(|p| p.to_string_lossy().into_owned()).collect();
+    s.execute("library.import", &json!({"paths": all})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let learn: Vec<u64> = (0..4).map(|k| id_of(&s, &format!("_U8_{k:04}.dng")).0).collect();
+    s.execute("camera.dustMap.rebuild", &json!({"ids": learn, "wait": true})).unwrap();
+    let status = |s: &mut Session| s.execute("camera.dustMap.status", &json!({"body": "file:U8"})).unwrap()["bodies"][0].clone();
+    assert_eq!((status(&mut s)["dust"]["confirmed"].clone(), status(&mut s)["dust"]["stale"].clone()), (json!(1), json!(false)));
+    let fid = id_of(&s, "_U8_0100.dng");
+    s.execute("library.select", &json!({"ids": [fid.0]})).unwrap();
+    let r = s.execute("spot.findDust", &json!({"add": false})).unwrap();
+    assert_eq!((r["map"].as_str(), r["fromMap"].as_u64()), (Some("used"), Some(1)), "a current map is used: {r}");
+    // the map as an older version of the app wrote it
+    let m = crate::sensor_maps::get("file:U8").unwrap();
+    crate::sensor_maps::update("file:U8", "", &m.model, m.sensor, |m| m.dust_frame = 0).unwrap();
+    assert_eq!(status(&mut s)["dust"]["stale"], true);
+    let r = s.execute("spot.findDust", &json!({"add": false})).unwrap();
+    assert_eq!((r["map"].as_str(), r["fromMap"].as_u64(), r["learnt"].as_bool()), (Some("stale"), Some(0), Some(false)), "{r}");
+    assert!(r["mapNote"].as_str().unwrap().contains("camera.dustMap.rebuild"), "{r}");
+    assert_eq!(status(&mut s)["dust"]["confirmed"], 1, "the old map is kept as it was");
+    // a run that adds to it says which body's map could not be added to
+    let job = s.execute("camera.dustMap.learn", &json!({"ids": [fid.0], "wait": true})).unwrap();
+    assert_eq!(job["mapIssues"][0]["body"], "file:U8", "{job}");
+    assert_eq!(job["mapIssues"][0]["map"], "stale", "{job}");
+    assert_eq!(status(&mut s)["dustPhotos"], 4, "nothing was added to it");
+    // the rebuild clears and learns again, in the new convention
+    let learn: Vec<u64> = (0..4).map(|k| id_of(&s, &format!("_U8_{k:04}.dng")).0).collect();
+    let job = s.execute("camera.dustMap.rebuild", &json!({"ids": learn, "wait": true})).unwrap();
+    assert_eq!(job["mapIssues"], json!([]), "{job}");
+    assert_eq!((status(&mut s)["dust"]["confirmed"].clone(), status(&mut s)["dust"]["stale"].clone()), (json!(1), json!(false)));
+    let r = s.execute("spot.findDust", &json!({"add": false})).unwrap();
+    assert_eq!((r["map"].as_str(), r["fromMap"].as_u64()), (Some("used"), Some(1)), "{r}");
+    let _ = crate::sensor_maps::clear("file:U8", true, true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Dust positions are read off the analysed render and converted through a frame built here. While an automatic Upright
 /// has no stored analysis the render solves it per photo and that frame has none, so every position would be displaced by
 /// the whole correction (and learnt into the body's map, shared by every later photo). The photo is left out, with the

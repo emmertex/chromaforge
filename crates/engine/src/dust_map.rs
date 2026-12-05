@@ -81,6 +81,44 @@ impl PhotoContext {
     }
 }
 
+/// What the body's dust map did for one photo ([`PhotoDust::map`]): a closed list, so a caller says why a photo learnt
+/// nothing and used nothing instead of reporting the same as "nothing to learn".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MapUse {
+    /// The photo has no body or sensor size (no map applies).
+    #[default]
+    Alone,
+    /// The body has no dust map yet: the photo starts it (when it learns).
+    NoMapYet,
+    /// The body's map was used (when asked) and learnt from (when asked).
+    Used,
+    /// The body's map was learnt under the old convention (positions of the renders it was learnt from, not of the sensor):
+    /// kept as it is, neither used nor added to, until `camera.dustMap.rebuild` relearns it ([`BodyMap::dust_stale`]).
+    Stale,
+    /// The body's map is for another sensor (a model or raw size the body also shoots: sRAW / mRAW, a crop mode, a reused
+    /// serial): neither used nor added to.
+    OtherSensor,
+    /// The map was not saved (the reason is logged): this photo's lesson is in memory for this run only.
+    NotSaved,
+}
+
+impl MapUse {
+    /// What to tell the user, for the cases that need an action (`None` for the others).
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            MapUse::Stale => Some(
+                "this camera body's dust map was learnt before dust positions were true sensor positions; it is kept but not used or added to. Run camera.dustMap.rebuild for the body to relearn it",
+            ),
+            MapUse::OtherSensor => Some(
+                "this camera body's dust map is for another sensor size or model, so this photo neither uses nor adds to it (camera.dustMap.clear for the body starts a map for this size)",
+            ),
+            MapUse::NotSaved => Some("this camera body's dust map could not be saved; what this photo taught it is kept for this run only"),
+            MapUse::Alone | MapUse::NoMapYet | MapUse::Used => None,
+        }
+    }
+}
+
 /// What [`analyse`] found.
 #[derive(Clone, Debug, Default)]
 pub struct PhotoDust {
@@ -97,6 +135,12 @@ pub struct PhotoDust {
     pub learnt: bool,
     /// Dust the frame gives no place on the photo (a position that is not a number): left out, not stored.
     pub unplaced: usize,
+    /// What the body's dust map did for this photo.
+    pub map: MapUse,
+    /// Map spots left out because they lie off this photo (the correction crops the place away, or cannot place it), and
+    /// ones left out because the place could not be measured on it.
+    pub off_photo: usize,
+    pub unmeasured: usize,
 }
 
 /// The image as linear RGB (for the spot tools).
@@ -196,8 +240,20 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
     let found: Vec<DustSpot> = field.detect(sensitivity).into_iter().filter(|d| d.confidence >= MIN_CONFIDENCE).collect();
     out.found = found.len();
     let body = ctx.body.as_deref().filter(|_| ctx.sensor != [0, 0]);
+    // the map as this photo meets it
+    out.map = match body.map(sensor_maps::get) {
+        None => MapUse::Alone,
+        Some(None) => MapUse::NoMapYet,
+        Some(Some(m)) if !m.fits(&ctx.model, ctx.sensor) => MapUse::OtherSensor,
+        Some(Some(m)) if m.dust_stale() => MapUse::Stale,
+        Some(Some(_)) => MapUse::Used,
+    };
+    let usable = matches!(out.map, MapUse::NoMapYet | MapUse::Used);
     // what the photo teaches the map
-    if learn && let Some(b) = body {
+    if learn
+        && usable
+        && let Some(b) = body
+    {
         // (a find the frame gives no place on the sensor teaches nothing)
         let seen: Vec<DustSeen> = found
             .iter()
@@ -211,29 +267,34 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
             field.probe(px, py, r).map(|p| DustCheck { dip: p.dip, testable: p.testable })
         };
         let aspect = if ctx.developed[1] > 0 { ctx.developed[0] as f64 / ctx.developed[1] as f64 } else { 1.5 };
-        let r = sensor_maps::update(b, "", &ctx.model, ctx.sensor, |m| {
+        match sensor_maps::update(b, "", &ctx.model, ctx.sensor, |m| {
             if !(m.aspect.is_finite() && m.aspect > 0.0) {
                 m.aspect = aspect;
             }
             m.record_dust(&ctx.shot, &seen, check)
-        });
-        out.learnt = r.unwrap_or(false);
+        }) {
+            Ok(learnt) => out.learnt = learnt,
+            Err(e) => {
+                // (the map is for another sensor, or could not be written; the first was ruled out above)
+                log::warn!("dust map {b}: {e}");
+                out.map = MapUse::NotSaved;
+            }
+        }
     }
     // the map's spots for this photo's time and aperture
     let mut map_spots: Vec<(f64, f64, f64, f32, bool)> = Vec::new();
     if use_map
+        && usable
         && let Some(b) = body
-        && let Some(m) = sensor_maps::get(b).filter(|m| m.fits(&ctx.model, ctx.sensor))
+        && let Some(m) = sensor_maps::get(b)
     {
-        // (a map spot the correction cannot place on this photo is left out)
-        map_spots = m
-            .dust_for(ctx.shot.time(), ctx.shot.f_number)
-            .into_iter()
-            .filter_map(|(x, y, r, strength, confirmed)| {
-                let (px, py) = ctx.to_render((x, y))?;
-                Some((px, py, r, strength, confirmed))
-            })
-            .collect();
+        for (x, y, r, strength, confirmed) in m.dust_for(ctx.shot.time(), ctx.shot.f_number) {
+            // (a map spot the correction cannot place on this photo is not on it)
+            match ctx.to_render((x, y)) {
+                Some((px, py)) => map_spots.push((px, py, r, strength, confirmed)),
+                None => out.off_photo += 1,
+            }
+        }
     }
     let long = img.width.max(img.height) as f64;
     let (w, h) = (img.width as f64, img.height as f64);
@@ -258,7 +319,10 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
             continue;
         }
         let (x, y, r, strength, confirmed) = *m;
-        let Some(p) = field.probe(x, y, r) else { continue };
+        let Some(p) = field.probe(x, y, r) else {
+            out.unmeasured += 1;
+            continue;
+        };
         // never on subject detail; a spot only seen twice must show here
         if !p.testable {
             out.skipped += 1;
@@ -398,6 +462,45 @@ mod tests {
         let ctx = PhotoContext { exif: Orientation::Rotate90, frame: Some(Frame::new(400, 300, &rotated_back, false)), ..Default::default() };
         let (x, y) = ctx.to_render((0.2, 0.3)).expect("placed");
         assert!((x - 0.2).abs() < 1e-12 && (y - 0.3).abs() < 1e-12);
+    }
+
+    /// A body's map for another sensor size is neither used nor added to, and the photo says so (it reported `learnt: false`
+    /// and no map spots, the same as "nothing to learn"); off-photo and unmeasurable map spots are counted.
+    #[test]
+    fn a_map_for_another_sensor_is_reported_and_map_spots_that_are_left_out_are_counted() {
+        let _maps = crate::sensor_maps::change_generation();
+        let body = "dust-map-other-sensor";
+        let img = Rgba8::filled(300, 200, [100, 100, 100, 255]);
+        let ctx = |sensor: [usize; 2]| PhotoContext { body: Some(body.into()), model: "M".into(), sensor, ..Default::default() };
+        // no map yet: the photo starts it
+        let r = analyse(&img, &ctx([100, 100]), 50.0, true, true);
+        assert_eq!((r.map, r.learnt), (MapUse::NoMapYet, true));
+        let r = analyse(&img, &ctx([100, 100]), 50.0, true, true);
+        assert_eq!((r.map, r.learnt), (MapUse::Used, false), "the same photo is counted once: nothing new, nothing wrong");
+        // the same body shot at another raw size
+        let other = analyse(&img, &ctx([200, 100]), 50.0, true, true);
+        assert_eq!((other.map, other.learnt, other.from_map), (MapUse::OtherSensor, false, 0));
+        assert!(other.map.note().is_some_and(|n| n.contains("another sensor")));
+        assert_eq!(crate::sensor_maps::get(body).unwrap().dust_photos, 1, "it was not added to");
+        // confirmed map spots this photo's frame cannot use are counted, not silently dropped: one the correction gives no place
+        // at all (off the photo), one it places outside the picture (nothing there to measure)
+        let mut framed = ctx([100, 100]);
+        let mut s = lcc_develop::DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        s.geometry.vertical = 100.0;
+        framed.frame = Some(Frame::new(300, 200, &s, false));
+        assert_eq!((framed.to_render((1.0, 1.0)), framed.to_render((0.0, 1.0)).map(|p| p.0 > 1.0 || p.1 < 0.0)), (None, Some(true)));
+        let entry = |x: f64, y: f64| crate::sensor_maps::DustEntry {
+            x,
+            y,
+            windows: vec![crate::sensor_maps::DustWindow { hits: 3, buckets: 3, ..Default::default() }],
+            apertures: vec![crate::sensor_maps::ApertureLook { f: 8.0, radius: 0.004, strength: 0.1, dip: 0.1, n: 3 }],
+            confirmed: true,
+        };
+        crate::sensor_maps::update(body, "", "M", [100, 100], |m| m.dust = vec![entry(1.0, 1.0), entry(0.0, 1.0)]).unwrap();
+        let r = analyse(&img, &framed, 50.0, true, false);
+        assert_eq!((r.off_photo, r.unmeasured, r.from_map), (1, 1, 0), "{r:?}");
+        let _ = crate::sensor_maps::clear(body, true, true);
     }
 
     /// A position that is not a number has no place on the photo or the sensor, in any direction, with or without a frame:
