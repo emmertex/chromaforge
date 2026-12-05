@@ -231,7 +231,12 @@ pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, wh
             let mut frame = Frame::with_lens(kw, kh, s, false, info.lens.as_ref());
             frame.flip_h = false;
             frame.flip_v = false;
-            (id.key, format!("{frame:?}")).hash(&mut hs);
+            // what else `analysis_frame` (`frame_for`) puts in the frame the models sample: the vignetting calibration's
+            // gain, and the lateral CA estimate, which is read from the pixels (not here, where the sizes differ), so
+            // its switch stands for it
+            frame.add_vignetting_calibration(crate::vignetting_calibration::field_for(info, s, frame.orient));
+            let remove_ca = s.optics.remove_ca && s.section_enabled("optics");
+            (id.key, format!("{frame:?}"), remove_ca).hash(&mut hs);
         }
         None => {
             let frame = analysis_frame(src, info, s);
@@ -994,5 +999,34 @@ mod tests {
         let b = for_source(&src, &info, &with_subject);
         assert!(!Arc::ptr_eq(&a, &b), "the analysis of the replaced model stayed cached");
         assert!(b.subject.data.iter().all(|v| *v == 0.25), "the new model's subject");
+    }
+    /// A photo keyed by its identity is keyed by the frame the models sample, which carries the vignetting calibration's
+    /// gain and the estimated lateral CA (I-A03): turning either on is another frame, so a cached Sky, Subject or scene
+    /// analysis made on the other one is not reused. White balance and the flips are not part of it, and one photo at
+    /// two decode sizes is one key.
+    #[test]
+    fn an_identity_key_follows_the_calibration_and_remove_ca_and_nothing_the_models_do_not_see() {
+        use crate::vignetting_calibration::tests::{raw_scene, settings};
+        let (img, map, raw_info) = raw_scene();
+        let info = SourceInfo { identity: Some(crate::SourceIdentity { key: 99, size: [240, 160] }), ..raw_info };
+        let key = |s: &DevelopSettings| photo_key(&img, &info, s, "scene", ());
+        let base = DevelopSettings::default();
+        let k = key(&base);
+        let cal = settings(Some(map.clone()), 100.0);
+        assert_ne!(key(&cal), k, "the calibration");
+        assert_ne!(key(&cal), key(&settings(Some(map), 40.0)), "its amount");
+        let mut ca = base.clone();
+        ca.optics.remove_ca = true;
+        assert_ne!(key(&ca), k, "Remove CA");
+        let mut ca_off = ca.clone();
+        ca_off.disabled_sections.push("optics".into());
+        assert_eq!(key(&ca_off), k, "Remove CA with the Optics eye off applies nothing");
+        let mut other = base.clone();
+        other.light.exposure = 1.0;
+        other.wb.temp = 9000.0;
+        other.crop.flip_h = true;
+        assert_eq!(key(&other), k, "exposure, white balance and a flip");
+        let small = Rgb32f::from_fn(120, 80, |x, y| [x as f32 / 120.0, y as f32 / 80.0, 0.3]);
+        assert_eq!(photo_key(&small, &info, &cal, "scene", ()), key(&cal), "another decode size of the photo");
     }
 }
