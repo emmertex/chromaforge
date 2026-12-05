@@ -757,6 +757,9 @@ pub struct Session {
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
     /// Imported `.cube` LUT profiles.
     pub lut_profiles: Vec<cmd::lut_profiles::LutProfile>,
+    /// The imported profiles whose table is not registered (so they do nothing when applied), with
+    /// why; set when a library or the app store is opened. Not saved: it is recomputed on open.
+    pub lut_profiles_unloaded: Vec<cmd::lut_profiles::UnloadedLut>,
     /// The target album B adds to (`None` = the Quick Collection).
     pub target_album: Option<lcc_catalog::AlbumId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
@@ -1103,6 +1106,7 @@ impl Session {
             face_thumbs: None,
             signatures: Default::default(),
             lut_profiles: Vec::new(),
+            lut_profiles_unloaded: Vec::new(),
             target_album: None,
             auto_import_seen: Default::default(),
             auto_import_tried: Default::default(),
