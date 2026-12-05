@@ -748,6 +748,11 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
         let _ = crate::surface_midi::pickup_command(app, &json!({"on": pickup}));
     }
     hint(ui, t, "A fader or knob with ends changes the value once it reaches it, so the edit carries on from where the photo is.");
+    let mut feedback = app.surface.settings().midi.feedback;
+    if check(ui, "surface.midiFeedback", &mut feedback, "Send values back to the controller") {
+        let _ = crate::surface_midi::feedback_command(app, &json!({"on": feedback}));
+    }
+    hint(ui, t, "Motor faders move to the photo's values, and button lights show what is on.");
     // the ports: a known controller is used by itself, any other one when ticked here
     let ports = app.surface.midi.ports.found();
     if ports.is_empty() {

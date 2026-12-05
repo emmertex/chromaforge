@@ -213,6 +213,9 @@ pub struct MidiSettings {
     /// Faders and knobs with ends take over a value once they reach it ([`crate::pickup`]). On by
     /// default.
     pub pickup: bool,
+    /// Values go back to the controller: motor faders move, knob rings and button lights show
+    /// the photo's values ([`crate::feedback`]). On by default.
+    pub feedback: bool,
     /// Port name → use it. A port not listed is used when it is a controller with a built-in
     /// layout, and is left to other programs otherwise (Windows lets one program at a time
     /// open a MIDI port).
@@ -224,7 +227,7 @@ pub struct MidiSettings {
 
 impl Default for MidiSettings {
     fn default() -> Self {
-        MidiSettings { enabled: true, pickup: true, ports: BTreeMap::new(), controls: BTreeMap::new() }
+        MidiSettings { enabled: true, pickup: true, feedback: true, ports: BTreeMap::new(), controls: BTreeMap::new() }
     }
 }
 

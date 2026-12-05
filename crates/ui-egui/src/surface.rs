@@ -515,6 +515,12 @@ pub fn preset_key_icon(app: &LccApp, b: &Binding) -> Option<&'static str> {
 
 struct AppHost<'a>(&'a LccApp);
 
+/// Whether what `b` does is on now (a toggle, a mode, a rating), as a lit key shows it; none for a
+/// binding that is never lit.
+pub fn binding_state(app: &LccApp, b: &Binding) -> Option<bool> {
+    AppHost(app).state(b)
+}
+
 impl Host for AppHost<'_> {
     fn value(&self, target: &str) -> Option<f64> {
         value(self.0, target)
@@ -1101,6 +1107,7 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
         "surface.midi" => Ok(crate::surface_midi::state(app)),
         "surface.midiPort" => crate::surface_midi::port_command(app, p),
         "surface.midiPickup" => crate::surface_midi::pickup_command(app, p),
+        "surface.midiFeedback" => crate::surface_midi::feedback_command(app, p),
         "surface.midiControl" => crate::surface_midi::control_command(app, p),
         "surface.midiInput" => crate::surface_midi::input_command(app, p),
         "surface.import" => import(app, p),

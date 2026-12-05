@@ -4,11 +4,13 @@
 //! surfaces (`lcc_ui_egui::surface_midi`). A background thread keeps them open, re-scanning every
 //! few seconds so a controller plugged in later is picked up, and lists every port it finds for
 //! Settings ▸ Controls. A message the map binds goes to the UI thread as the map's action; any
-//! other message from a port the surface uses goes there raw, for the surface engine.
+//! other message from a port the surface uses goes there raw, for the surface engine. A second
+//! thread sends the surface's feedback (motor faders, rings, lights) to the controllers' output
+//! ports, matched to the input port by name.
 //! Failing to open MIDI at all just means no controller: it never stops the app.
 
 use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use lcc_engine::midi::{Action, Map};
@@ -16,6 +18,9 @@ use lcc_ui_egui::surface_midi::MidiPorts;
 
 /// Raw messages for the surface engine: (port, bytes).
 pub type Raw = Receiver<(String, Vec<u8>)>;
+
+/// Messages for the controllers: (input port name, bytes).
+pub type Out = Sender<(String, Vec<u8>)>;
 
 /// Re-reads the map file and swaps it in; the message says what happened.
 pub type Reload = Box<dyn FnMut() -> Result<String, String>>;
@@ -71,15 +76,105 @@ fn reload(path: Option<PathBuf>, shared: &Shared) -> Result<String, String> {
 
 /// Start MIDI input. Returns the map's actions to apply, a reload function for the `midi.reload`
 /// command, a message to show the user if the map file at startup was unusable, and the surface's
-/// raw messages with the ports it shares with the port thread.
-pub fn start(ctx: egui::Context) -> (Receiver<Action>, Reload, Option<String>, Raw, MidiPorts) {
+/// raw messages with the ports it shares with the port thread, and where the surface's feedback
+/// goes.
+pub fn start(ctx: egui::Context) -> (Receiver<Action>, Reload, Option<String>, Raw, MidiPorts, Out) {
     let (map, problem) = load_map();
     let shared: Shared = Arc::new(RwLock::new(Arc::new(map)));
     let (tx, rx) = channel::<Action>();
     let (raw_tx, raw_rx) = channel::<(String, Vec<u8>)>();
+    let (out_tx, out_rx) = channel::<(String, Vec<u8>)>();
     let ports = MidiPorts::default();
     spawn(ctx, tx, raw_tx, Arc::clone(&shared), ports.clone());
-    (rx, Box::new(move || reload(map_path(), &shared)), problem, raw_rx, ports)
+    spawn_output(out_rx);
+    (rx, Box::new(move || reload(map_path(), &shared)), problem, raw_rx, ports, out_tx)
+}
+
+/// The output port that belongs to input port `input`: the same name, else one whose name holds
+/// the other's (Windows may name a device's two ports a little differently).
+fn output_for(input: &str, outputs: &[String]) -> Option<String> {
+    if let Some(same) = outputs.iter().find(|o| *o == input) {
+        return Some(same.clone());
+    }
+    let input = input.to_lowercase();
+    outputs
+        .iter()
+        .find(|o| {
+            let o = o.to_lowercase();
+            !o.is_empty() && !input.is_empty() && (o.contains(&input) || input.contains(&o))
+        })
+        .cloned()
+}
+
+/// The feedback thread: it opens a controller's output port the first time a message goes there,
+/// sends, and closes the ports of controllers unplugged.
+#[cfg(any(windows, target_os = "macos"))]
+fn spawn_output(rx: Receiver<(String, Vec<u8>)>) {
+    use std::collections::HashMap;
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+
+    use midir::{MidiOutput, MidiOutputConnection};
+
+    /// A port that failed to open is tried again after this long.
+    const RETRY: Duration = Duration::from_secs(2);
+
+    fn open(input: &str) -> Result<MidiOutputConnection, String> {
+        let out = MidiOutput::new(lcc_brand::DISPLAY_NAME).map_err(|e| e.to_string())?;
+        let ports = out.ports();
+        let names: Vec<String> = ports.iter().map(|p| out.port_name(p).unwrap_or_default()).collect();
+        let name = output_for(input, &names).ok_or_else(|| format!("no output port for {input}"))?;
+        let port = ports.iter().zip(&names).find(|(_, n)| **n == name).map(|(p, _)| p.clone()).ok_or("the port went away")?;
+        out.connect(&port, "app-out").map_err(|e| e.to_string())
+    }
+
+    let spawned = std::thread::Builder::new().name("midi-output".into()).spawn(move || {
+        let mut conns: HashMap<String, MidiOutputConnection> = HashMap::new();
+        let mut failed: HashMap<String, Instant> = HashMap::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok((port, bytes)) => {
+                    if !conns.contains_key(&port) && failed.get(&port).is_none_or(|at| at.elapsed() >= RETRY) {
+                        match open(&port) {
+                            Ok(c) => {
+                                log::info!("MIDI output opened for {port}");
+                                failed.remove(&port);
+                                conns.insert(port.clone(), c);
+                            }
+                            Err(e) => {
+                                if !failed.contains_key(&port) {
+                                    log::info!("MIDI output for {port}: {e}");
+                                }
+                                failed.insert(port.clone(), Instant::now());
+                            }
+                        }
+                    }
+                    if let Some(c) = conns.get_mut(&port)
+                        && let Err(e) = c.send(&bytes)
+                    {
+                        log::info!("MIDI output to {port}: {e}");
+                        conns.remove(&port);
+                    }
+                }
+                // quiet: let go of the ports of controllers unplugged
+                Err(RecvTimeoutError::Timeout) => {
+                    let Ok(probe) = MidiOutput::new(&format!("{} probe", lcc_brand::DISPLAY_NAME)) else { continue };
+                    let names: Vec<String> = probe.ports().iter().filter_map(|p| probe.port_name(p).ok()).collect();
+                    conns.retain(|input, _| output_for(input, &names).is_some());
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("MIDI output thread could not start: {e}");
+    }
+}
+
+/// No MIDI backend on this platform yet: feedback is dropped.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn spawn_output(rx: Receiver<(String, Vec<u8>)>) {
+    drop(rx);
 }
 
 /// Does the port thread need `name` open: the map names it, or the surface uses it?
@@ -227,6 +322,17 @@ bindings = [{ on = "note", number = 1, run = "library.next" }]"#,
         )
         .unwrap();
         assert!(wanted(&map, &none, "SMC-Mixer") && !wanted(&map, &none, "X-TOUCH MINI"));
+    }
+
+    #[test]
+    fn feedback_goes_to_the_output_port_named_like_the_input() {
+        let outs = ["Microsoft GS Wavetable Synth".to_string(), "MIDIOUT2 (X-TOUCH MINI)".to_string(), "X-TOUCH MINI".to_string()];
+        assert_eq!(output_for("X-TOUCH MINI", &outs).as_deref(), Some("X-TOUCH MINI"), "the same name first");
+        assert_eq!(output_for("X-TOUCH MINI", &outs[..2]).as_deref(), Some("MIDIOUT2 (X-TOUCH MINI)"));
+        assert_eq!(output_for("x-touch mini", &outs[..2]).as_deref(), Some("MIDIOUT2 (X-TOUCH MINI)"));
+        assert_eq!(output_for("nanoKONTROL2", &outs), None);
+        assert_eq!(output_for("", &[String::new()]).as_deref(), Some(""), "an exact match even when empty");
+        assert_eq!(output_for("X", &[String::new()]), None);
     }
 
     #[test]
