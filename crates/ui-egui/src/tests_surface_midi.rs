@@ -297,6 +297,35 @@ fn an_x_touch_mini_works_as_soon_as_it_is_plugged_in() {
 }
 
 #[test]
+fn a_nanokontrol2_works_as_soon_as_it_is_plugged_in() {
+    let mut h = demo(settings());
+    open_photo(&mut h);
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "nanoKONTROL2".into(), open: false, error: None }];
+    frames(&mut h, 3);
+    assert!(h.app.surface.midi.ports.wanted.read().unwrap().contains("nanoKONTROL2"));
+    assert!(h.app.surface.settings().midi.layouts.contains("korg.nanoKontrol2"));
+    assert_eq!(h.app.surface.settings().midi.name_of("midi.cc.1.0"), "Fader 1");
+    // fader 1 (at the middle, where Exposure 0 sits) turns Exposure up
+    for v in [64u8, 80, 100] {
+        midi(&mut h, &[0xB0, 0, v]);
+        h.step();
+    }
+    rest(&mut h);
+    assert!(develop(&h).light.exposure > 1.0, "{}", develop(&h).light.exposure);
+    // S 1 (a button sending 127, then 0) puts it back
+    midi(&mut h, &[0xB0, 32, 127]);
+    midi(&mut h, &[0xB0, 32, 0]);
+    h.settle(T);
+    assert_eq!(develop(&h).light.exposure, 0.0);
+    // Track right goes to the next photo
+    let before = h.app.session.active();
+    midi(&mut h, &[0xB0, 59, 127]);
+    midi(&mut h, &[0xB0, 59, 0]);
+    h.settle(T);
+    assert_ne!(h.app.session.active(), before);
+}
+
+#[test]
 fn settings_lists_the_ports_and_learns_a_knob_with_how_it_sends() {
     let mut h = demo(settings());
     open_photo(&mut h);

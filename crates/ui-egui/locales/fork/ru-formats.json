@@ -299,7 +299,7 @@
   "{name} is installed and chosen: switch on Recognise faces to start": "{name} установлена и выбрана: включите «Распознавать лица», чтобы начать",
   "{name} is not a photo file": "{name} не является файлом фото",
   "{name} is not a pixel-shift frame": "{name} не является кадром Pixel Shift",
-  "{name} is set up: its knobs, fader and buttons are ready to use.": "{name} настроен: ручки, фейдер и кнопки готовы к работе.",
+  "{name} is set up and ready to use.": "{name} настроен и готов к работе.",
   "{name} {version} is already installed": "{name} {version} уже установлен",
   "{name} · {all} not imported · {picks} picks": "{name} · не импортировано: {all} · отобрано: {picks}",
   "{name}'s: this device starts from a new, empty catalog": "Каталог {name}: это устройство начинает с нового пустого каталога",

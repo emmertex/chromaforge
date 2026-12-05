@@ -354,7 +354,7 @@
   "{name} is installed and chosen: switch on Recognise faces to start": "{name} đã được cài đặt và chọn: bật Nhận diện khuôn mặt để bắt đầu",
   "{name} is not a photo file": "{name} không phải tệp ảnh",
   "{name} is not a pixel-shift frame": "{name} không phải khung hình Pixel Shift",
-  "{name} is set up: its knobs, fader and buttons are ready to use.": "{name} đã sẵn sàng: núm xoay, fader và nút có thể dùng ngay.",
+  "{name} is set up and ready to use.": "{name} đã được thiết lập và sẵn sàng dùng.",
   "{name} {version} is already installed": "{name} {version} đã được cài đặt",
   "{name} · {all} not imported · {picks} picks": "{name} · {all} chưa nhập · {picks} ảnh chọn",
   "{name}'s: this device starts from a new, empty catalog": "Của {name}: thiết bị này bắt đầu từ một catalog mới, trống",

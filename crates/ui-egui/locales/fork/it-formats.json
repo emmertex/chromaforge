@@ -309,7 +309,7 @@
   "{name} is installed and chosen: switch on Recognise faces to start": "{name} è installato e scelto: attiva Riconosci volti per iniziare",
   "{name} is not a photo file": "{name} non è un file fotografico",
   "{name} is not a pixel-shift frame": "{name} non è un fotogramma Pixel Shift",
-  "{name} is set up: its knobs, fader and buttons are ready to use.": "{name} è pronto: manopole, fader e pulsanti sono pronti all'uso.",
+  "{name} is set up and ready to use.": "{name} è configurato e pronto all'uso.",
   "{name} {version} is already installed": "{name} {version} è già installato",
   "{name} · {all} not imported · {picks} picks": "{name} · {all} non importate · {picks} scelte",
   "{name}'s: this device starts from a new, empty catalog": "Quello di {name}: questo dispositivo parte da un catalogo nuovo e vuoto",

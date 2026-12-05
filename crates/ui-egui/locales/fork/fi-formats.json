@@ -321,7 +321,7 @@
   "{name} is installed and chosen: switch on Recognise faces to start": "{name} on asennettu ja valittu: kytke Tunnista kasvot päälle aloittaaksesi",
   "{name} is not a photo file": "{name} ei ole valokuvatiedosto",
   "{name} is not a pixel-shift frame": "{name} ei ole Pixel Shift -kuva",
-  "{name} is set up: its knobs, fader and buttons are ready to use.": "{name} on valmis: sen nupit, liukusäädin ja painikkeet ovat käytössä.",
+  "{name} is set up and ready to use.": "{name} on määritetty ja valmis käyttöön.",
   "{name} {version} is already installed": "{name} {version} on jo asennettu",
   "{name} · {all} not imported · {picks} picks": "{name} · {all} tuomatta · {picks} valintaa",
   "{name}'s: this device starts from a new, empty catalog": "Laitteen {name}: tämä laite aloittaa uudesta, tyhjästä katalogista",

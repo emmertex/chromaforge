@@ -298,7 +298,7 @@
   "{name} is installed and chosen: switch on Recognise faces to start": "{name} 已安裝並選用：開啟「辨識人臉」即可開始",
   "{name} is not a photo file": "{name} 不是照片檔案",
   "{name} is not a pixel-shift frame": "{name} 不是像素位移影格",
-  "{name} is set up: its knobs, fader and buttons are ready to use.": "{name} 已設定好：旋鈕、推桿和按鈕可以直接使用。",
+  "{name} is set up and ready to use.": "{name} 已設定好，可以使用了。",
   "{name} {version} is already installed": "{name} {version} 已安裝",
   "{name} · {all} not imported · {picks} picks": "{name} · {all} 張未匯入 · {picks} 張留用",
   "{name}'s: this device starts from a new, empty catalog": "{name} 的目錄：此裝置會從一個新的空目錄開始",

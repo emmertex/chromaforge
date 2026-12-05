@@ -1,6 +1,6 @@
 # Control surfaces
 
-> **Last updated:** 2026-12-05 · **Change:** minor (built-in MIDI layouts: the Behringer X-Touch Mini works as soon as it is plugged in, `surface.midiLayout`); previously minor (feedback: values go back to MIDI controllers, motor faders move and button lights show toggles, `surface.midiFeedback`); previously minor (pickup: MIDI faders and knobs with ends take over a value once they reach it, the readout marks where they are, `surface.midiPickup`); previously minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-05 · **Change:** minor (built-in layouts for the Korg nanoKONTROL2 and Akai MIDImix); previously minor (built-in MIDI layouts: the Behringer X-Touch Mini works as soon as it is plugged in, `surface.midiLayout`); previously minor (feedback: values go back to MIDI controllers, motor faders move and button lights show toggles, `surface.midiFeedback`); previously minor (pickup: MIDI faders and knobs with ends take over a value once they reach it, the readout marks where they are, `surface.midiPickup`); previously minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
 
 Hardware dials, keys and buttons that drive Chromaforge: the **Logitech MX Creative Console** (Keypad + Dialpad), the
 **Loupedeck+** and **MIDI controllers**; Tangent panels later. Chromaforge owns the whole engine — layouts, what each control does, dial
@@ -371,6 +371,22 @@ input, how each control sends, which ports), `crates/ui-egui/src/surface_midi.rs
     knobs are absolute, so pickup and feedback apply: feedback sends each knob its value on channel 11, which the
     device takes as its knob's new place (its ring follows; not yet tried on a device). MC mode (Mackie Control)
     waits for a check on a device.
+  - **Korg nanoKONTROL2**, CC mode (hold Set Marker and Cycle while plugging it in; channel 1; CC numbers as it
+    ships). Faders Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint (CC 0–7); knobs Texture,
+    Clarity, Dehaze, Vibrance, Saturation, Sharpening, Noise Reduction, Vignette (CC 16–23); S resets its strip's
+    fader (CC 32–39), M its knob (CC 48–55); R 1–5 stars, Pick, Reject, Unflag (CC 64–71); Track ◂ ▸ Previous / Next,
+    Cycle Auto Sync, Marker Set / ◂ / ▸ Copy, Paste, Paste from Previous, Rewind / Fast forward Undo / Redo, Stop
+    Clipping, Play Before/After, Record Mask Overlay. The buttons are set to Button, so feedback lights them; the
+    device lights them from the app only in its External LED mode (Korg KONTROL Editor ▸ LED Mode), otherwise it
+    lights them itself while held.
+  - **Akai MIDImix** as it ships (Akai's MIDI map; channel 1). Strip faders Exposure to Tint as above (CC 19, 23,
+    27, 31, 49, 53, 57, 61); master fader Exposure (CC 62). Top knobs Texture, Clarity, Dehaze, Vibrance,
+    Saturation, Vignette, Grain, Grain Size; middle knobs Sharpening Amount, Radius, Detail, Masking, Noise
+    Reduction, its Detail and Contrast, Colour noise; bottom knobs Vignette Midpoint, Roundness, Feather, Highlights,
+    Colour noise Detail and Smoothness, two free. Mute resets its strip's fader (notes 1, 4, … 22), Rec Arm 1–5
+    stars, Pick, Reject, Unflag (notes 3, 6, … 24); Mute with Solo held is free (notes 2, 5, … 23); Bank Left /
+    Right Previous / Next, Solo Before/After. Button lights take a note at velocity 127 / 0, which is what feedback
+    sends.
 - **`midi.toml`** ([midi.md](midi.md)) still works: the ports it names are opened too, and a message it binds does what
   the map says and never reaches the surface.
 - **Commands**: `surface.midi` (ports, controls, layouts, pickup, feedback, the last control touched), `surface.midiPort {port, use}`,

@@ -124,7 +124,7 @@ fn add_layouts(app: &mut LccApp) {
     for layout in new {
         ls::midi_layouts::apply(app.surface.runtime.settings_mut(), &layout);
         app.surface.changed();
-        app.surface.info = Some(crate::i18n::tr_format!("{name} is set up: its knobs, fader and buttons are ready to use.", name = layout.name));
+        app.surface.info = Some(crate::i18n::tr_format!("{name} is set up and ready to use.", name = layout.name));
     }
 }
 

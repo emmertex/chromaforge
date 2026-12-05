@@ -298,7 +298,7 @@
   "{name} is installed and chosen: switch on Recognise faces to start": "{name} をインストールして選択しました。「顔を認識」をオンにすると始まります",
   "{name} is not a photo file": "{name} は写真ファイルではありません",
   "{name} is not a pixel-shift frame": "{name} はピクセルシフトのコマではありません",
-  "{name} is set up: its knobs, fader and buttons are ready to use.": "{name} の設定ができました。ノブ、フェーダー、ボタンをすぐに使えます。",
+  "{name} is set up and ready to use.": "{name} の設定が済み、すぐに使えます。",
   "{name} {version} is already installed": "{name} {version} はすでにインストールされています",
   "{name} · {all} not imported · {picks} picks": "{name} · 未読み込み {all} 枚 · 採用 {picks} 枚",
   "{name}'s: this device starts from a new, empty catalog": "{name} のカタログ：このデバイスは新しい空のカタログから始まります",
