@@ -2958,14 +2958,22 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
         }
         Dialog::DeleteKeyword { keyword, .. } => app.run("keyword.delete", json!({"keyword": keyword})),
         Dialog::KeywordCategories { groups } => {
-            let selected: Vec<_> = groups.iter().filter(|group| group.included).filter_map(|group| {
-                let keywords: Vec<&str> = group.keywords.iter().filter(|member| member.included).map(|member| member.path.as_str()).collect();
-                (keywords.len() >= 2 && !group.name.trim().is_empty()).then_some(json!({"name": group.name.trim(), "keywords": keywords}))
-            }).collect();
-            if selected.is_empty() { return Err(crate::i18n::tr("Choose a category with at least two keywords").to_string()); }
+            let selected: Vec<_> = groups
+                .iter()
+                .filter(|group| group.included)
+                .filter_map(|group| {
+                    let keywords: Vec<&str> = group.keywords.iter().filter(|member| member.included).map(|member| member.path.as_str()).collect();
+                    (keywords.len() >= 2 && !group.name.trim().is_empty()).then_some(json!({"name": group.name.trim(), "keywords": keywords}))
+                })
+                .collect();
+            if selected.is_empty() {
+                return Err(crate::i18n::tr("Choose a category with at least two keywords").to_string());
+            }
             let result = app.run("keyword.categorize", json!({"groups": selected}));
             if result.is_ok() {
-                for group in groups.iter().filter(|group| group.included && !group.name.trim().is_empty() && group.keywords.iter().filter(|member| member.included).count() >= 2) {
+                for group in groups.iter().filter(|group| {
+                    group.included && !group.name.trim().is_empty() && group.keywords.iter().filter(|member| member.included).count() >= 2
+                }) {
                     for member in group.keywords.iter().filter(|member| member.included) {
                         let leaf = member.path.rsplit('|').next().unwrap_or(&member.path);
                         crate::panels::keyword_list::follow(app, &member.path, &format!("{}|{leaf}", group.name.trim()));

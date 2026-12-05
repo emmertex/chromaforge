@@ -414,10 +414,16 @@ fn applying_keyword_categories_validates_the_whole_review_first() {
     s.execute("keyword.create", &json!({"name": "Unique Pine"})).unwrap();
     let before = s.catalog.keyword_tree();
     let undo = s.undo.len();
-    assert!(s.execute("keyword.categorize", &json!({"groups": [
-        {"name": "Reviewed Nature", "keywords": ["Unique Fern", "Unique Pine"]},
-        {"name": "Reviewed Elsewhere", "keywords": ["Unique Fern", "Unique Pine"]}
-    ]})).is_err());
+    assert!(
+        s.execute(
+            "keyword.categorize",
+            &json!({"groups": [
+                {"name": "Reviewed Nature", "keywords": ["Unique Fern", "Unique Pine"]},
+                {"name": "Reviewed Elsewhere", "keywords": ["Unique Fern", "Unique Pine"]}
+            ]})
+        )
+        .is_err()
+    );
     assert_eq!(s.catalog.keyword_tree(), before);
     assert_eq!(s.undo.len(), undo);
 }

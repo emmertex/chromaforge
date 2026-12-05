@@ -1914,7 +1914,9 @@ impl Session {
         const MIN_SIMILARITY: f32 = 0.78;
         fn leaf_paths(nodes: &[lcc_catalog::keywords::KeywordNode], out: &mut Vec<String>) {
             for node in nodes {
-                if node.children.is_empty() && node.count > 0 { out.push(node.path.clone()); }
+                if node.children.is_empty() && node.count > 0 {
+                    out.push(node.path.clone());
+                }
                 leaf_paths(&node.children, out);
             }
         }
@@ -1934,34 +1936,47 @@ impl Session {
                 let (Some(a), Some(b)) = (vectors.get(left), vectors.get(right)) else { continue };
                 let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
                 if dot >= MIN_SIMILARITY {
-                    if let Some(items) = adjacency.get_mut(left) { items.push(right); }
-                    if let Some(items) = adjacency.get_mut(right) { items.push(left); }
+                    if let Some(items) = adjacency.get_mut(left) {
+                        items.push(right);
+                    }
+                    if let Some(items) = adjacency.get_mut(right) {
+                        items.push(left);
+                    }
                 }
             }
         }
         let mut visited = vec![false; paths.len()];
         let mut groups = Vec::new();
         for start in 0..paths.len() {
-            if visited.get(start).copied().unwrap_or(true) || adjacency.get(start).is_none_or(Vec::is_empty) { continue; }
+            if visited.get(start).copied().unwrap_or(true) || adjacency.get(start).is_none_or(Vec::is_empty) {
+                continue;
+            }
             let mut stack = vec![start];
             let mut members = Vec::new();
-            if let Some(value) = visited.get_mut(start) { *value = true; }
+            if let Some(value) = visited.get_mut(start) {
+                *value = true;
+            }
             while let Some(index) = stack.pop() {
-                if let Some(path) = paths.get(index) { members.push(path.clone()); }
+                if let Some(path) = paths.get(index) {
+                    members.push(path.clone());
+                }
                 if let Some(neighbors) = adjacency.get(index) {
                     for neighbor in neighbors {
                         if !visited.get(*neighbor).copied().unwrap_or(true) {
-                            if let Some(value) = visited.get_mut(*neighbor) { *value = true; }
+                            if let Some(value) = visited.get_mut(*neighbor) {
+                                *value = true;
+                            }
                             stack.push(*neighbor);
                         }
                     }
                 }
             }
-            if members.len() >= 2 { groups.push(members); }
+            if members.len() >= 2 {
+                groups.push(members);
+            }
         }
         Ok(groups)
     }
-
 
     /// Encode `text` using the active ML embedder (reusing `ml.last_query` when the text and model tag match).
     fn encode_query_vec(&mut self, cmd_name: &'static str, text: &str) -> crate::Result<(Arc<dyn Encoder>, String, Vec<f32>)> {

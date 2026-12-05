@@ -92,24 +92,38 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
         let response = ui.selectable_label(grouped, label);
         register(ui.ctx(), "keywordList:groupByWordCount", response.rect);
         if response.clicked() {
-            app.ui.keyword_list_grouping = if grouped {
-                crate::state::KeywordListGrouping::Tree
-            } else {
-                crate::state::KeywordListGrouping::WordCount
-            };
+            app.ui.keyword_list_grouping =
+                if grouped { crate::state::KeywordListGrouping::Tree } else { crate::state::KeywordListGrouping::WordCount };
         }
-        let suggest = ui.button(crate::i18n::tr("Suggest Categories")).on_hover_text(crate::i18n::tr("Use CLIP text similarity when available, or local photo co-occurrence"));
+        let suggest = ui
+            .button(crate::i18n::tr("Suggest Categories"))
+            .on_hover_text(crate::i18n::tr("Use CLIP text similarity when available, or local photo co-occurrence"));
         register(ui.ctx(), "keywordList:suggestCategories", suggest.rect);
         if suggest.clicked() {
-            let clip_groups = app.run("keyword.suggestCategories", json!({})).ok()
+            let clip_groups = app
+                .run("keyword.suggestCategories", json!({}))
+                .ok()
                 .and_then(|result| result.get("groups").and_then(serde_json::Value::as_array).cloned())
-                .map(|raw_groups| raw_groups.into_iter().enumerate().filter_map(|(index, items)| {
-                    let keywords = items.as_array()?.iter().filter_map(serde_json::Value::as_str)
-                        .map(|path| crate::state::KeywordCategoryMember { path: path.to_string(), included: true }).collect::<Vec<_>>();
-                    (keywords.len() >= 2).then_some(crate::state::KeywordCategoryProposal {
-                        name: format!("Suggested Category {}", index + 1), included: true, keywords,
-                    })
-                }).collect::<Vec<_>>()).filter(|groups| !groups.is_empty());
+                .map(|raw_groups| {
+                    raw_groups
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(index, items)| {
+                            let keywords = items
+                                .as_array()?
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .map(|path| crate::state::KeywordCategoryMember { path: path.to_string(), included: true })
+                                .collect::<Vec<_>>();
+                            (keywords.len() >= 2).then_some(crate::state::KeywordCategoryProposal {
+                                name: format!("Suggested Category {}", index + 1),
+                                included: true,
+                                keywords,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .filter(|groups| !groups.is_empty());
             let groups = clip_groups.unwrap_or_else(|| suggest_categories(&app.session.catalog));
             if !groups.is_empty() {
                 app.ui.dialog = Some(Dialog::KeywordCategories { groups });
@@ -194,7 +208,9 @@ fn suggest_categories(catalog: &Catalog) -> Vec<crate::state::KeywordCategoryPro
             }
         }
         // Avoid quadratic work on malformed or unusually tag-heavy metadata records.
-        if used.len() > 250 { continue; }
+        if used.len() > 250 {
+            continue;
+        }
         let mut list: Vec<usize> = used.into_iter().collect();
         list.sort_unstable();
         for index in &list {
@@ -217,23 +233,35 @@ fn suggest_categories(catalog: &Catalog) -> Vec<crate::state::KeywordCategoryPro
         let (Some(a_count), Some(b_count)) = (use_count.get(a), use_count.get(b)) else { continue };
         let union = a_count.saturating_add(*b_count).saturating_sub(shared);
         if shared >= MIN_SHARED_PHOTOS && union > 0 && shared as f64 / union as f64 >= MIN_JACCARD {
-            if let Some(items) = adjacency.get_mut(a) { items.push(b); }
-            if let Some(items) = adjacency.get_mut(b) { items.push(a); }
+            if let Some(items) = adjacency.get_mut(a) {
+                items.push(b);
+            }
+            if let Some(items) = adjacency.get_mut(b) {
+                items.push(a);
+            }
         }
     }
     let mut visited = vec![false; paths.len()];
     let mut groups = Vec::new();
     for start in 0..paths.len() {
-        if visited.get(start).copied().unwrap_or(true) || adjacency.get(start).is_none_or(Vec::is_empty) { continue; }
+        if visited.get(start).copied().unwrap_or(true) || adjacency.get(start).is_none_or(Vec::is_empty) {
+            continue;
+        }
         let mut stack = vec![start];
         let mut members = Vec::new();
-        if let Some(value) = visited.get_mut(start) { *value = true; }
+        if let Some(value) = visited.get_mut(start) {
+            *value = true;
+        }
         while let Some(index) = stack.pop() {
-            if let Some(path) = paths.get(index) { members.push(path.clone()); }
+            if let Some(path) = paths.get(index) {
+                members.push(path.clone());
+            }
             if let Some(neighbors) = adjacency.get(index) {
                 for neighbor in neighbors {
                     if !visited.get(*neighbor).copied().unwrap_or(true) {
-                        if let Some(value) = visited.get_mut(*neighbor) { *value = true; }
+                        if let Some(value) = visited.get_mut(*neighbor) {
+                            *value = true;
+                        }
                         stack.push(*neighbor);
                     }
                 }
@@ -293,9 +321,7 @@ fn word_count_groups(tree: &[KeywordNode], filter: &str) -> Vec<(usize, Vec<Row>
     for group in &mut groups {
         group.sort_by_cached_key(|row| (row.name.to_lowercase(), row.path.to_lowercase()));
     }
-    groups.into_iter().enumerate().filter_map(|(i, rows)| {
-        (!rows.is_empty()).then_some((i + 1, rows))
-    }).collect()
+    groups.into_iter().enumerate().filter_map(|(i, rows)| (!rows.is_empty()).then_some((i + 1, rows))).collect()
 }
 
 /// After the keyword `from` became `to` (renamed, moved or merged), the list's pick and open

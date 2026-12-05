@@ -72,7 +72,9 @@ fn info_from(p: &Value, base: KeywordInfo) -> KeywordInfo {
 fn flatten_keyword_ops(op: lcc_catalog::Op, out: &mut Vec<lcc_catalog::Op>) {
     match op {
         lcc_catalog::Op::Batch { ops } => {
-            for op in ops { flatten_keyword_ops(op, out); }
+            for op in ops {
+                flatten_keyword_ops(op, out);
+            }
         }
         op => out.push(op),
     }
@@ -80,8 +82,12 @@ fn flatten_keyword_ops(op: lcc_catalog::Op, out: &mut Vec<lcc_catalog::Op>) {
 
 fn keyword_is_leaf(nodes: &[lcc_catalog::KeywordNode], path: &str) -> bool {
     for node in nodes {
-        if lcc_catalog::keywords::same(&node.path, path) { return node.children.is_empty(); }
-        if keyword_is_leaf(&node.children, path) { return true; }
+        if lcc_catalog::keywords::same(&node.path, path) {
+            return node.children.is_empty();
+        }
+        if keyword_is_leaf(&node.children, path) {
+            return true;
+        }
     }
     false
 }
@@ -90,20 +96,29 @@ fn keyword_is_leaf(nodes: &[lcc_catalog::KeywordNode], path: &str) -> bool {
 fn categorize(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "keyword.categorize";
     let groups = p.get("groups").and_then(Value::as_array).ok_or_else(|| bad(C, "`groups` must be an array"))?;
-    if groups.is_empty() || groups.len() > 200 { return Err(bad(C, "choose between 1 and 200 suggested groups")); }
+    if groups.is_empty() || groups.len() > 200 {
+        return Err(bad(C, "choose between 1 and 200 suggested groups"));
+    }
     let mut trial = s.catalog.clone();
     let mut ops = Vec::new();
     let mut moved = Vec::<(String, String)>::new();
     let mut seen_names = std::collections::HashSet::new();
     let mut seen_keywords = std::collections::HashSet::new();
     for group in groups {
-        let name = group.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty() && !name.contains('|'))
-            .ok_or_else(|| bad(C, "each group needs a one-level category name"))?.to_string();
+        let name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.contains('|'))
+            .ok_or_else(|| bad(C, "each group needs a one-level category name"))?
+            .to_string();
         if !seen_names.insert(name.to_lowercase()) || trial.has_keyword(&name) {
             return Err(bad(C, format!("the category “{name}” already exists")));
         }
         let keywords = group.get("keywords").and_then(Value::as_array).ok_or_else(|| bad(C, "each group needs a `keywords` array"))?;
-        if keywords.len() < 2 { return Err(bad(C, "each category needs at least two keywords")); }
+        if keywords.len() < 2 {
+            return Err(bad(C, "each category needs at least two keywords"));
+        }
         let create = trial.create_keyword_ops(&name, KeywordInfo::default(), &[]).map_err(|e| bad(C, e.to_string()))?;
         trial.apply_new(create.clone()).map_err(|e| bad(C, e.to_string()))?;
         flatten_keyword_ops(create, &mut ops);
@@ -113,7 +128,9 @@ fn categorize(s: &mut Session, p: &Value) -> Result<Value> {
             if !keyword_is_leaf(&trial.keyword_tree(), &from) {
                 return Err(bad(C, format!("“{from}” contains other keywords; only leaf keywords can be categorized")));
             }
-            if !seen_keywords.insert(from.to_lowercase()) { return Err(bad(C, format!("“{from}” appears in more than one group"))); }
+            if !seen_keywords.insert(from.to_lowercase()) {
+                return Err(bad(C, format!("“{from}” appears in more than one group")));
+            }
             let leaf = from.rsplit('|').next().unwrap_or(&from);
             let to = format!("{name}|{leaf}");
             let move_op = trial.move_keyword_ops(&from, Some(&name), false).map_err(|e| bad(C, e.to_string()))?;
@@ -122,10 +139,16 @@ fn categorize(s: &mut Session, p: &Value) -> Result<Value> {
             moved.push((from, to));
         }
     }
-    if ops.is_empty() { return Ok(json!({"groups": 0, "moved": 0})); }
+    if ops.is_empty() {
+        return Ok(json!({"groups": 0, "moved": 0}));
+    }
     let changed = moved.len();
     let result = commit_keywords(s, "Categorize Keywords", lcc_catalog::Op::Batch { ops }, |path| {
-        moved.iter().find(|(from, _)| lcc_catalog::keywords::is_under(path, from)).map(|(from, to)| reparent(path, from, to)).or_else(|| Some(path.to_string()))
+        moved
+            .iter()
+            .find(|(from, _)| lcc_catalog::keywords::is_under(path, from))
+            .map(|(from, to)| reparent(path, from, to))
+            .or_else(|| Some(path.to_string()))
     })?;
     Ok(json!({"groups": groups.len(), "moved": changed, "result": result}))
 }
