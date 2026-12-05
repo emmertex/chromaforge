@@ -1277,8 +1277,11 @@ impl Gpu {
                     return false;
                 }
                 let (tx, rx) = std::sync::mpsc::channel();
+                let answer = answers_maps();
                 b.slice(..size).map_async(wgpu::MapMode::Write, move |r| {
-                    let _ = tx.send(r);
+                    if answer {
+                        let _ = tx.send(r);
+                    }
                 });
                 let started = std::time::Instant::now();
                 loop {
@@ -1288,6 +1291,8 @@ impl Gpu {
                     match rx.recv_timeout(std::time::Duration::from_millis(1)) {
                         Ok(Ok(())) => break,
                         Ok(Err(_)) => return false,
+                        // dropped unanswered (see `mapped`): the mapping is there, or the view below fails
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(_) if started.elapsed() < MAP_WAIT => {}
                         Err(_) => return false,
                     }
@@ -1487,8 +1492,11 @@ impl Gpu {
         let index = self.submit([enc.finish()]);
         let slice = staging.slice(..size);
         let (tx, rx) = std::sync::mpsc::channel();
+        let answer = answers_maps();
         slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
+            if answer {
+                let _ = tx.send(r);
+            }
         });
         let failed = |why: String| {
             fail(FailKind::Fatal, format!("readback failed: {why}"));
@@ -1509,13 +1517,19 @@ impl Gpu {
             Err(e) => return failed(e.to_string()),
         }
         // another thread's poll may be the one that runs the callback: allow it a moment
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return failed(format!("{e}")),
-            Err(e) => return failed(format!("map callback: {e}")),
-        }
+        let dropped = match mapped(rx.recv_timeout(std::time::Duration::from_secs(10))) {
+            Mapped::Yes => false,
+            Mapped::Dropped => true,
+            Mapped::Failed(e) => return failed(e),
+        };
         let data = match slice.get_mapped_range() {
             Ok(d) => d,
+            // the answer was dropped and the buffer isn't mapped after all: this render only (the
+            // device answered the wait, so it is not lost)
+            Err(e) if dropped && !self.lost.load(Ordering::Relaxed) => {
+                fail(FailKind::Busy, format!("the GPU's readback was dropped ({e:?}); this render only"));
+                return zeros();
+            }
             Err(e) => return failed(format!("{e:?}")),
         };
         let mut at = 0usize;
@@ -1545,6 +1559,49 @@ const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60)
 
 /// Longest wait for a recycled upload buffer to be mapped again once the GPU is done with it.
 const MAP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How the wait for a `map_async` callback ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Mapped {
+    Yes,
+    /// The callback was dropped without being called. wgpu-core 30 does this when the window's
+    /// surface is configured on the device while another thread submits work: `configure` waits for
+    /// the GPU, collects every mapping that finished meanwhile, and when the queue is not empty
+    /// after the wait it returns `GpuWaitTimeout` ("Failed to wait for GPU to come idle before
+    /// reconfiguring the Surface") without calling them. The mappings themselves are done, so the
+    /// buffer is read as usual. Taken for a lost device, it replaced the window's healthy device in
+    /// the middle of a slider drag, and two devices then held the card's memory (2026-11-28).
+    Dropped,
+    Failed(String),
+}
+
+fn mapped(r: Result<Result<(), wgpu::BufferAsyncError>, std::sync::mpsc::RecvTimeoutError>) -> Mapped {
+    match r {
+        Ok(Ok(())) => Mapped::Yes,
+        Ok(Err(e)) => Mapped::Failed(e.to_string()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Mapped::Dropped,
+        Err(e) => Mapped::Failed(format!("map callback: {e}")),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Map callbacks on this thread drop their answer, as wgpu-core's surface configure does (see
+    /// [`Mapped::Dropped`]).
+    static DROPPED_MAP_ANSWERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether map callbacks made on this thread send their answer (tests drop it).
+fn answers_maps() -> bool {
+    #[cfg(test)]
+    {
+        !DROPPED_MAP_ANSWERS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
 
 /// `{ENV_PREFIX}_GPU_LIMITS`: lower the device limits, e.g. to reproduce a smaller adapter.
 /// `webgpu` / `downlevel` = 128 MiB storage bindings and 256 MiB buffers (the WebGPU defaults),
@@ -1604,18 +1661,19 @@ pub(crate) fn read_texture(
     }
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
+    let answer = answers_maps();
     slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+        if answer {
+            let _ = tx.send(r);
+        }
     });
     // (the render path's wait: queued work ahead of the copy can take that long too)
     let wait = READBACK_TIMEOUT;
     // (for this copy's own submission, not the whole queue: exports sharing the device queue work ahead of it that this
     // wait would sit through; and never a panic on a lost device, as `Gpu::poll`)
     poll_device(device, wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(wait) }).map_err(|e| e.to_string())?;
-    match rx.recv_timeout(wait) {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("{e}")),
-        Err(e) => return Err(format!("map callback: {e}")),
+    if let Mapped::Failed(e) = mapped(rx.recv_timeout(wait)) {
+        return Err(e);
     }
     let bytes = slice.get_mapped_range().map_err(|e| format!("{e:?}"))?;
     let mut data = Vec::with_capacity(width * height);
@@ -1800,8 +1858,20 @@ pub fn groups1(n: usize) -> [u32; 3] {
 /// naming a `Surface` is the window's swapchain: one failed `Surface::configure` (a resize or desktop
 /// switch) leaves the device fine, and eframe configures it again. A device that is really gone is
 /// reported by the device-lost callback.
+///
+/// The frame eframe draws right after such a failure is the window's too: egui-wgpu still draws at
+/// the size it asked for, and wgpu rejects its scissor rectangle against the smaller surface it
+/// kept ("Scissor Rect { … } is not contained in the render target", in egui-wgpu's encoder
+/// labelled `encoder` and its `egui_*` resources). Taken for the renderer's failure, it replaced the
+/// window's healthy device during a slider drag (reproduced with resizes while renders ran,
+/// 2026-11-29).
 pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
-    !(window && error.contains("Surface::"))
+    !(window && window_frame_error(error))
+}
+
+/// Whether an uncaptured error is the window's own drawing: its surface, or egui-wgpu's frame.
+fn window_frame_error(error: &str) -> bool {
+    error.contains("Surface::") || error.contains("label = 'encoder'") || error.contains("set_scissor_rect") || error.contains("'egui")
 }
 
 #[cfg(test)]
@@ -1815,6 +1885,17 @@ mod tests {
         assert!(!super::stops_renderer(true, surface));
         assert!(super::stops_renderer(false, surface));
         assert!(super::stops_renderer(true, "Validation Error\n  In Queue::submit\n    Buffer is destroyed"));
+    }
+
+    /// The frame egui draws right after a failed `Surface::configure` (at the old size) is the
+    /// window's error too, on the window's device only (seen 2026-11-29: it replaced the device).
+    #[test]
+    fn the_window_frame_after_a_failed_configure_leaves_the_renderer_on_the_gpu() {
+        let scissor = "Validation Error\n\nCaused by:\n  In a CommandEncoder, label = 'encoder'\n    In a set_scissor_rect command\n      Scissor Rect { x: 0, y: 0, w: 1600, h: 42 } is not contained in the render target (1500, 950, 1)";
+        let submit = "Validation Error\n\nCaused by:\n  In Queue::submit\n    In a set_scissor_rect command\n      Scissor Rect { x: 0, y: 0, w: 1600, h: 42 } is not contained in the render target (1500, 950, 1)";
+        assert!(!super::stops_renderer(true, scissor));
+        assert!(!super::stops_renderer(true, submit));
+        assert!(super::stops_renderer(false, scissor), "a device of the renderer's own has no window frames");
     }
 
     #[test]
@@ -1923,6 +2004,34 @@ mod tests {
         super::keep_staging(&pool, half, |b| *b);
         super::keep_staging(&pool, 1, |b| *b);
         assert_eq!(pool.lock().unwrap().len(), 2, "the third would pass the limit");
+    }
+
+    /// A map callback that wgpu drops unanswered (the window's surface configured while renders
+    /// submit, see [`super::Mapped::Dropped`]) leaves the mapping done: uploads and readbacks still
+    /// come back intact, and the render does not fail (it used to fail as `Fatal` and replace the
+    /// device).
+    #[test]
+    fn a_dropped_map_answer_is_read_not_taken_for_a_lost_device() {
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let words = 777_001; // a size no other test uses
+        let data: Vec<u32> = (0..words as u32).map(|i| i.wrapping_mul(2_246_822_519)).collect();
+        // once to fill the staging pools, then with the answers dropped (a recycled upload buffer
+        // is mapped for writing again)
+        let b = g.upload(&data);
+        let _: Vec<u32> = g.finish_and_read(g.encoder(), &b, words);
+        let _ = super::take_failure();
+        super::DROPPED_MAP_ANSWERS.with(|d| d.set(true));
+        let b = g.upload(&data);
+        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, words);
+        super::DROPPED_MAP_ANSWERS.with(|d| d.set(false));
+        let failure = super::take_failure();
+        assert!(failure.is_none(), "no failure: {failure:?}");
+        assert!(back == data, "the data comes back intact");
+        assert_eq!(super::mapped(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)), super::Mapped::Dropped);
+        assert!(matches!(super::mapped(Err(std::sync::mpsc::RecvTimeoutError::Timeout)), super::Mapped::Failed(_)));
     }
 
     #[test]
