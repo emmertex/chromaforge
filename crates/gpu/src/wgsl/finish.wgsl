@@ -1411,8 +1411,7 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
 fn colour_map_apply(d: vec3<f32>) -> vec3<f32> {
     let lab = oklab(d);
     let c = length(lab.yz);
-    let t = clamp((c - 0.008) / (0.035 - 0.008), 0.0, 1.0);
-    let fade = t * t * (3.0 - 2.0 * t);
+    let fade = sstep(0.008, 0.035, c);
     if (!(fade > 0.0)) {
         return d;
     }
@@ -1487,11 +1486,7 @@ fn hue_clip(c: vec3<f32>, peak: f32) -> vec3<f32> {
     return vec3<f32>(lo) + (c - vec3<f32>(lo)) * ((peak - lo) / (hi - lo));
 }
 
-// NaN and infinity tests on the bits (a compiler may fold `v != v` away)
-fn is_nan(v: f32) -> bool {
-    let b = bitcast<u32>(v);
-    return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u;
-}
+// the infinity test on the bits (a compiler may fold `v != v` away; `is_nan`, in `common.wgsl`, is the same)
 fn is_finite(v: f32) -> bool {
     return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
 }

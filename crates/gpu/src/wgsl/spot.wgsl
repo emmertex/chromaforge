@@ -41,14 +41,6 @@ fn bilinear(x: f32, y: f32) -> vec3<f32> {
     return top + (bot - top) * ty;
 }
 
-// `spots::smooth`, defined for e1 ≤ e0 as the step at e1 (no feather).
-fn spot_smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    if (e1 <= e0) {
-        return select(0.0, 1.0, x >= e1);
-    }
-    return sstep(e0, e1, x);
-}
-
 // Alpha, source patch and (Heal) the difference outside the stroke, over the box.
 @compute @workgroup_size(16, 16)
 fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -68,7 +60,7 @@ fn spot_prep(@builtin(global_invocation_id) gid: vec3<u32>) {
         let ey = py - pts[2u * k + 1u];
         d = min(d, sqrt(ex * ex + ey * ey));
     }
-    let alpha = (1.0 - spot_smooth(pf(8u), pf(7u), d)) * pf(9u);
+    let alpha = (1.0 - sstep(pf(8u), pf(7u), d)) * pf(9u);
     al[i] = alpha;
     let s = bilinear(px + pf(10u), py + pf(11u));
     sp[3u * i] = s.x;

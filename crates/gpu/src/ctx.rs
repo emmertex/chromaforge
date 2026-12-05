@@ -2032,6 +2032,184 @@ mod tests {
         assert!(lines.contains(&format!("return 0.5 * ({m} + {n});").as_str()), "the median is not the mean of {m} and {n}");
     }
 
+    /// The WGSL of `src` without its comments (`//` to the end of the line, `/* */` blocks): what the compiler sees. A
+    /// name or a number that appears only in a comment is not used by the kernel, so a test of what the kernels "use" reads
+    /// this, never the raw text.
+    pub(super) fn code_only(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut chars = src.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, chars.peek()) {
+                ('/', Some('/')) => {
+                    for d in chars.by_ref() {
+                        if d == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                }
+                ('/', Some('*')) => {
+                    chars.next();
+                    let mut prev = ' ';
+                    for d in chars.by_ref() {
+                        if prev == '*' && d == '/' {
+                            break;
+                        }
+                        if d == '\n' {
+                            out.push('\n');
+                        }
+                        prev = d;
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Every kernel module's source (the module, without the prelude) and the shared `common.wgsl`, comments removed.
+    pub(super) fn all_code() -> Vec<(&'static str, String)> {
+        let mut v: Vec<(&'static str, String)> =
+            super::MODULES.iter().map(|m| (m.entries.first().copied().unwrap_or("?"), code_only(m.src))).collect();
+        v.push(("common", code_only(include_str!("wgsl/common.wgsl"))));
+        v
+    }
+
+    #[test]
+    fn comments_are_not_code() {
+        let src = "a // SPOT_GAIN_FLOOR\nb /* SPOT_GAIN_FLOOR\n 1.8 */ c // 72 /* x\nd";
+        let code = code_only(src);
+        assert!(!code.contains("SPOT") && !code.contains("1.8") && !code.contains("72") && !code.contains('x'), "{code:?}");
+        assert!(code.contains('a') && code.contains('b') && code.contains('c') && code.contains('d'));
+        assert_eq!(code.lines().count(), src.lines().count(), "lines are kept, so a position still names its line");
+        // (a division is not a comment)
+        assert_eq!(code_only("x / y /z"), "x / y /z");
+    }
+
+    /// Run the one-thread-per-output kernel `body` (the text of `fn t(@builtin(global_invocation_id) g: vec3<u32>)`'s
+    /// body, writing `out[g.x]`, with `P` the words of `params`) over `n` outputs on the render device, in the module
+    /// prelude every real kernel has (the constants, `P`, `common.wgsl`). `None` without an adapter.
+    pub(super) fn run_snippet(body: &str, params: &[u32], n: usize) -> Option<Vec<f32>> {
+        let g = crate::device()?;
+        let module = super::Module {
+            src: Box::leak(
+                format!("@compute @workgroup_size(64)\nfn t(@builtin(global_invocation_id) g: vec3<u32>) {{\n{body}\n}}\n").into_boxed_str(),
+            ),
+            bindings: &[("out", true, "f32")],
+            entries: &["t"],
+        };
+        let src = super::module_source(&module, &super::constants());
+        let shader = g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let layout = g.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[super::storage_entry(0, true), super::storage_entry(1, false)],
+        });
+        let pipeline_layout =
+            g.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("t"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("t"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let p = g.upload(if params.is_empty() { &[0u32] } else { params });
+        let out = g.buffer(n);
+        let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: p.raw().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: out.raw().as_entire_binding() },
+            ],
+        });
+        let mut enc = g.encoder();
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("t"), timestamp_writes: None });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(n.div_ceil(64) as u32, 1, 1);
+        }
+        Some(g.finish_and_read(enc, &out, n))
+    }
+
+    /// `(e0, e1, x)` at the cases `lcc_raster::smoothstep` documents: distinct, meeting (on, below, above, zero, at the
+    /// edge's own neighbours), descending, a NaN edge, a NaN `x`, infinities. The one table both sides are held to.
+    fn smoothstep_cases() -> Vec<[f32; 3]> {
+        let n = f32::NAN;
+        let mut v = Vec::new();
+        for (e0, e1) in [(0.0f32, 1.0f32), (0.2, 0.2001), (-4.8, 0.3), (0.5, 0.0), (3.0, -2.0)] {
+            for k in -3..=13 {
+                v.push([e0, e1, e0 + (e1 - e0) * k as f32 / 10.0]);
+            }
+        }
+        for e in [0.0f32, 0.3, -2.0, 1e30] {
+            for x in [e - 1.0, f32::from_bits(e.to_bits().wrapping_add(1)), e, e + 1.0, f32::INFINITY, f32::NEG_INFINITY, n] {
+                v.push([e, e, x]);
+            }
+        }
+        for x in [-5.0f32, 0.5, 1.5, f32::INFINITY, f32::NEG_INFINITY, n] {
+            v.push([n, 1.0, x]);
+            v.push([0.0, n, x]);
+            v.push([n, n, x]);
+            v.push([0.0, 1.0, x]);
+        }
+        v
+    }
+
+    /// The kernels' `sstep` (`common.wgsl`, the one every kernel calls) answers as `lcc_raster::smoothstep` at every case
+    /// the CPU documents, including the ones the old unguarded kernel got wrong (edges that meet: 0/0; a NaN: unspecified
+    /// `clamp`). Run on the adapter; the text-level check below holds without one.
+    #[test]
+    fn the_kernels_sstep_is_the_cpus_smoothstep_at_meeting_descending_and_nan_edges() {
+        let cases = smoothstep_cases();
+        let params: Vec<u32> = cases.iter().flatten().map(|v| v.to_bits()).collect();
+        let Some(got) = run_snippet(
+            "if (g.x < arrayLength(&out)) { out[g.x] = sstep(pf(3u * g.x), pf(3u * g.x + 1u), pf(3u * g.x + 2u)); }",
+            &params,
+            cases.len(),
+        ) else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        assert_eq!(got.len(), cases.len());
+        let mut wrong = Vec::new();
+        for (c, g) in cases.iter().zip(&got) {
+            let want = lcc_raster::smoothstep(c[0], c[1], c[2]);
+            let same = (want.is_nan() && g.is_nan()) || (!want.is_nan() && (want - g).abs() <= 2e-6);
+            if !same {
+                wrong.push(format!("smoothstep({}, {}, {}) = {want} on the CPU, {g} in the kernel", c[0], c[1], c[2]));
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    }
+
+    /// Without an adapter: no kernel has a smoothstep of its own. `sstep` (guarded as the CPU's, NaN by bits) is the
+    /// only cubic in any module's code, and the WGSL builtin `smoothstep` (undefined for edges that meet) is called
+    /// nowhere; the spot kernel's own `spot_smooth` is gone. Read from the code with comments removed.
+    #[test]
+    fn no_kernel_has_a_smoothstep_of_its_own() {
+        for (name, code) in all_code() {
+            assert!(!code.contains("smoothstep("), "{name}: calls the builtin smoothstep, undefined for edges that meet: use sstep");
+            assert!(!code.contains("spot_smooth"), "{name}: its own smoothstep");
+            let cubics = code.matches("(3.0 - 2.0 *").count();
+            // (`common`: `sstep` itself; `main` (finish.wgsl): the grain's value-noise interpolant in x and y, which has no edges)
+            let allowed = match name {
+                "common" => 1,
+                "main" => 2,
+                _ => 0,
+            };
+            assert_eq!(cubics, allowed, "{name}: a cubic smoothstep typed outside `sstep`");
+        }
+        let common = code_only(include_str!("wgsl/common.wgsl"));
+        let sstep = common.split("fn sstep(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap_or_default();
+        assert!(!sstep.is_empty(), "sstep moved");
+        for part in ["width == 0.0", "is_nan(width)", "x < e1", "is_nan(x)"] {
+            assert!(sstep.contains(part), "sstep lost its guard `{part}`");
+        }
+    }
+
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
     #[test]
     fn every_entry_point_has_a_kernel() {

@@ -270,8 +270,7 @@ fn nrcj_speck(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
                     top = top2(top, sshare(ja(dn - 1u), m, du, dv, vu, vv, excess));
                     top = top2(top, sshare(ja(dn + 1u), m, du, dv, vu, vv, excess));
                     let compact = clamp((0.8 - top.y) / 0.3, 0.0, 1.0);
-                    let t = clamp((excess - threshold) / threshold, 0.0, 1.0);
-                    let k = share * t * t * (3.0 - 2.0 * t) * alone * compact;
+                    let k = share * sstep(threshold, 2.0 * threshold, excess) * alone * compact;
                     if (k > 0.0) {
                         o.y += k * (m.y - p.y);
                         o.z += k * (m.z - p.z);
@@ -320,8 +319,8 @@ fn nrcj_pilot(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
         let tv = (va * va + vp * vp + vb * vb) / nv;
         let vvar = tv.x + tv.y + tv.z;
         // the axis choice fades in between 0.8 and 1.25 times its bound (nrc_joint::pilot_pick)
-        let sv = smoothstep(0.8, 1.25, vh / max(4.0, 4.0 * vvar));
-        let sh = smoothstep(0.8, 1.25, vvar / max(4.0, 4.0 * vh));
+        let sv = sstep(0.8, 1.25, vh / max(4.0, 4.0 * vvar));
+        let sh = sstep(0.8, 1.25, vvar / max(4.0, 4.0 * vh));
         if (sv >= 1.0) {
             out = mv;
         } else if (sh >= 1.0) {
