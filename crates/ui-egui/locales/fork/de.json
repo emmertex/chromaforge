@@ -3704,6 +3704,7 @@
   "`lcc-cli run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`lcc-cli run --import <folder>` (und die MCP-Werkzeuge, die Ordner annehmen) erfasst jetzt HEIC, HEIF und Nikon NRW",
   "a copy of the original": "eine Kopie des Originals",
   "a copy of the original, with an XMP sidecar": "eine Kopie des Originals, mit einer XMP-Seitendatei",
+  "a frame is black or far darker or brighter than the others": "ein Bild ist schwarz oder viel dunkler oder heller als die anderen",
   "a photo matches any group": "ein Foto passt zu einer beliebigen Gruppe",
   "a photo matches every group": "ein Foto passt zu jeder Gruppe",
   "a word per topic; every word must match": "ein Wort pro Begriff; jedes Wort muss passen",

@@ -3824,6 +3824,7 @@
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` також виводить попередження в stderr (issue #168); `{env}_LOG` або `RUST_LOG` вибирає інший рівень.",
   "a copy of the original": "копія оригіналу",
   "a copy of the original, with an XMP sidecar": "копія оригіналу з XMP-сайдкаром",
+  "a frame is black or far darker or brighter than the others": "один із кадрів чорний або набагато темніший чи світліший за решту",
   "a photo matches any group": "фото відповідає будь-якій групі",
   "a photo matches every group": "фото відповідає кожній групі",
   "a word per topic; every word must match": "одне слово на тему; усі слова мають збігтися",

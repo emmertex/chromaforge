@@ -389,7 +389,7 @@ mod tests {
         let mut s = series(&spec).unwrap();
         let r = register_tiles(&mut s, &m, &eight_tiles(), &RegisterOptions::default());
         let Outcome::Fallback { reason, .. } = r.outcome else { panic!("registered a series with a dead frame: {:?}", r.outcome) };
-        assert_eq!(reason, FallbackReason::NoStart);
+        assert_eq!(reason, FallbackReason::DeadFrame);
     }
 
     #[test]

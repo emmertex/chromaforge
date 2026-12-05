@@ -4063,6 +4063,7 @@
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` kirjaa varoitukset myös stderriin (issue #168); `{env}_LOG` tai `RUST_LOG` valitsee toisen tason.",
   "a copy of the original": "kopio alkuperäisestä",
   "a copy of the original, with an XMP sidecar": "kopio alkuperäisestä, XMP-sivutiedostolla",
+  "a frame is black or far darker or brighter than the others": "yksi kuvista on musta tai paljon muita tummempi tai vaaleampi",
   "a photo matches any group": "kuva vastaa mitä tahansa ryhmää",
   "a photo matches every group": "kuva vastaa jokaista ryhmää",
   "a word per topic; every word must match": "yksi sana per aihe; jokaisen sanan on vastattava",

@@ -4145,6 +4145,7 @@
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` loggar varningar även på stderr (ärende #168); `{env}_LOG` eller `RUST_LOG` väljer en annan nivå.",
   "a copy of the original": "en kopia av originalet",
   "a copy of the original, with an XMP sidecar": "en kopia av originalet, med en XMP-sidfilspar",
+  "a frame is black or far darker or brighter than the others": "en bild är svart eller mycket mörkare eller ljusare än de andra",
   "a photo matches any group": "ett foto matchar någon grupp",
   "a photo matches every group": "ett foto matchar varje grupp",
   "a word per topic; every word must match": "ett ord per ämne; varje ord måste matcha",
