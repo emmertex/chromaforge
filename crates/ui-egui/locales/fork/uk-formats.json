@@ -10,6 +10,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 завдання не можна зупинити, і під час виходу зараз воно може перерватися: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": прийнято {accepted}, на перевірку {pending}, відхилено {rejected}",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} з часом, який пояс не може розмістити",
+  "A group named “{name}” is already there": "Група з назвою «{name}» там уже є",
   "A profile “{name}” is already there.": "Профіль «{name}» уже існує.",
   "A saved location named “{name}” already exists": "Збережене місце «{name}» уже існує",
   "A test information message. It stays {secs} s.": "Тестове інформаційне повідомлення. Воно залишається {secs} с.",

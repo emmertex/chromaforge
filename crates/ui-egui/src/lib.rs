@@ -115,6 +115,7 @@ pub mod pick;
 pub mod plate;
 mod pointer_repair;
 pub mod popup_typeahead;
+pub mod preset_order;
 pub mod print_ui;
 pub mod print_view;
 pub mod progress;
@@ -1796,6 +1797,13 @@ impl LccApp {
         }
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
+        }
+        // a preset group renamed or moved keeps its place in the shared order
+        if let Ok(v) = &r
+            && matches!(id, "preset.renameGroup" | "preset.moveGroup")
+            && let (Some(old), Some(new)) = (params.get("group").and_then(Value::as_str), v.get("group").and_then(Value::as_str))
+        {
+            preset_order::renamed(&mut self.ui.settings.preset_group_order, old.trim(), new);
         }
         if let Ok(v) = &r
             && id == "ml.status"

@@ -1495,7 +1495,7 @@
   "Heals small dark or red spots on the skin of the faces (and, if you like, of the body).": "顔の肌（必要なら体の肌も）の小さな暗い点や赤い点を修復します。",
   "Height (pixels)": "高さ（ピクセル）",
   "Height (uncropped, pixels)": "高さ（切り抜き前、ピクセル）",
-  "Hidden presets leave the Presets panel and the pickers; At Import ones come first when importing. Drag presets onto a group to move them there (Ctrl-click or Shift-click picks several); double-click a name to rename it.": "非表示のプリセットはプリセットパネルと選択メニューに表示されません。「読み込み時」のプリセットは読み込み時に先頭に表示されます。プリセットをグループにドラッグすると移動できます（Ctrl-クリックまたは Shift-クリックで複数選択）。名前をダブルクリックすると名前を変更できます。",
+  "Hidden presets leave the Presets panel and the pickers; At Import ones come first when importing. Drag presets onto a group to move them there (Ctrl-click or Shift-click picks several). Drag a group above or below another to reorder; the Presets panel follows. Double-click a name to rename it.": "非表示のプリセットはプリセットパネルと選択メニューに表示されません。「読み込み時」のプリセットは読み込み時に先頭に表示されます。プリセットをグループにドラッグすると移動できます（Ctrl-クリックまたは Shift-クリックで複数選択）。名前をダブルクリックすると名前を変更できます。グループを別のグループの上または下へドラッグすると並べ替えられます。プリセットパネルにも反映されます。",
   "Hidden profiles leave the profile menu, the browser and the camera profile choices. Delete removes your own profile files; built-in profiles can be hidden, not deleted. Photos using a deleted LUT keep their settings and render without it; photos using a deleted camera profile go back to their camera's default (one undo step).": "非表示のプロファイルは、プロファイルメニュー、ブラウザー、カメラプロファイルの選択肢に表示されません。「削除」は自分のプロファイルファイルを削除します。内蔵プロファイルは非表示にできますが、削除はできません。削除した LUT を使う写真は設定を保ったまま LUT なしで表示され、削除したカメラプロファイルを使う写真はカメラの既定値に戻ります（取り消しは 1 回で可能）。",
   "Hidden: Manage Presets… shows it again": "非表示：「プリセットを管理…」で再表示できます",
   "Hide": "非表示",

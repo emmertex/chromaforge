@@ -179,9 +179,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
             let r = ui.checkbox(&mut app.ui.preset_thumbs, crate::i18n::tr("Show Thumbnails"));
             register(ui.ctx(), "presetMenu:thumbnails", r.rect);
             ui.separator();
+            let r = ui.button(crate::i18n::tr("Manage Presets…"));
+            register(ui.ctx(), "presetMenu:manage", r.rect);
+            if r.clicked() {
+                let _ = app.run("dialog.presetsManager", json!({}));
+            }
+            ui.separator();
             if ui.button(crate::i18n::tr("Import Presets…")).clicked() {
                 let _ = app.run("file.importPresets", json!({}));
             }
+
             let any_user = app.session.presets.iter().any(|p| !p.builtin);
             if ui.add_enabled(any_user, egui::Button::new(crate::i18n::tr("Export User Presets…"))).clicked() {
                 let _ = app.run("file.exportPresets", json!({}));
@@ -236,7 +243,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], in_column: bo
         let marked = AppliedByPhoto::of(ui.ctx(), &app.session, active);
         let thumbs = app.ui.preset_thumbs && active.is_some();
         let row_h = if thumbs { 54.0 } else { 26.0 };
-        let groups = grouped(ui.ctx(), &app.session, app.ui.settings.user_presets_first);
+        let groups = grouped(ui.ctx(), &app.session, app.ui.settings.user_presets_first, &app.ui.settings.preset_group_order);
         let mut all_user_folders = Vec::new();
         collect_all_user_folders(&groups, &mut all_user_folders);
         all_user_folders.sort();
@@ -622,20 +629,19 @@ fn show_folder_node(
 /// The path of the At Import group (a list like Favorites, not a folder).
 const AT_IMPORT: &str = "presetAtImport";
 
-/// The group new presets are saved into by default.
-const USER_PRESETS: &str = "User Presets";
-
 /// The presets by folder (hierarchical tree) after a Favorites group of the starred ones, if any;
 /// rebuilt only when the preset list changed (its generation). With `user_first` (Settings ▸
 /// Interface, issue #476; off by default, as in Lightroom Classic) the user's own groups come right
 /// after Favorites, "User Presets" first (LR-PRE-MANAGE); the built-in ones follow in their order.
-fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool) -> Arc<Vec<FolderNode>> {
+fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool, order: &[String]) -> Arc<Vec<FolderNode>> {
     let (presets, custom_folders) = (&session.presets, &session.preset_folders);
     let hidden = |id: &str| session.preset_hidden.iter().any(|h| h == id);
     let id = egui::Id::new("presets-grouped");
-    if let Some((generation, first, groups)) = ctx.data(|d| d.get_temp::<(u64, bool, Arc<Vec<FolderNode>>)>(id))
+    let order_hash = crate::preset_order::hash(order);
+    if let Some((generation, first, oh, groups)) = ctx.data(|d| d.get_temp::<(u64, bool, u64, Arc<Vec<FolderNode>>)>(id))
         && generation == presets.generation()
         && first == user_first
+        && oh == order_hash
     {
         return groups;
     }
@@ -673,7 +679,13 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool)
         }
     }
 
-    fn build_nodes(parent_path: Option<&str>, depth: usize, folder_data: &BTreeMap<String, (bool, bool, Vec<usize>)>) -> Vec<FolderNode> {
+    fn build_nodes(
+        parent_path: Option<&str>,
+        depth: usize,
+        folder_data: &BTreeMap<String, (bool, bool, Vec<usize>)>,
+        order: &[String],
+        user_first: bool,
+    ) -> Vec<FolderNode> {
         let mut direct_children: Vec<(String, String)> = Vec::new();
         for path in folder_data.keys() {
             match parent_path {
@@ -693,24 +705,24 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool)
             }
         }
 
-        direct_children.sort_by_key(|a| a.0.to_lowercase());
-
         let mut nodes = Vec::new();
         for (name, full_path) in direct_children {
             let (builtin, user, items) = folder_data.get(&full_path).cloned().unwrap_or((false, false, Vec::new()));
-            let children = build_nodes(Some(&full_path), depth + 1, folder_data);
+            let children = build_nodes(Some(&full_path), depth + 1, folder_data, order, user_first);
             let any_builtin = builtin || children.iter().any(|c| c.builtin);
             let any_user = user || children.iter().any(|c| c.user);
             nodes.push(FolderNode { name, path: full_path, builtin: any_builtin, user: any_user, favorites: false, depth, items, children });
         }
+        // the order the Presets Manager shows too: where the user dragged them, then (with the
+        // option) the user's own first, "User Presets" leading them, then by name
+        let top = parent_path.is_none();
+        nodes.sort_by_cached_key(|n| {
+            crate::preset_order::sibling_key(order, &n.path, crate::preset_order::user_rank(user_first, top, &n.path, n.builtin, n.user))
+        });
         nodes
     }
 
-    let mut roots = build_nodes(None, 0, &folder_data);
-    // the user's own groups first ("User Presets" leading them), the built-in ones after
-    if user_first {
-        roots.sort_by_key(|n| (n.builtin || !n.user, n.path != USER_PRESETS));
-    }
+    let mut roots = build_nodes(None, 0, &folder_data, order, user_first);
 
     fn collect_starred(nodes: &[FolderNode], presets: &PresetList) -> Vec<usize> {
         let mut starred = Vec::new();
@@ -761,7 +773,7 @@ fn grouped(ctx: &egui::Context, session: &lcc_engine::Session, user_first: bool)
     }
 
     let groups = Arc::new(roots);
-    ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), user_first, groups.clone())));
+    ctx.data_mut(|d| d.insert_temp(id, (presets.generation(), user_first, order_hash, groups.clone())));
     groups
 }
 
@@ -1103,7 +1115,7 @@ mod tests {
         assert!(warm < bw, "list order differs from panel order");
 
         let ctx = egui::Context::default();
-        let groups = grouped(&ctx, &session, false);
+        let groups = grouped(&ctx, &session, false, &[]);
         assert_eq!(groups[0].name, "Favorites");
         assert!(!groups[0].user && !groups[0].builtin, "not a Move to Group target");
         // B&W, then Color, then the user groups
@@ -1119,7 +1131,7 @@ mod tests {
         for id in ["lc.warm-glow", "lc.bw-selenium", "user.mine"] {
             session.execute("preset.favorite", &json!({"id": id})).unwrap();
         }
-        let groups = grouped(&ctx, &session, false);
+        let groups = grouped(&ctx, &session, false, &[]);
         assert_eq!(groups[0].name, "B&W", "no Favorites group without favourites");
     }
 
@@ -1145,7 +1157,7 @@ mod tests {
         session.presets.push(Preset { id: "user.a".into(), name: "A".into(), group: "Aaa Mine".into(), builtin: false, ..base });
         session.execute("preset.favorite", &json!({"id": "lc.warm-glow"})).unwrap();
         let ctx = egui::Context::default();
-        let names = |first| grouped(&ctx, &session, first).iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+        let names = |first| grouped(&ctx, &session, first, &[]).iter().map(|g| g.name.clone()).collect::<Vec<_>>();
         let off = names(false);
         assert_ne!(off[1], "User Presets", "default order unchanged");
         let on = names(true);
@@ -1156,7 +1168,38 @@ mod tests {
         assert_eq!(rest_off, rest_on, "every other group keeps its place");
     }
 
+    /// The order the user drags groups to in the Presets Manager is the panel's order too, top level and inside a group.
+    #[test]
+    fn the_panel_follows_the_order_the_user_set() {
+        let mut session = lcc_engine::Session::with_demo();
+        let base = session.presets.iter().find(|p| p.id == "lc.warm-glow").unwrap().clone();
+        for (id, g) in [("user.z", "Zeta"), ("user.a", "Alpha"), ("user.n1", "Alpha/Two"), ("user.n2", "Alpha/One")] {
+            session.presets.push(Preset { id: id.into(), name: id.into(), group: g.into(), builtin: false, ..base.clone() });
+        }
+        let ctx = egui::Context::default();
+        let names = |order: &[String]| grouped(&ctx, &session, false, order).iter().map(|g| g.name.clone()).collect::<Vec<_>>();
+        let plain = names(&[]);
+        let (a, z) = (plain.iter().position(|n| n == "Alpha").unwrap(), plain.iter().position(|n| n == "Zeta").unwrap());
+        assert!(a < z, "A–Z at first: {plain:?}");
+        let order: Vec<String> = ["Zeta", "Alpha", "Alpha/Two", "Alpha/One"].iter().map(|s| s.to_string()).collect();
+        let placed = names(&order);
+        let at = |n: &str| placed.iter().position(|x| x == n).unwrap();
+        assert_eq!(at("Alpha"), at("Zeta") + 1, "Zeta, then Alpha: {placed:?}");
+        assert!(at("Zeta") <= 2, "the placed groups lead (after Favorites / At Import): {placed:?}");
+
+        let alpha = grouped(&ctx, &session, false, &order)
+            .iter()
+            .find(|g| g.name == "Alpha")
+            .unwrap()
+            .children
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(alpha, ["Two", "One"], "inside a group too");
+    }
+
     /// Issue #468: Preset folders and nested subfolders.
+
     #[test]
     fn nested_preset_folders_structure_and_hierarchy() {
         let mut session = lcc_engine::Session::with_demo();
@@ -1184,7 +1227,7 @@ mod tests {
         });
 
         let ctx = egui::Context::default();
-        let groups = grouped(&ctx, &session, false);
+        let groups = grouped(&ctx, &session, false, &[]);
 
         let mastin = groups.iter().find(|g| g.name == "Mastin Labs").expect("Mastin Labs folder at root");
         assert_eq!(mastin.depth, 0);

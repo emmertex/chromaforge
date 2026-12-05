@@ -10,6 +10,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 tehtävää ei voi pysäyttää, ja se voi katketa, jos lopetat nyt: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": {accepted} hyväksytty, {pending} tarkistettavaa, {rejected} hylätty",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} aika, jota vyöhyke ei voi sijoittaa",
+  "A group named “{name}” is already there": "Siellä on jo ryhmä nimeltä ”{name}”",
   "A profile “{name}” is already there.": "Profiili ”{name}” on jo olemassa.",
   "A saved location named “{name}” already exists": "Tallennettu sijainti nimeltä ”{name}” on jo olemassa",
   "A test information message. It stays {secs} s.": "Tietoviestin testi. Se näkyy {secs} s.",
