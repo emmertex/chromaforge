@@ -3,7 +3,7 @@
 //! sidecar, and the errors without the models. With the real models (`LC_AI_MODELS_TEST_DIR`)
 //! and a portrait (`LC_RETOUCH_TEST_PHOTO`), the whole path runs on it.
 
-use lcc_develop::{SegMask, SettingsGroup, SkinAnalysis, SkinArea, SkinFace, SkinSmoothing};
+use lcc_develop::{AnalysisFrame, SegMask, SettingsGroup, SkinAnalysis, SkinArea, SkinFace, SkinSmoothing};
 use lcc_geom::Orientation;
 use serde_json::json;
 
@@ -22,6 +22,7 @@ fn analysis() -> SkinAnalysis {
         area: SkinArea::Face,
         person: 0,
         orientation: Orientation::Normal,
+        frame: AnalysisFrame::Photo,
         seg: SegMask::from_logits(side, &logits),
         faces: vec![SkinFace { x: 0.5, y: 0.5, eyes: 0.1 }],
     }
@@ -221,6 +222,7 @@ fn teeth_found() -> lcc_develop::RetouchAnalysis {
         .collect();
     lcc_develop::RetouchAnalysis {
         orientation: Orientation::Normal,
+        frame: AnalysisFrame::Photo,
         masks: vec![lcc_develop::RetouchMask { part: lcc_develop::RetouchPart::Teeth, person: 0, seg: Some(SegMask::from_logits(side, &logits)) }],
     }
 }
@@ -302,4 +304,386 @@ fn the_teeth_found_render_ride_in_the_sidecar_and_are_never_copied() {
     assert_eq!(db.retouch.teeth.whiten, 100.0);
     assert!(db.retouch_analysis.is_none(), "photo b gets its own");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A grey picture with a skin-coloured oval face (`fw` wide, 1.3 times as high, off-centre), dark spots on its cheeks
+/// (`dots`: in face sizes from the face's centre) and, when `teeth`, a patch of teeth under the nose.
+fn face_picture(w: usize, h: usize, (cx, cy, fw): (f64, f64, f64), dots: &[(f64, f64)], teeth: bool) -> lcc_raster::Rgba8 {
+    let fh = fw * 1.3;
+    let mut img = lcc_raster::Rgba8::filled(w, h, [120, 120, 120, 255]);
+    let in_oval = |px: f64, py: f64, (ex, ey, rx, ry): (f64, f64, f64, f64)| ((px - ex) / rx).powi(2) + ((py - ey) / ry).powi(2) <= 1.0;
+    for y in 0..h {
+        for x in 0..w {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            if in_oval(px, py, (cx, cy, fw * 0.5, fh * 0.5)) {
+                img.data[y * w + x] = [222, 180, 160, 255];
+            }
+            if teeth && in_oval(px, py, (cx, cy + fh * 0.2, fw * 0.14, fh * 0.035)) {
+                img.data[y * w + x] = [238, 234, 216, 255];
+            }
+        }
+    }
+    for &(dx, dy) in dots {
+        let (sx, sy, r) = (cx + dx * fw, cy + dy * fh, (0.012 * fw).max(1.5));
+        for y in 0..h {
+            for x in 0..w {
+                if (x as f64 + 0.5 - sx).powi(2) + (y as f64 + 0.5 - sy).powi(2) <= r * r {
+                    img.data[y * w + x] = [150, 90, 85, 255];
+                }
+            }
+        }
+    }
+    img
+}
+
+/// The pixels of an 8-bit RGB picture `w × h` that `is` picks, as the stand-in models see them: their mask, bounding box
+/// `[x0, y0, x1, y1]` (pixels) and centroid; `None` when there are none.
+fn pixels_where(rgb: &[u8], w: usize, h: usize, is: impl Fn(u8, u8, u8) -> bool) -> Option<(Vec<bool>, [f64; 4], (f64, f64))> {
+    let mask: Vec<bool> = rgb.as_chunks::<3>().0.iter().take(w * h).map(|p| is(p[0], p[1], p[2])).collect();
+    let (mut x0, mut y0, mut x1, mut y1, mut n, mut sx, mut sy) = (usize::MAX, usize::MAX, 0usize, 0usize, 0f64, 0f64, 0f64);
+    for (i, on) in mask.iter().enumerate() {
+        if *on {
+            let (x, y) = (i % w, i / w);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+            (n, sx, sy) = (n + 1.0, sx + x as f64 + 0.5, sy + y as f64 + 0.5);
+        }
+    }
+    (n > 0.0).then(|| (mask, [x0 as f64, y0 as f64, x1 as f64, y1 as f64], (sx / n, sy / n)))
+}
+
+fn is_skin(r: u8, g: u8, b: u8) -> bool {
+    r > 190 && g < 200 && b < 175
+}
+
+fn is_teeth(r: u8, g: u8, b: u8) -> bool {
+    r > 225 && g > 220 && b > 200
+}
+
+/// A stand-in segmentation grid of `side × side` cells over a `w × h` picture: 12 where `mask` is, else -12.
+fn grid_of(mask: &[bool], w: usize, h: usize, side: usize) -> SegMask {
+    let logits: Vec<f32> = (0..side * side)
+        .map(|i| {
+            let x = ((((i % side) as f64 + 0.5) / side as f64 * w as f64) as usize).min(w - 1);
+            let y = ((((i / side) as f64 + 0.5) / side as f64 * h as f64) as usize).min(h - 1);
+            if mask.get(y * w + x).copied().unwrap_or(false) { 12.0 } else { -12.0 }
+        })
+        .collect();
+    SegMask::from_logits(side, &logits)
+}
+
+/// The face the models would report for an oval face of box `[x0, y0, x1, y1]` (pixels of a `w × h` picture): its
+/// 478 landmarks (outline, eyes, brows, lips and nose placed as a face has them) and BlazeFace's keypoints.
+fn face_landmarks(w: usize, h: usize, [x0, y0, x1, y1]: [f64; 4]) -> crate::segment::FoundFace {
+    use lcc_pipeline::blemish::mesh;
+    let (cx, cy, fw, fh) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0, x1 - x0, y1 - y0);
+    let n = |x: f64, y: f64| [(x / w as f64) as f32, (y / h as f64) as f32];
+    let mut lm = vec![n(cx, cy); 478];
+    let ring = |idx: &[usize], ex: f64, ey: f64, rx: f64, ry: f64, lm: &mut Vec<[f32; 2]>| {
+        for (k, i) in idx.iter().enumerate() {
+            let a = k as f64 / idx.len() as f64 * std::f64::consts::TAU;
+            lm[*i] = n(ex + rx * a.cos(), ey + ry * a.sin());
+        }
+    };
+    ring(&mesh::FACE_OVAL, cx, cy, fw * 0.48, fh * 0.48, &mut lm);
+    ring(&mesh::EYES[0], cx - fw * 0.2, cy - fh * 0.12, fw * 0.08, fh * 0.025, &mut lm);
+    ring(&mesh::EYES[1], cx + fw * 0.2, cy - fh * 0.12, fw * 0.08, fh * 0.025, &mut lm);
+    for (b, sx) in [(0usize, -1.0), (1, 1.0)] {
+        let (upper, lower) = mesh::BROWS[b];
+        for (k, i) in upper.iter().enumerate() {
+            lm[*i] = n(cx + sx * fw * (0.1 + 0.05 * k as f64), cy - fh * 0.2);
+        }
+        for (k, i) in lower.iter().enumerate() {
+            lm[*i] = n(cx + sx * fw * (0.1 + 0.05 * k as f64), cy - fh * 0.18);
+        }
+    }
+    ring(&mesh::LIPS_OUTER, cx, cy + fh * 0.28, fw * 0.15, fh * 0.05, &mut lm);
+    ring(&mesh::NOSE, cx, cy + fh * 0.06, fw * 0.08, fh * 0.06, &mut lm);
+    crate::segment::FoundFace {
+        rect: [x0 as f32 / w as f32, y0 as f32 / h as f32, x1 as f32 / w as f32, y1 as f32 / h as f32],
+        score: 0.99,
+        keypoints: [
+            n(cx - fw * 0.2, cy - fh * 0.12),
+            n(cx + fw * 0.2, cy - fh * 0.12),
+            n(cx, cy + fh * 0.08),
+            n(cx, cy + fh * 0.28),
+            n(cx, cy),
+            n(cx, cy),
+        ],
+        mesh: Some(lm),
+        aspect: w as f32 / h as f32,
+    }
+}
+
+/// The stand-in for the skin and face models: the skin-coloured face on the picture it is given, found wherever the
+/// picture shows it, as a model finds a face in the picture it is shown.
+fn skin_stub(rgb: &[u8], w: usize, h: usize, _: SkinArea, _: u32) -> crate::segment::SkinFound {
+    match pixels_where(rgb, w, h, is_skin) {
+        Some((mask, bounds, _)) => crate::segment::SkinFound { seg: Some(grid_of(&mask, w, h, 256)), faces: vec![face_landmarks(w, h, bounds)] },
+        None => crate::segment::SkinFound::default(),
+    }
+}
+
+/// The stand-in for the parts model: the teeth patch on the picture it is given.
+fn parts_stub(rgb: &[u8], w: usize, h: usize, parts: &[lcc_develop::PartRequest]) -> Vec<lcc_develop::RetouchMask> {
+    let seg = pixels_where(rgb, w, h, is_teeth).map(|(mask, _, _)| grid_of(&mask, w, h, 128));
+    parts.iter().map(|r| lcc_develop::RetouchMask { part: r.part, person: r.person, seg: seg.clone() }).collect()
+}
+
+/// The photo's flips and corrections the analyses are checked under: each moves the render under what the models
+/// found, the lens and the keystone by different amounts at different places.
+const FRAMES: [(&str, fn(&mut lcc_develop::DevelopSettings)); 6] = [
+    ("plain", |_| {}),
+    ("flip h", |d| d.crop.flip_h = true),
+    ("flip v", |d| d.crop.flip_v = true),
+    ("lens distortion", |d| d.optics.distortion = 100.0),
+    ("keystone, flip h", |d| {
+        d.geometry.vertical = 25.0;
+        d.crop.flip_h = true;
+    }),
+    ("transform turn and shift, flip v", |d| {
+        d.geometry.rotate = 8.0;
+        d.geometry.horizontal = 20.0;
+        d.crop.flip_v = true;
+    }),
+];
+
+/// A session with the face picture imported, the stand-in models in place of the real ones, and the photo's plain settings.
+fn face_session(tag: &str, teeth: bool, dots: &[(f64, f64)]) -> (Session, PhotoId, lcc_develop::DevelopSettings, lcc_testkit::TempDir) {
+    let dir = crate::tests_xmp::temp_dir(tag);
+    let img = face_picture(800, 600, FACE, dots, teeth);
+    let png = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &Default::default()).unwrap();
+    std::fs::write(dir.join("face.png"), png).unwrap();
+    let mut s = Session::new().with_fs();
+    s.execute("library.import", &json!({"paths": [dir.join("face.png").to_string_lossy()]})).unwrap();
+    s.segmenter.skin.stub = Some(skin_stub);
+    s.segmenter.parts.stub = Some(parts_stub);
+    let id = s.active().unwrap();
+    let plain = (*s.develop_of(id).unwrap()).clone();
+    (s, id, plain, dir)
+}
+
+/// The face picture's oval: centre and width (pixels of the 800 × 600 photo).
+const FACE: (f64, f64, f64) = (280.0, 210.0, 300.0);
+
+/// Find Blemishes puts each heal spot on the blemish it found, whatever the photo is flipped or lens-corrected with. The
+/// skin and faces come from the producer, run on the render the session gives the models (a stand-in finds the face in
+/// it, as the real models do), so the test follows the frame the producer stores them in: the photo before the flips and
+/// the corrections, which the search then maps onto the picture that has them; a spot is stored on the picture without
+/// the flips.
+#[test]
+fn find_blemishes_puts_the_spots_on_the_blemishes_whatever_the_photo_is_flipped_or_corrected_with() {
+    let dots = [(-0.28, 0.08), (0.3, 0.12), (-0.2, 0.3)];
+    let (mut s, id, plain, dir) = face_session("blemish-flips", false, &dots);
+    let (w, h, (cx, cy, fw)) = (800.0, 600.0, FACE);
+    for (name, edit) in FRAMES {
+        let mut d = plain.clone();
+        edit(&mut d);
+        s.set_develop(id, d.clone(), "edit").unwrap();
+        let found = s.segment_skin(id, SkinArea::Face, 0).unwrap();
+        let r = crate::cmd::retouch::add_blemishes_with(&mut s, id, &found, &lcc_pipeline::blemish::Options::default(), true).unwrap();
+        assert_eq!(r["added"], 3, "{name}: {r}");
+        let frame = s.mask_frame(id, &d).expect("a frame");
+        let spots = s.develop_of(id).unwrap().spots.clone();
+        for (dx, dy) in dots {
+            let at = lcc_geom::Point::new((cx + dx * fw) / w, (cy + dy * fw * 1.3) / h);
+            let want = frame.source_to_transformed(at).expect("on the picture");
+            assert!(
+                spots.iter().any(|sp| (sp.points[0].x - want.x).abs() < 0.012 && (sp.points[0].y - want.y).abs() < 0.012),
+                "{name}: no spot at ({:.3}, {:.3}): {:?}",
+                want.x,
+                want.y,
+                spots.iter().map(|sp| sp.points[0]).collect::<Vec<_>>()
+            );
+        }
+        // (each run adds its own: the next starts from the plain settings again)
+    }
+    drop(dir);
+}
+
+/// What Find Blemishes finds on a photo does not depend on how the photo is edited: it looks at one render without the look
+/// (tone curve, contrast, effects), as Remove Dust does, because its limits are fixed numbers on the picture's own
+/// light. (It looked at the photo's own look minus Smooth Skin: a flat curve hid the blemishes a strong one showed.)
+#[test]
+fn find_blemishes_finds_the_same_blemishes_whatever_the_photo_looks_like() {
+    let dots = [(-0.28, 0.08), (0.3, 0.12), (-0.2, 0.3)];
+    let (mut s, id, plain, dir) = face_session("blemish-look", false, &dots);
+    let found = s.segment_skin(id, SkinArea::Face, 0).unwrap();
+    let opts = lcc_pipeline::blemish::Options::default();
+    let spots_of = |s: &mut Session| {
+        let r = crate::cmd::retouch::add_blemishes_with(s, id, &found, &opts, false).unwrap();
+        let mut at: Vec<(f64, f64)> = r["spots"].as_array().unwrap().iter().map(|b| (b["x"].as_f64().unwrap(), b["y"].as_f64().unwrap())).collect();
+        at.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        at
+    };
+    let baseline = spots_of(&mut s);
+    assert_eq!(baseline.len(), 3, "the blemishes are found on the plain photo: {baseline:?}");
+    let looks: [(&str, fn(&mut lcc_develop::DevelopSettings)); 4] = [
+        ("flat contrast", |d| d.light.contrast = -90.0),
+        ("exposure up three stops (the picture clips)", |d| d.light.exposure = 3.0),
+        ("black and white", |d| d.treatment = lcc_develop::Treatment::Bw),
+        ("noise reduction and grain", |d| {
+            d.detail.nr_luminance = 100.0;
+            d.grain.amount = 100.0;
+        }),
+    ];
+    for (name, look) in looks {
+        let mut d = plain.clone();
+        look(&mut d);
+        s.set_develop(id, d, "edit").unwrap();
+        let got = spots_of(&mut s);
+        assert_eq!(got.len(), baseline.len(), "{name}: {got:?} against {baseline:?}");
+        for (g, b) in got.iter().zip(&baseline) {
+            assert!((g.0 - b.0).abs() < 0.004 && (g.1 - b.1).abs() < 0.004, "{name}: {got:?} against {baseline:?}");
+        }
+    }
+    drop(dir);
+}
+
+/// Smooth Skin's coverage lies on the face the render shows, whatever the photo is flipped or corrected with: the skin
+/// the producer stored (found on the photo before them) goes through the frame once. Where the face is on the render is
+/// read off the render itself.
+#[test]
+fn smooth_skin_covers_the_face_whatever_the_photo_is_flipped_or_corrected_with() {
+    let (mut s, id, plain, dir) = face_session("skin-flips", false, &[]);
+    for (name, edit) in FRAMES {
+        let mut d = plain.clone();
+        edit(&mut d);
+        s.set_develop(id, d.clone(), "edit").unwrap();
+        // the edit's own render, without Smooth Skin: where the face is
+        let img = s.preview_job(id, 400, 400, false, &d).unwrap().run().rendered.unwrap().image;
+        let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let (_, _, (fx, fy)) = pixels_where(&rgb, img.width, img.height, is_skin).expect("the face is on the render");
+        // Smooth Skin on: the commit finds the skin (the stand-in models) and stores it
+        d.skin = SkinSmoothing::SUBTLE;
+        s.set_develop(id, d, "Smooth Skin").unwrap();
+        let on = s.develop_of(id).unwrap();
+        assert_eq!(on.skin_analysis.as_ref().map(|a| a.frame), Some(AnalysisFrame::Photo), "{name}: the skin was found and stored");
+        let frame = s.mask_frame(id, &on).unwrap();
+        let ppl = frame.px_per_long(img.width);
+        let work = lcc_pipeline::skin::plan(img.width, img.height, &on, &frame, ppl).expect("a plan");
+        let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
+        for (i, c) in work.cover.data.iter().enumerate() {
+            if *c > 0.5 {
+                n += 1.0;
+                sx += (work.origin.0 + i % work.cover.width) as f64 + 0.5;
+                sy += (work.origin.1 + i / work.cover.width) as f64 + 0.5;
+            }
+        }
+        assert!(n > 100.0, "{name}: the coverage is over the face, not nowhere ({n} px)");
+        let (mx, my) = (sx / n, sy / n);
+        assert!(
+            (mx - fx).hypot(my - fy) < 3.0,
+            "{name}: the coverage's centre ({mx:.1}, {my:.1}) is not on the face ({fx:.1}, {fy:.1}) the render shows"
+        );
+        // and the face it measures its bands by is the one there (its centre is the box's, the centroid a little off it under a lens)
+        let face = work.faces.first().expect("a face");
+        assert!(
+            (face.x - fx).hypot(face.y - fy) < 8.0,
+            "{name}: the face's centre ({:.1}, {:.1}) is not on the face ({fx:.1}, {fy:.1})",
+            face.x,
+            face.y
+        );
+    }
+    drop(dir);
+}
+
+/// Retouch ▸ Teeth changes the teeth the render shows, whatever the photo is flipped or corrected with.
+#[test]
+fn the_teeth_retouch_changes_the_teeth_whatever_the_photo_is_flipped_or_corrected_with() {
+    let (mut s, id, plain, dir) = face_session("teeth-flips", true, &[]);
+    for (name, edit) in FRAMES {
+        let mut d = plain.clone();
+        edit(&mut d);
+        s.set_develop(id, d.clone(), "edit").unwrap();
+        let render = |s: &mut Session| s.render_job(id, 400, 300, false, true).unwrap().run().rendered.unwrap().image;
+        let before = render(&mut s);
+        let rgb: Vec<u8> = before.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let (_, _, (tx, ty)) = pixels_where(&rgb, before.width, before.height, is_teeth).expect("the teeth are on the render");
+        // Teeth on: the commit finds the part (the stand-in models) and stores it
+        d.retouch.teeth = lcc_develop::RetouchTeeth { person: 0, whiten: 100.0, brighten: 100.0 };
+        s.set_develop(id, d, "Teeth").unwrap();
+        let a = s.develop_of(id).unwrap().retouch_analysis.clone();
+        assert_eq!(a.map(|a| a.frame), Some(AnalysisFrame::Photo), "{name}: the teeth were found and stored");
+        let after = render(&mut s);
+        assert_eq!((after.width, after.height), (before.width, before.height));
+        let (mut n, mut sx, mut sy) = (0.0, 0.0, 0.0);
+        for (i, (a, b)) in after.data.iter().zip(&before.data).enumerate() {
+            if a.iter().zip(b).any(|(p, q)| p.abs_diff(*q) > 3) {
+                n += 1.0;
+                sx += (i % after.width) as f64 + 0.5;
+                sy += (i / after.width) as f64 + 0.5;
+            }
+        }
+        assert!(n > 20.0, "{name}: the teeth changed ({n} px)");
+        let (mx, my) = (sx / n, sy / n);
+        assert!(
+            (mx - tx).hypot(my - ty) < 3.0,
+            "{name}: the change's centre ({mx:.1}, {my:.1}) is not on the teeth ({tx:.1}, {ty:.1}) the render shows"
+        );
+    }
+    drop(dir);
+}
+
+/// What a version of the app that did not record the coordinates stored: the same data without the `frame` field.
+fn as_stored_before_frames<T: serde::Serialize + serde::de::DeserializeOwned>(a: &T) -> T {
+    let mut v = serde_json::to_value(a).unwrap();
+    assert!(v.as_object_mut().unwrap().remove("frame").is_some(), "the analysis records its coordinates");
+    serde_json::from_value(v).unwrap()
+}
+
+/// An analysis stored before its coordinates were recorded was found on the developed render, with whatever flips and
+/// corrections the photo had then: it is never applied, and the commit that brings the photo's settings (or the next
+/// edit) finds the skin again, on the photo.
+#[test]
+fn a_skin_analysis_stored_before_the_frame_was_recorded_is_found_again_never_applied() {
+    let (mut s, id, plain, dir) = face_session("skin-old", false, &[]);
+    let old = as_stored_before_frames(&analysis());
+    assert_eq!(old.frame, AnalysisFrame::Render, "no field: the old frame");
+    let mut d = plain.clone();
+    d.skin = SkinSmoothing::SUBTLE;
+    d.skin_analysis = Some(old.clone());
+    // not applied: Smooth Skin renders nothing for it, and the app says it has no skin yet
+    let render = |s: &mut Session, d: &lcc_develop::DevelopSettings| s.preview_job(id, 400, 400, false, d).unwrap().run().rendered.unwrap().image;
+    assert!(render(&mut s, &d).data == render(&mut s, &plain).data, "an old analysis changes nothing");
+    s.segmenter.skin.stub = None;
+    s.apply_unrecorded(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d.clone()), label: "old".into(), edited: None }).unwrap();
+    assert_eq!(s.execute("skin.status", &json!({})).unwrap()["analysis"], "missing");
+    assert!(s.skin_wanted(id).is_some(), "wanted again");
+    assert_eq!(s.develop_of(id).unwrap().skin_analysis.as_ref(), Some(&old), "kept until the new one is there");
+    // an edit commits: it is found again (by the stand-in models), and replaces the old one
+    s.segmenter.skin.stub = Some(skin_stub);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.2})).unwrap();
+    let now = s.develop_of(id).unwrap().skin_analysis.clone().expect("found again");
+    assert_eq!(now.frame, AnalysisFrame::Photo);
+    assert_ne!(now, old);
+    assert_eq!(s.execute("skin.status", &json!({})).unwrap()["analysis"], "found");
+    assert!(s.skin_wanted(id).is_none());
+    // and a stale one is not put back by a late result of the old kind
+    s.store_skin_analysis(id, &old).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().skin_analysis.as_ref(), Some(&now));
+    drop(dir);
+}
+
+/// The same for the parts of the Retouch sections.
+#[test]
+fn a_retouch_analysis_stored_before_the_frame_was_recorded_is_found_again_never_applied() {
+    let (mut s, id, plain, dir) = face_session("parts-old", true, &[]);
+    let old = as_stored_before_frames(&teeth_found());
+    assert_eq!(old.frame, AnalysisFrame::Render);
+    let mut d = plain.clone();
+    d.retouch.teeth = lcc_develop::RetouchTeeth { person: 0, whiten: 100.0, brighten: 100.0 };
+    d.retouch_analysis = Some(old.clone());
+    let render = |s: &mut Session, d: &lcc_develop::DevelopSettings| s.preview_job(id, 400, 400, false, d).unwrap().run().rendered.unwrap().image;
+    assert!(render(&mut s, &d).data == render(&mut s, &plain).data, "an old analysis changes nothing");
+    s.segmenter.parts.stub = None;
+    s.apply_unrecorded(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d.clone()), label: "old".into(), edited: None }).unwrap();
+    assert!(s.retouch_wanted(id).is_some(), "wanted again");
+    assert_eq!(s.execute("retouch.status", &json!({})).unwrap()["sections"]["teeth"]["parts"][0]["found"], serde_json::Value::Null);
+    s.segmenter.parts.stub = Some(parts_stub);
+    s.execute("develop.set", &json!({"control": "light.exposure", "value": 0.2})).unwrap();
+    let now = s.develop_of(id).unwrap().retouch_analysis.clone().expect("found again");
+    assert_eq!(now.frame, AnalysisFrame::Photo);
+    assert!(now.masks.iter().all(|m| m.seg.is_some()), "the teeth, on the photo");
+    assert!(s.retouch_wanted(id).is_none());
+    drop(dir);
 }

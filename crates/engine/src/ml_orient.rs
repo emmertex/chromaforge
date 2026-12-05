@@ -125,13 +125,63 @@ fn read_capped(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn verdict_json(f: &Found, applied: bool) -> Value {
+fn verdict_json(f: &Found, applied: bool, not_applied: Option<NotApplied>) -> Value {
     json!({
         "id": f.id.0,
         "turn": f.verdict.degrees(),
         "confidence": f.verdict.confidence,
         "applied": applied,
+        // (why a photo was not turned, from a closed list; absent for a photo that was)
+        "notApplied": not_applied.map(NotApplied::as_str),
     })
+}
+
+/// Why a photo in the answer of `photo.autoOrient` was not turned (a closed vocabulary: the answer carries
+/// [`NotApplied::as_str`], and nothing branches on a message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotApplied {
+    /// The classifier found it upright.
+    NoTurnNeeded,
+    /// It would turn, but the answer is below `minConfidence`.
+    NotSure,
+    /// `apply: false`: the run only reports.
+    ApplyOff,
+    /// It was turned by hand while the run looked at it: the answer was about how it was.
+    TurnedMeanwhile,
+    /// A video clip: its frames are never turned (see `photo.rotateLeft`).
+    VideoClip,
+    /// The photo has no settings to turn (it left the catalog), or the batch could not be saved.
+    NotSaved,
+}
+
+impl NotApplied {
+    fn as_str(self) -> &'static str {
+        match self {
+            NotApplied::NoTurnNeeded => "noTurnNeeded",
+            NotApplied::NotSure => "notSure",
+            NotApplied::ApplyOff => "applyOff",
+            NotApplied::TurnedMeanwhile => "turnedMeanwhile",
+            NotApplied::VideoClip => "videoClip",
+            NotApplied::NotSaved => "notSaved",
+        }
+    }
+
+    /// The first reason that stops the photo being turned, in the order the checks are made; `None`: it is turned.
+    fn of(apply: bool, sure: bool, wants_turn: bool, still_shown: bool, clip: bool) -> Option<NotApplied> {
+        if !wants_turn {
+            Some(NotApplied::NoTurnNeeded)
+        } else if !sure {
+            Some(NotApplied::NotSure)
+        } else if !apply {
+            Some(NotApplied::ApplyOff)
+        } else if !still_shown {
+            Some(NotApplied::TurnedMeanwhile)
+        } else if clip {
+            Some(NotApplied::VideoClip)
+        } else {
+            None
+        }
+    }
 }
 
 impl Session {
@@ -378,28 +428,34 @@ impl Session {
                 uncertain += 1;
             }
             let mut applied = false;
-            if run.apply
-                && sure
-                && wants_turn
-                && let Some(before) = self.develop_of(f.id)
-                // turned by hand meanwhile: the answer is about how it was
-                && before.orientation == f.shown
-            {
-                let d = crate::cmd::library::turned(self, f.id, &before, true, f.verdict.correction);
-                if let Some(op) = self.develop_op(f.id, d, "Auto Orient") {
-                    ops.push(op);
-                    applied = true;
+            let before = self.develop_of(f.id);
+            let still_shown = before.as_ref().is_none_or(|b| b.orientation == f.shown);
+            let mut why = NotApplied::of(run.apply, sure, wants_turn, still_shown, self.is_clip(f.id));
+            if why.is_none() {
+                match before {
+                    None => why = Some(NotApplied::NotSaved),
+                    Some(before) => {
+                        let d = crate::cmd::library::turned(self, f.id, &before, true, f.verdict.correction);
+                        match self.develop_op(f.id, d, "Auto Orient") {
+                            Some(op) => {
+                                ops.push(op);
+                                applied = true;
+                            }
+                            None => why = Some(NotApplied::NotSaved),
+                        }
+                    }
                 }
             }
-            results.push(verdict_json(f, applied));
+            results.push(verdict_json(f, applied, why));
         }
         let turned = ops.len();
         if turned > 0 {
             if let Err(e) = self.commit("Auto Orient", Op::Batch { ops }) {
                 log::warn!("ml: the orientation changes could not be saved: {e}");
                 for r in &mut results {
-                    if let Some(a) = r.get_mut("applied") {
-                        *a = json!(false);
+                    if r.get("applied") == Some(&json!(true)) {
+                        r["applied"] = json!(false);
+                        r["notApplied"] = json!(NotApplied::NotSaved.as_str());
                     }
                 }
             } else {
@@ -859,9 +915,15 @@ mod tests {
         assert_eq!(turn_of(&r, "down.png", &s), 180, "{r}");
         assert_eq!(turn_of(&r, "ccw.png", &s), 90, "{r}");
         assert_eq!(orientation(&s, "cw.png"), Orientation::Normal);
+        let why_of = |r: &Value, name: &str, s: &Session| {
+            r["photos"].as_array().unwrap().iter().find(|p| p["id"] == id_of(s, name).0).map(|p| p["notApplied"].clone()).unwrap()
+        };
+        assert_eq!(why_of(&r, "cw.png", &s), "applyOff", "{r}");
+        assert_eq!(why_of(&r, "upright.png", &s), "noTurnNeeded", "{r}");
 
         let r = s.execute("photo.autoOrient", &json!({"ids": ids, "wait": true})).unwrap();
         assert_eq!(r["turnedCount"], 3, "{r}");
+        assert!(why_of(&r, "cw.png", &s).is_null(), "a turned photo has no reason: {r}");
         assert_eq!(orientation(&s, "upright.png"), Orientation::Normal);
         assert_eq!(orientation(&s, "cw.png"), Orientation::Normal.rotated(false));
         assert_eq!(orientation(&s, "down.png"), Orientation::Rotate180);
@@ -882,6 +944,32 @@ mod tests {
         assert_eq!(orientation(&s, "ccw.png"), Orientation::Normal);
     }
 
+    /// Each reason a photo is not turned has its place in the order of the checks, and a turned photo has none.
+    #[test]
+    fn a_photo_that_is_not_turned_says_why_from_a_closed_list() {
+        // (apply, sure, wants_turn, still_shown, clip)
+        let of = NotApplied::of;
+        assert_eq!(of(true, true, true, true, false), None);
+        assert_eq!(of(true, true, false, true, false), Some(NotApplied::NoTurnNeeded));
+        assert_eq!(of(true, false, true, true, false), Some(NotApplied::NotSure));
+        assert_eq!(of(false, true, true, true, false), Some(NotApplied::ApplyOff));
+        assert_eq!(of(true, true, true, false, false), Some(NotApplied::TurnedMeanwhile));
+        assert_eq!(of(true, true, true, true, true), Some(NotApplied::VideoClip), "a clip that would be turned says it is a clip");
+        // (an upright clip is just upright; an unsure answer on a clip is just unsure)
+        assert_eq!(of(true, true, false, true, true), Some(NotApplied::NoTurnNeeded));
+        assert_eq!(of(true, false, true, true, true), Some(NotApplied::NotSure));
+        let names = [
+            NotApplied::NoTurnNeeded,
+            NotApplied::NotSure,
+            NotApplied::ApplyOff,
+            NotApplied::TurnedMeanwhile,
+            NotApplied::VideoClip,
+            NotApplied::NotSaved,
+        ]
+        .map(NotApplied::as_str);
+        assert_eq!(names.iter().collect::<std::collections::HashSet<_>>().len(), names.len(), "one word each");
+    }
+
     #[test]
     fn an_uncertain_photo_and_hostile_params_change_nothing() {
         let (mut s, models, tag) = session_with("unsure", &[("cw.png", 1)]);
@@ -891,6 +979,7 @@ mod tests {
         let r = s.execute("photo.autoOrient", &json!({"ids": [id], "wait": true, "minConfidence": 1.0})).unwrap();
         assert_eq!(r["turnedCount"], 0, "{r}");
         assert_eq!(r["uncertain"], 1, "{r}");
+        assert_eq!(r["photos"][0]["notApplied"], "notSure", "{r}");
         assert_eq!(orientation(&s, "cw.png"), Orientation::Normal);
         for bad in [json!({"ids": [id], "minConfidence": 2}), json!({"ids": [id], "minConfidence": "x"}), json!({"ids": ["x"]}), json!({"ids": []})] {
             assert!(s.execute("photo.autoOrient", &bad).is_err(), "{bad}");

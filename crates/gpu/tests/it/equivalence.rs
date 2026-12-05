@@ -500,6 +500,10 @@ fn joint_colour_noise_reduction_matches() {
     check("joint colour NR 1600 of 6000", &big, &preview, &s, &RenderRequest::fit(1600, 1200));
     let win = lcc_pipeline::PixelWindow { x: 700, y: 400, w: 320, h: 240 };
     check("joint colour NR window", &big, &info, &s, &RenderRequest { window: Some(win), ..RenderRequest::fit(1600, 1200) });
+    // a second window of the frame takes the noise model the first worked out (the tiles of a
+    // zoomed view), and still matches the CPU
+    let next = lcc_pipeline::PixelWindow { x: 1020, y: 400, w: 320, h: 240 };
+    check("joint colour NR next window", &big, &info, &s, &RenderRequest { window: Some(next), ..RenderRequest::fit(1600, 1200) });
     // an HDR window: grown by the filter's reach and cut back, floats and texels alike
     s.hdr.enabled = true;
     s.light.exposure = 1.5;
@@ -1234,6 +1238,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
             s.retouch.teeth = lcc_develop::RetouchTeeth { person: 0, whiten: 80.0, brighten: 60.0 };
             s.retouch_analysis = Some(lcc_develop::RetouchAnalysis {
                 orientation: Orientation::Normal,
+                frame: lcc_develop::AnalysisFrame::Photo,
                 masks: vec![lcc_develop::RetouchMask {
                     part: lcc_develop::RetouchPart::Teeth,
                     person: 0,
@@ -1257,6 +1262,7 @@ fn cases() -> Vec<(&'static str, Edit)> {
                 area: s.skin.area,
                 person: s.skin.person,
                 orientation: s.orientation,
+                frame: lcc_develop::AnalysisFrame::Photo,
                 seg: lcc_develop::SegMask::from_logits(side, &logits),
                 faces: vec![lcc_develop::SkinFace { x: 0.5, y: 0.45, eyes: 0.06 }],
             });

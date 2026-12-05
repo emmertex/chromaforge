@@ -2034,6 +2034,7 @@ fn a_folder_that_cant_be_shown_in_the_file_manager_says_why() {
     h.app.ui.toasts.clear();
     click(&mut h, "folderReveal");
     assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("no file manager")), "{:?}", h.app.ui.toast());
+    assert_eq!(crate::tests_toast_sites::only_toast(&h, "reveal failed"), crate::toast::ToastKind::Error, "a failure stays the error time");
 }
 
 /// A Local place's menu renames the folder by its own name on disk. A folder inside a place lists
@@ -2108,7 +2109,7 @@ fn copy_path_puts_a_folders_path_on_the_clipboard_from_each_kind_of_row() {
         );
         click(h, "folderCopyPath");
         assert_eq!(h.view.clipboard, native(path), "{row}");
-        assert_eq!(h.app.ui.toast().map(|t| t.text.as_str()), Some(crate::i18n::Locale::En.tr("Path copied")), "{row}");
+        assert_eq!(crate::tests_toast_sites::only_toast(h, row), crate::toast::ToastKind::Message, "{row}: the path is said as a message");
         assert!(!popup_open(h), "choosing closes the menu");
     };
     copy_from(&mut h, "source:libfolder:/pics/trip", "/pics/trip");
@@ -3242,6 +3243,21 @@ fn assisted_culling_asks_about_the_eyes() {
         panic!("the dialog stays")
     };
     assert!(blurry_eyes && soft_eyes && everyone && !closed_eyes);
+}
+
+/// Assisted Culling without a usable face model still scores, and says so: a toast names that Eyes Open was not scored
+/// (the answer's `eyesUnavailable`, which the dialog used to throw away).
+#[test]
+fn assisted_culling_says_when_the_eyes_were_not_scored() {
+    let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
+    exec(&mut h, "dialog.cull", json!({}));
+    click(&mut h, "button:dialogOk");
+    assert!(h.app.ui.dialog.is_none(), "the dialog closes after the run");
+    assert!(
+        h.app.ui.toasts.iter().any(|t| t.text.contains("Eyes Open was not scored")),
+        "no face model in a test session, and the toast says Eyes Open was not scored: {:?}",
+        h.app.ui.toasts
+    );
 }
 
 /// View ▸ Space Zooms To: the choice is kept with the settings, turns Zoom to Focus Point on, and

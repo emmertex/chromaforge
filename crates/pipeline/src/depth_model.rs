@@ -3,13 +3,13 @@
 //! The engine installs one ([`set_depth_model`]) when its weights are in place (Depth Anything
 //! V2 Small); without it a Depth Range selects nothing. This layer only calls the model: given
 //! the whole uncropped, oriented photo as 8-bit sRGB, it returns a `0..1` distance grid over the
-//! same frame (0 = nearest, 1 = farthest). Results are cached per photo (pixels and framing;
-//! white balance left out, so a WB drag never re-runs the model), and the model runs only for
+//! same frame (0 = nearest, 1 = farthest). Results are cached per photo ([`crate::auto_mask::photo_key`]: the
+//! photo's identity, else its pixels, and its framing; white balance and the flips left out, so a WB drag never
+//! re-runs the model, nor does decoding the photo at another size), and the model runs only for
 //! photos that have a Depth Range mask.
 //!
 //! Sources: own design (the same hook as the scene model's, [`crate::scene_model`]).
 
-use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use lcc_develop::{DevelopSettings, MaskShape};
@@ -61,9 +61,9 @@ pub const MODEL_EDGE: usize = 1036;
 /// Install (or with `None` remove) the depth model; cached depth maps are dropped.
 pub fn set_depth_model(m: Option<Arc<DepthModel>>) {
     *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
+    crate::auto_mask::clear_cache();
     // (the failures too: a model installed again is asked again at once)
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
-    crate::auto_mask::clear_cache();
 }
 
 /// Whether a depth model is installed.
@@ -82,21 +82,29 @@ pub(crate) fn usable(p: &Plane) -> bool {
 
 /// The installed model's depth grid of `src` under `s` (cached), if there is a model and it ran.
 pub(crate) fn depth(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
+    let stamp = crate::auto_mask::model_generation();
     let model = MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
-    depth_with(&*model, src, info, s)
+    depth_with(stamp, &*model, src, info, s)
 }
 
-/// [`depth`] with `model` given (the installed one; a test's own, so the installed one is left alone).
-fn depth_with(model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
-    depth_in(&CACHE, std::time::Instant::now(), &std::time::Instant::now, model, src, info, s)
+/// [`depth`] with `model` given (the installed one, read after `stamp`, [`crate::auto_mask::keep`]; a test's own, so the
+/// installed one is left alone).
+fn depth_with(stamp: u64, model: &DepthModel, src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
+    depth_in(&CACHE, stamp, std::time::Instant::now(), &std::time::Instant::now, model, src, info, s)
 }
 
 /// [`depth_with`] against a given memory and clocks, so the expiry is testable without waiting and without the
 /// process-wide memory: `now` is when the call was made (what a remembered failure's age is read against), and `clock`
 /// is read when a failure happens, so the failure is stamped with the time it was made, after the lock wait and the run
 /// that failed, not with the time the call started (a run of 20 s that fails would otherwise be remembered for 10).
+/// What is kept follows [`crate::auto_mask::keep`]: nothing of a run that a model install overtook. The photo is keyed
+/// and framed as the scene and Subject models' are ([`crate::auto_mask::photo_key`], [`crate::auto_mask::analysis_frame`]:
+/// the whole unflipped, uncropped photo; the grid is over the same frame), so one photo decoded at another size does not
+/// run the model again.
+#[allow(clippy::too_many_arguments)]
 fn depth_in(
     cache: &Mutex<Memory>,
+    stamp: u64,
     now: std::time::Instant,
     clock: &dyn Fn() -> std::time::Instant,
     model: &DepthModel,
@@ -104,17 +112,8 @@ fn depth_in(
     info: &SourceInfo,
     s: &DevelopSettings,
 ) -> Option<Plane> {
-    let mut frame = crate::frame_for(src, info, s, false);
-    // stored unflipped: sampling applies the render's flips (as the other automatic grids)
-    frame.flip_h = false;
-    frame.flip_v = false;
-    let mut hs = std::collections::hash_map::DefaultHasher::new();
-    (src.width, src.height, format!("{frame:?}")).hash(&mut hs);
-    let step = (src.data.len() / 4096).max(1);
-    for c in src.data.iter().step_by(step) {
-        c.map(f32::to_bits).hash(&mut hs);
-    }
-    let key = hs.finish();
+    let frame = crate::auto_mask::analysis_frame(src, info, s);
+    let key = crate::auto_mask::photo_key(src, info, s, "depth", ());
     // `Some(grid)`, `Some(None)` (it failed lately), `None` (not run, or the failure is old)
     let cached = || {
         let c = cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -142,17 +141,11 @@ fn depth_in(
     c.grids.retain(|(k, _)| *k != key);
     c.failed.retain(|(k, _)| *k != key);
     let Some(mut p) = ran else {
-        if c.failed.len() >= CACHE_LEN {
-            c.failed.remove(0);
-        }
-        c.failed.push((key, clock()));
+        crate::auto_mask::keep(&mut c.failed, CACHE_LEN, stamp, key, clock());
         return None;
     };
     p.data.iter_mut().for_each(|v| *v = v.clamp(0.0, 1.0));
-    if c.grids.len() >= CACHE_LEN {
-        c.grids.remove(0);
-    }
-    c.grids.push((key, p.clone()));
+    crate::auto_mask::keep(&mut c.grids, CACHE_LEN, stamp, key, p.clone());
     Some(p)
 }
 
@@ -166,7 +159,7 @@ pub fn range_alpha(d: f32, lo: f32, hi: f32, feather: f32) -> f32 {
     let f = if feather.is_finite() { feather.clamp(1e-3, 1.0) } else { 1e-3 };
     let rise = ((d - (lo - f)) / f).clamp(0.0, 1.0);
     let fall = (((hi + f) - d) / f).clamp(0.0, 1.0);
-    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let s = |t: f32| lcc_raster::smoothstep(0.0, 1.0, t);
     s(rise) * s(fall)
 }
 
@@ -212,7 +205,7 @@ mod tests {
         info: &SourceInfo,
         s: &DevelopSettings,
     ) -> Option<Plane> {
-        depth_in(memory, at, &|| at, model, src, info, s)
+        depth_in(memory, crate::auto_mask::model_generation(), at, &|| at, model, src, info, s)
     }
 
     fn runs(calls: &std::sync::atomic::AtomicUsize) -> usize {
@@ -224,6 +217,8 @@ mod tests {
     /// clock are the test's own, so it neither waits nor touches the process-wide memory the other tests use.
     #[test]
     fn a_failing_model_is_not_rerun_inside_the_failure_window_and_is_after_it() {
+        // (not while a test's model install moves the generation under the memory's own entries)
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
         let memory = Mutex::new(Memory::new());
         let (calls, failing) = counting(false);
         let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(1));
@@ -251,6 +246,8 @@ mod tests {
     /// A model that works after failing is used (a failure is not a verdict for good), and its grid is kept.
     #[test]
     fn a_model_that_works_after_the_window_is_used_and_kept() {
+        // (not while a test's model install moves the generation under the memory's own entries)
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
         let memory = Mutex::new(Memory::new());
         let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(3));
         let t0 = std::time::Instant::now();
@@ -272,6 +269,8 @@ mod tests {
     /// leave exactly the newest `CACHE_LEN`, and the same for the failures.
     #[test]
     fn failures_do_not_evict_grids_and_each_list_drops_its_oldest() {
+        // (not while a test's model install moves the generation under the memory's own entries)
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
         let memory = Mutex::new(Memory::new());
         let (info, s) = (SourceInfo::default(), DevelopSettings::default());
         let t0 = std::time::Instant::now();
@@ -319,6 +318,8 @@ mod tests {
     #[test]
     fn a_failure_is_remembered_from_the_time_it_happens() {
         use std::sync::atomic::{AtomicU64, Ordering};
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let stamp = crate::auto_mask::model_generation();
         let memory = Mutex::new(Memory::new());
         let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(7));
         let t0 = std::time::Instant::now();
@@ -337,10 +338,10 @@ mod tests {
             }
         };
         // the call starts at t0; the model fails 20 s later
-        assert!(depth_in(&memory, t0, &clock, &slow_failure, &src, &info, &s).is_none());
+        assert!(depth_in(&memory, stamp, t0, &clock, &slow_failure, &src, &info, &s).is_none());
         assert_eq!(runs(&calls), 1);
         // the call ends at 20 s: 29.9 s later (49.9 s) the failure is still remembered, at 30 s later (50 s) it is not
-        let ask = |ms: u64| depth_in(&memory, t0 + std::time::Duration::from_millis(ms), &clock, &slow_failure, &src, &info, &s);
+        let ask = |ms: u64| depth_in(&memory, stamp, t0 + std::time::Duration::from_millis(ms), &clock, &slow_failure, &src, &info, &s);
         assert!(ask(20_000 + 29_900).is_none());
         assert_eq!(runs(&calls), 1, "29.9 s after the failure: still remembered");
         assert!(ask(20_000 + 30_000).is_none());
@@ -355,11 +356,11 @@ mod tests {
         let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
         let (info, s, src) = (SourceInfo::default(), DevelopSettings::default(), photo(500));
         let (calls, failing) = counting(false);
-        assert!(depth_with(&failing, &src, &info, &s).is_none());
-        assert!(depth_with(&failing, &src, &info, &s).is_none());
+        assert!(depth_with(crate::auto_mask::model_generation(), &failing, &src, &info, &s).is_none());
+        assert!(depth_with(crate::auto_mask::model_generation(), &failing, &src, &info, &s).is_none());
         assert_eq!(runs(&calls), 1);
         set_depth_model(None);
-        assert!(depth_with(&failing, &src, &info, &s).is_none());
+        assert!(depth_with(crate::auto_mask::model_generation(), &failing, &src, &info, &s).is_none());
         assert_eq!(runs(&calls), 2, "asked again at once");
     }
 
@@ -368,5 +369,64 @@ mod tests {
         assert!(!usable(&Plane { width: 4, height: 3, data: vec![0.0; 5] }));
         assert!(!usable(&Plane { width: 2, height: 2, data: vec![f32::NAN; 4] }));
         assert!(usable(&Plane { width: 2, height: 2, data: vec![0.5; 4] }));
+    }
+    /// Removes the depth model a test installed, also when the test fails.
+    struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            set_depth_model(None);
+        }
+    }
+
+    /// A depth model replaced while it ran: its grid serves the render it was started for, but is not kept as the new
+    /// model's answer (D69: only the scene model had this guard), and neither is its failure.
+    #[test]
+    fn a_result_of_a_model_replaced_while_it_ran_is_not_kept() {
+        use std::sync::atomic::Ordering;
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let _installed = Installed;
+        let (info, s) = (SourceInfo::default(), DevelopSettings::default());
+        for old_fails in [false, true] {
+            let src = photo(600 + u32::from(old_fails));
+            let (newer_runs, newer) = counting(true);
+            let newer: Arc<DepthModel> = Arc::new(newer);
+            let swap = newer.clone();
+            set_depth_model(Some(Arc::new(move |_: &[u8], w: usize, h: usize| {
+                // a settings change in the middle of the run installs another model
+                set_depth_model(Some(swap.clone()));
+                (!old_fails).then(|| Plane { width: w, height: h, data: vec![0.9; w * h] })
+            })));
+            let first = depth(&src, &info, &s);
+            assert_eq!(first.is_some(), !old_fails, "the run answers its own render (or fails it)");
+            assert_eq!(newer_runs.load(Ordering::SeqCst), 0);
+            let second = depth(&src, &info, &s).expect("the new model answers");
+            assert_eq!(newer_runs.load(Ordering::SeqCst), 1, "old_fails {old_fails}: the replaced model's outcome was kept");
+            assert!(second.data.iter().all(|v| *v == 0.5));
+        }
+    }
+
+    /// One photo decoded at another size (the loupe's preview, a 1:1 window, an export) is one question: the model runs
+    /// once, as the scene and Subject models do (D70), and the grid it gave comes back unchanged. Another photo (another
+    /// identity) is its own.
+    #[test]
+    fn one_photo_decoded_at_two_sizes_runs_the_model_once() {
+        let _caches = GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let memory = Mutex::new(Memory::new());
+        let (calls, working) = counting(true);
+        let s = DevelopSettings::default();
+        let t0 = std::time::Instant::now();
+        let stamp = crate::auto_mask::model_generation();
+        let info = |key| SourceInfo { identity: Some(crate::SourceIdentity { key, size: [640, 480] }), ..SourceInfo::default() };
+        let at = |w, h, key| {
+            let src = Rgb32f::from_fn(w, h, |x, y| [x as f32 / w as f32, y as f32 / h as f32, 0.2]);
+            depth_in(&memory, stamp, t0, &|| t0, &working, &src, &info(key), &s)
+        };
+        let small = at(64, 48, 7).expect("grid");
+        let large = at(256, 192, 7).expect("grid");
+        assert_eq!(runs(&calls), 1, "the second decode size ran the model again");
+        assert_eq!(small, large);
+        assert!(at(64, 48, 8).is_some());
+        assert_eq!(runs(&calls), 2, "another photo is its own run");
     }
 }

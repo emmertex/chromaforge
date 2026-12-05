@@ -2368,6 +2368,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 close = !crate::lightroom_destination::keeps_open_on_error(app, &dlg);
                 app.toast_error(ctx, e);
             }
+            // Assisted Culling says when eyes-open could not be scored (no face model, or it failed), instead of leaving
+            // scores without an eyes term unexplained
+            Ok(r) if matches!(dlg, Dialog::Cull { .. }) && cull_eyes_gap_text(&r).is_some() => {
+                if let Some(text) = cull_eyes_gap_text(&r) {
+                    app.toast(ctx, text);
+                }
+                close = true;
+            }
             Ok(_) if keeps_open(app, &dlg) => {
                 if let Dialog::SamModel { error, .. } = &mut dlg {
                     *error = None;
@@ -2632,6 +2640,24 @@ pub fn cull_params(
         *p.field_mut("applyFlags") = json!(true);
     }
     p
+}
+
+/// What the Assisted Culling answer (`photo.analyze`) says about eyes-open when it could not be scored: the toast text for
+/// its `eyesUnavailable.reason` (`None`: it was scored, or no photo had a face to score). The reasons are a closed list
+/// of the engine's; one this build does not know still gets a message, from the model's own words.
+pub fn cull_eyes_gap_text(answer: &serde_json::Value) -> Option<String> {
+    let gap = answer.get("eyesUnavailable").filter(|g| g.is_object())?;
+    Some(match gap.field("reason").as_str() {
+        Some("modelNotInstalled") => {
+            crate::i18n::tr("Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).").to_string()
+        }
+        Some("modelUnusable") => crate::i18n::tr("Eyes Open was not scored: the face model can't be used here.").to_string(),
+        Some("detectFailed") => crate::i18n::tr_format!(
+            "Eyes Open could not be scored for some photos ({photos}): the face model failed.",
+            photos = gap.field("photos").as_u64().unwrap_or(0)
+        ),
+        _ => crate::i18n::tr("Eyes Open was not scored: the face model can't be used here.").to_string(),
+    })
 }
 
 /// `90` → `1 min 30 s`.
@@ -5435,6 +5461,28 @@ mod gap_tests {
         let back = parse_gap(&shown);
         crate::i18n::set_language(crate::i18n::Locale::En);
         assert_eq!((shown.as_str(), back), ("1 Tag", Some(86400.0)));
+    }
+
+    /// Each reason the engine gives for a missing eyes-open has its own text, a count where it has one, and an answer that
+    /// measured the eyes (or had no face to measure) has none.
+    #[test]
+    fn the_cull_toast_names_why_the_eyes_were_not_scored() {
+        use super::cull_eyes_gap_text;
+        use serde_json::json;
+        let gap = |reason: &str, photos: u64| json!({"photos": [], "eyesUnavailable": {"reason": reason, "message": "m", "photos": photos}});
+        assert_eq!(cull_eyes_gap_text(&json!({"photos": [], "eyesUnavailable": null})), None);
+        assert_eq!(cull_eyes_gap_text(&json!({"photos": []})), None);
+        let (missing, unusable, failed) = (
+            cull_eyes_gap_text(&gap("modelNotInstalled", 5)),
+            cull_eyes_gap_text(&gap("modelUnusable", 5)),
+            cull_eyes_gap_text(&gap("detectFailed", 7)),
+        );
+        let (missing, unusable, failed) = (missing.unwrap(), unusable.unwrap(), failed.unwrap());
+        assert!(missing.contains("not downloaded"), "{missing}");
+        assert!(failed.contains('7'), "the number of photos it failed on: {failed}");
+        assert!(missing != unusable && unusable != failed && missing != failed, "a text each");
+        // a reason from a newer engine still gets a message
+        assert!(cull_eyes_gap_text(&gap("somethingNew", 1)).is_some());
     }
 
     #[test]
