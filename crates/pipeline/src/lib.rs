@@ -180,9 +180,10 @@ pub struct SourceInfo {
     pub pixels: Option<PixelRepair>,
     /// The original's identity (its file and content), the same at every size it is decoded at:
     /// per-photo analyses that take seconds (the Subject and scene models' selections,
-    /// [`auto_mask::for_source`]) are kept by it, so the loupe's, a 1:1 window's and an export's
-    /// renders share one run. `None`: they are kept by the pixels (a source of another size
-    /// runs them again).
+    /// [`auto_mask::for_source`]) are kept by it, so the loupe's and a 1:1 window's renders share
+    /// one run. An export keeps its own, made from its own source (see `plan`): it never
+    /// depends on which render asked first. `None`: they are kept by the pixels (a source of
+    /// another size runs them again).
     pub identity: Option<SourceIdentity>,
     /// Raw sources: where the developed picture sits in the active area and on the sensor (the same placement the
     /// raw's gain table uses), for a flat-field map ([`vignetting_calibration::field_for`]). `None`: not a raw.
@@ -768,11 +769,27 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
     warnings
 }
 
+/// The source facts an export's per-photo analyses are keyed by ([`auto_mask::photo_key`]): its identity tied to the
+/// size of its own decode, so that the Subject, scene and depth models and the sky analysis read the export's source.
+/// A view shares one analysis of a photo across the sizes it is decoded at (the loupe's preview-size source, a 1:1
+/// window's full-size one: the models run once); an export taking that shared one got whichever render had asked
+/// first, so the same photo exported in two runs of the app came out two ways (issue #1938: the loupe's 2560 px
+/// source or the export's own, 80 levels apart on 2 % of a masked photo). `None`: `info` as it is (not an export, or
+/// no identity: the analyses are then keyed by the pixels).
+fn analysis_info(src: &Rgb32f, info: &SourceInfo, req: &RenderRequest) -> Option<SourceInfo> {
+    let id = info.identity.filter(|_| req.exact_size)?;
+    let key = hash_of((id.key, "export source", src.width, src.height));
+    Some(SourceInfo { identity: Some(SourceIdentity { key, ..id }), ..info.clone() })
+}
+
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
 const AIRLIGHT_PROXY_EDGE: usize = 384;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    // the per-photo analyses (Subject, scene, depth, sky) an export reads are made from its own source
+    let analysed = analysis_info(src, info, req);
+    let analysed = analysed.as_ref().unwrap_or(info);
     // the whole-photo helpers below read the photo as the Source plug-in filters turn it
     let aux_cell = std::cell::OnceCell::new();
     let aux = || -> &Rgb32f { aux_cell.get_or_init(|| source_stage::aux_source(src, info, s)).as_deref().unwrap_or(src) };
@@ -924,7 +941,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     ));
     let noise_key = colour_noise_key(info, s, &whole_frame, (full_w, full_h), detail_scale, &source_filters);
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
-    let lens_depth = lens_blur::resolve(aux(), info, s);
+    let lens_depth = lens_blur::resolve(aux(), analysed, s);
     let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
     let lin_key = match (skin::key(s), retouch::key(s), tone_eq::key(s), &lens_key) {
         (None, None, None, None) => nr_key,
@@ -945,7 +962,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     // AI masks without a model: analysed once per photo look on the whole frame (cached)
     let mattes = if auto_mask::needed(s) {
         let mut m = info.mattes.as_deref().cloned().unwrap_or_default();
-        m.auto = Some(auto_mask::for_source(aux(), info, s));
+        m.auto = Some(auto_mask::for_source(aux(), analysed, s));
         Some(Arc::new(m))
     } else {
         info.mattes.clone()

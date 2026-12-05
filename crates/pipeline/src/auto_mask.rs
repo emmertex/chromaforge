@@ -848,6 +848,68 @@ mod tests {
         assert!(Arc::ptr_eq(&c, &for_source(&scene(300, 200, 0.02), &anon, &s)));
     }
 
+    /// An export's Subject selection is made from the export's own source, whichever render of the photo asked for one
+    /// first: the same photo exported in two runs of the app comes out the same (issue #1938). Before, the export took
+    /// the photo's shared analysis, so a run whose loupe had analysed the photo first (from its preview-size source)
+    /// exported another Subject mask than a run whose export got there first. Views still share one analysis.
+    #[test]
+    fn an_export_reads_its_own_subject_whichever_render_asked_first() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // a photo no other test uses, with detail a smaller decode of it holds differently
+        let scene = |w: usize, h: usize| {
+            Rgb32f::from_fn(w, h, |x, y| {
+                let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+                let fine = if (x / 3 + y / 2) % 2 == 0 { 0.08 } else { 0.0 };
+                [0.2 + 0.5 * u + fine, 0.3 + 0.2 * v, 0.6173 - 0.3 * u]
+            })
+        };
+        let (small, large) = (scene(270, 180), scene(1080, 720));
+        let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        // the model's answer is the red of what it is given
+        let model: Arc<SubjectModel> = Arc::new(move |rgb: &[u8], w: usize, h: usize| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(Plane { width: w, height: h, data: (0..w * h).map(|i| f32::from(rgb.get(i * 3).copied().unwrap_or(0)) / 255.0).collect() })
+        });
+        let info = SourceInfo { identity: Some(crate::SourceIdentity { key: 0x1938_0001, size: [6000, 4000] }), ..Default::default() };
+        let s = DevelopSettings {
+            masks: vec![lcc_develop::Mask {
+                id: 1,
+                components: vec![lcc_develop::MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: Default::default(),
+                    invert: false,
+                    shape: MaskShape::Subject,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let view = crate::RenderRequest::fit(270, 180);
+        let export = crate::RenderRequest { exact_size: true, ..crate::RenderRequest::fit(1080, 720) };
+        let subject = |src: &Rgb32f, req: &crate::RenderRequest| {
+            let plan = crate::plan(src, &info, &s, req);
+            plan.mattes.as_ref().and_then(|m| m.auto.clone()).map(|a| a.subject.data.clone()).expect("a Subject mask has the analysis")
+        };
+        // a run whose export got there first
+        set_subject_model(Some(model.clone()));
+        let alone = subject(&large, &export);
+        // a run whose loupe analysed the photo first
+        set_subject_model(Some(model.clone()));
+        let in_view = subject(&small, &view);
+        let before = runs.load(Ordering::SeqCst);
+        let after_view = subject(&large, &export);
+        assert_ne!(in_view, alone, "the two sources give the model different pictures (else this test proves nothing)");
+        assert_eq!(after_view, alone, "the export took the analysis the loupe made of its own source");
+        assert_eq!(runs.load(Ordering::SeqCst), before + 1, "the export analysed its own source once");
+        // the export's own analysis serves the next export of that size, and views go on sharing theirs
+        assert_eq!(subject(&large, &export), alone);
+        assert_eq!(subject(&large, &crate::RenderRequest::fit(1080, 720)), in_view, "a 1:1 view shares the loupe's analysis");
+        assert_eq!(runs.load(Ordering::SeqCst), before + 1, "no further model run");
+    }
+
     /// Degenerate and hostile proxies (tiny, flat, NaN / infinite pixels) give empty or finite
     /// selections, never a panic.
     #[test]
