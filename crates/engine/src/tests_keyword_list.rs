@@ -383,3 +383,41 @@ fn line_separated_keywords_are_split_when_the_library_opens() {
     assert_eq!(s.catalog.photo(id).unwrap().meta.keywords, vec!["Bride", "Groom", "Happy Couple"]);
     assert_eq!(s.split_multiline_keywords(), 0, "nothing left to split");
 }
+
+/// Reviewed category application creates the hierarchy and reparents tags in one undoable edit;
+/// existing photo keywords are transformed, not re-indexed or discarded.
+#[test]
+fn applying_keyword_categories_is_one_undoable_catalog_edit() {
+    let mut s = Session::with_demo();
+    let id = s.visible_cloned()[0].0;
+    s.execute("keyword.create", &json!({"name": "Alpine Meadow"})).unwrap();
+    s.execute("keyword.create", &json!({"name": "Alpine Lake"})).unwrap();
+    s.execute("photo.setMeta", &json!({"ids": [id], "keywords": ["Alpine Meadow", "Alpine Lake"]})).unwrap();
+    let before_undo = s.undo.len();
+
+    s.execute("keyword.categorize", &json!({"groups": [{"name": "Mountain Places", "keywords": ["Alpine Meadow", "Alpine Lake"]}]})).unwrap();
+
+    assert_eq!(s.undo.len(), before_undo + 1, "one operation is recorded");
+    assert_eq!(keywords_of(&s, id), ["Mountain Places|Alpine Meadow", "Mountain Places|Alpine Lake"]);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(keywords_of(&s, id), ["Alpine Meadow", "Alpine Lake"]);
+    assert!(!s.catalog.has_keyword("Mountain Places"), "undo removes the new category too");
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(keywords_of(&s, id), ["Mountain Places|Alpine Meadow", "Mountain Places|Alpine Lake"]);
+}
+
+/// Category application rejects duplicate membership or collisions before changing anything.
+#[test]
+fn applying_keyword_categories_validates_the_whole_review_first() {
+    let mut s = Session::with_demo();
+    s.execute("keyword.create", &json!({"name": "Unique Fern"})).unwrap();
+    s.execute("keyword.create", &json!({"name": "Unique Pine"})).unwrap();
+    let before = s.catalog.keyword_tree();
+    let undo = s.undo.len();
+    assert!(s.execute("keyword.categorize", &json!({"groups": [
+        {"name": "Reviewed Nature", "keywords": ["Unique Fern", "Unique Pine"]},
+        {"name": "Reviewed Elsewhere", "keywords": ["Unique Fern", "Unique Pine"]}
+    ]})).is_err());
+    assert_eq!(s.catalog.keyword_tree(), before);
+    assert_eq!(s.undo.len(), undo);
+}
