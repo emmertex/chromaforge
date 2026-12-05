@@ -569,7 +569,10 @@ pub struct Analysis {
     pub group: Option<u32>,
     /// The best photo of its group.
     pub best: bool,
-    /// Eyes-open 0..1 when faces were measured (YuNet landmark heuristic). Absent when no faces.
+    /// Eyes-open 0..1 from the face landmarker's eye landmarks (MediaPipe FaceMesh through the face model; a local-contrast
+    /// heuristic, not an eyelid-gap measurement). Absent when no face was found, when the model was missing or failed
+    /// (`photo.analyze` says which: `eyesUnavailable`), and on photos analysed before the landmarker, whose stored value
+    /// came from a guess off a face box; a new `photo.analyze` replaces it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eyes_open: Option<f32>,
     /// Aesthetic 1..10 (classical heuristic, not a NIMA head).
