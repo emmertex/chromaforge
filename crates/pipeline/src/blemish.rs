@@ -137,11 +137,7 @@ const SKIN_CORE: f32 = 0.85;
 /// photo, no flips, no lens or perspective correction), so each pixel is looked up through the frame's mask seam.
 pub fn skin_plane(seg: &SegMask, frame: &crate::geometry::Frame, w: usize, h: usize) -> Option<Plane> {
     let grid = crate::masks::SegGrid::new(seg)?;
-    let to_photo = frame.for_mask(true).out_to_mask(w, h);
-    Some(Plane::from_fn(w, h, |x, y| {
-        let n = to_photo.apply(lcc_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5));
-        1.0 / (1.0 + (-grid.logit(n)).exp())
-    }))
+    Some(crate::skin::grid_coverage(&grid, frame, w, h, (0, w, 0, h)))
 }
 
 /// Whether `p` lies inside the closed polygon `poly` (even–odd rule).

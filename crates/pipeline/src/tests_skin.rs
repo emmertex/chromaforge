@@ -579,6 +579,61 @@ fn smooth_skin_speed() {
     }
 }
 
+/// Smooth Skin, the retouch of people's parts and Find Blemishes read a stored grid through one loop, so they agree on
+/// where the skin is: the same coverage at every pixel, and none outside the grid's own rectangle (a stored grid's edge
+/// cells are not extended over the rest of the photo).
+#[test]
+fn smooth_skin_the_parts_retouch_and_blemishes_agree_on_the_coverage_of_a_stored_grid() {
+    use crate::{blemish, masks::SegGrid, retouch};
+    // a grid over part of the photo only (a person's region), skin all the way to its edge cells, under a lens correction
+    let side = 64;
+    let rect = [0.25, 0.2, 0.7, 0.8];
+    let seg = SegMask::from_logits_in(side, &vec![12.0; side * side], rect);
+    let mut s = DevelopSettings { skin: SkinSmoothing::SUBTLE, ..Default::default() };
+    s.optics.distortion = 40.0;
+    s.skin_analysis = Some(SkinAnalysis {
+        area: s.skin.area,
+        person: s.skin.person,
+        orientation: s.orientation,
+        frame: lcc_develop::AnalysisFrame::Photo,
+        seg: seg.clone(),
+        faces: vec![SkinFace { x: 0.45, y: 0.4, eyes: 0.1 }],
+    });
+    let frame = Frame::new(400, 300, &s, false);
+    let (nw, nh) = frame.native_size();
+    let (w, h) = (nw.round() as usize, nh.round() as usize);
+    let work = skin::plan(w, h, &s, &frame, frame.px_per_long(w)).expect("a plan");
+    let plane = blemish::skin_plane(&seg, &frame, w, h).expect("a plane");
+    let grid = SegGrid::new(&seg).expect("a grid");
+    let (rx, ry, part) = retouch::coverage(&grid, &frame, w, h).expect("a part");
+    assert_eq!((rx, ry, part.width, part.height), (work.origin.0, work.origin.1, work.cover.width, work.cover.height), "the same box");
+    let to_photo = frame.for_mask(true).out_to_mask(w, h);
+    let (mut inside, mut outside) = (0, 0);
+    for y in 0..work.cover.height {
+        for x in 0..work.cover.width {
+            let (a, b, c) =
+                (work.cover.data[y * work.cover.width + x], part.data[y * part.width + x], plane.data[(work.origin.1 + y) * w + work.origin.0 + x]);
+            assert!((a - b).abs() < 1e-6 && (a - c).abs() < 1e-6, "({x}, {y}): plan {a}, parts {b}, blemishes {c}");
+            let n = to_photo.apply(lcc_geom::Point::new((work.origin.0 + x) as f64 + 0.5, (work.origin.1 + y) as f64 + 0.5));
+            if n.x >= rect[0] && n.x <= rect[2] && n.y >= rect[1] && n.y <= rect[3] {
+                inside += 1;
+                assert!(a > 0.99, "({x}, {y}) is in the grid, on skin: {a}");
+            } else {
+                outside += 1;
+                assert_eq!(a, 0.0, "({x}, {y}) is outside the grid: no skin");
+            }
+        }
+    }
+    assert!(inside > 1000 && outside > 50, "the box holds both ({inside} inside, {outside} outside)");
+    // and Find Blemishes' whole-render plane has none anywhere outside the rectangle either
+    for (i, c) in plane.data.iter().enumerate() {
+        let n = to_photo.apply(lcc_geom::Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5));
+        if !(n.x >= rect[0] && n.x <= rect[2] && n.y >= rect[1] && n.y <= rect[3]) {
+            assert_eq!(*c, 0.0, "pixel {i} is outside the grid");
+        }
+    }
+}
+
 #[test]
 fn the_fast_logarithm_and_power_are_accurate() {
     use crate::skin::{fast_exp2, fast_log2};

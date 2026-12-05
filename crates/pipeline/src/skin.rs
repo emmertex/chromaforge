@@ -48,8 +48,8 @@ const SHINE_STRENGTH: f32 = 0.8;
 const BUCKET_RATIO: f64 = 1.5;
 /// Pixels with less skin coverage than this are left alone.
 const MIN_COVERAGE: f32 = 1.0 / 256.0;
-/// Skin cells whose logit is above this bound the work (sigmoid ≈ 0.02).
-const MIN_LOGIT: f32 = -4.0;
+/// Skin (and part) cells whose logit is above this bound the work (sigmoid ≈ 0.02): Smooth Skin and the retouch of people's parts.
+pub(crate) const MIN_LOGIT: f32 = -4.0;
 /// Shine: the excess brightness (log2) at which the colour pull is fully on is `1 / SHINE_RAMP`.
 pub const SHINE_RAMP: f32 = 3.0;
 /// Shine: the share of a hot spot's colour (its distance from the skin around it) the pull takes back, at Reduce Shine 100.
@@ -406,6 +406,26 @@ pub(crate) fn photo_box_in_output(frame: &Frame, b: [f64; 4], w: usize, h: usize
     (x1 > x0 && y1 > y0).then_some((x0, x1, y0, y1))
 }
 
+/// The coverage of `grid` (`1 / (1 + e^-logit)`; 0 where the grid does not reach) at each output pixel of the box
+/// `(x0, x1, y0, y1)` of a `w × h` render of `frame`, row by row: a plane `(x1 - x0) × (y1 - y0)`. The grid is on the photo
+/// before the warp (the oriented photo, no flips, lens or perspective correction: [`Frame::out_to_mask`]), so each pixel
+/// is looked up through the frame's mask seam. The one loop Smooth Skin ([`plan`]), the retouch of people's parts
+/// ([`crate::retouch::coverage`]) and Find Blemishes' skin plane ([`crate::blemish::skin_plane`]) share, so they agree on
+/// where the skin is: outside the grid's rectangle there is none (a stored grid's edge cells are not extended over the
+/// photo), and the sigmoid is [`fast_exp2`].
+pub(crate) fn grid_coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize, (x0, x1, y0, y1): (usize, usize, usize, usize)) -> Plane {
+    let to_photo = frame.for_mask(true).out_to_mask(w, h);
+    let (mw, mh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let mut cover = Plane::new(mw, mh);
+    par_rows(&mut cover.data, mw.max(1), |y, row| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let n = to_photo.apply(Point::new((x0 + x) as f64 + 0.5, (y0 + y) as f64 + 0.5));
+            *v = if grid.contains(n) { 1.0 / (1.0 + fast_exp2(-grid.logit(n) * std::f32::consts::LOG2_E)) } else { 0.0 };
+        }
+    });
+    cover
+}
+
 /// Work out Smooth Skin for an image of `w × h` (the output-resolution, scene-linear image `frame`
 /// draws), `ppl` output pixels per unit of the long edge: `None` when it changes nothing (off, no
 /// skin, a damaged stored analysis).
@@ -422,19 +442,10 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     let b = grid.bounds_above(MIN_LOGIT)?;
     let (sx0, sx1, sy0, sy1) = photo_box_in_output(frame, b, w, h)?;
     // the skin's coverage over that box
-    let to_photo = on.out_to_mask(w, h);
-    let (mw, mh) = (sx1 - sx0, sy1 - sy0);
-    let mut cover = Plane::new(mw, mh);
     let t = crate::profiling().then(std::time::Instant::now);
-    par_rows(&mut cover.data, mw, |y, row| {
-        for (x, v) in row.iter_mut().enumerate() {
-            let n = to_photo.apply(Point::new((sx0 + x) as f64 + 0.5, (sy0 + y) as f64 + 0.5));
-            let l = grid.logit(n);
-            *v = 1.0 / (1.0 + fast_exp2(-l * std::f32::consts::LOG2_E));
-        }
-    });
+    let cover = grid_coverage(&grid, frame, w, h, (sx0, sx1, sy0, sy1));
     if let Some(t) = t {
-        eprintln!("    skin coverage ({mw}×{mh}): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        eprintln!("    skin coverage ({}×{}): {:.1} ms", cover.width, cover.height, t.elapsed().as_secs_f64() * 1e3);
     }
     // (a face centre the warp cannot place on the output is left out, as a face the models did not find)
     let to_out = on.mask_to_out(w, h);

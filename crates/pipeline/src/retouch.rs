@@ -12,17 +12,11 @@
 //! Sources: own design (OneSlips), per-pixel shifts in log colour ratios.
 
 use lcc_develop::{DevelopSettings, PartRequest, Retouch, RetouchAnalysis, RetouchPart, SegMask};
-use lcc_geom::Point;
 use lcc_raster::{Plane, Rgb32f, par_rows};
 
 use crate::geometry::Frame;
 use crate::masks::SegGrid;
-use crate::skin::{fast_exp2, shifted, to_lab};
-
-/// Pixels with less coverage than this are left alone.
-const MIN_COVERAGE: f32 = 1.0 / 256.0;
-/// Cells whose logit is above this bound the work (sigmoid ≈ 0.02).
-const MIN_LOGIT: f32 = -4.0;
+use crate::skin::{MIN_COVER, shifted, to_lab};
 
 /// The stored analysis, when it is for the photo as it is turned now (in the coordinates read here: older ones are found
 /// again, never applied) and the section is on.
@@ -97,7 +91,7 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
         par_rows(rows, w, |y, row| {
             for x in 0..cw {
                 let m = cover.data.get(y * cw + x).copied().unwrap_or(0.0);
-                if m < MIN_COVERAGE {
+                if m < MIN_COVER {
                     continue;
                 }
                 let Some(px) = row.get(x0 + x).copied() else { continue };
@@ -116,17 +110,7 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
 /// coverage there (`None` when it covers nothing of the output).
 pub(crate) fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Option<(usize, usize, Plane)> {
     // the stored grid is on the photo before the warp: its coordinates go through the frame's mask seam
-    let on = frame.for_mask(true);
-    let b = grid.bounds_above(MIN_LOGIT)?;
+    let b = grid.bounds_above(crate::skin::MIN_LOGIT)?;
     let (x0, x1, y0, y1) = crate::skin::photo_box_in_output(frame, b, w, h)?;
-    let to_photo = on.out_to_mask(w, h);
-    let (mw, mh) = (x1 - x0, y1 - y0);
-    let mut cover = Plane::new(mw, mh);
-    par_rows(&mut cover.data, mw, |y, row| {
-        for (x, v) in row.iter_mut().enumerate() {
-            let n = to_photo.apply(Point::new((x0 + x) as f64 + 0.5, (y0 + y) as f64 + 0.5));
-            *v = if grid.contains(n) { 1.0 / (1.0 + fast_exp2(-grid.logit(n) * std::f32::consts::LOG2_E)) } else { 0.0 };
-        }
-    });
-    Some((x0, y0, cover))
+    Some((x0, y0, crate::skin::grid_coverage(grid, frame, w, h, (x0, x1, y0, y1))))
 }
