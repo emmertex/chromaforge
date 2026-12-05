@@ -635,6 +635,45 @@ fn smooth_skin_the_parts_retouch_and_blemishes_agree_on_the_coverage_of_a_stored
 }
 
 #[test]
+#[ignore = "timing: cargo test -p lcc-pipeline --release the_coverage_loop_speed -- --ignored --nocapture"]
+fn the_coverage_loop_speed() {
+    use lcc_geom::Point;
+    // a 24 MP export: the person box is most of the frame; without a warp and under a lens correction
+    let (w, h) = (6000usize, 4000usize);
+    for (name, edit) in [("no warp", (|_: &mut DevelopSettings| {}) as fn(&mut DevelopSettings)), ("lens distortion", |s| s.optics.distortion = 40.0)]
+    {
+        let mut s = settings(SkinSmoothing::SUBTLE, 0.09, |x, y| ((x - 0.5) / 0.6).hypot((y - 0.5) / 0.9) < 0.5);
+        edit(&mut s);
+        let frame = Frame::new(w, h, &s, false);
+        let grid = crate::masks::SegGrid::new(&s.skin_analysis.as_ref().expect("an analysis").seg).expect("a grid");
+        let b = grid.bounds_above(skin::MIN_LOGIT).expect("skin");
+        let bx = skin::photo_box_in_output(&frame, b, w, h).expect("a box");
+        for round in 0..3 {
+            let t = std::time::Instant::now();
+            let cover = skin::grid_coverage(&grid, &frame, w, h, bx);
+            let shared = t.elapsed().as_secs_f64() * 1e3;
+            // the affine row step the loops used before the warp was applied to them (valid without one only)
+            let t = std::time::Instant::now();
+            let a = frame.out_to_norm(w, h);
+            let (mw, mh) = (bx.1 - bx.0, bx.3 - bx.2);
+            let mut rows = lcc_raster::Plane::new(mw, mh);
+            lcc_raster::par_rows(&mut rows.data, mw, |y, row| {
+                let n0 = a.apply(Point::new(bx.0 as f64 + 0.5, (bx.2 + y) as f64 + 0.5));
+                for (x, v) in row.iter_mut().enumerate() {
+                    let n = Point::new(n0.x + a.0[0] * x as f64, n0.y + a.0[1] * x as f64);
+                    *v = if grid.contains(n) { 1.0 / (1.0 + skin::fast_exp2(-grid.logit(n) * std::f32::consts::LOG2_E)) } else { 0.0 };
+                }
+            });
+            let step = t.elapsed().as_secs_f64() * 1e3;
+            let worst = cover.data.iter().zip(&rows.data).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+            eprintln!(
+                "{name} round {round}: coverage {mw}x{mh}: shared loop {shared:.1} ms, row step {step:.1} ms (largest difference {worst:.1e}; the row step is only the same mapping without a warp)"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_fast_logarithm_and_power_are_accurate() {
     use crate::skin::{fast_exp2, fast_log2};
     for i in 0..10_000 {
