@@ -19,6 +19,11 @@
 //! waited for the other. On a 45 MP raw (2.9 GB each under a 3 GB budget) the loupe got no render
 //! for 30 s and more while 1:1 previews built (CF-ZOOM-FREEZE 2026-11-10). A batch render waits for
 //! every render in flight and for every interactive render waiting.
+//!
+//! **The AI mask models share it** (`birefnet.rs`: the Subject and scene models run on the graphics cards on devices of
+//! their own): a model's weights stay [`reserve`](Budget::reserve)d while it is loaded, and each photo's run is admitted
+//! like a render for the memory it holds while it runs ([`subject_run`], [`SCENE_RUN`]), so a render and an AI run on one
+//! card never hold more together than the budget. Each card has one budget ([`of`]) for both.
 
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, PoisonError};
@@ -27,6 +32,26 @@ use std::time::Duration;
 /// The budget never shrinks below this: one render always fits anyway, so this only bounds how
 /// far a run of failures can push it.
 const FLOOR: u64 = 256 << 20;
+
+/// Device memory one run of the Subject model holds at its peak per input pixel: its tensors and the read-back
+/// (measured: 1,620 MiB for a 1024 × 1024 input on an RTX 5070).
+pub(crate) const SUBJECT_RUN_PER_PX: u64 = 1620;
+
+/// Device memory one run of the Subject model on a `side` × `side` input holds at its peak.
+pub(crate) fn subject_run(side: usize) -> u64 {
+    (side as u64).saturating_mul(side as u64).saturating_mul(SUBJECT_RUN_PER_PX)
+}
+
+/// Device memory one run of the scene model holds at its peak (its input is always 640 × 640; measured: 141 MiB).
+pub(crate) const SCENE_RUN: u64 = 141 << 20;
+
+/// The budget of the editing card's renders, or (`second`) the second card's: one for each card, shared by its renders
+/// and its AI runs. Made on first use from the largest buffer the card allows ([`initial`]).
+pub(crate) fn of(second: bool, max_buffer: u64) -> &'static Budget {
+    static EDITING: std::sync::OnceLock<Budget> = std::sync::OnceLock::new();
+    static SECOND: std::sync::OnceLock<Budget> = std::sync::OnceLock::new();
+    if second { &SECOND } else { &EDITING }.get_or_init(|| Budget::new(initial(max_buffer)))
+}
 
 /// Device memory a render is expected to hold: the source, two working copies and the output,
 /// as float RGBA, at the source's size.
@@ -64,6 +89,9 @@ struct Kind {
 struct State {
     interactive: Kind,
     batch: Kind,
+    /// Bytes held for as long as something stays on the device (an AI model's weights, [`Budget::reserve`]): counted
+    /// against the room of every render and run, interactive or batch.
+    reserved: u64,
     /// Bytes renders may hold together now.
     limit: u64,
     /// What the budget grows back to.
@@ -87,7 +115,7 @@ impl State {
         } else {
             (self.interactive.queue.front() == Some(&ticket), self.interactive.running, self.interactive.used)
         };
-        first && (running == 0 || (!alone && used.saturating_add(bytes) <= self.limit))
+        first && (running == 0 || (!alone && used.saturating_add(self.reserved).saturating_add(bytes) <= self.limit))
     }
 }
 
@@ -103,10 +131,16 @@ pub(crate) struct Permit<'a> {
     batch: bool,
 }
 
+/// Room held on the device for as long as it lives (an AI model's weights): see [`Budget::reserve`].
+pub(crate) struct Reservation {
+    budget: &'static Budget,
+    bytes: u64,
+}
+
 impl Budget {
     pub fn new(ceiling: u64) -> Budget {
         Budget {
-            state: Mutex::new(State { interactive: Kind::default(), batch: Kind::default(), limit: ceiling, ceiling, next_ticket: 0 }),
+            state: Mutex::new(State { interactive: Kind::default(), batch: Kind::default(), reserved: 0, limit: ceiling, ceiling, next_ticket: 0 }),
             room: Condvar::new(),
         }
     }
@@ -138,6 +172,15 @@ impl Budget {
         Some(Permit { budget: self, bytes, batch })
     }
 
+    /// Hold `bytes` for as long as the [`Reservation`] lives: what stays on the card between renders (an AI model's
+    /// weights). Never waits (the bytes are on the card already); renders and runs that would no longer fit beside it
+    /// wait instead, except one alone on the card.
+    pub fn reserve(&'static self, bytes: u64) -> Reservation {
+        let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.reserved = st.reserved.saturating_add(bytes);
+        Reservation { budget: self, bytes }
+    }
+
     /// A render ran out of device memory: halve the budget (not below what one render needs).
     pub fn out_of_memory(&self) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -159,6 +202,20 @@ impl Budget {
     pub(crate) fn snapshot(&self) -> (u64, u32, u64) {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         (st.interactive.used.saturating_add(st.batch.used), st.interactive.running.saturating_add(st.batch.running), st.limit)
+    }
+
+    /// Bytes reserved now ([`Budget::reserve`]).
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> u64 {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).reserved
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut st = self.budget.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.reserved = st.reserved.saturating_sub(self.bytes);
+        self.budget.room.notify_all();
     }
 }
 
@@ -392,5 +449,59 @@ mod tests {
         assert_eq!(b.snapshot().1, 2, "3 + 3 GiB of views is over the budget: the second view waits");
         drop(first);
         assert!(second.join().unwrap());
+    }
+
+    fn leaked(bytes: u64) -> &'static Budget {
+        Box::leak(Box::new(Budget::new(bytes)))
+    }
+
+    /// Upstream #1929 put the Subject and scene models on the graphics cards outside the budget: a 1.6 GB Subject run
+    /// started beside a render that already held most of the card. Now the model's weights and each run count, and a
+    /// run waits for room like a render.
+    #[test]
+    fn an_ai_run_and_its_weights_share_the_cards_budget_with_renders() {
+        let b = leaked(4 * GIB);
+        // the Subject model loaded: its weights stay on the card
+        let weights = b.reserve(170 << 20);
+        assert_eq!(b.reserved(), 170 << 20);
+        let render = b.admit(2 * GIB, false, true, || false).unwrap();
+        // a Subject run at 1024 px: 2 GiB + 170 MiB + 1,620 MiB is under 4 GiB, so it starts at once
+        let run = b.admit(subject_run(1024), false, true, || false).unwrap();
+        assert_eq!(b.snapshot().1, 2);
+        // a second render no longer fits beside the run and the weights: it waits
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = std::thread::spawn(move || {
+            let p = b.admit(GIB, false, true, || false);
+            let _ = tx.send(());
+            p.is_some()
+        });
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "a render started though the run and the weights left no room");
+        drop(run);
+        assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "the run's room came back when it ended");
+        assert!(second.join().unwrap());
+        drop(render);
+        drop(weights);
+        assert_eq!(b.reserved(), 0, "unloading the model gives its room back");
+        assert_eq!(b.snapshot().0, 0);
+    }
+
+    /// Weights alone never shut the card: a render or run alone on it still gets in, as one bigger than the budget does.
+    #[test]
+    fn a_lone_render_gets_in_whatever_the_weights_hold() {
+        let b = leaked(GIB);
+        let _weights = b.reserve(2 * GIB);
+        let p = b.admit(GIB, false, true, || false);
+        assert!(p.is_some());
+        // a run beside it waits for it (the weights leave no room): here it gives up, as when the app closes
+        assert!(std::thread::spawn(move || b.admit(GIB / 4, false, true, || true).is_none()).join().unwrap());
+    }
+
+    #[test]
+    fn each_card_has_one_budget_for_its_renders_and_its_ai_models() {
+        let second = of(true, 4 * GIB);
+        assert!(std::ptr::eq(second, of(true, GIB)), "the second card's renders and AI runs share one budget");
+        assert!(!std::ptr::eq(second, of(false, 4 * GIB)), "each card has its own");
+        assert_eq!(subject_run(1024), 1620 << 20);
+        assert_eq!(subject_run(usize::MAX), u64::MAX);
     }
 }
