@@ -405,28 +405,51 @@ fn a_small_faces_preview_agrees_with_its_export_in_the_finest_detail() {
     }
 }
 
-/// The fine band's blur by the face's size: [`FINE`]·d as it is from 58 px between the eyes on (as always), and below
-/// that the narrowest blur at the share that keeps the variance, growing with the face and never past 1.
+/// The fine band's blur by the face's size: under the narrowest blur there is ([`skin::NARROWEST_BLUR`], about 82 px between
+/// the eyes) the narrowest blur at the share that keeps the variance, growing with the face up to 1, and from there the
+/// blur wanted. The variance the band really takes out ([`gaussian`]'s boxes are whole pixels) does not jump as a face
+/// grows past 58 px, where the blur used to switch from a half share to twice the variance wanted.
 #[test]
 fn the_fine_bands_blur_follows_the_faces_size() {
     let bucket = |d: f64| skin::Bucket { members: vec![0], all: true, d, region: [0, 0, 1, 1] };
-    // the narrowest blur's standard deviation is what `gaussian` really makes
+    // the narrowest blur's standard deviation is what `gaussian` really makes, for it and for anything up to about 1 px
     assert!((lcc_raster::blur::box_sigma(0.6) as f64 - skin::NARROWEST_BLUR).abs() < 1e-3);
-    for d in [58.0, 60.0, 116.0, 400.0, 3000.0] {
+    assert!((lcc_raster::blur::box_sigma(skin::NARROWEST_BLUR as f32) as f64 - skin::NARROWEST_BLUR).abs() < 1e-3);
+    // from the narrowest blur's width on: the blur wanted, whole
+    let at = skin::NARROWEST_BLUR / skin::FINE;
+    for d in [at, at * 1.0001, 100.0, 116.0, 400.0, 3000.0] {
         let (sigma, share) = bucket(d).fine();
-        assert_eq!((f64::from(sigma) - skin::FINE * d).abs() < 1e-4 * sigma as f64, share == 1.0, "{d}");
+        assert!((f64::from(sigma) - skin::FINE * d).abs() < 1e-4 * f64::from(sigma), "{d}: {sigma}");
         assert_eq!(share, 1.0, "{d} px between the eyes: the band is blurred by {sigma}");
     }
+    // below it: the narrowest blur at a share that grows with the face, reaching 1 where the blur wanted is that narrow
     let mut last = 0.0f32;
-    for d in [1.0, 5.0, 20.0, 40.0, 50.0, 57.0] {
+    for d in [1.0, 5.0, 20.0, 40.0, 50.0, 57.0, 58.0, 60.0, 70.0, 80.0, at * 0.9999] {
         let (sigma, share) = bucket(d).fine();
         assert!(f64::from(sigma) > 0.58, "the blur is one that blurs: {sigma}");
         let wanted = (skin::FINE * d / skin::NARROWEST_BLUR).powi(2) as f32;
         assert!((share - wanted).abs() < 1e-6 && share > last && share < 1.0, "{d}: share {share}, wanted {wanted}, last {last}");
         last = share;
     }
-    // a degenerate face: no fine band, no NaN
-    for d in [0.0, f64::NAN, -3.0] {
+    // the variance the band takes out, by the blur `gaussian` really makes, is continuous as the face grows across 58 px and on
+    // up to the narrowest blur's width (finer than the box blur's own steps further up, which are not this fix's)
+    let taken = |d: f64| {
+        let (sigma, share) = bucket(d).fine();
+        f64::from(share) * f64::from(lcc_raster::blur::box_sigma(sigma)).powi(2)
+    };
+    let mut d = 30.0;
+    while d < at {
+        let (a, b) = (taken(d), taken(d + 0.25));
+        assert!(b >= a * 0.999 && b <= a * 1.03, "the variance taken out jumps between {d} and {} px: {a} → {b}", d + 0.25);
+        d += 0.25;
+    }
+    // and it is the variance wanted (0.01 d)² wherever the blur is the narrowest one
+    for d in [30.0, 58.0, 70.0, 80.0] {
+        let wanted = (skin::FINE * d).powi(2);
+        assert!((taken(d) / wanted - 1.0).abs() < 1e-3, "{d}: takes out {} of the {wanted} wanted", taken(d));
+    }
+    // a degenerate face: no fine band, no NaN, no infinity
+    for d in [0.0, f64::NAN, -3.0, f64::INFINITY, f64::NEG_INFINITY] {
         let (sigma, share) = bucket(d).fine();
         assert!(sigma.is_finite() && share == 0.0, "{d}: {sigma} {share}");
     }

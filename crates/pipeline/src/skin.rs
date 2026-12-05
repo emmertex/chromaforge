@@ -335,19 +335,22 @@ pub struct Bucket {
 impl Bucket {
     /// The fine band's blur: `(sigma, share)`, the sigma ([`gaussian`]'s, pixels of the image) and the share of the
     /// band's input that the blurred copy replaces (the rest stays as it is). [`FINE`]·d is the sigma wanted. Where it
-    /// is under about 0.58 px (an eye distance under 58 px: a group photo at fit view, a draft preview) there is no blur
-    /// that narrow: [`gaussian`] returns its input, the band would be empty, Texture would do nothing and Amount would
-    /// soften the pixel-scale detail that an export keeps as pores. There the band keeps [`gaussian`]'s narrowest blur
-    /// (one 3-px box, standard deviation [`NARROWEST_BLUR`]) at a share of `(wanted / narrowest)²`: the variance
-    /// of the blur wanted, as the fraction of the detail finer than 0.01 d that the pixel grid can hold.
+    /// is under [`NARROWEST_BLUR`] (an eye distance under about 82 px: a group photo at fit view, a draft preview) no
+    /// blur is that narrow: [`gaussian`] returns its input (under about 0.58 px) or makes its narrowest blur, wider than
+    /// wanted, so the band would be empty (Texture would do nothing) or twice too wide (it jumped from half the wanted
+    /// variance to twice as much at 58 px) and Amount would soften the pixel-scale detail that an export keeps as
+    /// pores. There the band keeps [`gaussian`]'s narrowest blur (one 3-px box, standard deviation [`NARROWEST_BLUR`]) at a
+    /// share of `(wanted / narrowest)²`: the variance of the blur wanted, as the fraction of the detail finer than
+    /// 0.01 d that the pixel grid can hold. The share reaches 1 where the wanted blur is the narrowest one, so it grows
+    /// smoothly with the face's size and a larger face is blurred by [`gaussian`]'s own steps (whole-pixel boxes).
     pub fn fine(&self) -> (f32, f32) {
         let wanted = FINE * self.d;
-        if wanted.is_nan() || wanted <= 0.0 {
+        if !wanted.is_finite() || wanted <= 0.0 {
             (NARROWEST_BLUR as f32, 0.0)
-        } else if lcc_raster::blur::box_sigma(wanted as f32) > 0.0 {
+        } else if wanted >= NARROWEST_BLUR {
             (wanted as f32, 1.0)
         } else {
-            (NARROWEST_BLUR as f32, (wanted / NARROWEST_BLUR).powi(2).min(1.0) as f32)
+            (NARROWEST_BLUR as f32, (wanted / NARROWEST_BLUR).powi(2) as f32)
         }
     }
 
