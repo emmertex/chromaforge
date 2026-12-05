@@ -10,7 +10,9 @@
 //!
 //! Provenance: the Whites and Blacks response tables ([`WB_X`] and the four tables after it) are black-box
 //! fits to Adobe Lightroom Classic's slider response on one Sony A7 V raw (issue #1371); see the note on the
-//! tables and `NOTICE`. Everything else here is our own design.
+//! tables and `NOTICE`. The repository does not record who owns that raw or that the owner agreed to the
+//! measurement, which AGENTS.md requires of a photo (it is open: `docs/license-status.md`, "Open questions").
+//! Everything else here is our own design.
 
 pub const GREY: f32 = 0.18;
 /// The tone LUT spans `LUT_MIN_EV..LUT_MAX_EV` around grey in `LUT_N` steps.
@@ -649,11 +651,12 @@ const WB_X: [f32; 12] = [0.0, 0.075, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0
 /// export luminance per tonal band). Whites reach from the darker midtones to white and peak in
 /// the upper midtones; Blacks act on the whole lower half and fade out towards white.
 ///
-/// Provenance (black-box measurement, AGENTS.md; `NOTICE` has the entry): the numbers are our fit to the response
+/// Provenance (black-box measurement; `NOTICE` has the entry): the numbers are our fit to the response
 /// of Adobe Lightroom Classic's sliders on one Sony A7 V raw, at slider +100 and −100, measured (as the note above
 /// says) as the mean change of export luminance per tonal band: one value per knot of [`WB_X`] and direction, 4
 /// tables x 12 knots. Only these numbers ship: no Lightroom files, curves, rendered images or the photograph. The
-/// repository does not record the photo owner's agreement or the raw measurement samples, so the tests pin the knots
+/// repository does not record the photo owner's agreement (AGENTS.md allows measuring photos whose owner agrees: open,
+/// `docs/license-status.md`) or the raw measurement samples, so the tests pin the knots
 /// and the response's character (direction, scaling, where each slider acts), not a residual against the samples.
 const WHITES_UP: [f32; 12] = [0.0, 0.008, 0.061, 0.113, 0.177, 0.243, 0.281, 0.288, 0.236, 0.168, 0.10, 0.06];
 const WHITES_DOWN: [f32; 12] = [0.0, -0.002, -0.005, -0.010, -0.018, -0.031, -0.044, -0.061, -0.088, -0.101, -0.117, -0.115];

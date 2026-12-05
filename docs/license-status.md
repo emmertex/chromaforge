@@ -1,6 +1,6 @@
 # Licence status
 
-Snapshot: 2026-12-01, after the GPL conversion. Source of truth: each crate's
+Snapshot: 2026-12-05, after the GPL conversion (2026-12-05: the Open questions section was added). Source of truth: each crate's
 `Cargo.toml`, `NOTICE`, `LICENSE*`, and the per-file notices named below. This
 document is an inventory, not legal advice.
 
@@ -137,6 +137,26 @@ crate package stays GPL-only and the file/header carries the original licence.
    inventory because it ships in the repository.
 8. **`assets/ATTRIBUTION.md` still has MIT/Apache entries for original assets.**
    Those are not core code, but they remain shipped material.
+
+## Open questions
+
+Recorded as the repository states them; none is resolved here, and nothing on this page claims that it is.
+
+1. **Black-box measurements of Lightroom on photos whose owner's agreement is not recorded.** AGENTS.md allows
+   black-box measurement of another app on our own synthetic charts or on photos whose owner agrees, and shipping the
+   fitted numbers. Two shipped fits used a photograph: the `lc.eboda` look (`crates/pipeline/src/profiles.rs`, one Leica
+   SL photograph) and the Whites / Blacks response tables (`crates/pipeline/src/tone.rs`, one Sony A7 V raw; they also
+   fitted the Highlights / Shadows weights in `finish.rs`). `NOTICE` and the module docs say the repository records neither the
+   owner nor an agreement. Question: who owns each photo, and did they agree? (Until answered, the fits are kept and the
+   claim of compliance is not made.)
+2. **Files marked "Ported from OneSlips' fork (own design there)" in GPL-only crates.** The fork is MIT-licensed like the
+   upstream app, and the files record no other licence, so each is either original work that may be licensed
+   `GPL-3.0-or-later` or an MIT port that AGENTS.md allows only as a complete, isolated module, library or plugin. Not
+   decided for: `crates/pipeline/src/mask_space.rs` (`lcc-pipeline`; its later review fixes are adapted from upstream pull
+   request #3550, which is upstream code taken before the 2026-11-30 ideas-only rule), `crates/develop/src/recipe.rs` and
+   `crates/develop/src/retouch.rs` (`lcc-develop`), `crates/segment/src/identity.rs` (`lcc-segment`, package
+   `GPL-3.0-or-later OR Apache-2.0`), and the other files with the same header (`git grep 'Ported from OneSlips'`).
+   Question for the maintainer: original work under the project licence, or MIT ports to list here and isolate?
 
 ## Next: MIT / storytold inventory
 

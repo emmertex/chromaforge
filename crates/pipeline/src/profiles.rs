@@ -6,8 +6,10 @@
 //! sliders against rendered output only: the other app is Adobe Lightroom Classic, the reference is its Adobe
 //! Color export of one Leica SL photograph (a DNG, through the Adobe Standard camera profile; mean ΔE 12.2
 //! before, 1.2 after the fit), and nothing of Lightroom's (curve, table, profile, file or rendered picture) is
-//! copied or shipped: only the numbers in the `lc.eboda` arm are. This is black-box measurement as AGENTS.md
-//! allows it; `NOTICE` carries the entry. The repository does not record the photo owner's agreement.
+//! copied or shipped: only the numbers in the `lc.eboda` arm are. This is black-box measurement; AGENTS.md allows
+//! it on synthetic charts or on photos whose owner agrees, and the repository records neither who owns the Leica
+//! SL photograph nor that the owner agreed, so whether this fit meets that rule is open (`NOTICE`,
+//! `docs/license-status.md`, "Open questions").
 //!
 //! Every look is a set of *deltas* on the user's settings, each multiplied by the amount: slider
 //! offsets (contrast, saturation, colour mixer, B&W mix…), colour-grading wheels (added as colour
