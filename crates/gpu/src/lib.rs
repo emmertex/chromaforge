@@ -1859,7 +1859,7 @@ fn try_render_inner(
         // running out anyway (the size is an estimate) try once more with the device to this
         // render alone before the CPU takes over (upstream #1764).
         // (each card's memory its own, shared with the AI models running there)
-        let budget = budget::of(on_helper, gpu.max_buffer);
+        let budget = budget::of(on_helper, gpu.max_buffer, gpu.vram);
         // (a window of a zoomed view works at the window's size from the one shared copy of the
         // original: counted at the whole source's size, a 1:1 view's tiles of a 45 MP raw ran one
         // at a time under the budget)

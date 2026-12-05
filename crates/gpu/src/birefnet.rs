@@ -165,6 +165,7 @@ fn make_device(backends: wgpu::Backends, card: Card) -> Result<Dev, String> {
     desc.flags = crate::backend::instance_flags_from_env(desc.flags);
     let instance = crate::new_instance(desc);
     let adapter = crate::ai_adapter_on(&instance, backends, card == Card::Second)?;
+    let vram = lcc_gpumem::adapter_memory(&adapter);
     let info = adapter.get_info();
     if info.device_type == wgpu::DeviceType::Cpu {
         return Err(format!("software adapter ({}) skipped: the CPU is faster", info.name));
@@ -247,7 +248,7 @@ fn make_device(backends: wgpu::Backends, card: Card) -> Result<Dev, String> {
         mapped_at_creation: false,
     });
     log::info!("gpu (subject, {which} card): {} ({:?})", info.name, info.backend);
-    let budget = crate::budget::of(card == Card::Second, limits.max_storage_buffer_binding_size.min(limits.max_buffer_size));
+    let budget = crate::budget::of(card == Card::Second, limits.max_storage_buffer_binding_size.min(limits.max_buffer_size), vram);
     Ok(Dev { device, queue, info, limits, layout, pipes, dummy, card, peak_run: AtomicU64::new(0), budget })
 }
 

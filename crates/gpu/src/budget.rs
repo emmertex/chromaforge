@@ -46,11 +46,21 @@ pub(crate) fn subject_run(side: usize) -> u64 {
 pub(crate) const SCENE_RUN: u64 = 141 << 20;
 
 /// The budget of the editing card's renders, or (`second`) the second card's: one for each card, shared by its renders
-/// and its AI runs. Made on first use from the largest buffer the card allows ([`initial`]).
-pub(crate) fn of(second: bool, max_buffer: u64) -> &'static Budget {
+/// and its AI runs. Made on first use ([`ceiling`]) from the largest buffer the card allows and its memory (`vram`, when
+/// its backend tells).
+pub(crate) fn of(second: bool, max_buffer: u64, vram: Option<u64>) -> &'static Budget {
     static EDITING: std::sync::OnceLock<Budget> = std::sync::OnceLock::new();
     static SECOND: std::sync::OnceLock<Budget> = std::sync::OnceLock::new();
-    if second { &SECOND } else { &EDITING }.get_or_init(|| Budget::new(initial(max_buffer)))
+    if second { &SECOND } else { &EDITING }.get_or_init(|| Budget::new(ceiling(second, max_buffer, vram)))
+}
+
+/// Where a card's budget starts: [`initial`], or on a card whose memory is known the share of it that batch work may
+/// hold there (`gate::auto_limit`: the editing card also draws the window; the second card draws none), when that is
+/// more. With the AI models counted, 1.5 × a 2 GiB largest buffer (3 GiB on a 12 GB card) left a 45 MP export render
+/// (2.9 GB) and a Subject run (1.6 GB) taking turns on a card with room for both.
+pub(crate) fn ceiling(second: bool, max_buffer: u64, vram: Option<u64>) -> u64 {
+    let share = vram.map_or(0, |v| if second { crate::gate::auto_limit_helper(v) } else { crate::gate::auto_limit(v) });
+    initial(max_buffer).max(share)
 }
 
 /// Device memory a render is expected to hold: the source, two working copies and the output,
@@ -498,10 +508,25 @@ mod tests {
 
     #[test]
     fn each_card_has_one_budget_for_its_renders_and_its_ai_models() {
-        let second = of(true, 4 * GIB);
-        assert!(std::ptr::eq(second, of(true, GIB)), "the second card's renders and AI runs share one budget");
-        assert!(!std::ptr::eq(second, of(false, 4 * GIB)), "each card has its own");
+        let second = of(true, 4 * GIB, Some(12 * GIB));
+        assert!(std::ptr::eq(second, of(true, GIB, None)), "the second card's renders and AI runs share one budget");
+        assert!(!std::ptr::eq(second, of(false, 4 * GIB, None)), "each card has its own");
         assert_eq!(subject_run(1024), 1620 << 20);
         assert_eq!(subject_run(usize::MAX), u64::MAX);
+    }
+
+    /// A big card's budget follows its memory: on a 12 GB card whose largest buffer is 2 GiB, the share batch work may
+    /// hold there, not 3 GiB; without a known size (or on a small card) it starts where it did.
+    #[test]
+    fn a_cards_budget_follows_its_memory_when_known() {
+        let twelve = 12 * GIB;
+        assert_eq!(ceiling(false, 2 * GIB, None), 3 * GIB);
+        assert_eq!(ceiling(false, 2 * GIB, Some(twelve)), crate::gate::auto_limit(twelve));
+        assert_eq!(ceiling(true, 2 * GIB, Some(twelve)), crate::gate::auto_limit_helper(twelve));
+        assert!(
+            ceiling(true, 2 * GIB, Some(twelve)) >= footprint(8192, 5464) + subject_run(1024) + (170 << 20),
+            "an export render and a Subject run fit together"
+        );
+        assert_eq!(ceiling(false, 2 * GIB, Some(2 * GIB)), 3 * GIB, "a small card keeps the old start");
     }
 }
