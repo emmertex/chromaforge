@@ -93,7 +93,7 @@ pub fn recover(images: &[&HalfImage], ln_t: &[f64]) -> Option<Response> {
     let mut linear: [Vec<f32>; 3] = Default::default();
     for (c, out) in linear.iter_mut().enumerate() {
         let pos = positions(mid, c, w, h);
-        if pos.len() < 20 {
+        if pos.len() < 20 || distinct_codes(mid, c, &pos) < MIN_DISTINCT_CODES {
             return None;
         }
         let g = solve_channel(images, ln_t, &pos, c)?;
@@ -105,6 +105,34 @@ pub fn recover(images: &[&HalfImage], ln_t: &[f64]) -> Option<Response> {
         }
     }
     Some(Response { linear })
+}
+
+/// A channel whose sampled positions show fewer than this many different codes (a flat or nearly flat picture) says
+/// nothing about the curve between them: the regularised solve would still return one, which is then a guess.
+const MIN_DISTINCT_CODES: usize = 16;
+
+/// How many different codes the middle frame has at `pos` on channel `c`.
+fn distinct_codes(mid: &HalfImage, c: usize, pos: &[usize]) -> usize {
+    let mut seen = [false; CODES];
+    for &p in pos {
+        if let Some(s) = seen.get_mut(code(mid.get(p).get(c).copied().unwrap_or(0.0))) {
+            *s = true;
+        }
+    }
+    seen.iter().filter(|s| **s).count()
+}
+
+/// The `k`th pick of a bin of positions, or `None` once the bin is used up: the bin visited in strides that spread
+/// the picks across the image, one pass over each element. A fixed stride of 7 repeated elements whenever the
+/// bin's length was a multiple of 7 (a bin of 7 gave its first position seven times), so the stride is the first
+/// prime from 7 up that does not divide the length, which makes the picks a permutation of the bin.
+fn nth_in_bin(bin: &[usize], k: usize) -> Option<&usize> {
+    let len = bin.len();
+    if k >= len {
+        return None;
+    }
+    let stride = [7usize, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97].into_iter().find(|s| !len.is_multiple_of(*s))?;
+    bin.get(k * stride % len)
 }
 
 /// Pixel positions (indices) to sample on channel `c`: smooth spots (the 3 × 3 neighbourhood within a few codes, so a
@@ -133,7 +161,7 @@ fn positions(mid: &HalfImage, c: usize, w: usize, h: usize) -> Vec<usize> {
     while out.len() < SAMPLES {
         let mut any = false;
         for b in &by_code {
-            if let Some(&p) = b.get(k * 7 % b.len().max(1)).filter(|_| k < b.len()) {
+            if let Some(&p) = nth_in_bin(b, k) {
                 out.push(p);
                 any = true;
                 if out.len() == SAMPLES {
@@ -282,14 +310,30 @@ mod tests {
     }
 
     #[test]
+    fn a_bin_is_picked_through_once_whatever_its_length() {
+        // lengths that are multiples of 7 (7, 14, 21, 49, 77, 91 ...) used to repeat positions
+        for len in 0..=200usize {
+            let bin: Vec<usize> = (0..len).map(|i| 1000 + i).collect();
+            let picks: Vec<usize> = (0..len).filter_map(|k| nth_in_bin(&bin, k).copied()).collect();
+            assert_eq!(picks.len(), len, "len {len}");
+            let mut seen = picks.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), len, "len {len}: {picks:?} repeats a position");
+            assert!(nth_in_bin(&bin, len).is_none(), "len {len}: a pick past the end");
+        }
+    }
+
+    #[test]
     fn hostile_brackets_give_no_curve_and_no_panic() {
         let flat = HalfImage::from_rgb32f(&Rgb32f::from_fn(8, 8, |_, _| [0.5; 3]));
-        let _ = recover(&[&flat, &flat], &[0.0, 1.0]);
+        // one code only: not enough spread of codes to say anything
+        assert!(recover(&[&flat, &flat], &[0.0, 1.0]).is_none());
         assert!(recover(&[&flat], &[0.0]).is_none());
         assert!(recover(&[&flat, &flat], &[0.0]).is_none());
         let tiny = HalfImage::from_rgb32f(&Rgb32f::new(1, 1));
         assert!(recover(&[&tiny, &tiny], &[0.0, 1.0]).is_none());
         let nan = HalfImage::from_rgb32f(&Rgb32f::from_fn(40, 40, |x, _| [f32::NAN, x as f32, -1.0]));
-        let _ = recover(&[&nan, &nan, &nan], &[f64::NAN, 0.0, f64::INFINITY]);
+        assert!(recover(&[&nan, &nan, &nan], &[f64::NAN, 0.0, f64::INFINITY]).is_none());
     }
 }
