@@ -47,8 +47,8 @@ pub const MODEL_EDGE: usize = 640;
 /// Install (or with `None` remove) the scene model; cached selections are dropped.
 pub fn set_scene_model(m: Option<Arc<SceneModel>>) {
     *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
-    CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     crate::auto_mask::clear_cache();
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 /// Whether a scene model is installed.
@@ -62,6 +62,7 @@ fn usable(p: &Plane) -> bool {
 
 /// The installed model's selection of `src` under `s` (cached), if there is a model and it ran.
 pub(crate) fn selection(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Arc<SceneSelection>> {
+    let stamp = crate::auto_mask::model_generation();
     let model = MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
     let frame = crate::auto_mask::analysis_frame(src, info, s);
     let key = crate::auto_mask::photo_key(src, info, s, "scene", ());
@@ -82,16 +83,8 @@ pub(crate) fn selection(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) ->
         return None;
     }
     let sel = Arc::new(sel);
-    let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     // a result of a model that was replaced while it ran is the old model's: it is used for this render, never kept
-    // (an install writes the model before it empties this cache, so a model still installed here is emptied after us)
-    let current = MODEL.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|m| Arc::ptr_eq(m, &model));
-    if current {
-        if c.len() >= CACHE_LEN {
-            c.remove(0);
-        }
-        c.push((key, sel.clone()));
-    }
+    crate::auto_mask::keep(&mut CACHE.lock().unwrap_or_else(PoisonError::into_inner), CACHE_LEN, stamp, key, sel.clone());
     Some(sel)
 }
 
