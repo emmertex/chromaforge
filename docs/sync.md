@@ -72,8 +72,10 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   `Depth::LEVELS` lists the levels; the per-collection progress on the Sync screen ("Thumbnails 900 / 5,000 ·
   Previews …", `device_sync::progress`) counts each.
 - A **thumbnail** is a small smart preview: the same `.lcsp` format (`smart::encode_as` with `smart::THUMB`:
-  1024 px long edge, JPEG quality 80, mattes shrunk to a quarter of that), so it opens and edits like a smart
-  preview, at its size. It is kept in `<catalogue>/Thumbnails/<xx>/`, named like the smart preview, so a photo
+  512 px long edge, 4:2:0 chroma, JPEG quality 80, mattes shrunk to a quarter of that), so it opens and edits like a
+  smart preview, at its size. (Thumbnails made before the 512 px size were 1024 px, 4:4:4: they stay where they are. A
+  proxy is current by its encoding version, not its size, so the builder does not remake them and a device that
+  has one does not ask for another; they are replaced only when a thumbnail is deleted and made again.) It is kept in `<catalogue>/Thumbnails/<xx>/`, named like the smart preview, so a photo
   can hold both; a smart preview wins when there is one. A photo with only a thumbnail renders from it by the
   smart-preview path (`MediaCache::source_ref_plain`, and the render worker's fallback `smart::thumb_beside`);
   `Session::sync_thumbnail_only` tells such a photo apart.

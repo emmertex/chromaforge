@@ -175,11 +175,15 @@ pub struct Proxy {
 pub const SMART: Proxy = Proxy { long_edge: None, quality: JPEG_QUALITY, subsampling: lcc_codecs::ChromaSubsampling::S444 };
 
 /// A thumbnail, the proxy device sync sends a device that takes Thumbnails: a small smart preview
-/// (1024 px, JPEG quality 80), a few percent of a smart preview's bytes (a synthetic picture with
-/// a photo's texture, whose smart preview is 1 MB: 39 KB; 4:2:0 would save a fifth of that, at the
-/// cost of the colour detail edits work on). The same format, so it opens and edits like one (at
-/// its size).
-pub const THUMB: Proxy = Proxy { long_edge: Some(1024), quality: 80, subsampling: lcc_codecs::ChromaSubsampling::S444 };
+/// (512 px, JPEG quality 80, 4:2:0), about a fortieth of a smart preview's bytes. It stands in for
+/// the grid's cells, which a phone draws at 384 px or less, so 512 px is all the picture it is asked
+/// for, and a quarter of the pixels of the 1024 px, 4:4:4 thumbnail it replaces (which the phone
+/// decoded whole and shrank for every cell). Chroma is halved: a thumbnail is looked at, not
+/// edited at its own size for long (a photo that has only one still opens and edits like a smart
+/// preview, at its size, the colour detail of a 512 px picture being what it is). The same format
+/// as a smart preview. Thumbnails made at the old size (1024 px, 4:4:4) stay valid: [`is_current`]
+/// looks at the encoding version, not the size.
+pub const THUMB: Proxy = Proxy { long_edge: Some(512), quality: 80, subsampling: lcc_codecs::ChromaSubsampling::S420 };
 
 /// Encode a source image and its decoder facts (the camera tone curve and the [`SourceInfo`] the
 /// render interprets settings against, if given) as a smart preview.
@@ -1062,7 +1066,7 @@ mod tests {
         img
     }
 
-    /// A thumbnail is the same format at 1024 px and a lower JPEG quality: it decodes like a smart
+    /// A thumbnail is the same format at 512 px, 4:2:0 and a lower JPEG quality: it decodes like a smart
     /// preview, at its size, and weighs a fraction of one (sizes printed with --nocapture).
     #[test]
     fn a_thumbnail_is_a_small_smart_preview() {
@@ -1075,16 +1079,16 @@ mod tests {
             let thumb = encode_as(&img, None, &THUMB).unwrap();
             assert_eq!(smart, encode(&img, None).unwrap(), "a smart preview is written as before");
             let (back, _, _) = decode(&thumb).unwrap();
-            assert_eq!((back.width, back.height), (1024, 683), "{what}: the long edge is 1024");
+            assert_eq!((back.width, back.height), (512, 341), "{what}: the long edge is 512");
             assert_eq!(decode(&smart).unwrap().0.width, 2560, "a smart preview keeps its size");
             println!("{what}: smart preview {} KB, thumbnail {} KB", smart.len() / 1024, thumb.len() / 1024);
             assert!(thumb.len() * 8 < smart.len(), "{what}: a thumbnail ({}) is far smaller than a smart preview ({})", thumb.len(), smart.len());
-            assert!(thumb.len() < 250 * 1024, "{what}: about 100 KB, not {}", thumb.len());
+            assert!(thumb.len() < 100 * 1024, "{what}: about 10 KB, not {}", thumb.len());
         }
         // a picture already small enough isn't enlarged; quality is the kind's
-        let small = textured(800, 600, 0.1);
+        let small = textured(400, 300, 0.1);
         let (back, _, _) = decode(&encode_as(&small, None, &THUMB).unwrap()).unwrap();
-        assert_eq!((back.width, back.height), (800, 600));
+        assert_eq!((back.width, back.height), (400, 300));
         let lower = Proxy { quality: 50, ..THUMB };
         assert!(encode_as(&small, None, &lower).unwrap().len() < encode_as(&small, None, &THUMB).unwrap().len());
     }
@@ -1101,7 +1105,7 @@ mod tests {
         let sizes = |b: &[u8]| -> Vec<(usize, usize)> {
             decode(b).unwrap().2.and_then(|i| i.mattes).map(|m| m.iter().map(|(_, a)| (a.width, a.height)).collect()).unwrap_or_default()
         };
-        assert_eq!(sizes(&encode_as(&img, Some(&info), &THUMB).unwrap()), vec![(256, 192), (100, 75)]);
+        assert_eq!(sizes(&encode_as(&img, Some(&info), &THUMB).unwrap()), vec![(128, 96), (100, 75)]);
         assert_eq!(sizes(&encode_as(&img, Some(&info), &SMART).unwrap()), vec![(1024, 768), (100, 75)]);
         let back = decode(&encode_as(&img, Some(&info), &THUMB).unwrap()).unwrap().2.unwrap();
         let m = back.mattes.unwrap();
@@ -1126,6 +1130,24 @@ mod tests {
         stale[at] = b'1';
         std::fs::write(&path, &stale).unwrap();
         assert!(is_valid(&path) && !is_current(&path, false), "an older encoding");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Thumbnails made at the old size (1024 px, 4:4:4) are current, whole and open like any proxy:
+    /// the PC's builder does not remake them (it skips a proxy that [`is_current`]) and a phone that has
+    /// one does not ask for another, so changing [`THUMB`]'s size starts no rebuild of every photo.
+    #[test]
+    fn a_thumbnail_made_at_the_old_size_is_still_current() {
+        let old = Proxy { long_edge: Some(1024), quality: 80, subsampling: lcc_codecs::ChromaSubsampling::S444 };
+        let dir = temp("old-thumb");
+        let path = dir.join("t.lcsp");
+        let img = textured(2560, 1707, 0.2);
+        let (old_bytes, new_bytes) = (encode_as(&img, None, &old).unwrap(), encode_as(&img, None, &THUMB).unwrap());
+        std::fs::write(&path, &old_bytes).unwrap();
+        assert!(is_current(&path, false) && is_current(&path, true), "not stale: the encoding is the same");
+        assert_eq!(load(&path).unwrap().image.width, 1024, "and it still opens at its own size");
+        assert_eq!(decode(&new_bytes).unwrap().0.width, 512);
+        assert!(new_bytes.len() * 2 < old_bytes.len(), "the new one is the lighter ({} against {})", new_bytes.len(), old_bytes.len());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

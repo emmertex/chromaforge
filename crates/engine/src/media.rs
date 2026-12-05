@@ -4458,7 +4458,7 @@ mod tests {
             SourceRef::Smart { path, .. } => assert_eq!(path, thumb),
             _ => panic!("the thumbnail is the source"),
         }
-        assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 1024);
+        assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 512);
         // a smart preview too: it wins
         let smart = crate::smart::sharded_file_path(&crate::smart::dir(&dir), &p);
         std::fs::create_dir_all(smart.parent().unwrap()).unwrap();

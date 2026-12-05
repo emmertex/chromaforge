@@ -605,8 +605,8 @@ mod tests {
         assert!(!b.push(Task { thumb: Some(thumb.clone()), ..demo(1, 3000, 2000) }, false), "already queued");
         assert!(b.wait_idle(Duration::from_secs(60)));
         assert!(crate::smart::is_current(&thumb, false) && crate::smart::is_current(&smart, false));
-        assert_eq!(crate::smart::load(&thumb).unwrap().image.width, 1024);
-        assert!(crate::smart::load(&smart).unwrap().image.width > 1024);
+        assert_eq!(crate::smart::load(&thumb).unwrap().image.width, 512);
+        assert!(crate::smart::load(&smart).unwrap().image.width > 512);
         assert_eq!((b.made_thumbs.load(Ordering::Relaxed), b.made_smart.load(Ordering::Relaxed)), (1, 1));
         assert_eq!(b.state(&thumb), State::Done);
         assert!(!b.push(Task { thumb: Some(thumb.clone()), ..demo(1, 3000, 2000) }, false), "done this session: not queued again");
