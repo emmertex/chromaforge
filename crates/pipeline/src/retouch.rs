@@ -118,7 +118,7 @@ pub(crate) fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Opt
     // the stored grid is on the photo before the warp: its coordinates go through the frame's mask seam
     let on = frame.for_mask(true);
     let b = grid.bounds_above(MIN_LOGIT)?;
-    let (x0, x1, y0, y1) = crate::skin::photo_box_in_output(&on, b, w, h)?;
+    let (x0, x1, y0, y1) = crate::skin::photo_box_in_output(frame, b, w, h)?;
     let to_photo = on.out_to_mask(w, h);
     let (mw, mh) = (x1 - x0, y1 - y0);
     let mut cover = Plane::new(mw, mh);

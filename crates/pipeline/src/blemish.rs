@@ -58,16 +58,17 @@ pub struct FaceBox {
 
 impl FaceBox {
     /// This face (on the oriented photo before the warp) in fractions of the render of `frame` (its flips, lens and
-    /// perspective correction included): every point through the frame's mask seam. A point the correction cannot place
-    /// (far outside a strong one) is not a number; a face with such a landmark has no mesh, as one the models placed none for.
+    /// perspective correction included): every point through the frame's mask seam. The box is the bounds of the
+    /// mapped outline of the face's box ([`crate::geometry::Frame::photo_rect_in_output`]: its sides are walked, so a
+    /// lens or keystone that bows them out is covered), axis-aligned in the render: under a turn or a keystone it is
+    /// wider than the face. The keypoints and the mesh points are mapped one by one and keep the models' order, which
+    /// is the subject's, not the render's: under Flip H `keypoints[0]` (the right eye) is on the render's right. A point
+    /// the correction cannot place (far outside a strong one) is not a number; a face with such a landmark has no mesh,
+    /// as one the models placed none for.
     pub fn in_render(&self, frame: &crate::geometry::Frame) -> FaceBox {
-        let on = frame.for_mask(true);
-        let to_out = on.mask_to_out(1, 1);
+        let to_out = frame.for_mask(true).mask_to_out(1, 1);
         let map = |p: (f64, f64)| to_out(lcc_geom::Point::new(p.0, p.1)).filter(|q| q.x.is_finite() && q.y.is_finite()).map(|q| (q.x, q.y));
-        let corners: Vec<(f64, f64)> =
-            [(self.x0, self.y0), (self.x1, self.y0), (self.x0, self.y1), (self.x1, self.y1)].into_iter().filter_map(map).collect();
-        let span = |f: fn(&(f64, f64)) -> f64| corners.iter().map(f).fold((f64::NAN, f64::NAN), |(lo, hi), v| (lo.min(v), hi.max(v)));
-        let ((x0, x1), (y0, y1)) = (span(|c| c.0), span(|c| c.1));
+        let [x0, y0, x1, y1] = frame.photo_rect_in_output([self.x0, self.y0, self.x1, self.y1], 1, 1).map_or([f64::NAN; 4], |r| r.bounds);
         let nan = (f64::NAN, f64::NAN);
         FaceBox {
             x0,
@@ -866,6 +867,45 @@ mod tests {
                 dot.y
             );
         }
+    }
+
+    /// The face's box in the render holds the whole face even where a strong lens correction bows its sides out past its
+    /// corners (a corners-only box under-covers them: a face near the edge is then too narrow for [`MIN_FACE_PX`] or
+    /// misses its edge), and its landmarks keep the models' order: under Flip H the right eye is on the render's right.
+    #[test]
+    fn a_face_box_in_the_render_holds_the_whole_face_under_a_strong_lens() {
+        use crate::geometry::Frame;
+        let mut s = lcc_develop::DevelopSettings::default();
+        s.optics.distortion = -100.0;
+        let frame = Frame::new(400, 300, &s, false);
+        // a wide box along the top edge of the photo: its middle bows away from the corners' line
+        let r = [0.05, 0.02, 0.95, 0.12];
+        let mut face = FaceBox { x0: r[0], y0: r[1], x1: r[2], y1: r[3], keypoints: [(0.3, 0.07), (0.7, 0.07), (0.5, 0.1), (0.5, 0.12)], mesh: None };
+        let b = face.in_render(&frame);
+        let (w, h) = (400, 300);
+        let to_photo = frame.for_mask(true).out_to_mask(w, h);
+        let mut outside = 0;
+        let mut inside = 0;
+        for y in 0..h {
+            for x in 0..w {
+                let n = to_photo.apply(lcc_geom::Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                if n.x >= r[0] && n.x <= r[2] && n.y >= r[1] && n.y <= r[3] {
+                    inside += 1;
+                    let (fx, fy) = ((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+                    if fx < b.x0 || fx > b.x1 || fy < b.y0 || fy > b.y1 {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+        assert!(inside > 1000, "the face is in the render ({inside} px)");
+        assert_eq!(outside, 0, "pixels of the face outside its box {b:?}");
+        // the keypoints keep the models' order: the right eye (first) is on the image's left, and under Flip H on its right
+        assert!(b.keypoints[0].0 < b.keypoints[1].0);
+        face.keypoints = [(0.3, 0.07), (0.7, 0.07), (0.5, 0.1), (0.5, 0.12)];
+        s.crop.flip_h = true;
+        let flipped = face.in_render(&Frame::new(400, 300, &s, false));
+        assert!(flipped.keypoints[0].0 > flipped.keypoints[1].0, "{:?}", flipped.keypoints);
     }
 
     /// A region of the image under 16 pixels (with its margin) either way is not searched at all.

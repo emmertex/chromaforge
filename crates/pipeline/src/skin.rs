@@ -26,7 +26,7 @@ use lcc_develop::{DevelopSettings, SkinAnalysis};
 use lcc_geom::Point;
 use lcc_raster::{Image, Plane, Rgb32f, blur::gaussian, par_rows};
 
-use crate::geometry::Frame;
+use crate::geometry::{Frame, MappedRect};
 use crate::masks::SegGrid;
 
 /// Top of the fine band (pores), in eye distances.
@@ -390,35 +390,18 @@ pub const SHINE: [f32; 2] = [SHINE_MARGIN, SHINE_STRENGTH];
 pub const LAB_CONSTANTS: [f32; 4] = [KR, KG, KB, EPS];
 
 /// The box of output pixels `(x0, x1, y0, y1)` (a pixel wider on every side, cut to the `w × h` render) over which `b`,
-/// a box of the oriented photo (normalized: where stored segmentation grids live), shows in the render of `on`
-/// (a frame whose masks are on the photo, [`Frame::for_mask`]). A lens or a perspective correction bends the box's
-/// edges, so its edges are walked, not just its corners; a point the warp cannot place (far outside a strong one)
-/// makes the whole render the box. `None` when the box misses the render. Shared by Smooth Skin and the retouch of
-/// people's parts, which drew the same box from the corners of an unwarped one.
-pub(crate) fn photo_box_in_output(on: &Frame, b: [f64; 4], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
-    const STEPS: usize = 24;
-    let to_out = on.mask_to_out(w, h);
-    let (mut bx0, mut bx1, mut by0, mut by1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    let mut placed = true;
-    for i in 0..=STEPS {
-        let t = i as f64 / STEPS as f64;
-        let (x, y) = (b[0] + (b[2] - b[0]) * t, b[1] + (b[3] - b[1]) * t);
-        for p in [Point::new(x, b[1]), Point::new(x, b[3]), Point::new(b[0], y), Point::new(b[2], y)] {
-            match to_out(p).filter(|q| q.x.is_finite() && q.y.is_finite()) {
-                Some(q) => {
-                    (bx0, bx1) = (bx0.min(q.x), bx1.max(q.x));
-                    (by0, by1) = (by0.min(q.y), by1.max(q.y));
-                }
-                None => placed = false,
-            }
-        }
-    }
+/// a box of the oriented photo (normalized: where stored segmentation grids live), shows in the render of `frame`
+/// ([`Frame::photo_rect_in_output`], which walks the box's edges: a lens or a perspective correction bends them). A
+/// point the warp cannot place (far outside a strong one) makes the whole render the box. `None` when the box misses
+/// the render. Shared by Smooth Skin and the retouch of people's parts.
+pub(crate) fn photo_box_in_output(frame: &Frame, b: [f64; 4], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
     let clampx = |v: f64| lcc_develop::clamp_finite(v, 0.0, w as f64, 0.0) as usize;
     let clampy = |v: f64| lcc_develop::clamp_finite(v, 0.0, h as f64, 0.0) as usize;
-    let (x0, x1, y0, y1) = if placed {
-        (clampx(bx0.floor() - 1.0), clampx(bx1.ceil() + 1.0), clampy(by0.floor() - 1.0), clampy(by1.ceil() + 1.0))
-    } else {
-        (0, w, 0, h)
+    let (x0, x1, y0, y1) = match frame.photo_rect_in_output(b, w, h) {
+        Some(MappedRect { bounds: [bx0, by0, bx1, by1], complete: true }) => {
+            (clampx(bx0.floor() - 1.0), clampx(bx1.ceil() + 1.0), clampy(by0.floor() - 1.0), clampy(by1.ceil() + 1.0))
+        }
+        _ => (0, w, 0, h),
     };
     (x1 > x0 && y1 > y0).then_some((x0, x1, y0, y1))
 }
@@ -437,7 +420,7 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     // flips, no lens or perspective correction: `segment_key`), so its coordinates go through the frame's mask seam
     let on = frame.for_mask(true);
     let b = grid.bounds_above(MIN_LOGIT)?;
-    let (sx0, sx1, sy0, sy1) = photo_box_in_output(&on, b, w, h)?;
+    let (sx0, sx1, sy0, sy1) = photo_box_in_output(frame, b, w, h)?;
     // the skin's coverage over that box
     let to_photo = on.out_to_mask(w, h);
     let (mw, mh) = (sx1 - sx0, sy1 - sy0);
