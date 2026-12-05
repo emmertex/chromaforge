@@ -44,14 +44,11 @@ fn lossy_code(v: f32, inv: f32) -> u16 {
     (lcc_raster::finite_sample(v).clamp(0.0, 1.0).powf(inv) * 255.0).round() as u16
 }
 
-/// The largest finite half float: what a half-float DNG can hold of a brighter sample.
-const HALF_MAX: f32 = 65504.0;
-
-/// A float sample as a half-float DNG stores it: the shared finite rule ([`lcc_raster::finite_sample`]), then held to the
-/// half range (a value past 65504 would round to infinity, which no reader treats as a number). Negative values within the
-/// range stay (black-subtracted raw data); callers whose data has none hold it to 0 as well.
+/// A float sample as a half-float DNG stores it: [`lcc_raster::half_range_sample`] (the shared finite rule, then held to the
+/// half range). Negative values within the range stay (black-subtracted raw data); callers whose data has none hold it to 0
+/// as well.
 fn half_sample(v: f32) -> f32 {
-    lcc_raster::finite_sample(v).clamp(-HALF_MAX, HALF_MAX)
+    lcc_raster::half_range_sample(v)
 }
 
 /// The image a lossy DNG stores: `raw` developed to linear camera RGB (white = 1), scaled to fit

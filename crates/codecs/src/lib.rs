@@ -30,9 +30,13 @@
 //! | the denoise model's input (`lcc_engine`'s `srgb_encoded`, through [`Decoded::finite_alpha`] and [`finite_sample`]) | 65504, so 1.0 once clipped | 0 | 0 |
 //! | raw decode (`lcc_raw` `normalized`) | 0 | 0 | 0 |
 //! | DNG writers (`lcc_raw`: Render to DNG, the lossy DNG's picture, half-float HDR data; [`finite_sample`], then held to the half range) | 65504 | 0 | 0 |
+//! | merge DNG output (`lcc_merge` `write_linear_dng`; its frames were cleaned by [`finite_sample`] on reading) | 0 | 0 | 0 |
+//! | merge half-float storage (`lcc_merge` `HalfImage`; `lcc_raster::half_range_sample`) | 65504 | 0 | 0 |
 //! | video LUT grade (gpu `video_lut`, cpu `GradeLut::apply`) | not stated here | not stated here | not stated here |
 //!
-//! The last three rows are other crates': the raw row is read from `lcc_raw`'s `normalized`, the DNG writers' row is
+//! The last five rows are other crates': the raw row is read from `lcc_raw`'s `normalized`, the merge DNG row is 0 on purpose
+//! (the output scale comes from the finite peak, so a 65504 would not fit it; only an overflow of the merge's own arithmetic
+//! reaches it) and is pinned in `lcc_merge`'s tests, the DNG writers' row is
 //! pinned in `lcc_raw`'s tests (`dngwrite`, `rendered_dng`; they take [`finite_sample`] from `lcc_raster`, where it is defined,
 //! because `lcc_raw` cannot depend on this crate), and the video row is only checked there for the CPU and GPU grades
 //! agreeing on a NaN (its value is not pinned anywhere); none is tested here. A

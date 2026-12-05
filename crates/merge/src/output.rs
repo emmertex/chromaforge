@@ -91,6 +91,10 @@ pub fn write_linear_dng(
     let scale = if peak > target { target / peak } else { 1.0 };
     let mut cd = color_data(color);
     cd.baseline_exposure = baseline_exposure + (1.0 / scale as f64).log2();
+    // a sample that is not finite is 0, not the shared rule's +infinity = 65504 ([`lcc_raster::finite_sample`]): the scale above
+    // is set from the finite peak, so a 65504 would not fit it (it would be white at 65504 x scale, clipped everywhere a
+    // reader holds to 1). The frames a merge reads are already cleaned by that rule (`frame.rs`); a non-finite sample here
+    // is an overflow of the merge's own arithmetic, a hole that is better black than a blown pixel.
     let clean = |v: f32| if v.is_finite() { (v * scale).max(0.0) } else { 0.0 };
     let (data, bits, white) = match samples {
         DngSamples::Half | DngSamples::Float => {
@@ -162,5 +166,27 @@ mod tests {
         }
         let u16 = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[]).unwrap();
         assert!(lcc_raw::decode(&u16).is_ok());
+    }
+
+    /// A sample that is not finite is written as 0 and takes no part in the output scale (which is set from the finite peak):
+    /// a +infinity as 65504 would have made the brightest pixel the scale's reference and darkened the whole picture. The
+    /// rule differs from the frames' (`finite_sample`: +infinity is 65504) on purpose, documented in the `lcc_codecs` table.
+    #[test]
+    fn a_sample_that_is_not_finite_is_black_and_does_not_set_the_scale() {
+        let img = Rgb32f::from_fn(4, 4, |x, y| match (x, y) {
+            (0, 0) => [f32::INFINITY, f32::NAN, f32::NEG_INFINITY],
+            (1, 0) => [2.0, 1.0, 0.5],
+            _ => [0.1, 0.1, 0.1],
+        });
+        let color = FrameColor::Linear { to_xyz_d50: bradford(D65, D50).mul(&lcc_color::SRGB.to_xyz()) };
+        for samples in [DngSamples::Float, DngSamples::Half] {
+            let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, samples, &[]).unwrap();
+            let raw = lcc_raw::decode(&bytes).unwrap();
+            let RawData::F32(data) = &raw.data else { panic!("a float DNG reads back as floats: {samples:?}") };
+            assert!(data.iter().all(|v| v.is_finite()), "{samples:?}");
+            assert_eq!(&data[..3], &[0.0, 0.0, 0.0], "{samples:?}: the non-finite pixel is black");
+            // the finite peak 2.0 is scaled to 0.95: the scale is 0.475, not 0.95 / 65504
+            assert!((data[3] - 0.95).abs() < 1e-3 && (data[4] - 0.475).abs() < 1e-3, "{samples:?}: {:?}", &data[3..6]);
+        }
     }
 }
