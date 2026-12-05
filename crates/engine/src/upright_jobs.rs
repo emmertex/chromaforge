@@ -62,7 +62,7 @@ struct Found {
     id: PhotoId,
     mode: Upright,
     /// What the analysis was worked out for ([`lcc_pipeline::upright::analysis_basis`] of the settings and source info it
-    /// read): orientation, Optics, the Optics switch, the embedded lens. A result is landed only while the photo still has it.
+    /// read): orientation, Optics and its switch, the embedded lens, the vignetting calibration's gain and the Source filter stack. A result is landed only while the photo still has it.
     basis: u64,
     result: Result<Homography, String>,
 }
