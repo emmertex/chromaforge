@@ -126,6 +126,14 @@ pub fn similarity(a: &[f32; 64], b: &[f32; 64]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>().clamp(-1.0, 1.0)
 }
 
+/// How much each term of [`aesthetic`] counts, in the order sharpness, exposure, contrast, clipping, colour, rule of thirds:
+/// a convex combination (the weights sum to 1), so a picture's score is its terms' weighted mean and no weight is a
+/// hidden scale.
+const AESTHETIC_WEIGHTS: [f32; 6] = [0.28, 0.22, 0.18, 0.16, 0.10, 0.06];
+
+/// Mean `|R - G| + |G - B|` at which a picture's colour counts fully in [`aesthetic`] (a vivid picture), linear light.
+const COLOUR_FULL: f32 = 0.4;
+
 /// Classical aesthetic, 1..10 (NIMA-like scale): sharpness, exposure, contrast, colour, a weak
 /// rule-of-thirds term. Honest about being a heuristic, not a trained head.
 pub fn aesthetic(img: &Rgb32f) -> f32 {
@@ -156,9 +164,10 @@ pub fn aesthetic(img: &Rgb32f) -> f32 {
             cn += 1;
         }
     }
-    let colour = (chroma / cn.max(1) as f32 / 0.4).clamp(0.0, 1.0);
+    let colour = (chroma / cn.max(1) as f32 / COLOUR_FULL).clamp(0.0, 1.0);
     let thirds = rule_of_thirds(&l, w, h);
-    let s = 0.28 * sharp + 0.22 * exposure + 0.18 * contrast + 0.16 * clip + 0.10 * colour + 0.06 * thirds;
+    let terms = [sharp, exposure, contrast, clip, colour, thirds];
+    let s: f32 = AESTHETIC_WEIGHTS.iter().zip(terms).map(|(w, t)| w * t).sum();
     (1.0 + 9.0 * s.clamp(0.0, 1.0)).clamp(1.0, 10.0)
 }
 
@@ -505,5 +514,40 @@ mod tests {
         assert!((0.0..=1.0).contains(&s), "{s}");
         // a landmark that is not a number is no landmark
         assert!(eyes_open(&img, &[(f32::NAN, 0.4), (0.62, 0.4)]).is_none());
+    }
+
+    /// The aesthetic score is a weighted mean of its terms: the weights sum to one, so a term is never counted for more
+    /// than its share and the 1..10 scale is not stretched by one that is too large.
+    #[test]
+    fn the_aesthetic_weights_are_a_convex_combination_led_by_sharpness() {
+        let sum: f32 = AESTHETIC_WEIGHTS.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6, "the weights sum to {sum}");
+        assert!(AESTHETIC_WEIGHTS.iter().all(|w| *w > 0.0));
+        let lead = AESTHETIC_WEIGHTS.iter().copied().fold(f32::MIN, f32::max);
+        assert_eq!(AESTHETIC_WEIGHTS[0], lead, "sharpness counts most");
+    }
+
+    /// A flat picture of the given mean colourfulness `|R - G| + |G - B|` and the same luminance (0.45), so the colour term
+    /// is the only one that differs between two of them.
+    fn flat_of_colourfulness(chroma: f32) -> Rgb32f {
+        // offset (a, -0.38746 a, 0) from grey has no luminance (0.2627 a = 0.678 * 0.38746 a) and colourfulness 1.774 a
+        let a = chroma / 1.774;
+        let c = [0.45 + a, 0.45 - 0.38746 * a, 0.45];
+        Rgb32f::from_fn(64, 64, |_, _| c)
+    }
+
+    /// A vivid picture counts its colour fully, a dull one only in part: the score rises with colourfulness until a vivid
+    /// picture and stays there for any more (the colour term saturates; a scale too generous would still be counting a
+    /// vivid picture short of full).
+    #[test]
+    fn a_vivid_picture_gets_the_whole_colour_term_and_a_dull_one_less() {
+        let (dull, middling, vivid, vivider) = (
+            aesthetic(&flat_of_colourfulness(0.1)),
+            aesthetic(&flat_of_colourfulness(0.25)),
+            aesthetic(&flat_of_colourfulness(0.45)),
+            aesthetic(&flat_of_colourfulness(0.7)),
+        );
+        assert!(dull < middling && middling < vivid, "{dull} {middling} {vivid}");
+        assert!((vivid - vivider).abs() < 1e-4, "a vivid picture is at the top of the colour scale already: {vivid} against {vivider}");
     }
 }
