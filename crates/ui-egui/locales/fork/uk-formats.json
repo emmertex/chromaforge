@@ -238,6 +238,7 @@
   "Version {version} is available": "Доступна версія {version}",
   "Version {version} is available.": "Доступна версія {version}.",
   "Version {version} is installed": "Встановлено версію {version}",
+  "Video clips were not rotated ({n}): their frames are shown as they were shot.": "Відеокліпи не повернуто ({n}): їхні кадри показуються так, як були зняті.",
   "Video in {dir}": "Відео у {dir}",
   "Vignetting calibration not applied to {n} photos: no reference for their camera, lens and aperture": "Калібрування віньєтування не застосовано до {n} фото: немає еталона для їхньої камери, об’єктива й діафрагми",
   "Waiting for {names} to stop…": "Очікування зупинки: {names}…",
