@@ -4078,6 +4078,7 @@
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` juga mencatat peringatan di stderr (issue #168); `{env}_LOG` atau `RUST_LOG` memilih tingkat lain.",
   "a copy of the original": "salinan asli",
   "a copy of the original, with an XMP sidecar": "salinan asli, dengan sidecar XMP",
+  "a frame is black or far darker or brighter than the others": "satu bingkai berwarna hitam atau jauh lebih gelap atau lebih terang daripada yang lain",
   "a photo matches any group": "foto cocok dengan grup mana pun",
   "a photo matches every group": "foto cocok dengan setiap grup",
   "a word per topic; every word must match": "satu kata per topik; setiap kata harus cocok",

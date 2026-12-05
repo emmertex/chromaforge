@@ -3980,6 +3980,7 @@
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` também registra avisos no stderr (issue #168); `{env}_LOG` ou `RUST_LOG` escolhe outro nível.",
   "a copy of the original": "uma cópia do original",
   "a copy of the original, with an XMP sidecar": "uma cópia do original, com um sidecar XMP",
+  "a frame is black or far darker or brighter than the others": "um quadro está preto ou muito mais escuro ou mais claro que os outros",
   "a full drive) no longer counts as built and Build Smart Previews replaces it.": "uma unidade cheia) não conta mais como criada e Criar prévias inteligentes a substitui.",
   "a photo matches any group": "uma foto corresponde a qualquer grupo",
   "a photo matches every group": "uma foto corresponde a todos os grupos",

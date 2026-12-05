@@ -3647,6 +3647,7 @@
   "`lcc-cli run --import <folder>` (and the MCP tools that take folders) now picks up HEIC, HEIF and Nikon NRW": "`lcc-cli run --import <folder>` (et les outils MCP qui prennent des dossiers) reconnaît désormais HEIC, HEIF et Nikon NRW",
   "a copy of the original": "une copie de l'original",
   "a copy of the original, with an XMP sidecar": "une copie de l'original, avec un sidecar XMP",
+  "a frame is black or far darker or brighter than the others": "une prise de vue est noire ou beaucoup plus sombre ou plus claire que les autres",
   "a full drive) no longer counts as built and Build Smart Previews replaces it.": "un disque plein) n’est plus considéré comme créé et Créer des aperçus dynamiques le remplace.",
   "a photo matches any group": "une photo correspond à n’importe quel groupe",
   "a photo matches every group": "une photo correspond à tous les groupes",

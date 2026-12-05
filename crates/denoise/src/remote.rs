@@ -4,7 +4,7 @@
 //! [`Remote`] is a [`TileRunner`] that sends each tile to a server; [`serve`] runs one (`lcc-cli
 //! denoise-serve`). Both ends must run the same model, checked by its identity ([`ModelId`]) when they greet.
 //!
-//! Protocol (version 1). Each message is one JSON line (`\n`-terminated, ≤ 4 KiB), optionally followed by a payload of
+//! Protocol (version 2). Each message is one JSON line (`\n`-terminated, ≤ 4 KiB), optionally followed by a payload of
 //! `bytes` bytes: the tile's samples as little-endian half floats, byte-shuffled (every sample's low byte, then every
 //! high byte) and deflated, which roughly halves what crosses a slow link.
 //!
@@ -14,10 +14,16 @@
 //! input tile or a model with the picture's own scale needs), which is also what a peer that does not know it sends
 //! and reads. A payload holding infinity or NaN is refused by the reader, not read as a large number.
 //!
+//! Version 2 is version 1 plus `scale`. A version 1 peer ignores a field it does not know, so it would take a scaled
+//! answer for the model's own numbers and draw the picture a power of two too dark, with no error anywhere. The version
+//! is therefore checked exactly: a client and a server of different versions refuse each other on the first line
+//! ("protocol version N only"), the client gives up on that server, and the computer's own runner does every tile.
+//! Update both ends together.
+//!
 //! ```text
-//! → {"v":1,"token":"…","op":"hello"}
-//! ← {"ok":true,"v":1,"device":"GPU: …","model":{"id":"…","version":"…","sha256":"…"}}
-//! → {"v":1,"token":"…","op":"run","model":"<sha256>","tile":T,"bytes":N}   + N bytes (4 planes of T × T)
+//! → {"v":2,"token":"…","op":"hello"}
+//! ← {"ok":true,"v":2,"device":"GPU: …","model":{"id":"…","version":"…","sha256":"…"}}
+//! → {"v":2,"token":"…","op":"run","model":"<sha256>","tile":T,"bytes":N}   + N bytes (4 planes of T × T)
 //! ← {"ok":true,"tile":T,"bytes":N,"scale":S}                              + N bytes (3 planes of 2T × 2T)
 //! ← {"ok":false,"error":"…"}                                              (any failure)
 //! ```
@@ -44,7 +50,7 @@ use serde_json::{Value, json};
 use crate::product::{f16_is_finite, from_f16, to_f16};
 use crate::run::{Error, TileRunner};
 
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 pub const DEFAULT_PORT: u16 = 7990;
 const MAX_LINE: usize = 4096;
 /// Largest `scale` a payload may carry (a power of two): a half float's 65504 times it is still a finite `f32`.
@@ -673,13 +679,17 @@ mod tests {
             line
         };
         assert!(talk(b"not json\n").contains("malformed"));
-        let v2 = format!("{}\n", json!({"v": 2, "token": TOKEN, "op": "hello"}));
-        assert!(talk(v2.as_bytes()).contains("protocol"));
-        let big = format!("{}\n", json!({"v": 1, "token": TOKEN, "op": "run", "model": "aa11", "tile": 4096, "bytes": 10}));
+        // the version before this one (no `scale`) and the one after are both refused, by name, on the first line
+        for other in [PROTOCOL - 1, PROTOCOL + 1] {
+            let line = format!("{}\n", json!({"v": other, "token": TOKEN, "op": "hello"}));
+            let answer = talk(line.as_bytes());
+            assert!(answer.contains(&format!("protocol version {PROTOCOL} only")), "v{other}: {answer}");
+        }
+        let big = format!("{}\n", json!({"v": PROTOCOL, "token": TOKEN, "op": "run", "model": "aa11", "tile": 4096, "bytes": 10}));
         assert!(talk(big.as_bytes()).contains("8-cell"));
         // a payload that inflates past its tile
         let bomb = miniz_oxide::deflate::compress_to_vec(&vec![0u8; 1 << 20], 9);
-        let hdr = format!("{}\n", json!({"v": 1, "token": TOKEN, "op": "run", "model": "aa11", "tile": T, "bytes": bomb.len()}));
+        let hdr = format!("{}\n", json!({"v": PROTOCOL, "token": TOKEN, "op": "run", "model": "aa11", "tile": T, "bytes": bomb.len()}));
         assert!(talk(&[hdr.as_bytes(), &bomb].concat()).contains("false"));
         assert!(Remote::new(&addr, TOKEN, "aa11", T).hello().is_ok());
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "abcd"));
