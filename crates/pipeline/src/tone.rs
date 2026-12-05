@@ -1339,4 +1339,34 @@ mod tests {
             assert!(tone.with_chroma(c).is_none(), "entry {at}");
         }
     }
+
+    /// Where the generic scene-linear curve reaches display white, in stops past the sensor's white (scene 1.0): by
+    /// bisection on the finished table, whatever the curve's own constants are.
+    fn white_point_stops(tone: &ToneMap) -> f32 {
+        let (mut lo, mut hi) = (-2.0f32, 6.0f32);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if tone.apply(mid.exp2()) >= 0.999 { hi = mid } else { lo = mid }
+        }
+        hi
+    }
+
+    /// What Whites does to the generic curve, as an exposure photographer sees it: at 0 the curve reaches white about a
+    /// quarter stop past the sensor's white (scene 1.0, the figure the V8 knee is documented against, upstream #1632:
+    /// a white point a fifth of a stop either side would put the sensor's white at 8-bit 255 or leave a stop of
+    /// headroom), and a full Whites slider moves that point by about 1.6 stops, up for Whites below 0 and down for Whites above.
+    #[test]
+    fn the_generic_curve_reaches_white_a_quarter_stop_past_the_sensors_white_and_whites_moves_it_16_stops() {
+        let at = |whites: f64| white_point_stops(&ToneMap::new(0.0, whites, 0.0));
+        let neutral = at(0.0);
+        assert!((0.15..=0.35).contains(&neutral), "white is reached {neutral} stops past the sensor's white");
+        let (up, down) = (at(-100.0), at(100.0));
+        // (a full slider is 1.6 stops of white point; the curve is flatter near a lower white point, so the stops to reach
+        // 0.999 of white run a little more at +100: hence the wider bound there)
+        assert!((1.4..=1.8).contains(&(up - neutral)), "Whites -100 moves the white point by {} stops", up - neutral);
+        assert!((1.4..=2.1).contains(&(neutral - down)), "Whites +100 moves the white point by {} stops", neutral - down);
+        // (and the slider is monotone: half a slider moves it between nothing and a full one)
+        let half = neutral - at(50.0);
+        assert!(half > 0.5 && half < neutral - down, "Whites +50 moves it {half} stops");
+    }
 }
