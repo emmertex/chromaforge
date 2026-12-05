@@ -1928,6 +1928,14 @@ impl LccApp {
                         )),
                     }
                 }
+                // a clip is never turned: say so when a mixed selection left some out (a selection of clips only is refused)
+                "photo.rotateLeft" | "photo.rotateRight" => r
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("skippedClips"))
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    .map(|n| i18n::tr_format!("Video clips were not rotated ({n}): their frames are shown as they were shot.", n = n)),
                 _ => None,
             };
             if let Some(message) = completed {
@@ -3626,7 +3634,7 @@ pub struct HoverPreview {
 }
 
 pub fn is_bw(d: &lcc_develop::DevelopSettings) -> bool {
-    d.treatment == lcc_develop::Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.")
+    lcc_pipeline::is_bw(d)
 }
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.

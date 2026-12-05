@@ -31,9 +31,11 @@ pub enum FallbackReason {
     FrameCount(usize),
     /// No tile of the series has enough texture to measure.
     NoTexture,
-    /// No start positions could be found (the frames do not look alike), or a frame is dead: black, dropped or
-    /// lens-capped, at under half or over twice the brightness of the series' mean.
+    /// No start positions could be found: the frames do not look alike.
     NoStart,
+    /// A frame is dead: black, dropped or lens-capped, or far brighter than the rest (the brightness gains the series
+    /// needs are not plausible). Reconstructing with it would divide by a gain near zero.
+    DeadFrame,
     /// Fewer converged tiles than needed.
     TooFewTiles { usable: usize, needed: usize },
     /// The measured positions predict the data significantly worse than the nominal table.
@@ -139,7 +141,7 @@ fn register_with(
     if global.as_ref().is_some_and(|g| !g.is_plausible()) {
         // a frame at a fraction of the others' brightness (or none at all) cannot be reconstructed with: dividing
         // its samples by its gain would put infinities and NaN into every kernel that reads them
-        return fallback(FallbackReason::NoStart, &None, tm);
+        return fallback(FallbackReason::DeadFrame, &None, tm);
     }
     let normalised = global.as_ref().is_some_and(Gains::significant);
     if let (true, Some(g)) = (normalised, &global) {

@@ -166,7 +166,7 @@ fn crop_and_straighten_output_size() {
 #[test]
 fn an_oversized_request_resolves_to_the_ceiling_size() {
     let s = DevelopSettings::default();
-    assert_eq!(crate::output_size(8, 4, &s, &RenderRequest::fit(200_000, 100_000)), (32_000, 16_000));
+    assert_eq!(crate::output_size(8, 4, &s, None, &RenderRequest::fit(200_000, 100_000)), (32_000, 16_000));
     let src = Rgb32f::new(8, 4);
     let p = crate::plan(&src, &SourceInfo::default(), &s, &RenderRequest::fit(200_000, 100_000));
     assert_eq!((p.w, p.h), (32_000, 16_000), "the render runs at the ceiling, not the request");

@@ -205,11 +205,7 @@ pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Ma
     BuildHasherDefault::<DefaultHasher>::default().hash_one((parts, w, h, ev, models))
 }
 
-#[inline]
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// Bytes of alpha planes a render keeps at once for a pointer `bits` wide, and the fewest masks it always keeps: every
 /// evaluated mask retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the
@@ -630,15 +626,7 @@ fn matte_alpha(mattes: &[&Image<u8>], frame: &Frame, w: usize, h: usize) -> Plan
         let (sx, sy) = ((base.width as f64 / frame.ow) as f32, (base.height as f64 / frame.oh) as f32);
         for_rows(&mut out.data, w, |y, row| {
             for (x, v) in row.iter_mut().enumerate() {
-                let s = match &frame.warp {
-                    Some(wp) => {
-                        let Some((_, s)) = wp.frame(&o2t, x, y) else {
-                            continue;
-                        };
-                        s
-                    }
-                    None => o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)),
-                };
+                let Some((s, _)) = frame.out_pixel_to_photo(&o2t, x, y, false) else { continue };
                 *v = v.max(bilinear(&base, s.x as f32 * sx, s.y as f32 * sy) / 255.0);
             }
         });
@@ -1157,6 +1145,12 @@ pub fn auto_stroke_reach_in(bd: &BrushDabs, origin: (f64, f64), w: usize, h: usi
 /// its pixel-sharp cut.
 pub fn auto_stroke_sigma(bd: &BrushDabs) -> f32 {
     if bd.lrc.is_none() { auto_refine(bd.r).0 } else { 0.0 }
+}
+
+/// How far (px) past a dab's own radius an Auto Mask stroke's refine reaches ([`auto_stroke_reach_in`] adds it to the dabs'
+/// extent): what a window must hold around each dab beyond the dab itself.
+pub fn auto_stroke_margin(bd: &BrushDabs) -> f64 {
+    auto_stroke::refine_margin(auto_stroke_sigma(bd))
 }
 
 /// What an Auto Mask stroke's coverage depends on besides the pixels it reads: its dabs as placed

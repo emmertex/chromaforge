@@ -1,0 +1,3 @@
+## Fixes
+
+- **Rotate and Flip now turn a photo's People and Concept selections, its Colour Range pins and anchored gradients with it:** a computed People or Concept mask (and the pins of a Colour Range mask) stayed in the photo's old orientation after Rotate Left / Right, so the matte sat a quarter turn off until Recompute AI Masks. They now move like Object and Describe selections do. A gradient anchored to a person's or the subject's box (Subject / People / Who recipes) also keeps its shape inside the box when the photo turns, so copying the mask to another photo or recomputing it no longer brings it back in the old orientation. The same holds when an older mask is moved onto the photo before the lens, Upright and Transform corrections.

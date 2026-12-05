@@ -350,13 +350,13 @@ connection has 10 seconds in all to send its first line with the right token, ho
 bad token its address is turned away for a second, doubling with each further bad token up to five minutes, until
 it sends the right one.
 
-Protocol version 1 (`crates/denoise/src/remote.rs`): one JSON line per message, then a payload of `bytes` bytes —
+Protocol version 2 (`crates/denoise/src/remote.rs`): one JSON line per message, then a payload of `bytes` bytes —
 the tile's samples as little-endian half floats, byte-shuffled (low bytes, then high bytes) and deflated:
 
 ```text
-→ {"v":1,"token":"…","op":"hello"}
-← {"ok":true,"v":1,"device":"GPU: …","model":{"id":"…","version":"…","sha256":"…"},"tile":T}
-→ {"v":1,"token":"…","op":"run","model":"<sha256>","tile":T,"bytes":N}   + N bytes (4 planes of T × T cells)
+→ {"v":2,"token":"…","op":"hello"}
+← {"ok":true,"v":2,"device":"GPU: …","model":{"id":"…","version":"…","sha256":"…"},"tile":T}
+→ {"v":2,"token":"…","op":"run","model":"<sha256>","tile":T,"bytes":N}   + N bytes (4 planes of T × T cells)
 ← {"ok":true,"tile":T,"bytes":N,"scale":S}                              + N bytes (3 planes of 2T × 2T pixels)
 ← {"ok":false,"error":"…"}
 ```
@@ -365,6 +365,10 @@ A half float stops at 65504 while a model answers in its own scale (a million ti
 model), so a payload may carry `scale`: a power of two, at most 2^64, that every sample is divided by before it is
 packed and multiplied by after it is unpacked. It is left out when it is 1, which is also what a peer that does not know
 it sends and assumes. A payload holding the half-float patterns of infinity or NaN is refused, not read as a number.
+
+Version 2 added `scale`. The version is checked exactly: a client and a server that run different versions refuse each
+other on the first line, and the client's own computer runs every tile instead. A version 1 peer would otherwise take a
+scaled answer for the model's own numbers and draw the picture too dark with no error. Update both ends together.
 
 ## Commands and limits
 
