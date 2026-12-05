@@ -60,7 +60,7 @@
 //! are held to `tol` levels (of 255) and a resample to another `ispe` size, where libavif's and
 //! our filters differ more, to a larger one. A real fault (a swapped channel, a wrong matrix, range
 //! or crop, a turned or mirrored picture) moves a pixel by tens of levels. The `live_` test
-//! below makes more variants with the tools when they are installed, and skips when they are not.
+//! below makes more variants with the tools when they are installed and run, and skips when they are not.
 
 //! **What libavif cannot show:** the `clap` rounding at a half pixel (a centre between two pixels,
 //! as in the `lcc-heif` pins): libavif 1.4.2 refuses such an aperture ("calculated crop X offset 9/2 is
@@ -1037,9 +1037,33 @@ fn a_libavif_gain_map_is_read_with_its_metadata() {
 use std::path::Path;
 use std::process::Command;
 
-/// Whether `name` can be started (not whether it likes `--version`: `avifgainmaputil` calls it `help`).
-fn installed(name: &str) -> bool {
-    Command::new(name).arg("--version").output().is_ok()
+/// Whether `name` starts and `args` (a command that only prints, such as `--version`; `avifgainmaputil` calls it
+/// `help`) exit successfully. `Err` says why not, so a skip can name the cause: a tool that is installed but
+/// broken (a missing library, a failed codesign) must not fail a run the way a real decoder mismatch does.
+fn probe(name: &str, args: &[&str]) -> std::result::Result<(), String> {
+    match Command::new(name).args(args).output() {
+        Ok(out) if out.status.success() => Ok(()),
+        Ok(out) => Err(format!(
+            "{name} {args:?} exited with {}: {}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("{name} is not installed")),
+        Err(e) => Err(format!("{name} cannot be started: {e}")),
+    }
+}
+
+/// The first reason any of the `tools` (each with its probe arguments) is unusable, or `None` when all are.
+fn unusable(tools: &[(&str, &[&str])]) -> Option<String> {
+    tools.iter().find_map(|&(name, args)| probe(name, args).err())
+}
+
+#[test]
+fn a_missing_tool_is_unusable_and_says_so() {
+    let why = unusable(&[("lcc-no-such-tool-for-this-test", &["--version"])]).expect("a tool that does not exist is unusable");
+    assert!(why.contains("is not installed"), "{why}");
+    assert!(unusable(&[]).is_none(), "no tools needed means none unusable");
 }
 
 /// Run a tool and fail the test, naming the command and what it said, when it does not succeed.
@@ -1114,8 +1138,8 @@ fn against_avifdec(dir: &Path, name: &str) -> (f64, f64) {
 
 #[test]
 fn live_variants_match_avifdec() {
-    if !(installed("avifenc") && installed("avifdec")) {
-        lcc_testkit::skip!(System, "avifenc / avifdec (libavif) are not installed");
+    if let Some(why) = unusable(&[("avifenc", &["--version"]), ("avifdec", &["--version"])]) {
+        lcc_testkit::skip!(System, "avifenc / avifdec (libavif) are not usable: {why}");
         return;
     }
     let tmp = lcc_testkit::TempDir::new("avif-third-party-live");
@@ -1217,8 +1241,8 @@ fn write_pq_png(path: &Path, w: usize, h: usize) {
 
 #[test]
 fn live_gain_maps_match_avifgainmaputil() {
-    if !(installed("avifgainmaputil") && installed("avifdec")) {
-        lcc_testkit::skip!(System, "avifgainmaputil / avifdec (libavif) are not installed");
+    if let Some(why) = unusable(&[("avifgainmaputil", &["help"]), ("avifdec", &["--version"])]) {
+        lcc_testkit::skip!(System, "avifgainmaputil / avifdec (libavif) are not usable: {why}");
         return;
     }
     let tmp = lcc_testkit::TempDir::new("avif-third-party-gain-map");
