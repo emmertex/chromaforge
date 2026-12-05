@@ -43,11 +43,6 @@ fn boxes(found: &SkinFound, frame: &Frame) -> Vec<FaceBox> {
         .collect()
 }
 
-/// Settings `d` without Smooth Skin (what blemishes are looked for on: the skin as it is).
-fn unsmoothed(d: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings { skin: SkinSmoothing::default(), skin_analysis: None, ..d.clone() }
-}
-
 /// A model error keeps its kind (a frontend offers the download); others name the command.
 fn wrap(c: &str, e: EngineError) -> EngineError {
     match e {
@@ -63,7 +58,7 @@ pub(crate) fn add_blemishes_with(s: &mut Session, id: PhotoId, found: &SkinFound
     let d = s.develop_of(id).ok_or_else(|| bad(c, "no such photo"))?;
     // the uncropped photo, with its flips and corrections: the models found the faces and the skin on the photo before
     // them, and the spots are stored on the picture without the flips, so both ends go through this frame
-    let look = unsmoothed(&d);
+    let look = crate::dust_map::blemish_settings(&d);
     let frame = s.analysis_frame(id, &look).map_err(|why| bad(c, why.to_string()))?;
     let job = s.preview_job(id, LOOK_EDGE, LOOK_EDGE, false, &look).ok_or_else(|| bad(c, "no photo"))?;
     let img = job.run().rendered.map_err(|e| bad(c, e))?.image;

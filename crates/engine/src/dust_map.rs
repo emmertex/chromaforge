@@ -280,36 +280,85 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
 }
 
 /// The settings the dust analysis renders a photo with: its geometry (orientation, flips, lens and perspective
-/// corrections: where the positions are) and nothing of its look, so every photo of a body is measured on one scale.
-/// The detector decodes the 8-bit render as scene-linear light and compares dips against fixed limits, and the body's
-/// map keeps the dip, strength and radius it measured; a shadow that multiplies the light by one factor is that factor
-/// only on a render without a tone curve, contrast, black and white, noise reduction, grain, local adjustments, a
-/// creative profile or a vignette to bend it, and the photos of a body are edited differently. Kept: the white balance
-/// (a per-colour factor the dip is relative to), the sensor and outlier repairs (decode-time, they set which decoded
-/// source is reused), the manual lateral CA, the lens profile and flat-field map (the lens's own), the sections' eyes,
-/// and the spots the user made or moved (untagged; they heal dust the finder should not find again). Auto-dust spots are
-/// dropped: they would hide the dust.
+/// corrections: where the positions are) and nothing of its look ([`look_free`]), and without its auto-dust spots: they
+/// would hide the dust.
 pub fn analysis_settings(s: &lcc_develop::DevelopSettings) -> lcc_develop::DevelopSettings {
+    look_free(s, without_auto_dust(s).spots)
+}
+
+/// The settings Find Blemishes renders a photo with: [`look_free`], like the dust analysis, with every spot the photo has
+/// (healed dust is not a blemish to find; the heal spots Find Blemishes made earlier are untagged and stay too). Smooth
+/// Skin is off in it: the skin as it is.
+pub fn blemish_settings(s: &lcc_develop::DevelopSettings) -> lcc_develop::DevelopSettings {
+    look_free(s, s.spots.clone())
+}
+
+/// `s` as the analyses of the photo's pixels (dust, blemishes) see it, with `spots`: its geometry and nothing of its look,
+/// so every photo is measured on one scale. The detectors decode the 8-bit render as scene-linear light and compare dips
+/// against fixed limits, and the body's dust map keeps the dip, strength and radius it measured; a shadow that multiplies
+/// the light by one factor is that factor only on a render without a tone curve, contrast, black and white, noise
+/// reduction, grain, local adjustments, a creative profile or a vignette to bend it, and the photos of a body are edited
+/// differently. Kept: the white balance (a per-colour factor the dip is relative to), the sensor and outlier repairs
+/// (decode-time, they set which decoded source is reused), the manual lateral CA, the lens profile and flat-field map (the
+/// lens's own), the sections' eyes, and `spots`.
+///
+/// Every field of [`DevelopSettings`](lcc_develop::DevelopSettings) is named below, kept or reset, with no `..Default`: a
+/// field added to the settings is a compile error here until someone decides whether the analyses see it (an allow-list on
+/// `..Default::default()` dropped a new field silently, and one that belongs to the geometry would have moved the
+/// positions).
+fn look_free(s: &lcc_develop::DevelopSettings, spots: Vec<lcc_develop::Spot>) -> lcc_develop::DevelopSettings {
     use lcc_develop::{Crop, Detail, DevelopSettings, Optics};
+    let d = DevelopSettings::default();
     // (a manual vignette and the defringe change the light the dust is measured in; the lens's own correction stays)
-    let d = Optics::default();
+    let o = Optics::default();
     DevelopSettings {
+        version: d.version,
+        process: d.process,
+        profile: d.profile,
+        treatment: d.treatment,
         wb: s.wb,
-        sensor: s.sensor,
-        detail: Detail { nr_outliers: s.detail.nr_outliers, ..Default::default() },
-        orientation: s.orientation,
-        crop: Crop { flip_h: s.crop.flip_h, flip_v: s.crop.flip_v, ..Default::default() },
-        geometry: s.geometry.clone(),
+        light: d.light,
+        hdr: d.hdr,
+        curve: d.curve,
+        color: d.color,
+        mixer: d.mixer,
+        point_colors: d.point_colors,
+        bw_mix: d.bw_mix,
+        grading: d.grading,
+        primaries: d.primaries,
+        levels: d.levels,
+        tone_eq: d.tone_eq,
+        hsl_curves: d.hsl_curves,
+        effects: d.effects,
+        vignette: d.vignette,
+        glow: d.glow,
+        grain: d.grain,
+        detail: Detail { nr_outliers: s.detail.nr_outliers, ..d.detail },
         optics: Optics {
-            vignetting: d.vignetting,
-            vignetting_midpoint: d.vignetting_midpoint,
-            defringe_purple_amount: d.defringe_purple_amount,
-            defringe_green_amount: d.defringe_green_amount,
+            vignetting: o.vignetting,
+            vignetting_midpoint: o.vignetting_midpoint,
+            defringe_purple_amount: o.defringe_purple_amount,
+            defringe_green_amount: o.defringe_green_amount,
             ..s.optics.clone()
         },
+        geometry: s.geometry.clone(),
+        crop: Crop { flip_h: s.crop.flip_h, flip_v: s.crop.flip_v, ..d.crop },
+        orientation: s.orientation,
+        masks: d.masks,
+        spots,
+        red_eye: d.red_eye,
+        lens_blur: d.lens_blur,
+        enhance: d.enhance,
+        calibration: d.calibration,
+        skin: d.skin,
+        skin_analysis: d.skin_analysis,
+        retouch: d.retouch,
+        retouch_analysis: d.retouch_analysis,
+        sensor: s.sensor,
+        film_dust: d.film_dust,
         disabled_sections: s.disabled_sections.clone(),
-        spots: without_auto_dust(s).spots,
-        ..Default::default()
+        plugin_filters: d.plugin_filters,
+        edge_fill: d.edge_fill,
     }
 }
 
@@ -519,6 +568,11 @@ mod tests {
         assert_eq!((a.wb.temp, a.sensor.pixel_fix, a.detail.nr_outliers), (4300.0, 0.0, true));
         assert_eq!(a.spots, vec![user], "the user's own spot stays, the auto-dust one does not");
         assert_eq!((a.optics.vignetting, a.optics.defringe_purple_amount), (0.0, 0.0));
+        // Find Blemishes sees the same render, except that it keeps every spot (the dust healed is not a blemish)
+        let (ba, bb) = (blemish_settings(&base), blemish_settings(&edited));
+        assert_eq!(ba, bb, "the look is not part of the blemish render either");
+        assert_eq!(ba.spots, base.spots, "all the photo's spots stay, auto-dust ones too");
+        assert_eq!(lcc_develop::DevelopSettings { spots: a.spots.clone(), ..ba }, a, "the two renders differ in the spots only");
         // and the geometry is what the frame the analysis is drawn with is built from
         assert_eq!(
             Frame::new(400, 300, &a, false),

@@ -500,6 +500,45 @@ fn find_blemishes_puts_the_spots_on_the_blemishes_whatever_the_photo_is_flipped_
     drop(dir);
 }
 
+/// What Find Blemishes finds on a photo does not depend on how the photo is edited: it looks at one render without the look
+/// (tone curve, contrast, effects), as Remove Dust does, because its limits are fixed numbers on the picture's own
+/// light. (It looked at the photo's own look minus Smooth Skin: a flat curve hid the blemishes a strong one showed.)
+#[test]
+fn find_blemishes_finds_the_same_blemishes_whatever_the_photo_looks_like() {
+    let dots = [(-0.28, 0.08), (0.3, 0.12), (-0.2, 0.3)];
+    let (mut s, id, plain, dir) = face_session("blemish-look", false, &dots);
+    let found = s.segment_skin(id, SkinArea::Face, 0).unwrap();
+    let opts = lcc_pipeline::blemish::Options::default();
+    let spots_of = |s: &mut Session| {
+        let r = crate::cmd::retouch::add_blemishes_with(s, id, &found, &opts, false).unwrap();
+        let mut at: Vec<(f64, f64)> = r["spots"].as_array().unwrap().iter().map(|b| (b["x"].as_f64().unwrap(), b["y"].as_f64().unwrap())).collect();
+        at.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        at
+    };
+    let baseline = spots_of(&mut s);
+    assert_eq!(baseline.len(), 3, "the blemishes are found on the plain photo: {baseline:?}");
+    let looks: [(&str, fn(&mut lcc_develop::DevelopSettings)); 4] = [
+        ("flat contrast", |d| d.light.contrast = -90.0),
+        ("exposure up three stops (the picture clips)", |d| d.light.exposure = 3.0),
+        ("black and white", |d| d.treatment = lcc_develop::Treatment::Bw),
+        ("noise reduction and grain", |d| {
+            d.detail.nr_luminance = 100.0;
+            d.grain.amount = 100.0;
+        }),
+    ];
+    for (name, look) in looks {
+        let mut d = plain.clone();
+        look(&mut d);
+        s.set_develop(id, d, "edit").unwrap();
+        let got = spots_of(&mut s);
+        assert_eq!(got.len(), baseline.len(), "{name}: {got:?} against {baseline:?}");
+        for (g, b) in got.iter().zip(&baseline) {
+            assert!((g.0 - b.0).abs() < 0.004 && (g.1 - b.1).abs() < 0.004, "{name}: {got:?} against {baseline:?}");
+        }
+    }
+    drop(dir);
+}
+
 /// Smooth Skin's coverage lies on the face the render shows, whatever the photo is flipped or corrected with: the skin
 /// the producer stored (found on the photo before them) goes through the frame once. Where the face is on the render is
 /// read off the render itself.
