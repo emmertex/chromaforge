@@ -583,9 +583,16 @@ impl Session {
         // old masks go onto the photo first: the selection that comes back is in its coordinates
         if let Some(cur) = self.develop_of(id).filter(|d| d.masks.iter().any(|m| !m.on_photo)) {
             let mut on = (*cur).clone();
-            self.attach_masks(id, &cur, &mut on);
-            let op = lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(on), label: "Masks".into(), edited: None };
-            self.apply_unrecorded(op).map_err(|e| e.to_string())?;
+            match self.attach_masks(id, &cur, &mut on) {
+                Ok(()) => {
+                    let op = lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(on), label: "Masks".into(), edited: None };
+                    self.apply_unrecorded(op).map_err(|e| e.to_string())?;
+                }
+                // (the faces of a photo go to its skin and People store, not into a mask)
+                Err(_) if matches!(kind, worker::Kind::Faces { .. } | worker::Kind::Prepare) => {}
+                // a selection comes back in photo coordinates and would be stored on a mask that is still on the corrected frame
+                Err(why) => return Err(why.to_string()),
+            }
         }
         let (key, mut d) = self.segment_key(id).ok_or("no such photo")?;
         let p = self.catalog.photo(id).ok_or("no such photo")?.clone();

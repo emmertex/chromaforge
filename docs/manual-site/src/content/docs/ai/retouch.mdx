@@ -24,6 +24,7 @@ These are beyond Lightroom and use the open MediaPipe people and face models (Ap
 ## Limits
 
 - Needs faces that the model finds. Profile faces get no landmarks, so Find Blemishes skips them.
+- Find Blemishes waits for an automatic Upright (Auto, Level, Vertical, Full) to finish its analysis: until then it reports why and adds nothing, rather than placing spots displaced by the correction.
 - Eyes, lips and hair are not retouch parts yet (only Teeth).
 - No expression detection in culling. Assisted Culling itself is classical (focus score, clipping, burst grouping), not AI.
 

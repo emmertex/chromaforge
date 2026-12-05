@@ -714,8 +714,9 @@ pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: boo
     for i in 0..quarter_turns % 4 {
         d.orientation = d.orientation.rotated(cw);
         // old masks go on the photo first (from the frame they were drawn on), then turn with it
+        // (with an automatic Upright pending there is no frame to attach them through: they turn with the corrected frame they are on)
         if i == 0 {
-            s.attach_masks(id, before, &mut d);
+            let _ = s.attach_masks(id, before, &mut d);
         }
         lcc_pipeline::settings_turn::turn_stores(&mut d, lcc_geom::Orientation::Normal.rotated(cw));
     }

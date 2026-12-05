@@ -64,7 +64,7 @@ pub(crate) fn add_blemishes_with(s: &mut Session, id: PhotoId, found: &SkinFound
     // the uncropped photo, with its flips and corrections: the models found the faces and the skin on the photo before
     // them, and the spots are stored on the picture without the flips, so both ends go through this frame
     let look = unsmoothed(&d);
-    let frame = s.mask_frame(id, &look).ok_or_else(|| bad(c, "no photo"))?;
+    let frame = s.analysis_frame(id, &look).map_err(|why| bad(c, why.to_string()))?;
     let job = s.preview_job(id, LOOK_EDGE, LOOK_EDGE, false, &look).ok_or_else(|| bad(c, "no photo"))?;
     let img = job.run().rendered.map_err(|e| bad(c, e))?.image;
     let skin = found.seg.as_ref().and_then(|seg| blemish::skin_plane(seg, &frame, img.width, img.height));

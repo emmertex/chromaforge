@@ -572,6 +572,74 @@ fn a_body_dust_map_learned_under_some_edits_finds_the_dust_under_others() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Dust positions are read off the analysed render and converted through a frame built here. While an automatic Upright
+/// has no stored analysis the render solves it per photo and that frame has none, so every position would be displaced by
+/// the whole correction (and learnt into the body's map, shared by every later photo). The photo is left out, with the
+/// reason, and teaches nothing; once its analysis is stored it is analysed like any other.
+#[test]
+fn dust_is_not_analysed_on_a_photo_whose_automatic_upright_is_pending() {
+    use lcc_develop::Upright;
+    let _maps = crate::sensor_maps::change_generation();
+    let dir = temp_dir("sensor-dust-upright");
+    let (w, h) = (600usize, 400usize);
+    let photo = |seed: u64| {
+        let mut n = seed.wrapping_add(7);
+        (0..w * h)
+            .map(|i| {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let d2 = (x - 420.0).powi(2) + (y - 130.0).powi(2);
+                let t = 1.0 - 0.16 * (-d2 / (2.0 * 5.0 * 5.0)).exp();
+                (256.0 + (2600.0 + 2.0 * y) * t + ((n >> 40) % 9) as f32) as u16
+            })
+            .collect::<Vec<u16>>()
+    };
+    for k in 0..2u32 {
+        std::fs::write(dir.join(format!("_U7_{k:04}.dng")), synthetic_dng_of(w, h, "RGGB", photo(u64::from(k)), None, meta(k * 40, None))).unwrap();
+    }
+    let mut s = Session::new().with_fs();
+    let all: Vec<String> = (0..2).map(|k| dir.join(format!("_U7_{k:04}.dng")).to_string_lossy().into_owned()).collect();
+    s.execute("library.import", &json!({"paths": all})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).unwrap().id;
+    let (pending, plain) = (id_of(&s, "_U7_0000.dng"), id_of(&s, "_U7_0001.dng"));
+    let mut d = (*s.develop_of(pending).unwrap()).clone();
+    d.geometry.upright = Upright::Auto;
+    assert!(d.geometry.upright_transform.is_none() && lcc_pipeline::upright::pending(&d.effective()));
+    // (straight into the catalog: `set_develop` would start the Upright analysis and store it, which is the other case below)
+    let store = |s: &mut Session, d: &lcc_develop::DevelopSettings| {
+        s.catalog
+            .apply(lcc_catalog::Op::SetDevelop { id: pending, settings: std::sync::Arc::new(d.clone()), label: "edit".into(), edited: None })
+            .unwrap();
+    };
+    store(&mut s, &d);
+    let status = |s: &mut Session| s.execute("camera.dustMap.status", &json!({"body": "file:U7"})).unwrap()["bodies"][0].clone();
+    // one photo: refused, with the reason, and nothing learnt or added
+    s.execute("library.select", &json!({"ids": [pending.0]})).unwrap();
+    let e = s.execute("spot.findDust", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Upright"), "{e}");
+    assert!(s.develop_of(pending).unwrap().spots.is_empty());
+    assert!(status(&mut s)["dustPhotos"].is_null() || status(&mut s)["dustPhotos"] == 0, "{}", status(&mut s));
+    // a batch: the pending photo is listed and left out, the other is learnt
+    let job = s.execute("camera.dustMap.rebuild", &json!({"ids": [pending.0, plain.0], "wait": true})).unwrap();
+    assert_eq!((job["total"].as_u64(), job["done"].as_u64(), job["failed"].as_u64()), (Some(2), Some(2), Some(1)), "{job}");
+    assert_eq!(job["errors"][0][0], pending.0, "{job}");
+    assert!(job["errors"][0][1].as_str().unwrap().contains("Upright"), "{job}");
+    assert_eq!(status(&mut s)["dustPhotos"], 1, "only the photo that could be placed taught the map");
+    let batch = s.execute("spot.findDust", &json!({"ids": [pending.0, plain.0], "wait": true})).unwrap();
+    assert_eq!(batch["failed"], 1, "{batch}");
+    assert!(s.develop_of(pending).unwrap().spots.is_empty(), "no spot on the photo whose frame is not known");
+    assert!(!s.develop_of(plain).unwrap().spots.is_empty(), "the other photo is healed");
+    // the analysis stored: the photo is analysed like any other, and teaches the map
+    d.geometry.upright_transform = Some(lcc_geom::Homography([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
+    store(&mut s, &d);
+    s.execute("library.select", &json!({"ids": [pending.0]})).unwrap();
+    let r = s.execute("spot.findDust", &json!({})).unwrap();
+    assert!(r["found"].as_u64() >= Some(1) && r["learnt"] == true, "{r}");
+    assert_eq!(status(&mut s)["dustPhotos"], 2);
+    let _ = crate::sensor_maps::clear("file:U7", true, true);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Settings → Import → Remove dust on import: an import starts Remove Dust on the new raws in the background (off
 /// by default; a PNG is never included).
 #[test]
