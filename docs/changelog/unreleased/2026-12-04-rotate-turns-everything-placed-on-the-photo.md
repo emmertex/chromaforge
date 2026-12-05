@@ -1,0 +1,3 @@
+## Fixes
+
+- **Rotate Left / Right now turn everything placed on the photo, not only the crop and masks:** after a quarter turn, spot removals and their sources, red-eye fixes, the Lens Blur focus point and brush strokes, Guided Upright's guides, a stored Upright correction and the Transform sliders stayed in the old orientation, so every one of them landed on other content (or bent the photo about the wrong axes). They turn with the photo now (Vertical and Horizontal trade places and keep the correction on the same content), also when Auto Orient turns a photo and when a sync or paste changes a photo's orientation. Keystone sliders set both ways at once can only be turned approximately.

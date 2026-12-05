@@ -1,3 +1,0 @@
-## Fixes
-
-- **A `.cube` LUT that would load with wrong colours is refused, with the reason:** a file declaring `LUT_3D_INPUT_RANGE`, `LUT_IN_VIDEO_RANGE` or `LUT_OUT_VIDEO_RANGE` (they change what the table's numbers mean, and were skipped, so the table was applied as full range) is now listed as failed by Import Profiles & Presets, naming the keyword. So is a file that gives `LUT_3D_SIZE`, `DOMAIN_MIN` or `DOMAIN_MAX` twice (the last one used to win silently). A `.cube` saved with a UTF-8 byte-order mark (a Windows editor's save) no longer fails on its first line. A profile imported earlier that one of these now refuses stays in the Profile Browser but is not loaded, and the log says why.

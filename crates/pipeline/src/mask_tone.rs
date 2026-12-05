@@ -15,7 +15,7 @@ use lcc_raster::{Plane, Rgb32f};
 use crate::SourceInfo;
 use crate::finish::DEFAULT_MASK_TONE;
 use crate::geometry::Frame;
-use crate::local::{frame_proxy, log_lum, white_balance};
+use crate::local::log_lum;
 use crate::masks::{self, Mattes};
 
 /// Long edge of the render the tones are measured on.
@@ -78,6 +78,8 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
             [t.to_bits(), tint.to_bits(), info.as_shot_temp.to_bits(), info.as_shot_tint.to_bits()],
             ev.to_bits(),
             exposures,
+            // (the proxy the tones are measured on: the camera's local tone map, Smooth Skin, the retouch, the Tone Equalizer)
+            crate::reference_proxy_key(info, s),
         ))
     };
     if let Some((k, v)) = LAST.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
@@ -86,8 +88,7 @@ pub(crate) fn ranges(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame
     {
         return v.clone();
     }
-    let mut img = Rgb32f::clone(&frame_proxy(src, frame, w, h));
-    white_balance(&mut img, info, s);
+    let img = crate::reference_proxy(src, info, s, frame, w, h);
     let log_l = img.map(log_lum);
     let out: Vec<[f32; 4]> = visible
         .iter()

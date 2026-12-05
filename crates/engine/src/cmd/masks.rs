@@ -899,6 +899,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 // corrections, Upright and Transform, and reads every click there
                 let mut at = at;
                 if let Some(cur) = s.develop_of(id).filter(|d| d.masks.iter().any(|m| m.id == mid && !m.on_photo)) {
+                    // (with no frame to attach through, an automatic Upright not analysed yet, the click can't be put on
+                    // the photo, and a click in photo coordinates on a mask that is not there would render displaced)
+                    let mut on = (*cur).clone();
+                    s.attach_masks(id, &cur, &mut on).map_err(|why| bad(c, why.to_string()))?;
                     if let Some(f) = s.mask_frame(id, &cur) {
                         // a click on the corrected frame's blank space is off the photo, not on
                         // its edge (a hair past it, from rounding, is on the edge)
@@ -910,8 +914,6 @@ pub fn specs() -> Vec<CommandSpec> {
                         }
                         at = Point::new(n.x.clamp(0.0, 1.0), n.y.clamp(0.0, 1.0));
                     }
-                    let mut on = (*cur).clone();
-                    s.attach_masks(id, &cur, &mut on);
                     s.apply_silent(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(on), label: "Masks".into(), edited: None })?;
                 }
                 let comp = super::index_opt(p, "component", c)?;

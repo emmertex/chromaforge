@@ -11,7 +11,7 @@
 use lcc_geom::Orientation;
 use serde::{Deserialize, Serialize};
 
-use crate::SegMask;
+use crate::{AnalysisFrame, SegMask};
 
 /// A part of a person a retouch section works on, as the People masks find it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -130,37 +130,46 @@ pub const MAX_RETOUCH_MASKS: usize = 24;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RetouchAnalysis {
     pub orientation: Orientation,
+    /// The coordinates the parts are in (stored data without the field is [`AnalysisFrame::Render`]: found again).
+    #[serde(default, deserialize_with = "crate::settings::lenient")]
+    pub frame: AnalysisFrame,
     #[serde(default, deserialize_with = "de_masks")]
     pub masks: Vec<RetouchMask>,
 }
 
 impl RetouchAnalysis {
+    /// Whether the renderer may use it for a photo turned to `orientation`: made for that orientation, in the
+    /// coordinates it reads ([`AnalysisFrame::Photo`]).
+    pub fn is_for(&self, orientation: Orientation) -> bool {
+        self.frame == AnalysisFrame::Photo && self.orientation == orientation
+    }
+
     /// The part `r`, when it was looked for (its `seg` says whether it was found).
     pub fn mask(&self, r: PartRequest) -> Option<&RetouchMask> {
         self.masks.iter().find(|m| m.part == r.part && m.person == r.person)
     }
 
-    /// The parts of `wanted` it doesn't hold for a photo turned to `orientation` (all of them
-    /// when it was made for another orientation).
+    /// The parts of `wanted` it doesn't hold for a photo turned to `orientation` (all of them when it was made for
+    /// another orientation or in other coordinates, [`RetouchAnalysis::is_for`]).
     pub fn missing(&self, wanted: &[PartRequest], orientation: Orientation) -> Vec<PartRequest> {
-        if self.orientation != orientation {
+        if !self.is_for(orientation) {
             return wanted.to_vec();
         }
         wanted.iter().filter(|r| self.mask(**r).is_none()).copied().collect()
     }
 
     /// This analysis with `other`'s parts added (replacing its own of the same part and person),
-    /// when both are for the same orientation; else `other`. At most [`MAX_RETOUCH_MASKS`] parts
+    /// when both are for the same orientation and coordinates; else `other`. At most [`MAX_RETOUCH_MASKS`] parts
     /// are kept, the newest.
     pub fn merged(&self, other: &RetouchAnalysis) -> RetouchAnalysis {
-        if self.orientation != other.orientation {
+        if self.orientation != other.orientation || self.frame != other.frame {
             return other.clone();
         }
         let mut masks: Vec<RetouchMask> =
             self.masks.iter().filter(|m| other.mask(PartRequest { part: m.part, person: m.person }).is_none()).cloned().collect();
         masks.extend(other.masks.iter().cloned());
         let skip = masks.len().saturating_sub(MAX_RETOUCH_MASKS);
-        RetouchAnalysis { orientation: other.orientation, masks: masks.into_iter().skip(skip).collect() }
+        RetouchAnalysis { orientation: other.orientation, frame: other.frame, masks: masks.into_iter().skip(skip).collect() }
     }
 }
 
@@ -229,19 +238,44 @@ mod tests {
     #[test]
     fn an_analysis_says_what_is_missing_and_merges_newer_parts() {
         let teeth = |p| PartRequest { part: RetouchPart::Teeth, person: p };
-        let a = RetouchAnalysis { orientation: Orientation::Normal, masks: vec![found(RetouchPart::Teeth, 0, false)] };
+        let a = RetouchAnalysis { orientation: Orientation::Normal, frame: AnalysisFrame::Photo, masks: vec![found(RetouchPart::Teeth, 0, false)] };
         assert!(a.missing(&[teeth(0)], Orientation::Normal).is_empty(), "looked for, not found: not asked again");
         assert_eq!(a.missing(&[teeth(0), teeth(1)], Orientation::Normal), vec![teeth(1)]);
         assert_eq!(a.missing(&[teeth(0)], Orientation::Rotate90), vec![teeth(0)], "turned: everything again");
-        let b =
-            RetouchAnalysis { orientation: Orientation::Normal, masks: vec![found(RetouchPart::Teeth, 0, true), found(RetouchPart::Teeth, 1, true)] };
+        let b = RetouchAnalysis {
+            orientation: Orientation::Normal,
+            frame: AnalysisFrame::Photo,
+            masks: vec![found(RetouchPart::Teeth, 0, true), found(RetouchPart::Teeth, 1, true)],
+        };
         let m = a.merged(&b);
         assert_eq!(m.masks.len(), 2);
         assert!(m.mask(teeth(0)).is_some_and(|m| m.seg.is_some()), "the newer replaces the older");
         let turned = RetouchAnalysis { orientation: Orientation::Rotate90, ..b.clone() };
         assert_eq!(a.merged(&turned), turned);
-        let many = RetouchAnalysis { orientation: Orientation::Normal, masks: (0..40).map(|p| found(RetouchPart::Teeth, p, true)).collect() };
+        let many = RetouchAnalysis {
+            orientation: Orientation::Normal,
+            frame: AnalysisFrame::Photo,
+            masks: (0..40).map(|p| found(RetouchPart::Teeth, p, true)).collect(),
+        };
         assert_eq!(a.merged(&many).masks.len(), MAX_RETOUCH_MASKS);
+    }
+
+    #[test]
+    fn parts_stored_without_their_frame_are_the_old_ones_and_are_found_again() {
+        let teeth = PartRequest { part: RetouchPart::Teeth, person: 0 };
+        let a = RetouchAnalysis { orientation: Orientation::Normal, frame: AnalysisFrame::Photo, masks: vec![found(RetouchPart::Teeth, 0, true)] };
+        assert!(a.is_for(Orientation::Normal) && !a.is_for(Orientation::Rotate90));
+        let mut v = serde_json::to_value(&a).unwrap();
+        assert_eq!(v["frame"], "photo");
+        v.as_object_mut().unwrap().remove("frame");
+        let old: RetouchAnalysis = serde_json::from_value(v).unwrap();
+        assert_eq!(old.frame, AnalysisFrame::Render);
+        assert!(!old.is_for(Orientation::Normal));
+        assert_eq!(old.missing(&[teeth], Orientation::Normal), vec![teeth], "looked for in the old frame: asked again");
+        assert!(a.missing(&[teeth], Orientation::Normal).is_empty());
+        // an old analysis never gets the new parts merged into it: they replace it
+        assert_eq!(old.merged(&a), a);
+        assert_eq!(a.merged(&old), old);
     }
 
     #[test]
@@ -262,7 +296,8 @@ mod tests {
     fn the_retouch_group_copies_the_sliders_never_the_parts_found() {
         let mut a = DevelopSettings::default();
         a.retouch.teeth = RetouchTeeth { person: 1, whiten: 40.0, brighten: 10.0 };
-        a.retouch_analysis = Some(RetouchAnalysis { orientation: Orientation::Normal, masks: vec![found(RetouchPart::Teeth, 1, true)] });
+        a.retouch_analysis =
+            Some(RetouchAnalysis { orientation: Orientation::Normal, frame: AnalysisFrame::Photo, masks: vec![found(RetouchPart::Teeth, 1, true)] });
         let copied = extract_groups(&a, &[SettingsGroup::SmoothSkin]);
         assert!(copied.get("retouch_analysis").is_none());
         let mut target = DevelopSettings::default();

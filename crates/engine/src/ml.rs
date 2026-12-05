@@ -1764,11 +1764,23 @@ impl Session {
         submitted
     }
 
+    /// The pace `ml.pump` last set (tests).
+    #[cfg(test)]
+    pub(crate) fn ml_pace_name(&self) -> &'static str {
+        match Pace::from_u8(self.ml.pace.load(Ordering::Relaxed)) {
+            Pace::Pause => "pause",
+            Pace::Light => "light",
+            Pace::Normal => "normal",
+            Pace::Full => "full",
+        }
+    }
+
     /// `ml.pump {pace?: pause | light | normal | full}`.
     pub(crate) fn ml_pump(&mut self, p: &Value) -> crate::Result<Value> {
         self.ml_enabled();
-        // paused by the user (`ml.pause`): the photos being embedded wait, nothing new is queued
-        let pace = if self.ml.paused { Pace::Pause } else { Pace::parse(p.get("pace").and_then(Value::as_str)) };
+        // paused by the user (`ml.pause`): the photos being embedded wait, nothing new is queued; and
+        // (rank 3) while an export, an import or the photo on screen needs the machine (`crate::sched`)
+        let pace = if self.ml.paused { Pace::Pause } else { Pace::parse(self.spare_pace(p)) };
         self.ml.pace.store(pace as u8, Ordering::Relaxed);
         let (added, _) = self.drain_ml_results();
 

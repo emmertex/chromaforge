@@ -36,3 +36,6 @@ candle-nn = { workspace = true, features = ["metal"] }
 lcc-testkit = { workspace = true }
 # procedural photos for tests/model_reference.rs
 lcc-scenes = { workspace = true }
+# tests/it/mesh_tables.rs: the blemish detector's FaceMesh index tables against `lcc_tflite::mediapipe`'s (the pipeline
+# sits below this crate, the tflite crate beside it: this is the crate that sees both)
+lcc-pipeline = { workspace = true }

@@ -1071,3 +1071,183 @@ fn a_lightroom_jpeg_quality_is_a_fraction_of_one() {
     assert_eq!(quality("2"), Some(2), "above 1: a percentage already");
     assert_eq!(quality("85"), Some(85));
 }
+
+/// An `.lcexport` file with two export presets, `A` and `B`.
+fn two_export_presets(path: &std::path::Path) -> String {
+    let presets = json!([{"name": "A", "params": {"quality": 70}}, {"name": "B", "params": {"quality": 80}}]);
+    write(path, &json!({"format": "photo.exportPresets", "version": 1, "presets": presets}).to_string())
+}
+
+/// What a wrong-typed `dryRun` of `export.importPresets` does: a refusal that names `dryRun`, and the library
+/// untouched: a string `"true"` meant a dry run, and ran the import for real.
+#[test]
+fn a_wrong_typed_dry_run_is_refused_and_imports_nothing() {
+    let dir = temp_dir("export-preset-dry-run-type");
+    let f = two_export_presets(&dir.join("two.lcexport"));
+    for bad in [json!("true"), json!("false"), json!(1), json!(0), json!({}), json!([true]), json!(1.5), json!("")] {
+        let mut s = Session::new();
+        let e = s.execute("export.importPresets", &json!({"paths": [f], "dryRun": bad})).unwrap_err().to_string();
+        assert!(e.contains("`dryRun` must be true or false"), "{bad}: {e}");
+        assert!(s.export_presets.is_empty(), "{bad}: imported for real");
+    }
+    // true: a dry run, reported but not added; false, absent and null: the import is real
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [f], "dryRun": true})).unwrap();
+    assert_eq!((r["imported"].as_array().map(Vec::len), s.export_presets.len()), (Some(2), 0), "{r}");
+    for given in [json!({"dryRun": false}), json!({"dryRun": null}), json!({})] {
+        let mut s = Session::new();
+        let mut p = json!({"paths": [f]});
+        p.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        s.execute("export.importPresets", &p).unwrap();
+        assert_eq!(s.export_presets.len(), 2, "{given}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `paths` entries that are not text are refused, not dropped: the other paths are not imported either.
+#[test]
+fn an_export_preset_import_refuses_a_path_that_is_not_text() {
+    let dir = temp_dir("export-preset-path-type");
+    let f = two_export_presets(&dir.join("two.lcexport"));
+    for paths in [json!([f, 5]), json!([f, null]), json!([f, ["x"]]), json!(f), json!({"a": f})] {
+        let mut s = Session::new();
+        let e = s.execute("export.importPresets", &json!({"paths": paths})).unwrap_err().to_string();
+        assert!(e.contains("`paths` must be an array of file or folder paths"), "{paths}: {e}");
+        assert!(s.export_presets.is_empty(), "{paths}");
+    }
+    // null or absent is the old "missing" refusal
+    let e = Session::new().execute("export.importPresets", &json!({"paths": null})).unwrap_err().to_string();
+    assert!(e.contains("missing `paths`"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a wrong-typed `names` of `export.exportPresets` does: a refusal that names `names`, and no file written
+/// (a string, a number or an object used to mean "every preset"; a non-text entry was dropped).
+#[test]
+fn a_wrong_typed_names_is_refused_and_writes_no_file() {
+    let dir = temp_dir("export-preset-names-type");
+    let mut s = Session::new();
+    s.execute("export.importPresets", &json!({"paths": [two_export_presets(&dir.join("two.lcexport"))]})).unwrap();
+    assert_eq!(s.export_presets.len(), 2);
+    let out = dir.join("out.lcexport");
+    for names in [
+        json!("A"),
+        json!(5),
+        json!(true),
+        json!({"A": 1}),
+        json!(["A", 5]),
+        json!([5]),
+        json!([null, "A"]),
+        json!(["A", ["B"]]),
+        json!([{"name": "A"}]),
+    ] {
+        let e = s.execute("export.exportPresets", &json!({"path": out.to_string_lossy(), "names": names})).unwrap_err().to_string();
+        assert!(e.contains("`names` must be an array of preset names"), "{names}: {e}");
+        assert!(!out.exists(), "{names}: a file was written");
+    }
+    // the entry that is wrong is named by position
+    let e = s.execute("export.exportPresets", &json!({"path": out.to_string_lossy(), "names": ["A", 5]})).unwrap_err().to_string();
+    assert!(e.contains("entry 2 is 5"), "{e}");
+    // absent and null: every preset; an array of text: those, matched without case
+    for (given, count) in [(json!({}), 2), (json!({"names": null}), 2), (json!({"names": ["a"]}), 1), (json!({"names": ["A", "b"]}), 2)] {
+        let mut p = json!({"path": out.to_string_lossy()});
+        p.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+        let r = s.execute("export.exportPresets", &p).unwrap();
+        assert_eq!(r["count"], count, "{given}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn expand(folder: &std::path::Path, limits: crate::walk::Limits) -> crate::presets::Expanded {
+    crate::presets::expand_preset_paths_reporting(&[folder.to_string_lossy().to_string()], &mut std::collections::HashSet::new(), limits)
+}
+
+/// The walk limits are reported at the boundary: a folder of `n` entries read with a limit of `n - 1` is cut, with `n`
+/// and `n + 1` it is not; the same for the depth.
+#[test]
+fn an_expansion_reports_a_walk_cut_at_the_entry_and_depth_limits() {
+    use crate::walk::Limits;
+    let dir = temp_dir("export-preset-walk-limits");
+    let entries = dir.join("entries");
+    std::fs::create_dir_all(&entries).unwrap();
+    let n = 5;
+    for i in 0..n {
+        std::fs::write(entries.join(format!("p{i}.lcexport")), "{}").unwrap();
+    }
+    for (max_entries, truncated, files) in [(n - 1, true, n - 1), (n, false, n), (n + 1, false, n)] {
+        let e = expand(&entries, Limits { max_entries, ..Limits::default() });
+        assert_eq!((e.folders.first().map(|f| f.truncated).unwrap_or(false), e.files.len()), (truncated, files), "max_entries {max_entries}");
+    }
+    // a file at depth 3 (root, a, b): listed when the depth limit is 3 or more, cut at 2
+    let deep = dir.join("deep");
+    std::fs::create_dir_all(deep.join("a").join("b")).unwrap();
+    std::fs::write(deep.join("a").join("b").join("x.lcexport"), "{}").unwrap();
+    for (max_depth, truncated, files) in [(2, true, 0), (3, false, 1), (4, false, 1)] {
+        let e = expand(&deep, Limits { max_depth, ..Limits::default() });
+        assert_eq!((e.folders.first().map(|f| f.truncated).unwrap_or(false), e.files.len()), (truncated, files), "max_depth {max_depth}");
+    }
+    // nothing to report: no entry
+    let e = expand(&deep, Limits::default());
+    assert!(e.folders.is_empty(), "{:?}", e.folders);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import from a folder says what its walk left out: folders it could not list and a walk cut at the depth limit,
+/// each as a failed row naming the folder. Files that are not presets (a photo, a text file) are not a failure: no row.
+#[test]
+fn an_export_preset_import_reports_what_the_folder_walk_left_out() {
+    let dir = temp_dir("export-preset-walk-report");
+    let folder = dir.join("presets");
+    std::fs::create_dir_all(&folder).unwrap();
+    two_export_presets(&folder.join("two.lcexport"));
+    std::fs::write(folder.join("photo.jpg"), "x").unwrap();
+    std::fs::write(folder.join("notes.txt"), "x").unwrap();
+    let name = folder.to_string_lossy().to_string();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [name]})).unwrap();
+    assert_eq!(s.export_presets.len(), 2, "{r}");
+    assert_eq!(r["failed"], json!([]), "files that are not presets in a folder are not reported as failed: {r}");
+    // a walk cut at the depth limit (32 levels): the preset below it is not read, and the report says so
+    let mut deep = dir.join("deep");
+    for _ in 0..crate::walk::MAX_DEPTH + 1 {
+        deep = deep.join("d");
+    }
+    std::fs::create_dir_all(&deep).unwrap();
+    two_export_presets(&deep.join("below.lcexport"));
+    let root = dir.join("deep").to_string_lossy().to_string();
+    let mut s = Session::new();
+    let r = s.execute("export.importPresets", &json!({"paths": [root]})).unwrap();
+    assert!(s.export_presets.is_empty(), "{r}");
+    let rows = r["failed"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "{r}");
+    assert_eq!(rows[0][0], json!(root));
+    let why = rows[0][1].as_str().unwrap();
+    assert!(why.contains("stopped at its limit") && why.contains("32 levels") && why.contains("not read"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder inside the import's folder that can't be listed is counted in the report, not silently left out.
+#[cfg(unix)]
+#[test]
+fn an_export_preset_import_reports_a_folder_it_could_not_list() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp_dir("export-preset-walk-unreadable");
+    let folder = dir.join("presets");
+    let locked = folder.join("locked");
+    std::fs::create_dir_all(&locked).unwrap();
+    two_export_presets(&folder.join("two.lcexport"));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&locked).is_ok() {
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+        lcc_testkit::skip!(System, "permissions are not enforced here (running as root?)");
+        return;
+    }
+    let name = folder.to_string_lossy().to_string();
+    let r = Session::new().execute("export.importPresets", &json!({"paths": [name]}));
+    let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    let r = r.unwrap();
+    assert_eq!(r["imported"].as_array().map(Vec::len), Some(2), "{r}");
+    let failed = r["failed"].to_string();
+    assert!(failed.contains("1 folder inside could not be listed") && failed.contains("presets"), "{failed}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -1,0 +1,2 @@
+### Deleting a collection tells you which smart collections it affects
+- Deleting a collection or folder from the Collections panel now says, with an Undo button, which smart collections tested it and so list fewer photos from now on (the first three by name). The `album.delete` command returns the same list as `smartCollectionsAffected`. Undo brings the collection and what those smart collections showed back.

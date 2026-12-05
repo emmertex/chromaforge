@@ -25,6 +25,7 @@ pub fn reason_code(r: &FallbackReason) -> &'static str {
     match r {
         FallbackReason::NoTexture => "noTexture",
         FallbackReason::TooFewTiles { .. } => "tooFewTiles",
+        FallbackReason::DeadFrame => "deadFrame",
         FallbackReason::NoStart | FallbackReason::FrameCount(_) => "noMatch",
         FallbackReason::MeasuredWorse(_) => "measuredWorse",
     }
@@ -36,6 +37,7 @@ pub fn reason_message(code: &str) -> &'static str {
         "noTexture" | "tooFewTiles" => "not enough texture to measure the frame positions",
         "measuredWorse" => "the measured positions were less reliable than the camera's own pattern",
         REASON_MEMORY => "there was not enough memory for the registered merge",
+        "deadFrame" => "a frame is black or far darker or brighter than the others",
         _ => "the frames could not be matched to each other",
     }
 }

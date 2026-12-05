@@ -309,8 +309,9 @@ impl Default for Resize {
 
 /// The most pixels an export enlarged past its photo's own size can have: 512 megapixels, also
 /// Lightroom's ceiling. A full-size or smaller export is never held to it.
-/// The develop pipeline holds its own renders to the same ceiling (`lcc_pipeline::geometry::MAX_RENDER_PIXELS`).
-pub const MAX_ENLARGED_PIXELS: f64 = 512e6;
+/// It is the develop pipeline's own ceiling, one constant ([`lcc_pipeline::geometry::MAX_RENDER_PIXELS`]): an export that
+/// asked for more or fewer pixels than the render allows would have its size scaled down silently by the render.
+pub const MAX_ENLARGED_PIXELS: f64 = lcc_pipeline::geometry::MAX_RENDER_PIXELS;
 
 /// Below this many bits per pixel a JPEG file-size limit can force a quality low enough to break
 /// smooth areas such as skies into flat blocks: baseline JPEG degrades sharply between about 0.5
@@ -2844,7 +2845,7 @@ pub const MAX_MOVIE_IN_MEMORY: u64 = 2 << 30;
 
 /// Output size of photo `p` under `o` (its cropped full size when `o.resize` is `None`).
 pub fn output_size(p: &lcc_catalog::Photo, o: &ExportOptions) -> (usize, usize) {
-    let (w, h) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
+    let (w, h) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, crate::media::render_lens(p));
     // whole pixels first: a crop's float noise (5999.999… for 6000) must not decide a half-pixel tie
     let (w, h) = (w.round().max(1.0), h.round().max(1.0));
     match &o.resize {
@@ -3035,7 +3036,7 @@ fn prepare_as(
     let (work, weight) = if o.format.is_rendered() {
         check_watermark_graphic(o)?;
         let (w, h) = output_size(p, o);
-        let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop);
+        let (nw, nh) = lcc_pipeline::native_output_size(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, crate::media::render_lens(p));
         let native_px = (nw.round().max(1.0) * nh.round().max(1.0)) as usize;
         let label = p.file_name.clone();
         // a WebP side past the format's limit fails after the whole render: refuse before it (FX-226)
@@ -6985,7 +6986,7 @@ mod tests {
             (p.width, p.height) = (w, h);
             std::sync::Arc::make_mut(&mut p.develop).crop.geometry.rect = lcc_geom::Rect::new(0.0, 0.0, x1, 1.0);
             let (bw, bh) = output_size(&p, &ExportOptions { resize: Some(r), ..Default::default() });
-            lcc_pipeline::output_size(w as usize, h as usize, &p.develop, &lcc_pipeline::RenderRequest::fit(bw, bh))
+            lcc_pipeline::output_size(w as usize, h as usize, &p.develop, crate::media::render_lens(&p), &lcc_pipeline::RenderRequest::fit(bw, bh))
         };
         let rendered = |r: Resize, w: u32, h: u32| cropped(r, w, h, 1.0);
         let mode = |mode: ResizeMode, value: f32, height: u32| Resize { mode, value, height, dont_enlarge: true };

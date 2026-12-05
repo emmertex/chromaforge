@@ -64,6 +64,11 @@ fn full_box(ty: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Result<Vec
     r#box(ty, &p)
 }
 
+/// Whether the property box `p` (size, type, payload) is of type `ty`.
+fn is_box(p: &[u8], ty: &[u8; 4]) -> bool {
+    p.get(4..8) == Some(&ty[..])
+}
+
 /// `colr` with an `nclx` colour description, full range.
 fn nclx(primaries: u16, transfer: u16, matrix: u16) -> Result<Vec<u8>> {
     r#box(b"colr", &[b"nclx".as_slice(), &primaries.to_be_bytes(), &transfer.to_be_bytes(), &matrix.to_be_bytes(), &[0x80]].concat())
@@ -74,77 +79,6 @@ fn nclx(primaries: u16, transfer: u16, matrix: u16) -> Result<Vec<u8>> {
 /// range (avif-serialize's layout).
 fn gain_av1c() -> Result<Vec<u8>> {
     r#box(b"av1C", &[0x81, LEVEL_UNCONSTRAINED, 0x10, 0])
-}
-
-/// A reader that never panics; every read past the end is an error.
-struct Reader<'a> {
-    b: &'a [u8],
-}
-
-impl<'a> Reader<'a> {
-    fn new(b: &'a [u8]) -> Self {
-        Self { b }
-    }
-    fn rest(&self) -> &'a [u8] {
-        self.b
-    }
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let (a, rest) = self.b.split_at_checked(n).ok_or_else(|| bad("a box is truncated"))?;
-        self.b = rest;
-        Ok(a)
-    }
-    fn skip(&mut self, n: usize) -> Result<()> {
-        self.take(n).map(|_| ())
-    }
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_be_bytes(self.take(2)?.try_into().map_err(|_| bad("u16"))?))
-    }
-    fn u32(&mut self) -> Result<u32> {
-        Ok(u32::from_be_bytes(self.take(4)?.try_into().map_err(|_| bad("u32"))?))
-    }
-    /// An unsigned integer of `n` bytes (0 = 0).
-    fn uint(&mut self, n: usize) -> Result<u64> {
-        if n > 8 {
-            return Err(bad("integer too wide"));
-        }
-        let mut v = 0u64;
-        for &x in self.take(n)? {
-            v = (v << 8) | u64::from(x);
-        }
-        Ok(v)
-    }
-    /// A NUL-terminated string.
-    fn cstr(&mut self) -> Result<&'a [u8]> {
-        let n = self.b.iter().position(|&c| c == 0).unwrap_or(self.b.len());
-        let s = self.take(n)?;
-        if !self.b.is_empty() {
-            self.b = self.b.get(1..).unwrap_or(&[]);
-        }
-        Ok(s)
-    }
-    /// The type and payload length of the next box in a box list.
-    fn box_header(&mut self) -> Result<([u8; 4], usize)> {
-        let size = self.u32()?;
-        let ty: [u8; 4] = self.take(4)?.try_into().map_err(|_| bad("box type"))?;
-        let (hdr, size) = match size {
-            0 => (8usize, self.rest().len() as u64),
-            1 => {
-                let hi = self.u32()?;
-                let lo = self.u32()?;
-                (16usize, (u64::from(hi) << 32) | u64::from(lo))
-            }
-            s => (8usize, u64::from(s)),
-        };
-        let size = usize::try_from(size).map_err(|_| bad("box too large"))?;
-        let len = size.checked_sub(hdr).ok_or_else(|| bad("box smaller than its header"))?;
-        if len > self.rest().len() {
-            return Err(bad("a box runs past the end"));
-        }
-        Ok((ty, len))
-    }
 }
 
 /// An item of the base file, as it is written again.
@@ -167,25 +101,37 @@ struct Base {
     hdlr: Option<Vec<u8>>,
     primary: u16,
     items: Vec<Item>,
+    /// The base file's `iref` entries (type, from, to…): `cdsc` ties the Exif item to the image,
+    /// `auxl` the alpha plane to it. They are written again, and the `dimg` of the `tmap` follows.
+    refs: Vec<([u8; 4], u16, Vec<u16>)>,
 }
 
 /// Read the single-image file a base encode produced (avif-serialize's layout, through `ravif`):
-/// version 0 `pitm`, `iloc` (one or more extents in the file itself), version 2 `infe`,
-/// `ipco`/`ipma`. Anything else is refused: this reads our own output, not foreign files.
+/// version 0 `pitm`, `iloc`, `iinf` and `ipma`, version 2 `infe`, `iref` with 16- or 32-bit ids
+/// (kept: `cdsc` and `auxl`), `ipco`/`ipma`. Anything else is refused: this reads our own output,
+/// not foreign files.
 #[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
 fn read_base(file: &[u8]) -> Result<Base> {
-    use crate::avif::boxes;
+    // a damaged box is a failed export here, not a malformed AVIF
+    read_base_boxes(file).map_err(|e| match e {
+        Error::Malformed(_, m) => bad(m),
+        other => other,
+    })
+}
+
+#[cfg(all(feature = "avif", not(target_arch = "wasm32")))]
+fn read_base_boxes(file: &[u8]) -> Result<Base> {
+    use crate::avif::{Rd, boxes};
     let top = boxes(file).map_err(|_| bad("the base image's boxes could not be read"))?;
     let find = |t: &[u8; 4]| top.iter().find(|(k, _)| k == t).map(|(_, p)| *p);
     let ftyp = find(b"ftyp").ok_or_else(|| bad("the base file has no ftyp box"))?;
-    let mut r = Reader::new(ftyp);
-    r.skip(4).map_err(|_| bad("ftyp"))?;
+    let mut r = Rd::new(ftyp);
+    r.take(4)?; // major brand
     let minor_version = r.u32()?;
     let mut brands = Vec::new();
     for b in r.rest().as_chunks::<4>().0 {
-        let ty = [b[0], b[1], b[2], b[3]];
-        if !brands.contains(&ty) {
-            brands.push(ty);
+        if !brands.contains(b) {
+            brands.push(*b);
         }
     }
     let meta = find(b"meta").ok_or_else(|| bad("the base file has no meta box"))?;
@@ -194,16 +140,28 @@ fn read_base(file: &[u8]) -> Result<Base> {
     let mut items: Vec<Item> = Vec::new();
     let mut props: Vec<Vec<u8>> = Vec::new();
     let mut assoc: Vec<(u16, Vec<(bool, usize)>)> = Vec::new();
+    let mut refs: Vec<([u8; 4], u16, Vec<u16>)> = Vec::new();
     for (t, p) in boxes(meta).map_err(|_| bad("the base meta box could not be read"))? {
+        let mut q = Rd::new(p);
         match &t {
             b"hdlr" if p.len() >= 4 => hdlr = Some(p.to_vec()),
-            b"pitm" if p.first() == Some(&0) => primary = Some(Reader::new(p.get(4..).unwrap_or(&[])).u16()?),
-            b"iloc" if p.len() >= 8 && p[0] == 0 => {
-                let (off_size, len_size, base_size) = (usize::from(p[4] >> 4), usize::from(p[4] & 15), usize::from(p[5] >> 4));
-                if p[5] & 15 != 0 || off_size > 8 || len_size > 8 || base_size > 8 {
+            b"pitm" => {
+                if q.u8()? != 0 {
+                    return Err(bad("the base pitm box is not version 0"));
+                }
+                q.take(3)?;
+                primary = Some(q.u16()?);
+            }
+            b"iloc" => {
+                if q.u8()? != 0 {
+                    return Err(bad("the base iloc box is not version 0"));
+                }
+                q.take(3)?;
+                let (a, b) = (q.u8()?, q.u8()?);
+                let (off_size, len_size, base_size) = (usize::from(a >> 4), usize::from(a & 15), usize::from(b >> 4));
+                if b & 15 != 0 || off_size > 8 || len_size > 8 || base_size > 8 {
                     return Err(bad("the base iloc box uses fields this writer does not read"));
                 }
-                let mut q = Reader::new(p.get(6..).unwrap_or(&[]));
                 for _ in 0..q.u16()? {
                     let id = q.u16()?;
                     q.u16()?; // data reference index
@@ -216,33 +174,63 @@ fn read_base(file: &[u8]) -> Result<Base> {
                             return Err(bad("an item runs outside the base file"));
                         };
                         data.extend_from_slice(file.get(a..a.saturating_add(b)).ok_or_else(|| bad("an item runs outside the base file"))?);
+                        if data.len() > file.len() {
+                            return Err(bad("an item holds more bytes than the base file"));
+                        }
                     }
                     items.push(Item { id, ty: [0; 4], name: Vec::new(), mime: None, hidden: false, props: Vec::new(), data });
                 }
             }
-            b"iinf" if p.len() >= 6 && p[0] == 0 => {
-                let mut q = Reader::new(p.get(4..).unwrap_or(&[]));
-                for _ in 0..q.u16()? {
-                    let (ty, len) = q.box_header()?;
-                    let payload = q.take(len)?;
+            b"iinf" => {
+                if q.u8()? != 0 {
+                    return Err(bad("the base iinf box is not version 0"));
+                }
+                q.take(3)?;
+                q.u16()?; // entry count
+                for (ty, payload) in boxes(q.rest())? {
                     if &ty != b"infe" {
                         continue;
                     }
-                    let mut e = Reader::new(payload);
-                    let version = e.u8()?;
-                    let flags = [e.u8()?, e.u8()?, e.u8()?];
+                    let mut e = Rd::new(payload);
+                    if e.u8()? != 2 {
+                        return Err(bad("the base item list uses an infe version this writer does not read"));
+                    }
+                    let flags = e.take(3)?;
                     let id = e.u16()?;
                     e.u16()?; // protection index
                     let ity: [u8; 4] = e.take(4)?.try_into().map_err(|_| bad("item type"))?;
-                    if version < 2 {
-                        continue; // no item_type before version 2: not an image item
-                    }
                     let name = e.cstr()?.to_vec();
                     let mime = (ity == *b"mime").then(|| e.cstr().map(|m| m.to_vec())).transpose()?;
+                    let hidden = flags.get(2).is_some_and(|f| f & 1 != 0);
                     match items.iter_mut().find(|i| i.id == id) {
-                        Some(i) => (i.ty, i.hidden, i.name, i.mime) = (ity, flags[2] & 1 != 0, name, mime),
+                        Some(i) => (i.ty, i.hidden, i.name, i.mime) = (ity, hidden, name, mime),
                         None => return Err(bad("an item has no location")),
                     }
+                }
+            }
+            b"iref" => {
+                let version = q.u8()?;
+                q.take(3)?;
+                if version > 1 {
+                    return Err(bad("the base iref box is not version 0 or 1"));
+                }
+                // 32-bit ids (version 1) are kept when every one of them is an item id of ours
+                let id = |e: &mut Rd| -> Result<u16> {
+                    if version == 0 {
+                        Ok(e.u16()?)
+                    } else {
+                        u16::try_from(e.u32()?).map_err(|_| bad("a reference names an item this writer cannot write"))
+                    }
+                };
+                for (ty, payload) in boxes(q.rest())? {
+                    let mut e = Rd::new(payload);
+                    let from = id(&mut e)?;
+                    let n = e.u16()?;
+                    let mut to = Vec::with_capacity(usize::from(n).min(64));
+                    for _ in 0..n {
+                        to.push(id(&mut e)?);
+                    }
+                    refs.push((ty, from, to));
                 }
             }
             b"iprp" => {
@@ -253,15 +241,19 @@ fn read_base(file: &[u8]) -> Result<Base> {
                                 props.push(r#box(&kt, kv)?);
                             }
                         }
-                        b"ipma" if v.first() == Some(&0) => {
-                            let wide = v.get(3).is_some_and(|f| f & 1 != 0);
-                            let mut q = Reader::new(v.get(4..).unwrap_or(&[]));
-                            for _ in 0..q.u32()? {
-                                let id = q.u16()?;
-                                let n = q.u8()?;
+                        b"ipma" => {
+                            let mut m = Rd::new(v);
+                            if m.u8()? != 0 {
+                                return Err(bad("the base ipma box is not version 0"));
+                            }
+                            let flags = m.take(3)?;
+                            let wide = flags.get(2).is_some_and(|f| f & 1 != 0);
+                            for _ in 0..m.u32()? {
+                                let id = m.u16()?;
+                                let n = m.u8()?;
                                 let mut list = Vec::with_capacity(usize::from(n).min(64));
                                 for _ in 0..n {
-                                    let a = if wide { q.u16()? } else { u16::from(q.u8()?) };
+                                    let a = if wide { m.u16()? } else { u16::from(m.u8()?) };
                                     let (bit, mask) = if wide { (0x8000, 0x7fff) } else { (0x80, 0x7f) };
                                     list.push(((a & bit) != 0, usize::from(a & mask)));
                                 }
@@ -275,18 +267,21 @@ fn read_base(file: &[u8]) -> Result<Base> {
             _ => {}
         }
     }
+    if items.iter().any(|i| i.ty == [0; 4]) {
+        return Err(bad("an item of the base file has no description"));
+    }
     for i in items.iter_mut() {
         if let Some((_, list)) = assoc.iter().find(|(id, _)| *id == i.id) {
             for (essential, idx) in list {
                 // property indices are 1-based
-                let p = props.get(idx.checked_sub(1).unwrap_or(usize::MAX)).ok_or_else(|| bad("an item names a property that does not exist"))?;
+                let p = idx.checked_sub(1).and_then(|n| props.get(n)).ok_or_else(|| bad("an item names a property that does not exist"))?;
                 i.props.push((*essential, p.clone()));
             }
         }
     }
     let primary =
         primary.filter(|id| items.iter().any(|i| i.id == *id && i.ty == *b"av01")).ok_or_else(|| bad("the base file has no AV1 primary item"))?;
-    Ok(Base { minor_version, brands, hdlr, primary, items })
+    Ok(Base { minor_version, brands, hdlr, primary, items, refs })
 }
 
 /// The `tmap` item payload: `version` then the ISO 21496-1 metadata (the same bytes as the JPEG
@@ -309,16 +304,8 @@ fn encode_gain_av1(gain: &crate::gainmap::GainImage, quality: u8, speed: u8) -> 
     if gain.data.len() < n {
         return Err(bad("the gain map buffer is short"));
     }
-    let q = quality.clamp(1, 100) as f32 / 100.0;
-    // the same quality → quantizer curve as the other AVIF paths
-    let x = if q >= 0.82 {
-        (1.0 - q) * 2.6
-    } else if q > 0.25 {
-        1.0 - 0.125 - q * 0.5
-    } else {
-        1.0 - q
-    };
-    let quantizer = (x * 255.0).round() as usize;
+    // the same quality → quantizer curve as the video and the other AVIF paths
+    let quantizer = crate::video::quantizer(quality);
     let mut ec = EncoderConfig::with_speed_preset(speed.clamp(1, 10));
     ec.width = w;
     ec.height = h;
@@ -378,7 +365,7 @@ struct Out {
 /// The file without `mdat`: the leading boxes, and the item data in `mdat` order.
 fn assemble(base: &Base, gain: &crate::gainmap::GainImage, m: &crate::gainmap::GainMapMeta, gain_av1: &[u8]) -> Result<(Vec<u8>, Vec<Vec<u8>>)> {
     let base_item = base.items.iter().find(|i| i.id == base.primary && !i.hidden).ok_or_else(|| bad("no base image"))?;
-    if base_item.props.iter().any(|(_, p)| &p[4..8] == b"auxC") {
+    if base_item.props.iter().any(|(_, p)| is_box(p, b"auxC")) {
         return Err(bad("the base item is an auxiliary image"));
     }
     let (gw, gh) =
@@ -390,29 +377,29 @@ fn assemble(base: &Base, gain: &crate::gainmap::GainImage, m: &crate::gainmap::G
 
     // the property container: every property the base file had (first-seen order), then the new ones
     let mut props: Vec<Vec<u8>> = Vec::new();
-    fn index(props: &mut Vec<Vec<u8>>, p: &[u8]) -> Result<usize> {
+    fn index(props: &mut Vec<Vec<u8>>, p: &[u8]) -> usize {
         if let Some(i) = props.iter().position(|q| q == p) {
-            return Ok(i + 1);
+            return i + 1;
         }
         props.push(p.to_vec());
-        Ok(props.len())
+        props.len()
     }
     let mut out: Vec<Out> = Vec::new();
     for i in &base.items {
         let mut list = Vec::with_capacity(i.props.len());
         for (essential, p) in &i.props {
-            list.push((*essential, index(&mut props, p)?));
+            list.push((*essential, index(&mut props, p)));
         }
         out.push(Out { item: i.clone(), props: list });
     }
     let base_ispe =
-        base_item.props.iter().find(|(_, p)| &p[4..8] == b"ispe").map(|(_, p)| p.as_slice()).ok_or_else(|| bad("the base item has no ispe"))?;
+        base_item.props.iter().find(|(_, p)| is_box(p, b"ispe")).map(|(_, p)| p.as_slice()).ok_or_else(|| bad("the base item has no ispe"))?;
     base_ispe.get(12..20).ok_or_else(|| bad("the base ispe is truncated"))?;
-    let ispe_base = index(&mut props, base_ispe)?;
-    let ispe_gain = index(&mut props, &full_box(b"ispe", 0, 0, &[gw.to_be_bytes(), gh.to_be_bytes()].concat())?)?;
-    let av1c_gain = index(&mut props, &gain_av1c()?)?;
-    let colr_gain = index(&mut props, &nclx(2, 2, 0)?)?;
-    let pixi_gain = index(&mut props, &full_box(b"pixi", 0, 0, &[1, 8])?)?;
+    let ispe_base = index(&mut props, base_ispe);
+    let ispe_gain = index(&mut props, &full_box(b"ispe", 0, 0, &[gw.to_be_bytes(), gh.to_be_bytes()].concat())?);
+    let av1c_gain = index(&mut props, &gain_av1c()?);
+    let colr_gain = index(&mut props, &nclx(2, 2, 0)?);
+    let pixi_gain = index(&mut props, &full_box(b"pixi", 0, 0, &[1, 8])?);
     // The alternate image is the base's linear light with the headroom the map adds, in the base
     // primaries (the gain applies in the base colour space): primaries from the base, transfer
     // "linear" (8), matrix "unspecified" (2). (avifenc writes PQ here, the convention of gain map
@@ -420,11 +407,11 @@ fn assemble(base: &Base, gain: &crate::gainmap::GainImage, m: &crate::gainmap::G
     let alt_primaries = base_item
         .props
         .iter()
-        .find(|(_, p)| &p[4..8] == b"colr" && &p[8..12] == b"nclx")
+        .find(|(_, p)| is_box(p, b"colr") && p.get(8..12) == Some(&b"nclx"[..]))
         .and_then(|(_, p)| p.get(12..14))
         .and_then(|b| b.try_into().ok())
         .map_or(1, u16::from_be_bytes);
-    let colr_alt = index(&mut props, &nclx(alt_primaries, 8, 2)?)?;
+    let colr_alt = index(&mut props, &nclx(alt_primaries, 8, 2)?);
     if props.len() >= 128 {
         return Err(bad("too many item properties"));
     }
@@ -469,12 +456,18 @@ fn assemble(base: &Base, gain: &crate::gainmap::GainImage, m: &crate::gainmap::G
         infe.extend(full_box(b"infe", 2, u32::from(i.hidden), &[&i.id.to_be_bytes(), &[0, 0][..], &i.ty, tail.as_slice()].concat())?);
     }
     meta.extend(full_box(b"iinf", 0, 0, &[count.to_be_bytes().as_slice(), infe.as_slice()].concat())?);
-    meta.extend(full_box(
-        b"iref",
-        0,
-        0,
-        &r#box(b"dimg", &[&tmap_id.to_be_bytes(), &[0, 2][..], &base.primary.to_be_bytes(), &gain_id.to_be_bytes()].concat())?,
-    )?);
+    // iref: the base file's references (the Exif item's `cdsc`, the alpha plane's `auxl`) first, then
+    // the `dimg` from the `tmap` item to [base, gain map]
+    let mut iref = Vec::new();
+    for (ty, from, to) in &base.refs {
+        let n = u16::try_from(to.len()).map_err(|_| bad("too many references"))?;
+        let body =
+            [from.to_be_bytes().as_slice(), n.to_be_bytes().as_slice(), to.iter().flat_map(|t| t.to_be_bytes()).collect::<Vec<u8>>().as_slice()]
+                .concat();
+        iref.extend(r#box(ty, &body)?);
+    }
+    iref.extend(r#box(b"dimg", &[&tmap_id.to_be_bytes(), &[0, 2][..], &base.primary.to_be_bytes(), &gain_id.to_be_bytes()].concat())?);
+    meta.extend(full_box(b"iref", 0, 0, &iref)?);
     let mut ipma = Vec::new();
     for o in &out {
         let n = u8::try_from(o.props.len()).map_err(|_| bad("too many properties on an item"))?;
@@ -618,6 +611,7 @@ mod tests {
 }
 
 #[cfg(all(test, feature = "avif", not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod gain_map_tests {
     use super::*;
     use crate::gainmap::test_support::fixture;
@@ -667,22 +661,95 @@ mod gain_map_tests {
         assert!(gainmap::read_avif(&file).is_some());
     }
 
+    /// The `iref` entries (type, from, to…) of an AVIF file.
+    fn refs_of(file: &[u8]) -> Vec<([u8; 4], u16, Vec<u16>)> {
+        use crate::avif::{Rd, boxes};
+        let top = boxes(file).unwrap();
+        let meta = top.iter().find(|(t, _)| t == b"meta").unwrap().1;
+        let iref = boxes(&meta[4..]).unwrap().into_iter().find(|(t, _)| t == b"iref").map(|(_, p)| p);
+        let Some(iref) = iref else { return Vec::new() };
+        assert_eq!(iref[0], 0, "the writer emits version 0");
+        boxes(&iref[4..])
+            .unwrap()
+            .into_iter()
+            .map(|(ty, p)| {
+                let mut r = Rd::new(p);
+                let from = r.u16().unwrap();
+                let n = r.u16().unwrap();
+                (ty, from, (0..n).map(|_| r.u16().unwrap()).collect())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_base_files_references_survive_the_gain_map_layout() {
+        let (w, h) = (24usize, 16usize);
+        let (rgb, _, gain, gm) = fixture(w, h).unwrap();
+        let exif: &[u8] = b"II*\0\x08\0\0\0\0\0\0\0";
+        let meta = EncodeMeta { exif: Some(exif), ..Default::default() };
+        let rgba: Vec<u8> = rgb.chunks(3).enumerate().flat_map(|(i, p)| [p[0], p[1], p[2], 128 + (i % 100) as u8]).collect();
+        for (name, img) in [
+            ("rgb", EncodeImage::new(w as u32, h as u32, 3, Samples::U8(&rgb))),
+            ("rgba", EncodeImage::new(w as u32, h as u32, 4, Samples::U8(&rgba))),
+        ] {
+            let base = crate::encode::encode_avif(&img, 90, 8, &meta).unwrap();
+            let file = encode_avif_gain_map(&img, &gain, &gm, 90, 8, &meta).unwrap();
+            let (before, after) = (refs_of(&base), refs_of(&file));
+            // the references the encoder wrote: the Exif item describes the image (and, with alpha, the plane is auxiliary to it)
+            assert!(before.iter().any(|(t, ..)| t == b"cdsc"), "{name}: the base file has no cdsc reference {before:?}");
+            if name == "rgba" {
+                assert!(before.iter().any(|(t, ..)| t == b"auxl"), "{name}: the base file has no auxl reference {before:?}");
+            }
+            for r in &before {
+                assert!(after.contains(r), "{name}: {r:?} was dropped from {after:?}");
+            }
+            // ... and the tone map's own dimg is added after them
+            assert_eq!(after.len(), before.len() + 1, "{name}");
+            let (ty, from, to) = after.last().unwrap();
+            assert_eq!((ty, to.len()), (b"dimg", 2), "{name}");
+            assert!(!before.iter().any(|(_, f, _)| f == from), "{name}: the tmap id is new");
+            // the picture and its gain map still read
+            assert_eq!(decode(&file, DecodeOptions::default()).unwrap().exif.as_deref(), Some(exif), "{name}");
+            assert!(gainmap::read_avif(&file).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_base_this_writer_does_not_read_is_refused() {
+        // an infe version 3 (32-bit ids), an ipma version 1, an iref version 2: each is an error, not a silent skip
+        let (file, ..) = build(16, 16, 60, &EncodeMeta::default()).unwrap();
+        let base = crate::encode::encode_avif(&EncodeImage::new(16, 16, 3, Samples::U8(&[90; 768])), 60, 10, &EncodeMeta::default()).unwrap();
+        assert!(read_base(&base).is_ok());
+        let _ = file;
+        let at = |ty: &[u8; 4]| base.windows(4).position(|w| w == ty).unwrap();
+        // the byte after a full box's type is its version
+        for (ty, skip) in [(b"infe", 0usize), (b"ipma", 0), (b"iinf", 0), (b"iloc", 0), (b"pitm", 0)] {
+            let mut m = base.clone();
+            m[at(ty) + 4 + skip] = 3;
+            assert!(read_base(&m).is_err(), "{}", String::from_utf8_lossy(ty));
+        }
+    }
+
     #[test]
     fn hostile_files_are_errors_not_panics() {
         let (file, ..) = build(16, 16, 60, &EncodeMeta::default()).unwrap();
         let opts = DecodeOptions::default();
+        // the unguarded decode, so a panic in our own code is not turned into an error by the guard
+        let try_both = |bytes: &[u8]| {
+            let _ = crate::decode_unguarded(bytes, Format::Avif, &opts);
+            let _ = crate::read_header_unguarded(bytes, Format::Avif);
+            let _ = gainmap::read_avif(bytes);
+        };
         // every truncation of the container and the AV1 data
         for n in 0..file.len() {
-            let _ = decode(&file[..n], opts);
-            let _ = gainmap::read_avif(&file[..n]);
+            try_both(&file[..n]);
         }
         // byte flips through the whole file
         for i in 0..file.len() {
             for x in [0x01u8, 0x80, 0xff] {
                 let mut m = file.clone();
                 m[i] ^= x;
-                let _ = decode(&m, opts);
-                let _ = gainmap::read_avif(&m);
+                try_both(&m);
             }
         }
     }

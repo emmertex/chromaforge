@@ -58,7 +58,8 @@ pub fn is_under(k: &str, parent: &str) -> bool {
 pub(crate) struct UsedKeywords {
     /// Distinct, lower-cased, in byte order.
     sorted: Vec<String>,
-    /// Comparisons made by [`UsedKeywords::has_under`] so far (an operation counter: tests bound it).
+    /// Comparisons made by [`UsedKeywords::has_under`] so far (an operation counter: tests bound it; not in release builds).
+    #[cfg(test)]
     probes: std::cell::Cell<usize>,
 }
 
@@ -69,7 +70,11 @@ impl UsedKeywords {
         let mut sorted: Vec<String> = distinct.into_iter().map(str::to_lowercase).collect();
         sorted.sort_unstable();
         sorted.dedup();
-        UsedKeywords { sorted, probes: std::cell::Cell::new(0) }
+        UsedKeywords {
+            sorted,
+            #[cfg(test)]
+            probes: std::cell::Cell::new(0),
+        }
     }
 
     /// The first position whose keyword is not below `key` in byte order.
@@ -77,6 +82,7 @@ impl UsedKeywords {
         let (mut lo, mut hi) = (0, self.sorted.len());
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
+            #[cfg(test)]
             self.probes.set(self.probes.get() + 1);
             if self.sorted.get(mid).is_some_and(|k| k.as_str() < key) {
                 lo = mid + 1;
