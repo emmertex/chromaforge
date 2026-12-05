@@ -522,11 +522,19 @@ pub const MEDIAN8_MIDDLE: (usize, usize) = (3, 4);
 /// The median (mean of the middle two) of 8 values, by the sorting network [`MEDIAN8_NETWORK`]. Public for the GPU's
 /// parity tests (the kernel's `med8` against this).
 pub fn median8(v: [f32; 8]) -> f32 {
-    let mut v = v;
-    for (i, j) in MEDIAN8_NETWORK {
-        let (a, b) = (v[i], v[j]);
-        (v[i], v[j]) = (a.min(b), a.max(b));
+    // One compare-exchange of the table's comparator `$k`: with a literal `$k` its indices are constants, so the 19 steps
+    // below are straight-line code on registers (a `for` over the table was left a loop of indexed loads, 6x slower).
+    macro_rules! step {
+        ($v:ident $($k:literal)+) => {$({
+            let (i, j) = MEDIAN8_NETWORK[$k];
+            let (a, b) = ($v[i], $v[j]);
+            ($v[i], $v[j]) = (a.min(b), a.max(b));
+        })+};
     }
+    // (the comparators are all of the table: its length is held below)
+    const _: () = assert!(MEDIAN8_NETWORK.len() == 19, "median8 steps through every comparator: extend the list below");
+    let mut v = v;
+    step!(v 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18);
     0.5 * (v[MEDIAN8_MIDDLE.0] + v[MEDIAN8_MIDDLE.1])
 }
 
