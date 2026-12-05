@@ -200,13 +200,11 @@ pub fn suggested_stars(score: f32) -> Option<u8> {
 pub fn suggested_flag(score: f32) -> u8 {
     // 0 = no flag, 1 = pick, 2 = reject (numbers, not `lcc_catalog::Flag`: this crate sits below
     // the catalog and must not depend on it)
-    let s = score.clamp(0.0, 1.0);
-    if s >= 0.70 {
-        1
-    } else if s < 0.25 {
-        2
-    } else {
-        0
+    // (the cuts are the star ladder's: one source for where a keeper begins and where a reject ends)
+    match suggested_stars(score) {
+        Some(5) => 1,
+        Some(1) => 2,
+        _ => 0,
     }
 }
 
