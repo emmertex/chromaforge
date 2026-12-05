@@ -450,17 +450,22 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     if let Some(t) = t {
         eprintln!("    skin coverage ({}×{}): {:.1} ms", cover.width, cover.height, t.elapsed().as_secs_f64() * 1e3);
     }
-    // (a face centre the warp cannot place on the output is left out, as a face the models did not find)
+    // (a face centre the warp cannot place on the output is left out, as a face the models did not find; when that leaves
+    // none, the first of them still measures the skin by its own size, at the middle of the skin: a damaged stored face
+    // is no reason to measure the skin as somebody facing away)
     let to_out = on.mask_to_out(w, h);
-    let mut faces: Vec<FacePx> = a
-        .faces
-        .iter()
-        .filter(|f| f.eyes.is_finite() && f.eyes > 0.0 && f.x.is_finite() && f.y.is_finite())
+    let usable = || a.faces.iter().filter(|f| f.eyes.is_finite() && f.eyes > 0.0 && f.x.is_finite() && f.y.is_finite());
+    let face_px = |f: &lcc_develop::SkinFace, at: Point| FacePx { x: at.x, y: at.y, d: (f.eyes.min(1.0) * ppl).max(1.0) };
+    let mut faces: Vec<FacePx> = usable()
         .filter_map(|f| {
             let c = to_out(Point::new(f.x, f.y)).filter(|c| c.x.is_finite() && c.y.is_finite())?;
-            Some(FacePx { x: c.x, y: c.y, d: (f.eyes.min(1.0) * ppl).max(1.0) })
+            Some(face_px(f, c))
         })
         .collect();
+    if faces.is_empty() {
+        let middle = Point::new((sx0 + sx1) as f64 / 2.0, (sy0 + sy1) as f64 / 2.0);
+        faces.extend(usable().next().map(|f| face_px(f, middle)));
+    }
     if faces.is_empty() {
         // skin without a face: measured as an average portrait's
         faces.push(FacePx { x: w as f64 / 2.0, y: h as f64 / 2.0, d: (NO_FACE_EYES * ppl).max(1.0) });

@@ -564,6 +564,37 @@ fn faces_exactly_the_bucket_ratio_apart_share_their_bands_and_one_float_more_do_
     assert_eq!(skin::buckets(&[face(exactly), face(small)]), vec![vec![1, 0]]);
 }
 
+/// A face the correction cannot place (its centre is far outside the photo: a damaged stored analysis) does not make the
+/// skin "somebody facing away": the skin is still measured by the face's own size, at the middle of the skin; a face that can be placed
+/// keeps its own place, and the unplaceable one is left out beside it.
+#[test]
+fn a_face_the_correction_cannot_place_still_gives_the_skin_its_scale() {
+    let (w, h) = (400usize, 300usize);
+    let k = SkinSmoothing { amount: 100.0, ..Default::default() };
+    let with_faces = |faces: Vec<SkinFace>| {
+        let mut s = settings(k, 0.1, |x, y| ((x - 0.5) / 0.3).hypot((y - 0.5) / 0.4) < 0.5);
+        s.optics.distortion = 100.0;
+        s.skin_analysis.as_mut().expect("an analysis").faces = faces;
+        let frame = Frame::new(w, h, &s, false);
+        let ppl = frame.px_per_long(w);
+        (skin::plan(w, h, &s, &frame, ppl).expect("skin is found"), ppl)
+    };
+    // (the probe: 1e4 of the photo's size away is a place the lens cannot invert)
+    let (work, ppl) = with_faces(vec![SkinFace { x: 1e4, y: 1e4, eyes: 0.1 }]);
+    assert_eq!(work.faces.len(), 1);
+    let eyes = work.faces[0].d / ppl;
+    assert!((eyes - 0.1).abs() < 1e-9, "measured by the face's own eye distance, not the average portrait's ({eyes})");
+    let (cx, cy) = (work.origin.0 as f64 + work.cover.width as f64 / 2.0, work.origin.1 as f64 + work.cover.height as f64 / 2.0);
+    assert!((work.faces[0].x - cx).abs() < 1.0 && (work.faces[0].y - cy).abs() < 1.0, "at the middle of the skin");
+    // beside a face that can be placed it is left out, as before
+    let (work, _) = with_faces(vec![SkinFace { x: 0.5, y: 0.5, eyes: 0.07 }, SkinFace { x: 1e4, y: 1e4, eyes: 0.1 }]);
+    assert_eq!(work.faces.len(), 1);
+    assert!((work.faces[0].x - w as f64 / 2.0).abs() < 2.0, "the placed one is where it is");
+    // no faces at all: the average portrait's, as before
+    let (work, ppl) = with_faces(vec![]);
+    assert!((work.faces[0].d / ppl - skin::NO_FACE_EYES).abs() < 1e-9);
+}
+
 /// Skin without a face (somebody facing away): the bands are measured by an average portrait's eye distance
 /// ([`skin::NO_FACE_EYES`] of the long edge), the skin is smoothed at that scale and a window reads that scale's room.
 #[test]
