@@ -120,6 +120,8 @@ pub fn find_control(id: &str) -> Option<&'static ControlDef> {
 pub fn group_of(id: &str) -> PageGroup {
     match find_control(id) {
         Some(c) => c.group,
+        // a MIDI controller's knobs and faders page with the dials, its notes with the keys
+        None if id.starts_with("midi.cc.") || id.starts_with("midi.pb.") => PageGroup::Dials,
         None if id.starts_with("dial") || id.starts_with("roller") || id.starts_with("enc") || id.starts_with("knob") => PageGroup::Dials,
         None => PageGroup::Keys,
     }
@@ -129,7 +131,8 @@ pub fn group_of(id: &str) -> PageGroup {
 pub fn is_encoder(id: &str) -> bool {
     match find_control(id) {
         Some(c) => c.kind == ControlKind::Encoder,
-        None => group_of(id) == PageGroup::Dials && !id.starts_with("pad"),
+        // a MIDI control's binding says what it does (a CC may be a button)
+        None => group_of(id) == PageGroup::Dials && !id.starts_with("pad") && !crate::midi::is_midi(id),
     }
 }
 
@@ -155,6 +158,9 @@ mod tests {
         assert_eq!(group_of("pad.2"), PageGroup::Dials);
         assert_eq!(group_of("knob.7"), PageGroup::Dials);
         assert_eq!(group_of("midi.note.36"), PageGroup::Keys);
+        assert_eq!(group_of("midi.cc.1.16"), PageGroup::Dials);
+        assert_eq!(group_of("midi.pb.1"), PageGroup::Dials);
+        assert!(!is_encoder("midi.cc.1.16"), "a CC's binding says whether it turns or presses");
         assert!(is_encoder("dial") && is_encoder("roller") && is_encoder("knob.3"));
         assert!(!is_encoder("key.1") && !is_encoder("pad.1"));
     }

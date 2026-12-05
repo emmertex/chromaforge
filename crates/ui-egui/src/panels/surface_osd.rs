@@ -50,6 +50,8 @@ pub struct Readout {
     pub icon: Option<&'static str>,
     /// How many photos it changed, when more than one ("on 56 photos").
     pub caption: String,
+    /// Where a fader waiting to take over the value is (0…1), drawn as a mark on the bar.
+    pub pickup: Option<f64>,
 }
 
 /// A change report shown in the window, and when it came (app clock, s).
@@ -67,7 +69,7 @@ pub fn surface_content(app: &LccApp) -> Option<(Readout, f64)> {
     let now_ms = app.surface.now() * 1000.0;
     let (shown, at) = app.surface.runtime.shown(now_ms)?;
     let r = match shown {
-        Shown::Value { target } => {
+        Shown::Value { target } | Shown::Pickup { target, .. } => {
             let spec = ls::targets::target_spec(target)?;
             let v = crate::surface::value(app, target);
             let title = tr(spec.label).to_string();
@@ -78,7 +80,12 @@ pub fn surface_content(app: &LccApp) -> Option<(Readout, f64)> {
                 _ => title,
             };
             let icon = ls::icons::icon_for(&ls::Binding::value(target));
-            Readout { title, value: v.map(|v| spec.format(v)).unwrap_or_default(), bar: v.map(|v| spec.position(v)), icon, caption: String::new() }
+            // a fader away from the value: a mark where it is, and how to take over
+            let (pickup, caption) = match shown {
+                Shown::Pickup { at, .. } => (Some(*at), tr("Move to the value to take over").to_string()),
+                _ => (None, String::new()),
+            };
+            Readout { title, value: v.map(|v| spec.format(v)).unwrap_or_default(), bar: v.map(|v| spec.position(v)), icon, caption, pickup }
         }
         // a command without a short label of its own names itself by id: show its registry label
         Shown::Command { label, icon, .. } => {
@@ -143,6 +150,7 @@ pub fn describe(app: &LccApp, r: &ChangeReport) -> Readout {
             bar: v.map(|v| spec.position(v)),
             icon: ls::icons::icon_for(&ls::Binding::value(control)),
             caption,
+            pickup: None,
         };
     }
     match r.command.as_str() {
@@ -373,6 +381,11 @@ pub fn paint(ctx: &egui::Context, rect: Rect, osd: &ls::settings::OsdSettings, r
         painter.rect_filled(track, 2.0, Color32::from_white_alpha(80).gamma_multiply(fade));
         let fill = Rect::from_min_max(track.min, pos2(track.left() + track.width() * p.clamp(0.0, 1.0) as f32, track.bottom()));
         painter.rect_filled(fill, 2.0, Color32::from_rgb(100, 180, 255).gamma_multiply(fade));
+        if let Some(at) = r.pickup {
+            let x = track.left() + track.width() * at.clamp(0.0, 1.0) as f32;
+            let mark = Rect::from_center_size(pos2(x, track.center().y), vec2(3.0 * s, 12.0 * s));
+            painter.rect_filled(mark, 1.0, Color32::WHITE.gamma_multiply(fade));
+        }
     }
 }
 
