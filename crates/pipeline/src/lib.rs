@@ -794,7 +794,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
             .spots
             .iter()
             .map(|sp| {
-                sp.source_offset
+                spots::stored_source(sp)
                     .or_else(|| spots::needs_picked_source(sp).then(|| basis.as_ref().and_then(|b| spots::pick_source_in(b, sp, None))).flatten())
             })
             .collect();

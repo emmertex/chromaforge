@@ -369,7 +369,7 @@ fn box_pad(spot: &Spot) -> f32 {
 /// one source: Fill, Generate and a Remove spot without a source. (A Generate spot is laid out as a fill, which is what
 /// [`apply`] would draw; the render skips one whose patch is not there, so it changes nothing until it is.)
 pub fn synthesises(spot: &Spot) -> bool {
-    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && spot.source_offset.is_none())
+    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && stored_source(spot).is_none())
 }
 
 /// Whether `spot` copies its pixels from a source patch: Clone, Heal and a Remove with a source. Fill and Generate
@@ -382,7 +382,13 @@ pub fn reads_a_source(spot: &Spot) -> bool {
 /// Whether `spot` reads a source patch and has not been given one: the app chooses it ([`pick_source`]) before the
 /// render, the same way for every render of the edit (a window, the whole frame, an export).
 pub fn needs_picked_source(spot: &Spot) -> bool {
-    reads_a_source(spot) && spot.source_offset.is_none()
+    reads_a_source(spot) && stored_source(spot).is_none()
+}
+
+/// The source offset stored on `spot` when it is a place: a stored offset that is not a number (or is infinite) is no
+/// source (it would sample as the photo's top-left corner), so the spot is one that has none to read.
+pub fn stored_source(spot: &Spot) -> Option<Point> {
+    spot.source_offset.filter(|o| o.x.is_finite() && o.y.is_finite())
 }
 
 /// Whether a Remove spot's stroke is brushed (its points spread further than its radius): one
@@ -511,7 +517,7 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
     let offset = if !reads_a_source(spot) {
         Some((0.0, 0.0))
     } else {
-        spot.source_offset.map(|o| {
+        stored_source(spot).map(|o| {
             let a = to_out.apply(Point::new(0.0, 0.0));
             let b = to_out.apply(o);
             ((b.x - a.x) as f32, (b.y - a.y) as f32)
@@ -1613,6 +1619,24 @@ mod tests {
             "outside the hole is outside, however far outside, and how much it shows is not in the key"
         );
         assert_ne!(key(&[f32::MIN_POSITIVE, 0.0, 0.5]), key(&[0.0, 0.0, 0.5]), "the first pixel is in the hole in one and not the other");
+    }
+
+    /// A stored source offset that is not a place (not a number, or infinite) is no source: the spot is one that picks its
+    /// own, and a Remove with one is rebuilt from its surroundings, instead of copying from the photo's top-left corner.
+    #[test]
+    fn a_stored_source_that_is_not_a_place_is_no_source() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in [Point::new(bad, 0.1), Point::new(0.1, bad)] {
+                let clone = mode_spot(SpotMode::Clone, Some(at));
+                assert!(needs_picked_source(&clone) && stored_source(&clone).is_none(), "{at:?}");
+                let frame = Frame::new(400, 300, &DevelopSettings::default(), true);
+                assert_eq!(layout(&clone, &frame, 400, 300, 400.0).map(|l| l.offset), Some(None), "{at:?}: left to the auto source");
+                assert!(synthesises(&mode_spot(SpotMode::Remove, Some(at))), "{at:?}: a Remove without a source is rebuilt");
+            }
+        }
+        let fine = mode_spot(SpotMode::Clone, Some(Point::new(0.1, -0.2)));
+        assert!(!needs_picked_source(&fine) && stored_source(&fine) == Some(Point::new(0.1, -0.2)));
+        assert!(!synthesises(&mode_spot(SpotMode::Remove, Some(Point::new(0.1, 0.0)))));
     }
 
     /// A window that touches a generated patch's box holds it whole (the grain is fitted from the whole rectangle), one that

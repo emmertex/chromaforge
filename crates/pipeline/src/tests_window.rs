@@ -1643,3 +1643,27 @@ fn every_sourceless_spot_of_a_plan_gets_the_source_its_own_pick_gives() {
     }
     assert!(picks.windows(2).any(|p| p[0] != p[1]), "the spots do not all pick the same offset (the test sees a difference): {picks:?}");
 }
+
+// Given a spot whose stored source offset is not a number, the plan gives it a source of its own, as for a spot with none, and the
+// picture comes out as that spot's (not a copy of the photo's top-left corner)
+#[test]
+fn a_spot_whose_stored_source_is_not_a_number_is_given_one() {
+    let src = scene();
+    let info = SourceInfo::default();
+    let spotted = |offset: Option<lcc_geom::Point>| {
+        let mut s = DevelopSettings::default();
+        let mut sp = clone_spot((0.5, 0.5));
+        sp.source_offset = offset;
+        s.spots.push(sp);
+        s
+    };
+    let req = RenderRequest::fit(W, H);
+    let none = spotted(None);
+    let nan = spotted(Some(lcc_geom::Point::new(f64::NAN, 0.1)));
+    let given = crate::plan(&src, &info, &nan, &req).settings.spots[0].source_offset.expect("a source was picked");
+    assert!(given.x.is_finite() && given.y.is_finite(), "{given:?}");
+    assert_eq!(Some(given), crate::plan(&src, &info, &none, &req).settings.spots[0].source_offset, "the pick of a spot with none");
+    let a = render(&src, &info, &nan, &req).image;
+    let b = render(&src, &info, &none, &req).image;
+    assert!(a.data == b.data, "rendered as the spot with none");
+}
