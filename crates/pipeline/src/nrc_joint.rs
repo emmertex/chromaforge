@@ -19,11 +19,29 @@ pub struct JointNoise {
     pub tolerance: f32,
 }
 
+/// The smallest noise variance the model holds, in every channel: a frame without a measurement has no noise at this floor,
+/// and a fit never goes below it. The one definition (the CPU's `JointNoise`, the fit and `distance` take it from here,
+/// the `nrcj` kernels' `NRCJ_NOISE_FLOOR` is injected from it).
+pub const NOISE_FLOOR: f64 = 1e-14;
+/// The relative luminance allowance of `distance`: a smooth surface may exchange colour without crossing a luminance
+/// boundary (`(DISTANCE_ALLOWANCE · y)²` is added to the noise in the denominator).
+pub const DISTANCE_ALLOWANCE: f32 = 0.025;
+/// The pilot's axis choice fades in from `PILOT_FADE.0` to `PILOT_FADE.1` times its bound ([`pilot_pick`]).
+pub const PILOT_FADE: (f32, f32) = (0.8, 1.25);
+/// The speck brake's luminance term: full brake up to half the chroma excess, none from `ALONE_REACH` times it.
+pub const ALONE_REACH: f32 = 1.5;
+/// The speck brake's compactness: a border share at or below `COMPACT_FROM − COMPACT_SPAN` is compact (1), at or above
+/// `COMPACT_FROM` is not (0), linear between.
+pub const COMPACT_FROM: f32 = 0.8;
+pub const COMPACT_SPAN: f32 = 0.3;
+/// The speck brake's strength reaches its full share at `BRAKE_REACH` times the threshold (smoothstep from the threshold).
+pub const BRAKE_REACH: f32 = 2.0;
+
 impl JointNoise {
     /// The model of a frame whose noise could not be measured (too small, no usable samples): no noise (variance at the
-    /// floor of 1e-14 in every channel).
+    /// floor, [`NOISE_FLOOR`], in every channel).
     pub(crate) fn unmeasured() -> JointNoise {
-        JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] }, ymax: [0.0; 3], tolerance: 1.0 }
+        JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [NOISE_FLOOR as f32; 3] }, ymax: [0.0; 3], tolerance: 1.0 }
     }
 
     /// The variance of channel `i` (0 to 2) at luminance `y`, held at the brightest band the noise was
@@ -168,7 +186,7 @@ fn fit_noise(samples: Vec<NoiseSample>) -> JointNoise {
     for band in samples.chunks(per).filter(|b| b.len() >= 32) {
         let y = band.iter().map(|p| p.0 as f64).sum::<f64>() / band.len() as f64;
         for (i, pts) in pts.iter_mut().enumerate() {
-            let mut variance = 1e-14f64;
+            let mut variance = NOISE_FLOOR;
             for scale in 0..3 {
                 r.clear();
                 r.extend(band.iter().map(|p| p.1[scale][i]));
@@ -189,7 +207,7 @@ fn fit_noise(samples: Vec<NoiseSample>) -> JointNoise {
         let (a, b, top) = robust_line(pts);
         ymax[i] = top;
         model.alpha[i] = a as f32;
-        model.beta[i] = (b as f32).max(1e-14);
+        model.beta[i] = (b as f32).max(NOISE_FLOOR as f32);
     }
     JointNoise { model, ymax, tolerance: 1.0 }
 }
@@ -207,7 +225,7 @@ pub(crate) fn robust_line(pts: &[(f64, f64, f64)]) -> (f64, f64, f32) {
         let weighted: Vec<_> = pts
             .iter()
             .filter_map(|&(y, v, w)| {
-                let excess = v / (a * y + b).max(1e-14);
+                let excess = v / (a * y + b).max(NOISE_FLOOR);
                 let fade = (5.0 - excess).clamp(0.0, 1.0);
                 (fade > 0.0).then_some((y, v, w * (2.0 / excess.max(2.0)).powi(4) * fade))
             })
@@ -227,7 +245,7 @@ pub(crate) fn robust_line(pts: &[(f64, f64, f64)]) -> (f64, f64, f32) {
 #[cfg(test)]
 fn distance(a: [f32; 3], b: [f32; 3], noise: &JointNoise) -> f32 {
     let y = 0.5 * (a[0] + b[0]);
-    let allowance = (0.025 * y.max(0.0)).powi(2);
+    let allowance = (DISTANCE_ALLOWANCE * y.max(0.0)).powi(2);
     let terms: [f32; 3] = std::array::from_fn(|i| {
         let v = noise.var(i, y);
         let excess = ((a[i] - b[i]).powi(2) - v).max(0.0);
@@ -262,10 +280,10 @@ fn distance_run(a: [&[f32]; 3], b: [&[f32]; 3], noise: &JointNoise, out: &mut [f
     let (alpha, beta, ymax, tolerance) = (noise.model.alpha, noise.model.beta, noise.ymax, noise.tolerance);
     for ((((((o, &ay), &au), &av), &by), &bu), &bv) in out.iter_mut().zip(ay).zip(au).zip(av).zip(by).zip(bu).zip(bv) {
         let y = 0.5 * (ay + by);
-        let allowance = (0.025 * y.max(0.0)).powi(2);
+        let allowance = (DISTANCE_ALLOWANCE * y.max(0.0)).powi(2);
         // `JointNoise::var`; an excess of 0 divides to exactly 0, as the branch in `distance` gives
         let term = |i: usize, d: f32| {
-            let v = (alpha[i] * y.min(ymax[i]).max(0.0) + beta[i]).max(1e-14);
+            let v = (alpha[i] * y.min(ymax[i]).max(0.0) + beta[i]).max(NOISE_FLOOR as f32);
             let excess = (d.powi(2) - v).max(0.0);
             excess / (3.0 * tolerance * v + allowance)
         };
@@ -335,8 +353,8 @@ fn pilot(original: &Rgb32f, noise: &JointNoise) -> Planes {
 /// in between 0.8 and 1.25 times that bound instead of switching at it, so a pixel near the bound
 /// takes nearly the same pilot when the noise model moves by a hair.
 pub(crate) fn pilot_pick(o: [f32; 3], mh: [f32; 3], vh: f32, mv: [f32; 3], vvar: f32) -> [f32; 3] {
-    let sv = smoothstep(0.8, 1.25, vh / 4.0f32.max(4.0 * vvar));
-    let sh = smoothstep(0.8, 1.25, vvar / 4.0f32.max(4.0 * vh));
+    let sv = smoothstep(PILOT_FADE.0, PILOT_FADE.1, vh / 4.0f32.max(4.0 * vvar));
+    let sh = smoothstep(PILOT_FADE.0, PILOT_FADE.1, vvar / 4.0f32.max(4.0 * vh));
     if sv >= 1.0 {
         mv
     } else if sh >= 1.0 {
@@ -543,7 +561,7 @@ fn speck_share(p: [f32; 3], ring: &[[f32; 3]; 8], rest: impl Iterator<Item = [f3
     // luminance: full brake up to half the chroma excess, none from 1.5 times it
     let dy = p[0] - m[0];
     let luminance = dy * dy / noise.var(0, y);
-    let alone = ((1.5 * excess - luminance) / excess).clamp(0.0, 1.0);
+    let alone = ((ALONE_REACH * excess - luminance) / excess).clamp(0.0, 1.0);
     if alone <= 0.0 {
         return (0.0, m);
     }
@@ -556,8 +574,8 @@ fn speck_share(p: [f32; 3], ring: &[[f32; 3]; 8], rest: impl Iterator<Item = [f3
         .chain(rest)
         .map(|q| ((q[1] - m[1]) * du / vu + (q[2] - m[2]) * dv / vv) / excess)
         .fold((0.0f32, 0.0f32), |(a, b), s| if s > a { (s, a) } else { (a, b.max(s)) });
-    let compact = ((0.8 - second) / 0.3).clamp(0.0, 1.0);
-    (brake.share * smoothstep(brake.threshold, 2.0 * brake.threshold, excess) * alone * compact, m)
+    let compact = ((COMPACT_FROM - second) / COMPACT_SPAN).clamp(0.0, 1.0);
+    (brake.share * smoothstep(brake.threshold, BRAKE_REACH * brake.threshold, excess) * alone * compact, m)
 }
 
 /// Replace the chroma of compact colour specks by that of their surroundings (see `speck_share`), in the
@@ -1121,8 +1139,8 @@ mod tests {
     fn noise_variance_of_an_unknown_channel_is_the_smallest() {
         let noise = JointNoise { model: NrcNoise { alpha: [1.0; 3], beta: [0.5; 3] }, ymax: [1.0; 3], tolerance: 1.0 };
         assert_eq!(noise.var(1, 4.0), 1.5, "held at the brightest band measured");
-        assert_eq!(noise.var(3, 4.0), 1e-14);
-        assert_eq!(noise.var(usize::MAX, f32::NAN), 1e-14);
+        assert_eq!(noise.var(3, 4.0), NOISE_FLOOR as f32);
+        assert_eq!(noise.var(usize::MAX, f32::NAN), NOISE_FLOOR as f32);
     }
 
     /// The fitted noise line moves smoothly as a band's variance crosses the outlier bound.
@@ -1430,7 +1448,7 @@ mod tests {
     fn a_frame_without_a_measurement_has_the_no_noise_model() {
         let all_nan = Rgb32f::filled(8, 8, [f32::NAN; 3]);
         for noise in [noise_model(&Rgb32f::new(2, 9)), noise_of_tiles(&[all_nan]), noise_of_tiles(&[])] {
-            assert!((0..3).all(|i| [0.0, 0.3, 5.0].iter().all(|&y| noise.var(i, y) == 1e-14)), "{noise:?}");
+            assert!((0..3).all(|i| [0.0, 0.3, 5.0].iter().all(|&y| noise.var(i, y) == NOISE_FLOOR as f32)), "{noise:?}");
             assert_eq!(noise.tolerance, 1.0);
         }
     }

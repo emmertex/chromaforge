@@ -25,13 +25,13 @@ fn jvc(v: vec3<f32>, i: u32) -> f32 {
 // `JointNoise::var`.
 fn nvar(i: u32, y: f32) -> f32 {
     let yy = min(y, pf(9u + i));
-    return max(pf(3u + i) * max(yy, 0.0) + pf(6u + i), 1e-14);
+    return max(pf(3u + i) * max(yy, 0.0) + pf(6u + i), NRCJ_NOISE_FLOOR);
 }
 
 // `nrc_joint::distance`.
 fn jdist(p: vec3<f32>, q: vec3<f32>) -> f32 {
     let y = 0.5 * (p.x + q.x);
-    let t = 0.025 * max(y, 0.0);
+    let t = NRCJ_ALLOWANCE * max(y, 0.0);
     let allowance = t * t;
     var sum = 0.0;
     for (var i = 0u; i < 3u; i++) {
@@ -249,7 +249,7 @@ fn nrcj_speck(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
                 m.x = med8(r0.x, r1.x, r2.x, r3.x, r4.x, r5.x, r6.x, r7.x);
                 let dy = p.x - m.x;
                 let luminance = dy * dy / nvar(0u, ym);
-                let alone = clamp((1.5 * excess - luminance) / excess, 0.0, 1.0);
+                let alone = clamp((NRCJ_ALONE_REACH * excess - luminance) / excess, 0.0, 1.0);
                 if (alone > 0.0) {
                     // the two largest border shares (`speck_share`)
                     var top = vec2<f32>(0.0, 0.0);
@@ -269,8 +269,8 @@ fn nrcj_speck(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
                     top = top2(top, sshare(ja(i + w + 2u), m, du, dv, vu, vv, excess));
                     top = top2(top, sshare(ja(dn - 1u), m, du, dv, vu, vv, excess));
                     top = top2(top, sshare(ja(dn + 1u), m, du, dv, vu, vv, excess));
-                    let compact = clamp((0.8 - top.y) / 0.3, 0.0, 1.0);
-                    let k = share * sstep(threshold, 2.0 * threshold, excess) * alone * compact;
+                    let compact = clamp((NRCJ_COMPACT_FROM - top.y) / NRCJ_COMPACT_SPAN, 0.0, 1.0);
+                    let k = share * sstep(threshold, NRCJ_BRAKE_REACH * threshold, excess) * alone * compact;
                     if (k > 0.0) {
                         o.y += k * (m.y - p.y);
                         o.z += k * (m.z - p.z);
@@ -318,9 +318,9 @@ fn nrcj_pilot(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
         let vb = ub - mv;
         let tv = (va * va + vp * vp + vb * vb) / nv;
         let vvar = tv.x + tv.y + tv.z;
-        // the axis choice fades in between 0.8 and 1.25 times its bound (nrc_joint::pilot_pick)
-        let sv = sstep(0.8, 1.25, vh / max(4.0, 4.0 * vvar));
-        let sh = sstep(0.8, 1.25, vvar / max(4.0, 4.0 * vh));
+        // the axis choice fades in over `nrc_joint::PILOT_FADE` times its bound (nrc_joint::pilot_pick)
+        let sv = sstep(NRCJ_PILOT_FADE.x, NRCJ_PILOT_FADE.y, vh / max(4.0, 4.0 * vvar));
+        let sh = sstep(NRCJ_PILOT_FADE.x, NRCJ_PILOT_FADE.y, vvar / max(4.0, 4.0 * vh));
         if (sv >= 1.0) {
             out = mv;
         } else if (sh >= 1.0) {

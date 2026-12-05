@@ -899,6 +899,14 @@ fn constants() -> String {
             RING_SPOKES * RING_RADII
         );
     }
+    // the joint colour NR's own numbers (`nrc_joint`), read by the `nrcj` kernels by name
+    {
+        use lcc_pipeline::nrc_joint::{ALONE_REACH, BRAKE_REACH, COMPACT_FROM, COMPACT_SPAN, DISTANCE_ALLOWANCE, NOISE_FLOOR, PILOT_FADE};
+        s += &format!(
+            "const NRCJ_NOISE_FLOOR: f32 = {:?};\nconst NRCJ_ALLOWANCE: f32 = {DISTANCE_ALLOWANCE:?};\nconst NRCJ_PILOT_FADE = vec2<f32>({:?}, {:?});\nconst NRCJ_ALONE_REACH: f32 = {ALONE_REACH:?};\nconst NRCJ_COMPACT_FROM: f32 = {COMPACT_FROM:?};\nconst NRCJ_COMPACT_SPAN: f32 = {COMPACT_SPAN:?};\nconst NRCJ_BRAKE_REACH: f32 = {BRAKE_REACH:?};\n",
+            NOISE_FLOOR as f32, PILOT_FADE.0, PILOT_FADE.1
+        );
+    }
     {
         use lcc_pipeline::spots::{GAIN_OWN_FLOOR, GAIN_RANGE, OUTSIDE_ALPHA, WEIGHT_FLOOR};
         s += &format!(
@@ -2041,6 +2049,33 @@ mod tests {
             for typed in [format!("{:?}", tone::GREY), format!("{:?}", colour_map::FADE_FROM), format!("{:?}", colour_map::FADE_TO)] {
                 assert!(!code.contains(&typed), "{name} types {typed}");
             }
+        }
+    }
+
+    /// The joint colour NR's pilot fade, distance allowance, speck brake and noise floor are `nrc_joint`'s constants, injected
+    /// (`NRCJ_*`), and `nrcj.wgsl` uses them by name; none of the numbers is typed in its code. Comments removed.
+    #[test]
+    fn the_joint_colour_nrs_numbers_are_injected_and_used_by_name() {
+        use lcc_pipeline::nrc_joint::{ALONE_REACH, BRAKE_REACH, COMPACT_FROM, COMPACT_SPAN, DISTANCE_ALLOWANCE, NOISE_FLOOR, PILOT_FADE};
+        let consts = super::constants();
+        let code = code_only(include_str!("wgsl/nrcj.wgsl"));
+        let toks = tokens(&code);
+        for (name, value) in [
+            ("NRCJ_NOISE_FLOOR", format!("{:?}", NOISE_FLOOR as f32)),
+            ("NRCJ_ALLOWANCE", format!("{DISTANCE_ALLOWANCE:?}")),
+            ("NRCJ_ALONE_REACH", format!("{ALONE_REACH:?}")),
+            ("NRCJ_COMPACT_FROM", format!("{COMPACT_FROM:?}")),
+            ("NRCJ_COMPACT_SPAN", format!("{COMPACT_SPAN:?}")),
+            ("NRCJ_BRAKE_REACH", format!("{BRAKE_REACH:?}")),
+        ] {
+            assert!(consts.contains(&format!("const {name}: f32 = {value};")), "{name} is not injected as {value}");
+            assert!(toks.contains(name), "nrcj.wgsl does not use {name} in its code");
+        }
+        assert!(consts.contains(&format!("const NRCJ_PILOT_FADE = vec2<f32>({:?}, {:?});", PILOT_FADE.0, PILOT_FADE.1)));
+        assert!(toks.contains("NRCJ_PILOT_FADE"), "nrcj.wgsl does not use NRCJ_PILOT_FADE");
+        // none of the numbers typed in the code (each is a literal the old kernel carried)
+        for typed in ["1e-14", "0.025", "1.25", "0.3,", "2.0 * threshold", "1.5 * excess", "0.8 - "] {
+            assert!(!code.contains(typed), "nrcj.wgsl types `{typed}`");
         }
     }
 

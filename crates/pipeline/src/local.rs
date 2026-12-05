@@ -692,7 +692,7 @@ impl NrcNoise {
     #[inline]
     pub fn var(&self, i: usize, y: f32) -> f32 {
         let (a, b) = (self.alpha.get(i).copied().unwrap_or(0.0), self.beta.get(i).copied().unwrap_or(0.0));
-        (a * y.max(0.0) + b).max(1e-14)
+        (a * y.max(0.0) + b).max(crate::nrc_joint::NOISE_FLOOR as f32)
     }
 }
 
