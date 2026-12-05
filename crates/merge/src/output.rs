@@ -42,6 +42,8 @@ pub fn color_data(color: &FrameColor) -> ColorData {
             let mut c = (**c).clone();
             c.profile.gain_table_map = None;
             c.white_extension_ev = 0.0;
+            // the merged picture is not a frame's mosaic: its noise model, green split and user crop do not describe it
+            c.passthrough = Vec::new();
             c
         }
         FrameColor::Linear { to_xyz_d50 } => {
@@ -62,6 +64,7 @@ pub fn color_data(color: &FrameColor) -> ColorData {
                 profile: Default::default(),
                 kelvin_presets: None,
                 balanced_as_shot: None,
+                passthrough: Vec::new(),
             }
         }
     }
