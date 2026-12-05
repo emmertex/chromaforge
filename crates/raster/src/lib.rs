@@ -18,6 +18,20 @@ pub mod resample;
 pub mod sample;
 
 pub use coverage::Coverage;
+
+/// A float sample the working space can hold: NaN and negative infinity are 0 (as the 8-bit path reads them), positive
+/// infinity is the largest finite half float, 65504 (as bright as an EXR can say). The one "finite, else bound" rule for float
+/// samples of a picture: `lcc_codecs` (re-exported there, with the table of what each stage does to NaN and infinity),
+/// the merges and the DNG writers all take it from here, so none keeps a copy that could disagree.
+pub fn finite_sample(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else if v == f32::INFINITY {
+        65504.0
+    } else {
+        0.0
+    }
+}
 pub use histogram::{Channel, Clipped, Clipping, HdrBins, Histogram, HistogramMode, HistogramScale, robust_peak, scope_cell, scope_rgb, scope_uv};
 
 /// Run `f` over row chunks, in parallel when the `parallel` feature is on.
@@ -373,6 +387,22 @@ impl Rgba8 {
 
 #[cfg(test)]
 mod tests {
+    /// The one finite rule: a finite sample is untouched (the extremes and negative zero included), +infinity is the largest
+    /// half float, NaN (any payload) and -infinity are 0.
+    #[test]
+    fn finite_sample_keeps_finite_values_and_bounds_the_rest() {
+        use super::finite_sample;
+        for v in [0.0, 0.5, 1.0, -3.0, 65504.0, 65505.0, 1e30, f32::MAX, f32::MIN, f32::MIN_POSITIVE, f32::from_bits(1)] {
+            assert_eq!(finite_sample(v).to_bits(), v.to_bits(), "{v:e}");
+        }
+        assert_eq!(finite_sample(-0.0).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(finite_sample(f32::INFINITY), 65504.0);
+        assert_eq!(finite_sample(f32::NEG_INFINITY), 0.0);
+        for bits in [0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0001] {
+            assert_eq!(finite_sample(f32::from_bits(bits)), 0.0, "{bits:#x}");
+        }
+    }
+
     #[test]
     fn try_vec_fills_without_calling_clone() {
         use std::sync::atomic::{AtomicUsize, Ordering};

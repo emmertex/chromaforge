@@ -12,7 +12,7 @@
 //! Other strips labelled 34713 without a `0x0096` linearization table are packed uncompressed data in several
 //! measured layouts ([`PackedLayout`]).
 
-use super::{coolpix, nefc, nefhe, white_from_data};
+use super::{active_rows, coolpix, nefc, nefhe, white_from_data};
 use crate::tiffraw::{Packing, check_image, read_image};
 use crate::{BlackLevel, Cfa, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
@@ -54,6 +54,80 @@ fn nrw_black(mn: Option<&makernote::MakerNote>, bits: u32) -> Option<f32> {
     (u64::from(v) < (1u64 << bits.min(16)) / 4).then_some(v as f32)
 }
 
+/// As-shot white balance from the NRW data block, for bodies whose maker note has no `0x000c`: the first entry of the
+/// block's colour-temperature table (byte `0x34`) is five `u32`s, kelvin, R, G, G, B, in the same 1/256 units as
+/// `0x000c` (the same R and B values in the P950, B700, P1000 and P1100 files, which carry both).
+fn nrw_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
+    let (b, order) = nrw_data(mn)?;
+    let at = |i: usize| -> Option<u32> { Some(order.u32(b.get(0x34 + 4 * i..0x38 + 4 * i)?.try_into().ok()?)) };
+    let (kelvin, r, g1, g2, bl) = (at(0)?, at(1)?, at(2)?, at(3)?, at(4)?);
+    let sane = |v: u32| (64..=2560).contains(&v);
+    ((2000..=12000).contains(&kelvin) && g1 == 512 && g2.abs_diff(512) <= 8 && sane(r) && sane(bl))
+        .then(|| [r as f32 / 256.0, 1.0, bl as f32 / 256.0])
+}
+
+/// Exclusive upper bound of a maker-note black level (`0x003d`): the 14-bit range, the units of the tag.
+const MAKER_BLACK_LIMIT: f64 = 16384.0;
+/// Exclusive bounds of an as-shot white-balance gain (`0x000c`, and the ColorBalance levels as a ratio to green):
+/// outside them the field is some other quantity, not a gain.
+const GAIN_MIN: f64 = 0.1;
+const GAIN_MAX: f64 = 10.0;
+
+/// A black level a maker note can state: from 0 up to the limit, not at it. NaN and the infinities fail the range.
+fn plausible_black(v: f64) -> bool {
+    (0.0..MAKER_BLACK_LIMIT).contains(&v)
+}
+
+/// A white-balance gain: strictly between [`GAIN_MIN`] and [`GAIN_MAX`] (NaN is out).
+fn plausible_gain(v: f64) -> bool {
+    v > GAIN_MIN && v < GAIN_MAX
+}
+
+/// Maker note `0x003d`, the as-shot black levels in colour order `[R, G1, G2, B]` (G1 the green on the red's row, G2
+/// the one on the blue's; 14-bit units whatever the sample depth), or `None` unless the tag holds exactly four values
+/// that are all [`plausible_black`]. The one reading of the tag, shared by the camera NEF ([`black_in_mosaic_order`])
+/// and the merged NEFX (which keeps the colours apart), so the two cannot disagree on what a level is.
+pub(super) fn maker_black(mn: Option<&makernote::MakerNote>) -> Option<[f64; 4]> {
+    let values = mn?.ifd.f64s(BLACK_LEVEL)?;
+    let [r, g1, g2, b] = <[f64; 4]>::try_from(values.as_slice()).ok()?;
+    [r, g1, g2, b].into_iter().all(plausible_black).then_some([r, g1, g2, b])
+}
+
+/// Maker note `0x000c`, the as-shot red and blue multipliers (relative to green, which is 1), or `None` unless the
+/// tag starts with two [`plausible_gain`]s. Shared by the camera NEF and the NEFX.
+pub(super) fn maker_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
+    let values = mn?.ifd.f64s(WB_RB_LEVELS)?;
+    let [r, b, ..] = values.as_slice() else { return None };
+    (plausible_gain(*r) && plausible_gain(*b)).then_some([*r as f32, 1.0, *b as f32])
+}
+
+/// The colour-ordered levels of [`maker_black`] as the four values of a 2 x 2 repeat over the mosaic `cfa`: each
+/// colour's level at its own sites (the maker note names colours, not positions: on RGGB the two orders coincide, on
+/// BGGR the first site is the blue's). A mosaic that isn't one red, one blue and a green on each of their rows has no
+/// such reading, and gets the mean of the four at every site.
+fn black_in_mosaic_order(levels: [f64; 4], cfa: &Cfa) -> [f64; 4] {
+    let [r, g1, g2, b] = levels;
+    let sites = |colour: u8| -> Vec<usize> { cfa.pattern.iter().enumerate().filter(|(_, c)| **c == colour).map(|(i, _)| i).collect() };
+    let row = |site: usize| site / 2;
+    if cfa.width == 2
+        && cfa.height == 2
+        && let ([red], [green_a, green_b], [blue]) = (sites(0).as_slice(), sites(1).as_slice(), sites(2).as_slice())
+    {
+        // the green sharing the red's row is G1, the one sharing the blue's row G2
+        let (on_red_row, on_blue_row) = if row(*green_a) == row(*red) { (*green_a, *green_b) } else { (*green_b, *green_a) };
+        if row(*red) != row(*blue) && row(on_red_row) == row(*red) && row(on_blue_row) == row(*blue) {
+            let mut out = [0.0; 4];
+            for (site, level) in [(*red, r), (on_red_row, g1), (on_blue_row, g2), (*blue, b)] {
+                if let Some(slot) = out.get_mut(site) {
+                    *slot = level;
+                }
+            }
+            return out;
+        }
+    }
+    [(r + g1 + g2 + b) / 4.0; 4]
+}
+
 /// As-shot multipliers from the plain ColorBalance layouts ([`COLOR_BALANCE`]), for the bodies that write no
 /// `0x000c` (D2H, D70, D70s); G is the mean of the two green levels.
 fn color_balance_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
@@ -65,9 +139,9 @@ fn color_balance_wb(mn: Option<&makernote::MakerNote>) -> Option<[f32; 3]> {
         _ => return None,
     };
     let level = |i: usize| Some(f32::from(m.order.u16(b.get(at + 2 * i..at + 2 * i + 2)?.try_into().ok()?)));
-    let g = (level(g1)? + level(g2)?) / 2.0;
-    let (r, bl) = (level(r)? / g, level(bl)? / g);
-    (g > 0.0 && [r, bl].iter().all(|v| *v > 0.1 && *v < 10.0)).then_some([r, 1.0, bl])
+    let g = f64::from(level(g1)? + level(g2)?) / 2.0;
+    let (r, bl) = (f64::from(level(r)?) / g, f64::from(level(bl)?) / g);
+    (g > 0.0 && plausible_gain(r) && plausible_gain(bl)).then_some([r as f32, 1.0, bl as f32])
 }
 
 /// Nikon CropArea is `[left, top, width, height]` in sensor pixels (maker-note tag documentation).
@@ -111,7 +185,8 @@ fn window_from_crop_hi_speed(v: &[u64]) -> Option<([usize; 2], [usize; 2], [usiz
 
 /// A body that records no CropArea, measured on its own files: the image area inside the sensor data (where the
 /// camera's full-size JPEG sits when the two are aligned) and, when the data's own top would be wrong, the level
-/// where its channels clip.
+/// where its channels clip. Without that level, the white is measured inside the image area only, so what lies
+/// beyond it can't pass for saturation.
 struct MeasuredBody {
     model: &'static str,
     /// Sensor data size and sample depth of the measured files.
@@ -133,7 +208,8 @@ struct MeasuredBody {
 ///   4800 × 3200. Fitting renders of the full data to Lightroom's exports (feature matches, homography) puts
 ///   Lightroom's frame, the camera JPEG's size, at (18, 10) and (6, 6): within 0.5 px mean on DSC_1316, DSC_2763
 ///   and DSC_1486. Without it, renders are larger than Lightroom's and its crops land up to 6 px off (18 px in
-///   full frame).
+///   full frame). NOTICE records this black-box measurement
+///   (source app, method, sample set); only the offsets ship.
 /// * **NIKON D90** (550 compressed 12-bit NEFs from one body, 10 measured): the data is 4352 × 2868 and its last 42
 ///   columns (from 4310) are filler at a flat ~254 whatever the exposure, above the dark image samples (black 0), so
 ///   the masked-column test keeps them and they develop as a pink band on the right. The camera's 4288 × 2848 JPEG
@@ -144,6 +220,17 @@ struct MeasuredBody {
 ///   columns sit above the dark-column trim's threshold, so without this area they show as a coloured bar on the right
 ///   edge (the top in portrait; issue #976). The camera's 4928 × 3264 JPEG sits at (8, 8): in the D5100's 3 CC0
 ///   samples, and in the D7000's one clean one, with the D5100 and Coolpix A as siblings (see below).
+/// * **NIKON D5000** (issue #1627; 2 CC0 compressed 12-bit NEFs from raw.pixls.us): the D90's sensor, with the
+///   same 4352 × 2868 data and the same flat ~255 filler from column 4310, which shows as a band on the right.
+///   Green tops out at the D90's 3840, so it takes the D90's level of 3830.
+/// * **NIKON D600 and D610** (issue #1627; 4 CC0 NEFs of each from raw.pixls.us, 12- and 14-bit, lossless and
+///   lossy): the data is 6080 × 4028. Columns 6034–6041 are filler at a flat 150 (12-bit) or 601 (14-bit),
+///   6042–6047 hold noise up to the top of the range, and only the last 32 are dark, so the masked-column test keeps
+///   the first 14 and they develop as a bright band on the right. The noise columns also read as a saturation
+///   plateau: the white measured from the whole data came out at 3174–3182 (12-bit) and 12707–12729 (14-bit) on the
+///   D600's files while their pictures reach 3450–3731 and 14902–16308, so their brightest samples were cut off as
+///   clipped. Measured inside the image area it is the data's top, or the real plateau where the picture clips (4080
+///   and 16320 on the D610's).
 /// * **The other bodies** below keep masked or dark lines inside the whole data (a survey of every Nikon raw on raw.pixls.us):
 ///   each crop is its camera JPEG's frame as `cargo xtask raw-frame` measures it on raw.pixls.us CC0 samples (the
 ///   D200, D3200 and Nikon 1 V1 also on other publicly posted sample files), with at least 3 clean
@@ -192,7 +279,7 @@ const MEASURED_BODIES: &[MeasuredBody] = &[
     MeasuredBody { model: "NIKON D3100", size: (4672, 3084), bits: 12, crop: (24, 6, 4608, 3072), white: None },
     // D5000: 4 of 5 clean files at (11, 10), the 5th at (11, 12); the D90's sensor, whose own files also align at
     // x = 11; masked: right 42 (the same filler as the D90's)
-    MeasuredBody { model: "NIKON D5000", size: (4352, 2868), bits: 12, crop: (11, 10, 4288, 2848), white: None },
+    MeasuredBody { model: "NIKON D5000", size: (4352, 2868), bits: 12, crop: (11, 10, 4288, 2848), white: Some(3830.0) },
     // D40: 2 of 2 clean files at (16, 9); masked: right 1. The D50 / D70 / D70s share its data size but not its frame
     MeasuredBody { model: "NIKON D40", size: (3040, 2014), bits: 12, crop: (16, 9, 3008, 2000), white: None },
     // D50, D70, D70s (one readout): one clean D50 and one clean D70 file at (15, 7); the D70s's 2 files align
@@ -231,10 +318,12 @@ fn measured_body(model: &str, w: usize, h: usize, bits: u32) -> Option<&'static 
 /// Pixel height over width from the raw IFD's resolution tags: the D1X and D1H write 600 x 300 per inch for a
 /// 4028 x 1324 frame, rows twice as tall as the columns are wide. When the tags give no such ratio (a D1X on
 /// firmware Ver.1.01 writes 600 x 600), a `frame` over twice as wide as it is tall, which no square-pixel body has,
-/// falls back to its shape over the embedded preview's (within 0.1 of a whole number). Only ratios from 1.5 to 4
-/// count (a frame squashed 3:1 or 2:1), the rest is rounding or a stray tag.
+/// falls back to its shape over the embedded preview's (within 0.1 of a whole number). Only a tall pixel
+/// ([`crate::tall_pixel_ratio`], 1.5 to 4 inclusive, the rule the DNG reader shares) counts; the ratio is then
+/// rounded to a whole number, because both sources are estimates of the whole-number ratio the camera used (so a
+/// resolution ratio of exactly 1.5 gives 2, where `DefaultScale` in a DNG keeps its stated 1.5).
 pub(crate) fn pixel_aspect_of(raw: &Ifd, bytes: &[u8], frame: Rect) -> f32 {
-    let tall = |r: f64| (1.5..=4.0).contains(&r).then(|| r.round());
+    let tall = |r: f64| crate::tall_pixel_ratio(r).map(f64::round);
     let tagged = match (raw.f64(t::X_RESOLUTION), raw.f64(t::Y_RESOLUTION)) {
         (Some(x), Some(y)) if x > 0.0 && y > 0.0 => tall(x / y),
         _ => None,
@@ -257,7 +346,9 @@ fn raw_ifd(tiff: &Tiff) -> Option<&Ifd> {
 /// Rows the masked-column test reads, from the top of the frame. The header probe ([`Mode::Header`]) decodes
 /// only these (a compressed strip is one sequential Huffman stream, so it can stop here; an uncompressed one reads
 /// just its first strips), and the full decode judges the active width from the same rows, so
-/// [`crate::probe_info`] equals [`RawImage::info`] of the decoded image (issue #708). On every corpus NEF the
+/// [`crate::probe_info`] equals [`RawImage::info`] of the decoded image (issue #708) with two exceptions: a High
+/// Efficiency NEF's probe reads no samples and keeps the stored width ([`stored_active_width`]), and a Huffman NEF
+/// cut off below row `MASK_ROWS` probes as readable and fails the full decode, which reads every row. On every corpus NEF the
 /// answer is the same for 8 to 512 rows as for the whole frame: the masked columns decode to 0 (compressed) or
 /// ~19 (uncompressed) while live columns sit at the black level (~150 at 12 bit, ~600 at 14 bit) or above.
 pub(crate) const MASK_ROWS: usize = 128;
@@ -272,7 +363,9 @@ pub(crate) fn trailing_masked_columns(d: &[u16], w: usize, bits: u32) -> usize {
         return w;
     }
     let col_mean = |x: usize| (0..rows).map(|y| d.get(y * w + x).copied().unwrap_or(0) as f64).sum::<f64>() / rows as f64;
-    let interior = (w / 4..w * 3 / 4).step_by(w / 64).map(col_mean).sum::<f64>() / 32.0;
+    // (the step makes 32 columns only when `w` is a multiple of 64; otherwise 33 or more)
+    let interior_cols: Vec<f64> = (w / 4..w * 3 / 4).step_by(w / 64).map(col_mean).collect();
+    let interior = interior_cols.iter().sum::<f64>() / interior_cols.len().max(1) as f64;
     let white = ((1u32 << bits.clamp(1, 16)) - 1) as f64;
     let dark = (white * 0.01).min(interior * 0.1);
     let mut aw = w;
@@ -355,7 +448,11 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     {
         *d = img;
     }
-    // the E5700's four-colour (CYGM) filter becomes linear RGB (gray-world balance, approximate colour)
+    // the E5700's four-colour (CYGM) filter becomes linear RGB (gray-world balance, approximate colour). This runs
+    // for the colour-filter tag alone, whether or not the field de-interlacing above took place: a CYGM mosaic has no
+    // other way to be developed, and a file whose preview-agreement gate failed is still two stacked fields, which no
+    // conversion can turn into a picture (it is converted anyway; pinned by
+    // `cygm_conversion_runs_when_the_fields_were_not_interleaved`)
     let cygm = matches!(
         (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)),
         (Some([2, 2]), Some(p)) if p == coolpix::CYGM_PATTERN
@@ -374,46 +471,43 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     // D7500 and Z 50 store 600 / 1008 / 400 / 400 / 1008 while their darkest samples are 150 / ~252 / 99 / 99 / ~250
     // (our measurements on CC0 raw.pixls.us samples; the same bodies' 14-bit files match the tag as is).
     let black_scale = if bits == 12 { 0.25 } else { 1.0 };
+    // a NEF names its colour-filter layout; one that doesn't (no tag, another repeat, an index past blue) is read as
+    // RGGB, the layout of every Nikon body measured (nothing in the file says it was assumed)
+    let cfa = super::cfa_2x2(raw).unwrap_or_else(|| Cfa::bayer_static("RGGB"));
     let black = if let Some(black) = he_black {
         BlackLevel::uniform(black as f32)
-    } else {
-        match mn.as_ref().and_then(|m| m.ifd.f64s(BLACK_LEVEL)).as_deref() {
-            Some([a, b, c, d]) if [a, b, c, d].iter().all(|v| **v < 16384.0) => BlackLevel {
-                repeat_rows: 2,
-                repeat_cols: 2,
-                values: [a, b, c, d].iter().map(|v| (**v * black_scale) as f32).collect(),
-                ..Default::default()
-            },
-            _ => BlackLevel::uniform(nrw_black(mn.as_ref(), bits).unwrap_or_else(|| be16_black(&info, bytes.len() as u64, mn.as_ref(), samples))),
+    } else if !cygm && let Some(levels) = maker_black(mn.as_ref()) {
+        // (the CYGM conversion has folded the four mosaic sites into three colours: its levels are not read here)
+        BlackLevel {
+            repeat_rows: 2,
+            repeat_cols: 2,
+            values: black_in_mosaic_order(levels, &cfa).iter().map(|v| (*v * black_scale) as f32).collect(),
+            ..Default::default()
         }
+    } else {
+        BlackLevel::uniform(nrw_black(mn.as_ref(), bits).unwrap_or_else(|| be16_black(&info, bytes.len() as u64, mn.as_ref(), samples)))
     };
-    let wb = mn
-        .as_ref()
-        .and_then(|m| m.ifd.f64s(WB_RB_LEVELS))
-        .filter(|v| v.len() >= 2 && v[0] > 0.1 && v[1] > 0.1 && v[0] < 10.0 && v[1] < 10.0)
-        .map(|v| [v[0] as f32, 1.0, v[1] as f32])
-        .or_else(|| color_balance_wb(mn.as_ref()));
+    let wb = maker_wb(mn.as_ref()).or_else(|| nrw_wb(mn.as_ref())).or_else(|| color_balance_wb(mn.as_ref()));
     // the converted CYGM data is already balanced
     let wb = if cygm { Some([1.0; 3]) } else { wb };
-    let cfa = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        _ => Cfa::bayer_static("RGGB"),
-    };
     let body = measured_body(&model, w, h, bits);
     let active_w = if cygm { w } else { stored_active_w };
-    // the white level is measured from the whole image (or known for a measured body); the probe (no samples in its
-    // result) takes the nominal one
-    let white = match (body.and_then(|b| b.white), mode) {
+    let measured = match body {
+        Some(&MeasuredBody { crop: (x, y, cw, ch), .. }) if x + cw <= active_w && y + ch <= h => Some(Rect::new(x, y, cw, ch)),
+        _ => None,
+    };
+    let crop = measured.unwrap_or_else(|| default_crop(mn.as_ref(), active_w, h));
+    // the white level is measured from the whole image (only its measured area, for a body with one: the columns
+    // past it can read as a saturation plateau), or known for a measured body; the probe (no samples in its result)
+    // takes the nominal one
+    let white = match (body.and_then(|b| b.white), mode, measured) {
         // a High Efficiency NEF's codestream is 14-bit (see `nefhe`)
         _ if he_black.is_some() => 16383.0,
         _ if cygm_white.is_some() => cygm_white.unwrap_or_default(),
-        (Some(white), _) => white,
-        (None, Mode::Full) => white_from_data(samples, bits),
-        (None, Mode::Header) => ((1u32 << bits.clamp(1, 16)) - 1) as f32,
-    };
-    let crop = match body {
-        Some(&MeasuredBody { crop: (x, y, cw, ch), .. }) if x + cw <= active_w && y + ch <= h => Rect::new(x, y, cw, ch),
-        _ => default_crop(mn.as_ref(), active_w, h),
+        (Some(white), _, _) => white,
+        (None, Mode::Full, Some(area)) => white_from_data(&active_rows(samples, w, area), bits),
+        (None, Mode::Full, None) => white_from_data(samples, bits),
+        (None, Mode::Header, _) => ((1u32 << bits.clamp(1, 16)) - 1) as f32,
     };
     let pixel_aspect = pixel_aspect_of(raw, bytes, crop);
     let mut metadata = lcc_meta::from_tiff(&tiff);
@@ -457,14 +551,22 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
 fn uncompressed(bytes: &[u8], info: &ImageInfo, order: ByteOrder, mn: Option<&makernote::MakerNote>, rows: usize) -> Result<RawData> {
     let (w, h) = (info.width as usize, info.height as usize);
     let bits = info.bits() as u32;
-    let row_samples = w * info.samples_per_pixel as usize;
+    // a mosaic has one sample per pixel (the other branches refuse more, and so does the full decode's check, which
+    // the header probe never reaches)
+    if info.samples_per_pixel != 1 {
+        return Err(RawError::Unsupported(format!("NEF uncompressed with {} samples per pixel", info.samples_per_pixel)));
+    }
+    let row_samples = w;
     let chunks = info.chunks(bytes.len() as u64);
     let rows_in_first = chunks.first().map(|c| c.height as usize).unwrap_or(h).max(1);
     let bytes_per_row = chunks.first().map(|c| c.len as usize / rows_in_first).unwrap_or(0);
-    let packing = if bytes_per_row >= row_samples * 2 {
+    // (saturating: header values, which a 32-bit `usize` could wrap)
+    let row_bits = bytes_per_row.saturating_mul(8);
+    let packing = if bytes_per_row >= row_samples.saturating_mul(2) {
         Packing::Word16
-    } else if bits == 12 && bytes_per_row * 8 >= row_samples * 12 && bytes_per_row * 8 < row_samples * 13 {
-        if nrw_data(mn).is_some() && bytes_per_row.is_multiple_of(4) { Packing::Words32Msb } else { Packing::Msb }
+    } else if bits == 12 && row_bits >= row_samples.saturating_mul(12) && row_bits < row_samples.saturating_mul(13) {
+        // the row's own size (a strip may be padded past the last row, which skews `bytes_per_row`)
+        if nrw_data(mn).is_some() && row_samples.saturating_mul(12).div_ceil(8).is_multiple_of(4) { Packing::Words32Msb } else { Packing::Msb }
     } else if info.compression == 1 && bits != 8 && bits != 16 {
         return Err(RawError::Unsupported(format!("NEF uncompressed packing ({bytes_per_row} bytes per {row_samples}-sample row)")));
     } else {
@@ -473,7 +575,9 @@ fn uncompressed(bytes: &[u8], info: &ImageInfo, order: ByteOrder, mn: Option<&ma
     if rows >= h {
         return read_image(bytes, info, order, packing);
     }
-    // the whole image's limits apply either way; then only the strips holding the first `rows` rows are unpacked
+    // the whole image's limits apply either way (`read_image` below sees `rows` rows only); then only the strips
+    // holding the first `rows` rows are unpacked
+    check_image(bytes, info)?;
     let top = ImageInfo { height: rows as u32, ..info.clone() };
     read_image(bytes, &top, order, packing)
 }
@@ -603,11 +707,9 @@ fn compressed(bytes: &[u8], info: &ImageInfo, mn: Option<&makernote::MakerNote>,
         if info.samples_per_pixel != 1 {
             return Err(RawError::Unsupported("Nikon High Efficiency NEF (requires one sample per pixel)".into()));
         }
-        let end = chunk.offset.checked_add(chunk.len);
-        let src = usize::try_from(chunk.offset)
-            .ok()
-            .zip(end.and_then(|v| usize::try_from(v).ok()))
-            .and_then(|(a, b)| bytes.get(a..b))
+        // the codestream only decodes whole: a strip cut off by the end of the file is an error, not a short picture
+        let src = lcc_tiff::image::chunk_bytes(bytes, chunk)
+            .filter(|src| u64::try_from(src.len()).ok() == Some(chunk.len))
             .ok_or_else(|| RawError::Corrupt("Nikon High Efficiency NEF: strip outside the file".into()))?;
         // The wavelet codestream only decodes whole (its top rows are the last precincts and every level spans the
         // full height), so the header probe reads just the codestream headers and no samples (issue #1304).
@@ -630,8 +732,10 @@ fn compressed(bytes: &[u8], info: &ImageInfo, mn: Option<&makernote::MakerNote>,
     // one strip in every sample; several would be contiguous parts of the same bit stream
     let chunks = info.chunks(bytes.len() as u64);
     let (Some(first), Some(last)) = (chunks.first(), chunks.last()) else { return Err(RawError::Corrupt("NEF: no image data".into())) };
-    let end = last.offset.saturating_add(last.len).min(bytes.len() as u64);
-    let src = usize::try_from(first.offset).ok().zip(usize::try_from(end).ok()).and_then(|(a, b)| bytes.get(a..b));
+    // the strips are contiguous parts of one stream; a stream cut off by the end of the file decodes what is there (the
+    // decoder says if that is too little), one that starts outside the file is corrupt
+    let whole = last.offset.checked_sub(first.offset).and_then(|d| d.checked_add(last.len)).map(|len| lcc_tiff::image::Chunk { len, ..*first });
+    let src = whole.and_then(|whole| lcc_tiff::image::chunk_bytes(bytes, &whole));
     let src = src.ok_or_else(|| RawError::Corrupt("NEF: image data outside the file".into()))?;
     Ok((RawData::U16(nefc::decode_rows(src, info.width as usize, info.height as usize, rows, bits, &table)?), None))
 }
@@ -651,16 +755,11 @@ fn packed(bytes: &[u8], info: &ImageInfo, rows: usize) -> Result<RawData> {
     let Some((layout, c)) = layout else {
         return Err(RawError::Unsupported("Nikon compressed NEF without a linearization table (maker note 0x96)".into()));
     };
-    if (w as u64).saturating_mul(h as u64) > crate::MAX_SAMPLES as u64 {
-        return Err(RawError::Limit("image too large"));
-    }
+    crate::checked_samples(&[w, h])?;
     check_image(bytes, info)?;
     // a truncated file leaves the missing rows black (as the fork's packed reader always has),
     // rather than refusing the whole photo; a strip that starts outside the file is corrupt
-    let start = usize::try_from(c.offset).map_err(|_| RawError::Corrupt("NEF: image data outside the file".into()))?;
-    let len = usize::try_from(c.len).unwrap_or(usize::MAX);
-    let src = bytes.get(start..).ok_or_else(|| RawError::Corrupt("NEF: image data outside the file".into()))?;
-    let src = src.get(..len).unwrap_or(src);
+    let src = lcc_tiff::image::chunk_bytes(bytes, c).ok_or_else(|| RawError::Corrupt("NEF: image data outside the file".into()))?;
     // ...but a big strip may not be mostly missing: `packed_layout` goes by the strip length the file claims, so a few
     // hundred kilobytes naming 2^30 samples would otherwise open as a black 32768 x 32768 picture
     if crate::tiffraw::truncated_beyond_salvage(src.len() as u64, c.len) {
@@ -690,6 +789,13 @@ fn packed(bytes: &[u8], info: &ImageInfo, rows: usize) -> Result<RawData> {
 /// follows from the luma equation with the BT.601 weights. The chroma is upsampled horizontally with linear
 /// interpolation, centred between the two pixels of a pair. Output is linear RGB scaled by 16 (to a 14-bit range),
 /// like Sony's downsized ARWs.
+///
+/// Provenance of the gains: NOTICE (ported with the decoder from the upstream project's pull request #673; the regression's sample files are not recorded).
+///
+/// **Limit:** the gains are applied to every NEF with this layout, whatever the body (the model is not consulted, and
+/// [`RawImage`] has no flag that its colour is approximate): sRAW from a body other than the two fitted ones can have its
+/// chroma off by up to the spread between them, about 30 %. A model gate (refuse or flag the unfitted bodies) is an open
+/// question; until it is answered the behaviour is pinned by a test.
 const SMALL_RAW_WHITE: f32 = 1023.0;
 const SMALL_RAW_SCALE: f32 = 16.0;
 const SMALL_RAW_CHROMA_ZERO: f32 = 2048.0;
@@ -747,11 +853,14 @@ fn small_raw_row(src: &[u8], w: usize, out: &mut [u16]) {
 fn small_raw(bytes: &[u8], tiff: &Tiff, info: &ImageInfo, strip: lcc_tiff::image::Chunk, mode: Mode) -> Result<RawImage> {
     use rayon::prelude::*;
     let (w, h) = (info.width as usize, info.height as usize);
-    let stride = w.checked_mul(3).ok_or(RawError::Limit("image too large"))?;
-    let count = stride.checked_mul(h).filter(|n| *n > 0 && *n <= crate::MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
-    let src = lcc_tiff::image::chunk_bytes(bytes, &strip)
-        .filter(|src| u64::try_from(src.len()).ok() == Some(strip.len))
-        .ok_or_else(|| RawError::Corrupt("NEF: incomplete image strip".into()))?;
+    let count = crate::checked_nonzero_samples(&[w, 3, h])?;
+    // (at most `count`, so it cannot overflow)
+    let stride = w * 3;
+    // the whole strip, or the file is damaged: the message says how much of it is there
+    let present = lcc_tiff::image::chunk_bytes(bytes, &strip);
+    let src = present.filter(|src| u64::try_from(src.len()).ok() == Some(strip.len)).ok_or_else(|| {
+        RawError::Corrupt(format!("NEF: {} of the {} bytes of the small raw image strip are in the file", present.map_or(0, <[u8]>::len), strip.len))
+    })?;
     let data = match mode {
         Mode::Full => {
             let mut data = vec![0u16; count];
@@ -792,7 +901,7 @@ fn small_raw(bytes: &[u8], tiff: &Tiff, info: &ImageInfo, strip: lcc_tiff::image
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
 
@@ -835,11 +944,13 @@ mod tests {
         assert_eq!(packed_layout(0, 4, 12, 0), None);
         let bytes = nef(t::compression::NIKON, 14, vec![vec![0; 50]], 12, 4, 4);
         assert!(matches!(crate::decode(&bytes), Err(RawError::Unsupported(_))));
-        // a truncated strip decodes what is there, without panicking
-        let bytes = nef(t::compression::NIKON, 14, vec![vec![0; 128]], 12, 4, 4);
-        let mut short = bytes.clone();
-        short.truncate(short.len() - 40);
-        let _ = crate::decode(&short);
+        // a strip cut off by the end of the file decodes what is there (any cut but the whole strip), without panicking;
+        // a strip with nothing left of it is corrupt (the file's IFD must stay whole, so the strip goes last first)
+        let bytes = with_strip_last(nef(t::compression::NIKON, 14, vec![vec![0; 128]], 12, 4, 4));
+        for cut in [1usize, 11, 40, 100, 127] {
+            assert!(crate::decode(&bytes[..bytes.len() - cut]).is_ok(), "{cut} bytes short");
+        }
+        assert!(matches!(crate::decode(&bytes[..bytes.len() - 128]), Err(RawError::Corrupt(_))), "the whole strip gone");
     }
 
     fn nef(compression: u16, bits: u16, strips: Vec<Vec<u8>>, w: u32, h: u32, rps: u32) -> Vec<u8> {
@@ -895,7 +1006,11 @@ mod tests {
         rps: u32,
         note: Option<IfdBuilder>,
     ) -> Vec<u8> {
-        let raw = cfa_ifd(compression, bits, strips, w, h, rps);
+        nef_raw_in(order, model, cfa_ifd(compression, bits, strips, w, h, rps), note)
+    }
+
+    /// A NEF of camera `model` around the raw SubIFD `raw` (and the maker note `note`, when given).
+    fn nef_raw_in(order: ByteOrder, model: &str, raw: IfdBuilder, note: Option<IfdBuilder>) -> Vec<u8> {
         let mut ifd0 = IfdBuilder::new();
         ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
         ifd0.set(t::MODEL, Value::Ascii(model.into()));
@@ -912,6 +1027,14 @@ mod tests {
 
     /// The raw CFA SubIFD that [`nef_model_in`] writes.
     fn cfa_ifd(compression: u16, bits: u16, strips: Vec<Vec<u8>>, w: u32, h: u32, rps: u32) -> IfdBuilder {
+        let mut raw = raw_ifd_without_layout(compression, bits, strips, w, h, rps);
+        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![2, 1, 1, 0]));
+        raw
+    }
+
+    /// [`cfa_ifd`] without its colour-filter tags.
+    fn raw_ifd_without_layout(compression: u16, bits: u16, strips: Vec<Vec<u8>>, w: u32, h: u32, rps: u32) -> IfdBuilder {
         let mut raw = IfdBuilder::new();
         raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
         raw.set(t::IMAGE_WIDTH, Value::Long(vec![w]));
@@ -919,8 +1042,6 @@ mod tests {
         raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![bits]));
         raw.set(t::COMPRESSION, Value::Short(vec![compression]));
         raw.set(t::PHOTOMETRIC, Value::Short(vec![photometric::CFA]));
-        raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
-        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![2, 1, 1, 0]));
         raw.set_image(ImageData::Strips { rows_per_strip: rps, strips });
         raw
     }
@@ -964,6 +1085,27 @@ mod tests {
         assert_eq!(aspect((64, 32), (600, 600), Some((32, 32))), 1.0);
         let full = decode(&d1x((96, 32), (600, 600), Some((48, 32))), Mode::Full).unwrap();
         assert_eq!(full.info().developed_size(), (96, 64));
+    }
+
+    /// The NEF reader's tall-pixel edges (the shared [`crate::tall_pixel_ratio`] rule, then rounded): resolution tags
+    /// of 3:2 and 4:1 count, a hair beyond either does not; preview shapes round within 0.1 of a whole number only.
+    #[test]
+    fn nef_tall_pixel_edges_come_from_the_shared_rule() {
+        let aspect = |res, preview| decode(&d1x((96, 32), res, preview), Mode::Header).unwrap().pixel_aspect;
+        assert_eq!(aspect((449, 300), None), 1.0, "1.497 is below 1.5");
+        assert_eq!(aspect((450, 300), None), 2.0, "1.5 counts, and rounds to the whole number 2");
+        assert_eq!(aspect((451, 300), None), 2.0);
+        assert_eq!(aspect((1199, 300), None), 4.0, "3.997 rounds to 4");
+        assert_eq!(aspect((1200, 300), None), 4.0, "4 counts");
+        assert_eq!(aspect((1201, 300), None), 1.0, "4.003 is above 4");
+        assert_eq!(aspect((300, 600), None), 1.0, "a wide pixel is left alone");
+        // the preview route: the frame is 96 x 32, so the ratio is 3 * preview height / preview width
+        assert_eq!(aspect((600, 600), Some((1000, 683))), 2.0, "2.049: within 0.1 of 2");
+        assert_eq!(aspect((600, 600), Some((1000, 717))), 1.0, "2.151: not within 0.1 of a whole number");
+        assert_eq!(aspect((600, 600), Some((1000, 650))), 2.0, "1.95: within 0.1 of 2");
+        assert_eq!(aspect((600, 600), Some((1000, 617))), 1.0, "1.851: not within 0.1");
+        assert_eq!(aspect((600, 600), Some((1000, 1000))), 3.0, "a 3:1 frame over a square preview is 3");
+        assert_eq!(aspect((600, 600), Some((1000, 500))), 1.0, "1.5 is a tall pixel and 1.5 is not within 0.1 of 2");
     }
 
     /// A Nikon PreviewIFD offset that overflows the note's base counts as no preview.
@@ -1100,11 +1242,7 @@ mod tests {
     fn measured_d4_image_area_and_white_level() {
         let (w, h) = (4992usize, 3292usize);
         let decode_as = |model: &str, bits: u16| {
-            let mut nef = nef(1, bits, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32);
-            let at = nef.windows(10).position(|b| b == b"NIKON TEST").unwrap();
-            let name = format!("{model:<10}");
-            nef[at..at + 10].copy_from_slice(name.as_bytes());
-            crate::decode(&nef).unwrap()
+            crate::decode(&nef_model_in(ByteOrder::Big, model, 1, bits, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32, None)).unwrap()
         };
         let d4 = decode_as("NIKON D4", 14);
         assert_eq!(d4.crop, Rect::new(8, 6, 4928, 3280));
@@ -1159,12 +1297,7 @@ mod tests {
     #[test]
     fn measured_d7100_image_area() {
         let decode_as = |model: &str, (w, h): (usize, usize)| {
-            let mut nef = nef(1, 14, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32);
-            // the fixture's model is "NIKON TEST" plus its NUL: 11 bytes to overwrite
-            let at = nef.windows(11).position(|b| b == b"NIKON TEST\0").unwrap();
-            let name = format!("{model:\0<11}");
-            nef[at..at + 11].copy_from_slice(name.as_bytes());
-            crate::decode(&nef).unwrap()
+            crate::decode(&nef_model_in(ByteOrder::Big, model, 1, 14, vec![vec![0x10; w * h * 2]], w as u32, h as u32, h as u32, None)).unwrap()
         };
         for (size, crop) in [((6036, 4020), Rect::new(18, 10, 6000, 4000)), ((4812, 3212), Rect::new(6, 6, 4800, 3200))] {
             let d7100 = decode_as("NIKON D7100", size);
@@ -1184,14 +1317,53 @@ mod tests {
         for row in px.chunks_mut(w) {
             row[4310..].fill(254);
         }
-        let mut nef = nef(1, 12, vec![px.iter().flat_map(|v| v.to_le_bytes()).collect()], w as u32, h as u32, h as u32);
-        let at = nef.windows(10).position(|b| b == b"NIKON TEST").unwrap();
-        nef[at..at + 10].copy_from_slice(b"NIKON D90 ");
-        let d90 = crate::decode(&nef).unwrap();
+        let strip = px.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let d90 = crate::decode(&nef_model_in(ByteOrder::Little, "NIKON D90", 1, 12, vec![strip], w as u32, h as u32, h as u32, None)).unwrap();
         assert_eq!(d90.crop, Rect::new(10, 10, 4288, 2848));
         assert!(d90.crop.x + d90.crop.width <= 4310, "the filler columns are outside the image");
         assert_eq!(d90.white, vec![3830.0]);
         assert_eq!((d90.metadata.width, d90.metadata.height), (Some(4288), Some(2848)));
+    }
+
+    /// Issue #1627: the D600's and D610's data runs 14 columns of filler and noise past the image before the dark
+    /// ones; they develop as a bright band on the right unless the measured area leaves them out, and the noise must
+    /// not read as the white level (a flat run below the picture's own top is a plateau to the whole-data estimate,
+    /// which then clips the picture above it). The D5000 has the D90's filler and its green clip.
+    #[test]
+    fn measured_d600_d610_and_d5000_drop_the_columns_past_the_image() {
+        let file = |model: &str, (w, h): (usize, usize), bits: u16, row: &dyn Fn(usize, &mut [u16])| {
+            let mut px = vec![0u16; w * h];
+            px.chunks_mut(w).enumerate().for_each(|(y, r)| row(y, r));
+            let strip: Vec<u8> = px.iter().flat_map(|v| v.to_be_bytes()).collect();
+            crate::decode(&nef_model_in(ByteOrder::Big, model, 1, bits, vec![strip], w as u32, h as u32, h as u32, None)).unwrap()
+        };
+        for (model, bits, fill, top) in [("NIKON D610", 12u16, 150u16, 4095u16), ("NIKON D600", 14, 601, 16383)] {
+            // the noise columns' plateau, 20% below the range; the picture runs up to just under it, with no spike
+            let plateau = top / 5 * 4;
+            let d = file(model, (6080, 4028), bits, &|y, row| {
+                let (lo, hi) = (u32::from(fill) * 2, u32::from(plateau) - 100);
+                for (x, v) in row[..6034].iter_mut().enumerate() {
+                    *v = (lo + ((x + y * 7) % 1000) as u32 * (hi - lo) / 1000) as u16;
+                }
+                row[6034..6042].fill(fill);
+                row[6042..6048].fill(plateau);
+            });
+            assert_eq!(d.crop, Rect::new(8, 6, 6016, 4016), "{model} {bits}");
+            assert_eq!((d.metadata.width, d.metadata.height), (Some(6016), Some(4016)));
+            assert_eq!(d.white, vec![f32::from(top)], "{model} {bits}: the white is measured inside the image, which isn't clipped");
+            let developed = d.develop(crate::Method::Bilinear).unwrap();
+            assert_eq!((developed.width, developed.height), (6016, 4016));
+        }
+        let d5000 = file("NIKON D5000", (4352, 2868), 12, &|_, row| {
+            row.fill(40);
+            row[4310..].fill(255);
+        });
+        assert_eq!(d5000.crop, Rect::new(11, 10, 4288, 2848));
+        assert_eq!(d5000.white, vec![3830.0]);
+        // the D5100 of the same data size has neither the area nor the level
+        let d5100 = file("NIKON D5100", (4352, 2868), 12, &|_, row| row.fill(40));
+        assert_eq!(d5100.crop, Rect::new(0, 0, 4352, 2868));
+        assert_ne!(d5100.white, vec![3830.0]);
     }
 
     /// The D800E writes the D800's sensor readout at both sample depths, so its 12-bit files must hit the
@@ -1202,9 +1374,13 @@ mod tests {
     fn measured_d800e_covers_both_bit_depths() {
         for bits in [12u32, 14] {
             let body = measured_body("NIKON D800E", 7424, 4924, bits).expect("the 12-bit readout is the D800's");
-            assert_eq!(body.crop, (8, 6, 7360, 4912));
+            let d800 = measured_body("NIKON D800", 7424, 4924, bits).expect("the D800 is measured at both depths");
+            assert_eq!(body.crop, d800.crop, "the D800E reads out the D800's area at {bits} bits");
             assert!(body.crop.0 + body.crop.2 <= 7368, "the masked columns are outside the image");
         }
+        // the lookup is keyed on size and depth: a D800E frame of another size or depth has no measured area
+        assert!(measured_body("NIKON D800E", 7424, 4924, 16).is_none());
+        assert!(measured_body("NIKON D800E", 7424, 4925, 14).is_none());
     }
 
     /// Issue #708: the active width is judged from the first [`MASK_ROWS`] rows in both modes, so the header probe
@@ -1244,9 +1420,425 @@ mod tests {
             mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
             mn
         };
+        // the fixture's mosaic is BGGR: the tag's colours R, G1, G2, B land on its sites as 100, 101, 102, 103 at 12 bit
         let black = |bits| crate::decode(&nef_with_note(1, bits, vec![words.clone()], w as u32, h as u32, h as u32, Some(note()))).unwrap().black;
-        assert_eq!(black(12).values, vec![100.0, 101.0, 102.0, 103.0]);
-        assert_eq!(black(14).values, vec![400.0, 404.0, 408.0, 412.0]);
+        assert_eq!(black(12).values, vec![103.0, 102.0, 101.0, 100.0]);
+        assert_eq!(black(14).values, vec![412.0, 408.0, 404.0, 400.0]);
+    }
+
+    /// A 16 x 4 14-bit RGGB camera NEF's raw SubIFD, for the NEFX parity test.
+    pub(crate) fn cfa_ifd_for_parity(w: usize, h: usize) -> IfdBuilder {
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (100 + i as u16).to_be_bytes()).collect();
+        let mut raw = cfa_ifd(1, 14, vec![words], w as u32, h as u32, h as u32);
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+        raw
+    }
+
+    /// A camera NEF around `raw` with a maker note holding `0x000c` as `wb` and `0x003d` as `black`.
+    pub(crate) fn nef_for_parity(raw: IfdBuilder, wb: Value, black: Value) -> Vec<u8> {
+        let mut mn = IfdBuilder::new();
+        mn.set(WB_RB_LEVELS, wb);
+        mn.set(BLACK_LEVEL, black);
+        nef_raw_in(ByteOrder::Little, "NIKON TEST", raw, Some(mn))
+    }
+
+    /// The maker note of a NEF written around `note`, parsed as the decoder does.
+    fn parsed_note(note: IfdBuilder) -> makernote::MakerNote {
+        let bytes = nef_with_note(1, 14, vec![vec![0; 128]], 8, 8, 8, Some(note));
+        let tiff = Tiff::parse(&bytes).unwrap();
+        let e = tiff.exif().unwrap().get(t::MAKER_NOTE).unwrap();
+        makernote::parse_makernote(&bytes, e.offset, e.count() as u64, tiff.order, "NIKON CORPORATION").unwrap()
+    }
+
+    fn note_with(tag: u16, value: Value) -> makernote::MakerNote {
+        let mut mn = IfdBuilder::new();
+        mn.set(tag, value);
+        parsed_note(mn)
+    }
+
+    /// The black-level window (`0 <= v < 16384`, finite) at each edge, in each of the four slots, and the counts
+    /// that are not a black level at all.
+    #[test]
+    fn maker_black_window_is_pinned_at_each_edge() {
+        let black = |v: Vec<f64>| maker_black(Some(&note_with(BLACK_LEVEL, Value::Double(v))));
+        let good = [100.0, 101.0, 102.0, 103.0];
+        assert_eq!(black(good.to_vec()), Some(good));
+        for slot in 0..4 {
+            for (v, accepted) in [
+                (0.0, true),
+                (-0.5, false),
+                (-1e30, false),
+                (16383.5, true),
+                (16384.0, false),
+                (16384.5, false),
+                (f64::NAN, false),
+                (f64::INFINITY, false),
+                (f64::NEG_INFINITY, false),
+            ] {
+                let mut levels = good;
+                levels[slot] = v;
+                assert_eq!(black(levels.to_vec()).is_some(), accepted, "slot {slot}, value {v}");
+            }
+        }
+        // anything but four values is no black level; so is no tag and no maker note
+        for n in [1, 2, 3, 5, 8] {
+            assert_eq!(black(vec![100.0; n]), None, "{n} values");
+        }
+        assert_eq!(maker_black(Some(&note_with(CROP_AREA, Value::Short(vec![1, 2, 3, 4])))), None);
+        assert_eq!(maker_black(None), None);
+    }
+
+    /// The white-balance gain window (`0.1 < v < 10`, strict) for red and for blue, the count, and that extra
+    /// values are ignored.
+    #[test]
+    fn maker_wb_window_is_pinned_at_each_edge() {
+        let wb = |v: Vec<f64>| maker_wb(Some(&note_with(WB_RB_LEVELS, Value::Double(v))));
+        assert_eq!(wb(vec![1.5, 1.25]), Some([1.5, 1.0, 1.25]));
+        assert_eq!(wb(vec![1.5, 1.25, 7.0, -3.0]), Some([1.5, 1.0, 1.25]), "values after the pair are not read");
+        for slot in 0..2 {
+            for (v, accepted) in [
+                (0.0, false),
+                (-1.5, false),
+                (0.1, false),
+                (0.100_000_1, true),
+                (9.999_999, true),
+                (10.0, false),
+                (10.000_001, false),
+                (f64::NAN, false),
+                (f64::INFINITY, false),
+            ] {
+                let mut pair = [1.5, 1.25];
+                pair[slot] = v;
+                assert_eq!(wb(pair.to_vec()).is_some(), accepted, "slot {slot}, value {v}");
+            }
+        }
+        assert_eq!(wb(vec![1.5]), None);
+        assert_eq!(maker_wb(None), None);
+    }
+
+    /// A black level with 1 to 3 or 5 values, or a white balance with one value or out of its window, is not read
+    /// and the next source takes over (silently, by design: pinned here).
+    #[test]
+    fn unreadable_maker_levels_fall_through_to_the_next_source() {
+        let (w, h) = (16usize, 6usize);
+        let px: Vec<u16> = (0..w * h).map(|i| (200 + i * 131 % 3800) as u16).collect();
+        let strip = words32(&px, w, ByteOrder::Little);
+        let decode = |mn| crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![strip.clone()], w as u32, h as u32, h as u32, Some(mn))).unwrap();
+        for n in [1usize, 2, 3, 5] {
+            let mut mn = nrw_note(200);
+            mn.set(BLACK_LEVEL, Value::Short(vec![400; n]));
+            assert_eq!(decode(mn).black.values, vec![200.0], "{n} black values: the NRW block's level");
+        }
+        let mut mn = nrw_note(200);
+        mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 16384]));
+        assert_eq!(decode(mn).black.values, vec![200.0], "one value at the limit");
+        // ColorBalance `0103` (levels R, G, B, G from byte 20): 555 / 256 and 388 / 256
+        let color_balance = |levels: [u16; 4]| {
+            let mut b = b"0103".to_vec();
+            b.resize(20, 0);
+            b.extend(levels.iter().flat_map(|v| v.to_le_bytes()));
+            b.resize(140, 0);
+            b
+        };
+        let with = |rb: Option<Value>, levels: [u16; 4]| {
+            let mut mn = IfdBuilder::new();
+            mn.set(COLOR_BALANCE, Value::Undefined(color_balance(levels)));
+            if let Some(rb) = rb {
+                mn.set(WB_RB_LEVELS, rb);
+            }
+            decode(mn).wb_multipliers
+        };
+        let from_block = Some([555.0 / 256.0, 1.0, 388.0 / 256.0]);
+        let good = [555, 256, 388, 256];
+        assert_eq!(with(None, good), from_block);
+        assert_eq!(with(Some(Value::Rational(vec![(3, 2)])), good), from_block, "one value");
+        assert_eq!(with(Some(Value::Rational(vec![(3, 2), (10, 1)])), good), from_block, "blue at the limit");
+        assert_eq!(with(Some(Value::Rational(vec![(1, 10), (5, 4)])), good), from_block, "red at the limit");
+        assert_eq!(with(Some(Value::Rational(vec![(3, 2), (5, 4)])), good), Some([1.5, 1.0, 1.25]));
+        // the ColorBalance ratios have the same window: 25 / 250 = 0.1 and 2500 / 250 = 10 are out, a step inside is in
+        assert_eq!(with(None, [25, 250, 388, 250]), None);
+        assert_eq!(with(None, [26, 250, 388, 250]), Some([26.0 / 250.0, 1.0, 388.0 / 250.0]));
+        assert_eq!(with(None, [555, 250, 2500, 250]), None);
+        assert_eq!(with(None, [555, 250, 2499, 250]), Some([555.0 / 250.0, 1.0, 2499.0 / 250.0]));
+    }
+
+    /// An E5700-style CYGM file whose maker note carries `0x003d`: its three-colour output has no use for the four
+    /// mosaic sites' levels, so the black stays one value, which fits `RawImage::check` (it used to be four values
+    /// for three-sample pixels, read back as the first value at some sites and its neighbours' at others).
+    #[test]
+    fn a_cygm_files_black_level_fits_its_three_sample_pixels() {
+        let (w, h) = (16usize, 8usize);
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (500 + (i % 7) as u16 * 30 + (i / w) as u16 * 20).to_be_bytes()).collect();
+        let mut raw = cfa_ifd(1, 12, vec![words], w as u32, h as u32, h as u32);
+        raw.set(t::CFA_PATTERN_EP, Value::Byte(coolpix::CYGM_PATTERN.to_vec()));
+        let mut mn = IfdBuilder::new();
+        mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
+        let img = crate::decode(&nef_raw_in(ByteOrder::Big, "E5700", raw, Some(mn))).unwrap();
+        assert_eq!((img.cpp, img.cfa.is_none()), (3, true));
+        assert!(img.black.fits(img.cpp), "{:?}", img.black);
+        assert_eq!(img.black.values.len(), 1);
+        img.validate().unwrap();
+        // and the DNG written from it reads back with the same black at every site
+        let back = crate::decode(&crate::write_dng(&img, &Default::default()).unwrap()).unwrap();
+        for s in 0..3 {
+            assert_eq!(back.black.at(3, 5, s, 3), img.black.at(3, 5, s, 3));
+        }
+    }
+
+    /// The header probe of an uncompressed NEF unpacks the first `MASK_ROWS` rows only, but the file's whole-image limits
+    /// (sample count, a strip for every row) are checked either way: what the full decode refuses, the probe refuses
+    /// with the same kind of error, instead of importing an editable raw that fails at the first render.
+    #[test]
+    fn the_probe_of_an_uncompressed_nef_applies_the_whole_images_limits() {
+        let (w, rps) = (16usize, 128usize);
+        let strip = |rows: usize| -> Vec<u8> { (0..w * rows).flat_map(|i| (100 + i as u16).to_be_bytes()).collect() };
+        let file = |h: u32, strips: usize| nef(1, 14, (0..strips).map(|_| strip(rps)).collect(), w as u32, h, rps as u32);
+        // a healthy file: both modes agree
+        let good = file(256, 2);
+        assert_eq!(decode(&good, Mode::Header).unwrap().info(), decode(&good, Mode::Full).unwrap().info());
+        // a strip table that stops below the probe's rows: 3 strips of the 4 rows 256 .. 512 need
+        let short = file(512, 3);
+        assert!(matches!(decode(&short, Mode::Full), Err(RawError::Corrupt(_))));
+        assert!(matches!(decode(&short, Mode::Header), Err(RawError::Corrupt(_))), "{:?}", decode(&short, Mode::Header).map(|r| r.info()));
+        // a header claiming far more samples than the decoder takes
+        let huge = file(1 << 28, 1);
+        assert!(matches!(decode(&huge, Mode::Full), Err(RawError::Limit(_))));
+        assert!(matches!(decode(&huge, Mode::Header), Err(RawError::Limit(_))));
+        // the same header with a height inside the limits and every strip present is fine in both modes
+        let exact = file(3 * rps as u32, 3);
+        assert!(decode(&exact, Mode::Header).is_ok() && decode(&exact, Mode::Full).is_ok());
+    }
+
+    /// The file with its (first) strip copied to the end and the strip offset pointed at the copy, so cutting the
+    /// file short cuts the strip and not the IFD behind it. Big-endian fixtures only.
+    fn with_strip_last(mut bytes: Vec<u8>) -> Vec<u8> {
+        let tiff = Tiff::parse(&bytes).unwrap();
+        let c = raw_ifd(&tiff).unwrap().image().unwrap().chunks(bytes.len() as u64)[0];
+        // (the inline value of the one-strip offset entry)
+        let at = raw_ifd(&tiff).unwrap().get(t::STRIP_OFFSETS).unwrap().offset as usize;
+        let copy = bytes[c.offset as usize..(c.offset + c.len) as usize].to_vec();
+        let new = bytes.len();
+        bytes[at..at + 4].copy_from_slice(&(new as u32).to_be_bytes());
+        bytes.extend(copy);
+        let tiff = Tiff::parse(&bytes).unwrap();
+        assert_eq!(raw_ifd(&tiff).unwrap().image().unwrap().chunks(bytes.len() as u64)[0].offset, new as u64, "the offset was patched");
+        bytes
+    }
+
+    /// What a strip that runs past the end of the file means, per layout (one rule each, said in the code): the High
+    /// Efficiency codestream only decodes whole, so a cut-off strip is corrupt in the probe and the decode alike; a
+    /// table-less packed strip decodes what is there and leaves the missing samples black.
+    #[test]
+    fn a_strip_cut_off_by_the_end_of_the_file_is_corrupt_for_he_and_salvaged_when_packed() {
+        // High Efficiency: whole or nothing, in both modes
+        let he = with_strip_last(nef_in(ByteOrder::Big, 34713, 14, vec![nefhe::tests::fixture(70, 12)], 70, 12, 12, None));
+        assert!(decode(&he, Mode::Header).is_ok() && decode(&he, Mode::Full).is_ok());
+        let cut = &he[..he.len() - 3];
+        assert!(matches!(decode(cut, Mode::Header), Err(RawError::Corrupt(_))), "probe: {:?}", decode(cut, Mode::Header).map(|r| r.width));
+        assert!(matches!(decode(cut, Mode::Full), Err(RawError::Corrupt(_))), "decode");
+        // packed: 14-bit rows of 12 samples padded to 32 bytes (21 of them data), 4 rows
+        let (w, h, stride) = (12usize, 4usize, 32usize);
+        let samples: Vec<u16> = (0..w * h).map(|i| (i as u16 * 37 + 5) & 0x3fff).collect();
+        let packed = with_strip_last(nef(t::compression::NIKON, 14, vec![pack_lsb(&samples, 14, stride, w)], w as u32, h as u32, h as u32));
+        let decoded = |bytes: &[u8]| match crate::decode(bytes).unwrap().data {
+            RawData::U16(d) => d,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(decoded(&packed), samples);
+        // 16 of the last row's 21 data bytes are left (the 11 bytes of its padding are cut too): its first 9 samples
+        // are intact, the 10th is a fragment, and the rest are black
+        let short = decoded(&packed[..packed.len() - 11 - 5]);
+        assert_eq!(short.len(), w * h);
+        assert_eq!(short[..w * 3 + 9], samples[..w * 3 + 9]);
+        assert!(short[w * 3 + 10..].iter().all(|v| *v == 0));
+        // a strip that starts at the end of the file has nothing to salvage
+        assert!(matches!(crate::decode(&packed[..packed.len() - stride * h]), Err(RawError::Corrupt(_))));
+    }
+
+    /// An uncompressed raw IFD with more than one sample per pixel is no mosaic: refused by the header probe as by the
+    /// full decode (the probe used to pass it, and the decode failed on the data length).
+    #[test]
+    fn an_uncompressed_raw_with_several_samples_per_pixel_is_refused_in_both_modes() {
+        let (w, h) = (16usize, 4usize);
+        let file = |spp: u16| {
+            let mut raw = cfa_ifd(1, 14, vec![vec![0x10; w * h * 2 * spp as usize]], w as u32, h as u32, h as u32);
+            raw.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![spp]));
+            raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![14; spp as usize]));
+            nef_raw_in(ByteOrder::Big, "NIKON TEST", raw, None)
+        };
+        for spp in [2u16, 3, 4] {
+            for mode in [Mode::Header, Mode::Full] {
+                assert!(matches!(decode(&file(spp), mode), Err(RawError::Unsupported(_))), "{spp} samples, {mode:?}");
+            }
+        }
+        assert!(decode(&file(1), Mode::Header).is_ok() && decode(&file(1), Mode::Full).is_ok());
+    }
+
+    /// The masked-column test at its edges: the threshold is the smaller of 1% of the nominal white and a tenth of
+    /// the interior's mean, a column is trimmed below it and not at it, and at most 64 columns go. The interior mean
+    /// is a mean (it used to be a sum over 32 columns divided by 32 whatever their number: 3% high at 4930 wide).
+    #[test]
+    fn masked_column_threshold_and_cap_are_pinned_at_their_edges() {
+        let rows = 4usize;
+        let frame = |w: usize, interior: u16, tail: u16, tail_cols: usize| -> Vec<u16> {
+            (0..w * rows).map(|i| if i % w >= w - tail_cols { tail } else { interior }).collect()
+        };
+        // 14-bit: 1% of 16383 is 163.83, so a tenth of an interior of 600 (60) is the threshold
+        // (4930: the interior's step lands on 33 columns, not 32)
+        for w in [256usize, 4930] {
+            assert_eq!(trailing_masked_columns(&frame(w, 600, 59, 8), w, 14), w - 8, "w {w}: 59 < 60 is masked");
+            assert_eq!(trailing_masked_columns(&frame(w, 600, 60, 8), w, 14), w, "w {w}: 60 is not below 60");
+            assert_eq!(trailing_masked_columns(&frame(w, 600, 61, 8), w, 14), w, "w {w}: 61 is image");
+        }
+        // an interior of 10000 would put a tenth at 1000; the 1% of a 12-bit white (40.95) is lower and is the threshold
+        assert_eq!(trailing_masked_columns(&frame(256, 3000, 40, 8), 256, 12), 248);
+        assert_eq!(trailing_masked_columns(&frame(256, 3000, 41, 8), 256, 12), 256);
+        // at most 64 columns, from the right: 64 dark ones go, 65 leave one behind (and the width stays even)
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 64), 256, 14), 192);
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 65), 256, 14), 192);
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 63), 256, 14), 192, "63 dark columns: 193 rounded down to even");
+        assert_eq!(trailing_masked_columns(&frame(256, 600, 0, 62), 256, 14), 194);
+        // below 128 wide nothing is trimmed, at 128 it is
+        assert_eq!(trailing_masked_columns(&frame(127, 600, 0, 8), 127, 14), 127);
+        assert_eq!(trailing_masked_columns(&frame(128, 600, 0, 8), 128, 14), 120);
+    }
+
+    /// How many of the top rows the masked-column test averages, pinned by the share of masked rows that tips a
+    /// column under a tenth of an interior of 600: the tail is dark on the first `n` rows and 600 below them, so its
+    /// mean over R rows is 600 * (R - n) / R, under 60 only when `n` is over 0.9 R. 116 of 128 rows tip it, and
+    /// would not tip 129 rows; 115 do not tip 128 and would tip 127.
+    #[test]
+    fn masked_columns_average_exactly_the_first_128_rows() {
+        let (w, rows) = (256usize, 200usize);
+        let tail_dark_for = |n: usize| -> Vec<u16> { (0..w * rows).map(|i| if i % w >= w - 8 && i / w < n { 0 } else { 600 }).collect() };
+        assert_eq!(trailing_masked_columns(&tail_dark_for(116), w, 14), w - 8, "116 of the first 128 rows dark");
+        assert_eq!(trailing_masked_columns(&tail_dark_for(115), w, 14), w, "115 of the first 128 rows dark");
+        // the rows below the 128th are not looked at at all: all dark down there changes nothing
+        let late_dark: Vec<u16> = (0..w * rows).map(|i| if i % w >= w - 8 && i / w >= 128 { 0 } else { 600 }).collect();
+        assert_eq!(trailing_masked_columns(&late_dark, w, 14), w);
+    }
+
+    /// The nominal white the 1% threshold takes is the depth's, but never beyond 16 bits (a depth over 16 is refused
+    /// elsewhere; here it must not shift out of range or raise the threshold with it).
+    #[test]
+    fn masked_column_white_is_capped_at_16_bits() {
+        let frame = |tail: u16| -> Vec<u16> { (0..256 * 4).map(|i| if i % 256 >= 248 { tail } else { 60000 }).collect() };
+        // 1% of 65535 is 655.35, a tenth of the interior 6000: 700 is image, 600 is masked
+        assert_eq!(trailing_masked_columns(&frame(700), 256, 16), 256);
+        assert_eq!(trailing_masked_columns(&frame(600), 256, 16), 248);
+        assert_eq!(trailing_masked_columns(&frame(700), 256, 20), 256, "a depth over 16 takes the 16-bit white");
+    }
+
+    /// A measured body's crop is used when it fits the trimmed active width, at equality included: the D7000's area
+    /// ends at column 4936, so 56 masked columns (active width 4936) keep it and 58 (4934) lose it.
+    #[test]
+    fn a_measured_crop_that_just_fits_the_trimmed_width_is_used() {
+        let (w, h) = (4992usize, 3280usize);
+        let decode_with_masked = |masked: usize| {
+            let px: Vec<u8> = (0..w * h).flat_map(|i| (if i % w >= w - masked { 0u16 } else { 600 }).to_be_bytes()).collect();
+            crate::decode(&nef_model_in(ByteOrder::Big, "NIKON D7000", 1, 14, vec![px], w as u32, h as u32, h as u32, None)).unwrap()
+        };
+        let fits = decode_with_masked(56);
+        assert_eq!((fits.active_area.width, fits.crop), (4936, Rect::new(8, 8, 4928, 3264)));
+        let loses = decode_with_masked(58);
+        assert_eq!((loses.active_area.width, loses.crop), (4934, Rect::new(0, 0, 4934, h)));
+    }
+
+    /// The packed-12-bit rule for an uncompressed strip: a row of 12 to under 13 bits a sample is a byte stream, 13 and
+    /// over is no layout we know (`Unsupported`), and a row of two bytes a sample is 16-bit words.
+    #[test]
+    fn uncompressed_12_bit_packing_is_chosen_by_row_size() {
+        let (w, h) = (16usize, 4usize);
+        let file = |bytes_per_row: usize| nef(1, 12, vec![vec![0; bytes_per_row * h]], w as u32, h as u32, h as u32);
+        for (bytes_per_row, ok) in [(23, false), (24, true), (25, true), (26, false), (31, false), (32, true)] {
+            assert_eq!(crate::decode(&file(bytes_per_row)).is_ok(), ok, "{bytes_per_row} bytes for a 16-sample row (13 bits is 26)");
+        }
+        assert!(matches!(crate::decode(&file(26)), Err(RawError::Unsupported(_))));
+    }
+
+    /// The NRW block's black level is taken below a quarter of the sample range and not at it (1024 of 12 bits).
+    #[test]
+    fn nrw_black_window_is_a_quarter_of_the_range() {
+        let (w, h) = (16usize, 6usize);
+        let px: Vec<u16> = (0..w * h).map(|i| (200 + i * 131 % 3800) as u16).collect();
+        let strip = words32(&px, w, ByteOrder::Little);
+        let black = |v: u32| {
+            crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![strip.clone()], w as u32, h as u32, h as u32, Some(nrw_note(v))))
+                .unwrap()
+                .black
+                .values
+        };
+        assert_eq!(black(1023), vec![1023.0]);
+        assert_eq!(black(1024), vec![0.0]);
+        assert_eq!(black(1025), vec![0.0]);
+        assert_eq!(black(0), vec![0.0]);
+        assert_eq!(black(1), vec![1.0]);
+    }
+
+    /// The four levels are colours (R, G1, G2, B); on any mosaic they land on that colour's sites, G1 being the green
+    /// that shares a row with the red. A layout that isn't a Bayer cell gets their mean everywhere.
+    #[test]
+    fn maker_black_is_laid_out_by_colour_on_every_mosaic() {
+        let (w, h) = (16usize, 4usize);
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (100 + i as u16).to_be_bytes()).collect();
+        let black = |pattern: [u8; 4], bits: u16| {
+            let mut raw = cfa_ifd(1, bits, vec![words.clone()], w as u32, h as u32, h as u32);
+            raw.set(t::CFA_PATTERN_EP, Value::Byte(pattern.to_vec()));
+            let mut mn = IfdBuilder::new();
+            // R, G1, G2, B
+            mn.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
+            let img = crate::decode(&nef_raw_in(ByteOrder::Big, "NIKON TEST", raw, Some(mn))).unwrap();
+            assert_eq!((img.black.repeat_rows, img.black.repeat_cols), (2, 2));
+            img.black.values
+        };
+        // sites in raster order
+        assert_eq!(black([0, 1, 1, 2], 14), vec![400.0, 404.0, 408.0, 412.0], "RGGB");
+        assert_eq!(black([2, 1, 1, 0], 14), vec![412.0, 408.0, 404.0, 400.0], "BGGR");
+        assert_eq!(black([1, 0, 2, 1], 14), vec![404.0, 400.0, 412.0, 408.0], "GRBG");
+        assert_eq!(black([1, 2, 0, 1], 14), vec![408.0, 412.0, 400.0, 404.0], "GBRG");
+        // 12-bit files carry the same tag in 14-bit units
+        assert_eq!(black([0, 1, 1, 2], 12), vec![100.0, 101.0, 102.0, 103.0]);
+        // not one red, one blue and a green on each row: the mean, 406
+        assert_eq!(black([0, 0, 1, 2], 14), vec![406.0; 4]);
+        assert_eq!(black([0, 2, 1, 1], 14), vec![406.0; 4], "red and blue in one row");
+        assert_eq!(black([1, 1, 0, 2], 14), vec![406.0; 4], "both greens in one row");
+    }
+
+    /// A missing or malformed colour-filter layout reads as RGGB (the layout of every measured body); a valid one,
+    /// whatever it is, is kept. Pinned, since nothing in the file says the layout was assumed.
+    #[test]
+    fn an_absent_or_malformed_colour_filter_layout_is_read_as_rggb() {
+        let (w, h) = (16usize, 4usize);
+        let words: Vec<u8> = (0..w * h).flat_map(|i| (100 + i as u16).to_be_bytes()).collect();
+        let layout = |dim: Option<Vec<u16>>, pattern: Option<Vec<u8>>| {
+            let mut raw = raw_ifd_without_layout(1, 14, vec![words.clone()], w as u32, h as u32, h as u32);
+            if let Some(d) = dim {
+                raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(d));
+            }
+            if let Some(p) = pattern {
+                raw.set(t::CFA_PATTERN_EP, Value::Byte(p));
+            }
+            let img = crate::decode(&nef_raw_in(ByteOrder::Big, "NIKON TEST", raw, None)).unwrap();
+            img.cfa.map(|c| c.name())
+        };
+        let name = |s: &str| Some(s.to_string());
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![0, 1, 1, 2])), name("RGGB"));
+        for (dim, pattern, expected) in
+            [(vec![2, 2], vec![2, 1, 1, 0], "BGGR"), (vec![2, 2], vec![1, 0, 2, 1], "GRBG"), (vec![2, 2], vec![1, 2, 0, 1], "GBRG")]
+        {
+            assert_eq!(layout(Some(dim), Some(pattern)), name(expected));
+        }
+        // each malformation, against a pattern that is not RGGB, so a silent substitute shows
+        let bggr = vec![2u8, 1, 1, 0];
+        assert_eq!(layout(None, None), name("RGGB"), "no tags");
+        assert_eq!(layout(Some(vec![2, 2]), None), name("RGGB"), "no pattern");
+        assert_eq!(layout(None, Some(bggr.clone())), name("RGGB"), "no repeat dimensions");
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![2, 1, 0])), name("RGGB"), "pattern of length 3");
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![2, 1, 1, 0, 1])), name("RGGB"), "pattern of length 5");
+        assert_eq!(layout(Some(vec![2, 2]), Some(vec![2, 1, 1, 3])), name("RGGB"), "colour index 3");
+        assert_eq!(layout(Some(vec![2, 4]), Some(bggr.clone())), name("RGGB"), "a 2 x 4 repeat");
+        assert_eq!(layout(Some(vec![4, 4]), Some(bggr.clone())), name("RGGB"), "a 4 x 4 repeat");
+        assert_eq!(layout(Some(vec![2]), Some(bggr)), name("RGGB"), "one repeat dimension");
     }
 
     #[test]
@@ -1301,6 +1893,17 @@ mod tests {
     }
 
     #[test]
+    fn nrw_padded_strip_keeps_32_bit_word_packing() {
+        // 16 x 6 12-bit samples are 24 bytes a row; a strip padded past the last row must not change the packing
+        let (w, h) = (16usize, 6usize);
+        let px: Vec<u16> = (0..w * h).map(|i| (200 + i * 131 % 3800) as u16).collect();
+        let mut packed = words32(&px, w, ByteOrder::Little);
+        packed.extend_from_slice(&[0u8; 6]);
+        let r = crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![packed], w as u32, h as u32, h as u32, Some(nrw_note(0)))).unwrap();
+        assert_eq!(r.data, RawData::U16(px));
+    }
+
+    #[test]
     fn nrw_block_selects_32_bit_word_packing_and_supplies_the_black_level() {
         let (w, h) = (16usize, 6usize);
         let px: Vec<u16> = (0..w * h).map(|i| (200 + i * 131 % 3800) as u16).collect();
@@ -1322,7 +1925,8 @@ mod tests {
         // the maker-note black level (14-bit units) wins when present
         let mut both = nrw_note(200);
         both.set(BLACK_LEVEL, Value::Short(vec![400, 404, 408, 412]));
-        assert_eq!(decode(Some(both)).black.values, vec![100.0, 101.0, 102.0, 103.0]);
+        // (this fixture's mosaic is BGGR, so the colour order R, G1, G2, B runs backwards over its sites)
+        assert_eq!(decode(Some(both)).black.values, vec![103.0, 102.0, 101.0, 100.0]);
     }
 
     /// Issue #1273: the D2H (ColorBalance `0102`, RGGB from byte 10) and the D70 / D70s (`0103`, RGBG from byte 20)
@@ -1394,7 +1998,20 @@ mod tests {
     }
 
     fn coolpix_file_with_preview(model: &str, pattern: [u8; 4], w: usize, h: usize, strip_px: &[u16], preview_px: &[u16]) -> Vec<u8> {
-        let mut bytes = coolpix_file(model, pattern, w, h, strip_px);
+        coolpix_file_with_preview_tweaked(model, pattern, w, h, strip_px, preview_px, &|_, _| {})
+    }
+
+    /// [`coolpix_file_with_preview`] with `tweak` applied to IFD0 and the raw SubIFD (in that order) before they are written.
+    fn coolpix_file_with_preview_tweaked(
+        model: &str,
+        pattern: [u8; 4],
+        w: usize,
+        h: usize,
+        strip_px: &[u16],
+        preview_px: &[u16],
+        tweak: &dyn Fn(&mut IfdBuilder, &mut IfdBuilder),
+    ) -> Vec<u8> {
+        let mut bytes = coolpix_file_tweaked(model, pattern, w, h, strip_px, &[0, 2, 0, 0], tweak);
         let mut rgb = Vec::new();
         for y in 0..h {
             for x in 0..w {
@@ -1430,6 +2047,19 @@ mod tests {
     }
 
     fn coolpix_file_version(model: &str, pattern: [u8; 4], w: usize, h: usize, strip_px: &[u16], version: &[u8]) -> Vec<u8> {
+        coolpix_file_tweaked(model, pattern, w, h, strip_px, version, &|_, _| {})
+    }
+
+    /// [`coolpix_file_version`] with `tweak` applied to IFD0 and the raw SubIFD (in that order) before they are written.
+    fn coolpix_file_tweaked(
+        model: &str,
+        pattern: [u8; 4],
+        w: usize,
+        h: usize,
+        strip_px: &[u16],
+        version: &[u8],
+        tweak: &dyn Fn(&mut IfdBuilder, &mut IfdBuilder),
+    ) -> Vec<u8> {
         let mut packed = Vec::new();
         for pair in strip_px.chunks(2) {
             let v = (pair[0] as u32) << 12 | pair.get(1).copied().unwrap_or(0) as u32;
@@ -1456,19 +2086,20 @@ mod tests {
         let mut exif = IfdBuilder::new();
         exif.set(t::MAKER_NOTE, Value::Undefined(maker));
         ifd0.set_child(t::EXIF_IFD, exif);
+        tweak(&mut ifd0, &mut raw);
         ifd0.add_sub_ifd(raw);
         TiffWriter::new(ByteOrder::Little, false).write(&[ifd0]).unwrap()
     }
 
     /// The strip of a sensor image `img` with its even lines in the first (`first_even`) or the second field.
-    fn two_fields(img: &[u16], w: usize, h: usize, first_even: bool) -> Vec<u16> {
+    pub(in crate::vendor) fn two_fields(img: &[u16], w: usize, h: usize, first_even: bool) -> Vec<u16> {
         let lines = |start: usize| (start..h).step_by(2).flat_map(|y| img[y * w..(y + 1) * w].to_vec()).collect::<Vec<u16>>();
         let (even, odd) = (lines(0), lines(1));
         if first_even { [even, odd].concat() } else { [odd, even].concat() }
     }
 
     /// A smooth scene with a little per-colour texture, sized like nothing in particular.
-    fn smooth_scene(w: usize, h: usize) -> Vec<u16> {
+    pub(in crate::vendor) fn smooth_scene(w: usize, h: usize) -> Vec<u16> {
         (0..w * h)
             .map(|i| {
                 let (x, y) = ((i % w) as f64 / w as f64, (i / w) as f64 / h as f64);
@@ -1496,6 +2127,21 @@ mod tests {
             assert_eq!(r.data, RawData::U16(img.clone()), "{model}");
             assert_eq!(r.cfa.as_ref().unwrap().name(), "BGGR", "{model}");
         }
+    }
+
+    /// The preview gate reads a file of up to 32 MiB (the bound on its work) and nothing larger: the same valid file
+    /// confirms at exactly 32 MiB and not at one byte more.
+    #[test]
+    fn the_preview_gate_reads_files_up_to_32_mib_and_no_larger() {
+        let (w, h) = (96usize, 80usize);
+        let img = smooth_scene(w, h);
+        let stored = two_fields(&img, w, h, true);
+        let mut bytes = coolpix_file_with_preview("E8400", [2, 1, 1, 0], w, h, &stored, &img);
+        assert!(coolpix::preview_confirms_fields(&bytes, &stored, w, h, true), "the file confirms before it is padded");
+        bytes.resize(32 * 1024 * 1024, 0);
+        assert!(coolpix::preview_confirms_fields(&bytes, &stored, w, h, true), "32 MiB exactly");
+        bytes.push(0);
+        assert!(!coolpix::preview_confirms_fields(&bytes, &stored, w, h, true), "32 MiB and a byte");
     }
 
     #[test]
@@ -1548,6 +2194,45 @@ mod tests {
         assert!(r.cfa.is_none());
         let (expected, _) = coolpix::cygm_to_rgb(&img, w, h, coolpix::CYGM_PATTERN).unwrap();
         assert!(r.data == RawData::U16(expected), "full decode retains the intended sensor geometry");
+    }
+
+    /// The CYGM conversion is taken for the colour-filter tag, not for a successful field de-interlace: with no
+    /// preview to confirm the fields, the stored rows go through it as they are.
+    #[test]
+    fn cygm_conversion_runs_when_the_fields_were_not_interleaved() {
+        let (w, h) = (128usize, 96usize);
+        let scene = smooth_scene(w, h);
+        let img: Vec<u16> =
+            (0..w * h).map(|i| scene[((i / w) & !1) * w + ((i % w) & !1)] / 2 * if (i / w) % 2 == 1 && i % 2 == 0 { 1 } else { 2 }).collect();
+        let stacked = two_fields(&img, w, h, false);
+        let r = crate::decode(&coolpix_file("E5700", [5, 3, 1, 4], w, h, &stacked)).unwrap();
+        assert_eq!((r.cpp, r.cfa.is_none()), (3, true));
+        let (as_stored, _) = coolpix::cygm_to_rgb(&stacked, w, h, coolpix::CYGM_PATTERN).unwrap();
+        assert!(r.data == RawData::U16(as_stored), "the stored rows, converted");
+    }
+
+    #[test]
+    fn nrw_block_supplies_the_as_shot_white_balance_when_the_maker_note_has_none() {
+        let note = |kelvin: u32, r: u32, g1: u32, g2: u32, b: u32| {
+            let mut block = b"NRW 0101".to_vec();
+            block.resize(0x34, 0);
+            for v in [kelvin, r, g1, g2, b] {
+                block.extend_from_slice(&v.to_le_bytes());
+            }
+            block.resize(0x80, 0);
+            let mut mn = IfdBuilder::new();
+            mn.set(NRW_DATA, Value::Undefined(block));
+            mn
+        };
+        let wb = |mn| crate::decode(&nef_in(ByteOrder::Little, 1, 12, vec![vec![0; 144]], 16, 6, 6, Some(mn))).unwrap().wb_multipliers;
+        assert_eq!(wb(note(5236, 430, 512, 510, 567)), Some([430.0 / 256.0, 1.0, 567.0 / 256.0]));
+        // an implausible entry is not a white balance
+        assert_eq!(wb(note(0, 430, 512, 510, 567)), None);
+        assert_eq!(wb(note(5236, 430, 300, 510, 567)), None);
+        // 0x000c wins when both are present
+        let mut both = note(5236, 430, 512, 510, 567);
+        both.set(WB_RB_LEVELS, Value::Rational(vec![(3, 2), (5, 4), (1, 1), (1, 1)]));
+        assert_eq!(wb(both), Some([1.5, 1.0, 1.25]));
     }
 
     #[test]
@@ -1684,6 +2369,36 @@ mod tests {
         assert!(crate::decode(&mismatch).unwrap().data == RawData::U16(stored));
     }
 
+    /// The field de-interlacing is for an upright frame (orientation 1 in IFD0 as well as in the raw SubIFD) of an
+    /// uncompressed strip; each of those guards, with the unguarded control in the same file.
+    #[test]
+    fn field_interlacing_needs_an_upright_uncompressed_frame() {
+        let (w, h) = (160usize, 256usize);
+        let image = smooth_scene(w, h);
+        let stored = two_fields(&image, w, h, true);
+        let data = |bytes: &[u8]| crate::decode(bytes).unwrap().data;
+        // control: nothing tweaked, the fields are interleaved
+        let plain = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|_, _| {});
+        assert!(data(&plain) == RawData::U16(image.clone()));
+        // IFD0 says the frame is rotated (the raw SubIFD says upright): rows stay as stored
+        for code in [2u16, 3, 6, 8] {
+            let rotated = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|ifd0, _| {
+                ifd0.set(t::ORIENTATION, Value::Short(vec![code]));
+            });
+            assert!(data(&rotated) == RawData::U16(stored.clone()), "IFD0 orientation {code}");
+        }
+        let upright = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|ifd0, _| {
+            ifd0.set(t::ORIENTATION, Value::Short(vec![1]));
+        });
+        assert!(data(&upright) == RawData::U16(image.clone()), "IFD0 orientation 1 is upright");
+        // the same samples as a table-less "compressed" LSB-packed strip of the same size: not the measured dialect
+        let lsb = coolpix_file_with_preview_tweaked("E8400", [2, 1, 1, 0], w, h, &stored, &image, &|_, raw| {
+            raw.set(t::COMPRESSION, Value::Short(vec![t::compression::NIKON]));
+            raw.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![pack_lsb(&stored, 12, w * 12 / 8, w)] });
+        });
+        assert!(data(&lsb) == RawData::U16(stored), "compression 34713 is left as stored");
+    }
+
     /// A small raw strip of `[Y0 Y1 Cb Cr]` groups, rows of `3 * w` bytes, LSB-first 12-bit.
     fn small_strip(groups: &[[u16; 4]], w: usize) -> Vec<u8> {
         let flat: Vec<u16> = groups.iter().flatten().copied().collect();
@@ -1693,6 +2408,25 @@ mod tests {
 
     fn small(strip: Vec<u8>, bits: u16, w: u32, h: u32) -> Result<RawImage> {
         crate::decode(&nef(34713, bits, vec![strip], w, h, h))
+    }
+
+    /// A small raw strip cut off by the end of the file is Corrupt in both modes, and the error says how much of it is
+    /// in the file (it used to say only "incomplete").
+    #[test]
+    fn a_cut_off_small_raw_strip_says_how_much_is_there() {
+        let (w, h) = (8usize, 3usize);
+        let groups: Vec<[u16; 4]> = (0..h * w / 2).map(|i| [100 + i as u16, 200 + i as u16, 2048, 2048]).collect();
+        let strip = small_strip(&groups, w);
+        let whole = strip.len();
+        let file = with_strip_last(nef(34713, 12, vec![strip], w as u32, h as u32, h as u32));
+        for mode in [Mode::Header, Mode::Full] {
+            assert!(decode(&file, mode).is_ok(), "{mode:?}");
+            for cut in [1usize, 10, whole] {
+                let Err(RawError::Corrupt(why)) = decode(&file[..file.len() - cut], mode) else { panic!("{mode:?}, {cut} short") };
+                // the claimed and the present counts, not a bare "incomplete"
+                assert!(why.contains(&whole.to_string()) && why.contains(&(whole - cut.min(whole)).to_string()), "{why}");
+            }
+        }
     }
 
     #[test]
@@ -1721,6 +2455,26 @@ mod tests {
                     assert!((got - want).abs() < 0.1, "({x},{y}) channel {i}: {got} vs {want}");
                 }
             }
+        }
+    }
+
+    /// The sRAW colour constants were fitted on two bodies (D810, D4S) and are applied to every NEF that has the
+    /// layout, the model never consulted: the same strip decodes to the same colour on any body. This pins that as the
+    /// current decision (an open question: gate or flag it), so changing it is a visible choice.
+    #[test]
+    fn small_raw_colour_does_not_depend_on_the_model() {
+        let (w, h) = (8usize, 3usize);
+        let groups: Vec<[u16; 4]> =
+            (0..h * w / 2).map(|i| [300 + 7 * i as u16, 310 + 7 * i as u16, 2048 + 3 * i as u16, 2048 - 5 * i as u16]).collect();
+        let strip = small_strip(&groups, w);
+        let decoded = |model: &str| {
+            let bytes = nef_model_in(ByteOrder::Big, model, 34713, 12, vec![strip.clone()], w as u32, h as u32, h as u32, None);
+            let img = crate::decode(&bytes).unwrap();
+            (img.data, img.white, img.black, img.wb_multipliers)
+        };
+        let fitted = decoded("NIKON D810");
+        for model in ["NIKON D4S", "NIKON D5", "NIKON D850", "NIKON Z 9", "", "NOT A NIKON"] {
+            assert!(decoded(model) == fitted, "{model:?}");
         }
     }
 
@@ -1954,7 +2708,15 @@ mod tests {
             {
                 for len in [0, 1, 15, 16, 17, 63, 64, 65, 200] {
                     let bits = if matches!(layout, PackedLayout::Lsb { stride: 80 }) { 14 } else { 12 };
-                    assert_eq!(unpack_packed(&vec![0xFF; len], w, h, bits, layout).len(), w * h);
+                    let stride = match layout {
+                        PackedLayout::Lsb { stride } | PackedLayout::Chunked16 { stride } => stride,
+                        PackedLayout::Be16 => 2 * w,
+                    };
+                    let out = unpack_packed(&vec![0xFF; len], w, h, bits, layout);
+                    // rows that start at or past the end of the input stay zero
+                    for (y, row) in out.chunks(w).enumerate().filter(|(y, _)| y * stride >= len) {
+                        assert!(row.iter().all(|v| *v == 0), "{layout:?} len {len} row {y}");
+                    }
                 }
             }
             // a strip that claims more bytes than the file has
@@ -2020,7 +2782,7 @@ mod tests {
             let (w, h) = (128usize, 96usize);
             let mut file = coolpix_file("E5700", [5, 3, 1, 4], w, h, &vec![100u16; w * h]);
             file.truncate(file.len() / 2);
-            let _ = crate::decode(&file);
+            assert!(crate::decode(&file).is_err(), "half the file");
             file.truncate(200);
             assert!(crate::decode(&file).is_err());
         }

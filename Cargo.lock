@@ -5554,6 +5554,7 @@ version = "26.49.3"
 dependencies = [
  "chrono",
  "dhat",
+ "half",
  "jpeg-encoder",
  "jxl-oxide",
  "lcc-brand",

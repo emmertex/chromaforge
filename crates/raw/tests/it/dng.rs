@@ -66,9 +66,19 @@ fn synthetic(w: usize, h: usize, cfa: Option<Cfa>, cpp: usize) -> RawImage {
     }
 }
 
-fn assert_same(a: &RawImage, b: &RawImage) {
+/// `b` (a decode of the DNG written from `a`) describes the same raw image as `a`. `stored_bits` is the bit depth the file
+/// says: 16 for storage that writes 16-bit words (uncompressed, Deflate), else the source's own (the LJ92 depth).
+fn assert_same(a: &RawImage, b: &RawImage, stored_bits: u32) {
     assert_eq!((a.width, a.height, a.cpp), (b.width, b.height, b.cpp));
     assert_eq!(a.data, b.data);
+    assert_eq!(b.bits, stored_bits, "the bit depth the file states");
+    assert_eq!(a.linearized, b.linearized);
+    assert_eq!(a.pixel_aspect, b.pixel_aspect, "the pixel shape is written (DefaultScale) and read back");
+    assert_eq!(a.info().developed_size(), b.info().developed_size(), "the developed size survives");
+    // the white balance travels as AsShotNeutral, the reciprocal of the multipliers (a source with the multipliers only)
+    if let (Some(m), None, Some(n)) = (a.wb_multipliers, a.color.as_shot_neutral, b.color.as_shot_neutral) {
+        assert!((0..3).all(|i| (n[i] * f64::from(m[i]) - 1.0).abs() < 1e-5), "neutral {n:?} for multipliers {m:?}");
+    }
     assert_eq!(a.cfa, b.cfa);
     assert_eq!(a.active_area, b.active_area);
     assert_eq!(a.crop, b.crop);
@@ -157,13 +167,61 @@ fn writer_roundtrip_all_layouts() {
                     .unwrap();
                     assert_eq!(probe(&bytes), Some(RawFormat::Dng));
                     let back = decode(&bytes).unwrap();
-                    assert_same(&raw, &back);
+                    assert_same(&raw, &back, if matches!(comp, DngCompression::Uncompressed) { 16 } else { 14 });
                     // the header-only probe describes the same image
                     assert_eq!(lcc_raw::probe_info(&bytes).unwrap(), back.info());
                 }
             }
         }
     }
+}
+
+/// A D1X/D1H frame is stored squashed (pixel height over width 2) and the NEF reader says so in `pixel_aspect`. The DNG
+/// written from it must say so too (`DefaultScale`, the only thing the reader derives the shape from): re-read, the
+/// same pixel shape and the same developed size, in every storage the writer has. A square pixel writes no tag.
+#[test]
+fn a_tall_pixel_raw_keeps_its_shape_through_a_dng() {
+    for aspect in [2.0f32, 1.5, 3.0, 4.0] {
+        let mut raw = synthetic(64, 48, Some(Cfa::bayer("RGGB").unwrap()), 1);
+        raw.pixel_aspect = aspect;
+        raw.wb_multipliers = Some([2.0, 1.0, 1.5]);
+        raw.color.as_shot_neutral = None;
+        let (w, h) = raw.info().developed_size();
+        assert_eq!((w, h), (64 - 12, ((48 - 8) as f32 * aspect).round() as usize), "fixture: the stretched crop");
+        for comp in [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 16 }, DngCompression::Deflate { tile: 32, half: false }] {
+            let bytes = write_dng(&raw, &DngWriteOptions { compression: comp, ..Default::default() }).unwrap();
+            let back = decode(&bytes).unwrap();
+            assert_eq!(back.pixel_aspect, aspect, "{comp:?}, aspect {aspect}");
+            assert_eq!(back.info().developed_size(), (w, h), "{comp:?}, aspect {aspect}");
+            assert_eq!((back.metadata.width, back.metadata.height), (Some(w as u32), Some(h as u32)), "{comp:?}, aspect {aspect}: the metadata size");
+            assert_eq!(lcc_raw::probe_info(&bytes).unwrap().developed_size(), (w, h), "{comp:?}: the header probe");
+        }
+    }
+    // square pixels (also one within the rounding the stretch ignores) write no DefaultScale
+    for aspect in [1.0f32, 1.005, 0.995] {
+        let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
+        raw.pixel_aspect = aspect;
+        let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
+        let tiff = lcc_tiff::Tiff::parse(&bytes).unwrap();
+        assert!(!tiff.ifds[0].contains(t::DEFAULT_SCALE), "aspect {aspect}");
+        assert_eq!(decode(&bytes).unwrap().pixel_aspect, 1.0);
+    }
+}
+
+/// A lossy DNG stores the developed picture, whose rows `develop` has already stretched: it must not be stretched a
+/// second time on reading (no `DefaultScale`, a square pixel), and it has the source's developed size.
+#[test]
+fn a_lossy_dng_of_a_tall_pixel_raw_is_not_stretched_twice() {
+    let mut raw = synthetic(64, 48, Some(Cfa::bayer("RGGB").unwrap()), 1);
+    raw.pixel_aspect = 2.0;
+    let (w, h) = raw.info().developed_size();
+    let opts = DngWriteOptions { compression: DngCompression::LossyJpeg { tile: 32, quality: 90, long_edge: None }, ..Default::default() };
+    let bytes = write_dng(&raw, &opts).unwrap();
+    assert!(!lcc_tiff::Tiff::parse(&bytes).unwrap().ifds[0].contains(t::DEFAULT_SCALE));
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.pixel_aspect, 1.0);
+    assert_eq!((back.crop.width, back.crop.height), (w, h), "the picture is the developed size, once");
+    assert_eq!(back.info().developed_size(), (w, h));
 }
 
 #[test]
@@ -185,7 +243,7 @@ fn deflate_roundtrips_integer_and_float() {
                     },
                 )
                 .unwrap();
-                assert_same(&raw, &decode(&bytes).unwrap());
+                assert_same(&raw, &decode(&bytes).unwrap(), 16);
             }
         }
     }
@@ -204,10 +262,8 @@ fn deflate_roundtrips_integer_and_float() {
             assert!((a - b).abs() <= tol, "{a} vs {b} (half: {half})");
         }
     }
+    // (the edge cases of the converter are pinned in `dngwrite`'s unit tests)
     assert_eq!(lcc_raw::dngwrite::f32_to_f16(1.0), 0x3c00);
-    assert_eq!(lcc_raw::dngwrite::f32_to_f16(-2.0), 0xc000);
-    assert_eq!(lcc_raw::dngwrite::f32_to_f16(1e9), 0x7c00);
-    assert_eq!(lcc_raw::dngwrite::f32_to_f16(2f32.powi(-24)), 0x0001);
 }
 
 #[test]
@@ -398,15 +454,8 @@ fn fp_encode(vals: &[f32], bytes_per: usize, stride: usize, w_samples: usize) ->
 }
 
 fn f32_to_f16(v: f32) -> u16 {
-    // exact for the test values (multiples of 1/64 in [0, 4))
-    let b = v.to_bits();
-    let sign = ((b >> 16) & 0x8000) as u16;
-    if v == 0.0 {
-        return sign;
-    }
-    let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
-    let man = ((b >> 13) & 0x3ff) as u16;
-    sign | ((exp as u16) << 10) | man
+    // the reference the reader's tests encode with (the writer's own converter is `half`'s too: not an oracle for it)
+    half::f16::from_f32(v).to_bits()
 }
 
 fn f32_to_f24(v: f32) -> u32 {
@@ -635,6 +684,39 @@ fn profile_look_tags_are_read_from_ifd0() {
         let again = decode(&write_dng(&img, &DngWriteOptions::default()).unwrap()).unwrap();
         assert_eq!(again.color.profile, *p);
     }
+}
+
+/// The kept tags (noise profile, green split, default user crop, render hints) are read where a DNG puts them: in IFD 0
+/// (Adobe's layout, the raw in a SubIFD) or in the raw directory, which wins when both have one; the header-only probe sees
+/// the same; and a DNG export writes them back.
+#[test]
+fn the_noise_profile_and_other_kept_tags_are_read_from_ifd0_or_the_raw_directory() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let from_ifd0 = profile_dng(order, |ifd0| {
+            ifd0.set(t::NOISE_PROFILE, Value::Double(vec![1e-3, 2e-5]));
+            ifd0.set(t::BAYER_GREEN_SPLIT, Value::Long(vec![7]));
+            ifd0.set(t::DEFAULT_USER_CROP, Value::Rational(vec![(0, 1), (0, 1), (1, 1), (1, 1)]));
+        });
+        let img = decode(&from_ifd0).unwrap();
+        let tags: Vec<u16> = img.color.passthrough.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, [t::BAYER_GREEN_SPLIT, t::NOISE_PROFILE, t::DEFAULT_USER_CROP], "{order:?}: in tag order");
+        assert_eq!(img.color.passthrough[1].1, Value::Double(vec![1e-3, 2e-5]));
+        assert_eq!(lcc_raw::probe_info(&from_ifd0).unwrap().color.passthrough, img.color.passthrough, "the probe");
+        let again = decode(&write_dng(&img, &DngWriteOptions { order, ..Default::default() }).unwrap()).unwrap();
+        assert_eq!(again.color.passthrough, img.color.passthrough, "{order:?}: written back");
+        // the raw directory's own tag wins over IFD 0's
+        let (w, h) = (8, 6);
+        let mut raw = base_ifd(w, h, 16, 3, false);
+        raw.set(t::COMPRESSION, Value::Short(vec![1]));
+        raw.set_image(ImageData::Strips { rows_per_strip: h as u32, strips: vec![u16_bytes(&pattern(w, h, 3, 16), order)] });
+        raw.set(t::NOISE_PROFILE, Value::Double(vec![5e-3, 6e-5]));
+        let both = dng_with(raw, order, |ifd0| {
+            ifd0.set(t::NOISE_PROFILE, Value::Double(vec![1e-3, 2e-5]));
+        });
+        assert_eq!(decode(&both).unwrap().color.passthrough, [(t::NOISE_PROFILE, Value::Double(vec![5e-3, 6e-5]))], "{order:?}");
+    }
+    // a file with none of them has none
+    assert!(decode(&profile_dng(ByteOrder::Little, |_| {})).unwrap().color.passthrough.is_empty());
 }
 
 /// Lossless JPEG XL codestream of `px` (`w × h × cpp` interleaved), 16-bit unless `eight`.
@@ -1164,8 +1246,8 @@ fn legacy_app_dng_keeps_the_sensor_anchored_pattern() {
         raw.set(t::SOFTWARE, Value::Ascii(software.into()));
         decode(&dng(raw, ByteOrder::Little)).unwrap()
     };
-    assert_eq!(build(lcc_brand::DISPLAY_NAME).cfa.unwrap().name(), "GRBG");
-    for legacy in lcc_brand::LEGACY_SETTINGS_DIRS {
+    assert!(!lcc_brand::LEGACY_BARE_SOFTWARE_NAMES.is_empty(), "this app's brand lists the names of its older DNG writers");
+    for legacy in lcc_brand::LEGACY_BARE_SOFTWARE_NAMES {
         assert_eq!(build(legacy).cfa.unwrap().name(), "GRBG", "{legacy}");
     }
     assert_eq!(build("Adobe Photoshop Lightroom").cfa.unwrap().name(), "BGGR");
