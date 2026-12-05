@@ -162,39 +162,45 @@ pub fn aesthetic(img: &Rgb32f) -> f32 {
     (1.0 + 9.0 * s.clamp(0.0, 1.0)).clamp(1.0, 10.0)
 }
 
+/// The cull score from which a photo is a clear keeper: five stars, and a suggested Pick.
+const KEEPER_FROM: f32 = 0.70;
+/// The cull score below which a photo is a one-star reject: a suggested Reject.
+const REJECT_BELOW: f32 = 0.25;
+
 /// Suggested star rating 1..=5 from the combined cull score: bulk-culling starting points, not
-/// verdicts — the engine only applies them to unrated photos. Thresholds on [`cull_score`]: a clear keeper (≥ 0.70) is 5,
-/// then 4 from 0.55, 3 from 0.40, 2 from 0.25 and 1 star below 0.25 (each cut belongs to the higher rating).
+/// verdicts — the engine only applies them to unrated photos. Thresholds on [`cull_score`]: a clear keeper
+/// ([`KEEPER_FROM`], 0.70) is 5, then 4 from 0.55, 3 from 0.40, 2 from [`REJECT_BELOW`] (0.25) and 1 star below it
+/// (each cut belongs to the higher rating).
 /// `None` for a score that is not a number: no measurement is no suggestion (it must not read as one star).
 pub fn suggested_stars(score: f32) -> Option<u8> {
     if score.is_nan() {
         return None;
     }
     let s = score.clamp(0.0, 1.0);
-    Some(if s >= 0.70 {
+    Some(if s >= KEEPER_FROM {
         5
     } else if s >= 0.55 {
         4
     } else if s >= 0.40 {
         3
-    } else if s >= 0.25 {
+    } else if s >= REJECT_BELOW {
         2
     } else {
         1
     })
 }
 
-/// Suggested Pick / Reject flag from the combined cull score: the worst shots (below 0.25) are
-/// rejected, the clear keepers (at least 0.70) picked, and everything between is left alone for
-/// the user. Same thresholds as [`suggested_stars`]: one star is a reject, five a pick.
+/// Suggested Pick / Reject flag from the combined cull score: the worst shots (below [`REJECT_BELOW`]) are
+/// rejected, the clear keepers (at least [`KEEPER_FROM`]) picked, and everything between is left alone for
+/// the user. The cuts of [`suggested_stars`]: one star is a reject, five a pick.
 #[must_use]
 pub fn suggested_flag(score: f32) -> u8 {
     // 0 = no flag, 1 = pick, 2 = reject (numbers, not `lcc_catalog::Flag`: this crate sits below
     // the catalog and must not depend on it)
     let s = score.clamp(0.0, 1.0);
-    if s >= 0.70 {
+    if s >= KEEPER_FROM {
         1
-    } else if s < 0.25 {
+    } else if s < REJECT_BELOW {
         2
     } else {
         0
