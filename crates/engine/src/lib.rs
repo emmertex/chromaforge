@@ -1937,7 +1937,7 @@ impl Session {
             photo.height.max(1) as usize,
             &d,
             true,
-            photo.embedded_lens.as_deref(),
+            crate::media::render_lens(photo),
         );
         d.crop.geometry.rect = frame.crop.rect;
         d
@@ -2222,7 +2222,7 @@ impl Session {
             p.height.max(1) as usize,
             &d.effective(),
             false,
-            p.embedded_lens.as_deref(),
+            crate::media::render_lens(p),
         ))
     }
 
@@ -3228,6 +3228,8 @@ mod tests_retouch;
 mod tests_segment;
 #[cfg(test)]
 mod tests_select_menu;
+#[cfg(test)]
+mod tests_render_lens;
 #[cfg(test)]
 mod tests_sensor;
 #[cfg(test)]

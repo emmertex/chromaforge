@@ -829,7 +829,7 @@ impl crate::Session {
         // the native plan, scaled to this source (so the framing is the one that will be sent)
         let (nw, nh) = (p.width.max(1) as usize, p.height.max(1) as usize);
         let lim = Limits::for_provider(provider);
-        let native = plan(&spot, &p.develop, p.embedded_lens.as_deref(), nw, nh, lim)?;
+        let native = plan(&spot, &p.develop, crate::media::render_lens(&p), nw, nh, lim)?;
         let k = src.width as f64 / nw as f64;
         let sc = |v: usize, max: usize| ((v as f64 * k).round() as usize).min(max);
         let mut small = native.clone();
@@ -901,7 +901,7 @@ impl crate::Session {
         // an area too large for one request is refused here, before any activity or upload (the
         // worker plans again on the full-size source)
         if p.width >= 16 && p.height >= 16 {
-            plan(&spot, &p.develop, p.embedded_lens.as_deref(), p.width as usize, p.height as usize, Limits::for_provider(provider))?;
+            plan(&spot, &p.develop, crate::media::render_lens(&p), p.width as usize, p.height as usize, Limits::for_provider(provider))?;
         }
         // a generation the service accepted before failing is fetched, not sent (and paid for) again
         let n = variations.clamp(1, MAX_VARIATIONS);
@@ -1191,7 +1191,7 @@ impl crate::Session {
             p.height.max(1) as usize,
             &p.develop,
             false,
-            p.embedded_lens.as_deref(),
+            crate::media::render_lens(p),
         );
         let (sw, sh) = (f64::from(layer.info.source_w.max(1)), f64::from(layer.info.source_h.max(1)));
         // its centre, oriented (lens corrections and perspective left out: the spot only marks the place)

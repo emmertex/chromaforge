@@ -2449,6 +2449,15 @@ fn source_info_plain(p: &Photo) -> SourceInfo {
     SourceInfo { native_long, ..header_info(p) }
 }
 
+/// The lens corrections photo `p`'s render applies ([`SourceInfo::lens`]): the file's own, for a raw developed from its
+/// sensor data. A raw shown from its embedded preview is a rendered JPEG and carries none; nor does any other file. The one
+/// rule: everything that has to draw the render's frame without rendering (the size queries of an export, the
+/// frame masks, dust and blemishes convert positions through, Constrain Crop, the generative-fill plan) asks here, and
+/// [`header_info`] fills the render's source from it, so they can't disagree on whether the render has a lens warp.
+pub fn render_lens(p: &Photo) -> Option<&lcc_develop::EmbeddedLens> {
+    if p.develops_raw() { p.embedded_lens.as_deref() } else { None }
+}
+
 fn header_info(p: &Photo) -> SourceInfo {
     // A raw shown from its embedded preview is a rendered (display-referred) JPEG: relative white
     // balance and the display tone curve, like any other rendered file.
@@ -2459,7 +2468,7 @@ fn header_info(p: &Photo) -> SourceInfo {
             raw: true,
             as_shot_temp: temp,
             as_shot_tint: tint,
-            lens: p.embedded_lens.as_deref().copied(),
+            lens: render_lens(p).copied(),
             relative_wb: relative,
             // (a fitted-look raw edited in Kelvin: its camera's matrices give the scale, see `files::WbScaleOf`)
             legacy_relative_wb: p.fitted_look() && !relative,
@@ -2866,13 +2875,8 @@ impl crate::Session {
         // what the window's spots and Auto Mask strokes read must fit in one render: else the
         // caller keeps the whole-frame render (a window alone would come out wrong)
         let p = self.catalog.photo(id)?;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &job.settings,
-            apply_crop,
-            p.embedded_lens.as_deref(),
-        );
+        let frame =
+            lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &job.settings, apply_crop, render_lens(p));
         let ppl = frame.px_per_long(full_w);
         let patches = lcc_pipeline::genpatch::patch_boxes(&job.settings, job.info.generated.as_ref(), &frame, full_w, full_h);
         lcc_pipeline::spots::window_for_reads_checked_with(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h), &patches)?;
