@@ -1069,7 +1069,7 @@ fn demo_case(name: &'static str, edit: impl FnOnce(&mut DevelopSettings, &mut So
 }
 
 /// A lens that bends the picture (barrel, a little off centre) and darkens its corners.
-fn embedded_lens() -> lcc_develop::EmbeddedLens {
+pub(crate) fn embedded_lens() -> lcc_develop::EmbeddedLens {
     lcc_develop::EmbeddedLens {
         warp: Some(lcc_develop::EmbeddedWarp {
             planes: [[1.0, 0.03, 0.0, 0.0, 0.001, 0.002]; 3],
