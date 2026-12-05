@@ -26,7 +26,7 @@ use lcc_develop::{DevelopSettings, SkinAnalysis};
 use lcc_geom::Point;
 use lcc_raster::{Image, Plane, Rgb32f, blur::gaussian, par_rows};
 
-use crate::geometry::Frame;
+use crate::geometry::{Frame, MappedRect};
 use crate::masks::SegGrid;
 
 /// Top of the fine band (pores), in eye distances.
@@ -45,11 +45,11 @@ const SHINE_MARGIN: f32 = 0.06;
 /// Shine at 100: the share of a hot spot's excess brightness taken away.
 const SHINE_STRENGTH: f32 = 0.8;
 /// Faces whose eye distances are within this ratio share their bands.
-const BUCKET_RATIO: f64 = 1.5;
+pub(crate) const BUCKET_RATIO: f64 = 1.5;
 /// Pixels with less skin coverage than this are left alone.
 const MIN_COVERAGE: f32 = 1.0 / 256.0;
-/// Skin cells whose logit is above this bound the work (sigmoid ≈ 0.02).
-const MIN_LOGIT: f32 = -4.0;
+/// Skin (and part) cells whose logit is above this bound the work (sigmoid ≈ 0.02): Smooth Skin and the retouch of people's parts.
+pub(crate) const MIN_LOGIT: f32 = -4.0;
 /// Shine: the excess brightness (log2) at which the colour pull is fully on is `1 / SHINE_RAMP`.
 pub const SHINE_RAMP: f32 = 3.0;
 /// Shine: the share of a hot spot's colour (its distance from the skin around it) the pull takes back, at Reduce Shine 100.
@@ -295,7 +295,7 @@ fn owner(faces: &[FacePx], x: f64, y: f64) -> Option<usize> {
 }
 
 /// Faces grouped by size: each group's members are within [`BUCKET_RATIO`] of its smallest.
-fn buckets(faces: &[FacePx]) -> Vec<Vec<usize>> {
+pub(crate) fn buckets(faces: &[FacePx]) -> Vec<Vec<usize>> {
     let mut order: Vec<usize> = (0..faces.len()).collect();
     order.sort_by(|a, b| faces[*a].d.total_cmp(&faces[*b].d));
     let mut out: Vec<Vec<usize>> = Vec::new();
@@ -335,19 +335,22 @@ pub struct Bucket {
 impl Bucket {
     /// The fine band's blur: `(sigma, share)`, the sigma ([`gaussian`]'s, pixels of the image) and the share of the
     /// band's input that the blurred copy replaces (the rest stays as it is). [`FINE`]·d is the sigma wanted. Where it
-    /// is under about 0.58 px (an eye distance under 58 px: a group photo at fit view, a draft preview) there is no blur
-    /// that narrow: [`gaussian`] returns its input, the band would be empty, Texture would do nothing and Amount would
-    /// soften the pixel-scale detail that an export keeps as pores. There the band keeps [`gaussian`]'s narrowest blur
-    /// (one 3-px box, standard deviation [`NARROWEST_BLUR`]) at a share of `(wanted / narrowest)²`: the variance
-    /// of the blur wanted, as the fraction of the detail finer than 0.01 d that the pixel grid can hold.
+    /// is under [`NARROWEST_BLUR`] (an eye distance under about 82 px: a group photo at fit view, a draft preview) no
+    /// blur is that narrow: [`gaussian`] returns its input (under about 0.58 px) or makes its narrowest blur, wider than
+    /// wanted, so the band would be empty (Texture would do nothing) or twice too wide (it jumped from half the wanted
+    /// variance to twice as much at 58 px) and Amount would soften the pixel-scale detail that an export keeps as
+    /// pores. There the band keeps [`gaussian`]'s narrowest blur (one 3-px box, standard deviation [`NARROWEST_BLUR`]) at a
+    /// share of `(wanted / narrowest)²`: the variance of the blur wanted, as the fraction of the detail finer than
+    /// 0.01 d that the pixel grid can hold. The share reaches 1 where the wanted blur is the narrowest one, so it grows
+    /// smoothly with the face's size and a larger face is blurred by [`gaussian`]'s own steps (whole-pixel boxes).
     pub fn fine(&self) -> (f32, f32) {
         let wanted = FINE * self.d;
-        if wanted.is_nan() || wanted <= 0.0 {
+        if !wanted.is_finite() || wanted <= 0.0 {
             (NARROWEST_BLUR as f32, 0.0)
-        } else if lcc_raster::blur::box_sigma(wanted as f32) > 0.0 {
+        } else if wanted >= NARROWEST_BLUR {
             (wanted as f32, 1.0)
         } else {
-            (NARROWEST_BLUR as f32, (wanted / NARROWEST_BLUR).powi(2).min(1.0) as f32)
+            (NARROWEST_BLUR as f32, (wanted / NARROWEST_BLUR).powi(2) as f32)
         }
     }
 
@@ -390,37 +393,40 @@ pub const SHINE: [f32; 2] = [SHINE_MARGIN, SHINE_STRENGTH];
 pub const LAB_CONSTANTS: [f32; 4] = [KR, KG, KB, EPS];
 
 /// The box of output pixels `(x0, x1, y0, y1)` (a pixel wider on every side, cut to the `w × h` render) over which `b`,
-/// a box of the oriented photo (normalized: where stored segmentation grids live), shows in the render of `on`
-/// (a frame whose masks are on the photo, [`Frame::for_mask`]). A lens or a perspective correction bends the box's
-/// edges, so its edges are walked, not just its corners; a point the warp cannot place (far outside a strong one)
-/// makes the whole render the box. `None` when the box misses the render. Shared by Smooth Skin and the retouch of
-/// people's parts, which drew the same box from the corners of an unwarped one.
-pub(crate) fn photo_box_in_output(on: &Frame, b: [f64; 4], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
-    const STEPS: usize = 24;
-    let to_out = on.mask_to_out(w, h);
-    let (mut bx0, mut bx1, mut by0, mut by1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
-    let mut placed = true;
-    for i in 0..=STEPS {
-        let t = i as f64 / STEPS as f64;
-        let (x, y) = (b[0] + (b[2] - b[0]) * t, b[1] + (b[3] - b[1]) * t);
-        for p in [Point::new(x, b[1]), Point::new(x, b[3]), Point::new(b[0], y), Point::new(b[2], y)] {
-            match to_out(p).filter(|q| q.x.is_finite() && q.y.is_finite()) {
-                Some(q) => {
-                    (bx0, bx1) = (bx0.min(q.x), bx1.max(q.x));
-                    (by0, by1) = (by0.min(q.y), by1.max(q.y));
-                }
-                None => placed = false,
-            }
-        }
-    }
+/// a box of the oriented photo (normalized: where stored segmentation grids live), shows in the render of `frame`
+/// ([`Frame::photo_rect_in_output`], which walks the box's edges: a lens or a perspective correction bends them). A
+/// point the warp cannot place (far outside a strong one) makes the whole render the box. `None` when the box misses
+/// the render. Shared by Smooth Skin and the retouch of people's parts.
+pub(crate) fn photo_box_in_output(frame: &Frame, b: [f64; 4], w: usize, h: usize) -> Option<(usize, usize, usize, usize)> {
     let clampx = |v: f64| lcc_develop::clamp_finite(v, 0.0, w as f64, 0.0) as usize;
     let clampy = |v: f64| lcc_develop::clamp_finite(v, 0.0, h as f64, 0.0) as usize;
-    let (x0, x1, y0, y1) = if placed {
-        (clampx(bx0.floor() - 1.0), clampx(bx1.ceil() + 1.0), clampy(by0.floor() - 1.0), clampy(by1.ceil() + 1.0))
-    } else {
-        (0, w, 0, h)
+    let (x0, x1, y0, y1) = match frame.photo_rect_in_output(b, w, h) {
+        Some(MappedRect { bounds: [bx0, by0, bx1, by1], complete: true }) => {
+            (clampx(bx0.floor() - 1.0), clampx(bx1.ceil() + 1.0), clampy(by0.floor() - 1.0), clampy(by1.ceil() + 1.0))
+        }
+        _ => (0, w, 0, h),
     };
     (x1 > x0 && y1 > y0).then_some((x0, x1, y0, y1))
+}
+
+/// The coverage of `grid` (`1 / (1 + e^-logit)`; 0 where the grid does not reach) at each output pixel of the box
+/// `(x0, x1, y0, y1)` of a `w × h` render of `frame`, row by row: a plane `(x1 - x0) × (y1 - y0)`. The grid is on the photo
+/// before the warp (the oriented photo, no flips, lens or perspective correction: [`Frame::out_to_mask`]), so each pixel
+/// is looked up through the frame's mask seam. The one loop Smooth Skin ([`plan`]), the retouch of people's parts
+/// ([`crate::retouch::coverage`]) and Find Blemishes' skin plane ([`crate::blemish::skin_plane`]) share, so they agree on
+/// where the skin is: outside the grid's rectangle there is none (a stored grid's edge cells are not extended over the
+/// photo), and the sigmoid is [`fast_exp2`].
+pub(crate) fn grid_coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize, (x0, x1, y0, y1): (usize, usize, usize, usize)) -> Plane {
+    let to_photo = frame.for_mask(true).out_to_mask(w, h);
+    let (mw, mh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let mut cover = Plane::new(mw, mh);
+    par_rows(&mut cover.data, mw.max(1), |y, row| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let n = to_photo.apply(Point::new((x0 + x) as f64 + 0.5, (y0 + y) as f64 + 0.5));
+            *v = if grid.contains(n) { 1.0 / (1.0 + fast_exp2(-grid.logit(n) * std::f32::consts::LOG2_E)) } else { 0.0 };
+        }
+    });
+    cover
 }
 
 /// Work out Smooth Skin for an image of `w × h` (the output-resolution, scene-linear image `frame`
@@ -437,40 +443,41 @@ pub fn plan(w: usize, h: usize, s: &DevelopSettings, frame: &Frame, ppl: f64) ->
     // flips, no lens or perspective correction: `segment_key`), so its coordinates go through the frame's mask seam
     let on = frame.for_mask(true);
     let b = grid.bounds_above(MIN_LOGIT)?;
-    let (sx0, sx1, sy0, sy1) = photo_box_in_output(&on, b, w, h)?;
+    let (sx0, sx1, sy0, sy1) = photo_box_in_output(frame, b, w, h)?;
     // the skin's coverage over that box
-    let to_photo = on.out_to_mask(w, h);
-    let (mw, mh) = (sx1 - sx0, sy1 - sy0);
-    let mut cover = Plane::new(mw, mh);
     let t = crate::profiling().then(std::time::Instant::now);
-    par_rows(&mut cover.data, mw, |y, row| {
-        for (x, v) in row.iter_mut().enumerate() {
-            let n = to_photo.apply(Point::new((sx0 + x) as f64 + 0.5, (sy0 + y) as f64 + 0.5));
-            let l = grid.logit(n);
-            *v = 1.0 / (1.0 + fast_exp2(-l * std::f32::consts::LOG2_E));
-        }
-    });
+    let cover = grid_coverage(&grid, frame, w, h, (sx0, sx1, sy0, sy1));
     if let Some(t) = t {
-        eprintln!("    skin coverage ({mw}×{mh}): {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+        eprintln!("    skin coverage ({}×{}): {:.1} ms", cover.width, cover.height, t.elapsed().as_secs_f64() * 1e3);
     }
-    // (a face centre the warp cannot place on the output is left out, as a face the models did not find)
+    // (a face centre the warp cannot place on the output is left out, as a face the models did not find; when that leaves
+    // none, the first of them still measures the skin by its own size, at the middle of the skin: a damaged stored face
+    // is no reason to measure the skin as somebody facing away)
     let to_out = on.mask_to_out(w, h);
-    let mut faces: Vec<FacePx> = a
-        .faces
-        .iter()
-        .filter(|f| f.eyes.is_finite() && f.eyes > 0.0 && f.x.is_finite() && f.y.is_finite())
+    let usable = || a.faces.iter().filter(|f| f.eyes.is_finite() && f.eyes > 0.0 && f.x.is_finite() && f.y.is_finite());
+    let face_px = |f: &lcc_develop::SkinFace, at: Point| FacePx { x: at.x, y: at.y, d: (f.eyes.min(1.0) * ppl).max(1.0) };
+    let mut faces: Vec<FacePx> = usable()
         .filter_map(|f| {
             let c = to_out(Point::new(f.x, f.y)).filter(|c| c.x.is_finite() && c.y.is_finite())?;
-            Some(FacePx { x: c.x, y: c.y, d: (f.eyes.min(1.0) * ppl).max(1.0) })
+            Some(face_px(f, c))
         })
         .collect();
+    if faces.is_empty() {
+        let middle = Point::new((sx0 + sx1) as f64 / 2.0, (sy0 + sy1) as f64 / 2.0);
+        faces.extend(usable().next().map(|f| face_px(f, middle)));
+    }
     if faces.is_empty() {
         // skin without a face: measured as an average portrait's
         faces.push(FacePx { x: w as f64 / 2.0, y: h as f64 / 2.0, d: (NO_FACE_EYES * ppl).max(1.0) });
     }
-    let origin = (sx0, sy0);
+    Some(work_of(cover, (sx0, sy0), faces, p, w, h))
+}
+
+/// The work for skin coverage `cover` (over the box at `origin` of a `w × h` image) and the faces `faces` that measure it:
+/// the faces' groups with the region each reads and writes. What [`plan`] does once it knows where the skin and the faces are.
+pub(crate) fn work_of(cover: Plane, origin: (usize, usize), faces: Vec<FacePx>, params: Params, w: usize, h: usize) -> Work {
     let buckets = buckets(&faces).into_iter().filter_map(|members| bucket(&cover, origin, &faces, members, w, h)).collect();
-    Some(Work { cover, origin, faces, params: p, buckets })
+    Work { cover, origin, faces, params, buckets }
 }
 
 /// The bucket of `members`: its size and the region it reads and writes (`None` when none of
@@ -522,8 +529,13 @@ fn bucket(cover: &Plane, (ox, oy): (usize, usize), faces: &[FacePx], members: Ve
 /// `None` or the stored skin is damaged.
 pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
     let Some(work) = plan(img.width, img.height, s, frame, ppl) else { return };
+    apply_work(img, &work);
+}
+
+/// Smooth the skin of `work` (what [`plan`] made for `img`) into `img`.
+pub(crate) fn apply_work(img: &mut Rgb32f, work: &Work) {
     for b in &work.buckets {
-        smooth_bucket(img, &work, b);
+        smooth_bucket(img, work, b);
     }
 }
 

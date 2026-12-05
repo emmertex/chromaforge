@@ -3065,6 +3065,21 @@ pub struct SkinFace {
 /// Most faces a stored analysis keeps (a hostile document can't make rendering explode).
 pub const MAX_SKIN_FACES: usize = 64;
 
+/// The coordinates a stored analysis (the skin, faces and parts the models found) is in. The models are given the photo
+/// as AI masks are (the oriented photo, without its flips, lens or perspective correction, Upright or Transform:
+/// `Session::segment_key`), so what they find is on the photo and every later flip or correction moves the render under
+/// it, as it does under a mask ([`Mask::on_photo`](crate::Mask)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnalysisFrame {
+    /// Found on the developed render, with whatever flips and corrections the photo had then (the first versions kept
+    /// nothing about them, so which they were is not known): never applied, found again.
+    #[default]
+    Render,
+    /// Found on the oriented photo before any flip or correction; coordinates as the stored masks' are.
+    Photo,
+}
+
 /// What the models found for Smooth Skin on one photo: its skin (for [`SkinArea`] `area` and
 /// `person`, with the photo turned to `orientation`) and its faces. Recomputed when any of
 /// those changes; rendering never needs the models.
@@ -3073,21 +3088,25 @@ pub struct SkinAnalysis {
     pub area: SkinArea,
     pub person: u32,
     pub orientation: Orientation,
+    /// The coordinates `seg` and `faces` are in (stored data without the field is [`AnalysisFrame::Render`]).
+    #[serde(default, deserialize_with = "lenient")]
+    pub frame: AnalysisFrame,
     pub seg: crate::SegMask,
     #[serde(default, deserialize_with = "de_skin_faces")]
     pub faces: Vec<SkinFace>,
 }
 
 impl SkinAnalysis {
-    /// Whether it was made for these settings on a photo turned to `orientation`.
+    /// Whether it was made for these settings on a photo turned to `orientation`, in the coordinates the renderer reads
+    /// ([`AnalysisFrame::Photo`]: an older analysis is found again, never applied).
     pub fn is_for(&self, s: &SkinSmoothing, orientation: Orientation) -> bool {
-        self.area == s.area && self.person == s.person && self.orientation == orientation
+        self.frame == AnalysisFrame::Photo && self.area == s.area && self.person == s.person && self.orientation == orientation
     }
 }
 
 /// A value that doesn't read (damaged, or from a newer version) is its default: it costs that
 /// value, never the photo's other settings.
-fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(v).unwrap_or_default())
 }

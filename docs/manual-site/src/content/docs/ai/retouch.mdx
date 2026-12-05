@@ -12,17 +12,19 @@ These are beyond Lightroom and use the open MediaPipe people and face models (Ap
 
 - **Where**: the Edit panel ▸ **Retouch** section with three rows: **Skin**, **Blemishes**, **Teeth**.
 - **Skin** (Smooth Skin): Amount, Texture, Even Tone, Redness, Reduce Shine. Face, Body or Both; all people or person 1 to 4.
-- **Blemishes** (**Find Blemishes**): finds small darker or redder round spots on skin and adds heal spots in one undo step. Faces under 160 px and faces with more than 14 candidates (stubble, freckles) get none; at most 6 per face. **Include body skin** also searches shoulders, arms and back.
+- **Blemishes** (**Find Blemishes**): finds small darker or redder round spots on skin and adds heal spots in one undo step. It looks at the photo without its tone, colour and effects edits (as Remove Dust does), so the same spots are found however the photo is edited. Faces under 160 px and faces with more than 14 candidates (stubble, freckles) get none; at most 6 per face. **Include body skin** also searches shoulders, arms and back.
 - **Teeth**: Whiten and Brighten, all or one person.
 - **Eye focus strip**: View ▸ **Eye Focus Strip** shows each person's sharper eye judged sharp, soft or blurry, with closed eyes and sunglasses marked.
 - Runs in the background with an activity row; the analysis is stored with the photo and sliders copy and sync, but never another photo's skin.
-- Sliders are measured against each face's eye distance, so previews and exports match. On a face under about 58 px between the eyes (a group at fit view) the pore band is narrower than a pixel; Smooth Skin then keeps the share of it the pixels can show, so Texture still works there, more weakly than on a larger face.
+- The skin, faces and teeth are found on the photo as it is before any flip, lens correction, Upright or Transform (as the AI masks are), so flipping or correcting the photo later moves them with the picture and never asks the models again. Skin and teeth stored by an earlier version are found again the next time you edit the photo, or with **Find Skin** / **Find Again**; until then they change nothing and the sliders keep their values.
+- Sliders are measured against each face's eye distance, so previews and exports match. On a face under about 82 px between the eyes (a group at fit view) the pore band is narrower than a pixel; Smooth Skin then keeps the share of it the pixels can show, a share that grows smoothly with the face's size, so Texture still works there, more weakly than on a larger face.
 
 <NeedsImage what="Retouch section with Skin expanded and a before/after of smoothed skin on a portrait" />
 
 ## Limits
 
 - Needs faces that the model finds. Profile faces get no landmarks, so Find Blemishes skips them.
+- Find Blemishes waits for an automatic Upright (Auto, Level, Vertical, Full) to finish its analysis: until then it reports why and adds nothing, rather than placing spots displaced by the correction.
 - Eyes, lips and hair are not retouch parts yet (only Teeth).
 - No expression detection in culling. Assisted Culling itself is classical (focus score, clipping, burst grouping), not AI.
 

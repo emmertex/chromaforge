@@ -17,7 +17,7 @@ use crate::activity::{Cancel, TaskGuard};
 use crate::dust_map::{self, PhotoContext, PhotoDust};
 use crate::media::RenderJob;
 use crate::sensor_maps::{self, Shot};
-use crate::{Result, Session};
+use crate::{FrameRefusal, Result, Session};
 
 /// A map build or batch Remove Dust in the background.
 #[derive(Default)]
@@ -33,6 +33,8 @@ pub struct SensorJob {
     pub bodies: Mutex<BTreeSet<String>>,
     /// `[photoId, why]` of photos that couldn't be read.
     pub errors: Mutex<Vec<Value>>,
+    /// Bodies whose dust map a photo of the run could not use or add to, and why ([`dust_map::MapUse`]).
+    pub map_issues: Mutex<std::collections::BTreeMap<String, dust_map::MapUse>>,
     /// Remove Dust results waiting to be applied (`dust.pump`): photo, spots, replace the earlier auto-dust spots.
     pending: Mutex<Vec<(PhotoId, PhotoDust)>>,
     replace: bool,
@@ -54,7 +56,21 @@ impl SensorJob {
             "errors": self.errors.lock().unwrap_or_else(PoisonError::into_inner).iter().take(20).cloned().collect::<Vec<_>>(),
             "applied": self.applied.load(Ordering::Relaxed),
             "added": self.added.load(Ordering::Relaxed),
+            "mapIssues": self
+                .map_issues
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .map(|(body, why)| json!({"body": body, "map": why, "note": why.note()}))
+                .collect::<Vec<_>>(),
         })
+    }
+
+    /// Remember that body `body`'s dust map could not serve a photo of the run (when [`dust_map::MapUse::note`] has something to say).
+    fn note_map(&self, body: &Option<String>, map: dust_map::MapUse) {
+        if let (Some(b), Some(_)) = (body, map.note()) {
+            self.map_issues.lock().unwrap_or_else(PoisonError::into_inner).insert(b.clone(), map);
+        }
     }
 
     fn fail(&self, id: PhotoId, why: impl Into<String>) {
@@ -62,6 +78,14 @@ impl SensorJob {
         let mut e = self.errors.lock().unwrap_or_else(PoisonError::into_inner);
         if e.len() < 200 {
             e.push(json!([id.0, why.into()]));
+        }
+    }
+
+    /// Photos left out before the run (`dust_items`): counted as failed and as done, so the row still reaches its total.
+    fn left_out(&self, left_out: Vec<(PhotoId, String)>) {
+        for (id, why) in left_out {
+            self.fail(id, why);
+            self.done.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -276,25 +300,40 @@ fn learn_pixels(path: &str, only: Option<&str>, clear: bool, cleared: &Mutex<Has
 struct DustItem {
     id: PhotoId,
     job: RenderJob,
-    user: lcc_geom::Orientation,
     shot: Shot,
     /// The render's geometry (uncropped, with its flips and its lens and perspective correction): where positions on it
     /// lie on the photo ([`PhotoContext::frame`]).
     frame: Option<lcc_pipeline::geometry::Frame>,
 }
 
-/// The render jobs of `ids` for dust analysis (uncropped, geometry only: [`dust_map::analysis_settings`]), oldest first.
-fn dust_items(s: &mut Session, ids: &[PhotoId]) -> Vec<DustItem> {
+/// The render jobs of `ids` for dust analysis (uncropped, geometry only: [`dust_map::analysis_settings`]), oldest first,
+/// and the photos left out with why (`[photo, reason]`, the shape of [`SensorJob::errors`]): one whose render's frame
+/// cannot be drawn here ([`Session::analysis_frame`]: an automatic Upright not analysed yet, so positions read off its
+/// render could not be placed on the photo, and would be learnt into the body's map wrong) and one that cannot be rendered.
+fn dust_items(s: &mut Session, ids: &[PhotoId]) -> (Vec<DustItem>, Vec<(PhotoId, String)>) {
     let mut items: Vec<(Option<String>, DustItem)> = Vec::new();
+    let mut left_out = Vec::new();
     for &id in ids {
-        let Some(ph) = s.catalog.photo(id).cloned() else { continue };
+        let Some(ph) = s.catalog.photo(id).cloned() else {
+            left_out.push((id, FrameRefusal::NoPhoto.to_string()));
+            continue;
+        };
         let settings = dust_map::analysis_settings(&s.develop_of(id).unwrap_or_default());
-        let Some(job) = s.preview_job(id, dust_map::EDGE, dust_map::EDGE, false, &settings) else { continue };
-        let frame = s.mask_frame(id, &settings);
-        items.push((ph.captured.clone(), DustItem { id, job, user: settings.orientation, shot: shot_of_photo(&ph), frame }));
+        let frame = match s.analysis_frame(id, &settings) {
+            Ok(f) => f,
+            Err(why) => {
+                left_out.push((id, why.to_string()));
+                continue;
+            }
+        };
+        let Some(job) = s.preview_job(id, dust_map::EDGE, dust_map::EDGE, false, &settings) else {
+            left_out.push((id, "the photo cannot be rendered".to_string()));
+            continue;
+        };
+        items.push((ph.captured.clone(), DustItem { id, job, shot: shot_of_photo(&ph), frame: Some(frame) }));
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
-    items.into_iter().map(|(_, i)| i).collect()
+    (items.into_iter().map(|(_, i)| i).collect(), left_out)
 }
 
 /// Render and analyse one photo. `Err` when it can't be rendered.
@@ -318,12 +357,11 @@ fn analyse_item(
             model: px.model.clone(),
             sensor: px.sensor,
             exif: px.orientation,
-            user: item.user,
             developed: px.developed,
             shot: item.shot,
             frame: item.frame,
         },
-        None => PhotoContext { user: item.user, shot: item.shot, frame: item.frame, ..Default::default() },
+        None => PhotoContext { shot: item.shot, frame: item.frame, ..Default::default() },
     };
     let body = ctx.body.clone();
     let learn = learn && only.is_none_or(|o| body.as_deref() == Some(o));
@@ -333,11 +371,12 @@ fn analyse_item(
 /// Remove Dust over several photos in the background (or here with `wait`): the results wait for `dust.pump`.
 fn remove_dust_batch(s: &mut Session, p: &Value, ids: Vec<PhotoId>) -> Result<Value> {
     let c = "spot.findDust";
-    let items = dust_items(s, &ids);
+    let (items, left_out) = dust_items(s, &ids);
     let sensitivity = f64_or(p, "sensitivity", 50.0) as f32;
     let use_map = p.get("useMap").and_then(Value::as_bool).unwrap_or(true);
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(true);
-    let job = Arc::new(SensorJob { what: "removeDust", total: items.len(), replace, ..Default::default() });
+    let job = Arc::new(SensorJob { what: "removeDust", total: items.len() + left_out.len(), replace, ..Default::default() });
+    job.left_out(left_out);
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     start(s, c, job, "Removing dust", wait, move |job, task| {
         for item in items {
@@ -347,6 +386,7 @@ fn remove_dust_batch(s: &mut Session, p: &Value, ids: Vec<PhotoId>) -> Result<Va
             let id = item.id;
             match crate::memory::in_background(|| analyse_item(item, sensitivity, use_map, true, None)) {
                 Ok((id, dust, body)) => {
+                    job.note_map(&body, dust.map);
                     if let Some(b) = body {
                         job.bodies.lock().unwrap_or_else(PoisonError::into_inner).insert(b);
                     }
@@ -425,7 +465,11 @@ fn find_dust(s: &mut Session, p: &Value) -> Result<Value> {
     let use_map = p.get("useMap").and_then(Value::as_bool).unwrap_or(true);
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(true);
     let add = p.get("add").and_then(Value::as_bool).unwrap_or(true);
-    let item = dust_items(s, &[id]).into_iter().next().ok_or_else(|| bad(c, "no photo"))?;
+    let (items, left_out) = dust_items(s, &[id]);
+    if let Some((_, why)) = left_out.into_iter().next() {
+        return Err(bad(c, why));
+    }
+    let item = items.into_iter().next().ok_or_else(|| bad(c, "no photo"))?;
     let (_, dust, body) = analyse_item(item, sensitivity, use_map, add, None).map_err(|e| bad(c, e))?;
     let out: Vec<Value> = dust.spots.iter().map(spot_json).collect();
     let added = if add && (!dust.spots.is_empty() || replace) && apply_dust(s, id, &dust, replace)? { dust.spots.len() } else { 0 };
@@ -438,6 +482,11 @@ fn find_dust(s: &mut Session, p: &Value) -> Result<Value> {
         "skippedOnDetail": dust.skipped,
         "body": body,
         "learnt": dust.learnt,
+        "unplaced": dust.unplaced,
+        "map": dust.map,
+        "mapNote": dust.map.note(),
+        "offPhoto": dust.off_photo,
+        "unmeasured": dust.unmeasured,
     }))
 }
 
@@ -575,7 +624,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sensor Dust Map",
             [],
             None,
-            "{body?: bodyKey | \"all\", list?: bool} → {bodies: [{…, dust: {confirmed, suggested, windows}, list?: [{x, y, confirmed, windows, apertures}]}], job}: the dust the app remembers per camera body (sensor positions, time windows, size per aperture)",
+            "{body?: bodyKey | \"all\", list?: bool} → {bodies: [{…, dust: {confirmed, suggested, windows, stale}, list?: [{x, y, confirmed, windows, apertures}]}], job}: the dust the app remembers per camera body (sensor positions, time windows, size per aperture; `stale`: learnt before the positions were true sensor ones, kept but not used or added to until camera.dustMap.rebuild)",
             always,
             |s, p| status("dust", s, p)
         ),
@@ -584,7 +633,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Rebuild Sensor Dust Map",
             ["Photo", "Develop Settings"],
             None,
-            "{body?, ids?, clear?: bool (true), sensitivity?: 0..100 (50), wait?} → job: analyses the photos for dust in the background, oldest first (activity row \"Mapping sensor dust\"); a spot in 3 photos over 2 periods is confirmed",
+            "{body?, ids?, clear?: bool (true), sensitivity?: 0..100 (50), wait?} → job: analyses the photos for dust in the background, oldest first (activity row \"Mapping sensor dust\"); a spot in 3 photos over 2 periods is confirmed; the default `clear` also relearns a stale map (see camera.dustMap.status); photos whose automatic Upright is not analysed yet are left out (job errors); mapIssues lists bodies whose map could not be used",
             always,
             |s, p| dust_rebuild(s, p, true)
         ),
@@ -643,7 +692,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Remove Dust",
             ["Photo", "Develop Settings"],
             None,
-            "{sensitivity?: 0..100 (50), add?: bool (true), useMap?: bool (true: add the camera body's known dust, re-checked on this photo), replace?: bool (true: earlier auto-dust spots go), ids?: [photoId] (several: in the background, activity row \"Removing dust\"; default: the selection when more than one, else the active photo), wait?: bool} → one photo: {spots: [{x, y, size, mode, confirmed, confidence}], added, found, confirmed, fromMap, skippedOnDetail, body, learnt}; several: job. Find sensor dust (small soft dark spots on smooth areas) and heal each (or even it out: large faint ones); the spots are tagged auto dust; the photo also teaches its body's dust map",
+            "{sensitivity?: 0..100 (50), add?: bool (true), useMap?: bool (true: add the camera body's known dust, re-checked on this photo), replace?: bool (true: earlier auto-dust spots go), ids?: [photoId] (several: in the background, activity row \"Removing dust\"; default: the selection when more than one, else the active photo), wait?: bool} → one photo: {spots: [{x, y, size, mode, confirmed, confidence}], added, found, confirmed, fromMap, skippedOnDetail, unplaced, offPhoto, unmeasured, body, learnt, map: alone | noMapYet | used | stale | otherSensor | notSaved, mapNote?: what to do for stale / otherSensor / notSaved}; several: job (mapIssues lists the bodies whose map could not be used). Find sensor dust (small soft dark spots on smooth areas) and heal each (or even it out: large faint ones); the spots are tagged auto dust; the photo also teaches its body's dust map",
             has_active,
             find_dust
         ),
@@ -670,9 +719,10 @@ fn dust_rebuild(s: &mut Session, p: &Value, rebuild: bool) -> Result<Value> {
             }
         }
     }
-    let items = dust_items(s, &ids);
+    let (items, left_out) = dust_items(s, &ids);
     let sensitivity = f64_or(p, "sensitivity", 50.0) as f32;
-    let job = Arc::new(SensorJob { what: "dust", total: items.len(), ..Default::default() });
+    let job = Arc::new(SensorJob { what: "dust", total: items.len() + left_out.len(), ..Default::default() });
+    job.left_out(left_out);
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
     start(s, c, job, "Mapping sensor dust", wait, move |job, task| {
         // (one photo at a time, oldest first: a spot's time windows follow the order photos were taken in)
@@ -683,7 +733,8 @@ fn dust_rebuild(s: &mut Session, p: &Value, rebuild: bool) -> Result<Value> {
             let id = item.id;
             let wanted = |b: &Option<String>| only.is_none() || *b == only;
             match crate::memory::in_background(|| analyse_item(item, sensitivity, false, true, only.as_deref())) {
-                Ok((_, _, body)) if wanted(&body) => {
+                Ok((_, dust, body)) if wanted(&body) => {
+                    job.note_map(&body, dust.map);
                     if let Some(b) = body {
                         job.bodies.lock().unwrap_or_else(PoisonError::into_inner).insert(b);
                     }

@@ -342,6 +342,15 @@ impl Frame {
         Affine::scale(1.0 / self.ow, 1.0 / self.oh) * self.out_to_oriented(out_w, out_h)
     }
 
+    /// A position read off a render of this frame, as a fraction (0..1) of that render → the same place as a fraction of
+    /// the transformed image (the render without its flips: where spots, red eye and the crop live). `None` where that is
+    /// not a place (a frame that gives no finite position). The one definition of "render fraction → spot coordinates":
+    /// [`Frame::out_to_source`] goes on from here to the source, and dust and blemish positions are stored through it.
+    pub fn out_to_transformed(&self, p: Point) -> Option<Point> {
+        let q = self.out_to_norm(1, 1).apply(p);
+        (q.x.is_finite() && q.y.is_finite()).then_some(q)
+    }
+
     /// Normalized oriented coords → output pixel (inverse of `out_to_norm`).
     pub fn norm_to_out(&self, out_w: usize, out_h: usize) -> Affine {
         self.out_to_norm(out_w, out_h).inverse().unwrap_or(Affine::IDENTITY)
@@ -383,6 +392,34 @@ impl Frame {
             Some(w) => w.from_source(Point::new(n.x * ow, n.y * oh)).map(|t| to_out.apply(Point::new(t.x / ow, t.y / oh))),
             None => Some(to_out.apply(n)),
         }
+    }
+
+    /// Where the rectangle `b` of the oriented photo (normalized `[x0, y0, x1, y1]`: where masks and stored analyses live)
+    /// shows in a `w × h` render of this frame, as the bounds of its outline in output pixels (not rounded or clamped to
+    /// the render). The flips, a lens or perspective correction, Upright and Transform bend and mirror the rectangle,
+    /// so its sides are walked ([`RECT_WALK_STEPS`] steps each), not just its corners, which would under-cover the
+    /// edges that bow out (a strong lens, a keystone). `None` when no point of the outline can be placed. The one
+    /// definition of "the box a photo rectangle covers in the render"; callers decide what an outline that could not be
+    /// placed completely ([`MappedRect::complete`]) means for them.
+    pub fn photo_rect_in_output(&self, b: [f64; 4], w: usize, h: usize) -> Option<MappedRect> {
+        let to_out = self.for_mask(true).mask_to_out(w, h);
+        let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        let (mut placed, mut complete) = (false, true);
+        for i in 0..=RECT_WALK_STEPS {
+            let t = i as f64 / RECT_WALK_STEPS as f64;
+            let (x, y) = (b[0] + (b[2] - b[0]) * t, b[1] + (b[3] - b[1]) * t);
+            for p in [Point::new(x, b[1]), Point::new(x, b[3]), Point::new(b[0], y), Point::new(b[2], y)] {
+                match to_out(p).filter(|q| q.x.is_finite() && q.y.is_finite()) {
+                    Some(q) => {
+                        (x0, x1) = (x0.min(q.x), x1.max(q.x));
+                        (y0, y1) = (y0.min(q.y), y1.max(q.y));
+                        placed = true;
+                    }
+                    None => complete = false,
+                }
+            }
+        }
+        placed.then_some(MappedRect { bounds: [x0, y0, x1, y1], complete })
     }
 
     /// Normalized coordinates of this frame's transformed image → mask coordinates.
@@ -1188,6 +1225,60 @@ mod tests {
         assert!([(0, 0), (sw - 1, 0), (0, sh - 1), (sw - 1, sh - 1)].into_iter().all(|(x, y)| f.out_pixel_to_photo(&o2t, x, y, true).is_some()));
     }
 
+    /// The box a rectangle of the photo covers in the render holds every pixel that shows it (the sides of a box bow out under
+    /// a lens, a keystone and a turn: walked, not just the corners), is mirrored by the flips and is not a box for a rectangle
+    /// that is not a number.
+    #[test]
+    fn a_photo_rectangle_maps_to_the_box_that_holds_what_shows_it() {
+        let (w, h) = (400usize, 300usize);
+        let rect = [0.05, 0.02, 0.95, 0.12];
+        for (name, s, _) in chain_cases() {
+            let f = Frame::new(w, h, &s, false);
+            let (nw, nh) = f.native_size();
+            let (ow, oh) = (nw.round() as usize, nh.round() as usize);
+            let Some(m) = f.photo_rect_in_output(rect, ow, oh) else { continue };
+            let [x0, y0, x1, y1] = m.bounds;
+            let to_photo = f.for_mask(true).out_to_mask(ow, oh);
+            for y in 0..oh {
+                for x in 0..ow {
+                    let n = to_photo.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                    if m.complete && n.x >= rect[0] && n.x <= rect[2] && n.y >= rect[1] && n.y <= rect[3] {
+                        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                        assert!(
+                            px >= x0 - 1.0 && px <= x1 + 1.0 && py >= y0 - 1.0 && py <= y1 + 1.0,
+                            "{name}: pixel ({x}, {y}) shows the rectangle, box {:?}",
+                            m.bounds
+                        );
+                    }
+                }
+            }
+        }
+        // a strong lens bows the strip's middle out past its corners: the walked box is taller than the corners' box
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = -100.0;
+        let f = Frame::new(w, h, &s, false);
+        let m = f.photo_rect_in_output(rect, w, h).expect("on the render");
+        let to_out = f.for_mask(true).mask_to_out(w, h);
+        let corners: Vec<Point> = [(0, 1), (2, 1), (0, 3), (2, 3)].iter().filter_map(|(i, j)| to_out(Point::new(rect[*i], rect[*j]))).collect();
+        let corner_top = corners.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+        assert!(m.bounds[1] < corner_top - 0.5, "the top edge bows out: {} vs {}", m.bounds[1], corner_top);
+        // the flips mirror it
+        let plain = Frame::new(w, h, &DevelopSettings::default(), false).photo_rect_in_output(rect, w, h).unwrap().bounds;
+        let mut flip = DevelopSettings::default();
+        flip.crop.flip_h = true;
+        flip.crop.flip_v = true;
+        let mirrored = Frame::new(w, h, &flip, false).photo_rect_in_output(rect, w, h).unwrap().bounds;
+        let (fw, fh) = (w as f64, h as f64);
+        for (a, b) in [(plain[0], fw - mirrored[2]), (plain[2], fw - mirrored[0]), (plain[1], fh - mirrored[3]), (plain[3], fh - mirrored[1])] {
+            assert!((a - b).abs() < 1e-6, "{plain:?} vs {mirrored:?}");
+        }
+        // not a number: no box
+        assert!(f.photo_rect_in_output([f64::NAN; 4], w, h).is_none());
+        // part of the outline that cannot be placed: a box of the rest, said to be incomplete
+        assert!(f.photo_rect_in_output([0.1, 0.1, f64::NAN, 0.2], w, h).is_some_and(|m| !m.complete));
+        assert!(f.photo_rect_in_output(rect, w, h).is_some_and(|m| m.complete));
+    }
+
     /// A position of the transformed image (where spots and red eye are stored) maps to the source and back; flips do not
     /// enter it (they are on the output, not on the transformed image), the user orientation and the warp do.
     #[test]
@@ -1238,6 +1329,18 @@ fn mask_to_norm(warp: Option<&Warp>, ow: f64, oh: f64, n: Point) -> Point {
         Some(t) => Point::new(t.x / ow, t.y / oh),
         None => n,
     }
+}
+
+/// Steps along each side of a rectangle that [`Frame::photo_rect_in_output`] maps.
+pub const RECT_WALK_STEPS: usize = 24;
+
+/// A rectangle of the photo as it shows in a render ([`Frame::photo_rect_in_output`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MappedRect {
+    /// `[x0, y0, x1, y1]`: the bounds of the mapped outline, in output pixels.
+    pub bounds: [f64; 4],
+    /// Every point of the outline could be placed; otherwise `bounds` hold only the points that could.
+    pub complete: bool,
 }
 
 /// Output pixel → mask coordinates of a frame ([`Frame::out_to_mask`]).

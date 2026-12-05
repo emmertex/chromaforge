@@ -33,6 +33,7 @@ pub(crate) fn settings_soft(k: SkinSmoothing, eyes: f64, logit: impl Fn(f64, f64
             area: k.area,
             person: k.person,
             orientation: Orientation::Normal,
+            frame: lcc_develop::AnalysisFrame::Photo,
             seg,
             faces: vec![SkinFace { x: 0.5, y: 0.5, eyes }],
         }),
@@ -404,28 +405,51 @@ fn a_small_faces_preview_agrees_with_its_export_in_the_finest_detail() {
     }
 }
 
-/// The fine band's blur by the face's size: [`FINE`]·d as it is from 58 px between the eyes on (as always), and below
-/// that the narrowest blur at the share that keeps the variance, growing with the face and never past 1.
+/// The fine band's blur by the face's size: under the narrowest blur there is ([`skin::NARROWEST_BLUR`], about 82 px between
+/// the eyes) the narrowest blur at the share that keeps the variance, growing with the face up to 1, and from there the
+/// blur wanted. The variance the band really takes out ([`gaussian`]'s boxes are whole pixels) does not jump as a face
+/// grows past 58 px, where the blur used to switch from a half share to twice the variance wanted.
 #[test]
 fn the_fine_bands_blur_follows_the_faces_size() {
     let bucket = |d: f64| skin::Bucket { members: vec![0], all: true, d, region: [0, 0, 1, 1] };
-    // the narrowest blur's standard deviation is what `gaussian` really makes
+    // the narrowest blur's standard deviation is what `gaussian` really makes, for it and for anything up to about 1 px
     assert!((lcc_raster::blur::box_sigma(0.6) as f64 - skin::NARROWEST_BLUR).abs() < 1e-3);
-    for d in [58.0, 60.0, 116.0, 400.0, 3000.0] {
+    assert!((lcc_raster::blur::box_sigma(skin::NARROWEST_BLUR as f32) as f64 - skin::NARROWEST_BLUR).abs() < 1e-3);
+    // from the narrowest blur's width on: the blur wanted, whole
+    let at = skin::NARROWEST_BLUR / skin::FINE;
+    for d in [at, at * 1.0001, 100.0, 116.0, 400.0, 3000.0] {
         let (sigma, share) = bucket(d).fine();
-        assert_eq!((f64::from(sigma) - skin::FINE * d).abs() < 1e-4 * sigma as f64, share == 1.0, "{d}");
+        assert!((f64::from(sigma) - skin::FINE * d).abs() < 1e-4 * f64::from(sigma), "{d}: {sigma}");
         assert_eq!(share, 1.0, "{d} px between the eyes: the band is blurred by {sigma}");
     }
+    // below it: the narrowest blur at a share that grows with the face, reaching 1 where the blur wanted is that narrow
     let mut last = 0.0f32;
-    for d in [1.0, 5.0, 20.0, 40.0, 50.0, 57.0] {
+    for d in [1.0, 5.0, 20.0, 40.0, 50.0, 57.0, 58.0, 60.0, 70.0, 80.0, at * 0.9999] {
         let (sigma, share) = bucket(d).fine();
         assert!(f64::from(sigma) > 0.58, "the blur is one that blurs: {sigma}");
         let wanted = (skin::FINE * d / skin::NARROWEST_BLUR).powi(2) as f32;
         assert!((share - wanted).abs() < 1e-6 && share > last && share < 1.0, "{d}: share {share}, wanted {wanted}, last {last}");
         last = share;
     }
-    // a degenerate face: no fine band, no NaN
-    for d in [0.0, f64::NAN, -3.0] {
+    // the variance the band takes out, by the blur `gaussian` really makes, is continuous as the face grows across 58 px and on
+    // up to the narrowest blur's width (finer than the box blur's own steps further up, which are not this fix's)
+    let taken = |d: f64| {
+        let (sigma, share) = bucket(d).fine();
+        f64::from(share) * f64::from(lcc_raster::blur::box_sigma(sigma)).powi(2)
+    };
+    let mut d = 30.0;
+    while d < at {
+        let (a, b) = (taken(d), taken(d + 0.25));
+        assert!(b >= a * 0.999 && b <= a * 1.03, "the variance taken out jumps between {d} and {} px: {a} → {b}", d + 0.25);
+        d += 0.25;
+    }
+    // and it is the variance wanted (0.01 d)² wherever the blur is the narrowest one
+    for d in [30.0, 58.0, 70.0, 80.0] {
+        let wanted = (skin::FINE * d).powi(2);
+        assert!((taken(d) / wanted - 1.0).abs() < 1e-3, "{d}: takes out {} of the {wanted} wanted", taken(d));
+    }
+    // a degenerate face: no fine band, no NaN, no infinity
+    for d in [0.0, f64::NAN, -3.0, f64::INFINITY, f64::NEG_INFINITY] {
         let (sigma, share) = bucket(d).fine();
         assert!(sigma.is_finite() && share == 0.0, "{d}: {sigma} {share}");
     }
@@ -497,6 +521,78 @@ fn pixels_below_the_coverage_floor_are_left_alone_and_those_above_it_are_retouch
     assert_eq!(unchanged_below, below, "a pixel under the floor is left exactly as it is");
     assert!(changed_above >= above * 99 / 100, "pixels above the floor are retouched: {changed_above} of {above}");
     assert!(changed_in_the_band >= in_the_band * 95 / 100, "and those just above it: {changed_in_the_band} of {in_the_band}");
+}
+
+/// A skin coverage of exactly the floor (1/256, [`skin::MIN_COVER`]) is retouched, the next float below it is not, and the next
+/// above it is: the contract is `coverage < floor` leaves a pixel alone. All three places that apply the floor (the box
+/// of the pixels a group changes, the bands' input, the combine step) hold it, since a pixel the bands' input leaves out
+/// has no weight and is not retouched at all.
+#[test]
+fn a_coverage_of_exactly_the_floor_is_retouched_and_just_under_it_is_not() {
+    let (w, h, d) = (200usize, 120usize, 40.0);
+    let before = banded(w, h, d, &[(0.2, 0.08), (0.06, 0.06)]);
+    let p = skin::Params::of(&SkinSmoothing { amount: 100.0, ..Default::default() });
+    let floor = skin::MIN_COVER;
+    let below = f32::from_bits(floor.to_bits() - 1);
+    let above = f32::from_bits(floor.to_bits() + 1);
+    let changed_with = |coverage: f32| {
+        let cover = lcc_raster::Plane::from_fn(w, h, |_, _| coverage);
+        let faces = vec![skin::FacePx { x: w as f64 / 2.0, y: h as f64 / 2.0, d }];
+        let work = skin::work_of(cover, (0, 0), faces, p, w, h);
+        let mut after = before.clone();
+        skin::apply_work(&mut after, &work);
+        after.data.iter().zip(&before.data).filter(|(a, b)| a != b).count()
+    };
+    assert_eq!(changed_with(below), 0, "a coverage just under the floor leaves everything alone");
+    assert!(changed_with(floor) > w * h / 2, "a coverage of exactly the floor is retouched");
+    assert!(changed_with(above) > w * h / 2, "and one just above it");
+}
+
+/// Faces whose eye distances are within the ratio share their bands: a face exactly the ratio larger than the smallest
+/// is in its bucket, one float more is not.
+#[test]
+fn faces_exactly_the_bucket_ratio_apart_share_their_bands_and_one_float_more_do_not() {
+    let face = |d: f64| skin::FacePx { x: 0.0, y: 0.0, d };
+    let small = 40.0;
+    let exactly = small * skin::BUCKET_RATIO;
+    let more = f64::from_bits(exactly.to_bits() + 1);
+    let less = f64::from_bits(exactly.to_bits() - 1);
+    assert_eq!(skin::buckets(&[face(small), face(exactly)]), vec![vec![0, 1]], "exactly the ratio: one bucket");
+    assert_eq!(skin::buckets(&[face(small), face(less)]), vec![vec![0, 1]], "just under it: one bucket");
+    assert_eq!(skin::buckets(&[face(small), face(more)]), vec![vec![0], vec![1]], "one float over it: two");
+    // (the order faces are given in does not matter, the smallest anchors the group)
+    assert_eq!(skin::buckets(&[face(exactly), face(small)]), vec![vec![1, 0]]);
+}
+
+/// A face the correction cannot place (its centre is far outside the photo: a damaged stored analysis) does not make the
+/// skin "somebody facing away": the skin is still measured by the face's own size, at the middle of the skin; a face that can be placed
+/// keeps its own place, and the unplaceable one is left out beside it.
+#[test]
+fn a_face_the_correction_cannot_place_still_gives_the_skin_its_scale() {
+    let (w, h) = (400usize, 300usize);
+    let k = SkinSmoothing { amount: 100.0, ..Default::default() };
+    let with_faces = |faces: Vec<SkinFace>| {
+        let mut s = settings(k, 0.1, |x, y| ((x - 0.5) / 0.3).hypot((y - 0.5) / 0.4) < 0.5);
+        s.optics.distortion = 100.0;
+        s.skin_analysis.as_mut().expect("an analysis").faces = faces;
+        let frame = Frame::new(w, h, &s, false);
+        let ppl = frame.px_per_long(w);
+        (skin::plan(w, h, &s, &frame, ppl).expect("skin is found"), ppl)
+    };
+    // (the probe: 1e4 of the photo's size away is a place the lens cannot invert)
+    let (work, ppl) = with_faces(vec![SkinFace { x: 1e4, y: 1e4, eyes: 0.1 }]);
+    assert_eq!(work.faces.len(), 1);
+    let eyes = work.faces[0].d / ppl;
+    assert!((eyes - 0.1).abs() < 1e-9, "measured by the face's own eye distance, not the average portrait's ({eyes})");
+    let (cx, cy) = (work.origin.0 as f64 + work.cover.width as f64 / 2.0, work.origin.1 as f64 + work.cover.height as f64 / 2.0);
+    assert!((work.faces[0].x - cx).abs() < 1.0 && (work.faces[0].y - cy).abs() < 1.0, "at the middle of the skin");
+    // beside a face that can be placed it is left out, as before
+    let (work, _) = with_faces(vec![SkinFace { x: 0.5, y: 0.5, eyes: 0.07 }, SkinFace { x: 1e4, y: 1e4, eyes: 0.1 }]);
+    assert_eq!(work.faces.len(), 1);
+    assert!((work.faces[0].x - w as f64 / 2.0).abs() < 2.0, "the placed one is where it is");
+    // no faces at all: the average portrait's, as before
+    let (work, ppl) = with_faces(vec![]);
+    assert!((work.faces[0].d / ppl - skin::NO_FACE_EYES).abs() < 1e-9);
 }
 
 /// Skin without a face (somebody facing away): the bands are measured by an average portrait's eye distance
@@ -575,6 +671,100 @@ fn smooth_skin_speed() {
         let t = std::time::Instant::now();
         smooth(&mut a, &s);
         eprintln!("smooth skin {w}×{h}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
+    }
+}
+
+/// Smooth Skin, the retouch of people's parts and Find Blemishes read a stored grid through one loop, so they agree on
+/// where the skin is: the same coverage at every pixel, and none outside the grid's own rectangle (a stored grid's edge
+/// cells are not extended over the rest of the photo).
+#[test]
+fn smooth_skin_the_parts_retouch_and_blemishes_agree_on_the_coverage_of_a_stored_grid() {
+    use crate::{blemish, masks::SegGrid, retouch};
+    // a grid over part of the photo only (a person's region), skin all the way to its edge cells, under a lens correction
+    let side = 64;
+    let rect = [0.25, 0.2, 0.7, 0.8];
+    let seg = SegMask::from_logits_in(side, &vec![12.0; side * side], rect);
+    let mut s = DevelopSettings { skin: SkinSmoothing::SUBTLE, ..Default::default() };
+    s.optics.distortion = 40.0;
+    s.skin_analysis = Some(SkinAnalysis {
+        area: s.skin.area,
+        person: s.skin.person,
+        orientation: s.orientation,
+        frame: lcc_develop::AnalysisFrame::Photo,
+        seg: seg.clone(),
+        faces: vec![SkinFace { x: 0.45, y: 0.4, eyes: 0.1 }],
+    });
+    let frame = Frame::new(400, 300, &s, false);
+    let (nw, nh) = frame.native_size();
+    let (w, h) = (nw.round() as usize, nh.round() as usize);
+    let work = skin::plan(w, h, &s, &frame, frame.px_per_long(w)).expect("a plan");
+    let plane = blemish::skin_plane(&seg, &frame, w, h).expect("a plane");
+    let grid = SegGrid::new(&seg).expect("a grid");
+    let (rx, ry, part) = retouch::coverage(&grid, &frame, w, h).expect("a part");
+    assert_eq!((rx, ry, part.width, part.height), (work.origin.0, work.origin.1, work.cover.width, work.cover.height), "the same box");
+    let to_photo = frame.for_mask(true).out_to_mask(w, h);
+    let (mut inside, mut outside) = (0, 0);
+    for y in 0..work.cover.height {
+        for x in 0..work.cover.width {
+            let (a, b, c) =
+                (work.cover.data[y * work.cover.width + x], part.data[y * part.width + x], plane.data[(work.origin.1 + y) * w + work.origin.0 + x]);
+            assert!((a - b).abs() < 1e-6 && (a - c).abs() < 1e-6, "({x}, {y}): plan {a}, parts {b}, blemishes {c}");
+            let n = to_photo.apply(lcc_geom::Point::new((work.origin.0 + x) as f64 + 0.5, (work.origin.1 + y) as f64 + 0.5));
+            if n.x >= rect[0] && n.x <= rect[2] && n.y >= rect[1] && n.y <= rect[3] {
+                inside += 1;
+                assert!(a > 0.99, "({x}, {y}) is in the grid, on skin: {a}");
+            } else {
+                outside += 1;
+                assert_eq!(a, 0.0, "({x}, {y}) is outside the grid: no skin");
+            }
+        }
+    }
+    assert!(inside > 1000 && outside > 50, "the box holds both ({inside} inside, {outside} outside)");
+    // and Find Blemishes' whole-render plane has none anywhere outside the rectangle either
+    for (i, c) in plane.data.iter().enumerate() {
+        let n = to_photo.apply(lcc_geom::Point::new((i % w) as f64 + 0.5, (i / w) as f64 + 0.5));
+        if !(n.x >= rect[0] && n.x <= rect[2] && n.y >= rect[1] && n.y <= rect[3]) {
+            assert_eq!(*c, 0.0, "pixel {i} is outside the grid");
+        }
+    }
+}
+
+#[test]
+#[ignore = "timing: cargo test -p lcc-pipeline --release the_coverage_loop_speed -- --ignored --nocapture"]
+fn the_coverage_loop_speed() {
+    use lcc_geom::Point;
+    // a 24 MP export: the person box is most of the frame; without a warp and under a lens correction
+    let (w, h) = (6000usize, 4000usize);
+    for (name, edit) in [("no warp", (|_: &mut DevelopSettings| {}) as fn(&mut DevelopSettings)), ("lens distortion", |s| s.optics.distortion = 40.0)]
+    {
+        let mut s = settings(SkinSmoothing::SUBTLE, 0.09, |x, y| ((x - 0.5) / 0.6).hypot((y - 0.5) / 0.9) < 0.5);
+        edit(&mut s);
+        let frame = Frame::new(w, h, &s, false);
+        let grid = crate::masks::SegGrid::new(&s.skin_analysis.as_ref().expect("an analysis").seg).expect("a grid");
+        let b = grid.bounds_above(skin::MIN_LOGIT).expect("skin");
+        let bx = skin::photo_box_in_output(&frame, b, w, h).expect("a box");
+        for round in 0..3 {
+            let t = std::time::Instant::now();
+            let cover = skin::grid_coverage(&grid, &frame, w, h, bx);
+            let shared = t.elapsed().as_secs_f64() * 1e3;
+            // the affine row step the loops used before the warp was applied to them (valid without one only)
+            let t = std::time::Instant::now();
+            let a = frame.out_to_norm(w, h);
+            let (mw, mh) = (bx.1 - bx.0, bx.3 - bx.2);
+            let mut rows = lcc_raster::Plane::new(mw, mh);
+            lcc_raster::par_rows(&mut rows.data, mw, |y, row| {
+                let n0 = a.apply(Point::new(bx.0 as f64 + 0.5, (bx.2 + y) as f64 + 0.5));
+                for (x, v) in row.iter_mut().enumerate() {
+                    let n = Point::new(n0.x + a.0[0] * x as f64, n0.y + a.0[1] * x as f64);
+                    *v = if grid.contains(n) { 1.0 / (1.0 + skin::fast_exp2(-grid.logit(n) * std::f32::consts::LOG2_E)) } else { 0.0 };
+                }
+            });
+            let step = t.elapsed().as_secs_f64() * 1e3;
+            let worst = cover.data.iter().zip(&rows.data).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+            eprintln!(
+                "{name} round {round}: coverage {mw}x{mh}: shared loop {shared:.1} ms, row step {step:.1} ms (largest difference {worst:.1e}; the row step is only the same mapping without a warp)"
+            );
+        }
     }
 }
 

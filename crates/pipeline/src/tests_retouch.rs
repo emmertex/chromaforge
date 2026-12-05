@@ -18,7 +18,11 @@ pub(crate) fn with_part(mut s: DevelopSettings, part: RetouchPart, inside: impl 
         })
         .collect();
     let mask = RetouchMask { part, person: 0, seg: Some(SegMask::from_logits(side, &logits)) };
-    let mut a = s.retouch_analysis.take().unwrap_or(RetouchAnalysis { orientation: Orientation::Normal, masks: vec![] });
+    let mut a = s.retouch_analysis.take().unwrap_or(RetouchAnalysis {
+        orientation: Orientation::Normal,
+        frame: lcc_develop::AnalysisFrame::Photo,
+        masks: vec![],
+    });
     a.masks.retain(|m| m.part != part);
     a.masks.push(mask);
     s.retouch_analysis = Some(a);
@@ -85,8 +89,11 @@ fn nothing_changes_while_off_without_a_part_or_with_its_eye_off() {
     let mut turned = found.clone();
     turned.orientation = Orientation::Rotate90;
     let mut not_there = on.clone();
-    not_there.retouch_analysis =
-        Some(RetouchAnalysis { orientation: Orientation::Normal, masks: vec![RetouchMask { part: RetouchPart::Teeth, person: 0, seg: None }] });
+    not_there.retouch_analysis = Some(RetouchAnalysis {
+        orientation: Orientation::Normal,
+        frame: lcc_develop::AnalysisFrame::Photo,
+        masks: vec![RetouchMask { part: RetouchPart::Teeth, person: 0, seg: None }],
+    });
     let mut other_person = found.clone();
     other_person.retouch.teeth.person = 2;
     for (what, s) in [

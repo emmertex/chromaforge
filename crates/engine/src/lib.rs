@@ -265,6 +265,31 @@ pub(crate) fn diag_outcome(e: &EngineError) -> lcc_diag::Outcome {
 
 pub type Result<T> = std::result::Result<T, EngineError>;
 
+/// Why [`Session::analysis_frame`] / [`Session::attach_masks`] have no frame to convert positions through: a closed
+/// list, so callers branch on the reason instead of on a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRefusal {
+    /// The photo is not in the catalog.
+    NoPhoto,
+    /// The catalog holds no size for the photo, so no frame can be drawn.
+    NoSize,
+    /// The photo's automatic Upright (Auto, Level, Vertical, Full) has no stored analysis: the render solves it per
+    /// photo, and a frame built here would carry none of it.
+    UprightPending,
+}
+
+impl std::fmt::Display for FrameRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FrameRefusal::NoPhoto => "no such photo",
+            FrameRefusal::NoSize => "the library holds no size for this photo (reload its file first)",
+            FrameRefusal::UprightPending => {
+                "this photo's automatic Upright has not been analysed yet, so positions on it cannot be placed; let the Upright analysis finish (or set Upright to Off) and run this again"
+            }
+        })
+    }
+}
+
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
 pub struct UndoEntry {
@@ -1937,7 +1962,7 @@ impl Session {
             photo.height.max(1) as usize,
             &d,
             true,
-            photo.embedded_lens.as_deref(),
+            crate::media::render_lens(photo),
         );
         d.crop.geometry.rect = frame.crop.rect;
         d
@@ -2129,8 +2154,8 @@ impl Session {
         };
         let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
-            let kept_frame = before.as_ref().and_then(|b| self.attach_frame(id, b));
-            let new_frame = self.attach_frame(id, &settings);
+            let kept_frame = before.as_ref().and_then(|b| self.attach_frame(id, b).ok());
+            let new_frame = self.attach_frame(id, &settings).ok();
             for m in &mut settings.masks {
                 let kept = before.as_ref().is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
@@ -2147,7 +2172,7 @@ impl Session {
             lcc_pipeline::settings_turn::follow_kept(b, &mut settings, t);
         }
         // a clip takes only the global grading controls and the crop: presets, paste and sync drop the rest
-        let settings = Arc::new(if p.kind == lcc_catalog::MediaKind::Video { lcc_pipeline::grade::video_develop(&settings) } else { settings });
+        let settings = Arc::new(if self.is_clip(id) { lcc_pipeline::grade::video_develop(&settings) } else { settings });
         // An edit made at a past History step (not a move between steps) rewrites the history:
         // the later groups are kept and replayed on top (see `history_groups::rewrite`).
         if let Some(c) = p.history_cursor.filter(|c| c.saturating_add(1) < p.history.len())
@@ -2185,36 +2210,52 @@ impl Session {
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
     /// before the warp, from the frame of `drawn` (the settings they were drawn under): they render
     /// where they did, and from then on stay on their content when lens corrections, Upright or
-    /// Transform change.
-    pub fn attach_masks(&self, id: PhotoId, drawn: &DevelopSettings, d: &mut DevelopSettings) {
+    /// Transform change. `Err` when there are old masks and no frame to attach them through
+    /// ([`FrameRefusal::UprightPending`]: an automatic Upright not analysed yet): they stay on the corrected frame, and a
+    /// caller about to store photo coordinates on one of them must refuse instead.
+    pub fn attach_masks(&self, id: PhotoId, drawn: &DevelopSettings, d: &mut DevelopSettings) -> std::result::Result<(), FrameRefusal> {
         if d.masks.iter().all(|m| m.on_photo) {
-            return;
+            return Ok(());
         }
-        let Some(frame) = self.attach_frame(id, drawn) else { return };
+        let frame = self.attach_frame(id, drawn)?;
         for m in &mut d.masks {
             lcc_pipeline::mask_space::attach(m, &frame);
         }
+        Ok(())
     }
 
     /// Whether photo `id` is a video clip.
     pub(crate) fn is_clip(&self, id: PhotoId) -> bool {
-        self.catalog.photo(id).is_some_and(|p| p.kind == lcc_catalog::MediaKind::Video)
+        crate::video::adapter::is_video(self, id)
     }
 
-    /// [`Session::mask_frame`] to attach old masks through (`None`: they stay on the corrected frame for now). Not
+    /// [`Session::mask_frame`] to attach old masks through (`Err`: they stay on the corrected frame for now). Not
     /// while `d` names an automatic Upright mode whose analysis is not stored yet ([`lcc_pipeline::upright::pending`]):
     /// the render solves it per photo, a frame built here carries no Upright, and a mask attached through it would
     /// then be rendered through the whole correction (moving by all of it). The mask is attached by the first edit
     /// made once the analysis is stored.
-    fn attach_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lcc_pipeline::geometry::Frame> {
+    fn attach_frame(&self, id: PhotoId, d: &DevelopSettings) -> std::result::Result<lcc_pipeline::geometry::Frame, FrameRefusal> {
         if lcc_pipeline::upright::pending(&d.effective()) {
-            return None;
+            return Err(FrameRefusal::UprightPending);
         }
-        self.mask_frame(id, d)
+        self.mask_frame(id, d).ok_or(FrameRefusal::NoPhoto)
+    }
+
+    /// The frame of the render of photo `id` under `d`, for converting a position found on that render (dust, blemishes)
+    /// to or from the photo: [`Session::mask_frame`], but only where it is the render's own frame. It is not while an
+    /// automatic Upright has no stored analysis ([`FrameRefusal::UprightPending`]: the render solves it per photo and
+    /// this frame has none, so every position read off the render would be displaced by the whole correction), nor for
+    /// a photo the catalog holds no size for.
+    pub(crate) fn analysis_frame(&self, id: PhotoId, d: &DevelopSettings) -> std::result::Result<lcc_pipeline::geometry::Frame, FrameRefusal> {
+        if self.catalog.photo(id).is_some_and(|p| p.width == 0 || p.height == 0) {
+            return Err(FrameRefusal::NoSize);
+        }
+        self.attach_frame(id, d)
     }
 
     /// The uncropped frame of photo `id` under settings `d`, with its lens: where mask
-    /// coordinates go through its warp ([`lcc_pipeline::geometry::Frame::for_mask`]).
+    /// coordinates go through its warp ([`lcc_pipeline::geometry::Frame::for_mask`]). Carries no Upright an analysis has
+    /// not stored: use [`Session::analysis_frame`] where positions of a render are converted.
     pub(crate) fn mask_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lcc_pipeline::geometry::Frame> {
         let p = self.catalog.photo(id)?;
         Some(lcc_pipeline::geometry::Frame::with_lens(
@@ -2222,7 +2263,7 @@ impl Session {
             p.height.max(1) as usize,
             &d.effective(),
             false,
-            p.embedded_lens.as_deref(),
+            crate::media::render_lens(p),
         ))
     }
 
@@ -2241,8 +2282,11 @@ impl Session {
         // their content while it does, not only once it ends)
         if let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(|m| !m.on_photo)) {
             let mut on = (*d).clone();
-            self.attach_masks(id, &d, &mut on);
-            self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: None })?;
+            // (no frame to attach through while an automatic Upright is pending: the masks stay as they are, and the drag
+            // moves them with the corrected frame as it always did)
+            if self.attach_masks(id, &d, &mut on).is_ok() {
+                self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: None })?;
+            }
         }
         let original = self.develop_of(id).unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
@@ -3222,6 +3266,8 @@ mod tests_quality_scan;
 mod tests_recheck;
 #[cfg(test)]
 mod tests_reload_sha1;
+#[cfg(test)]
+mod tests_render_lens;
 #[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]

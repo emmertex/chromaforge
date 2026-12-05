@@ -205,6 +205,31 @@ fn a_click_off_the_photo_on_an_old_object_mask_is_refused() {
     assert_eq!(active_dev(&s).masks, d.masks, "nothing changed");
 }
 
+/// An Object click on an old mask while an automatic Upright is pending: the click is in photo coordinates and the mask
+/// cannot be put on the photo (no frame that carries the Upright), so it is refused with the reason and nothing is
+/// stored (it used to store the photo-coordinate click on a mask still on the corrected frame, drawn displaced).
+#[test]
+fn a_click_on_an_old_object_mask_waits_for_a_pending_upright_analysis() {
+    use lcc_develop::Upright;
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    let mut d = active_dev(&s);
+    d.geometry.upright = Upright::Auto;
+    let shape = MaskShape::Object { hint: vec![Point::new(0.3, 0.4)], exclude: Vec::new(), seg: None, detail: Vec::new(), edge: 0.0 };
+    d.masks = vec![Mask {
+        id: 1,
+        on_photo: false,
+        components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }],
+        ..Default::default()
+    }];
+    s.catalog.apply(lcc_catalog::Op::SetDevelop { id, settings: std::sync::Arc::new(d.clone()), label: "Old".into(), edited: None }).unwrap();
+    s.active_mask = Some(1);
+    let e = s.execute("mask.objectPoint", &json!({"x": 0.5, "y": 0.5})).unwrap_err().to_string();
+    assert!(e.contains("Upright"), "{e}");
+    assert_eq!(active_dev(&s).masks, d.masks, "nothing was stored on the mask, and it is still on the corrected frame");
+    assert!(!active_dev(&s).masks[0].on_photo);
+}
+
 /// Old masks (on the corrected frame) are attached through a frame that carries the Upright the render uses: with an
 /// automatic Upright mode and no stored analysis there is none to carry, so the mask stays where it was drawn (on the
 /// corrected frame) until the analysis is stored, and is attached by the first edit after that.
