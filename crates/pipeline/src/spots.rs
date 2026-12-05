@@ -561,7 +561,7 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
 #[allow(clippy::too_many_arguments)]
 fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bool], bw: usize, bh: usize, seed: u64) {
     // one more pixel than drawn: the completion's edge never shows
-    let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| *a > 0.0).collect::<Vec<_>>(), 1);
+    let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| in_hole(*a)).collect::<Vec<_>>(), 1);
     let exclude: Vec<bool> = exclude.iter().zip(&hole).map(|(e, h)| *e && !*h).collect();
     let flat: Vec<f32> = tgt.iter().flatten().map(|v| v.max(0.0).sqrt()).collect();
     let guide = lcc_inpaint::Guide { exclude: exclude.iter().any(|e| *e).then_some(exclude.as_slice()) };
@@ -668,6 +668,12 @@ fn fill_seed(spot: &Spot) -> u64 {
     spot.source_offset.map(|o| (o.x.to_bits() ^ o.y.to_bits().rotate_left(32)).wrapping_add(1)).unwrap_or(1)
 }
 
+/// Whether a pixel of stroke alpha `a` is part of the hole a fill rebuilds: the stroke covers it at all. The one predicate
+/// [`fill_box`] (the hole it completes), [`fill_key`] (what it is cached by) and the grain it adds ([`apply_skipping`]) share.
+fn in_hole(a: f32) -> bool {
+    a > 0.0
+}
+
 /// Key of a fill: the box's pixels, which of them the stroke covers (the hole [`fill_box`] rebuilds: `alpha > 0`; how
 /// much it shows, Opacity and Feather, is applied after the fill and is not part of what it solves), where the box is
 /// and the seed (two independent 64-bit hashes).
@@ -682,7 +688,7 @@ fn fill_key(tgt: &[[f32; 3]], alpha: &[f32], geometry: [u64; 4], seed: u64) -> u
             c.map(f32::to_bits).hash(&mut h);
         }
         for a in alpha {
-            (*a > 0.0).hash(&mut h);
+            in_hole(*a).hash(&mut h);
         }
         h.finish()
     };
@@ -804,7 +810,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 let mut filled = Rgb32f { width: bw, height: bh, data: std::mem::take(&mut src) };
                 let inner: Vec<usize> = alpha.iter().enumerate().filter(|(_, a)| **a >= 0.99 * opacity.max(1e-3)).map(|(i, _)| i).collect();
                 let own = lcc_genfill::noise::estimate(&filled, &inner);
-                let changed: Vec<(usize, f32)> = alpha.iter().enumerate().filter(|(_, a)| **a > 0.0).map(|(i, _)| (i, 1.0)).collect();
+                let changed: Vec<(usize, f32)> = alpha.iter().enumerate().filter(|(_, a)| in_hole(**a)).map(|(i, _)| (i, 1.0)).collect();
                 let (vx, vy) = frame.view.map_or((0, 0), |v| (v.x.max(0.0) as u64, v.y.max(0.0) as u64));
                 let noise_seed = spot.stroke_key() ^ k as u64;
                 lcc_genfill::noise::add(&mut filled, &changed, &photo, own.as_ref(), noise_seed, |i| {
@@ -1590,6 +1596,23 @@ mod tests {
     fn stroke_of(s: &DevelopSettings) -> lcc_develop::BrushStroke {
         let lcc_develop::MaskShape::Brush { strokes } = &s.masks[0].components[0].shape else { panic!("a brush") };
         strokes[0].clone()
+    }
+
+    /// The hole a fill rebuilds is where the stroke covers a pixel at all: at, below and above zero (an alpha of zero or less, or
+    /// not a number, is outside it), and the key a fill is cached by hashes the same predicate.
+    #[test]
+    fn the_hole_of_a_fill_is_where_the_stroke_covers_a_pixel_at_all() {
+        for (a, inside) in [(f32::MIN_POSITIVE, true), (1e-30, true), (1.0, true), (0.0, false), (-0.0, false), (-1.0, false), (f32::NAN, false)] {
+            assert_eq!(in_hole(a), inside, "alpha {a:?}");
+        }
+        let tgt = vec![[0.1f32, 0.2, 0.3]; 3];
+        let key = |alpha: &[f32]| fill_key(&tgt, alpha, [1, 2, 3, 4], 7);
+        assert_eq!(
+            key(&[0.0, 0.0, 0.5]),
+            key(&[-0.0, -1.0, 0.9]),
+            "outside the hole is outside, however far outside, and how much it shows is not in the key"
+        );
+        assert_ne!(key(&[f32::MIN_POSITIVE, 0.0, 0.5]), key(&[0.0, 0.0, 0.5]), "the first pixel is in the hole in one and not the other");
     }
 
     /// A window that touches a generated patch's box holds it whole (the grain is fitted from the whole rectangle), one that
