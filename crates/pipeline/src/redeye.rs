@@ -521,4 +521,30 @@ mod tests {
         let p = detect(&src, &frame, &eye);
         assert!(!p.found && p.center == eye.center, "the blank canvas is no pupil: {p:?}");
     }
+
+    /// How red a pixel must be to be neutralised: a pixel whose red leads its green and blue by over half of the red
+    /// (a flash-lit retina is far redder) is neutralised completely, not partly (a pupil whose redness sits just past the
+    /// gate kept a red rim), one under a quarter is left alone (skin, an iris), and in between it is partly neutralised,
+    /// the more the redder.
+    #[test]
+    fn the_red_gate_neutralises_a_clearly_red_pixel_completely_and_leaves_a_brownish_one() {
+        let eye = EyeK { cx: 50.5, cy: 50.5, r: 10.0, darken: 0.0, pet: false, catchlight: None };
+        // a pixel of red 0.5 whose green and blue are `g`: redness (R - G) / R = 1 - 2g
+        let at = |redness: f32| {
+            let g = 0.5 * (1.0 - redness);
+            let c = [0.5, g, g];
+            (c, eye_pixel(c, 50.5, 50.5, &[eye]))
+        };
+        let (c, out) = at(0.55);
+        assert!((out[0] - c[1]).abs() < 1e-4 && out[1] == c[1], "a pixel at redness 0.55 is fully neutralised: {out:?} from {c:?}");
+        let (c, out) = at(0.2);
+        assert_eq!(out, c, "a pixel at redness 0.2 is left as it is");
+        // between the two it is partly neutralised, the more the redder
+        let share = |redness: f32| {
+            let (c, out) = at(redness);
+            (c[0] - out[0]) / (c[0] - c[1])
+        };
+        let shares: Vec<f32> = [0.3, 0.35, 0.4, 0.45].iter().map(|r| share(*r)).collect();
+        assert!(shares.iter().all(|a| *a > 0.0 && *a < 1.0) && shares.windows(2).all(|w| w[0] < w[1]), "{shares:?}");
+    }
 }
