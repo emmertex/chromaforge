@@ -1,0 +1,3 @@
+## Fixes
+
+- **One image for the mask measurements:** `reference_proxy` now draws the photo through the Source plug-in filters itself (`source_stage::aux_source`), for the Whites / Blacks fit and Recolor alike (Recolor read the unfiltered photo, the fit the filtered one), and `reference_proxy_key` carries the filter stack's key. The render and the Colour / Luminance Range pickers share `lin_and_nr` and `after_nr` for the stages between the resample and the masks, and a test compares the image the render evaluates its masks on with the pickers' for every control moved and every context of the dead-control test.

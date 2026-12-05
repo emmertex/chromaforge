@@ -179,8 +179,7 @@ pub fn coc(d: f32, focus: f32, range: f32) -> f32 {
         return 0.0;
     }
     let half = if range.is_finite() { range.clamp(0.0, 1.0) / 2.0 } else { 0.0 };
-    let t = (((d - focus).abs() - half) / FALLOFF).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    lcc_raster::smoothstep(0.0, FALLOFF, (d - focus).abs() - half)
 }
 
 /// How much brighter a tap of colour `c` counts at `boost` (`0..1`): 1 up to mid-grey, rising to
@@ -193,8 +192,7 @@ fn boost_gain(c: [f32; 3], boost: f32) -> f32 {
     if !l.is_finite() {
         return 1.0;
     }
-    let t = ((l - 0.5) / 0.5).clamp(0.0, 1.0);
-    1.0 + BOOST_GAIN * boost.min(1.0) * t * t * (3.0 - 2.0 * t)
+    1.0 + BOOST_GAIN * boost.min(1.0) * lcc_raster::smoothstep(0.5, 1.0, l)
 }
 
 /// Whether offset `(u, v)` (in kernel radii) is inside `shape`'s aperture.

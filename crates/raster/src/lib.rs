@@ -33,9 +33,15 @@ pub fn finite_sample(v: f32) -> f32 {
     }
 }
 /// Smoothstep: 0 at and below `e0`, 1 at and above `e1`, the cubic `3t² − 2t³` of the position between them. The one
-/// definition the pipeline's masks, weights and tone curves share. Edges that meet (`e0 == e1`, or a NaN edge) are a hard
-/// step at `e1`, never 0/0: a pixel on the edge is 1, and the result is always a number for a number `x`. Descending
-/// edges (`e0 > e1`) give the falling curve (`1 − smoothstep(e1, e0, x)`). A NaN `x` stays NaN, as in the plain formula.
+/// definition the pipeline's masks, weights and tone curves share; the kernels' `sstep` (`common.wgsl`) is its twin and
+/// `lcc-gpu`'s parity test holds the two together at every case below.
+///
+/// - Distinct edges: the plain formula. Descending edges (`e0 > e1`) give the falling curve (`1 − smoothstep(e1, e0, x)`).
+///   A NaN `x` stays NaN, as in the plain formula; an infinite `x` is 0 or 1.
+/// - Edges that meet (`e0 == e1`), or a NaN edge (so a NaN width): a hard step at `e1`, never 0/0. A pixel on the edge is
+///   1, and the answer is always a number, including for a NaN `x` (1, a comparison with NaN being false) and a NaN `e1`
+///   (1 for every `x`).
+/// - Outside the contract: edges so far apart that `e1 − e0` overflows (about 1e38 wide); no slider produces them.
 #[inline]
 pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let width = e1 - e0;
@@ -626,7 +632,10 @@ mod tests {
         assert_eq!(smoothstep(f32::NAN, 1.0, 2.0), 1.0);
         assert_eq!(smoothstep(0.0, f32::NAN, 2.0), 1.0);
         assert!(smoothstep(0.0, 1.0, f32::NAN).is_nan());
-        assert!(smoothstep(0.5, 0.5, f32::NAN).is_finite());
+        assert_eq!(smoothstep(0.5, 0.5, f32::NAN), 1.0);
+        // (a NaN `e0` steps at `e1`; a NaN `e1` is 1 for every `x`: the documented answers, which the kernels' twin gives too)
+        assert_eq!((smoothstep(f32::NAN, 1.0, 0.5), smoothstep(f32::NAN, 1.0, 1.5)), (0.0, 1.0));
+        assert_eq!((smoothstep(0.0, f32::NAN, -5.0), smoothstep(0.0, f32::NAN, 5.0)), (1.0, 1.0));
         // infinities
         assert_eq!(smoothstep(0.0, 1.0, f32::INFINITY), 1.0);
         assert_eq!(smoothstep(0.0, 1.0, f32::NEG_INFINITY), 0.0);

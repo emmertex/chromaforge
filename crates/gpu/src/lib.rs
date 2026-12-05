@@ -62,6 +62,8 @@ mod helper;
 mod init;
 #[cfg(not(target_arch = "wasm32"))]
 mod instance;
+#[cfg(not(target_arch = "wasm32"))]
+mod layout;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
 #[cfg(not(target_arch = "wasm32"))]

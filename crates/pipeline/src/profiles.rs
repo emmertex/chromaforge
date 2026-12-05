@@ -84,6 +84,17 @@ pub fn effective(s: &DevelopSettings) -> Cow<'_, DevelopSettings> {
     if apply_look(id, &mut e, k) { Cow::Owned(e) } else { Cow::Borrowed(s) }
 }
 
+/// Whether profile `id` is a look that turns the treatment to Black & White: read from the look itself (its arm sets the
+/// treatment), so a new black-and-white look needs no second list, and an id that is no look is not one whatever it begins
+/// with. [`crate::is_bw`] and the app's menus ask this.
+pub fn is_bw_look(id: &str) -> bool {
+    if !LOOK_IDS.contains(&id) {
+        return false;
+    }
+    let mut e = DevelopSettings::default();
+    apply_look(id, &mut e, 1.0) && e.treatment == Treatment::Bw
+}
+
 looks! { |e, k, add|
     // ---- Basic
     // Eboda Colour: a camera profile's colour (`.dcp`) with the default tone rendered the way Lightroom Classic's
@@ -330,14 +341,20 @@ mod tests {
 
     #[test]
     fn black_and_white_looks_switch_the_treatment_at_any_amount_and_colour_looks_do_not() {
+        let mut bw_looks = 0;
         for id in LOOK_IDS {
-            let bw = *id == "lc.mono" || id.starts_with("lc.bw.");
+            let bw = is_bw_look(id);
+            bw_looks += usize::from(bw);
             for amount in [1.0, 50.0, 100.0, 200.0] {
                 let t = effective(&with(id, amount)).treatment;
                 assert_eq!(t == Treatment::Bw, bw, "{id} at {amount} %: treatment {t:?}");
             }
         }
-        assert!(LOOK_IDS.contains(&"lc.mono") && LOOK_IDS.iter().any(|id| id.starts_with("lc.bw.")));
+        assert!(bw_looks >= 2 && bw_looks < LOOK_IDS.len(), "the looks hold both kinds: {bw_looks} of {}", LOOK_IDS.len());
+        // an id that is no look is no black-and-white look, whatever it begins with; so are the identity and nothing at all
+        for id in ["lc.bw.nope", "lc.mono2", "lc.bw.", "LC.MONO", "lc.color", ""] {
+            assert!(!is_bw_look(id), "{id:?}");
+        }
     }
 
     fn near(a: f64, b: f64) -> bool {

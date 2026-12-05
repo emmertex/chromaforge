@@ -1147,6 +1147,12 @@ pub fn auto_stroke_sigma(bd: &BrushDabs) -> f32 {
     if bd.lrc.is_none() { auto_refine(bd.r).0 } else { 0.0 }
 }
 
+/// How far (px) past a dab's own radius an Auto Mask stroke's refine reaches ([`auto_stroke_reach_in`] adds it to the dabs'
+/// extent): what a window must hold around each dab beyond the dab itself.
+pub fn auto_stroke_margin(bd: &BrushDabs) -> f64 {
+    auto_stroke::refine_margin(auto_stroke_sigma(bd))
+}
+
 /// What an Auto Mask stroke's coverage depends on besides the pixels it reads: its dabs as placed
 /// in this `w × h` plane and its brush (the GPU renderer keeps strokes under it).
 pub fn auto_stroke_key(bd: &BrushDabs, w: usize, h: usize) -> u64 {

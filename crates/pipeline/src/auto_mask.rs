@@ -231,7 +231,12 @@ pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, wh
             let mut frame = Frame::with_lens(kw, kh, s, false, info.lens.as_ref());
             frame.flip_h = false;
             frame.flip_v = false;
-            (id.key, format!("{frame:?}")).hash(&mut hs);
+            // what else `analysis_frame` (`frame_for`) puts in the frame the models sample: the vignetting calibration's
+            // gain, and the lateral CA estimate, which is read from the pixels (not here, where the sizes differ), so
+            // its switch stands for it
+            frame.add_vignetting_calibration(crate::vignetting_calibration::field_for(info, s, frame.orient));
+            let remove_ca = s.optics.remove_ca && s.section_enabled("optics");
+            (id.key, format!("{frame:?}"), remove_ca).hash(&mut hs);
         }
         None => {
             let frame = analysis_frame(src, info, s);
@@ -257,6 +262,8 @@ pub fn for_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Arc<A
 /// model remembers its own failures for a while, [`crate::depth_model`]) so a Depth Range mask picks it up once the
 /// model works, as Lens Blur does; it is not a verdict on the photo for as long as the analysis stays cached.
 fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: impl Fn() -> Option<Plane>) -> Arc<AutoMasks> {
+    // (before any model is read: see `keep`)
+    let stamp = model_generation();
     let (t, tint) = crate::local::effective_wb(info, s);
     let want_depth = crate::depth_model::wanted(s);
     let want_subject = subject_needed(s) && has_subject_model();
@@ -288,17 +295,33 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
     }
     let a = Arc::new(analysed);
     let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if c.len() >= CACHE_LEN {
-        c.remove(0);
-    }
-    c.push((key, a.clone()));
+    keep(&mut c, CACHE_LEN, stamp, key, a.clone());
     a
 }
 
-/// Forget the cached analyses (a model was installed or removed) and move [`model_generation`] on.
+/// Forget the cached analyses (a model was installed or removed) and move [`model_generation`] on. Every
+/// installer (`set_subject_model`, `set_scene_model`, `set_depth_model`) writes its model, calls this, and only then
+/// empties its own cache: the generation moves before any cache is emptied, which is what [`keep`] relies on.
 pub(crate) fn clear_cache() {
+    MODEL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
-    MODEL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Put `value` under `key` in a model cache `list` of at most `cap` entries (oldest out first), unless a model was
+/// installed or removed since `stamp` ([`model_generation`], read BEFORE the model was read): the result then is the
+/// replaced model's, which the caller still uses for its own render but must not leave behind as the new model's
+/// answer. The one place the Subject, scene and depth caches and the analysis cache decide this; call it with the
+/// cache's lock held. Installers move the generation before they empty a cache, so a stamp that still matches under
+/// the lock means the emptying (if any) is still to come. Returns whether the value was kept.
+pub(crate) fn keep<T>(list: &mut Vec<(u64, T)>, cap: usize, stamp: u64, key: u64, value: T) -> bool {
+    if model_generation() != stamp {
+        return false;
+    }
+    if list.len() >= cap {
+        list.remove(0);
+    }
+    list.push((key, value));
+    true
 }
 
 static MODEL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -307,7 +330,7 @@ static MODEL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// caches mix it into their keys for photos whose masks use an automatic selection, so those
 /// re-render at once with the new model.
 pub fn model_generation() -> u64 {
-    MODEL_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    MODEL_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// A segmentation model for the Subject (and, inverted, Background) selection: given the whole
@@ -329,8 +352,8 @@ pub const MODEL_EDGE: usize = 1024;
 /// Install (or with `None` remove) the subject model; cached model selections are dropped.
 pub fn set_subject_model(m: Option<Arc<SubjectModel>>) {
     *SUBJECT_MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
-    SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     clear_cache();
+    SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 /// Whether a subject model is installed.
@@ -364,6 +387,7 @@ pub fn model_input(img: &Rgb32f) -> Vec<u8> {
 
 /// The installed model's Subject selection of `src` under `s` (cached), if there is a model.
 fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
+    let stamp = model_generation();
     let model = SUBJECT_MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
     let frame = analysis_frame(src, info, s);
     let key = photo_key(src, info, s, "subject", ());
@@ -384,10 +408,7 @@ fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option
         return None;
     }
     let mut c = SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if c.len() >= CACHE_LEN {
-        c.remove(0);
-    }
-    c.push((key, p.clone()));
+    keep(&mut c, CACHE_LEN, stamp, key, p.clone());
     Some(p)
 }
 
@@ -917,5 +938,95 @@ mod tests {
             assert!((mirrored.get(x, y) - plain.get(W - 1 - x, y)).abs() < 1e-4, "({x}, {y}) Flip H");
             assert!((upside_down.get(x, y) - plain.get(x, H - 1 - y)).abs() < 1e-4, "({x}, {y}) Flip V");
         }
+    }
+    /// A Subject model replaced while it ran: its result serves the render it was started for, but is not kept as the
+    /// new model's answer for the photo (D69: only the scene model had this guard), neither in the model's own cache
+    /// nor in the analysis cache.
+    #[test]
+    fn a_subject_result_of_a_model_replaced_while_it_ran_is_not_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const W: usize = 40;
+        const H: usize = 15;
+        let input = (MODEL_EDGE, MODEL_EDGE * H / W);
+        let src = Rgb32f::from_fn(W, H, |x, _| [0.15 + 0.7 * x as f32 / W as f32, 0.35, 0.3]);
+        let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
+        let (info, s) = (SourceInfo::default(), DevelopSettings::default());
+        let newer_runs = Arc::new(AtomicUsize::new(0));
+        let counted = newer_runs.clone();
+        let newer: Arc<SubjectModel> = Arc::new(move |_: &[u8], w: usize, h: usize| {
+            if (w, h) != input {
+                return None;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(Plane { width: w, height: h, data: vec![0.25; w * h] })
+        });
+        let make_older = || -> Arc<SubjectModel> {
+            let swap = newer.clone();
+            Arc::new(move |_: &[u8], w: usize, h: usize| {
+                if (w, h) != input {
+                    return None;
+                }
+                // a settings change in the middle of the run installs another model
+                set_subject_model(Some(swap.clone()));
+                Some(Plane { width: w, height: h, data: vec![0.75; w * h] })
+            })
+        };
+        set_subject_model(Some(make_older()));
+        let first = model_subject(&src, &info, &s).expect("the run still answers its own render");
+        assert!(first.data.iter().all(|v| *v == 0.75));
+        assert_eq!(newer_runs.load(Ordering::SeqCst), 0);
+        let second = model_subject(&src, &info, &s).expect("the new model answers");
+        assert_eq!(newer_runs.load(Ordering::SeqCst), 1, "the old model's result was kept for the new one");
+        assert!(second.data.iter().all(|v| *v == 0.25));
+        // the analysis cache too: an analysis made with the replaced model is not kept under the new one
+        let with_subject = DevelopSettings {
+            masks: vec![lcc_develop::Mask {
+                id: 1,
+                components: vec![lcc_develop::MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: Default::default(),
+                    invert: false,
+                    shape: MaskShape::Subject,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        set_subject_model(Some(make_older()));
+        let a = for_source(&src, &info, &with_subject);
+        assert!(a.subject.data.iter().all(|v| *v == 0.75), "the render the run was started for used the old model");
+        let b = for_source(&src, &info, &with_subject);
+        assert!(!Arc::ptr_eq(&a, &b), "the analysis of the replaced model stayed cached");
+        assert!(b.subject.data.iter().all(|v| *v == 0.25), "the new model's subject");
+    }
+    /// A photo keyed by its identity is keyed by the frame the models sample, which carries the vignetting calibration's
+    /// gain and the estimated lateral CA (I-A03): turning either on is another frame, so a cached Sky, Subject or scene
+    /// analysis made on the other one is not reused. White balance and the flips are not part of it, and one photo at
+    /// two decode sizes is one key.
+    #[test]
+    fn an_identity_key_follows_the_calibration_and_remove_ca_and_nothing_the_models_do_not_see() {
+        use crate::vignetting_calibration::tests::{raw_scene, settings};
+        let (img, map, raw_info) = raw_scene();
+        let info = SourceInfo { identity: Some(crate::SourceIdentity { key: 99, size: [240, 160] }), ..raw_info };
+        let key = |s: &DevelopSettings| photo_key(&img, &info, s, "scene", ());
+        let base = DevelopSettings::default();
+        let k = key(&base);
+        let cal = settings(Some(map.clone()), 100.0);
+        assert_ne!(key(&cal), k, "the calibration");
+        assert_ne!(key(&cal), key(&settings(Some(map), 40.0)), "its amount");
+        let mut ca = base.clone();
+        ca.optics.remove_ca = true;
+        assert_ne!(key(&ca), k, "Remove CA");
+        let mut ca_off = ca.clone();
+        ca_off.disabled_sections.push("optics".into());
+        assert_eq!(key(&ca_off), k, "Remove CA with the Optics eye off applies nothing");
+        let mut other = base.clone();
+        other.light.exposure = 1.0;
+        other.wb.temp = 9000.0;
+        other.crop.flip_h = true;
+        assert_eq!(key(&other), k, "exposure, white balance and a flip");
+        let small = Rgb32f::from_fn(120, 80, |x, y| [x as f32 / 120.0, y as f32 / 80.0, 0.3]);
+        assert_eq!(photo_key(&small, &info, &cal, "scene", ()), key(&cal), "another decode size of the photo");
     }
 }

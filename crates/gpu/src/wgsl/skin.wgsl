@@ -164,23 +164,23 @@ fn band_at(which: u32, x: u32, y: u32, f: u32, w: u32, h: u32) -> vec4<f32> {
 }
 
 // The bands' input over the region: log luminance and colour ratios premultiplied by the
-// coverage, and the coverage. P: w, rx0, ry0, rw, rh, ox, oy, cw, ch, min coverage, KR, KG, KB, EPS.
+// coverage, and the coverage. P: `layout::SKIN_LAB` (`SKL_<FIELD>`).
 @compute @workgroup_size(16, 16)
 fn skin_lab(@builtin(global_invocation_id) g: vec3<u32>) {
-    let w = pu(0u);
-    let rw = pu(3u);
-    let rh = pu(4u);
+    let w = pu(SKL_W);
+    let rw = pu(SKL_RW);
+    let rh = pu(SKL_RH);
     if (g.x >= rw || g.y >= rh) {
         return;
     }
-    let gx = pu(1u) + g.x;
-    let gy = pu(2u) + g.y;
+    let gx = pu(SKL_RX0) + g.x;
+    let gy = pu(SKL_RY0) + g.y;
     let o = (g.y * rw + g.x) * 4u;
-    let m = coverage(gx, gy, pu(5u), pu(6u), pu(7u), pu(8u));
+    let m = coverage(gx, gy, pu(SKL_OX), pu(SKL_OY), pu(SKL_CW), pu(SKL_CH));
     var out = vec4<f32>(0.0);
-    if (m >= pf(9u)) {
+    if (m >= pf(SKL_MIN_COVER)) {
         let i = (gy * w + gx) * 3u;
-        let l = to_lab(vec3<f32>(img[i], img[i + 1u], img[i + 2u]), vec4<f32>(pf(10u), pf(11u), pf(12u), pf(13u)));
+        let l = to_lab(vec3<f32>(img[i], img[i + 1u], img[i + 2u]), vec4<f32>(pf(SKL_LAB_K), pf(SKL_LAB_K + 1u), pf(SKL_LAB_K + 2u), pf(SKL_LAB_K + 3u)));
         if (l.ok) {
             out = vec4<f32>(l.v * m, m);
         }
@@ -192,14 +192,14 @@ fn skin_lab(@builtin(global_invocation_id) g: vec3<u32>) {
 }
 
 // `skin::reduce`: f × f box means of the 4-channel `fine` (sw × sh) into `lab` (dw × dh); the last
-// row and column average what they have. P: sw, sh, f, dw, dh.
+// row and column average what they have. P: `layout::SKIN_REDUCE` (`SKR_<FIELD>`).
 @compute @workgroup_size(16, 16)
 fn skin_reduce(@builtin(global_invocation_id) g: vec3<u32>) {
-    let sw = pu(0u);
-    let sh = pu(1u);
-    let f = pu(2u);
-    let dw = pu(3u);
-    let dh = pu(4u);
+    let sw = pu(SKR_SW);
+    let sh = pu(SKR_SH);
+    let f = pu(SKR_F);
+    let dw = pu(SKR_DW);
+    let dh = pu(SKR_DH);
     if (g.x >= dw || g.y >= dh) {
         return;
     }
@@ -239,32 +239,30 @@ fn owner(x: f32, y: f32, n: u32, base: u32) -> u32 {
     return best;
 }
 
-// The combine step over the region, in place on `img` (`skin::smooth_bucket`). P: w, rx0, ry0,
-// rw, rh, ox, oy, cw, ch, mid f, mid w, mid h, low f, low w, low h, all, faces, members' mask (2
-// words), then floats from word 19: amount, k_mid, k_low, k_chroma, tex, even, even_c, red,
-// shine, min coverage, shine margin, shine strength, KR, KG, KB, EPS, the fine band's share (`Bucket::fine`); then
-// the faces (x, y, d).
+// The combine step over the region, in place on `img` (`skin::smooth_bucket`). P: `layout::SKIN_COMBINE`
+// (`SK_<FIELD>`, written into the prelude by `constants()` and filled by name on the host): the region, the reduced
+// bands, whether the bucket takes every face, the faces' count and members' mask, the combine constants, the fine
+// band's share (`Bucket::fine`); then, from `SK_FACES`, the faces (x, y, d each).
 @compute @workgroup_size(16, 16)
 fn skin_combine(@builtin(global_invocation_id) g: vec3<u32>) {
-    let w = pu(0u);
-    let rw = pu(3u);
-    let rh = pu(4u);
+    let w = pu(SK_W);
+    let rw = pu(SK_RW);
+    let rh = pu(SK_RH);
     if (g.x >= rw || g.y >= rh) {
         return;
     }
-    let gx = pu(1u) + g.x;
-    let gy = pu(2u) + g.y;
-    let m = coverage(gx, gy, pu(5u), pu(6u), pu(7u), pu(8u));
-    let f0 = 19u;
-    if (m < pf(f0 + 9u)) {
+    let gx = pu(SK_RX0) + g.x;
+    let gy = pu(SK_RY0) + g.y;
+    let m = coverage(gx, gy, pu(SK_OX), pu(SK_OY), pu(SK_CW), pu(SK_CH));
+    if (m < pf(SK_MIN_COVER)) {
         return;
     }
-    if (pu(15u) == 0u) {
-        let o = owner(f32(gx) + 0.5, f32(gy) + 0.5, pu(16u), f0 + 17u);
+    if (pu(SK_ALL) == 0u) {
+        let o = owner(f32(gx) + 0.5, f32(gy) + 0.5, pu(SK_FACES_N), SK_FACES);
         if (o >= SKIN_FACES) {
             return;
         }
-        if (((pu(17u + o / 32u) >> (o % 32u)) & 1u) == 0u) {
+        if (((pu(SK_MEMBERS + o / 32u) >> (o % 32u)) & 1u) == 0u) {
             return;
         }
     }
@@ -275,26 +273,26 @@ fn skin_combine(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     let ii = (gy * w + gx) * 3u;
     let px = vec3<f32>(img[ii], img[ii + 1u], img[ii + 2u]);
-    let amount = pf(f0);
-    let k_mid = pf(f0 + 1u);
-    let k_low = pf(f0 + 2u);
-    let k_chroma = pf(f0 + 3u);
-    let tex = pf(f0 + 4u);
-    let even = pf(f0 + 5u);
-    let even_c = pf(f0 + 6u);
-    let red = pf(f0 + 7u);
-    let shine_amt = pf(f0 + 8u);
-    let margin = pf(f0 + 10u);
-    let strength = pf(f0 + 11u);
-    let k = vec4<f32>(pf(f0 + 12u), pf(f0 + 13u), pf(f0 + 14u), pf(f0 + 15u));
+    let amount = pf(SK_AMOUNT);
+    let k_mid = pf(SK_K_MID);
+    let k_low = pf(SK_K_LOW);
+    let k_chroma = pf(SK_K_CHROMA);
+    let tex = pf(SK_TEX);
+    let even = pf(SK_EVEN);
+    let even_c = pf(SK_EVEN_C);
+    let red = pf(SK_RED);
+    let shine_amt = pf(SK_SHINE);
+    let margin = pf(SK_MARGIN);
+    let strength = pf(SK_STRENGTH);
+    let k = vec4<f32>(pf(SK_LAB_K), pf(SK_LAB_K + 1u), pf(SK_LAB_K + 2u), pf(SK_LAB_K + 3u));
     let r = 1.0 / v.w;
     let v0 = vec3<f32>(v.x * r, v.y * r, v.z * r);
     // (`skin::fine_band`: a share of the way from the pixel's own value to the blurred one, under a pixel's blur)
-    let fine_share = pf(f0 + 16u);
+    let fine_share = pf(SK_FINE_SHARE);
     let blurred = norm(fine4(ri), v0);
     let v1 = select(v0 + fine_share * (blurred - v0), blurred, fine_share >= 1.0);
-    let v2 = norm(band_at(0u, g.x, g.y, pu(9u), pu(10u), pu(11u)), v1);
-    let v3 = norm(band_at(1u, g.x, g.y, pu(12u), pu(13u), pu(14u)), v2);
+    let v2 = norm(band_at(0u, g.x, g.y, pu(SK_MID_F), pu(SK_MID_W), pu(SK_MID_H)), v1);
+    let v3 = norm(band_at(1u, g.x, g.y, pu(SK_LOW_F), pu(SK_LOW_W), pu(SK_LOW_H)), v2);
     let hi = v0.x - v1.x;
     let md = v1.x - v2.x;
     let lo = v2.x - v3.x;

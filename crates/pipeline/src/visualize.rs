@@ -393,13 +393,19 @@ pub fn sharpen_view(o: Overlay, img: &mut Rgba8, s: &DevelopSettings, log_l: &Pl
 /// Blur radius (Gaussian sigma) of the spot view, as a fraction of the long edge.
 const SPOT_SIGMA: f64 = 0.006;
 
+/// The blur (Gaussian sigma, px) the spot view takes its high-pass against: [`SPOT_SIGMA`] of the long edge, at least 0.8 px.
+/// The one number the view ([`spots`]) blurs with and the window's reach ([`reach`]) grows by.
+fn spot_view_sigma(ppl: f64) -> f32 {
+    (SPOT_SIGMA * ppl).max(0.8) as f32
+}
+
 /// How far (output pixels) overlay `o` reads around a pixel of the finished image: the Visualize Spots view blurs the
 /// image to take the high-pass of it, so a window must hold the blur's reach more than it shows to draw what the whole
 /// frame does ([`crate::plan`] grows it); 0 for every other overlay.
 pub fn reach(o: Overlay, ppl: f64) -> f64 {
     match o {
         Overlay::Spots(_) => {
-            let sigma = (SPOT_SIGMA * ppl).max(0.8) as f32;
+            let sigma = spot_view_sigma(ppl);
             // (the box radii the blur is made of, as `gaussian` takes them, for an image of any size)
             lcc_raster::blur::radii_for(sigma, usize::MAX / 4, usize::MAX / 4).map_or(0.0, |r| r.iter().map(|&v| v as f64).sum())
         }
@@ -423,7 +429,7 @@ fn spots(img: &mut Rgba8, t: u8, ppl: f64) {
         let p = img.data[y * w + x];
         (0.2126 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.0722 * p[2] as f32) / 255.0
     });
-    let b = lcc_raster::blur::gaussian(&l, (SPOT_SIGMA * ppl).max(0.8) as f32);
+    let b = lcc_raster::blur::gaussian(&l, spot_view_sigma(ppl));
     let thr = spot_threshold(t);
     for (i, px) in img.data.iter_mut().enumerate() {
         let v = if (l.data[i] - b.data[i]).abs() > thr { 255 } else { 0 };

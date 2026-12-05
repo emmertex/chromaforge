@@ -806,20 +806,21 @@ pub fn analyze_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> A
     a
 }
 
-/// What an Upright analysis of a source depends on besides the source's pixels: the lens-corrected frame it looks
-/// at ([`analysis_luminance`]) is the oriented photo with its Optics section's corrections (manual and profile,
-/// the Optics section switched on or off, Remove CA, the vignetting calibration) and the file's embedded lens
-/// data. Two settings with the same basis have the same analysis of the same pixels: it keys the analysis cache
-/// ([`analyze_source`]), and a result worked out for one basis is not for a photo whose settings have another
-/// (the engine's background worker lands a result only when the photo's basis is still the one it was computed for).
+/// What an Upright analysis of a source depends on besides the source's pixels: the frame it looks at
+/// ([`analysis_luminance`]: [`crate::frame_for`] of the settings with no crop or perspective) and the image the engine
+/// hands it ([`crate::source_stage::aux_source`]). That is the orientation, the Optics settings and the Optics
+/// section's eye (the only section `frame_for` reads), the file's embedded lens, the vignetting calibration's gain
+/// ([`crate::vignetting_calibration::field_for`], by the map's content, not only the id the settings name), and the
+/// Source filter stack with film dust ([`crate::source_stage::aux_key`]). Nothing else counts: another section's eye
+/// or any other edit keeps the basis. Two settings with the same basis have the same analysis of the same pixels: it
+/// keys the analysis cache ([`analyze_source`]), and a result worked out for one basis is not for a photo whose
+/// settings have another (the engine's background worker lands a result only when the photo's basis is still the one
+/// it was computed for). The estimated lateral CA is read from the pixels, which the cache key has: only the
+/// `remove_ca` switch is here.
 pub fn analysis_basis(info: &SourceInfo, s: &DevelopSettings) -> u64 {
-    let settings = lcc_develop::DevelopSettings {
-        optics: s.optics.clone(),
-        orientation: s.orientation,
-        disabled_sections: s.disabled_sections.clone(),
-        ..Default::default()
-    };
-    crate::hash_of((settings.hash64(), format!("{:?}", info.lens)))
+    let framing = lcc_develop::DevelopSettings { optics: s.optics.clone(), orientation: s.orientation, ..Default::default() };
+    let gain = crate::vignetting_calibration::field_for(info, s, s.orientation).map(|f| (f.key, f.amount.to_bits()));
+    crate::hash_of((framing.hash64(), s.section_enabled("optics"), format!("{:?}", info.lens), gain, crate::source_stage::aux_key(info, s)))
 }
 
 /// The most Auto straighten turns a photo (degrees). Measured on 68 photos straightened by hand
@@ -1103,6 +1104,72 @@ mod tests {
         assert!(!changes(&|s| s.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.1, 0.9, 0.9)), "the crop");
         assert!(!changes(&|s| s.geometry.upright = Upright::Auto), "the Upright mode");
         assert!(!changes(&|s| s.geometry.rotate = 3.0), "the Transform sliders");
+    }
+
+    /// The basis is what the analysis reads and nothing it does not (D12, I-A03, I-B07). Another section's eye keeps it;
+    /// a Source filter that renders (the analysis reads the filtered source), the vignetting calibration's gain (the
+    /// frame carries it), its amount and the map's arrival in the catalog's table change it. A filter that does not
+    /// render (another stage, switched off, the Plug-in Filters section's eye off) does not. And it is sound against
+    /// the analysis itself: whenever the plane Upright looks at differs, so does the basis.
+    #[test]
+    fn the_analysis_basis_follows_the_filters_and_the_calibration_and_not_the_other_sections() {
+        use crate::tests_plugin_filters::{info as filter_info, with};
+        use crate::vignetting_calibration::tests::{raw_scene, settings};
+        let (img, map, raw_info) = raw_scene();
+        let plugins = filter_info();
+        let base = DevelopSettings::default();
+        let b0 = analysis_basis(&plugins, &base);
+        // sections whose eye the analysis does not read
+        for section in ["light", "color", "curve", "detail", "geometry", "effects", "retouch", "calibration", "pluginFilters"] {
+            let mut s = base.clone();
+            s.disabled_sections.push(section.into());
+            assert_eq!(analysis_basis(&plugins, &s), b0, "the {section} section's eye");
+        }
+        // Source filters
+        let source = with(&[lcc_develop::FilterStage::Source], "t.invert");
+        assert_ne!(analysis_basis(&plugins, &source), b0, "a Source filter that renders");
+        let display = with(&[lcc_develop::FilterStage::Display], "t.invert");
+        assert_eq!(analysis_basis(&plugins, &display), b0, "a Display filter is not read");
+        let mut off = source.clone();
+        off.plugin_filters[0].enabled = false;
+        assert_eq!(analysis_basis(&plugins, &off), b0, "a filter switched off");
+        let mut eye = source.clone();
+        eye.disabled_sections.push("pluginFilters".into());
+        assert_eq!(analysis_basis(&plugins, &eye), b0, "the Plug-in Filters section's eye off: no filter renders");
+        // the calibration
+        let (cal, cal_half) = (settings(Some(map.clone()), 100.0), settings(Some(map.clone()), 50.0));
+        let raw_base = analysis_basis(&raw_info, &base);
+        assert_ne!(analysis_basis(&raw_info, &cal), raw_base, "the calibration applies");
+        assert_ne!(analysis_basis(&raw_info, &cal), analysis_basis(&raw_info, &cal_half), "its amount");
+        let no_map = SourceInfo { vignetting_maps: None, ..raw_info.clone() };
+        assert_ne!(analysis_basis(&no_map, &cal), analysis_basis(&raw_info, &cal), "the map arriving in the catalog's table (same settings)");
+        let mut optics_off = cal.clone();
+        optics_off.disabled_sections.push("optics".into());
+        // sound against the plane the analysis looks at
+        let look = |info: &SourceInfo, s: &DevelopSettings| {
+            let aux = crate::source_stage::aux_source(&img, info, s);
+            analysis_luminance(aux.as_deref().unwrap_or(&img), info, s, 128)
+        };
+        let raw_plugins = SourceInfo { filters: plugins.filters.clone(), ..raw_info.clone() };
+        let mut cases: Vec<(&str, DevelopSettings)> = vec![("calibration", cal.clone()), ("half calibration", cal_half), ("source filter", source)];
+        cases.push(("calibration and Optics eye off", optics_off));
+        let mut turned = base.clone();
+        turned.orientation = lcc_geom::Orientation::Rotate90;
+        cases.push(("orientation", turned));
+        let mut exposed = base.clone();
+        exposed.light.exposure = 1.0;
+        cases.push(("exposure", exposed));
+        let mut hidden = cal.clone();
+        hidden.disabled_sections.push("light".into());
+        cases.push(("calibration and another eye", hidden));
+        let reference = look(&raw_plugins, &base);
+        for (what, s) in cases {
+            let differs = look(&raw_plugins, &s) != reference;
+            let rekeyed = analysis_basis(&raw_plugins, &s) != analysis_basis(&raw_plugins, &base);
+            assert!(!differs || rekeyed, "{what}: the analysis plane changed but the basis did not");
+        }
+        assert!(look(&raw_plugins, &cal) != reference, "the calibration changes what the analysis sees (else this checks nothing)");
+        assert!(look(&raw_plugins, &with(&[lcc_develop::FilterStage::Source], "t.invert")) != reference, "a Source filter does too");
     }
 
     /// The cached analysis is the analysis of the settings it is asked for: asking after another basis (the Optics section

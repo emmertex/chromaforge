@@ -253,8 +253,7 @@ fn nr_col(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) 
     let md = vec3<f32>(b[3u * i], b[3u * i + 1u], b[3u * i + 2u]);
     var out = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
-        var s = clamp((abs(c0[k] - md[k]) - lo) / max(hi - lo, 1e-6), 0.0, 1.0);
-        s = s * s * (3.0 - 2.0 * s);
+        let s = sstep(lo, hi, abs(c0[k] - md[k]));
         let tk = t + (1.0 - t) * s;
         out[k] = max((c0[k] + (cb[k] - c0[k]) * tk) * yl, 0.0);
     }

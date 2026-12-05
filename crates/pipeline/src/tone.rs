@@ -199,8 +199,9 @@ fn lut_ev(i: usize) -> f32 {
     LUT_MIN_EV + (LUT_MAX_EV - LUT_MIN_EV) * i as f32 / (LUT_N - 1) as f32
 }
 
-/// An HDR peak as the builders read it: a broken one (NaN, infinite) or one below SDR white is SDR white (1).
-fn sane_peak(peak: f32) -> f32 {
+/// An HDR peak as every reader takes it (the table builders, `sdr_rolloff`, the brightness stage and the GPU's `PEAK`
+/// word): a broken one (NaN, infinite) or one below SDR white is SDR white (1).
+pub fn sane_peak(peak: f32) -> f32 {
     if peak.is_finite() { peak.max(1.0) } else { 1.0 }
 }
 
@@ -217,7 +218,10 @@ fn hdr_top(white_ev: f32, peak: f32) -> f32 {
 
 /// The HDR lift: above SDR (`peak` > 1) an SDR display value `o` gains up to `peak − 1` more along a smoothstep in scene
 /// EV `ev`, from [`HDR_FROM_EV`] to `top` ([`hdr_top`]), and stays within 0..=`peak`; at `peak` 1 it is `o`. The one
-/// definition of the lift, so the generic, camera and base-curve tables (and an HDR display table) lift alike.
+/// definition of the lift, so the generic, camera and base-curve tables lift alike. Each builder passes the scene EV its
+/// curve sees: the camera and base-curve tables the table's own `ev`, the generic table `ev * slope` (the EV after its
+/// Contrast), so with Contrast away from 0 its lift starts at a different table EV by design. `display_hdr` does not use
+/// the lift: its sources are display-referred, and it has its own exponential shoulder towards `peak`.
 fn hdr_lift(o: f32, peak: f32, top: f32, ev: f32) -> f32 {
     if peak > 1.0 { (o + (peak - 1.0) * smooth(HDR_FROM_EV, top, ev)).clamp(0.0, peak) } else { o }
 }
@@ -452,7 +456,7 @@ impl ToneMap {
     /// gradation and each stop of HDR highlight takes a share of the SDR range. `peak ≤ 1` (or
     /// non-finite) leaves the table unchanged.
     pub fn sdr_rolloff(mut self, peak: f32) -> ToneMap {
-        if !peak.is_finite() || peak <= 1.0 {
+        if sane_peak(peak) <= 1.0 {
             return self;
         }
         let k = ROLLOFF_KNEE;
@@ -1334,5 +1338,35 @@ mod tests {
             c[at] = 4.5;
             assert!(tone.with_chroma(c).is_none(), "entry {at}");
         }
+    }
+
+    /// Where the generic scene-linear curve reaches display white, in stops past the sensor's white (scene 1.0): by
+    /// bisection on the finished table, whatever the curve's own constants are.
+    fn white_point_stops(tone: &ToneMap) -> f32 {
+        let (mut lo, mut hi) = (-2.0f32, 6.0f32);
+        for _ in 0..40 {
+            let mid = 0.5 * (lo + hi);
+            if tone.apply(mid.exp2()) >= 0.999 { hi = mid } else { lo = mid }
+        }
+        hi
+    }
+
+    /// What Whites does to the generic curve, as an exposure photographer sees it: at 0 the curve reaches white about a
+    /// quarter stop past the sensor's white (scene 1.0, the figure the V8 knee is documented against, upstream #1632:
+    /// a white point a fifth of a stop either side would put the sensor's white at 8-bit 255 or leave a stop of
+    /// headroom), and a full Whites slider moves that point by about 1.6 stops, up for Whites below 0 and down for Whites above.
+    #[test]
+    fn the_generic_curve_reaches_white_a_quarter_stop_past_the_sensors_white_and_whites_moves_it_16_stops() {
+        let at = |whites: f64| white_point_stops(&ToneMap::new(0.0, whites, 0.0));
+        let neutral = at(0.0);
+        assert!((0.15..=0.35).contains(&neutral), "white is reached {neutral} stops past the sensor's white");
+        let (up, down) = (at(-100.0), at(100.0));
+        // (a full slider is 1.6 stops of white point; the curve is flatter near a lower white point, so the stops to reach
+        // 0.999 of white run a little more at +100: hence the wider bound there)
+        assert!((1.4..=1.8).contains(&(up - neutral)), "Whites -100 moves the white point by {} stops", up - neutral);
+        assert!((1.4..=2.1).contains(&(neutral - down)), "Whites +100 moves the white point by {} stops", neutral - down);
+        // (and the slider is monotone: half a slider moves it between nothing and a full one)
+        let half = neutral - at(50.0);
+        assert!(half > 0.5 && half < neutral - down, "Whites +50 moves it {half} stops");
     }
 }

@@ -47,8 +47,8 @@ pub const MODEL_EDGE: usize = 640;
 /// Install (or with `None` remove) the scene model; cached selections are dropped.
 pub fn set_scene_model(m: Option<Arc<SceneModel>>) {
     *MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
-    CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     crate::auto_mask::clear_cache();
+    CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 /// Whether a scene model is installed.
@@ -62,6 +62,7 @@ fn usable(p: &Plane) -> bool {
 
 /// The installed model's selection of `src` under `s` (cached), if there is a model and it ran.
 pub(crate) fn selection(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Arc<SceneSelection>> {
+    let stamp = crate::auto_mask::model_generation();
     let model = MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
     let frame = crate::auto_mask::analysis_frame(src, info, s);
     let key = crate::auto_mask::photo_key(src, info, s, "scene", ());
@@ -82,16 +83,8 @@ pub(crate) fn selection(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) ->
         return None;
     }
     let sel = Arc::new(sel);
-    let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     // a result of a model that was replaced while it ran is the old model's: it is used for this render, never kept
-    // (an install writes the model before it empties this cache, so a model still installed here is emptied after us)
-    let current = MODEL.read().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(|m| Arc::ptr_eq(m, &model));
-    if current {
-        if c.len() >= CACHE_LEN {
-            c.remove(0);
-        }
-        c.push((key, sel.clone()));
-    }
+    crate::auto_mask::keep(&mut CACHE.lock().unwrap_or_else(PoisonError::into_inner), CACHE_LEN, stamp, key, sel.clone());
     Some(sel)
 }
 
@@ -101,7 +94,13 @@ pub(crate) fn apply(a: &mut AutoMasks, sel: &SceneSelection) {
     a.water = sel.water.clone();
     a.vegetation = sel.vegetation.clone();
     a.person = Some(sel.person.clone());
-    a.terrain = sel.terrain.clone();
+    // only the classes a Landscape mask can reach ([`crate::auto_mask::AutoMasks::for_shape`] takes the first of a name)
+    a.terrain.clear();
+    for (name, grid) in &sel.terrain {
+        if crate::auto_mask::LANDSCAPE_TERRAIN.contains(name) && !a.terrain.iter().any(|(k, _)| k == name) {
+            a.terrain.push((name, grid.clone()));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -134,6 +133,33 @@ mod tests {
         assert_eq!(a.for_shape(&MaskShape::Landscape { class: "Mountains".into() }), sel.terrain.first().map(|(_, p)| p));
         assert_eq!(a.for_shape(&MaskShape::Landscape { class: "rock".into() }), sel.terrain.first().map(|(_, p)| p));
         assert_eq!(a.for_shape(&MaskShape::Landscape { class: "road".into() }), None);
+    }
+
+    /// What a Landscape mask can reach is what is stored (I-A08): a terrain name no class maps to is left out, and of a
+    /// name given twice the first stays (it is the one `for_shape` finds).
+    #[test]
+    fn only_reachable_terrain_is_stored_and_the_first_of_a_name_stays() {
+        let mut a = crate::auto_mask::analyze(&Rgb32f::new(16, 12));
+        let sel = SceneSelection {
+            sky: plane(4, 3, 0.9),
+            water: plane(4, 3, 0.2),
+            vegetation: plane(4, 3, 0.3),
+            person: plane(4, 3, 0.7),
+            terrain: vec![
+                ("mountains", plane(4, 3, 0.6)),
+                ("sidewalk", plane(4, 3, 0.1)),
+                ("mountains", plane(4, 3, 0.8)),
+                ("natural ground", plane(4, 3, 0.4)),
+            ],
+        };
+        apply(&mut a, &sel);
+        let names: Vec<&str> = a.terrain.iter().map(|(k, _)| *k).collect();
+        assert_eq!(names, ["mountains", "natural ground"]);
+        assert_eq!(a.for_shape(&MaskShape::Landscape { class: "Mountains".into() }), Some(&plane(4, 3, 0.6)), "the first of the name");
+        assert_eq!(a.for_shape(&MaskShape::Landscape { class: "soil".into() }), Some(&plane(4, 3, 0.4)));
+        // (apply twice: the second selection replaces the first's terrain, it does not add to it)
+        apply(&mut a, &SceneSelection { terrain: vec![], ..sel });
+        assert!(a.terrain.is_empty());
     }
 
     #[test]

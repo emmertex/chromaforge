@@ -461,7 +461,7 @@ fn calibrate(c0: vec3<f32>) -> vec3<f32> {
     let st = pf(F_SHADOW_TINT);
     if (st != 0.0) {
         let y0 = lum2020(c);
-        let w = 1.0 - sstep(-5.0, -0.5, log2(max(y0, 1e-7) / 0.18));
+        let w = 1.0 - sstep(-5.0, -0.5, log2(max(y0, 1e-7) / GREY));
         c.y *= max(1.0 - SHADOW_TINT_K * st * w, 0.0);
         let y1 = max(lum2020(c), 1e-9);
         c = c * y0 / y1;
@@ -1411,8 +1411,7 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
 fn colour_map_apply(d: vec3<f32>) -> vec3<f32> {
     let lab = oklab(d);
     let c = length(lab.yz);
-    let t = clamp((c - 0.008) / (0.035 - 0.008), 0.0, 1.0);
-    let fade = t * t * (3.0 - 2.0 * t);
+    let fade = sstep(COLOUR_MAP_FADE.x, COLOUR_MAP_FADE.y, c);
     if (!(fade > 0.0)) {
         return d;
     }
@@ -1487,11 +1486,7 @@ fn hue_clip(c: vec3<f32>, peak: f32) -> vec3<f32> {
     return vec3<f32>(lo) + (c - vec3<f32>(lo)) * ((peak - lo) / (hi - lo));
 }
 
-// NaN and infinity tests on the bits (a compiler may fold `v != v` away)
-fn is_nan(v: f32) -> bool {
-    let b = bitcast<u32>(v);
-    return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u;
-}
+// the infinity test on the bits (a compiler may fold `v != v` away; `is_nan`, in `common.wgsl`, is the same)
 fn is_finite(v: f32) -> bool {
     return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
 }
@@ -1502,10 +1497,7 @@ fn nan_min(a: f32, b: f32) -> f32 {
     return select(select(min(a, b), a, is_nan(b)), b, is_nan(a));
 }
 
-// `finish::HUE_FADE_FROM` and `HUE_FADE_EV` (keep in step)
-const HUE_FADE_FROM: f32 = 0.35;
-const HUE_FADE_EV: f32 = 0.5;
-
+// (`HUE_FADE_FROM` and `HUE_FADE_EV` are `finish`'s own numbers, written into the prelude by `constants()`)
 // `finish::hue_fade`
 fn hue_fade(y: f32, hi: f32, peak: f32) -> f32 {
     let over = select(0.0, log2(hi / peak), hi > peak && peak > 0.0);

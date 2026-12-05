@@ -62,7 +62,7 @@ struct Found {
     id: PhotoId,
     mode: Upright,
     /// What the analysis was worked out for ([`lcc_pipeline::upright::analysis_basis`] of the settings and source info it
-    /// read): orientation, Optics, the Optics switch, the embedded lens. A result is landed only while the photo still has it.
+    /// read): orientation, Optics and its switch, the embedded lens, the vignetting calibration's gain and the Source filter stack. A result is landed only while the photo still has it.
     basis: u64,
     result: Result<Homography, String>,
 }
@@ -116,9 +116,7 @@ impl Session {
             self.upright_queue(todo);
         } else {
             for (id, mode) in todo {
-                let basis = self.upright_basis(id);
-                let result = self.upright_now(id, mode);
-                self.upright_land(Found { id, mode, basis, result });
+                self.upright_here(id, mode);
             }
         }
     }
@@ -127,6 +125,15 @@ impl Session {
     fn upright_basis(&self, id: PhotoId) -> u64 {
         let d = self.develop_of(id).unwrap_or_default();
         lcc_pipeline::upright::analysis_basis(&self.source_info(id), &d)
+    }
+
+    /// Analyse photo `id` for `mode` on this thread and land the result (no worker: the wasm build, a worker that could
+    /// not start, the tests). The basis is read before the analysis, as a worker's is, so the landing guard sees an
+    /// edit made in between whichever path ran.
+    fn upright_here(&mut self, id: PhotoId, mode: Upright) {
+        let basis = self.upright_basis(id);
+        let result = self.upright_now(id, mode);
+        self.upright_land(Found { id, mode, basis, result });
     }
 
     /// Photo `id`'s correction for `mode`, worked out now.
@@ -222,9 +229,7 @@ impl Session {
             let ids: Vec<(PhotoId, Upright)> = self.upright_jobs.pending.drain().collect();
             self.upright_jobs.guard = None;
             for (id, mode) in ids {
-                let basis = self.upright_basis(id);
-                let result = self.upright_now(id, mode);
-                self.upright_land(Found { id, mode, basis, result });
+                self.upright_here(id, mode);
             }
         }
     }
@@ -232,9 +237,7 @@ impl Session {
     #[cfg(target_arch = "wasm32")]
     fn upright_queue(&mut self, todo: Vec<(PhotoId, Upright)>) {
         for (id, mode) in todo {
-            let basis = self.upright_basis(id);
-            let result = self.upright_now(id, mode);
-            self.upright_land(Found { id, mode, basis, result });
+            self.upright_here(id, mode);
         }
     }
 

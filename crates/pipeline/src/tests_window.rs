@@ -905,13 +905,144 @@ fn the_colour_noise_key_is_what_the_model_is_measured_from() {
         assert_ne!(key(&s, None), whole, "{name}");
     };
     differs("luminance NR", &|s| s.detail.nr_luminance = 30.0);
-    differs("luminance NR detail", &|s| s.detail.nr_detail = 80.0);
+    // (whether there is a model at all: the joint colour NR runs, or the colour NR is off or an older process's)
+    differs("colour NR off", &|s| s.detail.nr_color = 0.0);
+    differs("an older process", &|s| s.process = lcc_develop::Process::V7.version());
+    // (the detail slider matters once there is luminance NR to make detailed or not)
+    let mut lum = nr.clone();
+    lum.detail.nr_luminance = 30.0;
+    let mut lum_detail = lum.clone();
+    lum_detail.detail.nr_detail = 80.0;
+    assert_ne!(key(&lum_detail, None), key(&lum, None), "luminance NR detail");
+    assert_eq!(
+        key(&nr, None),
+        {
+            let mut s = nr.clone();
+            s.detail.nr_detail = 80.0;
+            key(&s, None)
+        },
+        "with no luminance NR the detail slider reads nothing the model is measured from"
+    );
     differs("white balance", &|s| {
         s.wb.mode = lcc_develop::WbMode::Custom;
         s.wb.temp = 3200.0;
     });
     differs("the frame (crop)", &|s| s.crop.geometry.rect = Rect { x0: 0.1, y0: 0.1, x1: 0.9, y1: 0.9 });
     differs("the frame (flip)", &|s| s.crop.flip_h = true);
+    // the camera's local tone map is applied to the tiles when the source has one and the option is on
+    let (lt_info, lt_on) = crate::tests_mask_reference::local_tone_scene();
+    let tone_key = |camera_local_tone: bool, window: Option<PixelWindow>| {
+        let mut s = nr.clone();
+        s.profile.camera_local_tone = camera_local_tone;
+        crate::plan(&src, &lt_info, &s, &RenderRequest { window, ..req }).noise_key
+    };
+    assert!(lt_on.profile.camera_local_tone, "the fixture arms the option");
+    assert_ne!(tone_key(true, None), tone_key(false, None), "the camera's local tone map, switched on or off");
+    // (a source without a tone map has no such switch: the option alone changes nothing the tiles see)
+    let without = |camera_local_tone: bool| {
+        let mut s = nr.clone();
+        s.profile.camera_local_tone = camera_local_tone;
+        key(&s, None)
+    };
+    assert_eq!(without(true), without(false), "no tone map to apply");
+}
+
+// Given a view that renders one source at two output sizes (a loupe zoomed past 100 %), the two sizes do not share a
+// colour noise model: the tiles are resampled to the output's size, and the detail scale is at its ceiling of 1 for both,
+// so the size itself is what tells them apart.
+#[test]
+fn one_source_at_two_output_sizes_does_not_share_a_noise_model() {
+    use crate::{StageCache, render_cached};
+    use std::sync::Arc;
+    let (w, h) = (768usize, 128usize);
+    let src = Arc::new(crate::tests::colour_noise_scene(w, h, w * 2 / 3));
+    let info = SourceInfo::default();
+    let s = v8_colour_nr();
+    let at = |k: usize| RenderRequest { window: Some(PixelWindow { x: 600 * k, y: 32 * k, w: 96, h: 64 }), ..RenderRequest::fit(w * k, h * k) };
+    let (one, two) = (crate::plan(&src, &info, &s, &at(1)), crate::plan(&src, &info, &s, &at(2)));
+    assert_eq!((one.detail_scale, two.detail_scale), (1.0, 1.0), "both sizes are at the original's or past it");
+    assert_ne!(one.noise_key, two.noise_key, "the output's size is part of what the tiles are");
+    let model = |p: &crate::Plan<'_>| format!("{:?}", crate::colour_noise(&src, &info, p).expect("a windowed render has a model"));
+    assert_ne!(model(&one), model(&two), "and the two sizes do measure different noise (else this test pins nothing)");
+    // through one cache, the second size is rendered as it is on its own
+    let cache = StageCache::default();
+    let _ = render_cached(&src, &info, &s, &at(1), &cache);
+    let shared = render_cached(&src, &info, &s, &at(2), &cache).image;
+    let fresh = render(&src, &info, &s, &at(2)).image;
+    assert!(shared.data == fresh.data, "a window of the bigger size, after the smaller one, through the shared cache is the fresh render");
+}
+
+// Given a Source plug-in filter switched on in a view whose windows already measured the noise, the cached model (measured
+// on the unfiltered tiles, which the tiles cannot take filters into) is not reused: with the filters the noise is measured
+// on the rendered pixels (`colour_noise` is `None`).
+#[test]
+fn a_source_filter_switched_on_does_not_reuse_the_noise_model_measured_without_it() {
+    use crate::{StageCache, render_cached};
+    use lcc_develop::FilterStage;
+    use std::sync::Arc;
+    let (w, h) = (768usize, 128usize);
+    let src = Arc::new(crate::tests::colour_noise_scene(w, h, w * 2 / 3));
+    let info = crate::tests_plugin_filters::info();
+    let plain = v8_colour_nr();
+    let mut filtered = crate::tests_plugin_filters::with(&[FilterStage::Source], "t.invert");
+    (filtered.process, filtered.detail) = (plain.process, plain.detail);
+    let req = RenderRequest { window: Some(PixelWindow { x: 600, y: 32, w: 96, h: 64 }), ..RenderRequest::fit(w, h) };
+    let (a, b) = (crate::plan(&src, &info, &plain, &req), crate::plan(&src, &info, &filtered, &req));
+    assert!(crate::colour_noise(&src, &info, &a).is_some(), "without the filter the frame has a model");
+    assert!(crate::colour_noise(&src, &info, &b).is_none(), "with it the tiles cannot be measured");
+    assert_ne!(a.noise_key, b.noise_key, "the filter is part of what the model is measured from");
+    let cache = StageCache::default();
+    let _ = render_cached(&src, &info, &plain, &req, &cache);
+    let shared = render_cached(&src, &info, &filtered, &req, &cache).image;
+    let fresh = render(&src, &info, &filtered, &req).image;
+    assert!(shared.data == fresh.data, "the filtered render through the shared cache is the fresh render");
+}
+
+// Every control, against the model itself: whatever setting changes the whole frame's noise model changes its key. The key
+// is a list of what `colour_noise` reads, kept beside it; this is what stops a stage added to the function and not to the
+// list (a stale model reused, as for the Source filters and the output size before).
+#[test]
+fn every_control_that_changes_the_colour_noise_model_changes_its_key() {
+    use lcc_develop::{FilterStage, controls::CONTROLS};
+    let (w, h) = (768usize, 128usize);
+    let src = crate::tests::colour_noise_scene(w, h, w * 2 / 3);
+    let req = RenderRequest { window: Some(PixelWindow { x: 600, y: 32, w: 96, h: 64 }), ..RenderRequest::fit(w, h) };
+    let (lt_info, lt_on) = crate::tests_mask_reference::local_tone_scene();
+    let mut with_lt = v8_colour_nr();
+    with_lt.profile.camera_local_tone = lt_on.profile.camera_local_tone;
+    let mut filtered = crate::tests_plugin_filters::with(&[FilterStage::Source], "t.invert");
+    (filtered.process, filtered.detail) = (with_lt.process, with_lt.detail);
+    let contexts = [
+        ("process 8 with colour NR", SourceInfo::default(), v8_colour_nr()),
+        ("with the camera's local tone map", lt_info, with_lt),
+        ("with a Source filter", crate::tests_plugin_filters::info(), filtered),
+    ];
+    let observe = |info: &SourceInfo, s: &DevelopSettings| {
+        let p = crate::plan(&src, info, s, &req);
+        (p.noise_key, crate::colour_noise(&src, info, &p).map(|n| format!("{n:?}")))
+    };
+    let mut stale = Vec::new();
+    for (name, info, base) in &contexts {
+        let before = observe(info, base);
+        let mut moved = 0;
+        for spec in CONTROLS {
+            let cur = controls::get(base, spec.id).unwrap_or(spec.default);
+            let to = if (spec.max - cur).abs() >= (spec.min - cur).abs() { spec.max } else { spec.min };
+            let mut s = base.clone();
+            if !controls::set(&mut s, spec.id, to) || s == *base {
+                continue;
+            }
+            let after = observe(info, &s);
+            if after.1 != before.1 {
+                moved += 1;
+                if after.0 == before.0 {
+                    stale.push(format!("{} in `{name}`", spec.id));
+                }
+            }
+        }
+        assert!(moved > 0 || *name == "with a Source filter", "`{name}`: no control moved the model, so the sweep checks nothing");
+    }
+    assert!(stale.is_empty(), "these controls change the noise model and not its key: {stale:?}");
 }
 
 // Given a frame of many noise tiles, a window of it and the whole frame measure the same noise model, a spot or no spot
@@ -1069,7 +1200,7 @@ fn demo_case(name: &'static str, edit: impl FnOnce(&mut DevelopSettings, &mut So
 }
 
 /// A lens that bends the picture (barrel, a little off centre) and darkens its corners.
-fn embedded_lens() -> lcc_develop::EmbeddedLens {
+pub(crate) fn embedded_lens() -> lcc_develop::EmbeddedLens {
     lcc_develop::EmbeddedLens {
         warp: Some(lcc_develop::EmbeddedWarp {
             planes: [[1.0, 0.03, 0.0, 0.0, 0.001, 0.002]; 3],
@@ -1366,4 +1497,173 @@ fn a_preview_the_colour_nr_fades_out_of_measures_no_noise_and_reserves_no_reach(
         let _ = render_cached(&src, &info, &s, &req, &StageCache::default());
         assert_eq!(runs() - before, usize::from(runs_the_filter), "noise measurements, native long edge {native_long:?}");
     }
+}
+
+// ---- The window a render works on is one composition (RINGS, render_window) ----------------------------
+
+/// A window in the middle of a 4000 x 3000 frame, with 1800 px to every side of it for a stage's ring to grow into.
+const RING_WIN: PixelWindow = PixelWindow { x: 1800, y: 1300, w: 400, h: 400 };
+
+/// The window `render_window` gives `RING_WIN` for `s` of `info` at 4000 x 3000.
+fn ring_window(info: &SourceInfo, s: &DevelopSettings, overlay: crate::Overlay, win: PixelWindow) -> Option<PixelWindow> {
+    let frame = crate::geometry::Frame::new(4000, 3000, s, true);
+    let ppl = frame.px_per_long(4000);
+    let reads = crate::WindowReads { s, info, frame: &frame, full: (4000, 3000), px_per_long: ppl, detail_scale: 1.0, overlay };
+    crate::render_window(&reads, win)
+}
+
+/// Every row of `RINGS` is folded: in some edit that arms its stage, the window grows by at least that stage's reach on every
+/// side, and a stage that reads no ring (the retouch of people's parts is per pixel) is the one row that never grows.
+/// Adding a row to the table without an edit here that arms it fails this test, and so does a table that is not folded.
+#[test]
+fn every_ring_of_the_table_grows_the_window_by_its_reach() {
+    use crate::{Overlay, RINGS, WindowReads};
+    let mut edits: Vec<(&str, SourceInfo, DevelopSettings, Overlay)> = Vec::new();
+    for c in crate::tests_dead_controls::contexts() {
+        edits.push((c.name, c.info, c.s, Overlay::None));
+    }
+    // (the controls that need another one moved first: the colourist wheels, the Tone Equalizer's bands, Glow, Defringe)
+    let mut armed = v8_colour_nr();
+    for (id, v) in [("toneEq.ev2", 0.8), ("toneEq.ev4", -0.8), ("glow.amount", 60.0), ("optics.defringePurple", 4.0)] {
+        assert!(controls::set(&mut armed, id, v), "{id}");
+    }
+    armed.optics.defringe_purple_amount = 8.0;
+    edits.push(("colour NR, tone equalizer, glow, defringe", SourceInfo::default(), armed, Overlay::None));
+    edits.push(("the spots overlay", SourceInfo::default(), DevelopSettings::default(), Overlay::Spots(70)));
+    let mut grew = vec![false; RINGS.len()];
+    for (name, info, s, overlay) in &edits {
+        let frame = crate::geometry::Frame::new(4000, 3000, s, true);
+        let reads =
+            WindowReads { s, info, frame: &frame, full: (4000, 3000), px_per_long: frame.px_per_long(4000), detail_scale: 1.0, overlay: *overlay };
+        for (i, ring) in RINGS.iter().enumerate() {
+            let reach = (ring.reach)(&reads);
+            if reach < 1.0 {
+                continue;
+            }
+            // (the stage alone in the edit's settings may be one of several: the window grows by at least this one's reach)
+            let w = crate::render_window(&reads, RING_WIN).expect("no spots: the window is always held");
+            let margin = reach.min(1800.0) as usize;
+            assert!(
+                w.x + margin <= RING_WIN.x && w.y + margin <= RING_WIN.y && w.x + w.w >= RING_WIN.x + RING_WIN.w + margin,
+                "`{}` in `{name}` reads {reach} px around a pixel, the window {RING_WIN:?} became {w:?}",
+                ring.stage
+            );
+            grew[i] = true;
+        }
+    }
+    for (ring, grew) in RINGS.iter().zip(&grew) {
+        let per_pixel = ring.stage == "retouch";
+        assert!(
+            *grew != per_pixel,
+            "`{}`: {}",
+            ring.stage,
+            if per_pixel { "reads no ring (per pixel) and should not grow the window" } else { "no edit here arms this row: add one" }
+        );
+    }
+}
+
+// Given a generated patch that lies clear of the window but inside the ring Defringe reads, the window holds the whole patch:
+// Defringe reads the pixels the patch is drawn on, so a patch cut at the ring's edge gives the ring other pixels than the whole
+// render does (the rings were grown after the patches were held, which cut such a patch at the ring's edge).
+#[test]
+fn a_patch_in_the_ring_defringe_reads_is_held_whole() {
+    let store = crate::genpatch::GenStore(std::sync::Arc::new(Patches(vec![("00000000000000aa", round_patch(0.5, 0.5, 80, [0.55, 0.2, 0.2]))])));
+    let mut s = DevelopSettings::default();
+    s.optics.defringe_purple_amount = 8.0;
+    // a spot too small to reach the window by itself: its patch is what matters
+    let mut spot =
+        lcc_develop::Spot { mode: lcc_develop::SpotMode::Generate, points: vec![lcc_geom::Point::new(0.5, 0.5)], size: 0.004, ..Default::default() };
+    spot.generated =
+        Some(lcc_develop::GenFill { id: "00000000000000aa".into(), variants: 1, stroke: spot.stroke_key(), scale: 1.0, ..Default::default() });
+    s.spots.push(spot);
+    let info = SourceInfo { generated: Some(store), ..Default::default() };
+    let frame = crate::geometry::Frame::new(4000, 3000, &s, true);
+    let boxes = crate::genpatch::patch_boxes(&s, info.generated.as_ref(), &frame, 4000, 3000);
+    assert_eq!(boxes.len(), 1, "the patch is shown");
+    let patch = boxes[0];
+    let ring = crate::optics::defringe_reach(&s, frame.px_per_long(4000) / crate::optics::DEFRINGE_REF_LONG);
+    assert!(ring >= 1.0, "Defringe reads a ring ({ring} px)");
+    // a window whose right edge is the patch's left edge (or just before it), so the ring and not the window touches the patch
+    let x1 = patch.x0.floor();
+    let win = PixelWindow { x: x1 as usize - 200, y: (patch.y0 + patch.height() / 2.0) as usize - 100, w: 200, h: 200 };
+    let ring_only = ring_window(&info, &s, crate::Overlay::None, win).expect("held");
+    assert!(
+        (ring_only.x + ring_only.w) as f64 >= patch.x1 && ring_only.x as f64 <= patch.x0.floor(),
+        "the whole patch {patch:?} is held, not the part the ring reaches: {ring_only:?}"
+    );
+    // (without Defringe the same window does not touch the patch: nothing to hold)
+    s.optics.defringe_purple_amount = 0.0;
+    assert_eq!(ring_window(&info, &s, crate::Overlay::None, win), Some(win));
+}
+
+// Given a spot whose source lies further than one render can hold, the window cannot be held: the pipeline renders the whole
+// frame, cut back to the request, never a window that cuts the spot at its edge, and the render is the window of the whole one.
+#[test]
+fn a_window_that_cannot_be_held_is_rendered_as_the_whole_frame() {
+    // a frame wider than the span a window may hold (8192, 4096 on wasm32): the spot reads from 9000 px to its right
+    let (w, h) = (10_000usize, 64usize);
+    let src = Rgb32f::from_fn(w, h, |x, y| [0.2 + 0.5 * (x % 17) as f32 / 17.0, 0.3 + 0.2 * (y % 5) as f32 / 5.0, 0.4]);
+    let mut s = DevelopSettings::default();
+    let mut spot = clone_spot((0.01, 0.5));
+    spot.size = 0.002;
+    spot.source_offset = Some(lcc_geom::Point::new(0.9, 0.0));
+    s.spots.push(spot);
+    let win = PixelWindow { x: 0, y: 0, w: 300, h: 64 };
+    let req = RenderRequest { window: Some(win), ..RenderRequest::exact(w, h) };
+    let plan = crate::plan(&src, &SourceInfo::default(), &s, &req);
+    assert_eq!((plan.w, plan.h), (w, h), "the whole frame is what is rendered");
+    assert_eq!(plan.keep, Some(win), "and the request is cut out of it");
+    let whole = render(&src, &SourceInfo::default(), &s, &RenderRequest::exact(w, h)).image;
+    let part = render(&src, &SourceInfo::default(), &s, &req).image;
+    assert_eq!((part.width, part.height), (win.w, win.h));
+    let (max, mean) = compare_inset(&whole, &part, win, 0);
+    assert!(max == 0 && mean == 0.0, "the window is the whole render's pixels: max {max}, mean {mean}");
+}
+
+// Given several Clone / Heal spots without a source, the plan gives each the source a pick of that spot alone gives (the
+// pick is made on one picture of the frame, shared by the spots of a plan, not on one made per spot)
+#[test]
+fn every_sourceless_spot_of_a_plan_gets_the_source_its_own_pick_gives() {
+    let src = scene();
+    let info = SourceInfo::default();
+    let mut s = DevelopSettings::default();
+    for (i, at) in [(0.2, 0.3), (0.55, 0.5), (0.8, 0.7)].into_iter().enumerate() {
+        let mut sp = clone_spot(at);
+        sp.source_offset = None;
+        sp.mode = if i == 1 { lcc_develop::SpotMode::Heal } else { lcc_develop::SpotMode::Clone };
+        s.spots.push(sp);
+    }
+    let plan = crate::plan(&src, &info, &s, &RenderRequest::fit(W, H));
+    let mut picks = Vec::new();
+    for (given, asked) in plan.settings.spots.iter().zip(&s.spots) {
+        let alone = crate::spots::pick_source(&src, &info, &s, asked, None);
+        assert!(alone.is_some(), "the fixture's spot has a source to pick");
+        assert_eq!(given.source_offset, alone, "{:?}", asked.points);
+        picks.push(alone);
+    }
+    assert!(picks.windows(2).any(|p| p[0] != p[1]), "the spots do not all pick the same offset (the test sees a difference): {picks:?}");
+}
+
+// Given a spot whose stored source offset is not a number, the plan gives it a source of its own, as for a spot with none, and the
+// picture comes out as that spot's (not a copy of the photo's top-left corner)
+#[test]
+fn a_spot_whose_stored_source_is_not_a_number_is_given_one() {
+    let src = scene();
+    let info = SourceInfo::default();
+    let spotted = |offset: Option<lcc_geom::Point>| {
+        let mut s = DevelopSettings::default();
+        let mut sp = clone_spot((0.5, 0.5));
+        sp.source_offset = offset;
+        s.spots.push(sp);
+        s
+    };
+    let req = RenderRequest::fit(W, H);
+    let none = spotted(None);
+    let nan = spotted(Some(lcc_geom::Point::new(f64::NAN, 0.1)));
+    let given = crate::plan(&src, &info, &nan, &req).settings.spots[0].source_offset.expect("a source was picked");
+    assert!(given.x.is_finite() && given.y.is_finite(), "{given:?}");
+    assert_eq!(Some(given), crate::plan(&src, &info, &none, &req).settings.spots[0].source_offset, "the pick of a spot with none");
+    let a = render(&src, &info, &nan, &req).image;
+    let b = render(&src, &info, &none, &req).image;
+    assert!(a.data == b.data, "rendered as the spot with none");
 }

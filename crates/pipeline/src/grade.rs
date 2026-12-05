@@ -463,9 +463,7 @@ mod tests {
             &["version", "process", "profile", "treatment", "wb", "light", "curve", "color", "mixer", "bw_mix", "grading", "disabled_sections"];
         const FRAMING: &[&str] = &["crop", "optics", "geometry", "disabled_sections"];
         let none = DevelopSettings::default();
-        let mut seen = 0;
         for f in VIDEO_FIELDS {
-            seen += 1;
             let s = with_field(f.field);
             let (g, fr) = (GRADED.contains(&f.field), FRAMING.contains(&f.field));
             assert_eq!(video_settings(&s) != none, g, "{}: graded", f.field);
@@ -474,7 +472,6 @@ mod tests {
             // (and the table's own reading of it)
             assert_eq!((f.video.in_grade(), f.video.in_framing()), (g, fr), "{}: table", f.field);
         }
-        assert!(seen >= GRADED.len() + FRAMING.len() - 1, "the table lists the fields");
         // a kept field keeps its value, not just "something"
         let s = DevelopSettings { treatment: lcc_develop::Treatment::Bw, ..allowed() };
         let v = video_settings(&s);

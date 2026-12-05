@@ -1,0 +1,3 @@
+## Fixes
+
+- **The Upright analysis basis follows what the analysis reads:** `analysis_basis` hashed the whole `disabled_sections` list and left out the Source plug-in filters (the analysis reads `aux_source`) and the vignetting calibration's gain, so a Source-filter or calibration change made while an analysis ran was not noticed and any other section's eye re-queued it for nothing. It now hashes the orientation, the Optics settings and their eye, the embedded lens, the calibration's gain and the Source stack's key (`source_stage::aux_key`, the one place that says whether `aux_source` applies a stack).

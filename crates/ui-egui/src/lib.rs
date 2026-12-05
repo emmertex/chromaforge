@@ -3624,7 +3624,7 @@ pub struct HoverPreview {
 }
 
 pub fn is_bw(d: &lcc_develop::DevelopSettings) -> bool {
-    d.treatment == lcc_develop::Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.")
+    lcc_pipeline::is_bw(d)
 }
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.
