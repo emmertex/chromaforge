@@ -2034,6 +2034,7 @@ fn a_folder_that_cant_be_shown_in_the_file_manager_says_why() {
     h.app.ui.toasts.clear();
     click(&mut h, "folderReveal");
     assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("no file manager")), "{:?}", h.app.ui.toast());
+    assert_eq!(crate::tests_toast_sites::only_toast(&h, "reveal failed"), crate::toast::ToastKind::Error, "a failure stays the error time");
 }
 
 /// A Local place's menu renames the folder by its own name on disk. A folder inside a place lists
@@ -2108,7 +2109,7 @@ fn copy_path_puts_a_folders_path_on_the_clipboard_from_each_kind_of_row() {
         );
         click(h, "folderCopyPath");
         assert_eq!(h.view.clipboard, native(path), "{row}");
-        assert_eq!(h.app.ui.toast().map(|t| t.text.as_str()), Some(crate::i18n::Locale::En.tr("Path copied")), "{row}");
+        assert_eq!(crate::tests_toast_sites::only_toast(h, row), crate::toast::ToastKind::Message, "{row}: the path is said as a message");
         assert!(!popup_open(h), "choosing closes the menu");
     };
     copy_from(&mut h, "source:libfolder:/pics/trip", "/pics/trip");

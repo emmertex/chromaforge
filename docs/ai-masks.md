@@ -109,6 +109,23 @@ it) and holds an activity-stack row ("Finding the subject", kind `segment`). If 
 load or run, the photo analysis is used. Without the model nothing changes. The CLI and web builds
 don't enable the `sam` feature, so they always use the analysis.
 
+**On the graphics cards.** `crates/gpu/src/birefnet.rs` (+ `wgsl/birefnet.wgsl`) runs the same network on wgpu
+(DirectX 12, Vulkan or Metal) with the app's own kernels, like CLIP and the face models: nothing to install.
+`segment::subject::runner` keeps one model per graphics card (`ai::Card`, the second card first, so the card
+for editing stays with the photo on screen) and hands each photo to a free card, so two runs at once use two
+cards (the pipeline's `auto_mask` still runs one Subject matte at a time, `SUBJECT_BUSY`, so for now photos
+take turns on one card). A card that can't load or run it is left out (out of memory only skips that photo);
+with no card left the candle model runs as before (Metal on macOS, else the CPU). The `scene` (EoMT) model
+shares the runner. Each log line names where the model ran. Masks match the CPU run: on 20 real CR3s the matte
+IoU against candle (p ≥ 0.5) was 0.99999 to 1.00000, mean |Δ| ≤ 1e-6; the scene class map matched exactly.
+Speed: 0.6 to 0.8 s per photo on an RTX 5070 in `subject_bench`; in a 60-photo export of R5 C CR3s with a
+Subject mask (RTX 4070 SUPER, shared with the export render) median 2.2 s, against 14.2 s on the 32-thread
+CPU, and the export took 344 s instead of 1274 s. `cargo run --release -p lcc-engine --features sam --example
+subject_bench MODEL_DIR PHOTO_DIR` measures it on your own photos (CPU and each card, and the agreement).
+Memory per card: 170 MiB of weights stay loaded, and a 1024 px photo run takes up to 1,620 MiB more, freed when
+it ends (the scene model: 89 MiB and 141 MiB). These come from the card's own device, outside the render's
+`budget.rs`, which doesn't count them yet; `subject_bench` prints both figures for each card.
+
 **Port check.** `tools/birefnet_reference.py` runs the MIT reference implementation (the
 checkpoint's own `birefnet.py`, fp32 CPU) and `crates/segment/tests/birefnet_reference.rs`
 compares: backbone stages within 2.5·10⁻⁴ relative, logits within 2·10⁻⁵ relative, no pixel
@@ -208,8 +225,9 @@ path is unchanged) and its own multi-threaded CPU kernels (`sam2_kernels.rs`). I
   (`scene.rs`) is OneSlips'. With EoMT chosen, Retouch's people parts pass its floors, walls and
   chairs (`people::Surfaces::from_scene`) to the People mask, so they are never Clothes (Retouch
   asks only for Teeth so far, so the scene model runs only once a Clothes part is asked for). On six
-  CC0 corpus raws (1600 px, 32-thread CPU, no GPU on Linux: candle uses Metal on macOS only) it
-  takes about 2.4 s per photo after a 0.1 s load.
+  CC0 corpus raws (1600 px, 32-thread CPU) it takes about 2.4 s per photo after a 0.1 s load;
+  on a graphics card it shares the Subject model's runner (above): 0.7 to 0.9 s in `subject_bench`, about
+  1.8 s during an export that renders on the same card (where the CPU took 1.1 s).
 - Not ported: their BiRefNet-portrait checkpoint (licence pending) and their SAM 2 speed work,
   which rewrites the segmentation helpers SAM 3 shares.
 

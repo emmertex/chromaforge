@@ -1470,7 +1470,7 @@
   "Heals small dark or red spots on the skin of the faces (and, if you like, of the body).": "修复面部皮肤（如需要，也包括身体皮肤）上的小深色或红色斑点。",
   "Height (pixels)": "高度（像素）",
   "Height (uncropped, pixels)": "高度（未裁剪，像素）",
-  "Hidden presets leave the Presets panel and the pickers; At Import ones come first when importing. Drag presets onto a group to move them there (Ctrl-click or Shift-click picks several); double-click a name to rename it.": "隐藏的预设不会出现在预设面板和选择器中；“导入时”预设在导入时排在最前。将预设拖到某个分组上即可移入该分组（按住 Ctrl 或 Shift 单击可选择多个）；双击名称可重命名。",
+  "Hidden presets leave the Presets panel and the pickers; At Import ones come first when importing. Drag presets onto a group to move them there (Ctrl-click or Shift-click picks several). Drag a group above or below another to reorder; the Presets panel follows. Double-click a name to rename it.": "隐藏的预设不会出现在预设面板和选择器中；“导入时”预设在导入时排在最前。将预设拖到某个分组上即可移入该分组（按住 Ctrl 或 Shift 单击可选择多个）；双击名称可重命名。将组拖到另一个组的上方或下方即可重新排序；预设面板随之更新。",
   "Hidden profiles leave the profile menu, the browser and the camera profile choices. Delete removes your own profile files; built-in profiles can be hidden, not deleted. Photos using a deleted LUT keep their settings and render without it; photos using a deleted camera profile go back to their camera's default (one undo step).": "隐藏的配置文件不会出现在配置文件菜单、浏览器和相机配置文件选项中。删除会移除你自己的配置文件；内置配置文件只能隐藏，不能删除。使用已删除 LUT 的照片保留其设置，但渲染时不再使用该 LUT；使用已删除相机配置文件的照片将恢复为相机的默认值（可一步撤销）。",
   "Hidden: Manage Presets… shows it again": "已隐藏：“管理预设…”可重新显示",
   "Hide": "隐藏",

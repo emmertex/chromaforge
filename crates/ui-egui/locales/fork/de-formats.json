@@ -11,6 +11,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 Aufgabe lässt sich nicht stoppen und wird beim Beenden jetzt eventuell abgebrochen: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": {accepted} akzeptiert, {pending} zu prüfen, {rejected} abgelehnt",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} mit einer Zeit, die die Zone nicht einordnen kann",
+  "A group named “{name}” is already there": "Eine Gruppe namens „{name}“ ist dort bereits vorhanden",
   "A profile “{name}” is already there.": "Ein Profil „{name}“ ist bereits vorhanden.",
   "A saved location named “{name}” already exists": "Ein gespeicherter Ort namens „{name}“ existiert bereits",
   "A test information message. It stays {secs} s.": "Eine Test-Information. Sie bleibt {secs} s.",

@@ -156,6 +156,7 @@ pub mod rename;
 pub mod render_dng;
 pub mod run_presets;
 pub mod scene_disk;
+pub mod sched;
 pub mod segment;
 pub mod sensor_maps;
 pub mod sidecar;
@@ -1421,6 +1422,8 @@ impl Session {
         // photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         let mut added_photo = false;
+        // photos whose file moved: a preview build's jobs for them are made again with the new path
+        let mut moved = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
@@ -1428,7 +1431,11 @@ impl Session {
                     invalidated.push(*id);
                     replaced.push(*id);
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
+                Op::SetFile { id, .. } | Op::Relink { id, .. } => {
+                    invalidated.push(*id);
+                    moved.push(*id);
+                }
+                Op::RemovePhoto { id } => invalidated.push(*id),
                 // a video's decoded source is its poster frame: a new poster time (or new stream facts) needs a new one
                 Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } => invalidated.push(*id),
                 Op::AddPhoto { photo } => {
@@ -1442,6 +1449,9 @@ impl Session {
         let inv = apply(&mut self.catalog, op)?;
         for id in invalidated {
             self.media.forget(id);
+        }
+        if !moved.is_empty() {
+            crate::cmd::previews::refresh_jobs_of(self, &moved);
         }
         if added_photo {
             self.ml.photo_added();
@@ -3272,6 +3282,8 @@ mod tests_reload_sha1;
 mod tests_render_lens;
 #[cfg(test)]
 mod tests_retouch;
+#[cfg(test)]
+mod tests_sched;
 #[cfg(test)]
 mod tests_segment;
 #[cfg(test)]

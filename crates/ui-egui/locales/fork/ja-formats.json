@@ -11,6 +11,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "停止できないタスクが1件あり、今終了すると中断される可能性があります：{names}。",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": "：採用 {accepted} 枚、要確認 {pending} 枚、不採用 {rejected} 枚",
   "; {unplaceable} with a time the zone can't place": "; タイムゾーンで配置できない時刻 {unplaceable} 件",
+  "A group named “{name}” is already there": "「{name}」という名前のグループがすでにあります",
   "A profile “{name}” is already there.": "プロファイル「{name}」は既に存在します。",
   "A saved location named “{name}” already exists": "「{name}」という保存済みの場所はすでにあります",
   "A test information message. It stays {secs} s.": "テスト用の情報メッセージです。{secs} 秒間表示されます。",

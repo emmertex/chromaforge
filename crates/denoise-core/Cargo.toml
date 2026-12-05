@@ -23,6 +23,8 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
 miniz_oxide = { workspace = true }
+crc32fast = { workspace = true }
+half = { workspace = true }
 rayon = { workspace = true }
 web-time = { workspace = true }
 

@@ -14,6 +14,7 @@
   "1 task can't be stopped and may be cut off if you quit now: {names}.": "1 ამოცანის შეჩერება შეუძლებელია და ახლა გასვლისას შეიძლება შეწყდეს: {names}.",
   ": {accepted} accepted, {pending} to review, {rejected} rejected": ": მიღებულია {accepted}, გადასამოწმებელია {pending}, უარყოფილია {rejected}",
   "; {unplaceable} with a time the zone can't place": "; {unplaceable} დროით, რომელსაც სარტყელი ვერ ათავსებს",
+  "A group named “{name}” is already there": "ჯგუფი სახელით „{name}“ უკვე არის იქ",
   "A profile “{name}” is already there.": "პროფილი „{name}“ უკვე არსებობს.",
   "A saved location named “{name}” already exists": "შენახული მდებარეობა სახელით „{name}“ უკვე არსებობს",
   "A test information message. It stays {secs} s.": "სატესტო საინფორმაციო შეტყობინება. ჩანს {secs} წმ.",
