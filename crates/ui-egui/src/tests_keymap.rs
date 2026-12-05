@@ -990,3 +990,26 @@ fn a_filter_plugins_declared_key_adds_it_to_the_selection() {
     assert_eq!(h.app.session.develop_of(lcc_catalog::PhotoId(ids[0])).unwrap().plugin_filters.len(), 1);
     lcc_engine::filter_plugins::uninstall("test.keymap.neg").unwrap();
 }
+
+/// M / K / Shift+M open Masking with the Linear
+/// Gradient / Brush / Radial Gradient armed, and the same key again while that tool is armed
+/// closes Masking. Another tool's key while Masking is open arms that tool instead.
+#[test]
+fn a_mask_tool_key_opens_masking_with_its_tool_and_closes_it_again() {
+    use crate::state::RightPanel;
+    let mut h = demo();
+    assert_eq!(h.app.ui.settings.keymap_set, crate::shortcuts::KeymapSet::Classic);
+    for (k, shift, tool) in [("M", false, "linear"), ("K", false, "brush"), ("M", true, "radial")] {
+        key(&mut h, k, shift);
+        assert_eq!((h.app.ui.right, h.app.ui.tool.as_str()), (RightPanel::Masking, tool), "{k} opens Masking with {tool}");
+        key(&mut h, k, shift);
+        assert_ne!(h.app.ui.right, RightPanel::Masking, "{k} again closes Masking");
+        assert!(h.app.ui.tool.is_empty(), "and puts {tool} away");
+    }
+    // M, then K: Masking stays, with the brush
+    key(&mut h, "M", false);
+    key(&mut h, "K", false);
+    assert_eq!((h.app.ui.right, h.app.ui.tool.as_str()), (RightPanel::Masking, "brush"));
+    key(&mut h, "K", false);
+    assert_ne!(h.app.ui.right, RightPanel::Masking);
+}
