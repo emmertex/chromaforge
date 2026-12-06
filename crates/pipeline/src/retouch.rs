@@ -12,11 +12,13 @@
 //! Sources: own design (OneSlips), per-pixel shifts in log colour ratios.
 
 use lcc_develop::{DevelopSettings, PartRequest, Retouch, RetouchAnalysis, RetouchPart, SegMask};
+use lcc_geom::Point;
 use lcc_raster::{Plane, Rgb32f, par_rows};
 
 use crate::geometry::Frame;
-use crate::masks::SegGrid;
-use crate::skin::{MIN_COVER, shifted, to_lab};
+use crate::local::log_lum;
+use crate::masks::{SegGrid, refine_seg_logits};
+use crate::skin::{MIN_COVER, fast_exp2, shifted, to_lab};
 
 /// The stored analysis, when it is for the photo as it is turned now (in the coordinates read here: older ones are found
 /// again, never applied) and the section is on.
@@ -84,7 +86,7 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
     let r = s.retouch;
     for (req, seg) in parts(s) {
         let Some(grid) = SegGrid::new(seg) else { continue };
-        let Some((x0, y0, cover)) = coverage(&grid, frame, w, h) else { continue };
+        let Some((x0, y0, cover)) = refined_coverage(&grid, frame, img, w, h) else { continue };
         let cw = cover.width;
         let end = y0.saturating_add(cover.height).min(h).saturating_mul(w);
         let Some(rows) = img.data.get_mut(y0.saturating_mul(w)..end) else { continue };
@@ -113,4 +115,33 @@ pub(crate) fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Opt
     let b = grid.bounds_above(crate::skin::MIN_LOGIT)?;
     let (x0, x1, y0, y1) = crate::skin::photo_box_in_output(frame, b, w, h)?;
     Some((x0, y0, crate::skin::grid_coverage(grid, frame, w, h, (x0, x1, y0, y1))))
+}
+
+/// [`coverage`] with the photo's own edges in it. The model's grid is much coarser than the output (its cells are tens of
+/// pixels on a full-size photo) and the bilinear contour passes up to half a cell from the real edge, which shows as
+/// blocks along a tooth. As for an AI mask, the grid's logits are guided-filtered by the photo's log luminance
+/// ([`refine_seg_logits`]) so the contour lands on the tooth's edge, and the box grows by the filter's window (two cells)
+/// so the contour can move out to it.
+pub(crate) fn refined_coverage(grid: &SegGrid, frame: &Frame, img: &Rgb32f, w: usize, h: usize) -> Option<(usize, usize, Plane)> {
+    let b = grid.bounds_above_padded(crate::skin::MIN_LOGIT, 2.0)?;
+    let (x0, x1, y0, y1) = crate::skin::photo_box_in_output(frame, b, w, h)?;
+    let to_photo = frame.for_mask(true).out_to_mask(w, h);
+    let (mw, mh) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+    let mut cover = Plane::new(mw, mh);
+    par_rows(&mut cover.data, mw.max(1), |y, row| {
+        for (x, v) in row.iter_mut().enumerate() {
+            let n = to_photo.apply(Point::new((x0 + x) as f64 + 0.5, (y0 + y) as f64 + 0.5));
+            *v = if grid.contains(n) { grid.logit(n) } else { -16.0 };
+        }
+    });
+    let mut guide = Plane::new(mw, mh);
+    for y in 0..mh {
+        let Some(row) = img.data.get((y0 + y) * w + x0..(y0 + y) * w + x1) else { continue };
+        for (g, px) in guide.data[y * mw..(y + 1) * mw].iter_mut().zip(row) {
+            *g = log_lum(*px);
+        }
+    }
+    refine_seg_logits(grid, frame, w, &guide, &mut cover);
+    cover.map_in_place(|l| 1.0 / (1.0 + fast_exp2(-l * std::f32::consts::LOG2_E)));
+    Some((x0, y0, cover))
 }
