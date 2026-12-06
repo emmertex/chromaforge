@@ -1813,8 +1813,9 @@ impl RenderJob {
                     (Some(d), Some(_)) => {
                         let keep = self.view_cache.is_some() && self.request.quality == Quality::Full;
                         let (s, h) = crate::display::finish_render(&mut rendered.image, d, keep, rendered.coverage.as_deref());
-                        // (an HDR edit's HDR histogram stays)
-                        if let Some(h) = h.filter(|_| rendered.histogram.hdr.is_none()) {
+                        // (an HDR edit's HDR histogram stays, and so does the photo's under a diagnostic overlay: the
+                        // render's own histogram was taken before the overlay was drawn, this one would be the overlay's)
+                        if let Some(h) = h.filter(|_| rendered.histogram.hdr.is_none() && self.request.overlay == lcc_pipeline::Overlay::None) {
                             rendered.histogram = h;
                         }
                         srgb = s;
@@ -2448,6 +2449,15 @@ fn source_info_plain(p: &Photo) -> SourceInfo {
     SourceInfo { native_long, ..header_info(p) }
 }
 
+/// The lens corrections photo `p`'s render applies ([`SourceInfo::lens`]): the file's own, for a raw developed from its
+/// sensor data. A raw shown from its embedded preview is a rendered JPEG and carries none; nor does any other file. The one
+/// rule: everything that has to draw the render's frame without rendering (the size queries of an export, the
+/// frame masks, dust and blemishes convert positions through, Constrain Crop, the generative-fill plan) asks here, and
+/// [`header_info`] fills the render's source from it, so they can't disagree on whether the render has a lens warp.
+pub fn render_lens(p: &Photo) -> Option<&lcc_develop::EmbeddedLens> {
+    if p.develops_raw() { p.embedded_lens.as_deref() } else { None }
+}
+
 fn header_info(p: &Photo) -> SourceInfo {
     // A raw shown from its embedded preview is a rendered (display-referred) JPEG: relative white
     // balance and the display tone curve, like any other rendered file.
@@ -2458,7 +2468,7 @@ fn header_info(p: &Photo) -> SourceInfo {
             raw: true,
             as_shot_temp: temp,
             as_shot_tint: tint,
-            lens: p.embedded_lens.as_deref().copied(),
+            lens: render_lens(p).copied(),
             relative_wb: relative,
             // (a fitted-look raw edited in Kelvin: its camera's matrices give the scale, see `files::WbScaleOf`)
             legacy_relative_wb: p.fitted_look() && !relative,
@@ -2862,18 +2872,26 @@ impl crate::Session {
         before: bool,
     ) -> Option<RenderJob> {
         let mut job = self.render_job(id, full_w, full_h, before, apply_crop)?;
-        // what the window's spots and Auto Mask strokes read must fit in one render: else the
-        // caller keeps the whole-frame render (a window alone would come out wrong)
+        // The window a render reads is the one the pipeline's `render_window` says (what its spots, Auto Mask strokes, patches and
+        // stages that read a ring of pixels hold): when that cannot be held in one render, the caller keeps the whole-frame
+        // render (a window alone would come out wrong). The window is asked as the render clamps it, so two windows that
+        // clamp to one render are one job.
+        let window = window.clamped(full_w, full_h);
         let p = self.catalog.photo(id)?;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &job.settings,
-            apply_crop,
-            p.embedded_lens.as_deref(),
-        );
+        let (src_w, src_h) = (p.width.max(1) as usize, p.height.max(1) as usize);
+        let frame = lcc_pipeline::geometry::Frame::with_lens(src_w, src_h, &job.settings, apply_crop, render_lens(p));
         let ppl = frame.px_per_long(full_w);
-        lcc_pipeline::spots::window_for_reads_checked(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h))?;
+        let native_long = job.info.native_long.unwrap_or(0).max(src_w.max(src_h)).max(1);
+        let reads = lcc_pipeline::WindowReads {
+            s: &job.settings,
+            info: &job.info,
+            frame: &frame,
+            full: (full_w, full_h),
+            px_per_long: ppl,
+            detail_scale: lcc_pipeline::local::detail_scale(ppl, native_long),
+            overlay: job.request.overlay,
+        };
+        lcc_pipeline::render_window(&reads, window)?;
         job.request.window = Some(window);
         job.key = Hasher128::new()
             .u64(job.key)
@@ -4002,6 +4020,31 @@ mod tests {
         assert_eq!(r.placement.map(|p| p.look), Some(want.look));
     }
 
+    /// With a display profile the loupe's histogram is the photo's, also while a diagnostic overlay (here the
+    /// shadow-clipping view: almost all white) is drawn over it: the histogram is not taken from the overlaid image.
+    #[test]
+    fn a_diagnostic_overlay_leaves_the_photo_s_histogram_with_a_display_profile() {
+        let display =
+            Arc::new(crate::display::Display::from_bytes("p3.icc", &lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3)).unwrap());
+        let mean_luma = |h: &Histogram| h.luma.iter().enumerate().map(|(i, n)| i as f64 * *n as f64).sum::<f64>() / h.total.max(1) as f64;
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let photo = s.loupe_job(id, 1024, 1024, true).unwrap().with_display(Some(display.clone())).run().rendered.unwrap();
+        let shown = s
+            .loupe_job(id, 1024, 1024, true)
+            .unwrap()
+            .with_display(Some(display))
+            .with_overlay(lcc_pipeline::Overlay::Clipping(Some(true)))
+            .run()
+            .rendered
+            .unwrap();
+        let overlay_alone = mean_luma(&Histogram::of_srgb8(&shown.image));
+        let (p, o) = (mean_luma(&photo.histogram), mean_luma(&shown.histogram));
+        assert!(overlay_alone > p + 40.0, "the overlay is much brighter than the photo ({overlay_alone} vs {p}): the test can tell them apart");
+        // (the pre-overlay histogram reads the display's pixels as sRGB while the plain one converts them: close, not equal)
+        assert!((o - p).abs() < 8.0, "the histogram under the overlay is the photo's: mean luma {o} vs {p}, the overlay's would be {overlay_alone}");
+    }
+
     /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
     /// a draft, and a render no larger than the drawn size, are left as rendered.
     #[test]
@@ -4685,6 +4728,50 @@ mod tests {
         assert!(s.region_job(id, w, h, win, true).is_none());
         // a window elsewhere is fine
         assert!(s.region_job(id, w, h, PixelWindow { x: 5000, y: 5000, w: 400, h: 300 }, true).is_some());
+    }
+
+    // the gate asks the window the render works on (the stages' rings grown, then the spots held), not the bare window the
+    // request names: a window that fits bare and not with the ring the Glow stage reads around it is refused, as the render
+    // would not hold it either (the gate said yes where the render could not grow)
+    #[test]
+    fn a_region_job_is_refused_when_the_rings_the_stages_read_take_it_past_what_fits() {
+        use lcc_pipeline::PixelWindow;
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let p = s.catalog.photo(id).unwrap().clone();
+        let (w, h) = (p.width as usize * 8, p.height as usize * 8);
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        // a small spot inside the window, reading from beside itself
+        let cx = 6000.0 / w as f64;
+        d.spots.push(lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(cx, 0.5)],
+            size: 0.0005,
+            source_offset: Some(lcc_geom::Point::new(0.0006, 0.0)),
+            auto: None,
+            ..Default::default()
+        });
+        s.set_develop(id, d.clone(), "Spot").unwrap();
+        // (8000 px wide: under the 8192 a window may hold, on every target but wasm32's 4096)
+        let win = PixelWindow { x: 2000, y: h / 2 - 150, w: 8000, h: 300 };
+        assert!(s.region_job(id, w, h, win, true).is_some(), "the window and its spot fit");
+        d.glow.amount = 100.0;
+        let ring = lcc_pipeline::glow::reach(&d, lcc_pipeline::geometry::Frame::new(w, h, &d, true).px_per_long(w));
+        assert!(ring > 200.0, "Glow reads a ring of {ring} px");
+        s.set_develop(id, d, "Glow").unwrap();
+        assert!(s.region_job(id, w, h, win, true).is_none(), "with Glow's ring around it the window is past what fits");
+    }
+
+    // Two windows that clamp to the same render are one job: the window is asked, and keyed, as the render clamps it
+    #[test]
+    fn windows_that_clamp_to_one_render_share_a_job() {
+        use lcc_pipeline::PixelWindow;
+        let (mut s, id, w, h) = camera_sized();
+        let inside = PixelWindow { x: w - 100, y: h - 80, w: 100, h: 80 };
+        let hanging = PixelWindow { w: 400, h: 300, ..inside };
+        let (a, b) = (s.region_job(id, w, h, inside, true).unwrap(), s.region_job(id, w, h, hanging, true).unwrap());
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.request.window, b.request.window);
+        assert_eq!(a.request.window, Some(inside));
     }
 
     // Issue #323: the Before side of a Before/After view at 1:1 is a window too, of the photo

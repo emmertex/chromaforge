@@ -1968,6 +1968,49 @@ fn cube_luts_become_profiles() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A library's own copy that the reader now refuses (it was imported before a stricter reader) is
+/// reported as unloaded with the reason in the profile menu and `profiles.list`, not only logged;
+/// a copy that loads carries no such field.
+#[test]
+fn an_imported_cube_the_reader_now_refuses_is_reported_unloaded() {
+    let src = temp_dir("cubeunl-src");
+    let lib = temp_dir("cubeunl-lib");
+    let body = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    std::fs::write(src.join("good.cube"), format!("LUT_3D_SIZE 2\n{body}")).unwrap();
+    std::fs::write(src.join("later.cube"), format!("LUT_3D_SIZE 2\n{body}")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().unwrap().len(), 2, "{r}");
+    let id_of =
+        |r: &Value, name: &str| r["imported"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
+    let (good, later) = (id_of(&r, "good"), id_of(&r, "later"));
+    // the copy of `later` is one a stricter reader refuses (a range keyword that changes the mapping)
+    let copy = s.lut_profiles.iter().find(|p| p.id == later).map(|p| p.file.clone()).unwrap();
+    std::fs::write(&copy, format!("LUT_3D_SIZE 2\nLUT_IN_VIDEO_RANGE 16 235\n{body}")).unwrap();
+    drop(s);
+    for id in [&good, &later] {
+        lcc_pipeline::lut::unregister(id);
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(lcc_pipeline::lut::get(&good).is_some() && lcc_pipeline::lut::get(&later).is_none());
+    let listed = s.execute("profiles.list", &json!({})).unwrap();
+    let find = |id: &str| listed.as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap();
+    assert!(find(&later)["unloaded"].as_str().is_some_and(|w| !w.is_empty()), "{}", find(&later));
+    assert!(find(&good).get("unloaded").is_none(), "{}", find(&good));
+    let menu = s.profile_menu();
+    let in_groups =
+        |id: &str| menu["groups"].as_array().unwrap().iter().flat_map(|g| g["profiles"].as_array().unwrap().clone()).find(|p| p["id"] == id).unwrap();
+    assert!(in_groups(&later).get("unloaded").is_some() && in_groups(&good).get("unloaded").is_none());
+    // deleting it clears the record
+    s.execute("profile.deleteImported", &json!({"id": later})).unwrap();
+    assert_eq!(s.lut_unloaded_reason(&later), None);
+    lcc_pipeline::lut::unregister(&good);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Without a library on disk an imported LUT lives only in this session: no copy of it is
 /// left in the temp folder (#1952).
 #[test]

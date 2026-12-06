@@ -64,7 +64,7 @@ impl BrightnessK {
     /// The stage for a render whose peak (linear, relative to SDR white; 1 for SDR) is `peak`.
     pub fn for_peak(cf: f64, peak: f32) -> Option<BrightnessK> {
         let mut k = BrightnessK::new(cf)?;
-        if peak.is_finite() && peak > 1.0 {
+        if crate::tone::sane_peak(peak) > 1.0 {
             k.h = lcc_color::transfer::linear_to_srgb(peak).max(1.0);
         }
         Some(k)

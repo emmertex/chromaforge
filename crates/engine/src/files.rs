@@ -644,6 +644,13 @@ pub fn load_vec_reduced(bytes: Vec<u8>, max_edge: usize, options: LoadOptions) -
     })
 }
 
+/// Whether a reduced decode of this raw ([`lcc_raw::decode_reduced`]) looks like its full decode: always for a DNG's
+/// stored reduced copies; for a C-RAW CR3 only when its camera reads with lcc-raw
+/// ([`crate::raw_decoder::reads_with_lcc`]), whose decoder the reduced decode is.
+fn reduced_matches_full(bytes: &[u8]) -> bool {
+    lcc_raw::probe(bytes) != Some(lcc_raw::RawFormat::Cr3) || crate::raw_decoder::reads_with_lcc(bytes)
+}
+
 /// [`load_vec`] that also develops the photo's cached denoised picture (`spec`) from the same decode: the plain
 /// picture, the denoised one (`None` when it cannot be read or does not fit this raw: the plain one is then all
 /// there is) and the source facts. Both pictures are the same size.
@@ -797,9 +804,11 @@ fn load_bytes_now(
 ) -> Result<(Rgb32f, Option<Rgb32f>, SourceInfo, bool), String> {
     if lcc_raw::probe(&bytes).is_some() {
         // a thumbnail (`allow_reduced`, never an export) of a DNG that keeps smaller copies of its raw image
-        // (Lightroom's merges) develops the smallest that covers it; a denoised photo's twin needs the full mosaic
-        let reduced =
-            (allow_reduced && denoise.is_none() && max_edge < usize::MAX).then(|| lcc_raw::decode_reduced(&bytes, max_edge).ok().flatten()).flatten();
+        // (Lightroom's merges) develops the smallest that covers it, and a C-RAW CR3 only its coarsest wavelet levels
+        // (when its camera reads with lcc-raw); a denoised photo's twin needs the full mosaic
+        let reduced = (allow_reduced && denoise.is_none() && max_edge < usize::MAX && reduced_matches_full(&bytes))
+            .then(|| lcc_raw::decode_reduced(&bytes, max_edge).ok().flatten())
+            .flatten();
         let used_reduced = reduced.is_some();
         let t_decode = web_time::Instant::now();
         let decoded = match reduced {
@@ -819,7 +828,11 @@ fn load_bytes_now(
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1e3;
         lcc_pipeline::meter::add("raw decode", t_decode.elapsed());
         // hot, dead and stuck pixels are corrected on the mosaic, before anything reads it
-        let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(&mut raw, &RawOptions::of(&options)));
+        // (a reduced mosaic, a CR3's coarsest wavelet levels, has averaged them away, and its pixels must not be
+        // learned into the body's sensor map)
+        let pixel_options = RawOptions::of(&options);
+        let pixel_options = RawOptions { pixel_fix: pixel_options.pixel_fix && !used_reduced, ..pixel_options };
+        let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(&mut raw, &pixel_options));
         // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
         if options.outliers {
             let t = std::time::Instant::now();
