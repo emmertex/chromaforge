@@ -2674,6 +2674,25 @@ fn the_eraser_keeps_its_own_settings() {
     assert_eq!(size(&h), 20.0);
 }
 
+/// Audit KEY-7: `[` and `]` resize the Masking brush from the Masking panel only; from another panel they leave its size
+/// alone instead of changing it where nobody sees it.
+#[test]
+fn the_brush_size_keys_work_in_the_masking_panel_only() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_size = 20.0;
+    h.step();
+    exec(&mut h, "panel.edit", json!({}));
+    h.step();
+    exec(&mut h, "brush.larger", json!({}));
+    exec(&mut h, "brush.featherMore", json!({}));
+    assert_eq!(h.app.ui.brush_size, 20.0, "from the Edit panel the brush keeps its size");
+    exec(&mut h, "panel.masking", json!({}));
+    h.step();
+    exec(&mut h, "brush.larger", json!({}));
+    assert!((h.app.ui.brush_size - 24.0).abs() < 1e-3, "in the Masking panel it grows: {}", h.app.ui.brush_size);
+}
+
 /// Size is a size on the screen: a stroke stores the core's screen radius over the photo's screen
 /// size, and Sizes saved as photo fractions by older builds (settings, A / B, the eraser) migrate to
 /// the Size that paints the same at Fit.

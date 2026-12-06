@@ -625,6 +625,9 @@ pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
         app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
         app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
+    } else if app.ui.right != RightPanel::Masking {
+        // the masking brush is resized from the Masking panel: the keys do nothing to it from another one
+        json!({"ignored": "the brush is resized in the Masking panel"})
     } else {
         // the set in use: the eraser's while erasing; Size is a size on the screen (1..100)
         let erase = app.ui.brush_erasing();
