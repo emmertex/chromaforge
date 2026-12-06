@@ -688,6 +688,16 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                 fire.push(culling_id(id).unwrap_or_else(|| id.to_string()));
             }
         }
+        // Alt held to erase with the Masking brush: [ and ] still resize it (the exact match above skips them)
+        for (key, id) in [(Key::OpenBracket, "brush.smaller"), (Key::CloseBracket, "brush.larger")] {
+            if matches(i, Modifiers::ALT, key)
+                && !grid
+                && tool_panel(app) == crate::state::RightPanel::Masking
+                && shortcut_of(keymap, id).and_then(parse) == Some((Modifiers::NONE, key))
+            {
+                fire.push(id.to_string());
+            }
+        }
         // a held Space repeats: it toggles the zoom (or takes the hand) once per press
         let space_repeat = !i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Space, pressed: true, repeat: false, .. }));
         for (sc, id, params) in ALIASES {

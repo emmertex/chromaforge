@@ -3651,3 +3651,20 @@ fn with_the_overlay_off_a_brush_stroke_is_never_drawn_in_the_overlay_colour() {
     stroke(&mut h, 0.8, true);
     h.settle(SETTLE);
 }
+
+/// Audit KEY-6: with Alt held to erase, `[` and `]` still resize the Masking brush.
+#[test]
+fn the_brush_size_keys_work_with_alt_held() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_size = 20.0;
+    h.step();
+    let r = h.request("ui.key", json!({"key": "]", "alt": true}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!((h.app.ui.brush_size - 24.0).abs() < 1e-3, "Alt+] grows the brush: {}", h.app.ui.brush_size);
+    let r = h.request("ui.key", json!({"key": "[", "alt": true}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!((h.app.ui.brush_size - 20.0).abs() < 1e-3, "Alt+[ shrinks it: {}", h.app.ui.brush_size);
+}
