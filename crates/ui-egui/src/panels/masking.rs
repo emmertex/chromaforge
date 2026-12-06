@@ -2677,9 +2677,12 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     let carried = carry_component(app, photo);
     let other_photo = app.ui.tool_photo.is_some() && app.ui.tool_photo != photo && !carried;
     let picked = app.ui.mask_new.is_some() && app.session.active_mask.is_some() && app.ui.mask_drawing.is_none();
-    // a drag in hand does not outlive the Masking panel
+    // a drag in hand does not outlive the Masking panel; nor does a half-typed Describe (its field keeps the keyboard)
     if left {
         cancel_mask_gestures(app);
+    }
+    if left || other_photo {
+        app.ui.describe = None;
     }
     if armed && (left || other_photo || picked) {
         app.cancel_brush_gesture();

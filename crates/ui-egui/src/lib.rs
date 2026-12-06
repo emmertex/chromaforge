@@ -1746,6 +1746,8 @@ impl LccApp {
         }
         if id == "library.select" {
             panels::masking::cancel_mask_gestures(self);
+            // a detail pass waiting for a mask belongs to the photo it was asked on
+            self.ui.detail_due = None;
         }
         // a MIDI turn still open when anyone else starts an interaction is closed first: its idle
         // timeout would otherwise end the new interaction instead (the turn's own begin finds none open)

@@ -224,3 +224,22 @@ fn a_brush_over_a_brush_mask_leaves_the_brush_when_a_gradient_pin_is_picked() {
     assert_eq!(h.app.ui.tool, "", "the Brush is put away: the gradient holds no brush to paint into");
     assert_eq!(masks(&h), before);
 }
+
+/// A half-typed Describe field (it holds the keyboard) does not follow the user to another photo or out of Masking.
+#[test]
+fn a_describe_field_ends_with_the_masking_panel() {
+    let mut h = photo_with_a_gradient();
+    h.app.ui.describe = Some(("new".into(), "a red".into()));
+    exec(&mut h, "panel.edit", json!({}));
+    h.step();
+    assert!(h.app.ui.describe.is_none(), "leaving Masking ended the field");
+}
+
+/// A detail pass waiting for a mask is dropped when another photo is picked (it would run on that photo's mask of the same id).
+#[test]
+fn a_waiting_detail_pass_is_dropped_on_another_photo() {
+    let mut h = photo_with_a_gradient();
+    h.app.ui.detail_due = Some((1e12, 1));
+    exec(&mut h, "library.next", json!({}));
+    assert!(h.app.ui.detail_due.is_none());
+}
