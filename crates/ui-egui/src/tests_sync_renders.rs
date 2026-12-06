@@ -151,19 +151,20 @@ fn bulk_grid() -> (Headless, Vec<PhotoId>) {
 #[test]
 fn a_bulk_edit_asks_for_every_selected_photos_thumbnail_once_the_edits_settle() {
     let (mut h, ids) = bulk_grid();
-    let stale = |h: &Headless| -> Vec<PhotoId> {
-        ids.iter().copied().filter(|id| h.app.session.catalog.photo(*id).is_some_and(|p| h.app.renderer.thumb_bucket_kept(p).is_none())).collect()
-    };
+    let before = keys(&h, &ids);
     exec(&mut h, "develop.beginInteraction", json!({"label": "Exposure"}));
     for k in 1..=TICKS {
         exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": k as f64 * 0.05}));
         h.step();
     }
     let built = h.app.renderer.thumb_jobs_built;
-    assert!(!stale(&h).is_empty(), "the edits changed the photos: their thumbnails are out of date");
     exec(&mut h, "develop.endInteraction", json!({}));
     h.settle(SETTLE);
-    assert!(stale(&h).is_empty(), "every selected photo's thumbnail was asked for: {:?}", stale(&h));
+    let after = keys(&h, &ids);
+    // (the pictures themselves: a photo off screen keeps its new thumbnail too, the grid's eviction of queued work for photos
+    // out of view spares the ones a bulk edit asked for)
+    let behind: Vec<PhotoId> = ids.iter().zip(after.iter().zip(&before)).filter(|(_, (a, b))| a.is_none() || a == b).map(|(id, _)| *id).collect();
+    assert!(behind.is_empty(), "every selected photo's thumbnail was asked for and has its new picture: {behind:?}");
     assert!(h.app.sync_catchup.is_empty());
     // one job per photo (a stand-in and the render at most), not one per tick
     let jobs = h.app.renderer.thumb_jobs_built - built;

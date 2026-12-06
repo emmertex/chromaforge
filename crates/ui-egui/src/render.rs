@@ -2622,7 +2622,12 @@ impl Renderer {
     pub fn evict_thumbs(&mut self, keep: &std::collections::HashSet<PhotoId>, max: usize) {
         self.thumb_inputs.retain(|id, _| keep.contains(id));
         let dropped = self.pool.reprioritize(|s, p| match s {
-            Slot::Thumb(id) | Slot::ThumbQuick(id) if !keep.contains(id) && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) => None,
+            // (the thumbnails a bulk edit asked for, off screen, stay: that is the point of asking for them)
+            Slot::Thumb(id) | Slot::ThumbQuick(id)
+                if !keep.contains(id) && p != crate::panels::grid::SYNC_THUMB_PRIORITY && (p <= 11 || p == crate::panels::grid::STAND_IN_ON_SCREEN) =>
+            {
+                None
+            }
             _ => Some(p),
         });
         for s in dropped {
@@ -2633,7 +2638,7 @@ impl Renderer {
         let requests = &mut self.requests;
         let pending = &mut self.pending;
         self.queue.retain(|q| match q.slot {
-            Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 => {
+            Slot::Thumb(id) if !keep.contains(&id) && q.priority <= 10 && q.priority != crate::panels::grid::SYNC_THUMB_PRIORITY => {
                 pending.remove(&q.slot);
                 requests.remove(&q.slot);
                 false
