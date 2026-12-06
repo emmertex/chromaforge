@@ -19,8 +19,6 @@ use crate::menubar::run_item;
 use crate::state::ViewMode;
 use crate::{LccApp, Services};
 
-const T: Duration = Duration::from_secs(20);
-
 /// A scratch folder that goes away with the test.
 struct Scratch(PathBuf);
 

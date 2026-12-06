@@ -2390,10 +2390,11 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     // the original moved or its drive is gone: point the photo at the file again
     // (a cached answer, checked off the UI thread)
     let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
-    if missing && ui.button(crate::i18n::tr("Auto Locate This Photo")).clicked() {
-        if let Err(e) = app.run("photo.autoLocate", json!({"id": id.0})) {
-            app.toast_error(ui.ctx(), e);
-        }
+    if missing
+        && ui.button(crate::i18n::tr("Auto Locate This Photo")).clicked()
+        && let Err(e) = app.run("photo.autoLocate", json!({"id": id.0}))
+    {
+        app.toast_error(ui.ctx(), e);
     }
     if missing && ui.button(crate::i18n::tr("Locate Missing File…")).clicked() {
         t.select_for_dialog(app);
