@@ -37,6 +37,57 @@ const FULL_PAIRWISE_LIMIT: usize = 2000;
 /// Sliding window radius used when `ignoreTimestamp` runs on more than `FULL_PAIRWISE_LIMIT` photos.
 const WINDOW_RADIUS: usize = 128;
 
+/// Why eyes-open was not measured for a run of `photo.analyze` (a closed vocabulary: the answer
+/// carries [`EyesGap::as_str`] as `eyesUnavailable.reason`, and nothing branches on the message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EyesGap {
+    /// The face model is not downloaded (a frontend offers the download).
+    ModelNotInstalled,
+    /// The face model is not in this build, or is there but unusable.
+    ModelUnusable,
+    /// The model ran and failed on at least one photo.
+    DetectFailed,
+}
+
+impl EyesGap {
+    fn as_str(self) -> &'static str {
+        match self {
+            EyesGap::ModelNotInstalled => "modelNotInstalled",
+            EyesGap::ModelUnusable => "modelUnusable",
+            EyesGap::DetectFailed => "detectFailed",
+        }
+    }
+}
+
+/// Why eyes-open is missing from a run's answer, and for how many photos.
+struct EyesGapRun {
+    reason: EyesGap,
+    /// The model's (or the install's) own message: the first one when several photos failed.
+    message: String,
+    /// The photos it cost the eyes of: every photo without cached eye metrics when there is no
+    /// usable model, or those the model failed on for [`EyesGap::DetectFailed`].
+    photos: usize,
+}
+
+/// What the face model gave for one photo (`None`: there is no model to ask): its eyes-open value, which is `None` when
+/// it found no face. A failure keeps the first message and counts every photo it failed on in `gap`.
+fn note_eyes(outcome: Option<std::result::Result<Option<f32>, String>>, gap: &mut Option<EyesGapRun>) -> Option<f32> {
+    match outcome {
+        Some(Ok(eyes)) => eyes,
+        Some(Err(message)) => {
+            gap.get_or_insert_with(|| EyesGapRun { reason: EyesGap::DetectFailed, message, photos: 0 }).photos += 1;
+            None
+        }
+        None => None,
+    }
+}
+
+/// The suggested stars and flag (0 none, 1 pick, 2 reject) for a cull score. No score, no
+/// suggestion: a photo whose measures are not numbers is neither one star nor a reject.
+fn suggestion(score: Option<f32>) -> (Option<u8>, u8) {
+    (score.and_then(lcc_pipeline::cull::suggested_stars), score.map_or(0, lcc_pipeline::cull::suggested_flag))
+}
+
 fn secs(iso: &str) -> Option<i64> {
     // a year or a month alone has no time to find a burst by
     let d = lcc_meta::DateTime::parse_iso(iso).filter(lcc_meta::DateTime::is_full)?;
@@ -269,6 +320,7 @@ fn measure_photo(
     stamp: String,
     eye_report: Option<&crate::eyes::EyeReport>,
     detector: Option<&super::face_detect::Finder>,
+    eyes_gap: &mut Option<EyesGapRun>,
     prev_manual: Option<CullOverride>,
     thresholds: CullThresholds,
 ) -> (CullReport, [f32; 64], Option<f32>) {
@@ -294,7 +346,11 @@ fn measure_photo(
             .collect();
         match det.detect(&rgb, src.width, src.height, false) {
             Ok(faces) if !faces.is_empty() => RawFaces::Detector(faces),
-            _ => RawFaces::Regions(region_faces(regions)),
+            Ok(_) => RawFaces::Regions(region_faces(regions)),
+            Err(message) => {
+                let _ = note_eyes(Some(Err(message)), eyes_gap);
+                RawFaces::Regions(region_faces(regions))
+            }
         }
     } else {
         RawFaces::Regions(region_faces(regions))
@@ -840,7 +896,7 @@ fn apply_batch_ops(
         }
         .or_else(|| {
             if apply_ratings && use_suggested {
-                Some(lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0)))
+                lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0))
             } else {
                 None
             }
@@ -961,6 +1017,8 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     // Only touch optional face/eye detectors when at least one photo needs pixel measurement.
     let mut eye_dir: Option<std::path::PathBuf> = None;
     let mut detector: Option<std::sync::Arc<super::face_detect::Finder>> = None;
+    let mut eyes_gap: Option<EyesGapRun> = None;
+    let mut eyes_unmeasured = 0usize;
     let mut detectors_checked = false;
 
     let mut rows: Vec<MeasuredPhoto> = Vec::with_capacity(ids.len());
@@ -996,22 +1054,39 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         }
 
         if !detectors_checked {
+            use super::face_detect::NoDetector;
             eye_dir = s.eye_model_dir();
-            detector = super::face_detect::detector(s).ok();
+            // A missing or broken face model is reported with the answer, not hidden: culling still runs, without eyes.
+            (detector, eyes_gap) = match super::face_detect::detector(s) {
+                Ok(d) => (Some(d), None),
+                Err(NoDetector::NotInstalled(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelNotInstalled, message, photos: 0 })),
+                Err(NoDetector::Unusable(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelUnusable, message, photos: 0 })),
+            };
             detectors_checked = true;
         }
 
         match s.source_now(id, crate::media::SourceLevel::Thumb) {
             Ok(src) => {
                 let er = cached_eye_report(s, eye_dir.as_deref(), &photo);
+                let has_cached_eyes = er.as_ref().is_some_and(|r| !r.eyes.is_empty());
+                if !has_cached_eyes && detector.is_none() {
+                    eyes_unmeasured += 1;
+                }
                 let prev_manual = if reset_overrides { None } else { photo.cull_report.as_deref().and_then(|r| r.manual) };
-                let (report, sig, legacy_eyes) = measure_photo(&src, &photo, stamp.clone(), er.as_ref(), detector.as_deref(), prev_manual, thresholds);
+                let (report, sig, legacy_eyes) =
+                    measure_photo(&src, &photo, stamp.clone(), er.as_ref(), detector.as_deref(), &mut eyes_gap, prev_manual, thresholds);
                 s.signatures.insert(stamp, sig);
                 rows.push(MeasuredPhoto { id, captured, sig, report, legacy_eyes, cached: false });
                 measured_count += 1;
             }
             Err(e) => failed.push(json!([id.0, e])),
         }
+    }
+    if let Some(gap) = eyes_gap.as_mut().filter(|g| g.reason != EyesGap::DetectFailed) {
+        gap.photos = eyes_unmeasured;
+    }
+    if eyes_gap.as_ref().is_some_and(|g| g.photos == 0) {
+        eyes_gap = None;
     }
 
     // Burst / visual similarity grouping.
@@ -1041,8 +1116,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         let clip = row.report.clipped;
         let aesthetic = row.report.aesthetic;
         let score = lcc_pipeline::cull::cull_score(sharp, clip, is_best, g.is_some(), row.legacy_eyes, aesthetic);
-        let stars = lcc_pipeline::cull::suggested_stars(score);
-        let suggest = lcc_pipeline::cull::suggested_flag(score);
+        let (stars, suggest) = suggestion(score);
 
         let photo = s.catalog.photo(row.id);
         let next_analysis = Analysis {
@@ -1052,8 +1126,8 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             best: is_best,
             eyes_open: row.legacy_eyes,
             aesthetic: Some(aesthetic),
-            cull_score: Some(score),
-            suggested: Some(stars),
+            cull_score: score,
+            suggested: stars,
             // preserve any Image Quality Scanner verdict/score on the photo
             quality: photo.and_then(|ph| ph.analysis).and_then(|a| a.quality),
         };
@@ -1072,7 +1146,10 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetFlag { id: row.id, flag: Flag::Pick });
             picked += 1;
         }
-        if apply_ratings && photo.is_some_and(|ph| ph.rating == 0) {
+        if let Some(stars) = stars
+            && apply_ratings
+            && photo.is_some_and(|ph| ph.rating == 0)
+        {
             ops.push(Op::SetRating { id: row.id, rating: stars });
             rated += 1;
         }
@@ -1089,7 +1166,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             obj.insert("group".into(), json!(g));
             obj.insert("best".into(), json!(is_best));
             obj.insert("eyesOpen".into(), json!(row.legacy_eyes));
-            obj.insert("cullScore".into(), json!(round3(score)));
+            obj.insert("cullScore".into(), json!(score.map(round3)));
             obj.insert("suggestedStars".into(), json!(stars));
             obj.insert(
                 "suggestedFlag".into(),
@@ -1161,6 +1238,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     if !ops.is_empty() {
         s.commit("Assisted Culling", Op::Batch { ops })?;
     }
+    let eyes_unavailable = eyes_gap.map(|g| json!({"reason": g.reason.as_str(), "message": g.message, "photos": g.photos}));
     let mut resp = json!({
         "photos": out,
         "groups": best.len(),
@@ -1174,8 +1252,13 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         "stacked": stacked_photos,
         "counts": counts,
         "failed": failed,
+        "eyesUnavailable": eyes_unavailable,
     });
     if let (Some(obj), Some(extra)) = (resp.as_object_mut(), extra_summary) {
+        let extra_flagged = extra.get("flagged").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let extra_rated = extra.get("rated").and_then(Value::as_u64).unwrap_or(0) as usize;
+        obj.insert("flagged".into(), json!(flagged + extra_flagged));
+        obj.insert("rated".into(), json!(rated + extra_rated));
         obj.insert("labeled".into(), extra["labeled"].clone());
         obj.insert("addedToCollections".into(), extra["addedToCollections"].clone());
         obj.insert("removedFromCollection".into(), extra["removedFromCollection"].clone());
@@ -1575,7 +1658,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, scope?: auto|selection|view|folder|collection|catalog, path?, subfolders?: bool, collection?: id, rescan?: bool (false: reuse cached scores), resetOverrides?: bool, subjectFocus?: 0..100 (35), eyeFocus?: 0..100 (35), requireEyesOpen?: bool (true), mainOnly?: bool (true), detectMisfires?: bool (true), misfireSensitivity?: 0..100 (50), detectExposure?: bool (true), exposureSensitivity?: 0..100 (50), detectDocuments?: bool (true), documentSensitivity?: 0..100 (50), selectMin?: 0..100 (60), rejectBelow?: 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, selectLabel?, reviewLabel?, rejectLabel?, selectCollection?, reviewCollection?, rejectCollection?, documentCollection?, moveFromCollection?, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), stackBursts?: bool (false), collapsed?: bool (true)}: evaluate photos for face-aware subject focus, eye focus & open/closed/uncertain eyes, misfires, under/overexposure, documents/receipts, and burst similarity; caches per-photo reports in the catalog and optionally stacks bursts or applies flags/ratings/labels/collections in one undo step",
+            "{ids?, scope?: auto|selection|view|folder|collection|catalog, path?, subfolders?: bool, collection?: id, rescan?: bool (false: reuse cached scores), resetOverrides?: bool, subjectFocus?: 0..100 (35), eyeFocus?: 0..100 (35), requireEyesOpen?: bool (true), mainOnly?: bool (true), detectMisfires?: bool (true), misfireSensitivity?: 0..100 (50), detectExposure?: bool (true), exposureSensitivity?: 0..100 (50), detectDocuments?: bool (true), documentSensitivity?: 0..100 (50), selectMin?: 0..100 (60), rejectBelow?: 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, selectLabel?, reviewLabel?, rejectLabel?, selectCollection?, reviewCollection?, rejectCollection?, documentCollection?, moveFromCollection?, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), stackBursts?: bool (false), collapsed?: bool (true)}: evaluate photos for face-aware subject focus, eye focus & open/closed/uncertain eyes (never guessed from a stored face box; reports `eyesUnavailable` when the face model is missing/unusable/fails), misfires, under/overexposure, documents/receipts, and burst similarity; caches per-photo reports in the catalog and optionally stacks bursts or applies flags/ratings/labels/collections in one undo step",
             always,
             analyze
         ),
@@ -1633,7 +1716,35 @@ mod tests {
 
     use lcc_catalog::{ColorLabel, CullBadge, Flag, PhotoId};
 
+    use super::{EyesGap, EyesGapRun, note_eyes};
     use crate::Session;
+
+    /// A face model that fails on photos: the first message is kept and every failed photo is counted; photos it
+    /// handled (a face with eyes, or none) add nothing, and no model adds nothing here (the run counts those itself).
+    #[test]
+    fn a_failing_face_model_is_counted_by_photo_and_keeps_its_first_message() {
+        let mut gap = None;
+        assert_eq!(note_eyes(Some(Ok(Some(0.8))), &mut gap), Some(0.8));
+        assert_eq!(note_eyes(Some(Ok(None)), &mut gap), None, "no face is not a failure");
+        assert_eq!(note_eyes(None, &mut gap), None, "no model is not a failure of the model");
+        assert!(gap.is_none(), "nothing went wrong yet");
+        assert_eq!(note_eyes(Some(Err("first".into())), &mut gap), None);
+        assert_eq!(note_eyes(Some(Ok(Some(0.4))), &mut gap), Some(0.4), "a later photo it handles still has its eyes");
+        assert_eq!(note_eyes(Some(Err("second".into())), &mut gap), None);
+        assert_eq!(note_eyes(Some(Err("third".into())), &mut gap), None);
+        let EyesGapRun { reason, message, photos } = gap.expect("failures are reported");
+        assert_eq!((reason, message.as_str(), photos), (EyesGap::DetectFailed, "first", 3));
+    }
+
+    /// A photo with no score (a measure was not a number) has no suggested stars and no flag, so
+    /// `applyRatings` / `applyFlags` have nothing to write; a score suggests both.
+    #[test]
+    fn no_score_suggests_neither_stars_nor_a_flag() {
+        assert_eq!(super::suggestion(None), (None, 0));
+        assert_eq!(super::suggestion(Some(0.9)), (Some(5), 1));
+        assert_eq!(super::suggestion(Some(0.1)), (Some(1), 2));
+        assert_eq!(super::suggestion(Some(0.5)), (Some(3), 0));
+    }
 
     /// A year or a month alone has no time to find a burst by; a full time does.
     #[test]

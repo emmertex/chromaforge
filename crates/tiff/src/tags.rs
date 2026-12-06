@@ -36,6 +36,8 @@ pub const SAMPLE_FORMAT: u16 = 339;
 pub const JPEG_INTERCHANGE_FORMAT: u16 = 513;
 pub const JPEG_INTERCHANGE_FORMAT_LENGTH: u16 = 514;
 pub const YCBCR_SUBSAMPLING: u16 = 530;
+/// `YCbCrPositioning`: where the chroma samples sit relative to the luma ones (1 = centred, 2 = co-sited).
+pub const YCBCR_POSITIONING: u16 = 531;
 pub const XMP: u16 = 700;
 pub const RATING: u16 = 18246;
 pub const RATING_PERCENT: u16 = 18249;

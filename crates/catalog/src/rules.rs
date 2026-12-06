@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Catalog, Photo, Source};
+use crate::{Catalog, Photo, QualityScan, Source};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1888,7 +1888,8 @@ impl Rule {
             "underexposedScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.underexposed)), value),
             "overexposedScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.overexposed)), value),
             "documentScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.document)), value),
-            "qualityScore" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.score)), value),
+            // (a scan nothing was scored for has no score to compare: none, as for a photo never scanned)
+            "qualityScore" => num_op(op, p.analysis.and_then(|a| a.quality).filter(QualityScan::has_score).map(|q| f64::from(q.score)), value),
             "qualitySharpness" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.sharpness)), value),
             "qualityNoise" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.noise)), value),
             "qualityExposure" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.exposure)), value),

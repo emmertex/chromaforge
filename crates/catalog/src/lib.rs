@@ -2220,6 +2220,9 @@ mod tests_close;
 #[cfg(test)]
 mod tests_custom_order;
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_damaged_format;
+#[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]
 mod tests_folder_moves;

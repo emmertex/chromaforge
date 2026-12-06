@@ -525,6 +525,13 @@ pub fn orient_geometry(partial: &mut Value, o: lcc_geom::Orientation, stored_asp
 /// beside `RetouchAreas` for older readers and read on its own when that is all there is).
 pub const SPOT_CONTAINERS: [&str; 2] = ["crs:RetouchAreas", "crs:RetouchInfo"];
 
+/// Whether a spot's `SourceState` means its stored source is the one Lightroom renders with: set by
+/// the person (`sourceSetExplicitly`) or picked by Lightroom (`sourceAutoComputed`, the usual case;
+/// Lightroom keeps the position it picked in `SourceX` / `OffsetY`).
+fn source_is_stored(state: &str) -> bool {
+    matches!(state, "sourceSetExplicitly" | "sourceAutoComputed")
+}
+
 /// One `RetouchAreas` item → a [`Spot`](lcc_develop::Spot) as JSON. `aspect` = width /
 /// height of the target: horizontal sizes are stored as fractions of the width, ours of the long
 /// edge. Returns the component kind it can't carry over.
@@ -576,9 +583,10 @@ fn spot(item: &XmpValue, aspect: f64) -> Result<Value, String> {
     };
     let size = size.clamp(0.001, 0.25);
     // the source is stored as its absolute position (`SourceX`, and `OffsetY` despite the name);
-    // ours is the offset from the target; anything but an explicit source leaves it automatic
-    let explicit = text(item, "crs:SourceState").is_none_or(|s| s == "sourceSetExplicitly");
-    let source_offset = match (explicit, num(item, "crs:SourceX"), num(item, "crs:OffsetY"), points.first()) {
+    // ours is the offset from the target. Lightroom stores the source it renders with whether the
+    // person placed it or Lightroom picked it, so both states are read; anything else leaves it automatic
+    let stored = text(item, "crs:SourceState").is_none_or(source_is_stored);
+    let source_offset = match (stored, num(item, "crs:SourceX"), num(item, "crs:OffsetY"), points.first()) {
         (true, Some(sx), Some(sy), Some(p)) => {
             let (Some(x), Some(y)) = (p["x"].as_f64(), p["y"].as_f64()) else { return Err("spot centre".into()) };
             let (dx, dy) = (sx - x, sy - y);
@@ -603,8 +611,8 @@ fn legacy_spot(line: &str, aspect: f64) -> Option<Value> {
     let f = |k: &str| kv.get(k).and_then(|s| s.parse::<f64>().ok()).filter(|x| x.is_finite());
     let (x, y, r) = (f("centerX")?, f("centerY")?, f("radius")?);
     let mode = if kv.get("spotType").is_some_and(|s| s == "clone") { "clone" } else { "heal" };
-    let explicit = kv.get("sourceState").is_none_or(|s| s == "sourceSetExplicitly");
-    let source_offset = match (explicit, f("sourceX"), f("sourceY")) {
+    let stored = kv.get("sourceState").is_none_or(|s| source_is_stored(s));
+    let source_offset = match (stored, f("sourceX"), f("sourceY")) {
         (true, Some(sx), Some(sy)) if sx != x || sy != y => Some(pt(sx - x, sy - y)),
         _ => None,
     };
@@ -1084,7 +1092,7 @@ mod tests {
     }
 
     /// Spot removal in the shape Lightroom Classic writes it (values written for this test):
-    /// a healed circle with an explicit source, a cloned circle with an automatic source, a
+    /// a healed circle with an explicit source, a cloned circle whose source Lightroom picked, a
     /// brushed removal, a circular-gradient spot, one without a mask, and the legacy list.
     const SPOTS: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Exposure2012="0.1">
@@ -1095,7 +1103,7 @@ mod tests {
   <rdf:li><rdf:Description crs:SpotType="heal" crs:SourceState="sourceSetExplicitly" crs:Method="poisson" crs:SourceX="0.45" crs:OffsetY="0.3" crs:Opacity="1" crs:Feather="0" crs:Seed="1">
    <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:MaskActive="true" crs:MaskValue="1" crs:X="0.4" crs:Y="0.3" crs:SizeX="0.01" crs:SizeY="0.015"/></rdf:Seq></crs:Masks>
   </rdf:Description></rdf:li>
-  <rdf:li><rdf:Description crs:SpotType="clone" crs:SourceState="sourceAutoComputed" crs:Opacity="0.5" crs:Feather="0.25">
+  <rdf:li><rdf:Description crs:SpotType="clone" crs:SourceState="sourceAutoComputed" crs:SourceX="0.75" crs:OffsetY="0.5" crs:Opacity="0.5" crs:Feather="0.25">
    <crs:Masks><rdf:Seq><rdf:li crs:What="Mask/Ellipse" crs:X="0.7" crs:Y="0.6" crs:SizeX="0.02" crs:SizeY="0.02"/></rdf:Seq></crs:Masks>
   </rdf:Description></rdf:li>
   <rdf:li><rdf:Description crs:SpotType="heal" crs:SourceState="sourceSetExplicitly" crs:SourceX="0.2" crs:OffsetY="0.9">
@@ -1126,7 +1134,9 @@ mod tests {
         let src = heal.source_offset.expect("explicit source");
         assert!((src.x - 0.05).abs() < 1e-9 && src.y.abs() < 1e-9, "source stored absolute, ours an offset: {src:?}");
         let clone = &s.spots[1];
-        assert_eq!((clone.mode, clone.opacity, clone.feather, clone.source_offset), (SpotMode::Clone, 50.0, 25.0, None));
+        assert_eq!((clone.mode, clone.opacity, clone.feather), (SpotMode::Clone, 50.0, 25.0));
+        let src = clone.source_offset.expect("the source Lightroom picked is the one it renders with");
+        assert!((src.x - 0.05).abs() < 1e-9 && (src.y + 0.1).abs() < 1e-9, "{src:?}");
         let brushed = &s.spots[2];
         assert_eq!((brushed.points.len(), brushed.size), (3, 0.03));
         let src = brushed.source_offset.expect("explicit source");
