@@ -621,3 +621,25 @@ fn settings_after_an_undo_of_the_selected_mask_are_the_next_masks() {
     s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).expect("the settings are the next mask's");
     assert!(s.mask_next.exposure > 0.0);
 }
+
+/// Audit ENG-7: Paste ties each copy to the mask it was copied from. When the source's masks changed after Copy and a
+/// different mask there has the same id, that mask is not the original: it gets no link, the copies get their own.
+#[test]
+fn a_paste_is_not_tied_to_a_different_mask_that_has_the_copied_masks_id() {
+    let (mut s, [a, b, c]) = photos::<3>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let copied = masks(&s, a)[0].clone();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    // later the source's mask 1 is another mask altogether
+    let mut other = copied.clone();
+    other.name = "Something else".into();
+    let mut d = (*s.develop_of(a).unwrap()).clone();
+    d.masks = vec![other];
+    s.set_develop(a, d, "Test").unwrap();
+    s.execute("library.select", &json!({"ids": [b.0, c.0], "active": b.0})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let (on_b, on_c) = (masks(&s, b), masks(&s, c));
+    assert!(masks(&s, a)[0].link.is_empty(), "the other mask on the source was not pulled into the group");
+    assert!(!on_b[0].link.is_empty() && on_b[0].link == on_c[0].link, "the copies are linked to each other");
+}
