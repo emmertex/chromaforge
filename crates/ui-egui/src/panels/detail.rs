@@ -6276,7 +6276,7 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             if delta != [0.0, 0.0] {
                 // (a spot showing a generated fill goes stale where it is put: Put Back or Generate again, never paid for on its own)
                 let had_fill = d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some());
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta, "staleFill": true}));
+                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta}));
                 if had_fill && !source {
                     app.toast(ui.ctx(), crate::i18n::tr("The generated fill was made for the old place. Put Back shows it there again, or generate it again here."));
                 }

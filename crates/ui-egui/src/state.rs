@@ -1351,6 +1351,21 @@ pub enum KeywordChips {
 
 pub use crate::toast::{Toast, ToastKind};
 
+/// A command's refusal as a person reads it: the engine's prefix ("invalid parameters for `spot.update`: ",
+/// "command `x` is not available right now: ") names a command, which means nothing to the user, so only the reason is shown.
+pub fn plain_toast_text(text: String) -> String {
+    for (head, tail) in [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")] {
+        if let Some(rest) = text.strip_prefix(head)
+            && let Some((_, reason)) = rest.split_once(tail)
+            && !reason.trim().is_empty()
+        {
+            let mut chars = reason.trim().chars();
+            return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+        }
+    }
+    text
+}
+
 /// A toast with a button (Undo…): its text, the button's label, the command the button runs and
 /// its parameters, and when it goes (app time, s). One at a time; a newer one replaces it.
 #[derive(Clone, Debug)]
@@ -3260,6 +3275,7 @@ impl UiState {
     /// (same text) is not shown twice: it moves to the newest place and stays until the later of its times.
     /// Past [`MAX_TOASTS`] the oldest goes.
     pub fn show_toast(&mut self, mut toast: Toast) {
+        toast.text = plain_toast_text(std::mem::take(&mut toast.text));
         // how long it stays is the policy's, with the Information time the person chose
         if toast.key.is_none() {
             toast.until = toast.at + crate::toast::stay_seconds(toast.kind, &toast.text, self.settings.messages.info_seconds());
@@ -3712,6 +3728,18 @@ mod loupe_info_tests {
 #[cfg(test)]
 mod toast_tests {
     use super::{MAX_TOASTS, Toast, ToastKind, UiState};
+
+    /// A refused command reaches the user as its reason, never as the command's name and parameters.
+    #[test]
+    fn a_toast_never_shows_the_command_that_refused() {
+        assert_eq!(
+            plain_toast_text("invalid parameters for `spot.update`: a generated fill stays where it was made".into()),
+            "A generated fill stays where it was made"
+        );
+        assert_eq!(plain_toast_text("command `edit.undo` is not available right now: nothing to undo".into()), "Nothing to undo");
+        assert_eq!(plain_toast_text("Nothing to undo".into()), "Nothing to undo");
+        assert_eq!(plain_toast_text("invalid parameters for `x`: ".into()), "invalid parameters for `x`: ", "no reason: left alone");
+    }
 
     /// Two messages close together both stay on screen; the same one again is not shown twice; past the limit the
     /// oldest goes; each expires at its own time.

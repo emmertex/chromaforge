@@ -235,8 +235,8 @@ fn posts(mock: &MockServer) -> usize {
 /// One paid generation, then everything that must never lose it (one test: each generation renders the full-size
 /// demo photo, so the fixture is the cost).
 ///
-/// - Test note 5: the brush size changed with the generated spot still selected resized it, and a nudge moved it,
-///   and either hid the paid fill. The spot keeps its stroke; the fill stays.
+/// - Test note 5: the brush size changed with the generated spot still selected resized it and hid the paid fill. The
+///   spot keeps its size; the fill stays.
 /// - A spot an older build let be resized (its fill hidden) is put back where the fill was made, from the photo's
 ///   history when the fill has no record of its stroke.
 /// - Every generation stays in the library and can be put on the photo again, also once no spot refers to it: from
@@ -250,8 +250,8 @@ fn a_paid_generation_is_never_lost() {
     let blue_px = pixel(&mut s, 0.5, 0.5);
     let made = (*s.develop_of(id).unwrap()).clone();
 
-    // a brush size or a nudge never hides it
-    for p in [json!({"index": 0, "size": 0.004}), json!({"index": 0, "move": [0.003, -0.002]}), json!({"size": 0.01, "feather": 20})] {
+    // a brush size never hides it (a move is allowed and shows the fill as stale: below)
+    for p in [json!({"index": 0, "size": 0.004}), json!({"size": 0.01, "feather": 20})] {
         let e = s.execute("spot.update", &p).unwrap_err().to_string();
         assert!(e.contains("stays where it was made"), "{e}");
     }
@@ -303,14 +303,14 @@ fn a_paid_generation_is_never_lost() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Dragging a generated spot's pin moves it on purpose (`staleFill`): its fill shows as stale, nothing is generated or paid
+/// Dragging a generated spot's pin moves it on purpose: its fill shows as stale, nothing is generated or paid
 /// for again, and Put Back shows the fill where it was made.
 #[test]
 fn a_generated_spot_moved_on_purpose_shows_its_fill_as_stale_and_pays_nothing() {
     let (mut s, mock, dir) = generated("stale", "stability");
     let id0 = shown(&s, 0).expect("generated");
     let paid = posts(&mock);
-    s.execute("spot.update", &json!({"index": 0, "move": [0.1, 0.0], "staleFill": true})).unwrap();
+    s.execute("spot.update", &json!({"index": 0, "move": [0.1, 0.0]})).unwrap();
     assert_eq!(shown(&s, 0), None, "the fill is stale where the spot now is");
     assert_eq!(posts(&mock), paid, "nothing was sent to the service");
     let d = s.develop_of(s.active().unwrap()).unwrap();
