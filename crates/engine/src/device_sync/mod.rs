@@ -28,6 +28,8 @@ pub(crate) mod progress;
 pub(crate) mod record;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod roll;
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 mod wire;
