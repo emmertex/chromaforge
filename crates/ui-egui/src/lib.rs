@@ -380,6 +380,8 @@ mod tests_mask_landing;
 #[cfg(test)]
 mod tests_mask_menus;
 #[cfg(test)]
+mod tests_mask_pins;
+#[cfg(test)]
 mod tests_mask_range_pick;
 #[cfg(test)]
 mod tests_mask_recolor;

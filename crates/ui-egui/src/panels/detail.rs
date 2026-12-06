@@ -4365,6 +4365,16 @@ fn hit_pin(grips: &[(u32, usize, u8, Pos2)], active: Option<u32>, q: Pos2) -> Op
         .map(|g| (g.0, g.1))
 }
 
+/// The (mask, component) whose pin a press began on (within the 10 px the pin grips grab at; the nearest), on the
+/// frame the press is a click or the start of a drag.
+fn pin_pressed(ui: &egui::Ui, resp: &egui::Response, grips: &[(u32, usize, u8, Pos2)]) -> Option<(u32, usize)> {
+    if !(resp.drag_started() || resp.clicked()) {
+        return None;
+    }
+    let q = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())?;
+    grips.iter().filter(|g| g.2 == 0 && g.3.distance(q) < 10.0).min_by(|a, b| a.3.distance(q).total_cmp(&b.3.distance(q))).map(|g| (g.0, g.1))
+}
+
 /// Whether `q` is on one of the `active` mask's own pins (within the same 10 px).
 fn own_pin_at(grips: &[(u32, usize, u8, Pos2)], active: Option<u32>, q: Pos2) -> bool {
     active.is_some_and(|a| grips.iter().any(|g| g.0 == a && g.2 == 0 && g.3.distance(q) < 10.0))
@@ -4886,11 +4896,27 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             }
         }
     }
+    // A press that starts on a mask's pin belongs to that mask, whatever tool is armed: it selects the mask and a
+    // drag moves it. It never makes a mask, a stroke or a pick of its own (every create path below waits for a press
+    // that is not on a pin). A pin of another mask puts a tool waiting for a new mask, or a gradient / range
+    // picker, away: one masking mode at a time.
+    let pin_press = pin_pressed(ui, resp, &grips);
+    if let Some((mid, ci)) = pin_press
+        && Some(mid) != active
+        && app.ui.tool != "brush"
+        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "colorRange" | "lumRange"))
+    {
+        let _ = app.run("mask.select", json!({"id": mid}));
+        app.ui.active_mask_component = Some(ci);
+        crate::panels::masking::disarm(app);
+    }
+    let pin_press = pin_press.is_some();
     // Color Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
     // and the tool then picks or selects there as usual
     if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| (k == "colorRange" || k == "object") && app.ui.tool == *k)
         && (resp.clicked() || resp.drag_started())
-        && resp.interact_pointer_pos().is_none_or(|q| hit_pin(&grips, app.session.active_mask, q).is_none())
+        && !pin_press
+        && press_on_photo(ui, resp, map)
     {
         match app.run_typed("mask.add", json!({"kind": kind})) {
             Ok(_) => {
@@ -4906,7 +4932,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
     // Colour Range "Pick": the Masking panel owns the loupe's clicks (general_interaction
     // never runs while it is open), so the eyedropper is handled here too.
-    if app.ui.tool == "colorRange" {
+    if app.ui.tool == "colorRange" && !pin_press {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -4914,7 +4940,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // the Luminance Range picker
-    if app.ui.tool == "lumRange" {
+    if app.ui.tool == "lumRange" && !pin_press {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -5146,7 +5172,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // a gradient tool armed for a new mask: a drag draws it (one undo step), a click places one
-    if matches!(app.ui.tool.as_str(), "linear" | "radial") && (app.ui.mask_new.is_some() || app.ui.mask_drawing.is_some()) {
+    if matches!(app.ui.tool.as_str(), "linear" | "radial") && !pin_press && (app.ui.mask_new.is_some() || app.ui.mask_drawing.is_some()) {
         draw_new_gradient(app, ui, resp, map, d);
         return;
     }
@@ -5269,6 +5295,11 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         app.gesture = None;
         let _ = app.run("develop.endInteraction", json!({}));
     }
+}
+
+/// Whether the press that is now a click or a drag began on the photo (not in the grey beside it).
+fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| map.rect.contains(q))
 }
 
 /// The erasing brush's centre: a minus (dark under light, so it reads on any photo).
