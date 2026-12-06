@@ -54,6 +54,8 @@ fn mask_drawn(h: &Headless) -> bool {
 
 /// With the overlay off by the user's choice: no overlay colour, no flag, no peek, no live stroke in its colour.
 fn assert_nothing_shows(h: &Headless, after: &str) {
+    // the switch itself stays where the user put it
+    assert_eq!(h.app.overlay_choice(), crate::overlay_rule::OverlayChoice::Off, "after {after}: the switch is no longer off");
     assert!(!mask_drawn(h), "after {after}: the photo draws the overlay ({:?})", drawn(h));
     assert!(!h.app.ui.mask_overlay, "after {after}: the overlay flag is on");
     assert!(h.app.ui.mask_peek_until.is_none(), "after {after}: a peek is armed");
@@ -120,6 +122,18 @@ fn actions() -> Vec<Action> {
             pointer(h, json!([{"kind": "down", "x": 0.3, "y": 0.7}, {"kind": "drag", "x": 0.4, "y": 0.7}]));
             h.step();
             pointer(h, json!([{"kind": "up", "x": 0.4, "y": 0.7}]));
+        }),
+        ("the pointer resting on a mask's pin", |h| {
+            h.app.ui.mask_pin_hover = develop(h).masks.last().map(|m| m.id);
+        }),
+        ("the pointer resting on a mask's row", |h| {
+            h.app.ui.mask_hover = develop(h).masks.last().map(|m| m.id);
+        }),
+        ("a click on a mask's pin", |h| {
+            let pin = develop(h).masks.last().and_then(|m| m.components.first().and_then(|c| crate::panels::detail::component_pin(&c.shape)));
+            if let Some(p) = pin {
+                pointer(h, json!([{"kind": "down", "x": p.x, "y": p.y}, {"kind": "up", "x": p.x, "y": p.y}]));
+            }
         }),
         ("the tool put away", |h| {
             exec(h, "tool.done", json!({}));
@@ -260,4 +274,23 @@ fn the_luminance_map_ends_with_its_range() {
     assert!(h.app.ui.luminance_map_restore.is_none(), "no luminance range selected: the map is over");
     assert_nothing_shows(&h, "the map ended");
     assert_ne!(h.app.ui.mask_overlay_mode, "colorOnBw");
+}
+
+/// A brush stroke in progress, before the pointer is released, draws nothing in the overlay's colour when the overlay
+/// is off, and neither does the stroke once it is released with the pointer still on its pin.
+#[test]
+fn a_stroke_with_the_overlay_off_shows_nothing_while_it_is_drawn_or_after() {
+    let mut h = masking();
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_auto_mask = false;
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.7}, {"kind": "drag", "x": 0.35, "y": 0.7}, {"kind": "drag", "x": 0.4, "y": 0.7}]));
+    h.step();
+    assert_nothing_shows(&h, "a stroke under the pointer");
+    pointer(&mut h, json!([{"kind": "up", "x": 0.4, "y": 0.7}]));
+    h.step();
+    assert_nothing_shows(&h, "the stroke released");
+    h.app.ui.mask_pin_hover = h.app.session.active_mask;
+    h.step();
+    assert_nothing_shows(&h, "the pointer resting on the new mask's pin");
 }

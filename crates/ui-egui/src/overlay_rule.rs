@@ -12,7 +12,8 @@
 //! Temporary reasons, each ending by itself: the pointer on a mask's row or pin (while it rests there), the short
 //! peek of a mask just picked (a moment, and only for that mask on that photo), Show All Overlays (until O or its
 //! own toggle), and the luminance map (while a luminance range is the selected mask's range). Nothing shows while a
-//! slider works, in a full-screen view, or outside the Masking panel.
+//! slider works, in a full-screen view, or outside the Masking panel. With the choice `Off` none of them shows:
+//! the user said no overlay, and a pointer resting on a pin after a stroke does not bring it back.
 
 use lcc_develop::{DevelopSettings, MaskShape};
 use lcc_pipeline::{MaskView, Overlay};
@@ -159,8 +160,12 @@ pub(crate) fn mask_overlay_draw(app: &LccApp, d: &DevelopSettings) -> Option<Ove
     if app.ui.mask_overlay_all && d.masks.iter().any(lcc_pipeline::masks::live) {
         return Some(Overlay::AllMasks { view, color, opacity });
     }
-    // the pointer on a mask's row or pin shows what that mask selects
-    if !gesture && let Some(m) = app.ui.mask_hover.or(app.ui.mask_pin_hover).and_then(|id| d.masks.iter().find(|m| m.id == id)) && !m.components.is_empty() {
+    // the pointer on a mask's row or pin shows what that mask selects (never after the user switched the overlay off)
+    if !gesture
+        && app.overlay_choice() != OverlayChoice::Off
+        && let Some(m) = app.ui.mask_hover.or(app.ui.mask_pin_hover).and_then(|id| d.masks.iter().find(|m| m.id == id))
+        && !m.components.is_empty()
+    {
         return Some(one(m));
     }
     // the selected mask: by the user's choice, or the short peek of a mask just picked
