@@ -190,6 +190,9 @@ pub(crate) fn update(app: &mut LccApp, ui: &egui::Ui, canvas: Rect) {
     let (down, pressed, pos, press_at, now, pinch) = ui.input(|i| {
         (i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.interact_pos(), i.pointer.press_origin(), i.time, i.multi_touch().is_some())
     });
+    // the system took the touch away (its Back swipe, the notification shade): the swipe ends
+    // without moving to another photo
+    let cancelled = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })));
     let dt = (now - s.time).clamp(0.0, 0.05) as f32;
     s.time = now;
     if pressed {
@@ -209,7 +212,7 @@ pub(crate) fn update(app: &mut LccApp, ui: &egui::Ui, canvas: Rect) {
     match s.phase {
         Phase::Idle => {}
         _ if !down => {
-            if s.phase == Phase::Locked {
+            if s.phase == Phase::Locked && !cancelled {
                 let vx = speed(&s.samples);
                 let dx = s.shift;
                 match release(dx, vx, s.width, s.has_previous, s.has_next) {

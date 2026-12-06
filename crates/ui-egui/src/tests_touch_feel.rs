@@ -329,3 +329,171 @@ fn a_drag_on_settings_over_the_grid_leaves_the_grid_alone() {
     assert_eq!(h.app.grid_scroll.unwrap_or(0.0), top, "the grid behind Settings moved");
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })), "Settings is still open");
 }
+
+/// Android's Back as the app gets it (the predictive-back callback, which the host turns into the
+/// Back key).
+fn android_back(h: &mut Headless) {
+    for pressed in [true, false] {
+        h.events.push(Event::Key { key: egui::Key::BrowserBack, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+    }
+}
+
+/// What the next touch does after a Back swipe, in the [`back_swipe_then`] test below.
+#[derive(Clone, Copy, Debug)]
+enum Next {
+    /// Swipes up the grid (a scroll).
+    Scroll,
+    /// Rests a few frames and lifts without moving (a tap).
+    Tap,
+}
+
+/// The viewer, a Back swipe from the screen's right edge as gesture navigation makes it (the
+/// finger's touch reaches the app first: it lands near the edge and moves left a few points; then
+/// the system takes it for its Back gesture and cancels it, with no lift; Back comes when the
+/// system's gesture ends), then the grid, and a finger back on it `gap` frames after Back. Returns
+/// whether a photo opened while the finger was down, and the module and grid scroll after it lifted.
+fn back_swipe_then(next: Next, gap: usize) -> (Vec<String>, ModuleId, f32, f32) {
+    let mut h = viewer();
+    h.settle(SETTLE);
+    let mut w = Winit::default();
+    let canvas = h.app.canvas_rect.expect("the photo's pane");
+    let edge = egui::pos2(h.size.x - 3.0, canvas.center().y);
+    w.touch(&mut h, 1, TouchPhase::Start, edge);
+    h.step();
+    let mut at = edge;
+    for _ in 0..3 {
+        at -= vec2(2.0, 0.0);
+        w.touch(&mut h, 1, TouchPhase::Move, at);
+        h.step();
+    }
+    w.touch(&mut h, 1, TouchPhase::Cancel, at);
+    for _ in 0..4 {
+        h.step();
+    }
+    android_back(&mut h);
+    h.step();
+    for _ in 0..gap {
+        h.step();
+    }
+    assert_eq!(h.app.ui.module, ModuleId::Library, "Back closed the viewer");
+    let grid = rect(&h, "grid:scroll").expect("the grid");
+    let top = h.app.grid_scroll.unwrap_or(0.0);
+    let mut problems = Vec::new();
+    let mut check = |h: &Headless, what: &str| {
+        if h.app.ui.module != ModuleId::Library {
+            problems.push(format!("a photo opened {what}"));
+        }
+    };
+    let start = grid.center() + vec2(-grid.width() * 0.25, grid.height() * 0.2);
+    w.touch(&mut h, 2, TouchPhase::Start, start);
+    h.step();
+    check(&h, "in the frame the finger landed");
+    let mut p = start;
+    match next {
+        Next::Scroll => {
+            for f in 0..10 {
+                for _ in 0..2 {
+                    p -= vec2(0.0, 4.0);
+                    w.touch(&mut h, 2, TouchPhase::Move, p);
+                }
+                h.step();
+                check(&h, &format!("{} frames into the swipe", f + 1));
+            }
+        }
+        Next::Tap => {
+            for f in 0..3 {
+                h.step();
+                check(&h, &format!("{} frames into the touch", f + 1));
+            }
+        }
+    }
+    w.touch(&mut h, 2, TouchPhase::End, p);
+    h.step();
+    h.settle(SETTLE);
+    let after = h.app.grid_scroll.unwrap_or(0.0);
+    (problems, h.app.ui.module, top, after)
+}
+
+/// After a Back swipe closed the viewer, a finger put back on the grid at once does what it does
+/// on the grid: nothing opens while it is down, a swipe scrolls and opens nothing, and a tap opens
+/// the photo it tapped and no other.
+#[test]
+fn a_touch_on_the_grid_right_after_a_back_swipe_opens_nothing_while_down() {
+    for gap in [0usize, 1, 6, 20] {
+        let (problems, module, top, after) = back_swipe_then(Next::Scroll, gap);
+        assert!(problems.is_empty(), "swipe {gap} frames after Back: {problems:?}");
+        assert_eq!(module, ModuleId::Library, "swipe {gap} frames after Back: a swipe opens nothing");
+        assert!(after > top + 20.0, "swipe {gap} frames after Back: the swipe scrolled the grid ({top} → {after})");
+        let (problems, module, ..) = back_swipe_then(Next::Tap, gap);
+        assert!(problems.is_empty(), "tap {gap} frames after Back: {problems:?}");
+        assert_eq!(module, ModuleId::Develop, "tap {gap} frames after Back: a tap opens the photo");
+    }
+}
+
+/// A swipe of the viewer's photo that the system takes away (cancelled, with no lift) leaves the
+/// photo where it was: it springs back instead of moving on to the next one, and the next tap on
+/// the photo is a tap of its own (nothing pressed is left over).
+#[test]
+fn a_cancelled_swipe_in_the_viewer_stays_on_the_photo() {
+    let mut h = viewer();
+    h.settle(SETTLE);
+    let photo = h.app.session.active();
+    let mut w = Winit::default();
+    let canvas = h.app.canvas_rect.expect("the photo's pane");
+    let start = canvas.center() + vec2(100.0, 0.0);
+    w.touch(&mut h, 1, TouchPhase::Start, start);
+    h.step();
+    let mut p = start;
+    // fast to the left, far enough to move on to the next photo had it lifted
+    for _ in 0..6 {
+        p -= vec2(30.0, 0.0);
+        w.touch(&mut h, 1, TouchPhase::Move, p);
+        h.step();
+    }
+    w.touch(&mut h, 1, TouchPhase::Cancel, p);
+    h.step();
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.active(), photo, "the cancelled swipe moved to another photo");
+    assert_eq!(h.app.ui.module, ModuleId::Develop);
+    assert!(!h.view.ctx.input(|i| i.pointer.any_down()), "egui is left with the button down");
+}
+
+/// A scroll of the grid that the system takes away (the notification shade pulled over it) stops
+/// where it is (no glide) and opens nothing; the next touch scrolls on.
+#[test]
+fn a_cancelled_scroll_of_the_grid_stops_and_opens_nothing() {
+    let mut h = library();
+    let mut w = Winit::default();
+    let grid = rect(&h, "grid:scroll").expect("the grid");
+    let start = grid.center() + vec2(0.0, grid.height() * 0.25);
+    w.touch(&mut h, 1, TouchPhase::Start, start);
+    h.step();
+    let mut p = start;
+    for _ in 0..8 {
+        p -= vec2(0.0, 20.0);
+        w.touch(&mut h, 1, TouchPhase::Move, p);
+        h.step();
+    }
+    w.touch(&mut h, 1, TouchPhase::Cancel, p);
+    h.step();
+    let stopped = h.app.grid_scroll.unwrap_or(0.0);
+    assert!(stopped > 20.0, "it scrolled first ({stopped})");
+    h.settle(SETTLE);
+    assert_eq!(h.app.grid_scroll.unwrap_or(0.0), stopped, "no glide after a cancel");
+    assert_eq!(h.app.ui.module, ModuleId::Library);
+    // the next touch: a swipe scrolls on, and opens nothing
+    w.touch(&mut h, 2, TouchPhase::Start, start);
+    h.step();
+    assert_eq!(h.app.ui.module, ModuleId::Library, "the next touch's landing opened a photo");
+    let mut p = start;
+    for _ in 0..6 {
+        p -= vec2(0.0, 10.0);
+        w.touch(&mut h, 2, TouchPhase::Move, p);
+        h.step();
+        assert_eq!(h.app.ui.module, ModuleId::Library);
+    }
+    w.touch(&mut h, 2, TouchPhase::End, p);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Library);
+    assert!(h.app.grid_scroll.unwrap_or(0.0) > stopped + 20.0, "the next swipe scrolled on");
+}

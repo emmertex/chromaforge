@@ -191,7 +191,13 @@ impl Scroller {
                                 self.state = State::Pinch;
                             }
                         }
-                        TouchPhase::End | TouchPhase::Cancel => {
+                        // the system took the touch away (Android's `ACTION_CANCEL`, for every
+                        // finger at once: its Back swipe from an edge, the notification shade):
+                        // the gesture is over and was nothing. egui-winit sends no release, only
+                        // `PointerGone`; a press egui already got is ended by
+                        // `pointer_repair::TouchCancel`, with no click.
+                        TouchPhase::Cancel => self.cancel(&mut out),
+                        TouchPhase::End => {
                             self.touches.retain(|t| *t != id);
                             if self.touches.is_empty() && self.finger.is_some_and(|(f, _)| f != id) {
                                 self.finger = None;
@@ -325,6 +331,20 @@ impl Scroller {
         raw.events = out;
         outcome.busy = self.busy();
         outcome
+    }
+
+    /// The touch was cancelled: nothing of it is left. A scroll stops where it is (no glide); a
+    /// press held back never reaches egui (no tap, no hold, no long press). What is queued for the
+    /// coming frames stays: it finishes gestures that had already ended (a tap's release, the
+    /// modifiers put back), which a press after them must not be left without.
+    fn cancel(&mut self, out: &mut Vec<Event>) {
+        if matches!(self.state, State::Scrolling { .. } | State::Fling { .. }) {
+            out.push(wheel(TouchPhase::End, Vec2::ZERO));
+        }
+        self.state = State::Idle;
+        self.touches.clear();
+        self.finger = None;
+        self.tracker.reset();
     }
 
     /// A finger still held back (`Pending`) is at `p`: past the [`SLOP`] it is a scroll (up or
@@ -877,6 +897,43 @@ mod tests {
         frame(&mut s, 0.3, vec![Event::PointerMoved(a + Vec2::new(0.0, 12.0))], Some(Region::Photos));
         let (_, o) = frame(&mut s, 1.0, vec![], Some(Region::Photos));
         assert!(o.long_press.is_none() && s.scrolling());
+    }
+
+    /// A touch the system cancels (egui-winit: the touch's cancel and `PointerGone`, no release)
+    /// leaves nothing behind, whatever it was doing: no tap, hold or long press comes of it later,
+    /// a scroll stops without gliding, and the next touch starts afresh.
+    #[test]
+    fn a_cancelled_touch_leaves_nothing_behind() {
+        let a = Pos2::new(100.0, 400.0);
+        let cancel = |p: Pos2| vec![touch(1, TouchPhase::Cancel, p), Event::PointerGone];
+        let down = |p: Pos2| vec![touch(1, TouchPhase::Start, p), Event::PointerMoved(p), press(p, true, Modifiers::NONE)];
+        // held back (still a tap or a hold), then scrolling, then passed through to a widget
+        for moves in [vec![], vec![Event::PointerMoved(a - Vec2::new(0.0, 40.0))], vec![Event::PointerMoved(a + Vec2::new(30.0, 0.0))]] {
+            for region in [Region::Photos, Region::Free] {
+                let mut s = Scroller::default();
+                frame(&mut s, 0.0, down(a), Some(region));
+                frame(&mut s, 0.02, moves.clone(), Some(region));
+                let was_scrolling = s.scrolling();
+                let (e, o) = frame(&mut s, 0.04, cancel(a), Some(region));
+                assert!(!pressed(&e), "{region:?} {moves:?}: {e:?}");
+                assert!(!e.iter().any(|e| matches!(e, Event::PointerButton { pressed: false, .. })), "egui-winit's events, no release made up here");
+                if was_scrolling {
+                    assert!(e.iter().any(|e| matches!(e, Event::MouseWheel { phase: TouchPhase::End, .. })), "the scroll ends: {e:?}");
+                }
+                assert!(e.contains(&Event::PointerGone), "the pointer goes: {e:?}");
+                assert_eq!(s.state, State::Idle, "{region:?} {moves:?}");
+                assert!(s.finger.is_none() && s.touches.is_empty() && !s.busy(), "{s:?}");
+                // long after: no hold, no long press, no glide
+                let (e, o2) = frame(&mut s, 2.0, vec![], Some(region));
+                assert!(e.is_empty() && o.long_press.is_none() && o2.long_press.is_none(), "{e:?}");
+                // the next touch is a tap of its own, where it lands
+                let b = Pos2::new(200.0, 600.0);
+                frame(&mut s, 2.1, down(b), Some(region));
+                let (e, _) =
+                    frame(&mut s, 2.15, vec![touch(1, TouchPhase::End, b), press(b, false, Modifiers::NONE), Event::PointerGone], Some(region));
+                assert!(e.iter().any(|e| matches!(e, Event::PointerButton { pressed: true, pos, .. } if *pos == b)), "{e:?}");
+            }
+        }
     }
 
     #[test]
