@@ -67,7 +67,7 @@ mod reg {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ObjectModel {
-    /// SAM 3 when installed, else SAM 2.1 when installed.
+    /// The open SAM 2.1; SAM 3 only when it is installed (or a remote worker serves it).
     #[default]
     Auto,
     Sam3,
@@ -258,13 +258,14 @@ impl Segmenter {
         }
     }
 
-    /// The model Object clicks use now: `"sam3"` or `"sam2"`.
+    /// The model Object clicks use now: `"sam3"` or `"sam2"`. Automatic is the open SAM 2.1, whose download is the one
+    /// offered; it takes SAM 3 only when the user has put that in place (installed here, or served by a remote worker).
     pub fn object_model_in_use(&self) -> &'static str {
         match self.object_model {
             ObjectModel::Sam3 => "sam3",
             ObjectModel::Sam2 => "sam2",
-            ObjectModel::Auto if !self.installed() && self.remote_endpoint().is_none() && self.open_model_installed("sam2") => "sam2",
-            ObjectModel::Auto => "sam3",
+            ObjectModel::Auto if self.installed() || self.remote_endpoint().is_some() => "sam3",
+            ObjectModel::Auto => "sam2",
         }
     }
 
@@ -497,9 +498,19 @@ mod tests {
 
     #[test]
     #[cfg(feature = "sam")] // needs a build with AI masks
-    fn auto_keeps_sam3_unless_only_sam2_is_installed() {
+    fn auto_is_the_open_sam2_and_takes_sam3_only_when_it_is_installed() {
         let root = tmp("auto");
         let mut g = Segmenter { models_root: Some(root.clone()), dir: Some(root.join("sam3")), ..Segmenter::default() };
+        // nothing installed: Automatic is the open model, and the error that follows names it (its download is the one offered)
+        assert_eq!(g.object_model_in_use(), "sam2");
+        let e = g.require_object_model().unwrap_err();
+        assert!(matches!(e, crate::EngineError::ModelMissing { model: crate::AiModel::Sam2, .. }), "{e}");
+        // SAM 3 in place (the user's own choice of file): Automatic uses it
+        std::fs::create_dir_all(root.join("sam3")).unwrap();
+        for f in ["model.safetensors", "vocab.json", "merges.txt"] {
+            std::fs::write(root.join("sam3").join(f), b"x").unwrap();
+        }
+        assert!(g.installed(), "the three SAM 3 files are what installed means");
         assert_eq!(g.object_model_in_use(), "sam3");
         g.object_model = ObjectModel::Sam2;
         assert_eq!(g.object_model_in_use(), "sam2");

@@ -381,8 +381,13 @@ fn a_missing_model_is_model_missing_by_kind() {
         {
             let e = s.execute(cmd, &p).unwrap_err();
             if Segmenter::AVAILABLE {
-                assert_eq!(e.kind(), ErrorKind::ModelMissing(AiModel::Sam3), "{cmd} (background {background}): {e}");
-                assert!(e.to_string().starts_with(NOT_INSTALLED), "the message is unchanged: {e}");
+                // Object clicks and the prepare step use the open SAM 2.1 under Automatic; Describe without a models folder is SAM 3's
+                let open = p["kind"] != "prompt";
+                let want = if open { AiModel::Sam2 } else { AiModel::Sam3 };
+                assert_eq!(e.kind(), ErrorKind::ModelMissing(want), "{cmd} (background {background}): {e}");
+                if !open {
+                    assert!(e.to_string().starts_with(NOT_INSTALLED), "the message is unchanged: {e}");
+                }
             } else {
                 assert_eq!(e.kind(), ErrorKind::Other, "{cmd}: {e}");
             }
