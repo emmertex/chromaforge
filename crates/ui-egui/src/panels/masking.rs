@@ -1937,13 +1937,9 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
             if r.changed() {
                 // the luminance map: the photo in black & white with the selected range tinted
                 if map {
-                    app.ui.luminance_map_restore = Some((app.ui.mask_overlay, app.ui.mask_overlay_mode.clone()));
-                    app.ui.mask_overlay = true;
-                    app.ui.mask_overlay_mode = "colorOnBw".into();
+                    app.start_luminance_map();
                 } else {
-                    let (on, mode) = app.ui.luminance_map_restore.take().unwrap_or((false, "color".into()));
-                    app.ui.mask_overlay = on;
-                    app.ui.mask_overlay_mode = if mode == "colorOnBw" { "color".into() } else { mode };
+                    app.end_luminance_map();
                 }
             }
         }

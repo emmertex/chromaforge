@@ -1844,13 +1844,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             // O always turns off whatever overlay shows, All Mask Overlays included: one key to know
             let toggle = p.get("auto").is_none().then_some(!(app.ui.mask_overlay || app.ui.mask_overlay_all));
             if let Some(show) = p.get("show").and_then(Value::as_bool).or(toggle) {
-                app.ui.mask_overlay = show;
-                app.ui.mask_overlay_pinned = show;
-                // an explicit O / checkbox overrides a picked mask's peek (issue #1109)
-                app.ui.mask_peek_until = None;
-                if !show {
-                    app.ui.mask_overlay_all = false;
+                // an explicit O / checkbox is the user's choice: kept until they change it, and over a picked mask's peek
+                if show {
+                    app.choose_overlay_on();
+                } else {
+                    app.choose_overlay_off();
                 }
+                app.sync_overlay();
             }
             Ok(json!({"maskOverlay": app.ui.mask_overlay, "auto": app.ui.mask_overlay_auto, "maskOverlayAll": app.ui.mask_overlay_all}))
         }
@@ -1876,7 +1876,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             // ⇧O shows the overlay in its new look; the overlay menu's choice of look (`show: false`) leaves it as it
             // was, so picking a look never latches the overlay on (OneSlips 0c58de7ad: how it got stuck on)
             if p.get("show").and_then(Value::as_bool) != Some(false) {
-                app.ui.mask_overlay = true;
+                app.choose_overlay_on();
             }
             app.toast(&ctx, next.label());
             Ok(json!({"mode": next.name()}))
@@ -2266,7 +2266,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                             return Some(Err(e));
                         }
                         app.ui.brush_erase = false;
-                        app.ui.mask_overlay = true;
                         return Some(Ok(json!({"armed": "brush"})));
                     }
                     if let Some(op) = p.get("op") {
@@ -2274,7 +2273,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                             return Some(Err(e));
                         }
                         app.ui.brush_erase = false;
-                        app.ui.mask_overlay = true;
                         if let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id))
                             && let Some(m) = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask)
                         {

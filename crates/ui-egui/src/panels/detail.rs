@@ -3313,7 +3313,7 @@ pub(crate) fn outlined_in_all_masks_view(app: &LccApp, m: &lcc_develop::Mask) ->
 }
 
 pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) -> lcc_pipeline::Overlay {
-    use lcc_pipeline::{MaskView, Overlay, SharpenView};
+    use lcc_pipeline::{Overlay, SharpenView};
     if app.ui.fullscreen {
         return Overlay::None;
     }
@@ -3336,45 +3336,9 @@ pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) ->
     // While a slider or a dial is at work no mask overlay or spot view covers the photo, in any panel: its effect is
     // what is being judged (the ⌥ threshold view of a tone slider still shows: it is what that drag asks for).
     let shown = !adjusting(app);
-    // Show every visible mask's region at once (Ctrl+Shift+O / Cmd+Shift+O), ahead of the selected-mask overlay
-    // so the shortcut is not shadowed by the always-on single-mask overlay.
-    if shown && app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && d.masks.iter().any(lcc_pipeline::masks::live) {
-        return Overlay::AllMasks {
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
-    }
-    // the pointer on a mask's row in the list shows what that mask selects
-    if shown
-        && app.ui.right == RightPanel::Masking
-        && !gesture
-        && let Some(m) = app.ui.mask_hover.or(app.ui.mask_pin_hover).and_then(|id| d.masks.iter().find(|m| m.id == id))
-        && !m.components.is_empty()
-    {
-        return Overlay::Mask {
-            id: m.id.min(u16::MAX as u32) as u16,
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
-    }
-    // a picked mask with settings peeks its overlay for a moment (issue #1109), so the user sees
-    // which mask is on; the Show Overlay checkbox stays as the auto rule left it (not latched on)
-    let peeking = app.ui.mask_peek_until.is_some_and(|t| std::time::Instant::now() < t);
-    if shown
-        && app.ui.right == RightPanel::Masking
-        && (app.ui.mask_overlay || peeking)
-        && let Some(m) = app.session.active_mask.and_then(|id| d.masks.iter().find(|m| m.id == id))
-        && !m.components.is_empty()
-        && ai_computing(app, m).is_none()
-    {
-        return Overlay::Mask {
-            id: m.id.min(u16::MAX as u32) as u16,
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
+    // the mask overlay: decided in one place (`overlay_rule`)
+    if let Some(overlay) = crate::overlay_rule::mask_overlay_draw(app, d) {
+        return overlay;
     }
     if shown && app.ui.right == RightPanel::Remove && app.ui.visualize_spots {
         return Overlay::Spots(app.ui.spots_threshold.clamp(0.0, 100.0).round() as u8);

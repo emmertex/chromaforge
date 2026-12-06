@@ -200,8 +200,9 @@ fn a_mask_shows_its_overlay_by_itself_only_without_settings() {
     h.settle(SETTLE);
 }
 
-/// #1042: a released brush stroke leaves the mask's overlay on show (even on a mask with settings),
-/// so the painted area can be judged; the next mask slider hides it so the effect is seen.
+/// #1042: a released brush stroke leaves the mask's overlay on show while the mask has no settings, so the painted
+/// area can be judged; the first mask slider hides it so the effect is seen (a stroke into a mask that has settings
+/// never brings it back: see `a_brush_added_to_a_mask_with_settings_leaves_its_overlay_off_and_o_turns_any_overlay_off`).
 #[test]
 fn a_brush_stroke_leaves_its_overlay_until_a_slider_moves() {
     use lcc_pipeline::Overlay;
@@ -209,14 +210,12 @@ fn a_brush_stroke_leaves_its_overlay_until_a_slider_moves() {
     let shown = |h: &Headless| matches!(crate::panels::detail::view_overlay(&h.app, &develop(h), false), Overlay::Mask { .. });
     exec(&mut h, "mask.add", json!({"kind": "brush"}));
     exec(&mut h, "mask.brushStroke", json!({"points": [[0.3, 0.3], [0.4, 0.3]], "size": 0.02}));
+    assert!(shown(&h), "the stroke's area stays on show after it is released");
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.5}}));
     h.app.ui.mask_adjusting_until = None;
-    assert!(!shown(&h), "a mask with settings shows its effect");
+    assert!(!shown(&h), "a slider hides it: the mask now has settings, its effect is what shows");
     exec(&mut h, "mask.brushStroke", json!({"points": [[0.5, 0.5], [0.6, 0.5]], "size": 0.02}));
-    assert!(shown(&h), "the stroke's area stays on show after it is released");
-    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.6}}));
-    h.app.ui.mask_adjusting_until = None;
-    assert!(!shown(&h), "a slider hides it again");
+    assert!(!shown(&h), "a stroke into a mask with settings leaves its effect on show");
     h.settle(SETTLE);
 }
 
