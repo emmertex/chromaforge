@@ -5651,11 +5651,12 @@ fn frame_long_norm(map: &CanvasMap) -> (f64, f64) {
 }
 
 /// Auto's condition for the Tool Overlay (Shift+H): the pointer is over the photo, or a pin is
-/// being dragged.
+/// being dragged, or (Remove) the Size or Feather slider that shapes the spots' outlines is being dragged. The
+/// pointer on the rest of the Remove panel hides them, so the result of a setting can be judged.
 fn pins_live(app: &LccApp, resp: &egui::Response, map: &CanvasMap) -> bool {
     let hover_pos = resp.hover_pos().or_else(|| resp.ctx.input(|i| i.pointer.hover_pos()));
     hover_pos.is_some_and(|q| map.rect.contains(q))
-        || (app.ui.right == RightPanel::Remove && hover_pos.is_some_and(|q| app.right_panel_rect.is_some_and(|r| r.contains(q))))
+        || (app.ui.right == RightPanel::Remove && app.ui.dragging_control.as_deref().is_some_and(|c| matches!(c, "ui.removeSize" | "ui.removeFeather")))
         || matches!(app.gesture, Some(Gesture::SpotMove { .. } | Gesture::MaskHandle { .. }))
         // a handle moved with the keyboard stays shown while it has the focus
         || crate::canvas_keys::has_focus(&resp.ctx)
