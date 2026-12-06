@@ -1552,7 +1552,8 @@ pub const SYNC_SETTLE_SECS: f64 = 0.4;
 pub(crate) fn synced_hold(app: &LccApp, id: PhotoId) -> bool {
     // (an edit the frame has not seen yet holds too: a command that runs after the frame's own check would otherwise
     // let this frame's cells ask for the photo's thumbnail at once)
-    (app.sync_hold || app.session.synced_edits != app.sync_edits_seen)
+    // (the first edit of a burst holds nothing: see [`crate::LccApp::sync_last_edit`])
+    (app.sync_hold || (app.session.synced_edits != app.sync_edits_seen && app.last_time - app.sync_last_edit < SYNC_SETTLE_SECS))
         && app.session.auto_sync
         && app.session.active() != Some(id)
         && app.session.selection.contains(id)

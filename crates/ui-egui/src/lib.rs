@@ -206,6 +206,8 @@ mod tests_breadcrumb_more;
 #[cfg(test)]
 mod tests_browse_active;
 #[cfg(test)]
+mod tests_bulk_timing;
+#[cfg(test)]
 mod tests_button;
 #[cfg(test)]
 mod tests_camera_colour;
@@ -1167,6 +1169,8 @@ pub struct LccApp {
     pub(crate) sync_hold_until: f64,
     /// A slider drag carried its edits to other photos in the last frame (the release of it ends the hold at once).
     pub(crate) sync_dragging: bool,
+    /// When the last click-style synced edit was seen (`ctx` time): the first edit of a burst is not held.
+    pub(crate) sync_last_edit: f64,
     /// [`lcc_engine::Session::synced_edits`] as of the last frame.
     pub(crate) sync_edits_seen: u64,
     /// The selected photos whose thumbnails Auto Sync's last edits made out of date and nothing on screen has asked for
@@ -1661,6 +1665,7 @@ impl LccApp {
             sync_hold: false,
             sync_hold_until: f64::NEG_INFINITY,
             sync_dragging: false,
+            sync_last_edit: f64::NEG_INFINITY,
             sync_edits_seen: 0,
             sync_catchup: std::collections::VecDeque::new(),
             sync_catchup_armed: false,
@@ -2923,7 +2928,12 @@ impl LccApp {
         let synced_now = synced != self.sync_edits_seen;
         if synced_now {
             self.sync_edits_seen = synced;
-            self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
+            // the first edit of a burst (a click, a typed value) reaches the pictures on screen at once; the ones that
+            // follow it within the pause are held until the edits stop
+            if now - self.sync_last_edit < panels::grid::SYNC_SETTLE_SECS {
+                self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
+            }
+            self.sync_last_edit = now;
         }
         let dragging = self.session.interaction.as_ref().is_some_and(|i| !i.others.is_empty() || !i.along.is_empty());
         // the release of a drag commits its edit to every photo: that is the end of the edits, no pause follows it

@@ -89,18 +89,40 @@ fn the_synced_photos_thumbnails_follow_once_the_slider_is_released() {
     assert!(h.app.renderer.thumb_jobs_built - built <= 2 * ids.len(), "{} jobs after the release", h.app.renderer.thumb_jobs_built - built);
 }
 
-/// An edit outside a drag (a click on the slider track, a typed value, a key step) holds the other photos' pictures
-/// for a moment too, and they render once the edits pause.
+/// An edit outside a drag (a click on the slider track, a typed value, a key step) reaches the other photos' pictures at
+/// once: the first edit of a burst holds nothing, so the pictures on screen follow it as fast as they can render.
+#[test]
+fn the_first_click_style_edit_reaches_the_other_photos_at_once() {
+    let (mut h, ids) = synced_grid();
+    let before = keys(&h, &ids);
+    exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": 0.5}));
+    h.step();
+    let asked = ids.iter().skip(1).filter(|id| h.app.renderer.is_pending(Slot::Thumb(**id)) || h.app.renderer.is_pending(Slot::ThumbQuick(**id))).count();
+    assert!(asked > 0, "the other photos' thumbnails are asked for at once");
+    h.settle(SETTLE);
+    let after = keys(&h, &ids);
+    for (i, id) in ids.iter().enumerate() {
+        assert!(after[i].is_some() && after[i] != before[i], "{id:?}: the thumbnail follows the edit");
+    }
+}
+
+/// The edits that follow within the pause hold the other photos' pictures, and they render once the edits stop.
 #[test]
 fn click_style_edits_wait_for_a_pause() {
     let (mut h, ids) = synced_grid();
     let before = keys(&h, &ids);
+    let wanted = |h: &Headless| -> Vec<Option<u64>> { ids.iter().skip(1).map(|id| h.app.renderer.wanted(Slot::Thumb(*id))).collect() };
+    let mut at_third = Vec::new();
     for k in 1..=TICKS {
         exec(&mut h, "develop.set", json!({"control": "light.exposure", "value": k as f64 * 0.05}));
         h.step();
-        assert_eq!(others_pending(&h, &ids), 0, "tick {k}: a render for another photo is queued");
+        // (the first edit's renders, and the second's frame, may still be on their way)
+        if k == 3 {
+            at_third = wanted(&h);
+        } else if k > 3 {
+            assert_eq!(wanted(&h), at_third, "tick {k}: no render is asked for another photo while the edits go on");
+        }
     }
-    assert_eq!(keys(&h, &ids)[1..], before[1..], "the other photos keep their pictures while the edits go on");
     for _ in 0..90 {
         h.step();
     }
@@ -109,6 +131,8 @@ fn click_style_edits_wait_for_a_pause() {
     for (i, id) in ids.iter().enumerate() {
         assert!(after[i].is_some() && after[i] != before[i], "{id:?}: the thumbnail follows the pause");
     }
+    let last: Vec<Option<u64>> = wanted(&h);
+    assert_ne!(last, at_third, "the pictures of the last edit were asked for once the edits stopped");
 }
 
 /// Only the other selected photos wait; the photo being edited, and photos outside the selection, are asked as usual.
@@ -198,31 +222,4 @@ fn an_empty_stand_in_asks_for_the_real_thumbnail_and_shows_no_failure() {
     h.settle(SETTLE);
     assert!(h.app.renderer.thumb(id).is_some(), "the real render came");
     assert!(h.app.renderer.thumb_failure(id).is_none());
-}
-
-/// Timing of one white-balance change on the whole selection (`cargo test -p lcc-ui-egui bulk_edit_timing -- --ignored
-/// --nocapture`): the time until every thumbnail on screen shows the new settings, and until every selected photo's does.
-#[test]
-#[ignore = "a measurement, not a check"]
-fn bulk_edit_timing() {
-    let (mut h, ids) = bulk_grid();
-    let before: Vec<Option<u64>> = keys(&h, &ids);
-    let visible: Vec<PhotoId> = ids.iter().copied().filter(|id| before[ids.iter().position(|x| x == id).unwrap_or(0)].is_some()).collect();
-    let t0 = std::time::Instant::now();
-    exec(&mut h, "develop.set", json!({"control": "wb.temp", "value": 4300.0}));
-    let (mut on_screen, mut all) = (None, None);
-    while t0.elapsed() < Duration::from_secs(120) && all.is_none() {
-        h.step();
-        let now = keys(&h, &ids);
-        if on_screen.is_none()
-            && visible.iter().all(|id| now[ids.iter().position(|x| x == id).unwrap_or(0)] != before[ids.iter().position(|x| x == id).unwrap_or(0)])
-        {
-            on_screen = Some(t0.elapsed());
-        }
-        let current = |id: &PhotoId| h.app.session.catalog.photo(*id).is_some_and(|p| h.app.renderer.thumb_bucket_kept(p).is_some());
-        if ids.iter().all(current) && h.app.renderer.pending_thumbs() == 0 {
-            all = Some(t0.elapsed());
-        }
-    }
-    eprintln!("bulk edit on {} photos: on screen {:?}, every photo {:?}", ids.len(), on_screen, all);
 }
