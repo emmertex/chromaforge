@@ -180,6 +180,9 @@ fn the_menu_of_a_missing_photo_offers_the_locating_commands() {
     }
     h.step();
     h.step();
+    for _ in 0..4 {
+        h.step();
+    }
     let text = h.painted_text();
     for label in ["Auto Locate This Photo", "Locate Missing File…", "Find Missing Photos…"] {
         assert!(text.iter().any(|t| t == label), "{label} is in the missing photo's menu: {text:?}");
