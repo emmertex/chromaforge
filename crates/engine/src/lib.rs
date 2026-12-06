@@ -2205,7 +2205,10 @@ impl Session {
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to
         if let Some(start) = before.filter(|_| first) {
-            ops.push(Op::PushHistory { id, step: lcc_catalog::HistoryStep { label: "Import".into(), settings: DevelopSettings::lean(&start), batch: None } });
+            ops.push(Op::PushHistory {
+                id,
+                step: lcc_catalog::HistoryStep { label: "Import".into(), settings: DevelopSettings::lean(&start), batch: None },
+            });
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
@@ -3053,6 +3056,8 @@ mod tests_album_remove;
 #[cfg(test)]
 mod tests_albums_local;
 #[cfg(test)]
+mod tests_analysis_size;
+#[cfg(test)]
 mod tests_app_store;
 #[cfg(test)]
 mod tests_auto_import;
@@ -3068,8 +3073,6 @@ mod tests_autosync_live;
 mod tests_autosync_preset;
 #[cfg(test)]
 mod tests_autosync_wb;
-#[cfg(test)]
-mod tests_analysis_size;
 #[cfg(test)]
 mod tests_background_merge;
 #[cfg(test)]

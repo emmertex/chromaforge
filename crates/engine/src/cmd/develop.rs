@@ -2421,10 +2421,7 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     }
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit(
-        &label,
-        Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
-    )?;
+    s.commit(&label, Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] })?;
     ok()
 }
 
