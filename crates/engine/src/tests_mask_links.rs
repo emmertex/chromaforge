@@ -502,6 +502,77 @@ fn a_duplicate_of_a_linked_mask_is_not_linked_to_the_original() {
     assert!(masks(&s, b).iter().any(|m| m.link == link), "the original's copy on b was not deleted with the duplicate");
 }
 
+/// Audit ENG-4: a mask a photo made for itself is not a copy of another photo's mask, even with the same id and name. With
+/// Auto Sync on, editing one reaches its linked copies only, and deleting it leaves the other photo's own mask.
+#[test]
+fn a_mask_a_photo_made_for_itself_is_never_edited_or_deleted_by_another_photos_edit() {
+    let (mut s, [a, b]) = photos::<2>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let own = masks(&s, b)[0].clone();
+    assert_eq!(masks(&s, a)[0].id, own.id, "the same id and the same name on both photos");
+    select(&mut s, &[a, b], a);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    let on_a = masks(&s, a)[0].id;
+    s.execute("mask.select", &json!({"id": on_a})).unwrap();
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.7}})).unwrap();
+    let on_b = masks(&s, b);
+    assert_eq!(on_b.iter().find(|m| m.link.is_empty()).map(|m| &m.adjust), Some(&own.adjust), "b's own mask kept its settings");
+    let link = masks(&s, a)[0].link.clone();
+    assert!(!link.is_empty());
+    assert!(on_b.iter().any(|m| m.link == link && m.adjust != own.adjust), "b has a linked copy with the edit");
+    s.execute("mask.delete", &json!({"id": on_a})).unwrap();
+    let after = masks(&s, b);
+    assert_eq!(after.len(), 1, "the linked copy went");
+    assert!(after[0].link.is_empty() && after[0].adjust == own.adjust, "b's own mask stayed as it was");
+}
+
+/// Audit ENG-6: a new mask never takes the id of a mask deleted a moment ago (a pending AI click or a copy's link may still
+/// name it); the ids of masks that are all still there stay one past the highest.
+#[test]
+fn a_new_mask_does_not_reuse_the_id_of_one_just_deleted() {
+    let (mut s, [a]) = photos::<1>();
+    for _ in 0..2 {
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    }
+    let ids: Vec<u32> = masks(&s, a).iter().map(|m| m.id).collect();
+    assert_eq!(ids, [1, 2], "one past the highest while nothing is deleted");
+    s.execute("mask.delete", &json!({"id": 2})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let ids: Vec<u32> = masks(&s, a).iter().map(|m| m.id).collect();
+    assert_eq!(ids, [1, 3], "the deleted 2 is not handed out again");
+    s.execute("mask.deleteAll", &json!({})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    assert_eq!(masks(&s, a).iter().map(|m| m.id).collect::<Vec<_>>(), [4]);
+}
+
+/// Audit ENG-8: moving a mask up or down in the list moves its linked copies on the other selected photos the same way, and
+/// leaves the other photo's own masks where they are.
+#[test]
+fn a_reorder_reaches_the_linked_copies_on_the_other_selected_photos() {
+    let (mut s, [a, b]) = photos::<2>();
+    // b has a mask of its own first
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear"})).unwrap();
+    let own = masks(&s, b)[0].id;
+    select(&mut s, &[a, b], a);
+    s.execute("develop.autoSync", &json!({"on": true})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let links = |s: &Session, id| masks(s, id).iter().filter(|m| !m.link.is_empty()).map(|m| m.link.clone()).collect::<Vec<_>>();
+    let before = links(&s, a);
+    assert_eq!(before.len(), 2);
+    assert_eq!(links(&s, b), before, "the copies are in the same order");
+    let second = masks(&s, a)[1].id;
+    s.execute("mask.move", &json!({"id": second, "to": 0})).unwrap();
+    let after = links(&s, a);
+    assert_eq!(after, [before[1].clone(), before[0].clone()], "reordered on a");
+    assert_eq!(links(&s, b), after, "the copies on b follow");
+    assert_eq!(masks(&s, b).iter().position(|m| m.id == own && m.link.is_empty()), Some(0), "b's own mask stays first");
+}
+
 /// Audit ENG-5: after an undo that removes the selected mask, the settings dialed in go to the next mask, not to a
 /// mask that is gone.
 #[test]

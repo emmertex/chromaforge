@@ -296,6 +296,7 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     }
     // automatic names follow what the masks select (until the photographer names one)
     s.refresh_mask_names(id, &before, &mut d.masks);
+    s.note_masks_gone(id, &before, &d.masks);
     s.set_develop(id, d, label)?;
     s.active_mask = active;
     Ok(json!({"activeMask": active}))
@@ -563,7 +564,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     segment(s, |s| s.segment_text_later(id, None, "add", name, text))?;
                     return Ok(json!({"pending": true}));
                 }
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 // the next-mask settings (what was dialed in with no mask selected)
                 let adjust = super::mask_effects::new_mask_adjust(s, &kind);
                 let feather = default_feather(&shape);
@@ -637,7 +638,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // a ⇧-click line goes on from one click, not a gesture in parts or a live update
                 let connect = bool_or(p, "connect", false) && new.len() == 1 && !again;
                 let mut connected = false;
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 let want = mask_id_param(p, "mask.brushStroke")?.or(s.active_mask);
                 // (the next-mask settings are used up only when a new mask is made)
                 let exists = want.is_some_and(|m| s.active().and_then(|id| s.develop_of(id)).is_some_and(|d| d.masks.iter().any(|x| x.id == m)));
@@ -1609,7 +1610,7 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let mid = mask_id(p, s.active_mask, "mask.duplicate")?;
                 let invert = bool_or(p, "invert", false);
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 let label = if invert { "Duplicate and Invert Mask" } else { "Duplicate Mask" };
                 masks_edit(s, "mask.duplicate", label, |masks, active| {
                     let i = find(masks, mid, "mask.duplicate")?;

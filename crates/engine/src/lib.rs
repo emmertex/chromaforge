@@ -739,6 +739,9 @@ pub struct Session {
     pub mask_next: lcc_develop::LocalAdjustments,
     /// [`mask_next`](Self::mask_next) was dialed in since it was last zeroed.
     pub mask_next_set: bool,
+    /// The highest id of a mask deleted on each photo this session: a new mask is numbered past it, so it never takes
+    /// the id of one deleted a moment ago (a pending AI click or a copy's link may still name that).
+    mask_ids_issued: std::collections::HashMap<u64, u32>,
     /// Reset Settings on New Mask: once a new mask took [`mask_next`](Self::mask_next), it goes back
     /// to zero, so the next one starts at zero unless something is dialed in again.
     pub mask_reset_new: bool,
@@ -1098,6 +1101,7 @@ impl Session {
             mask_tool_effects: Default::default(),
             mask_next: Default::default(),
             mask_next_set: false,
+            mask_ids_issued: Default::default(),
             mask_reset_new: false,
             label_sets: Vec::new(),
             naming_presets: Vec::new(),
@@ -2131,6 +2135,26 @@ impl Session {
             return None;
         }
         there.masks.iter().find(|t| t.link == m.link).map(|t| t.id)
+    }
+
+    /// The id for a new mask on the active photo: past its highest mask, and past any mask deleted on it this session.
+    pub fn next_mask_id_here(&self) -> u32 {
+        let Some(photo) = self.active() else { return 1 };
+        let masks = self.develop_of(photo);
+        let free = masks.as_ref().map_or(1, |d| d.next_mask_id());
+        let used = |id: u32| masks.as_ref().is_some_and(|d| d.masks.iter().any(|m| m.id == id));
+        match self.mask_ids_issued.get(&photo.0).and_then(|h| h.checked_add(1)) {
+            Some(past) if past > free && !used(past) => past,
+            _ => free,
+        }
+    }
+
+    /// Remember the highest id among the masks of `before` that `after` no longer has, on photo `id`.
+    pub(crate) fn note_masks_gone(&mut self, id: PhotoId, before: &[lcc_develop::Mask], after: &[lcc_develop::Mask]) {
+        if let Some(gone) = before.iter().filter(|b| !after.iter().any(|a| a.id == b.id)).map(|b| b.id).max() {
+            let high = self.mask_ids_issued.entry(id.0).or_insert(0);
+            *high = (*high).max(gone);
+        }
     }
 
     /// Give the masks of `new` that differ from photo `id`'s (added or edited) and aren't linked yet
