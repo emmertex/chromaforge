@@ -160,7 +160,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.colorReadoutLab", "Show Lab Color Values", None, "View>Loupe Info"),
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
-    ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window>Panels"),
+    ("view.histogram", "Histogram", Some("Cmd+Alt+Shift+H"), "Window>Panels"),
     // histograms & scopes (issue #206): which distribution the panel draws, and how tall its bins
     // are. Both take the value to select, or step to the next one with no parameter, so the menu,
     // a shortcut, the control channel and MCP all reach them by id.

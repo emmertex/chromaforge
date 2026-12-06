@@ -96,7 +96,7 @@ pub fn bindable() -> &'static [Bindable] {
 /// Control key, so `Ctrl+Alt+N` and `Cmd+Alt+N` are the same press there (on macOS they differ).
 /// Conflicts between shortcuts are judged on this, so giving one command `Ctrl+Alt+N` there takes
 /// `Cmd+Alt+N` from another.
-fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
+pub(crate) fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
     if cfg!(target_os = "macos") || !m.ctrl {
         return (m, k);
     }

@@ -196,6 +196,27 @@ fn classic_keys_parse_and_do_not_conflict() {
     }
 }
 
+/// In either set no two commands share a key on any platform: `Cmd` and `Ctrl` are the same key on Windows and Linux, so
+/// `Cmd+Shift+H` (Histogram) and `Ctrl+Shift+H` (HDR with Last Settings) collided there until the Alternative Histogram key moved.
+#[test]
+fn no_two_commands_share_a_key_in_either_set() {
+    use crate::shortcuts::{CONTEXTUAL, KeymapSet, bindable, default_in, parse, same_key};
+    for set in [KeymapSet::Classic, KeymapSet::Alternative] {
+        let keys: Vec<(&str, (egui::Modifiers, egui::Key))> =
+            bindable().iter().filter_map(|b| default_in(set, b).and_then(parse).map(|k| (b.id, same_key(k)))).collect();
+        let mut clashes = Vec::new();
+        for (i, (a, k)) in keys.iter().enumerate() {
+            for (b, k2) in &keys[i + 1..] {
+                let partners = CONTEXTUAL.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+                if k == k2 && !partners {
+                    clashes.push(format!("{a} and {b}"));
+                }
+            }
+        }
+        assert!(clashes.is_empty(), "{set:?} set: shared keys: {clashes:?}");
+    }
+}
+
 #[test]
 fn classic_keys_switch_modules_views_and_panels() {
     let mut h = demo();
