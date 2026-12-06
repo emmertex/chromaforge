@@ -1167,6 +1167,13 @@ pub struct LccApp {
     pub(crate) sync_hold_until: f64,
     /// [`lcc_engine::Session::synced_edits`] as of the last frame.
     pub(crate) sync_edits_seen: u64,
+    /// The selected photos whose thumbnails Auto Sync's last edits made out of date and nothing on screen has asked for
+    /// yet (the rows off screen): asked for, [`panels::grid::SYNC_THUMBS_PER_FRAME`] a frame, once the edits settle.
+    pub(crate) sync_catchup: std::collections::VecDeque<lcc_catalog::PhotoId>,
+    /// Synced edits happened and the catch-up queue is not built yet (it is, once they settle).
+    pub(crate) sync_catchup_armed: bool,
+    /// The thumbnail size (px) of the last grid cell drawn: what the catch-up asks for.
+    pub(crate) sync_thumb_px: usize,
     /// Files the control channel (`ui.dropFiles`) holds over the window: every frame reports them
     /// as hovered, as the OS does while a drag is over the window.
     drop_hover: Vec<String>,
@@ -1531,6 +1538,31 @@ impl LccApp {
         }
     }
 
+    /// Auto Sync changed other selected photos: once the edits settle their thumbnails are asked for (the ones on
+    /// screen ask for their own as the grid draws them, first), then every other selected photo's, a few a frame, after
+    /// the cells on screen and before every other background job, so a bulk edit reaches the whole selection in seconds
+    /// whichever rows are in view. A new edit starts the list again (one pending render per photo: the newest settings).
+    fn sync_catchup_step(&mut self, ctx: &egui::Context, edited: bool) {
+        if edited {
+            self.sync_catchup.clear();
+            self.sync_catchup_armed = true;
+        }
+        if self.sync_hold || self.sync_thumb_px == 0 {
+            return;
+        }
+        if self.sync_catchup_armed {
+            self.sync_catchup_armed = false;
+            self.sync_catchup = self.session.selection.ids.iter().copied().collect();
+        }
+        for _ in 0..panels::grid::SYNC_THUMBS_PER_FRAME {
+            let Some(id) = self.sync_catchup.pop_front() else { return };
+            panels::grid::request_thumb(self, id, self.sync_thumb_px, panels::grid::SYNC_THUMB_PRIORITY);
+        }
+        if !self.sync_catchup.is_empty() {
+            ctx.request_repaint();
+        }
+    }
+
     /// Whether a picture was missing in frame `pass` or the one before.
     pub fn pictures_busy(&self, pass: u64) -> bool {
         self.pictures_missing_pass.is_some_and(|p| pass.saturating_sub(p) <= 1)
@@ -1645,6 +1677,9 @@ impl LccApp {
             sync_hold: false,
             sync_hold_until: f64::NEG_INFINITY,
             sync_edits_seen: 0,
+            sync_catchup: std::collections::VecDeque::new(),
+            sync_catchup_armed: false,
+            sync_thumb_px: 0,
             last_time: 0.0,
             canvas_rect: None,
             image_rect: None,
@@ -2873,6 +2908,7 @@ impl LccApp {
         if self.paint_hold {
             ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.paint_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
         }
+        self.sync_catchup_step(ctx, synced_now);
         widgets::sync_section_folds(ctx, &mut self.ui.section_open);
         let t0 = now_ms();
         // (every part lapped: a slow frame's log names what cost it, issue #2245's "nothing named")
@@ -2931,7 +2967,8 @@ impl LccApp {
         // Auto Sync: the other selected photos' pictures wait while the edits to them go on (a drag: until it ends;
         // a click, a typed value, a key step: until they pause), then render once with the final settings
         let synced = self.session.synced_edits;
-        if synced != self.sync_edits_seen {
+        let synced_now = synced != self.sync_edits_seen;
+        if synced_now {
             self.sync_edits_seen = synced;
             self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
         }

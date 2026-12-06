@@ -1352,7 +1352,17 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     // shows a picture already (the look before this edit) keeps it until the real render arrives.
     let shows_stand_in = app.renderer.textures.contains_key(&Slot::ThumbQuick(id))
         && app.session.catalog.photo(id).is_some_and(|p| !app.session.embedded_thumb_is_final(p));
-    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id)) || shows_stand_in { None } else { app.session.quick_thumb_job(&job) };
+    // (a stand-in that came back empty is not asked for again: the real render is the first picture; a synced photo
+    // off screen needs no stand-in, its render is asked for at once)
+    let quick = if app.renderer.textures.contains_key(&Slot::Thumb(id))
+        || shows_stand_in
+        || priority == SYNC_THUMB_PRIORITY
+        || app.renderer.quick_unavailable(id, job.key)
+    {
+        None
+    } else {
+        app.session.quick_thumb_job(&job)
+    };
     // A cached render is a stand-in for whatever comes next; an embedded camera preview of an
     // unedited raw is the picture itself, so no sensor decode is scheduled behind it.
     let embedded_is_final =
@@ -1566,6 +1576,12 @@ pub(crate) fn skips_the_real_render(embedded_is_final: bool, from_embedded: bool
 /// Rendered thumbnails replacing embedded previews: after everything on screen.
 pub const BACKGROUND_THUMB_PRIORITY: u32 = 3;
 
+/// The priority of the thumbnails of the selected photos Auto Sync changed, once its edits settle: after the cells on
+/// screen (10), before the rows drawn ahead (5) and every other background job.
+pub const SYNC_THUMB_PRIORITY: u32 = 8;
+/// How many of the synced photos' thumbnails are asked for in one frame (a selection of hundreds is not built in one).
+pub const SYNC_THUMBS_PER_FRAME: usize = 24;
+
 #[allow(clippy::too_many_arguments)]
 /// Quiet loading cue on a thumbnail placeholder (an unreadable one shows "!" instead): three small static dots in
 /// the icon color (3:1 on every theme's placeholder; nothing for Reduce motion to stop). Omitted on tiles too small:
@@ -1637,6 +1653,7 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
     };
     // thumbnail
     let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
+    app.sync_thumb_px = size;
     // (a cell off screen, in the rows drawn ahead, waits while Auto Sync changes its photo: it renders when it scrolls
     // into view, or once the edits pause)
     if onscreen || !synced_hold(app, id) {
