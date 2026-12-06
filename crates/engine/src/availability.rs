@@ -263,6 +263,15 @@ impl Availability {
         }
     }
 
+    /// `path` was just deleted here (device sync evicted a smart preview): it is not there now, instead of
+    /// when its answer is next checked. No effect in synchronous mode, which checks at every question.
+    pub fn removed(&self, path: &str) {
+        if self.background.is_none() {
+            return;
+        }
+        lock(&self.state).remember(path.to_string(), false);
+    }
+
     /// Known to be missing (unknown counts as present).
     pub fn is_offline(&self, path: &str) -> bool {
         self.exists(path) == Some(false)

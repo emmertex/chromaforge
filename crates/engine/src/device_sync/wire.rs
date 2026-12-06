@@ -293,44 +293,81 @@ fn hash_file(path: &Path) -> std::io::Result<String> {
     }
 }
 
-/// Asks `peer` for files and takes them in. Says how many arrived whole.
-fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, wants: Vec<Want>) -> Result<usize, String> {
+/// How many of `wants` (from the front) to ask for in one go: up to 24 thumbnails, three previews, one
+/// original. A photo opened meanwhile ([`Hub::replan`]) waits behind no more than that: the other side
+/// sends everything a `Gets` names, so a list asked for whole can't be cut short.
+fn chunk_len(wants: &[Want]) -> usize {
+    const ROOM: usize = 24;
+    let (mut n, mut weight) = (0, 0);
+    for w in wants {
+        let cost = match w.depth {
+            Depth::Thumb | Depth::None => 1,
+            Depth::Preview => 8,
+            Depth::Full => ROOM,
+        };
+        if n > 0 && weight + cost > ROOM {
+            break;
+        }
+        weight += cost;
+        n += 1;
+    }
+    n.max(1).min(wants.len())
+}
+
+/// Asks `peer` for files and takes them in, a few at a time ([`chunk_len`]); when a photo was opened
+/// since the list was made ([`Hub::replan`]), the rest is planned again before the next few, so the
+/// photo on screen comes next. Says how many arrived whole.
+fn fetch(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, mut wants: Vec<Want>) -> Result<usize, String> {
     if wants.is_empty() {
         return Ok(0);
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let task = hub.activity.start("sync", &format!("Syncing photos with {}", peer.name), Cancel::Flag(cancel.clone()));
-    task.progress(0, wants.len() as u64);
-    let gets: Vec<Get> = wants
-        .iter()
-        .map(|w| Get { key: w.key.clone(), depth: w.depth, offset: std::fs::metadata(part_of(&w.dest)).map(|m| m.len()).unwrap_or(0) })
-        .collect();
-    send(ch, &Msg::Gets { wants: gets.clone() })?;
-    let mut done = 0usize;
-    for (i, (w, g)) in wants.iter().zip(&gets).enumerate() {
-        let (size, offset) = match recv(ch)? {
-            Msg::NotHere { later, .. } => {
-                if !later {
-                    hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone() });
+    let mut total = wants.len();
+    task.progress(0, total as u64);
+    let (mut done, mut asked) = (0usize, 0usize);
+    while !wants.is_empty() {
+        if asked > 0 && hub.replan.swap(false, Ordering::SeqCst) {
+            // (the files that came are known to the session before it plans: jobs are answered in order)
+            wants = ask(hub, |reply| Job::Wants { peer: peer.device_id.clone(), reply })?;
+            total = asked + wants.len();
+            if wants.is_empty() {
+                break;
+            }
+        }
+        let chunk: Vec<Want> = wants.drain(..chunk_len(&wants)).collect();
+        let gets: Vec<Get> = chunk
+            .iter()
+            .map(|w| Get { key: w.key.clone(), depth: w.depth, offset: std::fs::metadata(part_of(&w.dest)).map(|m| m.len()).unwrap_or(0) })
+            .collect();
+        send(ch, &Msg::Gets { wants: gets.clone() })?;
+        for (w, g) in chunk.iter().zip(&gets) {
+            let msg = recv(ch)?;
+            asked += 1;
+            let (size, offset) = match msg {
+                Msg::NotHere { later, .. } => {
+                    if !later {
+                        hub.ask(Job::Missing { peer: peer.device_id.clone(), key: w.key.clone() });
+                    }
+                    task.progress(asked as u64, total as u64);
+                    continue;
                 }
-                task.progress(i as u64 + 1, wants.len() as u64);
-                continue;
-            }
-            Msg::Blob { key, depth, size, offset }
-                if key == w.key && depth == w.depth && size <= MAX_BLOB && offset <= size && (offset == 0 || offset == g.offset) =>
-            {
-                (size, offset)
-            }
-            Msg::Bye { reason } => return Err(reason.chars().take(300).collect()),
-            _ => return Err("the other device sent something that wasn't asked for".into()),
-        };
-        lock(&hub.moving).insert(w.key.clone());
-        let got = receive(ch, w, size, offset, &cancel);
-        lock(&hub.moving).remove(&w.key);
-        got?;
-        hub.ask(Job::Got { key: w.key.clone(), depth: w.depth });
-        done += 1;
-        task.progress(i as u64 + 1, wants.len() as u64);
+                Msg::Blob { key, depth, size, offset }
+                    if key == w.key && depth == w.depth && size <= MAX_BLOB && offset <= size && (offset == 0 || offset == g.offset) =>
+                {
+                    (size, offset)
+                }
+                Msg::Bye { reason } => return Err(reason.chars().take(300).collect()),
+                _ => return Err("the other device sent something that wasn't asked for".into()),
+            };
+            lock(&hub.moving).insert(w.key.clone());
+            let got = receive(ch, w, size, offset, &cancel);
+            lock(&hub.moving).remove(&w.key);
+            got?;
+            hub.ask(Job::Got { key: w.key.clone(), depth: w.depth });
+            done += 1;
+            task.progress(asked as u64, total as u64);
+        }
     }
     Ok(done)
 }
@@ -424,4 +461,27 @@ fn serve(hub: &Hub, peer: &lcc_peer::Peer, ch: &mut Channel, wants: Vec<Get>) ->
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn want(depth: Depth) -> Want {
+        Want { key: "k".into(), depth, dest: PathBuf::from("x") }
+    }
+
+    /// Files are asked for a few at a time, so a photo opened meanwhile waits behind no more than 24
+    /// thumbnails, three previews or one original; a list never makes an empty request.
+    #[test]
+    fn files_are_asked_for_a_few_at_a_time() {
+        let n = |ds: &[Depth]| chunk_len(&ds.iter().map(|d| want(*d)).collect::<Vec<_>>());
+        assert_eq!(n(&[Depth::Thumb; 30]), 24);
+        assert_eq!(n(&[Depth::Preview; 10]), 3);
+        assert_eq!(n(&[Depth::Full; 4]), 1);
+        assert_eq!(n(&[Depth::Preview, Depth::Thumb, Depth::Thumb]), 3);
+        assert_eq!(n(&[Depth::Thumb, Depth::Full]), 1, "an original after a thumbnail waits for the next request");
+        assert_eq!(n(&[Depth::Full, Depth::Thumb]), 1);
+        assert_eq!(n(&[Depth::Thumb]), 1);
+    }
 }

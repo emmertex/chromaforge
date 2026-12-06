@@ -1245,7 +1245,8 @@ fn opening_a_thumbnail_only_photo_fetches_its_preview_first_and_upgrades_it() {
     let l = b.device_sync.lib.as_ref().unwrap();
     assert!(!l.opened.contains(&key) && !l.wanting.contains(&key), "held: no longer waited for");
     assert!(!b.sync_thumbnail_only(opened));
-    assert_eq!(b.sync_holds(opened), Some(lcc_sync::Depth::Preview), "kept, not put back to a thumbnail");
+    assert_eq!(b.sync_holds(opened), Some(lcc_sync::Depth::Preview), "kept while the previews fetched on open fit their budget");
+    assert!(b.device_sync.lib.as_ref().unwrap().kept.entries.contains_key(&key), "kept as one fetched on open (the collection takes thumbnails)");
     assert_eq!(b.sync_preview_state(opened), None);
     assert!(!b.media.has_source(opened, crate::media::SourceLevel::Preview), "the thumbnail's decoded source is dropped");
     assert_ne!(render_key(&mut b), key_before, "the open editor renders afresh");
@@ -1304,4 +1305,171 @@ fn an_unanswered_preview_request_stays_pending_while_edits_go_on_and_sync_back()
     assert_eq!(l.opened.len(), super::OPENED_KEEP);
     assert_eq!(l.opened[0], "k39");
     assert!(!l.opened.contains(&key), "the oldest went");
+}
+
+/// The ids and keys of `b`'s photos, by key.
+fn photos_of(b: &Session) -> Vec<(String, lcc_catalog::PhotoId)> {
+    let mut v: Vec<(String, lcc_catalog::PhotoId)> = b.device_sync.lib.as_ref().unwrap().keys.iter().map(|(k, id)| (k.clone(), *id)).collect();
+    v.sort();
+    v
+}
+
+/// Whether `b` waits for the preview of `key` (opened, and wanted).
+fn waits_for(b: &Session, key: &str) -> bool {
+    let l = b.device_sync.lib.as_ref().unwrap();
+    l.opened.iter().any(|k| k == key) && l.wanting.contains(key)
+}
+
+/// A thumbnail-only photo's preview is asked for once the photo has been on screen for the delay without a
+/// break, or at once when it is zoomed in; one swiped past sooner is never wanted, and coming back starts the
+/// wait again. A delay of 0 asks at once, as opening did before. Asking tells a fetch under way to plan again
+/// (so the photo on screen doesn't wait behind the files already planned), and planning clears that.
+#[test]
+fn a_preview_is_asked_for_once_the_photo_lingers_or_is_zoomed() {
+    use std::sync::atomic::Ordering;
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-linger");
+    let (a, _ap, mut b, _bp, _ia, _key, _ib) = shared_n(&dir, "thumbnails", 4);
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    for w in wants_of(&mut b, &a_id) {
+        deliver(&mut b, &w, &proxy_bytes(64, 40, true));
+    }
+    let h = std::sync::Arc::new(hub(None));
+    b.device_sync.hub = Some(h.clone());
+    let p = photos_of(&b);
+    let after = Duration::from_secs(2);
+
+    // on screen for less than the delay: not wanted; the app is told when to look again
+    assert_eq!(b.sync_view(p[0].1, false, after, 10.0), Some(after));
+    assert_eq!(b.sync_view(p[0].1, false, after, 11.5), Some(Duration::from_millis(500)));
+    assert!(!waits_for(&b, &p[0].0));
+    // swiped on before the delay: neither is wanted, and coming back starts the wait again
+    assert_eq!(b.sync_view(p[1].1, false, after, 11.75), Some(after));
+    assert_eq!(b.sync_view(p[0].1, false, after, 12.0), Some(after));
+    assert!(!waits_for(&b, &p[0].0) && !waits_for(&b, &p[1].0));
+    assert!(!h.replan.load(Ordering::SeqCst));
+
+    // on screen for the delay: wanted, first, and a fetch under way plans again
+    assert_eq!(b.sync_view(p[0].1, false, after, 14.0), None);
+    assert!(waits_for(&b, &p[0].0));
+    assert!(h.replan.load(Ordering::SeqCst));
+    let (tx, rx) = std::sync::mpsc::channel();
+    super::answer_job(&mut b, &h, super::Job::Wants { peer: a_id.clone(), reply: tx });
+    let planned = rx.recv().unwrap();
+    assert_eq!((planned[0].key.as_str(), planned[0].depth), (p[0].0.as_str(), lcc_sync::Depth::Preview), "the photo on screen first");
+    assert!(!h.replan.load(Ordering::SeqCst), "planned: nothing to plan again");
+    assert_eq!(b.sync_view(p[0].1, false, after, 30.0), None, "asked for already: nothing to wait for");
+
+    // zoomed in: at once
+    assert_eq!(b.sync_view(p[2].1, true, after, 30.25), None);
+    assert!(waits_for(&b, &p[2].0));
+    assert_eq!(b.device_sync.lib.as_ref().unwrap().opened[0], p[2].0);
+    // a delay of 0: at once, as opening did before
+    assert_eq!(b.sync_view(p[3].1, false, Duration::ZERO, 30.5), None);
+    assert!(waits_for(&b, &p[3].0));
+    assert!(!waits_for(&b, &p[1].0), "the photo swiped past is never wanted");
+    let first: Vec<String> = wants_of(&mut b, &a_id).into_iter().take(3).map(|w| w.key).collect();
+    assert_eq!(first, vec![p[3].0.clone(), p[2].0.clone(), p[0].0.clone()], "the latest opened first");
+}
+
+/// Previews fetched on open are kept under their budget, the least recently viewed going first: the file
+/// goes and the photo holds its thumbnail again, and it is not asked for again until it is lingered on
+/// again. The photo on screen stays, as does one whose edit a device hasn't confirmed and one the
+/// collection's take asks for. The list survives a restart, and previews held before it existed count from
+/// then, as viewed at that start.
+#[test]
+fn previews_fetched_on_open_are_evicted_least_recently_viewed_first() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-evict");
+    let (a, _ap, mut b, _bp, _ia, _key, _ib) = shared_n(&dir, "thumbnails", 4);
+    let a_id = a.device_sync.lib.as_ref().unwrap().replica.device.clone();
+    for w in wants_of(&mut b, &a_id) {
+        deliver(&mut b, &w, &proxy_bytes(64, 40, true));
+    }
+    let p = photos_of(&b);
+    let preview = proxy_bytes(128, 80, false);
+    let fetch = |b: &mut Session, key: &str| {
+        let w = wants_of(b, &a_id).into_iter().find(|w| w.key == key && w.depth == lcc_sync::Depth::Preview).expect("asked for");
+        deliver(b, &w, &preview);
+    };
+    for (k, id) in &p {
+        b.sync_open(*id);
+        fetch(&mut b, k);
+    }
+    let holds = |b: &Session, i: usize| b.sync_holds(p[i].1).unwrap();
+    let file = |b: &Session, i: usize| crate::smart::sharded_file_path(b.media.smart_dir.as_ref().unwrap(), b.catalog.photo(p[i].1).unwrap());
+    assert!((0..4).all(|i| holds(&b, i) == lcc_sync::Depth::Preview && file(&b, i).is_file()));
+    assert_eq!(b.device_sync.lib.as_ref().unwrap().kept.entries.len(), 4, "each fetched on open: the collection takes thumbnails");
+
+    // 400 MB each, viewed in the order 0, 2, 1, 3: a 900 MB budget keeps the two viewed last
+    {
+        let l = b.device_sync.lib.as_mut().unwrap();
+        for (i, viewed) in [(0, 100), (1, 300), (2, 200), (3, 400)] {
+            *l.kept.entries.get_mut(&p[i].0).unwrap() = super::kept::Entry { viewed, bytes: 400 << 20 };
+        }
+    }
+    b.device_sync.viewing = None;
+    b.set_sync_preview_keep_mb(900);
+    for i in [0, 2] {
+        assert_eq!(holds(&b, i), lcc_sync::Depth::Thumb, "photo {i} holds its thumbnail again");
+        assert!(!file(&b, i).exists(), "photo {i}'s preview is deleted");
+        assert!(b.sync_thumbnail_only(p[i].1));
+    }
+    for i in [1, 3] {
+        assert_eq!(holds(&b, i), lcc_sync::Depth::Preview);
+        assert!(file(&b, i).is_file());
+    }
+    assert_eq!(b.sync_previews_kept().map(|(used, budget, _)| (used, budget)), Some((800 << 20, 900 << 20)));
+    // not asked for again on its own
+    assert!(wants_of(&mut b, &a_id).is_empty(), "nothing is wanted beyond what the collection takes");
+    assert_eq!(b.sync_preview_state(p[0].1), Some(super::PreviewFetch::Thumbnail));
+
+    // lingered on again: asked for, and kept again
+    let after = Duration::from_secs(2);
+    assert!(b.sync_view(p[0].1, false, after, 60.0).is_some());
+    assert!(!waits_for(&b, &p[0].0));
+    assert_eq!(b.sync_view(p[0].1, false, after, 62.0), None);
+    assert!(waits_for(&b, &p[0].0));
+    fetch(&mut b, &p[0].0);
+    assert_eq!(holds(&b, 0), lcc_sync::Depth::Preview);
+    assert!(b.device_sync.lib.as_ref().unwrap().kept.entries.contains_key(&p[0].0));
+
+    // an edit a device hasn't confirmed keeps its photo's preview, and the photo on screen stays, whatever the budget
+    let mut d = (*b.catalog.photo(p[1].1).unwrap().develop).clone();
+    d.light.exposure = 0.3;
+    b.set_develop(p[1].1, d, "test").unwrap();
+    let mut l = b.device_sync.lib.take().unwrap();
+    super::catalog::scan(&b, &mut l);
+    assert!(l.replica.photo_ahead(&p[1].0));
+    b.device_sync.lib = Some(l);
+    b.sync_view(p[3].1, false, after, 70.0);
+    b.set_sync_preview_keep_mb(1);
+    assert_eq!(holds(&b, 3), lcc_sync::Depth::Preview, "on screen");
+    b.device_sync.viewing = None;
+    b.set_sync_preview_keep_mb(2);
+    assert_eq!(holds(&b, 1), lcc_sync::Depth::Preview, "its edit is still to send");
+    assert_eq!(holds(&b, 0), lcc_sync::Depth::Thumb);
+    assert_eq!(holds(&b, 3), lcc_sync::Depth::Thumb, "no longer on screen");
+
+    // a preview the collection takes is never removed
+    let v = status(&mut b);
+    let cid = collection(&v, "Trip").unwrap()["id"].clone();
+    b.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+    b.set_sync_preview_keep_mb(3);
+    assert_eq!(holds(&b, 1), lcc_sync::Depth::Preview);
+    assert_eq!(b.sync_previews_kept().map(|(used, ..)| used), Some(0), "none is held only because it was opened");
+
+    // back to thumbnails; at the next start the list is read back, and a preview it lacks counts as viewed then
+    b.execute("sync.take", &json!({"collection": cid, "take": "thumbnails"})).unwrap();
+    b.device_sync.keep_mb = 0;
+    super::flush(&mut b);
+    let lib_dir = b.device_sync.lib.as_ref().unwrap().dir.clone();
+    let saved = super::kept::Kept::load(&lib_dir).entries;
+    assert_eq!(saved, b.device_sync.lib.as_ref().unwrap().kept.entries, "written as held");
+    std::fs::remove_file(lib_dir.join("sync").join("previews.json")).unwrap();
+    let t0 = super::now_ms();
+    b.device_sync.lib = None;
+    super::ensure_lib(&mut b);
+    let l = b.device_sync.lib.as_ref().unwrap();
+    assert_eq!(l.kept.entries.keys().collect::<Vec<_>>(), vec![&p[1].0], "the preview held that no collection takes");
+    let e = l.kept.entries[&p[1].0];
+    assert!(e.viewed >= t0 && e.bytes == preview.len() as u64, "{e:?}");
 }
