@@ -303,6 +303,25 @@ fn a_paid_generation_is_never_lost() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Dragging a generated spot's pin moves it on purpose (`staleFill`): its fill shows as stale, nothing is generated or paid
+/// for again, and Put Back shows the fill where it was made.
+#[test]
+fn a_generated_spot_moved_on_purpose_shows_its_fill_as_stale_and_pays_nothing() {
+    let (mut s, mock, dir) = generated("stale", "stability");
+    let id0 = shown(&s, 0).expect("generated");
+    let paid = posts(&mock);
+    s.execute("spot.update", &json!({"index": 0, "move": [0.1, 0.0], "staleFill": true})).unwrap();
+    assert_eq!(shown(&s, 0), None, "the fill is stale where the spot now is");
+    assert_eq!(posts(&mock), paid, "nothing was sent to the service");
+    let d = s.develop_of(s.active().unwrap()).unwrap();
+    assert!((d.spots[0].points[0].x - 0.6).abs() < 1e-9, "the spot moved");
+    assert!(d.spots[0].generated.is_some(), "the paid result is kept");
+    s.execute("spot.putBack", &json!({"index": 0})).unwrap();
+    assert_eq!(shown(&s, 0), Some(id0), "Put Back shows it again where it was made");
+    assert_eq!(posts(&mock), paid);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A generation that finishes after its spot was moved or deleted still lands (it is paid for): back on its stroke,
 /// or on a spot of its own again.
 #[test]

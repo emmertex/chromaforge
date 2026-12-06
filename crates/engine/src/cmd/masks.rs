@@ -1760,7 +1760,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
+            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; staleFill?: true lets a spot with a generated fill move, which then shows as stale: Put Back or Generate again), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
             has_active,
             |s, p| {
                 let c = "spot.update";
@@ -1774,8 +1774,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut dd = (*before).clone();
                 let sp = dd.spots.get_mut(i).ok_or_else(|| bad(c, "no such spot"))?;
                 // a generated fill is paid for and fits only the stroke it was made for: its spot is not moved or
-                // resized (a brush size or a nudge meant for the next stroke hid it, test note 5)
-                if sp.shown_gen().is_some() && (p.get("move").is_some() || p.get("size").is_some()) {
+                // resized (a brush size or a nudge meant for the next stroke hid it, test note 5), unless the caller
+                // moves it on purpose (`staleFill`, a drag of its pin): the fill then shows as stale and is never
+                // generated again on its own
+                let on_purpose = bool_or(p, "staleFill", false);
+                if sp.shown_gen().is_some() && (p.get("size").is_some() || (p.get("move").is_some() && !on_purpose)) {
                     return Err(bad(c, GENERATED_STAYS));
                 }
                 if let Some(d) = point(p, "move") {

@@ -92,6 +92,9 @@ pub enum Gesture {
     SpotMove {
         spot: usize,
         source: bool,
+        /// How far the drag has taken it (photo-normalized). The spot is drawn there and moved once, on release, so the
+        /// fill is worked out once and the drag is one undo step.
+        delta: [f64; 2],
     },
     /// Crop tool: resizing by handle `handle` (0..7), or moving the photo under the box (8).
     CropHandle {
@@ -6086,7 +6089,16 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         let (sum_x, sum_y) = s.points.iter().fold((0.0, 0.0), |acc, pt| (acc.0 + pt.x, acc.1 + pt.y));
         let n_pts = s.points.len() as f64;
         let target_centroid = Point::new(sum_x / n_pts, sum_y / n_pts);
-        let tq = map.screen(target_centroid);
+        let tq0 = map.screen(target_centroid);
+        // a drag in hand: this spot's target (the source goes with it) or its source is drawn where it will land
+        let shift = match &app.gesture {
+            Some(Gesture::SpotMove { spot, source, delta }) if *spot == i => {
+                let v = map.screen(Point::new(delta[0], delta[1])) - map.screen(Point::new(0.0, 0.0));
+                if *source { (egui::Vec2::ZERO, v) } else { (v, v) }
+            }
+            _ => (egui::Vec2::ZERO, egui::Vec2::ZERO),
+        };
+        let tq = tq0 + shift.0;
 
         let screen_pts: Vec<Pos2> = s.points.iter().map(|q| map.screen(*q)).collect();
 
@@ -6119,13 +6131,13 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             let alpha = if sel || app.ui.visualize_spots { 255 } else { 190 };
             if a.confirmed { Color32::from_rgba_unmultiplied(255, 166, 0, alpha) } else { Color32::from_rgba_unmultiplied(255, 228, 92, alpha) }
         });
-        draw_tinted_outline(p, &loops, egui::Vec2::ZERO, sel, tint);
+        draw_tinted_outline(p, &loops, shift.0, sel, tint);
 
         if s.mode != lcc_develop::SpotMode::Fill
             && let Some(o) = s.source_offset.filter(|_| sel || hot)
         {
-            let sq = map.screen(Point::new(target_centroid.x + o.x, target_centroid.y + o.y));
-            let offset = sq - tq;
+            let sq = map.screen(Point::new(target_centroid.x + o.x, target_centroid.y + o.y)) + shift.1;
+            let offset = sq - tq0;
             draw_unified_outline(p, &loops, offset, true);
 
             let diff = tq - sq;
@@ -6170,15 +6182,27 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     let r = (app.ui.remove_size as f64 * long) as f32;
     // a target or source under `q`: the selected spot's first, then the nearest pin or stroke
     let hit = |q: Pos2| {
-        let pin_hit = grips
+        let nearest = |reach: &dyn Fn(&(usize, bool, Pos2, f32)) -> f32| {
+            grips
+                .iter()
+                .filter(|g| g.2.distance(q) < reach(g))
+                .min_by(|a, b| {
+                    (Some(a.0) != active, a.2.distance(q)).partial_cmp(&(Some(b.0) != active, b.2.distance(q))).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied()
+        };
+        // a press on a pin is that spot's, whichever spot is selected and however wide the others' areas are; then the
+        // area around a pin (the selected spot's first)
+        if let Some(pin) = grips
             .iter()
-            .filter(|g| g.2.distance(q) < g.3.max(12.0))
-            .min_by(|a, b| {
-                (Some(a.0) != active, a.2.distance(q)).partial_cmp(&(Some(b.0) != active, b.2.distance(q))).unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .copied();
-        if pin_hit.is_some() {
-            return pin_hit;
+            .filter(|g| g.2.distance(q) < 12.0)
+            .min_by(|a, b| (a.2.distance(q), Some(a.0) != active).partial_cmp(&(b.2.distance(q), Some(b.0) != active)).unwrap_or(std::cmp::Ordering::Equal))
+            .copied()
+        {
+            return Some(pin);
+        }
+        if let Some(near) = nearest(&|g| g.3.max(12.0)) {
+            return Some(near);
         }
         for (i, s) in d.spots.iter().enumerate() {
             let sel = Some(i) == active;
@@ -6233,27 +6257,30 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
-        // a spot that shows a generated fill stays where the fill was made (a nudge hid it, test note 5)
-        if d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some()) {
-            app.toast(ui.ctx(), crate::i18n::tr("A generated fill stays where it was made. Paint a new area to fill somewhere else."));
-            return;
-        }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source });
+        // the drag is drawn as it goes and applied once on release: one undo step, the fill worked out once
+        app.gesture = Some(Gesture::SpotMove { spot, source, delta: [0.0, 0.0] });
     }
-    if let Some(Gesture::SpotMove { spot, source }) = app.gesture.clone() {
+    if let Some(Gesture::SpotMove { spot, source, delta }) = app.gesture.clone() {
+        let mut delta = delta;
         if resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
         {
             let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
-            let dn = [n.x - n0.x, n.y - n0.y];
-            if dn != [0.0, 0.0] {
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
+            delta = [delta[0] + n.x - n0.x, delta[1] + n.y - n0.y];
+            if delta.iter().all(|v| v.is_finite()) {
+                app.gesture = Some(Gesture::SpotMove { spot, source, delta });
             }
         }
         if resp.drag_stopped() {
             app.gesture = None;
-            let _ = app.run("develop.endInteraction", json!({}));
+            if delta != [0.0, 0.0] {
+                // (a spot showing a generated fill goes stale where it is put: Put Back or Generate again, never paid for on its own)
+                let had_fill = d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some());
+                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta, "staleFill": true}));
+                if had_fill && !source {
+                    app.toast(ui.ctx(), crate::i18n::tr("The generated fill was made for the old place. Put Back shows it there again, or generate it again here."));
+                }
+            }
         }
         return;
     }
