@@ -1,7 +1,7 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lcc_develop::{
-    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS, Mask, MaskComponent, MaskOp,
+    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_MASK_COMPONENTS, MAX_MASKS, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS, Mask, MaskComponent, MaskOp,
     MaskShape, Mixer, PointColor, RedEye, Spot, SpotMode,
 };
 use lcc_geom::Point;
@@ -569,6 +569,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let adjust = super::mask_effects::new_mask_adjust(s, &kind);
                 let feather = default_feather(&shape);
                 let out = masks_edit(s, "mask.add", "Add Mask", |masks, active| {
+                    if masks.len() >= MAX_MASKS {
+                        return Err(bad("mask.add", format!("a photo holds at most {MAX_MASKS} masks")));
+                    }
                     masks.push(Mask {
                         id: next,
                         name: name.unwrap_or_else(|| format!("Mask {next}")),
@@ -610,6 +613,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut comp = 0;
                 let out = masks_edit(s, "mask.addComponent", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.addComponent")?;
+                    if masks[i].components.len() >= MAX_MASK_COMPONENTS {
+                        return Err(bad("mask.addComponent", format!("a mask holds at most {MAX_MASK_COMPONENTS} parts")));
+                    }
                     masks[i].components.push(MaskComponent { anchor: None, name: None, op, invert: bool_or(p, "invert", false), shape });
                     comp = masks[i].components.len() - 1;
                     Ok(())
