@@ -927,6 +927,7 @@ impl Renderer {
             self.quick_tried.remove(&slot);
             self.thumb_failures.remove(&(id, matches!(slot, Slot::ThumbQuick(_))));
         }
+        self.offline_failed.retain(|(slot, _), _| !matches!(slot, Slot::Thumb(p) | Slot::ThumbQuick(p) if *p == id));
         self.thumb_inputs.remove(&id);
         self.embedded_thumbs.remove(&id);
     }
