@@ -2285,7 +2285,8 @@ impl LccApp {
     pub fn ai_error(&mut self, ctx: &egui::Context, e: impl Into<CommandError>, then: Option<(&str, &str)>) {
         let e = e.into();
         if lcc_engine::segment::Segmenter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
-            self.offer_sam_download(then);
+            let _ = then;
+            self.show_ai_models(ctx, e.message);
         } else if lcc_engine::segment::Segmenter::AVAILABLE
             && matches!(
                 e.kind,
@@ -2296,11 +2297,19 @@ impl LccApp {
         {
             // SAM 2.1 was chosen for Object masks, Describe needs the open models, or Retouch needs the MediaPipe models: their downloads are in the
             // AI Models dialog
-            if self.ui.dialog.is_none() {
-                self.ui.dialog = Some(state::Dialog::Settings { tab: "ai".into() });
-            }
+            self.show_ai_models(ctx, e.message);
         } else {
             self.toast_error(ctx, e.message);
+        }
+    }
+
+    /// Take the user to Settings ▸ AI Models, where the missing model is downloaded. Another dialog stays as it is
+    /// (it may hold the user's work): the error is a toast then, so it never goes unsaid.
+    fn show_ai_models(&mut self, ctx: &egui::Context, message: String) {
+        match &mut self.ui.dialog {
+            None => self.ui.dialog = Some(state::Dialog::Settings { tab: "ai".into() }),
+            Some(state::Dialog::Settings { tab }) => *tab = "ai".into(),
+            Some(_) => self.toast_error(ctx, message),
         }
     }
 

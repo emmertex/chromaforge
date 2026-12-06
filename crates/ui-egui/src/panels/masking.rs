@@ -2547,7 +2547,9 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
             app.ui.concept_pick = true;
         }
         "brush" | "linear" | "radial" => {
-            let _ = app.run(&format!("tool.{kind}"), json!({"new": true}));
+            if let Err(e) = app.run(&format!("tool.{kind}"), json!({"new": true})) {
+                app.toast(ctx, e);
+            }
         }
         // armed: the first click on the photo makes the mask and, for a Luminance Range, picks the tones there
         "luminanceRange" => match arm_new(app, "luminanceRange") {
@@ -2560,7 +2562,9 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
             Err(e) => app.toast(ctx, e),
         },
         k => {
-            let _ = app.run("mask.add", json!({"kind": k}));
+            if let Err(e) = app.run("mask.add", json!({"kind": k})) {
+                app.toast(ctx, e);
+            }
         }
     }
 }
