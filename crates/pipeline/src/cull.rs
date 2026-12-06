@@ -315,6 +315,525 @@ fn eye_contrast(l: &[f32], w: usize, h: usize, nx: f32, ny: f32) -> f32 {
     (0.55 * ring + 0.45 * pupil).clamp(0.0, 1.0)
 }
 
+/// Share of underexposed / overexposed severity (0..100 each; 0 = clean, 100 = severely lost).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExposureIssues {
+    /// Severity of shadow crushing / dark exposure (0..100).
+    pub underexposed: f32,
+    /// Severity of highlight clipping / blown exposure (0..100).
+    pub overexposed: f32,
+    /// Share of pixels at or below near-black (0..1).
+    pub dark_share: f32,
+    /// Share of pixels at or above near-white (0..1).
+    pub bright_share: f32,
+    /// Mean sRGB luminance (0..1).
+    pub mean_luma: f32,
+}
+
+/// Complete single-pass classical measurements for Assisted Culling (`measure_frame`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FrameCullMetrics {
+    /// Whole-frame 90th-percentile block focus score (0..100).
+    pub frame_focus: f32,
+    /// Face-aware subject focus score (0..100); equals `frame_focus` when no face box is measurable.
+    pub subject_focus: f32,
+    /// True when `subject_focus` was measured inside detected face boxes rather than the whole frame.
+    pub face_aware: bool,
+    /// Share of clipped pixels (crushed blacks + blown highlights, 0..1).
+    pub clipped: f32,
+    /// Under- and over-exposure severities (0..100).
+    pub exposure: ExposureIssues,
+    /// Likelihood of an accidental capture (lens-cap, pocket, blank, uniform smear), 0..100.
+    pub misfire: f32,
+    /// Likelihood of a document, receipt, whiteboard, or screen capture (dampened when faces exist), 0..100.
+    pub document: f32,
+    /// Classical aesthetic heuristic (1..10).
+    pub aesthetic: f32,
+    /// Zero-mean unit-norm 8 × 8 luminance signature for burst / near-duplicate similarity.
+    pub signature: [f32; 64],
+    /// Per-face focus measurements matching the input `face_boxes` order (`None` when a box is too small).
+    pub face_sharpness: Vec<Option<f32>>,
+    /// Per-face upper eye-band focus scores matching the input `face_boxes` order (`None` when too small).
+    pub eye_band_sharpness: Vec<Option<f32>>,
+}
+
+/// Minimum side (pixels on the `EDGE` luminance plane) for a face crop to yield a reliable score.
+const MIN_FACE_PX: usize = 8;
+/// Maximum number of face boxes measured per frame (guards against runaway region lists).
+const MAX_CULL_FACES: usize = 64;
+
+#[inline]
+fn finite_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { lo }
+}
+
+fn signature_luma(l: &[f32], w: usize, h: usize) -> [f32; 64] {
+    let mut s = [0f32; 64];
+    for (i, v) in s.iter_mut().enumerate() {
+        let (cx, cy) = (i % 8, i / 8);
+        let (x0, x1) = (cx * w / 8, (cx + 1) * w / 8);
+        let (y0, y1) = (cy * h / 8, (cy + 1) * h / 8);
+        let mut acc = 0.0f32;
+        let mut n = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                if let Some(px) = l.get(y.saturating_mul(w).saturating_add(x)) {
+                    acc += *px;
+                    n += 1;
+                }
+            }
+        }
+        *v = acc / n.max(1) as f32;
+    }
+    let mean = s.iter().sum::<f32>() / 64.0;
+    s.iter_mut().for_each(|v| *v -= mean);
+    let norm = s.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-6 && norm.is_finite() {
+        s.iter_mut().for_each(|v| *v = finite_clamp(*v / norm, -1.0, 1.0));
+    } else {
+        s.fill(0.0);
+    }
+    s
+}
+
+/// Pack a unit-norm 8 × 8 signature into 64 bytes (full 8-bit dynamic range, re-normalized on read).
+pub fn quantize_signature(sig: &[f32; 64]) -> Vec<u8> {
+    let max_abs = sig.iter().copied().filter(|v| v.is_finite()).map(f32::abs).fold(0.0f32, f32::max);
+    if max_abs <= 1e-6 {
+        return vec![128u8; 64];
+    }
+    sig.iter()
+        .map(|&v| {
+            let scaled = if v.is_finite() { (v / max_abs) * 127.0 } else { 0.0 };
+            (scaled.round() + 128.0).clamp(0.0, 255.0) as u8
+        })
+        .collect()
+}
+
+/// Restore a zero-mean unit-norm 8 × 8 signature from [`quantize_signature`].
+pub fn dequantize_signature(bytes: &[u8]) -> Option<[f32; 64]> {
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut s = [0f32; 64];
+    for (dst, &b) in s.iter_mut().zip(bytes.iter()) {
+        *dst = b as f32 - 128.0;
+    }
+    let mean = s.iter().sum::<f32>() / 64.0;
+    s.iter_mut().for_each(|v| *v -= mean);
+    let norm = s.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if norm > 1e-6 && norm.is_finite() {
+        s.iter_mut().for_each(|v| *v = finite_clamp(*v / norm, -1.0, 1.0));
+    } else {
+        s.fill(0.0);
+    }
+    Some(s)
+}
+
+/// Mean HSV-like saturation of `img` (sampled on a stride so large inputs stay fast), 0..1.
+fn mean_saturation(img: &Rgb32f) -> f32 {
+    if img.data.is_empty() {
+        return 0.0;
+    }
+    let step = (img.data.len() / 16_384).max(1);
+    let mut sum = 0.0f32;
+    let mut n = 0u32;
+    for c in img.data.iter().step_by(step) {
+        let r = finite_clamp(c[0], 0.0, 1.0);
+        let g = finite_clamp(c[1], 0.0, 1.0);
+        let b = finite_clamp(c[2], 0.0, 1.0);
+        let sr = lcc_color::transfer::linear_to_srgb(r);
+        let sg = lcc_color::transfer::linear_to_srgb(g);
+        let sb = lcc_color::transfer::linear_to_srgb(b);
+        let hi = sr.max(sg).max(sb);
+        let lo = sr.min(sg).min(sb);
+        if hi > 0.04 {
+            sum += (hi - lo) / hi;
+        }
+        n += 1;
+    }
+    finite_clamp(sum / n.max(1) as f32, 0.0, 1.0)
+}
+
+/// Exposure issue severities (underexposure and overexposure, each 0..100).
+pub fn exposure_issues(img: &Rgb32f) -> ExposureIssues {
+    let (l, _, _) = luma(img);
+    exposure_issues_luma(&l)
+}
+
+fn exposure_issues_luma(l: &[f32]) -> ExposureIssues {
+    if l.is_empty() {
+        return ExposureIssues::default();
+    }
+    let mut hist = [0u32; 64];
+    let mut sum = 0.0f32;
+    let mut crushed = 0u32;
+    let mut very_dark = 0u32;
+    let mut blown = 0u32;
+    let mut very_bright = 0u32;
+    for &raw in l {
+        let v = finite_clamp(raw, 0.0, 1.0);
+        sum += v;
+        if v <= 0.04 {
+            crushed += 1;
+        }
+        if v <= 0.14 {
+            very_dark += 1;
+        }
+        if v >= 0.96 {
+            blown += 1;
+        }
+        if v >= 0.88 {
+            very_bright += 1;
+        }
+        let bin = ((v * 63.0).round() as usize).min(63);
+        if let Some(slot) = hist.get_mut(bin) {
+            *slot = slot.saturating_add(1);
+        }
+    }
+    let n = l.len() as f32;
+    let mean = sum / n;
+    let dark_share = crushed as f32 / n;
+    let very_dark_share = very_dark as f32 / n;
+    let bright_share = blown as f32 / n;
+    let very_bright_share = very_bright as f32 / n;
+
+    let pct = |q: f32| -> f32 {
+        let target = (q * n) as u32;
+        let mut acc = 0u32;
+        for (i, &c) in hist.iter().enumerate() {
+            acc = acc.saturating_add(c);
+            if acc >= target {
+                return i as f32 / 63.0;
+            }
+        }
+        1.0
+    };
+    let p10 = pct(0.10);
+    let p90 = pct(0.90);
+
+    // Underexposure: combine crushed blacks, dark mass, low average tone, and absence of bright subject detail.
+    let low_mean = ((0.28 - mean) / 0.28).clamp(0.0, 1.0);
+    let low_p90 = ((0.45 - p90) / 0.45).clamp(0.0, 1.0);
+    let crush_term = ((dark_share - 0.10) / 0.60).clamp(0.0, 1.0);
+    let dark_term = ((very_dark_share - 0.35) / 0.55).clamp(0.0, 1.0);
+    let under = (0.34 * crush_term + 0.24 * dark_term + 0.24 * low_mean + 0.18 * low_p90) * 100.0;
+
+    // Overexposure: combine blown highlights, very bright mass, high average tone, and absence of shadow anchor.
+    let high_mean = ((mean - 0.72) / 0.28).clamp(0.0, 1.0);
+    let high_p10 = ((p10 - 0.55) / 0.45).clamp(0.0, 1.0);
+    let blow_term = ((bright_share - 0.08) / 0.55).clamp(0.0, 1.0);
+    let bright_term = ((very_bright_share - 0.35) / 0.55).clamp(0.0, 1.0);
+    let over = (0.36 * blow_term + 0.24 * bright_term + 0.22 * high_mean + 0.18 * high_p10) * 100.0;
+
+    ExposureIssues {
+        underexposed: finite_clamp(under, 0.0, 100.0),
+        overexposed: finite_clamp(over, 0.0, 100.0),
+        dark_share: finite_clamp(dark_share, 0.0, 1.0),
+        bright_share: finite_clamp(bright_share, 0.0, 1.0),
+        mean_luma: finite_clamp(mean, 0.0, 1.0),
+    }
+}
+
+/// Likelihood (0..100) that `img` is an accidental capture (lens cap, pocket, blank frame,
+/// or featureless floor/wall motion smear). Classical zero-model heuristic.
+pub fn misfire_score(img: &Rgb32f, has_sharp_face: bool) -> f32 {
+    let (l, w, h) = luma(img);
+    let sharp = sharpness_luma(&l, w, h);
+    misfire_luma(&l, w, h, sharp, has_sharp_face)
+}
+
+fn misfire_luma(l: &[f32], w: usize, h: usize, sharp: f32, has_sharp_face: bool) -> f32 {
+    if l.is_empty() || w < 4 || h < 4 {
+        return 0.0;
+    }
+    let n = l.len() as f32;
+    let mut sum = 0.0f32;
+    let mut sum2 = 0.0f32;
+    for &raw in l {
+        let v = finite_clamp(raw, 0.0, 1.0);
+        sum += v;
+        sum2 += v * v;
+    }
+    let mean = sum / n;
+    let std_dev = (sum2 / n - mean * mean).max(0.0).sqrt();
+
+    // Share of pixels with meaningful gradient magnitude.
+    let mut edge_hits = 0u32;
+    let mut edge_total = 0u32;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let (Some(&left), Some(&right), Some(&up), Some(&down)) =
+                (l.get(y * w + x - 1), l.get(y * w + x + 1), l.get((y - 1) * w + x), l.get((y + 1) * w + x))
+            else {
+                continue;
+            };
+            let g = (right - left).abs() + (down - up).abs();
+            if g > 0.08 {
+                edge_hits += 1;
+            }
+            edge_total += 1;
+        }
+    }
+    let edge_share = edge_hits as f32 / edge_total.max(1) as f32;
+
+    // Flat pitch-black (lens cap / pocket) or flat blown white.
+    let flat = ((0.065 - std_dev) / 0.065).clamp(0.0, 1.0);
+    let lens_cap = ((0.09 - mean) / 0.09).clamp(0.0, 1.0) * flat;
+    let blank_white = ((mean - 0.91) / 0.09).clamp(0.0, 1.0) * flat;
+
+    // Uniform / featureless pocket or severe global motion smear.
+    let soft = ((18.0 - sharp) / 18.0).clamp(0.0, 1.0);
+    let low_var = ((0.09 - std_dev) / 0.09).clamp(0.0, 1.0);
+    let no_edges = ((0.025 - edge_share) / 0.025).clamp(0.0, 1.0);
+    let featureless = 0.42 * soft + 0.33 * low_var + 0.25 * no_edges;
+
+    // Extreme blur across the whole frame with almost no sharp edges (camera dropped / shutter bumped).
+    let extreme_blur = ((7.5 - sharp) / 7.5).clamp(0.0, 1.0) * no_edges;
+
+    let mut score = (lens_cap * 100.0).max(blank_white * 96.0).max(featureless * 88.0).max(extreme_blur * 82.0);
+    if has_sharp_face {
+        // Intentional low-key/high-key close-up portrait: never flag as a pocket/lens-cap shot.
+        score *= 0.25;
+    }
+    finite_clamp(score, 0.0, 100.0)
+}
+
+/// Likelihood (0..100) that `img` is a photo of a document, receipt, slide, whiteboard, or screen.
+/// When `has_faces` is true, a face guard strongly dampens the score so portraits against white
+/// studio walls or holding papers are not falsely flagged.
+pub fn document_score(img: &Rgb32f, has_faces: bool) -> f32 {
+    let (l, w, h) = luma(img);
+    let sat = mean_saturation(img);
+    document_luma(&l, sat, w, h, has_faces)
+}
+
+fn document_luma(l: &[f32], mean_sat: f32, w: usize, h: usize, has_faces: bool) -> f32 {
+    if l.is_empty() || w < 16 || h < 16 {
+        return 0.0;
+    }
+    let n = l.len() as f32;
+    let mut light_px = 0u32;
+    let mut dark_px = 0u32;
+    let mut mid_px = 0u32;
+    for &raw in l {
+        let v = finite_clamp(raw, 0.0, 1.0);
+        if v >= 0.72 {
+            light_px += 1;
+        } else if v <= 0.25 {
+            dark_px += 1;
+        } else {
+            mid_px += 1;
+        }
+    }
+    let light_share = light_px as f32 / n;
+    let dark_share = dark_px as f32 / n;
+    let mid_share = mid_px as f32 / n;
+
+    // Paper/receipt (bright background + dark ink) or dark-mode screen (dark background + bright text).
+    let light_page = light_share >= 0.48 && dark_share >= 0.015;
+    let dark_page = dark_share >= 0.52 && light_share >= 0.015;
+    let bg_share = if light_page {
+        light_share
+    } else if dark_page {
+        dark_share
+    } else {
+        light_share.max(dark_share)
+    };
+    let ink_share = if light_page {
+        dark_share
+    } else if dark_page {
+        light_share
+    } else {
+        light_share.min(dark_share)
+    };
+
+    // High-contrast stroke edges and horizontal/vertical axis alignment + per-row ink transitions.
+    let mut strong_edges = 0u32;
+    let mut axis_aligned = 0u32;
+    let mut total_inner = 0u32;
+    let mut row_trans = Vec::with_capacity(h.saturating_sub(2));
+    let mut prev_high = false;
+    for y in 1..h - 1 {
+        let mut flips = 0u32;
+        for x in 1..w - 1 {
+            let (Some(&c), Some(&left), Some(&right), Some(&up), Some(&down)) =
+                (l.get(y * w + x), l.get(y * w + x - 1), l.get(y * w + x + 1), l.get((y - 1) * w + x), l.get((y + 1) * w + x))
+            else {
+                continue;
+            };
+            let gx = (right - left).abs();
+            let gy = (down - up).abs();
+            let g = gx + gy;
+            if g > 0.22 {
+                strong_edges += 1;
+                let major = gx.max(gy);
+                let minor = gx.min(gy);
+                if minor <= major * 0.35 {
+                    axis_aligned += 1;
+                }
+            }
+            let high = c >= 0.50;
+            if x > 1 && high != prev_high && (c - left).abs() > 0.16 {
+                flips += 1;
+            }
+            prev_high = high;
+            total_inner += 1;
+        }
+        row_trans.push(flips as f32 / w.max(1) as f32);
+    }
+
+    let edge_density = strong_edges as f32 / total_inner.max(1) as f32;
+    if edge_density < 0.008 || ink_share < 0.008 {
+        // Pure blank white/black frame is a misfire or exposure issue, not a document with text.
+        return 0.0;
+    }
+
+    let axis_ratio = axis_aligned as f32 / strong_edges.max(1) as f32;
+    // Printed text lines create strong contrast between quiet blank line-gaps and busy text rows.
+    let text_rows = row_trans.iter().filter(|&&r| r >= 0.03).count() as f32 / row_trans.len().max(1) as f32;
+    let blank_rows = row_trans.iter().filter(|&&r| r < 0.006).count() as f32 / row_trans.len().max(1) as f32;
+    let row_mean = row_trans.iter().sum::<f32>() / row_trans.len().max(1) as f32;
+    let row_std = (row_trans.iter().map(|&r| (r - row_mean) * (r - row_mean)).sum::<f32>() / row_trans.len().max(1) as f32).sqrt();
+
+    let neutral = ((0.28 - mean_sat) / 0.24).clamp(0.0, 1.0);
+    let bimodal = ((bg_share - 0.42) / 0.40).clamp(0.0, 1.0) * ((0.52 - mid_share) / 0.42).clamp(0.0, 1.0);
+    let stroke_term = ((edge_density - 0.012) / 0.08).clamp(0.0, 1.0);
+    let axis_term = ((axis_ratio - 0.42) / 0.35).clamp(0.0, 1.0);
+    let line_pattern =
+        ((text_rows * 2.2).clamp(0.0, 1.0) * 0.55 + (blank_rows * 2.0).clamp(0.0, 1.0) * 0.25 + (row_std * 18.0).clamp(0.0, 1.0) * 0.20)
+            .clamp(0.0, 1.0);
+
+    let mut score = (0.28 * neutral + 0.28 * bimodal + 0.16 * stroke_term + 0.14 * axis_term + 0.14 * line_pattern) * 100.0;
+    // Require a page-like background AND low-to-moderate saturation so vivid signs/architecture don't trigger.
+    if bg_share < 0.45 || mean_sat > 0.36 {
+        score *= 0.40;
+    }
+    if has_faces {
+        score *= 0.15;
+    }
+    finite_clamp(score, 0.0, 100.0)
+}
+
+/// Crop-level sharpness (0..100) for a normalized box `[x0, y0, x1, y1]` on an `EDGE` luminance plane.
+fn crop_sharpness_luma(l: &[f32], w: usize, h: usize, rect: [f32; 4], min_px: usize) -> Option<(f32, usize)> {
+    if w == 0 || h == 0 || !rect.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let rx0 = rect[0].min(rect[2]).clamp(0.0, 1.0);
+    let rx1 = rect[0].max(rect[2]).clamp(0.0, 1.0);
+    let ry0 = rect[1].min(rect[3]).clamp(0.0, 1.0);
+    let ry1 = rect[1].max(rect[3]).clamp(0.0, 1.0);
+    let x0 = ((rx0 * w as f32).round() as usize).min(w);
+    let x1 = ((rx1 * w as f32).round() as usize).min(w);
+    let y0 = ((ry0 * h as f32).round() as usize).min(h);
+    let y1 = ((ry1 * h as f32).round() as usize).min(h);
+    let cw = x1.saturating_sub(x0);
+    let ch = y1.saturating_sub(y0);
+    if cw < min_px || ch < min_px {
+        return None;
+    }
+    let mut crop = Vec::with_capacity(cw.saturating_mul(ch));
+    for y in y0..y1 {
+        for x in x0..x1 {
+            crop.push(l.get(y.saturating_mul(w).saturating_add(x)).copied().unwrap_or(0.0));
+        }
+    }
+    Some((finite_clamp(sharpness_luma(&crop, cw, ch), 0.0, 100.0), cw.saturating_mul(ch)))
+}
+
+/// Eye-patch sharpness (0..100) around two normalized eye landmark coordinates `(x, y)` on `img`,
+/// returning `None` if fewer than two finite coordinates exist or the image is too small.
+pub fn eye_focus_landmarks(img: &Rgb32f, landmarks: &[(f32, f32)], face_width: f32) -> Option<f32> {
+    let eyes = match landmarks.get(0..2) {
+        Some(e) if e.iter().all(|(x, y)| x.is_finite() && y.is_finite()) => e,
+        _ => return None,
+    };
+    let (l, w, h) = luma(img);
+    if w < 16 || h < 16 {
+        return None;
+    }
+    let half = if face_width.is_finite() && face_width > 0.02 { (face_width * 0.22).clamp(0.015, 0.16) } else { 0.04 };
+    let mut best: Option<f32> = None;
+    for &(nx, ny) in eyes {
+        let rect = [nx - half, ny - half * 0.8, nx + half, ny + half * 0.8];
+        if let Some((s, _)) = crop_sharpness_luma(&l, w, h, rect, 6) {
+            best = Some(best.map_or(s, |cur| cur.max(s)));
+        }
+    }
+    best
+}
+
+/// Measure all classical Assisted Culling metrics in one luminance pass.
+/// `face_boxes` are normalized `[x0, y0, x1, y1]` rectangles (0..1); at most 64 are measured.
+pub fn measure_frame(img: &Rgb32f, face_boxes: &[[f32; 4]]) -> FrameCullMetrics {
+    let (l, w, h) = luma(img);
+    let frame_focus = finite_clamp(sharpness_luma(&l, w, h), 0.0, 100.0);
+    let clip = finite_clamp(clipped(img), 0.0, 1.0);
+    let exposure = exposure_issues_luma(&l);
+    let sig = signature_luma(&l, w, h);
+    let sat = mean_saturation(img);
+    let aest = finite_clamp(aesthetic(img), 1.0, 10.0);
+
+    let cap = face_boxes.len().min(MAX_CULL_FACES);
+    let mut face_sharpness = Vec::with_capacity(face_boxes.len());
+    let mut eye_band_sharpness = Vec::with_capacity(face_boxes.len());
+    let mut area_sum = 0.0f32;
+    let mut focus_sum = 0.0f32;
+    let mut has_sharp_face = false;
+
+    for (idx, &rect) in face_boxes.iter().enumerate() {
+        if idx >= cap {
+            face_sharpness.push(None);
+            eye_band_sharpness.push(None);
+            continue;
+        }
+        let fs = crop_sharpness_luma(&l, w, h, rect, MIN_FACE_PX);
+        if let Some((s, area)) = fs {
+            let wt = area as f32;
+            focus_sum += s * wt;
+            area_sum += wt;
+            if s >= 25.0 {
+                has_sharp_face = true;
+            }
+            face_sharpness.push(Some(s));
+        } else {
+            face_sharpness.push(None);
+        }
+        let band = if rect.iter().all(|v| v.is_finite()) {
+            let x0 = rect[0].min(rect[2]);
+            let x1 = rect[0].max(rect[2]);
+            let y0 = rect[1].min(rect[3]);
+            let y1 = rect[1].max(rect[3]);
+            let fw = x1 - x0;
+            let fh = y1 - y0;
+            crop_sharpness_luma(&l, w, h, [x0 + fw * 0.14, y0 + fh * 0.20, x0 + fw * 0.86, y0 + fh * 0.48], 6).map(|(s, _)| s)
+        } else {
+            None
+        };
+        eye_band_sharpness.push(band);
+    }
+
+    let (subject_focus, face_aware) = if area_sum > 0.0 { (finite_clamp(focus_sum / area_sum, 0.0, 100.0), true) } else { (frame_focus, false) };
+    let has_faces = !face_boxes.is_empty();
+    let misfire = misfire_luma(&l, w, h, frame_focus.max(subject_focus), has_sharp_face);
+    let document = document_luma(&l, sat, w, h, has_faces);
+
+    FrameCullMetrics {
+        frame_focus,
+        subject_focus,
+        face_aware,
+        clipped: clip,
+        exposure,
+        misfire,
+        document,
+        aesthetic: aest,
+        signature: sig,
+        face_sharpness,
+        eye_band_sharpness,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,5 +1072,119 @@ mod tests {
         );
         assert!(dull < middling && middling < vivid, "{dull} {middling} {vivid}");
         assert!((vivid - vivider).abs() < 1e-4, "a vivid picture is at the top of the colour scale already: {vivid} against {vivider}");
+    }
+
+    fn solid(w: usize, h: usize, rgb: [f32; 3]) -> Rgb32f {
+        Rgb32f { width: w, height: h, data: vec![rgb; w * h] }
+    }
+
+    fn synthetic_receipt(w: usize, h: usize) -> Rgb32f {
+        let mut img = solid(w, h, [0.92, 0.92, 0.92]);
+        for line in 0..14 {
+            let y0 = 20 + line * 16;
+            for y in y0..(y0 + 6).min(h - 10) {
+                for x in 24..(w - 24) {
+                    // Alternating crisp dark ink glyphs separated by spaces and margins
+                    let glyph = ((x + line * 7) % 10) < 4 && ((x + line * 3) % 37) < 28;
+                    if glyph {
+                        img.data[y * w + x] = [0.02, 0.02, 0.02];
+                    }
+                }
+            }
+        }
+        img
+    }
+
+    #[test]
+    fn misfire_detects_lens_cap_and_blank_frames_but_not_scenes() {
+        let black = solid(128, 96, [0.0, 0.0, 0.0]);
+        let white = solid(128, 96, [1.0, 1.0, 1.0]);
+        let scene = lcc_scenes::demo_library()[0].render(320, 240);
+        assert!(misfire_score(&black, false) >= 85.0, "lens cap: {}", misfire_score(&black, false));
+        assert!(misfire_score(&white, false) >= 80.0, "blank white: {}", misfire_score(&white, false));
+        assert!(misfire_score(&scene, false) < 40.0, "natural scene: {}", misfire_score(&scene, false));
+        assert!(misfire_score(&black, true) < 30.0, "sharp-face guard dampens low-key portrait");
+    }
+
+    #[test]
+    fn exposure_issues_separates_under_over_and_balanced() {
+        let dark = solid(128, 96, [0.001, 0.001, 0.001]);
+        let bright = solid(128, 96, [0.99, 0.99, 0.99]);
+        let mid = solid(128, 96, [0.22, 0.22, 0.22]);
+        let d = exposure_issues(&dark);
+        let b = exposure_issues(&bright);
+        let m = exposure_issues(&mid);
+        assert!(d.underexposed >= 75.0 && d.overexposed < 5.0, "{d:?}");
+        assert!(b.overexposed >= 75.0 && b.underexposed < 5.0, "{b:?}");
+        assert!(m.underexposed < 10.0 && m.overexposed < 10.0, "{m:?}");
+    }
+
+    #[test]
+    fn document_detector_flags_receipt_and_respects_face_guard() {
+        let receipt = synthetic_receipt(256, 256);
+        let doc_no_face = document_score(&receipt, false);
+        let doc_with_face = document_score(&receipt, true);
+        let scene = lcc_scenes::demo_library()[0].render(320, 240);
+        let doc_scene = document_score(&scene, false);
+        let blank = solid(128, 128, [0.95, 0.95, 0.95]);
+        assert!(doc_no_face >= 60.0, "receipt score {doc_no_face}");
+        assert!(doc_with_face < 20.0, "face guard failed: {doc_with_face}");
+        assert!(doc_scene < doc_no_face - 20.0, "scene {doc_scene} vs receipt {doc_no_face}");
+        assert_eq!(document_score(&blank, false), 0.0, "blank frame is not a document");
+    }
+
+    #[test]
+    fn face_aware_subject_focus_ignores_background_bokeh() {
+        let (w, h) = (256, 256);
+        // Smooth bokeh background with a sharp checkered face box in the centre
+        let mut sharp_face_img = solid(w, h, [0.25, 0.28, 0.30]);
+        for y in 96..160 {
+            for x in 96..160 {
+                let v = if (x + y) % 2 == 0 { 0.85 } else { 0.05 };
+                sharp_face_img.data[y * w + x] = [v, v, v];
+            }
+        }
+        // Sharp background with a flat blurred face box in the centre
+        let mut soft_face_img = solid(w, h, [0.0, 0.0, 0.0]);
+        for y in 0..h {
+            for x in 0..w {
+                let in_face = (96..160).contains(&x) && (96..160).contains(&y);
+                let v = if in_face {
+                    0.35
+                } else if (x + y) % 2 == 0 {
+                    0.85
+                } else {
+                    0.05
+                };
+                soft_face_img.data[y * w + x] = [v, v, v];
+            }
+        }
+        let face = [[96.0 / 256.0, 96.0 / 256.0, 160.0 / 256.0, 160.0 / 256.0]];
+        let sharp_m = measure_frame(&sharp_face_img, &face);
+        let soft_m = measure_frame(&soft_face_img, &face);
+        assert!(sharp_m.face_aware && soft_m.face_aware);
+        assert!(sharp_m.subject_focus > 80.0, "sharp face on bokeh: {}", sharp_m.subject_focus);
+        assert!(soft_m.subject_focus < 5.0, "blurred face on sharp bg: {}", soft_m.subject_focus);
+    }
+
+    #[test]
+    fn signature_quantize_round_trip_preserves_similarity() {
+        let a = signature(&lcc_scenes::demo_library()[0].render(240, 160));
+        let b = signature(&lcc_scenes::demo_library()[5].render(240, 160));
+        let qa = dequantize_signature(&quantize_signature(&a)).expect("64 bytes");
+        let qb = dequantize_signature(&quantize_signature(&b)).expect("64 bytes");
+        assert!(similarity(&a, &qa) > 0.999);
+        assert!((similarity(&a, &b) - similarity(&qa, &qb)).abs() < 0.01);
+        assert!(dequantize_signature(&[0u8; 12]).is_none());
+    }
+
+    #[test]
+    fn hostile_nan_and_short_buffers_stay_finite() {
+        let bad = Rgb32f { width: 64, height: 64, data: vec![[f32::NAN, f32::INFINITY, f32::NEG_INFINITY]; 10] };
+        let m = measure_frame(&bad, &[[f32::NAN, 0.0, 1.0, 1.0], [0.1, 0.1, 0.9, 0.9]]);
+        assert!(m.frame_focus.is_finite() && m.subject_focus.is_finite());
+        assert!(m.misfire.is_finite() && m.document.is_finite());
+        assert!(m.exposure.underexposed.is_finite() && m.exposure.overexposed.is_finite());
+        assert!(m.signature.iter().all(|v| v.is_finite()));
     }
 }

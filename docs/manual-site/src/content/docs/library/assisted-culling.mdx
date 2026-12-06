@@ -1,0 +1,59 @@
+---
+title: Assisted Culling
+description: Score photos for subject and eye focus, open or closed eyes, misfires, exposure issues, and documents, stack similar bursts, inspect per-face breakdowns, and batch-apply flags, stars, labels, or collections.
+sidebar:
+  order: 18
+---
+
+- **Library ▸ Assisted Culling…** evaluates photos locally and non-destructively for **Subject Focus** (face-aware, ignoring intentional background bokeh), **Eye Focus**, **Eyes Open / Closed / Can't Tell**, **Misfires**, **Under- / Overexposure**, **Documents / Receipts**, and **Burst / Visual Similarity**.
+- Results are **cached per photo in the catalog** (format v26, keyed by file identity/content), so re-running skips unchanged photos unless you enable **Re-scan photos**, and threshold tweaks re-evaluate immediately without decoding pixels again.
+- Every catalog change (analysis results, manual badge overrides, burst stacking, and batch metadata/collection actions) is recorded as **one undo step**.
+
+## Select & focus criteria
+
+| Metric | Range | What it measures |
+| --- | --- | --- |
+| **Subject Focus** | 0–100 | Sharpness inside detected face regions (weighted toward larger / main-subject faces) when faces are present, falling back to whole-frame sharpness so shallow depth-of-field portraits are not penalized for bokeh. |
+| **Frame Focus** | 0–100 | Whole-frame sharpness reference, shown alongside Subject Focus when face-aware scoring is active. |
+| **Eye Focus** | 0–100 | Sharpness measured on eyes (uses cached MediaPipe Face Landmarker results when available, otherwise YuNet eye landmarks around detected faces). |
+| **Eyes** | `Open` / `Closed` / `Can't Tell` / `No Faces` | Per-photo and per-face openness classification. `Can't Tell` surfaces uncertain cases (e.g. half-closed lids, sunglasses, or faces without cached landmark lid metrics) as **Review** rather than silently rejecting them. |
+
+## Reject criteria
+
+- **Misfires**: detects accidental pocket, lens-cap, floor, or severely flat/dark captures using low texture energy, tonal entropy, and luminance variance.
+- **Exposure Issues**: measures clipped shadows (`Underexposed`) and blown highlights (`Overexposed`) with an adjustable sensitivity slider.
+- **Documents & Receipts**: flags bright/uniform page-like captures, screenshots, and receipts using high-contrast line/edge density and low saturation, guarded when faces are present so bright studio portraits are not misclassified.
+
+## Burst & visual similarity stacking
+
+- Adjust **Burst: shots at most this far apart** (`burstGap`, `0–86400 s`, default `10 s`) and **Burst: how alike** (`similarity`, `0–1`, default `0.93`).
+- Enable **Group similar shots regardless of capture time** (`ignoreTimestamp`) to cluster near-identical frames taken across different times.
+- Enable **Group bursts into catalog stacks** (`stackBursts`) or run **Stack Bursts Now** / right-click **Assisted Culling ▸ Stack Similar Bursts** (`cull.stackBursts`) to build real catalog stacks with the highest-ranked candidate (`Select > Review > Reject`, then overall score) on top.
+- From a stacked photo's **Assisted Culling** card in the Info panel, click **Compare** or **Survey** to jump straight into side-by-side review of the burst.
+
+## Badges, inspection, overrides & filtering
+
+- **Grid & Loupe badges**: scanned photos show a compact **Select** (check), **Review** (eye), or **Reject** (cross) indicator with hover tooltips; clicking opens the **Info** panel.
+- **Info panel breakdown**: shows the overall score, metric bars, active reason tags, burst status, and a per-face table (sharpness, eye state, sunglasses, main-subject indicator) with a shortcut to **View ▸ Eye Focus Strip**.
+- **Manual overrides**: use the Info card buttons or photo context menu (**Assisted Culling ▸ Mark as Select / Mark as Reject / Clear Badge / Restore Automatic Badge**) to override any suggestion (`cull.setBadge`). Manual overrides survive threshold re-evaluation unless `resetOverrides: true` is passed.
+- **Filter Bar & Smart Collections**: once any photo is scanned, the Filter Bar reveals **Cull badge** (`select`, `review`, `reject`, `cleared`, `unscanned`) and **Cull issue** (`softSubject`, `softEyes`, `closedEyes`, `eyesUncertain`, `misfire`, `exposure`, `underexposed`, `overexposed`, `document`, `burstDuplicate`) pickers. Smart collections expose 8 rule fields under **Assisted Culling**: `Cull Badge`, `Subject Focus`, `Eye Focus`, `Eyes State`, `Misfire Score`, `Underexposed Score`, `Overexposed Score`, and `Document Score`.
+
+## Batch apply actions
+
+Use the **Batch Apply Labels & Collections** section inside the dialog (or `cull.apply`) to apply badges in bulk to:
+
+- **Pick Flags** (`Pick` / `Reject`, or per-badge flags via `selectFlag` / `reviewFlag` / `rejectFlag`)
+- **Star Ratings** (`5 / 3 / 1` stars by default, continuous `useSuggestedStars`, or custom per-badge values)
+- **Color Labels** (`selectLabel`, `reviewLabel`, `rejectLabel`)
+- **Collections** (`selectCollection`, `reviewCollection`, `rejectCollection`, `documentCollection`), optionally moving routed photos out of the active/source collection (`moveFromCollection`).
+
+Existing user flags, ratings, and color labels are never overwritten unless `overwrite: true` is requested.
+
+## Engine commands & CLI
+
+- Engine commands: `photo.analyze`, `cull.reevaluate`, `cull.setBadge`, `cull.stackBursts`, `cull.apply`, and `cull.report` (plus `photo.rejectEyes`, `eyes.analyze`, and `library.findSimilar`).
+- CLI: `chromaforge-cli cull [OPTIONS] [FOLDER]` supports scanning (`--scope`, `--collection`, `--rescan`, `--subject-focus`, `--eye-focus`, `--misfire-sensitivity`, `--exposure-sensitivity`, `--document-sensitivity`, `--select-min`), instant cached re-evaluation (`--reevaluate`), burst stacking (`--stack-bursts`, `--stack-only`, `--ignore-timestamp`), batch apply (`--apply-only`, `--apply-flags`, `--apply-ratings`, `--select-label`, `--reject-collection`, `--document-collection`, `--move-from-collection`), reporting (`--report`), and manual overrides (`--set-badge select|reject|clear|auto`).
+
+## Limitations
+
+Scoring relies on classical image analysis combined with local YuNet / MediaPipe Face Landmarker eye analysis. Learned aesthetic judgement and facial expression detection are not built yet (see also [Image Quality Scanner](../quality-scanner/)).

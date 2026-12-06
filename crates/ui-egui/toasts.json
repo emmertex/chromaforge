@@ -1006,6 +1006,18 @@
    "note": "a spot that cannot be read"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::{}: {cnt}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::{}: {cnt}#2",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::{}: {cnt}#3",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Saved watermark preset “{}”",
    "class": "result"
   },
