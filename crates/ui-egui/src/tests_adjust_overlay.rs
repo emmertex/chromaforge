@@ -79,3 +79,62 @@ fn the_tool_graphics_hide_while_a_slider_adjusts() {
     assert!(hidden < shown, "fewer shapes while adjusting: {hidden} vs {shown}");
     assert!(shapes(&h) > hidden, "back once the slider rests");
 }
+
+/// Visualize Spots is a view of the Remove tool in Develop, not a mode that stays: leaving the tool or the module
+/// turns it off (the loupe in Library shows the photo), reopening Remove starts with it off, and A turns it off
+/// wherever it is on.
+#[test]
+fn visualize_spots_goes_with_the_remove_tool_and_develop() {
+    use crate::state::RightPanel;
+    let mut h = detail("panel.remove");
+    h.step();
+    h.step();
+    exec(&mut h, "view.visualizeSpots", json!({}));
+    h.step();
+    assert!(h.app.ui.visualize_spots && matches!(overlay(&h), Overlay::Spots(_)), "on in the Remove tool");
+    // to Library: the loupe shows the photo
+    exec(&mut h, "module.library", json!({}));
+    h.step();
+    h.step();
+    assert_eq!(overlay(&h), Overlay::None, "Library's loupe draws the normal photo");
+    assert!(!h.app.ui.visualize_spots, "the view went with the module");
+    // back in Develop with Remove reopened: off
+    exec(&mut h, "panel.remove", json!({}));
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.right, RightPanel::Remove);
+    assert!(!h.app.ui.visualize_spots && overlay(&h) == Overlay::None, "Remove opens with the view off");
+    // another Develop panel puts it away too
+    exec(&mut h, "view.visualizeSpots", json!({}));
+    h.step();
+    assert!(h.app.ui.visualize_spots);
+    exec(&mut h, "panel.edit", json!({}));
+    h.step();
+    h.step();
+    assert!(!h.app.ui.visualize_spots, "the view went with the tool");
+    // A with the view on anywhere turns it off and does not open the tool
+    h.app.ui.visualize_spots = true;
+    exec(&mut h, "view.visualizeSpots", json!({}));
+    assert!(!h.app.ui.visualize_spots);
+    assert_ne!(h.app.ui.right, RightPanel::Remove);
+}
+
+/// A drag whose end the window never saw (a lone Alt opened the window menu and took the pointer release, or the
+/// window lost the focus) leaves the control "dragged" and its interaction open; with Alt down the black and white
+/// threshold view then stays on the photo. The drag ends by itself once no pointer button is down.
+#[test]
+fn a_drag_the_window_never_saw_end_does_not_keep_the_threshold_view_on() {
+    let mut h = detail("panel.edit");
+    h.step();
+    h.app.session.begin_interaction("Exposure").expect("an interaction");
+    h.app.ui.dragging_control = Some("light.exposure".into());
+    let d = h.app.session.active().and_then(|id| h.app.session.develop_of(id)).unwrap_or_default();
+    assert_eq!(view_overlay(&h.app, &d, true), Overlay::Clipping(Some(false)), "Alt over a held exposure drag shows the threshold view");
+    // no pointer button is down and nothing ever reports the drag's end
+    for _ in 0..6 {
+        h.step();
+    }
+    assert!(h.app.ui.dragging_control.is_none(), "the drag is over");
+    assert!(h.app.session.interaction.is_none(), "its interaction is closed");
+    assert_eq!(view_overlay(&h.app, &d, true), Overlay::None, "and Alt no longer shows the threshold view");
+}

@@ -8,6 +8,10 @@ use crate::{LccApp, module, panels, state};
 /// centre.
 pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) -> &'static dyn module::Module {
     module::sync(app);
+    // Visualize Spots is a view of the Remove tool in Develop: it goes with the tool or the module
+    if app.ui.visualize_spots && !(app.ui.right == state::RightPanel::Remove && app.ui.module == module::ModuleId::Develop) {
+        app.ui.visualize_spots = false;
+    }
     module::auto_show(app, ctx);
     let m = module::get(app.ui.module);
     if app.ui.screen_mode != module::ScreenMode::FullScreen && app.ui.screen_mode != module::ScreenMode::FullScreenHidePanels {

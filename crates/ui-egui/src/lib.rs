@@ -2416,6 +2416,25 @@ impl LccApp {
         }
     }
 
+    /// End a slider or histogram drag whose end the window never saw (the pointer released over the window menu a
+    /// lone Alt opens, or another window took the focus): its interaction would stay open with the control still
+    /// "dragged", and with Alt down (or seen stuck) the black and white threshold view would stay on the photo, in
+    /// any module. A drag has its pointer button down; one without it for a few frames, or a window that lost the
+    /// focus, is over.
+    fn end_lost_drag(&mut self, ctx: &egui::Context) {
+        let open = self.ui.dragging_control.is_some() && self.session.interaction.is_some();
+        let (down, focused) = ctx.input(|i| (i.pointer.any_down(), i.focused));
+        self.ui.drag_idle_frames = if open && !down { self.ui.drag_idle_frames.saturating_add(1) } else { 0 };
+        if open && (self.ui.drag_idle_frames >= 3 || !focused) {
+            self.ui.drag_idle_frames = 0;
+            self.ui.dragging_control = None;
+            if matches!(self.gesture, Some(panels::detail::Gesture::HistogramDrag { .. })) {
+                self.gesture = None;
+            }
+            let _ = self.run("develop.endInteraction", serde_json::json!({}));
+        }
+    }
+
     /// Close the open MIDI interaction, if any.
     pub(crate) fn end_midi_interaction(&mut self) {
         if self.midi_active.take().is_some() {
@@ -2939,6 +2958,7 @@ impl LccApp {
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
+        self.end_lost_drag(ctx);
         enhance_pump::pump(self, ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);

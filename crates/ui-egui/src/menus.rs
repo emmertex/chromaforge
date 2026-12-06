@@ -1959,9 +1959,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(json!({"mode": mode.name()}))
         }
         "view.visualizeSpots" => {
-            // like Lightroom's A: opens the Remove tool with the view on, or toggles it there
+            // opens the Remove tool with the view on, or toggles it there; with the view on anywhere else it
+            // turns it off (it is a view of the Remove tool, never one the user is stuck in)
             if app.ui.right == RightPanel::Remove {
                 app.ui.visualize_spots = !app.ui.visualize_spots;
+            } else if app.ui.visualize_spots {
+                app.ui.visualize_spots = false;
             } else {
                 app.ui.right = RightPanel::Remove;
                 app.ui.visualize_spots = true;
