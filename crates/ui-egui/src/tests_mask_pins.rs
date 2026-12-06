@@ -243,3 +243,26 @@ fn a_waiting_detail_pass_is_dropped_on_another_photo() {
     exec(&mut h, "library.next", json!({}));
     assert!(h.app.ui.detail_due.is_none());
 }
+
+/// The selected mask's outline, handles and guides follow Tool Overlay and Show Pins as its pin does: hidden is not
+/// drawn and cannot be grabbed.
+#[test]
+fn the_selected_masks_handles_follow_tool_overlay_and_show_pins() {
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    let handles = |h: &Headless| h.app.widgets.iter().filter(|(w, _)| w.starts_with("maskHandle:1:")).count();
+    for (mode, want) in [("always", 2), ("selected", 2), ("never", 0)] {
+        exec(&mut h, "view.toolOverlay", json!({"mode": mode}));
+        h.settle(SETTLE);
+        assert_eq!(handles(&h), want, "Tool Overlay {mode}");
+    }
+    exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
+    exec(&mut h, "view.maskPins", json!({"show": false}));
+    h.settle(SETTLE);
+    assert_eq!(handles(&h), 0, "Show Pins off hides the handles with the pins");
+    // and a drag that starts where a hidden handle would be moves nothing but the mask's body (here: the whole gradient is
+    // grabbed by its body only inside the guides, so the shape's two ends stay as they are for a press off the body)
+    exec(&mut h, "view.maskPins", json!({"show": true}));
+    h.settle(SETTLE);
+    assert_eq!(handles(&h), 2, "back with Show Pins");
+}

@@ -4694,7 +4694,10 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // Ctrl+Shift+O (`mask_overlay_all`) shows every live mask's region; outline each one
         // too, not just the selected mask. Handles and the rotation grip stay on the selected
         // mask so nothing else becomes draggable.
-        let show_outline = sel || outlined_in_all_masks_view(app, m);
+        // The selected mask's outline, handles and guides are tools: they follow Show Pins and Tool Overlay as its pins do
+        // (hidden is not drawn, and not grabbable).
+        let tools = sel && app.ui.mask_pins && mode.shows(true, live);
+        let show_outline = tools || outlined_in_all_masks_view(app, m);
         let stroke_a: u8 = if sel { 230 } else { 170 };
         for (ci, c) in m.components.iter().enumerate() {
             match &c.shape {
@@ -4710,7 +4713,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         .collect();
                     p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
 
-                    if sel {
+                    if tools {
                         // inside the edge, the feather ring (where the effect is full), with a
                         // handle that sets the feather
                         let inner = radial_inner(*feather);
@@ -4756,7 +4759,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
                         }
                     }
-                    if sel {
+                    if tools {
                         for (i, q) in [a, b].iter().enumerate() {
                             p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));

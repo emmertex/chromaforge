@@ -299,6 +299,8 @@ fn radial_body_drag_moves_rotated_components_and_undoes_once() {
 fn radial_body_drag_keeps_resize_and_rotation_handles() {
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.18, "ry": 0.1}));
+    exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
+    h.step();
     for handle in [1, 5] {
         let widget = format!("maskHandle:1:0:{handle}");
         let rect = h.app.widgets.iter().find(|(id, _)| *id == widget).unwrap().1;
@@ -538,8 +540,8 @@ fn all_masks_overlay_outlines_every_visible_mask_but_only_the_selected_one_is_dr
     exec(&mut h, "view.maskOverlayAll", json!({}));
     assert!(h.app.ui.mask_overlay_all);
     assert_eq!(h.app.session.active_mask, Some(2));
-    // Pins add their own <maskPin:…> elements; keep them out of the handle count.
-    exec(&mut h, "view.maskPins", json!({"show": false}));
+    // (handles show with the pins: always, so they are there to count; the pins' own <maskPin:…> elements are not handles)
+    exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
     h.settle(SETTLE);
 
     let handles_of = |h: &Headless, id: usize| h.app.widgets.iter().filter(|(w, _)| w.starts_with(&format!("maskHandle:{id}:"))).count();
