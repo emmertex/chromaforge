@@ -106,3 +106,20 @@ fn a_tool_put_away_without_drawing_gives_the_earlier_mask_back() {
     let made = nth(&h, 1);
     assert_eq!(h.app.session.active_mask, Some(made), "the new mask stays selected");
 }
+
+/// Audit AI-8: the person picked in the People picker is back to Everyone on another photo.
+#[test]
+fn the_person_picked_for_a_mask_does_not_follow_to_another_photo() {
+    let mut h = masking();
+    h.app.ui.people_pick = Some((2, Vec::new()));
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.people_pick.as_ref().map(|p| p.0), Some(2), "kept on the photo it was picked on");
+    let order = h.app.session.visible_cloned();
+    let here = h.app.session.active().unwrap();
+    let other = order.into_iter().find(|p| *p != here).unwrap();
+    exec(&mut h, "library.select", json!({"ids": [other.0], "active": other.0}));
+    h.step();
+    h.step();
+    assert_eq!(h.app.ui.people_pick.as_ref().map(|p| p.0), Some(0), "Everyone on the next photo");
+}

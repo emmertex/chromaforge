@@ -1817,6 +1817,9 @@ pub struct UiState {
     /// The People picker under Create New Mask, while open: (person, 0 = everyone; parts).
     #[serde(skip)]
     pub people_pick: Option<(u32, Vec<String>)>,
+    /// The photo whose faces `people_pick` counts them on: the person picked is back to Everyone on another photo.
+    #[serde(skip)]
+    pub people_pick_photo: Option<lcc_catalog::PhotoId>,
     /// The photo whose faces the People picker asked the AI worker for (asked once), and when.
     #[serde(skip)]
     pub people_asked: Option<(lcc_catalog::PhotoId, web_time::Instant)>,
@@ -3102,6 +3105,7 @@ impl Default for UiState {
             show_people_who: false,
             role_draft: None,
             people_pick: None,
+            people_pick_photo: None,
             people_asked: None,
             concept_pick: false,
             quit: false,
