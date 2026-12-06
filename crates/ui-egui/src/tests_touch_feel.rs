@@ -497,3 +497,35 @@ fn a_cancelled_scroll_of_the_grid_stops_and_opens_nothing() {
     assert_eq!(h.app.ui.module, ModuleId::Library);
     assert!(h.app.grid_scroll.unwrap_or(0.0) > stopped + 20.0, "the next swipe scrolled on");
 }
+
+/// A phone has no zoom memory: a photo zoomed into, Back to the grid, another photo opened: it opens at Fit.
+#[test]
+fn a_photo_opens_at_fit_after_one_was_zoomed_into() {
+    let mut h = viewer();
+    h.app.ui.zoom = Zoom::Percent(250.0);
+    h.app.ui.pan = (0.2, 0.8);
+    h.step();
+    android_back(&mut h);
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.module, ModuleId::Library, "Back left the viewer");
+    let b = h.app.session.visible_cloned()[1].0;
+    exec(&mut h, "library.select", json!({"ids": [b]}));
+    exec(&mut h, "module.develop", json!({}));
+    exec(&mut h, "view.detail", json!({}));
+    h.settle(SETTLE);
+    assert_eq!(h.app.ui.zoom, Zoom::Fit);
+    assert_eq!(h.app.ui.pan, (0.5, 0.5));
+}
+
+/// A computer keeps Lock Zoom Position: the zoom and pan go with the photo opened (`track_with` off the phone).
+#[test]
+fn a_computer_keeps_the_zoom_for_the_next_photo() {
+    let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    app.ui.view = crate::state::ViewMode::PhotoGrid;
+    crate::view_state::track_with(&mut app, false);
+    app.ui.zoom = Zoom::Percent(250.0);
+    app.ui.pan = (0.2, 0.8);
+    app.ui.view = crate::state::ViewMode::Detail;
+    crate::view_state::track_with(&mut app, false);
+    assert_eq!((app.ui.zoom, app.ui.pan), (Zoom::Percent(250.0), (0.2, 0.8)));
+}
