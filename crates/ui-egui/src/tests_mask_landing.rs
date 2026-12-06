@@ -1,4 +1,5 @@
-//! Ported from OneSlips 0d9d4fb7d (test notes 2026-10-25 notes 8 and 9): entering Masks lands on a mask, and a tool
+//! Ported from OneSlips 0d9d4fb7d (test notes 2026-10-25 notes 8 and 9; note 8 is superseded: entering Masks selects
+//! nothing until the user picks a mask on the photo), and a tool
 //! armed for a new mask that is put away without drawing gives the earlier mask back.
 
 use std::time::Duration;
@@ -42,55 +43,40 @@ fn reenter(h: &mut Headless) {
     assert_eq!(h.app.ui.right, RightPanel::Masking);
 }
 
-/// Note 8: entering Masks lands on a mask when the photo has any: the only one; the one selected last time on this
-/// photo (the third of five stays the third); else the first. It opened with none selected.
+/// Entering Masks, or another photo while in Masks, selects nothing: no handles, no pins of a mask the user did not pick.
+/// A mask picked on this photo in this visit comes back when the photo does; leaving Masks ends the visit.
 #[test]
-fn entering_masks_lands_on_a_mask() {
+fn entering_masks_selects_nothing_until_a_mask_is_picked() {
     let mut h = masking();
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.3, 0.4], "rx": 0.1, "ry": 0.1}));
-    // one mask: away to another photo, back, deselected, into Masks
-    exec(&mut h, "panel.edit", json!({}));
-    exec(&mut h, "library.next", json!({}));
-    exec(&mut h, "library.previous", json!({}));
-    exec(&mut h, "mask.select", json!({"id": null}));
-    h.step();
-    assert_eq!(h.app.session.active_mask, None);
-    exec(&mut h, "panel.masking", json!({}));
-    h.step();
-    assert_eq!(h.app.session.active_mask, Some(nth(&h, 0)), "the only mask");
-    // five masks, the third selected: leaving and coming back keeps it, also after a photo away
-    for x in [0.4, 0.5, 0.6, 0.7] {
+    for x in [0.4, 0.5, 0.6] {
         exec(&mut h, "mask.add", json!({"kind": "radial", "center": [x, 0.6], "rx": 0.05, "ry": 0.05}));
     }
+    // a visit ends when Masks is left: coming back selects nothing, one mask or four
+    reenter(&mut h);
+    assert_eq!(h.app.session.active_mask, None, "entering Masks selects nothing");
     let third = nth(&h, 2);
     exec(&mut h, "mask.select", json!({"id": third}));
     h.step();
-    reenter(&mut h);
-    assert_eq!(h.app.session.active_mask, Some(third), "leaving and coming back keeps the third");
-    exec(&mut h, "panel.edit", json!({}));
+    // another photo and back, in the same visit: the pick on this photo is selected again, the other photo has none
     exec(&mut h, "library.next", json!({}));
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.active_mask, None, "another photo selects nothing");
     exec(&mut h, "library.previous", json!({}));
-    exec(&mut h, "mask.select", json!({"id": null}));
-    exec(&mut h, "panel.masking", json!({}));
     h.step();
-    assert_eq!(h.app.session.active_mask, Some(third), "the one selected last time on this photo");
-    // a photo whose masks were never selected in Masks: the first
+    h.step();
+    assert_eq!(h.app.session.active_mask, Some(third), "the mask picked on this photo in this visit");
+    // leaving Masks ends the visit
+    reenter(&mut h);
+    assert_eq!(h.app.session.active_mask, None, "the next visit starts with none selected");
+    // a mask carried over from the photo before (Auto Sync, a linked copy) is not selected on arrival either
     exec(&mut h, "panel.edit", json!({}));
     exec(&mut h, "library.next", json!({}));
-    h.step();
-    for x in [0.3, 0.6] {
-        exec(&mut h, "mask.add", json!({"kind": "linear", "start": [x, 0.2], "end": [x, 0.6]}));
-    }
-    exec(&mut h, "mask.select", json!({"id": null}));
-    h.step();
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.3, 0.2], "end": [0.3, 0.6]}));
     exec(&mut h, "panel.masking", json!({}));
     h.step();
-    assert_eq!(h.app.session.active_mask, Some(nth(&h, 0)), "the first");
-    // deselecting in Masks stays deselected
-    exec(&mut h, "mask.select", json!({"id": null}));
-    h.step();
-    h.step();
-    assert_eq!(h.app.session.active_mask, None, "a choice of none is kept while Masks stays open");
+    assert_eq!(h.app.session.active_mask, None, "a photo with masks opens with none selected");
 }
 
 /// Note 9: arming a new-mask tool deselects the selected mask; putting it away without drawing (Esc, or the tool

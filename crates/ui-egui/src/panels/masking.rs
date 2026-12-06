@@ -2561,8 +2561,8 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
     }
 }
 
-/// Whether the selected mask only came selected with the photo (Masks landed on it, or the engine carried the linked
-/// copy of the mask selected on the photo before), not one the user picked or made on this photo.
+/// Whether the selected mask only came selected with the photo (the engine carried the linked copy of the mask selected
+/// on the photo before), not one the user picked or made on this photo.
 pub(crate) fn mask_came_with_photo(app: &LccApp) -> bool {
     app.mask_landing
         .auto
@@ -2699,7 +2699,8 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     keep_selection(app);
 }
 
-/// What Masks remembers to land on a mask (OneSlips 0d9d4fb7d, test notes 2026-10-25 notes 8 and 9).
+/// What Masks remembers of the masks picked in this visit (OneSlips 0d9d4fb7d, test notes 2026-10-25 notes 8 and 9;
+/// entering Masks no longer lands on a mask: nothing is selected until the user picks one on the photo).
 #[derive(Default)]
 pub(crate) struct Landing {
     /// The mask selected last on each photo, this session.
@@ -2708,13 +2709,17 @@ pub(crate) struct Landing {
     seen: Option<(Option<u64>, bool)>,
     /// The mask selected when a tool was armed for a new one (photo, mask).
     before_arm: Option<(u64, Option<u32>)>,
+    /// The mask that came selected with the photo (photo, mask): carried by the engine from the photo before, not
+    /// picked or made on this one. The Brush and Object keys arm a new mask there instead of working into it; picking
+    /// or making a mask on purpose ends this.
+    pub(crate) auto: Option<(u64, u32)>,
 }
 
 /// Which mask Masks has selected, worked out every frame:
 ///
-/// - entering Masks, or another photo while in Masks, lands on a mask when the photo has any and none is selected
-///   (another photo's linked copy is selected by the engine): the only one; else the one selected last on this
-///   photo; else the first;
+/// - entering Masks, or another photo while in Masks, selects nothing: a mask the engine carried over from the photo
+///   before is put away (the Brush painting on across photos keeps its mask). A mask the user picked on this photo
+///   earlier in the same visit (until Masks is left) is selected again;
 /// - a tool armed for a new mask deselects the selected one ([`arm_new`]); put away without making a mask (Esc, the
 ///   tile again) the one selected before is selected again.
 pub(crate) fn keep_selection(app: &mut LccApp) {
@@ -2733,21 +2738,47 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         && photo == Some(p)
         && let Some(id) = before.filter(|id| has(*id))
     {
-        // put away without making a mask: the one selected before
+        // put away without making a mask: the one selected before (still the one that came with the photo, if it was)
+        let was_auto = app.mask_landing.auto;
         let _ = app.run("mask.select", json!({"id": id}));
+        if was_auto == Some((p, id)) {
+            app.mask_landing.auto = was_auto;
+        }
     }
     let seen = (photo, in_masks);
     let entered = in_masks && app.mask_landing.seen != Some(seen);
+    let arrived = app.mask_landing.seen.map(|s| s.0) != Some(photo);
     app.mask_landing.seen = Some(seen);
+    if arrived
+        && !armed
+        && let Some((p, id)) = photo.zip(app.session.active_mask.filter(|id| has(*id)))
+    {
+        // (the engine carried the linked copy of the mask selected on the photo before)
+        app.mask_landing.auto = Some((p, id));
+    }
+    // a visit to Masks ends when it is left: what was picked in it is forgotten
+    if !in_masks {
+        app.mask_landing.memory.clear();
+    }
     let Some(p) = photo.filter(|_| in_masks) else { return };
-    if entered && !armed && !app.session.active_mask.is_some_and(has) {
-        let memory = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
-        let landing = match d.masks.as_slice() {
-            [only] => Some(only.id),
-            masks => memory.or_else(|| masks.first().map(|m| m.id)),
-        };
-        if let Some(id) = landing {
-            let _ = app.run("mask.select", json!({"id": id}));
+    if entered && !armed {
+        // Nothing is selected on entering Masks or on another photo, unless the user picked a mask on this photo in this
+        // visit. A mask that came selected (the engine carries the linked copy of the one selected on the photo before;
+        // a mask left selected) is put away, unless the Brush is painting on across photos.
+        let picked = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
+        let brush_carried = app.ui.tool == "brush" && app.ui.mask_new.is_none();
+        match (app.session.active_mask.filter(|id| has(*id)), picked) {
+            (current, Some(id)) => {
+                if current != Some(id) {
+                    let _ = app.run("mask.select", json!({"id": id}));
+                    app.mask_landing.auto = None;
+                }
+            }
+            (Some(_), None) if !brush_carried => {
+                let _ = app.run("mask.select", json!({"id": null}));
+                app.mask_landing.auto = None;
+            }
+            _ => {}
         }
     }
     if let Some(id) = app.session.active_mask.filter(|id| has(*id)) {
