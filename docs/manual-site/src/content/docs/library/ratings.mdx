@@ -22,6 +22,7 @@ import Shot from '../../../components/Shot.astro';
 - **Assisted Culling…** (**Library** menu): focus score, clipping and burst grouping; reject below a threshold and pick the sharpest of each burst.
   - It also suggests 1–5 stars and a Pick / Reject flag per photo from its focus, exposure and quality scores.
   - The dialog applies suggestions only to photos you have not rated or flagged yourself; one undo step.
+  - Eyes-open is scored only where the face model (an opt-in download, **Settings ▸ Faces**) is installed and finds a face; a photo without it has no eyes-open value, and counts as neither open nor shut in its score. When the face model is missing, or fails on some photos, a message at the end of the run says Eyes Open was not scored and why (the face model is in **Settings ▸ AI Models**). A face box saved with the photo is not used to guess at the eyes. A photo whose measures cannot be read as numbers gets no suggested stars and no flag.
   - Suggested stars are stored with the photo; the smart-collection field **Suggested Stars** filters on them (see [Collections](../collections/)). **Reject Closed and Blurry Eyes** is a separate command.
 - **Find Similar Photos** (**Library** menu or photo menu): look-alikes by composition and tones, most similar first.
 - **Delete Rejected** removes every rejected photo from the catalog.

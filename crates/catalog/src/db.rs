@@ -39,8 +39,11 @@ use crate::{Album, AlbumId, Catalog, CatalogError, ColorLabel, Photo, PhotoId, R
 
 pub const DB_FILE: &str = "catalog.redb";
 pub(crate) const FORMAT: &str = crate::journal::V4_FORMAT;
+/// The largest store that "is this really another app's, or damaged?" copies to check (see `CatalogDb::damage_behind`):
+/// a bigger one is refused with what it says about itself, so a failed open never fills the temporary folder.
+const DAMAGE_CHECK_MAX_BYTES: u64 = 16 << 30;
 
-const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+pub(crate) const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const PHOTOS: TableDefinition<u64, &[u8]> = TableDefinition::new("photos");
 const SETTINGS: TableDefinition<u128, &[u8]> = TableDefinition::new("develop_settings");
 const COLLECTIONS: TableDefinition<u64, &[u8]> = TableDefinition::new("collections");
@@ -463,16 +466,17 @@ impl CatalogDb {
         // backup media copy again) even when nothing is written to it. The store is opened writable only when it can't be
         // read as it is (it wasn't closed cleanly and needs redb's own repair, or it is damaged: what is wrong with it is
         // then reported by that open).
-        match redb::ReadOnlyDatabase::open(&self.path) {
-            Ok(db) => {
-                let r = db.begin_read().map_err(dberr)?;
-                Self::format_of(&r)
+        let read = match redb::ReadOnlyDatabase::open(&self.path) {
+            Ok(db) => db.begin_read().map_err(dberr).and_then(|r| Self::format_of(&r)),
+            Err(_) => self.handle().and_then(|db| db.begin_read().map_err(dberr)).and_then(|r| Self::format_of(&r)),
+        };
+        match read {
+            // a store that says it is another app's, or a newer format, may be a damaged one: a flipped bit in the
+            // format or version value reads as exactly that
+            Err(said @ (CatalogError::Foreign(_) | CatalogError::Newer(_))) => {
+                Err(damage_behind(&self.path, said, &std::env::temp_dir(), DAMAGE_CHECK_MAX_BYTES))
             }
-            Err(_) => {
-                let db = self.handle()?;
-                let r = db.begin_read().map_err(dberr)?;
-                Self::format_of(&r)
-            }
+            other => other,
         }
     }
 
@@ -1190,6 +1194,49 @@ impl CatalogDb {
             out.push(serde_json::from_slice(v.value()).map_err(|e| corrupt(format!("remote link: {e}")))?);
         }
         Ok(out)
+    }
+}
+
+/// What a store that claims to be another app's, or a newer format, really is. redb checks page checksums only on a
+/// writable handle, which rewrites the file (even a healthy one), and opening must leave the store as it is: so the check
+/// runs on a private copy in `tmp`, removed again. A copy that fails its checksums makes the store damaged (restore it
+/// from a backup), whatever it says about itself; a copy that passes, or that can't be made or checked (no room, too
+/// large, an I/O error), leaves what the store said.
+pub(crate) fn damage_behind(path: &Path, said: CatalogError, tmp: &Path, max_bytes: u64) -> CatalogError {
+    match copy_fails_checksums(path, tmp, max_bytes) {
+        Some(true) => CatalogError::Corrupt(format!(
+            "{DB_FILE}: its pages fail their checksums, so what it says about itself can't be trusted (restore it from a backup)"
+        )),
+        Some(false) | None => said,
+    }
+}
+
+/// Whether a private copy of the store at `path` fails redb's checksum check; `None` when that couldn't be found out.
+fn copy_fails_checksums(path: &Path, tmp: &Path, max_bytes: u64) -> Option<bool> {
+    /// The copy, removed on drop.
+    struct Copy(PathBuf);
+    impl Drop for Copy {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if std::fs::metadata(path).ok()?.len() > max_bytes {
+        return None;
+    }
+    let copy = Copy(tmp.join(format!("catalog-check-{}-{}.redb", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed))));
+    std::fs::copy(path, &copy.0).ok()?;
+    let checked = guarded("integrity check of a copy", || {
+        let mut db = open_database(&copy.0, false)?;
+        let intact = db.check_integrity().map_err(dberr)?;
+        // (the handle is closed before the copy goes)
+        drop(db);
+        Ok(intact)
+    });
+    match checked {
+        Ok(intact) => Some(!intact),
+        Err(CatalogError::Corrupt(_)) => Some(true),
+        Err(_) => None,
     }
 }
 

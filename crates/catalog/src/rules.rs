@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Catalog, Photo, Source};
+use crate::{Catalog, Photo, QualityScan, Source};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -427,10 +427,16 @@ pub enum Issue {
     AlbumLoop,
     FolderAlbum,
     EmptyGroup,
+    /// The collection this rule tests (or its collection filter) is a smart collection whose own rules need fixing.
+    /// Reported on the collection that tests it ([`Catalog::smart_album_problems`]), not by [`RuleSet::check`]: the
+    /// fix is in the other collection, so it must not keep this one from being saved.
+    UnreadableAlbum,
+    /// The Memories (On This Day) settings of a smart collection can't be read ([`Filter::memories_problem`]).
+    BadMemoriesDay,
 }
 
 impl Issue {
-    pub const ALL: [Issue; 22] = [
+    pub const ALL: [Issue; 24] = [
         Issue::UnknownField,
         Issue::NoSuchOperator,
         Issue::NotYesNo,
@@ -453,6 +459,8 @@ impl Issue {
         Issue::AlbumLoop,
         Issue::FolderAlbum,
         Issue::EmptyGroup,
+        Issue::UnreadableAlbum,
+        Issue::BadMemoriesDay,
     ];
 
     /// The issue in a few words, to follow the field's name; a message for translation catalogs.
@@ -480,6 +488,8 @@ impl Issue {
             Issue::AlbumLoop => "would make this collection include itself through other smart collections",
             Issue::FolderAlbum => "can't test a folder; choose a collection in it",
             Issue::EmptyGroup => "This group is empty: add a rule or remove it.",
+            Issue::UnreadableAlbum => "tests a collection whose rules need fixing",
+            Issue::BadMemoriesDay => "The On This Day settings can't be read, so this collection lists no photos.",
         }
     }
 }
@@ -1821,7 +1831,8 @@ impl Rule {
             "aesthetic" => num_op(op, p.analysis.and_then(|a| a.aesthetic).map(|v| v as f64), value),
             "cullScore" => num_op(op, p.analysis.and_then(|a| a.cull_score).map(|v| v as f64), value),
             "suggestedStars" => num_op(op, p.analysis.and_then(|a| a.suggested).map(f64::from), value),
-            "qualityScore" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.score)), value),
+            // (a scan nothing was scored for has no score to compare: none, as for a photo never scanned)
+            "qualityScore" => num_op(op, p.analysis.and_then(|a| a.quality).filter(QualityScan::has_score).map(|q| f64::from(q.score)), value),
             "qualitySharpness" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.sharpness)), value),
             "qualityNoise" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.noise)), value),
             "qualityExposure" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.exposure)), value),
@@ -2010,6 +2021,32 @@ impl RuleSet {
                         out.push(Problem { path: path.clone(), field: Some(field.clone()), issue, message });
                     }
                 }
+            }
+            path.pop();
+        }
+    }
+
+    /// The Album rules (groups included) that test a smart collection whose own rules need fixing, as
+    /// [`Issue::UnreadableAlbum`] problems at the rule's place. Not part of [`RuleSet::check_for`]: what is wrong is in
+    /// the other collection, and fixing it is not something this collection's own editor can do.
+    pub(crate) fn nested_problems(&self, cat: &Catalog) -> Vec<Problem> {
+        let mut out = Vec::new();
+        self.nested_into(cat, &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn nested_into(&self, cat: &Catalog, path: &mut Vec<usize>, out: &mut Vec<Problem>) {
+        for (i, rule) in self.rules.iter().enumerate() {
+            path.push(i);
+            match rule {
+                Rule::Group { group } => group.nested_into(cat, path, out),
+                Rule::Field { field, value, .. } if field == "album" => {
+                    if album_rule_id(value).is_some_and(|id| cat.smart_album_needs_fixing(id)) {
+                        let message = format!("collection {value} is a smart collection whose rules need fixing");
+                        out.push(Problem { path: path.clone(), field: Some(field.clone()), issue: Issue::UnreadableAlbum, message });
+                    }
+                }
+                Rule::Field { .. } => {}
             }
             path.pop();
         }

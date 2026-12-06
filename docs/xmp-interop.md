@@ -255,7 +255,7 @@ sidecar written for a healed photo contains.
 | `Masks` → `Mask/Ellipse` (`X`, `Y`, `SizeX`) | a circle spot | centre in image fractions; `SizeX` is a fraction of the width, our size of the long edge |
 | `Masks` → `Mask/CircularGradient` (`Top/Left/Bottom/Right`) | a circle spot | the box's centre and half-width |
 | `Masks` → `Mask/Paint` (`Dabs`, `Radius`) | a brushed spot | the dabs are the path |
-| `SourceX`, `OffsetY` | `source_offset` | the source's **absolute** x and y (despite the name); ours is the offset from the target. Only with `SourceState="sourceSetExplicitly"` (or no state); anything else leaves the source automatic |
+| `SourceX`, `OffsetY` | `source_offset` | the source's **absolute** x and y (despite the name); ours is the offset from the target. Read with `SourceState="sourceSetExplicitly"` (placed by the person), `"sourceAutoComputed"` (picked by Lightroom, which keeps the position it renders with) or no state; anything else leaves the source automatic |
 | `Opacity`, `Feather` | `opacity`, `feather` | 0..1 → 0..100 |
 
 A spot whose mask is any other kind is reported as `Spot: <kind>`. Sizes are clamped to our spot range. A sidecar's

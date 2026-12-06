@@ -306,10 +306,18 @@ pub(crate) fn crop_view(
                         _ => (area.width() / b.width()).min(area.height() / b.height()),
                     };
                     let k = if finite(k) { k } else { 1.0 };
-                    let size = b.size() * k;
-                    let pan = bounded_pan(area, size, pan);
-                    let shift = vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y);
-                    (area.center() - shift - b.center().to_vec2() * k, k)
+                    match zoom {
+                        Zoom::Percent(p) if finite(p) && finite(ppp) => {
+                            let size = b.size() * k;
+                            let pan = bounded_pan(area, size, pan);
+                            let shift = vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y);
+                            (area.center() - shift - b.center().to_vec2() * k, k)
+                        }
+                        // fitted: the crop box in the middle of the view, the photo around it
+                        // running off screen where the crop leaves it; a moved photo stays where
+                        // it was dragged
+                        _ => (area.center(), k),
+                    }
                 }
             };
             CanvasMap::new(&cf, Rect::from_center_size(centre, vec2(nw * k, nh * k)))
@@ -615,7 +623,7 @@ pub(crate) fn output_px(frame: &Frame) -> [usize; 2] {
 pub(crate) fn focus_box(photo: &lcc_catalog::Photo) -> Option<lcc_geom::Rect> {
     let f = photo.meta.focus.as_ref()?;
     let d = &photo.develop;
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, photo.embedded_lens.as_deref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, lcc_engine::media::render_lens(photo));
     let [w, h] = output_px(&frame);
     let to_out = frame.out_to_norm(w, h).inverse()?;
     // stored on the upright photo: the user's Rotate / Flip on top, then the crop
@@ -1081,7 +1089,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             app.gesture = None;
         }
     }
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_deref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, lcc_engine::media::render_lens(&photo));
     let aspect = frame.aspect() as f32;
     let ppp = ui.ctx().pixels_per_point();
     let area = canvas.shrink(if fullscreen {
@@ -1429,7 +1437,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     far_prefetch_slot(at)
                 };
                 let Some(np) = app.session.catalog.photo(nid).cloned() else { continue };
-                let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, !crop_tool, np.embedded_lens.as_deref());
+                let nf = Frame::with_lens(
+                    np.width.max(1) as usize,
+                    np.height.max(1) as usize,
+                    &np.develop,
+                    !crop_tool,
+                    lcc_engine::media::render_lens(&np),
+                );
                 let na = nf.aspect() as f32;
                 let nnative = output_px(&nf);
                 let nlong = nnative[0].max(nnative[1]);

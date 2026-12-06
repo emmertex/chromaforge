@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId};
+use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId, QualityScan};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -221,11 +221,11 @@ impl Sort {
 /// Where a photo stands among the Image Quality scores: unscanned photos rank below every score (first ascending,
 /// last descending); the score is read to a thousandth (the stored score's precision) and one higher, so a measured
 /// 0 stays above "no score at all"; a score outside 0..100 counts as the nearest end, a score that is not a number
-/// as none. The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
+/// as none, and so is a scan nothing was scored for ([`QualityScan::has_score`]). The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
 /// among a listed order lands where a fresh sort would put it.
 fn quality_rank(p: &Photo) -> u64 {
     match p.analysis.and_then(|a| a.quality) {
-        Some(q) if q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
+        Some(q) if q.has_score() && q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
         _ => 0,
     }
 }
@@ -740,8 +740,7 @@ impl Prepared {
 
 /// Whether `day` is a calendar day written `MM-DD`: two digits, a hyphen, two digits, naming a day that exists in a
 /// leap year (so `02-29` is one, `02-30` and `13-01` are not). The one reading of the Memories day in the catalog: the
-/// matcher and [`Filter::memories_problem`] use it. (The engine's commands still carry a copy of it, `valid_memories_day`,
-/// until they call this.)
+/// matcher, [`Filter::memories_problem`] and the engine's commands use it.
 pub fn valid_month_day(day: &str) -> bool {
     month_day_of(day).is_some()
 }
@@ -761,7 +760,7 @@ impl Filter {
     /// What is wrong with the Memories (On This Day) fields, if anything: a day that is not a calendar day
     /// (`MM-DD`, February 29 included), a year outside 1 to 9999, or a year without a day. A filter with such a
     /// problem matches no photo (a day it can't read must not widen the view to every photo). The engine's commands refuse
-    /// the same three things, with their own copy of the check until they call this.
+    /// the same three things by asking this.
     pub fn memories_problem(&self) -> Option<&'static str> {
         if self.capture_month_day.as_deref().is_some_and(|day| !valid_month_day(day)) {
             return Some("captureMonthDay must be a valid MM-DD date");
@@ -1376,7 +1375,8 @@ impl Filter {
             }
         }
         if self.quality_min.is_some() || self.quality_max.is_some() {
-            let Some(score) = p.analysis.and_then(|a| a.quality).map(|q| q.score) else { return false };
+            // (a scan nothing was scored for has no score: it matches neither bound, as a photo never scanned does)
+            let Some(score) = p.analysis.and_then(|a| a.quality).filter(QualityScan::has_score).map(|q| q.score) else { return false };
             if self.quality_min.is_some_and(|min| score < min) || self.quality_max.is_some_and(|max| score > max) {
                 return false;
             }

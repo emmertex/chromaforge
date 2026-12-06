@@ -253,6 +253,55 @@ pub(in crate::vendor) mod tests {
         assert!(warp("NIKON Z 6_2", &raw_with(&[(DISTORTION_INFO, distortion_block(3, 21.6, 4, [-0.9, 0.0, 0.0], 0.0))])).is_none());
     }
 
+    /// The acceptance windows of the stored values, each located by a value just inside it (accepted) and one just
+    /// outside (refused): the earlier tests used only far-off values. (The exact edges are not testable: `21.65 -
+    /// 21.6` is not `0.05` in floating point.)
+    #[test]
+    fn the_acceptance_windows_are_located() {
+        let ok =
+            |norm: f64, k: [f64; 3], zoom: f64| warp("NIKON Z 6_2", &raw_with(&[(DISTORTION_INFO, distortion_block(3, norm, 4, k, zoom))])).is_some();
+        // the radius: the FX half-diagonal within 0.05 mm
+        assert!(ok(21.64, WIDE.0, WIDE.1) && ok(21.56, WIDE.0, WIDE.1));
+        assert!(!ok(21.66, WIDE.0, WIDE.1) && !ok(21.54, WIDE.0, WIDE.1));
+        // each coefficient below 1 in magnitude, at its own position
+        for at in 0..3 {
+            let mut k = [0.0; 3];
+            k[at] = 0.99;
+            assert!(ok(21.6, k, 0.0), "k[{at}] = 0.99");
+            k[at] = 1.0;
+            assert!(!ok(21.6, k, 0.0), "k[{at}] = 1");
+        }
+        // the zoom below 0.5 in magnitude, either sign
+        assert!(ok(21.6, WIDE.0, 0.49) && ok(21.6, WIDE.0, -0.49));
+        assert!(!ok(21.6, WIDE.0, 0.5) && !ok(21.6, WIDE.0, -0.5));
+        // a zero denominator in the radius is no radius
+        let mut zero_den = distortion_block(3, 21.6, 4, WIDE.0, WIDE.1);
+        zero_den[12..16].fill(0);
+        assert!(warp("NIKON Z 6_2", &raw_with(&[(DISTORTION_INFO, zero_den)])).is_none());
+    }
+
+    /// The model list is matched on the trimmed model (Nikon pads its strings), and the image area must be 3:2 to
+    /// within half a percent; the sensor-shift offset to within 5 % of the area's size on each axis.
+    #[test]
+    fn the_model_the_3_2_tolerance_and_the_offset_limit_are_located() {
+        let blocks = [(DISTORTION_INFO, distortion_block(3, 21.6, 4, WIDE.0, WIDE.1))];
+        let raw = raw_with(&blocks);
+        assert!(warp("  NIKON Z 8 ", &raw).is_some(), "a padded model is the model");
+        assert!(warp("NIKON Z  8", &raw).is_none());
+        // a 5800-wide area (over 95 % of the sensor): 3856 rows is 1.5041, 3850 is 1.5065; 3875 is 1.4968, 3880 is 1.4948
+        let crop = |h: usize| distortion("NIKON Z 6_2", &raw, AREA, Rect::new(0, 0, 5800, h)).is_some();
+        assert!(crop(3856) && crop(3875), "within 0.005 of 1.5");
+        assert!(!crop(3850) && !crop(3880), "beyond 0.005 of 1.5");
+        // the offset limit is 5 % of the area's width and height less one: 302.35 and 201.15 pixels
+        let offset = |x: f64, y: f64| warp("NIKON Z 6_2", &raw_with(&[blocks[0].clone(), (CENTRE_OFFSET, offset_block(x, y))])).is_some();
+        assert!(offset(300.0, 0.0) && offset(-300.0, 0.0) && offset(0.0, 200.0) && offset(0.0, -200.0));
+        assert!(!offset(305.0, 0.0) && !offset(-305.0, 0.0) && !offset(0.0, 203.0) && !offset(0.0, -203.0));
+        // a centre entry with another version is taken as no offset (centred)
+        let centred = warp("NIKON Z 6_2", &raw).unwrap().1;
+        let bad_version = warp("NIKON Z 6_2", &raw_with(&[blocks[0].clone(), (CENTRE_OFFSET, b"0200\x01\0\0\0".to_vec())])).unwrap().1;
+        assert_eq!(bad_version, centred);
+    }
+
     #[test]
     fn only_the_full_3_2_image_area_is_corrected() {
         let raw = raw_with(&[(DISTORTION_INFO, distortion_block(3, 21.6, 4, WIDE.0, WIDE.1))]);

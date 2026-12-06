@@ -13,7 +13,7 @@ pub const ROUNDS_COARSE: usize = 7;
 /// Tiles measured at the same time.
 const PARALLEL_TILES: usize = 6;
 /// Fewest tiles that must remain for a measurement to count.
-pub const MIN_TILES: usize = 4;
+pub const MIN_CONVERGED_TILES: usize = 4;
 /// Tiles of the quick nominal check, and how many of them must converge.
 pub const QUICK_TILES: usize = 8;
 pub const QUICK_NEEDED: usize = 6;
@@ -129,8 +129,8 @@ pub fn fit_from_tiles(start: Start, tiles: &[Tile], fits: &[TileFit]) -> Result<
     let kept: Vec<TileTrack> =
         complete.into_iter().filter(|(_, _, u)| *u <= CONVERGED).map(|(t, rel, u)| TileTrack { tile: *t, rel, last_update: u }).collect();
     let dropped = usable - kept.len();
-    if kept.len() < MIN_TILES {
-        return Err(MeasureError::TooFewTiles(kept.len(), MIN_TILES));
+    if kept.len() < MIN_CONVERGED_TILES {
+        return Err(MeasureError::TooFewTiles(kept.len(), MIN_CONVERGED_TILES));
     }
     let mut models = vec![Similarity::default(); n];
     let mut positions = vec![[0.0f64; 2]; n];

@@ -81,7 +81,8 @@ fn album_json(a: &Album, all: &[Album], counts: &HashMap<AlbumId, usize>, cat: &
         "id": a.id.0,
         "name": a.name,
         "folder": a.folder,
-        "count": counts.get(&a.id).copied().unwrap_or(0),
+        // (the sidebar's counts leave collection sets out: a set is counted here, from the collections in it)
+        "count": if a.folder { cat.album_count(a.id) } else { counts.get(&a.id).copied().unwrap_or(0) },
         "cover": a.cover.map(|c| c.0),
         "children": children,
     });
@@ -301,7 +302,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(Value::Array(set.into_iter().map(Value::String).collect()))
         }),
-        cmd!(query "profiles.list", "List Profiles", [], None, "{all?: bool (also the profiles the Profile Manager hides)}: every profile (built-in, then imported LUTs marked `imported`) with its group and favourite flag", always, |s, p| {
+        cmd!(query "profiles.list", "List Profiles", [], None, "{all?: bool (also the profiles the Profile Manager hides)}: every profile (built-in, then imported LUTs marked `imported`, plus `unloaded: why` when its table did not load) with its group and favourite flag", always, |s, p| {
             let favorite = |id: &str| s.profile_favorites.iter().any(|f| f == id);
             let all = p.get("all").and_then(Value::as_bool).unwrap_or(false);
             // the user's names, groups and order; imported LUT profiles marked as in `profiles.menu` (#618)
@@ -313,6 +314,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let mut v = json!({"id": p.id, "name": p.name, "group": p.group, "favorite": favorite(&p.id)});
                         if p.kind == "lut" {
                             v["imported"] = json!(true);
+                            if let Some(why) = s.lut_unloaded_reason(&p.id) {
+                                v["unloaded"] = json!(why);
+                            }
                         }
                         v
                     })
