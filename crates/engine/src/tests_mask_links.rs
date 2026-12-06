@@ -662,3 +662,17 @@ fn a_saved_preset_carries_no_mask_link() {
     s.execute("preset.update", &json!({"id": id, "groups": ["masks"]})).unwrap();
     assert!(!has_link(&s), "updated without the link");
 }
+
+/// Audit UI-16: a mask update that changes nothing leaves no undo step behind.
+#[test]
+fn a_mask_update_that_changes_nothing_is_no_undo_step() {
+    let (mut s, [_a]) = photos::<1>();
+    s.execute("mask.add", &json!({"kind": "linear", "start": [0.5, 0.4], "end": [0.5, 0.6]})).unwrap();
+    let shape = masks(&s, s.active().unwrap())[0].components[0].shape.clone();
+    let undo = s.undo.len();
+    s.execute("mask.update", &json!({"component": 0, "shape": shape})).unwrap();
+    assert_eq!(s.undo.len(), undo, "the same shape again changed nothing");
+    let moved = MaskShape::Linear { start: Point::new(0.5, 0.3), end: Point::new(0.5, 0.6) };
+    s.execute("mask.update", &json!({"component": 0, "shape": moved})).unwrap();
+    assert_eq!(s.undo.len(), undo + 1);
+}

@@ -297,7 +297,10 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     // automatic names follow what the masks select (until the photographer names one)
     s.refresh_mask_names(id, &before, &mut d.masks);
     s.note_masks_gone(id, &before, &d.masks);
-    s.set_develop(id, d, label)?;
+    // (an edit that changes nothing, such as a pin of an Object or Prompt mask moved by key, is no undo step)
+    if d.masks != before {
+        s.set_develop(id, d, label)?;
+    }
     s.active_mask = active;
     Ok(json!({"activeMask": active}))
 }
