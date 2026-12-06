@@ -4339,6 +4339,15 @@ fn pin_pressed(ui: &egui::Ui, resp: &egui::Response, grips: &[(u32, usize, u8, P
     grips.iter().filter(|g| g.2 == 0 && g.3.distance(q) < 10.0).min_by(|a, b| a.3.distance(q).total_cmp(&b.3.distance(q))).map(|g| (g.0, g.1))
 }
 
+/// Whether the press now held (or just released as a click or the end of a drag) began on a mask's pin: the 10 px the
+/// pin grips grab at.
+fn press_began_on_pin(ui: &egui::Ui, resp: &egui::Response, grips: &[(u32, usize, u8, Pos2)]) -> bool {
+    if !(resp.is_pointer_button_down_on() || resp.clicked() || resp.drag_stopped()) {
+        return false;
+    }
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| grips.iter().any(|g| g.2 == 0 && g.3.distance(q) < 10.0))
+}
+
 /// Whether `q` is on one of the `active` mask's own pins (within the same 10 px).
 fn own_pin_at(grips: &[(u32, usize, u8, Pos2)], active: Option<u32>, q: Pos2) -> bool {
     active.is_some_and(|a| grips.iter().any(|g| g.0 == a && g.2 == 0 && g.3.distance(q) < 10.0))
@@ -4658,59 +4667,6 @@ fn color_range_pick(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map:
 /// component (click selects its mask, drag moves the component), and brush painting. The mask
 /// itself shows as a rendered overlay ([`view_overlay`]).
 fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
-    // the mask's Color Mixer targeted adjustment: a vertical drag moves the bands under the point
-    if let Some(group) = app.ui.tool.strip_prefix("maskMixer:").map(str::to_string) {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        if resp.dragged()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let dy = -resp.drag_delta().y;
-            if dy != 0.0 {
-                let n = map.norm(q - resp.drag_delta());
-                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
-            }
-        }
-        return;
-    }
-    // the mask's Point Color eyedropper: one click samples into the active mask
-    if app.ui.tool == "maskPointColor" {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
-                app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
-            }
-            app.ui.tool.clear();
-        }
-        return;
-    }
-    // the mask's Recolor eyedroppers: one click samples into the active mask's colour ("to") or
-    // its Color to Replace ("from")
-    if let Some(target) = match app.ui.tool.as_str() {
-        "maskRecolor" => Some("to"),
-        "maskRecolorFrom" => Some("from"),
-        _ => None,
-    } {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast_error(ui.ctx(), e);
-            }
-            app.ui.tool.clear();
-        }
-        return;
-    }
     // sizes are in units of the uncropped photo's long edge, as the render reads them
     let long = f64::from(map.per_long());
     let active = app.session.active_mask;
@@ -4874,11 +4830,79 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         app.ui.active_mask_component = Some(ci);
         crate::panels::masking::disarm(app);
     }
+    // the Brush armed on one mask, a press on the pin of another mask that holds no brush: the pick leaves the Brush
+    if let Some((mid, ci)) = pin_press
+        && Some(mid) != active
+        && app.ui.mask_new.is_none()
+        && app.ui.tool == "brush"
+        && !d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).is_some_and(|c| matches!(c.shape, MaskShape::Brush { .. }))
+    {
+        app.ui.tool.clear();
+    }
     let pin_press = pin_press.is_some();
+    // the mask's Color Mixer targeted adjustment: a vertical drag moves the bands under the point
+    if let Some(group) = app.ui.tool.strip_prefix("maskMixer:").map(str::to_string).filter(|_| !press_began_on_pin(ui, resp, &grips)) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        // (a press beside the photo samples nothing)
+        if resp.dragged()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let dy = -resp.drag_delta().y;
+            if dy != 0.0 {
+                let n = map.norm(q - resp.drag_delta());
+                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
+            }
+        }
+        return;
+    }
+    // the mask's Point Color eyedropper: one click samples into the active mask
+    if app.ui.tool == "maskPointColor" && !press_began_on_pin(ui, resp, &grips) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let n = map.norm(q);
+            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
+                app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
+            }
+            app.ui.tool.clear();
+        }
+        return;
+    }
+    // the mask's Recolor eyedroppers: one click samples into the active mask's colour ("to") or
+    // its Color to Replace ("from")
+    if let Some(target) = match app.ui.tool.as_str() {
+        "maskRecolor" => Some("to"),
+        "maskRecolorFrom" => Some("from"),
+        _ => None,
+    }
+    .filter(|_| !press_began_on_pin(ui, resp, &grips))
+    {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let n = map.norm(q);
+            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            app.ui.tool.clear();
+        }
+        return;
+    }
     // Color Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
     // and the tool then picks or selects there as usual
     if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| (k == "colorRange" || k == "object") && app.ui.tool == *k)
-        && (resp.clicked() || resp.drag_started())
+        && (resp.clicked() || (resp.drag_started() && kind != "object"))
         && !pin_press
         && press_on_photo(ui, resp, map)
     {
@@ -4896,7 +4920,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
     // Colour Range "Pick": the Masking panel owns the loupe's clicks (general_interaction
     // never runs while it is open), so the eyedropper is handled here too.
-    if app.ui.tool == "colorRange" && !pin_press {
+    if app.ui.tool == "colorRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -4904,7 +4928,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // the Luminance Range picker
-    if app.ui.tool == "lumRange" && !pin_press {
+    if app.ui.tool == "lumRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }

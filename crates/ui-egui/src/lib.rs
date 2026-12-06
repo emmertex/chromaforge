@@ -1744,6 +1744,9 @@ impl LccApp {
         if matches!(id, "mask.select" | "library.select") {
             self.cancel_brush_gesture();
         }
+        if id == "library.select" {
+            panels::masking::cancel_mask_gestures(self);
+        }
         // a MIDI turn still open when anyone else starts an interaction is closed first: its idle
         // timeout would otherwise end the new interaction instead (the turn's own begin finds none open)
         if id == "develop.beginInteraction" {

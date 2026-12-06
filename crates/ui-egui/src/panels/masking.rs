@@ -2561,6 +2561,14 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
     }
 }
 
+/// Whether the selected mask only came selected with the photo (Masks landed on it, or the engine carried the linked
+/// copy of the mask selected on the photo before), not one the user picked or made on this photo.
+pub(crate) fn mask_came_with_photo(app: &LccApp) -> bool {
+    app.mask_landing
+        .auto
+        .is_some_and(|(photo, m)| app.session.active().map(|id| id.0) == Some(photo) && app.session.active_mask == Some(m))
+}
+
 pub(crate) fn is_mask_tool(tool: &str) -> bool {
     matches!(
         tool,
@@ -2573,7 +2581,7 @@ pub(crate) fn is_mask_tool(tool: &str) -> bool {
 /// and a tool waiting for a new one are never at once).
 pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value, String> {
     let photo = app.session.active().ok_or_else(|| format!("tool.{kind}: no photo"))?;
-    app.cancel_brush_gesture();
+    cancel_mask_gestures(app);
     app.run("mask.select", json!({"id": null}))?;
     app.ui.active_mask_component = None;
     app.ui.mask_new = Some((photo.0, kind.into()));
@@ -2585,8 +2593,24 @@ pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value,
     Ok(json!({"armed": kind}))
 }
 
+/// End what a mask tool has in hand: a brush stroke, a handle or pin drag, a gradient being drawn (its undo step
+/// closed) and a range pick's area. A tool key, Esc, another panel or another photo leaves none of it behind.
+pub(crate) fn cancel_mask_gestures(app: &mut LccApp) {
+    use crate::panels::detail::Gesture;
+    app.cancel_brush_gesture();
+    let handle = matches!(app.gesture, Some(Gesture::MaskHandle { .. }));
+    if handle || matches!(app.gesture, Some(Gesture::RangeArea { .. } | Gesture::ColorPin { .. })) {
+        app.gesture = None;
+    }
+    let drawing = app.ui.mask_drawing.take().is_some();
+    if (handle || drawing) && app.session.interaction.is_some() {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
 /// Put every mask tool away: the tool on the photo and a tool waiting for a new mask.
 pub(crate) fn disarm(app: &mut LccApp) {
+    cancel_mask_gestures(app);
     if is_mask_tool(&app.ui.tool) {
         app.ui.tool.clear();
     }
@@ -2653,6 +2677,10 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     let carried = carry_component(app, photo);
     let other_photo = app.ui.tool_photo.is_some() && app.ui.tool_photo != photo && !carried;
     let picked = app.ui.mask_new.is_some() && app.session.active_mask.is_some() && app.ui.mask_drawing.is_none();
+    // a drag in hand does not outlive the Masking panel
+    if left {
+        cancel_mask_gestures(app);
+    }
     if armed && (left || other_photo || picked) {
         app.cancel_brush_gesture();
         disarm(app);

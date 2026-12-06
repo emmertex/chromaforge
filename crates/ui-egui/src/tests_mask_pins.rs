@@ -107,3 +107,120 @@ fn a_gradient_tool_press_off_the_pins_still_makes_a_mask() {
     pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "up", "x": 0.2, "y": 0.2}]));
     assert_eq!(masks(&h).len(), 2, "a click away from every pin places a gradient");
 }
+
+/// Where a press lands in the grey beside the photo (inside the canvas), as photo-normalized coordinates.
+fn beside_the_photo(h: &Headless) -> (f64, f64) {
+    let (img, canvas) = (h.app.image_rect.expect("photo on screen"), h.app.canvas_rect.expect("canvas"));
+    [(-0.04, 0.5), (1.04, 0.5), (0.5, -0.04), (0.5, 1.04)]
+        .into_iter()
+        .find(|(x, y)| canvas.contains(egui::pos2(img.left() + *x as f32 * img.width(), img.top() + *y as f32 * img.height())))
+        .expect("the photo has grey canvas beside it")
+}
+
+/// The Point Color eyedropper and the mask Colour Mixer's targeted drag take a press on the photo only: beside it they
+/// sample nothing, and on a mask's pin they leave the pin to select that mask.
+#[test]
+fn the_mask_eyedropper_and_mixer_ignore_a_press_beside_the_photo_and_on_a_pin() {
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.2, 0.8], "rx": 0.05, "ry": 0.05}));
+    assert_eq!(h.app.session.active_mask, Some(2));
+    let before = masks(&h);
+    let (bx, by) = beside_the_photo(&h);
+    for tool in ["maskPointColor", "maskMixer:hue"] {
+        h.app.ui.tool = tool.into();
+        h.settle(SETTLE);
+        pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": bx, "y": by - 0.2}, {"kind": "up", "x": bx, "y": by - 0.2}]));
+        assert_eq!(masks(&h), before, "{tool}: a press beside the photo changed a mask");
+        // the pin of mask 1, with the tool armed: it selects that mask and samples nothing
+        h.app.ui.tool = tool.into();
+        exec(&mut h, "mask.select", json!({"id": 2}));
+        pointer(&mut h, json!([{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+        assert_eq!(h.app.session.active_mask, Some(1), "{tool}: the pin's mask is selected");
+        assert_eq!(masks(&h), before, "{tool}: a press on a pin changed a mask");
+    }
+}
+
+/// The Colour Range picker armed for a new mask makes nothing from a press beside the photo.
+#[test]
+fn a_colour_range_press_beside_the_photo_makes_no_mask() {
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "tool.colorRange", json!({}));
+    h.settle(SETTLE);
+    let (bx, by) = beside_the_photo(&h);
+    pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "up", "x": bx, "y": by}]));
+    assert_eq!(masks(&h).len(), 1, "no mask was made");
+    assert!(h.app.ui.mask_new.is_some(), "the tool is still armed");
+}
+
+/// The Object tool armed for a new mask makes its mask from a click only: a drag leaves an empty Object mask.
+#[test]
+fn an_object_drag_makes_no_empty_mask() {
+    let mut h = photo_with_a_gradient();
+    let dir = std::env::temp_dir().join(format!("lc-ui-object-drag-{}", std::process::id()));
+    h.app.session.segmenter.dir = Some(dir.clone());
+    h.app.session.segmenter.mirrors_file = Some(dir.join("none.txt"));
+    exec(&mut h, "tool.object", json!({"new": true}));
+    h.settle(SETTLE);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.3, "y": 0.3}, {"kind": "up", "x": 0.3, "y": 0.3}]));
+    assert_eq!(masks(&h).len(), 1, "a drag made a mask");
+    assert!(h.app.ui.mask_new.is_some(), "the tool is still armed");
+}
+
+/// The Object key on a mask that only came selected with the photo arms a new mask (as the Brush key does).
+#[test]
+fn the_object_key_on_a_mask_that_came_with_the_photo_arms_a_new_mask() {
+    let mut h = photo_with_a_gradient();
+    // leave Masks and come back: it lands on the photo's mask
+    exec(&mut h, "panel.edit", json!({}));
+    h.step();
+    exec(&mut h, "panel.masking", json!({}));
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.active_mask, Some(1), "Masks landed on the gradient");
+    exec(&mut h, "tool.object", json!({}));
+    assert_eq!(h.app.session.active_mask, None, "no mask is selected");
+    assert!(h.app.ui.mask_new.is_some(), "a new Object mask is armed");
+    assert_eq!(masks(&h).len(), 1);
+}
+
+/// A pin drag in hand does not outlive the Masking panel: the gesture and its undo step end.
+#[test]
+fn a_pin_drag_ends_when_the_panel_changes() {
+    let mut h = photo_with_a_gradient();
+    pointer(&mut h, json!([{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "drag", "x": 0.55, "y": 0.5}]));
+    assert!(h.app.gesture.is_some(), "the pin drag is in hand");
+    exec(&mut h, "panel.edit", json!({}));
+    h.step();
+    assert!(h.app.gesture.is_none(), "the gesture ended with the panel");
+    assert!(h.app.session.interaction.is_none(), "its undo step is closed");
+    pointer(&mut h, json!([{"kind": "up", "x": 0.55, "y": 0.5}]));
+}
+
+/// Putting the tool away (Done, Esc, another tool key) in the middle of a brush stroke or a gradient drag ends it.
+#[test]
+fn putting_a_tool_away_mid_drag_ends_the_drag() {
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "tool.radial", json!({}));
+    h.settle(SETTLE);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.3, "y": 0.3}]));
+    assert!(h.app.session.interaction.is_some(), "the gradient is being drawn");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    assert!(h.app.session.interaction.is_none(), "arming another tool closed the drawing's undo step");
+    assert!(h.app.ui.mask_drawing.is_none());
+    pointer(&mut h, json!([{"kind": "up", "x": 0.3, "y": 0.3}]));
+}
+
+/// The Brush armed on a brush mask, a press on the pin of a gradient mask: that mask is selected and the Brush goes.
+#[test]
+fn a_brush_over_a_brush_mask_leaves_the_brush_when_a_gradient_pin_is_picked() {
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "mask.add", json!({"kind": "brush"}));
+    exec(&mut h, "mask.brushStroke", json!({"points": [[0.2, 0.2], [0.25, 0.2]], "size": 0.02}));
+    exec(&mut h, "tool.brush", json!({"selected": true}));
+    assert_eq!(h.app.ui.tool, "brush");
+    let before = masks(&h);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+    assert_eq!(h.app.session.active_mask, Some(1), "the gradient is selected");
+    assert_eq!(h.app.ui.tool, "", "the Brush is put away: the gradient holds no brush to paint into");
+    assert_eq!(masks(&h), before);
+}

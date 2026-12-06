@@ -2259,9 +2259,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "brush"})));
                     }
+                    // A mask that only came selected with the photo (landed on, or carried from the photo before) is
+                    // not one the brush was asked to paint into: the key arms a new mask, as a tile does. `selected`
+                    // ({selected: true}) keeps the selection, for what picks the brush up on purpose (Erase).
+                    let came_with_photo = p.get("selected").and_then(Value::as_bool) != Some(true)
+                        && p.get("op").is_none()
+                        && app.ui.tool != "brush"
+                        && crate::panels::masking::mask_came_with_photo(app);
                     // A new mask is armed: the first stroke makes it. Add/Subtract are selection
                     // operations, not the brush's Erase mode: paint positively into a new component.
-                    if p.get("new").and_then(Value::as_bool) == Some(true) {
+                    if p.get("new").and_then(Value::as_bool) == Some(true) || came_with_photo {
                         if let Err(e) = crate::panels::masking::arm_new(app, "brush") {
                             return Some(Err(e));
                         }
@@ -2296,7 +2303,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "object"})));
                     }
-                    let r = if p.get("new").and_then(Value::as_bool) == Some(true) || app.session.active_mask.is_none() || app.ui.mask_new.is_some() {
+                    // (a mask that only came selected with the photo is not one the tool was asked to refine: it arms a new mask)
+                    let came_with_photo = p.get("op").is_none() && app.ui.tool != "object" && crate::panels::masking::mask_came_with_photo(app);
+                    let r = if p.get("new").and_then(Value::as_bool) == Some(true)
+                        || app.session.active_mask.is_none()
+                        || app.ui.mask_new.is_some()
+                        || came_with_photo
+                    {
                         crate::panels::masking::arm_new(app, "object")
                     } else if let Some(op) = p.get("op").and_then(Value::as_str) {
                         app.run("mask.addComponent", json!({"kind": "object", "op": op}))
