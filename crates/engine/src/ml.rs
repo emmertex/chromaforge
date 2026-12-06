@@ -70,11 +70,11 @@ const MODEL_RECHECK: Duration = Duration::from_secs(1);
 
 /// Rest between photos when `ml.pump` runs at `light` pace.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const LIGHT_REST: Duration = Duration::from_millis(25);
+pub(crate) const LIGHT_REST: Duration = Duration::from_millis(25);
 
 /// Poll interval when `ml.pump` pauses background work.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-const PAUSE_POLL: Duration = Duration::from_millis(25);
+pub(crate) const PAUSE_POLL: Duration = Duration::from_millis(25);
 
 /// Photos in a row that fail to index, with none indexed between them, before background indexing pauses itself: a
 /// fault that fails every photo (a model or device that can't run here) would otherwise read and decode the whole
@@ -125,7 +125,7 @@ impl Pace {
     }
 
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    fn from_u8(v: u8) -> Self {
+    pub(crate) fn from_u8(v: u8) -> Self {
         match v {
             0 => Self::Pause,
             1 => Self::Light,
@@ -247,7 +247,7 @@ pub(crate) struct State {
     queue: Option<Queue<Output>>,
     /// Orientation detection runs (`photo.autoOrient`, `ml.orientation.fit`).
     #[cfg(not(target_arch = "wasm32"))]
-    orient: orient::State,
+    pub(crate) orient: orient::State,
     /// Dedicated interactive queue for text queries (`rows: None`) so a search query never waits behind
     /// a running background photo embedding job on `queue` or flickers the `mlIndex` activity row.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -1780,8 +1780,12 @@ impl Session {
         self.ml_enabled();
         // paused by the user (`ml.pause`): the photos being embedded wait, nothing new is queued; and
         // (rank 3) while an export, an import or the photo on screen needs the machine (`crate::sched`)
-        let pace = if self.ml.paused { Pace::Pause } else { Pace::parse(self.spare_pace(p)) };
+        let spare = Pace::parse(self.spare_pace(p));
+        let pace = if self.ml.paused { Pace::Pause } else { spare };
         self.ml.pace.store(pace as u8, Ordering::Relaxed);
+        // a background Auto Orient run (or fit) follows the spare capacity, not the indexing pause switch
+        #[cfg(not(target_arch = "wasm32"))]
+        self.ml.orient.pace.store(spare as u8, Ordering::Relaxed);
         let (added, _) = self.drain_ml_results();
 
         let mut ready = false;

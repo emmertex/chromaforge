@@ -140,9 +140,11 @@ The machine's time follows one ranked order (`crates/engine/src/sched.rs`):
 2. The user's own batch work (an export, an import, a merge, AI Denoise…) and
    the previews an import or Build Previews asked for. Those preview builds start from the photo the user is on.
    They wait while an export runs, and give the photo on screen up to 0.6 s before each photo.
-3. Everything else runs only on spare capacity: the face scan, photo indexing, the focus-point reader and the
-   background preparation. `Session::spare_held()` says why it waits now. The scans' per-frame pumps get "pause"
-   from `Session::spare_pace()` while rank 1 or 2 holds the machine.
+3. Everything else runs only on spare capacity: the face scan, photo indexing, the focus-point reader, the
+   source-colour reader, Auto Orient and the Image Quality Scan in the background, and the background preparation. `Session::spare_held()` says why it waits now. The scans' per-frame pumps get "pause"
+   from `Session::spare_pace()` while rank 1 or 2 holds the machine; a background Auto Orient run takes the same pace
+   through `ml.pump` (its jobs wait on the AI queue), and a background Image Quality Scan starts no new batch while
+   `Session::spare_held()` says so (`photo.qualityScanPump` answers `heldBy`). Runs asked to `wait` are not paced.
 
 A new background scan takes its pace through `spare_pace`. A new batch kind of the user's own goes in
 `sched::USER_BATCH_KINDS`.
