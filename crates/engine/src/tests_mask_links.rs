@@ -484,3 +484,32 @@ fn automatic_mask_names_get_a_number_only_where_they_would_repeat() {
     s.execute("mask.adjust", &json!({"id": first, "values": {"exposure": 0.2}})).unwrap();
     assert!(names(&s).iter().all(|n| n == "Radial Gradient"), "{:?}", names(&s));
 }
+
+/// Audit ENG-1: a duplicate is a mask of its own. It shares no link with the mask it came from, so deleting or editing
+/// the copy never reaches the original's copies on the other photos.
+#[test]
+fn a_duplicate_of_a_linked_mask_is_not_linked_to_the_original() {
+    let (mut s, [a, b]) = photos::<2>();
+    let link = radial_on(&mut s, &[a, b]);
+    s.execute("mask.duplicate", &json!({})).unwrap();
+    let on_a = masks(&s, a);
+    assert_eq!(on_a.len(), 2, "the duplicate is on the photo");
+    let copy = on_a.iter().find(|m| m.name.ends_with("copy")).expect("the copy").clone();
+    assert_ne!(copy.link, link, "the copy has a link of its own, not the original's");
+    // the copy on a is deleted: the original (and its copy on b) stays
+    s.execute("mask.delete", &json!({"id": copy.id})).unwrap();
+    assert!(masks(&s, a).iter().any(|m| m.link == link), "the original is still on a");
+    assert!(masks(&s, b).iter().any(|m| m.link == link), "the original's copy on b was not deleted with the duplicate");
+}
+
+/// Audit ENG-5: after an undo that removes the selected mask, the settings dialed in go to the next mask, not to a
+/// mask that is gone.
+#[test]
+fn settings_after_an_undo_of_the_selected_mask_are_the_next_masks() {
+    let (mut s, [a]) = photos::<1>();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(masks(&s, a).is_empty());
+    s.execute("mask.adjust", &json!({"values": {"exposure": 0.5}})).expect("the settings are the next mask's");
+    assert!(s.mask_next.exposure > 0.0);
+}

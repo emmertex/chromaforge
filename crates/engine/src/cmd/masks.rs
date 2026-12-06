@@ -1252,7 +1252,12 @@ pub fn specs() -> Vec<CommandSpec> {
                     Ok(clamp_local(a))
                 };
                 // no mask selected (nor named), a tool armed or not: the settings for the next new mask
-                if s.active_mask.is_none() && p.get("id").and_then(Value::as_u64).is_none() {
+                // (a selection that names no mask any more, after an undo, counts as none)
+                let selected = s
+                    .active()
+                    .and_then(|photo| s.develop_of(photo))
+                    .is_some_and(|d| d.masks.iter().any(|m| Some(m.id) == s.active_mask));
+                if !selected && p.get("id").and_then(Value::as_u64).is_none() {
                     s.mask_next = merged(s.mask_next)?;
                     s.mask_next_set = true;
                     return Ok(json!({"next": s.mask_next}));
@@ -1610,6 +1615,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     let i = find(masks, mid, "mask.duplicate")?;
                     let mut m = masks[i].clone();
                     m.id = next;
+                    // (the copy is a mask of its own: sharing the original's link would make an edit or a delete of
+                    // the copy reach the original's counterparts on the other photos; Auto Sync links the copy afresh)
+                    m.link.clear();
                     m.name = format!("{} copy", m.name);
                     if invert {
                         m.invert = !m.invert;
