@@ -1,0 +1,185 @@
+//! MIDI controllers as a control surface (`crate::surface_midi`, Settings ▸ Controls ▸ MIDI
+//! controllers). Synthetic MIDI only (`surface.midiInput`): no hardware.
+//!
+//! Scenarios, as a photographer with an X-Touch Mini sees them:
+//!
+//! * My controller shows up in Settings ▸ Controls; I tick it and it connects.
+//! * I touch a knob: it appears in the editor, named by what it sends, with how it sends guessed
+//!   (an endless knob, not a fader), and my photo doesn't change while I set it up.
+//! * A fader sets Exposure to where it stands, an endless knob turns Contrast, a button runs a
+//!   command; each fader move is one undo step.
+
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::headless::Headless;
+use crate::state::{RightPanel, ViewMode};
+use crate::surface::SurfaceStore;
+use crate::surface_midi::PortInfo;
+use crate::{LccApp, Services};
+use lcc_surface::Binding;
+use lcc_surface::midi::{CcMode, MidiControl};
+
+const T: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Default)]
+struct MemStore(std::sync::Arc<std::sync::Mutex<Option<String>>>);
+
+impl SurfaceStore for MemStore {
+    fn load(&self) -> Result<Option<String>, String> {
+        Ok(self.0.lock().unwrap().clone())
+    }
+    fn save(&self, text: &str) -> Result<(), String> {
+        *self.0.lock().unwrap() = Some(text.to_string());
+        Ok(())
+    }
+}
+
+fn demo(settings: lcc_surface::SurfaceSettings) -> Headless {
+    let store = MemStore::default();
+    store.save(&settings.to_json()).unwrap();
+    let services = Services { png: None, surface_store: Some(Box::new(store)), ..Default::default() };
+    let app = LccApp::new(lcc_engine::Session::with_demo(), services);
+    let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
+    h.settle(T);
+    h
+}
+
+fn settings() -> lcc_surface::SurfaceSettings {
+    let motion = lcc_surface::settings::MotionSettings { speed: 1.0, acceleration: 1.0, ..Default::default() };
+    lcc_surface::SurfaceSettings { enabled: true, motion, tuning: Default::default(), ..Default::default() }
+}
+
+fn open_photo(h: &mut Headless) {
+    let first = h.app.session.visible_cloned()[0];
+    assert_eq!(h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T)["ok"], true);
+    h.app.ui.view = ViewMode::Detail;
+    h.app.ui.right = RightPanel::Edit;
+    h.settle(T);
+}
+
+fn midi(h: &mut Headless, bytes: &[u8]) -> Value {
+    h.request("engine.execute", json!({"command": "surface.midiInput", "params": {"port": "X-TOUCH MINI", "bytes": bytes}}), T)
+}
+
+fn develop(h: &Headless) -> lcc_develop::DevelopSettings {
+    let id = h.app.session.active().unwrap();
+    h.app.session.develop_of(id).unwrap().as_ref().clone()
+}
+
+/// Frames until a gesture has ended (the default 800 ms at 60 frames a second).
+fn rest(h: &mut Headless) {
+    for _ in 0..70 {
+        h.step();
+    }
+}
+
+#[test]
+fn a_fader_a_knob_and_a_button_drive_the_photo() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    let p = s.profiles.iter_mut().find(|p| p.name == profile).unwrap();
+    p.base.insert("midi.pb.1".into(), Binding::value("light.exposure"));
+    p.base.insert("midi.cc.1.16".into(), Binding::value("light.contrast"));
+    p.base.insert("midi.note.1.46".into(), Binding::command("library.next"));
+    s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: "Knob 1".into() });
+    let mut h = demo(s);
+    open_photo(&mut h);
+    // a fader to the top: Exposure to its top
+    let r = midi(&mut h, &[0xE0, 0x7F, 0x7F]);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["result"]["control"], "midi.pb.1");
+    rest(&mut h);
+    let top = lcc_develop::controls::find("light.exposure").unwrap().max;
+    assert!((develop(&h).light.exposure - top).abs() < 1e-6, "{}", develop(&h).light.exposure);
+    // to the middle in a few moves: one more undo step for the whole move
+    for v in [0x70u8, 0x60, 0x50, 0x40] {
+        midi(&mut h, &[0xE0, 0x00, v]);
+        h.step();
+    }
+    rest(&mut h);
+    assert!(develop(&h).light.exposure.abs() < 0.02, "{}", develop(&h).light.exposure);
+    assert_eq!(h.request("engine.execute", json!({"command": "edit.undo"}), T)["ok"], true);
+    h.settle(T);
+    assert!((develop(&h).light.exposure - top).abs() < 1e-6, "one undo puts the whole fader move back: {}", develop(&h).light.exposure);
+    // an endless knob: three steps clockwise, one back
+    for v in [1u8, 2, 65] {
+        midi(&mut h, &[0xB0, 16, v]);
+        h.step();
+    }
+    rest(&mut h);
+    assert!(develop(&h).light.contrast > 0.0, "{}", develop(&h).light.contrast);
+    // a button runs its command
+    let before = h.app.session.active();
+    midi(&mut h, &[0x90, 46, 127]);
+    midi(&mut h, &[0x80, 46, 0]);
+    h.settle(T);
+    assert_ne!(h.app.session.active(), before, "Note 46 went to the next photo");
+    // junk is refused with an error or ignored, never acted on
+    for bad in [json!([]), json!([1, 2, 3, 4]), json!([300]), json!(["x"])] {
+        let r = h.request("engine.execute", json!({"command": "surface.midiInput", "params": {"bytes": bad}}), T);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+    let r = midi(&mut h, &[0xF8]);
+    assert_eq!((r["ok"].clone(), r["result"]["effects"].clone()), (json!(true), json!(0)));
+}
+
+#[test]
+fn settings_lists_the_ports_and_learns_a_knob_with_how_it_sends() {
+    let mut h = demo(settings());
+    open_photo(&mut h);
+    // the port thread found a controller
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "X-TOUCH MINI".into(), open: false, error: None }];
+    assert_eq!(h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "controls"}}), T)["ok"], true);
+    h.settle(T);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:surfaceDevice-midi"}), T)["ok"], true);
+    h.settle(T);
+    assert!(h.painted_text().iter().any(|t| t == "X-TOUCH MINI"), "the port is listed");
+    assert!(h.app.surface.midi.ports.wanted.read().unwrap().is_empty(), "an unknown port stays with other programs until ticked");
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "check:surface.midiPort-0"}), T)["ok"], true);
+    h.settle(T);
+    assert_eq!(h.app.surface.settings().midi.ports.get("X-TOUCH MINI"), Some(&true));
+    assert!(h.app.surface.midi.ports.wanted.read().unwrap().contains("X-TOUCH MINI"), "the port thread is asked to open it");
+    // touch an endless knob (two's complement): it is selected, remembered with its mode, and the photo stays
+    let before = develop(&h);
+    assert!(h.app.surface.runtime.learning(), "Touch to find listens while the page is open");
+    midi(&mut h, &[0xB0, 1, 1]);
+    midi(&mut h, &[0xB0, 1, 127]);
+    h.settle(T);
+    assert_eq!(h.app.surface.editor.control.as_deref(), Some("midi.cc.1.1"));
+    assert_eq!(h.app.surface.editor.device, "midi");
+    assert_eq!(h.app.surface.settings().midi.controls.get("midi.cc.1.1").map(|c| c.mode), Some(CcMode::TwosComplement));
+    assert_eq!(develop(&h), before, "a touched knob is found, not turned");
+    for id in ["combo:surfaceMidiMode", "field:surfaceMidiName", "button:surfaceControl-midi.cc.1.1", "field:surfaceActionSearch"] {
+        assert!(h.app.widgets.iter().any(|(w, _)| w == id), "{id}");
+    }
+    // a knob lists values first: put Exposure on it
+    h.app.surface.editor.filter = "Exposure".into();
+    h.settle(T);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "item:surfaceAction-v.light.exposure"}), T)["ok"], true);
+    h.settle(T);
+    let p = h.app.surface.settings().active_profile().unwrap().clone();
+    assert_eq!(p.base.get("midi.cc.1.1"), Some(&Binding::value("light.exposure")));
+    // close Settings: the knob turns Exposure
+    h.app.ui.dialog = None;
+    h.settle(T);
+    for _ in 0..40 {
+        h.step();
+    }
+    for _ in 0..5 {
+        midi(&mut h, &[0xB0, 1, 1]);
+        h.step();
+    }
+    rest(&mut h);
+    assert!(develop(&h).light.exposure > before.light.exposure);
+    // surface.midi reports it all
+    let st = h.request("engine.execute", json!({"command": "surface.midi"}), T)["result"].clone();
+    assert_eq!(st["ports"][0]["use"], true);
+    assert_eq!(st["controls"]["midi.cc.1.1"]["mode"], "twosComplement");
+    // a bad control id or mode is refused
+    for p in [json!({"control": "key.1"}), json!({"control": "midi.cc.1.1", "mode": "sideways"})] {
+        let r = h.request("engine.execute", json!({"command": "surface.midiControl", "params": p}), T);
+        assert_eq!(r["ok"], false, "{r}");
+    }
+}
