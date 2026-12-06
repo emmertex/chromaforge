@@ -1513,8 +1513,14 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
-        && let Some(q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
+        && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
+        // stepping fast through imported photos: their thumbnails show (the filmstrip's, made ahead), and their
+        // second picture (a reduced raw decode) waits until the photo stays, as the render does
+        if settling && app.session.catalog.photo(id).is_some_and(|p| !p.local) && q.small.is_some() {
+            q.small = None;
+            q.key ^= SETTLING_SALT;
+        }
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
@@ -2691,6 +2697,10 @@ pub(crate) const FIRST_PICTURE_EDGE: usize = 1600;
 
 /// Told apart from the photo's full-size stand-in (whose key doesn't depend on the size).
 const FIRST_PICTURE_SALT: u64 = 0x5f1e_57ad_c0de_0001;
+
+/// Told apart from the same stand-in with its second picture ([`lcc_engine::media::QuickJob::small`]), which a
+/// fast step leaves out: once the photo stays, the stand-in with it is asked for afresh.
+const SETTLING_SALT: u64 = 0x5e77_1e5a_17ed_0002;
 
 /// The photo's quick stand-in at [`FIRST_PICTURE_EDGE`] (`None`: none of that kind), keyed apart.
 fn first_picture_job(app: &mut LccApp, id: PhotoId, crop: bool) -> Option<lcc_engine::media::QuickJob> {

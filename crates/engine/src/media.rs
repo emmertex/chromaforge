@@ -731,6 +731,9 @@ pub struct MediaCache {
     pub file_loader: Option<FileLoader>,
     /// What grid thumbnails load files with (see [`ReducedLoader`]); `None`: [`Self::file_loader`].
     pub reduced_loader: Option<ReducedLoader>,
+    /// What the loupe's quick picture of an imported raw loads files with ([`crate::Session::better_job`]): a
+    /// reduced decode or nothing (`Err`), never a second full decode; `None`: no such picture.
+    pub draft_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
@@ -834,6 +837,7 @@ impl Default for MediaCache {
             budget,
             file_loader: None,
             reduced_loader: None,
+            draft_loader: None,
             file_probe: None,
             preview_loader: None,
             file_bytes: None,
@@ -2245,6 +2249,10 @@ const STAND_IN_SLACK: f64 = 0.004;
 /// The longest edge a draft from the camera JPEG is developed at ([`QuickSource::Draft`]).
 pub const DRAFT_EDGE: usize = 1600;
 
+/// The long edge of the loupe's second picture of an imported raw ([`crate::Session::better_job`]): a C-RAW CR3
+/// decodes it from its three coarsest wavelet levels (a 1/2-size mosaic, 4096 px on a 45 MP sensor).
+pub const BETTER_EDGE: usize = 1600;
+
 /// Develop `job` (an edited raw's render job) from its camera JPEG (`loader` at `path`, at most
 /// `edge` px) instead of its sensor data: a draft with its settings, white balance as shot (the
 /// JPEG's colours are the camera's, on no Kelvin scale). `None`: the JPEG can't be read, or the
@@ -2497,6 +2505,37 @@ impl crate::Session {
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
         self.build_job(id, max_w, max_h, before, apply_crop, None)
+    }
+
+    /// The loupe's second picture of an imported raw, between its thumbnail and its sharp render: the same
+    /// development at [`BETTER_EDGE`] px from a reduced decode (a C-RAW CR3's coarsest wavelet levels, a quarter of
+    /// its entropy data), or from the photo's decoded source when it has one. `None` for a browsed photo, a file
+    /// that has no reduced decode (it would cost a second full decode beside the sharp render) and where the host
+    /// installed no such loader. Its decode is never kept as the photo's source ([`Self::accept`]).
+    pub fn better_job(&mut self, id: PhotoId, apply_crop: bool) -> Option<RenderJob> {
+        let p = self.rendered_photo_of(id)?;
+        // (only a CR3 can decode at a reduced size: any other raw keeps its thumbnail as the quick picture)
+        if p.local || p.kind != MediaKind::Raw || !p.format.eq_ignore_ascii_case("cr3") {
+            return None;
+        }
+        let draft = self.media.draft_loader.clone()?;
+        let mut job = self.build_job(id, BETTER_EDGE, BETTER_EDGE, false, apply_crop, None)?;
+        match &mut job.source {
+            // (a denoised photo's picture comes from its denoised twin, which a reduced decode does not have)
+            SourceRef::File { denoise: Some(_), .. } => return None,
+            SourceRef::File { max_edge, reduced, fallback, .. } => {
+                *max_edge = BETTER_EDGE;
+                *reduced = Some(draft);
+                *fallback = None;
+            }
+            SourceRef::Loaded(_) | SourceRef::Fit { .. } => {}
+            _ => return None,
+        }
+        job.cache = None;
+        job.view_cache = None;
+        job.latest = None;
+        job.kept = None;
+        Some(job)
     }
 
     /// A grid/filmstrip thumbnail job: the long edge is rounded up to one of [`THUMB_SIZES`]
@@ -2794,7 +2833,8 @@ impl crate::Session {
     /// imported, with a preview loader installed. `rect` is the square around the face, `edge` the
     /// tile, `needed` the source's long edge the develop render would ask for.
     fn face_preview_cut(&self, p: &Photo, rect: lcc_geom::Rect, edge: usize, needed: usize) -> Option<crate::face_tiles::PreviewCut> {
-        let (path, loader) = self.embedded_of(p)?;
+        // (a face tile is no view of the photo: an imported one's may come from its camera JPEG too)
+        let (path, loader) = self.camera_jpeg_of(p).filter(|_| crate::import::has_import_look(p))?;
         if p.develop.orientation != lcc_geom::Orientation::Normal || self.media.availability.is_offline(&path) || p.width == 0 || p.height == 0 {
             return None;
         }
@@ -2916,7 +2956,17 @@ impl crate::Session {
     /// enough) otherwise had no picture in the grid, the filmstrip or the loupe until a full raw
     /// render, seconds a photo for a 45 MP CR3. Only an unedited raw's is its final picture
     /// ([`Self::embedded_thumb_is_final`]); for the others a render replaces it.
+    ///
+    /// Only a browsed photo (not imported, [`Photo::local`]) shows it. An imported photo is shown the way Lightroom
+    /// Classic shows it: only the app's own renders, a small one first (a CR3's thumbnail decodes only its coarsest
+    /// wavelet levels), then sharper ones of the same look. The camera's JPEG differs from them in colour, tone and framing
+    /// (in-camera lens correction), so swapping it for the render made the picture jump under the user while culling.
     fn embedded_stand_in_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
+        self.camera_jpeg_of(p).filter(|_| p.local)
+    }
+
+    /// The embedded preview of any raw (path, loader), when the app installed a loader, imported or not.
+    fn camera_jpeg_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
         match (&p.source, &self.media.preview_loader) {
             (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw => Some((path.clone(), l.clone())),
             _ => None,
@@ -2991,9 +3041,9 @@ impl crate::Session {
         let key = h.0 as u64;
         let as_shot = crate::import::looks_as_shot(&p);
         let want = self.placement_with(&p, &p.develop, apply_crop);
-        // an edited photo: its last view, else its last grid thumbnail (its edit, if older); a photo
-        // as shot has its camera JPEG, sharper than a thumbnail
-        let latest = if as_shot {
+        // an edited photo: its last view, else its last grid thumbnail (its edit, if older); a browsed photo
+        // as shot has its camera JPEG, sharper than a thumbnail (an imported one shows only renders)
+        let latest = if as_shot && p.local {
             Vec::new()
         } else {
             vec![(self.media.rendered.clone(), latest_view_key(&p, apply_crop)), (self.media.rendered.clone(), latest_thumb_key(&p))]
@@ -3011,6 +3061,12 @@ impl crate::Session {
         let embedded_cache = embedded
             .as_ref()
             .map(|(_, _, edge)| (self.media.rendered.clone(), Hasher128::new().str(&pixels_key(&p)).str("embedded").u64(*edge as u64).finish()));
+        // an imported raw's quick picture is its own render, sharper than its thumbnail (which the loupe shows from
+        // the filmstrip meanwhile): the same look, only the detail changes when the sharp render replaces it
+        let small = match self.better_job(id, apply_crop) {
+            Some(better) => Some(Box::new(better)),
+            None => apply_crop.then(|| Box::new(small)),
+        };
         Some(QuickJob {
             request_id: 0,
             photo: id,
@@ -3019,7 +3075,7 @@ impl crate::Session {
             embedded,
             embedded_cache,
             embedded_on_disk: false,
-            small: apply_crop.then(|| Box::new(small)),
+            small,
             latest,
             fit: None,
             draft,
@@ -3135,6 +3191,9 @@ impl crate::Session {
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_file_lens`]).
     pub fn accept(&mut self, r: &RenderResult) {
         if let Some(src) = &r.loaded
+            // (a reduced decode above the thumbnail level is a stand-in's: the photo's renders at that level need the
+            // whole image)
+            && (!src.reduced || r.level == SourceLevel::Thumb)
             && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| Hasher128::new().str(&pixels_key(p)).finish() == key))
             // (not a source decoded with settings the photo no longer has: one decoded for them replaces it)
             && self.rendered_photo_of(r.photo).is_none_or(|p| src.serves(&LoadOptions::for_photo(&p)))
@@ -3514,6 +3573,8 @@ mod thumbnail_hash_tests {
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(8), height: 2, data: vec![[9, 8, 7, 255]; edge.min(8) * 2] })));
         let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
         raw.kind = MediaKind::Raw;
+        // (browsed, not imported: only those stand in with their camera JPEG)
+        raw.local = true;
         let mut d = raw.camera_defaults();
         d.profile.camera = "dcp:body-71".into();
         raw.develop = Arc::new(d);
@@ -3529,6 +3590,30 @@ mod thumbnail_hash_tests {
         assert!(s.embedded_full_job(PhotoId(1), 8192).is_some(), "framed and exposed as shot: a fair focus check");
     }
 
+    /// An imported raw (note 16 of the 28 Nov cull: Lightroom Classic's tiers) never stands in with its camera JPEG,
+    /// edited or not, in the loupe, the grid or the 1:1 view, nor with a draft made from it: its own renders only.
+    #[test]
+    fn an_imported_raw_never_stands_in_with_its_camera_jpeg() {
+        let mut s = crate::Session::new();
+        s.media.preview_loader =
+            Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(8), height: 2, data: vec![[9, 8, 7, 255]; edge.min(8) * 2] })));
+        for (id, exposure) in [(1, 0.0), (2, 0.3)] {
+            let mut raw = Photo::new(PhotoId(id), Source::File { path: format!("i{id}.cr3") }, "i.cr3", "CR3", 6000, 4000, "2026-01-01");
+            raw.kind = MediaKind::Raw;
+            let mut d = raw.camera_defaults();
+            d.light.exposure = exposure;
+            raw.develop = Arc::new(d);
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+            let p = s.catalog.photo(PhotoId(id)).unwrap().clone();
+            assert!(!s.embedded_thumb_is_final(&p), "photo {id}: its thumbnail is rendered");
+            let q = s.quick_view_job(PhotoId(id), 64, true).unwrap();
+            assert!(q.embedded.is_none() && q.draft.is_none(), "photo {id}: the loupe's stand-in is a render");
+            let thumb = s.thumb_job(PhotoId(id), 256).unwrap();
+            assert!(s.quick_thumb_job(&thumb).is_none_or(|q| q.embedded.is_none() && q.draft.is_none()), "photo {id}: the grid's");
+            assert!(s.embedded_full_job(PhotoId(id), 8192).is_none(), "photo {id}: the 1:1 view's");
+        }
+    }
+
     /// An edited raw (here: exposure) never stands in with its camera JPEG, which is unedited and
     /// uncropped: its first picture is a fast draft of the edit made from that JPEG.
     #[test]
@@ -3538,6 +3623,8 @@ mod thumbnail_hash_tests {
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(8), height: 2, data: vec![[9, 8, 7, 255]; edge.min(8) * 2] })));
         let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
         raw.kind = MediaKind::Raw;
+        // (browsed, not imported: only those stand in with their camera JPEG)
+        raw.local = true;
         let mut d = raw.camera_defaults();
         d.light.exposure = 0.3;
         raw.develop = Arc::new(d);
@@ -3565,6 +3652,8 @@ mod thumbnail_hash_tests {
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })));
         let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.arw".into() }, "a.arw", "ARW", 6000, 4000, "2026-10-01");
         raw.kind = MediaKind::Raw;
+        // (browsed, not imported: only those stand in with their camera JPEG)
+        raw.local = true;
         let imported_now = raw.camera_defaults();
         assert!(imported_now.detail.nr_outliers, "a raw imported now has the box on");
         let mut imported_before = imported_now.clone();
@@ -3594,6 +3683,8 @@ mod thumbnail_hash_tests {
         }));
         let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
         raw.kind = MediaKind::Raw;
+        // (browsed, not imported: only those stand in with their camera JPEG)
+        raw.local = true;
         raw.develop = Arc::new(raw.camera_defaults());
         s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let jpeg = Photo::new(PhotoId(2), Source::File { path: "b.jpg".into() }, "b.jpg", "JPEG", 600, 400, "2026-01-01");
@@ -3953,6 +4044,8 @@ mod thumbnail_hash_tests {
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })));
         let mut raw = Photo::new(PhotoId(1), Source::File { path: "IMG_1370.CR3".into() }, "IMG_1370.CR3", "CR3", 6000, 4000, "2026-10-01");
         raw.kind = MediaKind::Raw;
+        // (browsed, not imported: only those stand in with their camera JPEG)
+        raw.local = true;
         raw.meta.camera = "Canon Canon EOS R8".into();
         assert!(!raw.relative_wb(), "the R8 is edited in Kelvin");
         assert_eq!(raw.camera_defaults().wb.scale, lcc_develop::WbScale::Kelvin, "its defaults are on the Kelvin scale");
