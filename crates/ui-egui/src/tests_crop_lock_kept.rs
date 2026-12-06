@@ -244,3 +244,21 @@ fn x_swaps_keep_the_lock_shown_on_an_untouched_photo() {
         assert!((lock - shape).abs() < 0.02 && (rect - shape).abs() < 0.02, "swap {i}: lock {lock}, rect {rect}, want {shape}");
     }
 }
+
+/// Constrain Crop's fit after a Transform slider (or Upright) is the first edit of an untouched crop:
+/// the crop stays locked to the photo's shape, and cropping on keeps that ratio.
+#[test]
+fn a_constrain_crop_fit_keeps_the_lock_for_the_edits_after_it() {
+    let mut h = crop_tool();
+    let want = photo_ratio(&h);
+    ask(&mut h, "engine.execute", json!({"command": "develop.merge", "params": {"settings": {"geometry": {"constrain_crop": true}}, "label": "Constrain Crop"}}));
+    ask(&mut h, "engine.execute", json!({"command": "develop.set", "params": {"control": "geometry.vertical", "value": -60.0}}));
+    let id = h.app.session.active().expect("a photo");
+    assert!(!untouched(&h, id), "the fit tightened the crop");
+    let (lock, rect, _) = crop_state(&h);
+    assert!(lock.is_some_and(|l| (l - want).abs() < 0.01), "still locked: {lock:?} vs {want}");
+    assert!((rect - want).abs() < 0.01, "at the photo's shape: {rect}");
+    assert!(h.app.crop_tool_aspect().is_some_and(|(a, b)| (f64::from(a) / f64::from(b) - want).abs() < 0.01), "the tool shows it locked");
+    ask(&mut h, "engine.execute", json!({"command": "crop.straighten", "params": {"angle": 3.0}}));
+    assert_locked(&h, want, "straightening after the fit");
+}

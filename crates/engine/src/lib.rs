@@ -740,6 +740,9 @@ pub struct Session {
     /// Reset Settings on New Mask: once a new mask took [`mask_next`](Self::mask_next), it goes back
     /// to zero, so the next one starts at zero unless something is dialed in again.
     pub mask_reset_new: bool,
+    /// The crop tool's remembered choice is free (no lock): the app mirrors it here so that a
+    /// Constrain Crop fit of an untouched crop ([`Self::fit_constrained_crop`]) does not lock it.
+    pub crop_default_free: bool,
     /// Saved colour-label name sets.
     pub label_sets: Vec<cmd::manage::LabelSet>,
     /// File-name templates saved by name (Rename Photos, Export), kept with the library's preferences.
@@ -1097,6 +1100,7 @@ impl Session {
             mask_next: Default::default(),
             mask_next_set: false,
             mask_reset_new: false,
+            crop_default_free: false,
             label_sets: Vec::new(),
             naming_presets: Vec::new(),
             eye_cull: None,
@@ -1980,6 +1984,18 @@ impl Session {
             crate::media::render_lens(photo),
         );
         d.crop.geometry.rect = frame.crop.rect;
+        // The crop tool shows an untouched photo's crop locked to the photo's shape (until the lock
+        // is turned off). This fit is the first edit of that crop, so it keeps the lock: the box
+        // the tool shows after an Upright, a Transform slider or a lens correction stays locked, at
+        // the ratio it has now.
+        if before.crop == lcc_develop::Crop::default() && d.crop.aspect.is_none() && !self.crop_default_free {
+            let (pw, ph) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
+            let (w, h) = if d.orientation.swaps_axes() { (ph, pw) } else { (pw, ph) };
+            let r = d.crop.geometry.rect_px(w, h);
+            if r.width() > 0.0 && r.height() > 0.0 && d.crop.geometry.rect != before.crop.geometry.rect {
+                d.crop.aspect = Some(((r.width() * 100.0).round().max(1.0) as u32, (r.height() * 100.0).round().max(1.0) as u32));
+            }
+        }
         d
     }
 
