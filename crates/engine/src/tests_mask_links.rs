@@ -573,6 +573,43 @@ fn a_reorder_reaches_the_linked_copies_on_the_other_selected_photos() {
     assert_eq!(masks(&s, b).iter().position(|m| m.id == own && m.link.is_empty()), Some(0), "b's own mask stays first");
 }
 
+/// The user's standing rule (decision #4): Paste from Previous makes the photo an exact copy of the previous frame, masks
+/// included (they replace the photo's own), whatever Copy Settings has ticked. Copy / Paste uses only the ticked groups, so
+/// the photo's own masks stay unless Masks is ticked.
+#[test]
+fn paste_from_previous_replaces_the_masks_and_copy_paste_follows_the_ticked_groups() {
+    let (mut s, [a, b, c]) = photos::<3>();
+    let line = |m: &Mask| linear(m, 0);
+    // a: a gradient; b and c: a radial of their own each
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "linear", "start": [0.5, 0.2], "end": [0.5, 0.7]})).unwrap();
+    for id in [b, c] {
+        s.execute("library.select", &json!({"ids": [id.0]})).unwrap();
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    }
+    let own_c = masks(&s, c);
+    // Copy Settings ticks Light only, yet Paste from Previous takes everything: b's masks become a's
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [b.0]})).unwrap();
+    s.execute("develop.pastePrevious", &json!({})).unwrap();
+    let on_b = masks(&s, b);
+    assert_eq!(on_b.len(), 1, "the photo's own radial is gone: the masks are the previous photo's");
+    assert_eq!(line(&on_b[0]), line(&masks(&s, a)[0]), "b has a's gradient");
+    // Copy / Paste with only Light ticked leaves c's own mask alone
+    s.execute("library.select", &json!({"ids": [c.0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    assert_eq!(masks(&s, c), own_c, "Copy / Paste keeps to the ticked groups");
+    // with Masks ticked it brings a's masks
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("develop.copy", &json!({"groups": ["masks"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [c.0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let on_c = masks(&s, c);
+    assert_eq!(on_c.len(), 1);
+    assert_eq!(line(&on_c[0]), line(&masks(&s, a)[0]), "Masks ticked: c has a's gradient");
+}
+
 /// Audit ENG-5: after an undo that removes the selected mask, the settings dialed in go to the next mask, not to a
 /// mask that is gone.
 #[test]
