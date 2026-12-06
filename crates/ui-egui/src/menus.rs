@@ -1910,7 +1910,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.brush_erase);
             if on && app.ui.tool != "brush" {
                 // erasing needs the brush: pick it up on the selected mask
-                if let Err(e) = app.run("tool.brush", json!({})) {
+                if let Err(e) = app.run("tool.brush", json!({"selected": true})) {
                     return Some(Err(e));
                 }
             }
@@ -2254,9 +2254,19 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "brush"})));
                     }
+                    // A mask that only came selected with the photo (landed on, or carried from the photo before) is
+                    // not one the brush was asked to paint into: the key arms a new mask, as a tile does. `selected`
+                    // ({selected: true}) keeps the selection, for what picks the brush up on purpose (Erase).
+                    let came_with_photo = p.get("selected").and_then(Value::as_bool) != Some(true)
+                        && p.get("op").is_none()
+                        && app.ui.tool != "brush"
+                        && app
+                            .mask_landing
+                            .auto
+                            .is_some_and(|(photo, m)| app.session.active().map(|id| id.0) == Some(photo) && app.session.active_mask == Some(m));
                     // A new mask is armed: the first stroke makes it. Add/Subtract are selection
                     // operations, not the brush's Erase mode: paint positively into a new component.
-                    if p.get("new").and_then(Value::as_bool) == Some(true) {
+                    if p.get("new").and_then(Value::as_bool) == Some(true) || came_with_photo {
                         if let Err(e) = crate::panels::masking::arm_new(app, "brush") {
                             return Some(Err(e));
                         }
