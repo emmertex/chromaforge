@@ -2565,14 +2565,6 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
     }
 }
 
-/// Whether the selected mask only came selected with the photo (the engine carried the linked copy of the mask selected
-/// on the photo before), not one the user picked or made on this photo.
-pub(crate) fn mask_came_with_photo(app: &LccApp) -> bool {
-    app.mask_landing
-        .auto
-        .is_some_and(|(photo, m)| app.session.active().map(|id| id.0) == Some(photo) && app.session.active_mask == Some(m))
-}
-
 pub(crate) fn is_mask_tool(tool: &str) -> bool {
     matches!(
         tool,
@@ -2713,10 +2705,6 @@ pub(crate) struct Landing {
     seen: Option<(Option<u64>, bool)>,
     /// The mask selected when a tool was armed for a new one (photo, mask).
     before_arm: Option<(u64, Option<u32>)>,
-    /// The mask that came selected with the photo (photo, mask): carried by the engine from the photo before, not
-    /// picked or made on this one. The Brush and Object keys arm a new mask there instead of working into it; picking
-    /// or making a mask on purpose ends this.
-    pub(crate) auto: Option<(u64, u32)>,
 }
 
 /// Which mask Masks has selected, worked out every frame:
@@ -2742,24 +2730,12 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         && photo == Some(p)
         && let Some(id) = before.filter(|id| has(*id))
     {
-        // put away without making a mask: the one selected before (still the one that came with the photo, if it was)
-        let was_auto = app.mask_landing.auto;
+        // put away without making a mask: the one selected before
         let _ = app.run("mask.select", json!({"id": id}));
-        if was_auto == Some((p, id)) {
-            app.mask_landing.auto = was_auto;
-        }
     }
     let seen = (photo, in_masks);
     let entered = in_masks && app.mask_landing.seen != Some(seen);
-    let arrived = app.mask_landing.seen.map(|s| s.0) != Some(photo);
     app.mask_landing.seen = Some(seen);
-    if arrived
-        && !armed
-        && let Some((p, id)) = photo.zip(app.session.active_mask.filter(|id| has(*id)))
-    {
-        // (the engine carried the linked copy of the mask selected on the photo before)
-        app.mask_landing.auto = Some((p, id));
-    }
     // a visit to Masks ends when it is left: what was picked in it is forgotten
     if !in_masks {
         app.mask_landing.memory.clear();
@@ -2775,12 +2751,10 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
             (current, Some(id)) => {
                 if current != Some(id) {
                     let _ = app.run("mask.select", json!({"id": id}));
-                    app.mask_landing.auto = None;
                 }
             }
             (Some(_), None) if !brush_carried => {
                 let _ = app.run("mask.select", json!({"id": null}));
-                app.mask_landing.auto = None;
             }
             _ => {}
         }

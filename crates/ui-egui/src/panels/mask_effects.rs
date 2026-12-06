@@ -742,7 +742,8 @@ pub fn start_style_brush(app: &mut LccApp, ctx: &egui::Context, name: &str) {
     match app.run("mask.styleBrush", json!({"name": name})) {
         Ok(v) => {
             take_brush(app, v.get("brush").unwrap_or(&Value::Null));
-            if let Err(e) = app.run("tool.brush", json!({})) {
+            // (the brush paints into the mask just made, not into a new one)
+            if let Err(e) = app.run("tool.brush", json!({"selected": true})) {
                 app.toast_error(ctx, e);
                 return;
             }

@@ -1880,10 +1880,6 @@ impl LccApp {
             // an overlay switched on with O (it comes back when the slider rests)
             self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
         }
-        if r.is_ok() && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate") || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null()))) {
-            // a mask picked or made on purpose is no longer one the photo came with
-            self.mask_landing.auto = None;
-        }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A picked mask with settings peeks its overlay for a moment so the user sees which mask is on (#1109)
             self.mask_pick_overlay();

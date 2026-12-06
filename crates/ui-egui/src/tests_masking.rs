@@ -2923,7 +2923,8 @@ fn no_mask_overlay_covers_the_photo_while_a_brush_stroke_is_painted() {
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.6}}));
     h.app.ui.mask_adjusting_until = None;
     exec(&mut h, "view.maskOverlay", json!({"show": true}));
-    exec(&mut h, "tool.brush", json!({}));
+    // (the Add button's brush: painting into the mask that is selected)
+    exec(&mut h, "tool.brush", json!({"op": "add"}));
     let overlay = |h: &Headless| crate::panels::detail::view_overlay(&h.app, &develop(h), false);
     assert!(matches!(overlay(&h), Overlay::Mask { .. }), "O shows the overlay at rest");
     pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.6}, {"kind": "drag", "x": 0.32, "y": 0.6}, {"kind": "drag", "x": 0.45, "y": 0.6}]));
@@ -3561,10 +3562,11 @@ fn the_brush_key_on_a_photo_with_a_gradient_arms_a_new_mask_and_leaves_the_gradi
         assert_eq!(after.len(), 2, "{what}: the stroke made a mask of its own");
         assert_eq!(after[0], before[0], "{what}: the gradient is as it was");
         assert!(matches!(after[1].components[0].shape, MaskShape::Brush { .. }), "{what}");
-        // a mask picked on purpose is painted into by the key
+        // a mask picked on purpose is not painted into by the key either: it arms a new mask again
         exec(&mut h, "mask.select", json!({"id": before[0].id}));
         exec(&mut h, "tool.brush", json!({}));
-        assert_eq!(h.app.session.active_mask, Some(before[0].id), "{what}: picked on purpose, kept");
+        assert_eq!(h.app.session.active_mask, None, "{what}: the key arms a new mask even with one picked");
+        assert!(h.app.ui.mask_new.is_some(), "{what}");
         h.settle(SETTLE);
         // (back to one mask on the photo for the next round)
         exec(&mut h, "mask.delete", json!({"id": after[1].id}));

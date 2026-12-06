@@ -1918,7 +1918,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             let on = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.brush_erase);
             if on && app.ui.tool != "brush" {
                 // erasing needs the brush: pick it up on the selected mask
-                if let Err(e) = app.run("tool.brush", json!({})) {
+                if let Err(e) = app.run("tool.brush", json!({"selected": true})) {
                     return Some(Err(e));
                 }
             }
@@ -2262,16 +2262,13 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "brush"})));
                     }
-                    // A mask that only came selected with the photo (landed on, or carried from the photo before) is
-                    // not one the brush was asked to paint into: the key arms a new mask, as a tile does. `selected`
-                    // ({selected: true}) keeps the selection, for what picks the brush up on purpose (Erase).
-                    let came_with_photo = p.get("selected").and_then(Value::as_bool) != Some(true)
-                        && p.get("op").is_none()
-                        && app.ui.tool != "brush"
-                        && crate::panels::masking::mask_came_with_photo(app);
+                    // The key (and the tile) always arms a NEW mask, whichever mask is picked: a tool paints into an existing
+                    // mask only after that mask's Add or Subtract was chosen (`op`, a new component). `selected`
+                    // ({selected: true}) keeps what is selected, for what picks the brush up on purpose (Erase).
+                    let keep = p.get("selected").and_then(Value::as_bool) == Some(true) || p.get("op").is_some();
                     // A new mask is armed: the first stroke makes it. Add/Subtract are selection
                     // operations, not the brush's Erase mode: paint positively into a new component.
-                    if p.get("new").and_then(Value::as_bool) == Some(true) || came_with_photo {
+                    if !keep {
                         if let Err(e) = crate::panels::masking::arm_new(app, "brush") {
                             return Some(Err(e));
                         }
@@ -2306,21 +2303,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "object"})));
                     }
-                    // (a mask that only came selected with the photo is not one the tool was asked to refine: it arms a new mask)
-                    let came_with_photo = p.get("op").is_none() && app.ui.tool != "object" && crate::panels::masking::mask_came_with_photo(app);
-                    let r = if p.get("new").and_then(Value::as_bool) == Some(true)
-                        || app.session.active_mask.is_none()
-                        || app.ui.mask_new.is_some()
-                        || came_with_photo
-                    {
-                        crate::panels::masking::arm_new(app, "object")
-                    } else if let Some(op) = p.get("op").and_then(Value::as_str) {
-                        app.run("mask.addComponent", json!({"kind": "object", "op": op}))
-                    } else {
-                        app.ui.right = RightPanel::Masking;
-                        app.ui.view = ViewMode::Detail;
-                        app.ui.tool = "object".into();
-                        Ok(json!({"armed": "object"}))
+                    // the key arms a NEW mask whichever mask is picked; Add / Subtract (`op`) add a component to the picked one
+                    let r = match p.get("op").and_then(Value::as_str) {
+                        Some(op) if app.session.active_mask.is_some() && app.ui.mask_new.is_none() => {
+                            app.run("mask.addComponent", json!({"kind": "object", "op": op}))
+                        }
+                        _ => crate::panels::masking::arm_new(app, "object"),
                     };
                     return Some(r);
                 }

@@ -166,21 +166,95 @@ fn an_object_drag_makes_no_empty_mask() {
     assert!(h.app.ui.mask_new.is_some(), "the tool is still armed");
 }
 
-/// The Object key on a mask that only came selected with the photo arms a new mask (as the Brush key does).
+/// The user's rule (point 1): every tool key arms a NEW mask, even with a mask picked on purpose. The picked mask is
+/// left alone: no component is added to it and nothing is painted into it.
 #[test]
-fn the_object_key_on_a_mask_that_came_with_the_photo_arms_a_new_mask() {
+fn every_tool_key_arms_a_new_mask_even_with_a_mask_picked() {
+    for tool in ["brush", "linear", "radial", "object", "colorRange"] {
+        let mut h = photo_with_a_gradient();
+        exec(&mut h, "mask.select", json!({"id": 1}));
+        h.settle(SETTLE);
+        let before = masks(&h);
+        exec(&mut h, &format!("tool.{tool}"), json!({}));
+        h.step();
+        assert_eq!(h.app.session.active_mask, None, "{tool}: the picked mask is let go");
+        assert_eq!(h.app.ui.mask_new.as_ref().map(|(_, k)| k.as_str()), Some(tool), "{tool}: a new mask of the kind is armed");
+        assert_eq!(h.app.ui.tool, tool);
+        assert_eq!(masks(&h), before, "{tool}: the picked mask has no new component");
+    }
+}
+
+/// Point 2: a tool combines with an existing mask only after that mask's Add or Subtract was chosen, for that one
+/// component; the next tool key arms a new mask again.
+#[test]
+fn a_tool_joins_a_picked_mask_only_after_add_or_subtract_and_then_arms_new_masks_again() {
     let mut h = photo_with_a_gradient();
-    // leave Masks and come back: it lands on the photo's mask
-    exec(&mut h, "panel.edit", json!({}));
+    h.app.ui.brush_auto_mask = false;
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    // the Subtract button's brush: a new component of the picked mask, painted into by the next stroke
+    exec(&mut h, "tool.brush", json!({"op": "subtract"}));
+    h.settle(SETTLE);
+    let m = &masks(&h)[0];
+    assert_eq!(m.components.len(), 2, "Subtract added a component to the picked mask");
+    assert_eq!(m.components[1].op, lcc_develop::MaskOp::Subtract);
+    assert_eq!(h.app.session.active_mask, Some(1), "the picked mask stays selected");
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "up", "x": 0.2, "y": 0.2}]));
+    let after = masks(&h);
+    assert_eq!(after.len(), 1, "the stroke went into the picked mask");
+    let MaskShape::Brush { strokes } = &after[0].components[1].shape else { panic!("a brush component") };
+    assert_eq!(strokes.len(), 1);
+    // the key again: a new mask, and a stroke makes it without touching the first
+    exec(&mut h, "tool.brush", json!({}));
     h.step();
-    exec(&mut h, "panel.masking", json!({}));
-    h.step();
-    h.step();
-    assert_eq!(h.app.session.active_mask, Some(1), "Masks landed on the gradient");
-    exec(&mut h, "tool.object", json!({}));
-    assert_eq!(h.app.session.active_mask, None, "no mask is selected");
-    assert!(h.app.ui.mask_new.is_some(), "a new Object mask is armed");
+    assert!(h.app.ui.mask_new.is_some() && h.app.session.active_mask.is_none(), "the key arms a new mask");
+    pointer(&mut h, json!([{"kind": "down", "x": 0.8, "y": 0.8}, {"kind": "up", "x": 0.8, "y": 0.8}]));
+    let last = masks(&h);
+    assert_eq!(last.len(), 2, "the stroke made a mask of its own");
+    assert_eq!(last[0], after[0], "the first mask is as it was");
+}
+
+/// Point 3: a click on any mask's pin, whatever tool the pointer holds, picks that pin's mask for editing (its handles
+/// show), puts the tool away and makes no mask, stroke or pick.
+#[test]
+fn a_click_on_a_pin_puts_any_tool_away_and_edits_the_pins_mask() {
+    for tool in ["brush", "linear", "radial", "colorRange", "object"] {
+        let mut h = photo_with_a_gradient();
+        exec(&mut h, &format!("tool.{tool}"), json!({}));
+        h.settle(SETTLE);
+        let before = masks(&h);
+        click_pin(&mut h);
+        h.step();
+        assert_eq!(masks(&h), before, "{tool}: nothing was made or changed");
+        assert_eq!(h.app.session.active_mask, Some(1), "{tool}: the pin's mask is the one edited");
+        assert_eq!(h.app.ui.tool, "", "{tool}: the tool the pointer held is put away");
+        assert!(h.app.ui.mask_new.is_none(), "{tool}");
+        let handles = h.app.widgets.iter().filter(|(w, _)| w.starts_with("maskHandle:1:")).count();
+        assert_eq!(handles, 2, "{tool}: its handles show for editing");
+    }
+}
+
+/// Point 3 of the dead zone: nothing is created from a press beside the photo, whatever the tool, a Linear included. An
+/// existing gradient's handle may still be dragged past the edge.
+#[test]
+fn nothing_is_created_beside_the_photo_but_a_handle_may_be_dragged_there() {
+    for tool in ["linear", "radial", "brush", "object"] {
+        let mut h = photo_with_a_gradient();
+        exec(&mut h, &format!("tool.{tool}"), json!({}));
+        h.settle(SETTLE);
+        let before = masks(&h);
+        let (bx, by) = beside_the_photo(&h);
+        pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "up", "x": bx, "y": by}]));
+        pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": 0.5, "y": 0.3}, {"kind": "drag", "x": 0.6, "y": 0.6}, {"kind": "up", "x": 0.6, "y": 0.6}]));
+        assert_eq!(masks(&h), before, "{tool}: a press beside the photo made or changed a mask");
+    }
+    // moving is allowed: the selected gradient's end handle dragged past the bottom edge
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    h.settle(SETTLE);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.5, "y": 0.6}, {"kind": "drag", "x": 0.5, "y": 0.9}, {"kind": "drag", "x": 0.5, "y": 1.05}, {"kind": "up", "x": 0.5, "y": 1.05}]));
     assert_eq!(masks(&h).len(), 1);
+    let MaskShape::Linear { end, .. } = masks(&h)[0].components[0].shape.clone() else { panic!("linear") };
+    assert!(end.y > 1.0, "the handle went past the edge: {end:?}");
 }
 
 /// A pin drag in hand does not outlive the Masking panel: the gesture and its undo step end.
