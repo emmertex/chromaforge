@@ -62,7 +62,9 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         None => app.session.active().ok_or("no photo selected")?,
     };
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
-    let timeout = std::time::Duration::from_secs_f64(p.get("timeout").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0 && *t < 86_400.0).unwrap_or(600.0));
+    let timeout = std::time::Duration::from_secs_f64(
+        p.get("timeout").and_then(Value::as_f64).filter(|t| t.is_finite() && *t >= 0.0 && *t < 86_400.0).unwrap_or(600.0),
+    );
     if app.tasks.is_running(LABEL) {
         return Err("Auto Locate is already searching".into());
     }
@@ -96,7 +98,12 @@ pub(crate) fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
             }),
             Ok((None, unsure)) => {
                 app.toast(ctx, crate::i18n::tr("This photo's file isn't near the rest of the library. Try Locate Missing File…").to_string());
-                Err(if unsure { "several files look like this photo's; use Locate Missing File…" } else { "this photo's file was not found near the rest of the library" }.to_string())
+                Err(if unsure {
+                    "several files look like this photo's; use Locate Missing File…"
+                } else {
+                    "this photo's file was not found near the rest of the library"
+                }
+                .to_string())
             }
             Err(e) => Err(e),
         };
