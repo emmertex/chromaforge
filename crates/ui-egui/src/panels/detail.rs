@@ -5079,13 +5079,17 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // stroke's dab spacing, feather and flow (issue #517)
         // a mask with settings and Auto Mask off shows the stroke's effect while it is painted (the
         // stroke goes to the mask live); the red stroke is for a mask without settings, or with the
-        // overlay on
+        // overlay on. A tool armed for a new mask counts as one with settings when the new mask will
+        // start with some (dialed in or a mask effect applied before the first stroke): the first
+        // live send makes the mask, and the rest of the stroke goes into it
         let target = if app.ui.mask_new.is_some() { None } else { d.masks.iter().find(|m| Some(m.id) == active) };
-        let live = !app.ui.brush_auto_mask && target.is_some_and(mask_has_settings);
+        let new_with_settings = app.ui.mask_new.is_some() && app.session.mask_next != lcc_develop::LocalAdjustments::default();
+        let live = !app.ui.brush_auto_mask && (new_with_settings || target.is_some_and(mask_has_settings));
+        // (sent from the press on: the stroke never shows in the overlay colour first)
         if live
             && resp.dragged()
             && let Some(Gesture::Brush { points, pressure, erase, sent }) = &app.gesture
-            && points.len() > 1
+            && !points.is_empty()
         {
             let (points, pressure, erase, sent) = (points.clone(), pressure.clone(), erase.clone(), *sent);
             if sent == 0 {
@@ -5098,9 +5102,18 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             {
                 *sent = n;
                 ui.ctx().request_repaint();
+                // the first send of a tool armed for a new mask made it: the rest goes into it
+                if app.ui.mask_new.take().is_some() {
+                    app.ui.active_mask_component = Some(0);
+                }
             }
         }
-        if let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture {
+        // the stroke is drawn in the overlay's colour only while the overlay is on: with it off the stroke shows
+        // nothing of its own (a mask with settings shows its effect, sent live)
+        if !live
+            && app.ui.mask_overlay
+            && let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture
+        {
             let screen: Vec<Pos2> = {
                 let mmap = map.for_mask_id(d, active);
                 points.iter().map(|q| mmap.screen(*q)).collect()
