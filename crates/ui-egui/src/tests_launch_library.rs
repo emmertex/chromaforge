@@ -387,6 +387,38 @@ fn remove_from_list_forgets_one_library_and_deletes_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One click on a catalog in the window opens it, as Return does for the highlighted one; a missing catalog is
+/// only highlighted.
+#[test]
+fn one_click_on_a_catalog_in_the_window_opens_it() {
+    let dir = temp("click-opens");
+    let (a, b) = (make_library(&dir.join("Alpha")), make_library(&dir.join("Beta")));
+    let gone = dir.join("Gone").to_string_lossy().into_owned();
+    let mut h = asking(vec![a.clone(), gone.clone(), b.clone()], &a, None);
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:1"}), T);
+    settle(&mut h);
+    assert!(h.app.session.library.is_none() && h.app.library_problem.is_some(), "a missing catalog doesn't open");
+    assert_eq!(h.app.library_problem.as_ref().unwrap().chooser.as_ref().unwrap().selected, Some(1), "it is highlighted");
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:2"}), T);
+    settle(&mut h);
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(b.clone()), "one click opens Beta");
+    assert!(h.app.library_problem.is_none(), "and the window goes away");
+    drop(h);
+
+    // over the catalog on show, a click on that one goes back to it
+    let dir2 = temp("click-keeps");
+    let (mut h, first, _) = opened_last(&dir2);
+    h.app.run("catalog.chooser", json!({})).unwrap();
+    settle(&mut h);
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:0"}), T);
+    settle(&mut h);
+    assert!(h.app.library_problem.is_none());
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(first));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
 /// File ▸ Libraries' items (the recent libraries; upstream's Open Recent Library).
 fn open_recent(app: &LccApp) -> Vec<crate::menubar::MenuNode> {
     use crate::menubar::MenuNode;
