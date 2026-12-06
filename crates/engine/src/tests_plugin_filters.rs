@@ -581,6 +581,7 @@ fn untagged_16bit_tiff_and_raw_propagate_source_provenance_to_filter_and_analyze
 #[test]
 fn a_display_filter_measures_the_developed_photo() {
     let mut s = Session::with_demo();
+    // (an id of its own: plug-ins are process-wide, and another test installs and uninstalls test.engine.echo)
     install_bytes(&mut s, "test.engine.echostages", &echo_analyze_module("test.engine.echostages"));
     let shown =
         s.execute("develop.pluginFilter.add", &json!({"plugin": "test.engine.echostages", "stage": "display"})).unwrap()["uid"].as_u64().unwrap();
