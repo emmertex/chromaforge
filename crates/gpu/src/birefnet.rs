@@ -13,6 +13,10 @@
 //! (the other card and the CPU carry on). It respects the same switches as GPU rendering and the crash sentinel around
 //! device creation. Every failure is an `Err`, never a panic.
 //!
+//! Its memory counts in the card's render budget (`budget.rs`): the weights for as long as a model is loaded, each
+//! photo's run while it runs, so renders and AI runs on one card wait for each other's room instead of running the card
+//! out of memory together.
+//!
 //! Sources: own design, after the BiRefNet paper (Zheng et al., arXiv 2401.03407), the Swin Transformer paper (Liu et
 //! al., ICCV 2021) and Deformable ConvNets v2 (Zhu et al., CVPR 2019), mirroring the candle implementation in
 //! `lcc-segment` (whose MIT-licensed source is the reference implementation, github.com/ZhengPeng7/BiRefNet).
@@ -89,6 +93,8 @@ struct Dev {
     card: Card,
     /// The most device memory one photo's run has held on this card (its tensors and its read-back), in bytes.
     peak_run: AtomicU64,
+    /// The card's memory budget, shared with its renders.
+    budget: &'static crate::budget::Budget,
 }
 
 static DEVS: [OnceLock<Result<Arc<Dev>, String>>; 2] = [const { OnceLock::new() }, const { OnceLock::new() }];
@@ -159,6 +165,7 @@ fn make_device(backends: wgpu::Backends, card: Card) -> Result<Dev, String> {
     desc.flags = crate::backend::instance_flags_from_env(desc.flags);
     let instance = crate::new_instance(desc);
     let adapter = crate::ai_adapter_on(&instance, backends, card == Card::Second)?;
+    let vram = lcc_gpumem::adapter_memory(&adapter);
     let info = adapter.get_info();
     if info.device_type == wgpu::DeviceType::Cpu {
         return Err(format!("software adapter ({}) skipped: the CPU is faster", info.name));
@@ -241,7 +248,8 @@ fn make_device(backends: wgpu::Backends, card: Card) -> Result<Dev, String> {
         mapped_at_creation: false,
     });
     log::info!("gpu (subject, {which} card): {} ({:?})", info.name, info.backend);
-    Ok(Dev { device, queue, info, limits, layout, pipes, dummy, card, peak_run: AtomicU64::new(0) })
+    let budget = crate::budget::of(card == Card::Second, limits.max_storage_buffer_binding_size.min(limits.max_buffer_size), vram);
+    Ok(Dev { device, queue, info, limits, layout, pipes, dummy, card, peak_run: AtomicU64::new(0), budget })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -648,6 +656,8 @@ pub struct Subject {
     net: Net,
     /// Device memory its weights hold, in bytes.
     weights: u64,
+    /// The weights' room in the card's budget, for as long as the model is loaded.
+    _held: crate::budget::Reservation,
 }
 
 /// Upload a checkpoint to `card`, or say why the model can't run there.
@@ -661,7 +671,9 @@ pub fn load(card: Card, ck: &dyn Checkpoint) -> Result<Subject, String> {
     if let Some(e) = pollster::block_on(scope.pop()) {
         return Err(format!("the GPU ran out of memory for the subject model: {e}"));
     }
-    Ok(Subject { dev, net: net?, weights })
+    let net = net?;
+    let _held = dev.budget.reserve(weights);
+    Ok(Subject { dev, net, weights, _held })
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1164,21 +1176,56 @@ fn to_nhwc(planar: &[f32], px: usize) -> Vec<f32> {
 }
 
 /// Record a network's work with `build` (which returns the tensors to read back and how many values of each), submit
-/// it as one piece of work, wait for it and read the outputs back.
-fn execute(dev: &Arc<Dev>, build: impl FnOnce(&mut Run<'_>) -> Result<Vec<(T, usize)>, String>) -> Result<Vec<Vec<f32>>, String> {
+/// it as one piece of work, wait for it and read the outputs back. `need`: the device memory the run holds at its peak,
+/// waited for in the card's budget like a render's (an export's run as batch work, the window's own at once beside
+/// batch work), and held until the run is done.
+fn execute(dev: &Arc<Dev>, need: u64, build: impl FnOnce(&mut Run<'_>) -> Result<Vec<(T, usize)>, String>) -> Result<Vec<Vec<f32>>, String> {
     if let Some(why) = broken_reason_on(dev.card) {
         return Err(format!("the GPU is not used any more: {why}"));
     }
     if let Some(why) = crate::switched_off() {
         return Err(why);
     }
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_inner(dev, build))).unwrap_or_else(|_| {
+    let Some(_room) = dev.budget.admit(need, false, crate::gate::is_batch(), crate::shutting_down) else {
+        return Err("the app is closing".into());
+    };
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_inner(dev, build))).unwrap_or_else(|_| {
         mark_broken(dev.card, "an AI mask model on the GPU panicked");
-        Err("the GPU runner gave up".into())
-    })
+        Err(Failure::Other("the GPU runner gave up".into()))
+    });
+    match r {
+        Ok(outs) => {
+            dev.budget.succeeded(need);
+            Ok(outs)
+        }
+        // (the budget learns the card holds less than it thought, as after a render that ran out)
+        Err(Failure::OutOfMemory(why)) => {
+            dev.budget.out_of_memory();
+            Err(why)
+        }
+        Err(Failure::Other(why)) => Err(why),
+    }
 }
 
-fn execute_inner(dev: &Arc<Dev>, build: impl FnOnce(&mut Run<'_>) -> Result<Vec<(T, usize)>, String>) -> Result<Vec<Vec<f32>>, String> {
+/// Why a run failed: running out of device memory is told apart, for the card's budget.
+enum Failure {
+    OutOfMemory(String),
+    Other(String),
+}
+
+impl From<String> for Failure {
+    fn from(why: String) -> Failure {
+        Failure::Other(why)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(why: &str) -> Failure {
+        Failure::Other(why.into())
+    }
+}
+
+fn execute_inner(dev: &Arc<Dev>, build: impl FnOnce(&mut Run<'_>) -> Result<Vec<(T, usize)>, String>) -> Result<Vec<Vec<f32>>, Failure> {
     let d = &**dev;
     let Some(_work) = crate::exit::enter() else { return Err("the app is closing".into()) };
     let scopes = [d.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), d.device.push_error_scope(wgpu::ErrorFilter::Validation)];
@@ -1208,7 +1255,7 @@ fn execute_inner(dev: &Arc<Dev>, build: impl FnOnce(&mut Run<'_>) -> Result<Vec<
         for (t, n) in outs {
             let len = *n as u64 * 4;
             if len > t.b.size {
-                return Err(err("an output larger than its buffer"));
+                return Err(err("an output larger than its buffer").into());
             }
             enc.copy_buffer_to_buffer(&t.b.buf, 0, &staging, at, len);
             at += len;
@@ -1230,20 +1277,20 @@ fn execute_inner(dev: &Arc<Dev>, build: impl FnOnce(&mut Run<'_>) -> Result<Vec<
     let (validation, oom) = (pollster::block_on(validation.pop()), pollster::block_on(oom.pop()));
     ok?;
     if let Some(e) = oom {
-        return Err(format!("the GPU ran out of memory: {e}"));
+        return Err(Failure::OutOfMemory(format!("the GPU ran out of memory: {e}")));
     }
     if let Some(e) = validation {
         mark_broken(d.card, &format!("device error: {e}"));
-        return Err(format!("the GPU reported an error: {e}"));
+        return Err(format!("the GPU reported an error: {e}").into());
     }
     if let Err(e) = waited {
         mark_broken(d.card, &format!("the GPU did not finish a photo: {e}"));
-        return Err(format!("the GPU did not finish: {e}"));
+        return Err(format!("the GPU did not finish: {e}").into());
     }
     match rx.recv_timeout(Duration::from_secs(10)) {
         Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("reading the result back failed: {e}")),
-        Err(e) => return Err(format!("reading the result back failed: {e}")),
+        Ok(Err(e)) => return Err(format!("reading the result back failed: {e}").into()),
+        Err(e) => return Err(format!("reading the result back failed: {e}").into()),
     }
     let data = {
         let mapped = slice.get_mapped_range().map_err(|e| format!("reading the result back failed: {e:?}"))?;
@@ -1284,7 +1331,7 @@ impl Subject {
             return Err(err("input must be [3, S, S] with S a multiple of 32"));
         }
         let nhwc = to_nhwc(planar, px);
-        let mut outs = execute(&self.dev, |run| {
+        let mut outs = execute(&self.dev, crate::budget::subject_run(side), |run| {
             let x = run.upload(&nhwc, side, side, 3)?;
             Ok(vec![(run.forward(&self.net, &x)?, px)])
         })?;
@@ -1340,6 +1387,8 @@ pub struct Scene {
     up: Vec<Up>,
     /// Device memory its weights hold, in bytes.
     weights: u64,
+    /// The weights' room in the card's budget, for as long as the model is loaded.
+    _held: crate::budget::Reservation,
 }
 
 /// The scene model's raw outputs: mask logits `[queries, SCENE_MASK_SIDE²]` and class logits `[queries, classes]`.
@@ -1455,7 +1504,8 @@ pub fn load_scene(card: Card, ck: &dyn Checkpoint) -> Result<Scene, String> {
         return Err(format!("the GPU ran out of memory for the scene model: {e}"));
     }
     let (patch, start, query, queries, hidden, layers, norm, class, mask_head, up) = built?;
-    Ok(Scene { dev, patch, start, query, queries, hidden, layers, norm, class, mask_head, up, weights })
+    let _held = dev.budget.reserve(weights);
+    Ok(Scene { dev, patch, start, query, queries, hidden, layers, norm, class, mask_head, up, weights, _held })
 }
 
 impl Run<'_> {
@@ -1622,7 +1672,7 @@ impl Scene {
         }
         let nhwc = to_nhwc(planar, px);
         let (q, classes) = (self.queries, self.class.n);
-        let mut outs = execute(&self.dev, |run| {
+        let mut outs = execute(&self.dev, crate::budget::SCENE_RUN, |run| {
             let x = run.upload(&nhwc, SCENE_INPUT, SCENE_INPUT, 3)?;
             let (masks, class) = run.scene(self, &x)?;
             Ok(vec![(class, q * classes), (masks, q * SCENE_MASK_SIDE * SCENE_MASK_SIDE)])
