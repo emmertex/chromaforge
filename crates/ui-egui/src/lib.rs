@@ -1053,6 +1053,9 @@ pub struct LccApp {
     /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
     /// through without asking again (a task that can't be stopped is still running) or logging twice.
     pub quit_closing: bool,
+    /// The app itself asked the window to close (Quit, the Update window's relaunch): that close request is a quit.
+    /// One the host starts (⌘W, the close button) opens Open Catalog instead.
+    pub app_closing: bool,
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
@@ -1371,6 +1374,29 @@ pub struct LccApp {
 }
 
 impl LccApp {
+    /// A close the host started (⌘W, the close button) is answered by Open Catalog over the library on show, and the
+    /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
+    /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
+    /// the close then goes on as a quit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_opens_catalogs(&mut self) -> bool {
+        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+            return false;
+        }
+        // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)
+        let listed = self.library_problem.as_ref().is_some_and(|p| p.chooser.is_some());
+        if !listed && keyboard::modal_open(self) {
+            return false;
+        }
+        panels::library_problem::offer_list(self).is_ok()
+    }
+
+    /// (the web app has no catalogs to choose from)
+    #[cfg(target_arch = "wasm32")]
+    fn close_opens_catalogs(&mut self) -> bool {
+        false
+    }
+
     /// A cell on screen or the loupe has no picture yet in frame `pass` ([`render::Renderer::frame`]),
     /// its first one on its way: this window's own background requests (the neighbours prepared
     /// ahead, real thumbnails behind stand-ins) wait, and so does the engine's background work
@@ -1514,6 +1540,7 @@ impl LccApp {
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
+            app_closing: false,
             exit_backup: None,
             control_rx: None,
             midi_rx: None,
@@ -2729,8 +2756,15 @@ impl LccApp {
         panels::cells::auto_read(self);
         // closing the window (or Quit) with changes only in memory: retry, else ask first; the request that comes
         // back for a close the quit questions already allowed goes through
-        if ctx.input(|i| i.viewport().close_requested()) && !std::mem::take(&mut self.quit_closing) && !panels::notices::may_close(self) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let own = std::mem::take(&mut self.app_closing);
+            if std::mem::take(&mut self.quit_closing) {
+            } else if !own && self.close_opens_catalogs() {
+                // ⌘W and the close button leave the app running: Open Catalog comes over the catalog
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            } else if !panels::notices::may_close(self) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
         // (once a frame: a pass drawn again after a discard has no input of its own, and still the
         // widgets of the pass thrown away, where a request would find them out of place)
@@ -3470,6 +3504,7 @@ impl LccApp {
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
         if std::mem::take(&mut self.ui.quit) {
+            self.app_closing = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.library_changed(&ctx);

@@ -554,6 +554,85 @@ fn alt_held_as_the_window_appears_asks_once_over_the_last_library() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
+/// The close request the host sends for ⌘W and the close button.
+fn close_from_host(h: &mut Headless) {
+    h.host_close = true;
+    settle(h);
+}
+
+fn kept_open(h: &Headless) -> bool {
+    h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose))
+}
+
+/// ⌘W (and the close button, the same request) leaves the app running and shows Open Catalog over the
+/// catalog on show; Esc goes back to it, and a second ⌘W shows the list again.
+#[test]
+fn closing_the_window_opens_the_catalog_list_instead_of_quitting() {
+    let dir = temp("close-opens");
+    let (mut h, first, _) = opened_last(&dir);
+    settle(&mut h);
+    close_from_host(&mut h);
+    assert!(kept_open(&h), "the close is cancelled");
+    assert!(!h.quit_requested(), "the app keeps running");
+    let c = h.app.library_problem.as_ref().and_then(|p| p.chooser.clone()).expect("Open Catalog shows");
+    assert!(c.over.is_some(), "over the catalog on show");
+    // ⌘W again with the list up: nothing more happens
+    close_from_host(&mut h);
+    assert!(!h.quit_requested() && h.app.library_problem.is_some());
+    // Esc returns to the catalog
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    assert!(h.app.library_problem.is_none() && !h.quit_requested());
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(first));
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()), "the next ⌘W shows it again");
+    // its Quit button quits
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryQuit"}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit quits");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Quit (⌘Q) is not taken over: it quits with or without Open Catalog up, and the close request the host
+/// sends back for the app's own close doesn't bring the list up.
+#[test]
+fn quit_still_quits_with_and_without_the_catalog_list() {
+    let dir = temp("close-quit");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    assert_eq!(h.request("app.quit", json!({}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit quits");
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.is_none(), "the app's own close brings no list");
+    drop(h);
+
+    // the quit the app's own windows and menus start (`ui.quit`) is answered the same way
+    let dir3 = temp("close-quit-ui");
+    let (mut h, _, _) = opened_last(&dir3);
+    settle(&mut h);
+    h.app.ui.quit = true;
+    settle(&mut h);
+    assert!(h.quit_requested());
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.is_none(), "its close brings no list either");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir3);
+
+    let dir2 = temp("close-quit-over");
+    let (mut h, _, _) = opened_last(&dir2);
+    h.app.run("catalog.chooser", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(h.request("app.quit", json!({}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit reaches its handler over the list");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
 /// The Alt watch ends after the first seconds and needs the host to arm it.
 #[test]
 fn alt_is_only_watched_while_the_window_first_appears_and_when_armed() {
