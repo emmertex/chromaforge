@@ -92,19 +92,26 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
 
 ## Opening a thumbnail-only photo
 
-- `Session::sync_open(id)` (the loupe and Develop call it for the photo on screen; a map lookup) asks for the
-  photo's smart preview when this device holds only its thumbnail (`sync_thumbnail_only`). The photo goes first in
+- The loupe and Develop call `Session::sync_view(id, zoomed, after, now)` for the photo on screen every frame (map
+  lookups, the frame clock). Once the photo has been on screen for `after` without a break (Settings ▸ Sync ▸
+  *Download full preview after*, 0–5 s, 2 s by default), or at once when it is zoomed in beyond fit, it calls
+  `sync_open`; until then it says how long is left and the app draws a frame then. A photo swiped past sooner is
+  never asked for, and coming back to it starts the wait again.
+- `Session::sync_open(id)` asks for the photo's smart preview when this device holds only its thumbnail (`sync_thumbnail_only`). The photo goes first in
   `Lib::opened` (memory only, the latest 16, most recent first). `Lib::depth_wanted` / `Lib::depth_from_peers` raise
   an opened photo to `Depth::Preview`; the collection's take, the replica and the Sync screen's counts are not
   touched (`progress` counts by what the collections take), so the preview is an extra, not a change of level.
 - `catalog::wants` puts the opened photos first (latest first), ahead of the bulk thumbnails, in the next batch of
-  an exchange (an exchange already fetching asks again after its batch). `sync_open` calls `sync_now`, and `tick`
+  an exchange. `fetch` asks for files a few at a time (24 thumbnails, 3 previews or 1 original per `Gets`), and
+  `sync_open` sets `Hub::replan`: before its next few the fetch asks the session for the list again (`Job::Wants`,
+  which clears the flag), so the photo on screen waits behind at most the files already asked for. The other
+  side sends everything a `Gets` names, so a request can't be cut short; the protocol is unchanged. `sync_open` calls `sync_now`, and `tick`
   starts an exchange with each reachable device that has not said it lacks an opened photo
   (`Lib::open_pending`; again every 5 s while one stays unanswered, `OPEN_RETRY`). A device that says "not
   here" (`Job::Missing`) is not asked again for 10 minutes or until the photo is opened again.
 - The keeper sends it: `Collection::may_fetch` lets a device that takes Thumbnails be sent the preview (the owner's
   grant already allows previews); never the original. A preview not built yet is built at once (`build::urgent`).
-- When it arrives (`Job::Got`) the photo is `Depth::Preview` for good (nothing puts it back to a thumbnail), leaves
+- When it arrives (`Job::Got`) the photo is `Depth::Preview`, leaves
   `opened`, and the caches learn at once: `Availability::found` for the file's path, the decoded thumbnail source is
   dropped (`MediaCache::forget`), and `MediaCache::arrival` is part of a non-grid render's key, so the open editor
   renders again from the smart preview. Edits are stored in normalized coordinates (crop, masks, spots, gradients)
@@ -114,10 +121,32 @@ Format: two letters + optional arrow (`RF ↓`), monochrome. Cached per replica 
   lacks the photo) or `Offline` (none is: edits go on the thumbnail and sync back as usual). `None` once the preview
   is held. The loupe draws it as a small pill at the top of the canvas.
 
+## Previews kept on open
+
+- A photo holding a preview (`have == Depth::Preview`) that no collection takes at a preview (`depth_wanted`), and
+  that isn't a link-only Immich photo, holds it "on open" (`device_sync::kept`). Each such preview's size and when
+  its photo was last on screen are in `<catalogue>/sync/previews.json` (a small file of its own: viewing a photo
+  doesn't rewrite the replica; written with the replica's saves, at most every 5 s). `kept::sweep`, when the
+  catalog opens, lists any on-open preview the file lacks (one held before the file existed, one a collection
+  stopped taking) as viewed then, and drops entries whose photo no longer holds a preview.
+- Budget: Settings ▸ Sync ▸ *Previews kept on this device* (`set_sync_preview_keep_mb`; Automatic or a size).
+  Automatic (`kept::automatic_bytes`) is 1/20 of the drive's size, between 1 GB and 16 GB, and never more than
+  half of (free space + what the previews take), so it scales with each device's storage and gives space back
+  on a nearly full one.
+- `kept::evict` runs when the catalog opens, after an on-open preview arrives and when the budget changes. Least
+  recently viewed first until the previews fit: the file is deleted, `have` goes back to `Depth::Thumb` (or
+  `None` when the thumbnail is gone too, which is then fetched again), `Availability::removed` and
+  `MediaCache::forget` tell the caches. Never the photo on screen or two either side of it in the view's order,
+  one whose edits a device hasn't confirmed (`photo_ahead`), nor one whose file is travelling (`Hub::moving`).
+- An evicted photo is wanted no more than its collections take, so it is fetched again only when it is opened
+  and lingered on again. Other devices don't track what this one holds (`Item::Photo::here` isn't read): one that
+  asks this device for the preview is told it isn't here, as for any file it lacks.
+
 ## Files on disk
 
 - `Chromaforge/sync/peers.json`: device identity and paired peers.
 - `<catalogue>/sync/replica.json`: catalog replica (group, collections, records).
+- `<catalogue>/sync/previews.json`: previews kept on open, by photo key: last viewed (Unix ms) and size.
 - `<catalogue>/Synced/`: peer-fetched originals and previews.
 - `<catalogue>/Smart Previews/`, `<catalogue>/Thumbnails/`: smart previews and thumbnails, made here or fetched.
 

@@ -1148,9 +1148,15 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         return;
     };
     let Some(photo) = app.session.catalog.photo(id).cloned() else { return };
-    // a photo that is only a thumbnail here (device sync) asks for its smart preview now that it is open
-    // (a map lookup; nothing after the first frame it is open)
-    app.session.sync_open(id);
+    // a photo that is only a thumbnail here (device sync) asks for its smart preview once it has been on screen
+    // for Settings ▸ Sync's delay, or at once when zoomed in: one swiped past is never downloaded (map
+    // lookups; a frame is drawn when the delay ends)
+    let after = std::time::Duration::from_secs(u64::from(app.ui.settings.sync_preview_after_s));
+    let zoomed = !matches!(app.ui.zoom, Zoom::Fit);
+    let now = ui.input(|i| i.time);
+    if let Some(wait) = app.session.sync_view(id, zoomed, after, now) {
+        ui.ctx().request_repaint_after(wait);
+    }
     brief_info(app, ui.ctx(), id);
     let mut d = (*photo.develop).clone();
     // the full-screen preview shows the photo only: no tool overlays; nor does the Import tab's loupe, which has no

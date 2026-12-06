@@ -109,6 +109,8 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         app.peer_sync.finding = None;
         let _ = app.session.execute("sync.find", &json!({"on": false}));
     }
+    // Settings ▸ Sync ▸ Previews kept on this device (a lower size removes previews at once; unchanged, nothing)
+    app.session.set_sync_preview_keep_mb(app.ui.settings.sync_preview_keep_mb);
     if !app.peer_sync.started {
         app.peer_sync.started = true;
         match app.session.execute("sync.start", &json!({})) {
@@ -261,6 +263,55 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     this_device(app, ui, t, &st);
     devices(app, ui, t, &st, now);
     catalogue(app, ui, t, &st);
+    previews(app, ui, t);
+}
+
+/// Previews from other devices: how long a photo that holds only its thumbnail is on screen before its full
+/// preview is downloaded, and how much the previews downloaded that way may take here (Automatic: a share
+/// of this device's storage), with what they take now.
+fn previews(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    super::settings::heading(ui, t, "Previews from other devices");
+    super::settings::row(ui, t, "Download full preview after", |ui| {
+        let opts: Vec<(u32, String)> =
+            crate::state::SYNC_PREVIEW_AFTER.iter().map(|s| (*s, if *s == 0 { tr("Immediately").to_string() } else { format!("{s} s") })).collect();
+        let opts: Vec<(u32, &str)> = opts.iter().map(|(v, l)| (*v, l.as_str())).collect();
+        super::settings::choices(ui, "settingsSyncPreviewAfter", &opts, &mut app.ui.settings.sync_preview_after_s);
+    });
+    super::settings::hint(
+        ui,
+        t,
+        "A photo that holds only its thumbnail downloads its full preview once it has been on screen this long, or at once when you zoom in. Photos you swipe past are not downloaded.",
+    );
+    // (read off screen for the Settings search: nothing is counted then)
+    let kept = if crate::settings_search::off_screen(ui.ctx()) { None } else { app.session.sync_previews_kept() };
+    super::settings::row(ui, t, "Previews kept on this device", |ui| {
+        let size = |b: u64| super::settings::memory_size(b >> 20);
+        let auto = match kept {
+            Some((_, _, auto)) => format!("{} ({})", tr("Automatic"), size(auto)),
+            None => tr("Automatic").to_string(),
+        };
+        let opts: Vec<(u32, String)> = crate::state::SYNC_PREVIEW_KEEP
+            .iter()
+            .map(|mb| (*mb, if *mb == 0 { auto.clone() } else { super::settings::memory_size(u64::from(*mb)) }))
+            .collect();
+        let opts: Vec<(u32, &str)> = opts.iter().map(|(v, l)| (*v, l.as_str())).collect();
+        if super::settings::choices(ui, "settingsSyncPreviewKeep", &opts, &mut app.ui.settings.sync_preview_keep_mb) {
+            app.session.set_sync_preview_keep_mb(app.ui.settings.sync_preview_keep_mb);
+        }
+    });
+    if let Some((used, budget, _)) = kept {
+        super::settings::row(ui, t, "In use", |ui| {
+            let r = ui.label(
+                RichText::new(format!("{} / {}", super::settings::memory_size(used >> 20), super::settings::memory_size(budget >> 20))).color(t.text),
+            );
+            register(ui.ctx(), "text:syncPreviewsInUse", r.rect);
+        });
+    }
+    super::settings::hint(
+        ui,
+        t,
+        "Previews downloaded for photos you opened are kept up to this size; the least recently viewed go first. Previews a collection takes are always kept.",
+    );
 }
 
 fn this_device(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
