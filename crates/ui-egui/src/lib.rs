@@ -1165,6 +1165,8 @@ pub struct LccApp {
     pub(crate) sync_hold: bool,
     /// When the pause after the last click-style synced edit ends (`ctx` time).
     pub(crate) sync_hold_until: f64,
+    /// A slider drag carried its edits to other photos in the last frame (the release of it ends the hold at once).
+    pub(crate) sync_dragging: bool,
     /// [`lcc_engine::Session::synced_edits`] as of the last frame.
     pub(crate) sync_edits_seen: u64,
     /// The selected photos whose thumbnails Auto Sync's last edits made out of date and nothing on screen has asked for
@@ -1656,6 +1658,13 @@ impl LccApp {
             user_events: vec![],
             paint_hold_until: f64::NEG_INFINITY,
             paint_hold: false,
+            sync_hold: false,
+            sync_hold_until: f64::NEG_INFINITY,
+            sync_dragging: false,
+            sync_edits_seen: 0,
+            sync_catchup: std::collections::VecDeque::new(),
+            sync_catchup_armed: false,
+            sync_thumb_px: 0,
             mask_landing: Default::default(),
             mask_pick_op: None,
             drop_hover: vec![],
@@ -2908,6 +2917,26 @@ impl LccApp {
         if self.paint_hold {
             ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.paint_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
         }
+        // Auto Sync: the other selected photos' pictures wait while the edits to them go on (a drag: until it ends;
+        // a click, a typed value, a key step: until they pause), then render once with the final settings
+        let synced = self.session.synced_edits;
+        let synced_now = synced != self.sync_edits_seen;
+        if synced_now {
+            self.sync_edits_seen = synced;
+            self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
+        }
+        let dragging = self.session.interaction.as_ref().is_some_and(|i| !i.others.is_empty() || !i.along.is_empty());
+        // the release of a drag commits its edit to every photo: that is the end of the edits, no pause follows it
+        if synced_now && self.sync_dragging && !dragging {
+            self.sync_hold_until = f64::NEG_INFINITY;
+        }
+        self.sync_dragging = dragging;
+        // (a clock that went back never holds for longer than the pause)
+        let pausing = now < self.sync_hold_until && self.sync_hold_until - now <= 2.0 * panels::grid::SYNC_SETTLE_SECS;
+        self.sync_hold = dragging || pausing;
+        if pausing && !dragging {
+            ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.sync_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
+        }
         self.sync_catchup_step(ctx, synced_now);
         widgets::sync_section_folds(ctx, &mut self.ui.section_open);
         let t0 = now_ms();
@@ -2964,21 +2993,6 @@ impl LccApp {
             self.styled = true;
             self.font_language = self.ui.language;
         } else if self.font_language != self.ui.language {
-        // Auto Sync: the other selected photos' pictures wait while the edits to them go on (a drag: until it ends;
-        // a click, a typed value, a key step: until they pause), then render once with the final settings
-        let synced = self.session.synced_edits;
-        let synced_now = synced != self.sync_edits_seen;
-        if synced_now {
-            self.sync_edits_seen = synced;
-            self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
-        }
-        let dragging = self.session.interaction.as_ref().is_some_and(|i| !i.others.is_empty() || !i.along.is_empty());
-        // (a clock that went back never holds for longer than the pause)
-        let pausing = now < self.sync_hold_until && self.sync_hold_until - now <= 2.0 * panels::grid::SYNC_SETTLE_SECS;
-        self.sync_hold = dragging || pausing;
-        if pausing && !dragging {
-            ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.sync_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
-        }
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
             theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());

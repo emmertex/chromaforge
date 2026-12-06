@@ -1550,7 +1550,12 @@ pub const SYNC_SETTLE_SECS: f64 = 0.4;
 /// Whether photo `id` is one Auto Sync is changing right now, for the photo on screen: another selected photo
 /// while a synced edit goes on ([`crate::LccApp::sync_hold`]). Its picture keeps what it shows until the edits pause.
 pub(crate) fn synced_hold(app: &LccApp, id: PhotoId) -> bool {
-    app.sync_hold && app.session.auto_sync && app.session.active() != Some(id) && app.session.selection.contains(id)
+    // (an edit the frame has not seen yet holds too: a command that runs after the frame's own check would otherwise
+    // let this frame's cells ask for the photo's thumbnail at once)
+    (app.sync_hold || app.session.synced_edits != app.sync_edits_seen)
+        && app.session.auto_sync
+        && app.session.active() != Some(id)
+        && app.session.selection.contains(id)
 }
 
 /// During a slider drag, whether a photo it edits skips asking for a new thumbnail this frame:
