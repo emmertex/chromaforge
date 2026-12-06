@@ -2549,12 +2549,16 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
         "brush" | "linear" | "radial" => {
             let _ = app.run(&format!("tool.{kind}"), json!({"new": true}));
         }
-        // no depth model: the AI Models settings offer its download
-        "depthRange" => {
-            if let Err(e) = app.run_typed("mask.add", json!({"kind": "depthRange"})) {
-                app.ai_error(ctx, e, None);
-            }
-        }
+        // armed: the first click on the photo makes the mask and, for a Luminance Range, picks the tones there
+        "luminanceRange" => match arm_new(app, "luminanceRange") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to pick the tones · drag over an area for its range")),
+            Err(e) => app.toast(ctx, e),
+        },
+        // armed: the first click makes the mask (no depth model: the AI Models settings offer its download)
+        "depthRange" => match arm_new(app, "depthRange") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to make a Depth Range mask")),
+            Err(e) => app.toast(ctx, e),
+        },
         k => {
             let _ = app.run("mask.add", json!({"kind": k}));
         }

@@ -342,11 +342,15 @@ fn module_keys_are_scoped_by_module_and_view() {
     assert_eq!(h.app.session.develop_of(id).unwrap().wb.mode, lcc_develop::WbMode::Auto);
     press(&mut h, "U", true, false);
     assert!(h.app.session.undo.len() >= undo + 2, "both keys made an edit");
-    // ⇧Q starts a Luminance Range mask; ⌥⇧Q (spot mode cycling) without a spot is a no-op, not a crash
+    // ⇧Q arms a Luminance Range mask (the first click on the photo makes it, twice makes none); ⌥⇧Q (spot mode
+    // cycling) without a spot is a no-op, not a crash
     let masks = h.app.session.develop_of(id).map(|d| d.masks.len()).unwrap_or(0);
     press(&mut h, "Q", false, true);
+    press(&mut h, "Q", false, true);
     let after = h.app.session.develop_of(id).map(|d| d.masks.len()).unwrap_or(0);
-    assert_eq!(after, masks + 1, "Shift+Q adds a Luminance Range mask");
+    assert_eq!(after, masks, "Shift+Q makes no mask by itself");
+    assert!(matches!(&h.app.ui.mask_new, Some((_, k)) if k == "luminanceRange"), "Shift+Q arms a Luminance Range mask");
+    assert_eq!(h.app.session.active_mask, None);
     let r = h.request("ui.key", json!({"key": "Q", "alt": true, "shift": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();

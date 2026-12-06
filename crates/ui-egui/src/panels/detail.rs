@@ -4899,9 +4899,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         }
         return;
     }
-    // Color Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
+    // Colour Range, Luminance Range, Depth Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
     // and the tool then picks or selects there as usual
-    if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| (k == "colorRange" || k == "object") && app.ui.tool == *k)
+    if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| matches!(k.as_str(), "colorRange" | "object" | "luminanceRange" | "depthRange") && app.ui.tool == *k)
         && (resp.clicked() || (resp.drag_started() && kind != "object"))
         && !pin_press
         && press_on_photo(ui, resp, map)
@@ -4909,7 +4909,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         match app.run_typed("mask.add", json!({"kind": kind})) {
             Ok(_) => {
                 app.ui.mask_new = None;
-                app.ui.tool = kind;
+                // (a Luminance Range's picker is `lumRange`: the click that made the mask goes on to pick the range)
+                app.ui.tool = if kind == "luminanceRange" { "lumRange".into() } else { kind };
                 app.ui.active_mask_component = Some(0);
             }
             Err(e) => {
