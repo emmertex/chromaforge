@@ -120,3 +120,15 @@ fn masks_and_parts_past_the_limits_are_refused_not_cut() {
     assert!(e.contains("at most"), "{e}");
     assert_eq!(state(&s), before);
 }
+
+/// Audit ENG-12: a malformed `id` to mask.adjust is refused, not taken for "no mask named" (which would have set the
+/// next mask's settings instead).
+#[test]
+fn mask_adjust_with_a_malformed_id_is_refused_and_sets_nothing() {
+    let mut s = Session::with_demo();
+    for id in [json!("x"), json!(-1), json!(1.5), json!(1u64 << 33)] {
+        let e = s.execute("mask.adjust", &json!({"id": id, "values": {"exposure": 1.0}}));
+        assert!(e.is_err(), "{id}: {e:?}");
+        assert!(!s.mask_next_set && s.mask_next.exposure == 0.0, "{id}: the next mask's settings changed");
+    }
+}

@@ -1264,7 +1264,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     .active()
                     .and_then(|photo| s.develop_of(photo))
                     .is_some_and(|d| d.masks.iter().any(|m| Some(m.id) == s.active_mask));
-                if !selected && p.get("id").and_then(Value::as_u64).is_none() {
+                // (an `id` that is not a mask id is an error, never "no id": the next mask's settings are not set by it)
+                if !selected && mask_id_param(p, "mask.adjust")?.is_none() {
                     s.mask_next = merged(s.mask_next)?;
                     s.mask_next_set = true;
                     return Ok(json!({"next": s.mask_next}));
