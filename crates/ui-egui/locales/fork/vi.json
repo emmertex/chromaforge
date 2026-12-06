@@ -4809,5 +4809,11 @@
   "↑ Apply This and All Above": "↑ Áp dụng cho nhóm này và tất cả ở trên",
   "↑ This device has changes still to send": "↑ Thiết bị này còn thay đổi cần gửi",
   "↓ Another device has changes still to fetch": "↓ Một thiết bị khác còn thay đổi cần tải về",
-  "★ Favorites": "★ Yêu thích"
+  "★ Favorites": "★ Yêu thích",
+  "Auto Locate This Photo": "Tự động định vị ảnh này",
+  "File not found": "Không tìm thấy tệp",
+  "Found the file for this photo": "Đã tìm thấy tệp của ảnh này",
+  "Last seen at": "Thấy lần cuối tại",
+  "Missing photos in this library": "Ảnh bị thiếu trong thư viện này",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Tệp của ảnh này không nằm gần phần còn lại của thư viện. Hãy thử “Định vị tệp bị thiếu…”"
 }

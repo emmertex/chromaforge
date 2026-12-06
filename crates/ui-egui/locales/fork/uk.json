@@ -4312,5 +4312,11 @@
   "↑ Apply This and All Above": "↑ Застосувати до цієї та всіх вище",
   "↑ This device has changes still to send": "↑ Цей пристрій має ще не надіслані зміни",
   "↓ Another device has changes still to fetch": "↓ Інший пристрій має зміни для завантаження",
-  "★ Favorites": "★ Улюблені"
+  "★ Favorites": "★ Улюблені",
+  "Auto Locate This Photo": "Знайти це фото автоматично",
+  "File not found": "Файл не знайдено",
+  "Found the file for this photo": "Файл цього фото знайдено",
+  "Last seen at": "Останнє відоме місце",
+  "Missing photos in this library": "Відсутні фото в цій бібліотеці",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Файл цього фото не знайдено поруч з іншими фото бібліотеки. Спробуйте «Вказати відсутній файл…»"
 }

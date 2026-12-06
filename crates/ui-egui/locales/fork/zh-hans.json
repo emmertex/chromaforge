@@ -4483,5 +4483,11 @@
   "↑ This device has changes still to send": "↑ 此设备仍有更改待发送",
   "↓ Another device has changes still to fetch": "↓ 另一台设备仍有更改待获取",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘ 拖动以拉直，⇧G 引导式垂直，变换时显示网格。",
-  "★ Favorites": "★ 收藏"
+  "★ Favorites": "★ 收藏",
+  "Auto Locate This Photo": "自动查找此照片",
+  "File not found": "找不到文件",
+  "Found the file for this photo": "已找到此照片的文件",
+  "Last seen at": "最后位置",
+  "Missing photos in this library": "此图库中缺失的照片",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "此照片的文件不在图库其他照片附近。请尝试“定位缺失文件…”"
 }

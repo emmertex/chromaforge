@@ -4615,5 +4615,11 @@
   "‹ Library": "‹ Bibliotek",
   "↑ Apply This and All Above": "↑ Tillämpa på den här och alla ovanför",
   "↑ This device has changes still to send": "↑ Den här enheten har ändringar kvar att skicka",
-  "↓ Another device has changes still to fetch": "↓ En annan enhet har ändringar kvar att hämta"
+  "↓ Another device has changes still to fetch": "↓ En annan enhet har ändringar kvar att hämta",
+  "Auto Locate This Photo": "Hitta det här fotot automatiskt",
+  "File not found": "Filen hittades inte",
+  "Found the file for this photo": "Fotots fil hittades",
+  "Last seen at": "Senast sedd på",
+  "Missing photos in this library": "Saknade foton i det här biblioteket",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Fotots fil ligger inte nära resten av biblioteket. Prova ”Leta upp saknad fil…”"
 }

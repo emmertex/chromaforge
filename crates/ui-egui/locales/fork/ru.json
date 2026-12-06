@@ -4565,5 +4565,11 @@
   "≥  at least": "≥  не менее",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-перетаскивание для выравнивания, ⇧G Upright по направляющим, сетка во время трансформации.",
   "日本語": "日本語",
-  "繁體中文（台灣）": "繁體中文（台灣）"
+  "繁體中文（台灣）": "繁體中文（台灣）",
+  "Auto Locate This Photo": "Найти это фото автоматически",
+  "File not found": "Файл не найден",
+  "Found the file for this photo": "Файл этого фото найден",
+  "Last seen at": "Последнее известное место",
+  "Missing photos in this library": "Отсутствующие фото в этой библиотеке",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Файл этого фото не найден рядом с остальными фото библиотеки. Попробуйте «Указать отсутствующий файл…»"
 }

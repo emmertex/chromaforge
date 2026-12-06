@@ -4560,5 +4560,11 @@
   "↑ This device has changes still to send": "↑ Este dispositivo ainda tem alterações a enviar",
   "↓ Another device has changes still to fetch": "↓ Outro dispositivo ainda tem alterações a buscar",
   "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-arrastar para endireitar, ⇧G Upright guiado, uma grade ao transformar.",
-  "★ Favorites": "★ Favoritos"
+  "★ Favorites": "★ Favoritos",
+  "Auto Locate This Photo": "Localizar esta foto automaticamente",
+  "File not found": "Arquivo não encontrado",
+  "Found the file for this photo": "Arquivo desta foto encontrado",
+  "Last seen at": "Visto pela última vez em",
+  "Missing photos in this library": "Fotos ausentes nesta biblioteca",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "O arquivo desta foto não está perto do resto da biblioteca. Tente «Localizar arquivo ausente…»"
 }

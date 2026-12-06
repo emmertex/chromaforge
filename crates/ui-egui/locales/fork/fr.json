@@ -4204,5 +4204,11 @@
   "↑ Apply This and All Above": "↑ Appliquer à celui-ci et à tous ceux au-dessus",
   "↑ This device has changes still to send": "↑ Cet appareil a encore des modifications à envoyer",
   "↓ Another device has changes still to fetch": "↓ Un autre appareil a encore des modifications à récupérer",
-  "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-glisser pour redresser, ⇧G Upright guidé, une grille pendant la transformation."
+  "⌘-drag to straighten, ⇧G Guided Upright, a grid while transforming.": "⌘-glisser pour redresser, ⇧G Upright guidé, une grille pendant la transformation.",
+  "Auto Locate This Photo": "Localiser cette photo automatiquement",
+  "File not found": "Fichier introuvable",
+  "Found the file for this photo": "Fichier de cette photo retrouvé",
+  "Last seen at": "Dernier emplacement connu",
+  "Missing photos in this library": "Photos manquantes dans cette bibliothèque",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Le fichier de cette photo n’est pas près du reste de la bibliothèque. Essayez « Localiser le fichier manquant… »"
 }

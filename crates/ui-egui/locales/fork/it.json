@@ -4324,5 +4324,11 @@
   "↑ Apply This and All Above": "↑ Applica a questo e a tutti quelli sopra",
   "↑ This device has changes still to send": "↑ Questo dispositivo ha ancora modifiche da inviare",
   "↓ Another device has changes still to fetch": "↓ Un altro dispositivo ha ancora modifiche da scaricare",
-  "★ Favorites": "★ Preferiti"
+  "★ Favorites": "★ Preferiti",
+  "Auto Locate This Photo": "Individua questa foto automaticamente",
+  "File not found": "File non trovato",
+  "Found the file for this photo": "File di questa foto trovato",
+  "Last seen at": "Ultima posizione nota",
+  "Missing photos in this library": "Foto mancanti in questa libreria",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Il file di questa foto non è vicino al resto della libreria. Prova «Individua file mancante…»"
 }

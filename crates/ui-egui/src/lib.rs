@@ -11,6 +11,7 @@
 pub mod access;
 pub mod advanced_search;
 pub mod album_picker;
+pub mod auto_locate;
 pub mod book;
 pub mod brush_live;
 pub mod button;
@@ -435,6 +436,8 @@ mod tests_module_panels;
 mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
+mod tests_missing_photos;
+#[cfg(test)]
 #[cfg(test)]
 mod tests_notes_view;
 #[cfg(test)]

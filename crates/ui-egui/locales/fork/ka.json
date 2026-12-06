@@ -4753,5 +4753,11 @@
   "↑ Apply This and All Above": "↑ ამაზე და ზემოთ ყველაზე გამოყენება",
   "↑ This device has changes still to send": "↑ ამ მოწყობილობას ჯერ კიდევ აქვს გასაგზავნი ცვლილებები",
   "↓ Another device has changes still to fetch": "↓ სხვა მოწყობილობას ჯერ კიდევ აქვს ჩამოსატვირთი ცვლილებები",
-  "★ Favorites": "★ რჩეულები"
+  "★ Favorites": "★ რჩეულები",
+  "Auto Locate This Photo": "ამ ფოტოს ავტომატური პოვნა",
+  "File not found": "ფაილი ვერ მოიძებნა",
+  "Found the file for this photo": "ამ ფოტოს ფაილი ნაპოვნია",
+  "Last seen at": "ბოლოს ნანახი აქ",
+  "Missing photos in this library": "დაკარგული ფოტოები ამ ბიბლიოთეკაში",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "ამ ფოტოს ფაილი ბიბლიოთეკის დანარჩენი ფოტოების გვერდით არ არის. სცადეთ „დაკარგული ფაილის მითითება…“"
 }

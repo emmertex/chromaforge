@@ -4202,5 +4202,11 @@
   "‹ Library": "‹ Bibliothek",
   "↑ Apply This and All Above": "↑ Diese und alle darüber anwenden",
   "↑ This device has changes still to send": "↑ Dieses Gerät hat noch Änderungen zu senden",
-  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen"
+  "↓ Another device has changes still to fetch": "↓ Ein anderes Gerät hat noch Änderungen zum Abrufen",
+  "Auto Locate This Photo": "Dieses Foto automatisch suchen",
+  "File not found": "Datei nicht gefunden",
+  "Found the file for this photo": "Datei für dieses Foto gefunden",
+  "Last seen at": "Zuletzt gesehen unter",
+  "Missing photos in this library": "Fehlende Fotos in dieser Bibliothek",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Die Datei dieses Fotos liegt nicht bei den übrigen der Bibliothek. Versuche „Fehlende Datei suchen…“"
 }

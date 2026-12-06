@@ -4314,5 +4314,11 @@
   "‹ Library": "‹ Knihovna",
   "↑ Apply This and All Above": "↑ Použít na tuto a všechny výše",
   "↑ This device has changes still to send": "↑ Toto zařízení má ještě změny k odeslání",
-  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení"
+  "↓ Another device has changes still to fetch": "↓ Jiné zařízení má ještě změny ke stažení",
+  "Auto Locate This Photo": "Najít tuto fotku automaticky",
+  "File not found": "Soubor nenalezen",
+  "Found the file for this photo": "Soubor této fotky nalezen",
+  "Last seen at": "Naposledy viděno v",
+  "Missing photos in this library": "Chybějící fotky v této knihovně",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Soubor této fotky není poblíž zbytku knihovny. Zkuste „Najít chybějící soubor…“"
 }

@@ -1645,6 +1645,8 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
         }
     }
     crate::video_ui::grid_badge(ui, img_rect, &photo);
+    // the original is missing: a badge saying so, and where the photo was last seen
+    crate::auto_locate::badge(app, ui, id, img_rect);
     // labels and badges
     if square && app.ui.lib.cell_style == crate::libtools::CellStyle::Expanded {
         super::cells::expanded_header(app, ui, &photo, r, index);
@@ -2654,9 +2656,17 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         // the original moved or its drive is gone: point the photo at the file again
         // (a cached answer, checked off the UI thread)
         let missing = matches!(&app.session.catalog.photo(id).map(|p| p.source.clone()), Some(lcc_catalog::Source::File { path }) if app.session.media.availability.is_offline(path));
+        if missing && ui.button(crate::i18n::tr("Auto Locate This Photo")).clicked() {
+            if let Err(e) = app.run("photo.autoLocate", json!({"id": id.0})) {
+                app.toast_error(ui.ctx(), e);
+            }
+        }
         if missing && ui.button(crate::i18n::tr("Locate Missing File…")).clicked() {
             t.select_for_dialog(app);
             let _ = app.run("photo.locate", json!({}));
+        }
+        if missing && ui.button(crate::i18n::tr("Find Missing Photos…")).clicked() {
+            let _ = app.run("file.findMissing", json!({}));
         }
         let reveal = crate::menus::can_reveal(app, &t.photos(&app.session));
         if item(ui, "showInFinder", crate::i18n::tr(crate::menus::reveal_label()), reveal).clicked() {

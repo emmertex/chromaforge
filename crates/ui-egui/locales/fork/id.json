@@ -4547,5 +4547,11 @@
   "↑ Apply This and All Above": "↑ Terapkan ke ini dan semua di atasnya",
   "↑ This device has changes still to send": "↑ Perangkat ini masih punya perubahan untuk dikirim",
   "↓ Another device has changes still to fetch": "↓ Perangkat lain masih punya perubahan untuk diambil",
-  "★ Favorites": "★ Favorit"
+  "★ Favorites": "★ Favorit",
+  "Auto Locate This Photo": "Temukan foto ini secara otomatis",
+  "File not found": "File tidak ditemukan",
+  "Found the file for this photo": "File foto ini ditemukan",
+  "Last seen at": "Terakhir terlihat di",
+  "Missing photos in this library": "Foto hilang di pustaka ini",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "File foto ini tidak berada di dekat sisa pustaka. Coba “Temukan File yang Hilang…”"
 }

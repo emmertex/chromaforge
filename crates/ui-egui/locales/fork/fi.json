@@ -4554,5 +4554,11 @@
   "↑ This device has changes still to send": "↑ Tällä laitteella on vielä lähetettäviä muutoksia",
   "↓ Another device has changes still to fetch": "↓ Toisella laitteella on vielä haettavia muutoksia",
   "日本語": "日本語",
-  "繁體中文（台灣）": "繁體中文（台灣）"
+  "繁體中文（台灣）": "繁體中文（台灣）",
+  "Auto Locate This Photo": "Etsi tämä kuva automaattisesti",
+  "File not found": "Tiedostoa ei löytynyt",
+  "Found the file for this photo": "Kuvan tiedosto löytyi",
+  "Last seen at": "Viimeksi nähty täällä",
+  "Missing photos in this library": "Puuttuvat kuvat tässä kirjastossa",
+  "This photo's file isn't near the rest of the library. Try Locate Missing File…": "Kuvan tiedosto ei ole muun kirjaston lähellä. Kokeile ”Paikanna puuttuva tiedosto…”"
 }
