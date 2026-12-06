@@ -610,7 +610,7 @@ pub struct QualityScan {
     pub compression: Option<f32>,
     /// The combined 0..100 score the thresholds read. Always there; 0 with a `Pending` verdict when no factor was both
     /// weighted and measured for the photo (only compression weighted, and not measured for a raw or a JPEG over the thumbnail
-    /// size): nothing was scored, and that is not a bad score.
+    /// size): nothing was scored, and that is not a bad score. Read it through [`QualityScan::has_score`], which says so.
     pub score: f32,
     /// What the score asked the Pick Flag to be when it was scored (the engine writes the flag
     /// with this); kept so the Library can filter and sort by it without a run.
@@ -627,6 +627,18 @@ pub struct QualityScan {
     /// the photo carried one, or the scan kept the user's). Catalog format 21.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating_written: Option<u8>,
+}
+
+impl QualityScan {
+    /// Whether the scan has a score to read (the one reading every consumer of [`QualityScan::score`] shares: the Library's
+    /// quality filter and sort, the `qualityScore` rule, a run's summary). `false` for the scan of a photo nothing could be
+    /// scored for (no factor both weighted and measured), which is stored as score 0 with a `Pending` verdict so that it is
+    /// never rejected for it. A measured score of 0 is never `Pending`: it is at or below every rejected cutoff (0..100), so
+    /// its verdict is `Rejected`; that is what makes the pair an unambiguous mark without a new stored field (which would
+    /// be a catalog format bump). A scan built by hand with score 0 and the default verdict reads as unscored.
+    pub fn has_score(&self) -> bool {
+        !(self.verdict == QualityVerdict::Pending && self.score == 0.0)
+    }
 }
 
 /// What a photo's quality score asked of its Pick Flag: picked at or above the accepted cutoff,

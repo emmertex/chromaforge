@@ -208,6 +208,52 @@ fn a_tall_pixel_raw_keeps_its_shape_through_a_dng() {
     }
 }
 
+/// The writer writes `DefaultScale` for exactly what the reader keeps (a tall pixel, 1.5 to 4 inclusive): a ratio outside
+/// that, wide or tall by a little or a lot, is not written (a tag the reader drops would only look like it kept the shape),
+/// and a tall ratio that is not a whole number (`1.6`, `5/3`, `3.75`) comes back as the same `f32`, so the developed size
+/// agrees to the row.
+#[test]
+fn only_the_ratios_the_reader_keeps_are_written_and_they_come_back_exactly() {
+    for aspect in [1.2f32, 0.5, 6.0, 1.4999, 4.0001, 1.01, 0.99, 0.0, -2.0, f32::NAN, f32::INFINITY] {
+        let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
+        raw.pixel_aspect = aspect;
+        let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
+        let tiff = lcc_tiff::Tiff::parse(&bytes).unwrap();
+        assert!(!tiff.ifds[0].contains(t::DEFAULT_SCALE), "aspect {aspect} is not a tall pixel: no tag");
+        assert_eq!(decode(&bytes).unwrap().pixel_aspect, 1.0, "aspect {aspect}");
+    }
+    for aspect in [1.5f32, 4.0, 1.6, 5.0 / 3.0, 2.5, 3.75, 1.5001, 3.9999] {
+        let mut raw = synthetic(64, 48, Some(Cfa::bayer("RGGB").unwrap()), 1);
+        raw.pixel_aspect = aspect;
+        let (w, h) = raw.info().developed_size();
+        let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
+        let back = decode(&bytes).unwrap();
+        assert_eq!(back.pixel_aspect, aspect, "aspect {aspect}");
+        assert_eq!(back.info().developed_size(), (w, h), "aspect {aspect}");
+    }
+}
+
+/// A tile edge the caller asks for is a hint: the reader refuses a grid whose nominal samples pass four times the image (or
+/// one 2048 x 2048 tile's worth), so a writer that took any edge up to its own bound wrote files this app could not read back
+/// (three samples a pixel on a small image, or a long thin one under tiles taller than it). Every coding, one sample or
+/// several, comes back as written whatever edge was asked for.
+#[test]
+fn a_tile_edge_the_reader_would_refuse_is_not_written() {
+    let shapes = [(64usize, 48usize, 3usize), (1300, 10, 3), (1300, 12, 1), (5000, 16, 1), (16, 12, 3), (33, 2049, 1)];
+    for (w, h, cpp) in shapes {
+        for edge in [16u32, 256, 1024, 1184, 2048, 4096, u32::MAX] {
+            let cfa = if cpp == 1 { Some(Cfa::bayer("RGGB").unwrap()) } else { None };
+            let raw = synthetic(w, h, cfa, cpp);
+            for comp in [DngCompression::Deflate { tile: edge, half: false }, DngCompression::Lj92 { tile: edge.min(2048) }] {
+                let Ok(bytes) = write_dng(&raw, &DngWriteOptions { compression: comp, ..Default::default() }) else { continue };
+                let back = decode(&bytes).unwrap_or_else(|e| panic!("{w}x{h}x{cpp} {comp:?}: the writer's own file is refused: {e}"));
+                assert_eq!((back.width, back.height, back.cpp), (w, h, cpp), "{comp:?}");
+                assert_same(&raw, &back, if matches!(comp, DngCompression::Lj92 { .. }) { 14 } else { 16 });
+            }
+        }
+    }
+}
+
 /// A lossy DNG stores the developed picture, whose rows `develop` has already stretched: it must not be stretched a
 /// second time on reading (no `DefaultScale`, a square pixel), and it has the source's developed size.
 #[test]

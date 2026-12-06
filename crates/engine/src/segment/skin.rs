@@ -379,7 +379,8 @@ impl Session {
         if self.segmenter.skin.stub.is_some() || self.segmenter.parts.stub.is_some() {
             return true;
         }
-        super::Segmenter::AVAILABLE
+        // (with no folder for the models there is nothing to analyse with, and nothing to say about it either)
+        super::Segmenter::AVAILABLE && self.segmenter.open_model_dir("face").is_some()
     }
 
     /// Queue skin request `key` for `purpose` on a background thread (one activity row);

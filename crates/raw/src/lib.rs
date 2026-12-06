@@ -617,8 +617,10 @@ pub(crate) fn tall_pixel_ratio(ratio: f64) -> Option<f64> {
     (TALL_PIXEL_MIN..=TALL_PIXEL_MAX).contains(&ratio).then_some(ratio)
 }
 
-/// Whether a pixel height over width of `aspect` is square for the purposes of the stretch: within 1 % of 1. The one rule
-/// [`stretched_height`] (what the developed size does with it) and the DNG writer (whether to write `DefaultScale`) share.
+/// Whether a pixel height over width of `aspect` is square for the purposes of the stretch: within 1 % of 1, the edge itself
+/// not square (as `f32` computes it: `1.0099` is square, `1.0101` and `0.9899` are not). What [`stretched_height`] (and so the
+/// developed size) does with the aspect. The DNG writer does not use it: it writes `DefaultScale` only for what the reader
+/// keeps, a [`tall_pixel_ratio`].
 pub(crate) fn is_square_pixel(aspect: f32) -> bool {
     (aspect - 1.0).abs() < 0.01
 }
@@ -1501,6 +1503,23 @@ mod tests {
             assert_eq!(tall_pixel_ratio(r), None, "{r}");
         }
         assert_eq!(tall_pixel_ratio(2.0), Some(2.0));
+    }
+
+    /// The square-pixel rule is strict at 1 % either side of 1, and the stretch follows it: just inside leaves the height
+    /// alone, just outside stretches it (also by a wide pixel's ratio below 1), a NaN is not square. The exact edges
+    /// (1.01, 0.99) are not pinned: `f32` cannot hold them, and which side they fall on is the float's, not a decision.
+    #[test]
+    fn the_square_pixel_rule_is_strict_one_percent_either_side() {
+        for (aspect, square) in [(1.0f32, true), (1.0099, true), (0.9901, true), (1.0101, false), (0.9899, false), (1.5, false), (0.5, false)] {
+            assert_eq!(is_square_pixel(aspect), square, "aspect {aspect}");
+            let expected = if square { 1000 } else { (1000.0 * aspect).round() as usize };
+            assert_eq!(stretched_height(1000, aspect), expected, "aspect {aspect}");
+        }
+        assert!(!is_square_pixel(f32::NAN), "a NaN aspect is not square");
+        assert!(!is_square_pixel(f32::INFINITY));
+        // the result is never empty, even for a tiny ratio on a short picture
+        assert_eq!(stretched_height(1, 0.2), 1);
+        assert_eq!(stretched_height(0, 2.0), 1, "an empty picture stretches to the one-row floor, as before");
     }
 
     /// A maker-note crop (`PEF` AOC / `ORF` ImageProcessing) with an origin of `u64::MAX` used to

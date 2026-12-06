@@ -61,12 +61,24 @@ fn read_cube(f: &Path) -> Option<String> {
     String::from_utf8(b).ok()
 }
 
+/// An imported profile whose table is not registered, and why: it stays listed, but applying it
+/// does nothing until it is imported again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnloadedLut {
+    /// The profile's id (`lut:<slug>`).
+    pub id: String,
+    /// Why, in words for the person (the reader's own message for a copy it now refuses).
+    pub reason: String,
+}
+
 /// Register every imported profile's LUT with the pipeline, from the copies in `profiles` (the
 /// `Profiles/` folder of the library being opened, which isn't `s.library` yet; `None` when it
-/// isn't on disk) ([`own_copy`]); missing, oversized or unreadable files are skipped.
-pub fn register_all(s: &Session, profiles: Option<&Path>) {
-    let Some(profiles) = profiles else { return };
-    register_profiles(profiles, &s.lut_profiles, MAX_REGISTERED_LUT_BYTES);
+/// isn't on disk) ([`own_copy`]). The profiles that are not registered (a missing, oversized or
+/// unreadable copy, one the reader now refuses, one past the budget) are returned with the reason,
+/// for the session to keep and the profile menu to show.
+pub fn register_all(s: &Session, profiles: Option<&Path>) -> Vec<UnloadedLut> {
+    let Some(profiles) = profiles else { return Vec::new() };
+    register_profiles(profiles, &s.lut_profiles, MAX_REGISTERED_LUT_BYTES)
 }
 
 /// Most bytes of table data held for one library's profiles (about ten 256-point tables).
@@ -74,35 +86,42 @@ const MAX_REGISTERED_LUT_BYTES: usize = 2 << 30;
 
 /// Register `list` from the copies in `profiles`: profiles naming one copy share one parsed table, and
 /// tables are registered while their distinct data fits `budget` bytes (a profile past it is skipped).
-fn register_profiles(profiles: &Path, list: &[LutProfile], budget: usize) {
+/// Returns the profiles that were not registered, with the reason.
+fn register_profiles(profiles: &Path, list: &[LutProfile], budget: usize) -> Vec<UnloadedLut> {
     use std::collections::HashMap;
-    type Table = Option<std::sync::Arc<lcc_pipeline::lut::Lut3d>>;
+    type Table = std::result::Result<std::sync::Arc<lcc_pipeline::lut::Lut3d>, String>;
     let mut by_file: HashMap<PathBuf, Table> = HashMap::new();
     let mut held = 0usize;
+    let mut unloaded = Vec::new();
     for p in list {
-        let Some(f) = own_copy(profiles, p) else { continue };
+        let Some(f) = own_copy(profiles, p) else {
+            unloaded.push(UnloadedLut { id: p.id.clone(), reason: "the library's copy of the .cube file is missing".to_string() });
+            continue;
+        };
         let lut = by_file.entry(f.clone()).or_insert_with(|| {
-            let text = read_cube(&f)?;
+            let text = read_cube(&f).ok_or_else(|| "the library's copy of the .cube file can't be read, or is over 64 MiB".to_string())?;
             let l = match lcc_pipeline::lut::Lut3d::parse_cube(&text) {
                 Ok(l) => l,
                 Err(e) => {
                     // (a copy imported before the reader refused what it now refuses: the profile stays listed, unloaded, with the reason)
                     log::warn!("LUT profile {}: {} is not loaded: {e}", p.id, f.display());
-                    return None;
+                    return Err(e.to_string());
                 }
             };
             let bytes = l.data.len().saturating_mul(12);
             if held.saturating_add(bytes) > budget {
                 log::warn!("LUT profile {}: the profiles' tables together pass {} MiB; this one is not loaded", p.id, budget >> 20);
-                return None;
+                return Err(format!("the profiles' tables together pass {} MiB", budget >> 20));
             }
             held += bytes;
-            Some(std::sync::Arc::new(l))
+            Ok(std::sync::Arc::new(l))
         });
-        if let Some(l) = lut {
-            lcc_pipeline::lut::register_shared(&p.id, l.clone());
+        match lut {
+            Ok(l) => lcc_pipeline::lut::register_shared(&p.id, l.clone()),
+            Err(reason) => unloaded.push(UnloadedLut { id: p.id.clone(), reason: reason.clone() }),
         }
     }
+    unloaded
 }
 
 /// `.cube` files in `paths` (folders searched, zip bundles opened), and the files that couldn't
@@ -302,6 +321,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 let _ = std::fs::remove_file(&f);
             }
             lcc_pipeline::lut::unregister(&id);
+            s.lut_profiles_unloaded.retain(|u| u.id != id);
             s.save_prefs()?;
             crate::profile_refs::refresh(s);
             Ok(json!({"deleted": id}))
@@ -345,7 +365,9 @@ mod register_tests {
         std::fs::write(&b, cube).unwrap();
         let ps = [profile("lut:share-1", &a), profile("lut:share-2", &a), profile("lut:share-3", &b)];
         // room for one 2x2x2 table (96 bytes): the alias of `a` shares it, the second file does not fit
-        register_profiles(&dir, &ps, 100);
+        let unloaded = register_profiles(&dir, &ps, 100);
+        // the one that did not fit is reported, the two that share a table are not
+        assert_eq!(unloaded.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), ["lut:share-3"]);
         let (one, two) = (lcc_pipeline::lut::get("lut:share-1").unwrap(), lcc_pipeline::lut::get("lut:share-2").unwrap());
         assert!(std::sync::Arc::ptr_eq(&one, &two));
         assert!(lcc_pipeline::lut::get("lut:share-3").is_none());
@@ -370,8 +392,12 @@ mod register_tests {
         let ranged = write("ranged.cube", "LUT_3D_SIZE 2\nLUT_IN_VIDEO_RANGE 16 235");
         let bom = write("bom.cube", "\u{feff}LUT_3D_SIZE 2");
         let ps = [profile("lut:refused-ranged", &ranged), profile("lut:refused-bom", &bom)];
-        register_profiles(&dir, &ps, 1 << 20);
+        let unloaded = register_profiles(&dir, &ps, 1 << 20);
         assert!(lcc_pipeline::lut::get("lut:refused-ranged").is_none(), "the table that would be read as full range");
+        // the refusal is reported with its reason, not only logged; the loaded one is not in the list
+        assert_eq!(unloaded.len(), 1, "{unloaded:?}");
+        assert_eq!(unloaded[0].id, "lut:refused-ranged");
+        assert!(!unloaded[0].reason.is_empty());
         assert!(lcc_pipeline::lut::get("lut:refused-bom").is_some(), "a byte-order mark is no reason to refuse");
         for p in &ps {
             lcc_pipeline::lut::unregister(&p.id);

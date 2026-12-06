@@ -3918,6 +3918,7 @@
   "`{cli}` logs warnings on stderr too (issue #168); `{env}_LOG` or `RUST_LOG` picks another level.": "`{cli}` 也会在 stderr 上记录警告（issue #168）；`{env}_LOG` 或 `RUST_LOG` 可选择其他级别。",
   "a copy of the original": "原始文件的副本",
   "a copy of the original, with an XMP sidecar": "原始文件的副本,附 XMP 边车文件",
+  "a frame is black or far darker or brighter than the others": "有一帧是黑的，或比其他帧暗得多或亮得多",
   "a full drive) no longer counts as built and Build Smart Previews replaces it.": "磁盘已满）不再被视为已生成，“生成智能预览”会替换它。",
   "a photo matches any group": "照片匹配任一组",
   "a photo matches every group": "照片匹配每个组",

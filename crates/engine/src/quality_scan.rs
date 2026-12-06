@@ -588,6 +588,7 @@ impl Session {
         let results = std::mem::take(&mut run.results);
         let mut accepted = 0u64;
         let mut pending = 0u64;
+        let mut unscored = 0u64;
         let mut rejected = 0u64;
         let mut flagged = 0u64;
         let mut rated = 0u64;
@@ -632,14 +633,17 @@ impl Session {
                 ops.push(Op::SetFlag { id, flag });
                 flagged += 1;
             }
+            // (a scan nothing was scored for has the Pending verdict, so it is counted there; `unscored` says how many of the
+            // pending ones have no score at all, not a score between the cutoffs)
             match scan.verdict {
                 QualityVerdict::Accepted => accepted += 1,
                 QualityVerdict::Pending => pending += 1,
                 QualityVerdict::Rejected => rejected += 1,
             }
+            unscored += u64::from(!scan.has_score());
             photos.push(json!({
                 "id": id.0,
-                "score": round1(scan.score),
+                "score": scan.has_score().then(|| round1(scan.score)),
                 "sharpness": round1(scan.sharpness),
                 "noise": round1(scan.noise),
                 "exposure": round1(scan.exposure),
@@ -662,6 +666,7 @@ impl Session {
             "clips": run.clips,
             "accepted": accepted,
             "pending": pending,
+            "unscored": unscored,
             "rejected": rejected,
             "flagged": flagged,
             "rated": rated,
@@ -719,7 +724,7 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
         // nothing to measure: say so plainly, without an empty activity row
         return Ok(json!({
             "active": false, "done": true, "measured": 0, "skipped": skipped, "clips": clips,
-            "accepted": 0, "pending": 0, "rejected": 0, "flagged": 0, "rated": 0,
+            "accepted": 0, "pending": 0, "unscored": 0, "rejected": 0, "flagged": 0, "rated": 0,
             "failed": 0, "failures": [], "cancelled": false, "photos": [],
         }));
     }
@@ -817,7 +822,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Image Quality Scan",
             ["Library"],
             None,
-            "{scope?: selected|view|folder|catalog (selected with `ids`, else the selection or the photo in view; view: the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids?, path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, faceAware?: bool (true), autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `faceAware` measures sharpness inside the photo's detected face boxes (the catalog's face regions) so a Portrait Mode / bokeh background does not lower the score, falling back to the whole frame when a photo has no measurable face (the other factors stay whole-frame); `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
+            "{scope?: selected|view|folder|catalog (selected with `ids`, else the selection or the photo in view; view: the photos in view; folder: the folder shown (the Folders panel's or Browse's), or `path`; catalog: the whole library), ids?, path?, subfolders?: bool (true), accepted?: 0..100 (70), rejected?: 0..100 (25), applyFlags?: bool (false), rescan?: bool (false), weights?: {blur, noise, exposure, compression: 0..10 (1)}, faceAware?: bool (true), autoRate?: bool (false), overwriteMetadata?: bool (false), starBreaks?: [number, number, number, number, number] ([20, 40, 55, 70, 85]; the scores at which a star steps up), wait?: bool, cancel?: bool, status?: bool}: score photos for technical quality (sharpness or blur, noise, exposure and JPEG compression artifacts) and store each score on the photo with a verdict from the two cutoffs; `faceAware` measures sharpness inside the photo's detected face boxes (the catalog's face regions) so a Portrait Mode / bokeh background does not lower the score, falling back to the whole frame when a photo has no measurable face (the other factors stay whole-frame); `applyFlags` also writes Pick / Reject onto photos the user has not flagged (a flag an earlier scan wrote is the scan's own, so a rescan may change it) and `autoRate` writes the star rating the score asks for the same way (a rating the user set always stays; `overwriteMetadata` replaces both, \"Overwrite existing\"); `rescan` measures photos that carry a score already; runs in the background (an activity row, cancellable: cancelling keeps what it measured) and `wait` runs it now → the summary {active: false, done: true, measured, skipped, clips, accepted, pending, unscored (how many of the pending photos nothing was scored for: stored with score 0 and a Pending verdict, never flagged or rated for it, and read by the score filters as having no score), rejected, flagged, rated, failed, failures, cancelled, photos} or, started in the background, {started: true, done: false, photos, skipped, clips}",
             always,
             quality_scan
         ),
@@ -826,7 +831,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Image Quality Scan: Take Results",
             [],
             None,
-            "{}: cheap every frame: moves a background scan along and returns its progress {active, done, photos, measured, remaining, cancelled}; the frame it ends, its summary (one undo step) → {active, done, measured, skipped, clips, accepted, pending, rejected, flagged, rated, failed, failures, cancelled, photos}",
+            "{}: cheap every frame: moves a background scan along and returns its progress {active, done, photos, measured, remaining, cancelled}; the frame it ends, its summary (one undo step) → {active, done, measured, skipped, clips, accepted, pending, unscored (of pending), rejected, flagged, rated, failed, failures, cancelled, photos}",
             always,
             pump
         ),
@@ -930,6 +935,7 @@ mod tests {
         let factors = |compression| QualityFactors { sharpness: 80.0, noise: 80.0, exposure: 80.0, compression, score: None };
         let unmeasured = score_from_factors(factors(None), &only_compression);
         assert_eq!((unmeasured.verdict, unmeasured.score), (QualityVerdict::Pending, 0.0), "{unmeasured:?}");
+        assert!(!unmeasured.has_score(), "the catalog's readers (filter, rule, sort) read it as having no score");
         assert_eq!(QualityVerdict::of(0.0, only_compression.accepted, only_compression.rejected), QualityVerdict::Rejected, "(what 0 would be)");
         let photo = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "a.jpg", "JPEG", 4000, 3000, "2026-01-01");
         assert_eq!(flag_after(&photo, None, &unmeasured, &only_compression), Flag::None, "no Reject is written");
@@ -940,6 +946,7 @@ mod tests {
         // measured, the compression is the score, and the cutoffs read it
         let measured = score_from_factors(QualityFactors { score: Some(10.0), ..factors(Some(10.0)) }, &only_compression);
         assert_eq!((measured.verdict, measured.score), (QualityVerdict::Rejected, 10.0));
+        assert!(measured.has_score());
         assert_eq!(rating_after(&rated, None, &measured, &only_compression), rated.rating, "(a rating a user set stays)");
         let unrated = Photo { rating: 0, ..photo };
         assert_eq!(rating_after(&unrated, None, &measured, &only_compression), 0, "10 is below the first star");

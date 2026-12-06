@@ -107,7 +107,7 @@ XMP namespace `<project homepage>/ns/pixelshift/1.0/` (like the project's other 
 for a later Vignetting Calibration), and `Frames`: for each frame its `Index`, `FileName`, `Captured` and `Counter`. How the
 image was merged is written beside them, additively (a reader that does not know the attributes ignores them): `Method`
 (`registered` or `plain`), `MergedAt` (when it was made, UTC), `GateVerdict` (`better`, `equal` or `worse`), `Reason` (why the plain merge was used:
-`noTexture`, `tooFewTiles`, `noMatch`, `measuredWorse` or `memory`), `GainsApplied` (the frames' brightness differed by
+`noTexture`, `tooFewTiles`, `noMatch`, `deadFrame`, `measuredWorse` or `memory`), `GainsApplied` (the frames' brightness differed by
 more than noise, 0.5 % standard deviation, and was corrected), `Tiles` (the tiles the positions rest on) and `Models`
 (each frame's shift, rotation and scale against frame 1: 16 × 4 numbers, under 1 KB, so a later tool can reproduce the
 placement without measuring again). The catalog keeps the same without the models (`Photo.merge_sources`, catalog

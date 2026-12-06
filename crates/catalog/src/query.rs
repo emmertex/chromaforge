@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId};
+use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId, QualityScan};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -221,11 +221,11 @@ impl Sort {
 /// Where a photo stands among the Image Quality scores: unscanned photos rank below every score (first ascending,
 /// last descending); the score is read to a thousandth (the stored score's precision) and one higher, so a measured
 /// 0 stays above "no score at all"; a score outside 0..100 counts as the nearest end, a score that is not a number
-/// as none. The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
+/// as none, and so is a scan nothing was scored for ([`QualityScan::has_score`]). The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
 /// among a listed order lands where a fresh sort would put it.
 fn quality_rank(p: &Photo) -> u64 {
     match p.analysis.and_then(|a| a.quality) {
-        Some(q) if q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
+        Some(q) if q.has_score() && q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
         _ => 0,
     }
 }
@@ -1375,7 +1375,8 @@ impl Filter {
             }
         }
         if self.quality_min.is_some() || self.quality_max.is_some() {
-            let Some(score) = p.analysis.and_then(|a| a.quality).map(|q| q.score) else { return false };
+            // (a scan nothing was scored for has no score: it matches neither bound, as a photo never scanned does)
+            let Some(score) = p.analysis.and_then(|a| a.quality).filter(QualityScan::has_score).map(|q| q.score) else { return false };
             if self.quality_min.is_some_and(|min| score < min) || self.quality_max.is_some_and(|max| score > max) {
                 return false;
             }

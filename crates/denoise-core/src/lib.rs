@@ -13,7 +13,7 @@ pub mod manifest;
 pub mod nlm;
 pub mod product;
 pub mod run;
-mod staging;
+pub mod staging;
 pub mod tiles;
 
 pub use manifest::{DenoiserManifest, Domain, Gain, ManifestError};
