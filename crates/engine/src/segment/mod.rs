@@ -1166,7 +1166,8 @@ impl Session {
                         polled.changed = true;
                         return polled.messages.push(why);
                     }
-                    Ok(None) => return,
+                    // (a click that finds nothing says so: the mask stays as it was)
+                    Ok(None) => return polled.messages.push("No object was found where you clicked.".to_string()),
                     Err(e) => return polled.messages.push(e),
                 };
                 let Some(d) = self.develop_of(photo) else { return };
@@ -1450,6 +1451,22 @@ mod tests {
         shared.running.store(0, Ordering::SeqCst);
         s.update_recompute_row();
         assert_eq!(row(&s).map(|r| (r.0, r.1)), Some((1, 3)), "between jobs it shows the photos done");
+    }
+
+    /// Audit AI-2: a click that finds no object tells the user, instead of leaving the mask as it was without a word.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_click_that_finds_no_object_says_so() {
+        let mut s = Session::with_demo();
+        let photo = s.active().unwrap_or(PhotoId(1));
+        let (hint, exclude) = (vec![Point::new(0.5, 0.5)], Vec::new());
+        let pending = PendingClicks { photo, mask: 1, comp: 0, hint: hint.clone(), exclude: exclude.clone() };
+        s.segmenter.pending = Some(pending);
+        let tag = Tag::Clicks { photo, mask: 1, comp: 0, hint, exclude };
+        s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None, extra: None }).unwrap();
+        let polled = s.segment_poll();
+        assert_eq!(polled.messages, vec!["No object was found where you clicked.".to_string()]);
+        assert!(s.segmenter.pending.is_none());
     }
 
     #[cfg(feature = "sam")]
