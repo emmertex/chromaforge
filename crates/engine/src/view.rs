@@ -398,6 +398,29 @@ pub fn filter_chips(f: &Filter, cat: &Catalog) -> Vec<FilterChip> {
     if let Some(b) = f.quality_max {
         add(format!("Quality score at most: {b:.0}"), json!({"qualityMax": Null}));
     }
+    if let Some(b) = f.cull_badge.as_deref() {
+        let shown = match b {
+            "unscanned" => "not scanned",
+            other => other,
+        };
+        add(format!("Cull: {shown}"), json!({"cullBadge": Null}));
+    }
+    if let Some(r) = f.cull_reason.as_deref() {
+        let shown = match r {
+            "softSubject" => "soft subject",
+            "softEyes" => "soft eyes",
+            "closedEyes" => "closed eyes",
+            "eyesUncertain" => "eyes uncertain",
+            "misfire" => "misfire",
+            "underexposed" => "underexposed",
+            "overexposed" => "overexposed",
+            "exposure" => "exposure issue",
+            "document" => "document or receipt",
+            "burstDuplicate" => "burst duplicate",
+            other => other,
+        };
+        add(format!("Cull issue: {shown}"), json!({"cullReason": Null}));
+    }
     if let Some(d) = &f.date {
         add(format!("Date: {}", date_label(d)), json!({"date": Null}));
     }

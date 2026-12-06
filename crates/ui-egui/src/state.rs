@@ -2155,6 +2155,10 @@ fn default_true() -> bool {
     true
 }
 
+fn cull_scope_default() -> String {
+    "auto".to_string()
+}
+
 impl Dialog {
     /// A fresh Create Preset dialog.
     /// Ticked and grouped as the last one was (the session's [`lcc_engine::app_store::DialogMemory`]).
@@ -2441,6 +2445,42 @@ pub enum Dialog {
         /// flagged are left alone).
         #[serde(default)]
         suggest_flags: bool,
+        /// Target scope: `auto` (selection if >1 else view), `selection`, `view`, `folder`,
+        /// `collection`, or `catalog` (issue #1996).
+        #[serde(default = "cull_scope_default")]
+        scope: String,
+        /// Target collection id when `scope` is `collection`.
+        #[serde(default)]
+        collection: Option<u64>,
+        /// Select / eye / reject-category strictness and sensitivity thresholds.
+        #[serde(default)]
+        thresholds: lcc_catalog::CullThresholds,
+        /// Group detected bursts / look-alike sequences into real catalog stacks with best on top.
+        #[serde(default)]
+        stack_bursts: bool,
+        /// Group visually similar shots regardless of capture timestamp.
+        #[serde(default)]
+        ignore_timestamp: bool,
+        /// Ignore cached per-photo catalog reports and re-decode images.
+        #[serde(default)]
+        rescan: bool,
+        /// Optional color label applied to Select / Review / Reject photos (`""` = leave alone).
+        #[serde(default)]
+        select_label: String,
+        #[serde(default)]
+        review_label: String,
+        #[serde(default)]
+        reject_label: String,
+        /// Optional regular collections to route Select, Reject, or Document/Receipt photos into.
+        #[serde(default)]
+        select_collection: Option<u64>,
+        #[serde(default)]
+        reject_collection: Option<u64>,
+        #[serde(default)]
+        document_collection: Option<u64>,
+        /// When routing out of an active/target regular collection, remove routed photos from it.
+        #[serde(default)]
+        move_from_collection: bool,
     },
     FaceMaintenance {
         /// `detect`, `recognize`, `new`, `rebuild`, `rebuildNamed`, `trainPrototypes`, `rescan` or `reset`.

@@ -1241,6 +1241,26 @@ pub fn specs() -> Vec<CommandSpec> {
                 {
                     return Err(bad("library.filter", "`qualityMin` is above `qualityMax`"));
                 }
+                if let Some(b) = f.cull_badge.as_deref().filter(|b| !matches!(*b, "select" | "review" | "reject" | "cleared" | "unscanned")) {
+                    return Err(bad("library.filter", format!("`cullBadge` is select, review, reject, cleared or unscanned, not {b:?}")));
+                }
+                if let Some(r) = f.cull_reason.as_deref().filter(|r| {
+                    !matches!(
+                        *r,
+                        "softSubject"
+                            | "softEyes"
+                            | "closedEyes"
+                            | "eyesUncertain"
+                            | "misfire"
+                            | "underexposed"
+                            | "overexposed"
+                            | "exposure"
+                            | "document"
+                            | "burstDuplicate"
+                    )
+                }) {
+                    return Err(bad("library.filter", format!("unknown `cullReason` {r:?}")));
+                }
                 let sets_semantic = p.get("semantic").is_some();
                 let sets_only = p.get("only").is_some();
                 s.filter = f;

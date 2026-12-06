@@ -267,6 +267,11 @@ pub enum Op {
         id: PhotoId,
         analysis: Option<crate::Analysis>,
     },
+    /// Detailed Assisted Culling report (Catalog format 26, issue #1996).
+    SetCullReport {
+        id: PhotoId,
+        report: Option<Box<crate::CullReport>>,
+    },
     /// Rename a photo: its file name and the source it points to. Applying the op never touches
     /// the disk — the engine moves the file before it commits (and on undo/redo).
     SetFile {
@@ -1201,7 +1206,7 @@ impl Catalog {
             | Op::SetExported { .. }
             | Op::SetMergeSources { .. }
             | Op::SetCompanion { .. } => self.changes.now = Aspects::FILE,
-            Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
+            Op::SetAnalysis { .. } | Op::SetCullReport { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetDevelop { .. }
             | Op::SetVersions { .. }
             | Op::SetHistory { .. }
@@ -1546,6 +1551,10 @@ impl Catalog {
             Op::SetAnalysis { id, analysis } => {
                 let p = self.photo_mut(id)?;
                 Op::SetAnalysis { id, analysis: std::mem::replace(&mut p.analysis, analysis) }
+            }
+            Op::SetCullReport { id, report } => {
+                let p = self.photo_mut(id)?;
+                Op::SetCullReport { id, report: std::mem::replace(&mut p.cull_report, report) }
             }
             Op::SetCaptured { id, captured } => {
                 if let Some(c) = &captured
@@ -2014,6 +2023,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::Relink { .. }
         | Op::SetCompanion { .. }
         | Op::SetAnalysis { .. }
+        | Op::SetCullReport { .. }
         | Op::SetDevelop { .. }
         | Op::SetVersions { .. }
         | Op::SetHistory { .. }
@@ -2237,6 +2247,8 @@ mod tests_large_batch;
 mod tests_local;
 #[cfg(test)]
 mod tests_lock;
+#[cfg(test)]
+mod tests_cull;
 #[cfg(test)]
 mod tests_log_thread;
 #[cfg(test)]

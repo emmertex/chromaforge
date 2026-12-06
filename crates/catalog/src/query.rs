@@ -136,6 +136,15 @@ pub struct Filter {
     pub quality_min: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_max: Option<f32>,
+    /// Assisted Culling badge filter (issue #1996): `select`, `review`, `reject`, `cleared`, or
+    /// `unscanned`. `None` = no constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_badge: Option<String>,
+    /// Assisted Culling criteria/reject-category filter (issue #1996): `softSubject`, `softEyes`,
+    /// `closedEyes`, `eyesUncertain`, `misfire`, `underexposed`, `overexposed`, `exposure`,
+    /// `document`, or `burstDuplicate`. `None` = no constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_reason: Option<String>,
     /// A folder on disk: its files only (browsed ones too); `subfolders` includes everything below.
     pub folder: Option<String>,
     pub subfolders: bool,
@@ -1023,6 +1032,12 @@ pub struct Tally {
     pub quality_pending: usize,
     pub quality_rejected: usize,
     pub quality_unscanned: usize,
+    /// Assisted Culling badge counts (issue #1996): Select, Review, Reject, Cleared, and unscanned.
+    pub cull_select: usize,
+    pub cull_review: usize,
+    pub cull_reject: usize,
+    pub cull_cleared: usize,
+    pub cull_unscanned: usize,
 }
 
 impl Tally {
@@ -1198,6 +1213,15 @@ impl Filter {
             (Some(a), None) => v.push(format!("quality score at least {a:.0}")),
             (None, Some(b)) => v.push(format!("quality score at most {b:.0}")),
             (None, None) => {}
+        }
+        if let Some(b) = &self.cull_badge {
+            v.push(match b.as_str() {
+                "unscanned" => "not cull scanned".to_string(),
+                other => format!("cull badge {other}"),
+            });
+        }
+        if let Some(r) = &self.cull_reason {
+            v.push(format!("cull reason {r}"));
         }
         if !self.text.trim().is_empty() {
             v.push(format!("“{}”", self.text.trim()));
@@ -1379,6 +1403,20 @@ impl Filter {
             if self.quality_min.is_some_and(|min| score < min) || self.quality_max.is_some_and(|max| score > max) {
                 return false;
             }
+        }
+        if let Some(want) = &self.cull_badge {
+            let ok = match want.as_str() {
+                "unscanned" => p.cull_report.is_none(),
+                other => p.cull_report.as_deref().is_some_and(|r| r.badge_key() == other),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(want) = &self.cull_reason
+            && !p.cull_report.as_deref().is_some_and(|r| r.reasons.matches_key(want))
+        {
+            return false;
         }
         if let Some(want) = &self.merged {
             match merged_kind(&p.file_name) {
@@ -1612,6 +1650,15 @@ impl Catalog {
                 Some(crate::QualityVerdict::Pending) => t.quality_pending += 1,
                 None => t.quality_unscanned += 1,
             }
+            match p.cull_report.as_deref() {
+                None => t.cull_unscanned += 1,
+                Some(r) => match r.effective_badge() {
+                    Some(crate::CullBadge::Select) => t.cull_select += 1,
+                    Some(crate::CullBadge::Review) => t.cull_review += 1,
+                    Some(crate::CullBadge::Reject) => t.cull_reject += 1,
+                    None => t.cull_cleared += 1,
+                },
+            }
         }
         t
     }
@@ -1625,6 +1672,16 @@ impl Catalog {
     /// the catalog changes, and stops at the first one.
     pub fn any_quality_scanned(&self) -> bool {
         self.photos().any(|p| p.analysis.is_some_and(|a| a.quality.is_some()))
+    }
+
+    /// How many photos carry an Assisted Culling report (issue #1996).
+    pub fn cull_scanned(&self) -> usize {
+        self.photos().filter(|p| p.cull_report.is_some()).count()
+    }
+
+    /// Whether any photo carries an Assisted Culling report (issue #1996).
+    pub fn any_cull_scanned(&self) -> bool {
+        self.photos().any(|p| p.cull_report.is_some())
     }
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.

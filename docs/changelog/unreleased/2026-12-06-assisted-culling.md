@@ -1,0 +1,3 @@
+## Library
+
+- **Assisted Culling parity:** expanded **Library ▸ Assisted Culling…** (`photo.analyze`, plus new `cull.reevaluate`, `cull.setBadge`, `cull.stackBursts`, `cull.apply`, `cull.report`, and `chromaforge-cli cull`) with face-aware subject focus, per-face eye focus and open/closed/uncertain eye state, misfire / exposure / document-receipt reject detection, adjustable threshold/sensitivity controls, cached per-photo catalog reports (format v26), burst/similarity catalog stacking with best-frame-on-top, grid/loupe/Info-panel inspection badges with manual overrides, Filter Bar and smart-collection rule fields, and one-step batch application to flags, star ratings, color labels, and collections (#1996).

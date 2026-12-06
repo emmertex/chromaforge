@@ -278,6 +278,22 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("aesthetic", "Aesthetic", Kind::Number),
     ("cullScore", "Cull Score", Kind::Number),
     ("suggestedStars", "Suggested Stars (assisted culling)", Kind::Number),
+    (
+        "cullBadge",
+        "Cull Badge",
+        Kind::Choice(&[("select", "Select"), ("review", "Review"), ("reject", "Reject"), ("cleared", "Cleared")]),
+    ),
+    ("subjectFocus", "Subject Focus", Kind::Number),
+    ("eyeFocus", "Eye Focus", Kind::Number),
+    (
+        "eyesState",
+        "Eyes State",
+        Kind::Choice(&[("open", "Open"), ("closed", "Closed"), ("uncertain", "Can't Tell"), ("none", "No Faces")]),
+    ),
+    ("misfireScore", "Misfire Score", Kind::Number),
+    ("underexposedScore", "Underexposed Score", Kind::Number),
+    ("overexposedScore", "Overexposed Score", Kind::Number),
+    ("documentScore", "Document Score", Kind::Number),
     // Image Quality Scanner (issue #1313)
     ("qualityScore", "Quality Score", Kind::Number),
     ("qualitySharpness", "Sharpness (quality scan)", Kind::Number),
@@ -370,7 +386,26 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
             "vignettingReference",
         ],
     ),
-    ("Assisted Culling", &["sharpness", "bestOfGroup", "clipped", "eyesOpen", "aesthetic", "cullScore", "suggestedStars"]),
+    (
+        "Assisted Culling",
+        &[
+            "cullBadge",
+            "subjectFocus",
+            "eyeFocus",
+            "eyesState",
+            "misfireScore",
+            "underexposedScore",
+            "overexposedScore",
+            "documentScore",
+            "sharpness",
+            "bestOfGroup",
+            "clipped",
+            "eyesOpen",
+            "aesthetic",
+            "cullScore",
+            "suggestedStars",
+        ],
+    ),
     ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
 ];
 
@@ -1831,6 +1866,28 @@ impl Rule {
             "aesthetic" => num_op(op, p.analysis.and_then(|a| a.aesthetic).map(|v| v as f64), value),
             "cullScore" => num_op(op, p.analysis.and_then(|a| a.cull_score).map(|v| v as f64), value),
             "suggestedStars" => num_op(op, p.analysis.and_then(|a| a.suggested).map(f64::from), value),
+            "cullBadge" => {
+                let have = p.cull_report.as_deref().map(crate::CullReport::badge_key);
+                match op {
+                    "is" => have == Some(want.as_str()),
+                    "isNot" => have != Some(want.as_str()),
+                    _ => false,
+                }
+            }
+            "subjectFocus" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.subject_focus)), value),
+            "eyeFocus" => num_op(op, p.cull_report.as_deref().and_then(|r| r.eye_focus).map(f64::from), value),
+            "eyesState" => {
+                let have = p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| r.eyes.as_str());
+                match op {
+                    "is" => have == Some(want.as_str()),
+                    "isNot" => have != Some(want.as_str()),
+                    _ => false,
+                }
+            }
+            "misfireScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.misfire)), value),
+            "underexposedScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.underexposed)), value),
+            "overexposedScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.overexposed)), value),
+            "documentScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.document)), value),
             "qualityScore" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.score)), value),
             "qualitySharpness" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.sharpness)), value),
             "qualityNoise" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.noise)), value),

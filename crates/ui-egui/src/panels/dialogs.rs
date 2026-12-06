@@ -456,7 +456,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Dialog::Rename { .. } | Dialog::ContactSheet { .. } | Dialog::Timelapse { .. } | Dialog::RunPresets { .. } | Dialog::SlideshowExport { .. } | Dialog::EmailPhoto { .. } => 480.0,
             Dialog::CaptureTime { .. } | Dialog::LabelNames { .. } | Dialog::CreatePreset { .. } | Dialog::CreatePresetFolder { .. } => 440.0,
             // (a wider column than most: the weight sliders sit beside their labels)
-            Dialog::QualityScanner { .. } => 540.0,
+            Dialog::QualityScanner { .. } | Dialog::Cull { .. } => 540.0,
             Dialog::FaceMaintenance { .. } => 580.0,
             _ => DIALOG_W,
         } })
@@ -536,14 +536,90 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         }).color(t.text_dim),
                     );
                 }
-                Dialog::Cull { reject_below, pick_best, suggest_stars, suggest_flags, burst_gap, similarity, closed_eyes, blurry_eyes, soft_eyes, everyone } => {
+                Dialog::Cull {
+                    reject_below,
+                    pick_best,
+                    suggest_stars,
+                    suggest_flags,
+                    burst_gap,
+                    similarity,
+                    closed_eyes,
+                    blurry_eyes,
+                    soft_eyes,
+                    everyone,
+                    scope,
+                    collection,
+                    thresholds,
+                    stack_bursts,
+                    ignore_timestamp,
+                    rescan,
+                    select_label,
+                    review_label,
+                    reject_label,
+                    select_collection,
+                    reject_collection,
+                    document_collection,
+                    move_from_collection,
+                } => {
+                    let regular_albums: Vec<(u64, String)> = {
+                        let mut v: Vec<(u64, String)> = app
+                            .session
+                            .catalog
+                            .albums()
+                            .filter(|a| !a.folder && a.smart.is_none())
+                            .map(|a| (a.id.0, a.name.clone()))
+                            .collect();
+                        v.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                        v
+                    };
                     let n = app.session.selection.ids.len();
-                    let scope = if n > 1 { crate::i18n::tr_format!("the {n} selected photos", n = n) } else { crate::i18n::tr_format!("the {} photos in view", app.session.visible_cloned().len()) };
-                    ui.label(egui::RichText::new(crate::i18n::tr_format!("Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).", scope = scope)).color(t.text_label));
-                    ui.add_space(6.0);
+                    let scope_desc = if n > 1 {
+                        crate::i18n::tr_format!("the {n} selected photos", n = n)
+                    } else {
+                        crate::i18n::tr_format!("the {} photos in view", app.session.visible_cloned().len())
+                    };
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr_format!(
+                            "Scores {scope} for focus and exposure and finds similar shots taken within seconds of each other (bursts).",
+                            scope = scope_desc
+                        ))
+                        .color(t.text_label),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(crate::i18n::tr("Scope")).color(t.text_label));
+                        let scope_label = cull_scope_label(scope.as_str());
+                        let combo = egui::ComboBox::from_id_salt("cullScopeCombo")
+                            .selected_text(crate::i18n::tr(scope_label))
+                            .show_ui(ui, |ui| {
+                                for (id, lbl) in [
+                                    ("auto", "Selection or view"),
+                                    ("selection", "Selected photos"),
+                                    ("view", "Photos in view"),
+                                    ("folder", "Current folder"),
+                                    ("collection", "Collection"),
+                                    ("catalog", "Entire catalog"),
+                                ] {
+                                    ui.selectable_value(scope, id.to_string(), crate::i18n::tr(lbl));
+                                }
+                            });
+                        crate::widgets::register(ui.ctx(), "combo:cullScope", combo.response.rect);
+                        if scope == "collection" {
+                            cull_album_combo(ui, "cullScopeAlbum", "combo:cullScopeAlbum", collection, &regular_albums, "Choose collection");
+                        }
+                    });
+                    ui.add_space(4.0);
                     let r = ui.add(egui::Slider::new(reject_below, 0.0..=80.0).text(crate::i18n::tr("Reject below focus")).step_by(1.0));
                     crate::widgets::register(ui.ctx(), "field:cullReject", r.rect);
-                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr(if *reject_below > 0.0 { "Blurry photos below the score are flagged as rejects." } else { "0: nothing is rejected." })).color(t.text_dim));
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(if *reject_below > 0.0 {
+                            "Blurry photos below the score are flagged as rejects."
+                        } else {
+                            "0: nothing is rejected."
+                        }))
+                        .color(t.text_dim),
+                    );
                     let r = crate::dialog_frame::checkbox(ui, pick_best, crate::i18n::tr("Pick the sharpest photo of each burst"));
                     crate::widgets::register(ui.ctx(), "check:cullPick", r.rect);
                     // the suggestions (issue #489): stars and flags from the scores, only where
@@ -553,7 +629,13 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     let r = crate::dialog_frame::checkbox(ui, suggest_flags, crate::i18n::tr("Suggest Pick and Reject flags"));
                     crate::widgets::register(ui.ctx(), "check:cullSuggestFlags", r.rect);
                     if *suggest_stars || *suggest_flags {
-                        crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Photos you have not rated or flagged get stars and flags from their scores; yours are never overwritten.")).color(t.text_dim));
+                        crate::dialog_frame::note(
+                            ui,
+                            egui::RichText::new(crate::i18n::tr(
+                                "Photos you have not rated or flagged get stars and flags from their scores; yours are never overwritten.",
+                            ))
+                            .color(t.text_dim),
+                        );
                     }
                     // the eyes, judged as the eye strip judges them
                     let r = crate::dialog_frame::checkbox(ui, closed_eyes, crate::i18n::tr("Reject photos with closed eyes"));
@@ -575,7 +657,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     }
                     if *closed_eyes || *blurry_eyes {
                         let mut main_only = !*everyone;
-                        let r = crate::dialog_frame::checkbox(ui, &mut main_only, crate::i18n::tr("Main subjects only (the largest faces), not the people behind them"));
+                        let r = crate::dialog_frame::checkbox(
+                            ui,
+                            &mut main_only,
+                            crate::i18n::tr("Main subjects only (the largest faces), not the people behind them"),
+                        );
                         crate::widgets::register(ui.ctx(), "check:cullMainOnly", r.rect);
                         *everyone = !main_only;
                         crate::dialog_frame::note(
@@ -586,7 +672,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             .color(t.text_dim),
                         );
                     }
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     // the sliders drag over the usual range; their value fields take whatever
                     // `photo.analyze` accepts (a gap of 0 s to a day, a similarity of 0 to 1)
                     let r = ui.add(
@@ -610,8 +696,200 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     );
                     crate::widgets::register(ui.ctx(), "field:cullSimilar", r.rect);
                     clamp_cull_burst(burst_gap, similarity);
-                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Lower it when a panning or moving burst splits into several groups.")).color(t.text_dim));
-                    crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Scores stay on the photos: filter or make smart collections with Focus, Eyes Open, Aesthetic and Cull Score.")).color(t.text_dim));
+                    let r = crate::dialog_frame::checkbox(ui, stack_bursts, crate::i18n::tr("Group bursts into catalog stacks"));
+                    crate::widgets::register(ui.ctx(), "check:cullStackBursts", r.rect);
+                    let r = crate::dialog_frame::checkbox(
+                        ui,
+                        ignore_timestamp,
+                        crate::i18n::tr("Group similar shots regardless of capture time"),
+                    );
+                    crate::widgets::register(ui.ctx(), "check:cullIgnoreTimestamp", r.rect);
+                    let r = crate::dialog_frame::checkbox(ui, rescan, crate::i18n::tr("Re-scan photos (ignore cached scores)"));
+                    crate::widgets::register(ui.ctx(), "check:cullRescan", r.rect);
+
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(crate::i18n::tr("Select & Focus Thresholds"))
+                        .id_salt("cullThresholdsHeader")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let r = ui.add(
+                                egui::Slider::new(&mut thresholds.subject_focus, 0.0..=100.0)
+                                    .step_by(1.0)
+                                    .text(crate::i18n::tr("Subject Focus")),
+                            );
+                            crate::widgets::register(ui.ctx(), "field:cullSubjectFocus", r.rect);
+                            let r = ui.add(
+                                egui::Slider::new(&mut thresholds.eye_focus, 0.0..=100.0)
+                                    .step_by(1.0)
+                                    .text(crate::i18n::tr("Eye Focus")),
+                            );
+                            crate::widgets::register(ui.ctx(), "field:cullEyeFocus", r.rect);
+                            let r = ui.add(
+                                egui::Slider::new(&mut thresholds.select_min, 0.0..=100.0)
+                                    .step_by(1.0)
+                                    .text(crate::i18n::tr("Minimum overall score for Select")),
+                            );
+                            crate::widgets::register(ui.ctx(), "field:cullSelectMin", r.rect);
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.require_eyes_open,
+                                crate::i18n::tr("Require eyes open for Select"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullRequireEyesOpen", r.rect);
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.main_subjects_only,
+                                crate::i18n::tr("Score main subjects only"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullMainSubjectsOnly", r.rect);
+                        });
+
+                    egui::CollapsingHeader::new(crate::i18n::tr("Reject Criteria"))
+                        .id_salt("cullRejectCriteriaHeader")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.detect_misfires,
+                                crate::i18n::tr("Flag misfires (pocket / lens-cap / accidental shots)"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullDetectMisfires", r.rect);
+                            if thresholds.detect_misfires {
+                                let r = ui.add(
+                                    egui::Slider::new(&mut thresholds.misfire_sensitivity, 0.0..=100.0)
+                                        .step_by(1.0)
+                                        .text(crate::i18n::tr("Misfire sensitivity")),
+                                );
+                                crate::widgets::register(ui.ctx(), "field:cullMisfireSensitivity", r.rect);
+                            }
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.detect_exposure,
+                                crate::i18n::tr("Flag severe exposure issues (clipped / dark)"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullDetectExposure", r.rect);
+                            if thresholds.detect_exposure {
+                                let r = ui.add(
+                                    egui::Slider::new(&mut thresholds.exposure_sensitivity, 0.0..=100.0)
+                                        .step_by(1.0)
+                                        .text(crate::i18n::tr("Exposure sensitivity")),
+                                );
+                                crate::widgets::register(ui.ctx(), "field:cullExposureSensitivity", r.rect);
+                            }
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                &mut thresholds.detect_documents,
+                                crate::i18n::tr("Flag documents, screens, and receipts"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullDetectDocuments", r.rect);
+                            if thresholds.detect_documents {
+                                let r = ui.add(
+                                    egui::Slider::new(&mut thresholds.document_sensitivity, 0.0..=100.0)
+                                        .step_by(1.0)
+                                        .text(crate::i18n::tr("Document sensitivity")),
+                                );
+                                crate::widgets::register(ui.ctx(), "field:cullDocumentSensitivity", r.rect);
+                            }
+                        });
+
+                    egui::CollapsingHeader::new(crate::i18n::tr("Batch Apply Labels & Collections"))
+                        .id_salt("cullBatchApplyHeader")
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            egui::Grid::new("cullBatchApplyGrid").num_columns(2).spacing([12.0, 4.0]).show(ui, |ui| {
+                                ui.label(egui::RichText::new(crate::i18n::tr("Select color label")).color(t.text_label));
+                                cull_label_combo(ui, "cullSelectLabel", "combo:cullSelectLabel", select_label);
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Review color label")).color(t.text_label));
+                                cull_label_combo(ui, "cullReviewLabel", "combo:cullReviewLabel", review_label);
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Reject color label")).color(t.text_label));
+                                cull_label_combo(ui, "cullRejectLabel", "combo:cullRejectLabel", reject_label);
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Add Selects to collection")).color(t.text_label));
+                                cull_album_combo(ui, "cullSelectAlbum", "combo:cullSelectAlbum", select_collection, &regular_albums, "None");
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Add Rejects to collection")).color(t.text_label));
+                                cull_album_combo(ui, "cullRejectAlbum", "combo:cullRejectAlbum", reject_collection, &regular_albums, "None");
+                                ui.end_row();
+                                ui.label(egui::RichText::new(crate::i18n::tr("Add Documents to collection")).color(t.text_label));
+                                cull_album_combo(ui, "cullDocAlbum", "combo:cullDocAlbum", document_collection, &regular_albums, "None");
+                                ui.end_row();
+                            });
+                            let r = crate::dialog_frame::checkbox(
+                                ui,
+                                move_from_collection,
+                                crate::i18n::tr("Move out of active collection when routing"),
+                            );
+                            crate::widgets::register(ui.ctx(), "check:cullMoveFromCollection", r.rect);
+                        });
+
+                    if app.session.catalog.any_cull_scanned() {
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let active_col = match app.session.source {
+                                lcc_engine::LibrarySource::Album(id) => Some(id.0),
+                                _ => None,
+                            };
+                            let b_reeval = crate::widgets::text_button(ui, "cullReevalNow", crate::i18n::tr("Re-evaluate Cached"), false);
+                            crate::widgets::register(ui.ctx(), "button:cullReevalNow", b_reeval.rect);
+                            if b_reeval.clicked() {
+                                let p = cull_scope_and_thresholds(scope, *collection, thresholds);
+                                if let Ok(v) = app.run("cull.reevaluate", p) {
+                                    let cnt = v.field("updated").as_u64().unwrap_or(0);
+                                    app.toast(ui.ctx(), format!("{}: {cnt}", crate::i18n::tr("Re-evaluated cached scores")));
+                                }
+                            }
+                            let b_stack = crate::widgets::text_button(ui, "cullStackNow", crate::i18n::tr("Stack Bursts Now"), false);
+                            crate::widgets::register(ui.ctx(), "button:cullStackNow", b_stack.rect);
+                            if b_stack.clicked() {
+                                let mut p = json!({
+                                    "burstGap": *burst_gap,
+                                    "similarity": *similarity,
+                                    "ignoreTimestamp": *ignore_timestamp,
+                                });
+                                attach_cull_scope(&mut p, scope, *collection);
+                                if let Ok(v) = app.run("cull.stackBursts", p) {
+                                    let cnt = v.field("stacks").as_u64().unwrap_or(0);
+                                    app.toast(ui.ctx(), format!("{}: {cnt}", crate::i18n::tr("Burst stacks updated")));
+                                }
+                            }
+                            let b_apply = crate::widgets::text_button(ui, "cullApplyNow", crate::i18n::tr("Apply Badges"), false);
+                            crate::widgets::register(ui.ctx(), "button:cullApplyNow", b_apply.rect);
+                            if b_apply.clicked() {
+                                let mut p = json!({
+                                    "applyFlags": *suggest_flags,
+                                    "applyRatings": *suggest_stars,
+                                });
+                                attach_cull_scope(&mut p, scope, *collection);
+                                attach_cull_apply_targets(
+                                    &mut p,
+                                    select_label,
+                                    review_label,
+                                    reject_label,
+                                    *select_collection,
+                                    *reject_collection,
+                                    *document_collection,
+                                    *move_from_collection,
+                                    collection.or(active_col),
+                                );
+                                if let Ok(v) = app.run("cull.apply", p) {
+                                    let cnt = v.field("flagged").as_u64().unwrap_or(0)
+                                        + v.field("rated").as_u64().unwrap_or(0)
+                                        + v.field("labeled").as_u64().unwrap_or(0)
+                                        + v.field("addedToCollections").as_u64().unwrap_or(0);
+                                    app.toast(ui.ctx(), format!("{}: {cnt}", crate::i18n::tr("Applied culling badges")));
+                                }
+                            }
+                        });
+                    }
+                    crate::dialog_frame::note(
+                        ui,
+                        egui::RichText::new(crate::i18n::tr(
+                            "Scores stay cached on each photo for instant re-evaluation, Filter Bar queries, and smart collections.",
+                        ))
+                        .color(t.text_dim),
+                    );
                 }
                 Dialog::FaceMaintenance {
                     mode,
@@ -2630,6 +2908,114 @@ pub fn cull_params(
     p
 }
 
+fn cull_scope_label(scope: &str) -> &'static str {
+    match scope {
+        "selection" => "Selected photos",
+        "view" => "Photos in view",
+        "folder" => "Current folder",
+        "collection" => "Collection",
+        "catalog" => "Entire catalog",
+        _ => "Selection or view",
+    }
+}
+
+fn attach_cull_scope(p: &mut serde_json::Value, scope: &str, collection: Option<u64>) {
+    if !scope.is_empty() && scope != "auto" {
+        *p.field_mut("scope") = json!(scope);
+    }
+    if scope == "collection"
+        && let Some(id) = collection
+    {
+        *p.field_mut("collection") = json!(id);
+    }
+}
+
+fn attach_cull_thresholds(p: &mut serde_json::Value, th: &lcc_catalog::CullThresholds) {
+    *p.field_mut("subjectFocus") = json!(th.subject_focus);
+    *p.field_mut("eyeFocus") = json!(th.eye_focus);
+    *p.field_mut("requireEyesOpen") = json!(th.require_eyes_open);
+    *p.field_mut("mainOnly") = json!(th.main_subjects_only);
+    *p.field_mut("detectMisfires") = json!(th.detect_misfires);
+    *p.field_mut("misfireSensitivity") = json!(th.misfire_sensitivity);
+    *p.field_mut("detectExposure") = json!(th.detect_exposure);
+    *p.field_mut("exposureSensitivity") = json!(th.exposure_sensitivity);
+    *p.field_mut("detectDocuments") = json!(th.detect_documents);
+    *p.field_mut("documentSensitivity") = json!(th.document_sensitivity);
+    *p.field_mut("selectMin") = json!(th.select_min);
+}
+
+fn cull_scope_and_thresholds(scope: &str, collection: Option<u64>, th: &lcc_catalog::CullThresholds) -> serde_json::Value {
+    let mut p = json!({});
+    attach_cull_scope(&mut p, scope, collection);
+    attach_cull_thresholds(&mut p, th);
+    p
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_cull_apply_targets(
+    p: &mut serde_json::Value,
+    select_label: &str,
+    review_label: &str,
+    reject_label: &str,
+    select_collection: Option<u64>,
+    reject_collection: Option<u64>,
+    document_collection: Option<u64>,
+    move_from_collection: bool,
+    source_collection: Option<u64>,
+) {
+    if !select_label.is_empty() {
+        *p.field_mut("selectLabel") = json!(select_label);
+    }
+    if !review_label.is_empty() {
+        *p.field_mut("reviewLabel") = json!(review_label);
+    }
+    if !reject_label.is_empty() {
+        *p.field_mut("rejectLabel") = json!(reject_label);
+    }
+    if let Some(id) = select_collection {
+        *p.field_mut("selectCollection") = json!(id);
+    }
+    if let Some(id) = reject_collection {
+        *p.field_mut("rejectCollection") = json!(id);
+    }
+    if let Some(id) = document_collection {
+        *p.field_mut("documentCollection") = json!(id);
+    }
+    if move_from_collection && let Some(src) = source_collection {
+        *p.field_mut("moveFromCollection") = json!(src);
+    }
+}
+
+fn cull_label_combo(ui: &mut egui::Ui, salt: &str, widget_id: &str, value: &mut String) {
+    let shown = match value.as_str() {
+        "red" => "Red",
+        "yellow" => "Yellow",
+        "green" => "Green",
+        "blue" => "Blue",
+        "purple" => "Purple",
+        _ => "Leave alone",
+    };
+    let c = egui::ComboBox::from_id_salt(salt).selected_text(crate::i18n::tr(shown)).show_ui(ui, |ui| {
+        for (v, lbl) in [("", "Leave alone"), ("red", "Red"), ("yellow", "Yellow"), ("green", "Green"), ("blue", "Blue"), ("purple", "Purple")] {
+            ui.selectable_value(value, v.to_string(), crate::i18n::tr(lbl));
+        }
+    });
+    crate::widgets::register(ui.ctx(), widget_id, c.response.rect);
+}
+
+fn cull_album_combo(ui: &mut egui::Ui, salt: &str, widget_id: &str, value: &mut Option<u64>, albums: &[(u64, String)], empty_label: &'static str) {
+    let shown = value
+        .and_then(|id| albums.iter().find(|(a, _)| *a == id).map(|(_, n)| n.as_str()))
+        .unwrap_or_else(|| crate::i18n::tr(empty_label));
+    let c = egui::ComboBox::from_id_salt(salt).selected_text(shown).show_ui(ui, |ui| {
+        ui.selectable_value(value, None, crate::i18n::tr(empty_label));
+        for (id, name) in albums {
+            ui.selectable_value(value, Some(*id), name.as_str());
+        }
+    });
+    crate::widgets::register(ui.ctx(), widget_id, c.response.rect);
+}
+
 /// `90` → `1 min 30 s`.
 pub fn fmt_gap(v: f64) -> String {
     let v = v.round() as u64;
@@ -2981,9 +3367,49 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             blurry_eyes,
             soft_eyes,
             everyone,
+            scope,
+            collection,
+            thresholds,
+            stack_bursts,
+            ignore_timestamp,
+            rescan,
+            select_label,
+            review_label,
+            reject_label,
+            select_collection,
+            reject_collection,
+            document_collection,
+            move_from_collection,
         } => {
             app.ui.cull_burst = Some((*burst_gap, *similarity));
-            let r = app.run("photo.analyze", cull_params(*reject_below, *pick_best, *suggest_stars, *suggest_flags, *burst_gap, *similarity));
+            let mut params = cull_params(*reject_below, *pick_best, *suggest_stars, *suggest_flags, *burst_gap, *similarity);
+            attach_cull_scope(&mut params, scope, *collection);
+            attach_cull_thresholds(&mut params, thresholds);
+            if *stack_bursts {
+                *params.field_mut("stackBursts") = json!(true);
+            }
+            if *ignore_timestamp {
+                *params.field_mut("ignoreTimestamp") = json!(true);
+            }
+            if *rescan {
+                *params.field_mut("rescan") = json!(true);
+            }
+            let active_col = match app.session.source {
+                lcc_engine::LibrarySource::Album(id) => Some(id.0),
+                _ => None,
+            };
+            attach_cull_apply_targets(
+                &mut params,
+                select_label,
+                review_label,
+                reject_label,
+                *select_collection,
+                *reject_collection,
+                *document_collection,
+                *move_from_collection,
+                collection.or(active_col),
+            );
+            let r = app.run("photo.analyze", params);
             if r.is_ok() && (*closed_eyes || *blurry_eyes) {
                 // the eyes take longer: judged in the background, the rejects come as one step
                 app.run("photo.rejectEyes", json!({"closed": closed_eyes, "blurry": blurry_eyes, "soft": soft_eyes, "mainOnly": !everyone}))?;
