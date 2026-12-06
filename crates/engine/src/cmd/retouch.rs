@@ -11,6 +11,7 @@ use lcc_develop::retouch::{SLIDERS as RETOUCH_SLIDERS, person_control};
 use lcc_develop::{DevelopSettings, Retouch, SkinArea, SkinSmoothing, Spot, SpotMode};
 use lcc_geom::Point;
 use lcc_pipeline::blemish::{self, FaceBox, Options};
+use lcc_pipeline::geometry::Frame;
 use serde_json::{Value, json};
 
 use super::masks::{SPOT_SIZE, pick_source};
@@ -21,26 +22,25 @@ use crate::{EngineError, PhotoId, Result, Session};
 /// Long edge of the picture blemishes are looked for in.
 const LOOK_EDGE: usize = 1600;
 
-/// The face boxes of `found` for the detector.
-fn boxes(found: &SkinFound) -> Vec<FaceBox> {
+/// The face boxes of `found` for the detector, on the render of `frame`: the models found them on the photo before the
+/// flips and the lens and perspective correction, the detector searches the picture that has them.
+fn boxes(found: &SkinFound, frame: &Frame) -> Vec<FaceBox> {
     let p = |q: [f32; 2]| (f64::from(q[0]), f64::from(q[1]));
     found
         .faces
         .iter()
-        .map(|f| FaceBox {
-            x0: f64::from(f.rect[0]),
-            y0: f64::from(f.rect[1]),
-            x1: f64::from(f.rect[2]),
-            y1: f64::from(f.rect[3]),
-            keypoints: [p(f.keypoints[0]), p(f.keypoints[1]), p(f.keypoints[2]), p(f.keypoints[3])],
-            mesh: f.mesh.as_ref().map(|m| m.iter().map(|q| p(*q)).collect()),
+        .map(|f| {
+            FaceBox {
+                x0: f64::from(f.rect[0]),
+                y0: f64::from(f.rect[1]),
+                x1: f64::from(f.rect[2]),
+                y1: f64::from(f.rect[3]),
+                keypoints: [p(f.keypoints[0]), p(f.keypoints[1]), p(f.keypoints[2]), p(f.keypoints[3])],
+                mesh: f.mesh.as_ref().map(|m| m.iter().map(|q| p(*q)).collect()),
+            }
+            .in_render(frame)
         })
         .collect()
-}
-
-/// Settings `d` without Smooth Skin (what blemishes are looked for on: the skin as it is).
-fn unsmoothed(d: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings { skin: SkinSmoothing::default(), skin_analysis: None, ..d.clone() }
 }
 
 /// A model error keeps its kind (a frontend offers the download); others name the command.
@@ -56,12 +56,16 @@ fn wrap(c: &str, e: EngineError) -> EngineError {
 pub(crate) fn add_blemishes_with(s: &mut Session, id: PhotoId, found: &SkinFound, opts: &Options, add: bool) -> Result<Value> {
     let c = "spot.findBlemishes";
     let d = s.develop_of(id).ok_or_else(|| bad(c, "no such photo"))?;
-    // the uncropped photo, so positions are the spots' own coordinates
-    let job = s.preview_job(id, LOOK_EDGE, LOOK_EDGE, false, &unsmoothed(&d)).ok_or_else(|| bad(c, "no photo"))?;
+    // the uncropped photo, with its flips and corrections: the models found the faces and the skin on the photo before
+    // them, and the spots are stored on the picture without the flips, so both ends go through this frame
+    let look = crate::dust_map::blemish_settings(&d);
+    let frame = s.analysis_frame(id, &look).map_err(|why| bad(c, why.to_string()))?;
+    let job = s.preview_job(id, LOOK_EDGE, LOOK_EDGE, false, &look).ok_or_else(|| bad(c, "no photo"))?;
     let img = job.run().rendered.map_err(|e| bad(c, e))?.image;
-    let skin = found.seg.as_ref().and_then(|seg| blemish::skin_plane(seg, img.width, img.height));
-    let faces = boxes(found);
-    let found_spots = blemish::detect(&img, &faces, skin.as_ref(), opts);
+    let skin = found.seg.as_ref().and_then(|seg| blemish::skin_plane(seg, &frame, img.width, img.height));
+    let faces = boxes(found, &frame);
+    let found_spots: Vec<blemish::Blemish> =
+        blemish::detect(&img, &faces, skin.as_ref(), opts).into_iter().filter_map(|b| b.in_spots(&frame)).collect();
     let out: Vec<Value> = found_spots.iter().map(|b| json!({"x": b.x, "y": b.y, "size": b.radius, "face": b.face, "body": b.body})).collect();
     let with_landmarks = faces.iter().filter(|f| f.mesh.is_some()).count();
     let summary = |added: usize| json!({"faces": faces.len(), "facesWithLandmarks": with_landmarks, "spots": out, "added": added, "detector": "MediaPipe Face Landmarker"});
@@ -289,7 +293,7 @@ pub fn specs() -> Vec<CommandSpec> {
 /// Where the Retouch sections stand on photo `id`, for `retouch.status` and the commands' replies.
 fn retouch_status(s: &Session, id: PhotoId) -> Value {
     let Some(d) = s.develop_of(id) else { return Value::Null };
-    let a = d.retouch_analysis.as_ref().filter(|a| a.orientation == d.orientation);
+    let a = d.retouch_analysis.as_ref().filter(|a| a.is_for(d.orientation));
     let mut sections = serde_json::Map::new();
     for key in Retouch::SECTIONS {
         let parts: Vec<Value> = d

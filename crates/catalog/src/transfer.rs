@@ -237,6 +237,35 @@ impl ReadReport {
     pub fn any_loss(&self) -> bool {
         self.unreadable_records > 0 || self.log_records_failed > 0 || self.legacy.as_ref().is_some_and(crate::legacy::LegacyReport::any_loss)
     }
+
+    /// What could not be read and is not in what the import compares, as one number of things (photos, collections,
+    /// stacks, keyword-list entries, folder records, other entries, masks, records after a damaged one, photos whose
+    /// edits came in unread): for a line that says "N left out". A legacy library's put-right lines
+    /// ([`crate::legacy::LegacyReport::repaired`]) are events, not things, and are not in it.
+    pub fn left_out(&self) -> usize {
+        let legacy = self.legacy.as_ref().map_or(0, |l| {
+            [
+                l.photos_unreadable,
+                l.albums_unreadable,
+                l.stacks_unreadable,
+                l.keywords_unreadable,
+                l.folders_unreadable,
+                l.other_unreadable,
+                l.masks_left_out,
+                l.edits_unreadable,
+                l.records_after_damage,
+            ]
+            .iter()
+            .fold(0usize, |sum, n| sum.saturating_add(*n))
+        });
+        self.unreadable_records.saturating_add(legacy)
+    }
+
+    /// Changes of the other catalog's log that did not apply (events: one per record or op), for a line that says "N
+    /// changes could not be applied".
+    pub fn events_failed(&self) -> usize {
+        self.log_records_failed.saturating_add(self.legacy.as_ref().map_or(0, |l| l.skipped_records.saturating_add(l.skipped_batch_ops)))
+    }
 }
 
 /// [`load_readonly`], and what reading it left out ([`ReadReport`]). Give the report to the plan
@@ -388,6 +417,22 @@ impl ImportDropped {
     /// Whether anything was left out.
     pub fn any(&self) -> bool {
         *self != ImportDropped::default()
+    }
+
+    /// Everything left out, counted in references (what each field says it counts), for a line that says "N left out".
+    pub fn total(&self) -> usize {
+        [
+            self.album_photos,
+            self.membership,
+            self.order_photos,
+            self.filter_photos,
+            self.album_refs,
+            self.layout_photos,
+            self.layouts,
+            self.merge_frames,
+        ]
+        .iter()
+        .fold(0usize, |sum, n| sum.saturating_add(*n))
     }
 }
 

@@ -15,7 +15,8 @@
 #                           ($BRAND_FILE, relative to ROOT, picks another brand file)
 #
 # Functions: brand_render IN OUT (fill a *.in template's {{key}} placeholders), stage_binaries DIR OUT
-# (copy the neutral `app` binary to its brand name, with the CLI a link to it), warn, copy_docs, sha256.
+# (copy the neutral `app` binary to its brand name, with the CLI a link to it), warn, copy_docs, sha256,
+# cp_clone (cp, with -c where clone_probe found it works), clone_probe DST SRC... (tests cp -c up front).
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export ROOT
@@ -126,12 +127,39 @@ warn() {
   return 0
 }
 
+# Copies that a package keeps and the source stays: `cp -c` (an APFS clone) where clone_probe found it works,
+# plain cp elsewhere. CP_CLONE is empty until clone_probe runs.
+CP_CLONE=()
+cp_clone() { cp ${CP_CLONE[@]+"${CP_CLONE[@]}"} "$@"; }
+
+# Test up front whether `cp -c` clones every source into DST_DIR's volume: macOS only, and every source
+# must clone (APFS, one volume). cp -c fails outright where it can't clone, with no fallback, so a
+# successful test copy is the answer. Sets CP_CLONE to (-c), or leaves it empty.
+# Usage: clone_probe DST_DIR SRC...
+clone_probe() {
+  local dst="$1" probe src
+  shift
+  CP_CLONE=()
+  [[ "$(uname -s)" = Darwin ]] || return 0
+  mkdir -p "$dst" || return 0
+  probe="$dst/.clone-probe.$$"
+  for src in "$@"; do
+    rm -f "$probe"
+    if ! cp -c "$src" "$probe" 2>/dev/null; then
+      rm -f "$probe"
+      return 0
+    fi
+  done
+  rm -f "$probe"
+  CP_CLONE=(-c)
+}
+
 # Copy licence and readme files that exist into a package directory (plus the craft-fonts licences
 # when building with CRAFT_FONTS_DIR).
 copy_docs() {
   local dest="$1" f
   for f in README.md LICENSE LICENSE-MIT LICENSE-APACHE COPYRIGHT NOTICE; do
-    if [[ -f "$ROOT/$f" ]]; then cp "$ROOT/$f" "$dest/"; fi
+    if [[ -f "$ROOT/$f" ]]; then cp_clone "$ROOT/$f" "$dest/"; fi
   done
   copy_font_licences "$dest"
   return 0
@@ -145,7 +173,7 @@ copy_font_licences() {
   for lic in "$CRAFT_FONTS_DIR"/fonts/*/OFL.txt; do
     [[ -f "$lic" ]] || continue
     family="$(basename "$(dirname "$lic")")"
-    cp "$lic" "$dest/OFL-$family.txt"
+    cp_clone "$lic" "$dest/OFL-$family.txt"
   done
 }
 

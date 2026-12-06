@@ -19,8 +19,8 @@ pub struct Lut3d {
 impl Lut3d {
     /// Parse a `.cube` file (a leading UTF-8 byte-order mark is skipped, as the other readers do). A header keyword that
     /// changes what the table means is not skipped: a repeated `LUT_3D_SIZE`, `DOMAIN_MIN` or `DOMAIN_MAX`, and the
-    /// range keywords ([`RANGE_KEYWORDS`]), make it an error naming the keyword; `TITLE` and the other keywords
-    /// change nothing about the colours and are ignored.
+    /// range keywords ([`RANGE_KEYWORDS`]), make it an error naming the keyword (except `LUT_3D_INPUT_RANGE 0 1`, the
+    /// range assumed anyway); `TITLE` and the other keywords change nothing about the colours and are ignored.
     pub fn parse_cube(text: &str) -> Result<Lut3d, String> {
         let text = text.trim_start_matches('\u{feff}');
         let (mut size, mut title) = (0usize, None);
@@ -37,7 +37,9 @@ impl Lut3d {
             if l.is_empty() || l.starts_with('#') {
                 continue;
             }
-            if let Some(kw) = RANGE_KEYWORDS.iter().find(|k| l.split_whitespace().next() == Some(**k)) {
+            if let Some(kw) = RANGE_KEYWORDS.iter().find(|k| l.split_whitespace().next() == Some(**k))
+                && !is_default_input_range(l)
+            {
                 return Err(format!(
                     "{kw} is not supported: it changes how the table's input or output range is read, and this reader applies a .cube to the full 0..1 range (a table with DOMAIN_MIN / DOMAIN_MAX is read as written)"
                 ));
@@ -134,6 +136,16 @@ impl Lut3d {
 /// the video-range flags): a file carrying one would be applied as full range here, so it is refused rather than loaded with
 /// wrong colours.
 pub const RANGE_KEYWORDS: [&str; 3] = ["LUT_3D_INPUT_RANGE", "LUT_IN_VIDEO_RANGE", "LUT_OUT_VIDEO_RANGE"];
+
+/// `LUT_3D_INPUT_RANGE 0 1` (exactly, and no other range keyword): the input range this reader applies to every table, so
+/// the line says what is already assumed and a file that spells it out (some graders write the default) is not refused.
+/// A different range, or a bare keyword, is not the default. The video-range flags are not read this way: what they say
+/// is not a range this reader can compare with its own.
+fn is_default_input_range(line: &str) -> bool {
+    let mut t = line.split_whitespace();
+    let (Some("LUT_3D_INPUT_RANGE"), Some(lo), Some(hi), None) = (t.next(), t.next(), t.next(), t.next()) else { return false };
+    matches!((lo.parse::<f32>(), hi.parse::<f32>()), (Ok(lo), Ok(hi)) if lo == 0.0 && hi == 1.0)
+}
 
 /// The narrowest input domain a LUT has (per channel): `apply` clamps the span to it, so a narrower one is refused when
 /// the file is read. The GPU kernel's `lut_apply` clamps to the same number (`LUT_MIN_SPAN`, injected from here).

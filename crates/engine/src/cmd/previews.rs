@@ -502,6 +502,11 @@ fn run_all(state: &PreviewBuild, task: &TaskGuard, lanes: usize, force: bool, ac
             if state.background && (wait_for_user_work(activity, &state.cancel, task) || wait_on_screen(&state.cancel)) {
                 break;
             }
+            // a build that was asked for (an import's, Build Previews) waits while an export runs (the export ranks
+            // higher, `crate::sched`) and gives the photo on screen a moment
+            if !state.background && (wait_for_export(activity, &state.cancel, task) || give_way_to_screen(&state.cancel)) {
+                break;
+            }
             let next = {
                 let mut q = queue.lock();
                 match state.next_index(&q) {
@@ -587,6 +592,49 @@ fn wait_for_user_work(activity: &crate::activity::Activity, cancel: &AtomicBool,
     cancel.load(Ordering::Relaxed)
 }
 
+/// Wait while an export runs, saying so in the build's row (a build that was asked for: rank 2 below the export,
+/// `crate::sched`). `true`: cancelled meanwhile.
+fn wait_for_export(activity: &crate::activity::Activity, cancel: &AtomicBool, task: &TaskGuard) -> bool {
+    let mut paused = false;
+    while activity.running_kind(&["export"]).is_some() {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        if !paused {
+            paused = true;
+            task.detail("Paused while exporting");
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        #[cfg(target_arch = "wasm32")]
+        break;
+    }
+    if paused {
+        task.detail("");
+    }
+    cancel.load(Ordering::Relaxed)
+}
+
+/// How long a build that was asked for waits for the photo on screen before its next photo (ms): the loupe's own render
+/// goes first, and the build never stalls behind a user who keeps stepping.
+#[cfg(not(target_arch = "wasm32"))]
+const SCREEN_WAIT_MS: u64 = 600;
+
+/// Wait while the photo on screen is being made, at most [`SCREEN_WAIT_MS`]. `true`: cancelled meanwhile.
+fn give_way_to_screen(cancel: &AtomicBool) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let t0 = web_time::Instant::now();
+        while crate::prep::foreground_busy() && t0.elapsed() < std::time::Duration::from_millis(SCREEN_WAIT_MS) {
+            if cancel.load(Ordering::Relaxed) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    cancel.load(Ordering::Relaxed)
+}
+
 /// The long edge the background preparation builds standard previews at: the library's standard
 /// size, or what the loupe asks for on this screen when that is more ([`Session::loupe_edge`]), so
 /// the loupe finds what was built.
@@ -630,7 +678,9 @@ fn build(s: &mut Session, p: &Value) -> Result<Value> {
     let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false) || cfg!(target_arch = "wasm32");
     // `feed`: the caller makes the jobs a few photos a frame ([`feed`]), nearest the user first;
     // making all of them here froze the UI for 1.3 s at every build of a 2,597-photo folder (2026-11-10)
-    let lazy = background && !wait && p.get("feed").and_then(Value::as_bool).unwrap_or(false);
+    // (an import's build is fed too once the app ticks the preparation: its jobs then carry the photo's path when they
+    // are made, nearest the user first, not when the import's batch came in)
+    let lazy = (background || s.prep.ticking()) && !wait && p.get("feed").and_then(Value::as_bool).unwrap_or(false);
     let (order, slots): (Vec<u64>, Vec<Slot>) = if lazy {
         (ids.iter().map(|id| id.0).collect(), ids.iter().map(|_| Some(None)).collect())
     } else {
@@ -819,9 +869,81 @@ pub fn build_after_import(s: &mut Session, ids: &[lcc_catalog::PhotoId]) {
     if ids.is_empty() {
         return;
     }
+    // An import commits its photos a batch at a time: while the build of an earlier batch runs, these photos wait and
+    // the next frame after it builds all that waited ([`build_owed_import`]). Before, every batch after the first
+    // was dropped ("a preview build is already running"): 16 of 261 photos got their previews.
+    if s.prep.ticking() && s.preview_build.as_ref().is_some_and(|b| b.running() && !b.background) {
+        s.prep.owed_import.extend(ids.iter().copied());
+        return;
+    }
+    start_import_build(s, size, ids);
+}
+
+/// Start the build of an import's previews (`size` as `library.buildPreviews`), from the photo the user is on.
+fn start_import_build(s: &mut Session, size: &str, ids: &[lcc_catalog::PhotoId]) {
     let ids: Vec<u64> = ids.iter().map(|id| id.0).collect();
-    if let Err(e) = build(s, &json!({"size": size, "ids": ids})) {
+    let mut p = json!({"size": size, "ids": ids, "feed": true});
+    if let Some(at) = s.active() {
+        p["from"] = json!(at.0);
+    }
+    if let Err(e) = build(s, &p) {
         log::warn!("previews at import: {e}");
+    }
+}
+
+/// The photos of an import whose previews wait for the build before them ([`build_after_import`]): built once that
+/// build has ended. Cheap; called every frame ([`Session::prep_tick`]).
+pub(crate) fn build_owed_import(s: &mut Session) {
+    if s.prep.owed_import.is_empty() || s.preview_build.as_ref().is_some_and(|b| b.running() && !b.background) {
+        return;
+    }
+    let size = match s.preview_prefs.at_import {
+        ImportPreviews::Minimal => {
+            s.prep.owed_import.clear();
+            return;
+        }
+        ImportPreviews::Standard => "standard",
+        ImportPreviews::Full => "full",
+    };
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<lcc_catalog::PhotoId> = std::mem::take(&mut s.prep.owed_import).into_iter().filter(|id| seen.insert(*id)).collect();
+    start_import_build(s, size, &ids);
+}
+
+/// The photos of `ids` whose file moved (Rename Photos, a move, a relink, their undo): the running build's jobs made
+/// for them are made again, with the photo's path now. A build queued just before a rename kept the old paths and
+/// failed 84 photos with "cannot find the file".
+pub(crate) fn refresh_jobs_of(s: &mut Session, ids: &[lcc_catalog::PhotoId]) {
+    let Some(b) = s.preview_build.clone().filter(|b| b.running()) else { return };
+    let moved: std::collections::HashSet<u64> = ids.iter().map(|id| id.0).collect();
+    let stale: Vec<usize> = {
+        let mut q = b.queue.lock();
+        b.order
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| moved.contains(*id))
+            .filter_map(|(i, _)| {
+                let slot = q.get_mut(i)?;
+                matches!(slot, Some(Some(_))).then(|| {
+                    *slot = Some(None);
+                    i
+                })
+            })
+            .collect()
+    };
+    for i in stale {
+        let Some(id) = b.order.get(i).copied() else { continue };
+        let jobs = jobs_for(s, lcc_catalog::PhotoId(id), b.edge);
+        let mut q = b.queue.lock();
+        if let Some(slot) = q.get_mut(i).filter(|s| matches!(s, Some(None))) {
+            if jobs.is_empty() {
+                *slot = None;
+                b.skipped.fetch_add(1, Ordering::Relaxed);
+                b.done.fetch_add(1, Ordering::Relaxed);
+            } else {
+                *slot = Some(Some(jobs));
+            }
+        }
     }
 }
 

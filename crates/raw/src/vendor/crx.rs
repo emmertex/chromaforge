@@ -464,6 +464,24 @@ fn coded_high_frequency_band(src: &[u8], width: usize, coded_width: usize, heigh
 }
 
 fn wavelet_plane(sample: &[u8], plane: &Plane, width: usize, height: usize, edges: TileEdges, qp: Option<&QpMap>) -> Result<Vec<i32>> {
+    wavelet_plane_levels(sample, plane, width, height, edges, qp, 3).map(|band| band.data)
+}
+
+/// A wavelet plane rebuilt through only its `keep` coarsest levels (0–3): the low-pass picture at 1/2^(3 − keep)
+/// of the plane's size, with the halo samples a tile edge adds. Only the subbands those levels need are entropy
+/// decoded; the finer ones are skipped by their sizes, unread. `keep` 3 is the whole plane.
+fn wavelet_plane_levels(
+    sample: &[u8],
+    plane: &Plane,
+    width: usize,
+    height: usize,
+    edges: TileEdges,
+    qp: Option<&QpMap>,
+    keep: u8,
+) -> Result<WaveletBand> {
+    if keep > 3 {
+        return Err(corrupt("wavelet level count"));
+    }
     let mut dimensions = vec![(width, height)];
     let mut high_dimensions = Vec::new();
     for _ in 0..3 {
@@ -478,9 +496,11 @@ fn wavelet_plane(sample: &[u8], plane: &Plane, width: usize, height: usize, edge
         shapes.extend_from_slice(high);
     }
     // Each subband is its own entropy stream (its own byte range): they decode in parallel.
+    let wanted = 1 + 3 * usize::from(keep);
     let bands = shapes
         .par_iter()
         .zip(&plane.bands)
+        .take(wanted)
         .enumerate()
         .map(|(i, (&(w, h), band))| {
             let bytes = band_bytes(sample, band)?;
@@ -522,7 +542,90 @@ fn wavelet_plane(sample: &[u8], plane: &Plane, width: usize, height: usize, edge
         // first in time, so one corrupt file could report a different error on each decode
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
-    crx_wavelet::reconstruct(&bands, width, height, 3, edges)
+    let &(w, h) = dimensions.get(usize::from(3 - keep)).ok_or_else(|| corrupt("missing wavelet dimensions"))?;
+    let data = crx_wavelet::reconstruct(&bands, w, h, keep, edges)?;
+    Ok(WaveletBand { width: w, height: h, data })
+}
+
+/// CFA samples decoded at a reduced size ([`decode_reduced`]).
+pub(crate) struct Reduced {
+    /// Sensor-order CFA samples, `width` × `height`, the same CFA pattern as the full image.
+    pub data: Vec<u16>,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Decode a wavelet (C-RAW) sample at 1/2^`skip` of the sensor's size (`skip` 1–3) without entropy decoding the
+/// `skip` finest wavelet levels: `skip` 3 reads only each plane's LL band, already a 1/8-size picture of its colour.
+/// Every 2 × 2 cell of the result holds the four planes' low-pass values at one position, so the result is a
+/// CFA mosaic with the full image's pattern, black and white levels (the 5/3 low-pass has a gain of exactly 1:
+/// a flat area keeps its sample value).
+///
+/// `Ok(None)` when the file can't be decoded this way: lossless (no wavelet levels), or tiles whose origins don't
+/// fall on the reduced grid.
+pub(crate) fn decode_reduced(sample: &[u8], config: &Cr3Compression, skip: u8) -> Result<Option<Reduced>> {
+    supports(config)?;
+    if config.levels != 3 || !(1..=3).contains(&skip) {
+        return Ok(None);
+    }
+    let width = usize::try_from(config.width).map_err(|_| RawError::Limit("CRX width"))?;
+    let height = usize::try_from(config.height).map_err(|_| RawError::Limit("CRX height"))?;
+    image_size(config)?;
+    let tiles = layout(sample, config)?;
+    validate_planes(&tiles, config)?;
+    let step = 1usize << skip;
+    if tiles.iter().any(|t| !(t.x / 2).is_multiple_of(step) || !(t.y / 2).is_multiple_of(step)) {
+        return Ok(None);
+    }
+    let keep = 3 - skip;
+    // (an adaptive file's every subband takes its step from the tile's quantization map: a small stream of its own)
+    let qps: Vec<Result<Option<QpMap>>> = tiles.iter().map(|tile| tile_qp(sample, tile)).collect();
+    let streams: Vec<(usize, usize)> = tiles.iter().enumerate().flat_map(|(t, tile)| (0..tile.planes.len()).map(move |p| (t, p))).collect();
+    let decoded: Vec<Result<WaveletBand>> = streams
+        .par_iter()
+        .map(|&(t, p)| {
+            let (Some(tile), Some(Ok(qp))) = (tiles.get(t), qps.get(t)) else { return Err(corrupt("missing tile")) };
+            let plane = tile.planes.get(p).ok_or_else(|| corrupt("missing plane"))?;
+            let edges = TileEdges { left: tile.x > 0, right: tile.x + tile.width < width, top: tile.y > 0, bottom: tile.y + tile.height < height };
+            wavelet_plane_levels(sample, plane, tile.width / 2, tile.height / 2, edges, qp.as_ref(), keep)
+                .map_err(|error| RawError::Corrupt(format!("Canon CRX tile ({}, {}), plane {p}: {error}", tile.x, tile.y)))
+        })
+        .collect();
+    for qp in qps {
+        qp?;
+    }
+    let planes = decoded.into_iter().collect::<Result<Vec<_>>>()?;
+    // each tile's own low-pass samples: the first ⌈n / step⌉ of a row or column (a tile edge adds a halo sample
+    // from its neighbour at the end)
+    let own = |n: usize| (n / 2).div_ceil(step);
+    let out_w = tiles.iter().map(|t| t.x / 2 / step + own(t.width)).max().unwrap_or(0) * 2;
+    let out_h = tiles.iter().map(|t| t.y / 2 / step + own(t.height)).max().unwrap_or(0) * 2;
+    let count = out_w.checked_mul(out_h).filter(|&n| n > 0 && n <= MAX_SAMPLES).ok_or(RawError::Limit("CRX reduced size"))?;
+    let midpoint = 1i32 << (config.bit_depth - 1);
+    let maximum = (1i32 << config.bit_depth) - 1;
+    let mut output = Vec::new();
+    output.try_reserve_exact(count).map_err(|_| RawError::Limit("CRX sample allocation"))?;
+    output.resize(count, 0u16);
+    let mut bands = planes.iter();
+    for tile in &tiles {
+        let (x0, y0, w, h) = (tile.x / 2 / step, tile.y / 2 / step, own(tile.width), own(tile.height));
+        for p in 0..tile.planes.len() {
+            let band = bands.next().ok_or_else(|| corrupt("missing plane"))?;
+            if band.width < w || band.height < h {
+                return Err(corrupt("reduced plane smaller than its tile"));
+            }
+            for r in 0..h {
+                let line = band.data.get(r * band.width..r * band.width + w).ok_or_else(|| corrupt("reduced plane row"))?;
+                let y = 2 * (y0 + r) + p / 2;
+                for (c, &value) in line.iter().enumerate() {
+                    let x = 2 * (x0 + c) + p % 2;
+                    *output.get_mut(y * out_w + x).ok_or_else(|| corrupt("tile writes outside image"))? =
+                        sensor_sample(value, midpoint, maximum, true)?;
+                }
+            }
+        }
+    }
+    Ok(Some(Reduced { data: output, width: out_w, height: out_h }))
 }
 
 /// `count` zero coefficients.

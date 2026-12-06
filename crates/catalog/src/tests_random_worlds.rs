@@ -349,7 +349,7 @@ fn check_catalog(w: &World, c: &Catalog, photos: &[PhotoId], ids: &[AlbumId], la
         if cnt != want.len() {
             row.push(format!("count(filter) {cnt}"));
         }
-        if !is_folder && acount != want.len() {
+        if acount != want.len() {
             row.push(format!("album_count {acount}"));
         }
         if let Kind::Smart { .. } = s.kind {

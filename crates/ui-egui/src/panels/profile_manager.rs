@@ -461,6 +461,7 @@ fn group_row(
         all_hidden,
         deletable: g.items.iter().any(|i| !i.builtin),
         renamable: !g.camera,
+        paths: false,
     };
     let mut renaming = rename.as_ref().and_then(|(k, text)| k.strip_prefix("group:").map(|g| (g.to_string(), text.clone())));
     let was = renaming.clone();

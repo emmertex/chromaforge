@@ -831,9 +831,15 @@ pub struct IntegrityReport {
     pub photos: u64,
     /// Album / stack references to photos that don't exist.
     pub dangling_refs: usize,
+    /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews), as counted
+    /// when the library opened. They are left out of what the library shows and kept as they are in the store.
+    pub unreadable_records: usize,
 }
 
 impl IntegrityReport {
+    /// The store and the catalog in memory hold together. Not about unreadable records ([`Self::unreadable_records`]):
+    /// the backup's integrity test goes by this, and counting them here would stop the backup of a library whose only
+    /// damage is a collection or a stack it can't read, which is the library that most needs one.
     pub fn ok(&self) -> bool {
         self.store_ok && self.stored_photos == self.photos && self.dangling_refs == 0
     }
@@ -874,7 +880,8 @@ impl Journal {
             .chain(catalog.stacks().flat_map(|s| s.photos.iter()))
             .filter(|id| catalog.photo(**id).is_none())
             .count();
-        Ok(IntegrityReport { store_ok, stored_photos, photos: catalog.len() as u64, dangling_refs })
+        let unreadable_records = db.unreadable();
+        Ok(IntegrityReport { store_ok, stored_photos, photos: catalog.len() as u64, dangling_refs, unreadable_records })
     }
 
     /// Optimise: rewrite the store from `catalog` (drops develop settings nothing uses, rebuilds
