@@ -563,6 +563,8 @@ mod tests_tallies;
 mod tests_temp_slider;
 #[cfg(test)]
 mod tests_thumb_churn;
+mod tests_sync_renders;
+#[cfg(test)]
 #[cfg(test)]
 mod tests_titlebar;
 #[cfg(test)]
@@ -1156,6 +1158,15 @@ pub struct LccApp {
     /// The op (`add`, `subtract`, `intersect`) a People or Remembered picker opened from the selected mask's menu
     /// combines its selection by (`None`: a new mask).
     pub(crate) mask_pick_op: Option<String>,
+    /// While Auto Sync carries a slider's edits to the other selected photos (a drag in progress, and
+    /// [`panels::grid::SYNC_SETTLE_SECS`] after a click, a typed value or a key step), their
+    /// thumbnails keep the picture they have: one render each once the edits pause, never one per
+    /// tick. See [`panels::grid::synced_hold`].
+    pub(crate) sync_hold: bool,
+    /// When the pause after the last click-style synced edit ends (`ctx` time).
+    pub(crate) sync_hold_until: f64,
+    /// [`lcc_engine::Session::synced_edits`] as of the last frame.
+    pub(crate) sync_edits_seen: u64,
     /// Files the control channel (`ui.dropFiles`) holds over the window: every frame reports them
     /// as hovered, as the OS does while a drag is over the window.
     drop_hover: Vec<String>,
@@ -1631,6 +1642,9 @@ impl LccApp {
             font_language: i18n::Locale::En,
             chinese_font: None,
             fonts_ready: false,
+            sync_hold: false,
+            sync_hold_until: f64::NEG_INFINITY,
+            sync_edits_seen: 0,
             last_time: 0.0,
             canvas_rect: None,
             image_rect: None,
@@ -2914,6 +2928,20 @@ impl LccApp {
             self.styled = true;
             self.font_language = self.ui.language;
         } else if self.font_language != self.ui.language {
+        // Auto Sync: the other selected photos' pictures wait while the edits to them go on (a drag: until it ends;
+        // a click, a typed value, a key step: until they pause), then render once with the final settings
+        let synced = self.session.synced_edits;
+        if synced != self.sync_edits_seen {
+            self.sync_edits_seen = synced;
+            self.sync_hold_until = now + panels::grid::SYNC_SETTLE_SECS;
+        }
+        let dragging = self.session.interaction.as_ref().is_some_and(|i| !i.others.is_empty() || !i.along.is_empty());
+        // (a clock that went back never holds for longer than the pause)
+        let pausing = now < self.sync_hold_until && self.sync_hold_until - now <= 2.0 * panels::grid::SYNC_SETTLE_SECS;
+        self.sync_hold = dragging || pausing;
+        if pausing && !dragging {
+            ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((self.sync_hold_until - now).clamp(0.0, 2.0)).unwrap_or_default());
+        }
             // Shared Han characters take the active language's forms (Japanese faces for 日本語,
             // the Simplified Chinese face for 简体中文): rebuild the fallback order.
             theme::install_fonts_with_chinese(ctx, self.chinese_font.as_ref());

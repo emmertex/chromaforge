@@ -1308,6 +1308,11 @@ pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) 
     // once the drag ends, so their renders (a raw decode the first time) don't compete with the
     // loupe's drafts. In a grid the thumbnails are what the user watches: they follow live, one
     // render at a time per photo (the newest settings when the last one is in).
+    // Auto Sync: the other selected photos keep the picture they have while the edits go on; one render each follows
+    // once they pause (a pause of SYNC_SETTLE_SECS, or the release of the slider)
+    if synced_hold(app, id) && app.renderer.thumb(id).is_some() {
+        return;
+    }
     if drag_edits(app.session.interaction.as_ref(), id) {
         let loupe = matches!(app.ui.view, ViewMode::Detail | ViewMode::Compare | ViewMode::Reference);
         if drag_waits(loupe, app.renderer.thumb(id).is_some(), app.renderer.is_pending(Slot::Thumb(id))) {
@@ -1528,6 +1533,16 @@ pub(crate) fn drag_edits(interaction: Option<&lcc_engine::Interaction>, id: Phot
     interaction.is_some_and(|i| i.photo == id || i.others.iter().chain(&i.along).any(|(x, _)| *x == id))
 }
 
+/// How long (s) the edits Auto Sync carries to the other selected photos must pause (outside a slider drag, which
+/// holds until it ends) before their thumbnails render with the final settings.
+pub const SYNC_SETTLE_SECS: f64 = 0.4;
+
+/// Whether photo `id` is one Auto Sync is changing right now, for the photo on screen: another selected photo
+/// while a synced edit goes on ([`crate::LccApp::sync_hold`]). Its picture keeps what it shows until the edits pause.
+pub(crate) fn synced_hold(app: &LccApp, id: PhotoId) -> bool {
+    app.sync_hold && app.session.auto_sync && app.session.active() != Some(id) && app.session.selection.contains(id)
+}
+
 /// During a slider drag, whether a photo it edits skips asking for a new thumbnail this frame:
 /// under the loupe (`loupe`) while it has one, anywhere while one is being rendered (`pending`);
 /// in a grid it follows the drag.
@@ -1622,7 +1637,11 @@ fn cell(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: Rect, square: bool,
     };
     // thumbnail
     let size = thumb_px(img_rect.width().max(img_rect.height()), ppp);
-    request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    // (a cell off screen, in the rows drawn ahead, waits while Auto Sync changes its photo: it renders when it scrolls
+    // into view, or once the edits pause)
+    if onscreen || !synced_hold(app, id) {
+        request_thumb(app, id, size, if onscreen { 10 } else { 5 });
+    }
     if onscreen {
         note_cell(app, id);
     }
