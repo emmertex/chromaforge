@@ -186,6 +186,29 @@ pub(crate) fn analysis_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSetting
     frame
 }
 
+/// The picture a per-photo analysis of `src` is made from, when it is not `src` itself: the photo's fixed analysis
+/// source ([`SourceInfo::analysis`]), read here, only when an analysis has to be made. `None` (the render's own source
+/// is used): the render has none, the photo has no identity (its analyses are kept by the pixels), a Source filter
+/// changes what the analyses see (kept by the filtered pixels too), or the picture can't be read.
+pub(crate) fn fixed_source(info: &SourceInfo, s: &DevelopSettings) -> Option<Arc<Rgb32f>> {
+    info.identity?;
+    if s.active_plugin_filters(lcc_develop::FilterStage::Source).next().is_some() {
+        return None;
+    }
+    info.analysis.as_ref()?.read().filter(|p| p.width > 0 && p.height > 0)
+}
+
+/// `src` at `edge` px on its long edge as the models sample it ([`analysis_frame`]): read from the photo's fixed
+/// analysis source when the render has one ([`fixed_source`]). With the sample's width and height.
+pub(crate) fn model_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, edge: usize) -> (Rgb32f, usize, usize) {
+    let fixed = fixed_source(info, s);
+    let src = fixed.as_deref().unwrap_or(src);
+    let frame = analysis_frame(src, info, s);
+    let (w, h) = frame.fit(edge, edge);
+    let (w, h) = (w.max(1), h.max(1));
+    (frame.sample(src, w, h), w, h)
+}
+
 /// The whole uncropped, oriented photo at [`EDGE`] px, white-balanced (what the analysis sees).
 pub fn proxy(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Rgb32f {
     let frame = analysis_frame(src, info, s);
@@ -254,14 +277,14 @@ pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, wh
 /// [`analyze`] of `src` under `s`, cached: a slider drag, a zoomed window or an export of the
 /// same photo reuses it ([`photo_key`]).
 pub fn for_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Arc<AutoMasks> {
-    for_source_with(src, info, s, || crate::depth_model::depth(src, info, s))
+    for_source_with(src, info, s, |src, info| crate::depth_model::depth(src, info, s))
 }
 
 /// [`for_source`] with the depth grid's source given (`depth`: only called when `s` has a Depth Range mask). An analysis
 /// whose depth model gave nothing is cached without a grid, and the depth is asked for again at the next call (the depth
 /// model remembers its own failures for a while, [`crate::depth_model`]) so a Depth Range mask picks it up once the
 /// model works, as Lens Blur does; it is not a verdict on the photo for as long as the analysis stays cached.
-fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: impl Fn() -> Option<Plane>) -> Arc<AutoMasks> {
+fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: impl Fn(&Rgb32f, &SourceInfo) -> Option<Plane>) -> Arc<AutoMasks> {
     // (before any model is read: see `keep`)
     let stamp = model_generation();
     let (t, tint) = crate::local::effective_wb(info, s);
@@ -274,7 +297,7 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
             return a;
         }
         // the earlier run of the depth model gave nothing: ask again
-        let Some(grid) = depth() else { return a };
+        let Some(grid) = depth(src, info) else { return a };
         let mut with = (*a).clone();
         with.depth = Some(grid);
         let with = Arc::new(with);
@@ -283,6 +306,11 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
         }
         return with;
     }
+    // made from the photo's fixed analysis source when the render has one, read once for all of the models (each is
+    // then handed it as the source, keyed as this analysis is)
+    let fixed = fixed_source(info, s);
+    let plain = fixed.as_ref().map(|_| SourceInfo { analysis: None, ..info.clone() });
+    let (src, info) = (fixed.as_deref().unwrap_or(src), plain.as_ref().unwrap_or(info));
     let mut analysed = analyze(&proxy(src, info, s));
     if want_subject && let Some(subject) = model_subject(src, info, s) {
         analysed.subject = subject;
@@ -291,7 +319,7 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
         crate::scene_model::apply(&mut analysed, &scene);
     }
     if want_depth {
-        analysed.depth = depth();
+        analysed.depth = depth(src, info);
     }
     let a = Arc::new(analysed);
     let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -389,7 +417,6 @@ pub fn model_input(img: &Rgb32f) -> Vec<u8> {
 fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
     let stamp = model_generation();
     let model = SUBJECT_MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
-    let frame = analysis_frame(src, info, s);
     let key = photo_key(src, info, s, "subject", ());
     let cached = || SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
     if let Some(p) = cached() {
@@ -399,9 +426,7 @@ fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option
     if let Some(p) = cached() {
         return Some(p);
     }
-    let (w, h) = frame.fit(MODEL_EDGE, MODEL_EDGE);
-    let (w, h) = (w.max(1), h.max(1));
-    let img = frame.sample(src, w, h);
+    let (img, w, h) = model_sample(src, info, s, MODEL_EDGE);
     let rgb = model_input(&img);
     let p = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model(&rgb, w, h))).ok().flatten()?;
     if p.width == 0 || p.height == 0 || p.data.len() != p.width * p.height {
@@ -760,7 +785,7 @@ mod tests {
         let info = SourceInfo::default();
         let asked = Cell::new(0usize);
         let answer: Cell<Option<f32>> = Cell::new(None);
-        let depth = || {
+        let depth = |_: &Rgb32f, _: &SourceInfo| {
             asked.set(asked.get() + 1);
             answer.get().map(|v| Plane { width: 4, height: 3, data: vec![v; 12] })
         };
@@ -848,12 +873,13 @@ mod tests {
         assert!(Arc::ptr_eq(&c, &for_source(&scene(300, 200, 0.02), &anon, &s)));
     }
 
-    /// An export's Subject selection is made from the export's own source, whichever render of the photo asked for one
-    /// first: the same photo exported in two runs of the app comes out the same (issue #1938). Before, the export took
-    /// the photo's shared analysis, so a run whose loupe had analysed the photo first (from its preview-size source)
-    /// exported another Subject mask than a run whose export got there first. Views still share one analysis.
+    /// A photo's Subject selection is made from its fixed analysis source ([`SourceInfo::analysis`]) whichever render
+    /// asks first, so the same photo exported in two runs of the app comes out the same (issue #1938). Before, the
+    /// first render to ask decided it for all: a run whose loupe had analysed the photo first (from its preview-size
+    /// source) exported another Subject mask than a run whose export got there first. Renders that carry the source
+    /// share one run of the model, which reads the source only when it runs; a render without one keeps its own.
     #[test]
-    fn an_export_reads_its_own_subject_whichever_render_asked_first() {
+    fn every_render_reads_the_photos_one_subject_whichever_asked_first() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // a photo no other test uses, with detail a smaller decode of it holds differently
         let scene = |w: usize, h: usize| {
@@ -863,7 +889,7 @@ mod tests {
                 [0.2 + 0.5 * u + fine, 0.3 + 0.2 * v, 0.6173 - 0.3 * u]
             })
         };
-        let (small, large) = (scene(270, 180), scene(1080, 720));
+        let (small, fixed, large) = (scene(270, 180), Arc::new(scene(540, 360)), scene(1080, 720));
         let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
         let runs = Arc::new(AtomicUsize::new(0));
         let counted = runs.clone();
@@ -872,7 +898,15 @@ mod tests {
             counted.fetch_add(1, Ordering::SeqCst);
             Some(Plane { width: w, height: h, data: (0..w * h).map(|i| f32::from(rgb.get(i * 3).copied().unwrap_or(0)) / 255.0).collect() })
         });
-        let info = SourceInfo { identity: Some(crate::SourceIdentity { key: 0x1938_0001, size: [6000, 4000] }), ..Default::default() };
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (read, picture) = (reads.clone(), fixed.clone());
+        let source = crate::AnalysisSource(Arc::new(move || {
+            read.fetch_add(1, Ordering::SeqCst);
+            Some(picture.clone())
+        }));
+        let identity = Some(crate::SourceIdentity { key: 0x1938_0001, size: [6000, 4000] });
+        let with_source = SourceInfo { identity, analysis: Some(source), ..Default::default() };
+        let own = SourceInfo { identity, ..Default::default() };
         let s = DevelopSettings {
             masks: vec![lcc_develop::Mask {
                 id: 1,
@@ -889,25 +923,32 @@ mod tests {
         };
         let view = crate::RenderRequest::fit(270, 180);
         let export = crate::RenderRequest { exact_size: true, ..crate::RenderRequest::fit(1080, 720) };
-        let subject = |src: &Rgb32f, req: &crate::RenderRequest| {
-            let plan = crate::plan(src, &info, &s, req);
+        let subject = |src: &Rgb32f, info: &SourceInfo, req: &crate::RenderRequest| {
+            let plan = crate::plan(src, info, &s, req);
             plan.mattes.as_ref().and_then(|m| m.auto.clone()).map(|a| a.subject.data.clone()).expect("a Subject mask has the analysis")
         };
-        // a run whose export got there first
+        // what each picture gives the model on its own
         set_subject_model(Some(model.clone()));
-        let alone = subject(&large, &export);
-        // a run whose loupe analysed the photo first
-        set_subject_model(Some(model.clone()));
-        let in_view = subject(&small, &view);
-        let before = runs.load(Ordering::SeqCst);
-        let after_view = subject(&large, &export);
-        assert_ne!(in_view, alone, "the two sources give the model different pictures (else this test proves nothing)");
-        assert_eq!(after_view, alone, "the export took the analysis the loupe made of its own source");
-        assert_eq!(runs.load(Ordering::SeqCst), before + 1, "the export analysed its own source once");
-        // the export's own analysis serves the next export of that size, and views go on sharing theirs
-        assert_eq!(subject(&large, &export), alone);
-        assert_eq!(subject(&large, &crate::RenderRequest::fit(1080, 720)), in_view, "a 1:1 view shares the loupe's analysis");
-        assert_eq!(runs.load(Ordering::SeqCst), before + 1, "no further model run");
+        let of_small = subject(&small, &own, &view);
+        let of_large = subject(&large, &own, &export);
+        let of_fixed = subject(&fixed, &own, &crate::RenderRequest::fit(540, 360));
+        assert!(of_small != of_large && of_small != of_fixed && of_large != of_fixed, "three pictures, three answers (else this proves nothing)");
+        // a run whose export got there first, and a run whose loupe did: the same mask, made once from the fixed source
+        for first_view in [false, true] {
+            set_subject_model(Some(model.clone()));
+            let (runs0, reads0) = (runs.load(Ordering::SeqCst), reads.load(Ordering::SeqCst));
+            let (a, b) = match first_view {
+                true => (subject(&small, &with_source, &view), subject(&large, &with_source, &export)),
+                false => (subject(&large, &with_source, &export), subject(&small, &with_source, &view)),
+            };
+            assert_eq!(a, of_fixed, "made from the fixed source (loupe first: {first_view})");
+            assert_eq!(b, of_fixed, "the other render shares it (loupe first: {first_view})");
+            assert_eq!(runs.load(Ordering::SeqCst), runs0 + 1, "one model run for the photo");
+            assert_eq!(reads.load(Ordering::SeqCst), reads0 + 1, "the fixed source is read only to make the analysis");
+        }
+        // a render without the fixed source keeps its own, apart from the photo's shared one
+        assert_eq!(subject(&large, &own, &export), of_large);
+        assert_eq!(subject(&small, &with_source, &view), of_fixed, "the shared one is unchanged by it");
     }
 
     /// Degenerate and hostile proxies (tiny, flat, NaN / infinite pixels) give empty or finite

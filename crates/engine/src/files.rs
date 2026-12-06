@@ -1046,6 +1046,8 @@ fn load_bytes_now(
                 pixels: Some(pixels),
                 // (the catalog knows which photo this is: `media::source_info`)
                 identity: None,
+                // (the session adds it: `media::Media::analysis_source`)
+                analysis: None,
                 placement: Some(placement),
                 // (the session adds the catalog's maps: `media`, as it adds the generated patches)
                 vignetting_maps: None,

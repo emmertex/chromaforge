@@ -64,7 +64,6 @@ fn usable(p: &Plane) -> bool {
 pub(crate) fn selection(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Arc<SceneSelection>> {
     let stamp = crate::auto_mask::model_generation();
     let model = MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
-    let frame = crate::auto_mask::analysis_frame(src, info, s);
     let key = crate::auto_mask::photo_key(src, info, s, "scene", ());
     let cached = || CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
     if let Some(p) = cached() {
@@ -74,9 +73,7 @@ pub(crate) fn selection(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) ->
     if let Some(p) = cached() {
         return Some(p);
     }
-    let (w, h) = frame.fit(MODEL_EDGE, MODEL_EDGE);
-    let (w, h) = (w.max(1), h.max(1));
-    let img = frame.sample(src, w, h);
+    let (img, w, h) = crate::auto_mask::model_sample(src, info, s, MODEL_EDGE);
     let rgb = crate::auto_mask::model_input(&img);
     let sel = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model(&rgb, w, h))).ok().flatten()?;
     if ![&sel.sky, &sel.water, &sel.vegetation, &sel.person].into_iter().chain(sel.terrain.iter().map(|(_, p)| p)).all(usable) {
