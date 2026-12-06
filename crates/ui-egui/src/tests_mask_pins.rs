@@ -444,3 +444,18 @@ fn right_with_a_generated_spot_selected_goes_to_the_next_photo() {
     assert_eq!(back, before, "the spot did not move");
     assert!(h.app.ui.toasts.iter().all(|t| !t.0.contains("generated") && !t.0.contains("invalid")), "no error reached the user: {:?}", h.app.ui.toasts);
 }
+
+/// Audit UI-3: with a Linear mask selected, a drag that starts in the grey beside the photo does not move it (a drag
+/// anywhere on the photo still does).
+#[test]
+fn a_drag_from_the_grey_beside_the_photo_does_not_move_the_selected_linear_mask() {
+    let mut h = photo_with_a_gradient();
+    exec(&mut h, "mask.select", json!({"id": 1}));
+    h.settle(SETTLE);
+    let before = masks(&h);
+    let (bx, by) = beside_the_photo(&h);
+    pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": bx, "y": by + 0.1}, {"kind": "drag", "x": bx, "y": by + 0.2}, {"kind": "up", "x": bx, "y": by + 0.2}]));
+    assert_eq!(masks(&h), before, "a press in the grey grabbed the mask");
+    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.2, "y": 0.3}, {"kind": "drag", "x": 0.2, "y": 0.4}, {"kind": "up", "x": 0.2, "y": 0.4}]));
+    assert_ne!(masks(&h), before, "a drag on the photo moves it");
+}

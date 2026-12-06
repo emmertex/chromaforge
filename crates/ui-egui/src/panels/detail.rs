@@ -4588,7 +4588,7 @@ const LINE_END: u8 = 12;
 
 /// The selected mask `m`'s gradient part under `q` when no handle is: (component, handle). A
 /// linear gradient's lines first, then a radial gradient's body or the band round it, then the
-/// first linear gradient as a whole (anywhere on the photo moves it).
+/// first linear gradient as a whole (anywhere on the photo moves it; the grey around the photo does not).
 fn gradient_grab(m: &lcc_develop::Mask, q: Pos2, map: &CanvasMap, active: Option<usize>) -> Option<(usize, u8)> {
     let linear = |c: &&lcc_develop::MaskComponent| matches!(c.shape, MaskShape::Linear { .. });
     for (ci, c) in m.components.iter().enumerate().filter(|(_, c)| linear(c)) {
@@ -4601,7 +4601,11 @@ fn gradient_grab(m: &lcc_develop::Mask, q: Pos2, map: &CanvasMap, active: Option
             return Some((ci, h));
         }
     }
-    // anywhere else drags the selected linear gradient (the active component, else the first)
+    // anywhere else on the photo drags the selected linear gradient (the active component, else the first); a press in
+    // the grey beside the photo grabs nothing (a handle or line still can, past the edge)
+    if !map.rect.contains(q) {
+        return None;
+    }
     active.filter(|&ci| m.components.get(ci).is_some_and(|c| linear(&c))).or_else(|| m.components.iter().position(|c| linear(&c))).map(|ci| (ci, 0))
 }
 
