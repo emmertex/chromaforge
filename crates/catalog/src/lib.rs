@@ -2218,6 +2218,8 @@ mod tests_backup_prune;
 #[cfg(test)]
 mod tests_close;
 #[cfg(test)]
+mod tests_cull;
+#[cfg(test)]
 mod tests_custom_order;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
@@ -2250,8 +2252,6 @@ mod tests_large_batch;
 mod tests_local;
 #[cfg(test)]
 mod tests_lock;
-#[cfg(test)]
-mod tests_cull;
 #[cfg(test)]
 mod tests_log_thread;
 #[cfg(test)]
