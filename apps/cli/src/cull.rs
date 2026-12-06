@@ -25,9 +25,7 @@ fn parse_ids(raw: &str) -> Result<Vec<u64>, String> {
     if raw.trim().is_empty() {
         return Err(err("--ids: list must not be empty"));
     }
-    raw.split(',')
-        .map(|part| part.trim().parse::<u64>().map_err(|_| err(format!("--ids: invalid photo id {part:?}"))))
-        .collect()
+    raw.split(',').map(|part| part.trim().parse::<u64>().map_err(|_| err(format!("--ids: invalid photo id {part:?}")))).collect()
 }
 
 /// Translate `cull` arguments into arguments for the CLI's `run` subcommand.
@@ -312,7 +310,8 @@ mod tests {
         assert_eq!(p["path"], "/pics/wedding");
         assert_eq!(p["selectMin"], 72.0);
 
-        let r = to_run_args(&s(&["--collection", "7", "--apply-only", "--apply-flags", "--select-label", "green", "--document-collection", "9"])).unwrap();
+        let r = to_run_args(&s(&["--collection", "7", "--apply-only", "--apply-flags", "--select-label", "green", "--document-collection", "9"]))
+            .unwrap();
         assert_eq!(r[0], "cull.apply");
         let p = params(&r);
         assert_eq!(p["scope"], "collection");

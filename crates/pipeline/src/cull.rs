@@ -700,8 +700,9 @@ fn document_luma(l: &[f32], mean_sat: f32, w: usize, h: usize, has_faces: bool) 
     let bimodal = ((bg_share - 0.42) / 0.40).clamp(0.0, 1.0) * ((0.52 - mid_share) / 0.42).clamp(0.0, 1.0);
     let stroke_term = ((edge_density - 0.012) / 0.08).clamp(0.0, 1.0);
     let axis_term = ((axis_ratio - 0.42) / 0.35).clamp(0.0, 1.0);
-    let line_pattern = ((text_rows * 2.2).clamp(0.0, 1.0) * 0.55 + (blank_rows * 2.0).clamp(0.0, 1.0) * 0.25 + (row_std * 18.0).clamp(0.0, 1.0) * 0.20)
-        .clamp(0.0, 1.0);
+    let line_pattern =
+        ((text_rows * 2.2).clamp(0.0, 1.0) * 0.55 + (blank_rows * 2.0).clamp(0.0, 1.0) * 0.25 + (row_std * 18.0).clamp(0.0, 1.0) * 0.20)
+            .clamp(0.0, 1.0);
 
     let mut score = (0.28 * neutral + 0.28 * bimodal + 0.16 * stroke_term + 0.14 * axis_term + 0.14 * line_pattern) * 100.0;
     // Require a page-like background AND low-to-moderate saturation so vivid signs/architecture don't trigger.
@@ -813,11 +814,7 @@ pub fn measure_frame(img: &Rgb32f, face_boxes: &[[f32; 4]]) -> FrameCullMetrics 
         eye_band_sharpness.push(band);
     }
 
-    let (subject_focus, face_aware) = if area_sum > 0.0 {
-        (finite_clamp(focus_sum / area_sum, 0.0, 100.0), true)
-    } else {
-        (frame_focus, false)
-    };
+    let (subject_focus, face_aware) = if area_sum > 0.0 { (finite_clamp(focus_sum / area_sum, 0.0, 100.0), true) } else { (frame_focus, false) };
     let has_faces = !face_boxes.is_empty();
     let misfire = misfire_luma(&l, w, h, frame_focus.max(subject_focus), has_sharp_face);
     let document = document_luma(&l, sat, w, h, has_faces);
@@ -1152,7 +1149,13 @@ mod tests {
         for y in 0..h {
             for x in 0..w {
                 let in_face = (96..160).contains(&x) && (96..160).contains(&y);
-                let v = if in_face { 0.35 } else if (x + y) % 2 == 0 { 0.85 } else { 0.05 };
+                let v = if in_face {
+                    0.35
+                } else if (x + y) % 2 == 0 {
+                    0.85
+                } else {
+                    0.05
+                };
                 soft_face_img.data[y * w + x] = [v, v, v];
             }
         }

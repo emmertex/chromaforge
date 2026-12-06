@@ -996,13 +996,12 @@ fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::
                     if r.is_measured() {
                         ui.label(egui::RichText::new(format!("{:.0}/100", r.overall)).font(t.semibold(11.5)).color(t.text));
                     }
-                    egui::Frame::NONE
-                        .fill(badge_color.gamma_multiply(0.22))
-                        .corner_radius(8.0)
-                        .inner_margin(egui::Margin::symmetric(7, 1))
-                        .show(ui, |ui| {
+                    egui::Frame::NONE.fill(badge_color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(
+                        ui,
+                        |ui| {
                             ui.label(egui::RichText::new(badge_label).font(t.semibold(10.5)).color(badge_color));
-                        });
+                        },
+                    );
                     if r.manual.is_some() {
                         ui.label(egui::RichText::new(crate::i18n::tr("Manual")).size(10.5).color(t.text_dim));
                     }
@@ -1022,15 +1021,7 @@ fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::
                 cull_bar_row(ui, &t, &subj_label, &format!("{:.0}", r.subject_focus), r.subject_focus / 100.0, subj_color, r.reasons.soft_subject);
 
                 if r.face_aware {
-                    cull_bar_row(
-                        ui,
-                        &t,
-                        crate::i18n::tr("Frame Focus"),
-                        &format!("{:.0}", r.frame_focus),
-                        r.frame_focus / 100.0,
-                        t.text_dim,
-                        false,
-                    );
+                    cull_bar_row(ui, &t, crate::i18n::tr("Frame Focus"), &format!("{:.0}", r.frame_focus), r.frame_focus / 100.0, t.text_dim, false);
                 }
                 if let Some(ef) = r.eye_focus {
                     let ef_color = if r.reasons.soft_eyes { t.reject } else { t.pick };
@@ -1110,7 +1101,11 @@ fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::
                 if !r.faces.is_empty() {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(format!("{} ({})", crate::i18n::tr("Faces"), r.faces.len())).font(t.semibold(11.0)).color(t.text_label));
+                        ui.label(
+                            egui::RichText::new(format!("{} ({})", crate::i18n::tr("Faces"), r.faces.len()))
+                                .font(t.semibold(11.0))
+                                .color(t.text_label),
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let strip = text_button(ui, "cullEyeStrip", crate::i18n::tr("Eye Focus Strip"), app.eye_focus_on());
                             register(ui.ctx(), "button:cullEyeStrip", strip.rect);
@@ -1128,7 +1123,9 @@ fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::
                             .unwrap_or_else(|| format!("{} {}", crate::i18n::tr("Face"), idx + 1));
                         let main_tag = if face.main_subject { format!(" [{}]", crate::i18n::tr("Main")) } else { String::new() };
                         let eye_part = match face.eye_sharpness {
-                            Some(es) => format!("{} {:.0} · {} {:.0}", crate::i18n::tr("face"), face.face_sharpness, crate::i18n::tr("Eye Focus"), es),
+                            Some(es) => {
+                                format!("{} {:.0} · {} {:.0}", crate::i18n::tr("face"), face.face_sharpness, crate::i18n::tr("Eye Focus"), es)
+                            }
                             None => format!("{} {:.0}", crate::i18n::tr("face"), face.face_sharpness),
                         };
                         let state_text = if face.sunglasses {

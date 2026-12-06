@@ -3012,9 +3012,7 @@ fn cull_label_combo(ui: &mut egui::Ui, salt: &str, widget_id: &str, value: &mut 
 }
 
 fn cull_album_combo(ui: &mut egui::Ui, salt: &str, widget_id: &str, value: &mut Option<u64>, albums: &[(u64, String)], empty_label: &'static str) {
-    let shown = value
-        .and_then(|id| albums.iter().find(|(a, _)| *a == id).map(|(_, n)| n.as_str()))
-        .unwrap_or_else(|| crate::i18n::tr(empty_label));
+    let shown = value.and_then(|id| albums.iter().find(|(a, _)| *a == id).map(|(_, n)| n.as_str())).unwrap_or_else(|| crate::i18n::tr(empty_label));
     let c = egui::ComboBox::from_id_salt(salt).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::i18n::tr(empty_label));
         for (id, name) in albums {

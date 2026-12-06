@@ -12,8 +12,8 @@
 use std::collections::{HashMap, HashSet};
 
 use lcc_catalog::{
-    AlbumId, Analysis, CULL_REPORT_VERSION, ColorLabel, CullBadge, CullOverride, CullReasons, CullReport, CullThresholds, EyesState,
-    FaceCullScore, Flag, Op, Photo, PhotoId, Source, StackId,
+    AlbumId, Analysis, CULL_REPORT_VERSION, ColorLabel, CullBadge, CullOverride, CullReasons, CullReport, CullThresholds, EyesState, FaceCullScore,
+    Flag, Op, Photo, PhotoId, Source, StackId,
 };
 use lcc_raster::Rgb32f;
 use serde_json::{Value, json};
@@ -127,12 +127,7 @@ fn resolve_targets(s: &Session, p: &Value, cmd_name: &str) -> Result<Vec<PhotoId
         "view" => s.visible_cloned(),
         "catalog" => s.catalog.photos().filter(|ph| ph.in_library()).map(|ph| ph.id).collect(),
         "folder" => {
-            let path = p
-                .get("path")
-                .or_else(|| p.get("folder"))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|v| !v.is_empty());
+            let path = p.get("path").or_else(|| p.get("folder")).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty());
             let (dir, deep) = match path {
                 Some(path) => {
                     let dir = lcc_catalog::query::folder_key(path);
@@ -268,7 +263,13 @@ fn match_person(rect: [f32; 4], regions: &[lcc_meta::Region]) -> Option<String> 
         }
         let iou = rect_iou(rect, rr);
         let contains = cx >= rr[0].min(rr[2]) && cx <= rr[0].max(rr[2]) && cy >= rr[1].min(rr[3]) && cy <= rr[1].max(rr[3]);
-        let score = if iou >= 0.2 { iou } else if contains { 0.19 } else { 0.0 };
+        let score = if iou >= 0.2 {
+            iou
+        } else if contains {
+            0.19
+        } else {
+            0.0
+        };
         if score > 0.0 && best.is_none_or(|(b, _)| score > b) {
             best = Some((score, name));
         }
@@ -894,13 +895,7 @@ fn apply_batch_ops(
             Some(CullBadge::Reject) => reject_stars.or(if apply_ratings && !use_suggested { Some(1) } else { None }),
             None => None,
         }
-        .or_else(|| {
-            if apply_ratings && use_suggested {
-                lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0))
-            } else {
-                None
-            }
-        });
+        .or_else(|| if apply_ratings && use_suggested { lcc_pipeline::cull::suggested_stars((r.overall / 100.0).clamp(0.0, 1.0)) } else { None });
         if let Some(stars) = want_stars
             && (overwrite || photo.rating == 0)
             && photo.rating != stars
@@ -1314,10 +1309,7 @@ fn reevaluate(s: &mut Session, p: &Value) -> Result<Value> {
 /// Manual Assisted Culling badge override (`select`, `reject`, `clear`, or `auto` to restore).
 fn set_badge(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.setBadge";
-    let badge_str = p
-        .get("badge")
-        .and_then(Value::as_str)
-        .ok_or_else(|| bad(C, "missing `badge` (select, reject, clear, or auto)"))?;
+    let badge_str = p.get("badge").and_then(Value::as_str).ok_or_else(|| bad(C, "missing `badge` (select, reject, clear, or auto)"))?;
     let override_val = if badge_str.eq_ignore_ascii_case("select") {
         Some(CullOverride::Select)
     } else if badge_str.eq_ignore_ascii_case("reject") {
@@ -1511,9 +1503,7 @@ fn apply_cull(s: &mut Session, p: &Value) -> Result<Value> {
 /// Query cached Assisted Culling breakdown for a single photo (`id`) or a scope summary.
 fn get_report(s: &Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.report";
-    if p.get("id").is_some_and(|v| !v.is_null())
-        || (p.get("ids").is_none_or(Value::is_null) && p.get("scope").is_none_or(Value::is_null))
-    {
+    if p.get("id").is_some_and(|v| !v.is_null()) || (p.get("ids").is_none_or(Value::is_null) && p.get("scope").is_none_or(Value::is_null)) {
         let id = s.photo_or_active(p, C)?;
         let photo = s.catalog.photo(id).ok_or_else(|| bad(C, "no such photo"))?;
         return match photo.cull_report.as_deref() {
