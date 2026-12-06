@@ -3390,3 +3390,82 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     assert!(!h.app.ui.section_folded("mask:lensBlur"));
     h.settle(SETTLE);
 }
+
+/// A mask with settings is judged by its effect: adding a brush to it (Add ▸ Brush) or painting into
+/// it never switches its overlay on (the user, 6 Dec: "added a brush stroke to another selection and
+/// the overlay activated, I can not make it go away"), and O turns off whatever overlay shows,
+/// All Mask Overlays included.
+#[test]
+fn a_brush_added_to_a_mask_with_settings_leaves_its_overlay_off_and_o_turns_any_overlay_off() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.1, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    brush_at(&mut h, 0.3, 0.3);
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    h.app.ui.mask_overlay = false;
+    h.app.ui.mask_overlay_pinned = false;
+    h.app.ui.mask_peek_until = None;
+    exec(&mut h, "tool.brush", json!({"op": "add"}));
+    assert!(!h.app.ui.mask_overlay, "adding a brush to a mask with settings switched its overlay on");
+    brush_at(&mut h, 0.6, 0.6);
+    h.step();
+    assert!(!h.app.ui.mask_overlay, "a stroke into a mask with settings switched its overlay on");
+    // shown on purpose, O hides it; so does it with All Mask Overlays on
+    exec(&mut h, "view.maskOverlay", json!({"show": true}));
+    assert!(h.app.ui.mask_overlay);
+    exec(&mut h, "view.maskOverlay", json!({}));
+    assert!(!h.app.ui.mask_overlay && !h.app.ui.mask_overlay_pinned, "O hides it");
+    exec(&mut h, "view.maskOverlayAll", json!({"on": true}));
+    exec(&mut h, "view.maskOverlay", json!({}));
+    assert!(!h.app.ui.mask_overlay && !h.app.ui.mask_overlay_all, "O hides All Mask Overlays too");
+    brush_at(&mut h, 0.4, 0.7);
+    h.step();
+    assert!(!h.app.ui.mask_overlay, "and the next stroke leaves it off");
+    h.settle(SETTLE);
+}
+
+/// A mask with nothing to judge keeps showing its overlay after a stroke (issue #1042), and O still hides it.
+#[test]
+fn a_mask_without_settings_shows_its_overlay_after_a_stroke_and_o_hides_it() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.1, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.mask_overlay = false;
+    click(&mut h, "maskNew:brush");
+    brush_at(&mut h, 0.3, 0.3);
+    h.step();
+    assert!(h.app.ui.mask_overlay, "the painted area shows for judging");
+    exec(&mut h, "view.maskOverlay", json!({}));
+    assert!(!h.app.ui.mask_overlay, "O hides it");
+    h.settle(SETTLE);
+}
+
+/// O turns the overlay off and it stays off: no brush stroke, and no new brush mask, brings it back by itself.
+#[test]
+fn an_overlay_turned_off_with_o_stays_off_through_brush_strokes() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.05, "brushFeather": 50.0, "brushFlow": 100.0, "brushAutoMask": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    h.step();
+    assert!(!h.app.ui.mask_overlay);
+    brush_at(&mut h, 0.3, 0.4);
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 1, "the stroke made a mask");
+    assert!(!h.app.ui.mask_overlay, "the stroke leaves the overlay off");
+    brush_at(&mut h, 0.6, 0.6);
+    h.step();
+    assert!(!h.app.ui.mask_overlay, "so does the next one");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    assert!(!h.app.ui.mask_overlay, "and arming a new brush mask");
+    // turning it on again ends the choice: a mask without settings shows its overlay after a stroke
+    exec(&mut h, "view.maskOverlay", json!({"show": true}));
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    exec(&mut h, "view.maskOverlayAuto", json!({"auto": true}));
+    brush_at(&mut h, 0.5, 0.8);
+    h.step();
+    assert!(h.app.ui.mask_overlay, "turning the automatic rule on again shows it");
+    h.settle(SETTLE);
+}
