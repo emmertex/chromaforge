@@ -1840,6 +1840,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     remember_dialogs(s);
                 }
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                // a preset is a recipe, not a member of this photo's linked group: applying it links its masks afresh
+                d.masks.iter_mut().for_each(|m| m.link.clear());
                 // a mask still under its automatic name ("Radial Gradient", "Groom Jamie - Clothes") is
                 // saved unnamed, so applying the preset names it after the preset; a name the
                 // photographer gave it ("Warmth") is kept
@@ -2182,6 +2184,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if pick.is_empty() {
                     return Err(bad(c, "tick at least one setting to keep in the preset"));
                 }
+                let mut current = (*current).clone();
+                current.masks.iter_mut().for_each(|m| m.link.clear());
                 let before = std::mem::replace(&mut pr.settings, pick.extract(&current));
                 let pid = pr.id.clone();
                 s.preset_undo = Some((pid.clone(), before));

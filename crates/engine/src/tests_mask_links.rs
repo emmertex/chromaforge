@@ -643,3 +643,22 @@ fn a_paste_is_not_tied_to_a_different_mask_that_has_the_copied_masks_id() {
     assert!(masks(&s, a)[0].link.is_empty(), "the other mask on the source was not pulled into the group");
     assert!(!on_b[0].link.is_empty() && on_b[0].link == on_c[0].link, "the copies are linked to each other");
 }
+
+/// Audit ENG-9: a preset saved or updated from linked masks holds none of the photo's link, so applying it on a subset
+/// of the photos does not join their masks to the old group.
+#[test]
+fn a_saved_preset_carries_no_mask_link() {
+    let (mut s, [a, b]) = photos::<2>();
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mut m = masks(&s, a)[0].clone();
+    m.link = "group-1".into();
+    put(&mut s, &[a, b], &m);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    let r = s.execute("preset.create", &json!({"name": "Linked", "groups": ["masks"]})).unwrap();
+    let id = r["id"].as_str().unwrap().to_string();
+    let has_link = |s: &Session| serde_json::to_string(&s.presets.iter().find(|p| p.id == id).unwrap().settings).unwrap().contains("\"link\"");
+    assert!(!has_link(&s), "created without the link");
+    s.execute("preset.update", &json!({"id": id, "groups": ["masks"]})).unwrap();
+    assert!(!has_link(&s), "updated without the link");
+}
