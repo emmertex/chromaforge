@@ -1140,7 +1140,7 @@ mod tests {
         let mut sharp_face_img = solid(w, h, [0.25, 0.28, 0.30]);
         for y in 96..160 {
             for x in 96..160 {
-                let v = if (x + y) % 2 == 0 { 0.85 } else { 0.05 };
+                let v = if (x + y).is_multiple_of(2) { 0.85 } else { 0.05 };
                 sharp_face_img.data[y * w + x] = [v, v, v];
             }
         }
@@ -1151,7 +1151,7 @@ mod tests {
                 let in_face = (96..160).contains(&x) && (96..160).contains(&y);
                 let v = if in_face {
                     0.35
-                } else if (x + y) % 2 == 0 {
+                } else if (x + y).is_multiple_of(2) {
                     0.85
                 } else {
                     0.05

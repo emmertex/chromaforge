@@ -110,7 +110,7 @@ fn dedup_ids(ids: Vec<PhotoId>) -> Vec<PhotoId> {
 /// Resolve photo targets from `ids`, else `scope` (`auto`, `selection`, `view`, `folder`,
 /// `collection` / `album`, `catalog`). Default (`auto`) keeps `photo.analyze`'s historical contract:
 /// multi-selection when > 1 photo is selected, otherwise all photos currently in view.
-fn resolve_targets(s: &Session, p: &Value, cmd_name: &str) -> Result<Vec<PhotoId>> {
+fn resolve_targets(s: &mut Session, p: &Value, cmd_name: &str) -> Result<Vec<PhotoId>> {
     if p.get("ids").is_some_and(|v| !v.is_null()) {
         return Ok(dedup_ids(s.targets(p)?));
     }
@@ -428,19 +428,10 @@ fn measure_photo(
             let max_w = regs.iter().map(|(r, _)| (r[2] - r[0]).abs()).fold(0.0f32, f32::max);
             for (i, (rect, name)) in regs.into_iter().enumerate() {
                 let fw = (rect[2] - rect[0]).abs();
-                let fh = (rect[3] - rect[1]).abs();
                 let main = max_w <= 0.0 || fw >= max_w * 0.5;
                 let fsharp = m.face_sharpness.get(i).copied().flatten().unwrap_or(m.subject_focus);
                 let esharp = m.eye_band_sharpness.get(i).copied().flatten();
-                let open = if fw >= 0.02 && fh >= 0.02 {
-                    cull::eyes_open(src, &[(rect[0] + 0.3 * fw, rect[1] + 0.32 * fh), (rect[0] + 0.7 * fw, rect[1] + 0.32 * fh)])
-                } else {
-                    None
-                };
-                if legacy_eyes.is_none() {
-                    legacy_eyes = open;
-                }
-                // Without eye landmarks or the MediaPipe lid model, stay honest and classify as Uncertain.
+                // Without eye landmarks or the MediaPipe lid model, never guess eyes-open from a stored face box.
                 face_scores.push(FaceCullScore {
                     rect,
                     person: name,
@@ -448,7 +439,7 @@ fn measure_photo(
                     face_sharpness: fsharp,
                     eye_sharpness: esharp,
                     eyes: EyesState::Uncertain,
-                    eye_openness: open,
+                    eye_openness: None,
                     sunglasses: false,
                     from_eye_model: false,
                 });
@@ -603,7 +594,7 @@ fn assign_burst_groups(rows: &[MeasuredPhoto], gap: f64, same: f32, ignore_times
             .iter()
             .enumerate()
             .map(|(i, r)| {
-                let key = r.sig.iter().enumerate().map(|(k, &v)| if k % 2 == 0 { v } else { -v * 0.5 }).sum::<f32>();
+                let key = r.sig.iter().enumerate().map(|(k, &v)| if k.is_multiple_of(2) { v } else { -v * 0.5 }).sum::<f32>();
                 (i, key)
             })
             .collect();
@@ -1501,7 +1492,7 @@ fn apply_cull(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Query cached Assisted Culling breakdown for a single photo (`id`) or a scope summary.
-fn get_report(s: &Session, p: &Value) -> Result<Value> {
+fn get_report(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.report";
     if p.get("id").is_some_and(|v| !v.is_null()) || (p.get("ids").is_none_or(Value::is_null) && p.get("scope").is_none_or(Value::is_null)) {
         let id = s.photo_or_active(p, C)?;
