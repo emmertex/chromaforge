@@ -1901,6 +1901,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let pill = if !fullscreen && !hide_filter { filter_pill(app, ui, canvas) } else { None };
     if !fullscreen {
         all_masks_pill(app, ui, canvas, img_rect);
+        cull_loupe_pill(app, ui, canvas, &photo);
     }
     info_overlay(app, &p, canvas, &photo, pill);
     // In the full-screen preview the shot-info strip follows the info overlay: with I set to Off
@@ -2526,6 +2527,40 @@ fn filter_pill(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect) -> Option<Rect
         let _ = app.run("library.clearFilter", json!({}));
     }
     Some(r)
+}
+
+/// Compact Assisted Culling badge pill at the top-right of the Loupe canvas (issue #1996); clicking
+/// opens the Info panel for the full score and per-face breakdown.
+fn cull_loupe_pill(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, photo: &lcc_catalog::Photo) {
+    let Some(report) = photo.cull_report.as_deref() else { return };
+    let Some(badge) = report.effective_badge() else { return };
+    let t = Tokens::get(ui.ctx());
+    let (icon, color) = match badge {
+        lcc_catalog::CullBadge::Select => (crate::icons::Icon::Check, t.pick),
+        lcc_catalog::CullBadge::Review => (crate::icons::Icon::Eye, t.caution),
+        lcc_catalog::CullBadge::Reject => (crate::icons::Icon::Close, t.reject),
+    };
+    let label = crate::i18n::tr(super::metadata::cull_badge_label(badge));
+    let text = if report.is_measured() { format!("{label} {:.0}", report.overall) } else { label.to_string() };
+    let painter = ui.painter_at(canvas);
+    let g = painter.layout_no_wrap(text, t.semibold(11.5), Color32::WHITE);
+    let size = vec2(g.size().x + 30.0, 24.0);
+    let top_y = canvas.top() + if app.eye_focus_on() { 112.0 } else { 12.0 };
+    let rect = Rect::from_min_size(pos2(canvas.right() - size.x - 12.0, top_y), size);
+    if !canvas.contains_rect(rect) {
+        return;
+    }
+    painter.rect_filled(rect, 12.0, Color32::from_black_alpha(175));
+    painter.rect_stroke(rect, 12.0, Stroke::new(1.0, color.gamma_multiply(0.75)), egui::StrokeKind::Inside);
+    crate::icons::paint(&painter, Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(12.0, 12.0)), icon, color);
+    painter.galley(pos2(rect.left() + 22.0, rect.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    register(ui.ctx(), format!("loupe:cullBadge:{}", photo.id.0), rect);
+    let tip = super::metadata::cull_tooltip(report);
+    let resp = ui.interact(rect, egui::Id::new(("loupe-cull-badge", photo.id.0)), Sense::click());
+    crate::access::named(&resp, egui::WidgetType::Button, &tip);
+    if resp.on_hover_text(tip).clicked() {
+        let _ = app.run("panel.info", json!({}));
+    }
 }
 
 /// While All Mask Overlays is on (Ctrl+Shift+O), a pill at the top of the photo says so and how
@@ -5085,13 +5120,17 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // stroke's dab spacing, feather and flow (issue #517)
         // a mask with settings and Auto Mask off shows the stroke's effect while it is painted (the
         // stroke goes to the mask live); the red stroke is for a mask without settings, or with the
-        // overlay on
+        // overlay on. A tool armed for a new mask counts as one with settings when the new mask will
+        // start with some (dialed in or a mask effect applied before the first stroke): the first
+        // live send makes the mask, and the rest of the stroke goes into it
         let target = if app.ui.mask_new.is_some() { None } else { d.masks.iter().find(|m| Some(m.id) == active) };
-        let live = !app.ui.brush_auto_mask && target.is_some_and(mask_has_settings);
+        let new_with_settings = app.ui.mask_new.is_some() && app.session.mask_next != lcc_develop::LocalAdjustments::default();
+        let live = !app.ui.brush_auto_mask && (new_with_settings || target.is_some_and(mask_has_settings));
+        // (sent from the press on: the stroke never shows in the overlay colour first)
         if live
             && resp.dragged()
             && let Some(Gesture::Brush { points, pressure, erase, sent }) = &app.gesture
-            && points.len() > 1
+            && !points.is_empty()
         {
             let (points, pressure, erase, sent) = (points.clone(), pressure.clone(), erase.clone(), *sent);
             if sent == 0 {
@@ -5104,9 +5143,18 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             {
                 *sent = n;
                 ui.ctx().request_repaint();
+                // the first send of a tool armed for a new mask made it: the rest goes into it
+                if app.ui.mask_new.take().is_some() {
+                    app.ui.active_mask_component = Some(0);
+                }
             }
         }
-        if let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture {
+        // the stroke is drawn in the overlay's colour only while the overlay is on: with it off the stroke shows
+        // nothing of its own (a mask with settings shows its effect, sent live)
+        if !live
+            && app.ui.mask_overlay
+            && let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture
+        {
             let screen: Vec<Pos2> = {
                 let mmap = map.for_mask_id(d, active);
                 points.iter().map(|q| mmap.screen(*q)).collect()
@@ -5668,11 +5716,12 @@ fn frame_long_norm(map: &CanvasMap) -> (f64, f64) {
 }
 
 /// Auto's condition for the Tool Overlay (Shift+H): the pointer is over the photo, or a pin is
-/// being dragged.
+/// being dragged, or (Remove) the Size or Feather slider that shapes the spots' outlines is being dragged. The
+/// pointer on the rest of the Remove panel hides them, so the result of a setting can be judged.
 fn pins_live(app: &LccApp, resp: &egui::Response, map: &CanvasMap) -> bool {
     let hover_pos = resp.hover_pos().or_else(|| resp.ctx.input(|i| i.pointer.hover_pos()));
     hover_pos.is_some_and(|q| map.rect.contains(q))
-        || (app.ui.right == RightPanel::Remove && hover_pos.is_some_and(|q| app.right_panel_rect.is_some_and(|r| r.contains(q))))
+        || (app.ui.right == RightPanel::Remove && app.ui.dragging_control.as_deref().is_some_and(|c| matches!(c, "ui.removeSize" | "ui.removeFeather")))
         || matches!(app.gesture, Some(Gesture::SpotMove { .. } | Gesture::MaskHandle { .. }))
         // a handle moved with the keyboard stays shown while it has the focus
         || crate::canvas_keys::has_focus(&resp.ctx)

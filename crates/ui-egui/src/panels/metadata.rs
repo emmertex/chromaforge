@@ -760,7 +760,9 @@ fn extras(app: &mut LccApp, ui: &mut egui::Ui, p: &Photo) {
             .unwrap_or_else(|| crate::i18n::tr("a removed photo").into());
         ui.label(egui::RichText::new(crate::i18n::tr_format!("Virtual copy “{name}” of {of}", name = name, of = of)).color(t.text_label));
     }
-    if let Some(a) = p.analysis {
+    if let Some(report) = p.cull_report.as_deref() {
+        cull_card(app, ui, p.id, report);
+    } else if let Some(a) = p.analysis {
         let mut line = crate::i18n::tr_format!("Focus {:.0}", a.sharpness);
         if a.clipped > 0.02 {
             line.push_str(&crate::i18n::tr_format!(" · {:.0}% clipped", a.clipped * 100.0));
@@ -873,6 +875,316 @@ fn recipe_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.ctx().copy_text(cache.text.clone());
         }
     });
+    ui.add_space(6.0);
+}
+
+/// Display label for an Assisted Culling badge (`Select`, `Review`, `Reject`).
+pub(crate) fn cull_badge_label(badge: lcc_catalog::CullBadge) -> &'static str {
+    match badge {
+        lcc_catalog::CullBadge::Select => "Select",
+        lcc_catalog::CullBadge::Review => "Review",
+        lcc_catalog::CullBadge::Reject => "Reject",
+    }
+}
+
+/// Display label for an eye-openness state.
+pub(crate) fn cull_eyes_label(eyes: lcc_catalog::EyesState) -> &'static str {
+    match eyes {
+        lcc_catalog::EyesState::Open => "Open",
+        lcc_catalog::EyesState::Closed => "Closed",
+        lcc_catalog::EyesState::Uncertain => "Can't Tell",
+        lcc_catalog::EyesState::None => "No Faces",
+    }
+}
+
+/// Translated list of active Assisted Culling criteria/reasons for `r`.
+pub(crate) fn cull_reason_labels(r: &lcc_catalog::CullReasons) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if r.soft_subject {
+        out.push(crate::i18n::tr("Soft subject"));
+    }
+    if r.soft_eyes {
+        out.push(crate::i18n::tr("Soft eyes"));
+    }
+    if r.closed_eyes {
+        out.push(crate::i18n::tr("Closed eyes"));
+    }
+    if r.eyes_uncertain {
+        out.push(crate::i18n::tr("Eyes uncertain"));
+    }
+    if r.misfire {
+        out.push(crate::i18n::tr("Misfire"));
+    }
+    if r.underexposed {
+        out.push(crate::i18n::tr("Underexposed"));
+    }
+    if r.overexposed {
+        out.push(crate::i18n::tr("Overexposed"));
+    }
+    if r.document {
+        out.push(crate::i18n::tr("Document / receipt"));
+    }
+    if r.burst_duplicate {
+        out.push(crate::i18n::tr("Burst duplicate"));
+    }
+    out
+}
+
+/// Hover tooltip summarizing a photo's Assisted Culling report for grid cells and Loupe badges.
+pub(crate) fn cull_tooltip(r: &lcc_catalog::CullReport) -> String {
+    let badge_text = match r.effective_badge() {
+        Some(b) => crate::i18n::tr(cull_badge_label(b)),
+        None => crate::i18n::tr("Cleared"),
+    };
+    let mut tip = if r.is_measured() {
+        format!("{}: {} ({:.0}/100)", crate::i18n::tr("Assisted Culling"), badge_text, r.overall)
+    } else {
+        format!("{}: {}", crate::i18n::tr("Assisted Culling"), badge_text)
+    };
+    let reasons = cull_reason_labels(&r.reasons);
+    if !reasons.is_empty() {
+        tip.push_str(" · ");
+        tip.push_str(&reasons.join(", "));
+    }
+    if r.burst_group.is_some() && r.burst_best {
+        tip.push_str(" · ");
+        tip.push_str(crate::i18n::tr("Top candidate in burst"));
+    }
+    if r.manual.is_some() {
+        tip.push_str(" · ");
+        tip.push_str(crate::i18n::tr("Manual override"));
+    }
+    tip
+}
+
+fn cull_bar_row(ui: &mut egui::Ui, t: &Tokens, label: &str, value_text: &str, frac: f32, color: egui::Color32, warn: bool) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(label).size(11.5).color(if warn { color } else { t.text_label }));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(egui::RichText::new(value_text).size(11.5).color(if warn { color } else { t.text }));
+        });
+    });
+    let w = ui.available_width().max(40.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(w, 4.0), Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, egui::Color32::from_white_alpha(20));
+    let fill_w = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 2.0 } else { 0.0 });
+    let fill_rect = egui::Rect::from_min_size(rect.min, vec2(fill_w, rect.height()));
+    ui.painter().rect_filled(fill_rect, 2.0, color);
+    ui.add_space(4.0);
+}
+
+/// Assisted Culling score & per-face breakdown card inside the Info / Metadata panel (issue #1996).
+fn cull_card(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, r: &lcc_catalog::CullReport) {
+    let t = Tokens::get(ui.ctx());
+    let (badge_label, badge_color) = match r.effective_badge() {
+        Some(lcc_catalog::CullBadge::Select) => (crate::i18n::tr("Select"), t.pick),
+        Some(lcc_catalog::CullBadge::Review) => (crate::i18n::tr("Review"), t.caution),
+        Some(lcc_catalog::CullBadge::Reject) => (crate::i18n::tr("Reject"), t.reject),
+        None => (crate::i18n::tr("Cleared"), t.text_dim),
+    };
+    ui.add_space(6.0);
+    let card = egui::Frame::NONE
+        .fill(t.canvas)
+        .corner_radius(6.0)
+        .stroke(egui::Stroke::new(1.0, badge_color.gamma_multiply(0.35)))
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(crate::i18n::tr("Assisted Culling")).font(t.semibold(12.0)).color(t.text));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if r.is_measured() {
+                        ui.label(egui::RichText::new(format!("{:.0}/100", r.overall)).font(t.semibold(11.5)).color(t.text));
+                    }
+                    egui::Frame::NONE.fill(badge_color.gamma_multiply(0.22)).corner_radius(8.0).inner_margin(egui::Margin::symmetric(7, 1)).show(
+                        ui,
+                        |ui| {
+                            ui.label(egui::RichText::new(badge_label).font(t.semibold(10.5)).color(badge_color));
+                        },
+                    );
+                    if r.manual.is_some() {
+                        ui.label(egui::RichText::new(crate::i18n::tr("Manual")).size(10.5).color(t.text_dim));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+
+            if !r.is_measured() {
+                ui.label(egui::RichText::new(crate::i18n::tr("Manual badge (not yet scored)")).size(11.5).color(t.text_dim));
+            } else {
+                let subj_label = if r.face_aware {
+                    format!("{} ({})", crate::i18n::tr("Subject Focus"), crate::i18n::tr("face"))
+                } else {
+                    crate::i18n::tr("Subject Focus").to_string()
+                };
+                let subj_color = if r.reasons.soft_subject { t.reject } else { t.pick };
+                cull_bar_row(ui, &t, &subj_label, &format!("{:.0}", r.subject_focus), r.subject_focus / 100.0, subj_color, r.reasons.soft_subject);
+
+                if r.face_aware {
+                    cull_bar_row(ui, &t, crate::i18n::tr("Frame Focus"), &format!("{:.0}", r.frame_focus), r.frame_focus / 100.0, t.text_dim, false);
+                }
+                if let Some(ef) = r.eye_focus {
+                    let ef_color = if r.reasons.soft_eyes { t.reject } else { t.pick };
+                    cull_bar_row(ui, &t, crate::i18n::tr("Eye Focus"), &format!("{ef:.0}"), ef / 100.0, ef_color, r.reasons.soft_eyes);
+                }
+
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(crate::i18n::tr("Eyes")).size(11.5).color(t.text_label));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let eyes_color = match r.eyes {
+                            lcc_catalog::EyesState::Open => t.pick,
+                            lcc_catalog::EyesState::Closed => t.reject,
+                            lcc_catalog::EyesState::Uncertain => t.caution,
+                            lcc_catalog::EyesState::None => t.text_dim,
+                        };
+                        ui.label(egui::RichText::new(crate::i18n::tr(cull_eyes_label(r.eyes))).size(11.5).color(eyes_color));
+                    });
+                });
+                ui.add_space(4.0);
+
+                let mis_color = if r.reasons.misfire { t.reject } else { t.text_dim };
+                cull_bar_row(ui, &t, crate::i18n::tr("Misfire"), &format!("{:.0}", r.misfire), r.misfire / 100.0, mis_color, r.reasons.misfire);
+
+                let exp_warn = r.reasons.underexposed || r.reasons.overexposed;
+                let exp_worst = r.underexposed.max(r.overexposed);
+                let exp_color = if exp_warn { t.reject } else { t.text_dim };
+                let exp_val = format!("{:.0} / {:.0}", r.underexposed, r.overexposed);
+                let exp_lbl = format!("{} ({}/{})", crate::i18n::tr("Exposure"), crate::i18n::tr("Underexposed"), crate::i18n::tr("Overexposed"));
+                cull_bar_row(ui, &t, &exp_lbl, &exp_val, exp_worst / 100.0, exp_color, exp_warn);
+
+                let doc_color = if r.reasons.document { t.caution } else { t.text_dim };
+                cull_bar_row(
+                    ui,
+                    &t,
+                    crate::i18n::tr("Document / receipt"),
+                    &format!("{:.0}", r.document),
+                    r.document / 100.0,
+                    doc_color,
+                    r.reasons.document,
+                );
+
+                let reasons = cull_reason_labels(&r.reasons);
+                if !reasons.is_empty() {
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!("{}: {}", crate::i18n::tr("Criteria"), reasons.join(" · ")))
+                            .size(11.0)
+                            .color(if r.reasons.has_hard_reject() { t.reject } else { t.caution }),
+                    );
+                }
+
+                if let Some(gid) = r.burst_group {
+                    ui.add_space(4.0);
+                    let status = if r.burst_best { crate::i18n::tr("Top candidate in burst") } else { crate::i18n::tr("Candidate") };
+                    ui.label(egui::RichText::new(format!("{} #{gid} · {status}", crate::i18n::tr("Burst"))).size(11.0).color(t.text_label));
+                    if let Some(stack_ids) = app.session.catalog.stack_of(id).map(|st| st.photos.iter().map(|pid| pid.0).collect::<Vec<_>>())
+                        && stack_ids.len() >= 2
+                    {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            let cmp = text_button(ui, "cullCompareBurst", crate::i18n::tr("Compare"), false);
+                            register(ui.ctx(), "button:cullCompareBurst", cmp.rect);
+                            if cmp.clicked() {
+                                let _ = app.run("library.select", json!({"ids": stack_ids}));
+                                let _ = app.run("view.compare", json!({}));
+                            }
+                            let surv = text_button(ui, "cullSurveyBurst", crate::i18n::tr("Survey"), false);
+                            register(ui.ctx(), "button:cullSurveyBurst", surv.rect);
+                            if surv.clicked() {
+                                let _ = app.run("library.select", json!({"ids": stack_ids}));
+                                let _ = app.run("view.survey", json!({}));
+                            }
+                        });
+                    }
+                }
+
+                if !r.faces.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} ({})", crate::i18n::tr("Faces"), r.faces.len()))
+                                .font(t.semibold(11.0))
+                                .color(t.text_label),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let strip = text_button(ui, "cullEyeStrip", crate::i18n::tr("Eye Focus Strip"), app.eye_focus_on());
+                            register(ui.ctx(), "button:cullEyeStrip", strip.rect);
+                            if strip.clicked() {
+                                let _ = app.run("view.eyeFocus", json!({}));
+                            }
+                        });
+                    });
+                    for (idx, face) in r.faces.iter().enumerate() {
+                        let who = face
+                            .person
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("{} {}", crate::i18n::tr("Face"), idx + 1));
+                        let main_tag = if face.main_subject { format!(" [{}]", crate::i18n::tr("Main")) } else { String::new() };
+                        let eye_part = match face.eye_sharpness {
+                            Some(es) => {
+                                format!("{} {:.0} · {} {:.0}", crate::i18n::tr("face"), face.face_sharpness, crate::i18n::tr("Eye Focus"), es)
+                            }
+                            None => format!("{} {:.0}", crate::i18n::tr("face"), face.face_sharpness),
+                        };
+                        let state_text = if face.sunglasses {
+                            format!("{} ({})", crate::i18n::tr(cull_eyes_label(face.eyes)), crate::i18n::tr("Sunglasses"))
+                        } else {
+                            crate::i18n::tr(cull_eyes_label(face.eyes)).to_string()
+                        };
+                        let row_color = match face.eyes {
+                            lcc_catalog::EyesState::Open => t.pick,
+                            lcc_catalog::EyesState::Closed => t.reject,
+                            lcc_catalog::EyesState::Uncertain => t.caution,
+                            lcc_catalog::EyesState::None => t.text_dim,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(format!("{who}{main_tag}")).size(11.0).color(t.text));
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(egui::RichText::new(state_text).size(11.0).color(row_color));
+                                ui.label(egui::RichText::new(eye_part).size(10.5).color(t.text_dim));
+                            });
+                        });
+                    }
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let is_sel = r.manual == Some(lcc_catalog::CullOverride::Select);
+                let is_rej = r.manual == Some(lcc_catalog::CullOverride::Reject);
+                let is_clr = r.manual == Some(lcc_catalog::CullOverride::Cleared);
+                let b_sel = text_button(ui, "cullOverrideSelect", crate::i18n::tr("Select"), is_sel);
+                register(ui.ctx(), "button:cullOverrideSelect", b_sel.rect);
+                if b_sel.clicked() {
+                    let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "select"}));
+                }
+                let b_rej = text_button(ui, "cullOverrideReject", crate::i18n::tr("Reject"), is_rej);
+                register(ui.ctx(), "button:cullOverrideReject", b_rej.rect);
+                if b_rej.clicked() {
+                    let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "reject"}));
+                }
+                let b_clr = text_button(ui, "cullOverrideClear", crate::i18n::tr("Clear"), is_clr);
+                register(ui.ctx(), "button:cullOverrideClear", b_clr.rect);
+                if b_clr.clicked() {
+                    let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "clear"}));
+                }
+                if r.manual.is_some() {
+                    let b_auto = text_button(ui, "cullOverrideAuto", crate::i18n::tr("Auto"), false);
+                    register(ui.ctx(), "button:cullOverrideAuto", b_auto.rect);
+                    if b_auto.clicked() {
+                        let _ = app.run("cull.setBadge", json!({"ids": [id.0], "badge": "auto"}));
+                    }
+                }
+                let b_dlg = text_button(ui, "cullOpenDialog", crate::i18n::tr("Assisted Culling…"), false);
+                register(ui.ctx(), "button:cullOpenDialog", b_dlg.rect);
+                if b_dlg.clicked() {
+                    let _ = app.run("dialog.cull", json!({}));
+                }
+            });
+        });
+    register(ui.ctx(), "panel:cullReport", card.response.rect);
     ui.add_space(6.0);
 }
 

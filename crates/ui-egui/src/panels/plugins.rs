@@ -11,8 +11,8 @@
 //!   permission it may ask for is listed, for information: nothing is granted at install (an
 //!   update keeps what the user allowed). One install waits at a time, and a module that is exactly
 //!   what is installed selects its entry instead of asking again.
-//! - Per plug-in: enable/disable, each requested permission with its state (allowed, denied on a
-//!   date, not asked yet, or a folder that can't be granted) and **Allow** / **Revoke**, remove,
+//! - Per plug-in: enable/disable, each requested permission with its state (the denied date, or why a
+//!   folder can't be granted) and the **Allowed** / **Forbidden** pair, remove,
 //!   read the log, edit its settings, run its commands (with their declarative dialogs, opening
 //!   with the values they last ran with, or as the plug-in's `prepare` step says).
 //! - A command the user starts that needs a permission they were never asked about ends with the
@@ -1299,6 +1299,12 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     s.message = e.to_string();
                 }
             }
+            // a no grants nothing, so the control channel may record one too
+            "plugins.userDeny" => {
+                if let Err(e) = lcc_engine::cmd::plugins::deny_by_user(&mut app.session, &p) {
+                    s.message = e.to_string();
+                }
+            }
             "plugins.userInstall" if app.synthetic_frame => {
                 exec(app, "plugin.install", p, &mut s.message);
             }
@@ -1739,7 +1745,7 @@ impl Row {
             Row::Program(d) => g["programs"].as_array().is_some_and(|a| a.iter().any(|x| program_within(d, x))),
         }
     }
-    /// The request it is, as `plugin.list` → `requests` and the Allow / Revoke calls name it.
+    /// The request it is, as `plugin.list` → `requests` and the Allowed / Forbidden calls name it.
     fn request(&self) -> Value {
         match self {
             Row::Flag(k) => json!({"group": k}),
@@ -2204,10 +2210,10 @@ fn reread_page(app: &mut LccApp, s: &mut State) {
 }
 
 /// Each permission the plug-in asks for, with where it stands (allowed, denied on a date, not
-/// asked yet, or a folder that can't be granted and why), and **Allow** or **Revoke**; then the
-/// folders and hosts chosen in its settings, with **Revoke** (which clears the choice).
+/// asked yet, or a folder that can't be granted and why), led by the **Allowed** / **Forbidden** pair;
+/// then the folders and hosts chosen in its settings, with **Revoke** (which clears the choice).
 fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &mut Vec<(&'static str, Value)>) {
-    use crate::button::Button;
+    use crate::button::{Button, Kind};
     let rows = permission_rows(e.info.field("requested"));
     let states = e.info.field("requests").as_array().cloned().unwrap_or_default();
     let chosen: Vec<&Value> = states.iter().filter(|r| r.get("setting").is_some()).collect();
@@ -2225,31 +2231,36 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 && (r.field("value") == req.field("value") || req.field("value").is_null() && r.get("value").is_none())
         });
         let state = state.cloned().unwrap_or(Value::Null);
+        let what = state.field("state").as_str().unwrap_or("never");
+        let (allowed, denied, refused) = (what == "allowed", what == "denied", what == "refused");
+        let mut call = req.clone();
+        *call.field_mut("id") = json!(e.id);
         ui.horizontal_wrapped(|ui| {
-            ui.label(row.label(installs, &e.id));
-            let what = state.field("state").as_str().unwrap_or("never");
-            match what {
-                "allowed" => {
-                    ui.weak(tr("allowed"));
+            // the pair leads the row. Allowed grants (the user's own click, see `plugins.userAllow`);
+            // Forbidden records the user's no: an allowed permission is taken back first (`plugin.revoke`).
+            // The side the state is in is raised; a refused permission can't be granted, so both are off.
+            let side = |held: bool| if held { Kind::Primary } else { Kind::Secondary };
+            let (allow_text, forbid_text) = (tr("Allowed"), tr("Forbidden"));
+            let allow = Button::new(allow_text).small().kind(side(allowed)).enabled(!refused);
+            if allow.widget(format!("pluginAllow:{}:{i}", e.id)).show(ui).clicked() && !allowed {
+                actions.push(("plugins.userAllow", call.clone()));
+            }
+            let forbid = Button::new(forbid_text).small().kind(side(denied)).enabled(!refused);
+            if forbid.widget(format!("pluginRevoke:{}:{i}", e.id)).show(ui).clicked() && !denied {
+                if allowed {
+                    actions.push(("plugin.revoke", call.clone()));
                 }
+                actions.push(("plugins.userDeny", call.clone()));
+            }
+            ui.label(row.label(installs, &e.id));
+            match what {
                 "denied" => {
                     ui.weak(tr_format!("denied on {date}", date = state.field("deniedOn").as_str().unwrap_or("")));
                 }
                 "refused" => {
                     ui.weak(format!("{} {}", tr("can't be granted:"), state.field("reason").as_str().unwrap_or("")));
                 }
-                _ => {
-                    ui.weak(tr("not asked yet"));
-                }
-            }
-            let mut call = req.clone();
-            *call.field_mut("id") = json!(e.id);
-            if what == "allowed" {
-                if Button::new("Revoke").small().widget(format!("pluginRevoke:{}:{i}", e.id)).show(ui).clicked() {
-                    actions.push(("plugin.revoke", call));
-                }
-            } else if what != "refused" && Button::new("Allow").small().widget(format!("pluginAllow:{}:{i}", e.id)).show(ui).clicked() {
-                actions.push(("plugins.userAllow", call));
+                _ => {}
             }
         });
     }
@@ -2267,7 +2278,7 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
             } else {
                 ui.weak(tr("chosen in Settings"));
             }
-            if Button::new("Revoke").small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
+            if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeChosen:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
             }
         });
@@ -2283,7 +2294,7 @@ fn permissions_tab(ui: &mut egui::Ui, e: &Entry, installs: &Installs, actions: &
                 _ => certificate_label(value),
             });
             ui.weak(tr("allowed"));
-            if Button::new("Revoke").small().widget(format!("pluginRevokeCertificate:{}:{i}", e.id)).show(ui).clicked() {
+            if Button::new(tr("Revoke")).small().widget(format!("pluginRevokeCertificate:{}:{i}", e.id)).show(ui).clicked() {
                 actions.push(("plugin.revoke", json!({"id": e.id, "group": r.field("group"), "value": value})));
             }
         });
