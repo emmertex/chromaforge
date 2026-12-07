@@ -117,6 +117,7 @@ under the UI command that wraps it (a no-op error); the UI command now wins.
 
 | Action | Ours | Lightroom desktop | Why |
 |---|---|---|---|
+| 2026-12-07 | patch | LRC-LIB-SMARTCOLL: text rules compare in Unicode's composed form (NFC) as well as lower case, so an accented folder name stored decomposed (macOS) matches a rule typed or imported composed, and the other way round (`rules::folded`). |
 | 2026-12-07 | patch | LRC-LIB-CATALOG-IMPORT: a Lightroom smart collection's Folder "begins with" converts to "folder path contains /X" (Lightroom tests the folders the photo is in, subfolders included), where it kept the collection static. |
 | 2026-10-20 | minor | LR-VID-PLAY, LRC-SS-MUSIC: default macOS / Windows builds play sound through cpal (CoreAudio / WASAPI); `audio-out` is now an opt-in for other targets; status unchanged (🟡) |
 | Pick flag | P | Z | Z = toggle zoom (Classic convention); P is the Classic pick key |
