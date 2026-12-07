@@ -103,6 +103,9 @@ fn candidates_follow_the_setting() {
     std::fs::write(dir.join("lib").join("libonnxruntime.so"), b"").unwrap();
     let found = candidates(None, Some(&dir), &names, false);
     assert_eq!(found, vec![dir.join("lib").join("libonnxruntime.so")]);
+    std::fs::write(dir.join("libonnxruntime.so"), b"").unwrap();
+    let override_folder = candidates(Some(dir.as_os_str()), None, &names, false);
+    assert_eq!(override_folder, vec![dir.join("libonnxruntime.so")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -112,7 +115,25 @@ fn providers_have_names_and_gpu_candidates() {
         assert!(p.is_gpu());
         assert!(!p.label().is_empty());
     }
+    assert_eq!(Provider::TensorRt.id(), "tensorrt");
+    assert_eq!(Provider::TensorRt.label(), "TensorRT");
+    assert!(Provider::TensorRt.is_gpu());
     assert!(!Provider::Cpu.is_gpu());
+}
+
+#[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
+#[test]
+fn tensorrt_engine_cache_key_tracks_model_shape_runtime_device_and_precision() {
+    let base = imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, true);
+    assert_eq!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v2", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 256, 256], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.33.0", &[], &[1, 3, 224, 224], "0", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "1", 0, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 1, true));
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &[], &[1, 3, 224, 224], "0", 0, false));
+    let fixed = vec![("height".to_string(), 224)];
+    assert_ne!(base, imp::tensorrt_cache_prefix(b"model-v1", "1.32.0", &fixed, &[1, 3, 224, 224], "0", 0, true));
 }
 
 #[test]

@@ -2,8 +2,9 @@
 //! The detector and recognisers share graph validation and convolution kernels.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use web_time::Instant;
 
 use crate::{
@@ -47,6 +48,10 @@ pub const BATCH: usize = 16;
 #[derive(Clone)]
 pub struct Embedder {
     plan: Arc<Plan>,
+    onnx_runtime: Arc<Mutex<Option<Arc<lcc_onnxrt::Session>>>>,
+    onnx_active: Arc<AtomicBool>,
+    onnx_generation: Arc<AtomicU64>,
+    model_path: PathBuf,
     manifest: ModelManifest,
     width: usize,
     height: usize,
@@ -94,6 +99,10 @@ impl Embedder {
         }
         Ok(Embedder {
             plan: Arc::new(plan),
+            onnx_runtime: Arc::new(Mutex::new(None)),
+            onnx_active: Arc::new(AtomicBool::new(false)),
+            onnx_generation: Arc::new(AtomicU64::new(0)),
+            model_path: path.to_path_buf(),
             manifest: manifest.clone(),
             width: w,
             height: h,
@@ -105,6 +114,77 @@ impl Embedder {
     /// The network, e.g. to see which device it runs on.
     pub fn net(&self) -> &Net {
         &self.plan
+    }
+
+    /// Attach a TensorRT ONNX Runtime session after checking its answer against the Rust reference on a deterministic
+    /// probe. Any later inference error disables this session for all clones and falls back to the checked Rust/GPU net.
+    pub fn enable_tensorrt(&self) -> Result<String, RuntimeError> {
+        let generation = self.onnx_generation.load(Ordering::Acquire);
+        let shape = [1, 3, self.height, self.width];
+        let session = Arc::new(
+            lcc_onnxrt::Session::load_for_shape(&self.model_path, lcc_onnxrt::Want::TensorRt, &shape)
+                .map_err(|e| RuntimeError::Load(e.to_string()))?,
+        );
+        let pixels = self.width.checked_mul(self.height).and_then(|n| n.checked_mul(3)).ok_or_else(|| RuntimeError::Input("the face image size overflows".into()))?;
+        let probe: Vec<u8> = (0..pixels).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
+        let input = self.input(&probe)?;
+        let native = guarded("checking TensorRT", || {
+            let outputs = self.plan.run(input.clone()).map_err(|e| RuntimeError::Run(e.to_string()))?;
+            let Some((_, output)) = outputs.first() else { return Err(RuntimeError::Run("the reference model gave no output".into())) };
+            self.unit(output.data.clone())
+        })?;
+        let ort_input = lcc_onnxrt::Tensor::new(input.shape.clone(), input.data.clone()).map_err(|e| RuntimeError::Input(e.to_string()))?;
+        let accelerated = session
+            .run_one(ort_input)
+            .map_err(|e| RuntimeError::Run(format!("TensorRT probe failed: {e}")))?;
+        let accelerated = self.unit(accelerated.data).map_err(|e| RuntimeError::Run(format!("TensorRT probe failed: {e}")))?;
+        let similarity = native.iter().zip(&accelerated).map(|(a, b)| a * b).sum::<f32>();
+        if !similarity.is_finite() || similarity < 0.999 {
+            return Err(RuntimeError::Run(format!("TensorRT output disagrees with the reference (cosine similarity {similarity:.6})")));
+        }
+        let label = session.describe();
+        let next_generation = generation.wrapping_add(1);
+        let mut runtime = self.onnx_runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        self.onnx_generation
+            .compare_exchange(generation, next_generation, Ordering::AcqRel, Ordering::Acquire)
+            .map_err(|_| RuntimeError::Run("TensorRT setup was superseded by a settings change".into()))?;
+        *runtime = Some(session);
+        self.onnx_active.store(true, Ordering::Release);
+        Ok(label)
+    }
+
+    /// Stop using TensorRT for this model; the checked Rust and optional wgpu runners remain available.
+    pub fn disable_tensorrt(&self) {
+        let mut runtime = self.onnx_runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        self.onnx_active.store(false, Ordering::Release);
+        self.onnx_generation.fetch_add(1, Ordering::AcqRel);
+        *runtime = None;
+    }
+
+    /// Whether the checked TensorRT session is currently active.
+    pub fn tensorrt_active(&self) -> bool {
+        self.onnx_active.load(Ordering::Acquire)
+    }
+
+    fn run_tensorrt(&self, input: &Tensor) -> Option<(u64, Result<Vec<f32>, RuntimeError>)> {
+        if !self.onnx_active.load(Ordering::Acquire) {
+            return None;
+        }
+        let generation = self.onnx_generation.load(Ordering::Acquire);
+        let session = self.onnx_runtime.lock().unwrap_or_else(PoisonError::into_inner).clone()?;
+        let ort_input = match lcc_onnxrt::Tensor::new(input.shape.clone(), input.data.clone()) {
+            Ok(tensor) => tensor,
+            Err(e) => return Some((generation, Err(RuntimeError::Input(e.to_string())))),
+        };
+        Some((generation, session.run_one(ort_input).map_err(|e| RuntimeError::Run(e.to_string())).and_then(|out| self.unit(out.data))))
+    }
+
+    fn deactivate_tensorrt(&self, generation: u64) {
+        let mut runtime = self.onnx_runtime.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.onnx_generation.compare_exchange(generation, generation.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire).is_ok() {
+            self.onnx_active.store(false, Ordering::Release);
+            *runtime = None;
+        }
     }
 
     /// Run the model's convolutions on `accelerator` if it gives the CPU's embedding on a test face (and, with
@@ -139,6 +219,17 @@ impl Embedder {
     /// The face as a unit-length vector. `rgb` is an aligned face at exactly [`Self::input_size`], 8-bit RGB.
     pub fn embed(&self, rgb: &[u8]) -> Result<Vec<f32>, RuntimeError> {
         let input = self.input(rgb)?;
+        if let Some((generation, result)) = self.run_tensorrt(&input) {
+            match result {
+                Ok(embedding) => return Ok(embedding),
+                Err(why) => {
+                    // Multiple scans may run in parallel. A stale failure from the session being disabled or replaced
+                    // must not tear down its successor.
+                    self.deactivate_tensorrt(generation);
+                    log::warn!("face recognition TensorRT inference failed; using the verified fallback: {why}");
+                }
+            }
+        }
         let out = guarded("running it", || {
             let mut result = self.plan.run(input).map_err(|e| RuntimeError::Run(e.to_string()))?;
             if result.len() != 1 {
@@ -171,6 +262,9 @@ impl Embedder {
     /// Several faces at once, each as [`Self::embed`] gives it. On a GPU they run together, up to [`BATCH`] per
     /// dispatch (one upload and one read-back for all of them); on the CPU one after another.
     pub fn embed_batch(&self, faces: &[&[u8]]) -> Vec<Result<Vec<f32>, RuntimeError>> {
+        if self.onnx_active.load(Ordering::Acquire) {
+            return faces.iter().map(|face| self.embed(face)).collect();
+        }
         if self.plan.accelerator().is_none() || faces.len() < 2 {
             return faces.iter().map(|f| self.embed(f)).collect();
         }

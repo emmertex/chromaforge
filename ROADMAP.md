@@ -1,6 +1,6 @@
 # Roadmap
 
-*Last updated 2026-12-02 (version 0.8.2). Revision history: [Log](#log).*
+*Last updated 2026-12-07 (version 0.8.2). Revision history: [Log](#log).*
 
 Milestones toward full Adobe Lightroom Classic parity, with the Classic shell and output modules (Map, Book, Slideshow,
 Print, Web, publish) and Immich integration as Chromaforge's own focus on top of the upstream engine. Estimates are for
@@ -236,6 +236,7 @@ history/snapshots remain source data, and smart collections import current membe
 database is read-only; the app owns subsequent edits. See `docs/lightroom-catalog-import.md`.
 
 ## Log
+- 2026-12-07: TensorRT runtime libraries can be selected/probed externally without bundling; opted-in face-recognition ONNX sessions use TensorRT with a CPU-reference agreement check and safe Rust/wgpu fallback. TFLite face detection/FaceMesh remain unchanged; gap 39's aesthetic model and quality-scanner GPU path remain unbuilt (#2031), parity counts unchanged.
 - 2026-12-02: plug-ins work in the background: a command starts watching a folder (new files that have
   settled are handed to the plug-in) or a timer; both resume when the app starts and are listed with Stop in the
   Plug-in Manager (`watch`, `timers`; #1776, gap 19 narrows; LRC-SHELL-PLUGINS stays 🟡, the numbers are

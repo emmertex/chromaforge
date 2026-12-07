@@ -66,14 +66,15 @@ fn invalidate_ml_caches(ctx: &egui::Context) {
 pub fn cached_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
     let now = ctx.input(|i| i.time);
     let dev = app.ui.settings.ml_device.clone();
-    if let Some((at, ref cached_dev, ref v)) = ctx.data(|d| d.get_temp::<(f64, String, Value)>(status_cache_id()))
-        && *cached_dev == dev
+    let backend = app.ui.settings.ml_onnx_backend.clone();
+    if let Some((at, ref cached_choice, ref v)) = ctx.data(|d| d.get_temp::<(f64, String, Value)>(status_cache_id()))
+        && *cached_choice == format!("{dev}|{backend}")
         && now - at < REFRESH_SECS
     {
         return v.clone();
     }
     let v = app.session.execute("ml.status", &json!({})).unwrap_or(Value::Null);
-    ctx.data_mut(|d| d.insert_temp(status_cache_id(), (now, dev, v.clone())));
+    ctx.data_mut(|d| d.insert_temp(status_cache_id(), (now, format!("{dev}|{backend}"), v.clone())));
     v
 }
 
@@ -354,6 +355,127 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     crate::dialog_frame::group_end(ui);
 }
 
+/// Configure an optional, separately installed ONNX Runtime library without bundling it with the app.
+pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
+    let mut choose_file = false;
+    let mut choose_folder = false;
+    let mut reset = false;
+    let mut probe = false;
+    let selected = app.ui.settings.onnx_runtime_library.clone();
+    super::settings::row(ui, t, tr("External ONNX Runtime library or bundle folder"), |ui| {
+        let shown = if selected.is_empty() { tr("Automatic").to_string() } else { selected.clone() };
+        ui.add(egui::Label::new(egui::RichText::new(shown).size(11.0).color(t.text_dim)).truncate());
+        let open = ui.add_enabled(app.services.pick_files.is_some(), egui::Button::new(tr("Library…")));
+        register(ui.ctx(), "button:settingsOnnxRuntime-open", open.rect);
+        if open.clicked() {
+            choose_file = true;
+        }
+        let folder = ui.add_enabled(app.services.pick_folder.is_some(), egui::Button::new(tr("Bundle folder…")));
+        register(ui.ctx(), "button:settingsOnnxRuntime-folder", folder.rect);
+        if folder.clicked() {
+            choose_folder = true;
+        }
+        let check = ui.button(tr("Check Runtime & NVIDIA"));
+        register(ui.ctx(), "button:settingsOnnxRuntime-check", check.rect);
+        if check.clicked() {
+            probe = true;
+        }
+        let clear = ui.add_enabled(!selected.is_empty(), egui::Button::new(tr("Reset")));
+        register(ui.ctx(), "button:settingsOnnxRuntime-reset", clear.rect);
+        if clear.clicked() {
+            reset = true;
+        }
+    });
+    super::settings::hint(
+        ui,
+        t,
+        tr("Select an ONNX Runtime library or a folder containing it and NVIDIA dependencies. Check Runtime & NVIDIA probes the runtime providers and detects NVIDIA adapters. Dependencies must be installed separately; folder search is subject to your operating system's dynamic-library rules."),
+    );
+    #[cfg(not(target_arch = "wasm32"))]
+    let nvidia_name = lcc_gpu::faces::available_devices()
+        .into_iter()
+        .find(|device| device.key.vendor == 0x10de)
+        .map(|device| device.name);
+    #[cfg(target_arch = "wasm32")]
+    let nvidia_name: Option<String> = None;
+    let platform = if cfg!(target_os = "windows") { tr("Windows") } else if cfg!(target_os = "linux") { tr("Linux") } else { tr("Other platform") };
+    ui.horizontal_wrapped(|ui| {
+        let hardware = match &nvidia_name {
+            Some(name) => tr_format!("Detected NVIDIA adapter: {name} · {platform}", name = name, platform = platform),
+            None => tr_format!("No NVIDIA adapter detected · {platform}", platform = platform),
+        };
+        ui.label(egui::RichText::new(hardware).small().color(t.text_dim));
+        let cuda = ui.add_enabled(app.services.open_url.is_some(), egui::Button::new(tr("NVIDIA driver & CUDA downloads")));
+        register(ui.ctx(), "button:settingsNvidia-cuda-downloads", cuda.rect);
+        if cuda.clicked()
+            && let Err(e) = crate::links::open(app, "https://developer.nvidia.com/cuda-downloads")
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        let trt_download = ui.add_enabled(app.services.open_url.is_some(), egui::Button::new(tr("TensorRT downloads")));
+        register(ui.ctx(), "button:settingsNvidia-tensorrt-downloads", trt_download.rect);
+        if trt_download.clicked()
+            && let Err(e) = crate::links::open(app, "https://developer.nvidia.com/tensorrt/download")
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+        let trt_matrix = ui.add_enabled(app.services.open_url.is_some(), egui::Button::new(tr("TensorRT compatibility matrix")));
+        register(ui.ctx(), "button:settingsNvidia-tensorrt-matrix", trt_matrix.rect);
+        if trt_matrix.clicked()
+            && let Err(e) = crate::links::open(app, "https://docs.nvidia.com/deeplearning/tensorrt/support-matrix/index.html")
+        {
+            app.toast_error(ui.ctx(), e);
+        }
+    });
+    let apply_path = |app: &mut LccApp, ui: &egui::Ui, path: String| {
+        match app.run("ml.onnxRuntime.configure", json!({"path": path})) {
+            Ok(_) => {
+                app.ui.settings.onnx_runtime_library = path.clone();
+                app.onnx_runtime_library_applied = Some(path);
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    };
+    if choose_file
+        && let Some(path) = app.services.pick_files.as_mut().and_then(|pick| pick().into_iter().next())
+    {
+        apply_path(app, ui, path);
+    }
+    if choose_folder
+        && let Some(path) = app.services.pick_folder.as_mut().and_then(|pick| pick())
+    {
+        apply_path(app, ui, path);
+    }
+    if reset {
+        match app.run("ml.onnxRuntime.configure", json!({"path": ""})) {
+            Ok(_) => {
+                app.ui.settings.onnx_runtime_library.clear();
+                app.onnx_runtime_library_applied = Some(String::new());
+            }
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+    if probe {
+        match app.run("ml.onnxRuntime.configure", json!({"path": selected, "probe": true})) {
+            Ok(status) if status["probeError"].as_str().is_some() => {
+                let error = status["probeError"].as_str().unwrap_or("runtime could not be loaded");
+                app.toast_error(ui.ctx(), error);
+            }
+            Ok(status) if status["tensorRtAvailable"] == true && status["nvidiaGpuDetected"] == true => {
+                app.toast(ui.ctx(), tr("TensorRT provider and NVIDIA adapter detected."));
+            }
+            Ok(status) if status["tensorRtAvailable"] == true => {
+                app.toast(ui.ctx(), tr("TensorRT provider detected, but no NVIDIA adapter was found."));
+            }
+            Ok(status) if status["nvidiaGpuDetected"] == true => {
+                app.toast(ui.ctx(), tr("NVIDIA adapter detected, but this ONNX Runtime has no TensorRT provider."));
+            }
+            Ok(_) => app.toast(ui.ctx(), tr("No TensorRT provider or NVIDIA adapter was detected.")),
+            Err(e) => app.toast_error(ui.ctx(), e),
+        }
+    }
+}
+
 /// The hardware device selector dropdown and active device readout for AI embeddings.
 pub fn ml_device_selector(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, status: &Value) {
     let auto = tr("Automatic").to_string();
@@ -404,6 +526,38 @@ pub fn ml_device_selector(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, statu
     if selected != normalized_before {
         app.ui.settings.ml_device = selected.clone();
         let _ = app.run("ml.status", json!({"device": selected}));
+        invalidate_ml_caches(ui.ctx());
+    }
+
+    let tensorrt_supported = cfg!(any(target_os = "windows", target_os = "linux"));
+    let selected_backend = if tensorrt_supported && app.ui.settings.ml_onnx_backend.eq_ignore_ascii_case("tensorrt") {
+        "tensorrt"
+    } else {
+        "auto"
+    };
+    let mut backend = selected_backend.to_string();
+    let auto_backend = tr("Automatic").to_string();
+    let tensorrt_backend = tr("Prefer TensorRT (NVIDIA)").to_string();
+    super::settings::row(ui, t, tr("ONNX inference engine"), |ui| {
+        let current = if backend == "tensorrt" { tensorrt_backend.as_str() } else { auto_backend.as_str() };
+        let combo = crate::widgets::combo_box("settingsMlOnnxBackend").selected_text(current).width(260.0).show_ui(ui, |ui| {
+            let r = ui.pick_value(&mut backend, "auto".to_string(), auto_backend.as_str());
+            register(ui.ctx(), "button:settingsMlOnnxBackend-auto", r.rect);
+            let r = ui
+                .add_enabled_ui(tensorrt_supported, |ui| ui.pick_value(&mut backend, "tensorrt".to_string(), tensorrt_backend.as_str()))
+                .inner;
+            register(ui.ctx(), "button:settingsMlOnnxBackend-tensorrt", r.rect);
+        });
+        register(ui.ctx(), "combo:settingsMlOnnxBackend", combo.response.rect);
+    });
+    super::settings::hint(
+        ui,
+        t,
+        tr("TensorRT needs a compatible ONNX Runtime build and NVIDIA CUDA/TensorRT libraries; unsupported models or build failures fall back automatically."),
+    );
+    if backend != selected_backend {
+        app.ui.settings.ml_onnx_backend = if backend == "tensorrt" { backend.clone() } else { String::new() };
+        let _ = app.run("ml.status", json!({"onnxBackend": backend}));
         invalidate_ml_caches(ui.ctx());
     }
 

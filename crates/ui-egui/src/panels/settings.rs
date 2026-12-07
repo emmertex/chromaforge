@@ -1637,6 +1637,7 @@ fn performance_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     {
         let ml_status = crate::panels::ml_models::cached_status(app, ui.ctx());
         crate::panels::ml_models::ml_device_selector(app, ui, t, &ml_status);
+        crate::panels::ml_models::onnx_runtime_library_row(app, ui, t);
     }
     check(ui, "settings.hdrDisplay", &mut app.ui.settings.hdr_display, "HDR display where the screen supports it (applies at next launch)");
     // `available` waits for a device still being created: say so instead of blocking the frame

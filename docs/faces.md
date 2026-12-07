@@ -230,7 +230,7 @@ names alone do not guarantee the same speed, and those additional model files we
 
 ### On the GPU
 
-On a machine with a usable GPU, the whole detector and recogniser run on it through pure-Rust wgpu (`crates/gpu/src/faces.rs`).
+By default, the detector and recogniser use the checked pure-Rust wgpu path (`crates/gpu/src/faces.rs`) on a usable GPU.
 The interpreter lowers the graph to a flat program for the input's shape (`crates/faces/src/net/program.rs`): each
 convolution (`wgsl/faces_conv.wgsl` and mixed-precision `wgsl/faces_conv_f16.wgsl`: a batched `[B, C, H, W]` implicit matrix
 product that gathers inputs and shared weights into workgroup memory across all faces in a batch, cuts `K` into slices
@@ -247,6 +247,14 @@ the adapter supports `wgpu::Features::SHADER_F16` (Vulkan, DX12, Metal), weights
 half-precision (`f16`) storage with `f32` accumulators and reductions, automatically falling back to `FP32` and then
 the CPU if a model exhibits numeric overflow, exceeds tolerance, or is slower than the CPU. Users can also pick a
 specific adapter or `CPU`, or force `FP16` or `FP32` (`faces.gpu`).
+
+Settings ▸ Faces ▸ **Face recognition ONNX backend** can opt recognition models into ONNX Runtime TensorRT. This is
+recognition-only: the face detector and FaceMesh models are TFLite and remain on their existing CPU/wgpu path; they
+cannot be handed to TensorRT without compatible ONNX model equivalents. The selected recognition model is checked
+against the Rust reference before TensorRT is used, its FP16 engine is cached, and later inference errors deactivate
+TensorRT and use the checked Rust/wgpu fallback. TensorRT uses CUDA-visible device ordinal 0, not the separate wgpu
+adapter selection. It requires an externally installed TensorRT-enabled ONNX Runtime and matching NVIDIA libraries;
+Settings ▸ Performance ▸ External ONNX Runtime library selects and probes that runtime without bundling it.
 
 The CPU interpreter remains the reference. After a model loads, a background check (a row in the activity stack, "Checking
 the GPU for faces") runs a 1-probe output check against the CPU (`1e-3` relative tolerance in FP32, `1e-2` in FP16)

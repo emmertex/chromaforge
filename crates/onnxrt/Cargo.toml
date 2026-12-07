@@ -20,7 +20,8 @@ thiserror = { workspace = true }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android")))'.dependencies]
 log = { workspace = true }
-ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-24", "directml", "coreml", "cuda"] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "load-dynamic", "api-24", "directml", "coreml", "cuda", "tensorrt"] }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 lcc-testkit = { workspace = true }

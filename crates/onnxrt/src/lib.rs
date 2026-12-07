@@ -27,6 +27,47 @@
 pub mod graph;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+
+static PREFER_TENSORRT: AtomicBool = AtomicBool::new(false);
+static LIBRARY_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Prefer ONNX Runtime's TensorRT execution provider for subsequent GPU sessions. If it is missing,
+/// cannot load a model, or fails at run time, the normal provider chain is tried instead.
+pub fn set_tensorrt_preferred(preferred: bool) {
+    PREFER_TENSORRT.store(preferred, Ordering::Relaxed);
+}
+
+/// Whether TensorRT is preferred for new GPU sessions.
+pub fn tensorrt_preferred() -> bool {
+    PREFER_TENSORRT.load(Ordering::Relaxed)
+}
+
+/// Select a separately installed ONNX Runtime shared library or a folder containing it before first use. The path is
+/// not copied into the app; ONNX Runtime and any provider dependencies remain externally installed. `None` restores
+/// normal library discovery.
+pub fn set_library_override(path: Option<PathBuf>) -> Result<(), Error> {
+    if compiled_in() && imp::peek().is_some() {
+        if library_override() == path {
+            return Ok(());
+        }
+        return Err(Error::Unavailable("ONNX Runtime is already initialized; restart the app before changing its library".into()));
+    }
+    if let Some(path) = path.as_ref()
+        && !path.is_file()
+        && !path.is_dir()
+    {
+        return Err(Error::Unavailable(format!("ONNX Runtime library or folder does not exist: {}", path.display())));
+    }
+    *LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner) = path;
+    Ok(())
+}
+
+/// The externally selected runtime library, without loading it.
+pub fn library_override() -> Option<PathBuf> {
+    LIBRARY_OVERRIDE.lock().unwrap_or_else(PoisonError::into_inner).clone()
+}
 
 #[cfg(all(feature = "ort", not(any(target_arch = "wasm32", target_os = "android"))))]
 mod imp;
@@ -67,6 +108,8 @@ pub enum Provider {
     DirectMl,
     /// Core ML (Apple GPU and Neural Engine).
     CoreMl,
+    /// NVIDIA TensorRT (needs TensorRT and CUDA libraries installed).
+    TensorRt,
     /// NVIDIA CUDA (needs the CUDA and cuDNN libraries installed).
     Cuda,
     /// ONNX Runtime's own CPU kernels.
@@ -80,6 +123,7 @@ impl Provider {
             Provider::WebGpu => "WebGPU",
             Provider::DirectMl => "DirectML",
             Provider::CoreMl => "Core ML",
+            Provider::TensorRt => "TensorRT",
             Provider::Cuda => "CUDA",
             Provider::Cpu => "CPU",
         }
@@ -91,6 +135,7 @@ impl Provider {
             Provider::WebGpu => "webgpu",
             Provider::DirectMl => "directml",
             Provider::CoreMl => "coreml",
+            Provider::TensorRt => "tensorrt",
             Provider::Cuda => "cuda",
             Provider::Cpu => "cpu",
         }
@@ -115,9 +160,11 @@ impl Provider {
 /// What a session is asked to run on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Want {
-    /// The first graphics-card provider that loads the model (see [`Provider::gpu_candidates`]); an error when none
-    /// does, so the caller can keep its own GPU or CPU runner.
+    /// The first graphics-card provider that loads the model; when [`set_tensorrt_preferred`] is on, TensorRT is
+    /// tried before [`Provider::gpu_candidates`]. An error when none does lets the caller keep its own GPU or CPU runner.
     Gpu,
+    /// TensorRT only. Callers should retain their own verified GPU/CPU runner as the fallback.
+    TensorRt,
     /// ONNX Runtime's CPU kernels, with at most this many threads (0: ONNX Runtime's choice).
     Cpu { threads: usize },
 }
@@ -161,6 +208,9 @@ pub fn peek() -> Option<Result<&'static Runtime, Error>> {
 pub fn status() -> std::collections::BTreeMap<&'static str, String> {
     let mut m = std::collections::BTreeMap::new();
     m.insert("compiledIn", compiled_in().to_string());
+    if let Some(path) = library_override() {
+        m.insert("configuredLibrary", path.display().to_string());
+    }
     match peek() {
         None => {
             m.insert("state", "notLoaded".into());
@@ -431,6 +481,11 @@ pub fn webgpu_untested_allowed() -> bool {
 /// (not on Windows, where a bare name would search the current folder) the bare names for the system's loader.
 pub fn library_candidates() -> Vec<PathBuf> {
     let set = lcc_brand::env_os("ONNXRUNTIME").filter(|v| !v.is_empty());
+    if set.is_none()
+        && let Some(path) = library_override()
+    {
+        return candidates(Some(path.as_os_str()), None, library_names(), false);
+    }
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
     candidates(set.as_deref(), exe_dir.as_deref(), library_names(), !cfg!(windows))
 }

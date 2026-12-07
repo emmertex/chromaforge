@@ -14,9 +14,18 @@ usually much faster than our own kernels (issue #491). This page describes how i
   and Android, every call returns `Error::Unavailable` and the callers keep their own runners.
   - `runtime()` loads the library once and registers the WebGPU plug-in when it finds one. `peek()`/`status()` report
     what happened without loading anything (`ml.status` → `onnxRuntime`).
-  - `Session::load(path, Want::Gpu | Want::Cpu {threads})` loads a model. `Want::Gpu` tries the graphics-card
-    providers in order (`Provider::gpu_candidates`): Windows WebGPU, DirectML, CUDA; macOS Core ML, WebGPU; Linux
-    WebGPU, CUDA. It fails, with every reason, when none loads the model.
+  - `Session::load(path, Want::Gpu | Want::Cpu {threads})` loads a model. Settings ▸ AI Models ▸ ONNX inference engine
+    can prefer TensorRT for GPU sessions. When selected, TensorRT is tried first and any provider/load failure falls
+    through to the normal WebGPU, DirectML, Core ML or CUDA providers; otherwise those providers are tried as before.
+    TensorRT requires an ONNX Runtime build with its TensorRT execution provider plus compatible CUDA/TensorRT
+    libraries, which are not bundled. `ml.status` lists the providers available in the loaded runtime.
+  - TensorRT uses FP16 where supported and enables ORT's serialized engine cache. The cache key includes the model
+    content, requested input shape, ONNX Runtime version, CUDA-visible device selection, device id and precision;
+    TensorRT itself checks that cached engines remain compatible with the installed TensorRT/CUDA stack and hardware.
+    The cache is kept under the platform cache directory (`tensorrt-engines`), or at
+    `CHROMAFORGE_ONNXRUNTIME_TENSORRT_CACHE`; set that variable to `off` to disable disk caching. Build/load status
+    and provider fallback reasons are written to the app log. Unsupported models never stop the scan: the next GPU
+    provider or the model's existing pure-Rust/CPU runner is used.
   - `Session::run` takes and gives float32 tensors, checked on the way in and out (rank ≤ 8, ≤ 256 M values, shape
     matches data). Runs on one session are serialised.
   - **Never crash:** every call into `ort` is under `catch_unwind`; the model file is read with a 2 GiB cap; inputs
@@ -68,6 +77,17 @@ Windows) the system's loader by bare name, so a distribution's own `libonnxrunti
 Runtime 1.24 or newer. The WebGPU plug-in is looked for beside the library, or named by `CHROMAFORGE_ONNXRUNTIME_WEBGPU`;
 on Linux it needs the Vulkan loader (`libvulkan.so.1`).
 
+To use TensorRT without increasing the app package size, install a compatible TensorRT-enabled ONNX Runtime library and
+its NVIDIA CUDA/TensorRT dependencies separately. In Settings ▸ Performance, choose the shared library or its containing
+bundle folder under **External ONNX Runtime library or bundle folder**, then use **Check Runtime & NVIDIA**. The check
+reports whether ONNX Runtime exposes the TensorRT/CUDA providers and whether an NVIDIA adapter is detected. It does not
+guarantee the driver, CUDA, cuDNN, TensorRT and provider versions are mutually compatible until an actual model session
+is created. Folder discovery follows the OS dynamic-library rules (on Linux, a folder alone does not alter
+`LD_LIBRARY_PATH`). This selection is saved in app settings and takes effect before first use. An explicit
+`CHROMAFORGE_ONNXRUNTIME` environment variable takes precedence. The app does not download, build, bundle, or update
+ONNX Runtime/TensorRT; selecting a library after ONNX Runtime has already initialized requires an app restart. The
+packaged Microsoft runtime does not include the TensorRT provider.
+
 ## Licences
 
 ONNX Runtime and the WebGPU plug-in: MIT. Dawn (inside the plug-in): BSD 3-Clause. DirectX Shader Compiler (Windows
@@ -85,8 +105,10 @@ and our CPU runner agree on a synthetic U-Net.
 
 ## What's next
 
-- Face detection and recognition (`lcc-faces`), CLIP's text tower, SAM and the MediaPipe models onto `lcc-onnxrt`,
-  each checked against its pure-Rust runner.
+- Face detection and FaceMesh: their current models are TFLite, so TensorRT needs compatible ONNX equivalents and
+  output checks before it can replace those paths. Face recognition ONNX models already have an opt-in TensorRT path
+  checked against the Rust runner.
+- CLIP's text tower, SAM and remaining MediaPipe models onto `lcc-onnxrt`, each checked against its pure-Rust runner.
 - ONNX Runtime's CPU provider as the CPU runner where it is faster than ours.
 - Aesthetic scores (#488) on top, with a commercially licensable model. Orientation (#490) runs on the CLIP vision
   tower above.

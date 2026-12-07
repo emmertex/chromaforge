@@ -93,8 +93,12 @@ choose the hardware device (Automatic, specific detected GPU, or CPU), view acti
 and toggle background indexing.
 
 **ONNX Runtime** (`crates/onnxrt`, [`docs/onnxruntime.md`](onnxruntime.md)): desktop builds can run `.onnx` models
-through ONNX Runtime on the graphics card (its WebGPU plug-in, Core ML or CUDA), loaded at run time from beside the
-app. AI Denoise and AI Super Resolution use it first, checked against the CPU; `ml.status` reports it as
+through ONNX Runtime on the graphics card (its WebGPU plug-in, Core ML, CUDA or the optional TensorRT provider), loaded
+at run time from beside the app. Settings ▸ AI Models lets the user prefer TensorRT for NVIDIA inference; its FP16
+engines are cached by model/runtime/device/input shape, and a failed or unsupported TensorRT build falls through to the
+usual providers. An externally installed TensorRT-enabled ONNX Runtime can be selected and probed in Settings ▸
+Performance without bundling it. Face recognition can separately opt ONNX embedding models into TensorRT from Settings ▸
+Faces; Face detection/FaceMesh remain TFLite. AI Denoise and AI Super Resolution use it first, checked against the CPU; `ml.status` reports it as
 `onnxRuntime`. CLIP's vision tower does too (`crates/ml/src/onnx.rs`): it is written as an ONNX graph (opset 17)
 from the weights the CPU encoder loaded, so there is no second download, and tried before the wgpu kernels, checked
 against the CPU encoder the same way. The text tower stays on the wgpu kernels.

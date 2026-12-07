@@ -309,6 +309,44 @@ pub(crate) fn offer_gpu(
     }
 }
 
+/// Prepare a TensorRT session for an ONNX face recognizer on a worker; the model's checked Rust/wgpu path remains
+/// available throughout and is used automatically if TensorRT cannot load, fails its equivalence check, or later errors.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn offer_tensorrt(s: &Session, embedder: Arc<lcc_faces::runtime::Embedder>) {
+    if cpu_only(s) {
+        return;
+    }
+    let task = s.activity.start(
+        "facesGpu",
+        "Preparing TensorRT for face recognition",
+        crate::activity::Cancel::Drop("a TensorRT session check whose result needs no saving"),
+    );
+    task.detail("TensorRT recognition");
+    set_gpu_state("recognition", GpuState { checking: true, ..GpuState::default() });
+    let spawned = std::thread::Builder::new().name("faces-tensorrt-setup".into()).spawn(move || {
+        let _task = task;
+        match embedder.enable_tensorrt() {
+            Ok(provider) => {
+                log::info!("faces: recognition uses {provider}");
+                set_gpu_state("recognition", GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() });
+            }
+            Err(why) => {
+                log::warn!("faces: TensorRT recognition setup failed; the verified Rust/wgpu fallback stays active: {why}");
+                let fallback = if let Some(accelerator) = embedder.net().accelerator() {
+                    GpuState { device: Some(accelerator.device()), precision: Some(accelerator.precision()), ..GpuState::default() }
+                } else {
+                    GpuState { why: Some(why.to_string()), ..GpuState::default() }
+                };
+                set_gpu_state("recognition", fallback);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("faces: could not start TensorRT setup: {e}");
+        set_gpu_state("recognition", GpuState { why: Some(format!("could not start TensorRT setup: {e}")), ..GpuState::default() });
+    }
+}
+
 /// The card a model that was on the GPU (`st`) has to leave: its net dropped the accelerator (`attached` false) because
 /// that card stopped working. A model the GPU merely failed once (out of memory, a wrong answer) stays on the CPU, as
 /// before there were two cards.
@@ -374,6 +412,19 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     };
+    let backend_param = match p.get("onnxBackend") {
+        None => None,
+        Some(v) => {
+            let raw = v.as_str().ok_or_else(|| bad(C, "`onnxBackend` must be a string"))?.trim();
+            if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+                Some("auto".to_string())
+            } else if raw.eq_ignore_ascii_case("tensorrt") {
+                Some("tensorrt".to_string())
+            } else {
+                return Err(bad(C, "`onnxBackend` is `auto` or `tensorrt`"));
+            }
+        }
+    };
     let prec_param = match p.get("precision") {
         None => None,
         Some(v) => {
@@ -400,11 +451,11 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let resolved_device = dev_param.or_else(|| cpu_param.map(|cpu| if cpu { "cpu".to_string() } else { "auto".to_string() }));
-    if resolved_device.is_some() || prec_param.is_some() {
+    if resolved_device.is_some() || prec_param.is_some() || backend_param.is_some() {
         let dir = s.face_models_dir.clone().ok_or_else(|| bad(C, "this build has nowhere to keep face models (the desktop app does)"))?;
         #[cfg(not(target_arch = "wasm32"))]
         lcc_gpu::faces::set_cache_dir(Some(dir.join(".gpu-cache")));
-        let saved = super::face_models::set_gpu_settings(&dir, resolved_device.as_deref(), prec_param.as_deref())?;
+        let saved = super::face_models::set_gpu_settings(&dir, resolved_device.as_deref(), prec_param.as_deref(), backend_param.as_deref())?;
         let cpu = saved.is_cpu_only();
         #[cfg(not(target_arch = "wasm32"))]
         let embedder = s.faces.embedder.as_ref().map(|(_, e)| e.clone());
@@ -413,6 +464,7 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
         set_detection_cpu_only(s, cpu);
         if cpu {
             if let Some(e) = &embedder {
+                e.disable_tensorrt();
                 e.net().detach();
             }
             set_gpu_state("recognition", GpuState { why: Some("the CPU is chosen in Settings".into()), ..GpuState::default() });
@@ -421,8 +473,13 @@ fn gpu(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 lcc_gpu::faces::reset();
                 if let Some(e) = embedder {
+                    e.disable_tensorrt();
                     e.net().detach();
-                    offer_gpu(s, "recognition", move |gpu| e.accelerate(gpu, true).map_err(|e| e.to_string()));
+                    let for_gpu = e.clone();
+                    offer_gpu(s, "recognition", move |gpu| for_gpu.accelerate(gpu, true).map_err(|e| e.to_string()));
+                    if saved.effective_onnx_backend() == "tensorrt" {
+                        offer_tensorrt(s, e);
+                    }
                 } else {
                     set_gpu_state("recognition", GpuState::default());
                 }
@@ -512,6 +569,14 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
     let cpu_only = st.is_cpu_only();
     let device_choice = st.effective_device();
     let precision_choice = st.effective_precision();
+    let onnx_backend_choice = st.effective_onnx_backend();
+    let mut recognition = recognition_gpu_state(s);
+    let tensorrt_active = s.faces.embedder.as_ref().is_some_and(|(_, embedder)| embedder.tensorrt_active());
+    if tensorrt_active {
+        recognition = GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() };
+    } else if recognition.device.as_deref() == Some("TensorRT (ONNX Runtime)") {
+        recognition = GpuState::default();
+    }
     #[cfg(not(target_arch = "wasm32"))]
     let gpu_devices: Vec<Value> = {
         let cards = lcc_gpu::faces::available_devices();
@@ -556,9 +621,10 @@ pub(crate) fn gpu_json(s: &Session) -> Value {
         "cpuOnly": cpu_only,
         "deviceChoice": device_choice,
         "precisionChoice": precision_choice,
+        "onnxBackendChoice": onnx_backend_choice,
         "availableDevices": available_devices,
         "detection": detection_gpu_state(s),
-        "recognition": recognition_gpu_state(s),
+        "recognition": recognition,
     })
 }
 
@@ -826,7 +892,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Face Models on the GPU",
             [],
             None,
-            "{cpuOnly?: bool, device?: string, precision?: auto | fp16 | fp32} → {cpuOnly, deviceChoice, precisionChoice, availableDevices, detection, recognition}: where the face models run, each as {checking, device, precision, why}. The GPU is used only after a background check shows it gives the CPU's results faster; `device` picks `auto` (prefers dedicated NVIDIA GPUs), `cpu`, or an adapter key; `precision` picks `auto` (FP16 when supported & accurate, else FP32), `fp16`, or `fp32`; `cpuOnly: true` keeps every face model on the CPU",
+            "{cpuOnly?: bool, device?: string, precision?: auto | fp16 | fp32, onnxBackend?: auto | tensorrt} → {cpuOnly, deviceChoice, precisionChoice, onnxBackendChoice, availableDevices, detection, recognition}: where the face models run, each as {checking, device, precision, why}. The GPU is used only after a background check shows it gives the CPU's results faster; `device` picks `auto` (prefers dedicated NVIDIA GPUs), `cpu`, or an adapter key; `precision` picks `auto` (FP16 when supported & accurate, else FP32), `fp16`, or `fp32`; `onnxBackend: tensorrt` uses TensorRT for ONNX face-recognition models only (Face detection and FaceMesh remain TFLite); `cpuOnly: true` keeps every face model on the CPU",
             always,
             gpu
         ),

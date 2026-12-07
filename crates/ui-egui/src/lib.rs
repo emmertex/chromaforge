@@ -1281,6 +1281,8 @@ pub struct LccApp {
     /// The graphics cards (for editing, second) last handed to the renderer.
     gpu_cards_applied: Option<(String, String)>,
     ml_device_applied: Option<String>,
+    ml_onnx_backend_applied: Option<String>,
+    onnx_runtime_library_applied: Option<String>,
     /// Say once, when the GPU device has been tried, that no graphics processor was found
     /// ([`panels::notices::gpu_notice`]). The desktop app sets it; headless sessions and tests don't.
     pub gpu_notice: bool,
@@ -1620,6 +1622,8 @@ impl LccApp {
             gpu_warm_up_pending: false,
             gpu_cards_applied: None,
             ml_device_applied: None,
+            ml_onnx_backend_applied: None,
+            onnx_runtime_library_applied: None,
             gpu_notice: false,
             font_problems: None,
             startup_update_check: false,
@@ -1797,7 +1801,7 @@ impl LccApp {
         }
         if let Ok(v) = &r
             && id == "ml.status"
-            && (params.get("device").is_some() || params.get("preference").is_some())
+            && (params.get("device").is_some() || params.get("preference").is_some() || params.get("onnxBackend").is_some())
             && let Some(dev_choice) = v.get("deviceChoice").and_then(Value::as_str)
         {
             let choice = if dev_choice.eq_ignore_ascii_case("auto") { "" } else { dev_choice.trim() };
@@ -1805,6 +1809,15 @@ impl LccApp {
                 self.ui.settings.ml_device = choice.to_string();
             }
             self.ml_device_applied = Some(choice.to_string());
+        }
+        if let Ok(v) = &r
+            && id == "ml.status"
+            && params.get("onnxBackend").is_some()
+            && let Some(backend) = v.get("onnxBackendPreference").and_then(Value::as_str)
+        {
+            let backend = if backend == "tensorrt" { "tensorrt" } else { "auto" };
+            self.ui.settings.ml_onnx_backend = backend.to_string();
+            self.ml_onnx_backend_applied = Some(backend.to_string());
         }
         if r.is_ok() && matches!(id, "crop.aspect" | "crop.rotateAspect") {
             self.ui.crop_default_aspect = if id == "crop.aspect" && params.get("aspect").and_then(Value::as_str) == Some("original") {
@@ -3020,6 +3033,13 @@ impl LccApp {
             }
             self.gpu_cards_applied = Some(cards);
         }
+        let runtime_library = self.ui.settings.onnx_runtime_library.clone();
+        if self.onnx_runtime_library_applied.as_ref() != Some(&runtime_library) {
+            if let Err(e) = self.session.execute("ml.onnxRuntime.configure", &serde_json::json!({"path": runtime_library})) {
+                log::warn!("Could not configure the selected ONNX Runtime library: {e}");
+            }
+            self.onnx_runtime_library_applied = Some(runtime_library);
+        }
         let ml_device = self.ui.settings.ml_device.clone();
         if self.ml_device_applied.is_none() && ml_device.is_empty() {
             if let Ok(st) = self.session.execute("ml.status", &serde_json::json!({})) {
@@ -3047,6 +3067,18 @@ impl LccApp {
                 .is_ok()
         {
             self.ml_device_applied = Some(ml_device);
+        }
+        let backend = if cfg!(any(target_os = "windows", target_os = "linux"))
+            && self.ui.settings.ml_onnx_backend.eq_ignore_ascii_case("tensorrt")
+        {
+            "tensorrt"
+        } else {
+            "auto"
+        };
+        if self.ml_onnx_backend_applied.as_deref() != Some(backend)
+            && self.session.execute("ml.status", &serde_json::json!({"onnxBackend": backend})).is_ok()
+        {
+            self.ml_onnx_backend_applied = Some(backend.to_string());
         }
         if self.gpu_applied != Some(self.ui.settings.gpu) {
             self.gpu_applied = Some(self.ui.settings.gpu);
