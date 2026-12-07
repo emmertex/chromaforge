@@ -746,6 +746,7 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
     let sensor = [raw.width, raw.height];
     let mut fixes: Vec<Fix> = strict.iter().map(Fix::from).collect();
     let mut from_map = 0;
+    let mut grow_truncated = false;
     if let Some(b) = &body {
         if !found.overflow {
             let _ = crate::sensor_maps::record_pixels(b, &make, &model, sensor, &shot_of(raw), &found.defects);
@@ -755,14 +756,21 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
         fixes.extend(known.iter().copied());
         // a known pixel's cluster mates (they fail the single-photo checks one by one)
         if !known.is_empty() {
-            fixes.extend(lcc_raw::defects::grow(raw, &known));
+            let grown = lcc_raw::defects::grow(raw, &known);
+            grow_truncated = grown.truncated;
+            fixes.extend(grown.fixes);
         }
     }
     fixes.sort_by_key(|f| (f.y, f.x, f.s));
     fixes.dedup();
     let n = correct(raw, &fixes);
     if lcc_pipeline::profiling() {
-        eprintln!("[profile] pixels: {} found, {from_map} from the map, {n} corrected in {:.1} ms", strict.len(), t0.elapsed().as_secs_f64() * 1e3);
+        let cut = if grow_truncated { " (cluster growth cut short)" } else { "" };
+        eprintln!(
+            "[profile] pixels: {} found, {from_map} from the map, {n} corrected in {:.1} ms{cut}",
+            strict.len(),
+            t0.elapsed().as_secs_f64() * 1e3
+        );
     }
     lcc_pipeline::PixelRepair { on: true, from_map: from_map as u32, found: strict.len() as u32, ..base }
 }

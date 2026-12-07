@@ -1,7 +1,7 @@
 use super::*;
 use crate::{BlackLevel, ColorData, Metadata, OpcodeLists, Orientation, RawFormat};
 
-const BLACK: f32 = 512.0;
+pub(crate) const BLACK: f32 = 512.0;
 const WHITE: f32 = 16383.0;
 
 /// Deterministic, roughly normal noise (sum of 4 uniforms).
@@ -18,7 +18,7 @@ impl Noise {
 }
 
 /// A `w × h` mosaic of `scene` (linear RGB, 0..1) through `cfa`, with noise `sigma` (normalised).
-fn mosaic(w: usize, h: usize, cfa: Option<Cfa>, cpp: usize, sigma: f32, scene: impl Fn(f32, f32) -> [f32; 3]) -> RawImage {
+pub(crate) fn mosaic(w: usize, h: usize, cfa: Option<Cfa>, cpp: usize, sigma: f32, scene: impl Fn(f32, f32) -> [f32; 3]) -> RawImage {
     let mut n = Noise(7);
     let range = WHITE - BLACK;
     let mut data = Vec::with_capacity(w * h * cpp);
@@ -71,7 +71,7 @@ fn get(raw: &RawImage, x: usize, y: usize, s: usize) -> f32 {
 }
 
 /// A smooth sky-like gradient.
-fn sky(x: f32, y: f32) -> [f32; 3] {
+pub(crate) fn sky(x: f32, y: f32) -> [f32; 3] {
     let t = y / 200.0;
     [0.10 + 0.05 * t, 0.18 + 0.06 * t + 0.0002 * x, 0.30 + 0.04 * t]
 }
@@ -274,7 +274,8 @@ fn linear_and_monochrome_data_work_too() {
     let fixes: Vec<Fix> = d.defects.iter().map(Fix::from).collect();
     assert_eq!(correct(&mut lin, &fixes), 1);
     assert!(get(&lin, 20, 20, 2) < 0.4);
-    // a white dot in all three channels of one pixel is not a stuck channel… but it is a hot pixel
+    // a white dot in all three channels of one pixel is neither a stuck channel nor a hot sample: each channel's neighbours
+    // include the same pixel's other (lit) channels, so it reads as light and is left alone
     let mut lin = mosaic(80, 60, None, 3, 0.003, sky);
     for s in 0..3 {
         set(&mut lin, 30, 30, s, 0.9);
@@ -302,9 +303,11 @@ fn hostile_inputs_never_panic() {
     assert_eq!(correct(&mut r, &[Fix { x: 20, y: 20, s: 0 }]), 0);
     let mut r = mosaic(40, 40, None, 1, 0.0, sky);
     r.data = RawData::F32(vec![f32::NAN; 1600]);
-    let _ = detect(&r, &Thresholds::LEARN);
-    let _ = correct(&mut r, &[Fix { x: 20, y: 20, s: 0 }]);
-    let _ = sample_fingerprint(&r);
+    // (non-finite samples read as 0: a field of nothing has no defect, and a fix in it is rewritten with a finite value)
+    assert!(detect(&r, &Thresholds::LEARN).defects.is_empty());
+    assert_eq!(correct(&mut r, &[Fix { x: 20, y: 20, s: 0 }]), 1);
+    assert!(r.data.get(20 * 40 + 20).is_finite());
+    assert_eq!(sample_fingerprint(&r), sample_fingerprint(&r.clone()));
 }
 
 /// A candidate right inside the margin of an active area that touches the frame's edge: the checks around it read
@@ -325,17 +328,23 @@ fn candidates_at_the_edge_of_the_frame_never_panic() {
             }
             let found = detect(&raw, &Thresholds::LEARN);
             let _ = detect(&raw, &Thresholds::CORRECT);
-            let _ = refine(&raw, &found, &Thresholds::CORRECT);
+            // (whatever the guards decide about a candidate at the margin, refine only narrows the found list)
+            assert!(refine(&raw, &found, &Thresholds::CORRECT).len() <= found.defects.len());
             let seeds: Vec<Fix> = corners.iter().map(|&(x, y)| Fix { x: x as u32, y: y as u32, s: 0 }).collect();
             let _ = grow(&raw, &seeds);
+            // the seeds sit exactly on the margin (the innermost positions the correction reaches) and are all
+            // rewritten; the three positions outside it are not
             let edge = [Fix { x: 0, y: 0, s: 0 }, Fix { x: u32::MAX, y: u32::MAX, s: 0 }, Fix { x: w as u32, y: 0, s: 0 }];
-            let _ = correct(&mut raw, &[seeds.as_slice(), &edge].concat());
+            assert_eq!(correct(&mut raw, &[seeds.as_slice(), &edge].concat()), seeds.len(), "inset {inset}");
+            for &(x, y) in &corners {
+                assert!(get(&raw, x, y, 0) < 0.6, "({x}, {y}) inset {inset}: {}", get(&raw, x, y, 0));
+            }
         }
     }
     // the smallest area the checks take: one pixel past twice the margin each way
     let mut raw = mosaic(2 * MARGIN + 2, 2 * MARGIN + 2, Cfa::bayer("RGGB"), 1, 0.0, sky);
     set(&mut raw, MARGIN, MARGIN, 0, 1.0);
-    let _ = detect(&raw, &Thresholds::LEARN);
+    assert!(detect(&raw, &Thresholds::LEARN).defects.len() <= 1);
 }
 
 #[test]
@@ -368,7 +377,7 @@ fn clusters_grow_from_a_known_pixel() {
     let d = detect(&raw, &Thresholds::CORRECT);
     assert!(d.defects.is_empty(), "a cluster is not a single-photo defect: {d:?}");
     let seed = [Fix { x: 40, y: 30, s: 0 }];
-    let more = grow(&raw, &seed);
+    let more = grow(&raw, &seed).fixes;
     assert_eq!(more.len(), 2, "{more:?}");
     let all: Vec<Fix> = seed.iter().copied().chain(more).collect();
     correct(&mut raw, &all);
@@ -376,7 +385,7 @@ fn clusters_grow_from_a_known_pixel() {
         assert!(get(&raw, x, y, 0) < 0.4, "({x}, {y}) {}", get(&raw, x, y, 0));
     }
     // around a seed with nothing wrong next to it, nothing grows
-    assert!(grow(&mosaic(100, 80, Cfa::bayer("RGGB"), 1, 0.003, sky), &seed).is_empty());
+    assert!(grow(&mosaic(100, 80, Cfa::bayer("RGGB"), 1, 0.003, sky), &seed).fixes.is_empty());
 }
 
 /// The per-sample loop `detect` used for every layout before its fast loop: the oracle for it.
@@ -387,6 +396,7 @@ fn detect_plain(raw: &RawImage, t: &Thresholds) -> Detection {
     let (y0, y1) = (a.y + MARGIN, a.y + a.height - MARGIN);
     let (x0, x1) = (a.x + MARGIN, a.x + a.width - MARGIN);
     let black = raw.black.mean();
+    let slack = black_slack(&raw.black, a);
     let floor_raw: Vec<f32> = view.scale.iter().map(|s| t.floor / s).collect();
     let mut found: Vec<Defect> = Vec::new();
     let mut buf = Vec::with_capacity(8);
@@ -396,18 +406,39 @@ fn detect_plain(raw: &RawImage, t: &Thresholds) -> Detection {
             for s in 0..view.cpp {
                 let v = view.raw_at(x, y, s);
                 let (mut mx, mut mn) = (f32::MIN, f32::MAX);
-                for &(dx, dy) in near.iter().take(4) {
+                for &(dx, dy) in near.iter().take(MIN_NEIGHBOURS) {
                     let Some((nx, ny)) = view.step(x, y, dx, dy) else { continue };
                     let n = view.raw_at(nx, ny, s);
                     mx = mx.max(n);
                     mn = mn.min(n);
                 }
                 let fr = floor_raw.get(s).copied().unwrap_or(0.0);
-                let bright = v > mx + fr;
-                let dark = v - black < 0.5 * (mn - black) && mn - black > 0.0;
-                if (bright || dark)
+                if quick_test(v, mx, mn, fr, black, &slack)
                     && let Some(d) = view.judge(x, y, s, t, &noise, &mut buf)
                 {
+                    found.push(d);
+                }
+            }
+        }
+    }
+    if found.len() > t.max {
+        return Detection { defects: Vec::new(), noise, overflow: true };
+    }
+    Detection { defects: found, noise, overflow: false }
+}
+
+/// Every sample of the inner area judged, with no quick test and no pre-filter: what `detect` is allowed to find. The oracle
+/// for the claim that the stored-count tests of the fast and plain loops drop nothing `judge` takes.
+fn detect_exhaustive(raw: &RawImage, t: &Thresholds) -> Detection {
+    let Some(view) = View::new(raw) else { return Detection::default() };
+    let noise = view.noise();
+    let inner = view.inner_area();
+    let mut found: Vec<Defect> = Vec::new();
+    let mut buf = Vec::with_capacity(8);
+    for y in inner.y..inner.y + inner.height {
+        for x in inner.x..inner.x + inner.width {
+            for s in 0..view.cpp {
+                if let Some(d) = view.judge(x, y, s, t, &noise, &mut buf) {
                     found.push(d);
                 }
             }
@@ -503,8 +534,10 @@ fn the_fast_detect_loop_matches_the_per_sample_loop() {
 
 #[test]
 fn detect_on_other_layouts_still_matches_the_per_sample_loop() {
-    // float data and three samples a photosite take the general loop; with a CFA and u16 data but a window of the mosaic
-    // too narrow for the fast loop's phases, too
+    // float data and three samples a photosite take the general loop. A 9-wide Bayer mosaic still takes the fast loop (every
+    // phase has a start inside the 3-wide window and the row reads stay in the buffer), so it checks the fast loop on a
+    // minimal window; a 10-wide X-Trans mosaic leaves some phases with no photosite in the 4-wide window, which the loop
+    // hands to the general closure (an empty range: the `_` arm).
     let mut f32_raw = mosaic(70, 60, Cfa::bayer("RGGB"), 1, 0.004, sky);
     f32_raw.data = match &f32_raw.data {
         RawData::U16(d) => RawData::F32(d.iter().map(|&v| f32::from(v)).collect()),
@@ -515,7 +548,9 @@ fn detect_on_other_layouts_still_matches_the_per_sample_loop() {
     sprinkle(&mut rgb, 5);
     let mut narrow = mosaic(9, 60, Cfa::bayer("RGGB"), 1, 0.004, sky);
     sprinkle(&mut narrow, 9);
-    for (name, raw) in [("f32", &f32_raw), ("three samples", &rgb), ("narrow", &narrow)] {
+    let mut narrow_xtrans = mosaic(10, 60, Some(Cfa::xtrans()), 1, 0.004, sky);
+    sprinkle(&mut narrow_xtrans, 11);
+    for (name, raw) in [("f32", &f32_raw), ("three samples", &rgb), ("narrow", &narrow), ("narrow X-Trans", &narrow_xtrans)] {
         for t in [&Thresholds::LEARN, &Thresholds::CORRECT] {
             assert_eq!(detect(raw, t), detect_plain(raw, t), "{name}");
         }
@@ -544,6 +579,8 @@ fn the_fast_detect_loop_matches_when_the_black_level_varies_with_position() {
         for t in [&Thresholds::LEARN, &Thresholds::CORRECT] {
             let want = detect_plain(&raw, t);
             assert_eq!(detect(&raw, t), want, "round {round}");
+            // (and no test narrows what `judge` takes: every sample judged, no quick test, no pre-filter)
+            assert_eq!(want, detect_exhaustive(&raw, t), "round {round}: the quick test dropped a defect judge takes");
             compared += want.defects.len();
         }
     }
@@ -591,7 +628,7 @@ fn spread_slack_keeps_a_defect_whose_brightest_neighbour_is_on_a_higher_black() 
     assert_eq!(detect(&raw, &t), want);
 }
 
-/// F01: BlackLevel::at adds 0 past the end of delta_h / delta_v, but black_spread only looks at the stored entries.
+/// F01: BlackLevel::at adds 0 past the end of delta_h / delta_v, but the black slack only looks at the stored entries.
 #[test]
 fn a_black_delta_shorter_than_the_image_is_not_a_slack_of_zero() {
     let (x, y) = (40usize, 30usize);
@@ -733,11 +770,11 @@ fn odd_black_and_white_levels_do_not_make_the_prefilter_drop_defects() {
     }
 }
 
-/// F01/T07: `black_spread` over exactly the entries `BlackLevel::at` can read for an area, a missing one counting as 0.
+/// F01/T07: the black slack's spread over exactly the entries `BlackLevel::at` can read for an area, a missing one counting as 0.
 #[test]
-fn black_spread_covers_what_the_black_level_can_read_in_the_area() {
+fn black_slack_spread_covers_what_the_black_level_can_read_in_the_area() {
     let area = Rect::new(0, 0, 10, 8);
-    let spread = |b: &BlackLevel| black_spread(b, area);
+    let spread = |b: &BlackLevel| black_slack(b, area).spread;
     let with = |values: Vec<f32>, dh: Vec<f32>, dv: Vec<f32>| BlackLevel { repeat_rows: 2, repeat_cols: 2, values, delta_h: dh, delta_v: dv };
     // nothing varies
     assert_eq!(spread(&BlackLevel::uniform(BLACK)), 0.0);
@@ -767,4 +804,782 @@ fn black_spread_covers_what_the_black_level_can_read_in_the_area() {
     }
     // finite entries whose spread overflows
     assert_eq!(spread(&with(vec![f32::MAX, -f32::MAX], vec![], vec![])), f32::INFINITY);
+}
+
+// ---- F07 / F27: the boundaries of the custom logic, one by one -------------------------------------------------------------
+
+/// `white − black` of the exact-arithmetic scenes below: a power of two, so `scale = 2⁻¹⁴` and a count converts to a
+/// normalised value without rounding, and a threshold such as `ratio × median` is hit exactly (one count either side).
+pub(crate) const RANGE: f32 = 16384.0;
+
+/// A noiseless `w × h` field `level` counts above black, white at `BLACK + RANGE`.
+pub(crate) fn flat(w: usize, h: usize, cfa: Option<Cfa>, level: u16) -> RawImage {
+    let mut raw = mosaic(w, h, cfa, 1, 0.0, |_, _| [0.0; 3]);
+    raw.white = vec![BLACK + RANGE];
+    if let RawData::U16(d) = &mut raw.data {
+        d.fill(BLACK as u16 + level);
+    }
+    raw
+}
+
+/// Sets sample `(x, y)` to `counts` above black.
+pub(crate) fn put(raw: &mut RawImage, x: usize, y: usize, counts: u16) {
+    let i = y * raw.width + x;
+    if let RawData::U16(d) = &mut raw.data {
+        d[i] = BLACK as u16 + counts;
+    }
+}
+
+fn counts_at(raw: &RawImage, x: usize, y: usize) -> f32 {
+    raw.data.get(y * raw.width + x) - BLACK
+}
+
+/// What `detect` says about `(24, 20)` of a flat field with that sample set to `counts`, and that the plain loop and the
+/// every-sample oracle say the same.
+#[track_caller]
+fn kind_of_candidate(level: u16, counts: u16, t: &Thresholds) -> Option<DefectKind> {
+    let mut raw = flat(48, 40, Cfa::bayer("RGGB"), level);
+    put(&mut raw, 24, 20, counts);
+    let d = detect(&raw, t);
+    assert_eq!(d, detect_plain(&raw, t));
+    assert_eq!(d, detect_exhaustive(&raw, t));
+    assert!(d.defects.len() <= 1, "{d:?}");
+    has(&d, 24, 20)
+}
+
+/// Mutant 6 (View::new `<=` → `<`): the smallest area is 8 × 8, in the frame or as an area inside a larger one.
+#[test]
+fn the_smallest_area_the_checks_take_is_eight_by_eight() {
+    let bayer = || Cfa::bayer("RGGB");
+    let size = |w: usize, h: usize| flat(w, h, bayer(), 100);
+    assert!(View::new(&size(7, 7)).is_none(), "7 x 7 has no inner pixel");
+    assert!(View::new(&size(8, 8)).is_some());
+    assert!(View::new(&size(7, 40)).is_none());
+    assert!(View::new(&size(40, 7)).is_none());
+    assert!(View::new(&size(8, 40)).is_some());
+    assert!(View::new(&size(40, 8)).is_some());
+    let mut inside = size(30, 30);
+    inside.active_area = Rect::new(5, 6, 7, 7);
+    assert!(View::new(&inside).is_none());
+    inside.active_area = Rect::new(5, 6, 8, 8);
+    assert!(View::new(&inside).is_some());
+    // the same for what is built on it: a 7 x 7 mosaic yields the empty detection, an 8 x 8 one reports its noise (floor)
+    let mut small = size(7, 7);
+    put(&mut small, 3, 3, 12000);
+    assert_eq!(detect(&small, &Thresholds::LEARN), Detection::default());
+    assert!(grow(&small, &[Fix { x: 3, y: 3, s: 0 }]).fixes.is_empty());
+    assert_eq!(correct(&mut small, &[Fix { x: 3, y: 3, s: 0 }]), 0);
+    assert_eq!(counts_at(&small, 3, 3), 12000.0, "a mosaic too small to judge is left alone");
+    // 8 x 8: the inner area is 2 x 2, and a hot sample in it is found
+    let mut eight = size(8, 8);
+    put(&mut eight, 3, 3, 12000);
+    let d = detect(&eight, &Thresholds::LEARN);
+    assert!(d.noise.iter().all(|n| *n > 0.0));
+    assert_eq!(has(&d, 3, 3), Some(DefectKind::Hot), "{d:?}");
+    assert_eq!(correct(&mut eight, &[Fix { x: 3, y: 3, s: 0 }]), 1);
+    assert_eq!(counts_at(&eight, 3, 3), 100.0);
+}
+
+/// Mutant 7 (View::inner `>= MARGIN` → `>`), and the upper edge: `inner` is exactly the area inset by MARGIN on every side,
+/// whatever the area's origin, and `inner_area` says the same.
+#[test]
+fn inner_is_the_area_inset_by_the_margin_on_every_side() {
+    let mut raw = flat(40, 36, Cfa::bayer("RGGB"), 100);
+    raw.active_area = Rect::new(5, 4, 30, 26);
+    let view = View::new(&raw).expect("view");
+    let inner = view.inner_area();
+    assert_eq!(inner, Rect::new(5 + MARGIN, 4 + MARGIN, 30 - 2 * MARGIN, 26 - 2 * MARGIN));
+    for y in 0..40 {
+        for x in 0..44 {
+            let within = x >= inner.x && x < inner.x + inner.width && y >= inner.y && y < inner.y + inner.height;
+            assert_eq!(view.inner(x, y), within, "({x}, {y})");
+        }
+    }
+    let mid = 4 + 13;
+    assert!(!view.inner(5 + MARGIN - 1, mid) && view.inner(5 + MARGIN, mid));
+    assert!(view.inner(5 + 30 - MARGIN - 1, mid) && !view.inner(5 + 30 - MARGIN, mid));
+    let col = 5 + 15;
+    assert!(!view.inner(col, 4 + MARGIN - 1) && view.inner(col, 4 + MARGIN));
+    assert!(view.inner(col, 4 + 26 - MARGIN - 1) && !view.inner(col, 4 + 26 - MARGIN));
+    assert!(!view.inner(0, 0) && !view.inner(usize::MAX, usize::MAX));
+}
+
+/// The correction reaches exactly the inner area: a fix on its first and last row and column is rewritten, the position
+/// one pixel outside is not (an area with an origin, so a wrong anchor shows).
+#[test]
+fn correct_rewrites_the_innermost_positions_and_leaves_the_margin() {
+    let (ax, ay, aw, ah) = (7usize, 5usize, 44usize, 38usize);
+    let mut raw = flat(64, 52, Cfa::bayer("RGGB"), 1000);
+    raw.active_area = Rect::new(ax, ay, aw, ah);
+    let (x0, x1, y0, y1) = (ax + MARGIN, ax + aw - MARGIN - 1, ay + MARGIN, ay + ah - MARGIN - 1);
+    // (a position on each edge of the inner area, and the sample one pixel out of it: left, right, up, down)
+    let inside = [(x0, 20), (x1, 20), (24, y0), (24, y1)];
+    let outside = [(x0 - 1, 20), (x1 + 1, 20), (24, y0 - 1), (24, y1 + 1)];
+    for &(x, y) in inside.iter().chain(&outside) {
+        put(&mut raw, x, y, 9000);
+    }
+    let fixes: Vec<Fix> = inside.iter().chain(&outside).map(|&(x, y)| Fix { x: x as u32, y: y as u32, s: 0 }).collect();
+    assert_eq!(correct(&mut raw, &fixes), inside.len());
+    for &(x, y) in &inside {
+        assert_eq!(counts_at(&raw, x, y), 1000.0, "({x}, {y}) is reached");
+    }
+    for &(x, y) in &outside {
+        assert_eq!(counts_at(&raw, x, y), 9000.0, "({x}, {y}) is in the margin");
+    }
+}
+
+/// Mutant 8 (the `ratio × median` term dropped from `need`): a hot sample whose excess is above the floor and the noise but
+/// not above `ratio` of its neighbours' median is not a defect. `ratio = 0.25`, median 0.5, so the line is exactly 2048
+/// counts, and the comparison is strict.
+#[test]
+fn the_ratio_of_the_median_is_the_binding_term_on_a_bright_field() {
+    let t = Thresholds::LEARN;
+    assert_eq!(t.ratio, 0.25, "the counts below assume it");
+    let level = 8192;
+    for e in [100u16, 1200, 2000, 2047, 2048] {
+        assert_eq!(kind_of_candidate(level, level + e, &t), None, "{e} counts over the median: not above ratio × median");
+    }
+    for e in [2049u16, 2100, 4000, 7000] {
+        assert_eq!(kind_of_candidate(level, level + e, &t), Some(DefectKind::Hot), "{e} counts over the median");
+    }
+    // the same excess on a dark field (median 0.0625: ratio × median = 256 counts, over the floor of 131 counts)
+    assert_eq!(kind_of_candidate(1024, 1024 + 400, &t), Some(DefectKind::Hot));
+    assert_eq!(kind_of_candidate(1024, 1024 + 200, &t), None);
+}
+
+/// Mutant 9 (CLIP 0.97 → 0.5, `hi < 0.6` → `hi < 0.95`): what makes a sample *stuck* rather than hot, at the clip level and
+/// at the neighbours' limit.
+#[test]
+fn stuck_is_a_clipped_sample_whose_neighbours_are_well_below() {
+    let t = Thresholds::LEARN;
+    // 0.97 × 16384 = 15892.48: 15892 is under the clip level, 15893 at it
+    assert_eq!(kind_of_candidate(1000, 15892, &t), Some(DefectKind::Hot));
+    assert_eq!(kind_of_candidate(1000, 15893, &t), Some(DefectKind::Stuck));
+    assert_eq!(kind_of_candidate(1000, 16384, &t), Some(DefectKind::Stuck));
+    // and a sample at 0.5 is hot even among very dark neighbours
+    assert_eq!(kind_of_candidate(100, 8192, &t), Some(DefectKind::Hot));
+    // 0.6 × 16384 = 9830.4: neighbours at 9830 leave a clipped sample stuck, at 9831 it is a hot one
+    assert_eq!(kind_of_candidate(9830, 16384, &t), Some(DefectKind::Stuck));
+    assert_eq!(kind_of_candidate(9831, 16384, &t), Some(DefectKind::Hot));
+}
+
+/// The dead test: `v < dead_ratio × median` and `lo − v > max(k σ, 0.5 × median)`, both strict, one then the other binding.
+#[test]
+fn a_dead_sample_needs_both_the_ratio_and_half_the_median() {
+    let level = 8192u16; // median 0.5
+    // dead_ratio 0.25: v < 0.125 = 2048 counts binds (lo − v > 0.25 holds for any v under 4096)
+    let strict_ratio = Thresholds { dead_ratio: 0.25, ..Thresholds::LEARN };
+    for (v, want) in [(0u16, true), (2000, true), (2047, true), (2048, false), (2049, false), (3000, false)] {
+        assert_eq!(kind_of_candidate(level, v, &strict_ratio) == Some(DefectKind::Dead), want, "dead_ratio 0.25: sample at {v} counts");
+    }
+    // dead_ratio 0.75 lets any v under 6144 pass it, so `lo − v > 0.5 × median` (v < 4096 counts) binds
+    let loose_ratio = Thresholds { dead_ratio: 0.75, ..Thresholds::LEARN };
+    for (v, want) in
+        [(0u16, true), (3000, true), (4000, true), (4095, true), (4096, false), (4097, false), (4500, false), (5000, false), (6000, false)]
+    {
+        assert_eq!(kind_of_candidate(level, v, &loose_ratio) == Some(DefectKind::Dead), want, "dead_ratio 0.75: sample at {v} counts");
+    }
+    // the median has to be lit: at 0.05 × 16384 = 819.2 counts and below no sample is dead
+    assert_eq!(kind_of_candidate(819, 0, &Thresholds::LEARN), None);
+    assert_eq!(kind_of_candidate(820, 0, &Thresholds::LEARN), Some(DefectKind::Dead));
+}
+
+/// A field with a planted noise sigma per colour, so the measurement of each colour can be told from a substitute.
+fn coloured_noise(w: usize, h: usize, cfa: &Cfa, sigmas: [f32; 3], level: f32) -> RawImage {
+    let mut raw = mosaic(w, h, Some(cfa.clone()), 1, 0.0, |_, _| [0.0; 3]);
+    let mut n = Noise(3);
+    if let RawData::U16(d) = &mut raw.data {
+        for y in 0..h {
+            for x in 0..w {
+                let c = cfa.color_at(x, y) as usize;
+                let v = (level + sigmas[c] * n.next()).clamp(0.0, 1.0);
+                d[y * w + x] = (BLACK + v * (WHITE - BLACK)).round() as u16;
+            }
+        }
+    }
+    raw
+}
+
+/// Mutant 10 (`/ SQRT_2` dropped from the sigma) and F13 (a row stride sharing a factor with the pattern leaves a colour
+/// unmeasured): the noise of each colour of a field with three different planted sigmas is found within 25 %, at heights
+/// whose row stride (`height / 120`) is even (2, 4, 30, 38, 50: the old code saw one row parity only) and odd.
+#[test]
+fn every_colour_is_measured_whatever_the_image_height() {
+    let planted = [0.004f32, 0.012, 0.03];
+    let mut checked = 0;
+    for name in ["RGGB", "BGGR", "GRBG", "GBRG"] {
+        let cfa = Cfa::bayer(name).expect("layout");
+        for h in [240usize, 359, 360, 480, 3712, 4608, 6000] {
+            let raw = coloured_noise(40, h, &cfa, planted, 0.3);
+            let noise = View::new(&raw).expect("view").noise();
+            for c in 0..3 {
+                let ratio = noise[c] / planted[c];
+                assert!(
+                    (0.8..1.25).contains(&ratio),
+                    "{name}, height {h} (row stride {}): colour {c} measured {} for a planted {}",
+                    h / 120,
+                    noise[c],
+                    planted[c]
+                );
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 28);
+}
+
+/// F13 on X-Trans (period 6): a row stride of 6 (height 720) visits one row phase only; the strides coprime to 6 see all.
+#[test]
+fn every_colour_of_an_xtrans_field_is_measured_whatever_the_image_height() {
+    let planted = [0.004f32, 0.012, 0.03];
+    let cfa = Cfa::xtrans();
+    for h in [360usize, 480, 720, 1440, 2160] {
+        let raw = coloured_noise(72, h, &cfa, planted, 0.3);
+        let noise = View::new(&raw).expect("view").noise();
+        for c in 0..3 {
+            let ratio = noise[c] / planted[c];
+            assert!((0.75..1.3).contains(&ratio), "X-Trans height {h}: colour {c} measured {} for a planted {}", noise[c], planted[c]);
+        }
+    }
+}
+
+/// A colour that is noisier alone (a red-only noise level) is found as such: the other two do not inherit it, and it does not
+/// inherit theirs.
+#[test]
+fn a_red_only_noise_level_is_found_in_red_only() {
+    let cfa = Cfa::bayer("RGGB").expect("RGGB");
+    for h in [240usize, 480, 3712] {
+        let raw = coloured_noise(40, h, &cfa, [0.03, 0.004, 0.004], 0.3);
+        let noise = View::new(&raw).expect("view").noise();
+        assert!(noise[0] > 0.02 && noise[0] < 0.04, "height {h}: red {}", noise[0]);
+        assert!(noise[1] < 0.006 && noise[2] < 0.006, "height {h}: {noise:?}");
+    }
+}
+
+/// The stride search: coprime to the period, never below the request, and the request itself for a period of 1.
+#[test]
+fn coprime_strides_share_no_factor_with_the_period() {
+    assert_eq!(coprime_stride(1, 1), 1);
+    assert_eq!(coprime_stride(0, 1), 1);
+    assert_eq!(coprime_stride(5, 1), 5);
+    assert_eq!(coprime_stride(2, 2), 3);
+    assert_eq!(coprime_stride(3, 2), 3);
+    assert_eq!(coprime_stride(4, 2), 5);
+    assert_eq!(coprime_stride(2, 6), 5);
+    assert_eq!(coprime_stride(3, 6), 5);
+    assert_eq!(coprime_stride(6, 6), 7);
+    assert_eq!(coprime_stride(30, 6), 31);
+    assert_eq!(coprime_stride(38, 2), 39);
+    assert_eq!(coprime_stride(7, 0), 7, "a degenerate period behaves as 1");
+}
+
+/// Detection.overflow and `max` at max − 1 / max / max + 1 (F27): exactly `max` defects are kept; one more empties the list.
+#[test]
+fn overflow_is_strictly_more_than_max() {
+    let mut raw = mosaic(200, 150, Cfa::bayer("RGGB"), 1, 0.002, sky);
+    let spots = [(30usize, 30usize), (80, 40), (130, 35), (40, 90), (100, 100), (150, 90), (60, 60), (170, 120)];
+    for &(x, y) in &spots {
+        let v = get(&raw, x, y, 0) + 0.3;
+        set(&mut raw, x, y, 0, v);
+    }
+    let base = detect(&raw, &Thresholds::CORRECT);
+    let n = base.defects.len();
+    assert_eq!(n, spots.len(), "{base:?}");
+    assert!(!base.overflow);
+    let with_max = |max: usize| Thresholds { max, ..Thresholds::CORRECT };
+    let at = detect(&raw, &with_max(n));
+    assert!(!at.overflow);
+    assert_eq!(at.defects, base.defects, "exactly max defects are kept");
+    assert!(!detect(&raw, &with_max(n + 1)).overflow);
+    let over = detect(&raw, &with_max(n - 1));
+    assert!(over.overflow, "one more than max");
+    assert!(over.defects.is_empty());
+    assert_eq!(over.noise, base.noise, "the noise is still reported");
+    assert!(detect(&raw, &with_max(0)).overflow);
+    // refine applies the same bound to what it keeps (an empty list, no flag)
+    let loose = detect(&raw, &Thresholds::LEARN);
+    assert!(loose.defects.len() >= n);
+    assert_eq!(refine(&raw, &loose, &with_max(n)), base.defects);
+    assert!(refine(&raw, &loose, &with_max(n - 1)).is_empty());
+    assert_eq!(refine(&raw, &loose, &with_max(n + 1)), base.defects);
+    // the named profiles keep their documented limits
+    assert_eq!((Thresholds::CORRECT.max, Thresholds::LEARN.max), (20_000, 50_000));
+}
+
+/// Mutant 11 (grow `0..2` → `0..1`): a cluster follows two steps out from a seed and no further.
+#[test]
+fn grow_follows_two_steps_out_and_no_further() {
+    let mut raw = mosaic(100, 80, Cfa::bayer("RGGB"), 1, 0.003, sky);
+    for x in 40..44 {
+        set(&mut raw, x, 30, 0, 0.8);
+    }
+    let seed = [Fix { x: 40, y: 30, s: 0 }];
+    let grown = grow(&raw, &seed);
+    assert_eq!(grown.fixes, vec![Fix { x: 41, y: 30, s: 0 }, Fix { x: 42, y: 30, s: 0 }], "{grown:?}");
+    assert!(!grown.truncated);
+}
+
+/// F42: grow stops at `4 × seeds + 64` found, says so, and does not stop at exactly that many.
+#[test]
+fn grow_says_when_its_size_cap_cut_the_growth_short() {
+    assert_eq!((grow_cap(0), grow_cap(1), grow_cap(16)), (64, 68, 128));
+    assert_eq!(grow_cap(usize::MAX), usize::MAX, "no wrap");
+    // a seed with all 8 neighbours hot finds 8 of them in the first step; 16 seeds find 128 = 4 × 16 + 64: at the cap, not over it
+    let scene = |seeds: usize| {
+        let mut raw = mosaic(100, 60, Cfa::bayer("RGGB"), 1, 0.003, sky);
+        let mut seeds_at = Vec::new();
+        for k in 0..seeds {
+            let (cx, cy) = (12 + 9 * (k % 9), 12 + 9 * (k / 9));
+            for dy in 0..3 {
+                for dx in 0..3 {
+                    set(&mut raw, cx - 1 + dx, cy - 1 + dy, 0, 0.8);
+                }
+            }
+            seeds_at.push(Fix { x: cx as u32, y: cy as u32, s: 0 });
+        }
+        (raw, seeds_at)
+    };
+    let (raw, seeds) = scene(16);
+    let at_cap = grow(&raw, &seeds);
+    assert_eq!(at_cap.fixes.len(), 128, "{} found", at_cap.fixes.len());
+    assert!(!at_cap.truncated, "exactly at the cap is not over it");
+    let (raw, seeds) = scene(17);
+    let over = grow(&raw, &seeds);
+    assert_eq!(over.fixes.len(), 136);
+    assert!(over.truncated, "136 > 4 × 17 + 64 = 132 with the step left to take");
+    // fewer: nowhere near
+    let (raw, seeds) = scene(2);
+    assert!(!grow(&raw, &seeds).truncated);
+    // no seeds, nothing grown, nothing cut
+    assert_eq!(grow(&mosaic(100, 80, Cfa::bayer("RGGB"), 1, 0.003, sky), &[]), Grown::default());
+}
+
+// ---- correct() ---------------------------------------------------------------------------------------------------------------
+
+/// The 8 same-colour neighbours of the red photosite `(30, 30)` of an RGGB mosaic, set to 1000, 2000, … 8000 counts (nearest first)
+/// on a flat field, and the sample itself to 15000.
+fn ladder() -> (RawImage, Vec<(usize, usize)>) {
+    let mut raw = flat(64, 60, Cfa::bayer("RGGB"), 100);
+    let offs = same_colour_offsets(raw.cfa.as_ref().expect("cfa"), 0, 0);
+    assert_eq!(offs.len(), 8);
+    let at: Vec<(usize, usize)> = offs.iter().map(|&(dx, dy)| ((30 + dx) as usize, (30 + dy) as usize)).collect();
+    for (k, &(x, y)) in at.iter().enumerate() {
+        put(&mut raw, x, y, 1000 * (k as u16 + 1));
+    }
+    put(&mut raw, 30, 30, 15000);
+    (raw, at)
+}
+
+fn target() -> Fix {
+    Fix { x: 30, y: 30, s: 0 }
+}
+
+fn fix_of(&(x, y): &(usize, usize)) -> Fix {
+    Fix { x: x as u32, y: y as u32, s: 0 }
+}
+
+/// An odd count of usable neighbours takes the middle one; an even count the mean of the middle pair (F20: the repair
+/// convention, which the detector's upper-middle never contradicts).
+#[test]
+fn the_replacement_is_the_median_of_the_neighbours_that_are_not_fixes() {
+    let (raw, at) = ladder();
+    // 8 usable: 1000..8000 -> mean of 4000 and 5000
+    let mut r = raw.clone();
+    assert_eq!(correct(&mut r, &[target()]), 1);
+    assert_eq!(counts_at(&r, 30, 30), 4500.0);
+    // one neighbour (8000) is a fix too: 7 usable 1000..7000 -> 4000
+    let mut r = raw.clone();
+    assert_eq!(correct(&mut r, &[target(), fix_of(&at[7])]), 2);
+    assert_eq!(counts_at(&r, 30, 30), 4000.0);
+    // two (7000, 8000): 6 usable 1000..6000 -> 3500
+    let mut r = raw.clone();
+    let two: Vec<Fix> = [target()].into_iter().chain(at[6..].iter().map(fix_of)).collect();
+    correct(&mut r, &two);
+    assert_eq!(counts_at(&r, 30, 30), 3500.0);
+    // the other end: 1000 and 2000 are fixes: 3000..8000 -> mean of 5000 and 6000
+    let mut r = raw.clone();
+    let low: Vec<Fix> = [target()].into_iter().chain(at[..2].iter().map(fix_of)).collect();
+    correct(&mut r, &low);
+    assert_eq!(counts_at(&r, 30, 30), 5500.0);
+    // the repair lies between the neighbours' extremes, whichever neighbours are fixes: what `judge` measures against `hi`
+    // and `lo`, so a repaired sample is never a defect by the detector's own measure
+    for drop in 0..=6 {
+        let mut r = raw.clone();
+        let some: Vec<Fix> = [target()].into_iter().chain(at[..drop].iter().map(fix_of)).collect();
+        correct(&mut r, &some);
+        let v = counts_at(&r, 30, 30);
+        assert!((1000.0 * (drop as f32 + 1.0)..=8000.0).contains(&v), "{drop} fixed neighbours: {v}");
+    }
+}
+
+#[test]
+fn a_sample_with_no_usable_neighbour_is_left_and_not_counted() {
+    let (raw, at) = ladder();
+    let mut r = raw.clone();
+    let all: Vec<Fix> = [target()].into_iter().chain(at.iter().map(fix_of)).collect();
+    // the 8 neighbours are rewritten from their own surroundings; the sample, whose 8 neighbours are all fixes, is not
+    assert_eq!(correct(&mut r, &all), 8);
+    assert_eq!(counts_at(&r, 30, 30), 15000.0);
+}
+
+/// A sample listed twice is rewritten once, and counted once (F58).
+#[test]
+fn a_duplicate_fix_is_written_and_counted_once() {
+    let (raw, _) = ladder();
+    let mut r = raw.clone();
+    assert_eq!(correct(&mut r, &[target(), target(), target()]), 1);
+    assert_eq!(counts_at(&r, 30, 30), 4500.0);
+    // a replacement equal to the old value is still a rewrite: the count is of samples written
+    let mut same = flat(64, 60, Cfa::bayer("RGGB"), 100);
+    assert_eq!(correct(&mut same, &[target()]), 1);
+    assert_eq!(counts_at(&same, 30, 30), 100.0);
+}
+
+/// Float data takes the replacement as it is (no rounding to a count, no clamp), the integer branch rounds.
+#[test]
+fn float_data_is_replaced_without_rounding() {
+    let (raw, _) = ladder();
+    let mut f = raw.clone();
+    if let RawData::U16(d) = &raw.data {
+        f.data = RawData::F32(d.iter().map(|&v| f32::from(v) + 0.25).collect());
+    }
+    assert_eq!(correct(&mut f, &[target()]), 1);
+    let v = f.data.get(30 * 64 + 30) - BLACK;
+    assert!((v - 4500.25).abs() < 1e-3, "{v}");
+    // integer data: the mean of 4000 and 5001 is 4500.5, which rounds to 4501
+    let mut r = raw.clone();
+    let offs = same_colour_offsets(raw.cfa.as_ref().expect("cfa"), 0, 0);
+    let (dx, dy) = offs[4];
+    put(&mut r, (30 + dx) as usize, (30 + dy) as usize, 5001);
+    correct(&mut r, &[target()]);
+    assert_eq!(counts_at(&r, 30, 30), 4501.0);
+}
+
+/// A black level that varies by position, and by active-area origin: the replacement is `median / scale + black at the
+/// sample`, with the neighbours each read against their own black.
+#[test]
+fn the_replacement_follows_the_black_level_of_its_own_position() {
+    let (ax, ay, aw, ah) = (7usize, 5usize, 50usize, 44usize);
+    let level = 3000.0f32;
+    let black = BlackLevel {
+        repeat_rows: 1,
+        repeat_cols: 1,
+        values: vec![BLACK],
+        delta_h: (0..aw).map(|i| ((i * 3) % 40) as f32).collect(),
+        delta_v: (0..ah).map(|j| ((j * 5) % 35) as f32).collect(),
+    };
+    let build = |float: bool| {
+        let mut raw = flat(64, 56, Cfa::bayer("RGGB"), 0);
+        raw.active_area = Rect::new(ax, ay, aw, ah);
+        raw.black = black.clone();
+        let stored: Vec<f32> = (0..64usize * 56).map(|i| black.at((i % 64).saturating_sub(ax), (i / 64).saturating_sub(ay), 0, 1) + level).collect();
+        raw.data = if float { RawData::F32(stored) } else { RawData::U16(stored.iter().map(|v| v.round() as u16).collect()) };
+        raw
+    };
+    for (x, y) in [(30usize, 25usize), (ax + MARGIN, ay + MARGIN), (ax + aw - MARGIN - 1, ay + ah - MARGIN - 1)] {
+        for float in [false, true] {
+            let mut raw = build(float);
+            let want = black.at(x - ax, y - ay, 0, 1) + level;
+            let i = y * 64 + x;
+            // the sample is hot: far above its own black + level
+            match &mut raw.data {
+                RawData::U16(d) => d[i] += 9000,
+                RawData::F32(d) => d[i] += 9000.0,
+            }
+            assert_eq!(correct(&mut raw, &[Fix { x: x as u32, y: y as u32, s: 0 }]), 1);
+            let got = raw.data.get(i);
+            assert!(
+                (got - want).abs() <= 0.51,
+                "({x}, {y}) float {float}: {got} vs {want} (a black level taken from the wrong position is off by tens)"
+            );
+        }
+    }
+}
+
+// ---- sample_fingerprint -----------------------------------------------------------------------------------------------------
+
+/// The fingerprint before it checked anything, for comparison on every area inside the frame (the stored sensor maps
+/// hold values of it).
+fn legacy_fingerprint(raw: &RawImage) -> u64 {
+    let a = raw.active_area;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for k in 0..64usize {
+        let x = a.x + (a.width.saturating_sub(1)) * ((k * 37) % 64) / 63;
+        let y = a.y + (a.height.saturating_sub(1)) * k / 63;
+        let i = (y * raw.width + x) * raw.cpp;
+        let v = match &raw.data {
+            RawData::U16(v) => v.get(i).map_or(0, |&v| u64::from(v)),
+            RawData::F32(v) => v.get(i).map_or(0, |v| u64::from(v.to_bits())),
+        };
+        h = (h ^ v).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Every sample gets its own pseudo-random value, so any two different positions read different numbers.
+fn scrambled(w: usize, h: usize, cpp: usize) -> RawImage {
+    let mut raw = mosaic(w, h, None, cpp, 0.0, |_, _| [0.0; 3]);
+    if let RawData::U16(d) = &mut raw.data {
+        for (i, v) in d.iter_mut().enumerate() {
+            *v = (i.wrapping_mul(2_654_435_761) >> 7) as u16;
+        }
+    }
+    raw
+}
+
+#[test]
+fn the_fingerprint_tells_areas_and_data_apart_and_is_stable() {
+    let mut raw = scrambled(200, 150, 1);
+    let whole = sample_fingerprint(&raw);
+    assert_eq!(whole, sample_fingerprint(&raw), "stable");
+    assert_eq!(whole, sample_fingerprint(&raw.clone()), "a copy is the same photo");
+    raw.active_area = Rect::new(10, 12, 120, 100);
+    let inner = sample_fingerprint(&raw);
+    assert_ne!(whole, inner, "another active area reads other samples");
+    raw.active_area = Rect::new(11, 12, 120, 100);
+    assert_ne!(inner, sample_fingerprint(&raw), "one column over");
+    // other data, same area
+    let mut other = scrambled(200, 150, 1);
+    if let RawData::U16(d) = &mut other.data {
+        for v in d.iter_mut() {
+            *v = v.wrapping_add(1);
+        }
+    }
+    assert_ne!(whole, sample_fingerprint(&other));
+    // float data and three samples a pixel are read too
+    let rgb = scrambled(60, 40, 3);
+    assert_eq!(sample_fingerprint(&rgb), sample_fingerprint(&rgb.clone()));
+    let mut f = scrambled(60, 40, 1);
+    f.data = RawData::F32((0..60 * 40).map(|i| i as f32 * 0.37).collect());
+    assert_ne!(sample_fingerprint(&f), sample_fingerprint(&scrambled(60, 40, 1)));
+}
+
+/// The stored fingerprints stay valid: for every active area inside the frame the checked version equals the old one.
+#[test]
+fn the_fingerprint_of_an_area_inside_the_frame_is_what_it_always_was() {
+    let mut checked = 0;
+    for (w, h, cpp) in [(200usize, 150usize, 1usize), (61, 47, 3), (9, 9, 1)] {
+        let mut raw = scrambled(w, h, cpp);
+        for (x, y, aw, ah) in [(0, 0, w, h), (3, 5, w - 7, h - 9), (w / 2, h / 2, w - w / 2, h - h / 2), (0, 0, 1, 1), (0, 0, 0, 0), (2, 2, 0, 5)] {
+            raw.active_area = Rect::new(x, y, aw, ah);
+            assert_eq!(sample_fingerprint(&raw), legacy_fingerprint(&raw), "{w} x {h} x {cpp}, area {:?}", raw.active_area);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 18);
+}
+
+/// A hostile active area can neither wrap nor panic, and reads nothing it should not: positions out of the frame count as 0.
+#[test]
+fn a_hostile_active_area_gives_a_fingerprint_not_a_panic() {
+    let zeros = {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for _ in 0..64 {
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h
+    };
+    let m = usize::MAX;
+    let mut raw = scrambled(100, 80, 1);
+    for area in [
+        Rect::new(m, m, m, m),
+        Rect::new(m, 0, 10, 10),
+        Rect::new(0, m, 10, 10),
+        Rect::new(m - 3, m - 3, 10, 10),
+        Rect::new(0, 0, m, m),
+        Rect::new(50, 40, m, m),
+        Rect::new(1 << 62, 1 << 62, 1 << 62, 1 << 62),
+        Rect::new(200, 200, 5, 5),
+        Rect::new(100, 80, 0, 0),
+    ] {
+        raw.active_area = area;
+        let f = sample_fingerprint(&raw);
+        assert_eq!(f, sample_fingerprint(&raw), "{area:?}");
+        if area.x >= 100 || area.y >= 80 {
+            assert_eq!(f, zeros, "an area outside the frame reads nothing: {area:?}");
+        }
+    }
+    // an area that reaches past the frame reads the part inside it, as the clipped area does
+    raw.active_area = Rect::new(50, 40, m, m);
+    let clipped = {
+        let mut c = raw.clone();
+        c.active_area = Rect::new(50, 40, 50, 40);
+        sample_fingerprint(&c)
+    };
+    assert_eq!(sample_fingerprint(&raw), clipped);
+    // a frame whose own size is hostile, or without data
+    let mut odd = scrambled(10, 10, 1);
+    odd.width = m;
+    odd.cpp = m / 2;
+    odd.active_area = Rect::new(0, 0, m, m);
+    assert_eq!(sample_fingerprint(&odd), sample_fingerprint(&odd));
+    let mut empty = scrambled(10, 10, 1);
+    empty.data = RawData::U16(Vec::new());
+    assert_eq!(sample_fingerprint(&empty), zeros);
+    empty.data = RawData::F32(Vec::new());
+    assert_eq!(sample_fingerprint(&empty), zeros);
+    empty.width = 0;
+    empty.height = 0;
+    empty.active_area = Rect::new(0, 0, 0, 0);
+    assert_eq!(sample_fingerprint(&empty), zeros);
+}
+
+// ---- F39: the quick test on a per-site black level -----------------------------------------------------------------------------
+
+fn scene_with_deltas(level: u16, dh: Vec<f32>, dv: Vec<f32>) -> RawImage {
+    let mut raw = flat(80, 70, Cfa::bayer("RGGB"), 0);
+    let black = BlackLevel { repeat_rows: 1, repeat_cols: 1, values: vec![BLACK], delta_h: dh, delta_v: dv };
+    if let RawData::U16(d) = &mut raw.data {
+        for (i, v) in d.iter_mut().enumerate() {
+            *v = (black.at(i % 80, i / 80, 0, 1) + f32::from(level)).round() as u16;
+        }
+    }
+    raw.black = black;
+    raw
+}
+
+#[track_caller]
+fn assert_taken_by_every_loop(raw: &RawImage, t: &Thresholds, at: (usize, usize), kind: DefectKind) {
+    let all = detect_exhaustive(raw, t);
+    assert_eq!(has(&all, at.0, at.1), Some(kind), "the scene must hold the defect for judge: {all:?}");
+    assert_eq!(detect_plain(raw, t), all, "the quick test dropped a sample judge takes (plain loop)");
+    assert_eq!(detect(raw, t), all, "the quick test or the pre-filter dropped a sample judge takes (fast loop)");
+}
+
+/// All four nearest neighbours sit on a higher black level than the candidate: in stored counts the candidate is only
+/// `excess − 100` over the brightest of them, below the floor, while in normalised values it clears it. The quick test needs the
+/// spread's slack, as the pre-filter has.
+#[test]
+fn a_hot_sample_whose_nearest_neighbours_sit_on_a_higher_black_is_still_found() {
+    let (x, y) = (40usize, 30usize);
+    let (mut dh, mut dv) = (vec![0.0f32; 80], vec![0.0f32; 70]);
+    for d in [x - 2, x + 2] {
+        dh[d] = 100.0;
+    }
+    for d in [y - 2, y + 2] {
+        dv[d] = 100.0;
+    }
+    let t = Thresholds::LEARN;
+    let floor_counts = t.floor * (WHITE - BLACK); // 127
+    let i = y * 80 + x;
+    // excess 200 counts: over the floor (127) in normalised values, under it (200 - 100) in stored counts against the nearest four
+    let mut raw = scene_with_deltas(32, dh.clone(), dv.clone());
+    if let RawData::U16(d) = &mut raw.data {
+        d[i] += 200;
+    }
+    assert!(200.0 > floor_counts && 200.0 - 100.0 < floor_counts);
+    assert_taken_by_every_loop(&raw, &t, (x, y), DefectKind::Hot);
+    // and just under the floor in normalised values (excess 120) it is not a defect, in any loop
+    let mut raw = scene_with_deltas(32, dh, dv);
+    if let RawData::U16(d) = &mut raw.data {
+        d[i] += 120;
+    }
+    assert_eq!(has(&detect_exhaustive(&raw, &t), x, y), None);
+    assert_eq!(detect(&raw, &t), detect_exhaustive(&raw, &t));
+}
+
+/// The same on a repeating black pattern (4 × 4, the nearest four neighbours of the candidate all on the high half), where the
+/// quick test's dark clause is too tight to let the sample through by itself: only the spread's slack on the bright clause
+/// keeps it. (With large row and column deltas the dark clause's deviation slack passes nearly everything, which hides the
+/// bright slack in the test above.)
+#[test]
+fn a_hot_sample_beside_a_higher_black_pattern_is_still_found() {
+    // black = BLACK + 200 where (column / 2 + row / 2) is odd, BLACK where it is even
+    let black = BlackLevel {
+        repeat_rows: 4,
+        repeat_cols: 4,
+        values: (0..16).map(|k| BLACK + if (k % 4 / 2 + k / 4 / 2) % 2 == 1 { 200.0 } else { 0.0 }).collect(),
+        delta_h: vec![],
+        delta_v: vec![],
+    };
+    let (x, y) = (40usize, 32usize); // phase (0, 0): low; its nearest four, two columns and two rows away, are high
+    let mut raw = flat(80, 70, Cfa::bayer("RGGB"), 0);
+    if let RawData::U16(d) = &mut raw.data {
+        for (i, v) in d.iter_mut().enumerate() {
+            *v = (black.at(i % 80, i / 80, 0, 1) + 200.0) as u16;
+        }
+        d[y * 80 + x] += 250;
+    }
+    raw.black = black;
+    let t = Thresholds::LEARN;
+    // 250 counts over its level on its own black: over the floor (131); 250 − 200 = 50 over the brightest nearest neighbour in
+    // stored counts: not
+    assert_taken_by_every_loop(&raw, &t, (x, y), DefectKind::Hot);
+}
+
+/// The darkest of the four nearest sits on a much lower black level: `v − black` is not below half of `mn − black` in
+/// stored counts, but the sample is dead in normalised values. The quick test needs the deviation's slack.
+#[test]
+fn a_dead_sample_beside_a_neighbour_on_a_lower_black_is_still_found() {
+    let (x, y) = (40usize, 30usize);
+    let mut dh = vec![0.0f32; 80];
+    dh[x - 2] = -3600.0;
+    let t = Thresholds::LEARN;
+    let i = y * 80 + x;
+    // neighbours at 6000 counts above their own black, the candidate at 1300 above its own: dead (1300 < 0.25 × 6000 = 1500)
+    let mut raw = scene_with_deltas(6000, dh.clone(), vec![]);
+    if let RawData::U16(d) = &mut raw.data {
+        d[i] = (BLACK + 1300.0) as u16;
+    }
+    assert_taken_by_every_loop(&raw, &t, (x, y), DefectKind::Dead);
+    // 1500 counts: not under the ratio, not dead anywhere
+    let mut raw = scene_with_deltas(6000, dh, vec![]);
+    if let RawData::U16(d) = &mut raw.data {
+        d[i] = (BLACK + 1500.0) as u16;
+    }
+    assert_eq!(has(&detect_exhaustive(&raw, &t), x, y), None);
+    assert_eq!(detect(&raw, &t), detect_exhaustive(&raw, &t));
+}
+
+/// The slack itself: 0 for a uniform black, the pattern's range and farthest entry from its mean, the deltas' ranges and
+/// magnitudes (missing entries read 0), infinite for a non-finite entry.
+#[test]
+fn the_black_slack_bounds_what_per_site_black_levels_can_do() {
+    let area = Rect::new(0, 0, 10, 8);
+    let slack = |b: &BlackLevel| black_slack(b, area);
+    let with = |values: Vec<f32>, dh: Vec<f32>, dv: Vec<f32>| BlackLevel { repeat_rows: 2, repeat_cols: 2, values, delta_h: dh, delta_v: dv };
+    assert_eq!(slack(&BlackLevel::uniform(BLACK)), BlackSlack { spread: 0.0, deviation: 0.0 });
+    assert_eq!(slack(&with(vec![], vec![], vec![])), BlackSlack { spread: 0.0, deviation: 0.0 });
+    // pattern 10 25 12 20: mean 16.75, range 15, farthest entry from the mean 8.25
+    assert_eq!(slack(&with(vec![10.0, 25.0, 12.0, 20.0], vec![], vec![])), BlackSlack { spread: 15.0, deviation: 8.25 });
+    // a column delta of 100 on every column: no spread, a deviation of 100 (the mean black does not include it)
+    assert_eq!(slack(&with(vec![10.0], vec![100.0; 10], vec![])), BlackSlack { spread: 0.0, deviation: 100.0 });
+    // ... and on fewer columns than the area: the missing ones read 0, so a spread of 100 and the same deviation
+    assert_eq!(slack(&with(vec![10.0], vec![100.0; 9], vec![])), BlackSlack { spread: 100.0, deviation: 100.0 });
+    assert_eq!(slack(&with(vec![10.0], vec![-30.0; 4], vec![50.0, -70.0])), BlackSlack { spread: 30.0 + 120.0, deviation: 30.0 + 70.0 });
+    for bad in [f32::NAN, f32::INFINITY] {
+        let s = slack(&with(vec![10.0], vec![0.0, bad], vec![]));
+        assert_eq!((s.spread, s.deviation), (f32::INFINITY, f32::INFINITY));
+    }
+    // entries whose spread overflows: an infinite spread, and a deviation that is at least as large as any count
+    let s = slack(&with(vec![f32::MAX, -f32::MAX], vec![], vec![]));
+    assert_eq!(s.spread, f32::INFINITY);
+    assert!(s.deviation >= f32::MAX);
+}
+
+/// The quick test on its own: the slack widens each side and a uniform black leaves it the plain comparison.
+#[test]
+fn the_quick_test_takes_the_slack_on_each_side() {
+    let none = BlackSlack { spread: 0.0, deviation: 0.0 };
+    // bright: v > mx + fr
+    assert!(!quick_test(110.0, 100.0, 90.0, 10.0, 0.0, &none));
+    assert!(quick_test(110.5, 100.0, 90.0, 10.0, 0.0, &none));
+    let spread = BlackSlack { spread: 4.0, deviation: 0.0 };
+    assert!(quick_test(106.5, 100.0, 90.0, 10.0, 0.0, &spread));
+    assert!(!quick_test(106.0, 100.0, 90.0, 10.0, 0.0, &spread));
+    // dark: v − black < 0.5 (mn − black) and mn − black > 0
+    assert!(quick_test(40.0, 100.0, 100.0, 1000.0, 0.0, &none) && !quick_test(50.0, 100.0, 100.0, 1000.0, 0.0, &none));
+    assert!(!quick_test(-5.0, 0.0, 0.0, 1000.0, 0.0, &none), "no lit neighbour: not a dark candidate");
+    let dev = BlackSlack { spread: 0.0, deviation: 10.0 };
+    assert!(quick_test(64.0, 100.0, 100.0, 1000.0, 0.0, &dev) && !quick_test(65.0, 100.0, 100.0, 1000.0, 0.0, &dev), "0.5 × 100 + 1.5 × 10 = 65");
+    // an infinite slack lets everything through
+    let inf = BlackSlack { spread: f32::INFINITY, deviation: f32::INFINITY };
+    assert!(quick_test(0.0, 1e9, 0.0, 1.0, 0.0, &inf));
+}
+
+/// The numbers the detector and the dark frame share are one set.
+#[test]
+fn the_constants_the_dark_frame_shares_are_the_detectors() {
+    assert_eq!((CLIP, STUCK_NEIGHBOURS_BELOW, MIN_LIT_EXCESS, DEAD_HALF), (0.97, 0.6, 0.004, 0.5));
+    assert_eq!(MIN_NEIGHBOURS, 4);
 }
