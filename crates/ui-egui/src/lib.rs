@@ -1887,7 +1887,10 @@ impl LccApp {
             }
             self.ui.mask_overlay = self.ui.mask_overlay_pinned;
         }
-        if r.is_ok() && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate") || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null()))) {
+        if r.is_ok()
+            && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate")
+                || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null())))
+        {
             // a mask picked or made on purpose is no longer one the photo came with
             self.mask_landing.auto = None;
         }
