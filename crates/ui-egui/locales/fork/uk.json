@@ -929,6 +929,7 @@
   "Drag and Drop": "Перетягування",
   "Drag cells on the page to move them.": "Перетягуйте комірки на сторінці, щоб перемістити їх.",
   "Drag the centre to move the location and the handle on its edge to change the radius.": "Перетягніть центр, щоб перемістити місце, і маркер на краю, щоб змінити радіус.",
+  "Drag to resize; double-click for the usual height": "Перетягніть, щоб змінити розмір; подвійне клацання — звичайна висота",
   "Drag to set hue and saturation. Hold Shift to keep the hue, Cmd/Ctrl to keep the saturation, Alt/Option to fine-adjust. Double-click to reset.": "Перетягніть, щоб задати тон і насиченість. Утримуйте Shift, щоб зберегти тон, Cmd/Ctrl, щоб зберегти насиченість, Alt/Option для точного налаштування. Подвійне клацання скидає.",
   "Drag to trim the end": "Перетягніть, щоб обрізати кінець",
   "Drag to trim the start": "Перетягніть, щоб обрізати початок",

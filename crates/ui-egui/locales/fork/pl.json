@@ -1007,6 +1007,7 @@
   "Drag and Drop": "Przeciągnij i upuść",
   "Drag cells on the page to move them.": "Przeciągaj komórki na stronie, aby je przenieść.",
   "Drag the centre to move the location and the handle on its edge to change the radius.": "Przeciągnij środek, aby przesunąć lokalizację, a uchwyt na krawędzi, aby zmienić promień.",
+  "Drag to resize; double-click for the usual height": "Przeciągnij, aby zmienić rozmiar; kliknij dwukrotnie, aby przywrócić zwykłą wysokość",
   "Drag to set hue and saturation. Hold Shift to keep the hue, Cmd/Ctrl to keep the saturation, Alt/Option to fine-adjust. Double-click to reset.": "Przeciągnij, aby ustawić odcień i nasycenie. Przytrzymaj Shift, aby zachować odcień, Cmd/Ctrl, aby zachować nasycenie, Alt/Option, aby dostroić. Kliknij dwukrotnie, aby zresetować.",
   "Drag to trim the end": "Przeciągnij, aby przyciąć koniec",
   "Drag to trim the start": "Przeciągnij, aby przyciąć początek",

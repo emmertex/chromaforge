@@ -984,6 +984,7 @@
   "Drag and Drop": "ドラッグ＆ドロップ",
   "Drag cells on the page to move them.": "ページ上のセルをドラッグして移動します。",
   "Drag the centre to move the location and the handle on its edge to change the radius.": "中心をドラッグすると場所が移動し、縁のハンドルをドラッグすると半径が変わります。",
+  "Drag to resize; double-click for the usual height": "ドラッグでサイズを変更、ダブルクリックで通常の高さに戻します",
   "Drag to set hue and saturation. Hold Shift to keep the hue, Cmd/Ctrl to keep the saturation, Alt/Option to fine-adjust. Double-click to reset.": "ドラッグして色相と彩度を設定。Shift で色相を、Cmd/Ctrl で彩度を固定、Alt/Option で微調整。ダブルクリックでリセット。",
   "Drag to trim the end": "ドラッグして末尾をトリミング",
   "Drag to trim the start": "ドラッグして先頭をトリミング",
