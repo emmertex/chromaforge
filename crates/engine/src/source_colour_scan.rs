@@ -136,6 +136,14 @@ pub(crate) struct ColourScan {
     pace: Pace,
 }
 
+impl ColourScan {
+    /// The pace the last pump gave (tests).
+    #[cfg(test)]
+    pub(crate) fn pace(&self) -> Pace {
+        self.pace
+    }
+}
+
 impl Default for ColourScan {
     fn default() -> Self {
         ColourScan { library: None, auto_checked: false, job: None, last: None, pace: Pace::Normal }
@@ -342,7 +350,8 @@ pub(crate) fn busy(s: &Session) -> bool {
 /// `sourceColour.pump {pace?}`: cheap to call every frame.
 pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     follow_library(s);
-    let pace = Pace::parse(p.get("pace").and_then(Value::as_str));
+    // (rank 3: paused while an export, an import or the photo on screen needs the machine, `crate::sched`)
+    let pace = Pace::parse(s.spare_pace(p));
     s.colour_scan.pace = pace;
     if !step(s, pace) && !s.colour_scan.auto_checked {
         // once per library opening: start by itself when photos are left to read

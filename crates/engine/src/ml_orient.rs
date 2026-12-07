@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use crate::activity::{Cancel, TaskGuard};
 use crate::cmd::bad;
 use crate::ml::Output;
+use crate::ml::Pace;
 use crate::{AiModel, EngineError, Session};
 
 /// The activity row's kind and labels.
@@ -92,8 +93,10 @@ struct Fit {
     cancel: Arc<AtomicBool>,
 }
 
-#[derive(Default)]
 pub(crate) struct State {
+    /// How hard a background run (or fit) may work now: `ml.pump` sets it from the spare capacity
+    /// ([`Session::spare_pace`], `crate::sched`); its jobs wait while it says pause. A run asked to `wait` doesn't look.
+    pub(crate) pace: Arc<AtomicU8>,
     run: Option<Run>,
     fit: Option<Fit>,
     /// The last finished run's answer (`ml.orientation.status`).
@@ -106,10 +109,36 @@ pub(crate) struct State {
     pub(crate) fit_done_unseen: Option<Value>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        State {
+            pace: Arc::new(AtomicU8::new(Pace::Normal as u8)),
+            run: None,
+            fit: None,
+            last: None,
+            last_fit: None,
+            turned_unseen: 0,
+            fit_done_unseen: None,
+        }
+    }
+}
+
 impl State {
     pub(crate) fn busy(&self) -> bool {
         self.run.is_some() || self.fit.is_some()
     }
+}
+
+/// A background job's turn: waits while `pace` says pause, rests a moment at light pace. `Err` when it was cancelled.
+fn wait_for_spare(pace: &AtomicU8, ctx: &Ctx) -> Result<(), JobError> {
+    while Pace::from_u8(pace.load(Ordering::Relaxed)) == Pace::Pause {
+        ctx.check()?;
+        std::thread::sleep(crate::ml::PAUSE_POLL);
+    }
+    if Pace::from_u8(pace.load(Ordering::Relaxed)) == Pace::Light {
+        std::thread::sleep(crate::ml::LIGHT_REST);
+    }
+    ctx.check()
 }
 
 /// The classifier fitted for an embedding model, saved beside the models (`<models>/orientation-<model id>.json`).
@@ -238,8 +267,13 @@ impl Session {
         let enc = Arc::clone(enc);
         let mut job = Some(job);
         let key = format!("{KEY}{}", id.0);
+        let pace = Arc::clone(&self.ml.orient.pace);
         let work = Job::new(key, move |ctx: &Ctx| -> Result<Output, JobError> {
             ctx.check()?;
+            // (rank 3 in the background: waits while an export, an import or the photo on screen needs the machine)
+            if priority == Priority::Background {
+                wait_for_spare(&pace, ctx)?;
+            }
             let rendered = job
                 .take()
                 .ok_or_else(|| JobError::Failed("the photo's render was already used".into()))?

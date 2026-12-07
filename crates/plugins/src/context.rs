@@ -33,11 +33,11 @@
 //! | `watch.start`         | `hooks.watch`; a command's call; `path` a folder below a readable root | [`crate::background`], kept with the plug-in |
 //! | `timer.start`         | `hooks.timer`; a command's call | [`crate::background`], kept with the plug-in |
 //! | `watch.stop`, `watch.list`, `timer.stop` | none (its own background work) | [`crate::background`] |
-//! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled` | a job only | [`JobReporter`] |
+//! | `job.progress`, `job.detail`, `job.itemDone`, `job.itemFailed`, `job.cancelled`, `job.stopReason` | a job only | [`JobReporter`] |
 //!
 //! In a job, `library.remove`, `library.import`, `develop.setCrop` and `photo.virtualCopy` are refused (its host holds
 //! `metadata.setStandard` and `library.add` until the job ends), and once the job is cancelled every call but
-//! `job.cancelled` fails with "cancelled". `job.spawn` works in any call but a prepare step, a job's included.
+//! `job.cancelled` and `job.stopReason` fails with "cancelled" ("shutting down" when the app is quitting). `job.spawn` works in any call but a prepare step, a job's included.
 
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -402,8 +402,17 @@ pub trait JobReporter {
     fn item_done(&self);
     /// One item failed, `why` naming it and the reason.
     fn item_failed(&self, why: &str);
-    /// Whether the user (or an agent) asked the job to stop.
+    /// Whether the user (or an agent) asked the job to stop, or the app is quitting.
     fn cancelled(&self) -> bool;
+    /// The job was stopped because the app is quitting ([`JobReporter::cancelled`] is true too).
+    fn shutting_down(&self) -> bool {
+        false
+    }
+}
+
+/// The error of a host call made after `job` was stopped.
+fn stopped(job: &dyn JobReporter) -> String {
+    if job.shutting_down() { "shutting down".into() } else { "cancelled".into() }
 }
 
 /// A job nobody watches (a job run as a plain call: tests, [`crate::Manager::run_command`]): it
@@ -695,7 +704,7 @@ impl CallContext<'_> {
         }
         if let Some(job) = self.job {
             if job.cancelled() {
-                return Err("cancelled".into());
+                return Err(stopped(job));
             }
             if matches!(method, "library.remove" | "library.import" | "develop.setCrop" | "photo.virtualCopy") {
                 return Err(format!("{method}: writes to the catalog aren't available in a job yet"));
@@ -1266,8 +1275,15 @@ impl CallContext<'_> {
         if method == "job.cancelled" {
             return Ok(Value::from(job.cancelled()));
         }
+        if method == "job.stopReason" {
+            return Ok(match (job.cancelled(), job.shutting_down()) {
+                (false, _) => Value::Null,
+                (true, false) => Value::from("user"),
+                (true, true) => Value::from("shutdown"),
+            });
+        }
         if job.cancelled() {
-            return Err("cancelled".into());
+            return Err(stopped(job));
         }
         let count = |key: &str| p.get(key).and_then(Value::as_u64).ok_or_else(|| format!("{method} needs `{key}`, a whole number 0 or more"));
         match method {
