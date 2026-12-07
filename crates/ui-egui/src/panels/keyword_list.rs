@@ -147,7 +147,9 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
         let running = ui.ctx().data(|data| data.get_temp::<bool>(running_id).unwrap_or(false));
         if running {
             match app.run("keyword.suggestCategories", json!({"poll": true})) {
-                Ok(result) if result.get("running").and_then(serde_json::Value::as_bool) == Some(true) => {}
+                Ok(result) if result.get("running").and_then(serde_json::Value::as_bool) == Some(true) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
                 Ok(result) => {
                     ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
                     open_category_review(app, category_proposals(&result));

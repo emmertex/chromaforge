@@ -313,7 +313,7 @@ fn run_keyword_category_suggestions(
             return Err(error);
         }
         if done < paths.len() {
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     let vectors: Vec<Vec<f32>> =

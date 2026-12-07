@@ -211,6 +211,7 @@
   "Step {n} of {total}": "ステップ {n} / {total}",
   "Stop waiting: {task}?": "待機を中止しますか: {task}",
   "Style {n}": "スタイル {n}",
+  "Suggested Category {n}": "提案カテゴリ {n}",
   "Suggested as {name}: {percent:.0}%": "{name} として提案: {percent:.0}%",
   "Suggested as {}": "{} の候補",
   "Suggested as {}. Confirm the faces that are them.": "{} の候補です。本人の顔を確定してください。",

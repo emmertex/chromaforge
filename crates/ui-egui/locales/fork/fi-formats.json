@@ -227,6 +227,7 @@
   "Step {n} of {total}": "Vaihe {n}/{total}",
   "Stop waiting: {task}?": "Lopetetaanko odottaminen: {task}?",
   "Style {n}": "Tyyli {n}",
+  "Suggested Category {n}": "Ehdotettu luokka {n}",
   "Suggested as {name}: {percent:.0}%": "Ehdotettu henkilöksi {name}: {percent:.0} %",
   "Suggested as {}": "Ehdotettu henkilöksi {}",
   "Suggested as {}. Confirm the faces that are them.": "Ehdotettu henkilöksi {}. Vahvista kasvot, jotka ovat hän.",

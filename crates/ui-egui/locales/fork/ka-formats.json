@@ -262,6 +262,7 @@
   "Step {n} of {total}": "ნაბიჯი {n} / {total}",
   "Stop waiting: {task}?": "ლოდინის შეწყვეტა: {task}?",
   "Style {n}": "სტილი {n}",
+  "Suggested Category {n}": "შემოთავაზებული კატეგორია {n}",
   "Suggested as {name}: {percent:.0}%": "შემოთავაზებულია როგორც {name}: {percent:.0}%",
   "Suggested as {}": "შეთავაზებულია როგორც {}",
   "Suggested as {}. Confirm the faces that are them.": "შეთავაზებულია როგორც {}. დაადასტურეთ სახეები, რომლებიც ის არის.",
