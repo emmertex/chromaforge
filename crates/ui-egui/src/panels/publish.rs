@@ -493,50 +493,61 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
     if plan.is_empty() && plan.failed.is_empty() {
         return app.toast(ctx, crate::i18n::tr("Nothing to publish"));
     }
-    let work = move || plan.execute(&mut |_, _| true);
-    let done = |app: &mut LccApp, ctx: &egui::Context, out: lcc_engine::cmd::publish::Outcome| match lcc_engine::cmd::publish::apply(
-        &mut app.session,
-        out,
-    ) {
-        Ok(r) => {
-            let (p, rm, f) = (
-                r.field("published").as_array().map(Vec::len).unwrap_or(0),
-                r.field("removed").as_array().map(Vec::len).unwrap_or(0),
-                r.field("failed").as_array().map(Vec::len).unwrap_or(0),
-            );
-            let mut msg = format!("{} {p} · {} {rm}", crate::i18n::tr("Published"), crate::i18n::tr("removed"));
-            if f > 0 {
-                let first = r.field("failed")[0].field("error").as_str().unwrap_or_default();
-                msg.push_str(&format!(" · {} {f}: {first}", crate::i18n::tr("failed")));
-            }
-            // the service's last step failed (`publish.end`), or a record couldn't be saved
-            let warning = r.field("warnings")[0].as_str().filter(|w| !w.is_empty());
-            if let Some(w) = warning {
-                msg.push_str(&format!(" · {w}"));
-            }
-            if let Some(url) = r.field("url").as_str().filter(|u| !u.is_empty()) {
-                msg.push('\n');
-                msg.push_str(&crate::i18n::tr_format!("The collection is at {url}", url = url));
-            }
-            if f > 0 || warning.is_some() {
-                app.toast_error(ctx, msg);
-            } else {
-                app.toast(ctx, msg);
-            }
+    // two tasks: the photos are sent and then recorded here, and only then is the service told the run is over, so
+    // a `finish` that Quit Anyway cuts off loses no link
+    let work = move |task: lcc_engine::activity::TaskHandle| plan.send_tracked(&task);
+    let sent = |app: &mut LccApp, ctx: &egui::Context, sent: lcc_engine::cmd::publish::Sent| {
+        // links that can't be saved are told in the report; the service still hears the run is over
+        let warnings = match lcc_engine::cmd::publish::record(&mut app.session, &sent.out) {
+            Ok(w) => w,
+            Err(e) => vec![format!("the links couldn't be saved: {e}")],
+        };
+        let finish = crate::tasks::spawn(
+            app,
+            TASK,
+            crate::tasks::Row::Show(
+                "publish",
+                lcc_engine::activity::Cancel::MustFinish("the service is being told the run is over; the photos are already recorded"),
+            ),
+            move || sent.finish(),
+            move |app: &mut LccApp, ctx: &egui::Context, out: lcc_engine::cmd::publish::Outcome| {
+                show_result(app, ctx, lcc_engine::cmd::publish::report(&out, warnings));
+            },
+        );
+        if let Err(e) = finish {
+            app.toast_error(ctx, e);
         }
-        Err(e) => app.toast_error(ctx, e.to_string()),
     };
-    if let Err(e) = crate::tasks::spawn(
-        app,
-        TASK,
-        crate::tasks::Row::Show(
-            "publish",
-            lcc_engine::activity::Cancel::MustFinish("uploads and removes on the service; the links are recorded when it ends"),
-        ),
-        work,
-        done,
-    ) {
+    if let Err(e) = crate::tasks::spawn_tracked(app, TASK, "publish", Default::default(), work, sent) {
         app.toast_error(ctx, e);
+    }
+}
+
+/// The toast a finished run leaves: what it published, removed and failed, the service's warning, its address.
+fn show_result(app: &mut LccApp, ctx: &egui::Context, r: Value) {
+    let (p, rm, f) = (
+        r.field("published").as_array().map(Vec::len).unwrap_or(0),
+        r.field("removed").as_array().map(Vec::len).unwrap_or(0),
+        r.field("failed").as_array().map(Vec::len).unwrap_or(0),
+    );
+    let mut msg = format!("{} {p} · {} {rm}", crate::i18n::tr("Published"), crate::i18n::tr("removed"));
+    if f > 0 {
+        let first = r.field("failed")[0].field("error").as_str().unwrap_or_default();
+        msg.push_str(&format!(" · {} {f}: {first}", crate::i18n::tr("failed")));
+    }
+    // the service's last step failed (`publish.end`), or a record couldn't be saved
+    let warning = r.field("warnings")[0].as_str().filter(|w| !w.is_empty());
+    if let Some(w) = warning {
+        msg.push_str(&format!(" · {w}"));
+    }
+    if let Some(url) = r.field("url").as_str().filter(|u| !u.is_empty()) {
+        msg.push('\n');
+        msg.push_str(&crate::i18n::tr_format!("The collection is at {url}", url = url));
+    }
+    if f > 0 || warning.is_some() {
+        app.toast_error(ctx, msg);
+    } else {
+        app.toast(ctx, msg);
     }
 }
 
