@@ -795,25 +795,28 @@ fn bar(app: &mut LccApp, ui: &mut egui::Ui, wide: bool, pane: &mut Pane) {
         crate::i18n::tr_format!("Import {n} into {library}", n = n, library = library_name(app))
     };
     let layout = bar_layout(&row, &import_label, name.as_deref(), folder.as_deref(), wide);
-    let mut room = layout.room.max(40.0);
+    let mut room = layout.room;
     // the folders above it as a breadcrumb (OneSlips LR-IMP-WINDOW 6e4fa44d0): each opens, those that don't fit
-    // go under "…", whose menu lists them; the folder's own name is kept whole first
-    if let Some(f) = &folder {
+    // go under "…", whose menu lists them. It yields to the controls: the parents go first, then the folder's name
+    // is cut, then (under `label_min`) the whole label is left out
+    if let Some(f) = folder.as_ref().filter(|_| layout.label) {
         room = (room - folder_crumbs(app, &mut row, f, (room - layout.name_w).max(0.0))).max(layout.name_w.min(room));
     }
-    let text = match &name {
-        Some(name) => crate::i18n::tr_format!("{name} · {all} not imported · {picks} picks", name = name, all = all, picks = picks),
-        None => crate::i18n::tr("Choose where to import from").to_string(),
-    };
-    let width = |s: &str| row.painter().layout_no_wrap(s.to_string(), t.font(12.5), t.text).size().x;
-    let shown = crate::widgets::elide_head(&text, room, width);
-    // no wider than its room, so the right-hand group keeps the rest of the row (cut short at its end, the
-    // folder's name first)
-    let label_w = width(&shown).min(room);
-    let lr = row.add_sized(vec2(label_w, 20.0), egui::Label::new(egui::RichText::new(shown).color(t.text).size(12.5)).truncate());
-    register(row.ctx(), "label:importWhere", lr.rect);
-    if let Some(f) = &folder {
-        lr.on_hover_text(f);
+    if layout.label {
+        let text = match &name {
+            Some(name) => crate::i18n::tr_format!("{name} · {all} not imported · {picks} picks", name = name, all = all, picks = picks),
+            None => crate::i18n::tr("Choose where to import from").to_string(),
+        };
+        let width = |s: &str| row.painter().layout_no_wrap(s.to_string(), t.font(12.5), t.text).size().x;
+        let shown = crate::widgets::elide_head(&text, room, width);
+        // no wider than its room, so the right-hand group keeps the rest of the row (cut short at its end, the
+        // folder's name first)
+        let label_w = width(&shown).min(room);
+        let lr = row.add_sized(vec2(label_w, 20.0), egui::Label::new(egui::RichText::new(shown).color(t.text).size(12.5)).truncate());
+        register(row.ctx(), "label:importWhere", lr.rect);
+        if let Some(f) = &folder {
+            lr.on_hover_text(f);
+        }
     }
     row.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         // right of the Import button (first in the right-to-left row): develop the active photo
@@ -868,14 +871,17 @@ pub(crate) struct BarLayout {
     pub sub: bool,
     /// What the right-hand group leaves the breadcrumb and the folder's label.
     pub room: f32,
+    /// Whether `room` holds a readable label; when not, the breadcrumb and the label are left out.
+    pub label: bool,
     /// The folder's own name, which the breadcrumb never takes (0 when nothing is browsed).
     pub name_w: f32,
 }
 
-/// Lay out the import bar's right-hand group in `row`: in order, Picks / Selected / All (also under Import
-/// Settings), Show All / Show Not Imported and Include subfolders go
-/// until what is left holds the browsed folder's whole name with "…" for its parents. Nothing is laid
-/// out past the row, so the bar never runs over the panel beside it.
+/// Lay out the import bar's right-hand group in `row`: the controls come first and the breadcrumb takes what
+/// they leave, but only while every control fits. When the controls alone don't fit, Picks / Selected / All
+/// (also under Import Settings), Show All / Show Not Imported and Include subfolders go, in that order, and the
+/// breadcrumb with them: as the window narrows the bar only ever loses things. Nothing is laid out past the row,
+/// so the bar never runs over the panel beside it.
 fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Option<&str>, wide: bool) -> BarLayout {
     let t = Tokens::get(row.ctx());
     let browsing = folder.is_some();
@@ -886,10 +892,10 @@ fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Op
         let b = crate::button::Button::new(label);
         if primary { b.primary() } else { b }.desired_size(row).x
     };
-    // the folder's own name and a little of what follows it, then "…" and a chevron for its parents
+    // the folder's own name and a little of what follows it: the parents take what is left beyond it
     let name_w = name.map_or(0.0, |n| measure(&format!("{n} …")) + gap);
-    let parents = folder.map_or(0, |f| crate::panels::grid::crumbs(f).len().saturating_sub(1));
-    let crumb_min = if parents > 0 { measure("…") + 14.0 + 3.0 * gap } else { 0.0 };
+    // less than this is a stub, not a label (a short folder name alone can still be narrower: it is shown whole)
+    let label_min = measure("Mmmmmm …");
     let import_w = button(import_label, true);
     let develop_w = if browsing { button(crate::i18n::tr("Develop"), false) + gap } else { 0.0 };
     let show_w = crate::widgets::segments_width(row, &SHOW_LABELS) + gap;
@@ -897,11 +903,11 @@ fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Op
     // the checkbox in its own text style (egui's Button), the icon and the gap between them
     let button_font = egui::TextStyle::Button.resolve(row.style());
     let sub_w = row.painter().layout_no_wrap(crate::i18n::tr("Include subfolders").to_string(), button_font, t.text).size().x + 26.0 + gap;
-    let mut l = BarLayout { take: wide, show: browsing, sub: browsing, room: 0.0, name_w };
+    let mut l = BarLayout { take: wide, show: browsing, sub: browsing, room: 0.0, label: true, name_w };
     let right = |l: &BarLayout| {
         import_w + develop_w + if l.show { show_w } else { 0.0 } + if l.take { take_w } else { 0.0 } + if l.sub { sub_w } else { 0.0 } + gap
     };
-    let fits = |l: &BarLayout| avail - right(l) >= name_w + crumb_min;
+    let fits = |l: &BarLayout| avail - right(l) >= 0.0;
     for step in 0..3 {
         if fits(&l) {
             break;
@@ -913,6 +919,10 @@ fn bar_layout(row: &egui::Ui, import_label: &str, name: Option<&str>, folder: Op
         }
     }
     l.room = (avail - right(&l)).max(0.0);
+    // once a control has gone for want of room the label stays gone: the room it frees would bring the label
+    // back at a narrower width, and the bar would alternate between losing controls and losing the breadcrumb
+    let whole = l.take == wide && l.show == browsing && l.sub == browsing;
+    l.label = whole && l.room >= label_min;
     l
 }
 
@@ -945,6 +955,10 @@ fn folder_crumbs(app: &mut LccApp, ui: &mut egui::Ui, path: &str, max_w: f32) ->
         shown += 1;
     }
     let hidden = parents - shown;
+    // not even "…" fits: leave the parents out
+    if shown == 0 && max_w < dots_w {
+        return 0.0;
+    }
     let start = ui.cursor().left();
     let separator = |ui: &mut egui::Ui| {
         let (r, _) = ui.allocate_exact_size(vec2(14.0, 20.0), Sense::hover());
