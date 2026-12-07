@@ -128,7 +128,7 @@ fn install(dir: &Path, activity: Activity) {
     lcc_pipeline::scene_model::set_scene_model(Some(Arc::new(run)));
 }
 
-/// Runs the scene model on the graphics cards (one per card, the second card first, like the subject model) and on
+/// Runs the scene model on the graphics cards (one per card, each photo on the card that would finish it first, like the subject model) and on
 /// the processor (candle: Metal on macOS) when no card can.
 #[cfg(feature = "sam")]
 pub mod runner {
