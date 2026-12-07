@@ -214,6 +214,8 @@ pub enum EndStatus {
     Cancelled,
     /// The app lost track of it (waiting failed).
     Failed,
+    /// The app is quitting (Quit Anyway) and stopped waiting; the program keeps running.
+    Quit,
 }
 
 impl EndStatus {
@@ -222,6 +224,7 @@ impl EndStatus {
             EndStatus::Exited => "exited",
             EndStatus::Cancelled => "cancelled",
             EndStatus::Failed => "failed",
+            EndStatus::Quit => "quit",
         }
     }
 }

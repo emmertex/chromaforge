@@ -19,7 +19,31 @@ pub struct JointNoise {
     pub tolerance: f32,
 }
 
+/// The smallest noise variance the model holds, in every channel: a frame without a measurement has no noise at this floor,
+/// and a fit never goes below it. The one definition (the CPU's `JointNoise`, the fit and `distance` take it from here,
+/// the `nrcj` kernels' `NRCJ_NOISE_FLOOR` is injected from it).
+pub const NOISE_FLOOR: f64 = 1e-14;
+/// The relative luminance allowance of `distance`: a smooth surface may exchange colour without crossing a luminance
+/// boundary (`(DISTANCE_ALLOWANCE · y)²` is added to the noise in the denominator).
+pub const DISTANCE_ALLOWANCE: f32 = 0.025;
+/// The pilot's axis choice fades in from `PILOT_FADE.0` to `PILOT_FADE.1` times its bound ([`pilot_pick`]).
+pub const PILOT_FADE: (f32, f32) = (0.8, 1.25);
+/// The speck brake's luminance term: full brake up to half the chroma excess, none from `ALONE_REACH` times it.
+pub const ALONE_REACH: f32 = 1.5;
+/// The speck brake's compactness: a border share at or below `COMPACT_FROM − COMPACT_SPAN` is compact (1), at or above
+/// `COMPACT_FROM` is not (0), linear between.
+pub const COMPACT_FROM: f32 = 0.8;
+pub const COMPACT_SPAN: f32 = 0.3;
+/// The speck brake's strength reaches its full share at `BRAKE_REACH` times the threshold (smoothstep from the threshold).
+pub const BRAKE_REACH: f32 = 2.0;
+
 impl JointNoise {
+    /// The model of a frame whose noise could not be measured (too small, no usable samples): no noise (variance at the
+    /// floor, [`NOISE_FLOOR`], in every channel).
+    pub(crate) fn unmeasured() -> JointNoise {
+        JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [NOISE_FLOOR as f32; 3] }, ymax: [0.0; 3], tolerance: 1.0 }
+    }
+
     /// The variance of channel `i` (0 to 2) at luminance `y`, held at the brightest band the noise was
     /// measured on; another index gives the smallest variance, as [`NrcNoise::var`].
     pub fn var(&self, i: usize, y: f32) -> f32 {
@@ -38,7 +62,7 @@ fn yuv(c: [f32; 3]) -> [f32; 3] {
 /// cannot force a shadow scene's extrapolated highlight noise arbitrarily high.
 fn noise_model(img: &Rgb32f) -> JointNoise {
     if img.width < 3 || img.height < 3 {
-        return JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] }, ymax: [0.0; 3], tolerance: 1.0 };
+        return JointNoise::unmeasured();
     }
     let mut samples = Vec::new();
     push_samples(img, noise_sample_stride(img.len()), &mut samples);
@@ -107,7 +131,7 @@ pub fn noise_of_tiles(tiles: &[Rgb32f]) -> JointNoise {
         push_samples(t, stride, &mut samples);
     }
     if samples.is_empty() {
-        return JointNoise { model: NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] }, ymax: [0.0; 3], tolerance: 1.0 };
+        return JointNoise::unmeasured();
     }
     noise_from_samples(samples)
 }
@@ -162,7 +186,7 @@ fn fit_noise(samples: Vec<NoiseSample>) -> JointNoise {
     for band in samples.chunks(per).filter(|b| b.len() >= 32) {
         let y = band.iter().map(|p| p.0 as f64).sum::<f64>() / band.len() as f64;
         for (i, pts) in pts.iter_mut().enumerate() {
-            let mut variance = 1e-14f64;
+            let mut variance = NOISE_FLOOR;
             for scale in 0..3 {
                 r.clear();
                 r.extend(band.iter().map(|p| p.1[scale][i]));
@@ -175,8 +199,7 @@ fn fit_noise(samples: Vec<NoiseSample>) -> JointNoise {
             pts.push((y, variance, band.len() as f64));
         }
     }
-    let mut model = NrcNoise { alpha: [0.0; 3], beta: [1e-14; 3] };
-    let mut ymax = [0.0; 3];
+    let JointNoise { mut model, mut ymax, .. } = JointNoise::unmeasured();
     for (i, pts) in pts.iter().enumerate() {
         if pts.is_empty() {
             continue;
@@ -184,7 +207,7 @@ fn fit_noise(samples: Vec<NoiseSample>) -> JointNoise {
         let (a, b, top) = robust_line(pts);
         ymax[i] = top;
         model.alpha[i] = a as f32;
-        model.beta[i] = (b as f32).max(1e-14);
+        model.beta[i] = (b as f32).max(NOISE_FLOOR as f32);
     }
     JointNoise { model, ymax, tolerance: 1.0 }
 }
@@ -202,7 +225,7 @@ pub(crate) fn robust_line(pts: &[(f64, f64, f64)]) -> (f64, f64, f32) {
         let weighted: Vec<_> = pts
             .iter()
             .filter_map(|&(y, v, w)| {
-                let excess = v / (a * y + b).max(1e-14);
+                let excess = v / (a * y + b).max(NOISE_FLOOR);
                 let fade = (5.0 - excess).clamp(0.0, 1.0);
                 (fade > 0.0).then_some((y, v, w * (2.0 / excess.max(2.0)).powi(4) * fade))
             })
@@ -222,7 +245,7 @@ pub(crate) fn robust_line(pts: &[(f64, f64, f64)]) -> (f64, f64, f32) {
 #[cfg(test)]
 fn distance(a: [f32; 3], b: [f32; 3], noise: &JointNoise) -> f32 {
     let y = 0.5 * (a[0] + b[0]);
-    let allowance = (0.025 * y.max(0.0)).powi(2);
+    let allowance = (DISTANCE_ALLOWANCE * y.max(0.0)).powi(2);
     let terms: [f32; 3] = std::array::from_fn(|i| {
         let v = noise.var(i, y);
         let excess = ((a[i] - b[i]).powi(2) - v).max(0.0);
@@ -257,10 +280,10 @@ fn distance_run(a: [&[f32]; 3], b: [&[f32]; 3], noise: &JointNoise, out: &mut [f
     let (alpha, beta, ymax, tolerance) = (noise.model.alpha, noise.model.beta, noise.ymax, noise.tolerance);
     for ((((((o, &ay), &au), &av), &by), &bu), &bv) in out.iter_mut().zip(ay).zip(au).zip(av).zip(by).zip(bu).zip(bv) {
         let y = 0.5 * (ay + by);
-        let allowance = (0.025 * y.max(0.0)).powi(2);
+        let allowance = (DISTANCE_ALLOWANCE * y.max(0.0)).powi(2);
         // `JointNoise::var`; an excess of 0 divides to exactly 0, as the branch in `distance` gives
         let term = |i: usize, d: f32| {
-            let v = (alpha[i] * y.min(ymax[i]).max(0.0) + beta[i]).max(1e-14);
+            let v = (alpha[i] * y.min(ymax[i]).max(0.0) + beta[i]).max(NOISE_FLOOR as f32);
             let excess = (d.powi(2) - v).max(0.0);
             excess / (3.0 * tolerance * v + allowance)
         };
@@ -268,15 +291,14 @@ fn distance_run(a: [&[f32]; 3], b: [&[f32]; 3], noise: &JointNoise, out: &mut [f
     }
 }
 
-/// The exchange weight `exp(−max(distance, path))`; exactly 1 when both are 0 (no `exp` needed).
+/// The exchange weight of a direct neighbour, `exp(−distance)` (its path is the distance itself); exactly 1 for a distance of
+/// 0 (no `exp` needed).
 #[inline]
-fn weight(distance: f32, path: f32) -> f32 {
-    let m = distance.max(path);
-    if m == 0.0 { 1.0 } else { (-m).exp() }
+fn weight(distance: f32) -> f32 {
+    if distance == 0.0 { 1.0 } else { (-distance).exp() }
 }
 
-/// `weight(distance, path)` with the path given as exp(−path): min(exp(−distance), that), and no `exp`
-/// for a distance of 0.
+/// The weight of a longer path: min(exp(−distance), `path`), with the path given as exp(−path), and no `exp` for a distance of 0.
 #[inline]
 fn path_weight(distance: f32, path: f32) -> f32 {
     if distance == 0.0 { path } else { (-distance).exp().min(path) }
@@ -331,8 +353,8 @@ fn pilot(original: &Rgb32f, noise: &JointNoise) -> Planes {
 /// in between 0.8 and 1.25 times that bound instead of switching at it, so a pixel near the bound
 /// takes nearly the same pilot when the noise model moves by a hair.
 pub(crate) fn pilot_pick(o: [f32; 3], mh: [f32; 3], vh: f32, mv: [f32; 3], vvar: f32) -> [f32; 3] {
-    let sv = smoothstep(0.8, 1.25, vh / 4.0f32.max(4.0 * vvar));
-    let sh = smoothstep(0.8, 1.25, vvar / 4.0f32.max(4.0 * vh));
+    let sv = smoothstep(PILOT_FADE.0, PILOT_FADE.1, vh / 4.0f32.max(4.0 * vvar));
+    let sh = smoothstep(PILOT_FADE.0, PILOT_FADE.1, vvar / 4.0f32.max(4.0 * vh));
     if sv >= 1.0 {
         mv
     } else if sh >= 1.0 {
@@ -426,12 +448,18 @@ pub fn scale_plan(sigma: f32, w: usize, h: usize) -> Vec<(usize, f32)> {
 /// wrong value at a window's edge (treated as an image border) moves inwards by delta per sweep, two
 /// sweeps per scale; at the farthest pixel it reaches, a scale's weight and path still read up to delta
 /// further (at most the largest delta); the guide's blur and pilot reach a few pixels, the speck brake
-/// two more. Hence 2·Σdelta + max delta + 10. A window grown by it (or a GPU band's halo) filters its
+/// two more. Hence 2·Σdelta + max delta + [`GUIDE_MARGIN`]. A window grown by it (or a GPU band's halo) filters its
 /// kept pixels as the whole image does.
 pub fn reach(plan: &[(usize, f32)]) -> usize {
     let deltas = plan.iter().map(|d| d.0).fold(0usize, |a, d| a.saturating_add(d.saturating_mul(2)));
-    deltas.saturating_add(plan.last().map_or(0, |d| d.0)).saturating_add(10)
+    deltas.saturating_add(plan.last().map_or(0, |d| d.0)).saturating_add(GUIDE_MARGIN)
 }
+
+/// What [`reach`] adds past the scales: the guide's own reach (the pilot reads a pixel's blur and its axis means, 1 px
+/// around it, of the despeckled image, each pixel of which reads the speck brake's 5 × 5 window, 2 px: 3 px in all)
+/// and room to spare, since the weights decay but the dependence on a pixel does not stop (test:
+/// `the_windows_margin_covers_the_guides_own_reach`, which holds the margin at or over that bound).
+pub const GUIDE_MARGIN: usize = 10;
 
 /// Share of the filtered colour at Color `amount` (0..=1): a ramp up to the default 25.
 pub fn strength(amount: f32) -> f32 {
@@ -463,41 +491,54 @@ impl SpeckBrake {
     pub const OFF: SpeckBrake = SpeckBrake { threshold: f32::INFINITY, share: 0.0 };
 }
 
-/// The median (mean of the middle two) of 8 values, by an optimal 19-comparator sorting network
-/// (the GPU kernel uses the same one).
-fn median8(v: [f32; 8]) -> f32 {
-    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = v;
-    let cmp = |x: &mut f32, y: &mut f32| {
-        let (lo, hi) = (x.min(*y), x.max(*y));
-        (*x, *y) = (lo, hi);
-    };
-    cmp(&mut a, &mut c);
-    cmp(&mut b, &mut d);
-    cmp(&mut e, &mut g);
-    cmp(&mut f, &mut h);
-    cmp(&mut a, &mut e);
-    cmp(&mut b, &mut f);
-    cmp(&mut c, &mut g);
-    cmp(&mut d, &mut h);
-    cmp(&mut a, &mut b);
-    cmp(&mut c, &mut d);
-    cmp(&mut e, &mut f);
-    cmp(&mut g, &mut h);
-    cmp(&mut c, &mut e);
-    cmp(&mut d, &mut f);
-    cmp(&mut b, &mut e);
-    cmp(&mut d, &mut g);
-    cmp(&mut b, &mut c);
-    cmp(&mut d, &mut e);
-    cmp(&mut f, &mut g);
-    let _ = (a, b, c, f, g, h);
-    0.5 * (d + e)
+/// The comparators of the 19-comparator sorting network of 8 values (an optimal one): each `(i, j)` puts the smaller of
+/// element `i` and `j` into `i`, the larger into `j`, in this order. The speck brake's CPU ([`median8`]) runs these in a
+/// loop; the GPU's `med8` is generated from this table (`lcc-gpu`'s `median8_wgsl`, unrolled on plain variables a to h =
+/// elements 0 to 7), so there is no second copy to drift.
+pub const MEDIAN8_NETWORK: [(usize, usize); 19] = [
+    (0, 2),
+    (1, 3),
+    (4, 6),
+    (5, 7),
+    (0, 4),
+    (1, 5),
+    (2, 6),
+    (3, 7),
+    (0, 1),
+    (2, 3),
+    (4, 5),
+    (6, 7),
+    (2, 4),
+    (3, 5),
+    (1, 4),
+    (3, 6),
+    (1, 2),
+    (3, 4),
+    (5, 6),
+];
+/// The two elements of the sorted 8 whose mean is the median.
+pub const MEDIAN8_MIDDLE: (usize, usize) = (3, 4);
+
+/// The median (mean of the middle two) of 8 values, by the sorting network [`MEDIAN8_NETWORK`]. Public for the GPU's
+/// parity tests (the kernel's `med8` against this).
+pub fn median8(v: [f32; 8]) -> f32 {
+    // One compare-exchange of the table's comparator `$k`: with a literal `$k` its indices are constants, so the 19 steps
+    // below are straight-line code on registers (a `for` over the table was left a loop of indexed loads, 6x slower).
+    macro_rules! step {
+        ($v:ident $($k:literal)+) => {$({
+            let (i, j) = MEDIAN8_NETWORK[$k];
+            let (a, b) = ($v[i], $v[j]);
+            ($v[i], $v[j]) = (a.min(b), a.max(b));
+        })+};
+    }
+    // (the comparators are all of the table: its length is held below)
+    const _: () = assert!(MEDIAN8_NETWORK.len() == 19, "median8 steps through every comparator: extend the list below");
+    let mut v = v;
+    step!(v 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18);
+    0.5 * (v[MEDIAN8_MIDDLE.0] + v[MEDIAN8_MIDDLE.1])
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep;
 
 /// How much of a pixel's chroma the speck brake replaces by the median of the ring around it, and that
 /// median (Y, R−Y, B−Y), from the pixel `p`, the ring `ring` and the rest of the 5 × 5 border `rest`. A
@@ -529,7 +570,7 @@ fn speck_share(p: [f32; 3], ring: &[[f32; 3]; 8], rest: impl Iterator<Item = [f3
     // luminance: full brake up to half the chroma excess, none from 1.5 times it
     let dy = p[0] - m[0];
     let luminance = dy * dy / noise.var(0, y);
-    let alone = ((1.5 * excess - luminance) / excess).clamp(0.0, 1.0);
+    let alone = ((ALONE_REACH * excess - luminance) / excess).clamp(0.0, 1.0);
     if alone <= 0.0 {
         return (0.0, m);
     }
@@ -542,8 +583,8 @@ fn speck_share(p: [f32; 3], ring: &[[f32; 3]; 8], rest: impl Iterator<Item = [f3
         .chain(rest)
         .map(|q| ((q[1] - m[1]) * du / vu + (q[2] - m[2]) * dv / vv) / excess)
         .fold((0.0f32, 0.0f32), |(a, b), s| if s > a { (s, a) } else { (a, b.max(s)) });
-    let compact = ((0.8 - second) / 0.3).clamp(0.0, 1.0);
-    (brake.share * smoothstep(brake.threshold, 2.0 * brake.threshold, excess) * alone * compact, m)
+    let compact = ((COMPACT_FROM - second) / COMPACT_SPAN).clamp(0.0, 1.0);
+    (brake.share * smoothstep(brake.threshold, BRAKE_REACH * brake.threshold, excess) * alone * compact, m)
 }
 
 /// Replace the chroma of compact colour specks by that of their surroundings (see `speck_share`), in the
@@ -696,11 +737,11 @@ fn denoise_with(img: &mut Rgb32f, params: &NrcParams, step: usize, detail: f32, 
                     *link = [0.0; 2];
                     *out = [1.0; 2];
                     if x + 1 < w {
-                        link[0] = weight(d0, d0);
+                        link[0] = weight(d0);
                         out[0] = link[0];
                     }
                     if y + 1 < h {
-                        link[1] = weight(d1, d1);
+                        link[1] = weight(d1);
                         out[1] = link[1];
                     }
                 }
@@ -1107,8 +1148,8 @@ mod tests {
     fn noise_variance_of_an_unknown_channel_is_the_smallest() {
         let noise = JointNoise { model: NrcNoise { alpha: [1.0; 3], beta: [0.5; 3] }, ymax: [1.0; 3], tolerance: 1.0 };
         assert_eq!(noise.var(1, 4.0), 1.5, "held at the brightest band measured");
-        assert_eq!(noise.var(3, 4.0), 1e-14);
-        assert_eq!(noise.var(usize::MAX, f32::NAN), 1e-14);
+        assert_eq!(noise.var(3, 4.0), NOISE_FLOOR as f32);
+        assert_eq!(noise.var(usize::MAX, f32::NAN), NOISE_FLOOR as f32);
     }
 
     /// The fitted noise line moves smoothly as a band's variance crosses the outlier bound.
@@ -1199,6 +1240,225 @@ mod tests {
         distance_run(planes.run(0, 0, 64).unwrap(), planes.run(2, 0, 64).unwrap(), &noise, &mut out);
         for (x, d) in out.iter().enumerate() {
             assert_eq!(d.to_bits(), distance(img.get(x, 0), img.get(x, 2), &noise).to_bits(), "pixel {x}");
+        }
+    }
+
+    /// The Color slider's mappings are the documented ones: the share of the filtered colour ramps from 0 to 1 at the
+    /// default 25 and stays; Color Detail moves the edge tolerance from 1.5 to 0.5; the speck brake is the same up to 25,
+    /// then stronger up to 100. And the production entry (`denoise`) is the filter at those values, bit for bit.
+    #[test]
+    fn the_color_sliders_map_as_documented() {
+        assert_eq!(strength(0.0), 0.0);
+        assert!((strength(0.125) - 0.5).abs() < 1e-6, "{}", strength(0.125));
+        assert_eq!(strength(0.25), 1.0, "the default Color 25 is the full share");
+        assert_eq!(strength(1.0), 1.0);
+        assert_eq!((strength(-1.0), strength(7.0)), (0.0, 1.0));
+        let shares: Vec<f32> = (0..=40).map(|i| strength(i as f32 / 40.0)).collect();
+        assert!(shares.windows(2).all(|w| w[0] <= w[1]), "monotone: {shares:?}");
+        assert!(shares.iter().take(11).all(|&v| v < 1.0 || v == shares[10]), "the ramp reaches 1 at 25 and not before");
+        assert_eq!(tolerance(0.0), 1.5);
+        assert_eq!(tolerance(0.5), 1.0);
+        assert_eq!(tolerance(1.0), 0.5);
+        assert_eq!((tolerance(-3.0), tolerance(3.0)), (1.5, 0.5));
+        for amount in [0.0, 0.1, 0.25] {
+            let b = speck_brake(amount);
+            assert_eq!((b.threshold, b.share), (64.0, 0.5), "Color {amount}: the brake is the weak one up to 25");
+        }
+        let mid = speck_brake(0.625);
+        assert!((mid.threshold - 44.5).abs() < 1e-4 && (mid.share - 0.75).abs() < 1e-6, "{mid:?}");
+        for amount in [1.0, 4.0] {
+            let b = speck_brake(amount);
+            assert_eq!((b.threshold, b.share), (25.0, 1.0), "Color {amount}: the strongest brake");
+        }
+        // `denoise` is `denoise_grid` at the mapped values
+        let clean = Rgb32f::from_fn(64, 48, |x, _| if x < 30 { [0.02, 0.012, 0.006] } else { [0.012, 0.03, 0.01] });
+        let input = noisy(&clean, 0x2545_f491_4f6c_dd1d, 0.004);
+        for (amount, detail) in [(0.1, 0.3), (0.125, 0.5), (0.25, 0.5), (0.6, 0.9)] {
+            let (mut a, mut b) = (input.clone(), input.clone());
+            denoise(&mut a, &params(1), detail, amount, None);
+            denoise_grid(&mut b, &params(1), 1, detail, strength(amount), speck_brake(amount));
+            assert_eq!(a.data, b.data, "Color {amount}, detail {detail}");
+            // and the share is the ramp's: half the correction at 12.5 as at 25
+            if amount == 0.125 {
+                let mut full = input.clone();
+                denoise(&mut full, &params(1), detail, 0.25, None);
+                for ((p, h), f) in input.data.iter().zip(&a.data).zip(&full.data) {
+                    for k in 0..3 {
+                        assert!((h[k] - p[k] - 0.5 * (f[k] - p[k])).abs() < 1e-6, "half the correction at Color 12.5");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `pilot_pick`: the mean along the clearly smoother axis where the other is above 4 and more than 4 times as rough,
+    /// the blur otherwise, fading in between 0.8 and 1.25 times that bound (the table, at and around each edge).
+    #[test]
+    fn the_pilot_picks_the_smoother_axis_only_where_the_other_is_clearly_rougher() {
+        let (o, mh, mv) = ([1.0, 2.0, 3.0], [10.0, 20.0, 30.0], [100.0, 200.0, 300.0]);
+        let pick = |vh: f32, vvar: f32| pilot_pick(o, mh, vh, mv, vvar);
+        let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= 1e-3 * y.abs().max(1.0));
+        // horizontal much rougher: the vertical mean; the other way: the horizontal mean
+        assert_eq!(pick(100.0, 1.0), mv);
+        assert_eq!(pick(1.0, 100.0), mh);
+        // both smooth, both rough, or the same: the blur
+        assert_eq!(pick(1.0, 1.0), o);
+        assert_eq!(pick(100.0, 100.0), o);
+        assert_eq!(pick(4.0, 4.0), o);
+        // the floor of 4: a roughness of 3 against a vertical that is dead flat is not "above 4" (a flat patch of noise
+        // must not choose an axis), 4.2 is on the way, 5 (1.25 times the floor) is chosen
+        assert_eq!(pick(3.0, 0.0), o, "below the floor of 4: the blur");
+        assert_eq!(pick(3.2, 0.0), o, "0.8 times the floor: the fade has not begun");
+        assert!(near(pick(4.2, 0.0), [58.7, 117.4, 176.1]), "{:?}: the fade, 58 % of the way to the vertical mean", pick(4.2, 0.0));
+        assert_eq!(pick(5.0, 0.0), mv, "1.25 times the floor: chosen");
+        assert_eq!(pick(5.0, 0.0), pick(500.0, 0.0));
+        // the bound is 4 times the other axis' roughness where that is above 1
+        assert_eq!(pick(10.0, 2.0), mv, "exactly 1.25 times 4 x 2");
+        assert!(near(pick(9.6, 2.0), [96.6, 193.2, 289.8]), "{:?}: 1.2 times the bound, 97 % of the way", pick(9.6, 2.0));
+        assert_eq!(pick(6.4, 2.0), o, "0.8 times the bound");
+        // symmetric
+        assert_eq!(pick(0.0, 5.0), mh);
+        assert_eq!(pick(0.0, 3.0), o);
+    }
+
+    /// The noise line through exact bands is the line, resting on the brightest band; a band at 4.5 times the line still
+    /// counts (its weight is fading), one at 5.5 times does not and cannot move the line or the support.
+    #[test]
+    fn the_robust_line_follows_the_bands_it_trusts() {
+        let (a, b) = (0.003f64, 2e-5f64);
+        let line = |y: f64| a * y + b;
+        let exact: Vec<(f64, f64, f64)> = (0..16).map(|i| (0.05 + 0.06 * i as f64, line(0.05 + 0.06 * i as f64), 1000.0)).collect();
+        let (fa, fb, top) = robust_line(&exact);
+        assert!((fa - a).abs() < 1e-9 && (fb - b).abs() < 1e-9, "{fa} {fb}");
+        assert_eq!(top, 0.95f32);
+        let with_bright = |excess: f64| {
+            let mut pts = exact.clone();
+            pts.push((0.99, excess * line(0.99), 1000.0));
+            robust_line(&pts)
+        };
+        let (_, _, top45) = with_bright(4.5);
+        assert_eq!(top45, 0.99f32, "a band at 4.5 times the noise still counts");
+        let (fa, fb, top55) = with_bright(5.5);
+        assert_eq!(top55, 0.95f32, "a band at 5.5 times the noise does not");
+        assert!((fa - a).abs() < 1e-9 && (fb - b).abs() < 1e-9, "and does not move the line: {fa} {fb}");
+        // a dim outlier among the bands is dropped too
+        let mut dim = exact.clone();
+        if let Some(p) = dim.get_mut(2) {
+            p.1 *= 30.0;
+        }
+        let (fa, fb, top) = robust_line(&dim);
+        assert!((fa - a).abs() < 0.05 * a && (fb - b).abs() < 0.2 * b && top == 0.95f32, "{fa} {fb} {top}");
+    }
+
+    /// The samples of the noise fit are spread over both parities of the columns and rows, whatever the size: an even
+    /// stride on an even-width plane would read one parity only (the CPU and the GPU take the same pixels).
+    #[test]
+    fn the_noise_samples_are_odd_strides_apart_and_cover_both_parities() {
+        let s = crate::local::NRC_SAMPLES;
+        assert_eq!(noise_sample_stride(0), 1);
+        assert_eq!(noise_sample_stride(1), 1);
+        assert_eq!(noise_sample_stride(s), 1);
+        assert_eq!(noise_sample_stride(s + 1), 3, "two per sample would be even");
+        assert_eq!(noise_sample_stride(2 * s), 3);
+        assert_eq!(noise_sample_stride(3 * s), 3);
+        assert_eq!(noise_sample_stride(3 * s + 1), 5);
+        for len in [s - 1, s, s + 1, 2 * s, 5 * s + 17, 32 * s, 33 * s, 64 * s + 1] {
+            let stride = noise_sample_stride(len);
+            assert!(stride % 2 == 1 && stride >= len.div_ceil(s) && stride <= len.div_ceil(s) + 1, "{len}: {stride}");
+        }
+        // a 2048 × 2048 plane (32 per sample: even): columns and rows of both parities are read
+        let (w, len) = (2048usize, 2048 * 2048);
+        let stride = noise_sample_stride(len);
+        let sampled: Vec<usize> = (0..len).step_by(stride).collect();
+        assert!(sampled.len() <= s);
+        for parity in [0, 1] {
+            assert!(sampled.iter().any(|i| (i % w) % 2 == parity), "no sample in a column of parity {parity}");
+            assert!(sampled.iter().any(|i| (i / w) % 2 == parity), "no sample in a row of parity {parity}");
+        }
+    }
+
+    /// How far (px, along an axis) a change of one input pixel moves the guide the filter reads its weights from (the
+    /// speck brake's 5 × 5 window, then the pilot's blur and its axis means): the farthest guide pixel that changes by more
+    /// than float noise, for a colour speck, a luminance spike and a plain step, at brake strength 100.
+    fn guide_support() -> usize {
+        let (w, h) = (61usize, 61usize);
+        let clean = Rgb32f::from_fn(w, h, |x, _| if x < 30 { [0.03, 0.02, 0.01] } else { [0.02, 0.03, 0.012] });
+        let input = noisy(&clean, 0x2545_f491_4f6c_dd1d, 0.003);
+        let noise = noise_of_tiles(std::slice::from_ref(&input));
+        let guide = |img: &Rgb32f| {
+            let mut original = img.map(yuv);
+            despeck(&mut original, &noise, speck_brake(1.0));
+            pilot(&original, &noise)
+        };
+        let base = guide(&input);
+        let (cx, cy) = (30usize, 30usize);
+        let mut support = 0;
+        for change in [[0.05f32, -0.02377, 0.05], [0.4, 0.4, 0.4], [-0.02, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.0, 0.02]] {
+            let mut changed = input.clone();
+            if let Some(p) = changed.data.get_mut(cy * w + cx) {
+                *p = std::array::from_fn(|k| p[k] + change[k]);
+            }
+            let moved = guide(&changed);
+            for (a, b) in base.c.iter().zip(&moved.c) {
+                for (i, (p, q)) in a.iter().zip(b).enumerate() {
+                    if (p - q).abs() > 1e-6 {
+                        support = support.max((i % w).abs_diff(cx)).max((i / w).abs_diff(cy));
+                    }
+                }
+            }
+        }
+        support
+    }
+
+    /// The window margin past the scales' reach covers what the guide itself reads around a pixel: the speck brake's
+    /// 5 × 5 window (2 px), then the pilot (the blur of 0.8, whose three boxes read their radii's sum, or the axis means
+    /// at one pixel: the larger). A single input pixel moves the guide a pixel away at least, and never past that formal bound, and the
+    /// margin is at least the bound at every scale (the margin has to stay under the stages it covers, and over them).
+    #[test]
+    fn the_windows_margin_covers_the_guides_own_reach() {
+        let blur: usize = lcc_raster::blur::box_radii(0.8).iter().sum();
+        let formal = 2 + blur.max(1);
+        let support = guide_support();
+        assert!((1..=formal).contains(&support), "a pixel moves the guide up to {support} px away; the formal bound is {formal}");
+        for sigma in [4.0f32, 12.0, 27.0] {
+            let plan = scale_plan(sigma, usize::MAX, usize::MAX);
+            let scales: usize = plan.iter().map(|d| 2 * d.0).sum::<usize>() + plan.last().map_or(0, |d| d.0);
+            let margin = reach(&plan) - scales;
+            assert!(margin >= formal, "sigma {sigma}: a margin of {margin} px past the scales does not cover the guide's {formal}");
+            assert_eq!(margin, GUIDE_MARGIN, "the margin is the named one");
+        }
+        assert_eq!(reach(&[]), GUIDE_MARGIN, "no scales: the guide's margin alone");
+    }
+
+    /// The network sorts: its median is the mean of the middle two of the sorted values, for every ordering of ties and
+    /// sign, and the comparators are 19 pairs of distinct elements.
+    #[test]
+    fn median8_is_the_median_of_eight() {
+        assert!(MEDIAN8_NETWORK.iter().all(|&(i, j)| i < j && j < 8));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // a handful of distinct values, so ties are common, both signs
+            (seed >> 40) as f32 % 5.0 - 2.0
+        };
+        for _ in 0..5000 {
+            let v: [f32; 8] = std::array::from_fn(|_| next());
+            let mut sorted = v;
+            sorted.sort_by(f32::total_cmp);
+            assert_eq!(median8(v), 0.5 * (sorted[3] + sorted[4]), "{v:?}");
+        }
+    }
+
+    /// A frame whose noise cannot be measured (under 3 px, or no usable sample) has the no-noise model: every variance at the
+    /// floor, whatever the luminance, and the edge tolerance neutral.
+    #[test]
+    fn a_frame_without_a_measurement_has_the_no_noise_model() {
+        let all_nan = Rgb32f::filled(8, 8, [f32::NAN; 3]);
+        for noise in [noise_model(&Rgb32f::new(2, 9)), noise_of_tiles(&[all_nan]), noise_of_tiles(&[])] {
+            assert!((0..3).all(|i| [0.0, 0.3, 5.0].iter().all(|&y| noise.var(i, y) == NOISE_FLOOR as f32)), "{noise:?}");
+            assert_eq!(noise.tolerance, 1.0);
         }
     }
 }

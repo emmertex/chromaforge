@@ -306,10 +306,18 @@ pub(crate) fn crop_view(
                         _ => (area.width() / b.width()).min(area.height() / b.height()),
                     };
                     let k = if finite(k) { k } else { 1.0 };
-                    let size = b.size() * k;
-                    let pan = bounded_pan(area, size, pan);
-                    let shift = vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y);
-                    (area.center() - shift - b.center().to_vec2() * k, k)
+                    match zoom {
+                        Zoom::Percent(p) if finite(p) && finite(ppp) => {
+                            let size = b.size() * k;
+                            let pan = bounded_pan(area, size, pan);
+                            let shift = vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y);
+                            (area.center() - shift - b.center().to_vec2() * k, k)
+                        }
+                        // fitted: the crop box in the middle of the view, the photo around it
+                        // running off screen where the crop leaves it; a moved photo stays where
+                        // it was dragged
+                        _ => (area.center(), k),
+                    }
                 }
             };
             CanvasMap::new(&cf, Rect::from_center_size(centre, vec2(nw * k, nh * k)))
@@ -615,7 +623,7 @@ pub(crate) fn output_px(frame: &Frame) -> [usize; 2] {
 pub(crate) fn focus_box(photo: &lcc_catalog::Photo) -> Option<lcc_geom::Rect> {
     let f = photo.meta.focus.as_ref()?;
     let d = &photo.develop;
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, photo.embedded_lens.as_deref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, lcc_engine::media::render_lens(photo));
     let [w, h] = output_px(&frame);
     let to_out = frame.out_to_norm(w, h).inverse()?;
     // stored on the upright photo: the user's Rotate / Flip on top, then the crop
@@ -1081,7 +1089,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             app.gesture = None;
         }
     }
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_deref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, lcc_engine::media::render_lens(&photo));
     let aspect = frame.aspect() as f32;
     let ppp = ui.ctx().pixels_per_point();
     let area = canvas.shrink(if fullscreen {
@@ -1429,7 +1437,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     far_prefetch_slot(at)
                 };
                 let Some(np) = app.session.catalog.photo(nid).cloned() else { continue };
-                let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, !crop_tool, np.embedded_lens.as_deref());
+                let nf = Frame::with_lens(
+                    np.width.max(1) as usize,
+                    np.height.max(1) as usize,
+                    &np.develop,
+                    !crop_tool,
+                    lcc_engine::media::render_lens(&np),
+                );
                 let na = nf.aspect() as f32;
                 let nnative = output_px(&nf);
                 let nlong = nnative[0].max(nnative[1]);
@@ -5065,13 +5079,17 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // stroke's dab spacing, feather and flow (issue #517)
         // a mask with settings and Auto Mask off shows the stroke's effect while it is painted (the
         // stroke goes to the mask live); the red stroke is for a mask without settings, or with the
-        // overlay on
+        // overlay on. A tool armed for a new mask counts as one with settings when the new mask will
+        // start with some (dialed in or a mask effect applied before the first stroke): the first
+        // live send makes the mask, and the rest of the stroke goes into it
         let target = if app.ui.mask_new.is_some() { None } else { d.masks.iter().find(|m| Some(m.id) == active) };
-        let live = !app.ui.brush_auto_mask && target.is_some_and(mask_has_settings);
+        let new_with_settings = app.ui.mask_new.is_some() && app.session.mask_next != lcc_develop::LocalAdjustments::default();
+        let live = !app.ui.brush_auto_mask && (new_with_settings || target.is_some_and(mask_has_settings));
+        // (sent from the press on: the stroke never shows in the overlay colour first)
         if live
             && resp.dragged()
             && let Some(Gesture::Brush { points, pressure, erase, sent }) = &app.gesture
-            && points.len() > 1
+            && !points.is_empty()
         {
             let (points, pressure, erase, sent) = (points.clone(), pressure.clone(), erase.clone(), *sent);
             if sent == 0 {
@@ -5084,9 +5102,18 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             {
                 *sent = n;
                 ui.ctx().request_repaint();
+                // the first send of a tool armed for a new mask made it: the rest goes into it
+                if app.ui.mask_new.take().is_some() {
+                    app.ui.active_mask_component = Some(0);
+                }
             }
         }
-        if let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture {
+        // the stroke is drawn in the overlay's colour only while the overlay is on: with it off the stroke shows
+        // nothing of its own (a mask with settings shows its effect, sent live)
+        if !live
+            && app.ui.mask_overlay
+            && let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture
+        {
             let screen: Vec<Pos2> = {
                 let mmap = map.for_mask_id(d, active);
                 points.iter().map(|q| mmap.screen(*q)).collect()
@@ -5637,11 +5664,12 @@ fn frame_long_norm(map: &CanvasMap) -> (f64, f64) {
 }
 
 /// Auto's condition for the Tool Overlay (Shift+H): the pointer is over the photo, or a pin is
-/// being dragged.
+/// being dragged, or (Remove) the Size or Feather slider that shapes the spots' outlines is being dragged. The
+/// pointer on the rest of the Remove panel hides them, so the result of a setting can be judged.
 fn pins_live(app: &LccApp, resp: &egui::Response, map: &CanvasMap) -> bool {
     let hover_pos = resp.hover_pos().or_else(|| resp.ctx.input(|i| i.pointer.hover_pos()));
     hover_pos.is_some_and(|q| map.rect.contains(q))
-        || (app.ui.right == RightPanel::Remove && hover_pos.is_some_and(|q| app.right_panel_rect.is_some_and(|r| r.contains(q))))
+        || (app.ui.right == RightPanel::Remove && app.ui.dragging_control.as_deref().is_some_and(|c| matches!(c, "ui.removeSize" | "ui.removeFeather")))
         || matches!(app.gesture, Some(Gesture::SpotMove { .. } | Gesture::MaskHandle { .. }))
         // a handle moved with the keyboard stays shown while it has the focus
         || crate::canvas_keys::has_focus(&resp.ctx)

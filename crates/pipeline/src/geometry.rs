@@ -2,23 +2,28 @@
 //! flips — and the mapping between output pixels and normalized coordinates (used by masks, spots and
 //! on-canvas tools).
 //!
-//! Normalized coordinates (masks, spots, crop) refer to the *transformed* image: the oriented source after
-//! lens correction and perspective, at the source's size. Everything is sampled in one resample.
+//! Normalized coordinates of spots, red eye and the crop refer to the *transformed* image: the oriented source after
+//! lens correction and perspective, at the source's size. Masks are on the photo before the warp
+//! ([`Frame::masks_on_photo`], [`Frame::for_mask`], `lcc_develop::Mask::on_photo`), or on the transformed image for an
+//! older one. Everything is sampled in one resample.
 
 use lcc_develop::{DevelopSettings, EmbeddedLens};
 use lcc_geom::{Affine, CropGeometry, Homography, Orientation, Point, Rect};
-use lcc_raster::resample::{Filter, resize, try_resize};
-use lcc_raster::{AllocError, Coverage, Plane, Rgb32f, par_rows};
+use lcc_raster::resample::{Filter, Pixel, resize, try_resize};
+use lcc_raster::{AllocError, Coverage, Image, Plane, Rgb32f, par_rows};
 
 use crate::optics::{Warp, reorient_lens};
+
+/// The area-downscale filter an alpha plane takes in place of one that rings ([`Frame::alpha_filter`]).
+pub const ALPHA_PREFILTER: Filter = Filter::Mitchell;
 
 /// Linear value of areas outside the source after a warp (a light neutral, like an empty canvas).
 pub const BLANK: [f32; 3] = [0.55, 0.55, 0.55];
 
 /// The most pixels a render enlarged past its photo's own size can have: 512 megapixels,
 /// Lightroom's ceiling too, and the same cap the export path applies (`MAX_ENLARGED_PIXELS` in
-/// `crates/engine/src/export/options.rs`; that path was already bounded — this bounds the pipeline
-/// itself, so every caller of [`Frame::fit`] is covered). An output at or under the photo's own
+/// `crates/engine/src/export.rs` *is* this constant, so the two cannot drift; that path was already
+/// bounded — this bounds the pipeline itself, so every caller of [`Frame::fit`] is covered). An output at or under the photo's own
 /// pixel count is never held to the ceiling, so a full-size render of a photo larger than this is
 /// unaffected. [`Frame::fit`] scales an over-ceiling output down to it instead of allocating it: a
 /// request box far beyond the photo aborted the process on allocation, which `catch_unwind` cannot
@@ -73,7 +78,7 @@ impl Frame {
         // a crop extended past the photo (issue #861) shows blank canvas there: sampled through a warp
         // (an identity one when nothing else warps), whose pixels past the source are blank, never the
         // photo's edge pixels drawn out
-        let extend = apply_crop && s.crop.extend;
+        let extend = Frame::extends_past_photo(s, apply_crop);
         // bounded: a crop from a sidecar or an agent can reach far past the photo (issue #2555)
         let crop = match (apply_crop, extend) {
             (false, _) => CropGeometry::default(),
@@ -105,10 +110,23 @@ impl Frame {
             masks_on_photo: false,
         };
         // (an extended crop keeps the canvas the lens correction shows past the photo, for the fill)
-        if apply_crop && !extend {
+        if Frame::keeps_crop_inside_photo(s, apply_crop) {
             f.constrain_to_image(s.geometry.constrain_crop);
         }
         f
+    }
+
+    /// Whether the frame for `s` draws a crop extended past the photo (Extend Past the Edge, issue #861).
+    pub(crate) fn extends_past_photo(s: &DevelopSettings, apply_crop: bool) -> bool {
+        apply_crop && s.crop.extend
+    }
+
+    /// Whether the frame for `s` pulls its crop inside the warped photo ([`Frame::constrain_to_image`]): a crop
+    /// that is cut to size does, an extended one never (it shows the canvas past the photo on purpose). One
+    /// answer for every place that constrains: the frame's own, and the one after the estimated lateral CA
+    /// ([`crate::frame_for`]) that used to skip this test and shrank an extended crop back inside.
+    pub(crate) fn keeps_crop_inside_photo(s: &DevelopSettings, apply_crop: bool) -> bool {
+        apply_crop && !Frame::extends_past_photo(s, apply_crop)
     }
 
     /// `crop` as the crop tool draws it on this frame's photo: shrunk about its centre as the
@@ -302,7 +320,8 @@ impl Frame {
     /// Output pixels per unit of the oriented image's long edge.
     pub fn px_per_long(&self, out_w: usize) -> f64 {
         let r = self.crop.rect_px(self.ow, self.oh);
-        out_w as f64 / r.width() * self.ow.max(self.oh)
+        // (a crop of no width counts as one source pixel, as in `aspect`: dividing by 0 made every radius infinite)
+        out_w as f64 / r.width().max(1.0) * self.ow.max(self.oh)
     }
 
     /// Affine from output pixel coordinates to oriented-image pixel coordinates.
@@ -323,6 +342,15 @@ impl Frame {
         Affine::scale(1.0 / self.ow, 1.0 / self.oh) * self.out_to_oriented(out_w, out_h)
     }
 
+    /// A position read off a render of this frame, as a fraction (0..1) of that render → the same place as a fraction of
+    /// the transformed image (the render without its flips: where spots, red eye and the crop live). `None` where that is
+    /// not a place (a frame that gives no finite position). The one definition of "render fraction → spot coordinates":
+    /// [`Frame::out_to_source`] goes on from here to the source, and dust and blemish positions are stored through it.
+    pub fn out_to_transformed(&self, p: Point) -> Option<Point> {
+        let q = self.out_to_norm(1, 1).apply(p);
+        (q.x.is_finite() && q.y.is_finite()).then_some(q)
+    }
+
     /// Normalized oriented coords → output pixel (inverse of `out_to_norm`).
     pub fn norm_to_out(&self, out_w: usize, out_h: usize) -> Affine {
         self.out_to_norm(out_w, out_h).inverse().unwrap_or(Affine::IDENTITY)
@@ -341,7 +369,7 @@ impl Frame {
     /// The warp mask coordinates go through: the lens / perspective warp when masks are on the
     /// photo and it moves pixels, else none (mask coordinates are then normalized coordinates).
     pub fn mask_warp(&self) -> Option<&Warp> {
-        self.warp.as_ref().filter(|w| self.masks_on_photo && w.moves_pixels())
+        self.photo_warp().filter(|_| self.masks_on_photo)
     }
 
     /// Output pixel → mask coordinates (see [`Frame::masks_on_photo`]).
@@ -366,6 +394,34 @@ impl Frame {
         }
     }
 
+    /// Where the rectangle `b` of the oriented photo (normalized `[x0, y0, x1, y1]`: where masks and stored analyses live)
+    /// shows in a `w × h` render of this frame, as the bounds of its outline in output pixels (not rounded or clamped to
+    /// the render). The flips, a lens or perspective correction, Upright and Transform bend and mirror the rectangle,
+    /// so its sides are walked ([`RECT_WALK_STEPS`] steps each), not just its corners, which would under-cover the
+    /// edges that bow out (a strong lens, a keystone). `None` when no point of the outline can be placed. The one
+    /// definition of "the box a photo rectangle covers in the render"; callers decide what an outline that could not be
+    /// placed completely ([`MappedRect::complete`]) means for them.
+    pub fn photo_rect_in_output(&self, b: [f64; 4], w: usize, h: usize) -> Option<MappedRect> {
+        let to_out = self.for_mask(true).mask_to_out(w, h);
+        let (mut x0, mut x1, mut y0, mut y1) = (f64::MAX, f64::MIN, f64::MAX, f64::MIN);
+        let (mut placed, mut complete) = (false, true);
+        for i in 0..=RECT_WALK_STEPS {
+            let t = i as f64 / RECT_WALK_STEPS as f64;
+            let (x, y) = (b[0] + (b[2] - b[0]) * t, b[1] + (b[3] - b[1]) * t);
+            for p in [Point::new(x, b[1]), Point::new(x, b[3]), Point::new(b[0], y), Point::new(b[2], y)] {
+                match to_out(p).filter(|q| q.x.is_finite() && q.y.is_finite()) {
+                    Some(q) => {
+                        (x0, x1) = (x0.min(q.x), x1.max(q.x));
+                        (y0, y1) = (y0.min(q.y), y1.max(q.y));
+                        placed = true;
+                    }
+                    None => complete = false,
+                }
+            }
+        }
+        placed.then_some(MappedRect { bounds: [x0, y0, x1, y1], complete })
+    }
+
     /// Normalized coordinates of this frame's transformed image → mask coordinates.
     pub fn norm_to_mask(&self, n: Point) -> Point {
         match self.mask_warp() {
@@ -380,6 +436,87 @@ impl Frame {
     /// Mask coordinates → normalized coordinates of this frame's transformed image.
     pub fn mask_to_norm(&self, n: Point) -> Point {
         mask_to_norm(self.mask_warp(), self.ow, self.oh, n)
+    }
+
+    /// A position of the oriented photo (normalized: the EXIF-oriented source with this frame's user orientation, before
+    /// the warp; where masks and the stored segmentations live) → the same place on the EXIF-oriented source, normalized.
+    /// The one place the user orientation is undone; [`Frame::source_to_photo`] is its inverse.
+    pub fn photo_to_source(&self, p: Point) -> Point {
+        photo_to_source(self.orient, p)
+    }
+
+    /// [`Frame::photo_to_source`] the other way: a position of the EXIF-oriented source (normalized) on the oriented photo.
+    pub fn source_to_photo(&self, p: Point) -> Point {
+        source_to_photo(self.orient, p)
+    }
+
+    /// What output pixel `(x, y)` of a render shows (`o2t` = [`Frame::out_to_oriented`] of that render): its
+    /// position on the oriented photo in pixels (`ow × oh`, before the warp; the green plane under a lens that moves the
+    /// colours apart) and the vignetting gain there. `None` on blank canvas past the photo's edge, unless `past_edge`
+    /// (a fill of that canvas is placed there too: [`crate::genpatch::apply_edge_fill`]); `None` too where the warp
+    /// gives no finite position (`past_edge` only; the other test is the edge).
+    ///
+    /// The one definition of "output pixel → warp → photo" every per-pixel reader of the source shares (the generated
+    /// patches, the camera's local tone map, the segmentation mattes): they used to write the chain out by hand and
+    /// differed in what they did past the edge.
+    pub fn out_pixel_to_photo(&self, o2t: &Affine, x: usize, y: usize, past_edge: bool) -> Option<(Point, f32)> {
+        match &self.warp {
+            Some(wp) => {
+                let (_, g) = if past_edge { wp.frame_past_edge(o2t, x, y)? } else { wp.frame(o2t, x, y)? };
+                Some((g, if wp.has_gain() { wp.gain(g) } else { 1.0 }))
+            }
+            None => Some((o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)), 1.0)),
+        }
+    }
+
+    /// The warp the photo's pixels go through (whether the masks are on the photo or not): the lens / perspective warp
+    /// when it moves pixels, else none. [`Frame::mask_warp`] is this one for a frame whose masks are on the photo.
+    fn photo_warp(&self) -> Option<&Warp> {
+        self.warp.as_ref().filter(|w| w.moves_pixels())
+    }
+
+    /// A position of the transformed image (normalized: where spots, red eye and the crop live) → the same place on
+    /// the EXIF-oriented source, normalized: through the lens and perspective warp, then back through the user
+    /// orientation. [`Frame::source_to_transformed`] is its inverse.
+    pub fn transformed_to_source(&self, p: Point) -> Point {
+        let q = Point::new(p.x * self.ow, p.y * self.oh);
+        let g = match self.photo_warp() {
+            Some(w) => w.to_source(q, 1),
+            None => q,
+        };
+        self.photo_to_source(Point::new(g.x / self.ow, g.y / self.oh))
+    }
+
+    /// The inverse of [`Frame::transformed_to_source`] (within a hundredth of a pixel). `None` where the warp cannot
+    /// be inverted (far outside a strong one) or the position is not a number.
+    pub fn source_to_transformed(&self, p: Point) -> Option<Point> {
+        let n = self.source_to_photo(p);
+        let t = match self.photo_warp() {
+            Some(w) => {
+                let t = w.from_source(Point::new(n.x * self.ow, n.y * self.oh))?;
+                Point::new(t.x / self.ow, t.y / self.oh)
+            }
+            None => n,
+        };
+        (t.x.is_finite() && t.y.is_finite()).then_some(t)
+    }
+
+    /// Where a position of a `w × h` render of this frame (output pixels; pixel centres at `+ 0.5`) lies on the
+    /// EXIF-oriented source, normalized: through the crop, the flips, the lens and perspective warp and the user
+    /// orientation, whatever the position is (blank canvas past the photo's edge is mapped too). `None` for a position
+    /// that is not a number. [`Frame::source_to_out`] is the inverse. A pixel's own reading of the source, with the
+    /// blank canvas left out, is [`Frame::out_pixel_to_photo`].
+    pub fn out_to_source(&self, w: usize, h: usize) -> impl Fn(Point) -> Option<Point> + use<> {
+        let (f, to_norm) = (self.clone(), self.out_to_norm(w, h));
+        move |p: Point| Some(f.transformed_to_source(to_norm.apply(p))).filter(|s| s.x.is_finite() && s.y.is_finite())
+    }
+
+    /// Where a position of the EXIF-oriented source (normalized) falls in a `w × h` render of this frame (output
+    /// pixels): the inverse of [`Frame::out_to_source`] (within a hundredth of a pixel). `None` where the warp cannot be
+    /// inverted or the position is not a number.
+    pub fn source_to_out(&self, w: usize, h: usize) -> impl Fn(Point) -> Option<Point> + use<> {
+        let (f, to_out) = (self.clone(), self.norm_to_out(w, h));
+        move |p: Point| f.source_to_transformed(p).map(|t| to_out.apply(t)).filter(|q| q.x.is_finite() && q.y.is_finite())
     }
 
     /// Convert normalized oriented coordinates to "long-edge units" (isotropic), used by mask shapes.
@@ -416,38 +553,55 @@ impl Frame {
         Some(warp.coverage(&o2t, w, h)).filter(|c| !c.is_full())
     }
 
-    /// Sample the source into a `w × h` output buffer: orientation, crop, rotation, flips — one
-    /// bilinear resample from a pre-filtered (area-downscaled) copy, so minification never aliases.
-    pub fn sample(&self, src: &Rgb32f, w: usize, h: usize) -> Rgb32f {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
+    /// The source, oriented as this frame's user orientation says: borrowed when that is none (rotating
+    /// or flipping makes a copy).
+    fn oriented<'a, T: Pixel>(&self, src: &'a Image<T>) -> std::borrow::Cow<'a, Image<T>> {
+        if self.orient == Orientation::Normal { std::borrow::Cow::Borrowed(src) } else { std::borrow::Cow::Owned(src.oriented(self.orient)) }
+    }
+
+    /// The prologue of every sampling of a `w × h` output ([`Self::sample`], [`Self::try_sample`],
+    /// [`Self::sample_alpha`]): `src` oriented, the [`SamplePlan`], and the source prefiltered to the plan's
+    /// size with `filter` when the plan shrinks it. `resize_to` is the resize (the failing one reserves its
+    /// buffers with `try_reserve`). Kept in one place so a change to the orientation or the prefilter reaches
+    /// colour and alpha alike.
+    fn prepared<'a, T: Pixel>(
+        &self,
+        src: &'a Image<T>,
+        w: usize,
+        h: usize,
+        filter: Filter,
+        resize_to: impl Fn(&Image<T>, usize, usize, Filter) -> Result<Image<T>, AllocError>,
+    ) -> Result<(SamplePlan, std::borrow::Cow<'a, Image<T>>), AllocError> {
+        let o = self.oriented(src);
         let plan = self.sample_plan(src.width, src.height, w, h);
         let base = match plan.prefilter {
-            Some((nw, nh)) => std::borrow::Cow::Owned(resize(o, nw, nh, self.downscale)),
-            None => std::borrow::Cow::Borrowed(o),
+            Some((nw, nh)) => std::borrow::Cow::Owned(resize_to(&o, nw, nh, filter)?),
+            None => o,
         };
-        infallible(self.sample_base(base, plan, w, h, |w, h| Ok(Rgb32f::new(w, h))))
+        Ok((plan, base))
+    }
+
+    /// Sample the source into a `w × h` output buffer: orientation, crop, rotation, flips — one
+    /// bilinear resample from a pre-filtered (area-downscaled) copy. The prefilter follows the whole
+    /// crop-to-output ratio, so an even shrink never aliases; a strong keystone that compresses part of
+    /// the picture more than that ratio is sampled bilinearly there (a quality limit, not a guarantee).
+    pub fn sample(&self, src: &Rgb32f, w: usize, h: usize) -> Rgb32f {
+        let prepared = self.prepared(src, w, h, self.downscale, |i, w, h, f| Ok(resize(i, w, h, f)));
+        infallible(prepared.and_then(|(plan, base)| self.sample_base(base, plan, w, h, |w, h| Ok(Rgb32f::new(w, h)))))
     }
 
     /// [`Self::sample`] that returns an error instead of aborting when the prefiltered copy or the
     /// `w × h` output can't be had (past [`lcc_raster::MAX_IMAGE_BYTES`] or the allocator's reach):
     /// the buffers are reserved with `try_reserve` before anything is written.
     pub fn try_sample(&self, src: &Rgb32f, w: usize, h: usize) -> Result<Rgb32f, AllocError> {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
-        let plan = self.sample_plan(src.width, src.height, w, h);
-        let base = match plan.prefilter {
-            Some((nw, nh)) => std::borrow::Cow::Owned(try_resize(o, nw, nh, self.downscale)?),
-            None => std::borrow::Cow::Borrowed(o),
-        };
+        let (plan, base) = self.prepared(src, w, h, self.downscale, try_resize)?;
         self.sample_base(base, plan, w, h, Rgb32f::try_new)
     }
 
     /// [`Frame::sample`] of each of `windows` of this frame at its `full_w × full_h` output size: the
     /// same pixels, with the source oriented and prefiltered once for all of them rather than per window.
     pub fn sample_windows(&self, src: &Rgb32f, full_w: usize, full_h: usize, windows: &[crate::PixelWindow]) -> Vec<Rgb32f> {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
+        let o = self.oriented(src);
         let plans: Vec<(Frame, SamplePlan)> = windows
             .iter()
             .map(|t| {
@@ -461,7 +615,7 @@ impl Frame {
             if let Some(dims) = plan.prefilter
                 && !bases.iter().any(|b| b.0 == dims)
             {
-                bases.push((dims, resize(o, dims.0, dims.1, frame.downscale)));
+                bases.push((dims, resize(&o, dims.0, dims.1, frame.downscale)));
             }
         }
         plans
@@ -470,7 +624,7 @@ impl Frame {
             .map(|((frame, plan), t)| {
                 let base = match plan.prefilter.and_then(|dims| bases.iter().find(|b| b.0 == dims)) {
                     Some(b) => std::borrow::Cow::Borrowed(&b.1),
-                    None => std::borrow::Cow::Borrowed(o),
+                    None => std::borrow::Cow::Borrowed(&*o),
                 };
                 infallible(frame.sample_base(base, plan, t.w, t.h, |w, h| Ok(Rgb32f::new(w, h))))
             })
@@ -507,16 +661,20 @@ impl Frame {
     }
 
     /// [`Self::sample`] for an alpha plane of the same source (`src` the size of its pixels): the
-    /// same resample through the same mapping, without the lens's vignette gain or per-channel
+    /// same orientation, prefilter size and mapping, without the lens's vignette gain or per-channel
     /// shifts (alpha follows green). What the mapping brings in from outside the source is 0.
+    ///
+    /// The prefilter is the pixels' own ([`Frame::downscale`]) except that it never rings: an alpha plane,
+    /// a segmentation matte or a film-dust map is a coverage in 0..1, and Lanczos's negative lobes (the
+    /// pixels' filter when sharpening judged in the loupe or exporting, [`crate::Downscale`]) put a halo
+    /// of values past a soft edge that the clamp below cannot take out. [`ALPHA_PREFILTER`] is used
+    /// in its place: the same prefilter size and the same mapping, so the edge sits where the pixels'
+    /// edge does within the filters' difference (well under a pixel).
     pub fn sample_alpha(&self, src: &Plane, w: usize, h: usize) -> Plane {
-        let oriented = if self.orient == Orientation::Normal { None } else { Some(src.oriented(self.orient)) };
-        let o = oriented.as_ref().unwrap_or(src);
-        let plan = self.sample_plan(src.width, src.height, w, h);
-        let base = match plan.prefilter {
-            Some((nw, nh)) => std::borrow::Cow::Owned(resize(o, nw, nh, Filter::Mitchell)),
-            None => std::borrow::Cow::Borrowed(o),
-        };
+        let filter = self.alpha_filter();
+        // (the prefilter's allocation failure is not an error here: a failing resize aborts, as `sample`'s does)
+        let prepared = self.prepared(src, w, h, filter, |i, w, h, f| Ok(resize(i, w, h, f)));
+        let Ok((plan, base)) = prepared else { return Plane::new(w, h) };
         let mut out = match (plan.mode, self.warp.as_ref()) {
             (SampleMode::Copy, _) => base.into_owned(),
             (SampleMode::Warp(o2t), Some(warp)) => {
@@ -531,11 +689,19 @@ impl Frame {
             (SampleMode::Warp(o2t), None) => sample_alpha_affine(&base, Affine::scale(plan.sx, plan.sy) * o2t, w, h),
             (SampleMode::Affine(xf), _) => sample_alpha_affine(&base, xf, w, h),
         };
-        // (the Mitchell prefilter rings a little past 0 and 1)
+        // (even the least ringing filter overshoots a little past 0 and 1)
         for a in &mut out.data {
             *a = if a.is_finite() { a.clamp(0.0, 1.0) } else { 0.0 };
         }
         out
+    }
+
+    /// The prefilter of [`Frame::sample_alpha`]: the pixels' when it does not ring, [`ALPHA_PREFILTER`] when it does.
+    pub fn alpha_filter(&self) -> Filter {
+        match self.downscale {
+            Filter::Lanczos3 => ALPHA_PREFILTER,
+            other => other,
+        }
     }
 
     /// The crop rectangle as a quad in normalized oriented coordinates (for overlays).
@@ -582,14 +748,13 @@ pub fn perspective(s: &DevelopSettings, ow: f64, oh: f64) -> Homography {
     crate::transform::manual(&s.geometry).mul(&crate::upright::homography(&s.geometry, ow, oh))
 }
 
-/// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
-/// (scaled by `sx, sy` into `base`).
 /// The image of a [`Frame::sample_base`] whose allocator never fails ([`Rgb32f::new`]).
 fn infallible(r: Result<Rgb32f, AllocError>) -> Rgb32f {
     r.unwrap_or_else(|_| Rgb32f::new(0, 0))
 }
 
-/// `out` is the `w × h` output buffer.
+/// One resample through the warp: `o2t` maps output px → transformed px, the warp maps those to source px
+/// (scaled by `sx, sy` into `base`). `out` is the `w × h` output buffer.
 fn sample_warped(base: &Rgb32f, sx: f64, sy: f64, wp: &Warp, o2t: Affine, mut out: Rgb32f) -> Rgb32f {
     let w = out.width;
     let per_channel = wp.per_channel();
@@ -641,7 +806,7 @@ fn alpha_at(a: &Plane, x: f64, y: f64) -> f32 {
 
 /// Bilinear sample of `a` at pixel coordinates `(x, y)`, reading the edge pixel past the edge (as
 /// `Rgb32f::sample_bilinear` does); 0 for an empty plane or a coordinate that is not finite.
-fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
+pub(crate) fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
     if a.data.is_empty() || !x.is_finite() || !y.is_finite() {
         return 0.0;
     }
@@ -655,9 +820,6 @@ fn bilinear_plane(a: &Plane, x: f64, y: f64) -> f32 {
     top + (bot - top) * ty
 }
 
-/// Whole-image rectangle in normalized coordinates.
-pub const FULL: Rect = Rect::UNIT;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -668,10 +830,10 @@ mod tests {
     fn a_crop_far_past_the_photo_keeps_the_native_size_near_the_source() {
         let mut s = DevelopSettings::default();
         s.crop.geometry = lcc_geom::CropGeometry { rect: lcc_geom::Rect::new(0.0, 0.0, 1000.0, 1000.0), angle: 5.0 };
-        let (w, h) = crate::native_output_size(6000, 4000, &s);
+        let (w, h) = crate::native_output_size(6000, 4000, &s, None);
         assert!(w <= 12_000.0 && h <= 8_000.0, "{w} x {h}");
         // an untouched photo is its own size
-        assert_eq!(crate::native_output_size(6000, 4000, &DevelopSettings::default()), (6000.0, 4000.0));
+        assert_eq!(crate::native_output_size(6000, 4000, &DevelopSettings::default(), None), (6000.0, 4000.0));
     }
 
     #[test]
@@ -723,6 +885,23 @@ mod tests {
         }
     }
 
+    /// A crop of no width (from an agent or a sidecar) gives a finite scale: `px_per_long` divided by the crop's width,
+    /// 0, and every radius a render sizes from it was infinite. Ordinary crops are as before.
+    #[test]
+    fn a_crop_of_no_width_has_a_finite_scale() {
+        let mut s = DevelopSettings::default();
+        let plain = Frame::new(400, 200, &s, true);
+        assert!((plain.px_per_long(400) - 400.0).abs() < 1e-9);
+        for rect in [Rect::new(0.5, 0.0, 0.5, 1.0), Rect::new(0.0, 0.0, 1e-9, 1.0), Rect::new(0.25, 0.0, 0.75, 1.0)] {
+            s.crop.geometry.rect = rect;
+            let f = Frame::new(400, 200, &s, true);
+            let k = f.px_per_long(100);
+            assert!(k.is_finite() && k > 0.0, "{rect:?}: {k}");
+        }
+        // the half-width crop: 100 output px over 200 source px of a 400 px long edge
+        assert!((Frame::new(400, 200, &s, true).px_per_long(100) - 200.0).abs() < 1e-9);
+    }
+
     #[test]
     fn flip_mirrors() {
         let mut s = DevelopSettings::default();
@@ -767,6 +946,55 @@ mod tests {
         // the whole image, mirrored: output top-left is the image's bottom-right
         let p = f.out_to_norm(400, 200).apply(Point::new(0.0, 0.0));
         assert!((p.x - 1.0).abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9, "{p:?}");
+    }
+
+    /// A box that is the frame's aspect up to rounding (an export size) is the size, not fitted again: fitting rounds
+    /// twice and lost a pixel of an edge that was asked for. The window is half a pixel either way: a box a pixel off
+    /// the aspect (two pixels of the long side off) is still the box, one past it is fitted.
+    #[test]
+    fn a_box_of_the_frames_aspect_up_to_rounding_is_the_size() {
+        let f = Frame::new(6000, 4000, &DevelopSettings::default(), true); // 3:2
+        // below the window: (2000 − ½) / 1.5 = 1333 > 1332 + ½ → fitted
+        assert_eq!(f.fit(2000, 1332), (1998, 1332));
+        // inside it, both ends: the box itself
+        assert_eq!(f.fit(2000, 1333), (2000, 1333));
+        assert_eq!(f.fit(2000, 1334), (2000, 1334), "a fit would give 1333 rows");
+        // above it: (2000 + ½) / 1.5 = 1333.67 < 1335 − ½ → fitted
+        assert_eq!(f.fit(2000, 1335), (2000, 1333));
+        // a frame a hair narrower than 3:2 (a raw's default crop in floats): 1333 × 1.5 is just under 1999.5, and
+        // fitting into the box would give 1999 columns for 2000 asked
+        let mut s = DevelopSettings::default();
+        s.crop.geometry.rect = Rect::new(0.0, 0.0, 1.0 - 1e-9, 1.0);
+        let hair = Frame::new(6000, 4000, &s, true);
+        assert_eq!(hair.fit(2000, 1333), (2000, 1333));
+        // the window's ends are inclusive (on 3:1 they are exact in f64): 302 × 100 and 298 × 100 sit on them, and a pixel
+        // more either way is a fit
+        let wide = Frame::new(600, 200, &DevelopSettings::default(), true);
+        assert_eq!(wide.fit(302, 100), (302, 100), "(302 − ½) / 3 = 100 + ½");
+        assert_eq!(wide.fit(298, 100), (298, 100), "(298 + ½) / 3 = 100 − ½");
+        assert_eq!(wide.fit(303, 100), (300, 100));
+        assert_eq!(wide.fit(297, 100), (297, 99));
+    }
+
+    /// The crop is pulled in about its centre, but never below 2 % of its size: a warp that puts even the centre
+    /// outside the photo (an Upright translation far off it) leaves a small crop, not a crop of no size.
+    #[test]
+    fn constrain_crop_never_shrinks_below_two_percent() {
+        let mut s = DevelopSettings::default();
+        s.geometry.upright = lcc_develop::Upright::Vertical;
+        // lens-corrected → transformed, centred units of half the long edge: the centre lands 3 long edges away
+        s.geometry.upright_transform = Some(Homography([1.0, 0.0, 6.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]));
+        s.geometry.constrain_crop = true;
+        let f = Frame::new(600, 400, &s, true);
+        let w = f.crop.rect.width();
+        assert!((w - 0.02).abs() < 1e-9, "the crop is {w} wide");
+        assert!((f.crop.rect.height() - 0.02).abs() < 1e-9);
+        // a warp that fits at a larger crop is not held to the floor: the keystone's crop is well above it
+        let mut s = DevelopSettings::default();
+        s.geometry.vertical = 40.0;
+        s.geometry.constrain_crop = true;
+        let k = Frame::new(600, 400, &s, true).crop.rect.width();
+        assert!(k > 0.2 && k < 0.98, "{k}");
     }
 
     /// A request box far beyond the photo comes back at the render pixel ceiling instead of the
@@ -851,6 +1079,247 @@ mod tests {
         let f = Frame::new(48_000, 48_000, &s, true);
         assert_eq!(f.fit(54_000, 13_000), (54_000, 13_000));
     }
+
+    const ALL_ORIENTATIONS: [Orientation; 8] = [
+        Orientation::Normal,
+        Orientation::Rotate90,
+        Orientation::Rotate180,
+        Orientation::Rotate270,
+        Orientation::FlipH,
+        Orientation::Transverse,
+        Orientation::FlipV,
+        Orientation::Transpose,
+    ];
+
+    /// The settings every coordinate-chain test below runs under: each flip combination, each orientation, and each kind
+    /// of warp (a lens's distortion, a Transform keystone with a turn, both with an angled crop).
+    fn chain_cases() -> Vec<(String, DevelopSettings, bool)> {
+        let warps: [(&str, fn(&mut DevelopSettings)); 4] = [
+            ("no warp", |_| {}),
+            ("lens distortion", |s| s.optics.distortion = 60.0),
+            ("transform", |s| {
+                s.geometry.vertical = 35.0;
+                s.geometry.horizontal = -20.0;
+                s.geometry.rotate = 5.0;
+            }),
+            ("both, cropped", |s| {
+                s.optics.distortion = -50.0;
+                s.geometry.vertical = 25.0;
+                s.crop.geometry.rect = Rect::new(0.1, 0.15, 0.85, 0.9);
+                s.crop.geometry.angle = 3.0;
+            }),
+        ];
+        let mut out = Vec::new();
+        for (wname, warp) in warps {
+            for o in ALL_ORIENTATIONS {
+                for (fh, fv) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let mut s = DevelopSettings { orientation: o, ..Default::default() };
+                    s.crop.flip_h = fh;
+                    s.crop.flip_v = fv;
+                    warp(&mut s);
+                    // (only the crop-carrying case is drawn cropped; the others are the whole photo)
+                    let cropped = wname == "both, cropped";
+                    out.push((format!("{wname}, {o:?}, flip h {fh} v {fv}"), s, cropped));
+                }
+            }
+        }
+        out
+    }
+
+    /// The user orientation is undone the way the raster's own `oriented` did it, for each of the eight, and
+    /// `source_to_photo` undoes that (it replaced a hand-written copy in the red-eye detector).
+    #[test]
+    fn photo_to_source_undoes_every_orientation_the_way_the_raster_did() {
+        let img = Rgb32f::from_fn(5, 3, |x, y| [x as f32, y as f32, 0.0]);
+        for o in ALL_ORIENTATIONS {
+            let f = Frame::new(5, 3, &DevelopSettings { orientation: o, ..Default::default() }, false);
+            let r = img.oriented(o);
+            for y in 0..r.height {
+                for x in 0..r.width {
+                    let n = Point::new((x as f64 + 0.5) / r.width as f64, (y as f64 + 0.5) / r.height as f64);
+                    let s = f.photo_to_source(n);
+                    let (sx, sy) = ((s.x * 5.0) as usize, (s.y * 3.0) as usize);
+                    assert_eq!(r.get(x, y), img.get(sx, sy), "{o:?} at {x},{y}");
+                    let back = f.source_to_photo(s);
+                    assert!((back.x - n.x).abs() < 1e-12 && (back.y - n.y).abs() < 1e-12, "{o:?}");
+                }
+            }
+        }
+    }
+
+    /// An output position maps to the source it reads and back to itself, under every flip, orientation and warp: the
+    /// round trip is the identity within a hundredth of a pixel (the Newton inverse of the warp), and the mapping
+    /// is the one the sampler draws with (a source whose pixels hold their own position shows, at each output pixel, the
+    /// position `out_to_source` names for it).
+    #[test]
+    fn output_to_source_and_back_is_the_identity_and_names_what_the_sampler_reads() {
+        let (sw, sh) = (240usize, 160usize);
+        let src = Rgb32f::from_fn(sw, sh, |x, y| [(x as f32 + 0.5) / sw as f32, (y as f32 + 0.5) / sh as f32, 0.0]);
+        let mut drawn = 0;
+        for (name, s, cropped) in chain_cases() {
+            let f = Frame::new(sw, sh, &s, cropped);
+            let (nw, nh) = f.native_size();
+            let (w, h) = ((nw.round() as usize).max(8), (nh.round() as usize).max(8));
+            let (to_src, to_out) = (f.out_to_source(w, h), f.source_to_out(w, h));
+            let out = f.sample(&src, w, h);
+            for j in 1..12 {
+                for i in 1..12 {
+                    let p = Point::new(w as f64 * i as f64 / 12.0, h as f64 * j as f64 / 12.0);
+                    let Some(q) = to_src(p) else { panic!("{name}: no source for {p:?}") };
+                    let back = to_out(q).unwrap_or_else(|| panic!("{name}: {q:?} does not come back"));
+                    assert!((back.x - p.x).hypot(back.y - p.y) < 0.01, "{name}: {p:?} -> {q:?} -> {back:?}");
+                    // the pixel that holds p shows the source's own position there, when p is on the photo
+                    let (px, py) = ((p.x - 0.5).round() as usize, (p.y - 0.5).round() as usize);
+                    let c = Point::new(px as f64 + 0.5, py as f64 + 0.5);
+                    let Some(s) = to_src(c) else { continue };
+                    if (0.02..0.98).contains(&s.x) && (0.02..0.98).contains(&s.y) {
+                        let v = out.get(px, py);
+                        assert!(
+                            (f64::from(v[0]) - s.x).abs() < 2e-3 && (f64::from(v[1]) - s.y).abs() < 2e-3,
+                            "{name}: pixel {px},{py} shows {v:?}, the mapping says {s:?}"
+                        );
+                        drawn += 1;
+                    }
+                }
+            }
+        }
+        // (the check above is not vacuous: most pixels of most cases are on the photo)
+        assert!(drawn > 3000, "{drawn} pixels compared");
+    }
+
+    /// The per-pixel reader and the continuous mapping say the same thing, and blank canvas is `None` unless the
+    /// caller asks for the canvas past the edge (a keystone leaves the corners of the output blank).
+    #[test]
+    fn a_pixels_reading_of_the_photo_is_the_continuous_mapping_and_blank_canvas_has_none() {
+        let (sw, sh) = (240usize, 160usize);
+        for (name, s, cropped) in chain_cases().into_iter().step_by(5) {
+            let f = Frame::new(sw, sh, &s, cropped);
+            let (nw, nh) = f.native_size();
+            let (w, h) = ((nw.round() as usize).max(8), (nh.round() as usize).max(8));
+            let (o2t, to_src) = (f.out_to_oriented(w, h), f.out_to_source(w, h));
+            for (x, y) in [(w / 2, h / 2), (w / 5, h / 3), (w - 3, 2), (1, h - 2)] {
+                let c = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+                let want = to_src(c).unwrap_or_else(|| panic!("{name}"));
+                if let Some((g, gain)) = f.out_pixel_to_photo(&o2t, x, y, false) {
+                    let got = f.photo_to_source(Point::new(g.x / f.ow, g.y / f.oh));
+                    assert!((got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9, "{name}: {got:?} vs {want:?}");
+                    assert_eq!(gain, 1.0, "{name}: a warp without vignetting has no gain");
+                }
+                // past the edge (and on it) the reader may only differ by saying `Some` where the plain one says `None`
+                let past = f.out_pixel_to_photo(&o2t, x, y, true).expect("a finite position");
+                let got = f.photo_to_source(Point::new(past.0.x / f.ow, past.0.y / f.oh));
+                assert!((got.x - want.x).abs() < 1e-9 && (got.y - want.y).abs() < 1e-9, "{name}");
+            }
+        }
+        // a keystone that leaves the corners blank: the corner pixel reads no photo, and the fill's reader places it anyway
+        let mut s = DevelopSettings::default();
+        s.geometry.vertical = 60.0;
+        s.geometry.rotate = 12.0;
+        let f = Frame::new(sw, sh, &s, false);
+        let o2t = f.out_to_oriented(sw, sh);
+        let blank = [(0, 0), (sw - 1, 0), (0, sh - 1), (sw - 1, sh - 1)]
+            .into_iter()
+            .filter(|&(x, y)| f.out_pixel_to_photo(&o2t, x, y, false).is_none())
+            .count();
+        assert!(blank >= 2, "these settings leave blank corners: {blank}");
+        assert!([(0, 0), (sw - 1, 0), (0, sh - 1), (sw - 1, sh - 1)].into_iter().all(|(x, y)| f.out_pixel_to_photo(&o2t, x, y, true).is_some()));
+    }
+
+    /// The box a rectangle of the photo covers in the render holds every pixel that shows it (the sides of a box bow out under
+    /// a lens, a keystone and a turn: walked, not just the corners), is mirrored by the flips and is not a box for a rectangle
+    /// that is not a number.
+    #[test]
+    fn a_photo_rectangle_maps_to_the_box_that_holds_what_shows_it() {
+        let (w, h) = (400usize, 300usize);
+        let rect = [0.05, 0.02, 0.95, 0.12];
+        for (name, s, _) in chain_cases() {
+            let f = Frame::new(w, h, &s, false);
+            let (nw, nh) = f.native_size();
+            let (ow, oh) = (nw.round() as usize, nh.round() as usize);
+            let Some(m) = f.photo_rect_in_output(rect, ow, oh) else { continue };
+            let [x0, y0, x1, y1] = m.bounds;
+            let to_photo = f.for_mask(true).out_to_mask(ow, oh);
+            for y in 0..oh {
+                for x in 0..ow {
+                    let n = to_photo.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5));
+                    if m.complete && n.x >= rect[0] && n.x <= rect[2] && n.y >= rect[1] && n.y <= rect[3] {
+                        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                        assert!(
+                            px >= x0 - 1.0 && px <= x1 + 1.0 && py >= y0 - 1.0 && py <= y1 + 1.0,
+                            "{name}: pixel ({x}, {y}) shows the rectangle, box {:?}",
+                            m.bounds
+                        );
+                    }
+                }
+            }
+        }
+        // a strong lens bows the strip's middle out past its corners: the walked box is taller than the corners' box
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = -100.0;
+        let f = Frame::new(w, h, &s, false);
+        let m = f.photo_rect_in_output(rect, w, h).expect("on the render");
+        let to_out = f.for_mask(true).mask_to_out(w, h);
+        let corners: Vec<Point> = [(0, 1), (2, 1), (0, 3), (2, 3)].iter().filter_map(|(i, j)| to_out(Point::new(rect[*i], rect[*j]))).collect();
+        let corner_top = corners.iter().map(|p| p.y).fold(f64::MAX, f64::min);
+        assert!(m.bounds[1] < corner_top - 0.5, "the top edge bows out: {} vs {}", m.bounds[1], corner_top);
+        // the flips mirror it
+        let plain = Frame::new(w, h, &DevelopSettings::default(), false).photo_rect_in_output(rect, w, h).unwrap().bounds;
+        let mut flip = DevelopSettings::default();
+        flip.crop.flip_h = true;
+        flip.crop.flip_v = true;
+        let mirrored = Frame::new(w, h, &flip, false).photo_rect_in_output(rect, w, h).unwrap().bounds;
+        let (fw, fh) = (w as f64, h as f64);
+        for (a, b) in [(plain[0], fw - mirrored[2]), (plain[2], fw - mirrored[0]), (plain[1], fh - mirrored[3]), (plain[3], fh - mirrored[1])] {
+            assert!((a - b).abs() < 1e-6, "{plain:?} vs {mirrored:?}");
+        }
+        // not a number: no box
+        assert!(f.photo_rect_in_output([f64::NAN; 4], w, h).is_none());
+        // part of the outline that cannot be placed: a box of the rest, said to be incomplete
+        assert!(f.photo_rect_in_output([0.1, 0.1, f64::NAN, 0.2], w, h).is_some_and(|m| !m.complete));
+        assert!(f.photo_rect_in_output(rect, w, h).is_some_and(|m| m.complete));
+    }
+
+    /// A position of the transformed image (where spots and red eye are stored) maps to the source and back; flips do not
+    /// enter it (they are on the output, not on the transformed image), the user orientation and the warp do.
+    #[test]
+    fn transformed_positions_map_to_the_source_and_back_and_ignore_the_flips() {
+        for (name, s, _) in chain_cases() {
+            let f = Frame::new(240, 160, &s, false);
+            let mut unflipped = s.clone();
+            unflipped.crop.flip_h = false;
+            unflipped.crop.flip_v = false;
+            let g = Frame::new(240, 160, &unflipped, false);
+            for p in [Point::new(0.5, 0.5), Point::new(0.2, 0.3), Point::new(0.8, 0.7), Point::new(0.05, 0.9)] {
+                let q = f.transformed_to_source(p);
+                assert_eq!(q, g.transformed_to_source(p), "{name}: flips are on the output");
+                let back = f.source_to_transformed(q).unwrap_or_else(|| panic!("{name}: {q:?} does not come back"));
+                assert!((back.x * f.ow - p.x * f.ow).hypot(back.y * f.oh - p.y * f.oh) < 0.01, "{name}: {p:?} -> {q:?} -> {back:?}");
+            }
+        }
+        // a quarter turn puts the transformed image's top-left at the stored image's bottom-left
+        let s = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+        let p = Frame::new(400, 300, &s, false).transformed_to_source(Point::new(0.0, 0.0));
+        assert!(p.x.abs() < 1e-9 && (p.y - 1.0).abs() < 1e-9, "{p:?}");
+        // far outside a strong warp the inverse says so instead of guessing
+        let mut s = DevelopSettings::default();
+        s.optics.distortion = 100.0;
+        s.geometry.vertical = -100.0;
+        s.geometry.horizontal = -100.0;
+        let f = Frame::new(240, 160, &s, false);
+        assert!(f.source_to_transformed(Point::new(f64::NAN, 0.5)).is_none());
+    }
+}
+
+/// [`Frame::photo_to_source`] for the user orientation `o` (a frame's [`Frame::orient`]).
+pub fn photo_to_source(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.inverse().map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
+}
+
+/// [`Frame::source_to_photo`] for the user orientation `o`.
+pub fn source_to_photo(o: Orientation, p: Point) -> Point {
+    let (x, y) = o.map(p.x, p.y, 1.0, 1.0);
+    Point::new(x, y)
 }
 
 /// Mask coordinates `n` (on the photo before `warp`, normalized to `ow × oh`) → normalized
@@ -860,6 +1329,18 @@ fn mask_to_norm(warp: Option<&Warp>, ow: f64, oh: f64, n: Point) -> Point {
         Some(t) => Point::new(t.x / ow, t.y / oh),
         None => n,
     }
+}
+
+/// Steps along each side of a rectangle that [`Frame::photo_rect_in_output`] maps.
+pub const RECT_WALK_STEPS: usize = 24;
+
+/// A rectangle of the photo as it shows in a render ([`Frame::photo_rect_in_output`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MappedRect {
+    /// `[x0, y0, x1, y1]`: the bounds of the mapped outline, in output pixels.
+    pub bounds: [f64; 4],
+    /// Every point of the outline could be placed; otherwise `bounds` hold only the points that could.
+    pub complete: bool,
 }
 
 /// Output pixel → mask coordinates of a frame ([`Frame::out_to_mask`]).

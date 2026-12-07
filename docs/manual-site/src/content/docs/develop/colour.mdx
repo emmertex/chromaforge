@@ -91,7 +91,7 @@ some more saturated. **Uniformity** evens them out, as Capture One's skin-tone t
 2. Under **Uniformity**, raise **Hue Uniformity**, **Saturation Uniformity** or **Lightness Uniformity** (0–100). Each
    pulls the colours inside the sample's range towards the sample, on that axis only: Hue evens out red and yellow
    patches, Saturation evens out how strong the colour is, Lightness evens out bright and dark patches.
-3. Use **Range** to say how far from the sample the colours it touches may be; **Visualize range** shows them.
+3. Use **Range** to say how far from the sample the colours it touches may be; **Visualize range** shows them (on a display with a profile, in the display's own primaries, so it matches the slider on a wide-gamut screen).
 
 At 100 the colours closest to the sample take its value on that axis; colours near the edge of the range move less, so
 there is no hard edge. **Variance** still works next to it and moves all three axes at once. The same sliders are in a
@@ -103,7 +103,7 @@ Lightroom XMP; your catalog and presets keep them.
 
 - **Profile Browser** and **Profile Manager**: hide, rename, group, reorder.
 - Built-in raw and creative looks, with an Amount slider.
-- **Import** `.cube` LUT profiles; **export** a look as a LUT. A `.cube` that declares an input or video range (`LUT_3D_INPUT_RANGE`, `LUT_IN_VIDEO_RANGE`, `LUT_OUT_VIDEO_RANGE`), or gives its size or domain twice, is refused with the reason (import lists it as failed) instead of loading with wrong colours.
+- **Import** `.cube` LUT profiles; **export** a look as a LUT. A `.cube` that declares an input or video range (`LUT_3D_INPUT_RANGE`, `LUT_IN_VIDEO_RANGE`, `LUT_OUT_VIDEO_RANGE`; `LUT_3D_INPUT_RANGE 0 1`, the range every table is read in anyway, is accepted), or gives its size or domain twice, is refused with the reason (import lists it as failed) instead of loading with wrong colours.
 - **Camera profiles**: import, use, export DCP profiles; per-camera-body defaults.
 - **Create a camera profile** from a colour chart photo: **ColorChecker 24** or **SpyderCHECKR 24**. Uneven light across the chart (falloff, glare) is evened out before fitting by default.
 - **Camera Matching looks** from your own photos: shoot RAW + JPEG, select the raws together with their camera JPEGs (same names, same folder) and choose **Photo ▸ Develop Settings ▸ Create Camera Matching Look from Raw + JPEG**. The camera's tone and colour are fitted to the app's render of each raw and kept as a profile in the Profile Browser's **Camera Matching** group, with an Amount slider. Fit from raws at their import settings; a JPEG cropped or shaped differently from its raw is skipped. Shoot the JPEGs in another picture style (Vivid, Neutral, an older style) to make a look for that style. Only the fitted table is kept, nothing of the photos. More pairs with varied colours fit better.
@@ -117,6 +117,8 @@ Lightroom XMP; your catalog and presets keep them.
 <Shot name="presets" alt="The Presets panel" />
 
 - Apply with an Amount slider; create, manage, import (`.lcpreset`, XMP, `.lrtemplate`).
+- **Order of the groups**: in the Presets Manager (**Photo ▸ Develop Settings ▸ Manage Presets…** or the panel's **⋯** menu), drag a group above or below another; a line shows where it goes. A drag only reorders, it never puts a group inside another. The Presets panel and the Manager share one order, kept between sessions. To move a group into or out of another, **Rename** it and edit its whole path (`Parent/Group`).
+- A group's eye in the Manager hides that group's own presets; the groups inside it keep theirs.
 
 ## Colour spaces and display
 - **Soft proofing** (`S`).

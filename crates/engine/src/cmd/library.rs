@@ -706,30 +706,34 @@ fn row_step(p: &Value) -> isize {
     p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as isize
 }
 
-/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with its crop and masks.
+/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with every store of
+/// coordinates of the oriented photo ([`lcc_pipeline::settings_turn::turn_stores`]: crop, masks, spots, red eye,
+/// Lens Blur, Guided Upright, the stored Upright and the Transform sliders).
 pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: bool, quarter_turns: u8) -> DevelopSettings {
     let mut d = before.clone();
     for i in 0..quarter_turns % 4 {
         d.orientation = d.orientation.rotated(cw);
-        // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
-        let turn = lcc_geom::Orientation::Normal.rotated(cw);
-        d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
-        // and so do the masks: on the photo first (an old one), then turned with it
+        // old masks go on the photo first (from the frame they were drawn on), then turn with it
+        // (with an automatic Upright pending there is no frame to attach them through: they turn with the corrected frame they are on)
         if i == 0 {
-            s.attach_masks(id, before, &mut d);
+            let _ = s.attach_masks(id, before, &mut d);
         }
-        for m in &mut d.masks {
-            lcc_pipeline::mask_space::turn(m, turn);
-        }
-        d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+        lcc_pipeline::settings_turn::turn_stores(&mut d, lcc_geom::Orientation::Normal.rotated(cw));
     }
     d
 }
 
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
+    let cmd = if cw { "photo.rotateRight" } else { "photo.rotateLeft" };
     let targets = s.targets(p)?;
+    // a clip's frames are drawn as they were shot ([`lcc_pipeline::grade::video_develop`] keeps no orientation), so
+    // a turn stored for one would turn its crop and Transform under a picture that did not turn: clips are left out
+    let (clips, photos): (Vec<PhotoId>, Vec<PhotoId>) = targets.into_iter().partition(|id| s.is_clip(*id));
+    if photos.is_empty() && !clips.is_empty() {
+        return Err(bad(cmd, "a video clip can't be rotated (its frames are shown as they were shot); Flip and Crop do apply to a clip"));
+    }
     let mut ops = Vec::new();
-    for id in targets {
+    for id in photos {
         if let Some(before) = s.develop_of(id) {
             let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
@@ -737,7 +741,11 @@ fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     }
     let n = ops.len();
     s.commit(if cw { "Rotate Right" } else { "Rotate Left" }, Op::Batch { ops })?;
-    Ok(json!({"changed": n}))
+    let mut out = json!({"changed": n});
+    if !clips.is_empty() {
+        out["skippedClips"] = json!(clips.len());
+    }
+    Ok(out)
 }
 
 fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
@@ -1973,14 +1981,30 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| { cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: None }))) }
         ),
         // ---- orientation
-        cmd!("photo.rotateLeft", "Rotate Left", ["Photo", "Rotate & Flip"], Some("Cmd+["), "{ids?}", has_selection, |s, p| rotate(s, p, false)),
-        cmd!("photo.rotateRight", "Rotate Right", ["Photo", "Rotate & Flip"], Some("Cmd+]"), "{ids?}", has_selection, |s, p| rotate(s, p, true)),
+        cmd!(
+            "photo.rotateLeft",
+            "Rotate Left",
+            ["Photo", "Rotate & Flip"],
+            Some("Cmd+["),
+            "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+            has_selection,
+            |s, p| rotate(s, p, false)
+        ),
+        cmd!(
+            "photo.rotateRight",
+            "Rotate Right",
+            ["Photo", "Rotate & Flip"],
+            Some("Cmd+]"),
+            "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+            has_selection,
+            |s, p| rotate(s, p, true)
+        ),
         cmd!(
             "photo.autoOrient",
             "Auto Orient (AI)",
             ["Photo", "Rotate & Flip"],
             None,
-            "{ids?, minConfidence?: 0..1 (default: the classifier's own), apply?: true, wait?: false, budgetMs?: 60000} → {done, checked, total, turnedCount, uncertain, minConfidence, photos: [{id, turn: 0 | 90 | 180 | 270, confidence, applied}], failed, skipped} (or {done: false, queued} while it runs): find the selected photos (or `ids`) that are shown the wrong way up with the active CLIP model and an orientation classifier, and turn those it is sure about, in one undoable step (as Rotate Left/Right: the file is never touched). Runs in the background with a `mlOrient` row in the activity stack (its ✕ stops it, nothing turned); `wait: true` waits for the answer; `apply: false` only reports. Needs the CLIP model (Settings ▸ AI Models)",
+            "{ids?, minConfidence?: 0..1 (default: the classifier's own), apply?: true, wait?: false, budgetMs?: 60000} → {done, checked, total, turnedCount, uncertain, minConfidence, photos: [{id, turn: 0 | 90 | 180 | 270, confidence, applied, notApplied: null | noTurnNeeded | notSure | applyOff | turnedMeanwhile | videoClip | notSaved}], failed, skipped} (or {done: false, queued} while it runs): find the selected photos (or `ids`) that are shown the wrong way up with the active CLIP model and an orientation classifier, and turn those it is sure about, in one undoable step (as Rotate Left/Right: the file is never touched; a video clip is never turned and says `videoClip`; a photo not turned says why in `notApplied`). Runs in the background with a `mlOrient` row in the activity stack (its ✕ stops it, nothing turned); `wait: true` waits for the answer; `apply: false` only reports. Needs the CLIP model (Settings ▸ AI Models)",
             has_selection,
             |s, p| s.photo_auto_orient(p)
         ),
@@ -3139,7 +3163,7 @@ fn merge_filter(base: &lcc_catalog::Filter, patch: &Value, c: &str) -> Result<lc
 /// `patch` merged onto `base`, refused when the rule set it sets has problems (`RuleSet::check_for`;
 /// `owner` is the smart album the rules are for, so testing an album that leads back to it is a
 /// problem too).
-fn merge_rules(
+pub(crate) fn merge_rules(
     base: &lcc_catalog::Filter,
     patch: &Value,
     c: &str,

@@ -256,6 +256,13 @@ pub struct PrepState {
     /// It says "ask again", not what is left: the build that follows skips every photo whose
     /// previews are on disk. A view with nothing to build (no marked photo) leaves it as it is.
     pub unfinished: bool,
+    /// The photo whose subject selections the cap of `subject-masks/` keeps now ([`crate::subject_store::hold`]).
+    subject_held: Option<PhotoId>,
+    /// An import's photos whose previews wait for the build before them to end
+    /// ([`crate::cmd::previews::build_after_import`]).
+    pub(crate) owed_import: Vec<PhotoId>,
+    /// [`Session::prep_tick`] has run (the app ticks it every frame): a build may then leave making its jobs to it.
+    ticked: bool,
     /// Before when an unfinished build is not taken up again: [`SETTLE_AFTER`] after the view shown
     /// last changed (`None`: no change seen yet). The first build of a library with nothing owed
     /// doesn't wait for it (the steps in the loupe are its guard).
@@ -309,6 +316,11 @@ impl std::fmt::Debug for PrepState {
 }
 
 impl PrepState {
+    /// Whether [`Session::prep_tick`] runs (the desktop app): builds fed a frame at a time are fed.
+    pub fn ticking(&self) -> bool {
+        self.ticked
+    }
+
     /// Forget the view state a library that was open before left behind, when a library opens: the
     /// view guards (`started_for`, `declined_for`, the view last seen), the settle wait and the
     /// step count were earned in that library's views, and a view signature is only its photos'
@@ -318,6 +330,8 @@ impl PrepState {
     /// was started in, `build_library`).
     pub(crate) fn opened_library(&mut self) {
         self.view_seen = None;
+        // (the new library's store holds nothing yet)
+        self.subject_held = None;
         self.started_for = None;
         self.declined_for = None;
         self.not_before = None;
@@ -598,6 +612,19 @@ impl Session {
     /// updated look, even after 15 min"). In a library the rest is prepared around the photo on screen
     /// ([`AROUND`]), not the whole view; a folder being culled is prepared whole.
     pub fn prep_tick(&mut self, mode: Mode, at: Option<PhotoId>, backward: bool) {
+        // the open photo's subject selections stay on disk whatever the cap of `subject-masks/` lets go
+        if self.prep.subject_held != at {
+            self.prep.subject_held = at;
+            let photo = at.and_then(|id| self.catalog.photo(id)).and_then(|p| crate::media::source_identity(p));
+            crate::subject_store::hold(&photo.map(|p| vec![p.key]).unwrap_or_default());
+        }
+        self.prep.ticked = true;
+        // an import's photos whose previews waited for the build before them ([`crate::cmd::previews::build_after_import`])
+        crate::cmd::previews::build_owed_import(self);
+        // a build that was asked for (an import's) builds from the photo the user is on first, as the preparation does
+        if let (Some(id), Some(b)) = (at, self.preview_build.as_ref().filter(|b| b.running() && !b.background)) {
+            b.focus_on(id, backward);
+        }
         self.prep_tick_inner(mode, at, backward);
         // the build's render jobs, a few photos a tick, nearest the user first (making all of them
         // when it started froze the UI for 1.3 s in a 2,597-photo folder, 2026-11-10)

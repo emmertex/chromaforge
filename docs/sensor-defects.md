@@ -117,7 +117,16 @@ photo alone); with Visualize Spots on they are drawn bolder, to review them agai
 
 - Positions are kept in **sensor coordinates**: the developed area before the file's orientation and the user's
   rotation, 0..1. A portrait shot or a photo turned in Chromaforge gets its spots at the right place; crops never
-  matter (spots live in the uncropped frame). Lens-correction warps are not undone (a few pixels at most).
+  matter (spots live in the uncropped frame). The render's flips and its lens and perspective corrections are undone
+  too (`Frame::out_to_source`), so a flipped or corrected photo teaches and uses the same positions as a plain one.
+- **Maps learnt before that** (until 2026-12-04) took positions read off whatever render each photo was drawn as,
+  mirrored by a flip and displaced by a correction, for sensor positions, and the file does not say which render. A
+  map carries `dustFrame` (1: sensor positions); one without it that holds dust is **stale**: it is read and kept
+  as it is (nothing is deleted), but its spots are not given to any photo and no photo is added to it. `spot.findDust`
+  says `map: "stale"` with a `mapNote`, a build job lists the body in `mapIssues`, and `camera.dustMap.status` shows
+  `dust.stale`. `camera.dustMap.rebuild {body}` (which clears the dust first) relearns it; `camera.dustMap.clear` also
+  ends the stale state. A map with no dust yet, or one that is for another sensor size (`map: "otherSensor"`), is not
+  stale and is reported on its own terms.
 - **Confirmed** after 3 photos over 2 different 5-minute periods within one time window.
 - **Time windows:** dust moves when lenses change or the sensor cleans itself. A spot's window extends while it keeps
   being seen; a photo where the place is *testable* (smooth, bright, aperture at least as small as the widest it was

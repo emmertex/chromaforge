@@ -1,0 +1,3 @@
+## Fixes
+
+- **Smooth Skin's Texture works on small faces:** on a face under about 58 px between the eyes (a group photo at fit view, a draft preview, a small export) the finest band of the skin was empty, so Texture did nothing and Amount softened the pixel-scale detail that a larger render keeps as pores. The band now holds the share of the finest detail that the pixel grid can show, so a preview of a small face agrees better with the export (on a noise texture at 40 px between the eyes, the preview's difference from a shrunk export fell from the size of the export's own change to about 70 % of it). Faces of 58 px and more render as before.
