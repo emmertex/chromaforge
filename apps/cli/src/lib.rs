@@ -36,6 +36,7 @@ mod calibrate_chart;
 mod calibrate_lightroom;
 mod catalog_migrate;
 mod compare;
+mod cull;
 mod quality_scan;
 mod run_action;
 mod sync_folder;
@@ -207,6 +208,12 @@ USAGE:
       camera wrote itself. DNGs written by Adobe software or by {app}'s own export are refused.
   {cli} camdb show MAKE MODEL
       Print the camera database entry a camera's raws use, with its provenance.
+  {cli} cull [OPTIONS] [FOLDER]
+      Assisted Culling: evaluate photos for face-aware subject focus, eye focus, open/closed/uncertain
+      eyes, misfires, under/overexposure, documents/receipts, and burst similarity; cache reports in the
+      catalog, re-evaluate thresholds (--reevaluate), stack bursts (--stack-only / --stack-bursts),
+      override badges (--set-badge select|reject|clear|auto), inspect (--report), or batch-apply Pick
+      Flags, Star Ratings, Color Labels, and collections (--apply-only).
   {cli} quality-scan [OPTIONS] [FOLDER]
       Score the library's photos for technical quality (sharpness, noise, exposure, JPEG
       artifacts), store each score on the photo, map it to star ratings and Pick / Reject flags.
@@ -376,6 +383,7 @@ fn run_with(args_os: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         Some("render") => render(args.get(1..).unwrap_or_default()),
         Some("snapshot") => snapshot(args.get(1..).unwrap_or_default()),
         Some("bench-cull") => bench_cull::run(args.get(1..).unwrap_or_default()),
+        Some("cull") => cull::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
         Some("quality-scan") => quality_scan::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
         Some("commands") => commands(args.get(1..).unwrap_or_default()),
         Some("merge") => merge(args.get(1..).unwrap_or_default()),
