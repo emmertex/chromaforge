@@ -495,26 +495,10 @@ fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> O
     apply_each(s, &targets, label, f)
 }
 
-/// Targets of rating, flag and label commands: [`Session::targets`], where a selected photo of a
-/// collapsed stack stands for the whole stack (issue #2232). Explicit `ids` / `id` are kept as given.
-fn mark_targets(s: &Session, p: &Value) -> Result<Vec<PhotoId>> {
-    let targets = s.targets(p)?;
-    let explicit = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    if explicit("ids") || explicit("id") {
-        return Ok(targets);
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<PhotoId> = Vec::with_capacity(targets.len());
-    for id in targets {
-        let members = s.catalog.stack_of(id).filter(|st| st.collapsed).map_or_else(|| vec![id], |st| st.photos.clone());
-        out.extend(members.into_iter().filter(|m| seen.insert(*m)));
-    }
-    Ok(out)
-}
-
-/// [`for_targets`] on [`mark_targets`].
+/// [`for_targets`] on [`Session::mark_targets`]: a selected photo of a collapsed stack stands for the whole stack
+/// (issue #2232).
 fn for_marks(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> Option<Op>) -> Result<Value> {
-    let targets = mark_targets(s, p)?;
+    let targets = s.mark_targets(p)?;
     apply_each(s, &targets, label, f)
 }
 
@@ -530,7 +514,7 @@ fn apply_each(s: &mut Session, targets: &[PhotoId], label: &str, f: impl Fn(Phot
 /// Adjust each target's own rating; unchanged bounds do not create an undo step.
 fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in mark_targets(s, p)? {
+    for id in s.mark_targets(p)? {
         let old = s.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?.rating;
         let rating = (i16::from(old) + i16::from(delta)).clamp(0, 5) as u8;
         if rating != old {
@@ -548,7 +532,7 @@ fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) -> Result<V
 /// raising/lowering clamps on reject < unflagged < pick. Unchanged photos make no history step.
 fn change_flag(s: &mut Session, p: &Value, label: &str, step: impl Fn(Flag) -> Flag) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in mark_targets(s, p)? {
+    for id in s.mark_targets(p)? {
         let old = s.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?.flag;
         let flag = step(old);
         if flag != old {
@@ -1950,7 +1934,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(_) => return Err(bad("photo.label", "label must be red|yellow|green|blue|purple|none")),
                 };
                 cull(s, p, |s| {
-                    let targets = mark_targets(s, p)?;
+                    let targets = s.mark_targets(p)?;
                     if bool_or(p, "toggle", false) && l.is_some() {
                         let all_have = !targets.is_empty() && targets.iter().all(|id| s.catalog.photo(*id).and_then(|ph| ph.label) == l);
                         if all_have {
