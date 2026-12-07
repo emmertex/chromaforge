@@ -1139,7 +1139,7 @@ fn spawn_analyze_batch(
                     })
                 }
                 Err(e) => {
-                    handle.item_failed(e.clone());
+                    handle.item_failed(&e);
                     Err(e)
                 }
             };
@@ -1151,7 +1151,7 @@ fn spawn_analyze_batch(
         Err(e) => {
             let msg = format!("worker thread unavailable: {e}");
             for _ in 0..total {
-                handle.item_failed(msg.clone());
+                handle.item_failed(&msg);
             }
             Err((ids, msg))
         }
@@ -1235,7 +1235,7 @@ impl Session {
                 let Some(photo) = self.catalog.photo(id).cloned() else {
                     run.failed.push(json!([id.0, "no such photo"]));
                     run.failed_worker += 1;
-                    run.task.handle().item_failed("no such photo");
+                    run.task.item_failed("no such photo");
                     continue;
                 };
                 let stamp = crate::media::content_key(&photo);
@@ -1813,7 +1813,7 @@ fn spawn_stack_batch(frames: Vec<StackFrame>, handle: TaskHandle) -> std::result
                     Ok(sig)
                 }
                 Err(e) => {
-                    handle.item_failed(e.clone());
+                    handle.item_failed(&e);
                     Err(e)
                 }
             };
@@ -1825,7 +1825,7 @@ fn spawn_stack_batch(frames: Vec<StackFrame>, handle: TaskHandle) -> std::result
         Err(e) => {
             let msg = format!("worker thread unavailable: {e}");
             for _ in 0..total {
-                handle.item_failed(msg.clone());
+                handle.item_failed(&msg);
             }
             Err((ids, msg))
         }
@@ -1905,6 +1905,7 @@ impl Session {
             for id in next {
                 let Some(photo) = self.catalog.photo(id).cloned() else {
                     run.failed_worker += 1;
+                    run.task.item_failed("no such photo");
                     continue;
                 };
                 let stamp = crate::media::content_key(&photo);
@@ -2532,7 +2533,7 @@ mod tests {
     fn background_analyze_runs_with_activity_row_and_commits_once() {
         let mut s = Session::with_demo();
         let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|i| i.0).collect();
-        let before_commits = s.commits();
+        let before_commits = s.undo.len();
 
         let started = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
         assert_eq!(started["started"], true);
@@ -2552,7 +2553,7 @@ mod tests {
         let summary = summary.expect("background analyze finishes");
         assert_eq!(summary["measured"].as_u64(), Some(3));
         assert_eq!(summary["cancelled"], false);
-        assert_eq!(s.commits(), before_commits + 1, "single undo step for the whole background run");
+        assert_eq!(s.undo.len(), before_commits + 1, "single undo step for the whole background run");
         assert!(s.activity.running_kind(&["cullAnalyze"]).is_none(), "activity row clears on finish");
     }
 
@@ -2581,7 +2582,7 @@ mod tests {
         assert!(s.activity.running_kind(&["cullStackBursts"]).is_none());
 
         // Now run to completion in the background and verify the stack is created in one commit.
-        let before_commits = s.commits();
+        let before_commits = s.undo.len();
         let started = s.execute("cull.stackBursts", &json!({"ids": [first.0, dup_id.0], "similarity": 0.99, "ignoreTimestamp": true})).unwrap();
         let summary = if started["done"] == true {
             started
@@ -2598,6 +2599,6 @@ mod tests {
             done.expect("background stack bursts finishes")
         };
         assert_eq!(summary["stacks"].as_u64(), Some(1));
-        assert_eq!(s.commits(), before_commits + 1);
+        assert_eq!(s.undo.len(), before_commits + 1);
     }
 }
