@@ -4,7 +4,8 @@
 //! 2560 px loupe preview or a grid thumbnail of a 24 MP raw — demosaicing the full mosaic and then
 //! downscaling throws most of the work away. Instead every `k × k` block of CFA samples becomes one
 //! output pixel whose channels are the means of the block's samples of that colour. Every block must
-//! contain all three colours (Bayer: `k` even; X-Trans: `k` a multiple of 3). There is no
+//! contain all three colours (Bayer: `k` even; X-Trans: any `k >= 3` whose every window holds all three, which
+//! [`RawImage::can_bin`] checks: a multiple of 3 always does, `k = 4` and `5` do too, `k = 2` does not). There is no
 //! interpolation, so there are no demosaicing artefacts; the colour planes are offset by less than
 //! one output pixel, which is invisible at these scales.
 //!
@@ -16,8 +17,19 @@
 //! speckle once reconstructed. [`RawImage::develop_binned`] instead gives such a channel the block's
 //! maximum sample of the colour, so that plain value thresholds see it as clipped.
 
-use crate::{Normalized, RawData, RawImage, Result, Rgb32f};
+use crate::{BlackLevel, Normalized, RawData, RawImage, Result, Rgb32f, SiteNorm};
 use rayon::prelude::*;
+
+/// The largest block edge `k` that [`RawImage::can_bin`] accepts. The app asks for 2, 3, 4, 6 and 8 (`bin_factor`,
+/// `export_bin_factor`); 64 leaves room for any reduced size worth having (a 24 MP raw at `k = 64` is a 94 x 62 pixel
+/// thumbnail) while bounding what an arbitrary `usize` could ask for: the `k × k` layouts of each pattern phase (at most
+/// 4096 bytes each, 36 phases for X-Trans), the `k` sample rows of a worker's scratch, and the block count `k × k`,
+/// which has to stay exactly representable in `f32` (the block means are `sum / count`).
+pub const MAX_BIN_FACTOR: usize = 64;
+
+/// How far from square (`pixel_aspect` = 1) the pixels may be for binning: `k × k` blocks of stretched pixels would be
+/// stretched blocks. A ratio at or beyond this distance from 1 is refused (the caller demosaics and resizes).
+const PIXEL_ASPECT_TOLERANCE: f32 = 0.01;
 
 /// One channel of a binned block: it is clipped when its block `max` is at or above `clip` (the clip level itself counts),
 /// and its value is then the maximum when `keep_max`, else the mean (`sum × inv`, `inv` the colour's 1 / count); the
@@ -35,15 +47,25 @@ macro_rules! finish_channel {
 }
 
 impl RawImage {
-    /// Can `k × k` blocks be binned (single-plane CFA data, every `k × k` window containing R, G
-    /// and B; Bayer: `k` even, so that every block has the same layout)?
+    /// Can `k × k` blocks be binned? `k` is at least 2 and at most [`MAX_BIN_FACTOR`], and the pixels are square
+    /// (`pixel_aspect` within 0.01 of 1). Mosaic data (one sample per pixel, a valid CFA): every `k × k` window must
+    /// contain R, G and B; for a Bayer pattern that means `k` even (so that every block has the same layout), for
+    /// X-Trans any `k >= 3` whose windows all hold the three colours (every multiple of 3, and also 4 and 5). Merged
+    /// three-sample data with no mosaic ([`Self::merged_rgb`], a NEFX or the app's own pixel-shift merge): any `k` in
+    /// range, but only without `OpcodeList1`/`OpcodeList2` (those work on the raw values, which the block means do not
+    /// keep). Other data (a LinearRaw DNG, a Foveon) is never binned.
     pub fn can_bin(&self, k: usize) -> bool {
+        // (written so that a NaN aspect is not square)
+        let square = (self.pixel_aspect - 1.0).abs() < PIXEL_ASPECT_TOLERANCE;
+        if !(2..=MAX_BIN_FACTOR).contains(&k) || !square {
+            return false;
+        }
         if self.merged_rgb() {
             // block means of a picture with no mosaic keep no phase: any block size, but only plain levels
-            return k >= 2 && (self.pixel_aspect - 1.0).abs() < 0.01 && self.opcodes.list1.is_empty() && self.opcodes.list2.is_empty();
+            return self.opcodes.list1.is_empty() && self.opcodes.list2.is_empty();
         }
         let Some(cfa) = &self.cfa else { return false };
-        if k < 2 || self.cpp != 1 || (self.pixel_aspect - 1.0).abs() >= 0.01 || !cfa.valid() || (cfa.is_bayer() && !k.is_multiple_of(2)) {
+        if self.cpp != 1 || !cfa.valid() || (cfa.is_bayer() && !k.is_multiple_of(2)) {
             return false;
         }
         // every window position relative to the pattern
@@ -80,28 +102,13 @@ impl RawImage {
         if self.merged_rgb() {
             return self.bin_merged_rgb(k, clip, keep_max);
         }
-        // `OpcodeList3` (lens shading as a gain map, lens corrections) works on the demosaiced active area: its
-        // operations re-expressed for the binned image, or a full-size develop when one needs every pixel
-        let Some(list3) = self.opcodes.list3.iter().map(|op| op.binned(k)).collect::<Option<Vec<_>>>() else { return Ok(None) };
         let Some(cfa) = &self.cfa else { return Ok(None) };
-        let a = self.active_area;
-        let whole = crate::Rect::new(0, 0, a.width, a.height);
-        let crop = self.crop.clipped(a.width, a.height);
-        let crop = if crop.width < k || crop.height < k { whole } else { crop };
-        // bin the default crop (relative to the active area) only, or all of it for `OpcodeList3` (cropped after)
-        let c = if list3.is_empty() { crop } else { whole };
-        let (bw, bh) = (c.width / k, c.height / k);
-        if bw == 0 || bh == 0 {
-            return Ok(None);
-        }
-        // Opcode lists 1/2 need the normalised copy; plain files are normalised row by row.
+        let Some(BinGeometry { list3, a, c, crop, bw, bh }) = self.bin_geometry(k) else { return Ok(None) };
+        // Opcode lists 1/2 need the normalised copy (already per site, as everything below); plain files are normalised
+        // row by row with the same per-site rule ([`SiteNorm`]).
         let norm: Option<Normalized> = if self.opcodes.list1.is_empty() && self.opcodes.list2.is_empty() { None } else { Some(self.normalized()?) };
         let cfa = cfa.shifted(a.x, a.y);
-        let range = self.white_at(0) - self.black.mean();
-        let scale = if range > 0.0 { 1.0 / range } else { 1.0 };
-        let uniform_black =
-            self.black.delta_h.is_empty() && self.black.delta_v.is_empty() && self.black.values.iter().all(|&v| v == self.black.values[0]);
-        let black0 = self.black.at(0, 0, 0, 1);
+        let norms = SiteNorms::new(self);
         // colour of every sample of a block, per pattern phase of the block's corner
         let (pw, ph) = (cfa.width, cfa.height);
         let layouts: Vec<(Vec<u8>, [f32; 3])> = (0..ph)
@@ -124,20 +131,20 @@ impl RawImage {
             for dy in 0..k {
                 let y = c.y + by * k + dy;
                 let dst = &mut rows[dy * wlen..(dy + 1) * wlen];
+                let start = (a.y + y) * self.width + a.x + c.x;
                 match (&norm, &self.data) {
-                    (Some(nm), _) => dst.copy_from_slice(&nm.data[y * nm.width + c.x..][..wlen]),
-                    (None, RawData::U16(d)) if uniform_black => {
-                        let src = &d[(a.y + y) * self.width + a.x + c.x..][..wlen];
-                        for (o, &v) in dst.iter_mut().zip(src) {
-                            *o = (v as f32 - black0) * scale;
-                        }
-                    }
-                    (None, data) => {
-                        let base = (a.y + y) * self.width + a.x + c.x;
-                        for (x, o) in dst.iter_mut().enumerate() {
-                            *o = (data.get(base + x) - self.black.at(c.x + x, y, 0, 1)) * scale;
-                        }
-                    }
+                    (Some(nm), _) => match nm.data.get(y * nm.width + c.x..).and_then(|r| r.get(..wlen)) {
+                        Some(src) => dst.copy_from_slice(src),
+                        None => dst.fill(0.0),
+                    },
+                    (None, RawData::U16(d)) => match d.get(start..).and_then(|r| r.get(..wlen)) {
+                        Some(src) => norms.fill(&self.black, dst, src, c.x, y, f32::from),
+                        None => dst.fill(0.0),
+                    },
+                    (None, RawData::F32(d)) => match d.get(start..).and_then(|r| r.get(..wlen)) {
+                        Some(src) => norms.fill(&self.black, dst, src, c.x, y, |v| v),
+                        None => dst.fill(0.0),
+                    },
                 }
             }
             let py = (c.y + by * k) % ph;
@@ -213,33 +220,20 @@ impl RawImage {
     /// of that channel, and a channel is clipped when one of them reaches `clip` (as for a mosaic).
     fn bin_merged_rgb(&self, k: usize, clip: f32, keep_max: bool) -> Result<Option<(Rgb32f, Vec<u8>)>> {
         let RawData::U16(data) = &self.data else { return Ok(None) };
-        // `OpcodeList3` as for a mosaic: re-expressed for the binned image, or a full-size develop
-        let Some(list3) = self.opcodes.list3.iter().map(|op| op.binned(k)).collect::<Option<Vec<_>>>() else { return Ok(None) };
         // a black level that varies by row, column or position needs every sample's own place
         let black = &self.black;
         if !black.delta_h.is_empty() || !black.delta_v.is_empty() || black.repeat_rows > 1 || black.repeat_cols > 1 {
             return Ok(None);
         }
-        let a = self.active_area;
-        let whole = crate::Rect::new(0, 0, a.width, a.height);
-        let crop = self.crop.clipped(a.width, a.height);
-        let crop = if crop.width < k || crop.height < k { whole } else { crop };
-        let c = if list3.is_empty() { crop } else { whole };
-        let (bw, bh) = (c.width / k, c.height / k);
-        if bw == 0 || bh == 0 {
-            return Ok(None);
-        }
-        // each channel against its own black and white level, as `normalized` does
-        let low: [f32; 3] = std::array::from_fn(|s| black.at(0, 0, s, 3));
-        let scale: [f32; 3] = std::array::from_fn(|s| {
-            let range = self.white_at(s) - low[s];
-            if range > 0.0 { 1.0 / range } else { 1.0 }
-        });
-        let inv_n = 1.0 / (k * k) as f32;
+        let Some(BinGeometry { list3, a, c, crop, bw, bh }) = self.bin_geometry(k) else { return Ok(None) };
+        // each channel against its own black and white level, by the rule of `normalized` and the three-sample develop
+        let norms: [SiteNorm; 3] = std::array::from_fn(|s| SiteNorm::new(self.white_at(s), black.at(0, 0, s, 3)));
+        let inv_n = 1.0 / k.saturating_mul(k) as f32;
         let mut out = Rgb32f::new(bw, bh);
         let mut mask = vec![0u8; bw * bh];
         out.data.par_chunks_mut(bw).zip(mask.par_chunks_mut(bw)).enumerate().for_each(|(by, (row, mrow))| {
-            // the block row's `k` source rows (a row the data lacks leaves its blocks black: the size was validated)
+            // the block row's `k` source rows (`validate` has checked that the data hold the active area, so none is
+            // missing; one that were would count as no samples: a sum of 0 and a maximum of 0)
             let rows: Vec<&[u16]> = (0..k)
                 .map(|dy| {
                     let start = ((a.y + c.y + by * k + dy) * self.width + a.x + c.x) * 3;
@@ -257,14 +251,100 @@ impl RawImage {
                     }
                 }
                 for ch in 0..3 {
-                    let top = (f32::from(max[ch]) - low[ch]) * scale[ch];
+                    let top = norms[ch].apply(f32::from(max[ch]));
                     let clipped = top >= clip;
-                    px[ch] = if clipped && keep_max { top } else { (sum[ch] * inv_n - low[ch]) * scale[ch] };
+                    px[ch] = if clipped && keep_max { top } else { norms[ch].apply(sum[ch] * inv_n) };
                     *m |= u8::from(clipped) << ch;
                 }
             }
         });
         Ok(Some(finish_binned(out, mask, &list3, crop, k)))
+    }
+}
+
+/// What `bin` and `bin_merged_rgb` share: `OpcodeList3` re-expressed for the binned image and the region to bin.
+struct BinGeometry {
+    /// `OpcodeList3` for the binned image ([`crate::opcodes::Opcode::binned`]).
+    list3: Vec<crate::opcodes::Opcode>,
+    /// The active area.
+    a: crate::Rect,
+    /// The part of the active area that is binned: the default crop, or all of it when `list3` is to be applied first
+    /// (it is cropped after: [`finish_binned`]).
+    c: crate::Rect,
+    /// The default crop (relative to the active area); the whole active area when it is smaller than one block.
+    crop: crate::Rect,
+    /// The binned image's size: whole blocks of `c`.
+    bw: usize,
+    bh: usize,
+}
+
+impl RawImage {
+    /// The geometry of binning `k × k` blocks, or `None` when `OpcodeList3` holds an operation that needs every pixel
+    /// ([`crate::opcodes::Opcode::binned`]) or fewer than one block fits (`k` is 0, or the region is under `k` across).
+    fn bin_geometry(&self, k: usize) -> Option<BinGeometry> {
+        // `OpcodeList3` (lens shading as a gain map, lens corrections) works on the demosaiced active area: its
+        // operations re-expressed for the binned image, or a full-size develop when one needs every pixel
+        let list3 = self.opcodes.list3.iter().map(|op| op.binned(k)).collect::<Option<Vec<_>>>()?;
+        let a = self.active_area;
+        let whole = crate::Rect::new(0, 0, a.width, a.height);
+        let crop = self.crop.clipped(a.width, a.height);
+        let crop = if crop.width < k || crop.height < k { whole } else { crop };
+        // bin the default crop (relative to the active area) only, or all of it for `OpcodeList3` (cropped after)
+        let c = if list3.is_empty() { crop } else { whole };
+        let (bw, bh) = (c.width.checked_div(k)?, c.height.checked_div(k)?);
+        (bw > 0 && bh > 0).then_some(BinGeometry { list3, a, c, crop, bw, bh })
+    }
+}
+
+/// How the raw samples of one row become normalised ones: each site by [`SiteNorm`], the rule of
+/// [`RawImage::normalized`], with the per-site tables worked out once per image so that the row loops keep their shape.
+enum SiteNorms {
+    /// One black level for every site (the common case, and one value for all sites of a Nikon): one rule.
+    Uniform(SiteNorm),
+    /// The black level repeats over `rows × cols` sites (a Nikon's R, G1, G2, B): one rule per site, row-major.
+    Periodic { sites: Vec<SiteNorm>, rows: usize, cols: usize },
+    /// Per-row or per-column deltas on the black level: every sample's own black.
+    PerSample { white: f32 },
+}
+
+impl SiteNorms {
+    fn new(raw: &RawImage) -> SiteNorms {
+        let (black, white) = (&raw.black, raw.white_at(0));
+        let first = black.at(0, 0, 0, 1);
+        if !black.delta_h.is_empty() || !black.delta_v.is_empty() {
+            return SiteNorms::PerSample { white };
+        }
+        if black.values.iter().all(|&v| v == first) {
+            return SiteNorms::Uniform(SiteNorm::new(white, first));
+        }
+        // (`validate` has checked that the values fit the repeat pattern: `rows × cols` of them)
+        let (rows, cols) = (black.repeat_rows.max(1), black.repeat_cols.max(1));
+        let sites = (0..rows).flat_map(|y| (0..cols).map(move |x| (x, y))).map(|(x, y)| SiteNorm::new(white, black.at(x, y, 0, 1))).collect();
+        SiteNorms::Periodic { sites, rows, cols }
+    }
+
+    /// Normalises the `src.len()` samples of active-area row `y` that start at column `x0` into `dst` (the same length),
+    /// `to_f32` taking each to a float.
+    #[inline(always)]
+    fn fill<T: Copy>(&self, black: &BlackLevel, dst: &mut [f32], src: &[T], x0: usize, y: usize, to_f32: impl Fn(T) -> f32) {
+        match self {
+            SiteNorms::Uniform(site) => {
+                for (o, &v) in dst.iter_mut().zip(src) {
+                    *o = site.apply(to_f32(v));
+                }
+            }
+            SiteNorms::Periodic { sites, rows, cols } => {
+                let Some(row) = sites.get((y % rows) * cols..).and_then(|r| r.get(..*cols)) else { return dst.fill(0.0) };
+                for ((o, &v), site) in dst.iter_mut().zip(src).zip(row.iter().cycle().skip(x0 % cols)) {
+                    *o = site.apply(to_f32(v));
+                }
+            }
+            SiteNorms::PerSample { white } => {
+                for (x, (o, &v)) in dst.iter_mut().zip(src).enumerate() {
+                    *o = SiteNorm::new(*white, black.at(x0 + x, y, 0, 1)).apply(to_f32(v));
+                }
+            }
+        }
     }
 }
 
@@ -331,6 +411,7 @@ fn block_layout(cfa: &crate::Cfa, i: usize, j: usize, k: usize) -> (Vec<u8>, [u3
 
 #[cfg(test)]
 mod tests {
+    use super::MAX_BIN_FACTOR;
     use crate::demosaic::mosaic_from_rgb;
     use crate::*;
 
@@ -540,6 +621,462 @@ mod tests {
             }
         }
     }
+    // ---- fidelity of the binned values against the full-size normalisation (review chromaforge-20261207-446b) ----
+
+    /// A deterministic stream of numbers.
+    fn lcg(seed: &mut u64) -> u32 {
+        *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (*seed >> 33) as u32
+    }
+
+    /// A mosaic raw of `w × h` samples on `cfa`, the given levels, active area and default crop; `fill(x, y, colour)` gives
+    /// each sample in sensor units (the colour of the site by the pattern, anchored at the sensor's corner).
+    #[allow(clippy::too_many_arguments)]
+    fn mosaic_raw(
+        cfa: &Cfa,
+        (w, h): (usize, usize),
+        black: BlackLevel,
+        white: f32,
+        area: Rect,
+        crop: Rect,
+        fill: impl Fn(usize, usize, usize) -> f32,
+    ) -> RawImage {
+        let img = Rgb32f::filled(w, h, [0.0; 3]);
+        let mut raw = raw_from(&mosaic_from_rgb(&img, cfa), 0.0, white);
+        raw.black = black;
+        raw.active_area = area;
+        raw.crop = crop;
+        raw.data = RawData::U16(
+            (0..w * h).map(|i| (fill(i % w, i / w, usize::from(cfa.color_at(i % w, i / w))).round() as u32).min(65535) as u16).collect(),
+        );
+        raw
+    }
+
+    /// What binning must give, worked out from the full-size [`RawImage::normalized`] mosaic and its own pattern (so
+    /// nothing here is shared with the binning's phase, black or scale arithmetic): per colour of each `k × k` block of
+    /// the default crop (or the whole active area when the crop is under one block) the mean, and the clip mask.
+    fn reference(raw: &RawImage, k: usize, clip: f32) -> (Rgb32f, Vec<u8>) {
+        let n = raw.normalized().unwrap();
+        let cfa = n.cfa.clone().unwrap();
+        let a = raw.active_area;
+        let crop = raw.crop.clipped(a.width, a.height);
+        let crop = if crop.width < k || crop.height < k { Rect::new(0, 0, a.width, a.height) } else { crop };
+        let (bw, bh) = (crop.width / k, crop.height / k);
+        let mut out = Rgb32f::new(bw, bh);
+        let mut mask = vec![0u8; bw * bh];
+        for by in 0..bh {
+            for bx in 0..bw {
+                let (mut sum, mut cnt, mut max) = ([0f32; 3], [0f32; 3], [f32::MIN; 3]);
+                for j in 0..k {
+                    for i in 0..k {
+                        let (x, y) = (crop.x + bx * k + i, crop.y + by * k + j);
+                        let ch = usize::from(cfa.color_at(x, y));
+                        let v = n.data[y * n.width + x];
+                        sum[ch] += v;
+                        cnt[ch] += 1.0;
+                        max[ch] = max[ch].max(v);
+                    }
+                }
+                for ch in 0..3 {
+                    out.data[by * bw + bx][ch] = sum[ch] / cnt[ch];
+                    mask[by * bw + bx] |= u8::from(max[ch] >= clip) << ch;
+                }
+            }
+        }
+        (out, mask)
+    }
+
+    /// Binning `raw` (both loops, both rules) agrees with [`reference`]: the means to float tolerance, the clip mask
+    /// exactly, and the keep-max value is the block maximum for a clipped colour.
+    fn assert_matches_normalized(raw: &RawImage, k: usize, clip: f32, what: &str) {
+        let (want, want_mask) = reference(raw, k, clip);
+        for fast in [true, false] {
+            let (got, mask) = raw.bin_with(k, clip, false, fast).unwrap().unwrap_or_else(|| panic!("not binned: {what}"));
+            assert_eq!((got.width, got.height), (want.width, want.height), "{what} fast {fast}");
+            assert_eq!(mask, want_mask, "mask: {what} fast {fast}");
+            for (i, (g, w)) in got.data.iter().zip(&want.data).enumerate() {
+                for ch in 0..3 {
+                    assert!(g[ch].is_finite() && (g[ch] - w[ch]).abs() < 2e-5, "block {i} colour {ch}: {} vs {} ({what}, fast {fast})", g[ch], w[ch]);
+                }
+            }
+            // keep_max: clipped colours read the block's maximum, which is at or above the clip level
+            let (kept, kmask) = raw.bin_with(k, clip, true, fast).unwrap().unwrap();
+            assert_eq!(kmask, mask, "{what}");
+            for (i, px) in kept.data.iter().enumerate() {
+                for ch in 0..3 {
+                    assert!(px[ch].is_finite(), "{what}");
+                    if mask[i] >> ch & 1 == 1 {
+                        assert!(px[ch] >= clip, "{what}: clipped colour {ch} of block {i} reads {} under the clip level", px[ch]);
+                    } else {
+                        assert!((px[ch] - got.data[i][ch]).abs() < 1e-6, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The black levels of a Nikon-like sensor (R, G1, G2, B in a 2 × 2 repeat) when they differ per site.
+    fn site_blacks() -> BlackLevel {
+        BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![100.0, 200.0, 300.0, 400.0], delta_h: vec![], delta_v: vec![] }
+    }
+
+    /// F01: a sample at the white level reads exactly 1.0 at every colour site when the black levels differ per site, so
+    /// the clip test (`max >= clip`, 1.0 for the colour fits) sees it, as the full-size develop's `normalized` does. The
+    /// block means of ordinary samples agree with the full-size normalised mosaic's, on every loop and rule.
+    #[test]
+    fn a_sample_at_white_reads_one_at_every_site_whatever_its_black() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let area = Rect::new(0, 0, 32, 24);
+        // every sample at the white level (4000), blacks 100/200/300/400: ranges 3900/3800/3700/3600
+        let raw = mosaic_raw(&cfa, (32, 24), site_blacks(), 4000.0, area, area, |_, _, _| 4000.0);
+        let n = raw.normalized().unwrap();
+        assert!(n.data.iter().all(|&v| v == 1.0), "the full-size normalisation reads white as 1.0 at every site");
+        for k in [2, 4] {
+            for fast in [true, false] {
+                for keep_max in [true, false] {
+                    for clip in [0.99f32, 1.0] {
+                        let (out, mask) = raw.bin_with(k, clip, keep_max, fast).unwrap().unwrap();
+                        let what = format!("k {k} fast {fast} keep_max {keep_max} clip {clip}");
+                        assert!(out.data.iter().all(|p| *p == [1.0; 3]), "{what}: {:?}", out.get(0, 0));
+                        assert!(mask.iter().all(|&m| m == 0b111), "{what}: clip bits {mask:?}");
+                    }
+                }
+            }
+        }
+        // one count under white at one site is not clipped at clip 1.0 (and white itself at the other sites still is)
+        let mut under = raw.clone();
+        if let RawData::U16(d) = &mut under.data {
+            d[2 * 32 + 2] = 3999; // R of block (1, 1) at k = 2
+        }
+        let (_, mask) = under.bin_with(2, 1.0, false, true).unwrap().unwrap();
+        assert_eq!(mask[16 + 1], 0b110, "the block's red is under white, its greens and blue are not");
+        assert_eq!(mask.iter().filter(|&&m| m != 0b111).count(), 1);
+    }
+
+    #[test]
+    fn binned_block_means_agree_with_the_normalized_mosaic_at_every_black_layout() {
+        let mut seed = 0x5eed_0001_u64;
+        let white = 4000.0f32;
+        let layouts: Vec<(&str, Cfa, Vec<usize>, BlackLevel)> = vec![
+            ("bayer, per-site black", Cfa::bayer("RGGB").unwrap(), vec![2, 4, 6], site_blacks()),
+            ("bayer, uniform black", Cfa::bayer("GRBG").unwrap(), vec![2, 4], BlackLevel::uniform(250.0)),
+            (
+                "bayer, per-column black deltas",
+                Cfa::bayer("BGGR").unwrap(),
+                vec![2, 4],
+                BlackLevel {
+                    repeat_rows: 2,
+                    repeat_cols: 2,
+                    values: vec![100.0, 200.0, 300.0, 400.0],
+                    delta_h: (0..64).map(|i| (i % 7) as f32 * 3.0).collect(),
+                    delta_v: (0..64).map(|i| (i % 5) as f32 * 2.0).collect(),
+                },
+            ),
+            (
+                "x-trans, black repeating 2 x 3",
+                Cfa::xtrans(),
+                vec![3, 4, 6],
+                BlackLevel {
+                    repeat_rows: 2,
+                    repeat_cols: 3,
+                    values: vec![100.0, 150.0, 200.0, 250.0, 300.0, 350.0],
+                    delta_h: vec![],
+                    delta_v: vec![],
+                },
+            ),
+        ];
+        for (name, cfa, ks, black) in layouts {
+            // (width, height, active area, crop relative to it): odd origins phase the pattern and the black repeat
+            for (w, h, area, crop) in [
+                (48usize, 36usize, Rect::new(0, 0, 48, 36), Rect::new(0, 0, 48, 36)),
+                (49, 37, Rect::new(1, 1, 46, 34), Rect::new(1, 1, 40, 30)),
+                (50, 38, Rect::new(3, 2, 44, 34), Rect::new(0, 1, 41, 31)),
+            ] {
+                let mut raw = mosaic_raw(&cfa, (w, h), black.clone(), white, area, crop, |_, _, _| 0.0);
+                // noise over the whole range, a fifth of the samples exactly at white, some above it
+                raw.data = RawData::U16(
+                    (0..w * h)
+                        .map(|_| match lcg(&mut seed) % 5 {
+                            0 => 4000,
+                            1 => 4000 + (lcg(&mut seed) % 40) as u16,
+                            _ => (lcg(&mut seed) % 3900) as u16,
+                        })
+                        .collect(),
+                );
+                for &k in &ks {
+                    for clip in [0.99f32, 1.0] {
+                        assert_matches_normalized(&raw, k, clip, &format!("{name}, {w}x{h} area {area:?} crop {crop:?}, k {k}, clip {clip}"));
+                    }
+                }
+            }
+        }
+    }
+
+    /// F12: a NaN, infinite or negative-infinite float sample reads as black exactly as in `normalized` (and never as a
+    /// clip), on the same-phase rows and on the general loop, with uniform and with per-site black levels.
+    #[test]
+    fn non_finite_float_samples_read_as_zero_like_normalized() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        for black in
+            [BlackLevel::uniform(0.0), BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![0.0, 0.01, 0.02, 0.03], ..Default::default() }]
+        {
+            let area = Rect::new(0, 0, 16, 16);
+            let mut raw = mosaic_raw(&cfa, (16, 16), black, 1.0, area, area, |_, _, _| 0.0);
+            let mut data = vec![0.3f32; 16 * 16];
+            // (the sample, its place): the same block holds a NaN and an infinity of different colours
+            for (v, x, y) in [(f32::NAN, 0, 0), (f32::INFINITY, 1, 0), (f32::NEG_INFINITY, 0, 1), (f32::NAN, 5, 5), (f32::INFINITY, 11, 4)] {
+                data[y * 16 + x] = v;
+            }
+            raw.data = RawData::F32(data);
+            let n = raw.normalized().unwrap();
+            assert!(n.data.iter().all(|v| v.is_finite()) && n.data[0] == 0.0 && n.data[1] == 0.0 && n.data[16] == 0.0);
+            for k in [2, 4] {
+                assert_matches_normalized(&raw, k, 0.99, &format!("float with non-finite samples, k {k}"));
+                for fast in [true, false] {
+                    for keep_max in [true, false] {
+                        let (out, mask) = raw.bin_with(k, 0.99, keep_max, fast).unwrap().unwrap();
+                        assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())), "k {k} fast {fast} keep_max {keep_max}");
+                        assert!(mask.iter().all(|&m| m == 0), "a NaN or an infinity is no clipped sample: {mask:?}");
+                    }
+                }
+            }
+            // the first block lost three of its four samples to zero: its colours read lower than the grey around it
+            let (out, _) = raw.bin_with(2, 0.99, false, true).unwrap().unwrap();
+            assert!(out.get(0, 0)[0] < 0.01 && out.get(0, 0)[2] > 0.25, "{:?}", out.get(0, 0));
+        }
+    }
+
+    /// F29/F08 (mutant 14): the pattern is anchored at the sensor's corner, so an active area or default crop that starts
+    /// on an odd sample changes which colour the first block's samples are. The absolute colour is checked (a flat
+    /// red/green/blue scene: each output channel must read its own colour), so a swapped red and blue would fail.
+    #[test]
+    fn binned_colours_are_absolute_at_an_odd_active_area_and_crop_origin() {
+        let scene = [3200.0f32, 1600.0, 400.0]; // r, g, b of the scene on a 0..4000 scale
+        let check = |cfa: &Cfa, ks: &[usize], what: &str| {
+            for (area, crop) in [
+                (Rect::new(1, 1, 60, 40), Rect::new(0, 0, 60, 40)),
+                (Rect::new(0, 0, 61, 41), Rect::new(1, 1, 50, 30)),
+                (Rect::new(1, 0, 60, 41), Rect::new(1, 1, 55, 36)),
+                (Rect::new(3, 2, 58, 39), Rect::new(1, 2, 50, 30)),
+            ] {
+                let raw = mosaic_raw(cfa, (61, 41), BlackLevel::uniform(0.0), 4000.0, area, crop, |_, _, c| scene[c]);
+                for &k in ks {
+                    for fast in [true, false] {
+                        let (out, mask) = raw.bin_with(k, 0.99, false, fast).unwrap().unwrap();
+                        assert!(!out.data.is_empty() && mask.iter().all(|&m| m == 0));
+                        for (i, p) in out.data.iter().enumerate() {
+                            for ch in 0..3 {
+                                assert!(
+                                    (p[ch] - scene[ch] / 4000.0).abs() < 1e-4,
+                                    "{what}: block {i} channel {ch} reads {} (area {area:?} crop {crop:?} k {k} fast {fast})",
+                                    p[ch]
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        for order in ["RGGB", "GRBG", "BGGR", "GBRG"] {
+            check(&Cfa::bayer(order).unwrap(), &[2, 4], order);
+        }
+        check(&Cfa::xtrans(), &[3, 6], "x-trans");
+    }
+
+    /// F29: the `crop < k` fallback and the empty-binned-image refusal, at k - 1, k and k + 1.
+    #[test]
+    fn a_crop_under_one_block_bins_the_whole_active_area_and_none_fits_none() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let k = 4;
+        let area = Rect::new(0, 0, 40, 32);
+        let bin = |crop: Rect| {
+            let raw = mosaic_raw(&cfa, (40, 32), BlackLevel::uniform(0.0), 4000.0, area, crop, |_, _, _| 1000.0);
+            raw.develop_binned(k, 0.99).unwrap().map(|i| (i.width, i.height))
+        };
+        // width k - 1: the crop is smaller than a block, the whole area is binned (10 x 8 blocks); k and k + 1: one block across
+        assert_eq!(bin(Rect::new(0, 0, k - 1, 32)), Some((10, 8)));
+        assert_eq!(bin(Rect::new(0, 0, k, 32)), Some((1, 8)));
+        assert_eq!(bin(Rect::new(0, 0, k + 1, 32)), Some((1, 8)));
+        assert_eq!(bin(Rect::new(0, 0, 40, k - 1)), Some((10, 8)));
+        assert_eq!(bin(Rect::new(0, 0, 40, k)), Some((10, 1)));
+        assert_eq!(bin(Rect::new(0, 0, 40, k + 1)), Some((10, 1)));
+        // a crop that lies outside the area is clipped to nothing: the whole area again
+        assert_eq!(bin(Rect::new(100, 100, 10, 10)), Some((10, 8)));
+        // an active area under one block across or down cannot be binned at all: the caller demosaics
+        for (w, h) in [(k - 1, 32), (40, k - 1)] {
+            let area = Rect::new(0, 0, w, h);
+            let raw = mosaic_raw(&cfa, (w, h), BlackLevel::uniform(0.0), 4000.0, area, area, |_, _, _| 1000.0);
+            assert!(raw.can_bin(k), "{w}x{h}: can_bin only judges the pattern");
+            assert!(raw.develop_binned_masked(k, 0.99).unwrap().is_none(), "{w}x{h}");
+        }
+        for (w, h) in [(k, k), (k + 1, k + 1)] {
+            let area = Rect::new(0, 0, w, h);
+            let raw = mosaic_raw(&cfa, (w, h), BlackLevel::uniform(0.0), 4000.0, area, area, |_, _, _| 1000.0);
+            assert_eq!(raw.develop_binned(k, 0.99).unwrap().map(|i| (i.width, i.height)), Some((1, 1)), "{w}x{h}");
+        }
+    }
+
+    /// F29/F08 (mutant 13): pixels that are not square (beyond 1 % off) are not binned, mosaic and merged data alike.
+    #[test]
+    fn pixels_more_than_one_percent_off_square_are_not_binned() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let area = Rect::new(0, 0, 32, 24);
+        let mut raw = mosaic_raw(&cfa, (32, 24), BlackLevel::uniform(0.0), 4000.0, area, area, |_, _, _| 1000.0);
+        let mut aspects = Vec::new();
+        for (aspect, binnable) in [
+            (1.0f32, true),
+            (1.005, true),
+            (0.995, true),
+            (1.0099, true),
+            (0.9901, true),
+            (1.0101, false),
+            (0.9899, false),
+            (1.5, false),
+            (0.5, false),
+            (0.0, false),
+            (f32::NAN, false),
+            (f32::INFINITY, false),
+        ] {
+            raw.pixel_aspect = aspect;
+            assert_eq!(raw.can_bin(2), binnable, "pixel_aspect {aspect}");
+            assert_eq!(raw.develop_binned(2, 0.99).unwrap().is_some(), binnable, "pixel_aspect {aspect}");
+            aspects.push(aspect);
+        }
+        assert!(aspects.len() > 10);
+    }
+
+    /// F29: opcode lists on the raw or normalised values make the rows come from [`RawImage::normalized`]; the binned
+    /// image is then that of the normalised mosaic with the list applied (here a gain map in list 2 of 1.5), still
+    /// per-site black and white exact.
+    #[test]
+    fn opcode_lists_one_and_two_bin_the_normalized_mosaic() {
+        use crate::opcodes::{Area, Opcode};
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let area = Rect::new(1, 1, 30, 22);
+        let crop = Rect::new(1, 1, 24, 18);
+        let mut raw = mosaic_raw(&cfa, (32, 24), site_blacks(), 4000.0, area, crop, |x, y, c| 600.0 + (x * 7 + y * 11 + c * 13) as f32);
+        let plain = raw.develop_binned(2, 1.0).unwrap().unwrap();
+        let gain = Opcode::GainMap {
+            area: Area { top: 0, left: 0, bottom: 22, right: 30, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 },
+            points_v: 2,
+            points_h: 2,
+            spacing: [1.0, 1.0],
+            origin: [0.0, 0.0],
+            map_planes: 1,
+            gains: vec![1.5; 4],
+        };
+        raw.opcodes.list2.push(gain);
+        assert_matches_normalized(&raw, 2, 1.0, "gain map in OpcodeList2");
+        let shaded = raw.develop_binned(2, 1.0).unwrap().unwrap();
+        assert_eq!((shaded.width, shaded.height), (plain.width, plain.height));
+        for (a, b) in plain.data.iter().zip(&shaded.data) {
+            for c in 0..3 {
+                assert!((b[c] - 1.5 * a[c]).abs() < 1e-4, "{a:?} {b:?}");
+            }
+        }
+        // OpcodeList1 alone (an operation the list skips) takes the same route and gives the same pixels as no list at all
+        raw.opcodes.list2.clear();
+        raw.opcodes.list1.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        let via_normalized = raw.develop_binned(2, 1.0).unwrap().unwrap();
+        assert_eq!(via_normalized.data.len(), plain.data.len());
+        for (a, b) in plain.data.iter().zip(&via_normalized.data) {
+            for c in 0..3 {
+                assert!((b[c] - a[c]).abs() < 1e-5, "the two row sources disagree: {a:?} {b:?}");
+            }
+        }
+    }
+
+    /// F41: a block size outside `2..=MAX_BIN_FACTOR` is refused before anything is allocated or multiplied.
+    #[test]
+    fn the_block_size_is_bounded() {
+        let area = Rect::new(0, 0, 64, 64);
+        let bayer = mosaic_raw(&Cfa::bayer("RGGB").unwrap(), (64, 64), BlackLevel::uniform(0.0), 4000.0, area, area, |_, _, _| 1000.0);
+        let xtrans = mosaic_raw(&Cfa::xtrans(), (64, 64), BlackLevel::uniform(0.0), 4000.0, area, area, |_, _, _| 1000.0);
+        assert_eq!(MAX_BIN_FACTOR % 2, 0);
+        for k in [
+            0,
+            1,
+            MAX_BIN_FACTOR + 1,
+            MAX_BIN_FACTOR + 2,
+            1 << 20,
+            1usize << (usize::BITS / 2),
+            (1usize << (usize::BITS / 2)) + 1,
+            usize::MAX / 2,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            assert!(!bayer.can_bin(k) && !xtrans.can_bin(k), "k = {k}");
+            assert!(bayer.develop_binned(k, 0.99).unwrap().is_none() && xtrans.develop_binned_masked(k, 0.99).unwrap().is_none(), "k = {k}");
+        }
+        // at the limit (and just under it): Bayer even k and the X-Trans multiples of 3 are fine, the next size is not
+        assert!(bayer.can_bin(MAX_BIN_FACTOR) && bayer.can_bin(MAX_BIN_FACTOR - 2) && !bayer.can_bin(MAX_BIN_FACTOR + 2));
+        assert!(xtrans.can_bin(MAX_BIN_FACTOR - 1) && xtrans.can_bin(MAX_BIN_FACTOR - 4) && !xtrans.can_bin(MAX_BIN_FACTOR + 2));
+        // X-Trans takes any k of at least 3 whose windows hold all three colours, not only multiples of 3
+        assert!(xtrans.can_bin(3) && xtrans.can_bin(4) && xtrans.can_bin(5) && xtrans.can_bin(6) && !xtrans.can_bin(2));
+        assert_eq!(bayer.develop_binned(MAX_BIN_FACTOR, 0.99).unwrap().map(|i| (i.width, i.height)), Some((1, 1)));
+        // the geometry itself never divides by zero or allocates for a hostile k
+        assert!(bayer.bin_geometry(0).is_none());
+        assert!(bayer.bin_geometry(usize::MAX).is_none());
+        assert!(bayer.bin_geometry(65).is_none());
+        assert!(bayer.bin_geometry(64).is_some());
+    }
+
+    /// Hostile input to the binned development returns an error or declines; it never panics.
+    #[test]
+    fn hostile_raws_do_not_panic_when_binned() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let area = Rect::new(0, 0, 16, 16);
+        let good = mosaic_raw(&cfa, (16, 16), BlackLevel::uniform(100.0), 4000.0, area, area, |_, _, _| 1000.0);
+        let mut cases: Vec<(&str, RawImage)> = Vec::new();
+        let mut c = good.clone();
+        c.data = RawData::U16(vec![0; 10]);
+        cases.push(("short buffer", c));
+        let mut c = good.clone();
+        c.active_area = Rect::new(usize::MAX, usize::MAX, 4, 4);
+        cases.push(("active area at usize::MAX", c));
+        let mut c = good.clone();
+        c.active_area = Rect::new(8, 8, usize::MAX, usize::MAX);
+        cases.push(("active area overflowing", c));
+        let mut c = good.clone();
+        c.active_area = Rect::new(0, 0, 0, 0);
+        cases.push(("empty active area", c));
+        let mut c = good.clone();
+        c.crop = Rect::new(usize::MAX, usize::MAX, usize::MAX, usize::MAX);
+        cases.push(("crop at usize::MAX", c));
+        let mut c = good.clone();
+        c.crop = Rect::new(0, 0, 0, 0);
+        cases.push(("empty crop", c));
+        let mut c = good.clone();
+        c.white = vec![50.0]; // white below black
+        cases.push(("white under black", c));
+        let mut c = good.clone();
+        c.white = vec![];
+        cases.push(("no white level", c));
+        let mut c = good.clone();
+        c.black = BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![1.0; 3], ..Default::default() };
+        cases.push(("black values not fitting the repeat", c));
+        let mut c = good.clone();
+        c.black = BlackLevel { values: vec![f32::NAN], ..Default::default() };
+        cases.push(("NaN black", c));
+        let mut c = good.clone();
+        c.black = BlackLevel { values: vec![f32::NEG_INFINITY], ..Default::default() };
+        cases.push(("infinite black", c));
+        let mut c = good.clone();
+        c.data = RawData::F32(vec![f32::NAN; 256]);
+        cases.push(("all-NaN float data", c));
+        let mut c = good.clone();
+        c.cfa = None;
+        cases.push(("no CFA", c));
+        for (what, raw) in &cases {
+            for k in [0, 1, 2, 3, 4, 16, 17, 64, usize::MAX / 3, usize::MAX] {
+                // (an error or a decline is the answer to hostile input; only a binned image has to be sound)
+                if let Ok(Some((img, mask))) = raw.develop_binned_masked(k, 0.99) {
+                    assert_eq!(mask.len(), img.width * img.height, "{what}, k {k}");
+                    assert!(img.data.iter().all(|p| p.iter().all(|v| v.is_finite())), "{what}, k {k}: non-finite output");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -722,5 +1259,74 @@ mod list3_tests {
         let mut raw = rgb_raw(RawFormat::Nef, 24, 18, smooth);
         raw.black.delta_v = vec![0.0; 18];
         assert!(raw.develop_binned(2, 0.99).unwrap().is_none(), "a per-row black level needs every row");
+    }
+    /// F29: merged RGB binned at k = 2 and 4 with an active-area offset, a default crop and a clipped sample per colour
+    /// agrees with the full development (`develop`, which normalises each channel by its own black and white), and a
+    /// white at or under black does not panic.
+    #[test]
+    fn merged_rgb_agrees_with_the_full_development_with_an_offset_active_area() {
+        let mut raw = rgb_raw(RawFormat::Nef, 40, 30, smooth);
+        raw.active_area = Rect::new(1, 2, 36, 26);
+        raw.crop = Rect::new(1, 1, 30, 22);
+        let agree = |raw: &RawImage, k: usize, what: &str| {
+            let full = raw.develop(Method::Bilinear).unwrap();
+            let (b, mask) = raw.develop_binned_masked(k, 0.99).unwrap().unwrap_or_else(|| panic!("not binned: {what}"));
+            assert_eq!((b.width, b.height), (full.width / k, full.height / k), "{what}");
+            assert_eq!(mask.len(), b.width * b.height);
+            for by in 0..b.height {
+                for bx in 0..b.width {
+                    for c in 0..3 {
+                        let mean = (0..k * k).map(|i| full.get(bx * k + i % k, by * k + i / k)[c]).sum::<f32>() / (k * k) as f32;
+                        assert!((b.get(bx, by)[c] - mean).abs() < 1e-5, "{what}: ({bx},{by}) {c}: {} vs {mean}", b.get(bx, by)[c]);
+                    }
+                }
+            }
+            (b, mask)
+        };
+        for k in [2, 4] {
+            let (_, mask) = agree(&raw, k, &format!("k {k}"));
+            assert!(mask.iter().all(|&m| m == 0));
+        }
+        // a sample at the white level in each channel: that colour of that block is clipped (exactly 1.0 against its own
+        // black, 1008/1000/1016) and only it; the keep-max rule gives 1.0
+        let (w, a) = (raw.width, raw.active_area);
+        let at = |x: usize, y: usize, c: usize| ((a.y + 1 + y) * w + a.x + 1 + x) * 3 + c; // (x, y) in the crop
+        if let RawData::U16(d) = &mut raw.data {
+            d[at(0, 0, 0)] = 16383;
+            d[at(5, 3, 1)] = 16383;
+            d[at(9, 6, 2)] = 16383;
+        }
+        for k in [2, 4] {
+            let (b, mask) = raw.develop_binned_masked(k, 1.0).unwrap().unwrap();
+            let bits: Vec<_> = mask.iter().enumerate().filter(|&(_, &m)| m != 0).collect();
+            assert_eq!(bits.len(), 3, "k {k}: {bits:?}");
+            assert_eq!(mask[0], 1);
+            assert_eq!(mask[(3 / k) * b.width + 5 / k], 2);
+            assert_eq!(mask[(6 / k) * b.width + 9 / k], 4);
+            let kept = raw.develop_binned(k, 1.0).unwrap().unwrap();
+            assert_eq!(kept.get(0, 0)[0], 1.0);
+            assert_eq!(kept.get(5 / k, 3 / k)[1], 1.0);
+            assert_eq!(kept.get(9 / k, 6 / k)[2], 1.0);
+        }
+        // a white level at or under the black level: no panic, finite numbers, as the full development reads it
+        raw.white = vec![500.0];
+        for k in [2, 4] {
+            let full = raw.develop(Method::Bilinear).unwrap();
+            assert!(full.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+            let b = raw.develop_binned(k, 0.99).unwrap().unwrap();
+            assert!(b.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        }
+        // float samples are not merged data: declined, no panic
+        let mut float = rgb_raw(RawFormat::Nef, 24, 18, smooth);
+        float.data = RawData::F32(vec![0.5; 24 * 18 * 3]);
+        assert!(float.develop_binned(2, 0.99).unwrap().is_none());
+        // the same pixel-aspect and block-size limits as a mosaic
+        let mut raw = rgb_raw(RawFormat::Nef, 24, 18, smooth);
+        raw.pixel_aspect = 1.0101;
+        assert!(!raw.can_bin(2) && raw.develop_binned(2, 0.99).unwrap().is_none());
+        raw.pixel_aspect = 1.0099;
+        assert!(raw.can_bin(2));
+        raw.pixel_aspect = 1.0;
+        assert!(raw.can_bin(super::MAX_BIN_FACTOR) && !raw.can_bin(super::MAX_BIN_FACTOR + 1) && !raw.can_bin(usize::MAX));
     }
 }

@@ -792,6 +792,39 @@ impl Default for BlackLevel {
     }
 }
 
+/// How one sample site is normalised: black-subtract, then scale so the site's own white level is 1.0. The one rule of
+/// [`RawImage::normalized`], the three-sample develop and the binned develop (`binned.rs`), so a block mean and a
+/// full-size pixel of the same samples agree and cannot drift apart. The range is taken against the site's own black
+/// (not the mean of the sites'), so a clipped site reads exactly 1.0 even when black differs per colour site: a
+/// multiplication by `1 / range` alone is not exact (for about one range in seven `range × (1 / range)` rounds to
+/// just under 1), so a sample at the white level is mapped to 1.0 itself. A NaN or infinite result (a float DNG's
+/// sample, or a black level a file got wrong) reads as black, so the demosaic and every stage after it see numbers.
+/// Nothing branches per sample: each `if` below is a select.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SiteNorm {
+    black: f32,
+    /// `white - black` when positive, else NaN (nothing equals it: a site without a range has no sample "at white").
+    range: f32,
+    /// `1 / range`, or 1 without a range.
+    scale: f32,
+}
+
+impl SiteNorm {
+    #[inline(always)]
+    pub(crate) fn new(white: f32, black: f32) -> SiteNorm {
+        let range = white - black;
+        if range > 0.0 { SiteNorm { black, range, scale: 1.0 / range } } else { SiteNorm { black, range: f32::NAN, scale: 1.0 } }
+    }
+
+    /// The normalised value of raw sample `v` (1.0 at the white level, 0.0 for a non-finite result).
+    #[inline(always)]
+    pub(crate) fn apply(self, v: f32) -> f32 {
+        let d = v - self.black;
+        let n = if d == self.range { 1.0 } else { d * self.scale };
+        if n.is_finite() { n } else { 0.0 }
+    }
+}
+
 impl BlackLevel {
     pub fn uniform(v: f32) -> BlackLevel {
         BlackLevel { values: vec![v], ..Default::default() }
@@ -1064,12 +1097,7 @@ impl RawImage {
                 for s in 0..cpp {
                     let v = src(base + x * cpp + s);
                     let b = self.black.at(x, y, s, cpp);
-                    // a NaN or infinite sample (a float DNG's, or a black level a file got wrong)
-                    // reads as black, so the demosaic and every stage after it see numbers
-                    let range = whites.get(s).copied().unwrap_or(65535.0) - b;
-                    let scale = if range > 0.0 { 1.0 / range } else { 1.0 };
-                    let n = (v - b) * scale;
-                    row[x * cpp + s] = if n.is_finite() { n } else { 0.0 };
+                    row[x * cpp + s] = SiteNorm::new(whites.get(s).copied().unwrap_or(65535.0), b).apply(v);
                 }
             }
         });
@@ -1136,12 +1164,8 @@ impl RawImage {
                 let base = ((a.y + y) * w + a.x) * 3;
                 for (x, px) in row.iter_mut().enumerate() {
                     for (s, v) in px.iter_mut().enumerate() {
-                        let b = self.black.at(x, y, s, 3);
-                        let range = whites[s] - b;
-                        let scale = if range > 0.0 { 1.0 / range } else { 1.0 };
-                        let n = (self.data.get(base + x * 3 + s) - b) * scale;
-                        // (as `normalized`: a NaN or infinite sample reads as black)
-                        *v = if n.is_finite() { n } else { 0.0 };
+                        // (the same per-site rule as `normalized`)
+                        *v = SiteNorm::new(whites[s], self.black.at(x, y, s, 3)).apply(self.data.get(base + x * 3 + s));
                     }
                 }
             });
