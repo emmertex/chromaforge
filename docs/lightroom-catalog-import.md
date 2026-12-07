@@ -322,6 +322,34 @@ folder or file name in the catalog is an absolute path, is not looked at: the im
 warning and leaves the photo and its virtual copies out of the library. A path that is not a path on this computer
 (a Windows drive or UNC path read on macOS or Linux) is not looked at either and stays catalogued as missing.
 
+## Publish services (`library.importLightroomPublish`)
+
+The catalog import leaves publish services out. `library.importLightroomPublish {path, account?, name?, dryRun?}`
+(`crates/engine/src/lightroom_publish.rs`) brings them into a library that already holds the catalog's photos,
+without importing the catalog again: only publish data is written, never a photo's metadata or develop settings.
+
+- Read: `AgLibraryPublishedCollection` (services: `creationId` `com.adobe.ag.export.service.connection`; collections
+  and sets below them by `parent`, bounded and cycle-safe; `remoteCollectionId`), `AgLibraryPublishedCollectionContent`
+  (a service's settings, Lua, for `exportServiceProvider` and the Immich plug-in's server address only: the rest can
+  hold the plug-in's credentials and is never kept, logged or reported; a smart collection's rules under
+  `ag.library.smart_collection`), `AgRemotePhoto` (photo, collection, `remoteId`, `url`, `photoNeedsUpdating`,
+  `developSettingsDigest`), `AgLibraryPublishedCollectionImage` (regular collections' members) and
+  `Adobe_imageDevelopSettings.digest` (to count the photos to re-publish whose develop settings are unchanged).
+- Photos are found as a re-import finds them: the import index (`Interop/lightroom-index.json`), checked against the
+  photo's path, else a master's original path. Photos not in the library are counted and left out.
+- A service published through the Immich plug-in (`lrc-immich-plugin`) becomes an Immich publish service (rendered,
+  `deleteRemoved` off) on the connected account at the plug-in's server (or `account`). Each published collection
+  becomes a published collection, inside its collection sets; each published photo gets a publish link with its
+  asset as the render (`r:<asset id>`). A photo Lightroom lists under Modified Photos to Re-Publish has no
+  fingerprint, so it is Modified; the others are Published. A regular collection keeps Lightroom's members (a
+  photo published and taken out since is to remove). A smart collection keeps its rules (`lightroom_smart`) when they
+  convert and find at least half of the photos published in it, tried on a copy of the catalog first; otherwise it
+  holds the photos published in it, with a warning, so a rule that matches differently here can't take them off the
+  service. The collection's Immich album id goes to its album state file, so the first run uses that album.
+- Other services (Flickr, folder publishers, …) are reported (photos, collections, servers), not imported. A service
+  whose name is already a library's publish service is skipped, so a second run makes no second service.
+- `dryRun` reports the same numbers and changes nothing.
+
 ## Capture One catalogs
 
 A Capture One catalog keeps its library in `<name>.cocatalogdb`, an SQLite database, which the same read-only

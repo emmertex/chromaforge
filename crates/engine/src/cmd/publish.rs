@@ -144,7 +144,7 @@ fn export_param(p: &Value) -> Value {
     p.get("export").cloned().unwrap_or_else(|| json!({"format": "jpeg", "quality": 90, "longEdge": 2048}))
 }
 
-fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.createService";
     let (dir, mut cfg) = load(s, C)?;
     let kind = str_param(p, "kind").unwrap_or(lcc_publish::KIND_HARD_DRIVE).to_string();
@@ -234,7 +234,7 @@ fn unlink_collection(s: &mut Session, service: &str, album: AlbumId) -> Result<(
     Ok(())
 }
 
-fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.createCollection";
     let (dir, mut cfg) = load(s, C)?;
     let id = service_id(&cfg, p, C)?;
