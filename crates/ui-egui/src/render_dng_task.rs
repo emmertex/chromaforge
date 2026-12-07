@@ -91,7 +91,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                     app.last_render_dng = Some(r);
                     m
                 }
-                Err(e) => e.to_string(),
+                Err(e) => return app.toast_error(ctx, e.to_string()),
             };
             app.toast(ctx, msg);
         }
@@ -109,6 +109,21 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
 #[cfg(test)]
 mod worker_died_tests {
     use super::*;
+
+    #[test]
+    fn a_render_that_fails_says_so_as_an_error() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services::default());
+        let ctx = egui::Context::default();
+        let (tx, rx) = std::sync::mpsc::channel::<(Vec<Rendered>, bool)>();
+        let original = lcc_catalog::PhotoId(1);
+        tx.send((vec![Rendered { original, result: Err("the raw could not be read".into()) }], false)).unwrap();
+        let guard = app.session.activity.start("renderDng", "Rendering to DNG", Cancel::Flag(Arc::new(AtomicBool::new(false))));
+        let library_generation = app.session.library_generation();
+        app.render_dng = Some(RenderDngTask { total: 1, done: Arc::new(AtomicUsize::new(0)), rx, guard, library_generation });
+        poll(&mut app, &ctx);
+        let toast = app.ui.toast();
+        assert!(matches!(toast.map(|t| t.kind), Some(crate::ToastKind::Error)), "a failed render is an error message: {:?}", app.ui.toasts);
+    }
 
     #[test]
     fn a_render_whose_worker_died_says_so_as_an_error() {

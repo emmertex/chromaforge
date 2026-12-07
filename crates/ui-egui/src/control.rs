@@ -764,6 +764,7 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context, req: &ControlRequest) -> Ou
             }
         }
         "app.quit" => {
+            app.app_closing = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             ok(Value::Null)
         }
@@ -786,6 +787,7 @@ pub(crate) fn confirm_dialog(app: &mut LccApp) -> Result<Value, String> {
                         | crate::state::Dialog::SmartRules { .. }
                         | crate::state::Dialog::SaveEffect { .. }
                         | crate::state::Dialog::CaptureTime { .. }
+                        | crate::state::Dialog::KeywordCategories { .. }
                 ))
                 || (r.is_ok() && crate::panels::dialogs::keeps_open(app, &d))
                 || (r.is_err() && crate::lightroom_destination::keeps_open_on_error(app, &d))
