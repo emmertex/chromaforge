@@ -205,6 +205,7 @@
   "Step {n} of {total}": "Крок {n} з {total}",
   "Stop waiting: {task}?": "Припинити очікування: {task}?",
   "Style {n}": "Стиль {n}",
+  "Suggested Category {n}": "Запропонована категорія {n}",
   "Suggested as {name}: {percent:.0}%": "Запропоновано як {name}: {percent:.0}%",
   "Suggested as {}": "Запропоновано як {}",
   "Suggested as {}. Confirm the faces that are them.": "Запропоновано як {}. Підтвердьте обличчя, які належать цій людині.",

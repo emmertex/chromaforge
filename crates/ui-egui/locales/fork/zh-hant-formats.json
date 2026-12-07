@@ -212,6 +212,7 @@
   "Step {n} of {total}": "第 {n} 步，共 {total} 步",
   "Stop waiting: {task}?": "停止等待：{task}？",
   "Style {n}": "樣式 {n}",
+  "Suggested Category {n}": "建議分類 {n}",
   "Suggested as {name}: {percent:.0}%": "建議為 {name}：{percent:.0}%",
   "Suggested as {}": "建議為 {}",
   "Suggested as {}. Confirm the faces that are them.": "建議為 {}。請確認屬於此人的面孔。",

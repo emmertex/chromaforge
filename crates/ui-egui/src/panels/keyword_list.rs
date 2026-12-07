@@ -60,6 +60,35 @@ pub(crate) fn header_drop(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     }
 }
 
+fn category_proposals(raw: &serde_json::Value) -> Vec<crate::state::KeywordCategoryProposal> {
+    raw.get("groups")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, items)| {
+            let keywords = items
+                .as_array()?
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|path| crate::state::KeywordCategoryMember { path: path.to_string(), included: true })
+                .collect::<Vec<_>>();
+            (keywords.len() >= 2).then_some(crate::state::KeywordCategoryProposal {
+                name: crate::i18n::tr_format!("Suggested Category {n}", n = index + 1),
+                included: true,
+                keywords,
+            })
+        })
+        .collect()
+}
+
+fn open_category_review(app: &mut LccApp, proposed: Vec<crate::state::KeywordCategoryProposal>) {
+    let groups = if proposed.is_empty() { suggest_categories(&app.session.catalog) } else { proposed };
+    if !groups.is_empty() {
+        app.ui.dialog = Some(Dialog::KeywordCategories { groups });
+    }
+}
+
 /// The Keyword List panel body without a section header (for Classic panel stack `PanelId::KeywordList`).
 pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
@@ -86,25 +115,246 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
         }
     });
     ui.data_mut(|d| d.insert_temp(fid, filter.clone()));
+    let grouped = app.ui.keyword_list_grouping == crate::state::KeywordListGrouping::WordCount;
+    ui.horizontal(|ui| {
+        let label = crate::i18n::tr("Group by Word Count");
+        let response = ui.selectable_label(grouped, label);
+        register(ui.ctx(), "keywordList:groupByWordCount", response.rect);
+        if response.clicked() {
+            app.ui.keyword_list_grouping =
+                if grouped { crate::state::KeywordListGrouping::Tree } else { crate::state::KeywordListGrouping::WordCount };
+        }
+        let suggest = ui
+            .button(crate::i18n::tr("Suggest Categories"))
+            .on_hover_text(crate::i18n::tr("Use CLIP text similarity when available, or local photo co-occurrence"));
+        register(ui.ctx(), "keywordList:suggestCategories", suggest.rect);
+        let running_id = egui::Id::new("keyword-list:category-suggestions-running");
+        if suggest.clicked() {
+            match app.run("keyword.suggestCategories", json!({})) {
+                Ok(result) if result.get("running").and_then(serde_json::Value::as_bool) == Some(true) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, true));
+                }
+                Ok(result) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    open_category_review(app, category_proposals(&result));
+                }
+                Err(_) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    open_category_review(app, Vec::new());
+                }
+            }
+        }
+        let running = ui.ctx().data(|data| data.get_temp::<bool>(running_id).unwrap_or(false));
+        if running {
+            match app.run("keyword.suggestCategories", json!({"poll": true})) {
+                Ok(result) if result.get("running").and_then(serde_json::Value::as_bool) == Some(true) => {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Ok(result) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    open_category_review(app, category_proposals(&result));
+                }
+                Err(error) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    if !error.to_lowercase().contains("cancelled") {
+                        open_category_review(app, Vec::new());
+                    }
+                }
+            }
+        }
+    });
     ui.add_space(6.0);
     let tree = app.caches.keyword_tree(&app.session.catalog);
-    let open = app.ui.keyword_list_open.clone();
-    let rows = rows(&tree, &filter, &|p| open.iter().any(|o| same(o, p)));
-    if rows.is_empty() {
-        let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
-        ui.horizontal(|ui| {
-            ui.add_space(24.0);
-            ui.label(egui::RichText::new(crate::i18n::tr(none)).color(t.text_dim));
-        });
-    }
     let selection = app.session.selected();
     let ticks = app.caches.keyword_ticks(&app.session.catalog, &selection);
-    for r in &rows {
-        if !out_of_sight(ui, r) {
-            row(app, ui, r, &selection, &ticks, filter.trim().is_empty());
+    if grouped {
+        let groups = word_count_groups(&tree, &filter);
+        if groups.is_empty() {
+            show_empty(ui, &filter, &t);
+        }
+        for (bucket, group_rows) in groups {
+            let (group_id, label) = match bucket {
+                1 => ("oneWord", "1 word"),
+                2 => ("twoWords", "2 words"),
+                _ => ("threeOrMoreWords", "3+ words"),
+            };
+            ui.horizontal(|ui| {
+                ui.add_space(8.0);
+                let header = ui.add_sized(
+                    vec2(ui.available_width(), ROW_H),
+                    egui::Label::new(egui::RichText::new(crate::i18n::tr(label)).color(t.text_dim).font(t.semibold(12.0))),
+                );
+                register(ui.ctx(), format!("keywordList:wordCount:{group_id}"), header.rect);
+            });
+            for r in &group_rows {
+                if !out_of_sight(ui, r) {
+                    row(app, ui, r, &selection, &ticks, false);
+                }
+            }
+        }
+    } else {
+        let open = app.ui.keyword_list_open.clone();
+        let rows = rows(&tree, &filter, &|p| open.iter().any(|o| same(o, p)));
+        if rows.is_empty() {
+            show_empty(ui, &filter, &t);
+        }
+        for r in &rows {
+            if !out_of_sight(ui, r) {
+                row(app, ui, r, &selection, &ticks, filter.trim().is_empty());
+            }
         }
     }
     ui.add_space(12.0);
+}
+
+/// Suggest groups from photo co-occurrence: tags applied to the same photos are related. The
+/// result is a proposal only; neither the catalog nor its hierarchy changes until reviewed.
+/// Sources: own design; Jaccard similarity over per-keyword photo sets.
+fn suggest_categories(catalog: &Catalog) -> Vec<crate::state::KeywordCategoryProposal> {
+    const MAX_CANDIDATES: usize = 4_000;
+    const MIN_SHARED_PHOTOS: usize = 2;
+    const MIN_JACCARD: f64 = 0.20;
+
+    fn leaves(nodes: &[KeywordNode], out: &mut Vec<String>) {
+        for node in nodes {
+            if node.children.is_empty() && node.count > 0 {
+                out.push(node.path.clone());
+            }
+            leaves(&node.children, out);
+        }
+    }
+    let mut paths = Vec::new();
+    leaves(&catalog.keyword_tree(), &mut paths);
+    if paths.len() > MAX_CANDIDATES {
+        return Vec::new();
+    }
+    paths.sort_by_key(|path| path.to_lowercase());
+    let indices: std::collections::HashMap<String, usize> = paths.iter().enumerate().map(|(i, p)| (p.to_lowercase(), i)).collect();
+    let mut use_count = vec![0usize; paths.len()];
+    let mut pair_count: std::collections::HashMap<(usize, usize), usize> = Default::default();
+    for photo in catalog.photos().filter(|photo| photo.in_library()) {
+        let mut used = std::collections::HashSet::new();
+        for keyword in &photo.meta.keywords {
+            let normalized = lcc_catalog::keywords::clean(keyword).to_lowercase();
+            if let Some(index) = indices.get(&normalized) {
+                used.insert(*index);
+            }
+        }
+        // Avoid quadratic work on malformed or unusually tag-heavy metadata records.
+        if used.len() > 250 {
+            continue;
+        }
+        let mut list: Vec<usize> = used.into_iter().collect();
+        list.sort_unstable();
+        for index in &list {
+            if let Some(count) = use_count.get_mut(*index) {
+                *count = count.saturating_add(1);
+            }
+        }
+        for left in 0..list.len() {
+            for right in left + 1..list.len() {
+                if let (Some(a), Some(b)) = (list.get(left), list.get(right)) {
+                    let key = (*a, *b);
+                    let count = pair_count.entry(key).or_default();
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+    let mut adjacency = vec![Vec::new(); paths.len()];
+    for ((a, b), shared) in pair_count {
+        let (Some(a_count), Some(b_count)) = (use_count.get(a), use_count.get(b)) else { continue };
+        let union = a_count.saturating_add(*b_count).saturating_sub(shared);
+        if shared >= MIN_SHARED_PHOTOS && union > 0 && shared as f64 / union as f64 >= MIN_JACCARD {
+            if let Some(items) = adjacency.get_mut(a) {
+                items.push(b);
+            }
+            if let Some(items) = adjacency.get_mut(b) {
+                items.push(a);
+            }
+        }
+    }
+    let mut visited = vec![false; paths.len()];
+    let mut groups = Vec::new();
+    for start in 0..paths.len() {
+        if visited.get(start).copied().unwrap_or(true) || adjacency.get(start).is_none_or(Vec::is_empty) {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut members = Vec::new();
+        if let Some(value) = visited.get_mut(start) {
+            *value = true;
+        }
+        while let Some(index) = stack.pop() {
+            if let Some(path) = paths.get(index) {
+                members.push(path.clone());
+            }
+            if let Some(neighbors) = adjacency.get(index) {
+                for neighbor in neighbors {
+                    if !visited.get(*neighbor).copied().unwrap_or(true) {
+                        if let Some(value) = visited.get_mut(*neighbor) {
+                            *value = true;
+                        }
+                        stack.push(*neighbor);
+                    }
+                }
+            }
+        }
+        if members.len() >= 2 {
+            members.sort_by_key(|path| path.to_lowercase());
+            let number = groups.len().saturating_add(1);
+            groups.push(crate::state::KeywordCategoryProposal {
+                name: crate::i18n::tr_format!("Suggested Category {n}", n = number),
+                included: true,
+                keywords: members.into_iter().map(|path| crate::state::KeywordCategoryMember { path, included: true }).collect(),
+            });
+        }
+    }
+    groups
+}
+
+fn show_empty(ui: &mut egui::Ui, filter: &str, t: &Tokens) {
+    let none = if filter.trim().is_empty() { "No keywords yet" } else { "No keywords match" };
+    ui.horizontal(|ui| {
+        ui.add_space(24.0);
+        ui.label(egui::RichText::new(crate::i18n::tr(none)).color(t.text_dim));
+    });
+}
+
+/// Group every existing keyword by the number of whitespace-delimited words in its leaf name.
+/// Sources: own design. This is a presentation-only view: paths and assignments stay untouched, and
+/// filtering keeps matching leaf names just as it does in the normal tree.
+fn word_count_groups(tree: &[KeywordNode], filter: &str) -> Vec<(usize, Vec<Row>)> {
+    fn collect(nodes: &[KeywordNode], filter: &str, groups: &mut [Vec<Row>; 3]) {
+        for node in nodes {
+            if filter.is_empty() || node.name.to_lowercase().contains(filter) {
+                let words = node.name.split_whitespace().count();
+                let bucket = match words {
+                    0 | 1 => 0,
+                    2 => 1,
+                    _ => 2,
+                };
+                if let Some(group) = groups.get_mut(bucket) {
+                    group.push(Row {
+                        path: node.path.clone(),
+                        name: node.name.clone(),
+                        depth: 0,
+                        count: node.count,
+                        has_children: false,
+                        open: false,
+                    });
+                }
+            }
+            collect(&node.children, filter, groups);
+        }
+    }
+    let filter = filter.trim().to_lowercase();
+    let mut groups: [Vec<Row>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    collect(tree, &filter, &mut groups);
+    for group in &mut groups {
+        group.sort_by_cached_key(|row| (row.name.to_lowercase(), row.path.to_lowercase()));
+    }
+    groups.into_iter().enumerate().filter_map(|(i, rows)| (!rows.is_empty()).then_some((i + 1, rows))).collect()
 }
 
 /// After the keyword `from` became `to` (renamed, moved or merged), the list's pick and open
@@ -180,6 +430,33 @@ fn drop_keyword(app: &mut LccApp, ctx: &egui::Context, keyword: &str, parent: Op
     match app.run("keyword.move", json!({"keyword": keyword, "parent": parent})) {
         Ok(_) => follow(app, keyword, &to),
         Err(e) => app.toast_error(ctx, e),
+    }
+}
+
+/// The review step for suggested categories. Names and membership are editable; nothing is
+/// applied until the dialog's confirmation dispatches one atomic catalog command.
+pub(crate) fn categorize_review(ui: &mut egui::Ui, groups: &mut [crate::state::KeywordCategoryProposal]) {
+    crate::dialog_frame::note(
+        ui,
+        egui::RichText::new(crate::i18n::tr("Choose groups and keywords to include, and edit each new category name. Accepted tags keep their photo assignments; this is one undoable catalog edit."))
+            .color(Tokens::get(ui.ctx()).text_dim),
+    );
+    for (group_index, group) in groups.iter_mut().enumerate() {
+        ui.separator();
+        ui.horizontal(|ui| {
+            let id = format!("keywordCategory:enabled:{group_index}");
+            let response = ui.checkbox(&mut group.included, "");
+            register(ui.ctx(), id, response.rect);
+            crate::text_field::TextField::singleline(&format!("field:keywordCategory:{group_index}"), &mut group.name)
+                .hint(crate::i18n::tr("New group name"))
+                .width(f32::INFINITY)
+                .show(ui);
+        });
+        for (member_index, member) in group.keywords.iter_mut().enumerate() {
+            let id = format!("keywordCategory:member:{group_index}:{member_index}");
+            let response = ui.checkbox(&mut member.included, member.path.replace('|', " › "));
+            register(ui.ctx(), id, response.rect);
+        }
     }
 }
 
@@ -693,6 +970,39 @@ mod tests {
             shown(&open),
             [("beach".to_string(), 0, 1), ("travel".to_string(), 0, 2), ("travel|Italy".to_string(), 1, 1), ("travel|Spain".to_string(), 1, 1)]
         );
+    }
+
+    /// Offline category suggestions connect leaf tags repeatedly used on the same photos, without
+    /// changing the catalog while the proposal is built.
+    #[test]
+    fn cooccurrence_suggestions_are_review_only() {
+        let (catalog, _) = library(&[&["Nature|Fern", "Nature|Moss"], &["Nature|Fern", "Nature|Moss"]]);
+        let before = catalog.keyword_tree();
+        let groups = suggest_categories(&catalog);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].keywords.iter().map(|member| member.path.as_str()).collect::<Vec<_>>(), ["Nature|Fern", "Nature|Moss"]);
+        assert!(groups[0].included && groups[0].keywords.iter().all(|member| member.included));
+        assert_eq!(catalog.keyword_tree(), before, "suggestions do not modify the catalog");
+    }
+
+    /// Word-count grouping flattens the existing hierarchy into stable, read-only buckets, keeps
+    /// full paths for row actions, and filters matching names without losing the buckets.
+    #[test]
+    fn word_count_groups_existing_keywords_without_changing_their_paths() {
+        let (c, _) = library(&[&["golden hour", "Places|New York City", "Birds|red fox"]]);
+        let tree = c.keyword_tree();
+        let groups = word_count_groups(&tree, "");
+        assert_eq!(groups.iter().map(|(count, rows)| (*count, rows.len())).collect::<Vec<_>>(), [(1, 2), (2, 2), (3, 1)]);
+        assert_eq!(
+            groups.iter().flat_map(|(_, rows)| rows.iter().map(|row| row.path.as_str())).collect::<Vec<_>>(),
+            ["Birds", "Places", "Birds|red fox", "golden hour", "Places|New York City"]
+        );
+        assert!(groups.iter().flat_map(|(_, rows)| rows).all(|row| row.depth == 0 && !row.has_children));
+        let filtered = word_count_groups(&tree, "red");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].0, 2);
+        assert_eq!(filtered[0].1[0].path, "Birds|red fox");
+        assert!(c.has_keyword("Places|New York City"), "the view does not change catalog hierarchy");
     }
 
     /// Filtering shows the keywords whose name holds the text, whatever its case, with the keywords
