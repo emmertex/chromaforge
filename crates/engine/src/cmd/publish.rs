@@ -144,7 +144,7 @@ fn export_param(p: &Value) -> Value {
     p.get("export").cloned().unwrap_or_else(|| json!({"format": "jpeg", "quality": 90, "longEdge": 2048}))
 }
 
-fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.createService";
     let (dir, mut cfg) = load(s, C)?;
     let kind = str_param(p, "kind").unwrap_or(lcc_publish::KIND_HARD_DRIVE).to_string();
@@ -203,7 +203,7 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null))
 }
 
-fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.deleteService";
     let (dir, mut cfg) = load(s, C)?;
     let id = service_id(&cfg, p, C)?;
@@ -214,6 +214,8 @@ fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut ops: Vec<Op> = svc.collections.iter().filter(|c| s.catalog.album(c.album).is_some()).map(|c| Op::RemoveAlbum { id: c.album }).collect();
     if let Some(set) = svc.set.filter(|a| s.catalog.album(*a).is_some()) {
+        // the collection sets inside it (a Lightroom import makes them), each emptied before it goes
+        ops.extend(nested_sets(&s.catalog, set).into_iter().map(|id| Op::RemoveAlbum { id }));
         ops.push(Op::RemoveAlbum { id: set });
     }
     if !ops.is_empty() {
@@ -222,6 +224,23 @@ fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     cfg.services.retain(|x| x.id != id);
     save(s, &dir, &cfg, C)?;
     services(s)
+}
+
+/// The collection sets inside `set` at any depth (bounded), the deepest first.
+fn nested_sets(catalog: &lcc_catalog::Catalog, set: AlbumId) -> Vec<AlbumId> {
+    let mut out: Vec<AlbumId> = Vec::new();
+    let mut level = vec![set];
+    for _ in 0..32 {
+        let next: Vec<AlbumId> =
+            catalog.albums().filter(|a| a.folder && a.parent.is_some_and(|p| level.contains(&p)) && !out.contains(&a.id)).map(|a| a.id).collect();
+        if next.is_empty() {
+            break;
+        }
+        out.extend(&next);
+        level = next;
+    }
+    out.reverse();
+    out
 }
 
 fn unlink_collection(s: &mut Session, service: &str, album: AlbumId) -> Result<()> {
@@ -234,7 +253,7 @@ fn unlink_collection(s: &mut Session, service: &str, album: AlbumId) -> Result<(
     Ok(())
 }
 
-fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.createCollection";
     let (dir, mut cfg) = load(s, C)?;
     let id = service_id(&cfg, p, C)?;
@@ -257,6 +276,15 @@ fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
     let album = s.catalog.alloc_album_id();
     let mut al = Album::new(album, name);
     al.parent = parent;
+    // a smart published collection publishes the photos its rules match (Lightroom: Create Smart Collection…)
+    let smart = match p.get("rules").filter(|r| !r.is_null()) {
+        Some(_) if super::bool_or(p, "addSelected", false) => {
+            return Err(bad(C, "a smart collection's photos come from its rules, not `addSelected`"));
+        }
+        Some(r) => Some(super::library::merge_rules(&lcc_catalog::Filter::default(), r, C, &s.catalog, Some(album))?),
+        None => None,
+    };
+    al.smart = smart.map(Box::new);
     let mut ops = vec![Op::AddAlbum { album: al }];
     let photos = if super::bool_or(p, "addSelected", false) { s.targets(&Value::Null)? } else { Vec::new() };
     if !photos.is_empty() {
@@ -875,7 +903,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Published Collection…",
             [],
             None,
-            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool}: a published collection (an album in the service's set) → publish.status",
+            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool, rules?: smart-collection rules as album.createSmart takes them (a smart published collection publishes what they match; not with addSelected)}: a published collection (an album in the service's set) → publish.status",
             always,
             create_collection
         ),
