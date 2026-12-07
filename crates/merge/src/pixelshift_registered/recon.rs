@@ -20,6 +20,7 @@
 //! not depend on the number of threads.
 
 use super::gain::Gains;
+use super::gate::cubic_at;
 use super::model::Similarity;
 use super::samples::Samples;
 use crate::pixelshift::Merged;
@@ -79,6 +80,12 @@ struct Smp {
     v: f32,
 }
 
+/// Nodes of context around a tile: the tile's work box reaches this far beyond it, so that nodes at the tile's edge see
+/// the samples (and the kernel shapes, and the filled neighbours) a whole-image evaluation would give them. Measured,
+/// not derived: the chain of reach (kernel up to about 6 nodes, cubic +-2, structure tensor +-3, fill 4 passes)
+/// looks longer than 8, but its far links are attenuated; `tiling_does_not_show_in_the_result` in the tests recomputes the same
+/// nodes from boxes shifted by non-multiples of the tile size and finds them equal to about 0.005 DN rms, the same
+/// at a margin of 16, against 3.7 DN rms at a margin of 1.
 const MARGIN: usize = 8;
 const TILE: usize = 192;
 
@@ -90,12 +97,19 @@ struct Input<'a> {
     cx: f64,
     cy: f64,
     black: f64,
+    white: f64,
 }
 
 impl Input<'_> {
+    /// Sample of frame `k` with the frame's gain applied, except to a sample at or above white: it is clipped, its
+    /// value only says "at least this", and the gain was estimated without such samples (the plain merge's
+    /// `apply_gains` leaves them alone too).
     #[inline]
     fn sample(&self, k: usize, x: i64, y: i64) -> Option<(u8, f32)> {
         let (c, v) = self.src.sample(k, x, y)?;
+        if f64::from(v) >= self.white {
+            return Some((c, v));
+        }
         match self.gains.and_then(|g| g.per_frame.get(k)) {
             Some(g) => Some((c, (self.black + (f64::from(v) - self.black) / g[usize::from(c) % 3]) as f32)),
             None => Some((c, v)),
@@ -122,7 +136,7 @@ pub fn reconstruct_box(
     prm: &Params,
 ) -> Vec<[f32; 3]> {
     let (aw, ah) = src.size();
-    let input = Input { src, gains, models, cx: aw as f64 / 2.0, cy: ah as f64 / 2.0, black: prm.black };
+    let input = Input { src, gains, models, cx: aw as f64 / 2.0, cy: ah as f64 / 2.0, black: prm.black, white: src.white() };
     let tiles: Vec<(usize, usize)> = (0..h.div_ceil(TILE)).flat_map(|j| (0..w.div_ceil(TILE)).map(move |i| (i * TILE, j * TILE))).collect();
     let parts: Vec<(usize, usize, usize, usize, Vec<[f32; 3]>)> = tiles
         .par_iter()
@@ -162,10 +176,10 @@ pub fn reconstruct(
     let mut data: Vec<u16> = Vec::new();
     data.try_reserve_exact(n).map_err(|_| MergeError::Output("not enough memory for the merged image".into()))?;
     data.resize(n, 0);
-    let input = Input { src, gains, models, cx: aw as f64 / 2.0, cy: ah as f64 / 2.0, black: prm.black };
+    let input = Input { src, gains, models, cx: aw as f64 / 2.0, cy: ah as f64 / 2.0, black: prm.black, white: src.white() };
     let white = src.white();
     let cancelled = AtomicBool::new(false);
-    let mut holes: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    let mut holes = HoleMap::new(n).map_err(|_| MergeError::Output("not enough memory for the merged image".into()))?;
     let bands = h.div_ceil(TILE);
     for j in 0..bands {
         if !progress(j as f32 / bands as f32) {
@@ -208,15 +222,46 @@ pub fn reconstruct(
     Ok(Merged { width: w, height: h, data, black: prm.black as f32, white: white as f32, scale: 2, crop: [cx * 2, cy * 2, cw * 2, ch * 2], filled })
 }
 
+/// The channel values no sample reached, one bit each (`3 × nodes` bits: a tenth of the memory a byte map takes and a
+/// fixed size however many nodes are holes, where a hash set of indices grew by about 16 bytes per hole).
+struct HoleMap {
+    bits: Vec<u64>,
+}
+
+impl HoleMap {
+    /// A map of `len` channel values, none a hole; `Err` when the memory cannot be had.
+    fn new(len: usize) -> std::result::Result<HoleMap, std::collections::TryReserveError> {
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(len.div_ceil(64))?;
+        bits.resize(len.div_ceil(64), 0);
+        Ok(HoleMap { bits })
+    }
+
+    fn insert(&mut self, i: usize) {
+        if let Some(word) = self.bits.get_mut(i / 64) {
+            *word |= 1 << (i % 64);
+        }
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        self.bits.get(i / 64).is_some_and(|word| word >> (i % 64) & 1 == 1)
+    }
+}
+
 /// Fills the channel values no sample reached from the nearest node (within 8) that has one, as the plain merge does.
-fn fill_holes(data: &mut [u16], w: usize, h: usize, holes: &std::collections::HashSet<usize>) -> usize {
-    let mut nodes: Vec<usize> = holes.iter().map(|i| i / 3).collect();
-    nodes.sort_unstable();
-    nodes.dedup();
-    for &node in &nodes {
+/// Returns the number of nodes with a hole in some channel.
+fn fill_holes(data: &mut [u16], w: usize, h: usize, holes: &HoleMap) -> usize {
+    // (a hole is only ever filled from a value that is not a hole, which no fill changes: the order does not matter,
+    // and no list of the hole nodes is built)
+    let mut with_a_hole = 0usize;
+    for node in 0..w * h {
+        if !(0..3).any(|ch| holes.contains(node * 3 + ch)) {
+            continue;
+        }
+        with_a_hole += 1;
         let (x, y) = ((node % w) as i64, (node / w) as i64);
         for ch in 0..3 {
-            if !holes.contains(&(node * 3 + ch)) {
+            if !holes.contains(node * 3 + ch) {
                 continue;
             }
             'search: for r in 1..=8i64 {
@@ -227,8 +272,11 @@ fn fill_holes(data: &mut [u16], w: usize, h: usize, holes: &std::collections::Ha
                             continue;
                         }
                         let j = ny as usize * w + nx as usize;
-                        if !holes.contains(&(j * 3 + ch)) {
-                            data[node * 3 + ch] = data[j * 3 + ch];
+                        if !holes.contains(j * 3 + ch)
+                            && let Some(v) = data.get(j * 3 + ch).copied()
+                            && let Some(slot) = data.get_mut(node * 3 + ch)
+                        {
+                            *slot = v;
                             break 'search;
                         }
                     }
@@ -236,7 +284,7 @@ fn fill_holes(data: &mut [u16], w: usize, h: usize, holes: &std::collections::Ha
             }
         }
     }
-    nodes.len()
+    with_a_hole
 }
 
 /// One tile of `tw × th` nodes at `(x0, y0)`; nodes no sample reached stay NaN.
@@ -248,12 +296,22 @@ fn tile(input: &Input, x0: i64, y0: i64, tw: usize, th: usize, prm: &Params) -> 
     for k in 0..input.src.frame_count() {
         // displacement at the middle of the box (the model varies slowly over a tile)
         let pm = input.disp(k, ox as f64 / 2.0 + ww as f64 / 4.0, oy as f64 / 2.0 + hh as f64 / 4.0);
-        let (xa, xb) = (((ox - 6) as f64 / 2.0 - pm[0]).floor() as i64 - 1, ((ox + ww as i64 + 6) as f64 / 2.0 - pm[0]).ceil() as i64 + 1);
-        let (ya, yb) = (((oy - 6) as f64 / 2.0 - pm[1]).floor() as i64 - 1, ((oy + hh as i64 + 6) as f64 / 2.0 - pm[1]).ceil() as i64 + 1);
+        // (a displacement past the i64 range saturates the cast: the sums must saturate too, not overflow)
+        let (xa, xb) = (
+            (((ox - 6) as f64 / 2.0 - pm[0]).floor() as i64).saturating_sub(1),
+            (((ox + ww as i64 + 6) as f64 / 2.0 - pm[0]).ceil() as i64).saturating_add(1),
+        );
+        let (ya, yb) = (
+            (((oy - 6) as f64 / 2.0 - pm[1]).floor() as i64).saturating_sub(1),
+            (((oy + hh as i64 + 6) as f64 / 2.0 - pm[1]).ceil() as i64).saturating_add(1),
+        );
         for y in ya..=yb {
             for x in xa..=xb {
                 if let Some((c, v)) = input.sample(k, x, y) {
                     let d = input.disp(k, x as f64, y as f64);
+                    if !(d[0].is_finite() && d[1].is_finite()) {
+                        continue;
+                    }
                     let (nx, ny) = (2.0 * (x as f64 + d[0]) - ox as f64, 2.0 * (y as f64 + d[1]) - oy as f64);
                     by[usize::from(c) % 3].push(Smp { x: nx as f32, y: ny as f32, v });
                 }
@@ -462,35 +520,6 @@ fn fill_nan(val: &mut [f32], ww: usize, hh: usize) {
             }
         }
     }
-}
-
-/// Catmull-Rom interpolation of a node array at fractional node coordinates.
-fn cubic_at(a: &[f32], ww: usize, hh: usize, x: f32, y: f32) -> Option<f32> {
-    let (ix, iy) = (x.floor() as i64, y.floor() as i64);
-    if ix < 1 || iy < 1 || ix + 2 >= ww as i64 || iy + 2 >= hh as i64 {
-        return None;
-    }
-    let (fx, fy) = (x - ix as f32, y - iy as f32);
-    let k = |t: f32| -> [f32; 4] {
-        [
-            -0.5 * t * t * t + t * t - 0.5 * t,
-            1.5 * t * t * t - 2.5 * t * t + 1.0,
-            -1.5 * t * t * t + 2.0 * t * t + 0.5 * t,
-            0.5 * t * t * t - 0.5 * t * t,
-        ]
-    };
-    let (kx, ky) = (k(fx), k(fy));
-    let mut v = 0.0;
-    for (j, wy) in ky.iter().enumerate() {
-        for (i, wx) in kx.iter().enumerate() {
-            let p = a[(iy as usize + j - 1) * ww + ix as usize + i - 1];
-            if p.is_nan() {
-                return None;
-            }
-            v += p * wx * wy;
-        }
-    }
-    Some(v)
 }
 
 /// Green by the narrow kernel where it holds nearly two samples and by the effective-sample-count scale elsewhere; red
@@ -817,5 +846,185 @@ mod tests {
                 assert!(a.iter().zip(&b).all(|(p, q)| p.iter().zip(q).all(|(x, y)| x.to_bits() == y.to_bits())), "scale {sg}");
             }
         }
+    }
+
+    /// The same nodes computed from boxes whose tiles fall in different places: two tilings, one answer.
+    #[test]
+    fn tiling_does_not_show_in_the_result() {
+        let pos = deviated(0.3);
+        let s = Spec { aw: 360, ah: 300, ..spec(pos.clone()) };
+        let mo = mosaics(&s).unwrap();
+        let m = models(&pos);
+        let a = reconstruct_box(&mo, None, &m, 0, 0, 480, 400, &prm());
+        // offsets that are not multiples of the tile (so every tile boundary of one box falls inside a tile of the
+        // other) and one that is exactly a tile
+        for (bx, by) in [(53i64, 37i64), (TILE as i64, TILE as i64 / 2), (11, 5)] {
+            let b = reconstruct_box(&mo, None, &m, bx, by, 400, 300, &prm());
+            let (mut sumsq, mut n, mut worst) = (0f64, 0f64, 0f32);
+            for j in 0..300usize {
+                for i in 0..400usize {
+                    let (ax, ay) = (i as i64 + bx, j as i64 + by);
+                    if ax >= 480 || ay >= 400 {
+                        continue;
+                    }
+                    let (pa, pb) = (a[ay as usize * 480 + ax as usize], b[j * 400 + i]);
+                    for c in 0..3 {
+                        let d = (pa[c] - pb[c]).abs();
+                        sumsq += f64::from(d).powi(2);
+                        n += 1.0;
+                        worst = worst.max(d);
+                    }
+                }
+            }
+            let rms = (sumsq / n).sqrt();
+            // levels are ~3000 DN: the tilings agree to a few thousandths of a DN rms (a node or two flips between
+            // adjacent kernel scales, a couple of DN); a work-box margin of 1 gives 3.7 DN rms
+            assert!(rms < 0.05, "offset ({bx}, {by}): rms {rms}");
+            assert!(worst < 6.0, "offset ({bx}, {by}): worst {worst}");
+        }
+    }
+
+    #[test]
+    fn displacements_past_the_integer_range_or_not_finite_do_not_panic_or_hang() {
+        let (s, _) = small();
+        let mo = mosaics(&s).unwrap();
+        let one = |t: [f64; 2], theta: f64, scale: f64| vec![Similarity { t, theta, scale }; 16];
+        for (name, far) in [
+            ("1e19", one([1e19, -1e19], 0.0, 0.0)),
+            ("-1e19", one([-1e19, 1e19], 0.0, 0.0)),
+            ("f64::MAX", one([f64::MAX, f64::MIN], 0.0, 0.0)),
+            ("infinite", one([f64::INFINITY, f64::NEG_INFINITY], 0.0, 0.0)),
+            ("NaN", one([f64::NAN, f64::NAN], 0.0, 0.0)),
+            ("NaN rotation", one([0.0, 0.0], f64::NAN, 0.0)),
+            ("scale -1", one([0.0, 0.0], 0.0, -1.0)),
+            ("scale 1e300", one([0.0, 0.0], 0.0, 1e300)),
+        ] {
+            let out = reconstruct_box(&mo, None, &far, 10, 10, 40, 40, &prm());
+            assert_eq!(out.len(), 1600, "{name}");
+            assert!(out.iter().all(|p| p.iter().all(|v| v.is_finite())), "{name}: a node is NaN or infinite");
+            let r = reconstruct(&mo, None, &far, [0, 0, 120, 90], &prm(), &|_| true).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((r.width, r.height), (240, 180), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_clipped_sample_keeps_its_value_under_a_gain_and_a_sample_below_white_does_not() {
+        // four 2x2 frames holding 16000 (below white), 16383 (white) and 20000 (above it)
+        let frames = vec![vec![16000u16, 16383, 20000, 1100]; 2];
+        let mo = super::super::samples::Mosaics::from_parts(frames, 2, 2, 0, 0, 2, 2, [0, 1, 1, 2], BLACK, 16383.0).unwrap();
+        let gains = Gains { per_frame: vec![[1.25; 3]; 2] };
+        let models = [Similarity::default(), Similarity::default()];
+        let input = Input { src: &mo, gains: Some(&gains), models: &models, cx: 1.0, cy: 1.0, black: BLACK, white: 16383.0 };
+        let (_, below) = input.sample(0, 0, 0).unwrap();
+        assert!((f64::from(below) - (BLACK + (16000.0 - BLACK) / 1.25)).abs() < 0.5, "{below}: divided by the gain");
+        assert_eq!(input.sample(0, 1, 0).unwrap().1, 16383.0, "at white: untouched");
+        assert_eq!(input.sample(1, 0, 1).unwrap().1, 20000.0, "above white: untouched");
+        let (_, dark) = input.sample(1, 1, 1).unwrap();
+        assert!((f64::from(dark) - (BLACK + (1100.0 - BLACK) / 1.25)).abs() < 0.5, "{dark}");
+        // without gains nothing changes
+        let plain = Input { gains: None, ..input };
+        assert_eq!(plain.sample(0, 0, 0).unwrap().1, 16000.0);
+    }
+
+    /// The previous hole fill, over a hash set of channel indices: the reference the bitmap must reproduce.
+    fn fill_holes_reference(data: &mut [u16], w: usize, h: usize, holes: &std::collections::HashSet<usize>) -> usize {
+        let mut nodes: Vec<usize> = holes.iter().map(|i| i / 3).collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        for &node in &nodes {
+            let (x, y) = ((node % w) as i64, (node / w) as i64);
+            for ch in 0..3 {
+                if !holes.contains(&(node * 3 + ch)) {
+                    continue;
+                }
+                'search: for r in 1..=8i64 {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            let (nx, ny) = (x + dx, y + dy);
+                            if nx < 0 || ny < 0 || nx >= w as i64 || ny >= h as i64 {
+                                continue;
+                            }
+                            let j = ny as usize * w + nx as usize;
+                            if !holes.contains(&(j * 3 + ch)) {
+                                data[node * 3 + ch] = data[j * 3 + ch];
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        nodes.len()
+    }
+
+    #[test]
+    fn the_hole_bitmap_fills_exactly_as_the_hash_set_did() {
+        let (w, h) = (37usize, 29usize);
+        let mut rng = super::super::synth::Rng(0x0dd_ba11);
+        // densities from a few isolated holes to a mostly-empty image (where some holes have no neighbour within 8)
+        for density in [0.0, 0.01, 0.2, 0.7, 0.995, 1.0] {
+            let data: Vec<u16> = (0..w * h * 3).map(|_| (rng.uniform() * 60000.0) as u16 + 1).collect();
+            let mut set = std::collections::HashSet::new();
+            let mut map = HoleMap::new(w * h * 3).unwrap();
+            for i in 0..w * h * 3 {
+                if rng.uniform() < density {
+                    set.insert(i);
+                    map.insert(i);
+                }
+            }
+            let (mut a, mut b) = (data.clone(), data.clone());
+            let (na, nb) = (fill_holes_reference(&mut a, w, h, &set), fill_holes(&mut b, w, h, &map));
+            assert_eq!(na, nb, "density {density}: nodes with a hole");
+            assert_eq!(a, b, "density {density}");
+        }
+        assert!(!HoleMap::new(10).unwrap().contains(usize::MAX), "an index past the map is no hole");
+    }
+
+    /// The previous copy of the interpolator (direct indexing), for the shared one to match.
+    fn cubic_reference(a: &[f32], ww: usize, hh: usize, x: f32, y: f32) -> Option<f32> {
+        let (ix, iy) = (x.floor() as i64, y.floor() as i64);
+        if ix < 1 || iy < 1 || ix + 2 >= ww as i64 || iy + 2 >= hh as i64 {
+            return None;
+        }
+        let (fx, fy) = (x - ix as f32, y - iy as f32);
+        let k = |t: f32| -> [f32; 4] {
+            [
+                -0.5 * t * t * t + t * t - 0.5 * t,
+                1.5 * t * t * t - 2.5 * t * t + 1.0,
+                -1.5 * t * t * t + 2.0 * t * t + 0.5 * t,
+                0.5 * t * t * t - 0.5 * t * t,
+            ]
+        };
+        let (kx, ky) = (k(fx), k(fy));
+        let mut v = 0.0;
+        for (j, wy) in ky.iter().enumerate() {
+            for (i, wx) in kx.iter().enumerate() {
+                let p = a[(iy as usize + j - 1) * ww + ix as usize + i - 1];
+                if p.is_nan() {
+                    return None;
+                }
+                v += p * wx * wy;
+            }
+        }
+        Some(v)
+    }
+
+    #[test]
+    fn the_shared_interpolator_matches_the_reconstructions_own_former_copy() {
+        let (ww, hh) = (14usize, 11usize);
+        let mut rng = super::super::synth::Rng(77);
+        let mut a: Vec<f32> = (0..ww * hh).map(|_| (rng.uniform() * 4000.0) as f32).collect();
+        a[5 * ww + 6] = f32::NAN;
+        // points across the array, its edges (within two nodes: None), exactly on nodes and just outside
+        for _ in 0..4000 {
+            let (x, y) = ((rng.uniform() * (ww as f64 + 4.0) - 2.0) as f32, (rng.uniform() * (hh as f64 + 4.0) - 2.0) as f32);
+            let (new, old) = (cubic_at(&a, ww, hh, x, y), cubic_reference(&a, ww, hh, x, y));
+            assert_eq!(new.map(f32::to_bits), old.map(f32::to_bits), "({x}, {y})");
+        }
+        for x in [1.0f32, 2.0, (ww - 3) as f32, (ww - 3) as f32 + 0.999, (ww - 2) as f32] {
+            assert_eq!(cubic_at(&a, ww, hh, x, 4.0).map(f32::to_bits), cubic_reference(&a, ww, hh, x, 4.0).map(f32::to_bits), "x {x}");
+        }
+        // an array shorter than its stated size is None here (the former copy indexed past it)
+        assert!(cubic_at(&a[..10], ww, hh, 5.0, 5.0).is_none());
     }
 }

@@ -407,7 +407,8 @@ pub fn allow_by_user(_: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The user said no to a request of a plug-in (`{id, group, value?}`) when it asked: remembered
-/// with today's date. The UI's Deny button only (and tests); never registered as a command.
+/// with today's date. The UI's Deny button and the Permissions tab's Forbidden only (and tests); never
+/// registered as a command.
 pub fn deny_by_user(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.deny";
     let id = id_param(p, C)?;

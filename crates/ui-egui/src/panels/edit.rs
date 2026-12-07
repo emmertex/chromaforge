@@ -490,7 +490,7 @@ pub fn show_controls(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         let _ = app.session.refresh_lens_profiles(&[id]);
     }
     section(app, ui, &d, "optics", "Lens Corrections", |app, ui, d| {
-        let has_lens = app.session.catalog.photo(id).is_some_and(|p| p.embedded_lens.is_some());
+        let has_lens = app.session.catalog.photo(id).is_some_and(|p| lcc_engine::media::render_lens(p).is_some());
         egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 4, bottom: 4 }, 3, 3)).show(
             ui,
             |ui| {

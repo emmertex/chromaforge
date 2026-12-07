@@ -11,6 +11,8 @@ import { Aside } from '@astrojs/starlight/components';
 
 <Shot name="ai-mask-types" alt="Create New Mask: Object, Describe, Subject, Sky, Background, People, Remembered, the drawn types and the ranges, Depth last" />
 
+The models see the photo as it was shot, before Flip Horizontal / Vertical and the lens corrections, so these masks follow a flipped photo and turning a flip on or off does not run them again.
+
 Open **Masks** and pick a tile. Only masks that use **Subject** run the subject model: Sky, Landscape and Depth masks do not, even when it is installed. Editing a photo with AI masks is faster, because the analysis runs once per photo and slider drags reuse it. All AI tiles are in Create New Mask; the result is a normal mask with the same Light, Colour, Effects and Detail sliders (see [Masks](../../develop/masking/)).
 
 | Tile | What it selects | Needs |
@@ -56,7 +58,7 @@ Open **Masks** and pick a tile. Only masks that use **Subject** run the subject 
 - **Subject** and **Background** use the downloadable BiRefNet_lite matte when installed; otherwise a built-in whole-photo analysis. A raw that carries its own person mattes (for example iPhone ProRAW) uses those.
 - **Sky** uses a built-in colour analysis, the file's sky matte when it has one, or the optional EoMT model (Settings ▸ AI Models ▸ Sky, Landscape and People masks use).
 - Partial: measured only on synthetic demo scenes (Sky 0.79 overlap, Subject 0.88 with the built-in analysis). Calm seas under sunset skies, aurora and a sea the same blue as the sky are weak cases. BiRefNet_lite reads sharp synthetic bokeh as objects. Real-photo accuracy is unmeasured.
-- Subject and Background take a few seconds per photo on the CPU the first time and are cached.
+- Subject and Background run on the graphics card the first time (about 2 s per photo during an export on a recent card, about 14 s on the processor when no card can run them). The result is kept with the library (a `subject-masks` folder beside it), so an export, Build Previews and the next session reuse the subject a preview found. Several photos find their subjects at once.
 
 ## People
 

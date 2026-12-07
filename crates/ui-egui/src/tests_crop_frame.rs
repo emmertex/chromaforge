@@ -130,6 +130,30 @@ fn dragging_inside_the_box_moves_the_photo() {
     let now = box_corners(&h);
     assert!(start.iter().zip(&now).all(|(a, b)| near(*a, *b)), "the box stays put: {start:?} → {now:?}");
     release(&mut h, at + egui::vec2(40.0, 0.0));
+    // and after the drag too: no re-centring of the photo, the box and its guides keep the
+    // middle of the view
+    let after = box_corners(&h);
+    assert!(start.iter().zip(&after).all(|(a, b)| near(*a, *b)), "the box stays put after the drag: {start:?} → {after:?}");
+}
+
+/// The fitted crop view keeps the crop box in the middle of the view, whatever part of the photo
+/// it holds: the photo runs off screen around it instead.
+#[test]
+fn the_crop_box_sits_in_the_middle_of_the_view() {
+    let mut h = cropped();
+    let mid = |h: &Headless| {
+        let c = box_corners(h);
+        egui::pos2((c[0].x + c[2].x) / 2.0, (c[0].y + c[2].y) / 2.0)
+    };
+    // (cropped to the photo's middle: the box's centre is the view's)
+    let centre = mid(&h);
+    let r = h.request("engine.execute", json!({"command": "crop.set", "params": {"rect": [0.0, 0.0, 0.4, 0.4]}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    assert!(mid(&h).distance(centre) < 1.5, "the box keeps the middle: {:?} vs {centre:?}", mid(&h));
+    // the photo's middle is off to the lower right of the box
+    let img = h.app.image_rect.expect("the photo on screen");
+    assert!(img.center().x > centre.x + 20.0 && img.center().y > centre.y + 20.0, "photo {img:?}, box centre {centre:?}");
 }
 
 /// Zooming in the crop tool respects the requested zoom level (PR #1699).

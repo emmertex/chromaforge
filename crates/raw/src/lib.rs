@@ -123,6 +123,19 @@ pub(crate) fn checked_samples(dims: &[usize]) -> Result<usize> {
     dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).filter(|&n| n <= MAX_SAMPLES).ok_or(RawError::Limit("image too large"))
 }
 
+/// [`checked_samples`] for an image that has to have samples: a product of zero is [`no_samples`], not a picture.
+pub(crate) fn checked_nonzero_samples(dims: &[usize]) -> Result<usize> {
+    match checked_samples(dims)? {
+        0 => Err(no_samples()),
+        n => Ok(n),
+    }
+}
+
+/// The error for an image with no samples (a zero width, height or samples per pixel), worded once.
+pub(crate) fn no_samples() -> RawError {
+    RawError::Corrupt("image with no samples (a zero width, height or samples per pixel)".into())
+}
+
 /// Checked product of input-derived dimensions, in u64 so it cannot wrap
 /// on either 32-bit (wasm32) or 64-bit targets. The arguments are u64 too, so callers can feed
 /// unchecked products of header values (row bytes, sample counts) without truncating on 32-bit.
@@ -441,7 +454,7 @@ fn other_tiff_reason(bytes: &[u8]) -> String {
         && let Some(info) = dng::raw_ifd(t).and_then(|i| i.image().ok())
         && info.compression == lcc_tiff::tags::compression::JPEG
         && let Some(src) = info.chunks(bytes.len() as u64).first().and_then(|c| lcc_tiff::image::chunk_bytes(bytes, c))
-        && let Err(e) = if dctjpeg::is_dct(src) { dctjpeg::frame_info(src) } else { ljpeg::frame_info(src) }
+        && let Err(e) = tiffraw::check_jpeg_frame(src)
     {
         return format!("raw image coded as lossless JPEG that is not decoded yet ({e})");
     }
@@ -457,6 +470,14 @@ fn other_tiff_reason(bytes: &[u8]) -> String {
 /// Decode a raw file.
 pub fn decode(bytes: &[u8]) -> Result<RawImage> {
     decode_with(bytes, Mode::Full)
+}
+
+/// [`decode`] with the samples exactly as stored: a DNG (or CFA TIFF) is not given the saturation lift that [`decode`] applies
+/// ([`RawImage::lift_clipped_samples`], which raises a colour piled up below the stated white to the white). For checking
+/// what a writer stored against the samples it was given (Convert to DNG compares them): `decode` of a file written from a raw
+/// with an early-clipping channel is not that raw, by design.
+pub fn decode_unlifted(bytes: &[u8]) -> Result<RawImage> {
+    decode_with_lift(bytes, Mode::Full, false)
 }
 
 /// [`decode`] at a smaller size, for a picture whose default crop needs a long edge of only `min_long` px: a DNG
@@ -494,6 +515,12 @@ pub fn reduces_for(bytes: &[u8], min_long: usize) -> bool {
 /// data, compressed SRW decodes its strip; NEF reads only the first 128 rows (`vendor::nef::MASK_ROWS`), which both the probe and the full decode judge the masked
 /// columns from, so a compressed NEF probes in a few milliseconds instead of decoding its whole
 /// Huffman stream (issue #708).
+///
+/// One exception to "equal to [`RawImage::info`]": a Nikon High Efficiency NEF (HE / HE★). Its wavelet codestream only
+/// decodes whole, so the probe reads the headers and no samples, and reports the stored width; the full decode
+/// trims any optically masked trailing columns. For an HE file that has such columns the probe's `active_area`,
+/// `crop`, lens-correction opcodes and `developed_size()` are the stored frame's and the decode's are narrower; a file
+/// without masked columns (the usual case) agrees (`vendor::nef::stored_active_width`).
 pub fn probe_info(bytes: &[u8]) -> Result<RawInfo> {
     decode_with(bytes, Mode::Header).map(RawImage::into_info)
 }
@@ -509,6 +536,12 @@ pub(crate) enum Mode {
 }
 
 fn decode_with(bytes: &[u8], mode: Mode) -> Result<RawImage> {
+    decode_with_lift(bytes, mode, true)
+}
+
+/// [`decode_with`]; `lift` says whether the DNG and CFA TIFF readers apply [`lift_clipped`] (the vendor decoders never do).
+fn decode_with_lift(bytes: &[u8], mode: Mode, lift: bool) -> Result<RawImage> {
+    let lift_clipped = |r: RawImage| if lift { lift_clipped(r) } else { r };
     match probe(bytes).ok_or(RawError::NotRaw)? {
         RawFormat::Dng => dng::decode(bytes, mode).map(lift_clipped),
         RawFormat::Cr2 => vendor::cr2::decode(bytes, mode),
@@ -569,18 +602,49 @@ fn square_pixels() -> f32 {
     1.0
 }
 
+/// Smallest pixel height-over-width ratio that counts as a tall pixel ([`tall_pixel_ratio`]), inclusive.
+pub(crate) const TALL_PIXEL_MIN: f64 = 1.5;
+/// Largest ratio that counts as a tall pixel, inclusive.
+pub(crate) const TALL_PIXEL_MAX: f64 = 4.0;
+
+/// The one definition of a "tall pixel": a pixel height over width from [`TALL_PIXEL_MIN`] to [`TALL_PIXEL_MAX`], both
+/// ends included (a frame squashed 3:1 or 2:1, as the D1X and D1H write). `Some(ratio)` unchanged inside the range, `None`
+/// outside it (square or wide pixels, a ratio too large to be a camera's, NaN): the rest is rounding or a stray tag.
+/// The NEF reader ([`vendor::nef`]) takes its ratio from resolution tags and a measured frame shape, both estimates of
+/// a whole number, so it rounds the result; the DNG reader takes `DefaultScale`, which states the ratio exactly, and
+/// keeps it as is.
+pub(crate) fn tall_pixel_ratio(ratio: f64) -> Option<f64> {
+    (TALL_PIXEL_MIN..=TALL_PIXEL_MAX).contains(&ratio).then_some(ratio)
+}
+
+/// Whether a pixel height over width of `aspect` is square for the purposes of the stretch: within 1 % of 1, the edge itself
+/// not square (as `f32` computes it: `1.0099` is square, `1.0101` and `0.9899` are not). What [`stretched_height`] (and so the
+/// developed size) does with the aspect. The DNG writer does not use it: it writes `DefaultScale` only for what the reader
+/// keeps, a [`tall_pixel_ratio`].
+pub(crate) fn is_square_pixel(aspect: f32) -> bool {
+    (aspect - 1.0).abs() < 0.01
+}
+
 /// Rows of a picture `height` rows tall once its pixels (taller than wide by `aspect`) are made square.
 pub fn stretched_height(height: usize, aspect: f32) -> usize {
-    if (aspect - 1.0).abs() < 0.01 { height } else { ((height as f32 * aspect).round() as usize).max(1) }
+    if is_square_pixel(aspect) { height } else { ((height as f32 * aspect).round() as usize).max(1) }
+}
+
+/// Size of the developed image before orientation, from a default `crop`, the `active_area` and the pixel aspect: the crop
+/// (clipped to the area), else the whole area when the crop is a pixel or less on either side, with the rows stretched for
+/// non-square pixels. The one rule [`RawInfo::developed_size`] and the readers that put the developed size in their metadata
+/// ([`RawImage::metadata`]'s `width`/`height`) share.
+pub(crate) fn developed_size_of(crop: Rect, active_area: Rect, pixel_aspect: f32) -> (usize, usize) {
+    let c = crop.clipped(active_area.width, active_area.height);
+    let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (active_area.width, active_area.height) };
+    (w, stretched_height(h, pixel_aspect))
 }
 
 impl RawInfo {
     /// Size of the developed image before orientation: the default crop, else the active area, with the rows
     /// stretched for non-square pixels.
     pub fn developed_size(&self) -> (usize, usize) {
-        let c = self.crop.clipped(self.active_area.width, self.active_area.height);
-        let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (self.active_area.width, self.active_area.height) };
-        (w, stretched_height(h, self.pixel_aspect))
+        developed_size_of(self.crop, self.active_area, self.pixel_aspect)
     }
 }
 
@@ -740,6 +804,13 @@ impl BlackLevel {
         let base = self.values.get(idx).or_else(|| self.values.first()).copied().unwrap_or(0.0);
         base + self.delta_h.get(x).copied().unwrap_or(0.0) + self.delta_v.get(y).copied().unwrap_or(0.0)
     }
+    /// Whether `values` fit the declared repeat pattern of `cpp`-sample pixels: none (reads as 0), one (a level for
+    /// every site, which [`BlackLevel::at`] falls back to), or `repeat_rows × repeat_cols × cpp`. Any other count
+    /// would be read with some sites at the first value and the rest at a neighbour's, silently.
+    pub fn fits(&self, cpp: usize) -> bool {
+        let full = self.repeat_rows.checked_mul(self.repeat_cols).and_then(|n| n.checked_mul(cpp));
+        self.values.len() <= 1 || full == Some(self.values.len())
+    }
     /// Mean of the repeat-pattern values (for display / heuristics).
     pub fn mean(&self) -> f32 {
         if self.values.is_empty() { 0.0 } else { self.values.iter().sum::<f32>() / self.values.len() as f32 }
@@ -791,6 +862,12 @@ pub struct ColorData {
     /// as As Shot. Not a DNG tag; the render never applies it.
     #[serde(default)]
     pub balanced_as_shot: Option<[f32; 3]>,
+    /// DNG tags this app does not use itself but keeps so a DNG export writes them back (`dng::PASSTHROUGH_TAGS`: the
+    /// camera's `NoiseProfile`, `BayerGreenSplit`, `DefaultUserCrop` and the render hints `BestQualityScale`,
+    /// `DefaultBlackRender`, `ColorimetricReference`, `ShadowScale`, `AntiAliasStrength`), as the file states them, in tag
+    /// order. Empty for every other format.
+    #[serde(default)]
+    pub passthrough: Vec<(u16, lcc_tiff::Value)>,
 }
 
 /// A decoded raw image.
@@ -927,6 +1004,16 @@ impl RawImage {
             && (!c.valid() || c.pattern.iter().any(|&p| p > 2))
         {
             return Err(RawError::Unsupported(format!("CFA pattern {}", c.name())));
+        }
+        // the black level's values must fit its repeat pattern (a decoder that sets `cpp` after the black must set both)
+        if !self.black.fits(self.cpp) {
+            return Err(RawError::Corrupt(format!(
+                "black level of {} values for a {} x {} repeat of {} samples per pixel",
+                self.black.values.len(),
+                self.black.repeat_rows,
+                self.black.repeat_cols,
+                self.cpp
+            )));
         }
         let a = self.active_area;
         // checked: a crop origin from a maker note can be `u64::MAX`, and `x + width` would wrap
@@ -1163,6 +1250,21 @@ mod tests {
         assert!(matches!(checked_samples(&[usize::MAX, 2]), Err(RawError::Limit(_))), "a product that wraps is no picture");
     }
 
+    /// The sample cap for an image that has to have samples: exactly the cap passes, one over is `Limit`, and a zero
+    /// dimension is the one "no samples" error (what `check_image` says), not "image too large".
+    #[test]
+    fn checked_nonzero_samples_is_the_cap_and_the_one_no_samples_error() {
+        let cap = MAX_SAMPLES;
+        assert_eq!(checked_nonzero_samples(&[cap, 1]), Ok(cap));
+        assert_eq!(checked_nonzero_samples(&[cap / 3, 3]), Ok(cap / 3 * 3));
+        assert_eq!(checked_nonzero_samples(&[cap + 1, 1]), Err(RawError::Limit("image too large")));
+        assert_eq!(checked_nonzero_samples(&[usize::MAX, 2]), Err(RawError::Limit("image too large")));
+        for dims in [[0, 4, 3], [4, 0, 3], [4, 4, 0]] {
+            assert_eq!(checked_nonzero_samples(&dims), Err(no_samples()), "{dims:?}");
+        }
+        assert_eq!(checked_nonzero_samples(&[1]), Ok(1));
+    }
+
     /// A sample count no allocator can satisfy is a `Limit`, not an abort: the buffer helper fails on an impossible size...
     #[test]
     fn a_normalized_buffer_too_big_to_reserve_is_an_error() {
@@ -1388,6 +1490,38 @@ mod tests {
         assert_eq!(stretched_height(1324, 1.0), 1324);
     }
 
+    /// The tall-pixel rule at both of its edges: 1.5 and 4 are in, anything beyond them (by a hair or a lot) is out.
+    #[test]
+    fn tall_pixel_ratio_is_inclusive_at_both_ends() {
+        assert_eq!(tall_pixel_ratio(1.5), Some(1.5));
+        assert_eq!(tall_pixel_ratio(1.5 - 1e-9), None);
+        assert_eq!(tall_pixel_ratio(1.5 + 1e-9), Some(1.5 + 1e-9));
+        assert_eq!(tall_pixel_ratio(4.0), Some(4.0));
+        assert_eq!(tall_pixel_ratio(4.0 + 1e-9), None);
+        assert_eq!(tall_pixel_ratio(4.0 - 1e-9), Some(4.0 - 1e-9));
+        for r in [1.0, 1.2, 0.5, 0.0, -2.0, 8.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(tall_pixel_ratio(r), None, "{r}");
+        }
+        assert_eq!(tall_pixel_ratio(2.0), Some(2.0));
+    }
+
+    /// The square-pixel rule is strict at 1 % either side of 1, and the stretch follows it: just inside leaves the height
+    /// alone, just outside stretches it (also by a wide pixel's ratio below 1), a NaN is not square. The exact edges
+    /// (1.01, 0.99) are not pinned: `f32` cannot hold them, and which side they fall on is the float's, not a decision.
+    #[test]
+    fn the_square_pixel_rule_is_strict_one_percent_either_side() {
+        for (aspect, square) in [(1.0f32, true), (1.0099, true), (0.9901, true), (1.0101, false), (0.9899, false), (1.5, false), (0.5, false)] {
+            assert_eq!(is_square_pixel(aspect), square, "aspect {aspect}");
+            let expected = if square { 1000 } else { (1000.0 * aspect).round() as usize };
+            assert_eq!(stretched_height(1000, aspect), expected, "aspect {aspect}");
+        }
+        assert!(!is_square_pixel(f32::NAN), "a NaN aspect is not square");
+        assert!(!is_square_pixel(f32::INFINITY));
+        // the result is never empty, even for a tiny ratio on a short picture
+        assert_eq!(stretched_height(1, 0.2), 1);
+        assert_eq!(stretched_height(0, 2.0), 1, "an empty picture stretches to the one-row floor, as before");
+    }
+
     /// A maker-note crop (`PEF` AOC / `ORF` ImageProcessing) with an origin of `u64::MAX` used to
     /// pass the bounds check (`x + width` wraps to 0) and then index out of bounds in
     /// `normalized`. It must be a `Corrupt` error at validate time instead.
@@ -1429,6 +1563,51 @@ mod tests {
         assert_eq!(b.at(3, 2, 0, 1), 2.0);
         assert_eq!(b.mean(), 2.5);
         assert_eq!(BlackLevel::uniform(7.0).at(9, 9, 0, 3), 7.0);
+    }
+
+    /// The count of black-level values against the repeat pattern and `cpp`, at each side of the match: none, one
+    /// and the full `rows × cols × cpp` fit; one fewer or one more does not, and `RawImage::check` says so.
+    #[test]
+    fn black_level_values_must_fit_the_repeat_pattern() {
+        let levels =
+            |rows: usize, cols: usize, n: usize| BlackLevel { repeat_rows: rows, repeat_cols: cols, values: vec![64.0; n], ..Default::default() };
+        for (cpp, n, fits) in
+            [(1, 0, true), (1, 1, true), (1, 4, true), (1, 3, false), (1, 5, false), (3, 12, true), (3, 4, false), (3, 11, false), (3, 13, false)]
+        {
+            assert_eq!(levels(2, 2, n).fits(cpp), fits, "2 x 2 repeat, cpp {cpp}, {n} values");
+        }
+        // a single value is a level for every site, even under a larger pattern or more samples
+        assert!(levels(2, 2, 1).fits(3) && levels(1, 1, 3).fits(3) && !levels(1, 1, 2).fits(3));
+        // a repeat that overflows the product has no fitting count
+        assert!(!levels(usize::MAX, 2, 4).fits(1));
+        let raw = |cpp: usize, black: BlackLevel| RawImage {
+            format: RawFormat::Dng,
+            width: 4,
+            height: 4,
+            cpp,
+            data: RawData::U16(vec![100; 16 * cpp]),
+            cfa: if cpp == 1 { Cfa::bayer("RGGB") } else { None },
+            bits: 12,
+            black,
+            white: vec![1023.0],
+            active_area: Rect::new(0, 0, 4, 4),
+            crop: Rect::default(),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            metadata: Metadata::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+        };
+        assert!(raw(1, levels(2, 2, 4)).validate().is_ok());
+        assert!(raw(3, levels(1, 1, 3)).validate().is_ok());
+        // the four values of a 2 x 2 repeat of one-sample pixels, left on three-sample pixels: refused, not read wrongly
+        assert!(matches!(raw(3, levels(2, 2, 4)).validate(), Err(RawError::Corrupt(_))));
+        assert!(matches!(raw(1, levels(2, 2, 3)).validate(), Err(RawError::Corrupt(_))));
+        // and the header probe's check says the same
+        assert!(raw(3, levels(2, 2, 4)).validate_for(Mode::Header).is_err());
     }
 
     /// Per-site black (R/G/G/B = 100/200/300/400): a sample at the white level must normalise to exactly
@@ -1669,7 +1848,44 @@ mod tests {
         // a layout GoPro's SDK doesn't write
         let bytes = gpr(crate::vc5::synthetic_stream(64, 48, [4000, 8192, 8192, 8192], 0), [2, 1, 1, 0]);
         assert!(matches!(decode(&bytes), Err(RawError::Unsupported(why)) if why.contains("GoPro VC-5")));
-        assert!(probe_info(&bytes).is_ok(), "the header probe still describes it");
+        // the header probe refuses what the decode refuses (it used to describe such a file as an editable raw whose first
+        // render then failed)
+        assert!(matches!(probe_info(&bytes), Err(RawError::Unsupported(why)) if why.contains("GoPro VC-5")), "{:?}", probe_info(&bytes));
+    }
+
+    /// A VC-5 DNG's tile layout is judged the same by the probe and the decode: a tile that is not the whole image, or
+    /// several tiles, or a tile outside the file.
+    #[test]
+    fn the_vc5_probe_and_decode_refuse_the_same_tile_layouts() {
+        let stream = crate::vc5::synthetic_stream(64, 48, [4000, 8192, 8192, 8192], 0);
+        let gpr = |tile_w: u32, tile_h: u32, tiles: Vec<Vec<u8>>| {
+            let mut ifd = IfdBuilder::new();
+            ifd.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+            ifd.set(t::IMAGE_WIDTH, Value::Long(vec![64]));
+            ifd.set(t::IMAGE_LENGTH, Value::Long(vec![48]));
+            ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+            ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![1]));
+            ifd.set(t::PHOTOMETRIC, Value::Short(vec![32803]));
+            ifd.set(t::COMPRESSION, Value::Short(vec![9]));
+            ifd.set(t::DNG_VERSION, Value::Byte(vec![1, 4, 0, 0]));
+            ifd.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+            ifd.set(t::CFA_PATTERN_EP, Value::Byte(vec![0, 1, 1, 2]));
+            ifd.set_image(ImageData::Tiles { tile_width: tile_w, tile_height: tile_h, tiles });
+            write(&[ifd])
+        };
+        let same = |bytes: &[u8], what: &str, ok: bool| {
+            let (full, header) = (decode(bytes), probe_info(bytes));
+            assert_eq!(full.is_ok(), ok, "{what}: decode {:?}", full.as_ref().err());
+            assert_eq!(header.is_ok(), ok, "{what}: probe {:?}", header.as_ref().err());
+            if let (Err(a), Err(b)) = (full, header) {
+                assert_eq!(std::mem::discriminant(&a), std::mem::discriminant(&b), "{what}: {a:?} against {b:?}");
+            }
+        };
+        same(&gpr(64, 48, vec![stream.clone()]), "one whole tile", true);
+        same(&gpr(32, 48, vec![stream.clone(), stream.clone()]), "two tiles", false);
+        same(&gpr(32, 24, vec![stream.clone()]), "a tile smaller than the image (4 tiles declared, one given)", false);
+        // a larger tile than the image holds the image too: the one-tile rule is about the tile covering it
+        same(&gpr(64, 64, vec![stream]), "a taller tile than the image", true);
     }
 
     /// A LinearRaw DNG in the layout of Lightroom's merges: a `w` × `h` main image (samples 1000) with a default

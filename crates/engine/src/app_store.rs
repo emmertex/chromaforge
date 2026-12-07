@@ -1085,7 +1085,7 @@ impl Session {
         self.dialogs = h.dialogs.sanitized();
         self.lut_profiles = c.lut_profiles;
         let dir = self.profiles_dir();
-        crate::cmd::lut_profiles::register_all(self, dir.as_deref());
+        self.lut_profiles_unloaded = crate::cmd::lut_profiles::register_all(self, dir.as_deref());
         self.mask_effects = c.mask_effects;
         self.mask_tool_effects = c.mask_tool_effects;
         let (auto_folder, auto_copy, auto_album, auto_paused) = (

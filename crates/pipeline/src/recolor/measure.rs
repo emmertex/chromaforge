@@ -19,7 +19,7 @@ use lcc_raster::{Plane, Rgb32f};
 
 use super::{Reference, hue, is_on, saturation, source_rgb, srgb_to_oklab, wrap};
 use crate::geometry::Frame;
-use crate::local::{frame_proxy, log_lum, white_balance};
+use crate::local::log_lum;
 use crate::masks::Mattes;
 use crate::{OutputDepth, OutputSpace, Quality, RenderRequest, SourceInfo};
 
@@ -161,6 +161,8 @@ fn key_of(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &Frame, m
         [info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
         mattes_id,
         on.iter().map(|m| m.id).collect::<Vec<u32>>(),
+        // (the proxy the alphas are evaluated on: the camera's local tone map, Smooth Skin, the retouch, the Tone Equalizer)
+        crate::reference_proxy_key(info, s),
     ))
 }
 
@@ -272,8 +274,7 @@ fn measure_pass(
         return (ids.iter().map(|id| (*id, None)).collect(), Vec::new());
     }
     // the masks' alphas, on a white-balanced proxy of the rendered size (as mask_tone evaluates them)
-    let mut img = Rgb32f::clone(&frame_proxy(src, frame, pw, ph));
-    white_balance(&mut img, info, s);
+    let img = crate::reference_proxy(src, info, s, frame, pw, ph);
     let log_l: Plane = img.map(log_lum);
     let ev = s.light.exposure as f32;
     let lab: Vec<[f32; 3]> = deep.as_chunks::<3>().0.iter().copied().map(sample_to_oklab).collect();

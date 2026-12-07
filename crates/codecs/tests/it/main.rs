@@ -1,6 +1,8 @@
 //! The integration tests, one module per file, linked into one test binary.
 //! `tests/jxl_tail_heap.rs` stays a binary of its own: it installs dhat as the global allocator.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod avif_third_party;
 mod budgets;
 mod corpus;
 mod float_tiff;

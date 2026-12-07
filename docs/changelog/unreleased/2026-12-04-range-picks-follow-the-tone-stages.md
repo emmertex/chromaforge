@@ -1,0 +1,3 @@
+## Fixes
+
+- **Colour Range, Luminance Range, Whites / Blacks and Recolor with the Tone Equalizer, Smooth Skin, Lens Blur or the camera's tone map on:** the Colour Range and Luminance Range pickers now read the same pixels the masks test (after the noise reduction, Smooth Skin, the Tone Equalizer and Lens Blur), so a colour or brightness picked on the photo selects the place you clicked even when the Tone Equalizer has moved it by a stop or two. A mask's Whites and Blacks range, and the colour a Recolor mask measures, now follow the Tone Equalizer, Smooth Skin and the camera's local tone map as well (they were fitted to the picture before them). A mask edit with none of these on is unchanged.

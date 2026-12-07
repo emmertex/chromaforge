@@ -11,7 +11,7 @@ use rayon::prelude::*;
 
 use crate::bayer::{Layout, pack_tile};
 use crate::manifest::Gain;
-use crate::tiles::{starts, weight};
+use crate::tiles::{MAX_TILE, MIN_TILE, overlap_fits, starts, weight};
 
 /// Most pixels one picture may have (guards the allocations that follow from its size).
 pub const MAX_PIXELS: usize = 110_000_000;
@@ -35,11 +35,29 @@ pub enum Error {
     Cancelled,
 }
 
-fn allocate<T: Clone>(n: usize, value: T) -> Result<Vec<T>, Error> {
-    let mut v = Vec::new();
-    v.try_reserve_exact(n).map_err(|_| Error::Input("not enough memory for denoise".into()))?;
-    v.resize(n, value);
-    Ok(v)
+fn allocate<T: Copy>(n: usize, value: T) -> Result<Vec<T>, Error> {
+    lcc_raster::try_vec(n, value, n, 1).map_err(|_| Error::Input("not enough memory for denoise".into()))
+}
+
+/// The pixel count of a `width × height` picture: more than none and at most [`MAX_PIXELS`].
+fn check_size(width: usize, height: usize) -> Result<usize, Error> {
+    width.checked_mul(height).filter(|&n| n > 0 && n <= MAX_PIXELS).ok_or_else(|| Error::Input("the picture has no size, or is too large".into()))
+}
+
+/// What every run needs of its parameters, checked in one place for the raw and the finished-picture paths alike: a
+/// tile the tiling can cut, an overlap under half of it, a gain whose numbers can be used (the manifest's own check,
+/// [`Gain::check`]) and a usable clip level. Everything a manifest passes ([`crate::manifest::validate`]) passes this.
+pub(crate) fn check_params(p: &Params) -> Result<(), Error> {
+    if !(MIN_TILE..=MAX_TILE).contains(&p.tile) || !overlap_fits(p.tile, p.overlap) {
+        return Err(Error::Input("the tile size and overlap do not fit".into()));
+    }
+    if p.gain.check().is_err() {
+        return Err(Error::Input("the model gain is not finite or within its supported range".into()));
+    }
+    if p.clip.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+        return Err(Error::Input("the highlight clip must be finite and positive".into()));
+    }
+    Ok(())
 }
 
 /// Something that runs the model on one tile.
@@ -58,7 +76,9 @@ pub struct Params {
     /// Cells neighbouring tiles share.
     pub overlap: usize,
     pub gain: Gain,
-    /// White is 1; samples at or above this (minus a little) are clipped and keep their value.
+    /// White is 1; samples at or above this (minus a little) are clipped and keep their value. Used by the raw path
+    /// ([`denoise_bayer`]) only: a finished picture ([`denoise_rgb`], [`upscale_rgb`]) has no clip level (it is checked
+    /// all the same, so one set of parameters means one thing).
     pub clip: Option<f32>,
     /// Tiles run at once (each model call may itself be single-threaded).
     pub parallel: usize,
@@ -94,29 +114,19 @@ pub fn denoise_bayer(
     p: &Params,
     ctl: &Control<'_>,
 ) -> Result<Rgb32f, Error> {
-    let pixels = width
-        .checked_mul(height)
-        .filter(|&n| n > 0 && n <= MAX_PIXELS)
-        .ok_or_else(|| Error::Input("the picture has no size, or is too large".into()))?;
+    let pixels = check_size(width, height)?;
     if mosaic.len() != pixels {
         return Err(Error::Input("the mosaic does not have width × height samples".into()));
     }
     if mosaic.iter().any(|v| !v.is_finite()) {
         return Err(Error::Input("the mosaic has samples that are not finite".into()));
     }
-    if !(16..=2048).contains(&p.tile) || p.overlap >= p.tile.div_ceil(2) || layout.dx > 1 || layout.dy > 1 {
-        return Err(Error::Input("the tile size and overlap do not fit".into()));
-    }
-    if let Gain::MatchMean { nominal, max_deviation } = p.gain
-        && !(nominal.is_finite() && (1e-6..=1e12).contains(&nominal) && max_deviation.is_finite() && (0.0..=0.5).contains(&max_deviation))
-    {
-        return Err(Error::Input("the model gain is not finite or within its supported range".into()));
-    }
-    if p.clip.is_some_and(|v| !v.is_finite() || v <= 0.0) {
-        return Err(Error::Input("the highlight clip must be finite and positive".into()));
+    check_params(p)?;
+    if layout.dx > 1 || layout.dy > 1 {
+        return Err(Error::Input("the mosaic's layout is not a 2 × 2 cell".into()));
     }
     let (nx, ny) = layout.cells(width, height);
-    let (sx, sy) = (starts(nx, p.tile, p.overlap), starts(ny, p.tile, p.overlap));
+    let (sx, sy) = grid(width, height, layout, p.tile, p.overlap);
     let (cols, rows) = (sx.len(), sy.len());
     if cols == 0 || rows == 0 {
         return Err(Error::Input("the picture needs too many tiles".into()));
@@ -133,7 +143,7 @@ pub fn denoise_bayer(
     let group = p.parallel.clamp(1, 4);
     let mut done = 0;
     // where the time goes, printed under `{ENV_PREFIX}_PROFILE`
-    let (mut t_wait, mut t_total) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    let mut t_wait = std::time::Duration::ZERO;
     let began = web_time::Instant::now();
 
     // One group of tiles at a time: pack, run the model, check and bring each to the input's scale, in parallel.
@@ -199,10 +209,10 @@ pub fn denoise_bayer(
         blend(c, o)?;
         t_wait += started.elapsed();
     }
-    t_total += began.elapsed();
+    let t_total = began.elapsed();
     let started = web_time::Instant::now();
     // normalise by the weights
-    let (ox, oy) = (layout.position(0, 0).0, layout.position(0, 0).1);
+    let (ox, oy) = layout.position(0, 0);
     acc.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
         let cy = ((y as isize - oy) / 2) as usize;
         for (x, px) in row.iter_mut().enumerate() {
@@ -305,16 +315,14 @@ fn shrink(planes: Vec<f32>, side: usize, k: usize) -> Vec<f32> {
 
 fn tiled_rgb(image: &Rgb32f, runner: &dyn TileRunner, p: &Params, ctl: &Control<'_>, scales: Scales) -> Result<Rgb32f, Error> {
     let (width, height) = (image.width, image.height);
-    width
-        .checked_mul(height)
-        .filter(|&n| n > 0 && n <= MAX_PIXELS && n == image.data.len())
-        .ok_or_else(|| Error::Input("the picture has no size, is too large or does not hold width × height pixels".into()))?;
+    let pixels = check_size(width, height)?;
+    if pixels != image.data.len() {
+        return Err(Error::Input("the picture does not hold width × height pixels".into()));
+    }
     if image.data.iter().flatten().any(|v| !v.is_finite()) {
         return Err(Error::Input("the picture has samples that are not finite".into()));
     }
-    if !(16..=2048).contains(&p.tile) || p.overlap >= p.tile.div_ceil(2) {
-        return Err(Error::Input("the tile size and overlap do not fit".into()));
-    }
+    check_params(p)?;
     let (t, o) = (p.tile, scales.out);
     let (Some(ow), Some(oh)) = (width.checked_mul(o), height.checked_mul(o)) else {
         return Err(Error::Input("the result would be too large".into()));
@@ -361,8 +369,20 @@ fn tiled_rgb(image: &Rgb32f, runner: &dyn TileRunner, p: &Params, ctl: &Control<
                 if out.len() != 3 * model_side * model_side {
                     return Err(Error::Model(format!("{} numbers for a tile, not the {} expected", out.len(), 3 * model_side * model_side)));
                 }
+                let mut out = out;
                 if out.iter().any(|v| !v.is_finite()) {
                     return Err(Error::Model("numbers that are not finite".into()));
+                }
+                // a model with a scale of its own gives `nominal` times the picture's (a finished picture has no tile
+                // dark or bright enough to measure it from; the coarse restore below takes out what drift is left)
+                if let Gain::MatchMean { nominal, .. } = p.gain
+                    && nominal != 1.0
+                {
+                    let inv = 1.0 / nominal;
+                    out.iter_mut().for_each(|v| *v *= inv);
+                    if out.iter().any(|v| !v.is_finite()) {
+                        return Err(Error::Model("numbers that are not finite after scale matching".into()));
+                    }
                 }
                 Ok(shrink(out, model_side, scales.model / o))
             })
@@ -418,15 +438,14 @@ fn tiled_rgb(image: &Rgb32f, runner: &dyn TileRunner, p: &Params, ctl: &Control<
         && max_deviation.is_finite()
         && max_deviation > 0.0
     {
-        let out = Rgb32f { width, height, data: acc };
+        let mut out = Rgb32f { width, height, data: acc };
         let (low_in, low_out) = rayon::join(|| lcc_raster::blur::gaussian(image, RESTORE_SIGMA), || lcc_raster::blur::gaussian(&out, RESTORE_SIGMA));
-        let mut data = out.data;
-        data.par_iter_mut().zip(low_in.data.par_iter().zip(low_out.data.par_iter())).for_each(|(px, (li, lo))| {
+        out.data.par_iter_mut().zip(low_in.data.par_iter().zip(low_out.data.par_iter())).for_each(|(px, (li, lo))| {
             for c in 0..3 {
                 px[c] += (li[c] - lo[c]).clamp(-max_deviation, max_deviation);
             }
         });
-        acc = data;
+        acc = out.data;
     }
     if acc.iter().flatten().any(|v| !v.is_finite()) {
         return Err(Error::Model("numbers that are not finite after tile blending".into()));
@@ -1039,5 +1058,260 @@ mod tests {
         // a result larger than a picture may be
         let wide = Rgb32f { width: MAX_PIXELS / 8, height: 1, data: vec![[0.5; 3]; MAX_PIXELS / 8] };
         assert!(matches!(up(&wide, &Repeat4(32), 4, 4), Err(Error::Input(_))));
+    }
+
+    // ---- parameters: one check for every path ----
+
+    fn manifest_with(tile: u32, overlap: u32, gain: Gain) -> crate::manifest::DenoiserManifest {
+        crate::manifest::DenoiserManifest {
+            id: "t".into(),
+            name: "T".into(),
+            version: "1".into(),
+            licence: crate::licence::Licence::default(),
+            source: None,
+            sha256: None,
+            size_bytes: None,
+            provenance: String::new(),
+            domain: crate::manifest::Domain::BayerToRgb,
+            tile,
+            overlap,
+            gain,
+        }
+    }
+
+    /// A run takes every geometry and gain a manifest does: the two checks cannot drift apart again.
+    #[test]
+    fn everything_a_manifest_accepts_a_run_accepts() {
+        let gain = Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 };
+        let mut accepted = 0;
+        for tile in (0u32..=2100).step_by(16).chain([2048, 2049, 63, 65]) {
+            for overlap in (0u32..=tile / 2 + 18).chain([u32::MAX]) {
+                if crate::manifest::validate(&manifest_with(tile, overlap, gain)).is_ok() {
+                    accepted += 1;
+                    let p = params(tile as usize, overlap as usize, gain);
+                    assert!(check_params(&p).is_ok(), "tile {tile} overlap {overlap}");
+                }
+            }
+        }
+        assert!(accepted > 20_000, "the sweep covers the manifest's range ({accepted})");
+        for (nominal, dev) in
+            [(1e-6f32, 0.0f32), (1e12, 0.5), (1.0, 0.25), (0.9e-6, 0.1), (1.1e12, 0.1), (1.0, 0.5001), (1.0, -0.1), (f32::NAN, 0.1), (1.0, f32::NAN)]
+        {
+            let g = Gain::MatchMean { nominal, max_deviation: dev };
+            let (m, r) = (crate::manifest::validate(&manifest_with(512, 64, g)).is_ok(), check_params(&params(512, 64, g)).is_ok());
+            assert_eq!(m, r, "nominal {nominal} maxDeviation {dev}");
+        }
+    }
+
+    /// The run's own bounds, at, one below and one above each: a tile of 16 to 2048, an overlap under half (rounded up).
+    #[test]
+    fn the_runs_tile_and_overlap_limits_are_pinned_at_each_edge() {
+        for (tile, overlap, ok) in [
+            (15, 0, false),
+            (16, 0, true),
+            (16, 7, true),
+            (16, 8, false),
+            (17, 8, true),
+            (17, 9, false),
+            (2048, 1023, true),
+            (2048, 1024, false),
+            (2049, 0, false),
+            (0, 0, false),
+            (usize::MAX, 0, false),
+            (32, usize::MAX, false),
+        ] {
+            assert_eq!(check_params(&params(tile, overlap, Gain::None)).is_ok(), ok, "tile {tile} overlap {overlap}");
+        }
+        for clip in [f32::NAN, 0.0, -0.5, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut p = params(32, 8, Gain::None);
+            p.clip = Some(clip);
+            assert!(matches!(check_params(&p), Err(Error::Input(_))), "clip {clip}");
+        }
+        let mut p = params(32, 8, Gain::None);
+        for clip in [Some(f32::MIN_POSITIVE), Some(1.0), Some(8.0), None] {
+            p.clip = clip;
+            assert!(check_params(&p).is_ok(), "clip {clip:?}");
+        }
+    }
+
+    /// The finished-picture paths refuse the same hostile parameters the raw path does, before the model runs.
+    #[test]
+    fn finished_picture_runs_refuse_hostile_geometry_gain_and_clip_before_the_model_runs() {
+        struct Counting(std::sync::atomic::AtomicUsize);
+        impl TileRunner for Counting {
+            fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(input.to_vec())
+            }
+        }
+        let img = ramp(40, 30);
+        let nan_dev = Gain::MatchMean { nominal: 1.0, max_deviation: f32::NAN };
+        let wide_dev = Gain::MatchMean { nominal: 1.0, max_deviation: 0.51 };
+        let inf_nominal = Gain::MatchMean { nominal: f32::INFINITY, max_deviation: 0.1 };
+        let mut clipped = params(32, 8, Gain::None);
+        clipped.clip = Some(f32::NAN);
+        let mut bad: Vec<Params> = vec![params(usize::MAX, 0, Gain::None), params(32, usize::MAX, Gain::None), params(15, 0, Gain::None)];
+        bad.extend([
+            params(2049, 0, Gain::None),
+            params(32, 16, Gain::None),
+            params(32, 8, nan_dev),
+            params(32, 8, wide_dev),
+            params(32, 8, inf_nominal),
+            clipped,
+        ]);
+        for (i, p) in bad.iter().enumerate() {
+            let model = Counting(std::sync::atomic::AtomicUsize::new(0));
+            assert!(matches!(denoise_rgb(&img, &model, p, &Control::default()), Err(Error::Input(_))), "denoise_rgb, case {i}");
+            let up = upscale_rgb(&img, &model, p, &Control::default(), Scales { model: 4, out: 4 });
+            assert!(matches!(up, Err(Error::Input(_))), "upscale_rgb, case {i}");
+            assert_eq!(model.0.load(Ordering::Relaxed), 0, "case {i} ran the model");
+        }
+    }
+
+    /// The pixel cap is inclusive in both paths: a picture of exactly `MAX_PIXELS` is past the size check (it is then
+    /// refused only because its data is not that long), one pixel more is refused as too large.
+    #[test]
+    fn the_pixel_cap_is_inclusive_in_both_paths() {
+        let layout = Layout { dx: 0, dy: 0 };
+        let model = Mock { tile: 32, scale: 1.0 };
+        let p = params(32, 8, Gain::None);
+        let bayer = |w: usize, h: usize| match denoise_bayer(&[], w, h, layout, &model, &p, &Control::default()) {
+            Err(Error::Input(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        let rgb = |w: usize, h: usize| match denoise_rgb(&Rgb32f { width: w, height: h, data: Vec::new() }, &Same(32), &p, &Control::default()) {
+            Err(Error::Input(m)) => m,
+            other => panic!("{other:?}"),
+        };
+        for (w, h, too_large) in [
+            (MAX_PIXELS, 1, false),
+            (MAX_PIXELS - 1, 1, false),
+            (MAX_PIXELS + 1, 1, true),
+            (1, MAX_PIXELS + 1, true),
+            (11_000, 10_000, false),
+            (11_001, 10_000, true),
+            (0, 5, true),
+            (usize::MAX, 2, true),
+        ] {
+            for (name, msg) in [("denoise_bayer", bayer(w, h)), ("denoise_rgb", rgb(w, h))] {
+                assert_eq!(msg.contains("no size, or is too large"), too_large, "{name} {w} × {h}: {msg}");
+            }
+        }
+    }
+
+    /// A finished-picture model with a scale of its own (`Gain::MatchMean { nominal }`) has it taken out of its answer,
+    /// as the raw path does, whatever the nominal is and whether or not the coarse restore applies.
+    #[test]
+    fn a_finished_picture_models_nominal_scale_is_taken_out() {
+        struct Scaled(f32, usize);
+        impl TileRunner for Scaled {
+            fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+                let k = self.1;
+                let t = (input.len() / 3).isqrt();
+                let big = t * k;
+                Ok((0..3 * big * big)
+                    .map(|i| (i / (big * big), (i % (big * big)) / big, i % big))
+                    .map(|(c, y, x)| input[c * t * t + y / k * t + x / k] * self.0)
+                    .collect())
+            }
+        }
+        let img = ramp(70, 45);
+        for nominal in [2.0f32, 0.25, 1.0e6, 1.0, 1e-6] {
+            let g = Gain::MatchMean { nominal, max_deviation: 0.05 };
+            let out = denoise_rgb(&img, &Scaled(nominal, 1), &params(32, 8, g), &Control::default()).unwrap();
+            for (a, b) in out.data.iter().zip(&img.data) {
+                for c in 0..3 {
+                    assert!((a[c] - b[c]).abs() < 1e-3, "nominal {nominal}: {a:?} vs {b:?}");
+                }
+            }
+            // an upscaler: no coarse restore (it only follows the picture's own size), the scale still comes out
+            let up = upscale_rgb(&img, &Scaled(nominal, 4), &params(32, 8, g), &Control::default(), Scales { model: 4, out: 4 }).unwrap();
+            for (k, a) in up.data.iter().enumerate() {
+                let b = img.data[(k / up.width / 4) * img.width + k % up.width / 4];
+                for c in 0..3 {
+                    assert!((a[c] - b[c]).abs() < 1e-3, "upscale, nominal {nominal}: {a:?} vs {b:?}");
+                }
+            }
+        }
+        // a model that overflows when its scale is taken out is an error, not infinity in the picture
+        struct Huge;
+        impl TileRunner for Huge {
+            fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+                Ok(vec![f32::MAX; input.len()])
+            }
+        }
+        let g = Gain::MatchMean { nominal: 1e-6, max_deviation: 0.0 };
+        assert!(matches!(denoise_rgb(&img, &Huge, &params(32, 8, g), &Control::default()), Err(Error::Model(_))));
+    }
+
+    /// A tile too dark to measure its scale from (mean signal under 0.003) is scaled as if its scale were nominal; a
+    /// tile at or above that has its own scale measured (the model here is 4 % over nominal, within the allowed drift).
+    #[test]
+    fn dark_tiles_are_scaled_by_nominal_and_the_threshold_is_pinned() {
+        let layout = Layout { dx: 0, dy: 0 };
+        let gain = Gain::MatchMean { nominal: 1.0e6, max_deviation: 0.05 };
+        let model = Mock { tile: 16, scale: 1.04e6 };
+        let run = |v: f32| denoise_bayer(&vec![v; 32 * 32], 32, 32, layout, &model, &params(16, 4, gain), &Control::default()).unwrap();
+        for (v, measured) in [(0.0031f32, true), (MIN_SIGNAL, true), (0.0029, false), (0.5, true)] {
+            let out = run(v);
+            let ratio = out.data.iter().map(|p| f64::from(p[1])).sum::<f64>() / out.data.len() as f64 / f64::from(v);
+            let want = if measured { 1.0 } else { 1.04 };
+            assert!((ratio - want).abs() < 1e-3, "signal {v}: output is {ratio} times the input, expected {want}");
+        }
+        // no signal at all: nothing to measure, nominal applies, nothing is divided by zero
+        let black = run(0.0);
+        assert!(black.data.iter().all(|p| p.iter().all(|&x| x == 0.0)));
+    }
+
+    /// Highlight protection starts at the clip level itself (at or above), and not a little below it.
+    #[test]
+    fn clipping_is_protected_at_the_clip_level_and_not_below_it() {
+        struct Dim(Mock);
+        impl TileRunner for Dim {
+            fn run(&self, input: &[f32]) -> Result<Vec<f32>, Error> {
+                Ok(self.0.run(input)?.into_iter().map(|v| v * 0.9).collect())
+            }
+        }
+        let layout = Layout { dx: 0, dy: 0 };
+        let mut p = params(16, 4, Gain::None);
+        p.clip = Some(0.99);
+        let run = |v: f32| denoise_bayer(&vec![v; 32 * 32], 32, 32, layout, &Dim(Mock { tile: 16, scale: 1.0 }), &p, &Control::default()).unwrap();
+        let mid = |img: &Rgb32f| img.data[16 * 32 + 16];
+        assert!(mid(&run(0.99)).iter().all(|&x| (x - 0.99).abs() < 1e-6), "at the level: as recorded");
+        assert!(mid(&run(1.0)).iter().all(|&x| (x - 1.0).abs() < 1e-6));
+        assert!(mid(&run(0.9899)).iter().all(|&x| (x - 0.9899 * 0.9).abs() < 1e-5), "just below: through the model");
+        // the dilation reaches a neighbouring cell of one sample that is at the level
+        let mut m = vec![0.4f32; 32 * 32];
+        m[16 * 32 + 16] = 0.99;
+        let img = denoise_bayer(&m, 32, 32, layout, &Dim(Mock { tile: 16, scale: 1.0 }), &p, &Control::default()).unwrap();
+        let at = img.data[16 * 32 + 16];
+        assert!((at[0] - 0.99).abs() < 1e-5 && (at[1] - 0.4).abs() < 1e-5, "the clipped cell has the plain cell values again: {at:?}");
+        assert!((img.data[2 * 32 + 2][1] - 0.36).abs() < 1e-4, "far away it goes through the model");
+    }
+
+    /// A parallel count of 0 is read as 1, and the picture does not depend on it.
+    #[test]
+    fn zero_tiles_at_once_runs_one_at_a_time() {
+        let layout = Layout { dx: 0, dy: 0 };
+        let m = mosaic(150, 110, [0, 1, 1, 2]);
+        let run = |parallel: usize| {
+            let mut p = params(32, 8, Gain::None);
+            p.parallel = parallel;
+            denoise_bayer(&m, 150, 110, layout, &Mock { tile: 32, scale: 1.0 }, &p, &Control::default()).unwrap()
+        };
+        assert_eq!(run(0).data, run(1).data);
+        let img = ramp(70, 45);
+        let rgb = |parallel: usize| {
+            let mut p = params(32, 8, Gain::None);
+            p.parallel = parallel;
+            denoise_rgb(&img, &Same(32), &p, &Control::default()).unwrap()
+        };
+        assert_eq!(rgb(0).data, rgb(1).data);
+        // and a layout that is not a 2 × 2 cell is refused
+        let bad = Layout { dx: 2, dy: 0 };
+        assert!(matches!(
+            denoise_bayer(&[0.5; 4], 2, 2, bad, &Mock { tile: 16, scale: 1.0 }, &params(16, 0, Gain::None), &Control::default()),
+            Err(Error::Input(_))
+        ));
     }
 }
