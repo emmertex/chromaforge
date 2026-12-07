@@ -279,6 +279,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::DeleteKeyword { .. } => "Delete Keyword",
         Dialog::MoveKeyword { .. } => "Merge Keywords",
         Dialog::KeywordSet { .. } => "Edit Keyword Set",
+        Dialog::KeywordCategories { .. } => "Review Keyword Categories",
         Dialog::MergeKeywords { .. } => "Merge Keywords",
         Dialog::NewSmartAlbum { .. } => "Create Smart Collection",
         Dialog::AllMetadata { .. } => "All Metadata",
@@ -1902,6 +1903,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         crate::widgets::register(ui.ctx(), id, r.rect);
                     }
                 }
+                Dialog::KeywordCategories { groups } => crate::panels::keyword_list::categorize_review(ui, groups),
                 Dialog::KeywordSet { replaces, name, slots, as_new } => {
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Set name")).color(t.text_dim));
                     let r = crate::text_field::TextField::singleline("field:keywordSetName", name)
@@ -2364,6 +2366,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     // (not "Merge": that is photo merging, HDR / panorama, in some languages)
                     Dialog::MoveKeyword { .. } => "Merge Keywords",
                     Dialog::KeywordSet { .. } => "Save",
+                    Dialog::KeywordCategories { .. } => "Create",
                     Dialog::NewPhotoDefault { .. } => "Save",
                     Dialog::KeywordTag { editing: None, .. } => "Create",
                     Dialog::KeywordTag { .. } => "Save",
@@ -2543,6 +2546,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::SmartRules { .. }
                         | Dialog::KeywordTag { .. }
                         | Dialog::KeywordSet { .. }
+                        | Dialog::KeywordCategories { .. }
                         | Dialog::SynchronizeFolder { .. }
                         | Dialog::SaveEffect { .. }
                         | Dialog::CaptureTime { .. }
@@ -3321,6 +3325,31 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
         }
         Dialog::DeleteKeyword { keyword, .. } => app.run("keyword.delete", json!({"keyword": keyword})),
+        Dialog::KeywordCategories { groups } => {
+            let selected: Vec<_> = groups
+                .iter()
+                .filter(|group| group.included)
+                .filter_map(|group| {
+                    let keywords: Vec<&str> = group.keywords.iter().filter(|member| member.included).map(|member| member.path.as_str()).collect();
+                    (keywords.len() >= 2 && !group.name.trim().is_empty()).then_some(json!({"name": group.name.trim(), "keywords": keywords}))
+                })
+                .collect();
+            if selected.is_empty() {
+                return Err(crate::i18n::tr("Choose a category with at least two keywords").to_string());
+            }
+            let result = app.run("keyword.categorize", json!({"groups": selected}));
+            if result.is_ok() {
+                for group in groups.iter().filter(|group| {
+                    group.included && !group.name.trim().is_empty() && group.keywords.iter().filter(|member| member.included).count() >= 2
+                }) {
+                    for member in group.keywords.iter().filter(|member| member.included) {
+                        let leaf = member.path.rsplit('|').next().unwrap_or(&member.path);
+                        crate::panels::keyword_list::follow(app, &member.path, &format!("{}|{leaf}", group.name.trim()));
+                    }
+                }
+            }
+            result
+        }
         Dialog::KeywordSet { replaces, name, slots, as_new } => {
             use lcc_catalog::keywords::same;
             let name = name.trim();

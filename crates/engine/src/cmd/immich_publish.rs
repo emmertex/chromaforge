@@ -64,7 +64,7 @@ pub fn opener(s: &mut Session, svc: &ServiceConfig, coll: &CollectionConfig, pho
 }
 
 /// The file that remembers a collection's Immich album id.
-fn state_name(service: &str, coll: &CollectionConfig) -> String {
+pub(crate) fn state_name(service: &str, coll: &CollectionConfig) -> String {
     let svc: String = service.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(64).collect();
     format!("{svc}-{}.album", coll.album.0)
 }

@@ -399,6 +399,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(publish::specs());
         #[cfg(not(target_arch = "wasm32"))]
+        v.extend(crate::lightroom_publish::specs());
+        #[cfg(not(target_arch = "wasm32"))]
         v.extend(tether::specs());
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(web::specs());
