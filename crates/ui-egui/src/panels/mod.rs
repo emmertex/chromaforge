@@ -47,6 +47,7 @@ pub mod ml_models;
 pub mod navigator;
 pub mod notices;
 pub mod notifications;
+pub mod pane_size;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod peer_sync;
 pub mod people;

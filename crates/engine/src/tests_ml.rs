@@ -298,6 +298,51 @@ fn ml_models_list_install_select_remove_and_tamper_rejection() {
 }
 
 #[test]
+fn keyword_category_clip_suggestions_run_in_activity_without_indexing_photos() {
+    let d = temp_dir("keyword-categories");
+    let lib_dir = d.join("lib");
+    let models_dir = d.join("ml-models");
+    let model_source = d.join("synthetic-clip");
+    lcc_ml::Clip::write_synthetic_dir(&model_source, "test-clip").unwrap();
+    let photo_path = d.join("photo.png");
+    write_solid_png(&photo_path, [120, 90, 30, 255]);
+
+    let mut s = Session::new().with_fs();
+    s.ml_models_dir = Some(models_dir);
+    s.open_library(&lib_dir, false).unwrap();
+    s.execute("library.import", &json!({"paths": [photo_path.to_string_lossy()]})).unwrap();
+    let id = s.catalog.photos().find(|photo| photo.file_name == "photo.png").unwrap().id;
+    s.selection = crate::Selection::single(id);
+    s.execute("photo.setMeta", &json!({"ids": [id.0], "keywords": ["autumn leaves", "golden foliage"]})).unwrap();
+    s.execute("ml.models.install", &json!({"path": model_source.to_string_lossy(), "acknowledged": true})).unwrap();
+    s.execute("ml.status", &json!({"preference": "cpu"})).unwrap();
+    let before = s.execute("ml.indexStatus", &json!({})).unwrap();
+    assert_eq!(before["unindexedPhotos"], 1);
+
+    let started = s.execute("keyword.suggestCategories", &json!({})).unwrap();
+    assert_eq!(started["running"], true, "the query returns without waiting for model inference: {started}");
+    wait_for(|| s.activity.list().iter().any(|task| task.kind == "mlCategories" && task.cancellable));
+    let rows = s.activity.list();
+    assert!(rows.iter().any(|task| task.kind == "mlCategories" && task.cancellable), "{rows:?}");
+
+    let clock = Instant::now();
+    let result = loop {
+        let result = s.execute("keyword.suggestCategories", &json!({"poll": true})).unwrap();
+        if result.get("done").and_then(Value::as_bool) == Some(true) {
+            break result;
+        }
+        assert!(clock.elapsed() < Duration::from_secs(20), "CLIP suggestion timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(result["groups"].is_array(), "{result}");
+    assert!(s.activity.list().iter().all(|task| task.kind != "mlCategories"));
+    let after = s.execute("ml.indexStatus", &json!({})).unwrap();
+    assert_eq!(after["unindexedPhotos"], 1, "category suggestions do not start photo indexing: {after}");
+
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn ml_index_and_semantic_search_rank_matching_photos_and_persist_store() {
     let d = temp_dir("semantic");
     let lib_dir = d.join("lib");
