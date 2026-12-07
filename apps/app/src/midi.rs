@@ -92,6 +92,7 @@ pub fn start(ctx: egui::Context) -> (Receiver<Action>, Reload, Option<String>, R
 
 /// The output port that belongs to input port `input`: the same name, else one whose name holds
 /// the other's (Windows may name a device's two ports a little differently).
+#[cfg(any(windows, target_os = "macos", test))]
 fn output_for(input: &str, outputs: &[String]) -> Option<String> {
     if let Some(same) = outputs.iter().find(|o| *o == input) {
         return Some(same.clone());
