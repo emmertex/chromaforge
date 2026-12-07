@@ -535,7 +535,7 @@ fn object_clicks_follow_the_chosen_model() {
     s.segmenter.dir = Some(root.join("sam3"));
     s.segmenter.models_root = Some(root.clone());
     let st = s.execute("ai.models.status", &json!({})).unwrap();
-    assert_eq!(st["objectModelInUse"], "sam3");
+    assert_eq!(st["objectModelInUse"], "sam2", "Automatic is the open model while SAM 3 is not installed");
     assert!(st["models"].as_array().unwrap().iter().any(|m| m["id"] == "sam2"));
     assert!(s.execute("ai.models.setObjectModel", &json!({"model": "sam5"})).is_err());
     let r = s.execute("ai.models.setObjectModel", &json!({"model": "sam2"})).unwrap();
