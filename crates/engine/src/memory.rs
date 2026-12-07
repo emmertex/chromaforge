@@ -161,9 +161,26 @@ fn apply(b: usize) {
         g.set_limit(export_share(b));
     }
     lcc_gpu::set_pool_limit(shares(b, COMPACT).gpu_pool);
+    // (a phone's viewer renders its screen's pixels from a preview several times as big: see `PHONE_VIEW_SOURCE_SHARE`)
+    lcc_gpu::set_view_source_share(if COMPACT { PHONE_VIEW_SOURCE_SHARE } else { 0 });
+    // (and the colour noise reduction's bands are held to the GPU pool's share of the budget)
+    lcc_gpu::set_nr_band_cap(COMPACT.then(|| nr_band_cap(b)));
     // (a 45 MP photo's 1:1 renders need more pooled than that: freeing their buffers stalled the
     // window on NVIDIA's Vulkan driver)
     lcc_gpu::set_pool_vram_share(GPU_POOL_VRAM_SHARE);
+    // (but a phone's "card memory" is its RAM: its pool keeps the limit alone)
+    lcc_gpu::set_unified_memory(COMPACT);
+}
+
+/// On a phone a view keeps its source uploaded on the GPU only when it renders at least half the source's pixels
+/// ([`lcc_gpu::set_view_source_share`]): the viewer renders the screen's ~0.8 MP from a 2560 px preview (4.4 MP, a
+/// 50 MB float upload), and kept that upload for nothing but the next change of crop or zoom.
+pub const PHONE_VIEW_SOURCE_SHARE: usize = 2;
+
+/// The most a phone's joint colour noise reduction bands take besides their output ([`lcc_gpu::set_nr_band_cap`]):
+/// the GPU pool's share of the budget (110 MB on a 7 GB phone).
+pub fn nr_band_cap(budget: usize) -> usize {
+    shares(budget, true).gpu_pool as usize
 }
 
 /// A phone: Android, whose GPU takes its memory from the same RAM as the caches, the system and the
