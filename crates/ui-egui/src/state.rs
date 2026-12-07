@@ -1809,6 +1809,9 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops.
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
+    /// The photo a waiting detail pass was asked on (`put_tools_away` drops the pass when another photo is up).
+    #[serde(skip)]
+    pub detail_due_photo: Option<u64>,
     /// A mask component being renamed inline: (mask id, component index, name).
     pub renaming_component: Option<(u32, usize, String)>,
     /// The Set Role row under a People component, while open: (role, person).
@@ -3099,6 +3102,7 @@ impl Default for UiState {
             mask_recolor_hex: String::new(),
             mask_recolor_hex_edit: false,
             detail_due: None,
+            detail_due_photo: None,
             sam_downloading: false,
             renaming_component: None,
             roles_window: false,

@@ -2696,6 +2696,16 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
         app.ui.tool_photo = None;
     }
     app.ui.mask_held = photo.zip(app.session.active_mask).map(|(p, m)| (p, m, app.ui.active_mask_component));
+    // a detail pass waiting for a mask belongs to the photo it was asked on, whichever path changed the photo
+    match (app.ui.detail_due.is_some(), app.ui.detail_due_photo) {
+        (false, _) => app.ui.detail_due_photo = None,
+        (true, None) => app.ui.detail_due_photo = photo,
+        (true, Some(p)) if Some(p) != photo => {
+            app.ui.detail_due = None;
+            app.ui.detail_due_photo = None;
+        }
+        (true, Some(_)) => {}
+    }
     keep_selection(app);
 }
 
@@ -2752,12 +2762,14 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         let picked = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
         let brush_carried = app.ui.tool == "brush" && app.ui.mask_new.is_none();
         match (app.session.active_mask.filter(|id| has(*id)), picked) {
+            // (the Brush painting on across photos keeps the linked copy it was carried to)
+            (Some(_), _) if brush_carried => {}
             (current, Some(id)) => {
                 if current != Some(id) {
                     let _ = app.run("mask.select", json!({"id": id}));
                 }
             }
-            (Some(_), None) if !brush_carried => {
+            (Some(_), None) => {
                 let _ = app.run("mask.select", json!({"id": null}));
             }
             _ => {}

@@ -314,7 +314,10 @@ fn a_describe_field_ends_with_the_masking_panel() {
 fn a_waiting_detail_pass_is_dropped_on_another_photo() {
     let mut h = photo_with_a_gradient();
     h.app.ui.detail_due = Some((1e12, 1));
+    h.step();
+    assert!(h.app.ui.detail_due.is_some(), "still waiting on its own photo");
     exec(&mut h, "library.next", json!({}));
+    h.step();
     assert!(h.app.ui.detail_due.is_none());
 }
 
