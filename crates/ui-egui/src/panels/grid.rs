@@ -2145,6 +2145,33 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     crate::widgets::menu_button(ui, crate::i18n::tr("Set Color Label"), |ui| label_menu(app, ui));
+    crate::widgets::menu_button(ui, crate::i18n::tr("Assisted Culling"), |ui| {
+        if ui.button(crate::i18n::tr("Mark as Select")).clicked() {
+            let _ = app.run("cull.setBadge", json!({"badge": "select"}));
+            ui.close();
+        }
+        if ui.button(crate::i18n::tr("Mark as Reject")).clicked() {
+            let _ = app.run("cull.setBadge", json!({"badge": "reject"}));
+            ui.close();
+        }
+        if ui.button(crate::i18n::tr("Clear Badge")).clicked() {
+            let _ = app.run("cull.setBadge", json!({"badge": "clear"}));
+            ui.close();
+        }
+        if ui.button(crate::i18n::tr("Restore Automatic Badge")).clicked() {
+            let _ = app.run("cull.setBadge", json!({"badge": "auto"}));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(crate::i18n::tr("Assisted Culling…")).clicked() {
+            let _ = app.run("dialog.cull", json!({}));
+            ui.close();
+        }
+        if ui.button(crate::i18n::tr("Stack Similar Bursts")).clicked() {
+            let _ = app.run("cull.stackBursts", json!({}));
+            ui.close();
+        }
+    });
     // the keyword shortcut (Set Keyword Shortcut…), given to the selected photos
     let keywords = app.session.keyword_shortcut.clone();
     if !keywords.is_empty() {

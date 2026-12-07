@@ -20,7 +20,7 @@ pub(crate) mod convert;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod credentials;
 pub mod crop_aspects;
-mod cull;
+pub mod cull;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
