@@ -1,0 +1,3 @@
+### The histogram and Point Color's range view on a display with a profile
+- With a display profile set, holding Alt on Whites or Blacks (the clipping view), or showing the mask, Spot or Point Color range overlay, no longer replaces the histogram with the overlay's own black-and-white one; it keeps the photo's. While the overlay shows, the histogram reads the display's pixels as sRGB, so it can differ slightly from the one shown without the overlay.
+- Point Color's **Visualize range** view matches the slider on a wide-gamut display (an Apple P3 display, for one). Before, it read the screen's pixels as sRGB and could show a different set of colours from the one the range selects.

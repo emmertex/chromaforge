@@ -182,6 +182,8 @@ pub(crate) fn swap(made: Result<Gpu, CreateFailure>) {
             let mut s = slot();
             s.state = State::Ready(Arc::new(g));
             fresh_start(&mut s);
+            drop(s);
+            crate::release_kept();
         }
         Err(why) => {
             log::warn!("gpu: the chosen graphics card can't render ({why}); the one in use stays");
@@ -201,6 +203,8 @@ fn replace(made: Result<Gpu, CreateFailure>) {
             s.state = State::Ready(Arc::new(g));
             if let Some(l) = replaced(&mut s, Instant::now()) {
                 drop(s);
+                // what was kept on the lost device holds its memory until it goes
+                crate::release_kept();
                 log::warn!("gpu: a new device replaces the lost one ({})", l.reason);
                 event(EventKind::Recovered, format!("{} restarted the graphics card and uses it again.", lcc_brand::DISPLAY_NAME));
             }

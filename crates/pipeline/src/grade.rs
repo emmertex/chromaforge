@@ -17,28 +17,131 @@ use lcc_raster::{Rgb32f, Rgba8};
 /// The widest frame a draft (playback) grade renders.
 pub const DRAFT_MAX_WIDTH: usize = 960;
 
-/// The controls video honours, everything else at its default: white balance (relative),
-/// Light (exposure, contrast, highlights, shadows, whites, blacks), tone curve, colour
+/// What a clip does with one [`DevelopSettings`] field ([`VIDEO_FIELDS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoUse {
+    /// Graded on every frame ([`video_settings`]).
+    Grade,
+    /// Frames the clip ([`video_framing`]): crop, lens corrections, perspective.
+    Framing,
+    /// Both: the section on/off switches apply to the grade and to the framing.
+    Switches,
+    /// Photo-only: dropped for video.
+    Dropped,
+}
+
+impl VideoUse {
+    /// [`video_settings`] keeps the field.
+    pub const fn in_grade(self) -> bool {
+        matches!(self, VideoUse::Grade | VideoUse::Switches)
+    }
+    /// [`video_framing`] keeps the field.
+    pub const fn in_framing(self) -> bool {
+        matches!(self, VideoUse::Framing | VideoUse::Switches)
+    }
+}
+
+/// One row of [`VIDEO_FIELDS`].
+#[derive(Clone, Copy, Debug)]
+pub struct VideoField {
+    /// The [`DevelopSettings`] field.
+    pub field: &'static str,
+    pub video: VideoUse,
+    /// The Edit-panel section ids and develop-control id families (the part of a control id before
+    /// its first `.`) that edit the field, for [`video_takes_panel`].
+    pub panels: &'static [&'static str],
+}
+
+/// The one table of what video does with `DevelopSettings`: [`video_settings`], [`video_framing`]
+/// and [`video_develop`] are generated from it, and the Edit panel's greying
+/// ([`video_takes_panel`]) reads it, so the three cannot disagree. The macro also destructures
+/// `DevelopSettings` without `..`: a new field has no decision until it gets a row here, and the
+/// crate does not compile until it does (the default for an unlisted field would be a silent drop).
+macro_rules! video_fields {
+    ($( $field:ident : $use:ident [$($panel:literal),*] ),* $(,)?) => {
+        /// Every `DevelopSettings` field with its decision for video.
+        pub const VIDEO_FIELDS: &[VideoField] = &[
+            $( VideoField { field: stringify!($field), video: VideoUse::$use, panels: &[$($panel),*] }, )*
+        ];
+
+        /// `s` reduced to the fields `keep` selects, the rest at their defaults.
+        #[allow(clippy::clone_on_copy)]
+        fn video_subset(s: &DevelopSettings, keep: fn(VideoUse) -> bool) -> DevelopSettings {
+            let mut out = DevelopSettings::default();
+            $( if keep(VideoUse::$use) { out.$field = s.$field.clone(); } )*
+            out
+        }
+
+        /// Compile-time exhaustiveness: names every field of `DevelopSettings`.
+        #[allow(dead_code)]
+        fn every_field_has_a_decision(s: &DevelopSettings) {
+            let DevelopSettings { $( $field: _ ),* } = s;
+        }
+    };
+}
+
+video_fields! {
+    version: Grade [],
+    process: Grade [],
+    profile: Grade ["profile"],
+    treatment: Grade [],
+    wb: Grade ["wb"],
+    light: Grade ["light"],
+    hdr: Dropped ["hdr"],
+    curve: Grade ["curve"],
+    color: Grade ["color"],
+    mixer: Grade ["mixer"],
+    point_colors: Dropped ["pointColor"],
+    bw_mix: Grade ["bw"],
+    grading: Grade ["grading"],
+    primaries: Dropped ["primaries"],
+    levels: Dropped ["levels"],
+    tone_eq: Dropped ["toneEq"],
+    hsl_curves: Dropped ["hsl"],
+    effects: Dropped ["effects"],
+    vignette: Dropped ["vignette"],
+    glow: Dropped ["glow"],
+    grain: Dropped ["grain"],
+    detail: Dropped ["detail"],
+    optics: Framing ["optics"],
+    geometry: Framing ["geometry"],
+    crop: Framing ["crop"],
+    orientation: Dropped [],
+    masks: Dropped [],
+    spots: Dropped [],
+    red_eye: Dropped ["redEye"],
+    lens_blur: Dropped ["lensBlur"],
+    enhance: Dropped ["enhance"],
+    calibration: Dropped ["calibration"],
+    skin: Dropped ["skin"],
+    skin_analysis: Dropped [],
+    retouch: Dropped ["retouch"],
+    retouch_analysis: Dropped [],
+    sensor: Dropped ["sensor"],
+    film_dust: Dropped ["filmDust"],
+    disabled_sections: Switches [],
+    plugin_filters: Dropped ["pluginFilters"],
+    edge_fill: Dropped [],
+}
+
+/// Whether video takes the Edit-panel section or develop-control family `id` ([`VIDEO_FIELDS`]'s
+/// `panels`): the panel greys out every other one for a clip. A control id counts by the part
+/// before its first `.`.
+pub fn video_takes_panel(id: &str) -> bool {
+    let family = id.split('.').next().unwrap_or(id);
+    VIDEO_FIELDS.iter().any(|f| f.video != VideoUse::Dropped && f.panels.contains(&family))
+}
+
+/// The controls video grades, everything else at its default ([`VIDEO_FIELDS`]): white balance
+/// (relative), Light (exposure, contrast, highlights, shadows, whites, blacks), tone curve, colour
 /// (vibrance, saturation, HSL), colour mixer and B&W mix, colour grading, profile and treatment.
 /// Section on/off toggles are kept. Dropped: effects (texture, clarity, dehaze), vignette, grain,
-/// detail (sharpening, noise reduction), optics, geometry, crop, orientation, masks, spots, red
-/// eye, lens blur, enhance, point colour, calibration and HDR.
+/// detail (sharpening, noise reduction), orientation, masks, spots, red eye, lens blur, enhance,
+/// point colour, calibration, HDR, and the beyond-Lightroom sections (Tone Equalizer, Levels,
+/// Primaries, HSL curves, Glow, Smooth Skin, Retouch, film dust, plug-in filters, edge fill);
+/// the crop, optics and geometry are framing ([`video_framing`]), not grade.
 pub fn video_settings(s: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings {
-        version: s.version,
-        process: s.process,
-        profile: s.profile.clone(),
-        treatment: s.treatment,
-        wb: s.wb,
-        light: s.light,
-        curve: s.curve.clone(),
-        color: s.color,
-        mixer: s.mixer,
-        bw_mix: s.bw_mix,
-        grading: s.grading,
-        disabled_sections: s.disabled_sections.clone(),
-        ..DevelopSettings::default()
-    }
+    video_subset(s, VideoUse::in_grade)
 }
 
 /// What a clip keeps of `s`: [`video_settings`] plus its framing ([`video_framing`]: crop, flips,
@@ -46,7 +149,7 @@ pub fn video_settings(s: &DevelopSettings) -> DevelopSettings {
 /// Posters, thumbnails and the stored settings use it; frames are graded by `video_settings`
 /// and framed by `video_framing` separately.
 pub fn video_develop(s: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings { crop: s.crop, optics: s.optics.clone(), geometry: s.geometry.clone(), ..video_settings(s) }
+    video_subset(s, |u| u.in_grade() || u.in_framing())
 }
 
 /// The part of `s` that frames a video clip: the crop (with its straighten angle and aspect), the
@@ -54,13 +157,7 @@ pub fn video_develop(s: &DevelopSettings) -> DevelopSettings {
 /// Transform sliders), with the section switches. Orientation stays photo-only. Upright's
 /// correction is analysed once (on the poster frame) and stored, so every frame takes the same one.
 pub fn video_framing(s: &DevelopSettings) -> DevelopSettings {
-    DevelopSettings {
-        crop: s.crop,
-        optics: s.optics.clone(),
-        geometry: s.geometry.clone(),
-        disabled_sections: s.disabled_sections.clone(),
-        ..DevelopSettings::default()
-    }
+    video_subset(s, VideoUse::in_framing)
 }
 
 /// Whether [`video_framing`] changes the frame at all (a full-frame, unflipped crop with no lens
@@ -161,22 +258,7 @@ impl GradeLut {
         let mut lin = lattice;
         crate::lin_cpu(&mut lin, &info, &plan);
         let log_l = std::sync::Arc::new(lin.map(crate::local::log_lum));
-        let prep = crate::Prepared {
-            img: std::sync::Arc::new(lin),
-            log_l: log_l.clone(),
-            base: log_l,
-            clarity_blur: None,
-            texture_blur: None,
-            sharpen_blur: None,
-            dark: None,
-            chroma_blur: None,
-            air: 1.0,
-            masks: Vec::new(),
-            mask_tone: Vec::new(),
-            recolor: Vec::new(),
-            px_per_long: plan.px_per_long,
-            mask_cap: plan.mask_cap(),
-        };
+        let prep = crate::Prepared::point_wise(std::sync::Arc::new(lin), log_l, plan.px_per_long, plan.mask_cap());
         // (a grading LUT for video: no plug-in filters)
         let none = crate::plugin_filters::Stack::empty();
         let mut warnings = Vec::new();
@@ -198,7 +280,8 @@ impl GradeLut {
         &self.data
     }
 
-    /// Look up one linear working-space colour: display-encoded sRGB, 0..1.
+    /// Look up one linear working-space colour: display-encoded sRGB, 0..1. A finite input channel clamps into
+    /// 0..1; a non-finite one (NaN, +inf, -inf) reads as 0, as in the GPU twin.
     pub fn lookup(&self, c: [f32; 3]) -> [f32; 3] {
         let n = LUT_SIZE;
         let top = (SHAPER_SIZE - 1) as f32;
@@ -313,6 +396,110 @@ mod tests {
         assert_eq!(grade_frame(&img, &s, Quality::Full), grade_frame(&img, &allowed(), Quality::Full));
     }
 
+    /// `DevelopSettings::default()` with the one field `name` set to a non-default value.
+    /// (A new field needs a sample here, and a row in [`VIDEO_FIELDS`], before the tests pass.)
+    fn with_field(name: &str) -> DevelopSettings {
+        use lcc_develop::{FilterStage, PointColor, RedEye, SkinAnalysis, Treatment};
+        use lcc_geom::Orientation;
+        /// The first control of the family, set to a value other than its default.
+        fn bump(s: &mut DevelopSettings, family: &str) {
+            let spec = lcc_develop::CONTROLS.iter().find(|c| c.id.split('.').next() == Some(family)).unwrap_or_else(|| panic!("no control {family}"));
+            let v = if spec.max != spec.default { spec.max } else { spec.min };
+            assert!(lcc_develop::controls::set(s, spec.id, v), "{}", spec.id);
+        }
+        let mut s = DevelopSettings::default();
+        match name {
+            "version" => s.version += 1,
+            "process" => s.process = lcc_develop::ProcessVersion::legacy(),
+            "profile" => s.profile.id = "lc.vivid".into(),
+            "treatment" => s.treatment = Treatment::Bw,
+            "wb" | "hdr" | "curve" | "color" | "mixer" | "grading" | "primaries" | "levels" | "effects" | "vignette" | "glow" | "grain"
+            | "detail" | "optics" | "geometry" | "enhance" | "calibration" | "skin" | "retouch" | "sensor" | "light" => bump(&mut s, name),
+            "tone_eq" => bump(&mut s, "toneEq"),
+            "lens_blur" => bump(&mut s, "lensBlur"),
+            "film_dust" => bump(&mut s, "filmDust"),
+            "bw_mix" => bump(&mut s, "bw"),
+            "crop" => s.crop.flip_h = true,
+            "orientation" => s.orientation = Orientation::Rotate90,
+            "point_colors" => s.point_colors.push(PointColor { hue_shift: 40.0, ..serde_json::from_str("{}").unwrap() }),
+            "hsl_curves" => s.hsl_curves.hue.push(lcc_geom::Point::new(0.5, 0.6)),
+            "masks" => s.masks.push(Mask::default()),
+            "spots" => s.spots.push(Spot::default()),
+            "red_eye" => s.red_eye.push(RedEye::default()),
+            "skin_analysis" => {
+                s.skin_analysis = Some(SkinAnalysis {
+                    area: s.skin.area,
+                    person: 0,
+                    orientation: Orientation::Normal,
+                    frame: lcc_develop::AnalysisFrame::Photo,
+                    seg: lcc_develop::SegMask::from_logits(2, &[1.0; 4]),
+                    faces: Vec::new(),
+                })
+            }
+            "retouch_analysis" => {
+                s.retouch_analysis = Some(lcc_develop::RetouchAnalysis {
+                    orientation: Orientation::Normal,
+                    frame: lcc_develop::AnalysisFrame::Photo,
+                    masks: Vec::new(),
+                })
+            }
+            "disabled_sections" => s.disabled_sections.push("light".into()),
+            "plugin_filters" => {
+                s.plugin_filters.push(lcc_develop::PluginFilter { uid: 1, plugin: "t.p".into(), stage: FilterStage::Source, ..Default::default() })
+            }
+            "edge_fill" => s.edge_fill = Some(lcc_develop::EdgeFill::default()),
+            other => panic!("video test: no sample for DevelopSettings::{other}"),
+        }
+        assert_ne!(s, DevelopSettings::default(), "the sample for {name} must change the field");
+        s
+    }
+
+    /// The contract of the module docs, spelled out apart from [`VIDEO_FIELDS`]: every field is
+    /// either graded, framing, both (the switches) or dropped, and a field set alone shows up in
+    /// exactly the stages that keep it. Deleting a field from the grade (or adding one to it) fails here.
+    #[test]
+    fn every_field_goes_where_the_contract_says() {
+        const GRADED: &[&str] =
+            &["version", "process", "profile", "treatment", "wb", "light", "curve", "color", "mixer", "bw_mix", "grading", "disabled_sections"];
+        const FRAMING: &[&str] = &["crop", "optics", "geometry", "disabled_sections"];
+        let none = DevelopSettings::default();
+        for f in VIDEO_FIELDS {
+            let s = with_field(f.field);
+            let (g, fr) = (GRADED.contains(&f.field), FRAMING.contains(&f.field));
+            assert_eq!(video_settings(&s) != none, g, "{}: graded", f.field);
+            assert_eq!(video_framing(&s) != none, fr, "{}: framing", f.field);
+            assert_eq!(video_develop(&s) != none, g || fr, "{}: develop", f.field);
+            // (and the table's own reading of it)
+            assert_eq!((f.video.in_grade(), f.video.in_framing()), (g, fr), "{}: table", f.field);
+        }
+        // a kept field keeps its value, not just "something"
+        let s = DevelopSettings { treatment: lcc_develop::Treatment::Bw, ..allowed() };
+        let v = video_settings(&s);
+        assert_eq!((v.treatment, v.wb, v.curve.clone(), v.color, v.grading), (s.treatment, s.wb, s.curve.clone(), s.color, s.grading));
+    }
+
+    /// The Edit panel greys exactly what the grade drops: every develop control, set alone, reaches a
+    /// clip if and only if its family is one video takes ([`video_takes_panel`]).
+    #[test]
+    fn the_panel_greying_follows_the_grade() {
+        let none = DevelopSettings::default();
+        for spec in lcc_develop::CONTROLS {
+            let mut s = DevelopSettings::default();
+            let v = if spec.max != spec.default { spec.max } else { spec.min };
+            assert!(lcc_develop::controls::set(&mut s, spec.id, v), "{}", spec.id);
+            assert_ne!(s, none, "{} changes nothing", spec.id);
+            assert_eq!(video_develop(&s) != none, video_takes_panel(spec.id), "{}", spec.id);
+        }
+        for dropped in
+            ["detail", "effects", "primaries", "levels", "toneEq", "hsl", "pointColor", "hdr", "calibration", "lensBlur", "retouch", "unknown", ""]
+        {
+            assert!(!video_takes_panel(dropped), "{dropped}");
+        }
+        for kept in ["light", "wb.temp", "color", "curve", "mixer", "grading", "profile", "optics", "geometry", "crop.angle"] {
+            assert!(video_takes_panel(kept), "{kept}");
+        }
+    }
+
     /// CIE76 ΔE between two sRGB 8-bit colours (D65).
     fn delta_e(a: [u8; 4], b: [u8; 4]) -> f64 {
         let lab = |p: [u8; 4]| {
@@ -348,13 +535,34 @@ mod tests {
         s.light.shadows = 0.0;
         let (mean, p99) = lut_error(&s);
         eprintln!("LUT ΔE (point-wise controls): mean {mean:.2}, p99 {p99:.2}");
-        assert!(mean < 1.0 && p99 < 3.0, "mean {mean}, p99 {p99}");
+        // (measured 0.44 / 1.57)
+        assert!(mean < 0.7 && p99 < 2.5, "mean {mean}, p99 {p99}");
+    }
+
+    /// Highlights / Shadows enter the LUT with the pixel's own luminance as their base: exact on a flat area,
+    /// so a flat frame graded through the LUT matches the real pipeline (a bake whose base plane were wrong
+    /// would not).
+    #[test]
+    fn lut_is_exact_on_flat_areas_for_highlights_and_shadows() {
+        let mut s = allowed();
+        s.light.highlights = -60.0;
+        s.light.shadows = 60.0;
+        let lut = GradeLut::bake(&s).unwrap();
+        for colour in [[0.03, 0.05, 0.08], [0.18, 0.18, 0.18], [0.6, 0.5, 0.4], [0.9, 0.85, 0.8]] {
+            let flat = Rgb32f::filled(8, 8, colour);
+            let (a, b) = (lut.apply(&flat, Quality::Full), grade_frame(&flat, &s, Quality::Full));
+            let de = delta_e(a.data[0], b.data[0]);
+            assert!(de < 1.5, "{colour:?}: ΔE {de} (LUT {:?}, real {:?})", a.data[0], b.data[0]);
+        }
     }
 
     #[test]
     fn lut_identity_is_near_exact() {
+        // (measured 0.39 / 1.27: the lattice is stored in 8 bits and the shaper is sampled; a lookup that picks
+        // the wrong cell or a shaper that is a little off moves these, the wrong-tetrahedron case itself is
+        // pinned by `lookup_picks_the_right_tetrahedron_for_every_channel_ordering`)
         let (mean, p99) = lut_error(&DevelopSettings::default());
-        assert!(mean < 1.0 && p99 < 3.0, "mean {mean}, p99 {p99}");
+        assert!(mean < 0.6 && p99 < 2.0, "mean {mean}, p99 {p99}");
     }
 
     #[test]
@@ -363,6 +571,154 @@ mod tests {
         for c in [[f32::NAN; 3], [f32::INFINITY, -1.0, 1e30], [-0.0, 0.0, 2.0]] {
             assert!(lut.lookup(c).iter().all(|v| v.is_finite()));
         }
+        // The rule, per channel: a finite value clamps into 0..1, and a non-finite one (NaN and both
+        // infinities) reads as 0 — the same as the GPU twin (video_lut.wgsl), not as white. (The raster
+        // sample rule sends +inf to 1; decoded video frames carry none.)
+        let (black, white) = (lut.lookup([0.0; 3]), lut.lookup([1.0; 3]));
+        assert_ne!(black, white, "the baked grade tells black from white");
+        for nonfinite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(lut.lookup([nonfinite; 3]), black, "{nonfinite} reads as 0");
+        }
+        assert_eq!(lut.lookup([1e30; 3]), white, "a huge finite value clamps to 1");
+        assert_eq!(lut.lookup([-1e30; 3]), black, "a huge negative one to 0");
+        // channels are independent: one NaN channel does not take the others with it
+        assert_eq!(lut.lookup([f32::NAN, 1.0, 1.0]), lut.lookup([0.0, 1.0, 1.0]));
+    }
+
+    /// A lattice whose values are a fixed non-linear function of the lattice point (a product term and a
+    /// hash-like wobble, different per output channel), with an identity shaper: input `i / 16383` lands on
+    /// lattice coordinate `i * 32 / 16383`. A linear table would not do: any affine function interpolates
+    /// exactly in every tetrahedron, wrong or right.
+    fn wobbly_lut() -> GradeLut {
+        let n = LUT_SIZE;
+        let mut data = Vec::with_capacity(n * n * n);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let (r, g, b) = (r as f32 / 32.0, g as f32 / 32.0, b as f32 / 32.0);
+                    data.push([
+                        (r * g + 0.3 * b * b + 0.1 * (11.0 * g).sin()).clamp(0.0, 1.0),
+                        (g * b + 0.4 * r * r + 0.1 * (13.0 * b).sin()).clamp(0.0, 1.0),
+                        (b * r + 0.5 * g * g + 0.1 * (7.0 * r).sin()).clamp(0.0, 1.0),
+                    ]);
+                }
+            }
+        }
+        let shaper = (0..SHAPER_SIZE).map(|i| i as f32 * 32.0 / (SHAPER_SIZE - 1) as f32).collect();
+        GradeLut { data, shaper }
+    }
+
+    /// Tetrahedral interpolation the textbook way, independent of `lookup`'s six branches: sort the three
+    /// fractions, walk from the cube's 000 corner to 111 one axis at a time, weights the gaps between them.
+    fn tetra_reference(lut: &GradeLut, lo: [usize; 3], f: [f32; 3]) -> [f32; 3] {
+        let n = LUT_SIZE;
+        let at = |c: [usize; 3]| lut.data[(lo[0] + c[0]) + n * ((lo[1] + c[1]) + n * (lo[2] + c[2]))];
+        let mut axes = [0usize, 1, 2];
+        axes.sort_by(|&a, &b| f[b].total_cmp(&f[a]));
+        let (hi, mid, low) = (f[axes[0]], f[axes[1]], f[axes[2]]);
+        let mut v = [0usize; 3];
+        let mut out = [0f32; 3];
+        let mut add = |w: f32, c: [usize; 3]| {
+            let p = at(c);
+            for k in 0..3 {
+                out[k] += w * p[k];
+            }
+        };
+        add(1.0 - hi, v);
+        v[axes[0]] = 1;
+        add(hi - mid, v);
+        v[axes[1]] = 1;
+        add(mid - low, v);
+        v[axes[2]] = 1;
+        add(low, v);
+        out
+    }
+
+    /// Points strictly inside a cell for each of the six orderings of (r, g, b) fractions, and the ties: the
+    /// lookup equals the textbook tetrahedral interpolation, its weights partition unity (checked through a
+    /// constant table), and it never leaves the range of the cell's eight corners (a wrong simplex has
+    /// negative weights and does).
+    #[test]
+    fn lookup_picks_the_right_tetrahedron_for_every_channel_ordering() {
+        let lut = wobbly_lut();
+        let top = (SHAPER_SIZE - 1) as f32;
+        let lo = [5usize, 11, 20];
+        // fractions for rank (largest, middle, smallest), distinct and not near the faces
+        let orders: [[usize; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        let mut cases: Vec<[f32; 3]> = Vec::new();
+        for o in orders {
+            let mut f = [0f32; 3];
+            f[o[0]] = 0.8;
+            f[o[1]] = 0.45;
+            f[o[2]] = 0.15;
+            cases.push(f);
+        }
+        // ties (two equal fractions, all equal) sit on a shared face of two tetrahedra: both agree there
+        cases.extend([[0.6, 0.6, 0.2], [0.2, 0.6, 0.6], [0.6, 0.2, 0.6], [0.4, 0.4, 0.4]]);
+        for f in cases {
+            let input: [f32; 3] = std::array::from_fn(|k| (((lo[k] as f32 + f[k]) / 32.0) * top).round() / top);
+            // the fractions the lookup actually sees, from the same lattice coordinate
+            let x: [f32; 3] = std::array::from_fn(|k| (input[k] * top + 0.5).floor() * 32.0 / top);
+            let fr: [f32; 3] = std::array::from_fn(|k| x[k] - lo[k] as f32);
+            let got = lut.lookup(input);
+            let want = tetra_reference(&lut, lo, fr);
+            for k in 0..3 {
+                assert!((got[k] - want[k]).abs() < 2e-4, "fractions {f:?}: channel {k}: {got:?} vs {want:?}");
+            }
+            // inside the hull of the cell's corners
+            let n = LUT_SIZE;
+            for k in 0..3 {
+                let corners: Vec<f32> =
+                    (0..8usize).map(|c| lut.data[(lo[0] + (c & 1)) + n * ((lo[1] + ((c >> 1) & 1)) + n * (lo[2] + ((c >> 2) & 1)))][k]).collect();
+                let (mn, mx) = (corners.iter().cloned().fold(f32::MAX, f32::min), corners.iter().cloned().fold(f32::MIN, f32::max));
+                assert!(got[k] >= mn - 1e-5 && got[k] <= mx + 1e-5, "fractions {f:?}: channel {k} = {} outside [{mn}, {mx}]", got[k]);
+            }
+        }
+        // partition of unity: a constant table comes back as that constant, whichever tetrahedron
+        let flat = GradeLut { data: vec![[0.25, 0.5, 0.75]; LUT_SIZE.pow(3)], shaper: lut.shaper.clone() };
+        for f in [[0.8, 0.45, 0.15], [0.15, 0.45, 0.8], [0.45, 0.15, 0.8], [0.8, 0.15, 0.45]] {
+            let input: [f32; 3] = std::array::from_fn(|k| (((lo[k] as f32 + f[k]) / 32.0) * top).round() / top);
+            let got = flat.lookup(input);
+            for (g, w) in got.iter().zip([0.25, 0.5, 0.75]) {
+                assert!((g - w).abs() < 1e-5, "{got:?}");
+            }
+        }
+    }
+
+    /// Draft (playback) frames fit `DRAFT_MAX_WIDTH`: at the limit and below nothing changes (never
+    /// upscaled), above it the width is the limit and the height follows the aspect, rounded up; Full is
+    /// the frame's own size. Pinned at the limit and one pixel either side.
+    #[test]
+    fn a_draft_request_fits_the_playback_width() {
+        let size = |w: usize, h: usize, q: Quality| {
+            let r = grade_request(w, h, q);
+            (r.max_w, r.max_h, r.quality)
+        };
+        assert_eq!(DRAFT_MAX_WIDTH, 960, "the playback width the docs and the player assume");
+        assert_eq!(size(960, 540, Quality::Draft), (960, 540, Quality::Draft), "at the limit: unchanged");
+        assert_eq!(size(959, 539, Quality::Draft), (959, 539, Quality::Draft), "below: not upscaled");
+        assert_eq!(size(640, 360, Quality::Draft), (640, 360, Quality::Draft));
+        assert_eq!(size(961, 541, Quality::Draft), (960, 541, Quality::Draft), "one over: scaled (540.44 rounds up)");
+        assert_eq!(size(1920, 1080, Quality::Draft), (960, 540, Quality::Draft));
+        assert_eq!(size(3840, 2160, Quality::Draft), (960, 540, Quality::Draft));
+        assert_eq!(size(1000, 501, Quality::Draft), (960, 481, Quality::Draft), "the height rounds up (480.96)");
+        assert_eq!(size(4000, 1, Quality::Draft), (960, 1, Quality::Draft), "never a zero height");
+        assert_eq!(size(1920, 1080, Quality::Full), (1920, 1080, Quality::Full));
+        assert_eq!(size(0, 0, Quality::Draft), (1, 1, Quality::Draft), "an empty frame asks for one pixel");
+    }
+
+    /// The LUT grade renders a draft frame at the draft size and a full one at its own.
+    #[test]
+    fn the_lut_grade_applies_the_draft_size() {
+        let lut = GradeLut::bake(&DevelopSettings::default()).unwrap();
+        let big = Rgb32f::filled(1920, 1080, [0.2, 0.3, 0.4]);
+        let d = lut.apply(&big, Quality::Draft);
+        assert_eq!((d.width, d.height), (960, 540));
+        let f = lut.apply(&big, Quality::Full);
+        assert_eq!((f.width, f.height), (1920, 1080));
+        let small = Rgb32f::filled(320, 180, [0.2, 0.3, 0.4]);
+        let s = lut.apply(&small, Quality::Draft);
+        assert_eq!((s.width, s.height), (320, 180), "no upscaling");
     }
 
     /// A horizontal ramp frame: brightness rises left to right.

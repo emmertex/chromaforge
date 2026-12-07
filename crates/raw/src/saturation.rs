@@ -122,6 +122,15 @@ impl RawImage {
     /// the data ends under the top without piling up (no measured saturation point), or when the image isn't
     /// single-plane integer CFA data with sane levels.
     pub fn saturation_above_white(&self) -> Option<f32> {
+        self.saturation_above_white_weighted(1.0)
+    }
+
+    /// [`Self::saturation_above_white`] of a reduced mosaic whose every sample stands for `weight` of the full
+    /// mosaic's (a CR3 decoded from its coarsest wavelet levels, `vendor::cr3::decode_reduced`): the counts it
+    /// weighs against fixed numbers (a pile-up's least size, the strays above it) are those the full mosaic would
+    /// give, so both find the same saturation point.
+    pub(crate) fn saturation_above_white_weighted(&self, weight: f64) -> Option<f32> {
+        let weight = if weight.is_finite() && weight > 0.0 { weight } else { 1.0 };
         let full = ((1u32 << self.bits.clamp(1, 16)) - 1) as f32;
         let (d, cfa, black, white) = self.cfa_samples().filter(|&(.., white)| white < full)?;
         let a = self.active_area;
@@ -130,57 +139,56 @@ impl RawImage {
         let base = (black + 0.5 * (full - black)).min(white).floor() as usize;
         let bin = ((ABOVE_BIN * (full - black)) as usize).max(1);
         let bins = (full as usize - base) / bin + 1;
-        let mut hist = vec![[0u64; 3]; bins];
+        let mut hist = vec![[0f64; 3]; bins];
         // integer samples above `white` are those above its floor (`white` is finite, in 0..full)
         let white_floor = white as usize;
         let full_value = full as usize;
-        let mut total = 0u64;
-        let mut above = 0u64;
-        let mut at_top = 0u64;
+        let mut total = 0f64;
+        let mut above = 0f64;
+        let mut at_top = 0f64;
         for y in (0..a.height).step_by(sample_row_step(a.height)) {
             let Some(row) = d.get((a.y + y) * self.width + a.x..).and_then(|r| r.get(..a.width)) else { continue };
             for (x, &v) in row.iter().enumerate() {
-                total += 1;
+                total += weight;
                 let v = usize::from(v);
                 if v > white_floor {
-                    above += 1;
+                    above += weight;
                 }
                 if v >= full_value {
-                    at_top += 1;
+                    at_top += weight;
                 }
                 if v >= base
                     && let Some(h) = hist.get_mut((v - base) / bin)
                 {
-                    h[cfa.color_at(a.x + x, a.y + y).min(2) as usize] += 1;
+                    h[cfa.color_at(a.x + x, a.y + y).min(2) as usize] += weight;
                 }
             }
         }
-        if (above as f64) < (total as f64 * ABOVE_SHARE).max(64.0) {
+        if above < (total * ABOVE_SHARE).max(64.0) {
             return None;
         }
         // the bin holding the stated white level: a pile-up can start in it (white level just under a spread plateau)
         let first = white_floor.saturating_sub(base) / bin;
         let pile_up = |c: usize| {
-            let count = |i: usize| hist.get(i).map_or(0, |h| h[c]);
+            let count = |i: usize| hist.get(i).map_or(0.0, |h| h[c]);
             // a pile-up is the top of the data (a few stray hot pixels above it aside), not its busiest bin: a bright
             // sky just over the stated level can hold more samples than a small clipped patch
-            let mut strays = 0;
+            let mut strays = 0.0;
             let top = (first..bins).rev().find(|&i| {
                 strays += count(i);
-                strays > ABOVE_STRAYS
+                strays > ABOVE_STRAYS as f64
             })?;
-            let peak = (top.saturating_sub(2).max(first)..=top).max_by_key(|&i| (count(i), i)).unwrap_or(top);
+            let peak = (top.saturating_sub(2).max(first)..=top).max_by(|&i, &j| count(i).total_cmp(&count(j)).then(i.cmp(&j))).unwrap_or(top);
             let n = count(peak);
-            let reference =
-                (peak.saturating_sub(1 + ABOVE_REFERENCE)..peak.saturating_sub(1)).map(count).sum::<u64>() as f64 / ABOVE_REFERENCE as f64;
+            let reference = (peak.saturating_sub(1 + ABOVE_REFERENCE)..peak.saturating_sub(1)).map(count).sum::<f64>() / ABOVE_REFERENCE as f64;
             let spike = ABOVE_SPIKE * reference.max(1.0);
-            let beyond: u64 = (peak + 3..bins).map(count).sum();
-            if (n as f64) < spike || n < 32 || beyond as f64 > MAX_ABOVE * n as f64 {
+            let beyond: f64 = (peak + 3..bins).map(count).sum();
+            if n < spike || n < 32.0 || beyond > MAX_ABOVE * n {
                 return None;
             }
             // a spread plateau covers the bins under its peak that still stand out from the reference
             let mut edge = peak;
-            while edge > first && count(edge - 1) as f64 >= spike && count(edge - 1) * 2 >= n {
+            while edge > first && count(edge - 1) >= spike && count(edge - 1) * 2.0 >= n {
                 edge -= 1;
             }
             Some(((base + edge * bin) as f32).clamp(white, full))
@@ -190,7 +198,7 @@ impl RawImage {
         // the stated level. A pile-up at or just over the stated level keeps it too.
         let level = match (0..3).filter_map(pile_up).reduce(f32::min) {
             Some(level) => level,
-            None if at_top > ABOVE_STRAYS => full,
+            None if at_top > ABOVE_STRAYS as f64 => full,
             None => return None,
         };
         (level > white + 1.0).then_some(level)
@@ -201,7 +209,12 @@ impl RawImage {
     /// counting as clipped. The change is also kept as [`crate::ColorData::white_extension_ev`], for fits that must
     /// still treat what the file called clipped as clipped. Returns the new white level; the samples are not touched.
     pub fn extend_white_to_saturation(&mut self) -> Option<f32> {
-        let level = self.saturation_above_white()?;
+        self.extend_white_to_saturation_weighted(1.0)
+    }
+
+    /// [`Self::extend_white_to_saturation`] of a reduced mosaic ([`Self::saturation_above_white_weighted`]).
+    pub(crate) fn extend_white_to_saturation_weighted(&mut self, weight: f64) -> Option<f32> {
+        let level = self.saturation_above_white_weighted(weight)?;
         // finite and above 1: `saturation_above_white` checked the levels and returns one above the white level
         let black = self.black.mean();
         let ev = f64::from((level - black) / (self.white_at(0) - black)).log2();

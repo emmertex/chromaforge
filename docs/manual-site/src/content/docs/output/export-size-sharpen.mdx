@@ -24,7 +24,7 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="export-hdr-gain-map" alt="HDR output checked for AVIF with HDR mode Gain map" menu="☰ ▸ Shortcuts ▸ Export…" />
 
 ## Image Sizing
-- **Full size**: the cropped native size; never upscaled.
+- **Full size**: the cropped native size; never upscaled. For a photo with a lens profile (an embedded one included) the size is that of the corrected picture, after the lens correction has pulled the crop inside the photo, and the file carries the pixel size the dialog states. The small shrink that an estimated Remove CA shift adds is known only once the pixels are read.
 - **Resize to**: **Dimensions**, **Width & Height**, **Long Edge**, **Short Edge**, **Megapixels**, **Percentage**.
 - **Don't enlarge** stops small photos growing.
 - A raw exported at less than about half its sensor's size (up to about 3,500 px from a 45 MP camera, 2,600 px from 24 MP) is read at half resolution, two by two photosites averaged, and resized once to the output: as sharp as reading the whole sensor, and much faster. Larger sizes, and tight crops, read the whole sensor.

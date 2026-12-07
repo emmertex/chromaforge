@@ -554,6 +554,9 @@ fn reason_text(message: &str) -> String {
             crate::i18n::tr("the measured positions were less reliable than the camera's own pattern").to_string()
         }
         "there was not enough memory for the registered merge" => crate::i18n::tr("there was not enough memory for the registered merge").to_string(),
+        "a frame is black or far darker or brighter than the others" => {
+            crate::i18n::tr("a frame is black or far darker or brighter than the others").to_string()
+        }
         _ => crate::i18n::tr("the frames could not be matched to each other").to_string(),
     }
 }

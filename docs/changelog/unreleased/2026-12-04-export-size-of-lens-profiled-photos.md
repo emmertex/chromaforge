@@ -1,0 +1,3 @@
+## Fixes
+
+- **A full-size export of a photo with a lens profile is its true corrected size:** the export's width and height, its file-size and memory checks and the size the GPU reserved were worked out without the file's embedded lens, so they named the crop before the lens correction pulled it inside the photo. The render then filled that size by enlarging the corrected area by a few percent, and the exported file was labelled with pixel dimensions it did not have. They now use the same frame as the render. (The shrink an estimated lateral CA adds under Remove CA still cannot be known before the pixels are read.)

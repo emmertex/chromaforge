@@ -1,5 +1,6 @@
 //! Plug-in jobs in the window: a job started from its menu item returns at once, shows a row in the
-//! activity stack with its progress, the row's ✕ stops it, and how it ended comes as a toast.
+//! activity stack with its progress, the row's ✕ stops it, and how it ended comes as a toast. Quit names a running job,
+//! follows it as it ends, and Quit Anyway gives it a short window before it stops waiting.
 
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,14 @@ const T: Duration = Duration::from_secs(60);
 
 /// A job `go` ("Go Far") of plug-in `id` that sends each of `requests`, then replies `reply`.
 fn job_module(id: &str, requests: &[&str], reply: &str) -> Vec<u8> {
+    spinning_job(id, requests, 0, reply)
+}
+
+/// Turns of [`spinning_job`]'s empty loop that take a good second.
+const SLOW: u32 = 150_000_000;
+
+/// [`job_module`] that runs `spin` turns of an empty loop before it replies (without looking at host calls).
+fn spinning_job(id: &str, requests: &[&str], spin: u32, reply: &str) -> Vec<u8> {
     let manifest =
         format!(r#"{{"id":"{id}","name":"Job Test","version":"1.0.0","requires":["jobs"],"commands":[{{"id":"go","label":"Go Far","job":true}}]}}"#);
     let esc = |s: &str| s.replace('"', "\\\"");
@@ -24,11 +33,14 @@ fn job_module(id: &str, requests: &[&str], reply: &str) -> Vec<u8> {
   (func (export "lcc_abi_version") (result i32) (i32.const 1))
   (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
   (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
-  (func (export "lcc_handle") (param i32 i32) (result i64) {calls} (i64.or (i64.shl (i64.const {rl}) (i64.const 32)) (i64.const 4096))))"#,
+  (func (export "lcc_handle") (param i32 i32) (result i64) (local $i i32) {calls}
+    (block $done (loop $spin (br_if $done (i32.ge_u (local.get $i) (i32.const {spin}))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $spin)))
+    (i64.or (i64.shl (i64.const {rl}) (i64.const 32)) (i64.const 4096))))"#,
         m = esc(&manifest),
         r = esc(reply),
         ml = manifest.len(),
-        rl = reply.len()
+        rl = reply.len(),
+        spin = spin
     );
     wat::parse_str(&src).unwrap()
 }
@@ -114,7 +126,10 @@ fn quit_asks_while_a_job_runs_and_quit_anyway_stops_it() {
     until(&mut h, "the job's row", |h| row(h, id).is_some());
     assert!(!crate::panels::notices::may_close(&mut h.app), "Quit asks while a job runs");
     match &h.app.quit_prompt {
-        Some(crate::QuitPrompt::Tasks(text)) => assert!(format!("{text:?}").contains("Go Far"), "the prompt names the job: {text:?}"),
+        Some(crate::QuitPrompt::Tasks(text)) => {
+            assert!(text.contains("Go Far (Job Test)"), "the prompt names the job and its plug-in: {text:?}");
+            assert!(text.contains("shutting down") && text.contains("few seconds"), "and says what quitting does to it: {text:?}");
+        }
         other => panic!("Quit asks about the running job: {other:?}"),
     }
     h.step();
@@ -124,7 +139,55 @@ fn quit_asks_while_a_job_runs_and_quit_anyway_stops_it() {
     until(&mut h, "the job stopped", |h| !h.app.session.activity.list().iter().any(|t| t.id == id));
     let log = h.app.session.execute("plugin.log", &json!({"id": "test.uiquit"})).unwrap();
     assert!(log.as_array().unwrap().iter().any(|l| l["text"] == "command cancelled"), "{log}");
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"] == "quit: job \"Go Far\" stopped within its window"), "{log}");
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uiquit").unwrap();
+}
+
+fn quit_text(h: &Headless) -> String {
+    match &h.app.quit_prompt {
+        Some(crate::QuitPrompt::Tasks(text)) => text.clone(),
+        other => panic!("the quit prompt about tasks is open: {other:?}"),
+    }
+}
+
+#[test]
+fn a_job_that_ends_while_quit_asks_leaves_the_prompt_and_quit_still_quits() {
+    let mut h = demo_with(&spinning_job("test.uiends", &[], SLOW, r#"{"ok":{"message":"Finished on its own"}}"#));
+    // whatever else the demo was doing has settled, so the prompt is about the job alone
+    until(&mut h, "no other task", |h| h.app.session.activity.list().is_empty());
+    let id = start(&mut h, "test.uiends");
+    assert!(!crate::panels::notices::may_close(&mut h.app), "Quit asks while a job runs");
+    h.step();
+    assert!(quit_text(&h).contains("Go Far"), "{}", quit_text(&h));
+    until(&mut h, "the job's normal end", |h| h.app.ui.toasts.iter().any(|t| t.text == "Finished on its own"));
+    assert!(!h.app.session.activity.list().iter().any(|t| t.id == id));
+    h.step();
+    assert_eq!(quit_text(&h), "The tasks have finished. Quit now?", "the prompt follows the work still running");
+    let log = h.app.session.execute("plugin.log", &json!({"id": "test.uiends"})).unwrap();
+    assert!(!log.as_array().unwrap().iter().any(|l| l["text"].as_str().is_some_and(|t| t.starts_with("quit:"))), "it ended normally: {log}");
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:quitAnyway"}), T)["ok"], true);
+    until(&mut h, "the app to quit", |h| h.quit_requested() || h.app.ui.quit);
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uiends").unwrap();
+}
+
+#[test]
+fn quit_anyway_stops_waiting_for_a_job_past_its_window() {
+    let mut h = demo_with(&spinning_job("test.uilate", &[], SLOW, r#"{"ok":{"message":"Too late"}}"#));
+    h.app.session.activity.set_plugin_window(Duration::from_millis(50));
+    let id = start(&mut h, "test.uilate");
+    assert!(!crate::panels::notices::may_close(&mut h.app));
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:quitAnyway"}), T)["ok"], true);
+    until(&mut h, "the app to quit", |h| h.quit_requested() || h.app.ui.quit);
+    assert!(
+        h.app.session.activity.list().iter().any(|t| t.id == id),
+        "the app quit while the job still ran: past its window, and before the app's own timer"
+    );
+    let log = h.app.session.execute("plugin.log", &json!({"id": "test.uilate"})).unwrap();
+    assert!(log.as_array().unwrap().iter().any(|l| l["text"].as_str().is_some_and(|t| t.contains("didn't reply within"))), "{log}");
+    // (the job ends on its own; the plug-in is free again before the next test)
+    until(&mut h, "the job's end", |h| !h.app.session.activity.list().iter().any(|t| t.id == id));
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().uninstall("test.uilate").unwrap();
 }
 
 /// Opens the Plug-in Manager window and drops `path` on it.

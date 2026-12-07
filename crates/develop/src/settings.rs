@@ -1639,8 +1639,8 @@ pub struct Optics {
     pub distortion: f64,
     pub vignetting: f64,
     pub vignetting_midpoint: f64,
-    /// Manual lateral chromatic aberration (red/cyan, blue/yellow fringes), −100..100, added to the
-    /// automatic estimate when `remove_ca` is on.
+    /// Manual lateral chromatic aberration (red/cyan, blue/yellow fringes), −100..100: applied whether or not
+    /// `remove_ca` is on (an independent slider, as in Lightroom), and added to the automatic estimate when it is.
     pub ca_red: f64,
     pub ca_blue: f64,
     /// A lens profile the user picked from the lens database for this photo (an adapted or manual lens, one its
@@ -2259,13 +2259,19 @@ impl Default for BrushStroke {
 /// The place of a colour range sample picked before its pins existed (no pin shows for it).
 pub const UNKNOWN_COLOR_AREA: [f64; 4] = [-1.0, -1.0, -1.0, -1.0];
 
+/// Whether a colour range sample's picked place is on the photo (a pin shows for it): every number finite and in 0..1.
+/// [`UNKNOWN_COLOR_AREA`] and anything off the photo is not a place.
+pub fn is_color_pin(area: &[f64; 4]) -> bool {
+    area.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+}
+
 /// A colour range's pins: each place its samples were picked (`areas`, one per sample, see
 /// [`MaskShape::ColorRange`]) and the samples it gave (consecutive ones from the same place make
 /// one pin). Places not known (or not on the photo) have no pin.
 pub fn color_range_pins(areas: &[[f64; 4]]) -> Vec<([f64; 4], std::ops::Range<usize>)> {
     let mut out: Vec<([f64; 4], std::ops::Range<usize>)> = Vec::new();
     for (i, a) in areas.iter().enumerate() {
-        if !a.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)) {
+        if !is_color_pin(a) {
             continue;
         }
         match out.last_mut() {
@@ -3059,6 +3065,21 @@ pub struct SkinFace {
 /// Most faces a stored analysis keeps (a hostile document can't make rendering explode).
 pub const MAX_SKIN_FACES: usize = 64;
 
+/// The coordinates a stored analysis (the skin, faces and parts the models found) is in. The models are given the photo
+/// as AI masks are (the oriented photo, without its flips, lens or perspective correction, Upright or Transform:
+/// `Session::segment_key`), so what they find is on the photo and every later flip or correction moves the render under
+/// it, as it does under a mask ([`Mask::on_photo`](crate::Mask)).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnalysisFrame {
+    /// Found on the developed render, with whatever flips and corrections the photo had then (the first versions kept
+    /// nothing about them, so which they were is not known): never applied, found again.
+    #[default]
+    Render,
+    /// Found on the oriented photo before any flip or correction; coordinates as the stored masks' are.
+    Photo,
+}
+
 /// What the models found for Smooth Skin on one photo: its skin (for [`SkinArea`] `area` and
 /// `person`, with the photo turned to `orientation`) and its faces. Recomputed when any of
 /// those changes; rendering never needs the models.
@@ -3067,21 +3088,25 @@ pub struct SkinAnalysis {
     pub area: SkinArea,
     pub person: u32,
     pub orientation: Orientation,
+    /// The coordinates `seg` and `faces` are in (stored data without the field is [`AnalysisFrame::Render`]).
+    #[serde(default, deserialize_with = "lenient")]
+    pub frame: AnalysisFrame,
     pub seg: crate::SegMask,
     #[serde(default, deserialize_with = "de_skin_faces")]
     pub faces: Vec<SkinFace>,
 }
 
 impl SkinAnalysis {
-    /// Whether it was made for these settings on a photo turned to `orientation`.
+    /// Whether it was made for these settings on a photo turned to `orientation`, in the coordinates the renderer reads
+    /// ([`AnalysisFrame::Photo`]: an older analysis is found again, never applied).
     pub fn is_for(&self, s: &SkinSmoothing, orientation: Orientation) -> bool {
-        self.area == s.area && self.person == s.person && self.orientation == orientation
+        self.frame == AnalysisFrame::Photo && self.area == s.area && self.person == s.person && self.orientation == orientation
     }
 }
 
 /// A value that doesn't read (damaged, or from a newer version) is its default: it costs that
 /// value, never the photo's other settings.
-fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
+pub(crate) fn lenient<'de, D: serde::Deserializer<'de>, T: Default + serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
     let v = serde_json::Value::deserialize(d)?;
     Ok(serde_json::from_value(v).unwrap_or_default())
 }

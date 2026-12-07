@@ -744,6 +744,12 @@ impl Session {
         Some((name, group))
     }
 
+    /// Why the imported profile `id` is listed but its table is not loaded (so applying it does
+    /// nothing), or `None` when it loaded or is not an imported profile.
+    pub fn lut_unloaded_reason(&self, id: &str) -> Option<&str> {
+        self.lut_profiles_unloaded.iter().find(|u| u.id == id).map(|u| u.reason.as_str())
+    }
+
     /// Remember `id` as the most recently applied profile.
     pub fn note_profile_used(&mut self, id: &str) {
         self.profile_recent.retain(|p| p != id);
@@ -756,10 +762,14 @@ impl Session {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
         let lut_item = |id: &str| {
-            self.lut_profiles
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.contains(&p.id), "imported": true}))
+            self.lut_profiles.iter().find(|p| p.id == id).map(|p| {
+                let mut v =
+                    json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.contains(&p.id), "imported": true});
+                if let Some(why) = self.lut_unloaded_reason(&p.id) {
+                    v["unloaded"] = json!(why);
+                }
+                v
+            })
         };
         let shown = |id: &str| !self.profile_hidden.iter().any(|h| h == id) && !self.profile_edits.removed.iter().any(|r| r == id);
         let renamed = |mut v: Value| {
@@ -784,6 +794,9 @@ impl Session {
                             json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == &p.id)});
                         if p.kind == "lut" {
                             v["imported"] = json!(true);
+                            if let Some(why) = self.lut_unloaded_reason(&p.id) {
+                                v["unloaded"] = json!(why);
+                            }
                         }
                         v
                     })
