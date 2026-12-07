@@ -542,6 +542,8 @@ mod tests_tool_row;
 #[cfg(test)]
 mod tests_touch_feel;
 #[cfg(test)]
+mod tests_trim_memory;
+#[cfg(test)]
 mod tests_unsaved;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_update;
@@ -3266,6 +3268,14 @@ impl LccApp {
         });
         self.renderer.set_display(display);
         self.screen_profile = icc;
+    }
+
+    /// The system wants memory back (Android's `onTrimMemory`, `onLowMemory`): the caches that are made
+    /// again when asked for go ([`render::Renderer::trim_memory`], [`lcc_engine::Session::trim_memory`]).
+    /// `hidden`: the app went to the background, so the photo on screen and the grid's textures go too.
+    pub fn trim_memory(&mut self, hidden: bool) {
+        self.renderer.trim_memory(hidden);
+        self.session.trim_memory(hidden);
     }
 
     /// Inject synthetic events (pointer events one per frame; key sequences up to the release),

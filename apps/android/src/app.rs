@@ -34,6 +34,14 @@ pub fn main(activity: AndroidApp) {
         let _ = lcc_sysmem::release_free_memory();
     });
 
+    // the system asking for memory (`onTrimMemory`): the GPU's recycled buffers and the allocator's free
+    // pages go at once, on the activity's thread (an app in the background draws no frames, which
+    // would otherwise do it); the caches the frames own follow in the next frame (`App::raw_input_hook`)
+    lcc_android_host::set_trim_handler(Box::new(|level| {
+        if level >= lcc_android_host::trim::RUNNING_LOW {
+            lcc_engine::memory::trim_now();
+        }
+    }));
     let host = match Host::new(&activity) {
         Ok(h) => Some(Arc::new(h)),
         Err(e) => {
@@ -304,6 +312,13 @@ impl eframe::App for App {
     }
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.keyboard.input(raw);
+        // the system wants memory back: what the app can make again goes (a level below "running
+        // low" is only a notice); on the way to the background, the photo on screen too
+        if let Some(level) = lcc_android_host::take_trim().filter(|l| *l >= lcc_android_host::trim::RUNNING_LOW) {
+            let hidden = level >= lcc_android_host::trim::UI_HIDDEN;
+            log::info!("memory: trim level {level}{}", if hidden { " (in the background)" } else { "" });
+            self.app.trim_memory(hidden);
+        }
         // the camera cutout and the system bars: the UI keeps clear of them
         if let Some(px) = lcc_android_host::insets() {
             self.app.ui.modern.insets = lcc_ui_egui::modern::Insets::from_px(px, ctx.pixels_per_point());

@@ -3420,6 +3420,21 @@ impl crate::Session {
         true
     }
 
+    /// The system wants memory back (Android's `onTrimMemory`): decoded sources go, the GPU's recycled
+    /// buffers are freed and the allocator hands freed pages back, all of it made again when it is
+    /// asked for. `hidden`: the app went to the background, where its biggest cached process is the
+    /// first the low-memory killer takes: every decoded source goes (the photo on screen is decoded
+    /// again when the app comes back) and the background preview build, which is owed, stops. While
+    /// the app is in front only the photos that are not the active one go.
+    pub fn trim_memory(&mut self, hidden: bool) {
+        if hidden && let Some(b) = self.preview_build.as_ref().filter(|b| b.running() && b.background) {
+            b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let keep = if hidden { None } else { self.active() };
+        self.media.keep_sources_of(keep);
+        crate::memory::trim_now();
+    }
+
     /// Whether the original of `id` is too big to decode whole within the memory budget, so the window decodes it
     /// smaller ([`crate::memory::interactive_edge_cap`]): the loupe does not decode such a one ahead of a zoom.
     pub fn full_source_capped(&self, id: PhotoId) -> bool {

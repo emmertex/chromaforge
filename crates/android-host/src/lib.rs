@@ -287,6 +287,54 @@ pub fn take_back() -> u32 {
     BACKS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Android's memory-trim levels (`ComponentCallbacks2.TRIM_MEMORY_*`), which the activity passes on
+/// as they are (`onLowMemory` is [`trim::RUNNING_CRITICAL`]).
+pub mod trim {
+    /// The app is running and the system is a little short of memory.
+    pub const RUNNING_LOW: i32 = 10;
+    /// The app is running and the system is critically short: the next step is killing processes.
+    pub const RUNNING_CRITICAL: i32 = 15;
+    /// The app's UI is no longer visible (the app went to the background): the time to let go of what
+    /// only a visible screen needs. Everything from here up is a cached background process the
+    /// system may kill, the biggest first.
+    pub const UI_HIDDEN: i32 = 20;
+}
+
+/// The strongest memory-trim level reported since the frame last looked (0: none).
+static TRIM: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Records a memory-trim level for the next frame (the strongest one stands).
+pub fn push_trim(level: i32) {
+    TRIM.fetch_max(level.max(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The strongest memory-trim level since the last call, if any.
+pub fn take_trim() -> Option<i32> {
+    match TRIM.swap(0, std::sync::atomic::Ordering::Relaxed) {
+        0 => None,
+        level => Some(level),
+    }
+}
+
+/// What runs at once, on the activity's thread, when the system asks the app for memory (set by the
+/// app): the work that needs no frame (the GPU's recycled buffers, the allocator's free pages),
+/// which matters most when the app has gone to the background and draws no more frames.
+static TRIM_NOW: std::sync::OnceLock<Box<dyn Fn(i32) + Send + Sync>> = std::sync::OnceLock::new();
+
+/// Sets the function that runs at once on a memory-trim request. Only the first call counts.
+pub fn set_trim_handler(handler: Box<dyn Fn(i32) + Send + Sync>) {
+    let _ = TRIM_NOW.set(handler);
+}
+
+/// Records `level` and runs the handler; a panic in it goes no further.
+#[cfg(target_os = "android")]
+fn trim_requested(level: i32) {
+    push_trim(level);
+    if let Some(handler) = TRIM_NOW.get() {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(level)));
+    }
+}
+
 /// The window's edges hidden by the display cutout and the system bars, in pixels (left, top,
 /// right, bottom), as the activity last reported them (`nativeInsets`); `None` before the first.
 static INSETS: std::sync::Mutex<Option<[i32; 4]>> = std::sync::Mutex::new(None);
@@ -410,6 +458,7 @@ mod imp {
                     crate::opened::native_method(),
                     NativeMethod { name: "nativeBack".into(), sig: "()V".into(), fn_ptr: native_back as *mut std::ffi::c_void },
                     NativeMethod { name: "nativeInsets".into(), sig: "(IIII)V".into(), fn_ptr: native_insets as *mut std::ffi::c_void },
+                    NativeMethod { name: "nativeTrim".into(), sig: "(I)V".into(), fn_ptr: native_trim as *mut std::ffi::c_void },
                 ];
                 env.register_native_methods(&class, &methods).map_err(|e| jni_error("register the native callbacks", e))?;
                 super::ime::register(&mut env, &class);
@@ -710,6 +759,17 @@ mod imp {
         });
         if done.is_err() {
             log::error!("back: a panic was caught");
+        }
+    }
+
+    /// `void nativeTrim(int level)`: the system wants memory back (`onTrimMemory`, `onLowMemory`).
+    extern "system" fn native_trim<'l>(_env: JNIEnv<'l>, _this: JObject<'l>, level: jni::sys::jint) {
+        let done = std::panic::catch_unwind(|| {
+            super::trim_requested(level);
+            wake();
+        });
+        if done.is_err() {
+            log::error!("trim: a panic was caught");
         }
     }
 
@@ -1021,6 +1081,18 @@ mod tests {
         }
         assert_eq!(take_back(), BACKS_MAX);
         assert_eq!(take_back(), 0);
+    }
+
+    #[test]
+    fn the_strongest_trim_level_stands_until_it_is_taken() {
+        take_trim();
+        assert_eq!(take_trim(), None);
+        push_trim(trim::RUNNING_LOW);
+        push_trim(trim::UI_HIDDEN);
+        push_trim(trim::RUNNING_CRITICAL);
+        push_trim(-3);
+        assert_eq!(take_trim(), Some(trim::UI_HIDDEN));
+        assert_eq!(take_trim(), None);
     }
 
     #[test]
