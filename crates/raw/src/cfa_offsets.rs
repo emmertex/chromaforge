@@ -1,6 +1,9 @@
-//! Same-colour neighbour offsets of a CFA position as flat offsets into the mosaic, shared by the two fast loops that
-//! walk every photosite of a photo ([`crate::defects::detect`] and the hot-pixel pass): the bound on how many neighbours
-//! a position keeps, the flat table, and the test that a whole row of reads stays inside the buffer.
+//! Same-colour neighbour offsets of a CFA position, shared by the two detectors that walk every photosite of a photo
+//! ([`crate::defects::detect`] and the hot-pixel pass): the one neighbour finder ([`same_colour_offsets`], parameterised
+//! by the radius each detector needs), the bound on how many neighbours a position keeps, the flat table, and the test
+//! that a whole row of reads stays inside the buffer.
+
+use crate::Cfa;
 
 /// The most same-colour neighbours a CFA position keeps (the nearest ones). Both neighbour finders truncate to this, and
 /// [`FlatOffsets`] is sized by it, so raising it raises all of them together.
@@ -8,6 +11,31 @@ pub(crate) const MAX_NEIGHBOURS: usize = 8;
 
 /// The fewest same-colour neighbours the fast loops accept for a position: they read the 4 nearest unconditionally.
 pub(crate) const MIN_NEIGHBOURS: usize = 4;
+
+/// The same-colour neighbours of CFA position `(px, py)` within `radius` photosites in both directions (a
+/// `(2 · radius + 1)`-sided square, the position itself left out), nearest first — squared distance, then row, then
+/// column — and at most [`MAX_NEIGHBOURS`] of them. The one finder of both detectors: `defects` looks 3 photosites out
+/// (its margin), the hot-pixel pass 2. A radius too small for a layout leaves a position with fewer than
+/// [`MIN_NEIGHBOURS`] (X-Trans reds and blues at radius 1, say); the callers refuse such a table, so the radius is
+/// part of what a detector can serve (see `radius_two_serves_every_supported_layout`). `px` and `py` may be any
+/// position of the pattern (the pattern repeats); the offsets are relative to it and read through
+/// [`Cfa::color_at_signed`], so they can point left of or above the pattern's anchor.
+pub(crate) fn same_colour_offsets(cfa: &Cfa, px: usize, py: usize, radius: usize) -> Vec<(isize, isize)> {
+    let r = isize::try_from(radius).unwrap_or(isize::MAX / 4);
+    let (px, py) = (px as isize, py as isize);
+    let own = cfa.color_at_signed(px, py);
+    let mut v: Vec<(isize, isize)> = Vec::new();
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if (dx, dy) != (0, 0) && cfa.color_at_signed(px + dx, py + dy) == own {
+                v.push((dx, dy));
+            }
+        }
+    }
+    v.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+    v.truncate(MAX_NEIGHBOURS);
+    v
+}
 
 /// A CFA position's same-colour neighbours as flat offsets into the mosaic (`dy * width + dx`), nearest first.
 #[derive(Clone, Copy)]
@@ -48,6 +76,140 @@ impl FlatOffsets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every layout the tree supports: the four Bayer orders and X-Trans.
+    fn layouts() -> Vec<(&'static str, Cfa)> {
+        let mut v: Vec<(&'static str, Cfa)> = ["RGGB", "BGGR", "GRBG", "GBRG"].into_iter().filter_map(|n| Cfa::bayer(n).map(|c| (n, c))).collect();
+        v.push(("X-Trans", Cfa::xtrans()));
+        v
+    }
+
+    /// `defects::same_colour_offsets` as it was before the finders were shared: a hand-padded coordinate (8 periods) cast
+    /// to `usize`, radius 3, sorted by (squared distance, row, column).
+    fn legacy_defects_finder(cfa: &Cfa, px: usize, py: usize) -> Vec<(isize, isize)> {
+        let r = 3isize;
+        let (bw, bh) = (cfa.width as isize * 8, cfa.height as isize * 8);
+        let own = cfa.color_at(px, py);
+        let mut v: Vec<(isize, isize)> = Vec::new();
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if (dx, dy) == (0, 0) {
+                    continue;
+                }
+                let (x, y) = ((px as isize + dx + bw) as usize, (py as isize + dy + bh) as usize);
+                if cfa.color_at(x, y) == own {
+                    v.push((dx, dy));
+                }
+            }
+        }
+        v.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+        v.truncate(MAX_NEIGHBOURS);
+        v
+    }
+
+    /// The same-colour part of `hotpixel::phases` as it is today: radius 2, anchored `2` periods in, sorted by squared
+    /// distance only (a stable sort over the row-major scan, i.e. ties by row then column). Kept until the hot-pixel pass
+    /// calls the shared finder.
+    fn legacy_hotpixel_finder(cfa: &Cfa, i: usize, j: usize) -> Vec<(isize, isize)> {
+        const R: isize = 2;
+        let (x0, y0) = (i + R as usize * cfa.width, j + R as usize * cfa.height);
+        let c = cfa.color_at(x0, y0);
+        let mut same: Vec<(isize, isize)> = (-R..=R)
+            .flat_map(|dy| (-R..=R).map(move |dx| (dx, dy)))
+            .filter(|&(dx, dy)| (dx, dy) != (0, 0) && cfa.color_at((x0 as isize + dx) as usize, (y0 as isize + dy) as usize) == c)
+            .collect();
+        same.sort_by_key(|&(dx, dy)| dx * dx + dy * dy);
+        same.truncate(MAX_NEIGHBOURS);
+        same
+    }
+
+    /// The shared finder at radius 3 gives, for every phase of every layout, exactly what `defects` computed before
+    /// (same offsets, same order); at radius 2 exactly what `hotpixel::phases` computes.
+    #[test]
+    fn the_shared_finder_reproduces_both_legacy_finders_bit_for_bit() {
+        let mut compared = 0;
+        for (name, cfa) in layouts() {
+            for py in 0..cfa.height {
+                for px in 0..cfa.width {
+                    assert_eq!(same_colour_offsets(&cfa, px, py, 3), legacy_defects_finder(&cfa, px, py), "{name} ({px}, {py}) radius 3");
+                    assert_eq!(same_colour_offsets(&cfa, px, py, 2), legacy_hotpixel_finder(&cfa, px, py), "{name} ({px}, {py}) radius 2");
+                    compared += 2;
+                }
+            }
+        }
+        // 4 Bayer phases x 4 layouts + 36 X-Trans phases, twice
+        assert_eq!(compared, 2 * (4 * 4 + 36));
+    }
+
+    /// The finder is a function of the position in the pattern, not of how far into the pattern period the caller counts.
+    #[test]
+    fn a_position_is_taken_modulo_the_pattern() {
+        for (name, cfa) in layouts() {
+            for py in 0..cfa.height {
+                for px in 0..cfa.width {
+                    for r in [1usize, 2, 3] {
+                        let here = same_colour_offsets(&cfa, px, py, r);
+                        assert_eq!(same_colour_offsets(&cfa, px + 3 * cfa.width, py + 5 * cfa.height, r), here, "{name} ({px}, {py}) radius {r}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Order and bounds, on RGGB red (0, 0): the 4 nearest are the axis-aligned 2s (row first, then column), the next the
+    /// 2,2 diagonals, and nothing is farther than the radius or beyond the cap.
+    #[test]
+    fn the_finder_orders_nearest_first_and_respects_radius_and_cap() {
+        let rggb = Cfa::bayer("RGGB").expect("RGGB");
+        let at3 = same_colour_offsets(&rggb, 0, 0, 3);
+        assert_eq!(at3, vec![(0, -2), (-2, 0), (2, 0), (0, 2), (-2, -2), (2, -2), (-2, 2), (2, 2)]);
+        // radius 1 has no same-colour photosite around a Bayer red; radius 2 has all 8
+        assert!(same_colour_offsets(&rggb, 0, 0, 1).is_empty());
+        assert_eq!(same_colour_offsets(&rggb, 0, 0, 2), at3);
+        assert_eq!(same_colour_offsets(&rggb, 0, 0, 0), Vec::<(isize, isize)>::new());
+        // a green has 12 within radius 2 and keeps 8: the 4 diagonal neighbours first, then the axis-aligned 2s
+        let g = same_colour_offsets(&rggb, 1, 0, 2);
+        assert_eq!(g.len(), MAX_NEIGHBOURS);
+        assert_eq!(&g[..4], &[(-1, -1), (1, -1), (-1, 1), (1, 1)]);
+        for &(dx, dy) in &at3 {
+            assert!(dx.abs() <= 3 && dy.abs() <= 3 && (dx, dy) != (0, 0));
+        }
+    }
+
+    /// The fewest neighbours any phase of `cfa` keeps at `radius`, and whether the hot-pixel pass (which refuses a whole
+    /// photo when one phase has fewer than [`MIN_NEIGHBOURS`], `hotpixel::phases_usable`) can use that table.
+    fn smallest_phase(cfa: &Cfa, radius: usize) -> (usize, bool) {
+        let least = (0..cfa.height)
+            .flat_map(|py| (0..cfa.width).map(move |px| (px, py)))
+            .map(|(px, py)| same_colour_offsets(cfa, px, py, radius).len())
+            .min()
+            .unwrap_or(0);
+        (least, least >= MIN_NEIGHBOURS)
+    }
+
+    /// The hot-pixel pass looks 2 photosites out; defects 3. A radius that leaves a phase short makes `phases_usable`
+    /// refuse the whole photo without a word, so which layouts the radius serves is pinned here: Bayer (every order) and
+    /// X-Trans are all served at 2 and at 3, but a radius of 1 serves none of them (a Bayer red or blue has no
+    /// same-colour photosite in its 3 x 3 window). A layout that a future decoder adds must be added here with its answer.
+    #[test]
+    fn radius_two_serves_every_supported_layout() {
+        for (name, cfa) in layouts() {
+            let (least2, usable2) = smallest_phase(&cfa, 2);
+            let (least3, usable3) = smallest_phase(&cfa, 3);
+            let (least1, usable1) = smallest_phase(&cfa, 1);
+            assert!(usable2, "{name}: radius 2 leaves a phase with {least2} neighbours");
+            assert!(usable3, "{name}: radius 3 leaves a phase with {least3} neighbours");
+            assert!(!usable1, "{name}: radius 1 would be enough ({least1} neighbours): update the documentation of the radii");
+            // the per-layout numbers (the fewest neighbours any phase keeps)
+            let (want2, want3) = if name == "X-Trans" { (XTRANS_LEAST_AT_2, XTRANS_LEAST_AT_3) } else { (MAX_NEIGHBOURS, MAX_NEIGHBOURS) };
+            assert_eq!((least2, least3), (want2, want3), "{name}");
+        }
+    }
+
+    /// X-Trans: the phase with the fewest same-colour neighbours (a red or blue; greens have plenty) keeps this many
+    /// within 2 photosites and within 3. Both are at least [`MIN_NEIGHBOURS`], so the hot-pixel pass runs on X-Trans (with 5, not 8, neighbours for those phases).
+    const XTRANS_LEAST_AT_2: usize = 5;
+    const XTRANS_LEAST_AT_3: usize = 8;
 
     #[test]
     fn the_table_keeps_the_first_max_neighbours_and_saturates() {

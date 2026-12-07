@@ -16,8 +16,7 @@ pub(crate) fn neighbour_table(m: &Mosaic) -> Vec<[Vec<(isize, isize)>; 3]> {
                 for r in [1isize, 2] {
                     for dy in -r..=r {
                         for dx in -r..=r {
-                            let (x, y) = (px as isize + dx + 6 * cfa.width as isize, py as isize + dy + 6 * cfa.height as isize);
-                            if cfa.color_at(x as usize, y as usize) as usize == c {
+                            if cfa.color_at_signed(px as isize + dx, py as isize + dy) as usize == c {
                                 list.push((dx, dy));
                             }
                         }

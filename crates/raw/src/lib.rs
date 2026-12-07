@@ -55,6 +55,7 @@ pub mod opcodes;
 pub mod pixel_shift;
 mod preview;
 pub mod profile;
+mod robust;
 mod saturation;
 pub mod semantic;
 pub mod sensor_window;
@@ -723,6 +724,17 @@ impl Cfa {
     #[inline]
     pub fn color_at(&self, x: usize, y: usize) -> u8 {
         self.pattern[(y % self.height) * self.width + (x % self.width)]
+    }
+    /// The colour at a position that may lie left of or above the pattern's anchor (negative coordinates), or any
+    /// distance outside it: the pattern repeats in every direction, so the answer is the one at the coordinates'
+    /// Euclidean remainders. Equal to [`Cfa::color_at`] wherever that is defined. Callers that look at neighbours of
+    /// a photosite use this instead of padding the coordinates by a few periods before casting to `usize`, a pad that is
+    /// right only while the neighbourhood stays smaller than it. Like `color_at` it needs a valid pattern (non-empty,
+    /// `width × height` entries), which every decoded raw has.
+    #[inline]
+    pub fn color_at_signed(&self, x: isize, y: isize) -> u8 {
+        let (w, h) = (self.width as isize, self.height as isize);
+        self.color_at(x.rem_euclid(w) as usize, y.rem_euclid(h) as usize)
     }
     /// The same pattern anchored at `(dx, dy)` of the current anchor (e.g. after cropping to an active area).
     pub fn shifted(&self, dx: usize, dy: usize) -> Cfa {
@@ -2207,6 +2219,54 @@ mod tests {
         assert_eq!(probe(b"FUJIFILMCCD-RAW 0201"), Some(RawFormat::Raf));
         assert!(decode(b"FUJIFILMCCD-RAW 0201").is_err());
         assert_eq!(decode(b"junk"), Err(RawError::NotRaw));
+    }
+
+    fn in_tree_layouts() -> Vec<(&'static str, Cfa)> {
+        let mut v: Vec<(&'static str, Cfa)> = ["RGGB", "BGGR", "GRBG", "GBRG"].into_iter().filter_map(|n| Cfa::bayer(n).map(|c| (n, c))).collect();
+        v.push(("X-Trans", Cfa::xtrans()));
+        v
+    }
+
+    /// `color_at_signed` is `color_at` wherever both are defined.
+    #[test]
+    fn color_at_signed_equals_color_at_in_range() {
+        for (name, cfa) in in_tree_layouts() {
+            for y in 0..3 * cfa.height {
+                for x in 0..3 * cfa.width {
+                    assert_eq!(cfa.color_at_signed(x as isize, y as isize), cfa.color_at(x, y), "{name} ({x}, {y})");
+                }
+            }
+        }
+    }
+
+    /// Negative coordinates continue the pattern to the left and above (known answers on RGGB), and any shift by whole
+    /// periods, however far, changes nothing, on every layout.
+    #[test]
+    fn color_at_signed_is_periodic_for_negative_and_far_coordinates() {
+        let rggb = Cfa::bayer("RGGB").expect("RGGB");
+        // RGGB: row 0 is R G, row 1 is G B; one pixel left of R(0,0) is G, one up is G, one diagonal up-left is B
+        assert_eq!(rggb.color_at_signed(-1, 0), 1);
+        assert_eq!(rggb.color_at_signed(0, -1), 1);
+        assert_eq!(rggb.color_at_signed(-1, -1), 2);
+        assert_eq!(rggb.color_at_signed(-2, -2), 0);
+        assert_eq!(rggb.color_at_signed(-3, -2), 1);
+        for (name, cfa) in in_tree_layouts() {
+            let (pw, ph) = (cfa.width as isize, cfa.height as isize);
+            for y in -3 * ph..3 * ph {
+                for x in -3 * pw..3 * pw {
+                    let here = cfa.color_at_signed(x, y);
+                    for (kx, ky) in [(-1isize, 0isize), (0, -1), (1, 1), (-7, 5), (1 << 40, -(1 << 41)), (isize::MAX / pw - 4, isize::MIN / ph + 4)] {
+                        assert_eq!(cfa.color_at_signed(x + kx * pw, y + ky * ph), here, "{name} ({x}, {y}) shifted by ({kx}, {ky}) periods");
+                    }
+                    let (rx, ry) = (x.rem_euclid(pw) as usize, y.rem_euclid(ph) as usize);
+                    assert_eq!(here, cfa.pattern[ry * cfa.width + rx], "{name} ({x}, {y})");
+                }
+            }
+            // the extremes of the type are ordinary positions, not a panic or a wrap
+            for (x, y) in [(isize::MIN, isize::MIN), (isize::MAX, isize::MAX), (isize::MIN, isize::MAX), (isize::MAX, isize::MIN)] {
+                assert!(cfa.color_at_signed(x, y) <= 2, "{name} ({x}, {y})");
+            }
+        }
     }
 }
 

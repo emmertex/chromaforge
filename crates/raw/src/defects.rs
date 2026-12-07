@@ -411,26 +411,10 @@ fn ring8() -> Vec<(isize, isize)> {
     v
 }
 
-/// The same-colour neighbours of CFA position `(px, py)` within [`MARGIN`] pixels, nearest first, at most 8.
+/// The same-colour neighbours of CFA position `(px, py)` within [`MARGIN`] pixels, nearest first, at most 8: the shared
+/// finder ([`crate::cfa_offsets::same_colour_offsets`]) at this module's radius.
 pub fn same_colour_offsets(cfa: &Cfa, px: usize, py: usize) -> Vec<(isize, isize)> {
-    let r = MARGIN as isize;
-    let (bw, bh) = (cfa.width as isize * 8, cfa.height as isize * 8);
-    let own = cfa.color_at(px, py);
-    let mut v: Vec<(isize, isize)> = Vec::new();
-    for dy in -r..=r {
-        for dx in -r..=r {
-            if (dx, dy) == (0, 0) {
-                continue;
-            }
-            let (x, y) = ((px as isize + dx + bw) as usize, (py as isize + dy + bh) as usize);
-            if cfa.color_at(x, y) == own {
-                v.push((dx, dy));
-            }
-        }
-    }
-    v.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
-    v.truncate(MAX_NEIGHBOURS);
-    v
+    crate::cfa_offsets::same_colour_offsets(cfa, px, py, MARGIN)
 }
 
 /// The quick test of [`detect`] on one sample, from the stored values: `v` brighter than `mx`, the brightest of its (up to) 4
