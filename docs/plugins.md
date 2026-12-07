@@ -220,8 +220,10 @@ asks the user:
   plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)", and nothing is
   recorded as asked.
 
-The Plug-in Manager's Permissions tab shows each request as allowed, denied on a date, not asked
-yet, or refused (below), with *Allow* and *Revoke*. Only the user allows: commands
+The Plug-in Manager's Permissions tab leads each request with an *Allowed* / *Forbidden* pair: the side
+the state is in is raised (neither side while undecided; *Forbidden* shows the date it was denied
+on; both are off for a request refused, below), *Allowed* grants, and *Forbidden* records the user's no (an allowed
+permission is taken back first, `plugin.revoke`). Only the user allows: commands
 (`plugin.install {grant}`, `plugin.grant`), whoever calls them (MCP, the control channel, an
 action, the command line), may repeat or leave out what is granted, and refuse a grant that adds
 anything, changing nothing; `plugin.revoke {id, group, value?}` takes one permission (or one
@@ -1805,7 +1807,7 @@ right:
   **Update**, which asks first when the file wants groups the feed didn't declare; *In the
   background* (when it watches folders or runs timers, [Background work](#background-work-watch-and-timers)):
   each folder or interval, running or why it is paused, with **Stop**; and tabs: Settings (when it declares settings), Permissions (each
-  one it may ask for: allowed, denied on a date, not asked yet or refused, with Allow / Revoke; then
+  one it may ask for, each with an Allowed / Forbidden pair and the date it was denied or why it can't be granted; then
   the folders and hosts chosen in its settings, marked "chosen in Settings", with Revoke; then the server
   certificates and SSH host keys the user trusted for it, each with its host and fingerprint and Revoke), About (description, what it adds, its commands
   to run, where it comes from: Homepage, Source Code with *Report a Problem*, Changelog, Licence; the module's size) and Log.
