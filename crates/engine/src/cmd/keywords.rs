@@ -69,6 +69,90 @@ fn info_from(p: &Value, base: KeywordInfo) -> KeywordInfo {
     }
 }
 
+fn flatten_keyword_ops(op: lcc_catalog::Op, out: &mut Vec<lcc_catalog::Op>) {
+    match op {
+        lcc_catalog::Op::Batch { ops } => {
+            for op in ops {
+                flatten_keyword_ops(op, out);
+            }
+        }
+        op => out.push(op),
+    }
+}
+
+fn keyword_is_leaf(nodes: &[lcc_catalog::KeywordNode], path: &str) -> bool {
+    for node in nodes {
+        if lcc_catalog::keywords::same(&node.path, path) {
+            return node.children.is_empty();
+        }
+        if keyword_is_leaf(&node.children, path) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Make reviewed co-occurrence groups into a hierarchy, all as one reversible catalog edit.
+fn categorize(s: &mut Session, p: &Value) -> Result<Value> {
+    const C: &str = "keyword.categorize";
+    let groups = p.get("groups").and_then(Value::as_array).ok_or_else(|| bad(C, "`groups` must be an array"))?;
+    if groups.is_empty() || groups.len() > 200 {
+        return Err(bad(C, "choose between 1 and 200 suggested groups"));
+    }
+    let mut trial = s.catalog.clone();
+    let mut ops = Vec::new();
+    let mut moved = Vec::<(String, String)>::new();
+    let mut seen_names = std::collections::HashSet::new();
+    let mut seen_keywords = std::collections::HashSet::new();
+    for group in groups {
+        let name = group
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty() && !name.contains('|'))
+            .ok_or_else(|| bad(C, "each group needs a one-level category name"))?
+            .to_string();
+        if !seen_names.insert(name.to_lowercase()) || trial.has_keyword(&name) {
+            return Err(bad(C, format!("the category “{name}” already exists")));
+        }
+        let keywords = group.get("keywords").and_then(Value::as_array).ok_or_else(|| bad(C, "each group needs a `keywords` array"))?;
+        if keywords.len() < 2 {
+            return Err(bad(C, "each category needs at least two keywords"));
+        }
+        let create = trial.create_keyword_ops(&name, KeywordInfo::default(), &[]).map_err(|e| bad(C, e.to_string()))?;
+        trial.apply_new(create.clone()).map_err(|e| bad(C, e.to_string()))?;
+        flatten_keyword_ops(create, &mut ops);
+        for item in keywords {
+            let typed = item.as_str().ok_or_else(|| bad(C, "keyword paths must be strings"))?;
+            let from = trial.keyword_path(typed).ok_or_else(|| bad(C, format!("no keyword “{}”", clean(typed))))?;
+            if !keyword_is_leaf(&trial.keyword_tree(), &from) {
+                return Err(bad(C, format!("“{from}” contains other keywords; only leaf keywords can be categorized")));
+            }
+            if !seen_keywords.insert(from.to_lowercase()) {
+                return Err(bad(C, format!("“{from}” appears in more than one group")));
+            }
+            let leaf = from.rsplit('|').next().unwrap_or(&from);
+            let to = format!("{name}|{leaf}");
+            let move_op = trial.move_keyword_ops(&from, Some(&name), false).map_err(|e| bad(C, e.to_string()))?;
+            trial.apply_new(move_op.clone()).map_err(|e| bad(C, e.to_string()))?;
+            flatten_keyword_ops(move_op, &mut ops);
+            moved.push((from, to));
+        }
+    }
+    if ops.is_empty() {
+        return Ok(json!({"groups": 0, "moved": 0}));
+    }
+    let changed = moved.len();
+    let result = commit_keywords(s, "Categorize Keywords", lcc_catalog::Op::Batch { ops }, |path| {
+        moved
+            .iter()
+            .find(|(from, _)| lcc_catalog::keywords::is_under(path, from))
+            .map(|(from, to)| reparent(path, from, to))
+            .or_else(|| Some(path.to_string()))
+    })?;
+    Ok(json!({"groups": groups.len(), "moved": changed, "result": result}))
+}
+
 /// The keyword a command names (`keyword`), as the library writes it.
 fn named_keyword(s: &Session, p: &Value, command: &str) -> Result<String> {
     let k = str_param(p, "keyword").ok_or_else(|| bad(command, "missing `keyword`"))?;
@@ -536,6 +620,24 @@ pub fn specs() -> Vec<CommandSpec> {
                     .map_err(|e| refused("keyword.move", e, ": moving would merge the two (merge: true)"))?;
                 commit_keywords(s, "Move Keyword", op, |k| Some(if is_under(k, &from) { reparent(k, &from, &to) } else { k.to_string() }))
             }
+        ),
+        cmd!(
+            query "keyword.suggestCategories",
+            "Suggest Keyword Categories",
+            [],
+            None,
+            "{poll?: bool} → {running} | {done, groups: [[keyword paths]]}: start CLIP text suggestions in the background or poll their result; does not index or modify photos",
+            always,
+            |s, p| s.keyword_category_suggestions(p)
+        ),
+        cmd!(
+            "keyword.categorize",
+            "Categorize Keywords",
+            [],
+            None,
+            "{groups: [{name, keywords: [leaf keyword paths]}]}: create each category and move its reviewed leaf keywords inside it, preserving photo assignments; one undoable edit",
+            always,
+            |s, p| categorize(s, p)
         ),
         cmd!(
             "keyword.purgeUnused",
