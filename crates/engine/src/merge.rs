@@ -1194,7 +1194,7 @@ impl Session {
     }
 
     /// The pixel-shift header of the photo `id` whose file is `path`: its first 512 KB are read, the whole file when the
-    /// start does not hold the tags.
+    /// start does not hold what the header needs (an ordinary frame is judged from the start).
     fn frame_header(&self, id: PhotoId, path: &str) -> std::result::Result<lcc_raw::pixel_shift::FrameHeader, PixelShiftRefusal> {
         use lcc_raw::pixel_shift::{HEADER_PREFIX_BYTES, read_header, read_header_with};
         use std::io::Read;
@@ -1207,11 +1207,16 @@ impl Session {
                 let len = file.metadata()?.len();
                 let mut prefix = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(HEADER_PREFIX_BYTES)];
                 file.read_exact(&mut prefix)?;
-                Ok(read_header_with(&prefix, len, || std::fs::read(path).ok()))
+                Ok(read_header_with(&prefix, len, || std::fs::read(path)))
             })()
             .map_err(|e| unreadable(e.to_string())),
         }?;
-        header.map_err(|why| PixelShiftRefusal::NotFrame { name: name.clone(), why })
+        header.map_err(|why| match why {
+            // the start of the file did not show whether it is a frame, and the rest could not be read: an I/O failure,
+            // not a verdict on the file
+            lcc_raw::pixel_shift::HeaderError::Unreadable(reason) => unreadable(reason),
+            why => PixelShiftRefusal::NotFrame { name: name.clone(), why },
+        })
     }
 
     /// [`Session::plan_pixel_shift`] with the refusal as a value, for a front end that words it in the person's language.

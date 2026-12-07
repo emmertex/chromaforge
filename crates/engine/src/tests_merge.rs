@@ -651,6 +651,12 @@ fn pixel_shift_header(index: u8, shots: u16, shutter: f64) -> Vec<u8> {
 
 /// [`pixel_shift_header`] with the exposure counter of frame `n` being `counter_base + n`.
 fn pixel_shift_header_with(index: u8, shots: u16, shutter: f64, counter_base: u32) -> Vec<u8> {
+    pixel_shift_header_at(index, shots, shutter, counter_base, 9, Some(format!("{:02}", u32::from(index) * 6)))
+}
+
+/// [`pixel_shift_header_with`] with the capture time 07:08:`second` and the sub-second time as given (`None`: the file has
+/// no `SubSecTimeOriginal`).
+fn pixel_shift_header_at(index: u8, shots: u16, shutter: f64, counter_base: u32, second: u32, sub: Option<String>) -> Vec<u8> {
     use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t, writer::rational};
     let mode = match shots {
         4 => 1,
@@ -675,8 +681,10 @@ fn pixel_shift_header_with(index: u8, shots: u16, shutter: f64, counter_base: u3
     let mut exif = IfdBuilder::new();
     exif.set(t::MAKER_NOTE, Value::Undefined(maker));
     exif.set(t::EXPOSURE_TIME, Value::Rational(vec![rational(shutter)]));
-    exif.set(t::DATE_TIME_ORIGINAL, Value::Ascii("2030:05:06 07:08:09".into()));
-    exif.set(0x9291, Value::Ascii(format!("{:02}", u32::from(index) * 6)));
+    exif.set(t::DATE_TIME_ORIGINAL, Value::Ascii(format!("2030:05:06 07:08:{second:02}")));
+    if let Some(sub) = sub {
+        exif.set(0x9291, Value::Ascii(sub));
+    }
     let mut ifd0 = IfdBuilder::new();
     ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
     ifd0.set(t::MODEL, Value::Ascii("NIKON Z 8".into()));
@@ -739,6 +747,40 @@ fn pixel_shift_plans_a_series_in_order_and_refuses_the_rest() {
     // through the command, the plan runs before anything is read for merging; the same refusal comes back
     let err = s.execute("merge.pixelShift", &json!({"ids": ids[1..].iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap_err().to_string();
     assert!(err.contains("frame 16"), "{err}");
+}
+
+/// A series whose files have no sub-second time (the whole seconds of its frames read 0 or 1 s apart although the burst is
+/// 0.12 s) is planned, not refused for its timing; one whose sub-second times are broken text is read as one without; a
+/// real jump of 20 s inside it is still refused.
+#[test]
+fn pixel_shift_plans_a_series_without_sub_second_times_and_still_refuses_a_real_gap() {
+    // frame i is taken 0.12 s * i after 07:08:09.000, and a jump is 20 s more for the frames after frame `jump_after`
+    let plan = |sub: &dyn Fn(u32) -> Option<String>, jump_after: Option<u8>| {
+        let mut s = Session::new();
+        let mut files = std::collections::HashMap::new();
+        let mut sources = Vec::new();
+        for i in 1..=16u8 {
+            let id = s.catalog.alloc_photo_id();
+            let path = format!("synthetic-whole-{i}.nef");
+            let photo =
+                lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: path.clone() }, &path, "NEF", 8256, 5504, "2030-05-06T07:08:09");
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            let ms = u32::from(i) * 120;
+            let jump = if jump_after.is_some_and(|j| i > j) { 20 } else { 0 };
+            files.insert(path.clone(), pixel_shift_header_at(i, 16, 0.01, 5000, 9 + ms / 1000 + jump, sub(ms % 1000)));
+            sources.push((id, path));
+        }
+        let files = std::sync::Arc::new(files);
+        s.media.file_bytes = Some(std::sync::Arc::new(move |p: &str| files.get(p).cloned().ok_or_else(|| format!("no {p}"))));
+        s.plan_pixel_shift_checked(&sources).map(|(_, plan)| plan.count)
+    };
+    let timing =
+        |e: &crate::merge::PixelShiftRefusal| matches!(e, crate::merge::PixelShiftRefusal::Series(lcc_raw::pixel_shift::SeriesError::TimeGap));
+    assert_eq!(plan(&|ms| Some(format!("{ms:03}")), None), Ok(16), "with sub-seconds");
+    assert_eq!(plan(&|_| None, None), Ok(16), "without any sub-second time: whole seconds, 0 or 1 s apart");
+    assert_eq!(plan(&|_| Some("1.5".into()), None), Ok(16), "sub-seconds that are not digits are no sub-seconds");
+    assert!(timing(&plan(&|_| None, Some(8)).unwrap_err()), "a 20 s jump is refused without sub-seconds");
+    assert!(timing(&plan(&|ms| Some(format!("{ms:03}")), Some(8)).unwrap_err()), "and with them");
 }
 
 /// What a pixel-shift merge takes from the catalog: the keywords of every frame (hierarchy kept, each once whatever its
