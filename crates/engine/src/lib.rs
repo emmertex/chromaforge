@@ -2092,7 +2092,12 @@ impl Session {
         let wb_changed = delta.get("wb").is_some();
         // a crop goes on each photo fitted to its own frame (its tightness and place, in its own
         // orientation), never the active photo's rectangle on a frame of another shape
-        let crop_changed = old.crop != new.crop;
+        // (the lock a Constrain Crop fit puts on an untouched crop with a warp edit is the active photo's own
+        // view of its crop, not something to hand to the others: each photo gets its own, as a fit of its own)
+        let warp_edit = old.geometry != new.geometry || old.optics != new.optics || old.orientation != new.orientation;
+        let fit_lock = warp_edit && new.geometry.constrain_crop && old.crop.aspect.is_none();
+        let new_crop = if fit_lock { lcc_develop::Crop { aspect: None, ..new.crop } } else { new.crop };
+        let crop_changed = old.crop != new_crop;
         let adims = cmd::develop::crop_dims(self, id);
         let ainfo = self.source_info(id);
         let mut compute = Vec::new();
@@ -2110,7 +2115,7 @@ impl Session {
                     sync_same::synced_wb(&ainfo, old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 if crop_changed {
-                    synced.crop = sync_same::synced_crop(&new.crop, adims, cmd::develop::crop_dims(self, x));
+                    synced.crop = sync_same::synced_crop(&new_crop, adims, cmd::develop::crop_dims(self, x));
                 }
                 if masks_changed {
                     let (masks, needs) = lcc_develop::recipe::sync_masks(&old.masks, &new.masks, &d.masks, self.photo_aspect(x));

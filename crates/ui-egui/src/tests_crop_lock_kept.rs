@@ -251,7 +251,11 @@ fn x_swaps_keep_the_lock_shown_on_an_untouched_photo() {
 fn a_constrain_crop_fit_keeps_the_lock_for_the_edits_after_it() {
     let mut h = crop_tool();
     let want = photo_ratio(&h);
-    ask(&mut h, "engine.execute", json!({"command": "develop.merge", "params": {"settings": {"geometry": {"constrain_crop": true}}, "label": "Constrain Crop"}}));
+    ask(
+        &mut h,
+        "engine.execute",
+        json!({"command": "develop.merge", "params": {"settings": {"geometry": {"constrain_crop": true}}, "label": "Constrain Crop"}}),
+    );
     ask(&mut h, "engine.execute", json!({"command": "develop.set", "params": {"control": "geometry.vertical", "value": -60.0}}));
     let id = h.app.session.active().expect("a photo");
     assert!(!untouched(&h, id), "the fit tightened the crop");
