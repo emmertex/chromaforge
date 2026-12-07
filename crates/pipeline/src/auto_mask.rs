@@ -322,7 +322,8 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
         match model_subject(src, info, s) {
             Some(subject) => {
                 let none = || Plane::new(0, 0);
-                let a = Arc::new(AutoMasks { sky: none(), subject, water: none(), vegetation: none(), person: None, terrain: Vec::new(), depth: None });
+                let a =
+                    Arc::new(AutoMasks { sky: none(), subject, water: none(), vegetation: none(), person: None, terrain: Vec::new(), depth: None });
                 let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
                 keep(&mut c, CACHE_LEN, stamp, key, a.clone());
                 return a;
@@ -336,7 +337,10 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
     let plain = fixed.as_ref().map(|_| SourceInfo { analysis: None, ..info.clone() });
     let (src, info) = (fixed.as_deref().unwrap_or(src), plain.as_ref().unwrap_or(info));
     let mut analysed = analyze(&proxy(src, info, s));
-    if want_subject && !model_failed && let Some(subject) = model_subject(src, info, s) {
+    if want_subject
+        && !model_failed
+        && let Some(subject) = model_subject(src, info, s)
+    {
         analysed.subject = subject;
     }
     if let Some(scene) = crate::scene_model::selection(src, info, s) {
@@ -1149,7 +1153,13 @@ mod tests {
                 .iter()
                 .map(|shape| lcc_develop::Mask {
                     id: 1,
-                    components: vec![lcc_develop::MaskComponent { anchor: None, name: None, op: Default::default(), invert: false, shape: shape.clone() }],
+                    components: vec![lcc_develop::MaskComponent {
+                        anchor: None,
+                        name: None,
+                        op: Default::default(),
+                        invert: false,
+                        shape: shape.clone(),
+                    }],
                     ..Default::default()
                 })
                 .collect(),
