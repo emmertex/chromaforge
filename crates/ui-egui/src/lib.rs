@@ -2424,9 +2424,12 @@ impl LccApp {
     fn end_lost_drag(&mut self, ctx: &egui::Context) {
         let open = self.ui.dragging_control.is_some() && self.session.interaction.is_some();
         let (down, focused) = ctx.input(|i| (i.pointer.any_down(), i.focused));
-        self.ui.drag_idle_frames = if open && !down { self.ui.drag_idle_frames.saturating_add(1) } else { 0 };
+        self.ui.drag_saw_pointer = open && (self.ui.drag_saw_pointer || down);
+        let released = open && !down && self.ui.drag_saw_pointer;
+        self.ui.drag_idle_frames = if released { self.ui.drag_idle_frames.saturating_add(1) } else { 0 };
         if open && (self.ui.drag_idle_frames >= 3 || !focused) {
             self.ui.drag_idle_frames = 0;
+            self.ui.drag_saw_pointer = false;
             self.ui.dragging_control = None;
             if matches!(self.gesture, Some(panels::detail::Gesture::HistogramDrag { .. })) {
                 self.gesture = None;

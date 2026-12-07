@@ -130,7 +130,12 @@ fn a_drag_the_window_never_saw_end_does_not_keep_the_threshold_view_on() {
     h.app.ui.dragging_control = Some("light.exposure".into());
     let d = h.app.session.active().and_then(|id| h.app.session.develop_of(id)).unwrap_or_default();
     assert_eq!(view_overlay(&h.app, &d, true), Overlay::Clipping(Some(false)), "Alt over a held exposure drag shows the threshold view");
-    // no pointer button is down and nothing ever reports the drag's end
+    // the button goes down and up again and nothing ever reports the drag's end
+    for kind in ["down", "up"] {
+        let r = h.request("ui.pointer", serde_json::json!({"events": [{"kind": kind, "x": 0.5, "y": 0.5}]}), std::time::Duration::from_secs(20));
+        assert_eq!(r["ok"], true, "{r}");
+        h.step();
+    }
     for _ in 0..6 {
         h.step();
     }

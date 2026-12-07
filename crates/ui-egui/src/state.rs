@@ -1752,6 +1752,8 @@ pub struct UiState {
     /// Frames a dragged control's interaction has stayed open with no pointer button down (a drag whose end the
     /// window never saw: see [`LccApp::end_lost_drag`]).
     pub drag_idle_frames: u8,
+    /// The open drag has had a pointer button down (a drag that never had one is not a pointer's to end).
+    pub drag_saw_pointer: bool,
     pub search: String,
     /// Search box uses natural-language (semantic) search (`library.filter {"semantic": …}`) instead of text match.
     #[serde(skip)]
@@ -3032,6 +3034,7 @@ impl Default for UiState {
             hidden_locations: Vec::new(),
             dragging_control: None,
             drag_idle_frames: 0,
+            drag_saw_pointer: false,
             external_edits: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
