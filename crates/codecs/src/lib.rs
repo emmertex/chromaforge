@@ -29,10 +29,17 @@
 //! | [`Decoded::to_srgb8`] (float sources; the same clean and [`after_matrix`] as `to_working`) | 65504, so 255 once encoded | 0 | 0 |
 //! | the denoise model's input (`lcc_engine`'s `srgb_encoded`, through [`Decoded::finite_alpha`] and [`finite_sample`]) | 65504, so 1.0 once clipped | 0 | 0 |
 //! | raw decode (`lcc_raw` `normalized`) | 0 | 0 | 0 |
+//! | DNG writers (`lcc_raw`: Render to DNG, the lossy DNG's picture, half-float HDR data; [`finite_sample`], then held to the half range) | 65504 | 0 | 0 |
+//! | merge DNG output (`lcc_merge` `write_linear_dng`; its frames were cleaned by [`finite_sample`] on reading) | 0 | 0 | 0 |
+//! | merge half-float storage (`lcc_merge` `HalfImage`; `lcc_raster::half_range_sample`) | 65504 | 0 | 0 |
 //! | video LUT grade (gpu `video_lut`, cpu `GradeLut::apply`) | not stated here | not stated here | not stated here |
 //!
-//! The last two rows are other crates': the raw row is read from `lcc_raw`'s `normalized`, and the video row is only
-//! checked there for the CPU and GPU grades agreeing on a NaN (its value is not pinned anywhere); neither is tested here. A
+//! The last five rows are other crates': the raw row is read from `lcc_raw`'s `normalized`, the merge DNG row is 0 on purpose
+//! (the output scale comes from the finite peak, so a 65504 would not fit it; only an overflow of the merge's own arithmetic
+//! reaches it) and is pinned in `lcc_merge`'s tests, the DNG writers' row is
+//! pinned in `lcc_raw`'s tests (`dngwrite`, `rendered_dng`; they take [`finite_sample`] from `lcc_raster`, where it is defined,
+//! because `lcc_raw` cannot depend on this crate), and the video row is only checked there for the CPU and GPU grades
+//! agreeing on a NaN (its value is not pinned anywhere); none is tested here. A
 //! float file decoded to a size (`DecodeOptions::max_size`) is made finite by `normalize_float` before the resize
 //! (EXR decode does not resize at all), so one +infinity cannot spread across the resize kernel. [`to_working`] also
 //! cleans after the colour matrix ([`after_matrix`]): finite samples near `f32::MAX` can overflow in the multiply. A NaN alpha
@@ -254,7 +261,8 @@ impl Decoded {
     /// no alpha: opaque). Read each alpha sample through [`alpha_weight`]. The colour samples are cleaned by each reader
     /// in its own single pass over the picture, never in a copy made for the purpose: a float source's NaN and infinity
     /// through [`finite_sample`] (see the table in the crate docs), and what a colour matrix produces through
-    /// [`after_matrix`] (a float source only: the samples of any other source are bounded and cannot overflow it).
+    /// [`after_matrix`] (every source: a float source's finite samples near `f32::MAX` overflow in the multiply, and any
+    /// other source's samples are bounded, but a profile's unclamped parametric curve can hand the matrix an infinity).
     pub fn finite_alpha(&self) -> Option<&Plane> {
         self.alpha.as_ref().filter(|a| a.width == self.image.width && a.height == self.image.height)
     }
@@ -269,7 +277,7 @@ impl Decoded {
         // (the cases are chosen once, here, so no pixel tests them)
         match (self.float, ident) {
             (false, true) => encode_rows(&mut out, self, alpha, |p| p),
-            (false, false) => encode_rows(&mut out, self, alpha, |p| mat_apply(&m, p)),
+            (false, false) => encode_rows(&mut out, self, alpha, |p| after_matrix(mat_apply(&m, p))),
             (true, true) => encode_rows(&mut out, self, alpha, |p| p.map(finite_sample)),
             (true, false) => encode_rows(&mut out, self, alpha, |p| after_matrix(mat_apply(&m, p.map(finite_sample)))),
         }
@@ -505,7 +513,10 @@ pub fn to_working(d: &Decoded) -> Rgb32f {
             // (cleaned after the matrix as well: finite samples near f32::MAX overflow in the multiply)
             d.image.map(|p| after_matrix(mat_apply(&m, p.map(finite_sample))))
         } else {
-            d.image.map(|p| mat_apply(&m, p))
+            // a source that is not float has no NaN or infinity of its own, but the matrix can still hand one over: a
+            // profile's parametric curve is not bounded (`(a·x + b)^g` with a large exponent is +infinity for an 8- or
+            // 16-bit sample), so what comes out of the matrix is cleaned for every source
+            d.image.map(|p| after_matrix(mat_apply(&m, p)))
         }
     };
     // white is (1, 1, 1) in the working space too: the conversion is white-preserving
@@ -516,16 +527,9 @@ pub fn to_working(d: &Decoded) -> Rgb32f {
 }
 
 /// A float sample the working space can hold: NaN and negative infinity are 0 (as the 8-bit path reads them), positive
-/// infinity is the largest finite half float, 65504 (as bright as an EXR can say).
-pub fn finite_sample(v: f32) -> f32 {
-    if v.is_finite() {
-        v
-    } else if v == f32::INFINITY {
-        65504.0
-    } else {
-        0.0
-    }
-}
+/// infinity is the largest finite half float, 65504 (as bright as an EXR can say). Defined in `lcc_raster`, where the DNG writers
+/// (`lcc_raw`, which cannot depend on this crate) take the same rule, so there is one.
+pub use lcc_raster::finite_sample;
 
 /// Undo [`to_working`]'s flatten onto white for an output that keeps transparency (issue #2976):
 /// the straight colour `c` from the flattened `f = c·a + (1 − a)` and the alpha `a` it was flattened
@@ -822,6 +826,30 @@ mod working_space_tests {
             overflowed_without_the_clean |= patterns.iter().any(|p| mat_apply(&mat, *p).iter().any(|c| !c.is_finite()));
         }
         assert!(overflowed_without_the_clean, "the fixture reaches the overflow it is about");
+    }
+
+    /// A source that is not float is not safe from an infinity: a profile's parametric curve (`valid_trc` asks only that its
+    /// parameters are finite) gives +infinity for a bounded sample (`(a·x + b)^g` with a large exponent), and the colour
+    /// matrix then makes NaN of infinity - infinity. What the matrix gives is cleaned for every source: a NaN reaching the
+    /// working space blacks out the rest of its row and column in every blur after it.
+    #[test]
+    fn a_source_that_is_not_float_is_cleaned_after_the_matrix_too() {
+        // the premise: a bounded sample through a finite-parameter curve is infinite
+        let hostile = space::Trc::Parametric(vec![300.0, 1.0, 1.0]);
+        assert!(hostile.to_linear(1.0).is_infinite(), "the curve is not bounded: {}", hostile.to_linear(1.0));
+        // (and on a sample below 1 as well as at it: the exponent decides)
+        let inf = hostile.to_linear(0.9);
+        for named in [NamedSpace::DisplayP3, NamedSpace::AdobeRgb, NamedSpace::ProPhoto] {
+            for pixel in [[inf, inf, inf], [inf, 0.0, 0.0], [inf, -inf, inf], [0.0, inf, 0.5], [0.2, 0.4, 0.6]] {
+                let mut d = float_image(&[pixel]);
+                d.float = false;
+                d.space = SourceSpace::named(named, space::SpaceOrigin::Container);
+                let w = d.to_working();
+                assert!(w.data[0].iter().all(|c| c.is_finite()), "{named:?} {pixel:?}: working {:?}", w.data[0]);
+                // (the 8-bit copy reads the same samples without a panic and keeps its alpha)
+                assert_eq!(d.to_srgb8().data[0][3], 255, "{named:?} {pixel:?}");
+            }
+        }
     }
 
     /// A float file decoded to a size has no non-finite sample spread by the resize: `normalize_float` makes each finite

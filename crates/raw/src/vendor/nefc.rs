@@ -46,7 +46,9 @@
 //! for a difference category `n` followed by the top `W - prefix length` bits of the T.81 additional bits (the low
 //! bits are dropped); the difference is the centre of the magnitude bin that was kept. The predictor is the same
 //! as above and the running value is not clamped (only the sample index is, before the curve lookup). The camera
-//! ends the strip with 0 to 7 one-bits after the last full row, which the decoder checks.
+//! ends the strip with 0 to 7 one-bits after the last full row; the decoder does not read those bits, it checks that
+//! what is left after the last decoded row is `0..8` bits past a whole number of fixed-rate rows, and at most four such
+//! rows (one body stores two rows more than the image).
 //!
 //! Not supported (returned as [`RawError::Unsupported`], the embedded preview is used instead):
 //! - "Lossy after split" files whose fixed-rate section does not end within the last byte of the strip (see
@@ -57,11 +59,16 @@
 //!   lossy value range anyway.
 
 use super::pef::{Bits, Huffman, diff};
-use crate::{MAX_SAMPLES, RawError, Result};
+use crate::{RawError, Result, check_samples_fit_bits, checked_nonzero_samples};
 use lcc_tiff::ByteOrder;
 
 /// A table code word whose symbol was never observed (see the module docs).
 const UNSEEN: u8 = u8::MAX;
+
+/// The fewest bits a sample can take in a strip (a code word is at least two bits long): `w × h` samples need at least
+/// `w × h × 2 / 8` bytes of data, and a strip with fewer is truncated (checked by the shared
+/// [`check_samples_fit_bits`], exact: no allowance for a fraction of a byte).
+const MIN_BITS_PER_SAMPLE: u64 = 2;
 
 /// Canonical Huffman table: number of codes of length 1..=16 and the symbols (difference categories) in code order.
 struct Table {
@@ -139,7 +146,8 @@ pub(crate) fn parse_table(t: &[u8], order: ByteOrder, bits: u32) -> Result<Decod
             if v1 == 0x10 {
                 Encoding::Lossy(points)
             } else {
-                split = u16_at(562).unwrap_or(0) as usize;
+                // a table that ends before the split value is cut off, not one without a fixed-rate section
+                split = u16_at(562).ok_or_else(short)? as usize;
                 // type 2: `n` points covering `range` codes, one every `range / (n - 1)`; the curve's first interval
                 // rises by exactly that step (identity in the dark part) and the table version sets the span:
                 // `0x20` covers all 2^bits codes, `0x40` the first quarter (see the module docs)
@@ -149,8 +157,7 @@ pub(crate) fn parse_table(t: &[u8], order: ByteOrder, bits: u32) -> Result<Decod
                 }
                 let step = range / (n - 1);
                 let mut curve = Vec::with_capacity(range + 1);
-                for pair in points.windows(2) {
-                    let &[a, b] = pair else { continue };
+                for (&a, &b) in points.iter().zip(points.iter().skip(1)) {
                     let (a, b) = (a as u32, b as u32);
                     for k in 0..step as u32 {
                         let s = step as u32;
@@ -239,12 +246,12 @@ pub(crate) fn decode_rows(src: &[u8], w: usize, h: usize, rows: usize, bits: u32
     if bits != 12 && bits != 14 {
         return Err(RawError::Unsupported(format!("Nikon compressed NEF with {bits}-bit samples")));
     }
-    let whole = w.checked_mul(h).filter(|&n| n > 0 && n <= MAX_SAMPLES).ok_or(RawError::Limit("NEF image size"))?;
+    let whole = checked_nonzero_samples(&[w, h])?;
     // every code word is at least 2 bits long: a strip that can't hold the image is truncated (also bounds the
     // allocation by the file size)
-    if whole / 4 > src.len() {
-        return Err(RawError::Corrupt(format!("NEF: {} bytes of compressed data for {w}x{h} pixels", src.len())));
-    }
+    check_samples_fit_bits(whole as u64, src.len() as u64, MIN_BITS_PER_SAMPLE, || {
+        RawError::Corrupt(format!("NEF: {} bytes of compressed data for {w}x{h} pixels", src.len()))
+    })?;
     let rows = rows.min(h);
     let n = w.saturating_mul(rows);
     let huff = Huffman::new(
@@ -293,7 +300,12 @@ pub(crate) fn decode_rows(src: &[u8], w: usize, h: usize, rows: usize, bits: u32
             };
             let v = p.clamp(0, max);
             clipped += (v != p && (table.split == 0 || y < table.split)) as usize;
-            *o = if lut.is_empty() { v as u16 } else { lut.get(v as usize).copied().unwrap_or(0) };
+            *o = if lut.is_empty() {
+                v as u16
+            } else {
+                // `v` is clamped to the curve's last index above, so this holds; an error rather than a black sample if it ever does not
+                lut.get(v as usize).copied().ok_or_else(|| RawError::Corrupt(format!("NEF: curve index {v} outside {} points", lut.len())))?
+            };
         }
         // the camera pads the strip; reading more than a few bytes past its end means truncated or corrupt data
         if stream.consumed_bits() > src.len() * 8 + 64 {
@@ -304,9 +316,12 @@ pub(crate) fn decode_rows(src: &[u8], w: usize, h: usize, rows: usize, bits: u32
         // the fixed-rate section must fill the rest of the strip: whole rows of w words and 0..7 bits of padding.
         // A strip may hold a few more rows than the image (one body stores 4022 rows for 4020); anything else means
         // the file does not follow the rule, so refuse it instead of decoding it wrongly.
-        let left = (src.len() * 8).checked_sub(stream.consumed_bits());
+        let Some(left) = (src.len() * 8).checked_sub(stream.consumed_bits()) else {
+            // read past the strip's end (within the allowance of the check above): damaged, not a rule we do not know
+            return Err(RawError::Corrupt(format!("NEF: compressed data ends inside the fixed-rate rows from row {}", table.split)));
+        };
         let row_bits = w * word as usize;
-        if !left.is_some_and(|l| l % row_bits < 8 && l / row_bits <= 4) {
+        if !(left % row_bits < 8 && left / row_bits <= 4) {
             return Err(RawError::Unsupported(format!(
                 "Nikon \"lossy after split\" NEF whose fixed-rate section (from row {}) does not end within the last byte",
                 table.split
@@ -401,10 +416,13 @@ mod tests {
 
     #[test]
     fn tables_are_complete_prefix_codes() {
-        for t in [LOSSLESS_12, LOSSLESS_14, LOSSY_12, LOSSY_14] {
+        for (t, lossless) in [(LOSSLESS_12, true), (LOSSLESS_14, true), (LOSSY_12, false), (LOSSY_14, false)] {
             assert_eq!(t.counts.iter().map(|&c| c as usize).sum::<usize>(), t.symbols.len());
             let kraft: f64 = t.counts.iter().enumerate().map(|(i, &c)| c as f64 / (1u64 << (i + 1)) as f64).sum();
-            assert!(kraft <= 1.0);
+            assert!(kraft <= 1.0, "not a prefix code");
+            // the lossless tables are complete codes (every bit pattern starts a code word); the lossy tables leave
+            // patterns unused by design (module docs: code words that never occurred are not in them)
+            assert_eq!(kraft == 1.0, lossless, "kraft sum {kraft}");
             assert!(Huffman::new(&t.codes()).is_ok());
         }
         assert_eq!(LOSSLESS_14.codes()[7], (0b00 << 10, 2));
@@ -610,6 +628,33 @@ mod tests {
         assert_eq!(decode(&src, 4, 2, 12, &parsed).unwrap(), vec![0, 1600, 100, 900, 400, 400, 1600, 0]);
     }
 
+    /// A type-2 table carries its split value at offset 562 (two bytes): the curve alone ends at 12 + 2 * 257 = 526, and
+    /// a table cut anywhere between 526 and 563 bytes used to read as "no split" instead of as cut off. Type 1 has no
+    /// such field, so a type-1 table of any length that holds its curve is complete.
+    #[test]
+    fn a_type_2_table_must_reach_its_split_value() {
+        for v1 in [0x20, 0x40] {
+            let full = hand_table(v1, 252, if v1 == 0x40 { 4 } else { 16 }, 4095);
+            assert!(full.len() > 564);
+            let parsed = |len: usize| parse_table(&full[..len], ByteOrder::Little, 12);
+            for len in [526, 527, 561, 562, 563] {
+                assert!(matches!(parsed(len), Err(RawError::Corrupt(_))), "{len} bytes of a 0x{v1:02x} table: {:?}", parsed(len));
+            }
+            for len in [564, 565, 624] {
+                assert_eq!(parsed(len).map(|t| t.split), Ok(0), "{len} bytes of a 0x{v1:02x} table");
+            }
+            // the split value is read from where it is
+            let mut split = full[..564].to_vec();
+            split[562..564].copy_from_slice(&7u16.to_le_bytes());
+            assert_eq!(parse_table(&split, ByteOrder::Little, 12).map(|t| t.split), Ok(7));
+        }
+        let mut t1 = vec![0x44, 0x10, 0, 10, 0, 10, 0, 10, 0, 10, 0, 5];
+        for v in [0u16, 100, 400, 900, 1600] {
+            t1.extend_from_slice(&v.to_be_bytes());
+        }
+        assert_eq!(parse_table(&t1, ByteOrder::Big, 12).map(|t| t.split), Ok(0));
+    }
+
     #[test]
     fn rejects_unsupported_and_malformed_tables() {
         let unsupported = |r: Result<DecodeTable>| matches!(r, Err(RawError::Unsupported(_)));
@@ -728,6 +773,142 @@ mod tests {
         assert_eq!(top[..], decode(&src, w, h, 14, &t).unwrap()[..w * MASK_ROWS]);
         assert_eq!(decode_rows(&src, w, h, h + 5, 14, &t).unwrap().len(), w * h, "rows are clamped to the height");
         assert!(decode_rows(&src[..w * h / 4 - 1], w, h, 1, 14, &t).is_err(), "a strip too short for the image is corrupt in any mode");
+    }
+
+    /// The size bound of a strip is the shared exact one: `w × h` samples fit in `len` bytes at two bits a sample, so
+    /// `4 × len` is the most a strip of `len` bytes may claim. `rows = 0` decodes nothing, so the answer is the size
+    /// check alone: `Ok` when it passes, `Err` when it does not. (The old `whole / 4 > len` form let 1-3 samples more
+    /// than that through.)
+    #[test]
+    fn a_strip_may_claim_at_most_four_samples_a_byte() {
+        let t = lossless(14);
+        for len in [1usize, 2, 8, 100] {
+            let src = vec![0u8; len];
+            let at = 4 * len;
+            // a one-row picture of `samples` columns, so every count is a legal rectangle
+            for (samples, fits) in [(at - 1, true), (at, true), (at + 1, false), (at + 2, false), (at + 3, false), (at + 4, false), (at + 5, false)] {
+                let r = decode_rows(&src, samples, 1, 0, 14, &t);
+                assert_eq!(r.is_ok(), fits, "{samples} samples in {len} bytes: {r:?}");
+                if !fits {
+                    assert!(matches!(r, Err(RawError::Corrupt(_))), "{samples} samples in {len} bytes: {r:?}");
+                }
+            }
+        }
+        // the empty strip claims nothing and a zero-sized image is not a picture at all
+        assert!(decode_rows(&[], 1, 1, 0, 14, &t).is_err());
+        assert!(decode_rows(&[0; 4], 0, 5, 0, 14, &t).is_err());
+    }
+
+    /// The stream-end slack: a row may end up to 64 bits past the strip (the bit reader yields zeros there, and the
+    /// container clamps a strip to the file), more is truncation. All-zero data is `00` + seven zero bits for every
+    /// sample of the 14-bit lossless table (nine bits, difference -127), so a one-row picture of `w` samples consumes
+    /// exactly `9 w` bits and the strip of `len` bytes is `9 w - 8 len - 64` bits over the allowance.
+    #[test]
+    fn a_strip_may_end_sixty_four_bits_short_but_not_sixty_five() {
+        let t = DecodeTable { encoding: Encoding::Lossless, seeds: [[16383; 2]; 2], split: 0 };
+        // (width, strip bytes, bits over the allowance): 576 bits against 8*64 + 64, 585 against 8*65 + 64, 567 against 8*63 + 64
+        for (w, len, over) in [(64usize, 64usize, 0i32), (64, 63, 8), (64, 65, -8), (65, 65, 1), (65, 66, -7), (65, 64, 9), (63, 63, -1), (63, 62, 7)]
+        {
+            assert_eq!(9 * w as i32 - (8 * len as i32 + 64), over, "the case table: {w} samples, {len} bytes");
+            let r = decode_rows(&vec![0u8; len], w, 1, 1, 14, &t);
+            if over > 0 {
+                assert!(matches!(r, Err(RawError::Corrupt(_))), "{w} samples, {len} bytes ({over} bits over): {r:?}");
+            } else {
+                let out = r.unwrap_or_else(|e| panic!("{w} samples, {len} bytes ({over} bits over): {e:?}"));
+                assert_eq!(out.len(), w);
+                assert_eq!(out[0], 16383 - 127, "the zero tail is read as zeros, not skipped");
+            }
+        }
+    }
+
+    /// The end of a "lossy after split" strip: the fixed-rate section must leave `left` bits that are `0..8` past a
+    /// whole number of `w * (bits - 4)`-bit rows and at most four rows. Row 0 here is four Huffman samples of 24 or 25
+    /// bits (so the strip's last byte holds 0 or 7 padding bits), followed by two fixed-rate rows of 32 bits (64 bits)
+    /// and `extra` whole bytes of ones, so `left = padding + 8 * extra` and one row is 32 bits.
+    #[test]
+    fn the_end_of_a_split_strip_is_pinned_at_the_residue_and_row_bounds() {
+        const ROW0_24: &str = "011 100 011 100 011 100 011 100";
+        const ROW0_25: &str = "011 100 011 100 011 100 010 1000";
+        const FIXED: &str = "11111110 11110100 11100111 01110000 00000001 11111110 01111111 11111110";
+        let t = split_table(0x40, 252, 4, 4095, 1);
+        let run = |row0: &str, extra: usize| {
+            let mut strip = pack(&format!("{row0} {FIXED}"));
+            strip.extend(std::iter::repeat_n(0xff, extra));
+            decode(&strip, 4, 3, 12, &t)
+        };
+        // (row 0, extra bytes, the residue bits left after the two rows, whether it is accepted)
+        let cases = [
+            (ROW0_24, 0usize, 0usize, true),
+            (ROW0_24, 1, 8, false),
+            (ROW0_24, 4, 32, true),
+            (ROW0_24, 16, 128, true),
+            (ROW0_24, 17, 136, false),
+            (ROW0_24, 20, 160, false),
+            (ROW0_25, 0, 7, true),
+            (ROW0_25, 3, 31, false),
+            (ROW0_25, 4, 39, true),
+            (ROW0_25, 16, 135, true),
+            (ROW0_25, 17, 143, false),
+            (ROW0_25, 20, 167, false),
+        ];
+        for (row0, extra, left, ok) in cases {
+            let r = run(row0, extra);
+            let bits = row0.chars().filter(|c| !c.is_whitespace()).count() + FIXED.chars().filter(|c| !c.is_whitespace()).count();
+            assert_eq!((8 - bits % 8) % 8 + 8 * extra, left, "the case table: {} bit row 0, {extra} extra bytes", bits - 64);
+            if ok {
+                assert!(r.is_ok(), "{left} bits left should end the strip: {r:?}");
+            } else {
+                assert!(matches!(r, Err(RawError::Unsupported(_))), "{left} bits left should be refused: {r:?}");
+            }
+        }
+    }
+
+    /// A strip that is cut inside the fixed-rate section has been read past its end: damage (`Corrupt`), not a body
+    /// that follows a rule we do not know (`Unsupported`).
+    #[test]
+    fn a_split_strip_cut_short_is_corrupt_not_unsupported() {
+        let t = split_table(0x40, 252, 4, 4095, 1);
+        let strip = pack(SPLIT_12);
+        assert!(decode(&strip, 4, 3, 12, &t).is_ok());
+        for cut in [10, 9, 8, 6] {
+            let r = decode(&strip[..cut], 4, 3, 12, &t);
+            assert!(matches!(r, Err(RawError::Corrupt(_))), "cut to {cut} bytes: {r:?}");
+        }
+    }
+
+    /// The clip budget: `n / 1000 + 16` out-of-range samples of the decoded `w * rows` are tolerated (a handful of
+    /// edge pixels in real files), one more is a wrong table or a corrupt stream. Samples of -1 spaced three apart
+    /// in a 1000-sample row are clipped one each.
+    #[test]
+    fn the_clip_budget_is_sixteen_plus_a_thousandth_of_the_samples() {
+        let t = lossless(14);
+        let run = |w: usize, clipped: usize| {
+            let mut img = vec![1000i32; w];
+            for k in 0..clipped {
+                img[2 + 3 * k] = -1;
+            }
+            decode_rows(&encode(&img, w, &LOSSLESS_14, t.seeds), w, 1, 1, 14, &t)
+        };
+        // (samples, the budget): the thousandth rounds down
+        for (w, budget) in [(999usize, 16usize), (1000, 17), (1999, 17), (2000, 18), (3000, 19)] {
+            let at = run(w, budget).unwrap_or_else(|e| panic!("{w} samples, {budget} clipped: {e:?}"));
+            assert_eq!(at.iter().filter(|&&v| v == 0).count(), budget, "the clipped samples are the ones at zero");
+            let over = run(w, budget + 1);
+            assert!(matches!(over, Err(RawError::Corrupt(_))), "{w} samples, {} clipped: {over:?}", budget + 1);
+        }
+    }
+
+    /// Samples clamped in the fixed-rate rows are not counted (the running value there is unclamped and only the
+    /// index is, module docs): two rows of the lowest word (-508 every sample, all clamped to index 0) are far over
+    /// the 16-sample budget of this 60-sample picture and still decode.
+    #[test]
+    fn clamped_samples_of_the_fixed_rate_rows_are_not_counted() {
+        let t = split_table(0x40, 252, 4, 4095, 1);
+        let row0 = "11110 ".repeat(20);
+        let fixed = "00000000 ".repeat(40);
+        let out = decode(&pack(&format!("{row0}{fixed}")), 20, 3, 12, &t).unwrap();
+        assert!(out[20..].iter().all(|&v| v == 0), "rows 1 and 2 are all the lowest index");
+        assert!(out[..20].iter().all(|&v| v == 252), "row 0 is the seed");
     }
 
     /// A long run of the largest difference drove a predictor past i32: a panic in builds with overflow checks,

@@ -75,6 +75,10 @@ fn app_with(services: Services) -> Headless {
     // without a key installs nothing (lcc-engine's update tests cover that)
     let key = lcc_updater::UpdateKey::parse("GX9rI+FshTLGq8g4+s1ep4m+DHaykgM0A5v6iz02jWE=").unwrap();
     session.updater.trust_test_key(Some(key));
+    // a release list naming this version: a check the dialog starts says "up to date" at once and
+    // never reaches the network (the real feed's answer came at any frame, and moved the dialog's
+    // rows under a click)
+    session.updater.use_test_feed(Some(format!(r#"[{{"tag_name": "v{}"}}]"#, lcc_updater::Version::current())));
     let app = LccApp::new(session, services);
     let mut h = Headless::new(app, [1200.0, 900.0], 1.0);
     // no start-up check: these tests drive the dialog themselves
@@ -432,16 +436,20 @@ fn skipping_remembers_the_version() {
 fn the_settings_in_the_dialog_are_saved() {
     let mut h = app();
     ask(&mut h, "ui.menu.invoke", json!({"id": "app.checkForUpdates"}));
-    h.step();
+    // the check the dialog started answers, and its rows stop moving, before a box is clicked
+    assert!(h.settle(T), "the dialog settles");
+    assert!(!h.app.session.updater.checking(), "the check is over");
     assert!(!h.app.session.updater.prefs().check_at_startup, "off by default");
     ask(&mut h, "ui.clickWidget", json!({"id": "check:updateAtStartup"}));
     h.step();
     assert!(h.app.session.updater.prefs().check_at_startup, "turning it on is saved");
-    // (the dialog's rows settle before the next click: on a busy machine one can still be moving)
-    let _ = h.settle(T);
+    assert!(h.settle(T), "the dialog settles");
     ask(&mut h, "ui.clickWidget", json!({"id": "check:updatePrerelease"}));
-    assert!(h.step_until(T, |h| h.app.session.updater.prefs().prerelease), "turning pre-releases on is saved");
+    h.step();
+    assert!(h.app.session.updater.prefs().prerelease, "turning pre-releases on is saved");
     assert!(h.app.session.updater.options().prerelease);
+    // (turning pre-releases on asks the feed again: its answer is in before the dialog is closed)
+    assert!(h.settle(T), "the dialog settles");
     // the dialog is still usable after a settings change
     assert_eq!(h.app.ui.dialog, Some(Dialog::Update));
     h.request("ui.key", json!({"key": "Escape"}), T);

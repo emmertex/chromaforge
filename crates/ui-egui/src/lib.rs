@@ -115,6 +115,7 @@ pub mod pick;
 pub mod plate;
 mod pointer_repair;
 pub mod popup_typeahead;
+pub mod preset_order;
 pub mod print_ui;
 pub mod print_view;
 pub mod progress;
@@ -518,6 +519,8 @@ mod tests_temp_slider;
 mod tests_thumb_churn;
 #[cfg(test)]
 mod tests_titlebar;
+#[cfg(test)]
+mod tests_toast_sites;
 #[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
@@ -1795,6 +1798,13 @@ impl LccApp {
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
         }
+        // a preset group renamed or moved keeps its place in the shared order
+        if let Ok(v) = &r
+            && matches!(id, "preset.renameGroup" | "preset.moveGroup")
+            && let (Some(old), Some(new)) = (params.get("group").and_then(Value::as_str), v.get("group").and_then(Value::as_str))
+        {
+            preset_order::renamed(&mut self.ui.settings.preset_group_order, old.trim(), new);
+        }
         if let Ok(v) = &r
             && id == "ml.status"
             && (params.get("device").is_some() || params.get("preference").is_some())
@@ -1918,6 +1928,14 @@ impl LccApp {
                         )),
                     }
                 }
+                // a clip is never turned: say so when a mixed selection left some out (a selection of clips only is refused)
+                "photo.rotateLeft" | "photo.rotateRight" => r
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("skippedClips"))
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    .map(|n| i18n::tr_format!("Video clips were not rotated ({n}): their frames are shown as they were shot.", n = n)),
                 _ => None,
             };
             if let Some(message) = completed {
@@ -3616,7 +3634,7 @@ pub struct HoverPreview {
 }
 
 pub fn is_bw(d: &lcc_develop::DevelopSettings) -> bool {
-    d.treatment == lcc_develop::Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.")
+    lcc_pipeline::is_bw(d)
 }
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.

@@ -4915,7 +4915,9 @@ dependencies = [
 name = "lcc-denoise-core"
 version = "26.49.3"
 dependencies = [
+ "crc32fast",
  "dhat",
+ "half",
  "lcc-brand",
  "lcc-raster",
  "miniz_oxide 0.8.9",
@@ -5554,6 +5556,7 @@ version = "26.49.3"
 dependencies = [
  "chrono",
  "dhat",
+ "half",
  "jpeg-encoder",
  "jxl-oxide",
  "lcc-brand",
@@ -5598,6 +5601,7 @@ dependencies = [
  "candle-nn",
  "lcc-brand",
  "lcc-fetch",
+ "lcc-pipeline",
  "lcc-scenes",
  "lcc-testkit",
  "lcc-tflite",

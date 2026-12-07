@@ -13,21 +13,12 @@
 //!   Deterministic; the source offset is ignored.
 
 use lcc_develop::{Spot, SpotMode};
-use lcc_geom::Point;
+use lcc_geom::{Point, Rect, Vec2};
 use lcc_raster::Rgb32f;
 
 use crate::geometry::Frame;
 
-#[inline]
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    // Zero feather is a hard edge, including when the pixel lies exactly on the radius.
-    // Dividing 0 by 0 here would give that pixel a NaN alpha, even at zero opacity.
-    if e0 >= e1 {
-        return if x < e1 { 0.0 } else { 1.0 };
-    }
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// Most a spot's size counts for, in long edges: a size read from a sidecar isn't held to the slider's range, and one
 /// far past the picture (or infinite) made the radius, the blur it heals with and the patch it reads from unbounded
@@ -41,24 +32,31 @@ fn radius_px(size: f64, ppl: f64) -> f64 {
     (size * ppl).max(1.0)
 }
 
-/// Directions (cos, sin) of the 24 spokes [`ring_stats`] samples along.
-pub fn ring_dirs() -> [(f32, f32); 24] {
+/// Spokes [`ring_stats`] samples along.
+pub const RING_SPOKES: usize = 24;
+/// Radii on each spoke (inner, middle, outer: [`score_radii`]).
+pub const RING_RADII: usize = 3;
+/// How much the inside of a source (texture continuity) counts in [`score`], against the surroundings' match.
+pub const SCORE_INSIDE_WEIGHT: f32 = 0.5;
+
+/// Directions (cos, sin) of the [`RING_SPOKES`] spokes [`ring_stats`] samples along.
+pub fn ring_dirs() -> [(f32, f32); RING_SPOKES] {
     std::array::from_fn(|i| {
-        let a = i as f32 / 24.0 * std::f32::consts::TAU;
+        let a = i as f32 / RING_SPOKES as f32 * std::f32::consts::TAU;
         (a.cos(), a.sin())
     })
 }
 
 /// The radii (inner, middle, outer) of the rings a source is scored on for a spot of radius `r`:
 /// the surroundings (compared between target and source) and the inside of the source.
-pub fn score_radii(r: f32) -> [[f32; 3]; 2] {
+pub fn score_radii(r: f32) -> [[f32; RING_RADII]; 2] {
     let ring = |r0: f32, r1: f32| [r0, (r0 + r1) / 2.0, r1];
     [ring(r * 1.05, r * 1.6), ring(r * 0.2, r * 0.9)]
 }
 
 /// Samples of `img` along the spokes at three radii (spoke by spoke); `None` when one falls
 /// outside the image.
-fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; 3]) -> Option<Vec<[f32; 3]>> {
+fn ring_stats(img: &Rgb32f, c: (f32, f32), radii: [f32; RING_RADII]) -> Option<Vec<[f32; 3]>> {
     let mut out = Vec::new();
     for (cos, sin) in ring_dirs() {
         for rr in radii {
@@ -87,7 +85,7 @@ fn score(img: &Rgb32f, target: (f32, f32), source: (f32, f32), r: f32) -> f32 {
     if let Some(ins) = inside {
         let mean_a: f32 = a.iter().map(|p| p[1].max(0.0).sqrt()).sum::<f32>() / a.len() as f32;
         let var: f32 = ins.iter().map(|p| (p[1].max(0.0).sqrt() - mean_a).powi(2)).sum::<f32>() / ins.len() as f32;
-        s += var * a.len() as f32 * 0.5;
+        s += var * a.len() as f32 * SCORE_INSIDE_WEIGHT;
     }
     s
 }
@@ -100,13 +98,24 @@ pub fn ranked_sources(img: &Rgb32f, target: (f32, f32), r: f32) -> Vec<(f32, f32
     rank(&cands, &scores)
 }
 
-/// The source offsets [`ranked_sources`] tries for a spot of radius `r`, in order: 16 directions
-/// on each of three rings.
+/// The rings (in spot radii) the candidate sources lie on: the one table [`candidates`] is built from and
+/// [`source_reach`], and so the window growth of [`window_for_reads_checked_with`], is read from.
+const SOURCE_RINGS: [f32; 3] = [2.4, 3.2, 4.2];
+/// Directions on each ring of [`SOURCE_RINGS`].
+const SOURCE_DIRECTIONS: usize = 16;
+
+/// The farthest a candidate source lies from its target, in spot radii.
+pub fn source_reach() -> f32 {
+    SOURCE_RINGS.iter().copied().fold(0.0, f32::max)
+}
+
+/// The source offsets [`ranked_sources`] tries for a spot of radius `r`, in order: [`SOURCE_DIRECTIONS`]
+/// directions on each of the [`SOURCE_RINGS`].
 pub fn candidates(r: f32) -> Vec<(f32, f32)> {
-    let mut c = Vec::with_capacity(48);
-    for ring in [2.4f32, 3.2, 4.2] {
-        for i in 0..16 {
-            let a = i as f32 / 16.0 * std::f32::consts::TAU;
+    let mut c = Vec::with_capacity(SOURCE_RINGS.len() * SOURCE_DIRECTIONS);
+    for ring in SOURCE_RINGS {
+        for i in 0..SOURCE_DIRECTIONS {
+            let a = i as f32 / SOURCE_DIRECTIONS as f32 * std::f32::consts::TAU;
             c.push((a.cos() * r * ring, a.sin() * r * ring));
         }
     }
@@ -131,16 +140,39 @@ pub fn auto_source(img: &Rgb32f, target: (f32, f32), r: f32) -> (f32, f32) {
     ranked_sources(img, target, r).first().copied().unwrap_or_else(|| fallback_source(r))
 }
 
+/// The fixed-size picture of the whole frame a source is picked on ([`pick_source_in`]): the photo resampled to 512 px
+/// under `s`'s framing. Built once for every spot of a plan that needs one.
+pub struct PickBasis {
+    frame: Frame,
+    w: usize,
+    h: usize,
+    img: Rgb32f,
+}
+
+impl PickBasis {
+    /// The picture of `src` developed with `s`; `None` when the frame has no pixels.
+    pub fn new(src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_develop::DevelopSettings) -> Option<PickBasis> {
+        let frame = crate::frame_for(src, info, s, true);
+        let (w, h) = frame.fit(512, 512);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let img = frame.sample(src, w, h);
+        Some(PickBasis { frame, w, h, img })
+    }
+}
+
 /// A source offset (normalized, as [`Spot::source_offset`]) for `spot` on `src` developed with
 /// `s`: the best match, or with `avoid` (the current offset) the best one at least a spot radius
 /// away from it ("refresh source"). `None` when no candidate fits in the image.
 pub fn pick_source(src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_develop::DevelopSettings, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
-    let frame = crate::frame_for(src, info, s, true);
-    let (w, h) = frame.fit(512, 512);
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let img = frame.sample(src, w, h);
+    pick_source_in(&PickBasis::new(src, info, s)?, spot, avoid)
+}
+
+/// [`pick_source`] on a picture already made ([`PickBasis::new`]): the plan's spots share one.
+pub fn pick_source_in(basis: &PickBasis, spot: &Spot, avoid: Option<Point>) -> Option<Point> {
+    let PickBasis { frame, w, h, img } = basis;
+    let (w, h) = (*w, *h);
     let (to_out, to_norm) = (frame.norm_to_out(w, h), frame.out_to_norm(w, h));
     let t = to_out.apply(*spot.points.first()?);
     let r = radius_px(spot.size, frame.px_per_long(w)) as f32;
@@ -149,7 +181,7 @@ pub fn pick_source(src: &Rgb32f, info: &crate::SourceInfo, s: &lcc_develop::Deve
         ((b.x - a.x) as f32, (b.y - a.y) as f32)
     });
     let far = |d: &(f32, f32)| avoid.is_none_or(|a| ((d.0 - a.0).powi(2) + (d.1 - a.1).powi(2)).sqrt() > r);
-    let d = ranked_sources(&img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
+    let d = ranked_sources(img, (t.x as f32, t.y as f32), r).into_iter().find(far)?;
     let (n0, n1) = (to_norm.apply(t), to_norm.apply(Point::new(t.x + d.0 as f64, t.y + d.1 as f64)));
     Some(Point::new(n1.x - n0.x, n1.y - n0.y))
 }
@@ -159,12 +191,14 @@ const MAX_SPOT_SPAN: usize = if cfg!(target_arch = "wasm32") { 4096 } else { 819
 /// Strokes with more dabs than this are not examined dab by dab (the render would be too slow anyway).
 const MAX_DABS_CONSIDERED: usize = 200_000;
 
+/// (A convenience of the tests: the render asks [`window_for_reads_checked_with`] through [`crate::render_window`].)
 /// `win` (a window of the `full_w × full_h` output of `frame`) grown to hold, for every spot (or
 /// Auto Mask stroke) that reaches into it, the whole spot and the patch it reads from: [`apply`] works on the pixels it
 /// is given, so a spot cut by the window's edge, or whose source lies outside it, would come out
-/// different from the same spot in the whole render. Spots with an automatic source (`None`)
-/// search up to 4.2 radii around themselves. Growth that would pass [`MAX_SPOT_SPAN`] pixels is not
-/// done (the window comes back as asked; see [`window_for_reads_checked`] to know).
+/// different from the same spot in the whole render. The boxes come from [`spot_reads`], that is from
+/// [`layout`] and the candidate rings, not from a copy of their numbers. Growth that would pass
+/// [`MAX_SPOT_SPAN`] pixels is not done (the window comes back as asked; see [`window_for_reads_checked`] to know).
+#[cfg(test)]
 pub fn window_for_reads(
     s: &lcc_develop::DevelopSettings,
     frame: &Frame,
@@ -173,12 +207,60 @@ pub fn window_for_reads(
     ppl: f64,
     win: crate::PixelWindow,
 ) -> crate::PixelWindow {
-    window_for_reads_checked(s, frame, full_w, full_h, ppl, win).unwrap_or(win)
+    window_for_reads_with(s, frame, full_w, full_h, ppl, win, &[])
 }
 
+/// [`window_for_reads`] that also holds every box of `patches` (output pixels: [`crate::genpatch::patch_boxes`]) it
+/// touches, whole.
+#[cfg(test)]
+pub fn window_for_reads_with(
+    s: &lcc_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+    patches: &[Rect],
+) -> crate::PixelWindow {
+    window_for_reads_checked_with(s, frame, full_w, full_h, ppl, win, patches).unwrap_or(win)
+}
+
+/// What [`apply`] reads and writes for `spot` in the `w × h` output of `frame`, in output pixels: the box the spot
+/// works in, and the box its pixels are read from (the first wholly inside the second).
+///
+/// The target box is [`layout`]'s own box (the one function that sizes it, for the CPU and the GPU renderer alike)
+/// with a pixel of slack, since a window lays the same box out in its own coordinates and rounds its edges there. The
+/// source box is the target box moved by the source offset [`layout`] gives (a spot that rebuilds or evens out its own
+/// pixels has offset zero, so reads nothing outside its box); a spot that picks its own source reads every
+/// candidate ([`source_reach`] radii out, taking in the patch around each) and the rings [`score`] compares
+/// around the first point ([`score_radii`] out from each candidate). `None` for a spot that works on no pixel, or
+/// whose source offset is not a number.
+pub fn spot_reads(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<(Rect, Rect)> {
+    let l = layout(spot, frame, w, h, ppl)?;
+    let target = Rect::new(l.bx as f64, l.by as f64, (l.bx + l.bw) as f64, (l.by + l.bh) as f64).inflate(1.0, 1.0);
+    let source = match l.offset {
+        Some((dx, dy)) => target.translate(Vec2::new(f64::from(dx), f64::from(dy))),
+        None => {
+            let r = f64::from(l.r);
+            let search = f64::from(source_reach()) * r + 1.0;
+            let scored = (f64::from(source_reach()) * r + f64::from(score_radii(l.r)[0][2])) + 1.0;
+            let first = l.pts.first().map_or(target.center(), |p| Point::new(f64::from(p.0), f64::from(p.1)));
+            target.inflate(search, search).union(&Rect::from_center(first, 2.0 * scored, 2.0 * scored))
+        }
+    };
+    let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
+    (finite(&target) && finite(&source)).then_some((target, source))
+}
+
+/// What an Auto Mask dab reaches beyond its own radius, in radii: the surroundings the stroke weighs each dab against
+/// and the refine that follows it ([`masks::auto_refine`]). The window takes in at least what the refine reads
+/// ([`masks::auto_stroke_sigma`] gives its blur).
+const AUTO_DAB_REACH: f64 = 2.5;
+
 /// [`window_for_reads`], or `None` when holding everything the window reads would take more than
-/// [`MAX_SPOT_SPAN`] pixels along an axis: a caller that can show something else (the loupe's
+/// [`MAX_SPOT_SPAN`] pixels along an axis, or an Auto Mask stroke holds more than [`MAX_DABS_CONSIDERED`] dabs: a caller that can show something else (the loupe's
 /// whole-frame render) must, because the window alone would come out wrong.
+#[cfg(test)]
 pub fn window_for_reads_checked(
     s: &lcc_develop::DevelopSettings,
     frame: &Frame,
@@ -186,6 +268,22 @@ pub fn window_for_reads_checked(
     full_h: usize,
     ppl: f64,
     win: crate::PixelWindow,
+) -> Option<crate::PixelWindow> {
+    window_for_reads_checked_with(s, frame, full_w, full_h, ppl, win, &[])
+}
+
+/// [`window_for_reads_checked`] that also holds every box of `patches` (output pixels: [`crate::genpatch::patch_boxes`])
+/// that the window touches, whole: the grain a generated patch gets is fitted from the pixels of its whole rectangle, so a
+/// window with part of it would fit other noise than the whole render does. `None` when that takes more than
+/// [`MAX_SPOT_SPAN`] pixels along an axis, like everything else a window reads.
+pub fn window_for_reads_checked_with(
+    s: &lcc_develop::DevelopSettings,
+    frame: &Frame,
+    full_w: usize,
+    full_h: usize,
+    ppl: f64,
+    win: crate::PixelWindow,
+    patches: &[Rect],
 ) -> Option<crate::PixelWindow> {
     let spots = &s.spots;
     let autos: Vec<&lcc_develop::BrushStroke> = s
@@ -200,103 +298,101 @@ pub fn window_for_reads_checked(
         .flatten()
         .filter(|st| st.auto_mask)
         .collect();
-    if spots.is_empty() && autos.is_empty() {
+    if spots.is_empty() && autos.is_empty() && patches.is_empty() {
         return Some(win);
     }
-    let to_out = frame.norm_to_out(full_w, full_h);
-    let origin = to_out.apply(Point::new(0.0, 0.0));
-    // (target box, source box) of each spot, in output pixels: [x0, y0, x1, y1]
-    let boxes: Vec<([f64; 4], [f64; 4])> = spots
-        .iter()
-        .filter_map(|spot| {
-            let r = radius_px(spot.size, ppl);
-            let pts: Vec<_> = spot.points.iter().map(|p| to_out.apply(*p)).collect();
-            let first = pts.first()?;
-            let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x, first.y);
-            for p in &pts {
-                (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x), y1.max(p.y));
-            }
-            // the box `apply` works in: the stroke plus a radius, plus its padding
-            let e = (1.0 + f64::from(box_pad(spot))) * r;
-            let t = [x0 - e, y0 - e, x1 + e, y1 + e];
-            let s = match spot.source_offset {
-                Some(o) => {
-                    let b = to_out.apply(o);
-                    let (dx, dy) = (b.x - origin.x, b.y - origin.y);
-                    [t[0] + dx, t[1] + dy, t[2] + dx, t[3] + dy]
-                }
-                None => [t[0] - 4.2 * r, t[1] - 4.2 * r, t[2] + 4.2 * r, t[3] + 4.2 * r],
-            };
-            Some((t, s)).filter(|(t, s)| t.iter().chain(s).all(|v| v.is_finite()))
-        })
-        .collect();
+    let mut reads: Vec<(Rect, Rect)> = spots.iter().filter_map(|spot| spot_reads(spot, frame, full_w, full_h, ppl)).collect();
+    // (a patch is read whole: it is its own box and its own source)
+    reads.extend(patches.iter().map(|p| (*p, *p)));
     // Auto Mask strokes weigh each dab by its similarity to the pixel under the dab's centre and
-    // refine the stroke over a couple of radii: each dab matters to pixels within 2.5 radii
-    let mut dab_boxes: Vec<[f64; 4]> = Vec::new();
+    // refine the stroke over a couple of radii: each dab matters to pixels that far
+    let mut dab_boxes: Vec<Rect> = Vec::new();
     for st in autos {
         // One more than the window takes, so a stroke past it is still recognised as past it
         // without the other 1.8 million dabs being built first (#1520).
         let dabs = crate::masks::brush_dabs_within(st, frame, full_w, full_h, MAX_DABS_CONSIDERED + 1);
-        let r = dabs.r;
+        // (a stroke too long to look at dab by dab cannot be held by a window we know the size of: no answer, never a
+        // window that cuts it at its edge)
         if dabs.dabs.len() > MAX_DABS_CONSIDERED {
-            continue;
+            return None;
         }
+        let reach = (AUTO_DAB_REACH * dabs.r).max(dabs.r + crate::masks::auto_stroke_margin(&dabs));
         for d in &dabs.dabs {
-            let b = [d.x - 2.5 * r, d.y - 2.5 * r, d.x + 2.5 * r, d.y + 2.5 * r];
-            if b.iter().all(|v| v.is_finite()) {
+            let b = Rect::from_center(*d, 2.0 * reach, 2.0 * reach);
+            if [b.x0, b.y0, b.x1, b.y1].iter().all(|v| v.is_finite()) {
                 dab_boxes.push(b);
             }
         }
     }
-    let (fw, fh) = (full_w as f64, full_h as f64);
-    let mut r = [win.x as f64, win.y as f64, (win.x + win.w) as f64, (win.y + win.h) as f64];
-    let touches = |r: &[f64; 4], b: &[f64; 4]| b[0] < r[2] && b[2] > r[0] && b[1] < r[3] && b[3] > r[1];
+    let frame_box = Rect::new(0.0, 0.0, full_w as f64, full_h as f64);
+    let too_wide = |r: &Rect| r.width() > MAX_SPOT_SPAN as f64 || r.height() > MAX_SPOT_SPAN as f64;
+    let touches = |a: &Rect, b: &Rect| !a.intersect(b).is_empty();
+    let mut r = Rect::from_xywh(win.x as f64, win.y as f64, win.w as f64, win.h as f64);
     // a dab reaching the requested window needs its surroundings, once: the pixels that brings in
     // are only read, not drawn on (unlike spots, whose patches other spots may read)
     let asked = r;
     for b in dab_boxes.iter().filter(|b| touches(&asked, b)) {
-        r = [r[0].min(b[0]), r[1].min(b[1]), r[2].max(b[2]), r[3].max(b[3])];
+        r = r.union(b);
     }
-    r = [r[0].max(0.0), r[1].max(0.0), r[2].min(fw), r[3].min(fh)];
-    if r[2] - r[0] > MAX_SPOT_SPAN as f64 || r[3] - r[1] > MAX_SPOT_SPAN as f64 {
+    r = r.intersect(&frame_box);
+    if too_wide(&r) {
         return None;
     }
-    for _ in 0..=boxes.len() {
+    // a spot that reaches in brings in its box and its source, and another spot may reach into those: until it settles
+    for _ in 0..=reads.len() {
         let mut grown = r;
-        for (t, s) in &boxes {
+        for (t, s) in &reads {
             if touches(&r, t) {
-                for b in [t, s] {
-                    grown = [grown[0].min(b[0]), grown[1].min(b[1]), grown[2].max(b[2]), grown[3].max(b[3])];
-                }
+                grown = grown.union(t).union(s);
             }
         }
-        let grown = [grown[0].max(0.0), grown[1].max(0.0), grown[2].min(fw), grown[3].min(fh)];
+        let grown = grown.intersect(&frame_box);
         if grown == r {
             break;
         }
-        if grown[2] - grown[0] > MAX_SPOT_SPAN as f64 || grown[3] - grown[1] > MAX_SPOT_SPAN as f64 {
+        if too_wide(&grown) {
             return None;
         }
         r = grown;
     }
-    let (x, y) = (r[0].floor() as usize, r[1].floor() as usize);
+    let r = r.round_out();
+    let (x, y) = (r.x0 as usize, r.y0 as usize);
     Some(
-        crate::PixelWindow { x, y, w: (r[2].ceil() as usize).saturating_sub(x).max(1), h: (r[3].ceil() as usize).saturating_sub(y).max(1) }
-            .clamped(full_w, full_h),
+        crate::PixelWindow { x, y, w: (r.x1 as usize).saturating_sub(x).max(1), h: (r.y1 as usize).saturating_sub(y).max(1) }.clamped(full_w, full_h),
     )
 }
 
 /// The padding around a spot's stroke box that [`apply`] works in, in spot radii. Content-aware
 /// fill reads the spot's surroundings (2 radii); clone, heal and remove read their tone ring (1.5 radii).
-/// [`window_for_reads_checked`] grows a render window by the same amount.
+/// [`layout`] adds it to the box, and [`spot_reads`] (so the window growth of [`window_for_reads_checked_with`]) takes the box from there.
 fn box_pad(spot: &Spot) -> f32 {
     if synthesises(spot) { 2.0 } else { 1.5 }
 }
 
 /// Whether `spot` is rebuilt from its surroundings (content-aware synthesis) rather than copied from
-/// one source: Fill, Generate (until its patch is there) and a Remove spot without a source.
+/// one source: Fill, Generate and a Remove spot without a source. (A Generate spot is laid out as a fill, which is what
+/// [`apply`] would draw; the render skips one whose patch is not there, so it changes nothing until it is.)
 pub fn synthesises(spot: &Spot) -> bool {
-    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && spot.source_offset.is_none())
+    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && stored_source(spot).is_none())
+}
+
+/// Whether `spot` copies its pixels from a source patch: Clone, Heal and a Remove with a source. Fill and Generate
+/// rebuild from the box around them, Even Out ([`SpotMode::Flat`]) rescales its own pixels, and a Remove without a
+/// source is a fill ([`synthesises`]): none of those has a source to read or to choose.
+pub fn reads_a_source(spot: &Spot) -> bool {
+    !synthesises(spot) && spot.mode != SpotMode::Flat
+}
+
+/// Whether `spot` reads a source patch and has not been given one: the app chooses it ([`pick_source`]) before the
+/// render, the same way for every render of the edit (a window, the whole frame, an export).
+pub fn needs_picked_source(spot: &Spot) -> bool {
+    reads_a_source(spot) && stored_source(spot).is_none()
+}
+
+/// The source offset stored on `spot` when it is a place: a stored offset that is not a number (or is infinite) is no
+/// source (it would sample as the photo's top-left corner), so the spot is one that has none to read.
+pub fn stored_source(spot: &Spot) -> Option<Point> {
+    spot.source_offset.filter(|o| o.x.is_finite() && o.y.is_finite())
 }
 
 /// Whether a Remove spot's stroke is brushed (its points spread further than its radius): one
@@ -307,26 +403,71 @@ pub fn brushed(spot: &Spot) -> bool {
     spot.points.iter().any(|p| (p.x - first.x).hypot(p.y - first.y) > r)
 }
 
-/// Even Out ([`SpotMode::Flat`]): per pixel and channel, the gain that lifts the box's smooth tone under the stroke
-/// to the tone its surroundings reach there (a membrane-like interpolation from outside the stroke, as Heal's tone
-/// correction), so a soft shadow — sensor dust, a transmission dip — is divided out and the texture inside stays.
-fn flat_gain(tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh: usize, r: f32) -> Vec<[f32; 3]> {
-    let outside: Vec<f32> = alpha.iter().map(|a| if *a < 0.02 { 1.0 } else { 0.0 }).collect();
-    let around = Rgb32f { width: bw, height: bh, data: tgt.iter().zip(&outside).map(|(t, m)| [t[0] * m, t[1] * m, t[2] * m]).collect() };
+/// A pixel whose stroke alpha is under this is outside the stroke: the surroundings the tone correction is read from.
+/// With [`WEIGHT_FLOOR`], [`GAIN_RANGE`], [`GAIN_OWN_FLOOR`] and the two sigmas below, the numbers of the Heal tone
+/// correction and of Even Out, which the GPU kernels (`spot.wgsl`) are given by the GPU's `constants()` and the
+/// renderer's sigmas from the functions here: one recipe, `surround_field`.
+pub const OUTSIDE_ALPHA: f32 = 0.02;
+/// The least a blurred weight counts as, where the stroke leaves no surroundings in reach.
+pub const WEIGHT_FLOOR: f32 = 1e-4;
+/// The range of Even Out's gain, and the least tone of the spot's own it divides by.
+pub const GAIN_RANGE: [f32; 2] = [0.5, 3.0];
+pub const GAIN_OWN_FLOOR: f32 = 1e-5;
+
+/// The blur (pixels) that interpolates the surroundings' tone across the stroke, for a spot of radius `r`.
+pub fn surround_sigma(r: f32) -> f32 {
+    (r * 0.6).max(1.0)
+}
+
+/// The finer blur (pixels) of Even Out's own smooth tone: finer than the shadow, coarser than grain.
+pub fn own_sigma(r: f32) -> f32 {
+    (r * 0.15).max(1.0)
+}
+
+/// Normalized convolution of `value` over the pixels outside the stroke (`alpha < OUTSIDE_ALPHA`) of a `bw × bh` box: per
+/// pixel the smooth field those pixels make, interpolated across the stroke (a membrane-like interpolation).
+fn surround_field(alpha: &[f32], bw: usize, bh: usize, r: f32, value: impl Fn(usize) -> [f32; 3]) -> Vec<[f32; 3]> {
+    let outside: Vec<f32> = alpha.iter().map(|a| if *a < OUTSIDE_ALPHA { 1.0 } else { 0.0 }).collect();
+    let around = Rgb32f {
+        width: bw,
+        height: bh,
+        data: outside
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let v = value(i);
+                [v[0] * m, v[1] * m, v[2] * m]
+            })
+            .collect(),
+    };
     let wts = lcc_raster::Plane { width: bw, height: bh, data: outside };
-    let sigma = (r * 0.6).max(1.0);
+    let sigma = surround_sigma(r);
     let (ba, bm) = (lcc_raster::blur::gaussian(&around, sigma), lcc_raster::blur::gaussian(&wts, sigma));
-    // the spot's own smooth tone: blurred finer than the shadow, coarser than grain
-    let own = lcc_raster::blur::gaussian(&Rgb32f { width: bw, height: bh, data: tgt.to_vec() }, (r * 0.15).max(1.0));
     ba.data
         .iter()
         .zip(&bm.data)
+        .map(|(a, m)| {
+            let m = m.max(WEIGHT_FLOOR);
+            [a[0] / m, a[1] / m, a[2] / m]
+        })
+        .collect()
+}
+
+/// Even Out ([`SpotMode::Flat`]): per pixel and channel, the gain that lifts the box's smooth tone under the stroke
+/// to the tone its surroundings reach there (a membrane-like interpolation from outside the stroke, as Heal's tone
+/// correction: [`surround_field`]), so a soft shadow — sensor dust, a transmission dip — is divided out and the
+/// texture inside stays.
+fn flat_gain(tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh: usize, r: f32) -> Vec<[f32; 3]> {
+    let wanted = surround_field(alpha, bw, bh, r, |i| tgt.get(i).copied().unwrap_or_default());
+    // the spot's own smooth tone: blurred finer than the shadow, coarser than grain
+    let own = lcc_raster::blur::gaussian(&Rgb32f { width: bw, height: bh, data: tgt.to_vec() }, own_sigma(r));
+    wanted
+        .iter()
         .zip(&own.data)
-        .map(|((a, m), o)| {
-            let m = m.max(1e-4);
+        .map(|(want, has)| {
             std::array::from_fn(|c| {
-                let (want, has) = (a[c] / m, o[c]);
-                if has > 1e-5 && want.is_finite() { (want / has).clamp(0.5, 3.0) } else { 1.0 }
+                let (want, has) = (want[c], has[c]);
+                if has > GAIN_OWN_FLOOR && want.is_finite() { (want / has).clamp(GAIN_RANGE[0], GAIN_RANGE[1]) } else { 1.0 }
             })
         })
         .collect()
@@ -377,10 +518,10 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
     pts.first()?;
     let fill = synthesises(spot);
     let flat = spot.mode == SpotMode::Flat;
-    let offset = if fill || flat {
+    let offset = if !reads_a_source(spot) {
         Some((0.0, 0.0))
     } else {
-        spot.source_offset.map(|o| {
+        stored_source(spot).map(|o| {
             let a = to_out.apply(Point::new(0.0, 0.0));
             let b = to_out.apply(o);
             ((b.x - a.x) as f32, (b.y - a.y) as f32)
@@ -430,15 +571,16 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
 #[allow(clippy::too_many_arguments)]
 fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bool], bw: usize, bh: usize, seed: u64) {
     // one more pixel than drawn: the completion's edge never shows
-    let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| *a > 0.0).collect::<Vec<_>>(), 1);
+    let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| in_hole(*a)).collect::<Vec<_>>(), 1);
     let exclude: Vec<bool> = exclude.iter().zip(&hole).map(|(e, h)| *e && !*h).collect();
     let flat: Vec<f32> = tgt.iter().flatten().map(|v| v.max(0.0).sqrt()).collect();
     let guide = lcc_inpaint::Guide { exclude: exclude.iter().any(|e| *e).then_some(exclude.as_slice()) };
     let params = lcc_inpaint::CompleteParams { seed, ..Default::default() };
+    // (`None`, with nothing to cancel it, means the exclusions leave no whole patch to copy from: the membrane then,
+    // never an unguided completion, which would copy from the faces and the other spots they are there to keep out)
     let out = lcc_inpaint::complete_guided(bw, bh, 3, &flat, &hole, &guide, &params, &|| false)
         .ok()
         .flatten()
-        .or_else(|| lcc_inpaint::complete(bw, bh, 3, &flat, &hole, &params))
         .unwrap_or_else(|| lcc_inpaint::membrane_fill(bw, bh, 3, &flat, &hole));
     let (pixels, _) = out.as_chunks::<3>();
     for (d, v) in src.iter_mut().zip(pixels) {
@@ -526,11 +668,25 @@ fn fills() -> std::sync::MutexGuard<'static, FillCache> {
     CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The keys of the fills solved so far, in order (tests).
+/// The keys (and seeds) of the fills solved so far, in order (tests).
 #[cfg(test)]
-static FILLS_SOLVED: std::sync::Mutex<Vec<u128>> = std::sync::Mutex::new(Vec::new());
+static FILLS_SOLVED: std::sync::Mutex<Vec<(u128, u64)>> = std::sync::Mutex::new(Vec::new());
 
-/// Key of a fill: the box's pixels, the stroke's alpha, where the box is and the seed (two independent 64-bit hashes).
+/// The seed of `spot`'s fill: what its stored source offset hashes to (a fill ignores the offset's place, but keeps the
+/// pattern it gave), or 1.
+fn fill_seed(spot: &Spot) -> u64 {
+    spot.source_offset.map(|o| (o.x.to_bits() ^ o.y.to_bits().rotate_left(32)).wrapping_add(1)).unwrap_or(1)
+}
+
+/// Whether a pixel of stroke alpha `a` is part of the hole a fill rebuilds: the stroke covers it at all. The one predicate
+/// [`fill_box`] (the hole it completes), [`fill_key`] (what it is cached by) and the grain it adds ([`apply_skipping`]) share.
+fn in_hole(a: f32) -> bool {
+    a > 0.0
+}
+
+/// Key of a fill: the box's pixels, which of them the stroke covers (the hole [`fill_box`] rebuilds: `alpha > 0`; how
+/// much it shows, Opacity and Feather, is applied after the fill and is not part of what it solves), where the box is
+/// and the seed (two independent 64-bit hashes).
 fn fill_key(tgt: &[[f32; 3]], alpha: &[f32], geometry: [u64; 4], seed: u64) -> u128 {
     use std::hash::{Hash, Hasher};
     let half = |salt: u64| {
@@ -542,7 +698,7 @@ fn fill_key(tgt: &[[f32; 3]], alpha: &[f32], geometry: [u64; 4], seed: u64) -> u
             c.map(f32::to_bits).hash(&mut h);
         }
         for a in alpha {
-            a.to_bits().hash(&mut h);
+            in_hole(*a).hash(&mut h);
         }
         h.finish()
     };
@@ -555,7 +711,8 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
 }
 
 /// [`apply`], leaving out the spots marked in `skip` (generative spots whose patch was composited
-/// already, see [`crate::genpatch`]). A generative spot without a patch renders as a Fill.
+/// already, see [`crate::genpatch`]); the caller also marks a generative spot that has no patch (not generated yet, moved
+/// since, or its file missing): it changes nothing, with no content-aware stand-in.
 /// Content-aware fills never copy from other spots or from `avoid` (`[x0, y0, x1, y1]` boxes in
 /// output pixels: faces).
 pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, skip: &[bool], avoid: &[[f32; 4]]) {
@@ -606,7 +763,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
             }
         }
         if fill {
-            let seed = spot.source_offset.map(|o| (o.x.to_bits() ^ o.y.to_bits().rotate_left(32)).wrapping_add(1)).unwrap_or(1);
+            let seed = fill_seed(spot);
             let mut exclude = vec![false; bw * bh];
             for (j, (pts, rj)) in areas.iter().enumerate() {
                 if j == k || pts.is_empty() {
@@ -650,7 +807,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 Some(done) => done.as_ref().clone(),
                 None => {
                     #[cfg(test)]
-                    FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(key);
+                    FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
                     fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
                     fills().put(key, std::sync::Arc::new(src.clone()));
                     src
@@ -663,7 +820,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 let mut filled = Rgb32f { width: bw, height: bh, data: std::mem::take(&mut src) };
                 let inner: Vec<usize> = alpha.iter().enumerate().filter(|(_, a)| **a >= 0.99 * opacity.max(1e-3)).map(|(i, _)| i).collect();
                 let own = lcc_genfill::noise::estimate(&filled, &inner);
-                let changed: Vec<(usize, f32)> = alpha.iter().enumerate().filter(|(_, a)| **a > 0.0).map(|(i, _)| (i, 1.0)).collect();
+                let changed: Vec<(usize, f32)> = alpha.iter().enumerate().filter(|(_, a)| in_hole(**a)).map(|(i, _)| (i, 1.0)).collect();
                 let (vx, vy) = frame.view.map_or((0, 0), |v| (v.x.max(0.0) as u64, v.y.max(0.0) as u64));
                 let noise_seed = spot.stroke_key() ^ k as u64;
                 lcc_genfill::noise::add(&mut filled, &changed, &photo, own.as_ref(), noise_seed, |i| {
@@ -674,33 +831,16 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
         }
         // Clone: Direct 1:1 copy of source patch, feathered and opacity-blended.
         // Heal: Texture transfer from source patch with tone/gradient separation matching target surroundings.
-        // Remove: Heal with an automatically chosen source matching target surroundings.
+        // Remove: with a source, Heal from it; without one (a brushed stroke) it is a Fill ([`synthesises`]).
         // Fill: Direct content-aware patch-match completion.
         let low = if heal {
             // Tone correction from the spot's *surroundings* only: normalized convolution of
             // (target − source) over pixels outside the stroke (a membrane-like interpolation).
-            let outside: Vec<f32> = alpha.iter().map(|a| if *a < 0.02 { 1.0 } else { 0.0 }).collect();
-            let diff = Rgb32f {
-                width: bw,
-                height: bh,
-                data: tgt.iter().zip(&src).zip(&outside).map(|((t, s), m)| [(t[0] - s[0]) * m, (t[1] - s[1]) * m, (t[2] - s[2]) * m]).collect(),
+            let diff = |i: usize| {
+                let (t, s) = (tgt.get(i).copied().unwrap_or_default(), src.get(i).copied().unwrap_or_default());
+                [t[0] - s[0], t[1] - s[1], t[2] - s[2]]
             };
-            let wts = lcc_raster::Plane { width: bw, height: bh, data: outside };
-            let sigma = (r * 0.6).max(1.0);
-            let (bd, bm) = (lcc_raster::blur::gaussian(&diff, sigma), lcc_raster::blur::gaussian(&wts, sigma));
-            Some(Rgb32f {
-                width: bw,
-                height: bh,
-                data: bd
-                    .data
-                    .iter()
-                    .zip(&bm.data)
-                    .map(|(d, m)| {
-                        let m = m.max(1e-4);
-                        [d[0] / m, d[1] / m, d[2] / m]
-                    })
-                    .collect(),
-            })
+            Some(Rgb32f { width: bw, height: bh, data: surround_field(&alpha, bw, bh, r, diff) })
         } else {
             None
         };
@@ -871,12 +1011,12 @@ mod tests {
         let before = solved().len();
         let mut a = striped_with_blot(w, h, 7);
         apply(&mut a, &[fill_spot()], &frame, frame.px_per_long(w));
-        let first: Vec<u128> = solved()[before..].to_vec();
+        let first: Vec<u128> = solved()[before..].iter().map(|(k, _)| *k).collect();
         assert!(!first.is_empty(), "the first render solves it");
         let mid = solved().len();
         let mut b = striped_with_blot(w, h, 7);
         apply(&mut b, &[fill_spot()], &frame, frame.px_per_long(w));
-        assert!(solved()[mid..].iter().all(|k| !first.contains(k)), "the second render solved it again");
+        assert!(solved()[mid..].iter().all(|(k, _)| !first.contains(k)), "the second render solved it again");
         assert_eq!(a.data, b.data);
     }
 
@@ -1010,7 +1150,7 @@ mod tests {
         let target_val = img_remove.get(25, 50)[0];
         assert!(target_val < 0.5, "Remove healed blot with tone matching: {target_val}");
 
-        // Pixels outside radius + pad (pad is r = 5px, radius is 5px) are completely unchanged
+        // Pixels outside the box (radius 5 px plus 1.5 radii of tone ring: 12.5 px) are completely unchanged
         for y in 0..h {
             for x in 0..w {
                 let dx = (x as isize - 25).abs();
@@ -1080,6 +1220,30 @@ mod tests {
         assert!(window_for_reads(&with_spots(vec![edge]), &frame, 4000, 3000, ppl, win).x < win.x);
     }
 
+    /// A spot that reaches into another spot's box or source pulls that spot in too, and so on down the chain until the
+    /// window settles: spot A (in the window) reads from 300 px to the right, which reaches spot B's box (not the
+    /// window's), and B reads from 400 px further on. A single pass held A and cut B at the window's edge, with its source
+    /// read edge-clamped there.
+    #[test]
+    fn a_window_follows_a_chain_of_spots_that_reach_into_each_other() {
+        use crate::PixelWindow;
+        let frame = Frame::new(4000, 3000, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(4000);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        let a = spot_at(0.30, 0.38, 0.01, Some(Point::new(0.075, 0.0)));
+        // (1650 px: its box, 1550..1751, is clear of the window (ends at 1400), inside A's source box (1399..1601))
+        let b = spot_at(0.4125, 0.38, 0.01, Some(Point::new(0.1, 0.0)));
+        let only_a = window_for_reads(&with_spots(vec![a.clone()]), &frame, 4000, 3000, ppl, win);
+        assert!(only_a.x + only_a.w < 1700, "A alone ends at its source: {only_a:?}");
+        // B alone is no business of the window
+        assert_eq!(window_for_reads(&with_spots(vec![b.clone()]), &frame, 4000, 3000, ppl, win), win);
+        // together, in either order, the window holds B's source too (the box of B at 1650 + 400 = 2050, 100 px each way)
+        for spots in [vec![a.clone(), b.clone()], vec![b, a]] {
+            let g = window_for_reads(&with_spots(spots), &frame, 4000, 3000, ppl, win);
+            assert!(g.x <= win.x && g.x + g.w >= 2150, "the chain is held to the end: {g:?}");
+        }
+    }
+
     #[test]
     fn spot_windows_are_bounded_and_survive_hostile_spots() {
         use crate::PixelWindow;
@@ -1147,5 +1311,517 @@ mod tests {
         // a spot that doesn't touch the window is no business of it, however far it reads
         let elsewhere = with_spots(vec![spot_at(0.9, 0.9, 0.01, Some(Point::new(-0.8, 0.0)))]);
         assert_eq!(window_for_reads_checked(&elsewhere, &frame, 40_000, 30_000, ppl, win), Some(win));
+    }
+
+    // ---- the window grows by what the spot reads (PIPE1-103/152/105/204/205) ----
+
+    fn grown(spot: Spot, win: crate::PixelWindow) -> crate::PixelWindow {
+        let frame = Frame::new(4000, 3000, &DevelopSettings::default(), true);
+        window_for_reads(&with_spots(vec![spot]), &frame, 4000, 3000, frame.px_per_long(4000), win)
+    }
+
+    /// A spot of radius 40 px at (2000, 1500) of a 4000 x 3000 frame, and a window inside it.
+    fn mode_spot(mode: SpotMode, offset: Option<Point>) -> Spot {
+        Spot { mode, points: vec![Point::new(0.5, 0.5)], size: 0.01, source_offset: offset, ..Default::default() }
+    }
+    const R: f64 = 40.0;
+    const AT: crate::PixelWindow = crate::PixelWindow { x: 1950, y: 1450, w: 100, h: 100 };
+
+    fn holds(g: crate::PixelWindow, x0: f64, y0: f64, x1: f64, y1: f64) -> bool {
+        g.x as f64 <= x0 && g.y as f64 <= y0 && (g.x + g.w) as f64 >= x1 && (g.y + g.h) as f64 >= y1
+    }
+
+    /// A Clone or Heal without a source chooses among the candidate sources: every one of them may be copied, so the window
+    /// holds the spot's whole box moved to each candidate, and the ring that scores it (the reach is read from
+    /// `candidates` and `score_radii`, never typed again).
+    #[test]
+    fn a_window_holds_every_candidate_source_of_a_spot_that_picks_its_own() {
+        for mode in [SpotMode::Heal, SpotMode::Clone] {
+            let g = grown(mode_spot(mode, None), AT);
+            let outer = f64::from(score_radii(R as f32)[0][2]);
+            // (the box a Heal or Clone works in: its radius and 1.5 radii of tone ring)
+            let half = R + 1.5 * R;
+            for (dx, dy) in candidates(R as f32) {
+                let (cx, cy) = (2000.0 + f64::from(dx), 1500.0 + f64::from(dy));
+                assert!(holds(g, cx - half, cy - half, cx + half, cy + half), "{mode:?}: the patch at candidate ({dx}, {dy}) is outside {g:?}");
+                assert!(holds(g, cx - outer, cy - outer, cx + outer, cy + outer), "{mode:?}: the ring at candidate ({dx}, {dy}) is outside {g:?}");
+            }
+        }
+        // (the farthest candidate is 4.2 radii out, as the picker's rings say)
+        assert!((source_reach() - 4.2).abs() < 1e-6);
+    }
+
+    /// A Fill, Generate, Even Out or brushed Remove reads no source: its window is its own box, not the search a
+    /// Heal makes (a Flat dust spot is far the commonest; growing every loupe window by a search it never makes
+    /// was PIPE1-61), and a stored source offset on a Fill or Even Out is not read either.
+    #[test]
+    fn a_window_does_not_search_for_a_source_a_spot_never_reads() {
+        let search = (source_reach() as f64 + 1.0) * R;
+        for (mode, offset) in [
+            (SpotMode::Flat, None),
+            (SpotMode::Flat, Some(Point::new(0.1, 0.0))),
+            (SpotMode::Fill, None),
+            (SpotMode::Fill, Some(Point::new(0.1, 0.0))),
+            (SpotMode::Generate, Some(Point::new(0.1, 0.0))),
+            (SpotMode::Remove, None),
+        ] {
+            let g = grown(mode_spot(mode, offset), AT);
+            assert!(g.x as f64 > 2000.0 - search && ((g.x + g.w) as f64) < 2000.0 + search, "{mode:?} {offset:?}: {g:?}");
+            assert!(g.y as f64 > 1500.0 - search && ((g.y + g.h) as f64) < 1500.0 + search, "{mode:?} {offset:?}: {g:?}");
+        }
+    }
+
+    /// A Fill or Generate is solved in a box of its stroke grown by [`GROW`], a pixel and the two radii of surroundings
+    /// it reads, and the window holds all of it from whichever side the window touches: with or without a stored source
+    /// offset (a Heal switched to Fill keeps its offset, which used to shift the window's box instead of widening it).
+    #[test]
+    fn a_window_holds_the_whole_box_a_fill_is_solved_in() {
+        let half = R * f64::from(GROW) + 1.0 + 2.0 * R;
+        // windows that touch the box from the left, the right, above and below
+        for win in [
+            crate::PixelWindow { x: 2100, y: 1450, w: 100, h: 100 },
+            crate::PixelWindow { x: 1800, y: 1450, w: 100, h: 100 },
+            crate::PixelWindow { x: 1950, y: 1600, w: 100, h: 100 },
+            crate::PixelWindow { x: 1950, y: 1300, w: 100, h: 100 },
+        ] {
+            for mode in [SpotMode::Fill, SpotMode::Generate] {
+                for offset in [None, Some(Point::new(0.1, 0.0)), Some(Point::new(-0.05, 0.02))] {
+                    let g = grown(mode_spot(mode, offset), win);
+                    assert!(holds(g, 2000.0 - half, 1500.0 - half, 2000.0 + half, 1500.0 + half), "{mode:?} {offset:?} {win:?}: {g:?}");
+                }
+            }
+        }
+    }
+
+    /// A spot with a stored source reads the patch it points at: the window holds the target's box moved by the offset.
+    #[test]
+    fn a_window_holds_the_patch_a_stored_source_points_at() {
+        for mode in [SpotMode::Heal, SpotMode::Clone, SpotMode::Remove] {
+            // 400 px right and 120 px up
+            let g = grown(mode_spot(mode, Some(Point::new(0.1, -0.04))), AT);
+            let half = R + 1.5 * R;
+            assert!(holds(g, 2400.0 - half, 1380.0 - half, 2400.0 + half, 1380.0 + half), "{mode:?}: {g:?}");
+            assert!(holds(g, 2000.0 - half, 1500.0 - half, 2000.0 + half, 1500.0 + half), "{mode:?}: the target's own box: {g:?}");
+        }
+    }
+
+    /// A fill rebuilds the pixels within `GROW r + 1` of its stroke, taking in an object's soft edge: a speck just
+    /// inside that reach is gone, one just outside is untouched (the `+ 1` and [`GROW`] are the contract, and the window
+    /// is sized from the same layout).
+    #[test]
+    fn a_fill_takes_in_pixels_up_to_its_grown_reach() {
+        let (w, h) = (200usize, 160usize);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        // radius 10 px at a pixel centre: the reach is 10 * 1.12 + 1 = 12.2 px
+        let spot = Spot {
+            mode: SpotMode::Fill,
+            points: vec![Point::new(100.5 / 200.0, 80.5 / 160.0)],
+            size: 10.0 / 200.0,
+            feather: 0.0,
+            ..Default::default()
+        };
+        let plain = Rgb32f::from_fn(w, h, |x, y| [0.4 + 0.0005 * x as f32, 0.4, 0.4 + 0.0005 * y as f32]);
+        let mut img = plain.clone();
+        let specks = [(100 + 12, 80), (100 + 13, 80), (100, 80 + 12), (100, 80 + 13)];
+        for (x, y) in specks {
+            img.set(x, y, [0.0, 0.0, 0.0]);
+        }
+        apply(&mut img, &[spot], &frame, frame.px_per_long(w));
+        for (x, y) in [(112, 80), (100, 92)] {
+            assert!(img.get(x, y)[0] > 0.2, "the speck at ({x}, {y}), 12 px out, is taken in: {:?}", img.get(x, y));
+        }
+        for (x, y) in [(113, 80), (100, 93)] {
+            assert_eq!(img.get(x, y), [0.0, 0.0, 0.0], "the speck at ({x}, {y}), 13 px out, is left alone");
+        }
+    }
+
+    /// The cap on a window is a number of pixels: a read that takes the window to just under it is granted, one
+    /// just over it is refused. (The 8192 is typed here on purpose: the cap is a contract a test against the
+    /// constant itself can not pin.)
+    #[test]
+    fn a_window_may_grow_to_8192_pixels_and_no_further() {
+        use crate::PixelWindow;
+        let cap: usize = if cfg!(target_arch = "wasm32") { 4096 } else { 8192 };
+        assert_eq!(MAX_SPOT_SPAN, cap);
+        // powers of two, so every product below is exact
+        let (fw, fh) = (32768usize, 24576usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        // a clone of radius 20 px at x = 1100: its box spans 1049..1151 (the radius, 1.5 radii and a pixel of slack),
+        // its source box the same, `dx` px to the right: the window then spans 1000..1151 + dx
+        let spot = |dx: usize| Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(1100.0 / fw as f64, 1100.0 / fh as f64)],
+            size: 20.0 / fw as f64,
+            source_offset: Some(Point::new(dx as f64 / fw as f64, 0.0)),
+            ..Default::default()
+        };
+        let reads = |dx: usize| window_for_reads_checked(&with_spots(vec![spot(dx)]), &frame, fw, fh, ppl, win);
+        let below = reads(cap - 152).unwrap_or_else(|| panic!("{} px is granted", cap - 1));
+        assert_eq!(below.w, cap - 1);
+        assert_eq!(reads(cap - 151).map(|g| g.w), Some(cap), "exactly the cap is granted");
+        assert_eq!(reads(cap - 150), None, "one pixel over the cap is refused");
+        assert_eq!(reads(cap + 1000), None);
+    }
+
+    /// The cap counts the height as it counts the width: a read that takes the window to just under it is granted, one just
+    /// over it is refused, on the vertical axis too (the width test never moved the height).
+    #[test]
+    fn a_window_may_grow_to_8192_pixels_tall_and_no_further() {
+        use crate::PixelWindow;
+        let cap = MAX_SPOT_SPAN;
+        let (fw, fh) = (32768usize, 32768usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        // a clone of radius 20 px at y = 1100 (its box spans 1049..1151 high), its source `dy` px below it
+        let spot = |dy: usize| Spot {
+            mode: SpotMode::Clone,
+            points: vec![Point::new(1100.0 / fw as f64, 1100.0 / fh as f64)],
+            size: 20.0 / fw as f64,
+            source_offset: Some(Point::new(0.0, dy as f64 / fh as f64)),
+            ..Default::default()
+        };
+        let reads = |dy: usize| window_for_reads_checked(&with_spots(vec![spot(dy)]), &frame, fw, fh, ppl, win);
+        let below = reads(cap - 152).unwrap_or_else(|| panic!("{} px is granted", cap - 1));
+        assert_eq!(below.h, cap - 1);
+        assert_eq!(reads(cap - 151).map(|g| g.h), Some(cap), "exactly the cap is granted");
+        assert_eq!(reads(cap - 150), None, "one pixel over the cap is refused");
+        assert_eq!(reads(cap + 1000), None);
+    }
+
+    /// An Auto Mask dab reaches `2.5` of its radii around it (the contract, typed here on purpose: the stroke weighs
+    /// each dab against its surroundings that far). For a stroke of the ordinary model the blur of the refine always
+    /// reaches farther, so the number only binds for a Lightroom-model stroke, which keeps its pixel-sharp cut: a window
+    /// that a dab 2 radii outside it reaches into grows to hold the dab's whole reach, one it cannot reach is left.
+    #[test]
+    fn a_window_holds_the_reach_of_a_lightroom_model_auto_mask_dab() {
+        use crate::PixelWindow;
+        use lcc_develop::{BRUSH_MODEL_LRC, BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (4000usize, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        let one_dab = |x: f64, model| {
+            let stroke =
+                BrushStroke { points: vec![Point::new(x / fw as f64, 1150.0 / fh as f64)], size: 0.01, auto_mask: true, model, ..Default::default() };
+            let mask = Mask {
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
+                ..Default::default()
+            };
+            DevelopSettings { masks: vec![mask], ..Default::default() }
+        };
+        let lrc = |x: f64| one_dab(x, BRUSH_MODEL_LRC);
+        let radius = {
+            let s = lrc(1500.0);
+            let MaskShape::Brush { strokes } = &s.masks[0].components[0].shape else { panic!("a brush") };
+            let dabs = crate::masks::brush_dabs_within(&strokes[0], &frame, fw, fh, 8);
+            assert_eq!(dabs.dabs.len(), 1, "one dab");
+            assert!(dabs.lrc.is_some() && crate::masks::auto_stroke_sigma(&dabs) == 0.0, "no refine to read around it");
+            dabs.r
+        };
+        // a dab centred 2 radii past the window's right edge reaches into it (2.5 radii) and the window takes in its whole reach
+        let at = 1400.0 + 2.0 * radius;
+        let g = window_for_reads_checked(&lrc(at), &frame, fw, fh, ppl, win).expect("held");
+        assert!(g.x + g.w >= (at + 2.5 * radius).floor() as usize, "the dab's reach is held: {g:?} for a dab at {at} of radius {radius}");
+        assert!(g.x <= win.x && g.y <= win.y && g.y + g.h >= win.y + win.h, "{g:?}");
+        // one 3 radii past the edge cannot reach the window: nothing to hold
+        assert_eq!(window_for_reads_checked(&lrc(1400.0 + 3.0 * radius), &frame, fw, fh, ppl, win), Some(win));
+    }
+
+    /// A window holds everything the refine of an Auto Mask stroke works on: the rectangle `auto_stroke_reach_in` gives the
+    /// stroke (its dabs and the refine's margin) lies inside the window grown for a dab that reaches into it, for the
+    /// ordinary model (where the refine's blur sets the reach) and the Lightroom model (which has no refine).
+    #[test]
+    fn a_window_holds_the_rectangle_the_refine_of_an_auto_mask_stroke_works_on() {
+        use crate::PixelWindow;
+        use lcc_develop::{BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (4000usize, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        for (name, model) in [("ordinary", BRUSH_MODEL_LEGACY), ("Lightroom", BRUSH_MODEL_LRC)] {
+            let stroke = BrushStroke { points: vec![Point::new(0.0, 1150.0 / fh as f64)], size: 0.01, auto_mask: true, model, ..Default::default() };
+            let r = crate::masks::brush_dabs_within(&BrushStroke { points: vec![Point::new(0.35, 0.4)], ..stroke.clone() }, &frame, fw, fh, 8).r;
+            // a dab 1.5 radii past the window's right edge reaches into it (the window's own pixels are within its reach)
+            let at = 1400.0 + 1.5 * r;
+            let stroke = BrushStroke { points: vec![Point::new(at / fw as f64, 1150.0 / fh as f64)], ..stroke };
+            let dabs = crate::masks::brush_dabs_within(&stroke, &frame, fw, fh, 8);
+            let (_, _, rect_x1, _) = crate::masks::auto_stroke_reach_in(&dabs, (0.0, 0.0), fw, fh).expect("on the plane");
+            let mask = Mask {
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
+                ..Default::default()
+            };
+            let s = DevelopSettings { masks: vec![mask], ..Default::default() };
+            let g = window_for_reads_checked(&s, &frame, fw, fh, ppl, win).expect("held");
+            assert!(g.x + g.w >= rect_x1, "{name}: the refine works on to x = {rect_x1}, the window ends at {}", g.x + g.w);
+        }
+    }
+
+    /// The dab boxes are clipped to the frame before the cap is asked: a stroke at the frame's edge whose reach hangs
+    /// over it counts only the part inside, so a window that is exactly as wide as the cap and the frame is granted.
+    #[test]
+    fn dabs_hanging_over_the_frames_edge_do_not_count_toward_the_cap() {
+        use crate::PixelWindow;
+        use lcc_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (MAX_SPOT_SPAN, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 0, y: 1000, w: fw, h: 300 };
+        let stroke =
+            BrushStroke { points: vec![Point::new(100.0 / fw as f64, 1150.0 / fh as f64)], size: 0.01, auto_mask: true, ..Default::default() };
+        let mask = Mask {
+            components: vec![MaskComponent {
+                anchor: None,
+                name: None,
+                op: MaskOp::Add,
+                invert: false,
+                shape: MaskShape::Brush { strokes: vec![stroke] },
+            }],
+            ..Default::default()
+        };
+        let s = DevelopSettings { masks: vec![mask], ..Default::default() };
+        // (the dab's reach, more than its 100 px of distance from the edge, hangs over it)
+        let hang = crate::masks::brush_dabs_within(&stroke_of(&s), &frame, fw, fh, 8).r * 2.5 - 100.0;
+        assert!(hang > 0.0, "the fixture's dab hangs {hang} px over the edge");
+        let g = window_for_reads_checked(&s, &frame, fw, fh, ppl, win);
+        let g = g.expect("the frame's own width is granted, whatever hangs over its edge");
+        assert_eq!((g.x, g.w), (0, fw), "the window spans the frame, no more");
+        assert!(g.h > win.h, "and it did grow to hold the dab: {g:?}");
+    }
+
+    fn stroke_of(s: &DevelopSettings) -> lcc_develop::BrushStroke {
+        let lcc_develop::MaskShape::Brush { strokes } = &s.masks[0].components[0].shape else { panic!("a brush") };
+        strokes[0].clone()
+    }
+
+    /// The hole a fill rebuilds is where the stroke covers a pixel at all: at, below and above zero (an alpha of zero or less, or
+    /// not a number, is outside it), and the key a fill is cached by hashes the same predicate.
+    #[test]
+    fn the_hole_of_a_fill_is_where_the_stroke_covers_a_pixel_at_all() {
+        for (a, inside) in [(f32::MIN_POSITIVE, true), (1e-30, true), (1.0, true), (0.0, false), (-0.0, false), (-1.0, false), (f32::NAN, false)] {
+            assert_eq!(in_hole(a), inside, "alpha {a:?}");
+        }
+        let tgt = vec![[0.1f32, 0.2, 0.3]; 3];
+        let key = |alpha: &[f32]| fill_key(&tgt, alpha, [1, 2, 3, 4], 7);
+        assert_eq!(
+            key(&[0.0, 0.0, 0.5]),
+            key(&[-0.0, -1.0, 0.9]),
+            "outside the hole is outside, however far outside, and how much it shows is not in the key"
+        );
+        assert_ne!(key(&[f32::MIN_POSITIVE, 0.0, 0.5]), key(&[0.0, 0.0, 0.5]), "the first pixel is in the hole in one and not the other");
+    }
+
+    /// A stored source offset that is not a place (not a number, or infinite) is no source: the spot is one that picks its
+    /// own, and a Remove with one is rebuilt from its surroundings, instead of copying from the photo's top-left corner.
+    #[test]
+    fn a_stored_source_that_is_not_a_place_is_no_source() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for at in [Point::new(bad, 0.1), Point::new(0.1, bad)] {
+                let clone = mode_spot(SpotMode::Clone, Some(at));
+                assert!(needs_picked_source(&clone) && stored_source(&clone).is_none(), "{at:?}");
+                let frame = Frame::new(400, 300, &DevelopSettings::default(), true);
+                assert_eq!(layout(&clone, &frame, 400, 300, 400.0).map(|l| l.offset), Some(None), "{at:?}: left to the auto source");
+                assert!(synthesises(&mode_spot(SpotMode::Remove, Some(at))), "{at:?}: a Remove without a source is rebuilt");
+            }
+        }
+        let fine = mode_spot(SpotMode::Clone, Some(Point::new(0.1, -0.2)));
+        assert!(!needs_picked_source(&fine) && stored_source(&fine) == Some(Point::new(0.1, -0.2)));
+        assert!(!synthesises(&mode_spot(SpotMode::Remove, Some(Point::new(0.1, 0.0)))));
+    }
+
+    /// A window that touches a generated patch's box holds it whole (the grain is fitted from the whole rectangle), one that
+    /// does not is left as asked, and a box past the cap is refused like any other read.
+    #[test]
+    fn a_window_holds_the_whole_of_a_patch_it_touches() {
+        let (fw, fh) = (4000usize, 3000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = crate::PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        let patch = Rect::new(900.0, 800.0, 1600.0, 1500.0);
+        let s = with_spots(vec![]);
+        // touching: the window grows to the patch's box (not one pixel more of it)
+        let g = window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[patch]).expect("held");
+        assert_eq!((g.x, g.y, g.w, g.h), (900, 800, 700, 700), "{g:?}");
+        // a patch the window does not touch changes nothing; with none given nothing changes either
+        let far = Rect::new(3000.0, 2000.0, 3500.0, 2500.0);
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[far]), Some(win));
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[]), Some(win));
+        // one pixel short of touching, and one pixel touching
+        let just_clear = Rect::new(1400.0, 1000.0, 1700.0, 1300.0);
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[just_clear]), Some(win), "the window ends at 1400");
+        let just_in = Rect::new(1399.0, 1000.0, 1700.0, 1300.0);
+        assert_eq!(window_for_reads_checked_with(&s, &frame, fw, fh, ppl, win, &[just_in]).map(|g| g.w), Some(700), "1000..1700");
+        // wider than the cap: refused (the loupe then draws the whole frame), and the lenient form returns the window as asked
+        let huge = Rect::new(0.0, 900.0, (MAX_SPOT_SPAN + 1) as f64, 1200.0);
+        let wide = Frame::new(20_000, 3000, &DevelopSettings::default(), true);
+        let wppl = wide.px_per_long(20_000);
+        assert_eq!(window_for_reads_checked_with(&s, &wide, 20_000, 3000, wppl, win, &[huge]), None);
+        assert_eq!(window_for_reads_with(&s, &wide, 20_000, 3000, wppl, win, &[huge]), win);
+    }
+
+    /// The radius floor, the cap and the brushed test, at each side of their boundary.
+    #[test]
+    fn radius_and_brushed_boundaries() {
+        // never under a pixel, whatever the size (or if it is not a number)
+        assert_eq!(radius_px(0.0, 1000.0), 1.0);
+        assert_eq!(radius_px(0.0004, 1000.0), 1.0);
+        assert_eq!(radius_px(f64::NAN, 1000.0), 1.0);
+        assert_eq!(radius_px(0.0015, 1000.0), 1.5);
+        // never past two long edges
+        assert_eq!(radius_px(2.0, 1000.0), 2000.0);
+        assert_eq!(radius_px(2.5, 1000.0), 2000.0);
+        assert_eq!(radius_px(f64::INFINITY, 1000.0), 2000.0);
+        assert_eq!(radius_px(1.5, 1000.0), 1500.0);
+        // a stroke is brushed when its points spread further than its radius: exactly the radius is a click
+        let stroke = |dx: f64| Spot { points: vec![Point::new(0.25, 0.5), Point::new(0.25 + dx, 0.5)], size: 0.125, ..Default::default() };
+        assert!(!brushed(&stroke(0.0625)), "under the radius");
+        assert!(!brushed(&stroke(0.125)), "exactly the radius");
+        assert!(brushed(&stroke(0.1875)), "past the radius");
+        assert!(!brushed(&Spot { points: vec![], ..Default::default() }));
+    }
+
+    /// Fallback and candidates stay on the rings the window growth reads its reach from.
+    #[test]
+    fn the_fallback_source_and_every_candidate_lie_within_the_search_reach() {
+        for r in [1.0f32, 7.5, 40.0] {
+            let reach = source_reach() * r;
+            assert!(candidates(r).iter().all(|(x, y)| x.hypot(*y) <= reach * 1.0001));
+            assert!(candidates(r).iter().any(|(x, y)| (x.hypot(*y) - reach).abs() < reach * 1e-4), "something sits on the farthest ring");
+            assert!(fallback_source(r).0.hypot(fallback_source(r).1) <= reach);
+        }
+    }
+
+    /// Opacity and Feather change how much of a solved fill shows, not what it solves: dragging them takes the patch
+    /// from the cache instead of running the PatchMatch completion again.
+    #[test]
+    fn dragging_opacity_or_feather_does_not_solve_a_fill_again() {
+        let (w, h) = (214, 154);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = |opacity: f64, feather: f64| Spot {
+            mode: SpotMode::Fill,
+            points: vec![Point::new(0.5, 0.5)],
+            size: 0.06,
+            feather,
+            opacity,
+            // (a seed no other test uses)
+            source_offset: Some(Point::new(0.271828, 0.0)),
+            ..Default::default()
+        };
+        let seed = fill_seed(&spot(100.0, 0.0));
+        let solved = || FILLS_SOLVED.lock().unwrap().iter().filter(|(_, s)| *s == seed).count();
+        let mut a = striped_with_blot(w, h, 9);
+        apply(&mut a, &[spot(100.0, 0.0)], &frame, frame.px_per_long(w));
+        let first = solved();
+        assert!(first >= 1, "the first render solves it");
+        for (opacity, feather) in [(40.0, 0.0), (100.0, 90.0), (65.0, 30.0)] {
+            let mut b = striped_with_blot(w, h, 9);
+            apply(&mut b, &[spot(opacity, feather)], &frame, frame.px_per_long(w));
+            assert_eq!(solved(), first, "opacity {opacity}, feather {feather} solved it again");
+            assert_ne!(a.data, b.data, "(and the picture does change with them)");
+        }
+        // a stroke that covers other pixels is another fill
+        let mut c = striped_with_blot(w, h, 9);
+        apply(&mut c, &[Spot { size: 0.07, ..spot(100.0, 0.0) }], &frame, frame.px_per_long(w));
+        assert!(solved() > first);
+    }
+
+    /// The one recipe both Heal's tone correction and Even Out read their surroundings with: the field is made of the
+    /// pixels outside the stroke only (what lies under it, however wild, is ignored), a pixel counts as outside only
+    /// while its alpha is under [`OUTSIDE_ALPHA`], and with no surroundings at all it is finite (zero), not NaN.
+    #[test]
+    fn the_surround_field_is_made_of_the_pixels_outside_the_stroke() {
+        let (bw, bh) = (40usize, 40usize);
+        let disc = |i: usize| (((i % bw) as f32 + 0.5 - 20.0).powi(2) + ((i / bw) as f32 + 0.5 - 20.0).powi(2)).sqrt() < 8.0;
+        let alpha: Vec<f32> = (0..bw * bh).map(|i| if disc(i) { 1.0 } else { 0.0 }).collect();
+        // the surroundings are one tone; under the stroke is garbage
+        let field = surround_field(&alpha, bw, bh, 8.0, |i| if disc(i) { [9.0, -9.0, 50.0] } else { [0.3, 0.5, 0.7] });
+        for (i, v) in field.iter().enumerate().filter(|(i, _)| disc(*i)) {
+            assert!((v[0] - 0.3).abs() < 1e-3 && (v[1] - 0.5).abs() < 1e-3 && (v[2] - 0.7).abs() < 1e-3, "pixel {i}: {v:?}");
+        }
+        // just under OUTSIDE_ALPHA is outside, at it is not (strict), whatever the value there
+        let all = |a: f32| surround_field(&vec![a; bw * bh], bw, bh, 8.0, |_| [5.0; 3]);
+        assert!(all(0.019).iter().all(|v| (v[0] - 5.0).abs() < 1e-3), "a nearly clear stroke is all surroundings");
+        assert!(all(0.02).iter().all(|v| v.iter().all(|c| *c == 0.0)), "no surroundings: zero, not NaN");
+        assert!(all(1.0).iter().all(|v| v.iter().all(|c| c.is_finite())));
+        // the blurs follow the radius, never under a pixel
+        assert_eq!(surround_sigma(0.5), 1.0);
+        assert_eq!(surround_sigma(10.0), 6.0);
+        assert_eq!(own_sigma(2.0), 1.0);
+        assert_eq!(own_sigma(40.0), 6.0);
+    }
+
+    /// When the faces and other spots to keep out leave no whole patch to copy from, a fill is the membrane of its
+    /// surroundings (smooth), not a completion that copies the stripes from the very area it must not copy from.
+    #[test]
+    fn a_fill_with_nothing_allowed_to_copy_from_does_not_copy() {
+        let (w, h) = (80, 60);
+        let make = || Rgb32f::from_fn(w, h, |x, _| if (x / 4) % 2 == 0 { [0.2; 3] } else { [0.7; 3] });
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], size: 0.1, feather: 0.0, ..Default::default() };
+        let row = |img: &Rgb32f| (34..46).map(|x| img.get(x, 30)[0]).collect::<Vec<f32>>();
+        let spread = |v: &[f32]| v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min);
+        // nothing excluded: the stripes run on through the hole
+        let mut open = make();
+        apply(&mut open, std::slice::from_ref(&spot), &frame, frame.px_per_long(w));
+        assert!(spread(&row(&open)) > 0.3, "{:?}", row(&open));
+        // the whole frame is a face to keep out: no patch to copy, so the membrane, which has no stripes in it
+        let mut avoided = make();
+        apply_skipping(&mut avoided, std::slice::from_ref(&spot), &frame, frame.px_per_long(w), &[], &[[0.0, 0.0, w as f32, h as f32]]);
+        assert!(spread(&row(&avoided)) < 0.25, "{:?}", row(&avoided));
+        assert!(avoided.data.iter().flatten().all(|v| v.is_finite()));
+    }
+
+    /// An Auto Mask stroke of more than 200,000 dabs is not looked at dab by dab, so a window cannot be sized to hold it:
+    /// the answer is none (the caller draws the whole frame), never a window that cuts the stroke at its edge. One just
+    /// under the limit is held as any other.
+    #[test]
+    fn a_window_refuses_an_auto_mask_stroke_too_long_to_hold() {
+        use crate::PixelWindow;
+        use lcc_develop::{BrushStroke, Mask, MaskComponent, MaskOp, MaskShape};
+        let (fw, fh) = (40_000usize, 30_000usize);
+        let frame = Frame::new(fw, fh, &DevelopSettings::default(), true);
+        let ppl = frame.px_per_long(fw);
+        let win = PixelWindow { x: 1000, y: 1000, w: 400, h: 300 };
+        // a zigzag over the frame, a pixel-wide brush: `passes` passes of 30,000 px of path, about a dab a pixel
+        let settings = |passes: usize| {
+            let points: Vec<Point> =
+                (0..=passes).map(|k| Point::new(0.02 + 0.96 * (k % 2) as f64, 0.02 + 0.96 * (k as f64 / passes.max(1) as f64))).collect();
+            let stroke = BrushStroke { points, size: 0.00002, auto_mask: true, ..Default::default() };
+            let mask = Mask {
+                components: vec![MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: MaskOp::Add,
+                    invert: false,
+                    shape: MaskShape::Brush { strokes: vec![stroke] },
+                }],
+                ..Default::default()
+            };
+            DevelopSettings { masks: vec![mask], ..Default::default() }
+        };
+        let dabs_of = |s: &DevelopSettings| {
+            let lcc_develop::MaskShape::Brush { strokes } = &s.masks[0].components[0].shape else { return 0 };
+            crate::masks::brush_dabs_within(&strokes[0], &frame, fw, fh, MAX_DABS_CONSIDERED + 1).dabs.len()
+        };
+        let long = settings(40);
+        assert!(dabs_of(&long) > MAX_DABS_CONSIDERED, "the fixture is a stroke of {} dabs", dabs_of(&long));
+        assert_eq!(window_for_reads_checked(&long, &frame, fw, fh, ppl, win), None);
+        let short = settings(2);
+        assert!(dabs_of(&short) < MAX_DABS_CONSIDERED, "{} dabs", dabs_of(&short));
+        assert!(window_for_reads_checked(&short, &frame, fw, fh, ppl, win).is_some());
     }
 }

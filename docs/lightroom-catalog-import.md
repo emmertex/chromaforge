@@ -212,8 +212,8 @@ flag, color label (the five colours Lightroom stores as 1–5, and none), label 
 (copyrighted), ISO, focal length, aperture and shutter speed comparisons (Lightroom stores shutter speed as log2 of 1/seconds,
 so the comparisons flip), cropped long edge, short edge and megapixels; text rules on
 keywords, filename, camera, camera serial number, lens, title, caption, alt text, creator, copyright, sublocation
-(Lightroom's `location`), publish service name and published collection name (matched against the photo's publish links by name), city, state, country, folder (contains words only: Lightroom's value is the folder name and ours
-is the whole path), extended description, any searchable text, searchable IPTC and EXIF text (over a fixed list of fields: camera, lens and serial number for EXIF, so an exposure value is not found) and file
+(Lightroom's `location`), publish service name and published collection name (matched against the photo's publish links by name), city, state, country, folder (contains words, and begins with as "the path contains /X": Lightroom tests the names of the folders a photo is in,
+subfolders included, and ours holds the whole path), extended description, any searchable text, searchable IPTC and EXIF text (over a fixed list of fields: camera, lens and serial number for EXIF, so an exposure value is not found) and file
 format (contains all / any / none, begins/ends with, is, empty); capture date and edit date
 (`captureTime` / `touchTime` / `lastExportTimestamp`, which becomes Last Exported: is, after, before, in range, in / not in the last N hours, days,
 weeks, months or years; is today, yesterday, in this week (Monday to Sunday), month or year); collection-name rules (contains all / any, begins/ends with, is), which

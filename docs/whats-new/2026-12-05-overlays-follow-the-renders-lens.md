@@ -1,0 +1,2 @@
+### The crop and focus overlays match the picture for raws shown from their preview
+- For a raw file shown from its embedded preview (its sensor data is not developed), the loupe, Compare, the slideshow and the lens note in the Edit panel used to assume the lens correction stored for the file applied, so the crop overlay and focus box could sit a little off the picture the render drew. They now use the same lens rule as the render, so the overlays line up.

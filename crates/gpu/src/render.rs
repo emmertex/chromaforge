@@ -625,36 +625,34 @@ fn affine_bits(a: &lcc_geom::Affine) -> [u32; 6] {
     a.0.map(|v| (v as f32).to_bits())
 }
 
-/// The `sample_warp` kernel's parameters (layout documented in `geom.wgsl`).
+/// The `sample_warp` kernel's parameters: the block of [`crate::layout::WARP`], filled by field name, so the kernel's
+/// offsets (`WP_*`, injected from the same table) and this writer cannot drift apart.
 fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usize, usize), o2t: &lcc_geom::Affine, sx: f64, sy: f64) -> Vec<u32> {
     let f = |v: f64| (v as f32).to_bits();
-    let mut p = vec![base.0 as u32, base.1 as u32, out.0 as u32, out.1 as u32];
-    p.extend(affine_bits(o2t));
-    p.extend([f(sx), f(sy), f(wp.w), f(wp.h)]);
-    let persp = wp.persp != lcc_geom::Homography::IDENTITY;
-    p.push(persp as u32);
-    p.extend(wp.persp_inv.0.map(f));
-    p.push(f(wp.k1));
-    p.extend(wp.ca.map(f));
-    p.push(f(wp.lens_dist));
+    let mut b = crate::layout::WARP.writer();
+    b.put("BASE_W", &[base.0 as u32]).put("BASE_H", &[base.1 as u32]).put("W", &[out.0 as u32]).put("H", &[out.1 as u32]);
+    b.put("AFFINE", &affine_bits(o2t));
+    b.put("SX", &[f(sx)]).put("SY", &[f(sy)]).put("FRAME_W", &[f(wp.w)]).put("FRAME_H", &[f(wp.h)]);
+    b.put("PERSP", &[(wp.persp != lcc_geom::Homography::IDENTITY) as u32]);
+    b.put("PERSP_INV", &wp.persp_inv.0.map(f));
+    b.put("K1", &[f(wp.k1)]).put("CA", &wp.ca.map(f)).put("LENS_DIST", &[f(wp.lens_dist)]);
     let warp = wp.lens.and_then(|l| l.warp);
-    p.push(warp.is_some() as u32);
+    b.put("EMBEDDED", &[warp.is_some() as u32]);
     let w = warp.unwrap_or_default();
-    p.extend(w.planes.iter().flatten().map(|v| f(*v)));
-    p.extend([f(w.center.x), f(w.center.y), f(w.radius)]);
-    p.extend([f(wp.vig_stops), f(wp.vig_power), f(wp.lens_vig)]);
+    b.put("PLANES", &w.planes.iter().flatten().map(|v| f(*v)).collect::<Vec<u32>>());
+    b.put("EMB_CX", &[f(w.center.x)]).put("EMB_CY", &[f(w.center.y)]).put("EMB_R", &[f(w.radius)]);
+    b.put("VIG_STOPS", &[f(wp.vig_stops)]).put("VIG_POWER", &[f(wp.vig_power)]).put("LENS_VIG", &[f(wp.lens_vig)]);
     let vig = wp.lens.and_then(|l| l.vignette);
-    p.push(vig.is_some() as u32);
+    b.put("VIGNETTE", &[vig.is_some() as u32]);
     let v = vig.unwrap_or_default();
-    p.extend(v.k.map(f));
-    p.extend([f(v.center.x), f(v.center.y), f(v.radius)]);
-    p.push(wp.per_channel() as u32);
-    p.push(wp.has_gain() as u32);
+    b.put("VIG_K", &v.k.map(f));
+    b.put("VIG_CX", &[f(v.center.x)]).put("VIG_CY", &[f(v.center.y)]).put("VIG_R", &[f(v.radius)]);
+    b.put("PER_CHANNEL", &[wp.per_channel() as u32]).put("GAIN", &[wp.has_gain() as u32]);
     // the flat-field gain (`Warp::field`): on?, amount, nodes per side; its EV grid is the `field` binding
     let amount = wp.field_amount();
-    p.extend([(amount != 0.0) as u32, amount.to_bits(), lcc_pipeline::vignetting_calibration::FIELD_NODES as u32]);
-    debug_assert_eq!(p.len(), 68);
-    p
+    b.put("FIELD", &[(amount != 0.0) as u32]).put("FIELD_AMOUNT", &[amount.to_bits()]);
+    b.put("FIELD_NODES", &[lcc_pipeline::vignetting_calibration::FIELD_NODES as u32]);
+    b.finish()
 }
 
 /// The largest source (bytes on the device) a view's stages keep uploaded between renders.
@@ -888,7 +886,13 @@ pub fn render(
         Some((_, b)) => b,
         None => {
             if colour_noise.is_none() && draft_col.is_none() {
-                colour_noise = lcc_pipeline::colour_noise(src, info, plan).map(|n| (plan.noise_key, n));
+                colour_noise = frame_noise(src, plan.frame_lin_key)
+                    .or_else(|| {
+                        let n = lcc_pipeline::colour_noise(src, info, plan)?;
+                        keep_frame_noise(src, plan.frame_lin_key, n);
+                        Some(n)
+                    })
+                    .map(|n| (plan.noise_key, n));
             }
             Arc::new(linear(&mut cx, &sampled, info, plan, &mut host, colour_noise.as_ref().map(|c| &c.1), &mut draft_col))
         }
@@ -1204,7 +1208,7 @@ pub fn render(
         };
         return Some(Rendered { image, histogram, deep: Some(deep), warnings, coverage, alpha: None });
     }
-    lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref());
+    lcc_pipeline::visualize::apply(&mut image, req.overlay, plan, overlay_mask.as_ref(), all_overlay_alphas.as_deref(), req.display.as_ref());
     // a Sharpening view is drawn on the CPU from the sharpening band: two planes read back, only
     // while that view shows
     if let (Some(sh), true) = (prep.sharpen.as_ref(), matches!(req.overlay, lcc_pipeline::Overlay::Sharpen(_))) {
@@ -1318,6 +1322,43 @@ fn crop_rows<T: Copy>(v: &[T], w: usize, per: usize, k: lcc_pipeline::PixelWindo
 /// Pixels whose alpha is not 255 (cheap: no early exit, so it vectorizes).
 fn unwritten(data: &[[u8; 4]]) -> usize {
     data.chunks(4096).filter(|c| c.iter().fold(255u8, |a, p| a & p[3]) != 255).map(|c| c.iter().filter(|p| p[3] != 255).count()).sum()
+}
+
+/// The whole frame's colour noise model ([`lcc_pipeline::colour_noise`]) of the photos rendered
+/// lately, by photo (the source's identity) and [`lcc_pipeline::Plan::frame_lin_key`] (the same for
+/// every window of a frame). A zoomed view renders its window and each of its tiles as jobs of their
+/// own, the tiles with no stage cache: each measured the whole frame's noise again on the CPU, 270–450
+/// ms of a 45 MP raw's 700–900 ms render, so the sharp view after a slider was let go at 1:2 came
+/// 5–6 s later (13 renders, 2026-11-29).
+static FRAME_NOISE: Mutex<Vec<(std::sync::Weak<Rgb32f>, u64, JointNoise)>> = Mutex::new(Vec::new());
+
+/// Noise models kept ([`FRAME_NOISE`]): a few photos' (each is a handful of numbers).
+const FRAME_NOISE_KEPT: usize = 16;
+
+/// Noise models worked out so far (a diagnostic for tests: one per frame, not one per window).
+static NOISE_MODELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The noise model kept for `src` under `key`.
+fn frame_noise(src: &Arc<Rgb32f>, key: u64) -> Option<JointNoise> {
+    let kept = FRAME_NOISE.lock().unwrap_or_else(|e| e.into_inner());
+    kept.iter().find(|(w, k, _)| *k == key && std::ptr::eq(w.as_ptr(), Arc::as_ptr(src)) && w.strong_count() > 0).map(|(_, _, n)| *n)
+}
+
+/// Keep `n` for `src` under `key` (the oldest go past [`FRAME_NOISE_KEPT`], and those of photos no
+/// longer held).
+fn keep_frame_noise(src: &Arc<Rgb32f>, key: u64, n: JointNoise) {
+    NOISE_MODELS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut kept = FRAME_NOISE.lock().unwrap_or_else(|e| e.into_inner());
+    kept.retain(|(w, k, _)| w.strong_count() > 0 && !(*k == key && std::ptr::eq(w.as_ptr(), Arc::as_ptr(src))));
+    kept.push((Arc::downgrade(src), key, n));
+    while kept.len() > FRAME_NOISE_KEPT {
+        kept.remove(0);
+    }
+}
+
+/// Whole-frame noise models worked out so far in the process ([`FRAME_NOISE`]).
+pub(crate) fn noise_models() -> u64 {
+    NOISE_MODELS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The white-balanced, retouched, denoised image (`colour_noise`: see `denoise`). `draft_col`: a
@@ -1441,11 +1482,15 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
     for b in &work.buckets {
         let [rx0, ry0, rw, rh] = b.region;
         let groups = groups2(rw, rh, [16, 16]);
-        let mut p = vec![w as u32, rx0 as u32, ry0 as u32, rw as u32, rh as u32, ox as u32, oy as u32, cw as u32, ch as u32];
-        p.extend([skin::MIN_COVER, kr, kg, kb, eps].map(f32::to_bits));
+        let mut blk = crate::layout::SKIN_LAB.writer();
+        blk.put("W", &[w as u32]).put("RX0", &[rx0 as u32]).put("RY0", &[ry0 as u32]).put("RW", &[rw as u32]).put("RH", &[rh as u32]);
+        blk.put("OX", &[ox as u32]).put("OY", &[oy as u32]).put("CW", &[cw as u32]).put("CH", &[ch as u32]);
+        blk.put_f("MIN_COVER", &[skin::MIN_COVER]).put_f("LAB_K", &[kr, kg, kb, eps]);
+        let p = blk.finish();
         let lab = cx.gpu.buffer(rw * rh * 4);
         cx.run("skin_lab", &p, &[Some(img), Some(&cov), Some(&lab), None, None, None], groups);
-        let fine = gaussian(cx, &lab, rw, rh, 4, b.fine_sigma());
+        let (fine_sigma, fine_share) = b.fine();
+        let fine = gaussian(cx, &lab, rw, rh, 4, fine_sigma);
         // the wide bands on reduced copies (`skin::Reduced`)
         let band = |cx: &mut Cx<'_>, sigma: f64| -> (Buf, usize, usize, usize) {
             let (f, blur) = skin::reduction(sigma);
@@ -1456,12 +1501,9 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
             let small = cx.gpu.buffer(dw * dh * 4);
             // (the unused writable binding gets a buffer of its own: the shared placeholder is bound read-only too)
             let scratch = cx.gpu.buffer(1);
-            cx.run(
-                "skin_reduce",
-                &[rw as u32, rh as u32, f as u32, dw as u32, dh as u32],
-                &[Some(&scratch), None, Some(&small), Some(&lab), None, None],
-                groups2(dw, dh, [16, 16]),
-            );
+            let mut blk = crate::layout::SKIN_REDUCE.writer();
+            blk.put("SW", &[rw as u32]).put("SH", &[rh as u32]).put("F", &[f as u32]).put("DW", &[dw as u32]).put("DH", &[dh as u32]);
+            cx.run("skin_reduce", &blk.finish(), &[Some(&scratch), None, Some(&small), Some(&lab), None, None], groups2(dw, dh, [16, 16]));
             (gaussian(cx, &small, dw, dh, 4, blur), f, dw, dh)
         };
         let (mid, mf, mw, mh) = band(cx, b.mid_sigma());
@@ -1473,12 +1515,19 @@ fn skin_gpu(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> bool {
             }
         }
         let faces = work.faces.len().min(lcc_develop::MAX_SKIN_FACES);
-        let mut p = vec![w as u32, rx0 as u32, ry0 as u32, rw as u32, rh as u32, ox as u32, oy as u32, cw as u32, ch as u32];
-        p.extend([mf, mw, mh, lf, lw, lh].map(|v| v as u32));
-        p.extend([b.all as u32, faces as u32, mask[0], mask[1]]);
-        p.extend(consts.map(f32::to_bits));
-        p.extend([skin::MIN_COVER, skin::SHINE[0], skin::SHINE[1], kr, kg, kb, eps].map(f32::to_bits));
-        p.extend(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
+        let mut blk = crate::layout::SKIN_COMBINE.writer();
+        blk.put("W", &[w as u32]).put("RX0", &[rx0 as u32]).put("RY0", &[ry0 as u32]).put("RW", &[rw as u32]).put("RH", &[rh as u32]);
+        blk.put("OX", &[ox as u32]).put("OY", &[oy as u32]).put("CW", &[cw as u32]).put("CH", &[ch as u32]);
+        blk.put("MID_F", &[mf as u32]).put("MID_W", &[mw as u32]).put("MID_H", &[mh as u32]);
+        blk.put("LOW_F", &[lf as u32]).put("LOW_W", &[lw as u32]).put("LOW_H", &[lh as u32]);
+        blk.put("ALL", &[b.all as u32]).put("FACES_N", &[faces as u32]).put("MEMBERS", &mask);
+        let [amount, k_mid, k_low, k_chroma, tex, even, even_c, red, shine] = consts;
+        blk.put_f("AMOUNT", &[amount]).put_f("K_MID", &[k_mid]).put_f("K_LOW", &[k_low]).put_f("K_CHROMA", &[k_chroma]);
+        blk.put_f("TEX", &[tex]).put_f("EVEN", &[even]).put_f("EVEN_C", &[even_c]).put_f("RED", &[red]).put_f("SHINE", &[shine]);
+        blk.put_f("MIN_COVER", &[skin::MIN_COVER]).put_f("MARGIN", &[skin::SHINE[0]]).put_f("STRENGTH", &[skin::SHINE[1]]);
+        blk.put_f("LAB_K", &[kr, kg, kb, eps]).put_f("FINE_SHARE", &[fine_share]);
+        blk.tail(work.faces.iter().take(lcc_develop::MAX_SKIN_FACES).flat_map(|f| [f.x as f32, f.y as f32, f.d as f32]).map(f32::to_bits));
+        let p = blk.finish();
         cx.run("skin_combine", &p, &[Some(img), Some(&cov), Some(&lab), Some(&fine), Some(&mid), Some(&low)], groups);
     }
     if let Some(t) = t {
@@ -1530,20 +1579,24 @@ fn spots(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>) -> Buf {
         let pts = cx.gpu.upload(&l.pts.iter().flat_map(|p| [p.0, p.1]).collect::<Vec<f32>>());
         let nb = l.bw * l.bh;
         let (al, sp, df, wt) = (cx.gpu.buffer(nb), cx.gpu.buffer(3 * nb), cx.gpu.buffer(3 * nb), cx.gpu.buffer(nb));
-        let mut p = vec![w as u32, h as u32, l.bx as u32, l.by as u32, l.bw as u32, l.bh as u32, l.pts.len() as u32];
-        p.extend([l.r, l.inner, l.opacity, offset.0, offset.1].map(f32::to_bits));
-        p.extend([l.heal as u32, l.flat as u32]);
+        let mut b = crate::layout::SPOT.writer();
+        b.put("W", &[w as u32]).put("H", &[h as u32]).put("BX", &[l.bx as u32]).put("BY", &[l.by as u32]);
+        b.put("BW", &[l.bw as u32]).put("BH", &[l.bh as u32]).put("NPTS", &[l.pts.len() as u32]);
+        b.put_f("R", &[l.r]).put_f("INNER", &[l.inner]).put_f("OPACITY", &[l.opacity]);
+        b.put_f("OFFX", &[offset.0]).put_f("OFFY", &[offset.1]);
+        b.put("HEAL", &[l.heal as u32]).put("FLAT", &[l.flat as u32]);
+        let p = b.finish();
         let groups = groups2(l.bw, l.bh, [16, 16]);
         cx.run("spot_prep", &p, &[Some(&img), Some(&pts), Some(&al), Some(&sp), Some(&df), Some(&wt)], groups);
         // Heal: the tone correction is the masked difference's normalized blur
         let blurred = l.heal.then(|| {
-            let sigma = (l.r * 0.6).max(1.0);
+            let sigma = spots::surround_sigma(l.r);
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma))
         });
         // Even Out: the surroundings' and weights' blur, and the target's own finer one in place of the patch
         let flat = l.flat.then(|| {
-            let sigma = (l.r * 0.6).max(1.0);
-            let own = gaussian(cx, &sp, l.bw, l.bh, 3, (l.r * 0.15).max(1.0));
+            let sigma = spots::surround_sigma(l.r);
+            let own = gaussian(cx, &sp, l.bw, l.bh, 3, spots::own_sigma(l.r));
             (gaussian(cx, &df, l.bw, l.bh, 3, sigma), gaussian(cx, &wt, l.bw, l.bh, 1, sigma), own)
         });
         let (bd, bm, sp) = match (&blurred, &flat) {
@@ -1564,8 +1617,10 @@ fn auto_source(cx: &mut Cx<'_>, img: &Buf, w: usize, h: usize, target: (f32, f32
     data.extend(spots::ring_dirs().iter().flat_map(|d| [d.0, d.1]));
     let pts = cx.gpu.upload(&data);
     let [around, within] = spots::score_radii(r);
-    let mut p = vec![w as u32, h as u32];
-    p.extend([target.0, target.1].iter().chain(&around).chain(&within).map(|v| v.to_bits()));
+    let mut b = crate::layout::SCORE.writer();
+    b.put("W", &[w as u32]).put("H", &[h as u32]).put_f("TX", &[target.0]).put_f("TY", &[target.1]);
+    b.put_f("AROUND", &around).put_f("WITHIN", &within);
+    let p = b.finish();
     let scores = cx.gpu.buffer(cands.len());
     cx.run("spot_score", &p, &[Some(img), Some(&pts), Some(&scores), None, None, None], [cands.len().div_ceil(64) as u32, 1, 1]);
     let scores: Vec<f32> = cx.read(&scores, cands.len());
@@ -1612,7 +1667,7 @@ fn denoise_colour(cx: &mut Cx<'_>, img: Buf, plan: &Plan<'_>, colour_noise: Opti
     let n = w * h;
     let (_, col) = local::nr_params(&plan.settings, plan.detail_scale);
     let mut img = img;
-    if col.is_some() && local::joint_colour_nr(&plan.settings) {
+    if local::joint_colour_nr_runs(&plan.settings, plan.detail_scale) {
         let Some(p) = local::nrc_params(&plan.settings, plan.detail_scale) else { return img };
         let (detail, amount) = local::nrc_sliders(&plan.settings);
         if let Some(out) = color_nr_joint(cx, &img, w, h, &p, detail, amount, colour_noise, None) {
@@ -2657,8 +2712,53 @@ fn mask_plane(
 
 #[cfg(test)]
 mod tests {
+    /// The whole frame's noise model is kept per photo and frame: a window of the same frame finds
+    /// it, another photo or another frame (other settings) does not, and a photo no longer held
+    /// leaves nothing behind.
+    #[test]
+    fn the_frame_noise_model_is_kept_per_photo_and_frame() {
+        let a = Arc::new(Rgb32f::new(4, 4));
+        let b = Arc::new(Rgb32f::new(4, 4));
+        let n = lcc_pipeline::nrc_joint::JointNoise {
+            model: lcc_pipeline::local::NrcNoise { alpha: [0.0; 3], beta: [0.0; 3] },
+            ymax: [1.0; 3],
+            tolerance: 1.0,
+        };
+        let before = super::noise_models();
+        super::keep_frame_noise(&a, 77_001, n);
+        assert!(super::noise_models() > before);
+        assert!(super::frame_noise(&a, 77_001).is_some(), "the same photo and frame");
+        assert!(super::frame_noise(&b, 77_001).is_none(), "another photo");
+        assert!(super::frame_noise(&a, 77_002).is_none(), "another frame or settings");
+        drop(a);
+        let c = Arc::new(Rgb32f::new(4, 4));
+        assert!(super::frame_noise(&c, 77_001).is_none(), "a photo no longer held (even at the same address)");
+    }
+
     use super::*;
     use lcc_develop::{DevelopSettings, Mask, MaskComponent, MaskOp, MaskShape};
+
+    /// `warp_params` fills the block of `layout::WARP` completely (the writer holds every field set once and the right
+    /// length: a debug assertion in these tests), with a plain warp and with every optional part present, and each value
+    /// lands where the layout (the kernel's `WP_*` constants) says.
+    #[test]
+    fn the_warp_block_is_filled_as_the_layout_says() {
+        use lcc_pipeline::optics::Warp;
+        let o2t = lcc_geom::Affine::IDENTITY;
+        let plain = Warp::identity(400.0, 300.0);
+        assert_eq!(warp_params(&plain, (400, 300), (200, 150), &o2t, 2.0, 2.0).len(), crate::layout::WARP.words());
+        let busy = Warp { k1: 0.1, vig_stops: 1.0, ca: [0.001, 0.0, -0.001], lens_dist: 1.0, lens_vig: 1.0, ..Warp::identity(400.0, 300.0) };
+        let p = warp_params(&busy, (400, 300), (200, 150), &o2t, 2.0, 2.0);
+        assert_eq!(p.len(), crate::layout::WARP.words());
+        let at = |name: &str, k: usize| crate::layout::WARP.span(name).and_then(|(i, _)| p.get(i + k)).copied();
+        assert_eq!(at("BASE_W", 0), Some(400));
+        assert_eq!(at("H", 0), Some(150));
+        assert_eq!(at("K1", 0), Some(0.1f32.to_bits()));
+        assert_eq!(at("CA", 2), Some((-0.001f32).to_bits()));
+        assert_eq!(at("VIG_STOPS", 0), Some(1.0f32.to_bits()));
+        assert_eq!(at("SX", 0), Some(2.0f32.to_bits()));
+        assert_eq!(at("FIELD_NODES", 0), Some(lcc_pipeline::vignetting_calibration::FIELD_NODES as u32));
+    }
 
     fn dabs_of(n: usize, r: f64) -> lcc_pipeline::masks::BrushDabs {
         lcc_pipeline::masks::BrushDabs {
@@ -2698,6 +2798,34 @@ mod tests {
     fn whole_frame_mask(id: u32) -> Mask {
         let shape = MaskShape::Radial { center: lcc_geom::Point::new(0.5, 0.5), rx: 4.0, ry: 4.0, angle: 0.0, feather: 0.0, invert: false };
         Mask { id, components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }
+    }
+
+    /// The HDR peak the finish kernel is given is the one rule every CPU reader takes (`tone::sane_peak`): a NaN, an
+    /// infinity and anything below SDR white give 1, at and just above 1 pass through.
+    #[test]
+    fn the_finish_blocks_peak_is_the_pipelines_sane_peak() {
+        let src = Rgb32f::from_fn(8, 8, |_, _| [0.2; 3]);
+        let info = lcc_pipeline::SourceInfo::default();
+        let s = DevelopSettings::default();
+        let plan = lcc_pipeline::plan(&src, &info, &s, &lcc_pipeline::RenderRequest::fit(8, 8));
+        let mut fp = finish_params(&plan, &info, 0.0, lcc_pipeline::OutputSpace::Srgb, false);
+        let present = crate::params::Present { clarity: false, texture: false, sharpen: false, dark: false, chroma: false };
+        let at = crate::params::index("PEAK").unwrap_or(usize::MAX);
+        for (peak, want) in [
+            (f32::NAN, 1.0f32),
+            (f32::INFINITY, 1.0),
+            (f32::NEG_INFINITY, 1.0),
+            (-3.0, 1.0),
+            (0.5, 1.0),
+            (1.0, 1.0),
+            (f32::from_bits(1.0f32.to_bits() + 1), f32::from_bits(1.0f32.to_bits() + 1)),
+            (4.0, 4.0),
+        ] {
+            fp.peak = peak;
+            let (block, _) = crate::params::finish_block(&fp, &[], &[], &present);
+            assert_eq!(block.get(at).copied(), Some(want.to_bits()), "peak {peak}");
+            assert_eq!(lcc_pipeline::tone::sane_peak(peak).to_bits(), want.to_bits(), "peak {peak}");
+        }
     }
 
     /// What the host got wrong fails the render but not the device (REVIEW2 low 8): a copy past a buffer, and a curve table

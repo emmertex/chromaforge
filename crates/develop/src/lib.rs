@@ -152,6 +152,13 @@ impl DevelopSettings {
                 }
             }
         }
+        // `process` is the one field whose reading default is not `Default`'s: a document that leaves it out is V1 (saved
+        // settings leave it out while a photo is on V1), where the defaults the merge starts from are the latest process.
+        // Read as a whole the document would be V1, so it is here, and a photo on V1 whose `process` is among the
+        // unreadable keys is still on V1 (an own value that was not V1 was put in above)
+        if !doc.contains_key("process") {
+            doc.insert("process".to_string(), serde_json::to_value(ProcessVersion::legacy()).unwrap_or(Value::Null));
+        }
         DevelopSettings::default().merged(&Value::Object(doc))
     }
 

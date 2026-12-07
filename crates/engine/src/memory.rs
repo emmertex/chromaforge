@@ -155,8 +155,11 @@ fn apply(b: usize) {
     lcc_gpu::set_pool_vram_share(GPU_POOL_VRAM_SHARE);
 }
 
-/// Each card's GPU buffer pool may hold up to 1/n of the card's memory while it works.
-const GPU_POOL_VRAM_SHARE: u64 = 3;
+/// Each card's GPU buffer pool may hold up to 1/n of the card's memory while it works. A third
+/// (4 GB of a 12 GB card) beside the views' stages, the renders in flight and the window's own
+/// memory ran the editing card out of memory (2026-11-28); a fifth still holds three working
+/// copies of a 45 MP photo.
+const GPU_POOL_VRAM_SHARE: u64 = 5;
 
 /// A memory budget under this is small (a phone's): the background build renders one photo at a time and waits
 /// while the user edits ([`constrained`]).

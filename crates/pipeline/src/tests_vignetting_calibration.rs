@@ -30,7 +30,7 @@ thread_local! {
 }
 
 /// Settings referencing `map` (stored for [`store`]) at `amount`.
-fn settings(map: Option<EmbeddedVignettingMap>, amount: f64) -> DevelopSettings {
+pub(crate) fn settings(map: Option<EmbeddedVignettingMap>, amount: f64) -> DevelopSettings {
     let mut s = DevelopSettings::default();
     s.optics.vignetting_calibration = map.as_ref().map(VignettingMapId::of);
     if let Some(m) = map {
@@ -177,7 +177,7 @@ fn falloff(x: f64, y: f64) -> f64 {
     1.2 * d2 * d2 + 0.3 * d2
 }
 
-fn raw_scene() -> (Rgb32f, EmbeddedVignettingMap, SourceInfo) {
+pub(crate) fn raw_scene() -> (Rgb32f, EmbeddedVignettingMap, SourceInfo) {
     let mut img = Rgb32f::new(W, H);
     for (i, px) in img.data.iter_mut().enumerate() {
         let g = (-falloff((i % W) as f64 + 0.5, (i / W) as f64 + 0.5)).exp2() as f32;
