@@ -33,6 +33,7 @@ lcc-winmsi = { path = "crates/winmsi" }
 lcc-winjob = { path = "crates/winjob" }
 lcc-firstclick = { path = "crates/firstclick" }
 lcc-opendocs = { path = "crates/opendocs" }
+quitrequest = { path = "crates/quitrequest" }
 lcc-android-host = { path = "crates/android-host" }
 lcc-peer = { path = "crates/peer" }
 lcc-sync = { path = "crates/sync" }
