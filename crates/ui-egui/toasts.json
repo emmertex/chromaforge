@@ -100,6 +100,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/cull_scan.rs::show_message_toast::Toast::new::<text>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::DNG previews were updated in a different catalog",
    "class": "result"
   },
@@ -372,6 +376,22 @@
   {
    "key": "crates/ui-egui/src/lightroom_import.rs::terminal::toast::<message>",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast::Lightroom import cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast_error::Lightroom publish import failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast::<message>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast_error::Lightroom publish import failed: {e}#2",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/machine_test.rs::poll::toast::<crate::i18n::tr(&report.summary).to_string()>",
@@ -1005,6 +1025,18 @@
    "key": "crates/ui-egui/src/panels/detail.rs::general_interaction::toast::<crate::i18n::tr(&message)>#2",
    "class": "refusal",
    "note": "a spot that cannot be read"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Re-evaluated cached scores: {n}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Burst stacks updated: {n}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Applied culling badges: {n}",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Saved watermark preset “{}”",

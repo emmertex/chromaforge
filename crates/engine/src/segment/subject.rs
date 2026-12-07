@@ -129,13 +129,14 @@ fn install(dir: &Path, activity: Activity) {
     lcc_pipeline::auto_mask::set_subject_model(Some(Arc::new(run)));
 }
 
-/// Runs the subject model on the graphics cards — one model per card, the second card first so the card for
-/// editing stays with the photo on screen, so a batch keeps both busy — and on the processor (candle: Metal on macOS)
-/// when no card can.
+/// Runs the subject model on the graphics cards — one model per card, each photo on the card that would finish it
+/// first by the cards' own measured run times, so a batch keeps both busy — and on the processor (candle: Metal on
+/// macOS) when no card can.
 #[cfg(feature = "sam")]
 pub mod runner {
     use std::path::PathBuf;
     use std::sync::{Arc, Condvar, Mutex, PoisonError};
+    use std::time::{Duration, Instant};
 
     use lcc_gpu::birefnet::{self as gpu, Card};
     use lcc_segment::birefnet::{self as cpu, BiRefNet};
@@ -169,16 +170,39 @@ pub mod runner {
         busy: bool,
         /// The card can't run the model (none there, a device error): the other card and the CPU carry on.
         dead: bool,
+        /// How long a run took on this card lately (a moving average of the model's own run, loading left out); `None`
+        /// until one ran.
+        took: Option<Duration>,
+        /// When the run on the card now started.
+        since: Option<Instant>,
     }
 
     impl<M> Default for Slot<M> {
         fn default() -> Self {
-            Self { model: None, busy: false, dead: false }
+            Self { model: None, busy: false, dead: false, took: None, since: None }
         }
     }
 
-    /// One model per graphics card, the second card first (so the card for editing stays with the photo on screen) and
-    /// both at once for a batch.
+    impl<M> Slot<M> {
+        /// When this card would have a photo's run done, counted from `now`: its own run time, after what is left of
+        /// the run it does now. A run past its usual time is taken to need as long again, so a card that stalls
+        /// loses its photos to the other one. A card not measured yet counts as instant, so each card is tried.
+        fn done_after(&self, now: Instant) -> Duration {
+            let took = self.took.unwrap_or(Duration::ZERO);
+            let left = match (self.busy, self.since) {
+                (true, Some(t)) => {
+                    let ran = now.saturating_duration_since(t);
+                    if ran < took { took - ran } else { ran }
+                }
+                _ => Duration::ZERO,
+            };
+            took.saturating_add(left)
+        }
+    }
+
+    /// One model per graphics card, both at once for a batch. Each photo goes to the card that would finish it first,
+    /// by the run times measured on each card (a card that also renders the export runs the model slower); on a tie,
+    /// the second card, so the card for editing stays with the photo on screen.
     pub(crate) struct Cards<M> {
         /// One per card, in [`gpu::CARDS`] order.
         slots: Mutex<[Slot<M>; 2]>,
@@ -199,9 +223,15 @@ pub mod runner {
                     Some(m) => Ok(m),
                     None => load(card).map(Arc::new),
                 };
-                match model.and_then(|m| f(&m).map(|r| (m, r))) {
+                let mut ran = None;
+                match model.and_then(|m| {
+                    let started = Instant::now();
+                    let r = f(&m);
+                    ran = Some(started.elapsed());
+                    r.map(|r| (m, r))
+                }) {
                     Ok((m, r)) => {
-                        self.release(i, Some(m), false);
+                        self.release(i, Some(m), false, ran);
                         return Some(r);
                     }
                     Err(e) => {
@@ -212,7 +242,7 @@ pub mod runner {
                             card.id(),
                             if passing { "this photo goes elsewhere" } else { "not using it again" }
                         );
-                        self.release(i, None, !passing);
+                        self.release(i, None, !passing, None);
                         if passing {
                             break;
                         }
@@ -235,24 +265,41 @@ pub mod runner {
             Ok(m)
         }
 
+        /// The card that would finish a photo first ([`Slot::done_after`]); waits while that card is busy and still
+        /// the first to finish.
         fn acquire(&self) -> Option<(usize, Option<Arc<M>>)> {
             let mut s = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                if s.iter().all(|x| x.dead) {
-                    return None;
-                }
-                if let Some((i, slot)) = s.iter_mut().enumerate().find(|(_, x)| !x.dead && !x.busy) {
+                let now = Instant::now();
+                let (i, done) = s.iter().enumerate().filter(|(_, x)| !x.dead).map(|(i, x)| (i, x.done_after(now))).min_by_key(|&(i, d)| (d, i))?;
+                let slot = s.get_mut(i)?;
+                if !slot.busy {
                     slot.busy = true;
+                    slot.since = Some(now);
                     return Some((i, slot.model.clone()));
                 }
-                s = self.freed.wait(s).unwrap_or_else(PoisonError::into_inner);
+                // woken when a card frees; else once the busy card's run should be over, to choose again
+                let left = done.saturating_sub(slot.took.unwrap_or(Duration::ZERO));
+                s = self
+                    .freed
+                    .wait_timeout(s, left.clamp(Duration::from_millis(1), Duration::from_millis(500)))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
             }
         }
 
-        fn release(&self, i: usize, model: Option<Arc<M>>, dead: bool) {
+        /// Free card `i`, with how long the model ran on it (`ran`, for its moving average) when it did.
+        fn release(&self, i: usize, model: Option<Arc<M>>, dead: bool, ran: Option<Duration>) {
             let mut s = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(slot) = s.get_mut(i) {
                 slot.busy = false;
+                slot.since = None;
+                if let Some(ran) = ran {
+                    slot.took = Some(match slot.took {
+                        Some(t) => t.mul_f64(0.75).saturating_add(ran.mul_f64(0.25)),
+                        None => ran,
+                    });
+                }
                 if dead {
                     slot.dead = true;
                     slot.model = None;
@@ -351,6 +398,48 @@ pub mod runner {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// A model that takes `ms(card)` milliseconds a run and says which card it ran on.
+        fn timed(cards: &Cards<Card>, ms: impl Fn(Card) -> u64) -> Card {
+            cards
+                .run("test model", Ok, |c: &Card| {
+                    std::thread::sleep(Duration::from_millis(ms(*c)));
+                    Ok(*c)
+                })
+                .expect("a card ran it")
+        }
+
+        /// Each card runs a photo once, then every photo of a one-at-a-time batch goes to the card that runs the model
+        /// faster (it used to go to the second card whatever the speed: the editing card three times faster sat idle).
+        #[test]
+        fn each_photo_goes_to_the_card_that_runs_the_model_faster() {
+            let cards = Cards::new();
+            let ms = |c: Card| if c == Card::Second { 60 } else { 5 };
+            let on: Vec<Card> = (0..8).map(|_| timed(&cards, ms)).collect();
+            assert_eq!(on[..2], [Card::Second, Card::Editing], "each card is tried once: {on:?}");
+            assert!(on[2..].iter().all(|c| *c == Card::Editing), "the slower card took a photo: {on:?}");
+            // the other way round: the second card the faster one
+            let cards = Cards::new();
+            let on: Vec<Card> = (0..8).map(|_| timed(&cards, |c| ms(c.other()))).collect();
+            assert!(on[2..].iter().all(|c| *c == Card::Second), "{on:?}");
+        }
+
+        /// Two photos at once on cards of the same speed: one on each card (a card that is busy would finish the
+        /// second photo later than the free one).
+        #[test]
+        fn two_photos_at_once_run_on_both_cards() {
+            let cards = Cards::new();
+            let ms = |_| 80;
+            timed(&cards, ms);
+            timed(&cards, ms);
+            let mut on = std::thread::scope(|t| {
+                let a = t.spawn(|| timed(&cards, ms));
+                let b = t.spawn(|| timed(&cards, ms));
+                [a.join().unwrap(), b.join().unwrap()]
+            });
+            on.sort_by_key(|c| *c == Card::Editing);
+            assert_eq!(on, [Card::Second, Card::Editing]);
+        }
 
         /// The model on each graphics card gives the CPU's matte (tiny random checkpoint, all of the network's parts:
         /// shifted windows, patch merging, multi-scale input, deformable ASPP, gates).

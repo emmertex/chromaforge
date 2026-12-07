@@ -50,6 +50,7 @@ pub mod comments_ui {
 }
 pub mod control;
 pub mod creations_ui;
+mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dng_update_task;
@@ -85,6 +86,8 @@ pub mod legacy;
 pub mod libtools;
 pub mod lightroom_destination;
 pub mod lightroom_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lightroom_publish;
 pub mod links;
 pub mod loupe_timing;
 pub mod lrc_menus;
@@ -363,6 +366,8 @@ mod tests_library_problem;
 mod tests_libtools;
 #[cfg(test)]
 mod tests_lightroom_destination;
+#[cfg(test)]
+mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
@@ -2933,6 +2938,7 @@ impl LccApp {
         panels::denoise::pump(self, ctx);
         panels::plugin_filters::pump(self, ctx);
         quality_scan::pump(self, ctx);
+        cull_scan::pump(self, ctx);
         panels::right::dust_pump(self, ctx);
         panels::faces::pump(self, ctx);
         focus_scan::pump(self, ctx);

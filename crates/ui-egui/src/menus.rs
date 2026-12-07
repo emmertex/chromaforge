@@ -842,6 +842,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "ui.prompt" {
         return Some(prompt_command(app, p));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == lcc_engine::lightroom_publish::COMMAND {
+        // the catalog is read in the background (seconds on a large catalog)
+        return crate::lightroom_publish::command(app, p);
+    }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);
@@ -2893,6 +2898,10 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "dialog.cull" => {
             let (burst_gap, similarity) = app.ui.cull_burst.unwrap_or((10.0, 0.93));
+            let active_col = match app.session.source {
+                lcc_engine::LibrarySource::Album(id) => Some(id.0),
+                _ => None,
+            };
             app.ui.dialog = Some(Dialog::Cull {
                 reject_below: 0.0,
                 pick_best: true,
@@ -2904,6 +2913,19 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 blurry_eyes: false,
                 soft_eyes: false,
                 everyone: false,
+                scope: "auto".to_string(),
+                collection: active_col,
+                thresholds: lcc_catalog::CullThresholds::default(),
+                stack_bursts: false,
+                ignore_timestamp: false,
+                rescan: false,
+                select_label: String::new(),
+                review_label: String::new(),
+                reject_label: String::new(),
+                select_collection: None,
+                reject_collection: None,
+                document_collection: None,
+                move_from_collection: false,
             });
             Ok(Value::Null)
         }

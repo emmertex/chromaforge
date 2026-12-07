@@ -109,6 +109,8 @@ pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_print;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
 pub mod link;
@@ -801,6 +803,10 @@ pub struct Session {
     /// written as one undo step when it ends, and the frame it ends on answers with its summary
     /// (`photo.qualityScanPump`).
     pub quality_scan: Option<quality_scan::QualityScanRun>,
+    /// Assisted Culling's background scan (`photo.analyze` / `photo.analyzePump`), when one runs.
+    pub cull_analyze: Option<cmd::cull::CullAnalyzeRun>,
+    /// Assisted Culling's background burst-stacking run (`cull.stackBursts` / `cull.stackBurstsPump`), when one runs.
+    pub cull_stack: Option<cmd::cull::CullStackRun>,
     /// Video playback, trim and poster (M14.4/M14.6): the decoder backend and the player.
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
@@ -1126,6 +1132,8 @@ impl Session {
             folder_new: Default::default(),
             activity: Default::default(),
             quality_scan: None,
+            cull_analyze: None,
+            cull_stack: None,
             video: Default::default(),
             genfill: Default::default(),
             edge_fill: Default::default(),
@@ -3234,6 +3242,8 @@ mod tests_library;
 mod tests_lightroom_folder;
 #[cfg(test)]
 mod tests_lightroom_history;
+#[cfg(test)]
+mod tests_lightroom_publish;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_marketplace;
