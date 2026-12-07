@@ -158,7 +158,9 @@ fn actions() -> Vec<Action> {
             exec(h, "panel.masking", json!({}));
         }),
         ("the mask deleted", |h| {
-            exec(h, "mask.delete", json!({}));
+            if let Some(id) = develop(h).masks.last().map(|m| m.id) {
+                exec(h, "mask.delete", json!({"id": id}));
+            }
         }),
     ]
 }
@@ -221,13 +223,28 @@ fn the_automatic_rule_shows_a_mask_only_while_it_has_nothing_to_judge() {
     assert!(!h.app.ui.mask_overlay, "a tool armed for a mask that starts with settings shows no overlay");
 }
 
-/// A row or pin hover shows its mask only while the pointer is there, and never outside Masking.
+/// A row or pin hover shows its mask only while the pointer is there, and never outside Masking or with O off.
 #[test]
 fn a_hover_shows_a_mask_only_while_it_lasts() {
     let mut h = masking();
-    exec(&mut h, "view.maskOverlay", json!({"show": false}));
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.4, 0.5], "rx": 0.2, "ry": 0.2}));
+    // a mask with settings is judged by its effect, so only the pointer brings its overlay up
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.5}}));
+    h.app.ui.mask_adjusting_until = None;
+    h.app.ui.mask_peek_until = None;
     let id = develop(&h).masks[0].id;
+    assert!(!mask_drawn(&h), "settled, nothing is drawn");
+    // with O off the pointer brings nothing back
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    h.app.ui.mask_hover = Some(id);
+    h.app.ui.mask_pin_hover = Some(id);
+    assert!(!mask_drawn(&h), "O off: the pointer on a row or pin shows nothing");
+    h.app.ui.mask_hover = None;
+    h.app.ui.mask_pin_hover = None;
+    h.app.ui.mask_overlay_hidden = false;
+    h.app.ui.mask_overlay_pinned = false;
+    h.app.ui.mask_overlay_auto = true;
+    h.app.sync_overlay();
     h.app.ui.mask_hover = Some(id);
     assert!(mask_drawn(&h), "the pointer on the mask's row shows it");
     h.app.ui.mask_hover = None;
@@ -239,7 +256,7 @@ fn a_hover_shows_a_mask_only_while_it_lasts() {
     assert_eq!((h.app.ui.mask_hover, h.app.ui.mask_pin_hover), (None, None), "leaving Masking ends both");
     exec(&mut h, "panel.masking", json!({}));
     h.step();
-    assert_nothing_shows(&h, "coming back to Masking");
+    assert!(!mask_drawn(&h), "coming back to Masking");
 }
 
 /// A peek belongs to the mask it was armed for: another mask or photo ends it.

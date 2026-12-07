@@ -66,6 +66,8 @@ fn overlays_hide_while_any_slider_adjusts_and_come_back_as_they_were() {
 #[test]
 fn the_tool_graphics_hide_while_a_slider_adjusts() {
     let mut h = detail("panel.masking");
+    // (the selected mask's outline and handles follow Tool Overlay; Auto waits for the pointer on the photo)
+    h.app.ui.tool_overlay = crate::state::ToolOverlay::Always;
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.2, "ry": 0.2}));
     h.step();
     h.step();
