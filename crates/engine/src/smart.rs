@@ -225,6 +225,13 @@ pub fn encode(img: &Rgb32f, info: Option<&SourceInfo>) -> Result<Vec<u8>, String
 /// Decode a smart preview back into a source image, its stored camera tone curve and the stored
 /// decoder facts (an invalid curve or tail is ignored, like a missing one).
 pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
+    decode_fit(bytes, None)
+}
+
+/// [`decode`], the picture no longer than `max_edge` on its long side (`None`: its own size). The JPEG is
+/// decoded smaller in the DCT domain (1/2, 1/4, 1/8) before the last fit, so a grid thumbnail of a 2560 px
+/// smart preview never holds the 2560 px picture as 3 × f32 a pixel (56 MB) on the way to 512 px.
+pub fn decode_fit(bytes: &[u8], max_edge: Option<usize>) -> Result<(Rgb32f, Option<CameraTone>, Option<SourceInfo>), String> {
     let rest = bytes.strip_prefix(MAGIC).ok_or("not a smart preview")?;
     let nl = rest.iter().position(|b| *b == b'\n').ok_or("bad smart preview")?;
     let head: serde_json::Value = serde_json::from_slice(&rest[..nl]).map_err(|e| e.to_string())?;
@@ -236,7 +243,8 @@ pub fn decode(bytes: &[u8]) -> Result<(Rgb32f, Option<CameraTone>, Option<Source
     if end <= start {
         return Err("bad smart preview".into());
     }
-    let opts = lcc_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, ..Default::default() };
+    let edge = max_edge.map(|e| u32::try_from(e.max(1)).unwrap_or(u32::MAX));
+    let opts = lcc_codecs::DecodeOptions { max_pixels: MAX_PROXY_PIXELS, max_size: edge.map(|e| (e, e)), ..Default::default() };
     let d = lcc_codecs::decode(bytes.get(start..end).ok_or("bad smart preview")?, opts).map_err(|e| e.to_string())?;
     // the decoder undoes the sRGB encoding; the values are the source's own primaries
     let mut img = d.image;
@@ -509,8 +517,14 @@ pub fn mark_look_checked(dir: &Path) -> Result<(), String> {
 
 /// Load the proxy at `path`.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
+    load_fit(path, None)
+}
+
+/// [`load`], the picture no longer than `max_edge` ([`decode_fit`]; `None` or a size the proxy is within: its own
+/// size).
+pub fn load_fit(path: &Path, max_edge: Option<usize>) -> Result<crate::media::DecodedSource, String> {
     let b = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    decode(&b).map(|(image, camera_tone, info)| crate::media::DecodedSource {
+    decode_fit(&b, max_edge).map(|(image, camera_tone, info)| crate::media::DecodedSource {
         image: Arc::new(image),
         info,
         camera_tone,

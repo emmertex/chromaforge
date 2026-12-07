@@ -998,7 +998,7 @@ fn original_only(source: crate::media::SourceRef) -> Option<crate::media::Source
     use crate::media::SourceRef;
     match source {
         SourceRef::File { path, max_edge, loader, denoise, options, .. } => {
-            Some(SourceRef::File { path, max_edge, loader, fallback: None, denoise, options, reduced: None })
+            Some(SourceRef::File { path, max_edge, loader, fallback: None, fallback_fit: false, denoise, options, reduced: None })
         }
         SourceRef::Loaded(d) if d.info.is_some() && !d.from_proxy && !d.reduced => Some(SourceRef::Loaded(d)),
         _ => None,
@@ -1531,6 +1531,7 @@ mod tests {
             max_edge: 512,
             loader: None,
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: Default::default(),
             reduced: None,
