@@ -52,11 +52,22 @@ pub fn main(activity: AndroidApp) {
     let keyboard_host = host.clone();
     let staging_dir = activity.external_data_path().map(|d| d.join(crate::staging::DIR_NAME));
 
-    let options = eframe::NativeOptions { android_app: Some(activity), renderer: eframe::Renderer::Wgpu, ..Default::default() };
+    let mut options = eframe::NativeOptions { android_app: Some(activity), renderer: eframe::Renderer::Wgpu, ..Default::default() };
+    phone_window_device(&mut options.wgpu_options);
     let result = eframe::run_native(
         lcc_brand::DISPLAY_NAME,
         options,
         Box::new(move |cc| {
+            // The GPU renderer runs on the window's device, as on the desktop (`offer_window_device` there), not on a
+            // second Vulkan device of its own: a phone's GPU memory is its RAM, and two devices each kept blocks of it
+            // reserved. Offered before anything asks for the renderer's device (`gpu::warm_up` runs from the first
+            // frames); a device that doesn't suit is declined and the renderer makes its own as before.
+            if let Some(rs) = &cc.wgpu_render_state {
+                if lcc_engine::gpu::ready() {
+                    log::warn!("gpu: the renderer's device was made before the window's was offered; it keeps its own");
+                }
+                lcc_engine::gpu::offer_window_device(rs.device.clone(), rs.queue.clone(), &rs.adapter);
+            }
             let (session, problem) = open_session(library);
             if let Some(h) = &host {
                 h.set_copy_progress(Arc::new(crate::copies::CopyRows::new(session.activity.clone())));
@@ -359,5 +370,29 @@ impl egui::DroppedFile for SharedFile {
     }
     fn bytes(&self) -> Result<Vec<u8>, String> {
         std::fs::read(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))
+    }
+}
+
+/// The window's GPU device, which the GPU renderer adopts (`lcc_engine::gpu::offer_window_device`).
+///
+/// It reserves memory in small blocks. wgpu's default (`Performance`) takes 128–256 MiB blocks for each
+/// kind of memory used: on a phone, whose GPU shares the RAM, that held ~400 MB from the first frame and
+/// helped the low-memory killer pick the app. `MemoryUsage` takes 8–64 MiB blocks (the renderer's buffers
+/// on it too, since it shares the device).
+///
+/// It has the adapter's limits, as the desktop window's device (`window_gpu::base_options`) and the
+/// renderer's own device have: egui-wgpu's default (wgpu's `Limits::default()`) allows 8 storage buffers a
+/// shader stage, where the renderer's kernels need 10, and 128 MiB storage bindings, where a 24 MP photo is
+/// a 275 MiB buffer; the renderer would decline such a device and make a second one.
+fn phone_window_device(options: &mut eframe::egui_wgpu::WgpuConfiguration) {
+    use eframe::egui_wgpu::{WgpuSetup, wgpu};
+    if let WgpuSetup::CreateNew(n) = &mut options.wgpu_setup {
+        let default = n.device_descriptor.clone();
+        n.device_descriptor = std::sync::Arc::new(move |adapter| {
+            let d = default(adapter);
+            // (GL keeps egui-wgpu's conservative limits, as the desktop's window does)
+            let required_limits = if adapter.get_info().backend == wgpu::Backend::Gl { d.required_limits.clone() } else { adapter.limits() };
+            wgpu::DeviceDescriptor { label: Some("window"), memory_hints: wgpu::MemoryHints::MemoryUsage, required_limits, ..d }
+        });
     }
 }
