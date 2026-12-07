@@ -256,6 +256,7 @@
   "Step {n} of {total}": "Bước {n}/{total}",
   "Stop waiting: {task}?": "Dừng chờ: {task}?",
   "Style {n}": "Kiểu {n}",
+  "Suggested Category {n}": "Danh mục được đề xuất {n}",
   "Suggested as {name}: {percent:.0}%": "Được đề xuất là {name}: {percent:.0}%",
   "Suggested as {}": "Gợi ý là {}",
   "Suggested as {}. Confirm the faces that are them.": "Gợi ý là {}. Xác nhận những khuôn mặt đúng là người đó.",

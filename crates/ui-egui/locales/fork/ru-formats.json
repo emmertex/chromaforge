@@ -216,6 +216,7 @@
   "Step {n} of {total}": "Шаг {n} из {total}",
   "Stop waiting: {task}?": "Прекратить ожидание: {task}?",
   "Style {n}": "Стиль {n}",
+  "Suggested Category {n}": "Предложенная категория {n}",
   "Suggested as {name}: {percent:.0}%": "Предложено имя {name}: {percent:.0}%",
   "Suggested as {}": "Предложено как {}",
   "Suggested as {}. Confirm the faces that are them.": "Предложено как {}. Подтвердите лица, которые принадлежат этому человеку.",

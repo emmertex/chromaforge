@@ -221,6 +221,7 @@
   "Step {n} of {total}": "Krok {n} z {total}",
   "Stop waiting: {task}?": "Przestać czekać: {task}?",
   "Style {n}": "Styl {n}",
+  "Suggested Category {n}": "Sugerowana kategoria {n}",
   "Suggested as {name}: {percent:.0}%": "Sugerowana osoba: {name} ({percent:.0}%)",
   "Suggested as {}": "Sugerowane jako {}",
   "Suggested as {}. Confirm the faces that are them.": "Sugerowane jako {}. Potwierdź twarze, które są tą osobą.",

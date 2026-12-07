@@ -221,6 +221,7 @@
   "Step {n} of {total}": "Krok {n} z {total}",
   "Stop waiting: {task}?": "Přestat čekat: {task}?",
   "Style {n}": "Styl {n}",
+  "Suggested Category {n}": "Navržená kategorie {n}",
   "Suggested as {name}: {percent:.0}%": "Navrženo jako {name}: {percent:.0} %",
   "Suggested as {}": "Navrženo jako {}",
   "Suggested as {}. Confirm the faces that are them.": "Navrženo jako {}. Potvrďte obličeje, které jsou to oni.",
