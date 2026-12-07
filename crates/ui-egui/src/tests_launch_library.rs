@@ -596,8 +596,23 @@ fn kept_open(h: &Headless) -> bool {
     h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose))
 }
 
+/// Outside macOS the window's × stays a quit: no list, and the close is let through.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn closing_the_window_still_quits_outside_macos() {
+    let dir = temp("close-quits");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    close_from_host(&mut h);
+    assert!(!kept_open(&h), "the close isn't cancelled");
+    assert!(h.app.library_problem.is_none(), "and no list opens");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// ⌘W (and the close button, the same request) leaves the app running and shows Open Catalog over the
 /// catalog on show; Esc goes back to it, and a second ⌘W shows the list again.
+#[cfg(target_os = "macos")]
 #[test]
 fn closing_the_window_opens_the_catalog_list_instead_of_quitting() {
     let dir = temp("close-opens");

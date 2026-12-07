@@ -1054,7 +1054,7 @@ pub struct LccApp {
     /// through without asking again (a task that can't be stopped is still running) or logging twice.
     pub quit_closing: bool,
     /// The app itself asked the window to close (Quit, the Update window's relaunch): that close request is a quit.
-    /// One the host starts (⌘W, the close button) opens Open Catalog instead.
+    /// One the host starts (⌘W, the close button) opens Open Catalog instead, on macOS.
     pub app_closing: bool,
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
@@ -1377,8 +1377,9 @@ impl LccApp {
     /// A close the host started (⌘W, the close button) is answered by Open Catalog over the library on show, and the
     /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
     /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
-    /// the close then goes on as a quit.
-    #[cfg(not(target_arch = "wasm32"))]
+    /// the close then goes on as a quit. On macOS only: elsewhere the window's × is how the app is quit, and a
+    /// cancelled close would also stand in the way of a logoff or shutdown.
+    #[cfg(target_os = "macos")]
     fn close_opens_catalogs(&mut self) -> bool {
         if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
             return false;
@@ -1391,8 +1392,8 @@ impl LccApp {
         panels::library_problem::offer_list(self).is_ok()
     }
 
-    /// (the web app has no catalogs to choose from)
-    #[cfg(target_arch = "wasm32")]
+    /// (other systems: the close is a quit, as it always was)
+    #[cfg(not(target_os = "macos"))]
     fn close_opens_catalogs(&mut self) -> bool {
         false
     }
@@ -2758,11 +2759,9 @@ impl LccApp {
         // back for a close the quit questions already allowed goes through
         if ctx.input(|i| i.viewport().close_requested()) {
             let own = std::mem::take(&mut self.app_closing);
-            if std::mem::take(&mut self.quit_closing) {
-            } else if !own && self.close_opens_catalogs() {
-                // ⌘W and the close button leave the app running: Open Catalog comes over the catalog
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            } else if !panels::notices::may_close(self) {
+            let allowed = std::mem::take(&mut self.quit_closing);
+            // (on macOS ⌘W and the close button leave the app running: Open Catalog comes over the catalog)
+            if !allowed && ((!own && self.close_opens_catalogs()) || !panels::notices::may_close(self)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
