@@ -3147,7 +3147,8 @@ fn brush_release_requests_mask_overlay_immediately() {
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.6}}));
     h.app.ui.mask_adjusting_until = None;
     exec(&mut h, "view.maskOverlay", json!({"show": true}));
-    exec(&mut h, "tool.brush", json!({}));
+    // (the brush on the mask just made: a plain `tool.brush` arms a new one)
+    exec(&mut h, "tool.brush", json!({"selected": true}));
     h.app.ui.brush_auto_mask = false;
     h.settle(SETTLE);
 
