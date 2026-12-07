@@ -770,7 +770,13 @@ const TILE_PRIORITY: u32 = 99;
 /// source is copied 1:1 (no resample in the pipeline, whose prefilter and bilinear pass soften
 /// detail near the output's limit) and shrunk once, by the Lanczos display fit. A user's explicit
 /// Preview size below the preview level still caps it.
+///
+/// A screen-sized viewer (a phone's, [`crate::region::screen_sized`]) renders at the drawn size itself: the pipeline's
+/// buffers then hold the screen's pixels, not the preview's five times as many.
 fn rest_edge(settings: &crate::state::AppSettings, main_edge: usize, native_long: usize, texture_side: usize) -> usize {
+    if crate::region::screen_sized() {
+        return main_edge.min(texture_side.max(crate::state::MIN_TEXTURE_SIDE));
+    }
     let limit = if settings.preview_limit == 0 { usize::MAX } else { settings.preview_limit as usize };
     let floor = lcc_engine::SourceLevel::Preview.max_edge().min(limit).min(native_long);
     main_edge.max(floor).min(texture_side.max(crate::state::MIN_TEXTURE_SIDE))
@@ -1257,6 +1263,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         draft,
         // (the crop tool shows the whole photo, turned: no zoomed windows)
         windows: !crop_tool,
+        fit_long: Some({
+            let fit = fit_rect(main_area, aspect, Zoom::Fit, native, ppp, (0.0, 0.0));
+            fit.width().max(fit.height()) * ppp
+        }),
     };
     let mut plan = crate::region::plan(&app.ui.settings, sizes);
     if plan.window_edge.is_some_and(|edge| app.window_refused == Some((id, look, edge))) {
@@ -1424,7 +1434,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 targets.retain(|t| lcc_engine::prep::marked(&app.session, *t));
             }
             // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
-            let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
+            let at_once = prefetch_at_once(crate::region::screen_sized(), lcc_engine::memory::limits().gpu_pool, render_box(want, aspect));
+            let mut room = at_once.saturating_sub(app.renderer.prefetches_pending());
             let mut nearest = [false; 2];
             for nid in targets {
                 if room == 0 {
@@ -2841,6 +2852,25 @@ const DECODED_AHEAD: usize = 2;
 /// in the view: a step keeps the photos still ahead in the slots they have (nothing is asked for
 /// twice), and a jump to another part of the shoot replaces what was waiting.
 const FAR_PREFETCH_SLOTS: usize = 2 * lcc_engine::prep::MAX_AHEAD as usize + 2;
+
+/// Device bytes a screen-sized viewer's render takes per pixel it renders, about: its stages' float planes and the
+/// joint colour noise reduction's bands (measured on the phone-sized viewer: 76 MB at the peak of a 945 x 630 render
+/// from a 2560 px preview, of which 50 MB were the preview's upload).
+const SCREEN_RENDER_BYTES_PER_PX: usize = 48;
+
+/// The preview's upload, which every render of a photo samples from ([`lcc_engine::SourceLevel::Preview`], 4:3).
+const PREVIEW_UPLOAD_BYTES: usize = 2560 * 1920 * 12;
+
+/// The neighbours prepared at once ([`PREFETCH_AT_ONCE`]): on a screen-sized viewer (a phone's), only as many as the
+/// GPU pool's share of the memory budget (`pool` bytes) holds renders of `size` (at least one, so the neighbours are
+/// still ready, one after the other). The swipe on a 7 GB phone had the photo's render and two neighbours' in flight.
+fn prefetch_at_once(screen_sized: bool, pool: u64, size: (usize, usize)) -> usize {
+    if !screen_sized {
+        return PREFETCH_AT_ONCE;
+    }
+    let per_render = size.0.saturating_mul(size.1).saturating_mul(SCREEN_RENDER_BYTES_PER_PX).saturating_add(PREVIEW_UPLOAD_BYTES);
+    (usize::try_from(pool).unwrap_or(usize::MAX) / per_render.max(1)).clamp(1, PREFETCH_AT_ONCE)
+}
 
 fn far_prefetch_slot(at: usize) -> Slot {
     Slot::Prefetch((FIRST_FAR_PREFETCH + at % FAR_PREFETCH_SLOTS) as u8)
@@ -7254,6 +7284,21 @@ mod tests {
         assert_eq!(map.for_mask(false), map);
         let flat = CanvasMap::new(&Frame::new(600, 400, &DevelopSettings::default(), true), map.rect);
         assert_eq!(flat.for_mask(true).norm(q), flat.norm(q));
+    }
+
+    // Given a phone's screen-sized viewer, the neighbours prepared at once follow the memory budget's GPU share:
+    // one on a 7 GB phone, two (as on a computer) where the share holds both, never none
+    #[test]
+    fn a_phone_prepares_as_many_neighbours_at_once_as_its_budget_holds() {
+        let s23 = lcc_engine::memory::shares((7 << 30) / 8, true).gpu_pool;
+        let big = lcc_engine::memory::shares((16usize << 30) / 8, true).gpu_pool;
+        use super::{PREFETCH_AT_ONCE, prefetch_at_once};
+        let screen = (1088, 725);
+        assert_eq!(prefetch_at_once(false, s23, screen), PREFETCH_AT_ONCE, "a computer as before");
+        assert_eq!(prefetch_at_once(true, s23, screen), 1);
+        assert_eq!(prefetch_at_once(true, big, screen), 2);
+        assert_eq!(prefetch_at_once(true, 0, screen), 1, "at least one: the swipe stays instant");
+        assert_eq!(prefetch_at_once(true, u64::MAX, (usize::MAX, usize::MAX)), 1);
     }
 
     #[test]

@@ -20,6 +20,25 @@ pub const MAX_MARGIN: usize = 3072;
 /// the music player with it).
 const PHONE: bool = cfg!(target_os = "android");
 
+/// The viewer renders what the screen shows, at the screen's pixels: the whole photo at the size it is drawn (not at
+/// the preview level, [`crate::panels::detail`]'s `rest_edge`), and when zoomed in, the window on screen over a whole
+/// frame as small as the fit view's. A phone (see [`PHONE`]): its GPU memory is its RAM, and the viewer's renders of
+/// the 2560 px preview (five times the screen's pixels, three of them in flight at a swipe) held 444-817 MB of buffers
+/// there. A computer keeps rendering at the preview level and shrinking that once, which is sharper.
+static SCREEN_SIZED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(PHONE);
+
+/// See [`SCREEN_SIZED`].
+pub fn screen_sized() -> bool {
+    SCREEN_SIZED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Make the viewer render as a phone's does (tests of the phone's viewer on a computer, in a process of their own:
+/// this is the process's).
+#[cfg(test)]
+pub(crate) fn set_screen_sized(on: bool) {
+    SCREEN_SIZED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The most a window may span on either axis: a bound on its texture whatever the window size
 /// (6144² is a 151 MB texture, and the render behind it several 450 MB float buffers; 3072² is
 /// 38 MB and 113 MB, and still holds a phone's whole screen at 100 %).
@@ -95,6 +114,9 @@ pub struct ViewSizes {
     /// that needs whole-frame context, or a read too far for one window). Mask
     /// overlays and soft proofing are window-safe.
     pub windows: bool,
+    /// Long edge of the whole photo as drawn at Fit (physical px), where known: zoomed in on a screen-sized viewer
+    /// ([`screen_sized`]) the whole frame under the window is no bigger than that.
+    pub fit_long: Option<f32>,
 }
 
 /// What the loupe renders for a view: the whole frame at about canvas size, and, once the view is
@@ -563,7 +585,13 @@ pub fn plan(settings: &crate::state::AppSettings, v: ViewSizes) -> LoupePlan {
     // with a window over it, the whole-frame draft is hidden (it feeds the histogram and stands in
     // where the window has no pixels yet): the small draft does, and the window keeps the frame time
     let scale = if window_edge.is_some() && v.draft.is_some() { scale.min(CPU_DRAFT_SCALE) } else { scale };
-    LoupePlan { main_edge: edge_at(scale), window_edge }
+    // a screen-sized viewer zoomed in: the whole frame stays the fit view's size (the window covers the screen; the
+    // frame shows only where it has no pixels yet, stretched as it was at fit)
+    let main_edge = match v.fit_long.filter(|f| window_edge.is_some() && screen_sized() && f.is_finite()) {
+        Some(fit) => settings.loupe_edge(fit.max(8.0).min(canvas_long) * scale, v.native_long, v.texture_side).min(source_cap),
+        None => edge_at(scale),
+    };
+    LoupePlan { main_edge, window_edge }
 }
 
 /// How long the photo must stay unchanged in an open interaction before the view renders at full
@@ -1090,7 +1118,7 @@ mod tests {
     }
 
     fn sizes(drawn: f32, canvas: f32, native: usize) -> ViewSizes {
-        ViewSizes { drawn_long: drawn, canvas_long: canvas, native_long: native, texture_side: BIG, draft: None, windows: true }
+        ViewSizes { drawn_long: drawn, canvas_long: canvas, native_long: native, texture_side: BIG, draft: None, windows: true, fit_long: None }
     }
 
     fn auto() -> AppSettings {
