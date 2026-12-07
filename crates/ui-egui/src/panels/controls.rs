@@ -734,7 +734,8 @@ fn loupedeck_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32
 /// control the first time it moves.
 fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
     heading(ui, t, "MIDI controllers");
-    if cfg!(not(any(windows, target_os = "macos"))) {
+    // tests show the whole section everywhere: they feed it synthetic MIDI, with no backend
+    if cfg!(not(any(windows, target_os = "macos", test))) {
         hint(ui, t, "MIDI controllers work on Windows and macOS.");
         return;
     }
