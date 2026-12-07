@@ -197,13 +197,7 @@ fn load_frame_method(bytes: &[u8], max_edge: Option<usize>, orient: bool, colour
         None => lcc_codecs::DecodeOptions::default(),
     };
     let d = lcc_codecs::decode(bytes, opts).map_err(|e| MergeError::Decode(e.to_string()))?;
-    let mut image = d.image;
-    if let Some(m) = max_edge
-        && image.width.max(image.height) > m
-    {
-        image = fit(&image, m, m, Filter::Box);
-    }
-    sanitize(&mut image);
+    let image = cleaned_to_fit(d.image, max_edge);
     // A floating-point file (EXR, Radiance, float TIFF) stores radiance past 1.0 and has no saturation level.
     let clip = if d.float { unclipped_level(&image) } else { detect_clip(&image) };
     let mut f = Frame {
@@ -301,6 +295,17 @@ fn raw_frame(
     Ok(f)
 }
 
+/// A decoded frame's samples made finite ([`sanitize`]) and then, when it is larger than `max_edge`, box-resized to it: in
+/// that order, as [`raw_frame`] has it (a float file the decoder does not resize, an EXR, would otherwise average a single
+/// infinite sample into every output pixel the kernel reaches, and +infinity would then be 65504 over the whole of them).
+fn cleaned_to_fit(mut image: Rgb32f, max_edge: Option<usize>) -> Rgb32f {
+    sanitize(&mut image);
+    match max_edge {
+        Some(m) if image.width.max(image.height) > m => fit(&image, m, m, Filter::Box),
+        _ => image,
+    }
+}
+
 /// Negative values to 0, and NaN / infinite ones (a damaged float file) to what every other float reader makes of them
 /// ([`lcc_codecs::finite_sample`]: NaN and -inf are 0, +inf is the brightest an EXR can say, 65504): one would spread
 /// over every filter that reads it, and +inf is a highlight, not a black hole.
@@ -338,6 +343,27 @@ mod tests {
         let mut img = Rgb32f::from_fn(2, 1, |x, _| if x == 0 { [f32::INFINITY, f32::NAN, -1.0] } else { [0.5, f32::NEG_INFINITY, 2.0] });
         sanitize(&mut img);
         assert_eq!(img.data, [[65504.0, 0.0, 0.0], [0.5, 0.0, 2.0]]);
+    }
+
+    /// A frame is cleaned before it is resized: one +infinity sample in a float file the decoder does not resize (an EXR)
+    /// is the brightest value an EXR can say in its own pixel and is averaged with its neighbours like any other value,
+    /// where resized first it was infinite in every output pixel the kernel reached, and then 65504 in all of them.
+    #[test]
+    fn an_infinite_sample_is_cleaned_before_the_frame_is_resized() {
+        let mut img = Rgb32f::from_fn(8, 8, |_, _| [0.5; 3]);
+        img.data[3 * 8 + 3] = [f32::INFINITY, f32::NAN, f32::NEG_INFINITY];
+        let out = cleaned_to_fit(img.clone(), Some(4));
+        assert_eq!((out.width, out.height), (4, 4), "it was resized");
+        assert!(out.data.iter().all(|p| p.iter().all(|c| c.is_finite() && *c >= 0.0)), "{:?}", out.data);
+        let brightest = out.data.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+        assert!(brightest < 65504.0 / 2.0, "the sample is one of the four the kernel averages, not all of them: {brightest}");
+        assert!(brightest > 1000.0, "and it is still a highlight: {brightest}");
+        // not larger than max_edge, or no max_edge: only cleaned
+        for max in [None, Some(8), Some(100)] {
+            let same = cleaned_to_fit(img.clone(), max);
+            assert_eq!((same.width, same.height), (8, 8));
+            assert_eq!(same.data[3 * 8 + 3], [65504.0, 0.0, 0.0]);
+        }
     }
 
     #[test]

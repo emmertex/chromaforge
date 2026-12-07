@@ -253,8 +253,7 @@ fn nr_col(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) 
     let md = vec3<f32>(b[3u * i], b[3u * i + 1u], b[3u * i + 2u]);
     var out = vec3<f32>(0.0);
     for (var k = 0u; k < 3u; k++) {
-        var s = clamp((abs(c0[k] - md[k]) - lo) / max(hi - lo, 1e-6), 0.0, 1.0);
-        s = s * s * (3.0 - 2.0 * s);
+        let s = sstep(lo, hi, abs(c0[k] - md[k]));
         let tk = t + (1.0 - t) * s;
         out[k] = max((c0[k] + (cb[k] - c0[k]) * tk) * yl, 0.0);
     }
@@ -272,7 +271,8 @@ fn subsample(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroup
 }
 
 // `redeye::eye_pixel` (a: image). P[1] = width, P[2] = eye count, then EYE_WORDS per eye:
-// cx, cy, r, darken, pet, has catchlight, catchlight x, y, r (output pixels).
+// cx, cy, r, darken, pet, has catchlight, catchlight x, y, r (output pixels). The fitted numbers (EYE_*) are
+// `redeye`'s constants, written into the prelude by `constants()`.
 @compute @workgroup_size(256)
 fn redeye_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>) {
     let i = lin_index(g, nw);
@@ -288,19 +288,19 @@ fn redeye_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
         let ex = x - pf(o);
         let ey = y - pf(o + 1u);
         let d = sqrt(ex * ex + ey * ey) / pf(o + 2u);
-        var m = 1.0 - sstep(1.0, 1.35, d);
+        var m = 1.0 - sstep(EYE_RED_DISC.x, EYE_RED_DISC.y, d);
         if (pf(o + 4u) != 0.0) {
-            m = 1.0 - sstep(0.95, 1.2, d);
+            m = 1.0 - sstep(EYE_PET_DISC.x, EYE_PET_DISC.y, d);
         }
         let darken = pf(o + 3u);
         if (m > 0.0) {
             if (pf(o + 4u) != 0.0) {
-                let k = min(lum2020(c), 0.04) * (1.0 - 0.85 * darken);
+                let k = min(lum2020(c), EYE_PET_BLACK) * (1.0 - EYE_PET_DARKEN * darken);
                 c = c + (vec3<f32>(k) - c) * m;
             } else {
                 let red = (c.x - max(c.y, c.z)) / max(c.x, 1e-6);
-                let a = m * sstep(0.25, 0.5, red);
-                let n = 0.5 * (c.y + c.z) * (1.0 - 0.9 * darken);
+                let a = m * sstep(EYE_RED_GATE.x, EYE_RED_GATE.y, red);
+                let n = 0.5 * (c.y + c.z) * (1.0 - EYE_RED_DARKEN * darken);
                 c = c + (vec3<f32>(n) - c) * a;
             }
         }
@@ -308,9 +308,9 @@ fn redeye_k(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgroups
             let lx = x - pf(o + 6u);
             let ly = y - pf(o + 7u);
             let dc = sqrt(lx * lx + ly * ly) / pf(o + 8u);
-            let mc = 1.0 - sstep(0.5, 1.0, dc);
+            let mc = 1.0 - sstep(EYE_CATCH_EDGE.x, EYE_CATCH_EDGE.y, dc);
             if (mc > 0.0) {
-                c = c + (vec3<f32>(0.9) - c) * mc;
+                c = c + (vec3<f32>(EYE_CATCH_LEVEL) - c) * mc;
             }
         }
     }
@@ -328,7 +328,7 @@ fn fringe_lab(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgrou
     put_rgb(i, oklab(max(rgb_a(i), vec3<f32>(0.0))));
 }
 
-// `optics::hue_weight`: membership of hue h (deg) in [lo, hi] with 8° shoulders.
+// `optics::hue_weight`: membership of hue h (deg) in [lo, hi] with DEFRINGE_FEATHER° shoulders.
 fn fringe_hue_weight(h: f32, lo: f32, hi: f32) -> f32 {
     let mid = (lo + hi) / 2.0;
     let half = (hi - lo) / 2.0;
@@ -336,7 +336,7 @@ fn fringe_hue_weight(h: f32, lo: f32, hi: f32) -> f32 {
     if (d > 180.0) {
         d = 360.0 - d;
     }
-    return 1.0 - sstep(half, half + 8.0, d);
+    return 1.0 - sstep(half, half + DEFRINGE_FEATHER, d);
 }
 
 // Defringe, last step: desaturate fringe colours at edges (a: OkLab, b / c: lightness min / max
@@ -348,13 +348,13 @@ fn fringe_apply(@builtin(global_invocation_id) g: vec3<u32>, @builtin(num_workgr
     if (i >= pu(0u)) {
         return;
     }
-    let edge = sstep(0.08, 0.25, c[i] - b[i]);
+    let edge = sstep(DEFRINGE_EDGE.x, DEFRINGE_EDGE.y, c[i] - b[i]);
     if (edge <= 0.0) {
         return;
     }
     let lab = rgb_a(i);
     let ch = sqrt(lab.y * lab.y + lab.z * lab.z);
-    let chroma_w = sstep(0.015, 0.05, ch);
+    let chroma_w = sstep(DEFRINGE_CHROMA.x, DEFRINGE_CHROMA.y, ch);
     if (chroma_w <= 0.0) {
         return;
     }
