@@ -78,6 +78,7 @@ fn grid_brackets_rate_mixed_selection_without_resizing_brushes() {
 
 #[test]
 fn detail_masking_and_remove_keep_bracket_brush_sizing() {
+    // (the brush keys size the Masking brush in Masking and the Remove brush in Remove; the Edit panel has no brush)
     for panel in [RightPanel::Edit, RightPanel::Masking, RightPanel::Remove] {
         let mut app = app().unwrap();
         app.ui.view = ViewMode::Detail;
@@ -88,7 +89,8 @@ fn detail_masking_and_remove_keep_bracket_brush_sizing() {
         app.ui.remove_size = 0.05;
         let size = |app: &LccApp| if panel == RightPanel::Remove { app.ui.remove_size / 0.05 } else { app.ui.brush_size / 50.0 };
         frame(&mut app, &ctx, Some(Key::CloseBracket), None);
-        assert!((size(&app) - 1.2).abs() < 1e-5, "{}", size(&app));
+        let grown = if panel == RightPanel::Edit { 1.0 } else { 1.2 };
+        assert!((size(&app) - grown).abs() < 1e-5, "{panel:?}: {}", size(&app));
         frame(&mut app, &ctx, Some(Key::OpenBracket), None);
         assert!((size(&app) - 1.0).abs() < 1e-5, "{}", size(&app));
         assert_eq!(ratings(&app).unwrap(), [0, 2, 5]);
@@ -151,8 +153,12 @@ fn saved_keymap_remapping_unbinding_and_reassignment_win() {
     frame(&mut app, &ctx, Some(Key::OpenBracket), None);
     assert_eq!(ratings(&app).unwrap(), [0, 2, 5]);
     assert_eq!(app.ui.brush_size, brush);
+    // (the brush keys act in the Masking panel of the loupe)
+    app.ui.view = ViewMode::Detail;
+    app.ui.right = RightPanel::Masking;
     frame(&mut app, &ctx, Some(Key::F2), None);
     assert!(app.ui.brush_size > brush, "remapped brush command keeps its meaning");
+    app.ui.view = ViewMode::PhotoGrid;
     super::reset(&mut app.ui.settings.keymap, "brush.smaller").unwrap();
     super::assign(&mut app.ui.settings.keymap, "photo.pick", Some("[")).unwrap();
     frame(&mut app, &ctx, Some(Key::OpenBracket), None);
