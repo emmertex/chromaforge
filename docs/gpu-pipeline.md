@@ -277,6 +277,21 @@ walks the drive.
   per pass cost as much as the passes.
 - `CHROMAFORGE_PROFILE=1` prints GPU stage timings (each stage is then submitted and waited for).
 
+## The window's own device: recovery
+
+The window draws egui on its own device (on Windows always, since GPU-STABLE-4; elsewhere unless the GPU renderer
+shares it). When that device runs out of memory or is lost, egui-wgpu can't stage its buffers and skips every frame.
+Before, the window then stayed blank until the process ended (a 748-photo import ran ~750 renders and model runs at
+once on two cards: ~1,000 `Dropped frame with error: Validation` lines, 0 % CPU, 977 threads). Now `vendor/egui-wgpu`
+(`recover.rs`, see `vendor/README.md`) notices 5 failed frames over 1.5 s and gives the window a **new device on the
+same adapter**: every egui texture is uploaded again from the CPU copy the renderer keeps, the surfaces are made
+again, and the app (`apps/app/src/window_gpu.rs`, `recover_window_device` / `take_device_replaced`) shows a toast and
+draws its own GPU textures again from the next render. Limits: it makes at most three devices in five minutes; it
+doesn't run while the GPU renderer works on the window's device (`CHROMAFORGE_GPU_WINDOW=1`, or non-Windows
+defaults), where `LossWatch` still saves and ends the run; the HDR loupe's own textures wait for a restart. The
+`window_gpu` `LossWatch` (600 failed frames over 20 s, or 30 over 2 s after the GPU reported a loss) stays as the
+last resort.
+
 ## Limits, failures and the CPU fallback
 Issue #78: on an Intel UHD (ICL GT1) iGPU with Mesa/Vulkan, exports from the desktop app came out
 as valid JPEGs that were entirely black, while previews, `chromaforge-cli render` and

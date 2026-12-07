@@ -166,6 +166,14 @@ impl eframe::App for App {
             stopped_while_running(&window_gpu::lost_text(which), log_file.as_deref());
             std::process::exit(1);
         }
+        // the window's device ran out of memory or was lost and was replaced: what the app had put on the old one
+        // itself (renders shown straight from the GPU) is drawn again from its next render
+        if let Some(gone) = window_gpu::take_device_replaced() {
+            if gone > 0 {
+                self.0.renderer.forget_all();
+            }
+            self.0.toast(ctx, "The window started a fresh graphics device and carries on.");
+        }
         #[cfg(target_os = "macos")]
         if let Some(m) = self.3.as_mut()
             && m.update(&mut self.0, ctx)
@@ -1673,6 +1681,7 @@ fn run() -> eframe::Result {
     // HDR display output: an extended-range float surface where the platform and display offer it
     hdr_display::configure(&mut wgpu_options);
     window_gpu::watch_device_loss(&mut wgpu_options, win_files.clone(), window_renderer);
+    window_gpu::recover_window_device(&mut wgpu_options);
     win_files.arm(window_renderer);
     let win_files_app = win_files.clone();
     // the window came up: a failure after this is the app stopping, not a start that failed
