@@ -3,7 +3,10 @@
 //! move the row's bar, count and detail line; counting photos makes the row a batch, with the time
 //! left and a summary at the end. The row's ✕ (or `activity.cancel`) stops the job between calls:
 //! `job.cancelled` says so, every other host call fails with "cancelled", and a reply
-//! `{continue: state}` is not called again.
+//! `{continue: state}` is not called again. Quit Anyway stops it the same way, as a shutdown
+//! (`job.stopReason`, "shutting down"), and gives it the plug-in window
+//! ([`crate::activity::PLUGIN_QUIT_WINDOW`]) to reply; past it the app stops waiting, and what the
+//! job held is dropped.
 //!
 //! A job may read the catalog; its `metadata.setStandard` and `library.add` are held and applied
 //! when it ends, as one undo step ([`super::plugin_held`]). Its reads are
@@ -35,7 +38,7 @@ use super::plugin_held::{self, Held, Holding};
 use super::plugin_programs::{answered, relay_sender};
 use super::plugins::{RelayHost, Relayed, SessionHost, manager_for};
 use crate::Session;
-use crate::activity::{Activity, Cancel, TaskGuard, Unit};
+use crate::activity::{Activity, Cancel, StopReason, TaskGuard, Unit};
 
 /// How long a relayed catalog read waits for the session's thread.
 const ANSWER_WAIT: Duration = Duration::from_secs(60);
@@ -375,6 +378,9 @@ impl JobReporter for Row {
     fn cancelled(&self) -> bool {
         self.guard.is_cancelled()
     }
+    fn shutting_down(&self) -> bool {
+        self.guard.stop_reason() == Some(StopReason::Shutdown)
+    }
 }
 
 impl Row {
@@ -541,6 +547,13 @@ fn report(id: u64, plugin: &str, plugin_name: &str, command: &str, label: &str, 
     v
 }
 
+/// A line about quitting in plug-in `plugin`'s log (in memory) and in the app's (the desktop app keeps its own
+/// crates' `info` lines in its log file, which outlives the process).
+pub(super) fn quit_log(library: &str, plugin: &str, line: String) {
+    log::info!("plug-in {plugin}: {line}");
+    manager_for(library).get_or_insert_with(Manager::in_memory).log_line(plugin, line);
+}
+
 /// Takes a running job off [`RUNNING`] when dropped.
 struct Running;
 
@@ -608,6 +621,18 @@ pub(super) fn run(s: &mut Session, mut call: PendingCall, wait: bool) -> Result<
         return with_held(r, settled.as_ref());
     }
     let host = Holding::new(JobHost(RelayHost::new(relay_sender(), s)));
+    // Quit Anyway gives the job a short window to reply; past it the app stops waiting
+    let window = s.activity.plugin_window();
+    {
+        let (library, plugin, label) = (library.clone(), names.0.clone(), names.3.clone());
+        row.guard.wind_down(move || {
+            quit_log(
+                &library,
+                &plugin,
+                format!("quit: job \"{label}\" didn't reply within {window:?} of being told the app is shutting down; the app stopped waiting for it, and its held catalog writes are dropped"),
+            );
+        });
+    }
     let started = json!({"job": id, "running": true, "plugin": names.0, "command": names.2});
     // the call and its row are moved in; a thread that can't start hands them back
     let (tx, rx) = std::sync::mpsc::channel::<(PendingCall, Row)>();
@@ -619,7 +644,18 @@ pub(super) fn run(s: &mut Session, mut call: PendingCall, wait: bool) -> Result<
         let Ok((mut call, row)) = rx.recv() else { return };
         let mut host = host;
         let outcome = run_guarded(&mut call, &mut host, &row);
-        let ok = outcome.value.is_ok();
+        // past its window after Quit Anyway the app has given up on it: what it held is dropped
+        let in_time = row.guard.finish_in_time();
+        if row.guard.stop_reason() == Some(StopReason::Shutdown) {
+            let label = &names.3;
+            let how = match (&outcome.value, in_time) {
+                (_, false) => "ended after its window; its held catalog writes are dropped",
+                (Ok(_), true) => "replied within its window",
+                (Err(_), true) => "stopped within its window",
+            };
+            quit_log(&library, &names.0, format!("quit: job \"{label}\" {how}"));
+        }
+        let ok = outcome.value.is_ok() && in_time;
         let Holding { inner: job, held } = host;
         // the session's thread applies what the job held, as one undo step
         let settled = settle(held, ok, &step_label(&call), |h, l| {
@@ -1192,5 +1228,182 @@ mod tests {
         row.end();
         assert!(e.contains("internal error"), "a panic ends the job as a failure: {e}");
         assert!(matches!(begin(&mut s), Ok(lcc_plugins::Begun::Call(_))), "and the plug-in isn't left busy");
+    }
+
+    /// A job `go` ("Go Far") of plug-in `id`: sends each of `requests` (at most 4), runs `spin` turns of an empty loop,
+    /// then sends `ask`, if any, and replies the first of `replies` whose needle is in the host's answer to it (an
+    /// empty needle always matches; the last one should have it).
+    fn scripted_job(id: &str, requests: &[&str], spin: u32, ask: Option<&str>, replies: &[(&str, &str)]) -> Vec<u8> {
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Job Test","version":"1.0.0","requires":["jobs"],"permissions":{{"catalog":true,"metadataWrite":true,"libraryAdd":true}},"commands":[{{"id":"go","label":"Go Far","job":true}}]}}"#
+        );
+        let esc = |s: &str| s.replace('"', "\\\"");
+        let ret = |at: usize, len: usize| format!("(i64.or (i64.shl (i64.const {len}) (i64.const 32)) (i64.const {at}))");
+        let mut data = String::new();
+        let mut body = String::new();
+        for (k, r) in requests.iter().enumerate() {
+            data.push_str(&format!("(data (i32.const {}) \"{}\")", 8192 + 1024 * k, esc(r)));
+            body.push_str(&format!("(drop (call $call (i32.const {}) (i32.const {})))", 8192 + 1024 * k, r.len()));
+        }
+        body.push_str(&format!(
+            "(block $done (loop $spin (br_if $done (i32.ge_u (local.get $i) (i32.const {spin}))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $spin)))"
+        ));
+        if let Some(ask) = ask {
+            data.push_str(&format!("(data (i32.const 12288) \"{}\")", esc(ask)));
+            body.push_str(&format!("(local.set $n (call $call (i32.const 12288) (i32.const {}))) (call $response (i32.const 32768))", ask.len()));
+        }
+        for (j, (needle, reply)) in replies.iter().enumerate() {
+            let (at, needle_at) = (20480 + 1024 * j, 14336 + 256 * j);
+            data.push_str(&format!("(data (i32.const {at}) \"{}\")", esc(reply)));
+            if needle.is_empty() {
+                body.push_str(&format!("(return {})", ret(at, reply.len())));
+            } else {
+                data.push_str(&format!("(data (i32.const {needle_at}) \"{}\")", esc(needle)));
+                body.push_str(&format!(
+                    "(if (call $has (i32.const 32768) (local.get $n) (i32.const {needle_at}) (i32.const {})) (then (return {})))",
+                    needle.len(),
+                    ret(at, reply.len())
+                ));
+            }
+        }
+        body.push_str("(i64.const 0)");
+        let src = format!(
+            r#"(module (import "host" "call" (func $call (param i32 i32) (result i32))) (import "host" "response" (func $response (param i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") {data}
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func $has (param $p i32) (param $n i32) (param $q i32) (param $m i32) (result i32) (local $i i32) (local $j i32)
+    (block $no (loop $outer
+      (br_if $no (i32.gt_s (i32.add (local.get $i) (local.get $m)) (local.get $n)))
+      (local.set $j (i32.const 0))
+      (block $miss (loop $inner
+        (if (i32.eq (local.get $j) (local.get $m)) (then (return (i32.const 1))))
+        (br_if $miss (i32.ne (i32.load8_u (i32.add (local.get $p) (i32.add (local.get $i) (local.get $j)))) (i32.load8_u (i32.add (local.get $q) (local.get $j)))))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br $inner)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $outer)))
+    (i32.const 0))
+  (func (export "lcc_handle") (param i32 i32) (result i64) (local $n i32) (local $i i32) {body}))"#,
+            m = esc(&manifest),
+            ml = manifest.len(),
+        );
+        wat::parse_str(&src).unwrap()
+    }
+
+    /// Turns of [`scripted_job`]'s empty loop that take a good second (well past a test's short window, well inside
+    /// a call's budget).
+    const SLOW: u32 = 150_000_000;
+
+    /// The plug-in's log lines that start with `quit:`.
+    fn quit_lines(id: &str) -> Vec<String> {
+        let g = manager();
+        let lines = g.as_ref().and_then(|m| m.get(id)).map(|p| p.log.iter().map(|l| l.text.clone()).collect::<Vec<_>>()).unwrap_or_default();
+        lines.into_iter().filter(|l| l.starts_with("quit:")).collect()
+    }
+
+    #[test]
+    fn a_job_tells_a_quit_from_the_users_stop() {
+        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        // asks why it was stopped and says so in its last reply; goes on while it runs
+        install(&scripted_job(
+            "test.why",
+            &[],
+            0,
+            Some(r#"{"method":"job.stopReason","params":{}}"#),
+            &[
+                ("shutdown", r#"{"ok":{"message":"told of the quit"}}"#),
+                ("user", r#"{"ok":{"message":"stopped by the user"}}"#),
+                ("", r#"{"ok":{"continue":1}}"#),
+            ],
+        ));
+        let mut s = Session::with_demo();
+        let started = s.execute("plugin.run", &json!({"plugin": "test.why", "command": "go"})).unwrap();
+        s.execute("activity.cancel", &json!({"id": started["job"]})).unwrap();
+        let ended = within("the stopped job", || take_finished(&mut s).into_iter().find(|v| v["job"] == started["job"]));
+        assert_eq!(ended["ok"]["message"], "stopped by the user", "✕ is the user's stop: {ended}");
+        assert!(quit_lines("test.why").is_empty(), "nothing about quitting in its log: {:?}", quit_lines("test.why"));
+
+        let started = s.execute("plugin.run", &json!({"plugin": "test.why", "command": "go"})).unwrap();
+        assert_eq!(s.activity.cancel_all_for(StopReason::Shutdown), 1, "Quit Anyway asks the job to stop");
+        let ended = within("the job told of the quit", || take_finished(&mut s).into_iter().find(|v| v["job"] == started["job"]));
+        assert_eq!(ended["ok"]["message"], "told of the quit", "Quit Anyway is a shutdown: {ended}");
+        let lines = quit_lines("test.why");
+        assert!(lines.iter().any(|l| l.contains("replied within its window")), "its log says how it ended: {lines:?}");
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.why").unwrap();
+    }
+
+    #[test]
+    fn a_job_that_replies_within_its_window_after_quit_anyway_keeps_its_held_writes() {
+        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        // a window the job's second can't outlast on a slow machine
+        s.activity.set_plugin_window(Duration::from_secs(60));
+        let id = s.visible_cloned().first().map(|p| p.0).unwrap();
+        // writes, reports (the test's cue), works a while without looking, then ends as it would have anyway
+        install_writing(&scripted_job(
+            "test.intime",
+            &[&set_title(id, "Kept at quit"), r#"{"method":"job.progress","params":{"done":1,"total":3}}"#],
+            SLOW,
+            None,
+            &[("", r#"{"ok":{"message":"Done"}}"#)],
+        ));
+        let started = s.execute("plugin.run", &json!({"plugin": "test.intime", "command": "go"})).unwrap();
+        within("the job's write", || {
+            super::super::plugin_programs::answer_requests(&mut s);
+            s.activity.list().iter().find(|t| t.id == started["job"] && t.done == 1).map(|_| ())
+        });
+        assert_eq!(s.activity.cancel_all_for(StopReason::Shutdown), 1, "Quit Anyway reaches the job while it works");
+        assert!(s.activity.abandon_lapsed().is_empty(), "within its window nothing is given up on");
+        let ended = finish(&mut s, &started["job"]);
+        assert_eq!(ended["ok"]["message"], "Done", "its normal last reply, not a shutdown or a time-out: {ended}");
+        assert_eq!(ended["held"]["applied"], 1, "{ended}");
+        assert_eq!(title_of(&mut s, id), "Kept at quit", "what it held is saved before the app goes");
+        let lines = quit_lines("test.intime");
+        assert!(lines.iter().any(|l| l.contains("replied within its window")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("didn't reply")), "not reported as timed out: {lines:?}");
+        super::super::plugin_programs::forget_answered();
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.intime").unwrap();
+    }
+
+    #[test]
+    fn a_job_past_its_window_after_quit_anyway_is_given_up_on_and_its_held_writes_are_dropped() {
+        let _test_plugins = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let mut s = Session::with_demo();
+        s.activity.set_plugin_window(Duration::from_millis(50));
+        let id = s.visible_cloned().first().map(|p| p.0).unwrap();
+        let old = title_of(&mut s, id);
+        install_writing(&scripted_job(
+            "test.late",
+            &[&set_title(id, "Never"), r#"{"method":"job.progress","params":{"done":1,"total":3}}"#],
+            SLOW,
+            None,
+            &[("", r#"{"ok":{"message":"Done"}}"#)],
+        ));
+        let started = s.execute("plugin.run", &json!({"plugin": "test.late", "command": "go"})).unwrap();
+        within("the job's write", || {
+            super::super::plugin_programs::answer_requests(&mut s);
+            s.activity.list().iter().find(|t| t.id == started["job"] && t.done == 1).map(|_| ())
+        });
+        assert_eq!(s.activity.cancel_all_for(StopReason::Shutdown), 1);
+        assert!(s.activity.quit_waits_for().iter().any(|t| t.id == started["job"]), "Quit Anyway waits for it within its window");
+        let given_up = within("the window to lapse", || Some(s.activity.abandon_lapsed()).filter(|v| !v.is_empty()));
+        assert!(given_up.iter().any(|t| t.id == started["job"]), "{given_up:?}");
+        assert!(s.activity.list().iter().any(|t| t.id == started["job"]), "its thread still runs (the app ends it by exiting)");
+        assert!(!s.activity.quit_waits_for().iter().any(|t| t.id == started["job"]), "and Quit Anyway no longer waits for it");
+        let lines = quit_lines("test.late");
+        assert!(lines.iter().any(|l| l.contains("didn't reply within") && l.contains("dropped")), "its log says so at once: {lines:?}");
+        // its reply comes after the window: what it held is dropped
+        let ended = finish(&mut s, &started["job"]);
+        assert_eq!(ended["held"]["discarded"], 1, "{ended}");
+        assert_eq!(title_of(&mut s, id), old, "a job given up on writes nothing");
+        assert!(quit_lines("test.late").iter().any(|l| l.contains("ended after its window")), "{:?}", quit_lines("test.late"));
+        super::super::plugin_programs::forget_answered();
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.late").unwrap();
     }
 }

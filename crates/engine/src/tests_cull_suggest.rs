@@ -22,7 +22,7 @@ fn analyze_suggests_and_applies_stars_and_flags() {
             (p.rating, p.flag)
         })
         .collect();
-    let r = s.execute("photo.analyze", &json!({"ids": vis.iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": vis.iter().map(|i| i.0).collect::<Vec<_>>(), "wait": true})).unwrap();
     for row in r["photos"].as_array().cloned().unwrap_or_default() {
         assert!((1..=5).contains(&row["suggestedStars"].as_u64().unwrap_or(0)));
     }
@@ -43,8 +43,8 @@ fn analyze_suggests_and_applies_stars_and_flags() {
             (id.0, (p.rating, p.flag))
         })
         .collect();
-    let r =
-        s.execute("photo.analyze", &json!({"ids": vis.iter().map(|i| i.0).collect::<Vec<_>>(), "applyRatings": true, "applyFlags": true})).unwrap();
+    let ids: Vec<u64> = vis.iter().map(|i| i.0).collect();
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "applyRatings": true, "applyFlags": true, "wait": true})).unwrap();
 
     // every photo gets a suggestion in its answer and on the record
     let photos = r["photos"].as_array().cloned().unwrap_or_default();
@@ -108,7 +108,7 @@ fn a_stored_face_box_is_not_eyes_open_and_a_missing_model_is_reported() {
         set_regions(&mut s, *id, vec![region(0.3, None)]);
     }
     let ids = vis.iter().map(|i| i.0).collect::<Vec<_>>();
-    let r = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap();
     let rows = r["photos"].as_array().cloned().unwrap_or_default();
     assert_eq!(rows.len(), vis.len());
     for row in &rows {

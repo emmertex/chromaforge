@@ -213,14 +213,18 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, viewport: Rect, side: &[PanelId]
             // panels below get the room back. This is the one place the presets are drawn.
             PanelId::Presets => {
                 let avail = ui.available_height();
-                let h = if crate::panels::classic::is_open_with_key(app, crate::panels::presets::IN_COLUMN_KEY) {
-                    if avail.is_finite() { (avail * 0.5).clamp(200.0, 420.0) } else { 320.0 }
-                } else {
-                    crate::panels::presets::HEADER_H
-                };
+                let open = crate::panels::classic::is_open_with_key(app, crate::panels::presets::IN_COLUMN_KEY);
+                // (its usual share; the grip under it makes it taller or shorter, remembered)
+                let usual = if avail.is_finite() { (avail * 0.5).clamp(200.0, 420.0) } else { 320.0 };
+                let (min, max) = (120.0, 4000.0);
+                let h = if open { crate::panels::pane_size::height(app, "presets", usual, min, max) } else { crate::panels::presets::HEADER_H };
                 ui.add_space(6.0);
                 ui.allocate_ui(vec2(ui.available_width(), h), |ui| crate::panels::presets::show(app, ui, side, true));
-                ui.add_space(6.0);
+                if open {
+                    crate::panels::pane_size::grip(app, ui, "presets", h, min, max);
+                } else {
+                    ui.add_space(6.0);
+                }
             }
             PanelId::Versions => {
                 if crate::panels::classic::header(app, ui, p, side).1 {

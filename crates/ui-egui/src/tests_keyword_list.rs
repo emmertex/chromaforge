@@ -71,6 +71,22 @@ fn the_keyword_list_shows_every_keyword() {
     assert_eq!(rows, ["Events", "Events|Weddings"]);
 }
 
+/// Group by Word Count is available from the Keyword List and is a view-only toggle.
+#[test]
+fn the_keyword_list_can_group_existing_tags_by_word_count() {
+    let (mut h, _) = keywords_panel();
+    run(&mut h, "keyword.create", json!({"name": "Word Count Test"}));
+    run(&mut h, "keyword.create", json!({"name": "Word Count"}));
+    let before = h.app.session.catalog.keyword_tree();
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordList:groupByWordCount"}));
+    assert_eq!(h.app.ui.keyword_list_grouping, crate::state::KeywordListGrouping::WordCount);
+    assert!(has(&h, "keywordList:wordCount:oneWord") && has(&h, "keywordList:wordCount:twoWords"));
+    assert!(has(&h, "keywordRow:Word Count Test") && has(&h, "keywordRow:Word Count"));
+    assert_eq!(h.app.session.catalog.keyword_tree(), before, "grouping does not modify catalog keywords");
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordList:groupByWordCount"}));
+    assert_eq!(h.app.ui.keyword_list_grouping, crate::state::KeywordListGrouping::Tree);
+}
+
 /// The tick box gives the keyword to every selected photo, then takes it away; with only some of
 /// them having it, a click gives it to all.
 #[test]
@@ -106,7 +122,8 @@ fn a_keyword_below_gives_its_parent_a_dash() {
 /// The arrow on a row shows the photos with that keyword.
 #[test]
 fn the_arrow_shows_the_photos_with_the_keyword() {
-    let (mut h, _) = keywords_panel();
+    // tall: "mountains" lies far down the alphabetical list, below the header rows
+    let (mut h, _) = keywords_panel_at([1400.0, 1200.0]);
     ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:mountains"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordShow:mountains"}));
     assert_eq!(h.app.session.filter.keyword.as_deref(), Some("mountains"));

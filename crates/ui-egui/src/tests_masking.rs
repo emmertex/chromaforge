@@ -3391,6 +3391,107 @@ fn a_masks_lens_blur_block_picks_the_side_and_switches_off() {
     h.settle(SETTLE);
 }
 
+/// The strokes of mask `index`'s first component (0 when it isn't a Brush).
+fn stroke_count(h: &Headless, index: usize) -> usize {
+    match develop(h).masks.get(index).and_then(|m| m.components.first()).map(|c| &c.shape) {
+        Some(MaskShape::Brush { strokes }) => strokes.len(),
+        _ => 0,
+    }
+}
+
+/// A brush armed for a new mask that starts with settings (dialed in before the first stroke, or a
+/// mask effect applied) shows the stroke's effect as it is painted, as a stroke into a mask with
+/// settings does (the user, 6 Dec: "the first brush stroke still paints overlay colour until the
+/// stroke is released"): the mask exists from the first dab, nothing is drawn in the overlay colour,
+/// and the rest of the stroke goes into the same mask.
+#[test]
+fn a_first_stroke_with_next_mask_settings_is_live_from_the_first_dab() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    click(&mut h, "maskNew:brush");
+    assert!(develop(&h).masks.is_empty());
+    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "move", "x": 0.4, "y": 0.5}]));
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 1, "the first dab made the mask while the button is still down");
+    assert!(h.app.brush_live.is_none(), "no overlay-coloured stroke while the effect shows");
+    assert!(h.app.ui.mask_new.is_none(), "the rest of the stroke goes into that mask");
+    pointer(&mut h, json!([{"kind": "move", "x": 0.5, "y": 0.5}, {"kind": "move", "x": 0.6, "y": 0.5}]));
+    h.step();
+    assert!(h.app.brush_live.is_none());
+    assert_eq!(develop(&h).masks.len(), 1, "later sends paint into the mask, they make no other");
+    pointer(&mut h, json!([{"kind": "up", "x": 0.6, "y": 0.5}]));
+    h.step();
+    let d = develop(&h);
+    assert_eq!(d.masks.len(), 1);
+    assert_eq!(stroke_count(&h, 0), 1, "one stroke, however many times it was sent");
+    assert!((d.masks[0].adjust.exposure - 1.0).abs() < 1e-9, "the mask took the settings");
+    assert!(mask_coverage(&h, 0, 40, 50) > 0.99, "the start of the stroke is painted");
+    assert!(mask_coverage(&h, 0, 60, 50) > 0.99, "and its end");
+    exec(&mut h, "edit.undo", json!({}));
+    assert!(develop(&h).masks.is_empty(), "the whole stroke is one undo step");
+    h.settle(SETTLE);
+}
+
+/// A stroke into a mask with settings shows its effect from the press: it is sent with the first
+/// move, and the overlay-coloured stroke is never drawn first (the user, 6 Dec: every other stroke
+/// "renders the overlay for a split second at mouse down").
+#[test]
+fn a_stroke_into_a_mask_with_settings_is_live_from_the_press() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.1, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    brush_at(&mut h, 0.2, 0.2);
+    assert_eq!(develop(&h).masks.len(), 1);
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    assert_eq!(stroke_count(&h, 0), 1);
+    pointer(&mut h, json!([{"kind": "down", "x": 0.5, "y": 0.5}, {"kind": "move", "x": 0.6, "y": 0.5}]));
+    h.step();
+    assert!(h.app.brush_live.is_none(), "no overlay-coloured stroke at the press");
+    assert_eq!(stroke_count(&h, 0), 2, "the stroke is in the mask at its first move");
+    pointer(&mut h, json!([{"kind": "move", "x": 0.7, "y": 0.5}, {"kind": "up", "x": 0.7, "y": 0.5}]));
+    h.step();
+    assert_eq!(stroke_count(&h, 0), 2, "the same stroke grew");
+    assert_eq!(develop(&h).masks.len(), 1);
+    h.settle(SETTLE);
+}
+
+/// With the overlay off (O) a brush stroke is never drawn in the overlay's colour in any frame of the drag; with
+/// the overlay on it is.
+#[test]
+fn with_the_overlay_off_a_brush_stroke_is_never_drawn_in_the_overlay_colour() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.05, "brushFeather": 50.0, "brushFlow": 100.0, "brushAutoMask": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    let stroke = |h: &mut Headless, y: f64, overlay_on: bool| {
+        exec(h, "view.maskOverlay", json!({"show": overlay_on}));
+        h.step();
+        let events = [
+            json!({"kind": "down", "x": 0.3, "y": y}),
+            json!({"kind": "drag", "x": 0.33, "y": y}),
+            json!({"kind": "drag", "x": 0.4, "y": y}),
+            json!({"kind": "drag", "x": 0.5, "y": y}),
+        ];
+        for e in events {
+            pointer(h, json!([e]));
+            h.step();
+            if matches!(h.app.gesture, Some(crate::panels::detail::Gesture::Brush { .. })) {
+                assert_eq!(h.app.brush_live.is_some(), overlay_on, "during the drag (overlay on: {overlay_on})");
+            }
+        }
+        pointer(h, json!([{"kind": "up", "x": 0.5, "y": y}]));
+        h.step();
+    };
+    stroke(&mut h, 0.4, false);
+    assert_eq!(develop(&h).masks.len(), 1, "the stroke made a mask");
+    stroke(&mut h, 0.6, false);
+    stroke(&mut h, 0.8, true);
+    h.settle(SETTLE);
+}
+
 /// The Brush key on a photo whose mask came selected (landed on, or carried from the photo before) arms a
 /// NEW mask: no old mask shows its handles, and the first stroke makes a mask of its own instead of
 /// going into the gradient.
