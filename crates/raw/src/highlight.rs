@@ -5,14 +5,17 @@
 //! - [`reconstruct`] / [`reconstruct_with`]: where only some channels are clipped, rebuild them from the
 //!   unclipped channels using the chromaticity of reliable unclipped content nearby (bright, away from edges and
 //!   from the clipped pixels themselves; diffused into the clipped region coarse to fine) unless both the pixel's
-//!   own channels and the clipped surface's colour just below its clip (the rim) contradict it, and neutral where
-//!   there is none within reach. Right past the rim, the rim's colour carries on. Fully clipped pixels become
-//!   neutral at the brightest plausible level; partly clipped ones fade into it on their way from the first channel
-//!   clipping to the last, pale ones from the start.
+//!   own channels and the clipped surface's colour just below its clip (the rim) contradict it. Where there is none
+//!   within reach, the rim's colour stands in as far as the pixel's own channels agree with it, else neutral. Right
+//!   past the rim, the rim's colour carries on. Fully clipped pixels become neutral at the brightest plausible
+//!   level; partly clipped ones fade into it on their way from the first channel clipping to the last, pale ones
+//!   from the start.
 //! - [`reconstruct_masked`]: the same for a binned image, whose clipped channels a mask tells (block means with a
 //!   clipped sample among them).
 //! - [`reconstruct_mode`]: the photo's choice of method ([`Mode`]): the above, or one of two ported from darktable,
-//!   inpaint opposed (`opposed`) and guided Laplacian (`laplacian`).
+//!   inpaint opposed (`opposed`) and guided Laplacian (`laplacian`). The three modes (and [`clip_neutral`]) start
+//!   from the same checked inputs and the same rule for which channels are clipped (`prepare`, `Prepared`), so a
+//!   broken white balance, clip level or mask means the same thing in each.
 //!
 //! Why the care: the white-balance gains push clipped channels apart (green clips first, red and blue keep
 //! rising), so whatever colour the rebuilt pixels carry is hidden at Neutral only by the tone map's roll-off to
@@ -23,7 +26,7 @@
 //! pale partly clipped sky, the colour of another reliable surface (bright foliage) and the sky's own faint
 //! colour, which darkening and a camera profile turned teal.
 
-use lcc_raster::Rgb32f;
+use lcc_raster::{Rgb32f, smoothstep};
 use rayon::prelude::*;
 
 mod laplacian;
@@ -32,15 +35,17 @@ mod opposed;
 /// How clipped highlights are rebuilt (the photo's `sensor.highlightMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Mode {
-    /// [`reconstruct_with`]: chromaticity of reliable content nearby, diffused coarse to fine; neutral where there
-    /// is none.
+    /// [`reconstruct_with`]: chromaticity of reliable content nearby, diffused coarse to fine; where there is none,
+    /// the colour just below the clip (the rim) as far as the pixel's own channels agree with it, else neutral.
     #[default]
     Rebuild,
     /// Inpaint opposed (darktable): a clipped channel from the mean of the two others plus the colour offset of the
     /// unclipped content around the clipped areas. Fast; good on small and large highlights alike.
     Opposed,
     /// Guided Laplacian (darktable): multi-scale wavelet inpainting guided by the channel with the most detail.
-    /// Slowest; carries texture and colour gradients into larger clipped areas.
+    /// Slowest; carries texture and colour gradients into larger clipped areas. It works on full-size buffers (about
+    /// 80 bytes a pixel): a picture too large for that (past the budget of `laplacian`, or when the memory is
+    /// not there) is rebuilt with [`Mode::Rebuild`] instead, never aborted on.
     Laplacian,
 }
 
@@ -60,20 +65,89 @@ impl Mode {
 }
 
 /// Reconstruct with `mode`: [`reconstruct_with`] (or [`reconstruct_masked`] given a `mask`) for [`Mode::Rebuild`],
-/// the ported methods for the others, with the same arguments and the same count returned.
+/// the ported methods for the others, with the same arguments and the same count returned: the number of pixels
+/// with at least one clipped channel (a sample at or above `clip`, or a channel the `mask` marks), whichever the
+/// mode. The count is 0, and `img` untouched, when there is nothing to do: no pixels, no clipped channel, or a `clip`
+/// that is not finite and above 0. A multiplier of `wb` that is not finite and above 0 counts as 1, a `white` that
+/// cannot be a colour model's white as the camera's neutral, a `mask` of another length than `img` as none.
 pub fn reconstruct_mode(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], mode: Mode, mask: Option<&[u8]>) -> usize {
-    let mask = mask.filter(|m| m.len() == img.data.len());
-    let by_mask = |i: usize, p: &[f32; 3]| {
-        let m = mask.and_then(|m| m.get(i)).copied().unwrap_or(0);
-        let v = by_value(p, clip);
-        [v[0] || m & CLIPPED_R != 0, v[1] || m & CLIPPED_G != 0, v[2] || m & CLIPPED_B != 0]
+    reconstruct_within(img, wb, clip, white, mode, mask, laplacian::MAX_WORKING_BYTES)
+}
+
+/// [`reconstruct_mode`] with the memory `budget` (bytes of working buffers) the Laplacian may use, so that its
+/// fallback to [`Mode::Rebuild`] can be tried without a picture of that size.
+fn reconstruct_within(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], mode: Mode, mask: Option<&[u8]>, budget: usize) -> usize {
+    let Some(prep) = prepare(img, wb, clip, white, mask) else { return 0 };
+    let ported = match mode {
+        Mode::Rebuild => None,
+        Mode::Opposed => opposed::reconstruct(img, &prep),
+        Mode::Laplacian => laplacian::reconstruct(img, &prep, budget),
     };
-    match (mode, mask) {
-        (Mode::Rebuild, Some(m)) => reconstruct_masked(img, wb, clip, white, m),
-        (Mode::Rebuild, None) => reconstruct_with(img, wb, clip, white),
-        (Mode::Opposed, _) => opposed::reconstruct(img, wb, clip, white, &by_mask),
-        (Mode::Laplacian, _) => laplacian::reconstruct(img, wb, clip, white, &by_mask),
+    // a ported mode that could not get its working memory leaves the picture alone and hands over to the default
+    ported.unwrap_or_else(|| rebuild_clipped(img, &prep))
+}
+
+/// What every mode starts from: the inputs made safe once, and the one rule of which channels are clipped, so that
+/// the modes cannot drift apart on either. Built by [`prepare`].
+pub(super) struct Prepared<'a> {
+    /// The white-balance multipliers, each finite and above 0.
+    pub wb: [f32; 3],
+    /// The clip level, finite and above 0.
+    pub clip: f32,
+    /// The colour model's white ([`sane_white`]).
+    pub white: [f32; 3],
+    /// Per pixel, bits [`CLIPPED_R`], [`CLIPPED_G`], [`CLIPPED_B`]; of the length of the image.
+    mask: Option<&'a [u8]>,
+}
+
+impl Prepared<'_> {
+    /// Which channels of pixel `i` (values `p`) are clipped: at or above the clip level by value (the clip level
+    /// itself counts), or marked in the mask.
+    #[inline]
+    pub fn clipped(&self, i: usize, p: &[f32; 3]) -> [bool; 3] {
+        let m = self.mask.and_then(|m| m.get(i)).copied().unwrap_or(0);
+        let v = by_value(p, self.clip);
+        [v[0] || m & CLIPPED_R != 0, v[1] || m & CLIPPED_G != 0, v[2] || m & CLIPPED_B != 0]
     }
+
+    /// Whether any channel of a pixel is clipped (the pixels [`reconstruct_mode`] counts).
+    #[inline]
+    pub fn any(flags: [bool; 3]) -> bool {
+        flags.iter().any(|&c| c)
+    }
+
+    /// The number of pixels of `img` with a clipped channel.
+    fn count(&self, img: &Rgb32f) -> usize {
+        img.data.par_iter().enumerate().filter(|(i, p)| Self::any(self.clipped(*i, p))).count()
+    }
+
+    /// The clipped channels of every pixel of `img`, or `None` when the buffer can't be had.
+    pub fn flags(&self, img: &Rgb32f) -> Option<Vec<[bool; 3]>> {
+        let mut flags = lcc_raster::try_vec(img.data.len(), [false; 3], img.width, img.height).ok()?;
+        flags.par_iter_mut().zip(img.data.par_iter()).enumerate().for_each(|(i, (f, p))| *f = self.clipped(i, p));
+        Some(flags)
+    }
+}
+
+/// White-balance multipliers made safe: one that is not finite and above 0 counts as 1.
+fn sane_wb(wb: [f32; 3]) -> [f32; 3] {
+    wb.map(|m| if m.is_finite() && m > 0.0 { m } else { 1.0 })
+}
+
+/// A clip level that means something: finite and above 0.
+fn valid_clip(clip: f32) -> bool {
+    clip.is_finite() && clip > 0.0
+}
+
+/// The checked inputs of a reconstruction, or `None` when there is nothing to reconstruct: an image without pixels,
+/// or a `clip` that is not finite and above 0. A `mask` of another length than the image is dropped (clipping is
+/// then told by the values alone).
+fn prepare<'a>(img: &Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], mask: Option<&'a [u8]>) -> Option<Prepared<'a>> {
+    if img.width == 0 || img.height == 0 || img.data.is_empty() || !valid_clip(clip) {
+        return None;
+    }
+    let mask = mask.filter(|m| m.len() == img.data.len());
+    Some(Prepared { wb: sane_wb(wb), clip, white: sane_white(white), mask })
 }
 
 /// `white` when it is a plausible colour model's white (finite, within 1/16..16 of the camera's neutral), else the
@@ -84,12 +158,22 @@ fn sane_white(white: [f32; 3]) -> [f32; 3] {
 }
 
 /// Clip every channel of `wb ⊙ img` at `min_c(wb_c) · clip` — i.e. at the lowest channel's clip level after WB —
-/// then divide the multipliers back out. `clip` is the sensor clip in normalised units (≈ 1.0).
+/// then divide the multipliers back out. `clip` is the sensor clip in normalised units (≈ 1.0). A multiplier that
+/// is not finite and above 0 counts as 1; a `clip` that is not finite and above 0 leaves `img` as it is. A sample
+/// that comes out not finite (minus infinity) becomes the clip level.
 pub fn clip_neutral(img: &mut Rgb32f, wb: [f32; 3], clip: f32) {
+    if !valid_clip(clip) {
+        return;
+    }
+    let wb = sane_wb(wb);
     let limit = wb.iter().cloned().fold(f32::MAX, f32::min) * clip;
+    if !limit.is_finite() {
+        return;
+    }
     for p in &mut img.data {
         for c in 0..3 {
-            p[c] = (p[c] * wb[c]).min(limit) / wb[c];
+            let v = (p[c] * wb[c]).min(limit) / wb[c];
+            p[c] = if v.is_finite() { v } else { limit / wb[c] };
         }
     }
 }
@@ -141,12 +225,6 @@ const AGREE: (f32, f32) = (0.15, 0.4);
 /// shows it.
 const PALE: (f32, f32) = (0.2, 0.4);
 
-#[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
-
 /// One level of a pyramid, `w × h` cells of `N - 1` values and a weight. Pulled: per cell the weighted sums of
 /// the values and the weight, as densities (per pixel of the cell). Pushed: the estimated values, and still the
 /// weight. The chromaticity pyramid holds red and blue chromaticity, the rim pyramid white-balanced RGB.
@@ -159,13 +237,21 @@ struct Level<const N: usize> {
 /// Bilinear sample of a level at the centre of pixel `(x, y)` of a grid `scale` times finer.
 #[inline]
 fn sample<const N: usize>(l: &Level<N>, scale: f32, x: usize, y: usize) -> [f32; N] {
-    let (cv, cw, ch) = (&l.cells, l.w, l.h);
-    let fx = ((x as f32 + 0.5) / scale - 0.5).clamp(0.0, cw.saturating_sub(1) as f32);
-    let fy = ((y as f32 + 0.5) / scale - 0.5).clamp(0.0, ch.saturating_sub(1) as f32);
+    bilinear(&l.cells, l.w, l.h, (x as f32 + 0.5) / scale - 0.5, (y as f32 + 0.5) / scale - 0.5)
+}
+
+/// Bilinear sample of a `w × h` grid of cells (row-major) at the continuous cell coordinates `(fx, fy)`, where a
+/// cell's centre is at its integer coordinates; outside the grid the nearest edge cell counts. The one sampler of
+/// the highlight modes ([`Level`] pyramids here, the Laplacian's enlargement), so that they agree at the edges. An
+/// empty grid samples as zero.
+#[inline]
+pub(super) fn bilinear<const N: usize>(cells: &[[f32; N]], w: usize, h: usize, fx: f32, fy: f32) -> [f32; N] {
+    let fx = fx.clamp(0.0, w.saturating_sub(1) as f32);
+    let fy = fy.clamp(0.0, h.saturating_sub(1) as f32);
     let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-    let (x1, y1) = ((x0 + 1).min(cw.saturating_sub(1)), (y0 + 1).min(ch.saturating_sub(1)));
+    let (x1, y1) = ((x0 + 1).min(w.saturating_sub(1)), (y0 + 1).min(h.saturating_sub(1)));
     let (tx, ty) = (fx - x0 as f32, fy - y0 as f32);
-    let g = |xx: usize, yy: usize| cv.get(yy * cw + xx).copied().unwrap_or([0.0; N]);
+    let g = |xx: usize, yy: usize| cells.get(yy * w + xx).copied().unwrap_or([0.0; N]);
     let (a, b, c, d) = (g(x0, y0), g(x1, y0), g(x0, y1), g(x1, y1));
     std::array::from_fn(|k| {
         let top = a[k] + (b[k] - a[k]) * tx;
@@ -177,7 +263,8 @@ fn sample<const N: usize>(l: &Level<N>, scale: f32, x: usize, y: usize) -> [f32;
 /// The half-resolution source level of `img`: every `2 × 2` block's source-weighted chromaticity sums, with
 /// blocks near clipped pixels or on strong edges left out. Also returns, per cell, whether a clipped pixel lies
 /// in its row within [`MARGIN`] cells (the vertical half of that test is left to the readers).
-fn sources(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped) -> (Level<3>, Vec<bool>) {
+fn sources(img: &Rgb32f, prep: &Prepared) -> (Level<3>, Vec<bool>) {
+    let (wb, clip) = (prep.wb, prep.clip);
     let (w, h) = (img.width, img.height);
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     // per cell: [red sum, blue sum, weight] densities, luminance, whether it holds a clipped pixel
@@ -200,7 +287,7 @@ fn sources(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped) -> (Le
                 sum += s;
                 n += 1;
                 let top = p[0].max(p[1]).max(p[2]);
-                if clipped(i, p).iter().any(|&c| c) {
+                if Prepared::any(prep.clipped(i, p)) {
                     hit = true;
                     continue;
                 }
@@ -254,7 +341,8 @@ fn sources(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped) -> (Le
 /// above [`RIM_LO`] of the clip level, weighted (steeply) towards the clip, as densities. Pixels next to clipped
 /// ones (`margin`, by half-resolution cell) are left out, like the colour sources: they were demosaiced partly from
 /// clipped samples, and lens fringes along clipped content would pass for its colour.
-fn rim(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped, margin: &(dyn Fn(usize, usize) -> bool + Sync)) -> Level<4> {
+fn rim(img: &Rgb32f, prep: &Prepared, margin: &(dyn Fn(usize, usize) -> bool + Sync)) -> Level<4> {
+    let (wb, clip) = (prep.wb, prep.clip);
     let (w, h) = (img.width, img.height);
     let (cw, ch) = (w.div_ceil(4), h.div_ceil(4));
     let mut cells = vec![[0f32; 4]; cw * ch];
@@ -265,7 +353,12 @@ fn rim(img: &Rgb32f, wb: [f32; 3], clip: f32, clipped: &impl Clipped, margin: &(
                 for (i, p) in img.data.get(sy * w + 4 * x..sy * w + (4 * x + 4).min(w)).unwrap_or(&[]).iter().enumerate() {
                     n += 1;
                     let top = p[0].max(p[1]).max(p[2]) / clip;
-                    if !(RIM_LO..1.0).contains(&top) || margin((4 * x + i) / 2, sy / 2) || clipped(sy * w + 4 * x + i, p).iter().any(|&c| c) {
+                    // (a sample that is not a number is no rim)
+                    if !(RIM_LO..1.0).contains(&top)
+                        || !p.iter().all(|v| v.is_finite())
+                        || margin((4 * x + i) / 2, sy / 2)
+                        || Prepared::any(prep.clipped(sy * w + 4 * x + i, p))
+                    {
                         continue;
                     }
                     let k = ((top - RIM_LO) / (1.0 - RIM_LO)).powi(4);
@@ -401,10 +494,13 @@ pub fn reconstruct(img: &mut Rgb32f, wb: [f32; 3], clip: f32) -> usize {
 /// white-balanced camera RGB that the colour model applied afterwards renders neutral (`[1, 1, 1]` for a model
 /// that maps the white-balanced neutral to neutral), scaled to the brightness that `[1, 1, 1]` renders at.
 /// Fully clipped pixels become `white` times the brightest plausible level; partly clipped ones take the
-/// chromaticity of reliable unclipped content nearby, and that of `white` where there is none.
+/// chromaticity of reliable unclipped content nearby, and failing that the rim's colour as far as the pixel's own
+/// channels agree with it, else that of `white`.
 /// Returns the number of pixels that had at least one clipped channel; the others are left exactly as they were.
+/// Inputs that cannot be used are made safe as in [`reconstruct_mode`] (which this is, for [`Mode::Rebuild`]
+/// without a mask).
 pub fn reconstruct_with(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3]) -> usize {
-    rebuild_clipped(img, wb, clip, white, &|_, p| by_value(p, clip))
+    reconstruct_mode(img, wb, clip, white, Mode::Rebuild, None)
 }
 
 /// Bits of a [`reconstruct_masked`] mask entry: which channels of the pixel had a clipped sample.
@@ -417,41 +513,30 @@ pub const CLIPPED_B: u8 = 4;
 /// had a clipped sample in the block. Those channels count as clipped with their mean as the lower bound of their
 /// true value, so one clipped specular sample among many unclipped ones neither escapes reconstruction nor
 /// (as the block's maximum would) lifts the channel to the clip level, which reads as a coloured speckle (#548).
-/// A mask of the wrong length is ignored (clipping is then told by the values alone).
+/// The other modes of [`reconstruct_mode`] read a mask the same way. A mask of the wrong length is ignored
+/// (clipping is then told by the values alone).
 pub fn reconstruct_masked(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], mask: &[u8]) -> usize {
-    if mask.len() != img.data.len() {
-        return reconstruct_with(img, wb, clip, white);
-    }
-    rebuild_clipped(img, wb, clip, white, &|i, p| {
-        let m = mask.get(i).copied().unwrap_or(0);
-        let v = by_value(p, clip);
-        [v[0] || m & CLIPPED_R != 0, v[1] || m & CLIPPED_G != 0, v[2] || m & CLIPPED_B != 0]
-    })
+    reconstruct_mode(img, wb, clip, white, Mode::Rebuild, Some(mask))
 }
-
-/// Which channels of pixel `i` (values `p`) are clipped.
-trait Clipped: Fn(usize, &[f32; 3]) -> [bool; 3] + Sync {}
-impl<F: Fn(usize, &[f32; 3]) -> [bool; 3] + Sync> Clipped for F {}
 
 #[inline]
 fn by_value(p: &[f32; 3], clip: f32) -> [bool; 3] {
     [p[0] >= clip, p[1] >= clip, p[2] >= clip]
 }
 
-/// [`reconstruct_with`], with `clipped` telling the clipped channels.
-fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], clipped: &impl Clipped) -> usize {
+/// [`Mode::Rebuild`] on prepared inputs.
+fn rebuild_clipped(img: &mut Rgb32f, prep: &Prepared) -> usize {
     let (w, h) = (img.width, img.height);
-    let count = img.data.par_iter().enumerate().filter(|(i, p)| clipped(*i, p).iter().any(|&c| c)).count();
-    if count == 0 || w == 0 || h == 0 {
+    let count = prep.count(img);
+    if count == 0 {
         return 0;
     }
-    // a white far from the camera's neutral (or not a number) is a broken colour model: keep the camera's
-    let white = sane_white(white);
+    let (wb, clip, white) = (prep.wb, prep.clip, prep.white);
     let total = white[0] + white[1] + white[2];
     let neutral = [white[0] / total, white[1] / total, white[2] / total];
     // A clipped pixel is never a source, so its chromaticity is always the bilinear sample of the
     // half-resolution estimate: the pyramid starts there, straight from the image.
-    let (first, near) = sources(img, wb, clip, clipped);
+    let (first, near) = sources(img, prep);
     let mut levels = vec![first];
     while let Some(l) = levels.last().filter(|l| l.w > 1 || l.h > 1) {
         let next = pull(l);
@@ -489,7 +574,7 @@ fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], c
     let Some(field) = levels.first() else { return count };
     // the rim (level 0 of its pyramid holds the estimate), if there is one anywhere at all
     let rims = {
-        let mut levels = vec![rim(img, wb, clip, clipped, &needed)];
+        let mut levels = vec![rim(img, prep, &needed)];
         while let Some(l) = levels.last().filter(|l| l.w > 1 || l.h > 1) {
             let next = pull(l);
             levels.push(next);
@@ -502,10 +587,12 @@ fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], c
     img.data.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let p = *px;
-            let cl = clipped(y * w + x, &p);
-            if !cl.iter().any(|&b| b) {
+            let cl = prep.clipped(y * w + x, &p);
+            if !Prepared::any(cl) {
                 continue;
             }
+            // a sample that is not a number (it may be flagged only by the mask) is taken at the clip level
+            let p = p.map(|v| if v.is_finite() { v } else { clip });
             let q = [p[0] * wb[0], p[1] * wb[1], p[2] * wb[2]];
             // rebuilt with the colour of the reliable content around, and with neutral, blended by how much of it
             // there is and how well the pixel agrees with it (blending the results, not the colours, keeps the
@@ -601,7 +688,10 @@ fn rebuild_clipped(img: &mut Rgb32f, wb: [f32; 3], clip: f32, white: [f32; 3], c
                 let v = level + (full - level) * t_level;
                 out = std::array::from_fn(|c| out[c] + (white[c] * v - out[c]) * t_colour);
             }
-            *px = [out[0] / wb[0], out[1] / wb[1], out[2] / wb[2]];
+            *px = std::array::from_fn(|c| {
+                let v = out[c] / wb[c];
+                if v.is_finite() { v } else { clip }
+            });
         }
     });
     count
@@ -1103,5 +1193,309 @@ mod tests {
                 assert!((got - truth).abs() < 3.0, "{unclipped_rows} unclipped rows, x {x}: hue {got} where the sky's is {truth}");
             }
         }
+    }
+
+    const MODES: [Mode; 3] = [Mode::Rebuild, Mode::Opposed, Mode::Laplacian];
+
+    /// The `f32` just below / above `v` (positive `v`).
+    fn below(v: f32) -> f32 {
+        f32::from_bits(v.to_bits() - 1)
+    }
+    fn above(v: f32) -> f32 {
+        f32::from_bits(v.to_bits() + 1)
+    }
+
+    /// A sample is clipped from the clip level itself up (`>=`: the strictness is contract), in every channel and in
+    /// every mode (they share the rule), and one just below it is not (F30: `>` survived).
+    #[test]
+    fn clipping_by_value_starts_at_the_clip_level() {
+        for clip in [0.99f32, 0.5, 1.0] {
+            for (x, want) in [(below(clip), false), (clip, true), (above(clip), true)] {
+                for c in 0..3 {
+                    let mut p = [0.2f32; 3];
+                    p[c] = x;
+                    let mut flags = [false; 3];
+                    flags[c] = want;
+                    assert_eq!(by_value(&p, clip), flags, "clip {clip}, channel {c}, sample {x}");
+                    for mode in MODES {
+                        let mut img = Rgb32f::filled(8, 8, [0.2; 3]);
+                        img.data[27] = p;
+                        let n = reconstruct_mode(&mut img, [1.0; 3], clip, [1.0; 3], mode, None);
+                        assert_eq!(n, usize::from(want), "{mode:?}: clip {clip}, channel {c}, sample {x}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sane_white_keeps_only_plausible_whites() {
+        let (lo, hi) = (1.0f32 / 16.0, 16.0f32);
+        for c in 0..3 {
+            let cases = [
+                (lo, true),
+                (below(lo), false),
+                (above(lo), true),
+                (hi, true),
+                (below(hi), true),
+                (above(hi), false),
+                (0.0, false),
+                (-1.0, false),
+                (f32::NAN, false),
+                (f32::INFINITY, false),
+            ];
+            for (v, keep) in cases {
+                let mut white = [1.0, 1.2, 0.9];
+                white[c] = v;
+                let got = sane_white(white);
+                assert_eq!(got, if keep { white } else { [1.0; 3] }, "channel {c}, {v}");
+            }
+        }
+    }
+
+    /// The control value is rounded half away from zero (`f64::round`): 0.5 is Opposed, 1.5 Laplacian, 2.5 is 3, out of
+    /// range.
+    #[test]
+    fn mode_from_control_rounds_half_away_from_zero() {
+        for (v, want) in [
+            (0.0, Mode::Rebuild),
+            (0.49, Mode::Rebuild),
+            (0.5, Mode::Opposed),
+            (1.0, Mode::Opposed),
+            (1.49, Mode::Opposed),
+            (1.5, Mode::Laplacian),
+            (2.0, Mode::Laplacian),
+            (2.49, Mode::Laplacian),
+            (2.5, Mode::Rebuild),
+            (-0.49, Mode::Rebuild),
+            (-0.5, Mode::Rebuild),
+            (-1.0, Mode::Rebuild),
+            (f64::NAN, Mode::Rebuild),
+            (f64::INFINITY, Mode::Rebuild),
+            (f64::NEG_INFINITY, Mode::Rebuild),
+        ] {
+            assert_eq!(Mode::from_control(v), want, "{v}");
+        }
+    }
+
+    /// The pixels `reconstruct_mode` must count: a sample at or above `clip` or a channel the mask marks, none for a
+    /// `clip` that is not finite and above 0 (a mask of another length is ignored).
+    fn expected_count(img: &Rgb32f, clip: f32, mask: Option<&[u8]>) -> usize {
+        if !(clip.is_finite() && clip > 0.0) {
+            return 0;
+        }
+        let mask = mask.filter(|m| m.len() == img.data.len());
+        img.data.iter().enumerate().filter(|(i, p)| p.iter().any(|&v| v >= clip) || mask.is_some_and(|m| m[*i] & 7 != 0)).count()
+    }
+
+    /// Every mode (the default Rebuild included) takes hostile sizes, values, multipliers, whites, clip levels and
+    /// masks without a panic, leaves the image alone (and counts 0) for a clip level that is not finite and above 0,
+    /// returns the same count (the pixels with a clipped channel, by value or mask), and turns every clipped pixel
+    /// into finite numbers.
+    #[test]
+    fn every_mode_survives_hostile_input_and_counts_alike() {
+        let vals = [0.2, 1.0, f32::NAN, f32::INFINITY, -3.0, 0.995, f32::NEG_INFINITY, 1e30, 0.0];
+        let wbs = [WB, [0.0, f32::NAN, -1.0], [f32::INFINITY, 1.0, 1.0], [1e30, 1.0, 1e-30], [-2.0, -2.0, -2.0]];
+        let clips = [0.99, 0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::MAX, f32::MIN_POSITIVE];
+        for mode in MODES {
+            for (w, h) in [(0, 0), (0, 5), (1, 1), (1, 7), (7, 1), (2, 3), (5, 5), (13, 4), (40, 3)] {
+                let img = Rgb32f::from_fn(w, h, |x, y| std::array::from_fn(|c| vals[(x * 3 + y * 5 + c * 7) % vals.len()]));
+                for wb in wbs {
+                    for white in [[1.0; 3], [f32::INFINITY, 0.0, 1.0], [2.0, 1.0, 0.5]] {
+                        for clip in clips {
+                            for mask in [None, Some(vec![CLIPPED_G; img.data.len()]), Some(vec![7u8; 3])] {
+                                let mut out = img.clone();
+                                let n = reconstruct_mode(&mut out, wb, clip, white, mode, mask.as_deref());
+                                let case = format!("{mode:?} {w}x{h} wb {wb:?} white {white:?} clip {clip}");
+                                let want = expected_count(&img, clip, mask.as_deref());
+                                assert_eq!(n, want, "{case}");
+                                let marked = mask.as_ref().filter(|m| m.len() == img.data.len());
+                                for (i, (a, b)) in img.data.iter().zip(&out.data).enumerate() {
+                                    let flagged = want > 0 && (a.iter().any(|&v| v >= clip) || marked.is_some());
+                                    if flagged {
+                                        assert!(b.iter().all(|v| v.is_finite()), "{case}: {a:?} -> {b:?}");
+                                    } else if want == 0 || mode != Mode::Laplacian {
+                                        // (the Laplacian blends into the neighbours of the clipped pixels)
+                                        assert!(a.map(f32::to_bits) == b.map(f32::to_bits), "{case}, pixel {i}: {a:?} -> {b:?}");
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// `clip_neutral` with hostile numbers: no panic; a clip level that is not finite and above 0 leaves the image as
+    /// it is; otherwise every sample comes out finite, and a broken multiplier counts as 1.
+    #[test]
+    fn clip_neutral_survives_hostile_input() {
+        let vals = [0.2, 1.0, f32::NAN, f32::INFINITY, -3.0, 0.995, f32::NEG_INFINITY, 1e30, -1e30, 0.0];
+        let wbs = [WB, [0.0, f32::NAN, -1.0], [f32::INFINITY, 1.0, 1.0], [1e30, 1.0, 1e-30], [1e-30; 3], [f32::MAX; 3]];
+        for (w, h) in [(0, 0), (0, 5), (1, 1), (1, 7), (7, 1), (5, 5), (13, 4)] {
+            let img = Rgb32f::from_fn(w, h, |x, y| std::array::from_fn(|c| vals[(x * 3 + y * 5 + c * 7) % vals.len()]));
+            for wb in wbs {
+                for clip in [1.0, 0.99, 0.0, -1.0, f32::NAN, f32::INFINITY, f32::MAX, f32::MIN_POSITIVE] {
+                    let mut out = img.clone();
+                    clip_neutral(&mut out, wb, clip);
+                    let case = format!("{w}x{h} wb {wb:?} clip {clip}");
+                    if clip.is_finite() && clip > 0.0 && wb.iter().cloned().fold(f32::MAX, f32::min) * clip < f32::INFINITY {
+                        assert!(out.data.iter().flatten().all(|v| v.is_finite()), "{case}");
+                    } else if !(clip.is_finite() && clip > 0.0) {
+                        assert!(out.data.iter().zip(&img.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{case}");
+                    }
+                }
+            }
+        }
+        // a broken multiplier is a multiplier of 1
+        let base = Rgb32f::from_fn(4, 2, |x, y| [0.2 + 0.2 * x as f32, 1.0, 0.1 + 0.4 * y as f32]);
+        let (mut a, mut b) = (base.clone(), base.clone());
+        clip_neutral(&mut a, [0.0, f32::NAN, -1.0], 0.9);
+        clip_neutral(&mut b, [1.0; 3], 0.9);
+        assert!(a.data == b.data);
+        let (mut a, mut b) = (base.clone(), base.clone());
+        clip_neutral(&mut a, [2.0, f32::INFINITY, 1.5], 0.9);
+        clip_neutral(&mut b, [2.0, 1.0, 1.5], 0.9);
+        assert!(a.data == b.data);
+    }
+
+    /// The same count from every mode on the same input, with and without a mask.
+    #[test]
+    fn every_mode_counts_the_same_pixels() {
+        let img = Rgb32f::from_fn(40, 30, |x, y| if (x * 7 + y * 3) % 11 == 0 { [1.0, 0.4, 0.5] } else { [0.5, 0.45, 0.4 + 0.01 * (x % 5) as f32] });
+        let mask: Vec<u8> = (0..img.data.len()).map(|i| if i % 17 == 0 { CLIPPED_B } else { 0 }).collect();
+        for mask in [None, Some(&mask[..])] {
+            let want = expected_count(&img, 0.99, mask);
+            assert!(want > 0);
+            for mode in MODES {
+                let mut out = img.clone();
+                assert_eq!(reconstruct_mode(&mut out, WB, 0.99, [1.0; 3], mode, mask), want, "{mode:?}");
+            }
+        }
+    }
+
+    /// A smooth warm scene with a round clipped (by value) disc in green near the top left, and single pixels the
+    /// clip mask marks green elsewhere, as in a binned preview where one specular sample clipped (#548): their
+    /// values are the block means, far below the clip level.
+    fn speckle_scene() -> (Rgb32f, Vec<u8>, Vec<(usize, usize)>, (usize, usize)) {
+        let (w, h) = (64usize, 64usize);
+        let disc = (14usize, 14usize);
+        let img = Rgb32f::from_fn(w, h, |x, y| {
+            let d = ((x as f32 - disc.0 as f32).powi(2) + (y as f32 - disc.1 as f32).powi(2)).sqrt();
+            let base = [0.30 + 0.1 * x as f32 / 63.0, 0.5, 0.40 + 0.1 * y as f32 / 63.0];
+            if d < 5.0 { [base[0], 1.0, base[2]] } else { base }
+        });
+        let speckles = vec![(32usize, 32usize), (45, 20), (20, 50), (50, 50)];
+        let mut mask = vec![0u8; w * h];
+        for &(x, y) in &speckles {
+            mask[y * w + x] = CLIPPED_G;
+        }
+        (img, mask, speckles, disc)
+    }
+
+    /// Binned previews pass a mask whose marked channels hold block MEANS (a lower bound). Every mode reads a marked
+    /// channel that way: it comes out at least its mean, and not lifted to the clip level for being marked, which
+    /// read as a coloured speckle (#548; Opposed and Laplacian forced it to the clip level), within reach of what
+    /// the default mode gives. A channel clipped by value still comes out at the clip level or above.
+    #[test]
+    fn a_marked_channel_is_a_lower_bound_in_every_mode() {
+        let (img, mask, speckles, disc) = speckle_scene();
+        let w = img.width;
+        let mut rebuilt = vec![];
+        for mode in MODES {
+            let mut out = img.clone();
+            let n = reconstruct_mode(&mut out, WB, 0.99, [1.0; 3], mode, Some(&mask));
+            assert!(n >= speckles.len() + 50, "{mode:?}: {n}");
+            for &(x, y) in &speckles {
+                let (before, after) = (img.get(x, y)[1], out.get(x, y)[1]);
+                assert!(after >= before - 1e-6, "{mode:?} ({x}, {y}): the mean {before} fell to {after}");
+                // (the clip level is 0.99 of green's white level 1.0 here)
+                assert!(after < 0.7, "{mode:?} ({x}, {y}): the marked channel was lifted to {after} (mean {before})");
+            }
+            // the clipped disc is rebuilt at or above its clip level
+            for (x, y) in [disc, (disc.0 + 2, disc.1), (disc.0, disc.1 - 3)] {
+                assert!(out.get(x, y)[1] >= 0.99, "{mode:?} ({x}, {y}): {:?}", out.get(x, y));
+            }
+            rebuilt.push(out);
+        }
+        // the ported modes stay within reach of the default mode at the marked pixels
+        for (m, out) in rebuilt.iter().enumerate().skip(1) {
+            for &(x, y) in &speckles {
+                let (a, b) = (out.get(x, y)[1], rebuilt[0].get(x, y)[1]);
+                assert!((a - b).abs() < 0.15, "{:?} ({x}, {y}): {a} against the default mode's {b}", MODES[m]);
+            }
+        }
+        // a pixel whose three channels are all marked is a clipped neutral at the clip level or above, in every mode
+        // (the default mode's way: the brightest plausible level)
+        for mode in MODES {
+            let mut out = Rgb32f::filled(32, 32, [0.5; 3]);
+            let mut mask = vec![0u8; 32 * 32];
+            mask[16 * 32 + 16] = CLIPPED_R | CLIPPED_G | CLIPPED_B;
+            assert_eq!(reconstruct_mode(&mut out, [1.0; 3], 0.99, [1.0; 3], mode, Some(&mask)), 1, "{mode:?}");
+            assert!(out.get(16, 16).iter().all(|&v| v >= 0.99 - 1e-4), "{mode:?}: {:?}", out.get(16, 16));
+        }
+        let _ = w;
+    }
+
+    /// The Laplacian declines a picture that needs more working memory than its budget, and the default mode then
+    /// does the work: the same pixels and count as asking for Rebuild; at exactly the budget it is the Laplacian.
+    #[test]
+    fn laplacian_falls_back_to_rebuild_past_its_memory_budget() {
+        let (w, h) = (96usize, 72usize);
+        let clipped = Rgb32f::from_fn(w, h, |x, y| {
+            let d = ((x as f32 - 48.0).powi(2) + (y as f32 - 36.0).powi(2)).sqrt();
+            let v = 0.25 + 1.2 * (-d * d / 300.0).exp();
+            [1.0f32, 0.6, 0.35].map(|c| (c * v).min(1.0))
+        });
+        let need = laplacian::working_bytes(w, h).unwrap();
+        let run = |mode: Mode, budget: usize| {
+            let mut img = clipped.clone();
+            let n = reconstruct_within(&mut img, [1.0; 3], 0.999, [1.0; 3], mode, None, budget);
+            (img, n)
+        };
+        let (rebuild, n_rebuild) = run(Mode::Rebuild, need);
+        let (laplacian, n_laplacian) = run(Mode::Laplacian, need);
+        assert!(n_rebuild > 0 && n_laplacian == n_rebuild);
+        assert!(laplacian.data != rebuild.data, "the Laplacian is not the default mode");
+        for budget in [need - 1, need / 2, 0] {
+            let (fallen_back, n) = run(Mode::Laplacian, budget);
+            assert_eq!(n, n_rebuild, "budget {budget}");
+            assert!(fallen_back.data == rebuild.data, "budget {budget}: not the default mode's pixels");
+        }
+        // a picture without clipped pixels counts 0 and stays as it is, whatever the budget
+        for budget in [0, need] {
+            let mut calm = Rgb32f::filled(w, h, [0.3; 3]);
+            assert_eq!(reconstruct_within(&mut calm, [1.0; 3], 0.999, [1.0; 3], Mode::Laplacian, None, budget), 0);
+            assert!(calm.data.iter().all(|p| *p == [0.3; 3]));
+        }
+    }
+
+    /// The bilinear sampler: exact on a ramp, the nearest edge cell outside the grid, zero for an empty grid, for any
+    /// number of values a cell.
+    #[test]
+    fn bilinear_sampling_is_exact_on_a_ramp_and_clamps_at_the_edges() {
+        let ramp: Vec<[f32; 2]> = (0..4).map(|i| [i as f32, 10.0 - 2.0 * i as f32]).collect();
+        for (fx, want) in [(0.0, [0.0, 10.0]), (1.0, [1.0, 8.0]), (1.5, [1.5, 7.0]), (2.25, [2.25, 5.5]), (3.0, [3.0, 4.0])] {
+            assert_eq!(bilinear(&ramp, 4, 1, fx, 0.0), want, "{fx}");
+        }
+        for fx in [-0.5f32, -1e9, f32::NEG_INFINITY] {
+            assert_eq!(bilinear(&ramp, 4, 1, fx, 0.0), [0.0, 10.0], "{fx}");
+        }
+        for fx in [3.5f32, 1e9, f32::INFINITY] {
+            assert_eq!(bilinear(&ramp, 4, 1, fx, 7.0), [3.0, 4.0], "{fx}");
+        }
+        // two dimensions: z = x + 10 y
+        let plane: Vec<[f32; 1]> = (0..12).map(|i| [(i % 4) as f32 + 10.0 * (i / 4) as f32]).collect();
+        assert_eq!(bilinear(&plane, 4, 3, 1.5, 0.5), [6.5]);
+        assert_eq!(bilinear(&plane, 4, 3, 3.0, 2.0), [23.0]);
+        for (w, h) in [(0, 0), (0, 3), (3, 0)] {
+            assert_eq!(bilinear::<4>(&[], w, h, 0.5, 0.5), [0.0; 4]);
+        }
+        // pyramid levels sample at pixel centres of the finer grid
+        let level = Level { w: 4, h: 1, cells: ramp.iter().map(|v| [v[0]]).collect() };
+        assert_eq!(sample(&level, 2.0, 3, 0), [1.25]);
+        assert_eq!(sample(&level, 2.0, 0, 0), [0.0]);
+        assert_eq!(sample(&level, 2.0, 7, 0), [3.0]);
     }
 }

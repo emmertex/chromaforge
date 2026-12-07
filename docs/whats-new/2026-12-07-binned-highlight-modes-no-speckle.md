@@ -1,0 +1,2 @@
+### Inpaint Opposed and Guided Laplacian no longer speckle small previews
+- In thumbnails and reduced-size previews of raws with a tiny specular highlight, **Inpaint Opposed** and **Guided Laplacian** no longer light up single spots in a wrong colour where one clipped sensor sample sat among many unclipped ones. They now treat those spots the way **Rebuild** does. Full-size views and exports were not affected.
