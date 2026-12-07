@@ -239,12 +239,13 @@ fn op_variants_are_versioned() {
             Op::AddVignettingMap { .. } | Op::SetVignettingMapState { .. } => 18,
             Op::SetMergeSources { .. } => 19,
             Op::SetCompanion { .. } => 24,
+            Op::SetCullReport { .. } => 26,
         }
     }
     /// v20: `Analysis.quality` (the Image Quality Scanner's scores); v21: `QualityScan.rating_written`; v22:
     /// `MergeSources.registration`; v23: `FolderRecord.photo_order` (a folder's Custom Order); v24:
     /// `Photo.companion_jpeg` (the raw's companion JPEG, issue #1692); v25: `Meta.source_colour` (the source file's bits
-    /// per channel, colour model and ICC profile name).
+    /// per channel, colour model and ICC profile name); v26: `Photo.cull_report` / `Op::SetCullReport` (issue #1996).
     const NEWEST_FIELDS: u32 = 25;
     let map = lcc_develop::EmbeddedVignettingMap::from_ev([4, 4], [2, 2], None, Default::default(), &[0.0; 4]).unwrap();
     let id = lcc_develop::VignettingMapId::of(&map);
@@ -252,7 +253,7 @@ fn op_variants_are_versioned() {
         id,
         record: Box::new(crate::VignettingMapRecord { map, photo: None, added: String::new(), withdrawn: false }),
     });
-    let newest = since(&Op::SetCompanion { id: crate::PhotoId(1), companion: None });
+    let newest = since(&Op::SetCullReport { id: crate::PhotoId(1), report: None });
     assert_eq!(newest.max(NEWEST_FIELDS), VERSION, "the newest op's or fields' version must be the current format version");
 }
 
