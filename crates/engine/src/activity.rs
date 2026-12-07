@@ -27,6 +27,11 @@
 //! **Pause and settings**: a continuous background job the user may want to hold (the face scan, search indexing)
 //! carries [`Controls`] ([`TaskGuard::set_controls`]): the commands that pause and resume it and the Settings page with
 //! its options. Frontends show a pause (or resume) button and a gear on its row; `activity.pause` runs the same commands.
+//!
+//! **Why it was stopped**: a stop carries a [`StopReason`] (✕ and `activity.cancel` are [`StopReason::User`], Quit
+//! Anyway [`StopReason::Shutdown`]), so a plug-in can tell a quit from the user. A task that winds down under a
+//! plug-in's code ([`TaskGuard::wind_down`]) gets [`PLUGIN_QUIT_WINDOW`] after a shutdown; past it,
+//! [`Activity::abandon_lapsed`] gives up on it and Quit Anyway stops waiting for it.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -54,7 +59,34 @@ struct Inner {
     next: AtomicU64,
     /// Batches that ended, newest last (at most [`MAX_FINISHED`]).
     finished: Mutex<VecDeque<BatchSummary>>,
+    /// [`Activity::set_plugin_window`] in ms; 0 is [`PLUGIN_QUIT_WINDOW`].
+    plugin_window_ms: AtomicU64,
 }
+
+/// Why a task was asked to stop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    /// The user or an agent: the row's ✕, `activity.cancel`, the job's own Cancel.
+    User,
+    /// The app is quitting (Quit Anyway).
+    Shutdown,
+}
+
+impl StopReason {
+    fn to_u8(self) -> u8 {
+        match self {
+            StopReason::User => 1,
+            StopReason::Shutdown => 2,
+        }
+    }
+}
+
+/// [`Entry::end`]: the task still runs.
+const RUNNING: u8 = 0;
+/// [`Entry::end`]: it finished within its window after a shutdown ([`TaskGuard::finish_in_time`]).
+const FINISHING: u8 = 1;
+/// [`Entry::end`]: its window lapsed first ([`Activity::abandon_lapsed`]).
+const ABANDONED: u8 = 2;
 
 /// What a batch did, kept when its row goes (`activity.list` → `finished`; the desktop app shows it once as a
 /// message: "AI Denoise: 198 done, 2 failed").
@@ -267,6 +299,16 @@ struct Entry {
     stop_warning: Mutex<Option<String>>,
     /// [`TaskGuard::set_controls`].
     controls: Mutex<Option<Controls>>,
+    /// The strongest [`StopReason`] asked so far (0: none asked through the registry).
+    reason: AtomicU8,
+    /// When it was told the app is shutting down.
+    shutdown_at: Mutex<Option<web_time::Instant>>,
+    /// [`TaskGuard::wind_down`] was called: the task gets the plug-in window after a shutdown.
+    winds_down: AtomicBool,
+    /// What to do if the window lapses ([`TaskGuard::wind_down`]); taken once.
+    on_lapse: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// [`RUNNING`], [`FINISHING`] or [`ABANDONED`].
+    end: AtomicU8,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -303,16 +345,37 @@ impl Entry {
         self.cancellable.store(yes, Ordering::Relaxed);
     }
 
-    /// Set the cancel flag if the task can be cancelled now (see [`Entry::gate`]).
-    fn try_cancel(&self) -> bool {
+    /// Set the cancel flag if the task can be cancelled now (see [`Entry::gate`]). A shutdown outranks a user's stop
+    /// asked before it: the task is told the app is quitting.
+    fn try_cancel(&self, why: StopReason) -> bool {
         let _gate = lock(&self.gate);
         match &self.cancel {
             Some(flag) if self.is_cancellable() => {
-                flag.store(true, Ordering::Relaxed);
+                self.reason.fetch_max(why.to_u8(), Ordering::Relaxed);
+                if why == StopReason::Shutdown {
+                    lock(&self.shutdown_at).get_or_insert_with(web_time::Instant::now);
+                }
+                // Release: whoever sees the flag (Acquire, in `stop_reason`) sees the reason too
+                flag.store(true, Ordering::Release);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Why it was asked to stop; `None` while it wasn't. A flag set outside the registry (a job's own Cancel) is the user's.
+    fn stop_reason(&self) -> Option<StopReason> {
+        // the flag first: once it reads true, the reason set before it in `try_cancel` is visible
+        let cancelled = self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
+        match self.reason.load(Ordering::Relaxed) {
+            2 => Some(StopReason::Shutdown),
+            _ if cancelled => Some(StopReason::User),
+            _ => None,
+        }
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.end.load(Ordering::Acquire) == ABANDONED
     }
 
     fn is_cancellable(&self) -> bool {
@@ -519,6 +582,11 @@ impl Activity {
             names: Mutex::new(Vec::new()),
             stop_warning: Mutex::new(None),
             controls: Mutex::new(None),
+            reason: AtomicU8::new(0),
+            shutdown_at: Mutex::new(None),
+            winds_down: AtomicBool::new(false),
+            on_lapse: Mutex::new(None),
+            end: AtomicU8::new(RUNNING),
         });
         lock(&self.inner.tasks).push(entry.clone());
         TaskGuard { activity: self.clone(), entry }
@@ -539,7 +607,7 @@ impl Activity {
     pub fn cancel(&self, id: u64) -> Result<(), String> {
         let tasks = lock(&self.inner.tasks);
         let entry = tasks.iter().find(|e| e.id == id).ok_or_else(|| format!("no task {id}"))?;
-        if entry.try_cancel() { Ok(()) } else { Err(format!("{} can't be cancelled", entry.label())) }
+        if entry.try_cancel(StopReason::User) { Ok(()) } else { Err(format!("{} can't be cancelled", entry.label())) }
     }
 
     /// Task `id`'s pause / resume controls: `Ok(None)` for a task without them, an error for an unknown id.
@@ -551,8 +619,54 @@ impl Activity {
 
     /// Ask every cancellable task to stop; returns how many were asked.
     pub fn cancel_all(&self) -> usize {
+        self.cancel_all_for(StopReason::User)
+    }
+
+    /// [`Self::cancel_all`], saying why: Quit Anyway's is [`StopReason::Shutdown`].
+    pub fn cancel_all_for(&self, why: StopReason) -> usize {
         let tasks = lock(&self.inner.tasks);
-        tasks.iter().filter(|e| e.try_cancel()).count()
+        tasks.iter().filter(|e| e.try_cancel(why)).count()
+    }
+
+    /// How long a task that winds down ([`TaskGuard::wind_down`]) gets after a shutdown: [`PLUGIN_QUIT_WINDOW`], or
+    /// what [`Self::set_plugin_window`] set.
+    pub fn plugin_window(&self) -> std::time::Duration {
+        match self.inner.plugin_window_ms.load(Ordering::Relaxed) {
+            0 => PLUGIN_QUIT_WINDOW,
+            ms => std::time::Duration::from_millis(ms),
+        }
+    }
+
+    /// A window other than [`PLUGIN_QUIT_WINDOW`] for this registry (a test's short one).
+    pub fn set_plugin_window(&self, window: std::time::Duration) {
+        let ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.inner.plugin_window_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Gives up on each task told of the shutdown whose window ([`TaskGuard::wind_down`]) has lapsed while it still
+    /// runs: it is abandoned (its own lapse action runs here, outside the registry's lock), and Quit Anyway stops
+    /// waiting for it. The tasks given up on now.
+    pub fn abandon_lapsed(&self) -> Vec<TaskInfo> {
+        let window = self.plugin_window();
+        let lapsed: Vec<Arc<Entry>> = lock(&self.inner.tasks)
+            .iter()
+            .filter(|e| {
+                e.winds_down.load(Ordering::Relaxed)
+                    && lock(&e.shutdown_at).is_some_and(|at| at.elapsed() >= window)
+                    && e.end.compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            })
+            .cloned()
+            .collect();
+        lapsed
+            .iter()
+            .map(|e| {
+                let act = lock(&e.on_lapse).take();
+                if let Some(act) = act {
+                    act();
+                }
+                e.info()
+            })
+            .collect()
     }
 
     /// Summaries of the batches that ended lately, oldest first (at most [`MAX_FINISHED`]).
@@ -560,9 +674,10 @@ impl Activity {
         lock(&self.inner.finished).iter().cloned().collect()
     }
 
-    /// Tasks that were asked to stop and still hold their row: what Quit Anyway waits for.
+    /// Tasks that were asked to stop and still hold their row (not those given up on, [`Self::abandon_lapsed`]): what
+    /// Quit Anyway waits for.
     pub fn stopping(&self) -> Vec<TaskInfo> {
-        lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && e.is_cancelled()).map(|e| e.info()).collect()
+        lock(&self.inner.tasks).iter().filter(|e| e.is_cancellable() && e.is_cancelled() && !e.is_abandoned()).map(|e| e.info()).collect()
     }
 
     /// Tasks that quitting would cut short: cancellable ones not already stopping.
@@ -577,9 +692,14 @@ impl Activity {
     }
 
     /// What Quit Anyway waits for, up to [`QUIT_DRAIN`]: the tasks asked to stop that still hold their row
-    /// ([`Self::stopping`]), and those that must finish ([`Self::running_must_finish`]).
+    /// ([`Self::stopping`]), and those that must finish ([`Self::running_must_finish`]); never one given up on
+    /// ([`Self::abandon_lapsed`]).
     pub fn quit_waits_for(&self) -> Vec<TaskInfo> {
-        lock(&self.inner.tasks).iter().filter(|e| (e.is_cancellable() && e.is_cancelled()) || e.must_finish_now()).map(|e| e.info()).collect()
+        lock(&self.inner.tasks)
+            .iter()
+            .filter(|e| !e.is_abandoned() && ((e.is_cancellable() && e.is_cancelled()) || e.must_finish_now()))
+            .map(|e| e.info())
+            .collect()
     }
 }
 
@@ -648,6 +768,33 @@ impl TaskGuard {
 
     pub fn is_cancelled(&self) -> bool {
         self.entry.is_cancelled()
+    }
+
+    /// Why the task was asked to stop; `None` while it wasn't.
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.entry.stop_reason()
+    }
+
+    /// The task runs a plug-in's code, which gets [`Activity::plugin_window`] to wind down after a shutdown. Past it,
+    /// [`Activity::abandon_lapsed`] gives up on the task and runs `on_lapse` (to say so in the plug-in's log).
+    pub fn wind_down(&self, on_lapse: impl FnOnce() + Send + 'static) {
+        *lock(&self.entry.on_lapse) = Some(Box::new(on_lapse));
+        self.entry.winds_down.store(true, Ordering::Relaxed);
+    }
+
+    /// The task is about to keep what it did (its writes): `true` unless its window lapsed first
+    /// ([`Activity::abandon_lapsed`]); from then on it can't be abandoned. Always `true` for a task that doesn't wind
+    /// down.
+    pub fn finish_in_time(&self) -> bool {
+        match self.entry.end.compare_exchange(RUNNING, FINISHING, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(now) => now != ABANDONED,
+        }
+    }
+
+    /// The window after a shutdown lapsed and the app gave up on it ([`Activity::abandon_lapsed`]).
+    pub fn is_abandoned(&self) -> bool {
+        self.entry.is_abandoned()
     }
 
     /// A batch: one item (photo) finished. `done` counts up by one; a total that was short grows with it.
@@ -729,6 +876,16 @@ impl TaskHandle {
 
     pub fn is_cancelled(&self) -> bool {
         self.entry.is_cancelled()
+    }
+
+    /// [`TaskGuard::stop_reason`] from another thread.
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.entry.stop_reason()
+    }
+
+    /// [`TaskGuard::is_abandoned`] from another thread.
+    pub fn is_abandoned(&self) -> bool {
+        self.entry.is_abandoned()
     }
 
     /// [`TaskGuard::set_controls`] from another thread.
@@ -1077,5 +1234,58 @@ mod tests {
         let h = g.handle();
         std::thread::spawn(move || h.progress(3, 7)).join().unwrap();
         assert_eq!((a.list()[0].done, a.list()[0].total), (3, 7));
+    }
+
+    #[test]
+    fn a_stop_says_whether_it_is_the_users_or_a_quit() {
+        let a = Activity::default();
+        let (crossed, quit, both) = (a.start("x", "X", Cancel::Yes), a.start("y", "Y", Cancel::Yes), a.start("z", "Z", Cancel::Yes));
+        assert_eq!(quit.stop_reason(), None, "not asked yet");
+        a.cancel(crossed.id()).unwrap();
+        a.cancel(both.id()).unwrap();
+        assert_eq!(crossed.stop_reason(), Some(StopReason::User), "✕ and activity.cancel are the user's");
+        a.cancel_all_for(StopReason::Shutdown);
+        assert_eq!(quit.stop_reason(), Some(StopReason::Shutdown));
+        assert_eq!(both.stop_reason(), Some(StopReason::Shutdown), "a quit after the user's stop tells the task the app is going");
+        // a job's own flag, set outside the registry, is the user's
+        let flag = Arc::new(AtomicBool::new(false));
+        let own = a.start("w", "W", Cancel::Flag(flag.clone()));
+        flag.store(true, Ordering::Relaxed);
+        assert_eq!(own.handle().stop_reason(), Some(StopReason::User));
+    }
+
+    #[test]
+    fn a_task_that_winds_down_is_given_up_on_only_after_a_quit_and_its_window() {
+        let a = Activity::default();
+        // wide enough that a loaded machine doesn't cross it between two lines
+        a.set_plugin_window(std::time::Duration::from_millis(500));
+        let lapsed = Arc::new(AtomicU64::new(0));
+        let winds = |label: &str| {
+            let g = a.start("pluginJob", label, Cancel::Yes);
+            let n = lapsed.clone();
+            g.wind_down(move || {
+                n.fetch_add(1, Ordering::Relaxed);
+            });
+            g
+        };
+        let (late, in_time, crossed) = (winds("late"), winds("in time"), winds("crossed"));
+        let plain = a.start("export", "Export", Cancel::Yes);
+        a.cancel(crossed.id()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        assert!(a.abandon_lapsed().is_empty(), "the user's stop starts no window");
+        a.cancel_all_for(StopReason::Shutdown);
+        assert!(a.abandon_lapsed().is_empty(), "the window starts at the quit");
+        assert!(in_time.finish_in_time(), "it ends within its window");
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let gone: Vec<u64> = a.abandon_lapsed().iter().map(|t| t.id).collect();
+        // `crossed` was stopped by the user first, then told of the quit: it gets the window from the quit on
+        assert_eq!(gone, vec![late.id(), crossed.id()], "only the ones still running past the window");
+        assert_eq!(lapsed.load(Ordering::Relaxed), 2, "each one's lapse runs once");
+        assert!(a.abandon_lapsed().is_empty(), "and never again");
+        assert!(late.is_abandoned() && !in_time.is_abandoned() && !plain.is_abandoned());
+        assert!(!late.finish_in_time(), "a task given up on keeps nothing it does after");
+        let waits: Vec<u64> = a.quit_waits_for().iter().map(|t| t.id).collect();
+        assert_eq!(waits, vec![in_time.id(), plain.id()], "Quit Anyway stops waiting for the ones given up on");
+        assert!(!a.stopping().iter().any(|t| t.id == late.id()));
     }
 }
