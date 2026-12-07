@@ -29,7 +29,7 @@ use crate::robust::{MAD_TO_SIGMA, median_mid_mean, median_mid_mean_sorted};
 use crate::{Cfa, RawData, RawImage};
 use rayon::prelude::*;
 
-// the tuning diagnostics (`CHROMAFORGE_PROFILE_HOT_PIXELS`), in a file of their own so this one reads as the pass;
+// the tuning diagnostics (the app's `PROFILE_HOT_PIXELS` environment variable), in a file of their own so this one reads as the pass;
 // a child module, so that they see the pass's private types without those being widened to the crate
 #[path = "hotpixel_profile.rs"]
 mod profile;

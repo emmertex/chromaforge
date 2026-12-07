@@ -1,4 +1,4 @@
-//! Tuning diagnostics of the hot-pixel pass, behind `CHROMAFORGE_PROFILE_HOT_PIXELS` (not `CHROMAFORGE_PROFILE`: these are
+//! Tuning diagnostics of the hot-pixel pass, behind the app's `PROFILE_HOT_PIXELS` environment variable (not its `PROFILE` one: these are
 //! full-image passes that cost seconds a photo, and they print photosites of the user's photo). A child module of
 //! `hotpixel`, so it reads the pass's private types; none of this runs unless the switch is set.
 //!

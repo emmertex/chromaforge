@@ -278,7 +278,7 @@ pub fn try_demosaic_with(n: &Normalized, method: Method, opts: Options) -> Resul
 /// ([`Method::Ahd`]'s `xtrans_ri`) is not used here.
 ///
 /// Provenance: cherry-picked from the upstream project's #1828 (its commits 8da2f0088 and 19c4c6d76, by Paolo Rizzo,
-/// the upstream project being MIT OR Apache-2.0) and adapted by hand (Chromaforge's `xtrans::directional`
+/// the upstream project being MIT OR Apache-2.0) and adapted by hand (this project's `xtrans::directional`
 /// stands in for upstream's interpolator). See `NOTICE`, "Upstream attribution".
 ///
 /// Where the sensor already carries that colour at that site the interpolation returns the sample

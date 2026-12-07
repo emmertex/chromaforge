@@ -639,7 +639,7 @@ mod tests {
             }
         }
     }
-    // ---- fidelity of the binned values against the full-size normalisation (review chromaforge-20261207-446b) ----
+    // ---- fidelity of the binned values against the full-size normalisation (review pass 20261207-446b) ----
 
     /// A deterministic stream of numbers.
     fn lcg(seed: &mut u64) -> u32 {
