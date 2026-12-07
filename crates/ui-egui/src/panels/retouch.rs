@@ -48,7 +48,7 @@ fn part_status(app: &LccApp, d: &DevelopSettings, id: PhotoId, key: &str, missin
     if !d.retouch.section_active(key) {
         return None;
     }
-    let a = d.retouch_analysis.as_ref().filter(|a| a.orientation == d.orientation);
+    let a = d.retouch_analysis.as_ref().filter(|a| a.is_for(d.orientation));
     let parts = d.retouch.section_parts(key);
     let found: Vec<Option<bool>> = parts.iter().map(|r| a.and_then(|a| a.mask(*r)).map(|m| m.seg.is_some())).collect();
     if found.contains(&Some(true)) {

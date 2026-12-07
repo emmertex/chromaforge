@@ -92,6 +92,7 @@ pub fn start(ctx: egui::Context) -> (Receiver<Action>, Reload, Option<String>, R
 
 /// The output port that belongs to input port `input`: the same name, else one whose name holds
 /// the other's (Windows may name a device's two ports a little differently).
+#[cfg(any(windows, target_os = "macos", test))]
 fn output_for(input: &str, outputs: &[String]) -> Option<String> {
     if let Some(same) = outputs.iter().find(|o| *o == input) {
         return Some(same.clone());
@@ -179,6 +180,7 @@ fn spawn_output(rx: Receiver<(String, Vec<u8>)>) {
 }
 
 /// Does the port thread need `name` open: the map names it, or the surface uses it?
+#[cfg(any(windows, target_os = "macos", test))]
 fn wanted(map: &Map, surface: &std::collections::BTreeSet<String>, name: &str) -> bool {
     (!map.is_empty() && map.wants_input(name)) || surface.contains(name)
 }

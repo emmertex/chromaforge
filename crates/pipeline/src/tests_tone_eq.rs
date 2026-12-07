@@ -167,3 +167,45 @@ fn a_whole_render_matches_a_windowed_one() {
     let mean = |i: &lcc_raster::Rgba8| i.data.iter().map(|p| p[1] as f64).sum::<f64>() / i.data.len() as f64;
     assert!(mean(&full) > mean(&plain), "raising the shadows brightens the render");
 }
+
+/// `tone_eq::apply` over the columns `x0..x1` of a wide strip, after growing the columns by `margin` on both sides and
+/// cutting that crop out of the strip first (what a windowed render does); returns the log2 gain of each of the
+/// window's columns, read on the strip's middle row.
+fn windowed_gains(strip: &Rgb32f, s: &DevelopSettings, ppl: f64, (x0, x1): (usize, usize), margin: usize) -> Vec<f32> {
+    let (c0, c1) = (x0.saturating_sub(margin), (x1 + margin).min(strip.width));
+    let mut crop = Rgb32f::from_fn(c1 - c0, strip.height, |x, y| strip.data[y * strip.width + c0 + x]);
+    tone_eq::apply(&mut crop, s, ppl);
+    let y = strip.height / 2;
+    (x0..x1).map(|x| (crop.data[y * crop.width + x - c0][0] / strip.data[y * strip.width + x][0]).log2()).collect()
+}
+
+// Given a strong luminance edge a little outside a window, the margin `reach` asks for is enough to reproduce the
+// whole render's correction inside the window. A margin of a third of it is not: the guided mask there reads the edge's
+// side, so the window's correction differs from the whole render's by well over what a render could hide.
+#[test]
+fn reach_is_a_margin_that_reproduces_the_whole_render_next_to_a_strong_edge() {
+    let (w, h) = (400usize, 24usize);
+    // a 2 EV step at column 220 (-3 EV to the left, -1 EV to the right), 2 sigma past the window's end at 200
+    let strip = Rgb32f::from_fn(w, h, |x, _| grey(at_ev(if x < 220 { -3.0 } else { -1.0 })));
+    // a gain that falls one stop per stop of mask value across the step, and the softest mask (Edge Refinement 0): the
+    // window's gain follows what its mask reads of the other side of the edge
+    let s =
+        with(ToneEq { ev8: 2.0, ev7: 2.0, ev6: 2.0, ev5: 2.0, ev4: 2.0, ev3: 1.0, ev2: 0.0, ev1: -1.0, ev0: -2.0, edges: 0.0, ..Default::default() });
+    let ppl = 400.0; // the default Mask Size: sigma = 0.5 * 5 % * 400 = 10 px
+    let sigma = 10.0;
+    let reach = tone_eq::reach(&s, ppl);
+    assert!(reach >= 2.0 * sigma, "the fixture's edge sits 2 sigma outside the window, reach {reach} px");
+    let window = (100, 200);
+    let whole = windowed_gains(&strip, &s, ppl, window, w);
+    let widest = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+    let enough = windowed_gains(&strip, &s, ppl, window, reach as usize);
+    let d = widest(&whole, &enough);
+    assert!(d < 0.01, "a margin of reach ({reach} px) still differs from the whole render by {d} EV");
+    let short = windowed_gains(&strip, &s, ppl, window, (reach / 3.0) as usize);
+    let d = widest(&whole, &short);
+    assert!(d > 0.05, "a margin of a third of reach differs by only {d} EV: the edge does not matter, the test checks nothing");
+    // the same edge 5 sigma out is beyond what a window needs to hold: reach covers it without being asked to
+    let far = Rgb32f::from_fn(w, h, |x, _| grey(at_ev(if x < 250 { -3.0 } else { -1.0 })));
+    let d = widest(&windowed_gains(&far, &s, ppl, window, w), &windowed_gains(&far, &s, ppl, window, reach as usize));
+    assert!(d < 0.01, "an edge 5 sigma out moves the window by {d} EV past the reach");
+}

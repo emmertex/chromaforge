@@ -26,6 +26,7 @@ mod quarantine;
 mod rename;
 mod skip_gate;
 mod stats;
+mod toasts;
 mod update_key;
 mod upstream;
 mod version;
@@ -80,6 +81,10 @@ commands:
   onnxruntime fetch --dest DIR [--platform P]
                   ONNX Runtime and its WebGPU plug-in for a desktop package: Microsoft's PyPI builds, pinned
                   by sha256, unpacked with their licences into DIR (docs/onnxruntime.md)
+  toasts [--check | --list]
+                  every place the app raises an on-screen message is on the list in
+                  crates/ui-egui/toasts.json, every entry still has its place, and no text that came from an
+                  error is shown by a plain toast (in ci)
   windows [--check]
                   every egui window in crates/ui-egui/src is listed in crates/ui-egui/windows.json as a
                   modal or an exception with its reason, and every entry still has its window (in ci)
@@ -177,6 +182,7 @@ fn main() -> ExitCode {
         Some("docs") => docs::run(&root(), rest.contains(&"--check")),
         Some("notes") => notes::run(&root(), &rest),
         Some("i18n") => i18n::run(&root(), &rest),
+        Some("toasts") => toasts::run(&root(), &rest),
         Some("windows") => windows::run(&root(), &rest),
         Some("deny") => cmd_deny(),
         Some("run") => dist::cmd_run(&root(), &rest),
@@ -807,6 +813,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
             "clippy" | "test" | "wasm" => p.rust(),
             "heif" => p.heif,
             "parity" => p.parity,
+            "toasts" => p.toasts,
             _ => true,
         },
     };
@@ -825,6 +832,7 @@ fn run_ci(opts: &CiOptions, args: &[&str]) -> Result<(), String> {
         ("notes", Box::new(|| notes::check(&root))),
         ("i18n", Box::new(|| i18n::check(&root))),
         ("windows", Box::new(|| windows::check(&root))),
+        ("toasts", Box::new(|| toasts::check(&root))),
         (
             "clippy",
             Box::new(|| {

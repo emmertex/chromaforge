@@ -327,17 +327,11 @@ pub fn spoken_suffix(p: &Photo) -> String {
 }
 
 /// Edit panel sections video can take (global grading, lens corrections and Transform; plan §7).
-/// The others are greyed out.
+/// The others are greyed out. One table with the grade itself
+/// ([`lcc_pipeline::grade::VIDEO_FIELDS`]), so a section is enabled exactly when its settings reach a clip.
+/// A develop control (by spec id, `light.exposure`) counts by its section: the part before the first `.`.
 pub fn section_allowed(section: &str) -> bool {
-    // (the fork's Lightroom Classic panels split Color into Tone Curve, Color Mixer and Color Grading)
-    matches!(section, "light" | "color" | "curve" | "mixer" | "grading" | "optics" | "geometry")
-}
-
-/// Develop controls (by spec id, or a panel row key) that video can take: the global Light and
-/// Color controls, lens corrections and Transform (HDR editing and Point Color stay photo-only).
-pub fn control_allowed(id: &str) -> bool {
-    let section = id.split('.').next().unwrap_or(id);
-    matches!(section, "light" | "wb" | "color" | "curve" | "mixer" | "hsl" | "grading" | "profile" | "optics" | "geometry")
+    lcc_pipeline::grade::video_takes_panel(section)
 }
 
 /// UI and engine commands that a clip can't take: the Remove, Masking and Red Eye panels,

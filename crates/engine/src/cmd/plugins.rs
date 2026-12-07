@@ -407,7 +407,8 @@ pub fn allow_by_user(_: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The user said no to a request of a plug-in (`{id, group, value?}`) when it asked: remembered
-/// with today's date. The UI's Deny button only (and tests); never registered as a command.
+/// with today's date. The UI's Deny button and the Permissions tab's Forbidden only (and tests); never
+/// registered as a command.
 pub fn deny_by_user(_: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "plugin.deny";
     let id = id_param(p, C)?;
@@ -3469,6 +3470,177 @@ pub(crate) mod tests {
         assert_eq!(end_failures(), 2, "program.end once per run");
         assert!(s.activity.list().iter().all(|t| t.kind != "pluginProgram"));
         manager().get_or_insert_with(Manager::in_memory).uninstall("test.prog").unwrap();
+    }
+
+    /// A plug-in `id` with the program `conv` whose command starts it. Its `program.end` hook fails with the status
+    /// it got (`status quit`, `status exited`, `status other`), so the log tells them apart; with `spin`, a `quit`
+    /// hook first runs that many turns of an empty loop and then reads the catalog (the failure is that read's).
+    fn quit_program_module(id: &str, spin: Option<u32>) -> Vec<u8> {
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Prog","version":"1.0.0","requires":["programs"],"permissions":{{"catalog":true,"programs":[{{"id":"conv","name":"Converter","macBundleIds":["org.example.conv"],"windowsExe":"conv.exe","linuxExe":"conv"}}]}},"commands":[{{"id":"go","label":"Go"}}]}}"#
+        );
+        let start = r#"{"method":"program.start","params":{"program":"conv","args":["{tmpDir}/job.txt"],"files":{"job.txt":"1\n"}}}"#;
+        let stats = r#"{"method":"catalog.stats","params":{}}"#;
+        let (hook, quit, exited) = (r#""hook":"program.end""#, r#""status":"quit""#, r#""status":"exited""#);
+        let (said_quit, said_exited, said_other) = (r#"{"error":"status quit"}"#, r#"{"error":"status exited"}"#, r#"{"error":"status other"}"#);
+        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+        let ret = |at: usize, text: &str| format!("(i64.or (i64.shl (i64.const {}) (i64.const 32)) (i64.const {at}))", text.len());
+        let answer =
+            "(call $response (i32.const 32768)) (return (i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 32768)))";
+        let on_quit = match spin {
+            None => format!("(return {})", ret(20480, said_quit)),
+            Some(turns) => format!(
+                "(block $done (loop $spin (br_if $done (i32.ge_u (local.get $i) (i32.const {turns}))) (local.set $i (i32.add (local.get $i) (i32.const 1))) (br $spin)))
+                 (local.set $n (call $call (i32.const 13056) (i32.const {}))) {answer}",
+                stats.len()
+            ),
+        };
+        let src = format!(
+            r#"(module
+  (import "host" "call" (func $call (param i32 i32) (result i32)))
+  (import "host" "response" (func $response (param i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 8192) "{start}") (data (i32.const 12288) "{quit}") (data (i32.const 12544) "{exited}")
+  (data (i32.const 12800) "{hook}") (data (i32.const 13056) "{stats}")
+  (data (i32.const 20480) "{said_quit}") (data (i32.const 21504) "{said_exited}") (data (i32.const 22528) "{said_other}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func $has (param $p i32) (param $n i32) (param $q i32) (param $m i32) (result i32) (local $i i32) (local $j i32)
+    (block $no (loop $outer
+      (br_if $no (i32.gt_s (i32.add (local.get $i) (local.get $m)) (local.get $n)))
+      (local.set $j (i32.const 0))
+      (block $miss (loop $inner
+        (if (i32.eq (local.get $j) (local.get $m)) (then (return (i32.const 1))))
+        (br_if $miss (i32.ne (i32.load8_u (i32.add (local.get $p) (i32.add (local.get $i) (local.get $j)))) (i32.load8_u (i32.add (local.get $q) (local.get $j)))))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br $inner)))
+      (local.set $i (i32.add (local.get $i) (i32.const 1)))
+      (br $outer)))
+    (i32.const 0))
+  (func (export "lcc_handle") (param $ptr i32) (param $len i32) (result i64) (local $n i32) (local $i i32)
+    (if (call $has (local.get $ptr) (local.get $len) (i32.const 12800) (i32.const {hl})) (then
+      (if (call $has (local.get $ptr) (local.get $len) (i32.const 12288) (i32.const {ql})) (then {on_quit}))
+      (if (call $has (local.get $ptr) (local.get $len) (i32.const 12544) (i32.const {el})) (then (return {r_exited})))
+      (return {r_other})))
+    (local.set $n (call $call (i32.const 8192) (i32.const {sl})))
+    {answer}))"#,
+            m = esc(&manifest),
+            start = esc(start),
+            quit = esc(quit),
+            exited = esc(exited),
+            hook = esc(hook),
+            stats = esc(stats),
+            said_quit = esc(said_quit),
+            said_exited = esc(said_exited),
+            said_other = esc(said_other),
+            ml = manifest.len(),
+            hl = hook.len(),
+            ql = quit.len(),
+            el = exited.len(),
+            sl = start.len(),
+            r_exited = ret(21504, said_exited),
+            r_other = ret(22528, said_other),
+        );
+        wat::parse_str(&src).unwrap()
+    }
+
+    /// A session with a recording desktop and plug-in `id` from [`quit_program_module`], its window `window`.
+    fn with_quit_program(id: &str, spin: Option<u32>, window: std::time::Duration) -> (Session, std::sync::Arc<crate::desktop::Recorder>) {
+        let mut s = Session::with_demo();
+        s.activity.set_plugin_window(window);
+        let desktop = std::sync::Arc::new(crate::desktop::Recorder::default());
+        s.desktop = desktop.clone();
+        let decl = json!({"catalog": true, "programs": [{"id": "conv", "name": "Converter", "linuxExe": "conv", "windowsExe": "conv.exe", "macBundleIds": ["org.example.conv"]}]});
+        manager()
+            .get_or_insert_with(Manager::in_memory)
+            .install_bytes_by_user(&quit_program_module(id, spin), Some(serde_json::from_value(decl).unwrap()), false)
+            .unwrap();
+        (s, desktop)
+    }
+
+    fn log_of(id: &str) -> Vec<String> {
+        manager().get_or_insert_with(Manager::in_memory).get(id).map(|p| p.log.iter().map(|l| l.text.clone()).collect()).unwrap_or_default()
+    }
+
+    fn program_rows(s: &Session) -> Vec<crate::activity::TaskInfo> {
+        s.activity.list().into_iter().filter(|t| t.kind == "pluginProgram").collect()
+    }
+
+    #[test]
+    fn quit_anyway_ends_a_program_wait_with_status_quit_and_leaves_the_program_running() {
+        let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let (mut s, desktop) = with_quit_program("test.progquit", None, std::time::Duration::from_secs(60));
+        let run = s.execute("plugin.run", &json!({"plugin": "test.progquit", "command": "go"})).unwrap();
+        let folder = PathBuf::from(run["tmpDir"].as_str().unwrap());
+        assert_eq!(program_rows(&s).len(), 1);
+        assert_eq!(s.activity.cancel_all_for(crate::activity::StopReason::Shutdown), 1, "Quit Anyway stops the wait");
+        eventually("the wait's row to go", || program_rows(&s).is_empty());
+        let log = log_of("test.progquit");
+        assert!(log.iter().any(|l| l.contains("status quit")), "program.end runs with status quit, not cancelled: {log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.starts_with("quit: program.end (quit) for Converter ended within its window") && l.contains("Converter was left running")),
+            "{log:?}"
+        );
+        // the app never ends the program: it may still use its folder
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(folder.exists(), "the program is left running");
+        desktop.finish_programs();
+        eventually("the folder to go once the program exits", || !folder.exists());
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.progquit").unwrap();
+    }
+
+    #[test]
+    fn a_program_end_past_its_window_is_given_up_on_and_its_catalog_requests_are_refused() {
+        let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        // a good second of work in the hook, well past the window
+        let (mut s, desktop) = with_quit_program("test.proglate", Some(150_000_000), std::time::Duration::from_millis(50));
+        s.execute("plugin.run", &json!({"plugin": "test.proglate", "command": "go"})).unwrap();
+        let row = program_rows(&s).first().map(|t| t.id).unwrap();
+        assert_eq!(s.activity.cancel_all_for(crate::activity::StopReason::Shutdown), 1);
+        let start = std::time::Instant::now();
+        let given_up = loop {
+            let v = s.activity.abandon_lapsed();
+            if !v.is_empty() {
+                break v;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(20), "the window never lapsed");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert!(given_up.iter().any(|t| t.id == row), "{given_up:?}");
+        assert!(!s.activity.quit_waits_for().iter().any(|t| t.id == row), "Quit Anyway no longer waits for it");
+        let log = log_of("test.proglate");
+        assert!(log.iter().any(|l| l.contains("didn't reply within") && l.contains("Converter was left running")), "{log:?}");
+        // the hook goes on until it returns; its catalog read after the window is refused
+        eventually("the hook to end", || program_rows(&s).is_empty());
+        let log = log_of("test.proglate");
+        assert!(log.iter().any(|l| l.starts_with("program.end failed") && l.contains("shutting down")), "{log:?}");
+        desktop.finish_programs();
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.proglate").unwrap();
+    }
+
+    #[test]
+    fn a_program_that_exits_as_quit_anyway_comes_in_reports_exited_not_quit() {
+        let _test_plugins = super::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _turn = turn();
+        let (mut s, desktop) = with_quit_program("test.progexit", None, std::time::Duration::from_secs(60));
+        s.execute("plugin.run", &json!({"plugin": "test.progexit", "command": "go"})).unwrap();
+        // the program exits, and Quit Anyway comes before the watcher's next look (it looks every 100 ms)
+        desktop.finish_programs();
+        assert_eq!(s.activity.cancel_all_for(crate::activity::StopReason::Shutdown), 1);
+        eventually("the wait's row to go", || program_rows(&s).is_empty());
+        let log = log_of("test.progexit");
+        assert!(log.iter().any(|l| l.contains("status exited")), "its normal end: {log:?}");
+        assert!(!log.iter().any(|l| l.contains("status quit")), "{log:?}");
+        let quit: Vec<_> = log.iter().filter(|l| l.starts_with("quit:")).collect();
+        assert!(
+            quit.iter().any(|l| l.contains("(exited)") && l.contains("ended within its window") && !l.contains("left running")),
+            "reported as ended, not timed out: {quit:?}"
+        );
+        manager().get_or_insert_with(Manager::in_memory).uninstall("test.progexit").unwrap();
     }
 
     /// A desktop whose programs all fail as they start.

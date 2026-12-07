@@ -224,6 +224,20 @@ fn edit_panel_greys_out_for_video_only() {
     }
 }
 
+/// The panel's greying reads the grade's own table ([`lcc_pipeline::grade::VIDEO_FIELDS`]): the sections a clip
+/// takes are enabled, every photo-only one (including the beyond-Lightroom ones the grade drops) is not.
+#[test]
+fn panel_sections_follow_what_the_grade_keeps() {
+    for id in ["light", "color", "curve", "mixer", "grading", "optics", "geometry"] {
+        assert!(section_allowed(id), "{id}");
+        assert!(section_allowed(&format!("{id}.x")), "a control of {id}");
+    }
+    for id in ["detail", "effects", "primaries", "levels", "toneEq", "hsl", "glow", "lensBlur", "retouch", "calibration", "pluginFilters", "custom"] {
+        assert!(!section_allowed(id), "{id}");
+        assert!(!section_allowed(&format!("{id}.x")), "a control of {id}");
+    }
+}
+
 /// A clip (no `VideoMeta`, missing file) and a still, the clip active in Develop.
 fn develop_clip() -> (lcc_testkit::TempDir, crate::headless::Headless) {
     let dir = lcc_testkit::TempDir::new("lcc-video-ui-gating");
@@ -243,6 +257,26 @@ fn develop_clip() -> (lcc_testkit::TempDir, crate::headless::Headless) {
     h.app.ui.view = crate::state::ViewMode::Detail;
     h.app.ui.right = crate::state::RightPanel::Edit;
     (dir, h)
+}
+
+/// Rotate on a selection of a photo and a clip turns the photo and says the clip was left out (the engine's
+/// `skippedClips`, which no consumer read before).
+#[test]
+fn rotating_a_clip_with_a_photo_says_the_clip_was_not_rotated() {
+    let (_dir, mut h) = develop_clip();
+    h.app.run("library.select", json!({"ids": [1, 2], "active": 2})).unwrap();
+    let r = h.app.run("photo.rotateRight", json!({})).expect("the photo turns");
+    assert_eq!((r["changed"].as_u64(), r["skippedClips"].as_u64()), (Some(1), Some(1)));
+    assert!(
+        h.app.ui.toasts.iter().any(|t| t.text.contains("Video clips were not rotated")),
+        "the toast names the clip left out: {:?}",
+        h.app.ui.toasts
+    );
+    // a photo alone says nothing of clips
+    h.app.ui.toasts.clear();
+    h.app.run("library.select", json!({"ids": [2], "active": 2})).unwrap();
+    h.app.run("photo.rotateRight", json!({})).unwrap();
+    assert!(h.app.ui.toasts.is_empty(), "{:?}", h.app.ui.toasts);
 }
 
 #[test]

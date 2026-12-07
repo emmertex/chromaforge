@@ -511,12 +511,24 @@ fn params(op: &Opcode) -> (u32, u32, Vec<u8>) {
     (id, 0, o)
 }
 
+/// The DNG specification version that introduced opcode `id`, as the opcode header states it (major, minor, patch, build):
+/// `WarpRectilinear2` (14) is DNG 1.6, every other opcode this writer makes is in the 1.3 set.
+fn opcode_version(id: u32) -> u32 {
+    if id == 14 { 0x0106_0000 } else { 0x0103_0000 }
+}
+
+/// The oldest DNG specification (major, minor) that has every opcode of `list`: what [`write_list`] writes in each header,
+/// the highest of them. `None` for an empty list.
+pub(crate) fn required_dng_version(list: &[Opcode]) -> Option<(u8, u8)> {
+    list.iter().map(|op| opcode_version(params(op).0)).max().map(|v| ((v >> 24) as u8, (v >> 16) as u8))
+}
+
 /// Serialise an opcode list (inverse of [`parse_list`]).
 pub fn write_list(list: &[Opcode]) -> Vec<u8> {
     let mut out = (list.len() as u32).to_be_bytes().to_vec();
     for op in list {
         let (id, flags, p) = params(op);
-        for v in [id, if id == 14 { 0x0106_0000 } else { 0x0103_0000 }, flags, p.len() as u32] {
+        for v in [id, opcode_version(id), flags, p.len() as u32] {
             out.extend_from_slice(&v.to_be_bytes());
         }
         out.extend_from_slice(&p);

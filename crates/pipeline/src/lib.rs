@@ -61,6 +61,7 @@ pub mod recolor;
 pub mod redeye;
 pub mod retouch;
 pub mod scene_model;
+pub mod settings_turn;
 pub mod skin;
 pub mod source_stage;
 pub mod spots;
@@ -470,15 +471,43 @@ pub(crate) struct Prepared {
     pub mask_cap: usize,
 }
 
-/// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`.
-pub fn output_size(src_w: usize, src_h: usize, s: &DevelopSettings, req: &RenderRequest) -> (usize, usize) {
-    req.size(&geometry::Frame::new(src_w, src_h, s, req.apply_crop))
+impl Prepared {
+    /// A point-wise-only preparation: no blurred planes, masks or airlight, `base` the image's own
+    /// log luminance (so Highlights / Shadows see each pixel as flat). What a LUT bake or a test
+    /// that never reaches a spatial stage needs; one place to add a field's neutral value.
+    pub(crate) fn point_wise(img: Arc<Rgb32f>, log_l: Arc<Plane>, px_per_long: f64, mask_cap: usize) -> Prepared {
+        Prepared {
+            img,
+            base: log_l.clone(),
+            log_l,
+            clarity_blur: None,
+            texture_blur: None,
+            sharpen_blur: None,
+            dark: None,
+            chroma_blur: None,
+            air: 1.0,
+            masks: Vec::new(),
+            mask_tone: Vec::new(),
+            recolor: Vec::new(),
+            px_per_long,
+            mask_cap,
+        }
+    }
+}
+
+/// Output size for a source of `src_w × src_h` under `s`, fitting `max_w × max_h`. `lens` is the
+/// source's embedded lens ([`SourceInfo::lens`]; `None` for a source without one): the render's
+/// frame shrinks the crop inside the corrected photo, so a size asked without the lens would be the
+/// unshrunk crop's and the render would not fill it.
+pub fn output_size(src_w: usize, src_h: usize, s: &DevelopSettings, lens: Option<&lcc_develop::EmbeddedLens>, req: &RenderRequest) -> (usize, usize) {
+    req.size(&geometry::Frame::with_lens(src_w, src_h, s, req.apply_crop, lens))
 }
 
 /// Size of the cropped output of a `src_w × src_h` source under `s` at the source's own resolution
-/// (what a full-size export produces).
-pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings) -> (f64, f64) {
-    geometry::Frame::new(src_w, src_h, s, true).native_size()
+/// (what a full-size export produces); `lens` as for [`output_size`]. The one thing it cannot know
+/// without the pixels is the shrink an estimated lateral CA adds ([`frame_for`], Remove CA).
+pub fn native_output_size(src_w: usize, src_h: usize, s: &DevelopSettings, lens: Option<&lcc_develop::EmbeddedLens>) -> (f64, f64) {
+    geometry::Frame::with_lens(src_w, src_h, s, true, lens).native_size()
 }
 
 /// The geometric frame `render` uses for `src` (lens data, automatic CA estimate included).
@@ -488,8 +517,9 @@ pub fn frame_for(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, apply_cro
     frame.add_vignetting_calibration(vignetting_calibration::field_for(info, s, frame.orient));
     if s.optics.remove_ca && s.section_enabled("optics") {
         frame.add_lateral_ca(optics::estimate_lateral_ca(src));
-        if apply_crop {
-            // The estimated CA moves the colour planes too: keep the crop inside every one of them.
+        if geometry::Frame::keeps_crop_inside_photo(s, apply_crop) {
+            // The estimated CA moves the colour planes too: keep the crop inside every one of them (an extended
+            // crop is left past the photo, as `with_lens` leaves it).
             frame.constrain_to_image(s.geometry.constrain_crop);
         }
     }
@@ -598,6 +628,12 @@ impl StageCache {
         self.lock().iter().find(|e| e.geo == geo && Arc::ptr_eq(&e.src, src)).cloned()
     }
 
+    /// The joint colour NR's noise model of the whole frame ([`colour_noise`]) kept under `key` ([`Plan::noise_key`]) by any
+    /// entry of this view for `src`: it is the frame's, not a window's, so the window beside this one has measured it already.
+    fn colour_noise_of(&self, src: &Arc<Rgb32f>, key: u64) -> Option<nrc_joint::JointNoise> {
+        self.lock().iter().filter(|e| Arc::ptr_eq(&e.src, src)).find_map(|e| e.colour_noise.filter(|(k, _)| *k == key).map(|(_, n)| n))
+    }
+
     fn put(&self, e: CacheEntry) {
         let mut v = self.lock();
         v.retain(|o| !(o.geo == e.geo && Arc::ptr_eq(&o.src, &e.src)));
@@ -686,7 +722,7 @@ pub struct Plan<'a> {
     /// empty when no mask has Recolor on. A mask without an entry here recolors nothing.
     pub recolor: Vec<(u32, recolor::Reference)>,
     /// A windowed render works on a larger window when spots reach into it (see
-    /// [`spots::window_for_reads`]); this is the requested window inside the rendered one, which
+    /// [`render_window`]); this is the requested window inside the rendered one, which
     /// the result is cut to.
     pub keep: Option<PixelWindow>,
     /// The source's segmentation mattes ([`SourceInfo::mattes`]).
@@ -745,16 +781,22 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         Cow::Owned(o) => Cow::Owned(upright::resolve(if upright::pending(&o) { aux() } else { src }, info, &o).into_owned()),
     };
     visualize::adjust_settings(req.overlay, &mut settings);
-    // a window must not choose a spot's source from the pixels it happens to hold: fix them
-    // from a fixed-size render of the whole frame first
-    // (a Remove spot without a source is rebuilt from its surroundings, not copied from a source: giving it one here
-    // turned it into a Heal in the window while the whole render, and the export, kept the fill)
-    let wants_source = |sp: &lcc_develop::Spot| sp.source_offset.is_none() && !spots::synthesises(sp);
-    if req.window.is_some() && settings.spots.iter().any(wants_source) {
+    // A Clone or Heal spot without a source gets one chosen here, from a fixed-size render of the whole frame, in every
+    // render of the edit: a window must not choose from the pixels it happens to hold, and the whole render and the
+    // export must choose the way the window does, or a zoomed view and the export of one edit would differ
+    // (a Remove spot without a source is rebuilt from its surroundings, not copied from a source: giving it one turned
+    // it into a Heal in the window while the whole render, and the export, kept the fill; an Even Out spot reads no
+    // source either, so it is not asked for one: `spots::needs_picked_source`)
+    if settings.spots.iter().any(spots::needs_picked_source) {
+        // (every spot is picked on one 512 px picture of the frame, made once: not one resample of the whole source per spot)
+        let basis = spots::PickBasis::new(aux(), info, &settings);
         let picked: Vec<Option<lcc_geom::Point>> = settings
             .spots
             .iter()
-            .map(|sp| sp.source_offset.or_else(|| wants_source(sp).then(|| spots::pick_source(aux(), info, &settings, sp, None)).flatten()))
+            .map(|sp| {
+                spots::stored_source(sp)
+                    .or_else(|| spots::needs_picked_source(sp).then(|| basis.as_ref().and_then(|b| spots::pick_source_in(b, sp, None))).flatten())
+            })
             .collect();
         for (sp, o) in settings.to_mut().spots.iter_mut().zip(picked) {
             sp.source_offset = o;
@@ -786,25 +828,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
                 let (pw, ph) = (((full_w as f64 * k).round() as usize).max(1), ((full_h as f64 * k).round() as usize).max(1));
                 fixed_air = Some(local::frame_airlight(aux(), info, s, &frame, pw, ph));
             }
-            // (spots grow the rendered window, and so do the effects below; every depth is cut back to the request by
-            // `keep`: 8-bit only was the rule before the deep path cut its window back, and left a zoomed HDR or 16-bit
-            // window with its spots, Smooth Skin, Tone Equalizer and Lens Blur cut off at its edge)
-            let work = spots::window_for_reads(s, &frame, full_w, full_h, px_per_long, win);
-            // and so does Smooth Skin, which reads the skin around what it changes
-            let work = grow_window(work, skin::reach(s, px_per_long), full_w, full_h);
-            // (the retouch of people's parts is per pixel: retouch::reach is 0)
-            let work = grow_window(work, retouch::reach(s, px_per_long), full_w, full_h);
-            // and the Tone Equalizer, whose mask is smoothed
-            let work = grow_window(work, tone_eq::reach(s, px_per_long), full_w, full_h);
-            // and Lens Blur, which gathers from up to its largest radius away
-            let work = grow_window(work, lens_blur::reach(s, px_per_long, mask_cap), full_w, full_h);
-            // and film dust, which fills a mark from the pixels around it, ring after ring
-            let work = grow_window(work, film_dust::reach(s, info), full_w, full_h);
-            // The joint colour NR (process V8) reads a chain of neighbours across its scales: keep
-            // those reads outside the requested window too, at every depth (cut back below)
-            let work = grow_window(work, joint_nr_reach(s, detail_scale), full_w, full_h);
-            // and Glow's halos reach into the window from outside it, at every depth
-            let work = grow_window(work, glow::reach(s, px_per_long), full_w, full_h);
+            // (the window the stages read, grown as `render_window` says: a render it cannot hold is the whole frame, cut back to
+            // the request, whose own allocation says so when the machine cannot hold it)
+            let reads = WindowReads { s, info, frame: &frame, full: (full_w, full_h), px_per_long, detail_scale, overlay: req.overlay };
+            let work = render_window(&reads, win).unwrap_or(PixelWindow { x: 0, y: 0, w: full_w, h: full_h });
             if work != win {
                 keep = Some(PixelWindow { x: win.x - work.x, y: win.y - work.y, ..win });
             }
@@ -828,7 +855,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let source_filters = Arc::new(plugin_filters::Stack::resolve(info, s, lcc_develop::FilterStage::Source));
     let geo = hash_of((format!("{frame:?}"), w, h));
     let (wb_t, wb_tint) = local::effective_wb(info, s);
-    let eyes = redeye::resolve(src, &s.red_eye, s.orientation, &frame, w, h, px_per_long);
+    let eyes = redeye::resolve(src, &s.red_eye, &frame, w, h, px_per_long);
     let d = &s.detail;
     let pre_nr_key = hash_of((
         geo,
@@ -870,6 +897,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid)));
     // a draft's colour NR may take the half-resolution blur: its result is never a final render's
     // (the joint colour NR of V8 has no draft form)
+    // (the process's filter, not whether it runs at this size: the key moves with the process even where nothing is drawn)
     let joint_nr = local::joint_colour_nr(s);
     let draft_nr = req.quality == Quality::Draft && d.nr_color > 0.0 && !joint_nr;
     // a draft's luminance NR runs on the colour-NR'd image with half-resolution coefficients
@@ -894,7 +922,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // the process picks the colour filter (Update to Current Process, undo)
         joint_nr,
     ));
-    let noise_key = hash_of((pre_nr_key, [d.nr_luminance, d.nr_detail].map(f64::to_bits), detail_scale.to_bits()));
+    let noise_key = colour_noise_key(info, s, &whole_frame, (full_w, full_h), detail_scale, &source_filters);
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
     let lens_depth = lens_blur::resolve(aux(), info, s);
     let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
@@ -922,7 +950,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     } else {
         info.mattes.clone()
     };
-    let mask_tone = mask_tone::ranges(aux(), info, s, &whole_frame, mattes.as_deref(), mask_cap);
+    let mask_tone = mask_tone::ranges(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     let recolor = recolor::measure::references(src, info, s, &whole_frame, mattes.as_deref(), mask_cap);
     Plan {
         settings,
@@ -957,7 +985,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
 /// ([`local::nrc_params`], [`nrc_joint::reach`]: the GPU's band halo): a window is grown by it and
 /// cut back. 0 when it is off.
 fn joint_nr_reach(s: &DevelopSettings, detail_scale: f32) -> f64 {
-    if !local::joint_colour_nr(s) {
+    if !local::joint_colour_nr_runs(s, detail_scale) {
         return 0.0;
     }
     // the plan of an image larger than any window (a smaller one only stops the plan sooner)
@@ -975,7 +1003,7 @@ fn joint_nr_reach(s: &DevelopSettings, detail_scale: f32) -> f64 {
 /// them; the noise is measured on the rendered pixels).
 pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc_joint::JointNoise> {
     let s = &*p.settings;
-    if !local::joint_colour_nr(s) || local::nrc_params(s, p.detail_scale).is_none() || !p.source_filters.is_empty() {
+    if !local::joint_colour_nr_runs(s, p.detail_scale) || !p.source_filters.is_empty() {
         return None;
     }
     let full = &p.whole_frame;
@@ -984,6 +1012,8 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
     if (p.w, p.h) == (fw, fh) && windows.len() == 1 {
         return None;
     }
+    #[cfg(test)]
+    COLOUR_NOISE_RUNS.with(|c| c.set(c.get() + 1));
     let t = profiling().then(std::time::Instant::now);
     let (lum, _) = local::nr_params(s, p.detail_scale);
     // the source oriented and prefiltered once for all tiles
@@ -1004,6 +1034,106 @@ pub fn colour_noise(src: &Rgb32f, info: &SourceInfo, p: &Plan<'_>) -> Option<nrc
         eprintln!("    nr colour noise model ({} tiles): {:.0} ms", tiles.len(), t.elapsed().as_secs_f64() * 1e3);
     }
     Some(noise)
+}
+
+/// The key of [`colour_noise`]'s model: what it is measured from, and nothing else, in the order [`colour_noise`] reads
+/// it. It asks the same questions the function asks before it measures (whether the joint colour NR runs here at all
+/// ([`local::joint_colour_nr_runs`]), and whether Source plug-in filters run, which the tiles cannot take), then hashes
+/// the whole output frame's tiles (the frame and its size, not the window, so every window of it shares the model), as the
+/// camera's local tone map, the white balance and the luminance NR leave them. The retouching (spots, red eye, film dust,
+/// generated patches, defringe, the faces to avoid) is left out of the tiles, so moving a spot does not make the model be
+/// measured again. `tests_window` sweeps every control against [`colour_noise`] itself: a setting that changes the model
+/// without changing this key fails there.
+fn colour_noise_key(
+    info: &SourceInfo,
+    s: &DevelopSettings,
+    whole_frame: &geometry::Frame,
+    (full_w, full_h): (usize, usize),
+    detail_scale: f32,
+    source_filters: &plugin_filters::Stack,
+) -> u64 {
+    let (wb_t, wb_tint) = local::effective_wb(info, s);
+    let lum = local::nr_params(s, detail_scale).0.map(|n| [n.sigma, n.eps, n.k].map(f32::to_bits));
+    hash_of((
+        local::joint_colour_nr_runs(s, detail_scale),
+        source_filters.is_empty(),
+        format!("{whole_frame:?}"),
+        (full_w, full_h),
+        [wb_t, wb_tint, info.as_shot_temp, info.as_shot_tint].map(f64::to_bits),
+        format!("{:?}", s.wb),
+        local_tone::enabled(info, s),
+        lum,
+        detail_scale.to_bits(),
+    ))
+}
+
+/// What a render of a window of the output reads, for [`render_window`]: the edit, the source's facts, the frame of the
+/// whole output (`full` is its size) and the scales the stages' radii are taken at.
+#[derive(Clone, Copy)]
+pub struct WindowReads<'a> {
+    pub s: &'a DevelopSettings,
+    pub info: &'a SourceInfo,
+    pub frame: &'a geometry::Frame,
+    /// The whole output frame's size in pixels.
+    pub full: (usize, usize),
+    /// Output pixels per unit of the long edge ([`Plan::px_per_long`]).
+    pub px_per_long: f64,
+    /// Output pixels per pixel of the original, at most 1 ([`Plan::detail_scale`]).
+    pub detail_scale: f32,
+    pub overlay: Overlay,
+}
+
+/// Where a stage that reads a ring of pixels around each one sits against the stages that change pixels ([`RINGS`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RingSide {
+    /// Reads the image after the spots (the noise reduction, Smooth Skin, Lens Blur, Glow, an overlay): the ring is grown
+    /// first, then the spots and patches that touch the grown window are held whole.
+    AfterSpots,
+    /// Reads the image the spots read, after the generated patches are in it (Defringe): grown after the spots are held,
+    /// and the patches that touch the ring are held whole.
+    BeforeSpots,
+    /// Reads the resample before anything is drawn on it (film dust): grown last.
+    BeforePatches,
+}
+
+/// One stage of [`RINGS`]: its name, its side and how far (px) it reads around a pixel for `WindowReads`.
+pub struct Ring {
+    pub stage: &'static str,
+    pub side: RingSide,
+    pub reach: fn(&WindowReads<'_>) -> f64,
+}
+
+/// Every stage that reads a ring of pixels around each one, as a window must hold it: the one table [`render_window`]
+/// folds, so a stage is added by a row here, and `tests_window` arms every row. (The side is the stage's place in the
+/// render: [`lin_cpu`]'s order and then the stages after it.)
+pub const RINGS: &[Ring] = &[
+    Ring { stage: "smooth skin", side: RingSide::AfterSpots, reach: |c| skin::reach(c.s, c.px_per_long) },
+    Ring { stage: "retouch", side: RingSide::AfterSpots, reach: |c| retouch::reach(c.s, c.px_per_long) },
+    Ring { stage: "tone equalizer", side: RingSide::AfterSpots, reach: |c| tone_eq::reach(c.s, c.px_per_long) },
+    Ring { stage: "lens blur", side: RingSide::AfterSpots, reach: |c| lens_blur::reach(c.s, c.px_per_long, masks::max_masks(c.full.0, c.full.1)) },
+    Ring { stage: "colour noise reduction", side: RingSide::AfterSpots, reach: |c| joint_nr_reach(c.s, c.detail_scale) },
+    Ring { stage: "glow", side: RingSide::AfterSpots, reach: |c| glow::reach(c.s, c.px_per_long) },
+    Ring { stage: "spots overlay", side: RingSide::AfterSpots, reach: |c| visualize::reach(c.overlay, c.px_per_long) },
+    Ring { stage: "defringe", side: RingSide::BeforeSpots, reach: |c| optics::defringe_reach(c.s, c.px_per_long / optics::DEFRINGE_REF_LONG) },
+    Ring { stage: "film dust", side: RingSide::BeforePatches, reach: |c| film_dust::reach(c.s, c.info) },
+];
+
+/// The window a render of `win` (a window of the output) works on, so that every pixel of `win` comes out as in the whole
+/// render: `win` grown backwards through the stages in the order they run: the rings of the stages after the spots
+/// ([`RingSide::AfterSpots`]), then every spot, Auto Mask stroke and generated patch that touches it held whole with what
+/// it reads ([`spots::window_for_reads_checked_with`]), then the ring Defringe reads and the patches in it, then the
+/// ring film dust reads. The one composition: [`plan`] renders what it says and the engine's region gate asks it too.
+/// `None` when something a window reads (a spot's source, an Auto Mask stroke, a patch) cannot be held in
+/// [`spots::window_for_reads_checked_with`]'s span: [`plan`] then renders the whole frame (cut back to the request) and the
+/// engine keeps the loupe's whole-frame render instead of a window.
+pub fn render_window(c: &WindowReads<'_>, win: PixelWindow) -> Option<PixelWindow> {
+    let (full_w, full_h) = c.full;
+    let ring = |side: RingSide, w: PixelWindow| RINGS.iter().filter(|r| r.side == side).fold(w, |w, r| grow_window(w, (r.reach)(c), full_w, full_h));
+    let patches = genpatch::patch_boxes(c.s, c.info.generated.as_ref(), c.frame, full_w, full_h);
+    let hold = |w: PixelWindow| spots::window_for_reads_checked_with(c.s, c.frame, full_w, full_h, c.px_per_long, w, &patches);
+    let w = hold(ring(RingSide::AfterSpots, win))?;
+    let w = hold(ring(RingSide::BeforeSpots, w))?;
+    Some(ring(RingSide::BeforePatches, w))
 }
 
 /// `win` grown by `reach` pixels on every side, inside the `full_w × full_h` output.
@@ -1161,6 +1291,20 @@ pub fn render_plane(src: &Rgb32f, plane: &Plane, info: &SourceInfo, s: &DevelopS
     })
 }
 
+// Times this thread measured the whole frame's colour noise ([`colour_noise`] past its early returns), for the tests that say
+// a view's windows share one measurement.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static COLOUR_NOISE_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// The image the masks of this thread's last render were evaluated on ([`render_impl`] before `local::prepare`), for the tests
+// that say the pickers read that same image.
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MASKED_IMAGE: std::cell::RefCell<Option<Rgb32f>> = const { std::cell::RefCell::new(None) };
+}
+
 // Times this thread's renders ran the film dust stage on a resample (a hit on the cached dusted copy does not), for
 // the tests that say a frame reused it.
 #[cfg(test)]
@@ -1268,7 +1412,12 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     let cached_nr = cached.as_ref().and_then(|e| e.nr.clone()).filter(|(k, _)| *k == nr_key);
     // kept from the cache unless this render makes a new one (a full render drops it)
     let mut draft_col = cached.as_ref().and_then(|e| e.draft_col.clone()).filter(|_| plan.draft_col_key.is_some());
-    let mut colour_noise = cached.as_ref().and_then(|e| e.colour_noise).filter(|(k, _)| *k == plan.noise_key);
+    // (the model of the whole frame: another window's entry of the same view holds it as well as this one's does)
+    let mut colour_noise = cached
+        .as_ref()
+        .and_then(|e| e.colour_noise)
+        .filter(|(k, _)| *k == plan.noise_key)
+        .or_else(|| shared.and_then(|(a, c)| c.colour_noise_of(a, plan.noise_key)).map(|n| (plan.noise_key, n)));
     let (lin, nr) = match cached.as_ref().and_then(|e| e.lin.clone()).filter(|(k, _)| *k == lin_key) {
         Some((_, img)) => (img, cached_nr.map(|(_, n)| n)),
         None => {
@@ -1288,18 +1437,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                             // Without a cache (or filters) the resampled buffer is ours: work on it in place.
                             let mut img =
                                 if shared.is_some() || filtered.is_some() { (**base).clone() } else { Arc::unwrap_or_clone(sampled.clone()) };
-                            lin_cpu(&mut img, info, &plan);
-                            if colour_noise.is_none() {
-                                colour_noise = self::colour_noise(src_img, info, &plan).map(|n| (plan.noise_key, n));
-                            }
-                            let noise = colour_noise.as_ref().map(|c| &c.1);
-                            if let Some(k) = col_key {
-                                local::denoise_colour_only(&mut img, s, detail_scale, noise);
-                                let col = Arc::new(img.clone());
-                                local::denoise_lum_draft(&mut img, s, detail_scale);
+                            let col = lin_and_nr(&mut img, info, &plan, src_img, req.quality == Quality::Draft, col_key.is_some(), &mut colour_noise);
+                            if let (Some(k), Some(col)) = (col_key, col) {
                                 draft_col = Some((k, col));
-                            } else {
-                                local::denoise_with(&mut img, s, detail_scale, req.quality == Quality::Draft, noise);
                             }
                             Arc::new(img)
                         }
@@ -1310,8 +1450,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
                 (nr.clone(), Some(nr))
             } else {
                 let mut img = (*nr).clone();
-                retouch_people(&mut img, s, frame, px_per_long);
-                timed("lens blur", || lens_blur::apply(&mut img, &plan));
+                after_nr(&mut img, &plan);
                 (Arc::new(img), Some(nr))
             }
         }
@@ -1326,6 +1465,9 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         Some(p) if req.quality == Quality::Draft && p.pre_nr == plan.pre_nr_key => p.for_other_nr(),
         _ => local::Planes { key: lin_key, pre_nr: plan.pre_nr_key, ..Default::default() },
     };
+    // (what the masks of this render are evaluated on: the tests compare it with the pickers' image)
+    #[cfg(test)]
+    MASKED_IMAGE.with(|c| *c.borrow_mut() = Some((*lin).clone()));
     let mut prep = local::prepare(lin.clone(), s, frame, px_per_long, req.quality, &mut planes, plan.mattes.as_ref(), plan.full_size);
     if let Some(a) = plan.fixed_air {
         prep.air = a;
@@ -1404,7 +1546,7 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
         overlay_alpha(req.overlay, &plan, &prep)
     };
     let masks = overlay_alphas_all(req.overlay, &plan, &prep);
-    visualize::apply(&mut image, req.overlay, &plan, mask.as_ref(), masks.as_deref());
+    visualize::apply(&mut image, req.overlay, &plan, mask.as_ref(), masks.as_deref(), req.display.as_ref());
     if let Some(b) = prep.sharpen_blur.as_deref() {
         visualize::sharpen_view(req.overlay, &mut image, &plan.settings, &prep.log_l, b);
     }
@@ -1425,6 +1567,87 @@ fn render_impl(src: Src<'_>, info: &SourceInfo, s: &DevelopSettings, req: &Rende
     Rendered { image, histogram, deep: None, warnings, coverage, alpha: None }
 }
 
+/// The pixels the masks are evaluated on in a render of `plan`: the resample with the film dust filled, the Source
+/// plug-in filters, the scene-linear stage ([`lin_cpu`]), the noise reduction, then Smooth Skin, the retouch of people's
+/// parts, the Tone Equalizer and Lens Blur: the image [`render`] hands to `local::prepare`, without its caches. The
+/// Colour Range and Luminance Range pickers read it, so a colour or a luminance picked on the photo is the one the mask
+/// tests (they used to stop after [`lin_cpu`], so a Tone Equalizer band that moved a tone by 2 EV, Smooth Skin, Lens Blur
+/// or the noise reduction left the pick on tones the mask never saw).
+fn masked_image(src: &Rgb32f, info: &SourceInfo, plan: &Plan<'_>, quality: Quality) -> Rgb32f {
+    let s = &*plan.settings;
+    let mut img = plan.frame.sample(src, plan.w, plan.h);
+    if film_dust::active(info, s) {
+        film_dust::stage(&mut img, src, info, s, &plan.frame);
+    }
+    if !plan.source_filters.is_empty() {
+        img = Arc::unwrap_or_clone(source_stage::run(src, info, plan, &img, false, 0, &mut Vec::new()).1);
+    }
+    lin_and_nr(&mut img, info, plan, src, quality == Quality::Draft, false, &mut None);
+    after_nr(&mut img, plan);
+    img
+}
+
+/// The stages [`render`] and [`masked_image`] share between the resample (with the film dust and the Source filters
+/// done) and the masks, in two pieces so that the render can keep what lies between them: this one runs the scene-linear
+/// stage ([`lin_cpu`]) and the noise reduction, using (and filling) `colour_noise`, the whole frame's noise model, when the
+/// joint colour NR needs one. `split` (a draft with luminance NR) takes the colour NR first and returns that
+/// image, for the luminance NR to be redone on top of it ([`local::denoise_lum_draft`]). [`after_nr`] is the rest.
+fn lin_and_nr(
+    img: &mut Rgb32f,
+    info: &SourceInfo,
+    plan: &Plan<'_>,
+    src: &Rgb32f,
+    draft: bool,
+    split: bool,
+    colour_noise: &mut Option<(u64, nrc_joint::JointNoise)>,
+) -> Option<Arc<Rgb32f>> {
+    let (s, detail_scale) = (&*plan.settings, plan.detail_scale);
+    lin_cpu(img, info, plan);
+    if colour_noise.is_none() {
+        *colour_noise = self::colour_noise(src, info, plan).map(|n| (plan.noise_key, n));
+    }
+    let noise = colour_noise.as_ref().map(|c| &c.1);
+    if split {
+        local::denoise_colour_only(img, s, detail_scale, noise);
+        let col = Arc::new(img.clone());
+        local::denoise_lum_draft(img, s, detail_scale);
+        Some(col)
+    } else {
+        local::denoise_with(img, s, detail_scale, draft, noise);
+        None
+    }
+}
+
+/// The stages after the noise reduction, on the scene-linear image: Smooth Skin, the retouch of people's parts, the Tone
+/// Equalizer, then Lens Blur. The one place that says so, for the render and for [`masked_image`].
+fn after_nr(img: &mut Rgb32f, plan: &Plan<'_>) {
+    retouch_people(img, &plan.settings, &plan.frame, plan.px_per_long);
+    timed("lens blur", || lens_blur::apply(img, plan));
+}
+
+/// The image the masks are measured on when a measurement takes a fixed-size proxy of the whole frame rather than the
+/// render ([`mask_tone`]'s Whites / Blacks fit, [`recolor::measure`]'s mask alphas): `frame`'s resample of the photo as
+/// the Source plug-in filters turn it ([`source_stage::aux_source`]: the image the render's masks test; `src` itself when
+/// there are none) at `w × h`, with the camera's local tone map, the white balance, Smooth Skin, the retouch of people's
+/// parts and the Tone Equalizer, so the tones fitted and the pixels a Colour Range mask selects are the ones the render's
+/// masks test. `src` is always the photo as the render is handed it: the one place that picks the filtered basis is here,
+/// for both measurements. Spots, defringe, the noise reduction and Lens Blur are left out: they move no tone the fit or
+/// the selection could tell, and a proxy of this size is the cheap part of the measurement.
+pub(crate) fn reference_proxy(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, frame: &geometry::Frame, w: usize, h: usize) -> Rgb32f {
+    let filtered = source_stage::aux_source(src, info, s);
+    let mut img = Rgb32f::clone(&local::frame_proxy(filtered.as_deref().unwrap_or(src), frame, w, h));
+    local_tone::apply_frame(&mut img, info, s, frame);
+    local::white_balance(&mut img, info, s);
+    retouch_people(&mut img, s, frame, frame.px_per_long(w));
+    img
+}
+
+/// What [`reference_proxy`] depends on beyond the frame and the white balance: the keys of its measurements (the Source
+/// filters it draws the photo through, the camera's local tone map, Smooth Skin, the retouch and the Tone Equalizer).
+pub(crate) fn reference_proxy_key(info: &SourceInfo, s: &DevelopSettings) -> u64 {
+    hash_of((source_stage::aux_key(info, s), local_tone::enabled(info, s), skin::key(s), retouch::key(s), tone_eq::key(s)))
+}
+
 /// The colour a colour-range mask would sample at normalized image point `p` (OkLab of the
 /// exposed scene colours, as [`MaskShape::ColorRange`](lcc_develop::MaskShape) compares
 /// them), averaged over 3 × 3 pixels of a render fitting `req`. `None` outside the image.
@@ -1438,11 +1661,7 @@ pub fn color_range_sample(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, 
     let effective = s.effective();
     let rendition = settings_for(&effective, req);
     let plan = plan(src, info, &rendition, req);
-    let mut img = plan.frame.sample(src, plan.w, plan.h);
-    if !plan.source_filters.is_empty() {
-        img = Arc::unwrap_or_clone(source_stage::run(src, info, &plan, &img, false, 0, &mut Vec::new()).1);
-    }
-    lin_cpu(&mut img, info, &plan);
+    let img = masked_image(src, info, &plan, req.quality);
     let o = plan.frame.norm_to_out(plan.w, plan.h).apply(p);
     // (a finite point can still map to NaN or infinity: `NaN as i64` is 0, the photo's top-left pixel, not nothing)
     if !(o.x.is_finite() && o.y.is_finite()) {
@@ -1485,8 +1704,7 @@ pub fn range_area_pixels(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, r
     if plan.w == 0 || plan.h == 0 {
         return None;
     }
-    let mut img = plan.frame.sample(src, plan.w, plan.h);
-    lin_cpu(&mut img, info, &plan);
+    let img = masked_image(src, info, &plan, req.quality);
     let to = plan.frame.norm_to_out(plan.w, plan.h);
     let (a, b) = (to.apply(lcc_geom::Point::new(area[0], area[1])), to.apply(lcc_geom::Point::new(area[2], area[3])));
     let (mut x0, mut x1) = (a.x.min(b.x).floor() as i64, a.x.max(b.x).floor() as i64);
@@ -1563,8 +1781,9 @@ pub fn before_settings(s: &DevelopSettings) -> DevelopSettings {
     b
 }
 
-pub(crate) fn is_bw(s: &DevelopSettings) -> bool {
-    s.treatment == Treatment::Bw || s.profile.id == "lc.mono" || s.profile.id.starts_with("lc.bw.")
+/// Whether the edit is Black & White: its treatment, or a profile whose look turns it to B&W ([`profiles::is_bw_look`]).
+pub fn is_bw(s: &DevelopSettings) -> bool {
+    s.treatment == Treatment::Bw || profiles::is_bw_look(&s.profile.id)
 }
 
 thread_local! {
@@ -1648,7 +1867,7 @@ fn plan_preserves_matching_box_size() {
 #[test]
 fn an_exact_box_past_the_pixel_ceiling_is_shrunk() {
     let s = DevelopSettings::default();
-    let (w, h) = output_size(3000, 2000, &s, &RenderRequest::exact(27_720, 18_480));
+    let (w, h) = output_size(3000, 2000, &s, None, &RenderRequest::exact(27_720, 18_480));
     assert!(w as f64 * h as f64 <= geometry::MAX_RENDER_PIXELS, "{w}x{h} is past the render pixel ceiling");
 }
 
@@ -1662,6 +1881,8 @@ mod tests_colour_map;
 mod tests_cpu_only_cost;
 #[cfg(test)]
 mod tests_curve_space;
+#[cfg(test)]
+mod tests_dead_controls;
 #[cfg(test)]
 mod tests_dehaze;
 #[cfg(test)]
@@ -1684,6 +1905,8 @@ mod tests_mask_geometry;
 mod tests_mask_point_color;
 #[cfg(test)]
 mod tests_mask_ranges;
+#[cfg(test)]
+mod tests_mask_reference;
 #[cfg(test)]
 mod tests_nr_scale;
 #[cfg(test)]
