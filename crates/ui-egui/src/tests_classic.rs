@@ -502,7 +502,8 @@ fn the_navigator_stays_at_the_top_while_the_panels_scroll_under_it() {
     // a module keeps the edges it was left with, and this one starts with the column out of the
     // way: switch first, then show it (see `develop_demo`)
     run(&mut h, "module.library", json!({}));
-    h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "right": "none"}), T);
+    // (at the 268 width it was written for)
+    h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "right": "none", "leftWidth": 268.0}), T);
     h.settle(SETTLE);
     // better than the 1400 × 900 `demo()`: four panels under the Navigator overflow 600 points
     let nav = h.app.widgets.iter().find(|(w, _)| w == "sidebarSection:navigator").map(|(_, r)| *r).expect("the Navigator is drawn");

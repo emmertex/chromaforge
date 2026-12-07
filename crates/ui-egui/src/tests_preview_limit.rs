@@ -502,6 +502,9 @@ mod in_the_loupe {
     #[test]
     fn side_by_side_at_one_to_one_compares_like_with_like() {
         let (mut h, native) = detail();
+        // (at the 268 / 270 widths it was written for)
+        h.request("ui.set", json!({"leftWidth": 268.0, "rightWidth": 270.0}), T);
+        h.settle(SETTLE);
         h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);

@@ -414,6 +414,9 @@ fn develop_without_import_needs_a_browse_and_a_photo() {
 #[test]
 fn browse_show_all_marks_photos_in_the_library() {
     let mut h = app([1400.0, 900.0], "classic");
+    // the bar is crowded: this test keeps the columns at the widths it was written for (230 and 330), not the shared 320
+    h.app.ui.import_sources_width = 230.0;
+    h.app.ui.import_settings_width = 330.0;
     h.app.session = lcc_engine::Session::new().with_fs();
     h.settle(SETTLE);
     let dir = folder("show-all", 2);
@@ -450,7 +453,7 @@ fn the_import_settings_column_resizes_by_its_left_edge_and_remembers_it() {
     exec(&mut h, "dialog.import", json!({}));
     assert!(has_widget(&mut h, "panel:importSettings"));
     let before = widget_rect(&h, "panel:importSettings").unwrap();
-    assert!((before.width() - crate::state::IMPORT_SETTINGS_WIDTH.default).abs() <= 1.0, "{before:?}");
+    assert!((before.width() - crate::state::RIGHT_WIDTH.default).abs() <= 1.0, "{before:?}");
     let (x, y) = (before.left() + 1.0, before.center().y);
     let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x - 120.0, "toY": y, "steps": 12}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -458,7 +461,7 @@ fn the_import_settings_column_resizes_by_its_left_edge_and_remembers_it() {
         h.step();
     }
     let w = h.app.ui.import_settings_width;
-    assert!((w - (crate::state::IMPORT_SETTINGS_WIDTH.default + 120.0)).abs() <= 2.0, "{w}");
+    assert!((w - (crate::state::RIGHT_WIDTH.default + 120.0)).abs() <= 2.0, "{w}");
     assert!((widget_rect(&h, "panel:importSettings").unwrap().width() - w).abs() <= 1.0);
     // kept in the saved UI state
     let saved = serde_json::to_value(&h.app.ui).unwrap();
@@ -966,4 +969,19 @@ fn empty_take_disables_import_button_until_matching_mode_selected() {
     h.step_until(SETTLE, |h| h.app.import.is_none());
     assert_eq!(h.app.session.catalog.photos().filter(|p| p.in_library()).count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With both Import columns at 520 in a window just wide enough for them, each leaves the other its minimum and the browsed
+/// photos keep theirs (the first column was cut off the whole width, so the second took what remained).
+#[test]
+fn the_import_columns_in_a_narrow_window_leave_the_photos_their_minimum() {
+    let mut h = app([1000.0, 800.0], "classic");
+    h.settle(SETTLE);
+    exec(&mut h, "dialog.import", json!({}));
+    h.app.ui.import_sources_width = 520.0;
+    h.app.ui.import_settings_width = 520.0;
+    h.settle(SETTLE);
+    let (l, r) = (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+    assert!(r.left() - l.right() >= crate::state::MIN_PHOTO_WIDTH - 1.0, "the photos are {} wide ({l:?} {r:?})", r.left() - l.right());
+    assert!(l.width() >= crate::state::LEFT_WIDTH.min - 0.5 && r.width() >= crate::state::RIGHT_WIDTH.min - 0.5, "{l:?} {r:?}");
 }

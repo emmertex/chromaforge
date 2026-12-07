@@ -25,6 +25,9 @@ fn filter_bar() -> Headless {
     let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
     h.app.ui.view = crate::state::ViewMode::PhotoGrid;
     h.app.ui.filter_bar = true;
+    // (the column widths these tests were written for: the bar wraps with the room)
+    h.app.ui.left_width = 268.0;
+    h.app.ui.right_width = 270.0;
     h.settle(SETTLE);
     h
 }

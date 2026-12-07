@@ -15,7 +15,12 @@ const SETTLE: Duration = Duration::from_secs(120);
 fn library() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
-    let r = h.request("ui.set", json!({"module": "library", "view": "photoGrid", "leftPanel": true, "right": "none"}), T);
+    // (the column widths these tests were written for: the toolbar's items depend on the room)
+    let r = h.request(
+        "ui.set",
+        json!({"module": "library", "view": "photoGrid", "leftPanel": true, "right": "none", "leftWidth": 268.0, "rightWidth": 270.0}),
+        T,
+    );
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     h

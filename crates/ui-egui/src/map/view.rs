@@ -45,11 +45,14 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     app.canvas_rect = Some(area);
     register(ui.ctx(), "view:module:map", area);
     super::side::poll_jobs(app, ui.ctx());
-    let side = crate::panels::split_side(ui, &mut area, false, "map:side", &mut app.ui.right_width, crate::state::RIGHT_WIDTH);
+    let (side, side_max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
     let bar = Rect::from_min_max(area.min, pos2(side.left(), area.top() + BAR_H));
     let map = Rect::from_min_max(pos2(area.left(), bar.bottom()), pos2(side.left(), area.bottom()));
     super::side::bar(app, ui, bar);
     super::side::panel(app, ui, side);
+    if let Some(d) = crate::panels::side_handle(ui, side, false, "map:side", crate::state::RIGHT_WIDTH, side_max) {
+        app.ui.set_side_width(false, d);
+    }
     if map.width() > 10.0 && map.height() > 10.0 {
         canvas(app, ui, map);
     }
