@@ -461,7 +461,7 @@ fn calibrate(c0: vec3<f32>) -> vec3<f32> {
     let st = pf(F_SHADOW_TINT);
     if (st != 0.0) {
         let y0 = lum2020(c);
-        let w = 1.0 - sstep(-5.0, -0.5, log2(max(y0, 1e-7) / 0.18));
+        let w = 1.0 - sstep(-5.0, -0.5, log2(max(y0, 1e-7) / GREY));
         c.y *= max(1.0 - SHADOW_TINT_K * st * w, 0.0);
         let y1 = max(lum2020(c), 1e-9);
         c = c * y0 / y1;
@@ -1094,20 +1094,12 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = c * o / yl;
     }
     // a base curve with a channel share: the table also on each channel in linear Rec.709, blended in
-    // (`ToneMap::colour`; keep the matrices in step with `lcc_pipeline::tone::TO_709` and `FROM_709`)
+    // (`ToneMap::colour`; TO_709 and FROM_709 are `lcc_pipeline::tone::TO_709` and `FROM_709`, injected)
     let share = pf(F_TONE_SHARE);
     if (share > 0.0) {
-        let p709 = vec3<f32>(
-            dot(vec3<f32>(1.660491, -0.587641, -0.072850), c),
-            dot(vec3<f32>(-0.124550, 1.132900, -0.008349), c),
-            dot(vec3<f32>(-0.018151, -0.100579, 1.118730), c),
-        );
+        let p709 = mul3(TO_709, c);
         let t709 = vec3<f32>(tone_apply(max(p709.x, 0.0)), tone_apply(max(p709.y, 0.0)), tone_apply(max(p709.z, 0.0)));
-        let q = vec3<f32>(
-            dot(vec3<f32>(0.627404, 0.329283, 0.043313), t709),
-            dot(vec3<f32>(0.069097, 0.919540, 0.011362), t709),
-            dot(vec3<f32>(0.016391, 0.088013, 0.895595), t709),
-        );
+        let q = mul3(FROM_709, t709);
         d = d + (q - d) * share;
         o = max(lum2020(d), 0.0);
     }
@@ -1199,7 +1191,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (curve_wide) {
         let q = mul3(mat_at(F_CURVE_TO_WIDE), d);
         let pos = max(q, vec3<f32>(0.0));
-        var ce = brightness_levels(pow(pos, vec3<f32>(1.0 / 1.8)), hdr);
+        var ce = brightness_levels(pow(pos, vec3<f32>(1.0 / CURVE_SPACE_GAMMA)), hdr);
         if (pu(F_CURVES) != 0u) {
             let e0 = ce;
             ce = vec3<f32>(curve(0u, e0.x, true), curve(1u, e0.y, true), curve(2u, e0.z, true));
@@ -1208,7 +1200,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 ce = refine_saturation(e0, ce, rs);
             }
         }
-        d = mul3(mat_at(F_CURVE_FROM_WIDE), q - pos + pow(max(ce, vec3<f32>(0.0)), vec3<f32>(1.8)));
+        d = mul3(mat_at(F_CURVE_FROM_WIDE), q - pos + pow(max(ce, vec3<f32>(0.0)), vec3<f32>(CURVE_SPACE_GAMMA)));
     }
 
     // --- vignette (display linear, post-crop)
@@ -1419,8 +1411,7 @@ fn lut_apply(c: vec3<f32>) -> vec3<f32> {
 fn colour_map_apply(d: vec3<f32>) -> vec3<f32> {
     let lab = oklab(d);
     let c = length(lab.yz);
-    let t = clamp((c - 0.008) / (0.035 - 0.008), 0.0, 1.0);
-    let fade = t * t * (3.0 - 2.0 * t);
+    let fade = sstep(COLOUR_MAP_FADE.x, COLOUR_MAP_FADE.y, c);
     if (!(fade > 0.0)) {
         return d;
     }
@@ -1495,11 +1486,7 @@ fn hue_clip(c: vec3<f32>, peak: f32) -> vec3<f32> {
     return vec3<f32>(lo) + (c - vec3<f32>(lo)) * ((peak - lo) / (hi - lo));
 }
 
-// NaN and infinity tests on the bits (a compiler may fold `v != v` away)
-fn is_nan(v: f32) -> bool {
-    let b = bitcast<u32>(v);
-    return (b & 0x7f800000u) == 0x7f800000u && (b & 0x007fffffu) != 0u;
-}
+// the infinity test on the bits (a compiler may fold `v != v` away; `is_nan`, in `common.wgsl`, is the same)
 fn is_finite(v: f32) -> bool {
     return (bitcast<u32>(v) & 0x7f800000u) != 0x7f800000u;
 }
@@ -1510,10 +1497,7 @@ fn nan_min(a: f32, b: f32) -> f32 {
     return select(select(min(a, b), a, is_nan(b)), b, is_nan(a));
 }
 
-// `finish::HUE_FADE_FROM` and `HUE_FADE_EV` (keep in step)
-const HUE_FADE_FROM: f32 = 0.35;
-const HUE_FADE_EV: f32 = 0.5;
-
+// (`HUE_FADE_FROM` and `HUE_FADE_EV` are `finish`'s own numbers, written into the prelude by `constants()`)
 // `finish::hue_fade`
 fn hue_fade(y: f32, hi: f32, peak: f32) -> f32 {
     let over = select(0.0, log2(hi / peak), hi > peak && peak > 0.0);

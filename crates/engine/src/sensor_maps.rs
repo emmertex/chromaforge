@@ -17,7 +17,9 @@
 //! and every photo of the body has it corrected. Dark frames confirm at once. Entries expire: a one-off candidate not
 //! seen again in [`SINGLETON_TTL`] photos, a confirmed one missed in many photos taken at exposures where it showed.
 //!
-//! **Dust:** spots seen in photos of the body (sensor coordinates: the developed frame before any rotation, 0..1),
+//! **Dust:** spots seen in photos of the body (sensor coordinates: the developed frame before any rotation, 0..1; a map
+//! learnt before the positions were true sensor ones carries no `dustFrame` and is kept but not used, see
+//! [`BodyMap::dust_stale`]),
 //! matched across photos, with time windows (dust moves when lenses change or the sensor cleans itself) and its size
 //! and strength per aperture. See `docs/sensor-defects.md`.
 
@@ -31,6 +33,10 @@ use serde::{Deserialize, Serialize};
 
 /// Format version of the map files.
 pub const VERSION: u32 = 1;
+/// What a map's dust positions mean ([`BodyMap::dust_frame`]): true sensor positions, the developed area before the file's
+/// and the user's rotation, flips and corrections (2026-12-04; maps learnt before that took positions read off the render
+/// for sensor ones, mirrored by a flip and displaced by a correction, and carry no number: 0).
+pub const DUST_FRAME: u32 = 1;
 /// Largest map file read.
 const MAX_FILE: u64 = 32 << 20;
 /// Most pixel entries a map keeps (one-off candidates go first).
@@ -272,6 +278,9 @@ pub struct BodyMap {
     pub pixels: Vec<PixelEntry>,
     /// Aspect (width / height) of the developed frame the dust coordinates are in.
     pub aspect: f64,
+    /// What the dust positions mean: [`DUST_FRAME`], or 0 for a map written before that (absent in its file), whose
+    /// positions are those of whatever render each photo was learnt from ([`BodyMap::dust_stale`]).
+    pub dust_frame: u32,
     pub dust_photos: u32,
     pub dust_seen: Vec<u64>,
     pub dust: Vec<DustEntry>,
@@ -328,7 +337,17 @@ fn round_f(f: f32) -> f32 {
 
 impl BodyMap {
     pub fn new(body: &str, make: &str, model: &str, sensor: [usize; 2]) -> BodyMap {
-        BodyMap { version: VERSION, body: body.into(), make: make.into(), model: model.into(), sensor, ..Default::default() }
+        BodyMap { version: VERSION, body: body.into(), make: make.into(), model: model.into(), sensor, dust_frame: DUST_FRAME, ..Default::default() }
+    }
+
+    /// Whether the dust held was learnt under the old convention ([`BodyMap::dust_frame`] is not [`DUST_FRAME`] and
+    /// there is dust, or photos counted for it): its positions are those of renders the photos happened to be drawn as
+    /// (mirrored by a flip, displaced by a correction), not of the sensor, and which render is not recorded, so they
+    /// cannot be converted. Such a map is kept as it is, but not applied to a photo and not added to
+    /// ([`BodyMap::dust_for`], [`BodyMap::record_dust`]) until it is cleared and learnt again
+    /// (`camera.dustMap.rebuild`); an old map with no dust has nothing to mix and takes the new convention.
+    pub fn dust_stale(&self) -> bool {
+        self.dust_frame != DUST_FRAME && (!self.dust.is_empty() || self.dust_photos > 0 || !self.dust_seen.is_empty())
     }
 
     /// Whether the map describes a sensor of this model and size (an empty map takes any).
@@ -523,9 +542,14 @@ impl BodyMap {
     /// Record one photo's dust: the spots found on it, and `check` for what a known spot's position looks like on it
     /// (to close windows of spots that have gone). `false` when the shot was counted already.
     pub fn record_dust(&mut self, shot: &Shot, found: &[DustSeen], check: impl Fn(f64, f64, f64) -> Option<DustCheck>) -> bool {
+        // (sensor positions are never added to positions of another convention)
+        if self.dust_stale() {
+            return false;
+        }
         if !Self::remember(&mut self.dust_seen, shot.fingerprint) {
             return false;
         }
+        self.dust_frame = DUST_FRAME;
         self.dust_photos = self.dust_photos.saturating_add(1);
         let t = shot.time().unwrap_or(0);
         let when = shot.captured.clone().unwrap_or_default();
@@ -629,6 +653,9 @@ impl BodyMap {
     /// darkening, confirmed). Confirmed spots whose window covers the photo, plus unconfirmed ones seen more than
     /// once in a window covering it.
     pub fn dust_for(&self, t: Option<i64>, f: Option<f32>) -> Vec<(f64, f64, f64, f32, bool)> {
+        if self.dust_stale() {
+            return Vec::new();
+        }
         self.dust
             .iter()
             .filter_map(|e| {
@@ -665,6 +692,8 @@ impl BodyMap {
                 "confirmed": self.dust.iter().filter(|d| d.confirmed).count(),
                 "suggested": self.dust.iter().filter(|d| !d.confirmed).count(),
                 "windows": self.dust.iter().map(|d| d.windows.len()).sum::<usize>(),
+                // learnt under the old convention: kept, but not used or added to until `camera.dustMap.rebuild`
+                "stale": self.dust_stale(),
             },
         })
     }
@@ -1127,6 +1156,7 @@ pub fn clear(body: &str, pixels: bool, dust: bool) -> Result<(), String> {
         }
         if dust {
             (m.dust, m.dust_seen, m.dust_photos) = (Vec::new(), Vec::new(), 0);
+            m.dust_frame = DUST_FRAME;
         }
         r.refresh_fixes(body, Some(before));
         r.save(body)

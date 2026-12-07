@@ -253,7 +253,7 @@ pub(crate) fn run(w: VideoWork) -> Result<VideoOut, String> {
     let sample = |f: &lcc_raster::Rgb32f, ow: usize, oh: usize| lcc_pipeline::grade::frame_video(f, &framing, ow, oh);
     let reframe = if lcc_pipeline::grade::video_is_framed(&w.settings) {
         let info = lcc_video::probe(&w.src).map_err(|e| format!("{}: {e}", w.file_name))?;
-        let size = lcc_pipeline::native_output_size(info.width as usize, info.height as usize, &framing);
+        let size = lcc_pipeline::native_output_size(info.width as usize, info.height as usize, &framing, None);
         Some(Reframe { size, sample: &sample })
     } else {
         None

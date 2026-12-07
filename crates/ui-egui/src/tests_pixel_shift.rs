@@ -498,6 +498,7 @@ fn the_message_after_a_pixel_shift_merge_says_why_it_was_not_registered() {
         ("noMatch", "the frames could not be matched to each other"),
         ("measuredWorse", "the measured positions were less reliable than the camera's own pattern"),
         ("memory", "there was not enough memory for the registered merge"),
+        ("deadFrame", "a frame is black or far darker or brighter than the others"),
     ] {
         let info =
             json!({"kind": "pixelShift", "method": "plain", "fallback": {"reason": code, "message": lcc_engine::merge::fallback_message(code)}});
