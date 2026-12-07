@@ -3308,6 +3308,8 @@ mod tests_select_menu;
 #[cfg(test)]
 mod tests_sensor;
 #[cfg(test)]
+mod tests_sensor_crop;
+#[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]
 mod tests_slide;
