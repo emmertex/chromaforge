@@ -132,6 +132,7 @@ impl Photo {
             && self.versions.is_empty()
             && develop_as_imported()
             && self.analysis.is_none()
+            && self.cull_report.is_none()
             && m.title.is_empty()
             && m.caption.is_empty()
             && m.alt_text.is_empty()
@@ -349,6 +350,7 @@ impl Op {
             | Op::SetCompanion { id, .. }
             | Op::SetCaptured { id, .. }
             | Op::SetAnalysis { id, .. }
+            | Op::SetCullReport { id, .. }
             | Op::SetFile { id, .. }
             | Op::Relink { id, .. }
             | Op::SetContent { id, .. }
