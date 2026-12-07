@@ -4732,6 +4732,7 @@ dependencies = [
  "serde_json",
  "siphasher",
  "thiserror 2.0.21",
+ "unicode-normalization",
  "web-time",
  "winapi-util",
 ]
