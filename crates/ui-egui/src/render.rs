@@ -579,6 +579,8 @@ pub struct Renderer {
     /// A budget other than the memory budget's share (tests).
     #[cfg(test)]
     pub(crate) stage_budget_override: Option<usize>,
+    #[cfg(test)]
+    pub(crate) stage_gpu_budget_override: Option<usize>,
     /// Tiles of zoomed views, by what they show (see [`crate::region`]).
     pub tiles: crate::region::TileCache<Tex>,
     /// Tile slot → (job key, what it shows, window rendered, tile within it) of its request.
@@ -752,6 +754,8 @@ impl Renderer {
             stages_trimmed: 0,
             #[cfg(test)]
             stage_budget_override: None,
+            #[cfg(test)]
+            stage_gpu_budget_override: None,
             display: None,
             #[cfg(not(target_arch = "wasm32"))]
             idle: None,
@@ -2385,8 +2389,16 @@ impl Renderer {
         lcc_engine::memory::budget() / STAGE_BUDGET_SHARE
     }
 
-    /// Clear stage caches, least useful first, until what they hold fits [`Self::stage_budget`].
+    /// Clear stage caches, least useful first, until what they hold fits [`Self::stage_budget`],
+    /// and their device buffers the card's share ([`Self::stage_gpu_budget`]).
     fn trim_stages(&mut self) {
+        // the card ran out of memory or its device was replaced: every view's device stages go
+        // (the views render them again; on a replaced device they could never be used again)
+        if lcc_engine::gpu::take_memory_pressure() {
+            for c in self.stages.values() {
+                lcc_engine::gpu::drop_stages(c);
+            }
+        }
         let sizes: Vec<(Slot, usize)> = self.stages.iter().map(|(slot, c)| (*slot, c.bytes() + lcc_engine::gpu::stage_bytes(c))).collect();
         for slot in stage_trim_order(&sizes, self.stage_budget()) {
             if let Some(c) = self.stages.get(&slot) {
@@ -2394,6 +2406,27 @@ impl Renderer {
                 self.stages_trimmed += 1;
             }
         }
+        // the device buffers on their own budget, from the card's memory (the open photo's views
+        // may hold up to `HARD_FACTOR` times what `stage_trim_order` is given: that is the share)
+        if let Some(gpu_budget) = self.stage_gpu_budget() {
+            let sizes: Vec<(Slot, usize)> = self.stages.iter().map(|(slot, c)| (*slot, lcc_engine::gpu::stage_bytes(c))).collect();
+            for slot in stage_trim_order(&sizes, gpu_budget / HARD_FACTOR) {
+                if let Some(c) = self.stages.get(&slot) {
+                    lcc_engine::gpu::drop_stages(c);
+                    self.stages_trimmed += 1;
+                }
+            }
+        }
+    }
+
+    /// Device bytes the stage caches may hold together (the card's share, see
+    /// [`lcc_engine::gpu::stage_vram_budget`]); `None` while the card's memory is not known.
+    fn stage_gpu_budget(&self) -> Option<usize> {
+        // (tests set their own, or none: the test machine's card is not theirs)
+        #[cfg(test)]
+        return self.stage_gpu_budget_override;
+        #[cfg(not(test))]
+        lcc_engine::gpu::stage_vram_budget()
     }
 
     /// What the renderer holds: per-view stage caches (CPU images and GPU buffers) and textures.
@@ -4266,6 +4299,44 @@ mod stage_budget_tests {
             assert_eq!(bytes(&renderer, Slot::HdrView(HDR_LOUPE)), loupe, "the loupe's HDR stages stay for the next tick");
             assert_eq!(bytes(&renderer, Slot::Main), main, "the 8-bit loupe's stages stay");
         }
+    }
+
+    // Given views whose device stages hold more than the card's share (the RAM budget allowing
+    // them), the idle views' device buffers go and the loupe's stay; after the card ran out of
+    // memory (or its device was replaced) every view's go. Before, only the RAM budget counted:
+    // 4.3 GB, and four times that for the open photo's views, on a 12 GB card (2026-11-28).
+    #[test]
+    fn device_stages_stay_within_the_cards_share() {
+        use lcc_engine::pipeline::{RenderRequest, SourceInfo};
+        if !lcc_engine::gpu::available() {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        }
+        let src = Arc::new(lcc_raster::Rgb32f::from_fn(256, 192, |x, y| [x as f32 / 256.0, y as f32 / 192.0, 0.5]));
+        let mut settings = lcc_develop::DevelopSettings::default();
+        settings.effects.clarity = 20.0;
+        let mut renderer = Renderer::default();
+        for slot in [Slot::Main, Slot::Hover, Slot::Second] {
+            let cache = Arc::new(StageCache::default());
+            if lcc_engine::gpu::render(&src, &SourceInfo::default(), &settings, &RenderRequest::fit(256, 192), Some(&cache)).is_none() {
+                lcc_testkit::skip!(Gpu, "the GPU did not render");
+                return;
+            }
+            renderer.stages.insert(slot, cache);
+        }
+        let gpu = |r: &Renderer, slot: Slot| r.stages.get(&slot).map_or(0, |c| lcc_engine::gpu::stage_bytes(c));
+        let main = gpu(&renderer, Slot::Main);
+        assert!(main > 0 && gpu(&renderer, Slot::Hover) > 0 && gpu(&renderer, Slot::Second) > 0);
+        renderer.stage_budget_override = Some(usize::MAX / 8);
+        // room on the card for the loupe's device stages alone
+        renderer.stage_gpu_budget_override = Some(main * HARD_FACTOR);
+        renderer.trim_stages();
+        assert_eq!(gpu(&renderer, Slot::Main), main, "the loupe's device stages stay");
+        assert_eq!((gpu(&renderer, Slot::Hover), gpu(&renderer, Slot::Second)), (0, 0), "the idle views' go");
+        // the card ran out of memory: the loupe's go too
+        renderer.stage_gpu_budget_override = None;
+        lcc_engine::gpu::drop_stages(&renderer.stages[&Slot::Main]);
+        assert_eq!(gpu(&renderer, Slot::Main), 0);
     }
 
     // Given too much held, the caches nothing is looking at go first (a hover render's, a compare

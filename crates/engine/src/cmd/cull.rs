@@ -4,7 +4,7 @@
 //! combined cull score. Scores are kept on the photos (rules / smart albums: `sharpness`,
 //! `bestOfGroup`, `clipped`, `eyesOpen`, `aesthetic`, `cullScore`).
 
-use lcc_catalog::{Analysis, Flag, Op, Photo, PhotoId};
+use lcc_catalog::{Analysis, Flag, Op, PhotoId};
 use lcc_raster::Rgb32f;
 use serde_json::{Value, json};
 
@@ -24,31 +24,71 @@ fn secs(iso: &str) -> Option<i64> {
     Some(d.unix_seconds())
 }
 
-/// Eyes-open from the face model's landmarks when it is installed; otherwise a weak guess from a
-/// stored face box. `None` when neither is available (the field is skipped, not stored as 0).
-fn eyes_open_for(src: &Rgb32f, detector: Option<&super::face_detect::Finder>, photo: Option<&Photo>) -> Option<f32> {
-    if let Some(det) = detector {
-        let rgb: Vec<u8> = src
-            .data
-            .iter()
-            .flat_map(|c| {
-                [0, 1, 2].map(|i| (lcc_color::transfer::linear_to_srgb(c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)) * 255.0).round() as u8)
-            })
-            .collect();
-        if let Ok(faces) = det.detect(&rgb, src.width, src.height, false)
-            && let Some(first) = faces.first()
-        {
-            return lcc_pipeline::cull::eyes_open(src, &first.landmarks);
+/// Why eyes-open was not measured for a run of `photo.analyze` (a closed vocabulary: the answer
+/// carries [`EyesGap::as_str`] as `eyesUnavailable.reason`, and nothing branches on the message).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EyesGap {
+    /// The face model is not downloaded (a frontend offers the download).
+    ModelNotInstalled,
+    /// The face model is not in this build, or is there but unusable.
+    ModelUnusable,
+    /// The model ran and failed on at least one photo.
+    DetectFailed,
+}
+
+impl EyesGap {
+    fn as_str(self) -> &'static str {
+        match self {
+            EyesGap::ModelNotInstalled => "modelNotInstalled",
+            EyesGap::ModelUnusable => "modelUnusable",
+            EyesGap::DetectFailed => "detectFailed",
         }
     }
-    let r = photo.and_then(|p| p.meta.regions.iter().find(|r| r.kind == lcc_meta::RegionKind::Face))?;
-    let (x0, y0, x1, y1) = (r.rect.x0 as f32, r.rect.y0 as f32, r.rect.x1 as f32, r.rect.y1 as f32);
-    let w = (x1 - x0).abs();
-    let h = (y1 - y0).abs();
-    if !w.is_finite() || !h.is_finite() || w < 0.02 || h < 0.02 {
-        return None;
+}
+
+/// Why eyes-open is missing from a run's answer, and for how many photos.
+struct EyesGapRun {
+    reason: EyesGap,
+    /// The model's (or the install's) own message: the first one when several photos failed.
+    message: String,
+    /// The photos it cost the eyes of: every photo of the run when there is no usable model, those the model failed on
+    /// for [`EyesGap::DetectFailed`].
+    photos: usize,
+}
+
+/// What the face model gave for one photo (`None`: there is no model to ask): its eyes-open value, which is `None` when
+/// it found no face. A failure keeps the first message and counts every photo it failed on in `gap`.
+fn note_eyes(outcome: Option<std::result::Result<Option<f32>, String>>, gap: &mut Option<EyesGapRun>) -> Option<f32> {
+    match outcome {
+        Some(Ok(eyes)) => eyes,
+        Some(Err(message)) => {
+            gap.get_or_insert_with(|| EyesGapRun { reason: EyesGap::DetectFailed, message, photos: 0 }).photos += 1;
+            None
+        }
+        None => None,
     }
-    lcc_pipeline::cull::eyes_open(src, &[(x0 + 0.3 * w, y0 + 0.32 * h), (x0 + 0.7 * w, y0 + 0.32 * h)])
+}
+
+/// Eyes-open from the face model's landmarks: `Ok(None)` when the model found no face (or no
+/// landmarks) in the picture, `Err` with the model's own message when it failed. Never a guess from
+/// a stored face box: an eye position made up from fractions of a box is not a measurement, and
+/// storing it as one would weigh into the cull score as if it were.
+fn eyes_open_for(src: &Rgb32f, det: &super::face_detect::Finder) -> std::result::Result<Option<f32>, String> {
+    let rgb: Vec<u8> = src
+        .data
+        .iter()
+        .flat_map(|c| {
+            [0, 1, 2].map(|i| (lcc_color::transfer::linear_to_srgb(c.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0)) * 255.0).round() as u8)
+        })
+        .collect();
+    let faces = det.detect(&rgb, src.width, src.height, false)?;
+    Ok(faces.first().and_then(|first| lcc_pipeline::cull::eyes_open(src, &first.landmarks)))
+}
+
+/// The suggested stars and flag (0 none, 1 pick, 2 reject) for a cull score. No score, no
+/// suggestion: a photo whose measures are not numbers is neither one star nor a reject.
+fn suggestion(score: Option<f32>) -> (Option<u8>, u8) {
+    (score.and_then(lcc_pipeline::cull::suggested_stars), score.map_or(0, lcc_pipeline::cull::suggested_flag))
 }
 
 fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
@@ -62,7 +102,13 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let apply_flags = p.get("applyFlags").and_then(Value::as_bool).unwrap_or(false);
     let (gap, same) = burst_params(p)?;
     // measure (thumbnail-level sources: fast, and enough for focus at 512 px)
-    let detector = super::face_detect::detector(s).ok();
+    use super::face_detect::NoDetector;
+    // (a missing or broken face model is reported with the answer, not hidden: culling still runs, without eyes)
+    let (detector, mut eyes_gap) = match super::face_detect::detector(s) {
+        Ok(d) => (Some(d), None),
+        Err(NoDetector::NotInstalled(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelNotInstalled, message, photos: 0 })),
+        Err(NoDetector::Unusable(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelUnusable, message, photos: 0 })),
+    };
     let mut rows: Vec<(PhotoId, Option<i64>, f32, f32, [f32; 64], Option<f32>, f32)> = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
@@ -71,11 +117,15 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 let photo = s.catalog.photo(id);
                 let t = photo.and_then(|p| p.captured.as_deref().and_then(secs));
                 use lcc_pipeline::cull;
-                let eyes = eyes_open_for(&src, detector.as_deref(), photo.map(|p| p.as_ref()));
+                let eyes = note_eyes(detector.as_deref().map(|det| eyes_open_for(&src, det)), &mut eyes_gap);
                 rows.push((id, t, cull::sharpness(&src), cull::clipped(&src), cull::signature(&src), eyes, cull::aesthetic(&src)));
             }
             Err(e) => failed.push(json!([id.0, e])),
         }
+    }
+    // with no model, no photo's eyes were measured
+    if let Some(gap) = eyes_gap.as_mut().filter(|g| g.reason != EyesGap::DetectFailed) {
+        gap.photos = rows.len();
     }
     // bursts: consecutive (by capture time) look-alike shots
     rows.sort_by_key(|r| (r.1.unwrap_or(i64::MAX), r.0));
@@ -111,8 +161,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
         let score = lcc_pipeline::cull::cull_score(*sharp, *clip, is_best, g.is_some(), *eyes, *aesthetic);
         // what the measures say the photo deserves: bulk culling's starting point, never written
         // over a rating or flag the user set themselves
-        let stars = lcc_pipeline::cull::suggested_stars(score);
-        let suggest = lcc_pipeline::cull::suggested_flag(score);
+        let (stars, suggest) = suggestion(score);
         ops.push(Op::SetAnalysis {
             id: *id,
             analysis: Some(Analysis {
@@ -122,8 +171,8 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
                 best: is_best,
                 eyes_open: *eyes,
                 aesthetic: Some(*aesthetic),
-                cull_score: Some(score),
-                suggested: Some(stars),
+                cull_score: score,
+                suggested: stars,
                 // (a quality scan's own verdict and score are left as they were: culling does not
                 // measure them, and must not throw them away)
                 quality: s.catalog.photo(*id).and_then(|p| p.analysis).and_then(|a| a.quality),
@@ -138,7 +187,10 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             ops.push(Op::SetFlag { id: *id, flag: Flag::Pick });
             picked += 1;
         }
-        if apply_ratings && photo.is_some_and(|p| p.rating == 0) {
+        if let Some(stars) = stars
+            && apply_ratings
+            && photo.is_some_and(|p| p.rating == 0)
+        {
             ops.push(Op::SetRating { id: *id, rating: stars });
             rated += 1;
         }
@@ -154,7 +206,7 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             "best": is_best,
             "eyesOpen": eyes,
             "aesthetic": (aesthetic * 10.0).round() / 10.0,
-            "cullScore": (score * 1000.0).round() / 1000.0,
+            "cullScore": score.map(|v| (v * 1000.0).round() / 1000.0),
             "suggestedStars": stars,
             "suggestedFlag": match suggest {
                 1 => "pick",
@@ -166,7 +218,12 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     if !ops.is_empty() {
         s.commit("Assisted Culling", Op::Batch { ops })?;
     }
-    Ok(json!({"photos": out, "groups": best.len(), "rejected": rejected, "picked": picked, "rated": rated, "flagged": flagged, "failed": failed}))
+    // why eyes-open is missing, when something other than "no face in the photo" is the reason
+    let eyes_unavailable = eyes_gap.map(|g| json!({"reason": g.reason.as_str(), "message": g.message, "photos": g.photos}));
+    Ok(json!({
+        "photos": out, "groups": best.len(), "rejected": rejected, "picked": picked, "rated": rated, "flagged": flagged, "failed": failed,
+        "eyesUnavailable": eyes_unavailable,
+    }))
 }
 
 /// `burstGap` (seconds, 0..=a day) and `similarity` (0..=1) of `photo.analyze`, refused before
@@ -289,7 +346,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93)}: score the selected photos (else all in view) for focus (0..100), clipping, classical aesthetic and eyes-open when faces are known; group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; suggest 1–5 stars and a Pick / Reject flag from the scores (issue #489: focus, exposure and quality together), and with `applyRatings` / `applyFlags` write them onto photos the user has not rated or flagged themselves; optionally reject blurry photos and pick each group's best; one undo step → {photos: [{id, sharpness, clipped, group, best, eyesOpen?, aesthetic, cullScore, suggestedStars, suggestedFlag}], groups, rejected, picked, rated, flagged}",
+            "{ids?, rejectBelow?: sharpness 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93)}: score the selected photos (else all in view) for focus (0..100), clipping, classical aesthetic and eyes-open when the face model is installed and finds a face (otherwise `eyesOpen` is null and `eyesUnavailable` says why); group look-alike shots (signature similarity at least `similarity`) taken at most `burstGap` seconds apart and mark the sharpest of each; suggest 1–5 stars (none when a measure is not a number) and a Pick / Reject flag from the scores (issue #489: focus, exposure and quality together), and with `applyRatings` / `applyFlags` write them onto photos the user has not rated or flagged themselves; optionally reject blurry photos and pick each group's best; one undo step → {photos: [{id, sharpness, clipped, group, best, eyesOpen: number | null, aesthetic, cullScore: number | null, suggestedStars: number | null, suggestedFlag: pick | reject | \"\"}], groups, rejected, picked, rated, flagged, failed, eyesUnavailable: null | {reason: modelNotInstalled|modelUnusable|detectFailed, message, photos} (null when the eyes were measured or no photo had a face; `photos`: those whose eyes went unmeasured)}",
             always,
             analyze
         ),
@@ -298,6 +355,35 @@ pub fn specs() -> Vec<CommandSpec> {
 
 #[cfg(test)]
 mod tests {
+    use super::{EyesGap, EyesGapRun, note_eyes};
+
+    /// A face model that fails on photos: the first message is kept and every failed photo is counted; photos it
+    /// handled (a face with eyes, or none) add nothing, and no model adds nothing here (the run counts those itself).
+    #[test]
+    fn a_failing_face_model_is_counted_by_photo_and_keeps_its_first_message() {
+        let mut gap = None;
+        assert_eq!(note_eyes(Some(Ok(Some(0.8))), &mut gap), Some(0.8));
+        assert_eq!(note_eyes(Some(Ok(None)), &mut gap), None, "no face is not a failure");
+        assert_eq!(note_eyes(None, &mut gap), None, "no model is not a failure of the model");
+        assert!(gap.is_none(), "nothing went wrong yet");
+        assert_eq!(note_eyes(Some(Err("first".into())), &mut gap), None);
+        assert_eq!(note_eyes(Some(Ok(Some(0.4))), &mut gap), Some(0.4), "a later photo it handles still has its eyes");
+        assert_eq!(note_eyes(Some(Err("second".into())), &mut gap), None);
+        assert_eq!(note_eyes(Some(Err("third".into())), &mut gap), None);
+        let EyesGapRun { reason, message, photos } = gap.expect("failures are reported");
+        assert_eq!((reason, message.as_str(), photos), (EyesGap::DetectFailed, "first", 3));
+    }
+
+    /// A photo with no score (a measure was not a number) has no suggested stars and no flag, so
+    /// `applyRatings` / `applyFlags` have nothing to write; a score suggests both.
+    #[test]
+    fn no_score_suggests_neither_stars_nor_a_flag() {
+        assert_eq!(super::suggestion(None), (None, 0));
+        assert_eq!(super::suggestion(Some(0.9)), (Some(5), 1));
+        assert_eq!(super::suggestion(Some(0.1)), (Some(1), 2));
+        assert_eq!(super::suggestion(Some(0.5)), (Some(3), 0));
+    }
+
     /// A year or a month alone has no time to find a burst by; a full time does.
     #[test]
     fn a_year_or_month_alone_has_no_burst_time() {

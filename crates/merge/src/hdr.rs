@@ -104,6 +104,19 @@ pub struct HdrResult {
     pub wb_multipliers: Option<[f32; 3]>,
 }
 
+/// Most photos one merge takes: brackets are a handful of frames, and every extra frame is held at half precision
+/// for the whole merge, so a longer list is a mistake (or a hostile one), refused before anything is allocated.
+pub const MAX_FRAMES: usize = 32;
+
+/// Most pixels a frame may have (2^29, over three times a 150 MP medium-format back): past it the merge refuses
+/// instead of sizing buffers from the input.
+pub const MAX_PIXELS: usize = 1 << 29;
+
+/// Largest exposure difference (EV) between the brightest and darkest frame a merge accepts. Frames this far apart
+/// share no pixels; a larger figure comes from damaged EXIF and, chained through `exp()`, would overflow a frame's
+/// exposure factor to infinity or zero and fill the radiance with NaN.
+const MAX_EXPOSURE_SPAN_EV: f64 = 60.0;
+
 /// Long edge (at most) of the frames the deghost test compares: small moving things (a star at 200 mm) still span a few
 /// pixels there.
 const DEGHOST_EDGE: usize = 2048;
@@ -190,28 +203,36 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
     if n < 2 {
         return Err(MergeError::TooFew(n, 2));
     }
-    let (w, h) = (frames[0].width(), frames[0].height());
-    if frames.iter().any(|f| f.width() != w || f.height() != h) {
-        return Err(MergeError::Mismatch("HDR merge needs photos of the same size".into()));
+    if n > MAX_FRAMES {
+        return Err(MergeError::Mismatch(format!("HDR merge takes at most {MAX_FRAMES} photos ({n} given)")));
     }
+    // empty frames first: nothing below (orientation, the row loops) is defined for them
+    if frames.iter().any(|f| f.width() == 0 || f.height() == 0) {
+        return Err(MergeError::Mismatch("HDR merge got a photo with no pixels".into()));
+    }
+    // a bracket mixing portrait and landscape shots has swapped sizes until each is turned upright, so
+    // orientations are normalised before sizes are compared
     if frames.iter().any(|f| f.frame.orientation != frames[0].frame.orientation) {
         for f in frames.iter_mut() {
             if f.frame.orientation != lcc_geom::Orientation::Normal {
                 f.with_full(Frame::orient);
             }
         }
-        let (w0, h0) = (frames[0].width(), frames[0].height());
-        if frames.iter().any(|f| f.width() != w0 || f.height() != h0) {
-            return Err(MergeError::Mismatch("HDR merge needs photos of the same size".into()));
-        }
     }
     let (w, h) = (frames[0].width(), frames[0].height());
+    if frames.iter().any(|f| f.width() != w || f.height() != h) {
+        return Err(MergeError::Mismatch("HDR merge needs photos of the same size".into()));
+    }
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|p| p > MAX_PIXELS) {
+        return Err(MergeError::Mismatch(format!("HDR merge takes photos of 1 to {MAX_PIXELS} pixels (got {w}×{h})")));
+    }
     check(progress, 0.02, "Analysing exposures")?;
     // JPEG / TIFF brackets: the camera's response curve undone, so every frame is linear in scene radiance
     crate::response::linearise(&mut frames);
 
     // 1. brightness order and reference
-    let exif: Option<Vec<f64>> = frames.iter().map(|f| f.frame.exposure).collect();
+    // an exposure that is NaN or infinite is no exposure (the median path takes over)
+    let exif: Option<Vec<f64>> = frames.iter().map(|f| f.frame.exposure.filter(|v| v.is_finite())).collect();
     let medians: Vec<f32> = frames.par_iter().map(|f| median_luma(&f.pixels, f.frame.clip)).collect();
     let brightness: Vec<f64> = match &exif {
         Some(e) if e.iter().any(|v| (v - e[0]).abs() > 0.1) => e.clone(),
@@ -284,7 +305,7 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
             let luma = refine::luma(&full, g0 * rel[i], frames[i].frame.clip);
             // the small versions' fit refined at full size; where they found nothing (a bright frame mostly clipped),
             // patches at full size still may, searching wider
-            let (start, radius) = if alignments[i].model == "identity" {
+            let (start, radius) = if alignments[i].is_identity() {
                 (Homography::IDENTITY, refine::RECOVER_RADIUS)
             } else {
                 (alignments[i].h, refine::radius_for(feats[i].1))
@@ -292,7 +313,7 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
             if let Some(a) = refine::fit(&ref_luma, &luma, &start, radius, i as u64 + 1, &refine::ALL_MODELS) {
                 alignments[i] = a;
             }
-            if alignments[i].model == "identity" {
+            if alignments[i].is_identity() {
                 continue;
             }
             check(progress, 0.3 + 0.15 * i as f32 / n as f32, "Resampling")?;
@@ -327,6 +348,12 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
     for p in rpos + 1..n {
         ln_k[order[p]] = ln_k[order[p - 1]] + step_ln[p - 1];
     }
+    let (lo, hi) = ln_k.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
+    if !(lo.is_finite() && hi.is_finite()) || hi - lo > MAX_EXPOSURE_SPAN_EV * std::f64::consts::LN_2 {
+        return Err(MergeError::Mismatch(format!(
+            "the photos' exposures differ by more than {MAX_EXPOSURE_SPAN_EV} EV, or by an amount that cannot be measured: the exposure data in the files looks damaged"
+        )));
+    }
     let k: Vec<f32> = ln_k.iter().map(|v| v.exp() as f32).collect();
     let ev: Vec<f64> = ln_k.iter().map(|v| v / std::f64::consts::LN_2).collect();
     let ev_exif = exif.as_ref().map(|e| e.iter().map(|v| v - e[reference]).collect());
@@ -341,7 +368,7 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
     // how close each pixel of each frame is to saturation: its brightest channel within 1 px (see `saturation`), as
     // half floats too
     let sat: Vec<HalfPlane> = frames.iter().map(|f| HalfPlane::from_f32(&saturation(&f.pixels))).collect();
-    let mut out = Rgb32f::new(w, h);
+    let mut out = Rgb32f::try_new(w, h).map_err(|_| MergeError::Output("not enough memory for the HDR merge".into()))?;
     let fr = &frames;
     let vd = &valid;
     let gs = ghost_small.as_ref();
@@ -468,15 +495,9 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
     Ok((result, aligned))
 }
 
-/// [`align::median_luma`] of half-float pixels.
+/// [`align::median_luma`] of half-float pixels (the same rule, through [`align::median_luma_of`]).
 fn median_luma(img: &HalfImage, clip: f32) -> f32 {
-    let step = (img.len() / 100_000).max(1);
-    let mut v: Vec<f32> = (0..img.len()).step_by(step).map(|i| img.get(i)).filter(|p| maxc(*p) < clip * 0.98).map(align::luma).collect();
-    if v.is_empty() {
-        return clip;
-    }
-    v.sort_by(|a, b| a.total_cmp(b));
-    v.get(v.len() / 2).copied().unwrap_or(clip).max(1e-6)
+    align::median_luma_of(img.len(), |i| img.get(i), clip)
 }
 
 /// Below this scale (Gaussian σ, pixels) the merge's detail comes from the reference where it is well exposed.
@@ -495,12 +516,13 @@ fn reference_detail(out: &mut Rgb32f, hf: &HdrFrame, sat: &[f32]) {
     if hf.width() != w || hf.height() != h || sat.len() != w * h || w == 0 {
         return;
     }
-    let rf = &Frame { image: hf.pixels.to_rgb32f(), ..hf.frame.clone() };
+    // the reference's pixels are read straight from the half floats: no full-size copy of the frame
+    let pixels = &hf.pixels;
     let y = |p: [f32; 3]| align::luma(p).max(0.0);
-    let c = rf.clip;
-    let (lo, hi) = if rf.raw { (0.01, 0.05) } else { (0.04, 0.12) };
+    let c = hf.frame.clip;
+    let (lo, hi) = if hf.frame.raw { (0.01, 0.05) } else { (0.04, 0.12) };
     let d_at = |i: usize| {
-        let (m, r) = (out.data.get(i).copied().unwrap_or_default(), rf.image.data.get(i).copied().unwrap_or_default());
+        let (m, r) = (out.data.get(i).copied().unwrap_or_default(), pixels.get(i));
         let dv = y(r).sqrt() - y(m).sqrt();
         if dv.is_finite() { dv } else { 0.0 }
     };
@@ -510,7 +532,8 @@ fn reference_detail(out: &mut Rgb32f, hf: &HdrFrame, sat: &[f32]) {
     alpha.data.par_chunks_mut(w).zip(ad.data.par_chunks_mut(w)).enumerate().for_each(|(row, (arow, drow))| {
         for (x, (a, dv)) in arow.iter_mut().zip(drow.iter_mut()).enumerate() {
             let i = row * w + x;
-            let (Some(&s), Some(&r)) = (sat.get(i), rf.image.data.get(i)) else { continue };
+            let Some(&s) = sat.get(i) else { continue };
+            let r = pixels.get(i);
             *a = smoothstep(lo * c, hi * c, maxc(r)) * (1.0 - smoothstep(0.8 * c, 0.95 * c, s));
             *dv = *a * d_at(i);
         }
@@ -528,7 +551,7 @@ fn reference_detail(out: &mut Rgb32f, hf: &HdrFrame, sat: &[f32]) {
                 continue;
             }
             let dv = {
-                let (m, r) = (*p, rf.image.data.get(i).copied().unwrap_or_default());
+                let (m, r) = (*p, pixels.get(i));
                 let v = y(r).sqrt() - y(m).sqrt();
                 if v.is_finite() { v } else { 0.0 }
             };
@@ -697,6 +720,9 @@ fn deghost_maps(
 
 fn dilate(p: &Plane, r: usize) -> Plane {
     let (w, h) = (p.width, p.height);
+    if w == 0 || h == 0 {
+        return p.clone();
+    }
     let mut tmp = Plane::new(w, h);
     for y in 0..h {
         for x in 0..w {
@@ -738,4 +764,170 @@ fn saturation(img: &HalfImage) -> Vec<f32> {
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::no_progress;
+    use lcc_geom::Orientation;
+
+    /// A flat grey raw-like frame of `w × h` at `level`, with the EXIF exposure `exposure`.
+    fn flat(w: usize, h: usize, level: f32, exposure: Option<f64>) -> Frame {
+        let mut f = Frame::from_linear_rec2020(Rgb32f::from_fn(w, h, |_, _| [level; 3]), exposure);
+        f.raw = true;
+        f.clip = 1.0;
+        f
+    }
+
+    fn opts() -> HdrOptions {
+        HdrOptions { align: false, deghost: Deghost::None }
+    }
+
+    fn merge(frames: Vec<Frame>) -> Result<HdrResult> {
+        merge_hdr(frames, &opts(), &no_progress)
+    }
+
+    fn assert_all_finite(r: &HdrResult) {
+        assert!(r.radiance.data.iter().flatten().all(|v| v.is_finite()), "NaN or infinite radiance");
+        assert!(r.ev.iter().all(|v| v.is_finite()), "{:?}", r.ev);
+    }
+
+    #[test]
+    fn too_few_frames_are_refused() {
+        assert!(matches!(merge(vec![flat(8, 8, 0.2, Some(0.0))]), Err(MergeError::TooFew(1, 2))));
+        assert!(matches!(merge(Vec::new()), Err(MergeError::TooFew(0, 2))));
+    }
+
+    #[test]
+    fn frames_of_different_sizes_are_refused() {
+        let r = merge(vec![flat(8, 8, 0.2, Some(0.0)), flat(8, 9, 0.2, Some(1.0))]);
+        assert!(matches!(r, Err(MergeError::Mismatch(_))), "{r:?}");
+    }
+
+    #[test]
+    fn zero_sized_frames_are_an_error_not_a_panic() {
+        // two 0 x 0 frames passed the count and equal-size checks, then par_chunks_mut(0) panicked
+        for (a, b) in [((0, 0), (0, 0)), ((0, 5), (0, 5)), ((5, 0), (5, 0)), ((0, 0), (8, 8)), ((8, 8), (0, 0))] {
+            let r = merge(vec![flat(a.0, a.1, 0.2, Some(0.0)), flat(b.0, b.1, 0.2, Some(1.0))]);
+            assert!(matches!(r, Err(MergeError::Mismatch(_))), "{a:?} {b:?}: {r:?}");
+        }
+        // with alignment and deghosting on as well
+        let both = HdrOptions { align: true, deghost: Deghost::Low };
+        let r = merge_hdr(vec![flat(0, 0, 0.2, Some(0.0)), flat(0, 0, 0.2, Some(1.0))], &both, &no_progress);
+        assert!(matches!(r, Err(MergeError::Mismatch(_))), "{r:?}");
+    }
+
+    #[test]
+    fn the_frame_count_is_capped_at_the_boundary() {
+        let bracket = |n: usize| (0..n).map(|i| flat(4, 4, 0.2, Some(i as f64 * 0.01))).collect::<Vec<_>>();
+        assert!(merge(bracket(MAX_FRAMES)).is_ok(), "exactly the cap is fine");
+        let r = merge(bracket(MAX_FRAMES + 1));
+        assert!(matches!(r, Err(MergeError::Mismatch(_))), "{r:?}");
+    }
+
+    #[test]
+    fn a_bracket_mixing_portrait_and_landscape_is_turned_upright_before_sizes_are_compared() {
+        // one landscape frame as shot, one shot on its side: 16 x 24 pixels that Rotate90 turns into 24 x 16.
+        let landscape = flat(24, 16, 0.2, Some(0.0));
+        let mut portrait = flat(16, 24, 0.4, Some(1.0));
+        portrait.orientation = Orientation::Rotate90;
+        let r = merge(vec![landscape, portrait]).expect("same size once upright");
+        assert_eq!((r.radiance.width, r.radiance.height), (24, 16));
+        assert_all_finite(&r);
+        // and two frames that really differ in size after turning are still refused
+        let mut sideways = flat(16, 25, 0.4, Some(1.0));
+        sideways.orientation = Orientation::Rotate90;
+        let r = merge(vec![flat(24, 16, 0.2, Some(0.0)), sideways]);
+        assert!(matches!(r, Err(MergeError::Mismatch(_))), "{r:?}");
+    }
+
+    /// Three identical flat frames whose EXIF says 0, 1 and 2 EV: the pixels measure a ratio of 1 (0 EV), so
+    /// the ev vector shows which source the merge used.
+    fn ev_of_identical_frames(w: usize, h: usize) -> Vec<f64> {
+        let r = merge((0..3).map(|i| flat(w, h, 0.2, Some(i as f64))).collect()).unwrap();
+        assert_all_finite(&r);
+        r.ev
+    }
+
+    #[test]
+    fn exposure_ratio_comes_from_the_pixels_at_500_well_exposed_samples_and_from_exif_below() {
+        // 499 samples: too few to measure, so the chained EXIF steps (-1, 0, +1 EV about the middle frame)
+        let below = ev_of_identical_frames(499, 1);
+        for (got, want) in below.iter().zip([-1.0, 0.0, 1.0]) {
+            assert!((got - want).abs() < 1e-9, "{below:?}");
+        }
+        // 500 and 501 samples: measured, and the frames are identical, so every ratio is 1
+        for (w, h) in [(500, 1), (501, 1), (25, 20)] {
+            let at = ev_of_identical_frames(w, h);
+            assert!(at.iter().all(|v| v.abs() < 1e-6), "{w}x{h}: {at:?}");
+        }
+    }
+
+    #[test]
+    fn without_exif_the_medians_order_and_scale_the_frames() {
+        // 0.2, 0.05, 0.1 in the caller's order, no exposure data, too few samples to measure ratios
+        let r = merge(vec![flat(30, 1, 0.2, None), flat(30, 1, 0.05, None), flat(30, 1, 0.1, None)]).unwrap();
+        assert_eq!(r.reference, 2, "the middle brightness is the reference");
+        for (got, want) in r.ev.iter().zip([1.0, -1.0, 0.0]) {
+            assert!((got - want).abs() < 0.01, "{:?}", r.ev);
+        }
+        assert!(r.ev_exif.is_none());
+        assert_all_finite(&r);
+    }
+
+    #[test]
+    fn a_nan_or_infinite_exposure_counts_as_missing() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let r = merge(vec![flat(30, 1, 0.2, Some(bad)), flat(30, 1, 0.05, Some(0.0)), flat(30, 1, 0.1, Some(1.0))]).unwrap();
+            assert!(r.ev_exif.is_none(), "{bad}: the EXIF is unusable when one frame lacks it");
+            for (got, want) in r.ev.iter().zip([1.0, -1.0, 0.0]) {
+                assert!((got - want).abs() < 0.01, "{bad}: {:?}", r.ev);
+            }
+            assert_all_finite(&r);
+        }
+    }
+
+    #[test]
+    fn exposures_that_overflow_the_exposure_factor_are_an_error_not_nan_pixels() {
+        // 500 EV apart: exp() of that overflows an f32 factor to infinity (and 1/k to zero), so
+        // weight x pixel was inf x 0 = NaN in every output pixel
+        let r = merge(vec![flat(30, 1, 0.2, Some(-500.0)), flat(30, 1, 0.2, Some(0.0)), flat(30, 1, 0.2, Some(500.0))]);
+        assert!(matches!(r, Err(MergeError::Mismatch(_))), "{r:?}");
+        // the largest finite exposures too
+        let r = merge(vec![flat(30, 1, 0.2, Some(-f64::MAX)), flat(30, 1, 0.2, Some(0.0)), flat(30, 1, 0.2, Some(f64::MAX))]);
+        assert!(matches!(r, Err(MergeError::Mismatch(_))), "{r:?}");
+        // at the span limit it still merges (just below), and one EV past it does not
+        let span = MAX_EXPOSURE_SPAN_EV;
+        let r = merge(vec![flat(30, 1, 0.2, Some(0.0)), flat(30, 1, 0.2, Some(span / 2.0)), flat(30, 1, 0.2, Some(span - 0.5))]);
+        assert!(r.is_ok(), "{r:?}");
+        let r = merge(vec![flat(30, 1, 0.2, Some(0.0)), flat(30, 1, 0.2, Some(span / 2.0)), flat(30, 1, 0.2, Some(span + 0.5))]);
+        assert!(matches!(r, Err(MergeError::Mismatch(_))), "{r:?}");
+    }
+
+    #[test]
+    fn every_deghost_level_merges_a_small_bracket() {
+        for deghost in [Deghost::None, Deghost::Low, Deghost::Medium, Deghost::High] {
+            let frames = vec![flat(40, 30, 0.05, Some(-1.0)), flat(40, 30, 0.1, Some(0.0)), flat(40, 30, 0.2, Some(1.0))];
+            let r = merge_hdr(frames, &HdrOptions { align: false, deghost }, &no_progress).unwrap();
+            assert_all_finite(&r);
+            assert_eq!(r.ghost.width == 0, deghost == Deghost::None, "{deghost:?}");
+        }
+    }
+
+    #[test]
+    fn the_half_float_median_is_the_float_median() {
+        // one definition of the rule, two pixel types: values exact in half precision give identical answers
+        let img = Rgb32f::from_fn(37, 29, |x, y| {
+            let v = ((x * 7 + y * 13) % 64) as f32 / 64.0;
+            [v, v * 0.5, v * 0.25]
+        });
+        let half = HalfImage::from_rgb32f(&img);
+        for clip in [0.5f32, 1.0, 2.0, 0.001] {
+            assert_eq!(median_luma(&half, clip), align::median_luma(&img, clip), "clip {clip}");
+        }
+        // every pixel clipped: both fall back to the clip level
+        let white = Rgb32f::from_fn(4, 4, |_, _| [1.0; 3]);
+        assert_eq!(median_luma(&HalfImage::from_rgb32f(&white), 1.0), align::median_luma(&white, 1.0));
+    }
 }

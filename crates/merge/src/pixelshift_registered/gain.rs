@@ -7,8 +7,13 @@
 //! the same scene point in every frame in each textured tile and combines the tiles robustly (tiles whose gains stray
 //! from the median are left out), so that a local change of the scene does not pass for a change of exposure.
 //!
-//! A gain below noise is not applied: [`Gains::significant`] is true when the gains of any colour vary by more than
-//! [`SD_LIMIT`] between frames (0.5 %).
+//! [`Gains::significant`] is true when the gains of any colour vary by more than [`SD_LIMIT`] between frames (0.5 %):
+//! the plain merge applies gains only then. The registered reconstruction always applies the per-tile gains it
+//! estimates, however small (a divide by a number within noise of 1).
+//!
+//! A gain is a brightness ratio of a few percent. Gains outside [`MIN_GAIN`]`..=`[`MAX_GAIN`], or not finite, belong to
+//! a dropped, black or lens-capped frame: no estimate is returned (a division by such a gain would turn a whole frame
+//! into infinities and NaN and poison every kernel that samples it).
 
 use super::model::Similarity;
 use super::samples::Samples;
@@ -18,16 +23,26 @@ use rayon::prelude::*;
 
 /// Standard deviation over frames (as a fraction) above which the gains are applied.
 pub const SD_LIMIT: f64 = 0.005;
-/// Samples at or above this fraction of white are clipped and do not enter a mean (16000 of 16383).
-const CLIP_FRACTION: f64 = 0.9766;
+/// Samples at or above this fraction of white are clipped and do not enter a mean (16000 of 16383). Looser than the
+/// tile selection's [`super::tiles::SELECT_CLIP_FRACTION`], so a selected tile has no clipped sample by this
+/// definition either.
+pub const GAIN_CLIP_FRACTION: f64 = 0.9766;
+/// The gains a frame may have against the series mean: outside this a frame is not flickering but dead (see above).
+pub const MIN_GAIN: f64 = 0.5;
+pub const MAX_GAIN: f64 = 2.0;
 /// Radius and Gaussian scale (sites) of the per-tile mean.
 const TILE_RADIUS: i64 = 75;
 const TILE_SIGMA: f64 = 30.0;
-/// Tiles with a mean level below this (DN above black) are not used for the per-tile gain.
-const MIN_LEVEL: f64 = 30.0;
+/// Tiles (and series) with a mean level below this (DN above black) are not used for a gain. Looser than the tile
+/// selection's [`super::tiles::SELECT_MIN_LEVEL`].
+pub const GAIN_MIN_LEVEL: f64 = 30.0;
 /// Fewest tiles for a per-tile gain, and the outlier limit in robust standard deviations.
-const MIN_TILES: usize = 6;
+pub const GAIN_MIN_TILES: usize = 6;
 const OUTLIER_SD: f64 = 3.0;
+
+// The tile selection is stricter than the gain estimate on both limits, so a selected tile is never one the gain
+// estimate rejects as clipped or dark (the two sets of constants have the same names in spirit and different values).
+const _: () = assert!(super::tiles::SELECT_CLIP_FRACTION <= GAIN_CLIP_FRACTION && super::tiles::SELECT_MIN_LEVEL >= GAIN_MIN_LEVEL);
 
 /// Gain of each frame and colour (mean 1 over the frames per colour): the factor a frame's level is above the average.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +71,11 @@ impl Gains {
         self.max_sd() > SD_LIMIT
     }
 
+    /// Every gain is finite and within [`MIN_GAIN`]`..=`[`MAX_GAIN`]: none belongs to a dropped or black frame.
+    pub fn is_plausible(&self) -> bool {
+        self.per_frame.iter().flatten().all(|g| g.is_finite() && (MIN_GAIN..=MAX_GAIN).contains(g))
+    }
+
     /// The value of a raw sample of frame `k` and colour `c` on the common level.
     pub fn apply(&self, k: usize, c: usize, v: f64, black: f64) -> f64 {
         let g = self.per_frame.get(k).and_then(|g| g.get(c)).copied().unwrap_or(1.0);
@@ -64,12 +84,18 @@ impl Gains {
 }
 
 fn clip_level(white: f64) -> f64 {
-    white * CLIP_FRACTION
+    white * GAIN_CLIP_FRACTION
 }
 
 /// Mean levels per frame and colour over the central half of the active area, as gains. `None` if a frame or colour
-/// has no usable sample or the series has fewer than two frames.
+/// has no usable sample, the series has fewer than two frames, or a frame is dead ([`Gains::is_plausible`]).
 pub fn global_gains(samples: &dyn Samples) -> Option<Gains> {
+    measure_global_gains(samples).filter(Gains::is_plausible)
+}
+
+/// [`global_gains`] without the plausibility check: the gains may belong to a dropped or black frame (see
+/// [`Gains::is_plausible`]); the registration asks, so that it can refuse such a series by name.
+pub fn measure_global_gains(samples: &dyn Samples) -> Option<Gains> {
     let n = samples.frame_count();
     if n < 2 {
         return None;
@@ -100,7 +126,7 @@ pub fn global_gains(samples: &dyn Samples) -> Option<Gains> {
     let mut per_frame = vec![[1.0; 3]; n];
     for c in 0..3 {
         let avg = means.iter().map(|m| m[c]).sum::<f64>() / n as f64;
-        if avg.is_nan() || avg <= MIN_LEVEL {
+        if avg.is_nan() || avg <= GAIN_MIN_LEVEL {
             return None;
         }
         for (g, m) in per_frame.iter_mut().zip(&means) {
@@ -124,7 +150,16 @@ pub fn normalise_green(series: &mut GreenSeries, gains: &Gains) {
 pub struct TileGainReport {
     pub tiles: usize,
     pub used: usize,
+    /// Tiles with a clipped sample in some frame.
     pub skipped_clipped: usize,
+    /// Tiles left out for another reason: too dark, or no sample of a colour in some frame's window.
+    pub skipped_dark: usize,
+}
+
+/// Why a tile gave no gains.
+enum TileSkip {
+    Clipped,
+    Unusable,
 }
 
 fn median(v: &mut [f64]) -> f64 {
@@ -140,7 +175,7 @@ pub fn tile_gains(samples: &dyn Samples, tiles: &[Tile], models: &[Similarity]) 
         return None;
     }
     let (black, clip) = (samples.black(), clip_level(samples.white()));
-    let per_tile: Vec<Option<Vec<[f64; 3]>>> = tiles
+    let per_tile: Vec<Result<Vec<[f64; 3]>, TileSkip>> = tiles
         .par_iter()
         .map(|t| {
             let mut m = vec![[0.0f64; 3]; n];
@@ -153,33 +188,38 @@ pub fn tile_gains(samples: &dyn Samples, tiles: &[Tile], models: &[Similarity]) 
                         let Some((c, v)) = samples.sample(k, x, y) else { continue };
                         let v = f64::from(v);
                         if v >= clip {
-                            return None;
+                            return Err(TileSkip::Clipped);
                         }
                         let w = (-(((x - cx) * (x - cx) + (y - cy) * (y - cy)) as f64) / (2.0 * TILE_SIGMA * TILE_SIGMA)).exp();
                         num[c as usize % 3] += w * (v - black);
                         den[c as usize % 3] += w;
                     }
                 }
+                // a window that holds no sample of a colour (it lies off the frame) has no level, not a level of 0
+                if den.iter().any(|d| d.is_nan() || *d <= 0.0) {
+                    return Err(TileSkip::Unusable);
+                }
                 for c in 0..3 {
-                    mk[c] = num[c] / den[c].max(1e-9);
+                    mk[c] = num[c] / den[c];
                 }
             }
             let mut g = vec![[1.0f64; 3]; n];
             for c in 0..3 {
                 let mean = m.iter().map(|x| x[c]).sum::<f64>() / n as f64;
-                if mean.is_nan() || mean < MIN_LEVEL {
-                    return None;
+                if mean.is_nan() || mean < GAIN_MIN_LEVEL {
+                    return Err(TileSkip::Unusable);
                 }
                 for (gk, mk) in g.iter_mut().zip(&m) {
                     gk[c] = mk[c] / mean;
                 }
             }
-            Some(g)
+            Ok(g)
         })
         .collect();
-    let skipped_clipped = per_tile.iter().filter(|g| g.is_none()).count();
+    let skipped_clipped = per_tile.iter().filter(|g| matches!(g, Err(TileSkip::Clipped))).count();
+    let skipped_dark = per_tile.iter().filter(|g| matches!(g, Err(TileSkip::Unusable))).count();
     let usable: Vec<Vec<[f64; 3]>> = per_tile.into_iter().flatten().collect();
-    if usable.len() < MIN_TILES {
+    if usable.len() < GAIN_MIN_TILES {
         return None;
     }
     let mut med = vec![[0.0f64; 3]; n];
@@ -196,7 +236,7 @@ pub fn tile_gains(samples: &dyn Samples, tiles: &[Tile], models: &[Similarity]) 
     let mad = median(&mut dev.iter().map(|d| (d - md).abs()).collect::<Vec<_>>());
     let lim = md + OUTLIER_SD * 1.4826 * mad;
     let mut keep: Vec<usize> = (0..usable.len()).filter(|&i| dev.get(i).is_some_and(|d| *d <= lim)).collect();
-    if keep.len() < MIN_TILES {
+    if keep.len() < GAIN_MIN_TILES {
         keep = (0..usable.len()).collect();
     }
     let mut per_frame = vec![[1.0f64; 3]; n];
@@ -209,7 +249,9 @@ pub fn tile_gains(samples: &dyn Samples, tiles: &[Tile], models: &[Similarity]) 
             g[c] /= mean;
         }
     }
-    Some((Gains { per_frame }, TileGainReport { tiles: tiles.len(), used: keep.len(), skipped_clipped }))
+    let gains = Gains { per_frame };
+    // one dead frame (its tiles' levels all near zero) is no estimate to reconstruct with
+    gains.is_plausible().then_some((gains, TileGainReport { tiles: tiles.len(), used: keep.len(), skipped_clipped, skipped_dark }))
 }
 
 #[cfg(test)]
@@ -290,6 +332,104 @@ mod tests {
         }
         assert!(tile_gains(&m, &tiles[..3], &models).is_none(), "fewer than six tiles");
         assert!(tile_gains(&m, &tiles, &models[..5]).is_none(), "models for the wrong number of frames");
+    }
+
+    fn eight_tiles() -> Vec<Tile> {
+        [(301, 300), (501, 300), (301, 500), (501, 500), (401, 400), (601, 400), (401, 250), (401, 550)]
+            .iter()
+            .map(|&(x, y)| Tile { xc: x, yc: y, rx: x as f64 - 400.0, ry: y as f64 - 400.0 })
+            .collect()
+    }
+
+    fn nominal_models() -> Vec<Similarity> {
+        let nom = nominal_positions();
+        nom.iter().map(|n| Similarity { t: [n[0] - nom[0][0], n[1] - nom[0][1]], ..Similarity::default() }).collect()
+    }
+
+    /// A 16-frame series whose frame 3 is `dead` times as bright as the others.
+    fn series_with_a_dim_frame(dead: f64) -> Spec {
+        let mut gains = vec![1.0; 16];
+        gains[3] = dead;
+        Spec { aw: 800, ah: 800, frames: 16, gains, noise_free: true, positions: Some(nominal_positions()), ..Spec::default() }
+    }
+
+    #[test]
+    fn a_gain_is_plausible_between_the_limits_and_not_outside_them() {
+        let one = |g: f64| Gains { per_frame: vec![[1.0; 3], [1.0, g, 1.0]] };
+        assert!(one(MIN_GAIN).is_plausible() && one(MAX_GAIN).is_plausible(), "the limits themselves are in");
+        assert!(one(1.0).is_plausible() && one(1.1).is_plausible() && one(0.9).is_plausible(), "ordinary flicker");
+        for bad in [MIN_GAIN - 1e-9, MAX_GAIN + 1e-9, 0.0, -0.3, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!one(bad).is_plausible(), "{bad}");
+        }
+        assert!(Gains::identity(16).is_plausible());
+    }
+
+    #[test]
+    fn a_dead_frame_gives_no_gains_instead_of_a_zero_or_negative_one() {
+        for dead in [0.0, 0.05, 0.4] {
+            let m = mosaics(&series_with_a_dim_frame(dead)).unwrap();
+            let raw = measure_global_gains(&m).expect("the levels can be measured");
+            assert!(raw.per_frame[3][1] < MIN_GAIN, "dead {dead}: gain {}", raw.per_frame[3][1]);
+            assert!(!raw.is_plausible());
+            assert!(global_gains(&m).is_none(), "dead {dead}: the global gains are refused");
+            let tiles = eight_tiles();
+            assert!(tile_gains(&m, &tiles, &nominal_models()).is_none(), "dead {dead}: the per-tile gains are refused");
+        }
+        // just dimmer than the limit is still a frame to correct, not a dead one
+        let m = mosaics(&series_with_a_dim_frame(0.8)).unwrap();
+        assert!(global_gains(&m).is_some());
+        assert!(tile_gains(&m, &eight_tiles(), &nominal_models()).is_some());
+    }
+
+    #[test]
+    fn a_dead_frame_refuses_the_registration_instead_of_poisoning_the_reconstruction() {
+        use super::super::register::{FallbackReason, Outcome, RegisterOptions, register_tiles};
+        let spec = Spec { noise_free: false, ..series_with_a_dim_frame(0.05) };
+        let m = mosaics(&spec).unwrap();
+        let mut s = series(&spec).unwrap();
+        let r = register_tiles(&mut s, &m, &eight_tiles(), &RegisterOptions::default());
+        let Outcome::Fallback { reason, .. } = r.outcome else { panic!("registered a series with a dead frame: {:?}", r.outcome) };
+        assert_eq!(reason, FallbackReason::DeadFrame);
+    }
+
+    #[test]
+    fn the_per_tile_gain_needs_six_usable_tiles_exactly() {
+        let m = mosaics(&series_with_a_dim_frame(1.0)).unwrap();
+        let tiles = eight_tiles();
+        for (n, usable) in [(5, false), (6, true), (7, true), (8, true)] {
+            assert_eq!(tile_gains(&m, &tiles[..n], &nominal_models()).is_some(), usable, "{n} tiles");
+        }
+    }
+
+    #[test]
+    fn a_tile_whose_window_holds_no_sample_is_skipped_not_counted_as_a_dark_frame() {
+        // the ninth tile's window lies off the frame: it has no level, not a level of zero (which, averaged with
+        // the tile's other frames, made a frame look hugely dim and was kept or averaged into the result)
+        let m = mosaics(&series_with_a_dim_frame(1.0)).unwrap();
+        let mut tiles = eight_tiles();
+        tiles.push(Tile { xc: -400, yc: -400, rx: -800.0, ry: -800.0 });
+        let (g, rep) = tile_gains(&m, &tiles, &nominal_models()).expect("eight good tiles");
+        assert_eq!((rep.tiles, rep.used, rep.skipped_dark, rep.skipped_clipped), (9, 8, 1, 0));
+        assert!(g.is_plausible());
+    }
+
+    #[test]
+    fn a_series_at_the_clip_level_gives_no_gains() {
+        // every sample at or above the clip: each tile is clipped
+        let spec = Spec {
+            aw: 800,
+            ah: 800,
+            frames: 16,
+            level: 15_500.0,
+            contrast: 0.0,
+            positions: Some(nominal_positions()),
+            noise_free: true,
+            ..Spec::default()
+        };
+        let m = mosaics(&spec).unwrap();
+        assert!(tile_gains(&m, &eight_tiles(), &nominal_models()).is_none(), "no tile survives");
+        // and the flat clipped series has no global estimate either: nothing below the clip level to average
+        assert!(global_gains(&m).is_none());
     }
 
     #[test]

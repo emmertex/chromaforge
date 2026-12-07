@@ -169,7 +169,40 @@ fn drag_id(key: &str) -> egui::Id {
 
 /// Start dragging `d` in the list `key`.
 pub fn drag_start(ctx: &egui::Context, key: &str, d: Dragged) {
-    ctx.data_mut(|m| m.insert_temp(drag_id(key), Some(d)));
+    ctx.data_mut(|m| {
+        m.insert_temp(drag_id(key), Some(d));
+        m.insert_temp(any_drag_id(), true);
+    });
+}
+
+fn any_drag_id() -> egui::Id {
+    egui::Id::new("managerDragAny")
+}
+
+/// Something is being dragged in one of the manager lists (they scroll while it is).
+pub fn dragging_any(ctx: &egui::Context) -> bool {
+    ctx.data(|m| m.get_temp::<bool>(any_drag_id())).unwrap_or(false) && ctx.input(|i| i.pointer.any_down())
+}
+
+/// How far a list scrolls this frame while something is dragged over it: the wheel (egui's own
+/// scrolling stops during a drag), plus a glide when the pointer is near the list's top or bottom
+/// edge, faster the closer it is. Positive: down the list.
+pub fn drag_scroll(view: Rect, pointer: Option<egui::Pos2>, wheel_y: f32, dt: f32) -> f32 {
+    /// The band at each edge that scrolls, and the fastest it goes (points a second).
+    const EDGE: f32 = 40.0;
+    const FAST: f32 = 900.0;
+    let mut d = -wheel_y;
+    if let Some(p) = pointer.filter(|p| p.x >= view.left() && p.x <= view.right()) {
+        let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+        let top = view.top() + EDGE - p.y;
+        let bottom = p.y - (view.bottom() - EDGE);
+        if top > 0.0 {
+            d -= FAST * (top / EDGE).min(1.5) * dt;
+        } else if bottom > 0.0 {
+            d += FAST * (bottom / EDGE).min(1.5) * dt;
+        }
+    }
+    if d.is_finite() { d } else { 0.0 }
 }
 
 /// What is being dragged in the list `key`.
@@ -190,6 +223,22 @@ pub fn drop_target(ui: &Ui, t: &Tokens, key: &str, rect: Rect) -> Option<(Dragge
     Some((d, released))
 }
 
+/// While a group is dragged in the list `key` over header row `rect`: a line at its top or bottom
+/// edge where the group would go, whether it was dropped this frame, and whether below the row.
+pub fn place_target(ui: &Ui, t: &Tokens, key: &str, rect: Rect) -> Option<(Dragged, bool, bool)> {
+    let d = dragged(ui.ctx(), key)?;
+    let pos = ui.input(|i| i.pointer.latest_pos())?;
+    if !rect.contains(pos) || !ui.clip_rect().contains(pos) {
+        return None;
+    }
+    let after = pos.y > rect.center().y;
+    let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
+    ui.painter().line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], egui::Stroke::new(3.0, t.accent));
+    ui.painter().circle_filled(pos2(rect.left() + 5.0, y), 4.0, t.accent);
+    let released = ui.input(|i| i.pointer.any_released());
+    Some((d, released, after))
+}
+
 /// Once a frame after the list `key` is drawn: the label following the pointer while something is
 /// dragged (`label`: what it says), and the end of the drag when the button is up (the rows act
 /// on the release first).
@@ -197,7 +246,10 @@ pub fn drag_tick(ctx: &egui::Context, t: &Tokens, key: &str, label: impl FnOnce(
     let Some(d) = dragged(ctx, key) else { return };
     let (released, down, pos) = ctx.input(|i| (i.pointer.any_released(), i.pointer.any_down(), i.pointer.latest_pos()));
     if released || !down {
-        ctx.data_mut(|m| m.insert_temp::<Option<Dragged>>(drag_id(key), None));
+        ctx.data_mut(|m| {
+            m.insert_temp::<Option<Dragged>>(drag_id(key), None);
+            m.insert_temp(any_drag_id(), false);
+        });
         return;
     }
     let Some(pos) = pos else { return };
@@ -262,6 +314,9 @@ pub struct GroupHead<'a> {
     pub deletable: bool,
     /// Rename is offered (a camera model's group of camera profiles keeps its name).
     pub renamable: bool,
+    /// Rename edits the whole path (`Parent/Group`), not only its last part, and a group dropped
+    /// on the header goes before or after it (a reorder) instead of inside it.
+    pub paths: bool,
 }
 
 /// What a group header asked for.
@@ -274,6 +329,12 @@ pub enum GroupAction {
     DropItems(Vec<String>),
     /// Group `group` dropped on this header: inside this one.
     DropGroup(String),
+    /// Group `group` dropped on this header of a list that reorders ([`GroupHead::paths`]): before
+    /// this one, or after it (`after`: the drop was in the lower half of the row).
+    PlaceGroup {
+        group: String,
+        after: bool,
+    },
 }
 
 /// A group's header row: a shaded band with the fold arrow, its name and count; Rename, Hide /
@@ -289,7 +350,14 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
     if resp.drag_started() && renaming.is_none() {
         drag_start(ui.ctx(), h.key, Dragged::Group(h.name.to_string()));
     }
-    if let Some((d, true)) = drop_target(ui, t, h.key, rect) {
+    if h.paths && matches!(dragged(ui.ctx(), h.key), Some(Dragged::Group(_))) {
+        // a reorder: a line where the group would go, above or below this row
+        if let Some((Dragged::Group(g), true, after)) = place_target(ui, t, h.key, rect)
+            && g != h.name
+        {
+            out = Some(GroupAction::PlaceGroup { group: g, after });
+        }
+    } else if let Some((d, true)) = drop_target(ui, t, h.key, rect) {
         out = match d {
             Dragged::Items(ids) => Some(GroupAction::DropItems(ids)),
             Dragged::Group(g) if g != h.name && !h.name.starts_with(&format!("{g}/")) => Some(GroupAction::DropGroup(g)),
@@ -309,8 +377,9 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
             if h.open { "Collapse" } else { "Expand" },
         )
     });
+    let rename_text = if h.paths { h.name } else { leaf(h.name) };
     if h.renamable && resp.double_clicked() && rr.name.contains(resp.interact_pointer_pos().unwrap_or_default()) {
-        *renaming = Some((h.name.to_string(), leaf(h.name).to_string()));
+        *renaming = Some((h.name.to_string(), rename_text.to_string()));
     } else if fold_r.clicked() || (resp.clicked() && !renaming_this) {
         out = out.or(Some(GroupAction::Fold(!h.open)));
     }
@@ -318,14 +387,14 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
     if let Some((rg, text)) = renaming.as_mut().filter(|(rg, _)| rg == h.name) {
         rr.in_name(ui, |ui| {
             let r = crate::text_field::TextField::singleline(&format!("field:{}GroupRename:{rg}", h.key), text)
-                .width(rr.name.width().clamp(40.0, 300.0))
+                .width(rr.name.width().clamp(40.0, if h.paths { 520.0 } else { 300.0 }))
                 .select_on_focus(true)
                 .show(ui);
             if !r.editing && r.ending.is_none() {
                 r.response.request_focus();
             }
             if r.committed() {
-                done = Some(Some(text.trim().to_string()).filter(|n| !n.is_empty() && n != leaf(h.name)));
+                done = Some(Some(text.trim().to_string()).filter(|n| !n.is_empty() && n != rename_text));
             } else if r.cancelled() {
                 done = Some(None);
             }
@@ -350,7 +419,7 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
         })
         .clicked()
     {
-        *renaming = Some((h.name.to_string(), leaf(h.name).to_string()));
+        *renaming = Some((h.name.to_string(), rename_text.to_string()));
     }
     let (icon, tip) =
         if h.all_hidden { (Icon::EyeOff, "Show the group in the Presets panel") } else { (Icon::Eye, "Hide the group from the Presets panel") };
@@ -446,30 +515,57 @@ pub fn virtual_list(ui: &mut Ui, id: &str, heights: &[f32], height: f32, mut dra
     tops.push(y);
     let total = y;
     let mut drawn = 0..0;
-    egui::ScrollArea::vertical().id_salt(id).max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show_viewport(
-        ui,
-        |ui, view| {
-            ui.set_height(total);
-            let (first, end) = rows_in_view(&tops, view.top(), view.bottom());
-            drawn = first..end;
-            let origin = ui.min_rect().top();
-            let width = ui.available_width().max(0.0);
-            for i in first..end {
-                let (Some(top), Some(h)) = (tops.get(i), heights.get(i)) else { continue };
-                let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + top), vec2(width, *h));
-                ui.scope_builder(UiBuilder::new().id_salt(("virtualRow", i)).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    draw(ui, i);
-                });
-            }
-        },
-    );
+    let mut area = egui::ScrollArea::vertical().id_salt(id).max_height(height).min_scrolled_height(height).auto_shrink([false, false]);
+    // while a row is dragged egui's own scrolling stops: the wheel and the edges scroll the list here
+    let last_id = egui::Id::new(("virtualListLast", id));
+    if dragging_any(ui.ctx())
+        && let Some((view, offset)) = ui.ctx().data(|d| d.get_temp::<(Rect, f32)>(last_id))
+    {
+        let (pointer, wheel, dt) = ui.input(|i| (i.pointer.latest_pos(), i.smooth_scroll_delta.y, i.stable_dt));
+        let d = drag_scroll(view, pointer, wheel, dt);
+        if d != 0.0 {
+            let max = (total - view.height()).max(0.0);
+            area = area.vertical_scroll_offset((offset + d).clamp(0.0, max));
+        }
+        ui.ctx().request_repaint();
+    }
+    let out = area.show_viewport(ui, |ui, view| {
+        ui.set_height(total);
+        let (first, end) = rows_in_view(&tops, view.top(), view.bottom());
+        drawn = first..end;
+        let origin = ui.min_rect().top();
+        let width = ui.available_width().max(0.0);
+        for i in first..end {
+            let (Some(top), Some(h)) = (tops.get(i), heights.get(i)) else { continue };
+            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + top), vec2(width, *h));
+            ui.scope_builder(UiBuilder::new().id_salt(("virtualRow", i)).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                draw(ui, i);
+            });
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(last_id, (out.inner_rect, out.state.offset.y)));
     drawn
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_near_an_edge_or_the_wheel_scrolls_the_list() {
+        let view = Rect::from_min_size(pos2(0.0, 100.0), vec2(400.0, 400.0));
+        let dt = 1.0 / 60.0;
+        assert_eq!(drag_scroll(view, Some(pos2(200.0, 300.0)), 0.0, dt), 0.0, "the middle stays");
+        assert!(drag_scroll(view, Some(pos2(200.0, 495.0)), 0.0, dt) > 0.0, "near the bottom: down");
+        assert!(drag_scroll(view, Some(pos2(200.0, 104.0)), 0.0, dt) < 0.0, "near the top: up");
+        assert!(
+            drag_scroll(view, Some(pos2(200.0, 530.0)), 0.0, dt) > drag_scroll(view, Some(pos2(200.0, 480.0)), 0.0, dt),
+            "faster nearer the edge"
+        );
+        assert_eq!(drag_scroll(view, Some(pos2(200.0, 300.0)), -50.0, dt), 50.0, "the wheel");
+        assert_eq!(drag_scroll(view, None, 0.0, f32::NAN), 0.0);
+    }
 
     #[test]
     fn rows_in_view_finds_the_band() {

@@ -1,0 +1,3 @@
+## Fixes
+
+- **Smooth Skin and Teeth stay on the skin and the teeth when the picture is lens-corrected, straightened or keystoned:** the skin and parts the models found are stored on the photo before the corrections, but were laid over the corrected picture as if they had been found on it, so with Enable Profile Corrections (Lightroom imports turn it on), manual distortion, Upright or Transform the smoothing and the face sizes were displaced by the correction (a percent or three of the long edge at the edges of a wide-angle lens, more with Upright), leaving part of the skin untouched and smoothing a strip of what was next to it. They now go through the same mapping the masks use.

@@ -1703,8 +1703,10 @@ pub(crate) fn srgb_encoded(d: &lcc_codecs::Decoded) -> lcc_raster::Rgb32f {
             m[1][0] * p[0] + m[1][1] * p[1] + m[1][2] * p[2],
             m[2][0] * p[0] + m[2][1] * p[1] + m[2][2] * p[2],
         ];
-        // (the matrix can overflow on finite samples near f32::MAX: cleaned as `to_working` cleans it, then clipped)
-        let q = if float { lcc_codecs::after_matrix(q) } else { q };
+        // (what the matrix gives is cleaned for every source, as `to_working` cleans it, then clipped: finite samples near
+        // f32::MAX overflow in the multiply, and a profile's unclamped parametric curve can hand any source an infinity,
+        // which `clamp` would not catch when it is NaN)
+        let q = lcc_codecs::after_matrix(q);
         q.map(|v| enc(v.clamp(0.0, 1.0)))
     };
     match d.finite_alpha() {
