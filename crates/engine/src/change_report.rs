@@ -104,6 +104,7 @@ fn walk(op: &Op, into: &mut BTreeSet<PhotoId>, kind: &mut Option<ChangeKind>, de
         | Op::PushHistory { .. }
         | Op::SetHistoryCursor { .. }
         | Op::SetAnalysis { .. }
+        | Op::SetCullReport { .. }
         | Op::SetEmbeddedLens { .. }
         | Op::SetAsShotWb { .. }
         | Op::SetBrowsed { .. }
