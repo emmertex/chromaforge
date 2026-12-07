@@ -174,6 +174,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod subject_store;
 pub mod sync;
 mod sync_same;
 pub mod template_folders;
@@ -1459,6 +1460,8 @@ impl Session {
         }
         if added_photo {
             self.ml.photo_added();
+            // the cap of `subject-masks/` grows with the library: an import's export keeps what its previews found
+            crate::subject_store::library_grew(self.catalog.len());
         }
         for id in &replaced {
             self.ml.content_replaced(*id);

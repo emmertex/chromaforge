@@ -142,26 +142,46 @@ pub fn may_close(app: &mut LccApp) -> bool {
     }
 }
 
-/// What the quit prompt says about running tasks: the ones quitting stops, and the ones it can't stop and may cut off;
-/// `None` when neither is running.
+/// Rows of plug-in work the quit prompt names apart: a job, a wait for a program a plug-in opened.
+fn is_plugin_work(t: &lcc_engine::activity::TaskInfo) -> bool {
+    matches!(t.kind, "pluginJob" | "pluginProgram")
+}
+
+/// What the quit prompt says about running tasks: the ones quitting stops, the plug-ins it tells to wind down, and the
+/// ones it can't stop and may cut off; `None` when none is running.
 fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
     let names = |tasks: &[lcc_engine::activity::TaskInfo]| tasks.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
     let (running, must) = (activity.running_cancellable(), activity.running_must_finish());
+    let (plugins, running): (Vec<_>, Vec<_>) = running.into_iter().partition(is_plugin_work);
     let stops = match running.len() {
         0 => None,
         1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Quitting stops it.", names = names(&running))),
         n => Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Quitting stops them.", n = n, names = names(&running))),
     };
+    let told = match plugins.len() {
+        0 => None,
+        1 => Some(crate::i18n::tr_format!(
+            "1 plug-in is still working: {names}. Quitting tells it the app is shutting down and gives it a few seconds to finish; what it hasn't saved by then is lost.",
+            names = names(&plugins)
+        )),
+        n => Some(crate::i18n::tr_format!(
+            "{n} plug-ins are still working: {names}. Quitting tells them the app is shutting down and gives them a few seconds to finish; what they haven't saved by then is lost.",
+            n = n,
+            names = names(&plugins)
+        )),
+    };
+    // the app never ends a program a plug-in opened (it may hold the user's work)
+    let keeps = plugins
+        .iter()
+        .any(|t| t.kind == "pluginProgram")
+        .then(|| crate::i18n::tr("A program a plug-in opened keeps running after the app quits.").to_string());
     let cut = match must.len() {
         0 => None,
         1 => Some(crate::i18n::tr_format!("1 task can't be stopped and may be cut off if you quit now: {names}.", names = names(&must))),
         n => Some(crate::i18n::tr_format!("{n} tasks can't be stopped and may be cut off if you quit now: {names}.", n = n, names = names(&must))),
     };
-    match (stops, cut) {
-        (None, None) => None,
-        (Some(a), Some(b)) => Some(format!("{a} {b}")),
-        (a, b) => a.or(b),
-    }
+    let parts: Vec<String> = [stops, told, keeps, cut].into_iter().flatten().collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 /// The window closes now: the log names the tasks still running, which end with the process (once, and
@@ -209,13 +229,17 @@ fn backup_hint() -> Option<String> {
 /// One frame of the wait after Quit Anyway: the prompt stays up (it takes every click and key), swaps its buttons for
 /// a spinner once the wait is noticeable, and quits when the tasks have stopped or the app's timer ends.
 fn drain_step(app: &mut LccApp, ctx: &egui::Context, drain: &crate::QuitDrain) {
+    // a plug-in past its window is given up on (its log says so), and no longer waited for
+    for t in app.session.activity.abandon_lapsed() {
+        log::warn!("quit: stopped waiting for {} after the plug-in's window", t.label);
+    }
     let left = app.session.activity.quit_waits_for();
     let elapsed = std::time::Duration::try_from_secs_f64((ctx.input(|i| i.time) - drain.started).max(0.0)).unwrap_or(std::time::Duration::ZERO);
     let timed_out = elapsed >= drain.timeout;
     if left.is_empty() || timed_out {
         drain.finish();
         // a task that started during the wait is asked to stop too: the app ends right after, and it would be cut off
-        app.session.activity.cancel_all();
+        app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
         // (logged once, as the window closes)
         if timed_out {
             app.quit_wait_timed_out = Some(drain.timeout);
@@ -303,8 +327,20 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         drain_step(app, ctx, &drain);
         return;
     }
-    if let Some(QuitPrompt::Tasks(text)) = app.quit_prompt.clone() {
-        let buttons = [("quitAnyway", "Quit Anyway", Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
+    if let Some(QuitPrompt::Tasks(asked)) = &app.quit_prompt {
+        // the prompt is about the work still running when the user answers: a task that ends while it is open leaves
+        // its text at once, and with none left Quit still quits. One stopped with ✕ meanwhile is still at work until it
+        // ends, so the text stays as it was rather than say the tasks have finished.
+        let stopping = !app.session.activity.stopping().is_empty();
+        let question = tasks_question(&app.session.activity).or_else(|| stopping.then(|| asked.clone()));
+        let quit = if question.is_some() { "Quit Anyway" } else { "Quit" };
+        let text = question.unwrap_or_else(|| crate::i18n::tr("The tasks have finished. Quit now?").to_string());
+        app.quit_prompt = Some(QuitPrompt::Tasks(text.clone()));
+        // a task ending draws no frame of its own; with none left, nothing changes until the user answers
+        if !app.session.activity.list().is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+        let buttons = [("quitAnyway", quit, Choice::QuitAnyway), ("quitCancel", "Cancel", Choice::Cancel)];
         let Some((_, _, choice)) =
             plain_window(ctx, "quit-tasks", "Quit while tasks are running?", &text, None, &buttons).and_then(|i| buttons.get(i))
         else {
@@ -312,7 +348,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         };
         app.quit_prompt = None;
         if matches!(choice, Choice::QuitAnyway) {
-            app.session.activity.cancel_all();
+            // plug-ins learn it is a quit, not the user's ✕, and get their window to wind down
+            app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
             // the tasks get a short time to stop (or, those that can't, to finish) before the library closes under them
             if !app.session.activity.quit_waits_for().is_empty() {
                 app.quit_drain = Some(crate::QuitDrain::start(ctx.input(|i| i.time), ctx, &app.session.activity));

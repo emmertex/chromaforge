@@ -130,3 +130,77 @@ fn a_build_queued_before_a_rename_builds_the_renamed_files() {
     }
     let _ = std::fs::remove_dir_all(root);
 }
+
+/// The source-colour reader, Auto Orient run in the background and the Image Quality Scan in the background are rank 3
+/// too: they pause while the user's own batch work runs and pick up when it is done.
+#[test]
+fn the_source_colour_reader_pauses_while_an_export_runs() {
+    let mut s = Session::new();
+    let export = s.activity.start_batch("export", "Exporting", Cancel::Yes);
+    s.execute("sourceColour.pump", &json!({"pace": "normal"})).unwrap();
+    assert_eq!(s.colour_scan.pace(), crate::focus_scan::Pace::Pause, "it waits while the export runs");
+    drop(export);
+    // (the photo on screen may be held by another test running beside this one)
+    if s.spare_held().is_none() {
+        s.execute("sourceColour.pump", &json!({"pace": "normal"})).unwrap();
+        assert_eq!(s.colour_scan.pace(), crate::focus_scan::Pace::Normal, "it picks up once the export is done");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn auto_orient_in_the_background_pauses_while_an_import_runs_but_not_for_the_indexing_switch() {
+    let mut s = Session::new();
+    let orient_pace = |s: &Session| crate::ml::Pace::from_u8(s.ml.orient.pace.load(Ordering::Relaxed));
+    let import = s.activity.start("import", "Importing", Cancel::Yes);
+    s.execute("ml.pump", &json!({"pace": "full"})).unwrap();
+    assert_eq!(orient_pace(&s), crate::ml::Pace::Pause, "its jobs wait while the import runs");
+    drop(import);
+    if s.spare_held().is_none() {
+        // the user's pause of photo indexing holds indexing only: a run the user asked for goes on
+        s.execute("ml.pause", &json!({})).unwrap();
+        s.execute("ml.pump", &json!({"pace": "full"})).unwrap();
+        assert_eq!(s.ml_pace_name(), "pause");
+        assert_eq!(orient_pace(&s), crate::ml::Pace::Full, "it picks up once the import is done");
+    }
+}
+
+#[test]
+fn a_background_quality_scan_starts_no_batch_while_an_export_runs() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|i| i.0).collect();
+    let export = s.activity.start_batch("export", "Exporting", Cancel::Yes);
+    let started = s.execute("photo.qualityScan", &json!({"ids": ids, "rescan": true})).unwrap();
+    assert_eq!(started["started"], true, "{started}");
+    for _ in 0..20 {
+        let r = s.execute("photo.qualityScanPump", &json!({})).unwrap();
+        assert_eq!(r["active"], true, "{r}");
+        assert_eq!(r["heldBy"], "export", "{r}");
+        assert_eq!(r["measured"], 0, "nothing is measured while the export runs: {r}");
+        assert_eq!(r["remaining"], 3, "{r}");
+    }
+    drop(export);
+    // the app's frames, once the export is done (a held photo on screen only delays it)
+    let mut summary = json!(null);
+    for _ in 0..5000 {
+        let r = s.execute("photo.qualityScanPump", &json!({})).unwrap();
+        if r["done"] == true || r["active"] != true {
+            summary = r;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(summary["done"], true, "{summary}");
+    assert_eq!(summary["measured"], 3, "{summary}");
+}
+
+#[test]
+fn a_quality_scan_asked_to_wait_is_not_held() {
+    let mut s = Session::with_demo();
+    let ids: Vec<u64> = s.visible_cloned().iter().take(2).map(|i| i.0).collect();
+    let export = s.activity.start_batch("export", "Exporting", Cancel::Yes);
+    let r = s.execute("photo.qualityScan", &json!({"ids": ids, "rescan": true, "wait": true})).unwrap();
+    assert_eq!(r["done"], true, "{r}");
+    assert_eq!(r["measured"], 2, "{r}");
+    drop(export);
+}

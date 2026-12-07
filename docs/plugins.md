@@ -220,8 +220,10 @@ asks the user:
   plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)", and nothing is
   recorded as asked.
 
-The Plug-in Manager's Permissions tab shows each request as allowed, denied on a date, not asked
-yet, or refused (below), with *Allow* and *Revoke*. Only the user allows: commands
+The Plug-in Manager's Permissions tab leads each request with an *Allowed* / *Forbidden* pair: the side
+the state is in is raised (neither side while undecided; *Forbidden* shows the date it was denied
+on; both are off for a request refused, below), *Allowed* grants, and *Forbidden* records the user's no (an allowed
+permission is taken back first, `plugin.revoke`). Only the user allows: commands
 (`plugin.install {grant}`, `plugin.grant`), whoever calls them (MCP, the control channel, an
 action, the command line), may repeat or leave out what is granted, and refuse a grant that adds
 anything, changing nothing; `plugin.revoke {id, group, value?}` takes one permission (or one
@@ -355,8 +357,9 @@ Plug-in Manager show which program it is, not how the plug-in will use it.
   plug-in's log.
 - **`program.end`**: when the program exits, the plug-in gets `{"hook":"program.end","run",
   "program","status","code","tmpDir"}` once, on a worker thread, with the run's folder lent for
-  reading (`status`: `exited`, `cancelled` or `failed`; `code`: the program's exit code, or null on
-  macOS, where `open` starts it, after a cancel, and for a program ended by a signal). Its catalog
+  reading (`status`: `exited`, `cancelled` (the user stopped waiting), `quit` (the app is quitting:
+  [Quitting](#quitting)) or `failed`; `code`: the program's exit code, or null on macOS, where
+  `open` starts it, after a cancel or a quit, and for a program ended by a signal). Its catalog
   reads and writes are answered on the UI thread, as for export hooks; a session with no UI
   (headless MCP, the CLI) refuses them. Once another library has been opened since the call began,
   they are refused too ("the library this plug-in call started in has been closed"): photo ids are
@@ -368,13 +371,46 @@ Plug-in Manager show which program it is, not how the plug-in will use it.
   the activity list (or the Modern layout's card) offers "Stop Waiting…", which asks first and says
   that what the program makes from then on won't come back and that the program keeps running.
   Confirming ends the run (`program.end` with `cancelled`) but leaves the program running: it
-  belongs to the user now. `activity.list` reports the run's `stopWarning`; `activity.cancel` and
-  Quit Anyway stop the wait without asking.
+  belongs to the user now. `activity.list` reports the run's `stopWarning`; `activity.cancel` stops
+  the wait without asking, and Quit Anyway with `quit` ([Quitting](#quitting)).
 - **The run's folder** is deleted once `program.end` has returned and the program has exited, also
   when the hook fails. If the app quits first, the folder is left for the program; the next start
   of the app removes run folders more than a day old, except those of runs another copy of the app
   still watches (each run holds a lock file next to its folder).
 - The web build has no programs: `program.start` and `program.run` return an error there.
+
+## Quitting
+
+When the user quits while a job or a program wait runs, the quit prompt names each plug-in and what
+it is doing ("Go Far (Job Tools)", "Waiting for DxO PureRAW to finish (Edit in DxO PureRAW)") and
+says that quitting tells it the app is shutting down and gives it a few seconds to finish, and that
+a program a plug-in opened keeps running. The prompt follows the work while it is open: a job or a
+run that ends leaves it at once, with its normal end; with none left the prompt says so, and Quit
+still quits.
+
+On Quit Anyway:
+
+- **The shutdown signal.** A job's `job.cancelled` turns `true` and `job.stopReason` answers
+  `"shutdown"` (✕ gives `"user"`); its next host call fails with "shutting down". A program wait's
+  `program.end` runs with `status: "quit"` (✕ gives `cancelled`). A job or run that ended on its own
+  before the signal reached it gets its normal end (its last reply, `program.end` with `exited`).
+- **The window.** Each gets 2 seconds (`PLUGIN_QUIT_WINDOW`, shorter than the 5 seconds the app
+  waits for all its tasks) to reply. A job whose last reply comes in time (no `continue`, no error)
+  keeps its held writes: they are applied as one undo step before the app closes the library. A `program.end`
+  hook's catalog requests made in time are answered.
+- **After the window** the app stops waiting: a job's held writes are dropped (also when its reply
+  comes later), a `program.end` hook's catalog requests are refused ("shutting down"; one already
+  sent as the window ends may still be answered), and the app exits with the call still running.
+  It never ends a program a plug-in started; the program keeps running, as after "Stop Waiting".
+- **The log.** What happened to each (replied or stopped within its window, didn't reply, left a
+  program running) goes to the plug-in's log and the app's log (`plug-in <id>: quit: …`). The
+  plug-in's log is gone once the app exits; the app's log file (`logs/` in the settings folder) keeps it.
+
+What a plug-in should do with it: check `job.cancelled` (or `job.stopReason`) between steps, and on
+`"shutdown"` stop at once and reply with what is safe to keep, without starting new host calls;
+they fail. In `program.end` with `quit`, read only what the program has finished; don't wait for
+it. Data the plug-in must not lose goes into its namespace between calls (saved after each
+`continue`), not into a long final call.
 
 ## Adding files to the library
 
@@ -455,7 +491,8 @@ manifest error.
   | `job.detail {text}` | `job::detail(text)` | the detail line: what it is working on, a name, not a sentence (cut at 200 characters) |
   | `job.itemDone` | `job::item_done()` | one photo done |
   | `job.itemFailed {why}` | `job::item_failed(why)` | one photo failed; `why` names it and the reason |
-  | `job.cancelled` | `job::cancelled()` | `true` once the user stopped the job; never fails |
+  | `job.cancelled` | `job::cancelled()` | `true` once the job was stopped (✕ or Quit Anyway); never fails |
+  | `job.stopReason` | `job::stop_reason()` | why it was stopped: `"user"` (✕, `activity.cancel`), `"shutdown"` (the app is quitting: [Quitting](#quitting)), or null while it runs; never fails |
 
   A job that counts photos (`itemDone`, `itemFailed`) gets a batch row: the time left, the
   failures, and a summary when it ends ("Check Photos (Job Tools): 24 done, 1 failed"), as the
@@ -467,9 +504,10 @@ manifest error.
   fit in a message (16 MiB), or the job fails saying so. Between calls the plug-in's namespace data
   is saved, so a quit or a crash loses only what the call then running wrote.
 - **Stopping:** the row's ✕, `activity.cancel {id}` and Quit Anyway stop a job between calls.
-  From then on `job.cancelled` answers `true`, every other host call fails with "cancelled", and a
-  reply asking to continue is not called again. A plug-in that checks `job.cancelled` can stop
-  cleanly and say how far it got in its reply. Quit asks first while a job runs.
+  From then on `job.cancelled` answers `true`, every other host call fails with "cancelled"
+  ("shutting down" after Quit Anyway), and a reply asking to continue is not called again. A
+  plug-in that checks `job.cancelled` can stop cleanly and say how far it got in its reply.
+  `job.stopReason` tells a quit from the user's stop ([Quitting](#quitting)).
 - **Ending:** the row goes. The last reply's `message` is shown (a toast in the desktop app); an
   error is shown and written to the plug-in's log, like any failed call. A stopped job shows
   nothing and logs "command cancelled".
@@ -1805,7 +1843,7 @@ right:
   **Update**, which asks first when the file wants groups the feed didn't declare; *In the
   background* (when it watches folders or runs timers, [Background work](#background-work-watch-and-timers)):
   each folder or interval, running or why it is paused, with **Stop**; and tabs: Settings (when it declares settings), Permissions (each
-  one it may ask for: allowed, denied on a date, not asked yet or refused, with Allow / Revoke; then
+  one it may ask for, each with an Allowed / Forbidden pair and the date it was denied or why it can't be granted; then
   the folders and hosts chosen in its settings, marked "chosen in Settings", with Revoke; then the server
   certificates and SSH host keys the user trusted for it, each with its host and fingerprint and Revoke), About (description, what it adds, its commands
   to run, where it comes from: Homepage, Source Code with *Report a Problem*, Changelog, Licence; the module's size) and Log.
@@ -2064,8 +2102,9 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 - While a job holds its plug-in busy, a `program.end` hook of that plug-in waits up to ten
   minutes, as for any busy plug-in; a job still running then drops the hook, with a warning in the
   app's log.
-- Quit Anyway stops a job between calls but doesn't wait for the call then running: the app
-  exits, and what that call wrote to its namespace is lost.
+- Quit Anyway waits for the call then running only up to the plug-in window ([Quitting](#quitting));
+  after it the app exits with the call still running, and what that call wrote to its namespace is
+  lost. Queued work (`job.spawn`), background hooks and `program.run` don't get the window yet.
 - A plug-in call that has started can't be interrupted (✕ takes effect between plug-ins, and
   between a job's calls; only a job's `fs.copy` and `program.run` wait stop at once), and one
   export's hooks run at a time: hooks for an export that ends while the previous ones still run
