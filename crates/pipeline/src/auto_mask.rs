@@ -130,6 +130,13 @@ pub fn needed(s: &DevelopSettings) -> bool {
     s.masks.iter().any(|m| m.components.iter().any(|c| wants(&c.shape)))
 }
 
+/// Whether the Subject selection is all of the analysis `s`'s masks read: every automatic one is a Subject, a
+/// Background or an Object found by its hint ([`AutoMasks::for_shape`]).
+fn only_subject(s: &DevelopSettings) -> bool {
+    let mut shapes = s.masks.iter().flat_map(|m| &m.components).map(|c| &c.shape).filter(|shape| wants(shape));
+    shapes.all(|shape| matches!(shape, MaskShape::Subject | MaskShape::Background | MaskShape::Object { .. }))
+}
+
 /// Whether `shape` would use the Subject selection (Subject, Background, People without a person
 /// grid, an Object found by its hint), the one the Subject model gives.
 pub fn wants_subject(shape: &MaskShape) -> bool {
@@ -290,7 +297,9 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
     let (t, tint) = crate::local::effective_wb(info, s);
     let want_depth = crate::depth_model::wanted(s);
     let want_subject = subject_needed(s) && has_subject_model();
-    let key = photo_key(src, info, s, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject));
+    // (an analysis of the Subject alone is kept apart from a whole one)
+    let alone = want_subject && !want_depth && only_subject(s);
+    let key = photo_key(src, info, s, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject, alone));
     let hit = CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone());
     if let Some(a) = hit {
         if !want_depth || a.depth.is_some() {
@@ -306,13 +315,28 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
         }
         return with;
     }
+    // Subject and Background masks read the Subject grid alone. With the model's selection nothing else is analysed,
+    // and the photo's analysis source is read only if the model has to run: a kept selection costs no decode.
+    let mut model_failed = false;
+    if alone {
+        match model_subject(src, info, s) {
+            Some(subject) => {
+                let none = || Plane::new(0, 0);
+                let a = Arc::new(AutoMasks { sky: none(), subject, water: none(), vegetation: none(), person: None, terrain: Vec::new(), depth: None });
+                let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                keep(&mut c, CACHE_LEN, stamp, key, a.clone());
+                return a;
+            }
+            None => model_failed = true,
+        }
+    }
     // made from the photo's fixed analysis source when the render has one, read once for all of the models (each is
     // then handed it as the source, keyed as this analysis is)
     let fixed = fixed_source(info, s);
     let plain = fixed.as_ref().map(|_| SourceInfo { analysis: None, ..info.clone() });
     let (src, info) = (fixed.as_deref().unwrap_or(src), plain.as_ref().unwrap_or(info));
     let mut analysed = analyze(&proxy(src, info, s));
-    if want_subject && let Some(subject) = model_subject(src, info, s) {
+    if want_subject && !model_failed && let Some(subject) = model_subject(src, info, s) {
         analysed.subject = subject;
     }
     if let Some(scene) = crate::scene_model::selection(src, info, s) {
@@ -1098,6 +1122,49 @@ mod tests {
         // a render without the fixed source keeps its own, apart from the photo's shared one
         assert_eq!(subject(&large, &own, &export), of_large);
         assert_eq!(subject(&small, &with_source, &view), of_fixed, "the shared one is unchanged by it");
+    }
+
+    /// A photo whose AI masks are all Subject or Background is analysed for the Subject alone, and its analysis source
+    /// is read only when the model has to run: an export of a photo whose selection is kept decodes nothing extra
+    /// (issue #1938). A Sky mask beside them brings the whole analysis back, with the same Subject.
+    #[test]
+    fn a_kept_subject_needs_no_analysis_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
+        set_subject_model(Some(Arc::new(|_: &[u8], w: usize, h: usize| Some(Plane { width: w, height: h, data: vec![0.75; w * h] }))));
+        let picture = Arc::new(Rgb32f::from_fn(300, 200, |x, y| [0.2 + x as f32 / 600.0, 0.5, 0.9 - y as f32 / 400.0]));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (read, given) = (reads.clone(), picture.clone());
+        let source = crate::AnalysisSource(Arc::new(move || {
+            read.fetch_add(1, Ordering::SeqCst);
+            Some(given.clone())
+        }));
+        let identity = Some(crate::SourceIdentity { key: 0x1938_0002, size: [6000, 4000] });
+        let info = SourceInfo { identity, analysis: Some(source), ..Default::default() };
+        let masks = |shapes: &[MaskShape]| DevelopSettings {
+            masks: shapes
+                .iter()
+                .map(|shape| lcc_develop::Mask {
+                    id: 1,
+                    components: vec![lcc_develop::MaskComponent { anchor: None, name: None, op: Default::default(), invert: false, shape: shape.clone() }],
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let subject_only = masks(&[MaskShape::Subject, MaskShape::Background]);
+        let first = for_source(&picture, &info, &subject_only);
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "read to make the selection");
+        assert!(first.sky.data.is_empty() && first.person.is_none(), "nothing else is analysed");
+        // the analysis has left memory; the selection is kept
+        CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        let again = for_source(&picture, &info, &subject_only);
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "a kept selection reads nothing");
+        assert_eq!(again.subject.data, first.subject.data);
+        let with_sky = for_source(&picture, &info, &masks(&[MaskShape::Subject, MaskShape::Sky]));
+        assert_eq!(reads.load(Ordering::SeqCst), 2, "a Sky mask needs the whole analysis");
+        assert!(!with_sky.sky.data.is_empty());
+        assert_eq!(with_sky.subject.data, first.subject.data);
     }
 
     /// Degenerate and hostile proxies (tiny, flat, NaN / infinite pixels) give empty or finite
