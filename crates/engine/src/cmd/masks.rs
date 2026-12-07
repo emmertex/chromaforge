@@ -1,8 +1,8 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lcc_develop::{
-    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_MASK_COMPONENTS, MAX_MASKS, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS, Mask, MaskComponent, MaskOp,
-    MaskShape, Mixer, PointColor, RedEye, Spot, SpotMode,
+    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_MASK_COMPONENTS, MAX_MASKS, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS,
+    Mask, MaskComponent, MaskOp, MaskShape, Mixer, PointColor, RedEye, Spot, SpotMode,
 };
 use lcc_geom::Point;
 use serde_json::{Value, json};
@@ -1263,10 +1263,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 };
                 // no mask selected (nor named), a tool armed or not: the settings for the next new mask
                 // (a selection that names no mask any more, after an undo, counts as none)
-                let selected = s
-                    .active()
-                    .and_then(|photo| s.develop_of(photo))
-                    .is_some_and(|d| d.masks.iter().any(|m| Some(m.id) == s.active_mask));
+                let selected = s.active().and_then(|photo| s.develop_of(photo)).is_some_and(|d| d.masks.iter().any(|m| Some(m.id) == s.active_mask));
                 // (an `id` that is not a mask id is an error, never "no id": the next mask's settings are not set by it)
                 if !selected && mask_id_param(p, "mask.adjust")?.is_none() {
                     s.mask_next = merged(s.mask_next)?;

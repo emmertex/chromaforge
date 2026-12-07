@@ -13,7 +13,6 @@ pub mod advanced_search;
 pub mod album_picker;
 pub mod book;
 pub mod brush_live;
-pub(crate) mod overlay_rule;
 pub mod button;
 pub mod camera_roll;
 pub mod canvas_keys;
@@ -28,6 +27,7 @@ mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
 mod json_ext;
+pub(crate) mod overlay_rule;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {

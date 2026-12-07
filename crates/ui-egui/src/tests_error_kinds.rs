@@ -170,5 +170,5 @@ fn a_missing_model_with_another_dialog_open_is_still_said() {
     h.app.ui.toasts.clear();
     h.app.ai_error(&ctx, missing(), None);
     assert_eq!(h.app.ui.dialog, Some(Dialog::CropOverlays { picked: Vec::new() }), "the other dialog is left alone");
-    assert!(h.app.ui.toasts.iter().any(|t| t.0.contains("not installed")), "{:?}", h.app.ui.toasts);
+    assert!(h.app.ui.toasts.iter().any(|t| t.text.contains("not installed")), "{:?}", h.app.ui.toasts);
 }

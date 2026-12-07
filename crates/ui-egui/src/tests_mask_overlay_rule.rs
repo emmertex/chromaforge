@@ -274,7 +274,7 @@ fn a_peek_does_not_follow_the_selection_to_another_mask() {
     h.app.session.active_mask = Some(develop(&h).masks[1].id);
     h.step();
     assert!(h.app.ui.mask_peek_until.is_none(), "the peek ended with the mask it was for");
-    assert!(!matches!(drawn(&h), Overlay::Mask { id, .. } if id == first));
+    assert!(!matches!(drawn(&h), Overlay::Mask { id, .. } if u32::from(id) == first));
 }
 
 /// Show Luminance Map is the selected luminance range's: without one it ends, and the overlay goes back as it was.

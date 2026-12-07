@@ -4911,7 +4911,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
     // Colour Range, Luminance Range, Depth Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
     // and the tool then picks or selects there as usual
-    if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| matches!(k.as_str(), "colorRange" | "object" | "luminanceRange" | "depthRange") && app.ui.tool == *k)
+    if let Some((_, kind)) =
+        app.ui.mask_new.clone().filter(|(_, k)| matches!(k.as_str(), "colorRange" | "object" | "luminanceRange" | "depthRange") && app.ui.tool == *k)
         && (resp.clicked() || (resp.drag_started() && kind != "object"))
         && !pin_press
         && press_on_photo(ui, resp, map)
@@ -6200,7 +6201,9 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         if let Some(pin) = grips
             .iter()
             .filter(|g| g.2.distance(q) < 12.0)
-            .min_by(|a, b| (a.2.distance(q), Some(a.0) != active).partial_cmp(&(b.2.distance(q), Some(b.0) != active)).unwrap_or(std::cmp::Ordering::Equal))
+            .min_by(|a, b| {
+                (a.2.distance(q), Some(a.0) != active).partial_cmp(&(b.2.distance(q), Some(b.0) != active)).unwrap_or(std::cmp::Ordering::Equal)
+            })
             .copied()
         {
             return Some(pin);
@@ -6282,7 +6285,10 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
                 let had_fill = d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some());
                 let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta}));
                 if had_fill && !source {
-                    app.toast(ui.ctx(), crate::i18n::tr("The generated fill was made for the old place. Put Back shows it there again, or generate it again here."));
+                    app.toast(
+                        ui.ctx(),
+                        crate::i18n::tr("The generated fill was made for the old place. Put Back shows it there again, or generate it again here."),
+                    );
                 }
             }
         }

@@ -1842,6 +1842,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.mask_overlay_auto = auto;
                 if !auto {
                     app.ui.mask_peek_until = None;
+                } else {
+                    app.ui.mask_overlay_hidden = false;
                 }
             }
             // O always turns off whatever overlay shows, All Mask Overlays included: one key to know
@@ -1947,6 +1949,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "view.maskOverlayAuto" => {
             app.ui.mask_overlay_auto = p.get("auto").and_then(Value::as_bool).unwrap_or(!app.ui.mask_overlay_auto);
+            app.ui.mask_overlay_hidden = false;
             Ok(json!({"auto": app.ui.mask_overlay_auto}))
         }
         "view.maskUnselectedPins" => {

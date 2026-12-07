@@ -3604,7 +3604,10 @@ fn dragging_a_brush_masks_pin_moves_the_mask_and_paints_nothing() {
     h.step();
     assert_eq!((develop(&h).masks.len(), points(&h).0), (1, 1), "a click on the pin paints no stroke");
     // a drag from the pin moves the whole mask
-    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.55}, {"kind": "drag", "x": 0.4, "y": 0.6}, {"kind": "up", "x": 0.4, "y": 0.6}]));
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.55}, {"kind": "drag", "x": 0.4, "y": 0.6}, {"kind": "up", "x": 0.4, "y": 0.6}]),
+    );
     h.step();
     assert_eq!(develop(&h).masks.len(), 1, "no new mask");
     let (n1, after) = points(&h);

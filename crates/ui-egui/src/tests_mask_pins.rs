@@ -129,7 +129,10 @@ fn the_mask_eyedropper_and_mixer_ignore_a_press_beside_the_photo_and_on_a_pin() 
     for tool in ["maskPointColor", "maskMixer:hue"] {
         h.app.ui.tool = tool.into();
         h.settle(SETTLE);
-        pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": bx, "y": by - 0.2}, {"kind": "up", "x": bx, "y": by - 0.2}]));
+        pointer(
+            &mut h,
+            json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": bx, "y": by - 0.2}, {"kind": "up", "x": bx, "y": by - 0.2}]),
+        );
         assert_eq!(masks(&h), before, "{tool}: a press beside the photo changed a mask");
         // the pin of mask 1, with the tool armed: it selects that mask and samples nothing
         h.app.ui.tool = tool.into();
@@ -244,14 +247,20 @@ fn nothing_is_created_beside_the_photo_but_a_handle_may_be_dragged_there() {
         let before = masks(&h);
         let (bx, by) = beside_the_photo(&h);
         pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "up", "x": bx, "y": by}]));
-        pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": 0.5, "y": 0.3}, {"kind": "drag", "x": 0.6, "y": 0.6}, {"kind": "up", "x": 0.6, "y": 0.6}]));
+        pointer(
+            &mut h,
+            json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": 0.5, "y": 0.3}, {"kind": "drag", "x": 0.6, "y": 0.6}, {"kind": "up", "x": 0.6, "y": 0.6}]),
+        );
         assert_eq!(masks(&h), before, "{tool}: a press beside the photo made or changed a mask");
     }
     // moving is allowed: the selected gradient's end handle dragged past the bottom edge
     let mut h = photo_with_a_gradient();
     exec(&mut h, "mask.select", json!({"id": 1}));
     h.settle(SETTLE);
-    pointer(&mut h, json!([{"kind": "down", "x": 0.5, "y": 0.6}, {"kind": "drag", "x": 0.5, "y": 0.9}, {"kind": "drag", "x": 0.5, "y": 1.05}, {"kind": "up", "x": 0.5, "y": 1.05}]));
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.5, "y": 0.6}, {"kind": "drag", "x": 0.5, "y": 0.9}, {"kind": "drag", "x": 0.5, "y": 1.05}, {"kind": "up", "x": 0.5, "y": 1.05}]),
+    );
     assert_eq!(masks(&h).len(), 1);
     let MaskShape::Linear { end, .. } = masks(&h)[0].components[0].shape.clone() else { panic!("linear") };
     assert!(end.y > 1.0, "the handle went past the edge: {end:?}");
@@ -420,7 +429,10 @@ fn dragging_a_generated_spots_pin_moves_it_and_keeps_the_fill_for_put_back() {
     exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
     with_a_generated_spot(&mut h);
     assert!(spots(&h)[0].shown_gen().is_some(), "the fill shows");
-    pointer(&mut h, json!([{"kind": "down", "x": 0.25, "y": 0.3}, {"kind": "drag", "x": 0.3, "y": 0.35}, {"kind": "drag", "x": 0.35, "y": 0.4}, {"kind": "up", "x": 0.35, "y": 0.4}]));
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.25, "y": 0.3}, {"kind": "drag", "x": 0.3, "y": 0.35}, {"kind": "drag", "x": 0.35, "y": 0.4}, {"kind": "up", "x": 0.35, "y": 0.4}]),
+    );
     let moved = &spots(&h)[0];
     assert!((moved.points[0].x - 0.35).abs() < 0.03, "the spot moved: {:?}", moved.points);
     assert!(moved.shown_gen().is_none() && moved.generated.is_some(), "the fill is stale, kept for Put Back");
@@ -445,7 +457,11 @@ fn right_with_a_generated_spot_selected_goes_to_the_next_photo() {
     assert_eq!(h.app.session.active(), Some(next), "Right is the next photo");
     let back = h.app.session.develop_of(first).unwrap_or_default().spots.clone();
     assert_eq!(back, before, "the spot did not move");
-    assert!(h.app.ui.toasts.iter().all(|t| !t.0.contains("generated") && !t.0.contains("invalid")), "no error reached the user: {:?}", h.app.ui.toasts);
+    assert!(
+        h.app.ui.toasts.iter().all(|t| !t.text.contains("generated") && !t.text.contains("invalid")),
+        "no error reached the user: {:?}",
+        h.app.ui.toasts
+    );
 }
 
 /// Audit UI-3: with a Linear mask selected, a drag that starts in the grey beside the photo does not move it (a drag
@@ -457,8 +473,14 @@ fn a_drag_from_the_grey_beside_the_photo_does_not_move_the_selected_linear_mask(
     h.settle(SETTLE);
     let before = masks(&h);
     let (bx, by) = beside_the_photo(&h);
-    pointer(&mut h, json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": bx, "y": by + 0.1}, {"kind": "drag", "x": bx, "y": by + 0.2}, {"kind": "up", "x": bx, "y": by + 0.2}]));
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": bx, "y": by}, {"kind": "drag", "x": bx, "y": by + 0.1}, {"kind": "drag", "x": bx, "y": by + 0.2}, {"kind": "up", "x": bx, "y": by + 0.2}]),
+    );
     assert_eq!(masks(&h), before, "a press in the grey grabbed the mask");
-    pointer(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.2, "y": 0.3}, {"kind": "drag", "x": 0.2, "y": 0.4}, {"kind": "up", "x": 0.2, "y": 0.4}]));
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.2, "y": 0.2}, {"kind": "drag", "x": 0.2, "y": 0.3}, {"kind": "drag", "x": 0.2, "y": 0.4}, {"kind": "up", "x": 0.2, "y": 0.4}]),
+    );
     assert_ne!(masks(&h), before, "a drag on the photo moves it");
 }
