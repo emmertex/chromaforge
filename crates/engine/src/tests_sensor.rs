@@ -614,7 +614,7 @@ fn a_dust_map_of_the_old_convention_is_reported_and_relearnt_by_a_rebuild() {
     assert_eq!((r["map"].as_str(), r["fromMap"].as_u64()), (Some("used"), Some(1)), "a current map is used: {r}");
     // the map as an older version of the app wrote it
     let m = crate::sensor_maps::get("file:U8").unwrap();
-    crate::sensor_maps::update("file:U8", "", &m.model, m.sensor, |m| m.dust_frame = 0).unwrap();
+    crate::sensor_maps::update("file:U8", "", &m.model, m.sensor, crate::sensor_maps::Half::Dust, None, |m| m.dust_frame = 0).unwrap();
     assert_eq!(status(&mut s)["dust"]["stale"], true);
     let r = s.execute("spot.findDust", &json!({"add": false})).unwrap();
     assert_eq!((r["map"].as_str(), r["fromMap"].as_u64(), r["learnt"].as_bool()), (Some("stale"), Some(0), Some(false)), "{r}");
@@ -768,7 +768,10 @@ fn confirm_pixel(body: &str, x: u32) {
             iso: Some(400),
             f_number: Some(8.0),
         };
-        changed |= crate::sensor_maps::record_pixels(body, "Testmaker", "Sensor Test 1", [96, 64], &shot, &found) == Some(true);
+        let photo =
+            crate::sensor_maps::PhotoSensor { make: "Testmaker".into(), model: "Sensor Test 1".into(), sensor: [96, 64], origin: None, cpp: 1 };
+        changed |= crate::sensor_maps::learn_pixels_from(body, &photo, || shot, &found, false)
+            == crate::sensor_maps::PixelOutcome::Counted { changed: true };
     }
     assert!(changed, "{body}: the pixel is confirmed");
 }
@@ -795,7 +798,7 @@ fn a_body_map_changes_only_that_bodys_preview_keys() {
     let named_b = photo("_K2_0001.dng", None);
     // (each file-named body has a map, as it does once one of its raws has been decoded)
     for b in ["file:K1", "file:K2"] {
-        crate::sensor_maps::update(b, "Testmaker", "Sensor Test 1", [96, 64], |_| ()).unwrap();
+        crate::sensor_maps::update(b, "Testmaker", "Sensor Test 1", [96, 64], crate::sensor_maps::Half::Pixels, None, |_| ()).unwrap();
     }
     let keys = |s: &mut Session, id| {
         let p = s.catalog.photo(id).unwrap().clone();
@@ -1106,7 +1109,7 @@ fn a_file_of_three_samples_a_pixel_never_creates_or_uses_a_body_map() {
     // a real map of the same body (three photos of other scenes confirmed the pixel) is not used on it either
     let t0 = lcc_catalog::dates::iso_seconds("2026-09-27T10:00:00").unwrap_or(0);
     let hot = lcc_raw::defects::Defect { x: 41, y: 30, s: 1, kind: lcc_raw::defects::DefectKind::Hot, level: 0.9 };
-    crate::sensor_maps::update(body, "Testmaker", "Sensor Test 1", [w, h], |m| {
+    crate::sensor_maps::update(body, "Testmaker", "Sensor Test 1", [w, h], crate::sensor_maps::Half::Pixels, None, |m| {
         for k in 0..3u64 {
             let shot = crate::sensor_maps::Shot {
                 fingerprint: 100 + k,

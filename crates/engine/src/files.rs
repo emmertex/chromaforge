@@ -740,9 +740,12 @@ impl MosaicRepair {
     }
 }
 
-/// Where a raw file's stored frame starts on its camera's full sensor, from the file's own header (`None` for a camera
-/// that doesn't say: Nikon's maker note does). `raw` is the file decoded.
-pub fn window_origin(raw: &lcc_raw::RawImage, bytes: &[u8]) -> Option<[usize; 2]> {
+/// Where a raw file's active area starts on its camera's full sensor, from the file's own header: Nikon's maker note
+/// says, and only a window of the active area's size counts (`lcc_raw::sensor_window`). `None` is "not known", which
+/// is a camera that doesn't say, a file whose window is not the active area, and a header that doesn't read alike: a
+/// map of unknown place is matched by size alone ([`crate::sensor_maps::BodyMap::origin`]). `raw` is the file decoded.
+/// Everything that places a photo on a body's maps asks [`crate::sensor_maps::PhotoSensor::of_file`], which calls this.
+pub(crate) fn window_origin(raw: &lcc_raw::RawImage, bytes: &[u8]) -> Option<[usize; 2]> {
     lcc_raw::sensor_window(bytes, [raw.active_area.width, raw.active_area.height]).map(|w| w.origin)
 }
 
@@ -753,7 +756,7 @@ pub fn window_origin(raw: &lcc_raw::RawImage, bytes: &[u8]) -> Option<[usize; 2]
 /// from the same mosaic and a merge never carries a defect into every one of its frames. `bytes` are the file's, for the
 /// place of its frame on the sensor.
 pub(crate) fn repair_decoded(raw: &mut lcc_raw::RawImage, bytes: &[u8], opts: &RawOptions, outliers: bool) -> lcc_pipeline::PixelRepair {
-    let opts = RawOptions { origin: opts.origin.or_else(|| window_origin(raw, bytes)), ..opts.clone() };
+    let opts = RawOptions { origin: opts.origin.or_else(|| crate::sensor_maps::PhotoSensor::of_file(raw, bytes).origin), ..opts.clone() };
     let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(raw, &opts));
     // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
     if outliers {
@@ -809,40 +812,49 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
         crate::sensor_maps::remember_path(p, b);
     }
     let c = raw.develop_crop(raw.active_area.width, raw.active_area.height);
+    let photo = crate::sensor_maps::PhotoSensor::of(raw, opts.origin);
     let base = lcc_pipeline::PixelRepair {
         on: false,
         body: body.clone(),
         orientation: raw.orientation,
         developed: [c.width, c.height],
-        sensor: [raw.width, raw.height],
-        model: m.model.clone().unwrap_or_default(),
+        sensor: photo.sensor,
+        model: photo.model.clone(),
+        origin: photo.origin,
         ..Default::default()
     };
     if !opts.pixel_fix {
         return base;
     }
     let t0 = web_time::Instant::now();
-    let (make, model) = (m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default());
     let found = detect(raw, &Thresholds::LEARN);
     let strict = refine(raw, &found, &Thresholds::CORRECT);
-    let sensor = [raw.width, raw.height];
     let mut fixes: Vec<Fix> = strict.iter().map(Fix::from).collect();
     let mut from_map = 0;
     let mut grow_truncated = false;
-    // (a body's map is of its sensor's mosaic: three-sample data, a merged or demosaiced file, is neither learnt into
-    // it nor corrected by it, whatever body its name or serial number points at)
-    if let Some(b) = body.as_ref().filter(|_| raw.cpp == 1) {
-        if opts.learn && !found.overflow {
-            let _ = crate::sensor_maps::record_pixels_at(b, &make, &model, sensor, opts.origin, &shot_of(raw), &found.defects);
+    let mut map_refusal = None;
+    // (a body's map is of its sensor's mosaic at one place on its sensor: what it takes from the photo and gives to it
+    // is decided by `sensor_maps` for every caller alike, three-sample data, another model or size and another crop
+    // mode included, whatever body the name or serial number points at)
+    if let Some(b) = body.as_ref() {
+        if opts.learn {
+            let outcome = crate::sensor_maps::learn_pixels_from(b, &photo, || shot_of(raw), &found.defects, found.overflow);
+            if let crate::sensor_maps::PixelOutcome::Refused(why) = outcome {
+                map_refusal = Some(why.key());
+            }
         }
-        let known = crate::sensor_maps::fixes_for_at(b, &model, sensor, opts.origin);
-        from_map = known.len();
-        fixes.extend(known.iter().copied());
-        // a known pixel's cluster mates (they fail the single-photo checks one by one)
-        if !known.is_empty() {
-            let grown = lcc_raw::defects::grow(raw, &known);
-            grow_truncated = grown.truncated;
-            fixes.extend(grown.fixes);
+        match crate::sensor_maps::fixes_for_photo_checked(b, &photo) {
+            Ok(known) => {
+                from_map = known.len();
+                fixes.extend(known.iter().copied());
+                // a known pixel's cluster mates (they fail the single-photo checks one by one)
+                if !known.is_empty() {
+                    let grown = lcc_raw::defects::grow(raw, &known);
+                    grow_truncated = grown.truncated;
+                    fixes.extend(grown.fixes);
+                }
+            }
+            Err(why) => map_refusal = map_refusal.or(Some(why.key())),
         }
     }
     fixes.sort_by_key(|f| (f.y, f.x, f.s));
@@ -856,7 +868,7 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
             t0.elapsed().as_secs_f64() * 1e3
         );
     }
-    lcc_pipeline::PixelRepair { on: true, from_map: from_map as u32, found: strict.len() as u32, ..base }
+    lcc_pipeline::PixelRepair { on: true, from_map: from_map as u32, found: strict.len() as u32, map_refusal, ..base }
 }
 
 /// The denoised camera RGB of `raw` from its cached product, as the plain development would have it: the default

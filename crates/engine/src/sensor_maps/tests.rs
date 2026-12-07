@@ -5,6 +5,16 @@ fn shot(k: u64, minute: i64, exposure: f64, iso: u32) -> Shot {
     Shot { fingerprint: k, captured: Some(lcc_catalog::dates::civil(t)), exposure: Some(exposure), iso: Some(iso), f_number: Some(8.0) }
 }
 
+fn photo(model: &str, sensor: [usize; 2], origin: Option<[usize; 2]>) -> PhotoSensor {
+    PhotoSensor { make: "Nikon".into(), model: model.into(), sensor, origin, cpp: 1 }
+}
+
+/// Offer one photo's candidates to `body`'s map through the one entry the decode and the commands use.
+fn learn(body: &str, make: &str, model: &str, sensor: [usize; 2], origin: Option<[usize; 2]>, shot: Shot, found: &[Defect]) -> PixelOutcome {
+    let photo = PhotoSensor { make: make.into(), ..photo(model, sensor, origin) };
+    learn_pixels_from(body, &photo, || shot, found, false)
+}
+
 fn hot(x: u32, y: u32) -> Defect {
     Defect { x, y, s: 0, kind: DefectKind::Hot, level: 0.03 }
 }
@@ -210,12 +220,12 @@ fn a_failed_save_is_retried_by_flush() {
     std::fs::create_dir_all(&d).unwrap();
     let path = d.join(file_name(body));
     // the map is in memory first (a folder found when loading would be set aside as unreadable) …
-    let _ = record_pixels(body, "", "M", [100, 100], &shot(499, -30, 0.01, 100), &[hot(1, 1)]);
+    let _ = learn(body, "", "M", [100, 100], None, shot(499, -30, 0.01, 100), &[hot(1, 1)]);
     let _ = std::fs::remove_file(&path);
     // … then a folder where the file goes makes every write fail
     std::fs::create_dir_all(&path).unwrap();
     for k in 0..8 {
-        let _ = record_pixels(body, "", "M", [100, 100], &shot(500 + k, k as i64 * 30, 0.01, 100), &[hot(1, 1)]);
+        let _ = learn(body, "", "M", [100, 100], None, shot(500 + k, k as i64 * 30, 0.01, 100), &[hot(1, 1)]);
     }
     assert!(!path.is_file());
     assert!(with(|r| r.unsaved.contains_key(body)), "still waiting to be saved");
@@ -231,20 +241,27 @@ fn records_through_the_registry_change_the_generation_on_confirmation_only() {
     let body = "registry-body";
     let g0 = generation();
     for k in 0..2 {
-        assert_eq!(record_pixels(body, "Canon", "R5", [100, 80], &shot(100 + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]), Some(false));
+        assert_eq!(
+            learn(body, "Canon", "R5", [100, 80], None, shot(100 + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]),
+            PixelOutcome::Counted { changed: false }
+        );
     }
-    assert!(fixes_for(body, "R5", [100, 80]).is_empty());
-    assert_eq!(record_pixels(body, "Canon", "R5", [100, 80], &shot(102, 40, 0.01, 100), &[hot(9, 9)]), Some(true));
+    let r5 = photo("R5", [100, 80], None);
+    assert!(fixes_for_photo(body, &r5).is_empty());
+    assert_eq!(learn(body, "Canon", "R5", [100, 80], None, shot(102, 40, 0.01, 100), &[hot(9, 9)]), PixelOutcome::Counted { changed: true });
     assert_ne!(generation(), g0);
-    assert_eq!(fixes_for(body, "R5", [100, 80]).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
-    // another model or sensor size under the same key is not touched or corrected
-    assert!(fixes_for(body, "R6", [100, 80]).is_empty());
-    assert_eq!(record_pixels(body, "Canon", "R5", [90, 80], &shot(103, 60, 0.01, 100), &[hot(9, 9)]), None);
+    assert_eq!(fixes_for_photo(body, &r5).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
+    // another model or sensor size under the same key is not touched or corrected, and the refusal says which
+    assert!(fixes_for_photo(body, &photo("R6", [100, 80], None)).is_empty());
+    assert_eq!(fixes_for_photo_checked(body, &photo("R6", [100, 80], None)), Err(Refusal::OtherSize));
+    assert_eq!(learn(body, "Canon", "R5", [90, 80], None, shot(103, 60, 0.01, 100), &[hot(9, 9)]), PixelOutcome::Refused(Refusal::OtherSize));
+    // the same shot again is counted already, which is not a refusal
+    assert_eq!(learn(body, "Canon", "R5", [100, 80], None, shot(102, 40, 0.01, 100), &[hot(9, 9)]), PixelOutcome::AlreadyCounted);
     // it was saved: a file exists and reads back
     assert!(dir().unwrap().join(file_name(body)).exists());
     assert!(bodies().contains(&body.to_string()));
     clear(body, true, true).unwrap();
-    assert!(fixes_for(body, "R5", [100, 80]).is_empty());
+    assert!(fixes_for_photo(body, &r5).is_empty());
 }
 
 fn seen(x: f64, y: f64, radius: f64, strength: f32) -> DustSeen {
@@ -362,8 +379,10 @@ fn a_map_learnt_under_the_old_dust_convention_is_kept_but_neither_used_nor_added
     assert_eq!(old.summary()["dust"]["stale"], true);
     assert!(old.dust_for(None, Some(8.0)).is_empty(), "its positions are not given to a photo");
     // a photo is not added to it, and nothing about it changes
-    let learnt =
-        update(body, "", "M", [100, 100], |m| m.record_dust(&shot(5000, 500, 0.01, 100), &[seen(0.7, 0.2, 0.003, 0.08)], |_, _, _| None)).unwrap();
+    let learnt = update(body, "", "M", [100, 100], Half::Dust, None, |m| {
+        m.record_dust(&shot(5000, 500, 0.01, 100), &[seen(0.7, 0.2, 0.003, 0.08)], |_, _, _| None)
+    })
+    .unwrap();
     assert!(!learnt, "sensor positions are never mixed into positions of the other kind");
     let kept = get(body).unwrap();
     assert_eq!((kept.dust.len(), kept.dust_photos, kept.dust_seen.len()), (old.dust.len(), 3, old.dust_seen.len()));
@@ -371,8 +390,10 @@ fn a_map_learnt_under_the_old_dust_convention_is_kept_but_neither_used_nor_added
     clear(body, false, true).unwrap();
     let cleared = get(body).unwrap();
     assert!(!cleared.dust_stale() && cleared.dust_frame == DUST_FRAME && cleared.dust.is_empty());
-    let learnt =
-        update(body, "", "M", [100, 100], |m| m.record_dust(&shot(5001, 500, 0.01, 100), &[seen(0.7, 0.2, 0.003, 0.08)], |_, _, _| None)).unwrap();
+    let learnt = update(body, "", "M", [100, 100], Half::Dust, None, |m| {
+        m.record_dust(&shot(5001, 500, 0.01, 100), &[seen(0.7, 0.2, 0.003, 0.08)], |_, _, _| None)
+    })
+    .unwrap();
     assert!(learnt);
     assert_eq!(get(body).unwrap().dust.len(), 1);
     clear(body, true, true).unwrap();
@@ -396,11 +417,37 @@ fn an_old_map_with_no_dust_is_not_stale_and_learns_in_the_new_convention() {
     assert!(counted.dust_stale());
 }
 
+/// A dark frame of `model` with hot pixels at (3, 4) and (7, 8).
+fn dark_frame(model: &str, sensor: [usize; 2]) -> lcc_raw::darkframe::DarkFrame {
+    lcc_raw::darkframe::DarkFrame {
+        version: 1,
+        make: None,
+        model: Some(model.into()),
+        serial: None,
+        sensor,
+        active: [0, 0, sensor[0], sensor[1]],
+        cfa: Some("RGGB".into()),
+        iso: Some(800),
+        exposure: Some(30.0),
+        captured: None,
+        range: 15_000.0,
+        offset: [0.0; 3],
+        noise: [0.001; 3],
+        row_noise: 0.0,
+        column_noise: 0.0,
+        hot: vec![hot(3, 4), hot(7, 8)],
+    }
+}
+
 /// Three photos of different scenes confirm the hot pixel at (9, 9) in `body`'s map from frames at `origin`.
 fn learn_at(body: &str, origin: Option<[usize; 2]>, first_shot: u64) {
     for k in 0..3 {
-        let _ = record_pixels_at(body, "Nikon", "Z 7", [96, 64], origin, &shot(first_shot + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]);
+        let _ = learn(body, "Nikon", "Z 7", [96, 64], origin, shot(first_shot + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]);
     }
+}
+
+fn z7(origin: Option<[usize; 2]>) -> PhotoSensor {
+    photo("Z 7", [96, 64], origin)
 }
 
 /// Nikon's crop modes store different parts of one sensor (a 5:4 frame and the full one differ in size, but two
@@ -413,21 +460,61 @@ fn a_map_is_used_and_added_to_only_for_frames_at_its_own_place_on_the_sensor() {
     let body = "crop-origin-body";
     let (here, there) = (Some([688, 0]), Some([0, 0]));
     learn_at(body, here, 1000);
-    assert_eq!(fixes_for_at(body, "Z 7", [96, 64], here).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
+    assert_eq!(fixes_for_photo(body, &z7(here)).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
     assert_eq!(get(body).unwrap().origin, here, "the map records where its frames sit");
     // the same stored size at another place: nothing is applied, and nothing is learnt
-    assert!(fixes_for_at(body, "Z 7", [96, 64], there).is_empty(), "the other crop's coordinates are other photosites");
+    assert!(fixes_for_photo(body, &z7(there)).is_empty(), "the other crop's coordinates are other photosites");
+    assert_eq!(fixes_for_photo_checked(body, &z7(there)), Err(Refusal::OtherPlace));
     let before = get(body).unwrap();
-    assert_eq!(record_pixels_at(body, "Nikon", "Z 7", [96, 64], there, &shot(2000, 90, 0.01, 100), &[hot(1, 1), hot(9, 9)]), None);
+    assert_eq!(
+        learn(body, "Nikon", "Z 7", [96, 64], there, shot(2000, 90, 0.01, 100), &[hot(1, 1), hot(9, 9)]),
+        PixelOutcome::Refused(Refusal::OtherPlace)
+    );
     let after = get(body).unwrap();
     assert_eq!((after.photos, after.pixels.len(), after.origin), (before.photos, before.pixels.len(), before.origin), "the map is untouched");
     // a file that does not say where its frame is matches by size, as every file did before the origin existed
-    assert_eq!(fixes_for_at(body, "Z 7", [96, 64], None).len(), 1);
-    assert_eq!(fixes_for(body, "Z 7", [96, 64]).len(), 1);
+    assert_eq!(fixes_for_photo(body, &z7(None)).len(), 1);
     // and another size is refused whatever its place
-    assert!(fixes_for_at(body, "Z 7", [90, 64], here).is_empty());
-    assert_eq!(record_pixels_at(body, "Nikon", "Z 7", [90, 64], here, &shot(2001, 100, 0.01, 100), &[hot(9, 9)]), None);
+    assert!(fixes_for_photo(body, &photo("Z 7", [90, 64], here)).is_empty());
+    assert_eq!(learn(body, "Nikon", "Z 7", [90, 64], here, shot(2001, 100, 0.01, 100), &[hot(9, 9)]), PixelOutcome::Refused(Refusal::OtherSize));
     clear(body, true, true).unwrap();
+}
+
+/// The place rule on both axes, in both directions. Two crop modes can store the same pixel count at places that differ on
+/// one axis only (a 16:9 and a 1:1 frame on a Z 8 sit at the same x and different y), so a comparison of one axis lets the
+/// other crop's photosites in. An unknown place on either side matches by size alone (the documented rule for cameras
+/// that never say and for maps older than the field).
+#[test]
+fn the_place_rule_compares_both_axes_both_ways_and_unknown_matches_by_size() {
+    let mut m = BodyMap::new("fits-window", "Nikon", "Z 7", [96, 64]);
+    let mut place = |o: Option<[usize; 2]>, theirs: Option<[usize; 2]>| {
+        m.origin = o;
+        m.fits_window("Z 7", [96, 64], theirs)
+    };
+    // differing in x only, y only, and both
+    assert!(!place(Some([688, 0]), Some([0, 0])));
+    assert!(!place(Some([0, 0]), Some([688, 0])));
+    assert!(!place(Some([688, 0]), Some([688, 440])), "same x, other y");
+    assert!(!place(Some([688, 440]), Some([688, 0])), "same x, other y, the other way round");
+    assert!(!place(Some([0, 0]), Some([0, 440])), "x is 0 on both: only y differs");
+    assert!(!place(Some([0, 440]), Some([0, 0])));
+    assert!(!place(Some([688, 0]), Some([0, 440])));
+    // the same place fits, wherever it is
+    for o in [[0, 0], [688, 0], [688, 440], [0, 440]] {
+        assert!(place(Some(o), Some(o)), "{o:?}");
+    }
+    // an unknown place on one side or both is taken by size alone
+    assert!(place(None, None));
+    assert!(place(None, Some([688, 440])), "a map without a place takes any file's");
+    assert!(place(Some([688, 440]), None), "a file without a place is taken by any map");
+    // the size and model still decide first, whatever the place
+    assert!(!m.fits_window("Z 7", [90, 64], None) && !m.fits_window("Z 8", [96, 64], None));
+    // the dust half has its own place, by the same rule
+    m.origin = None;
+    m.dust_origin = Some([688, 0]);
+    assert_eq!(m.refusal(Half::Dust, "Z 7", [96, 64], Some([688, 440])), Some(Refusal::OtherPlace));
+    assert_eq!(m.refusal(Half::Pixels, "Z 7", [96, 64], Some([688, 440])), None, "the pixels' place is their own");
+    assert_eq!(m.refusal(Half::Dust, "Z 7", [96, 64], Some([688, 0])), None);
 }
 
 /// A map written before maps knew where their frames sit (no `origin` in its file) loads, corrects the files it was learnt
@@ -443,7 +530,7 @@ fn a_map_written_before_the_origin_existed_still_loads_and_applies() {
     }
     assert_eq!(old.fixes().len(), 1);
     let json = serde_json::to_string(&old).unwrap();
-    assert!(!json.contains("\"origin\""), "an unknown origin is not written: the file is what the old version wrote");
+    assert!(!json.contains("\"origin\"") && !json.contains("dustOrigin"), "an unknown origin is not written: the file is what the old version wrote");
     assert_eq!(serde_json::from_str::<BodyMap>(&json).unwrap().origin, None);
     assert_eq!(VERSION, 1, "the persisted format version is unchanged");
     // the file goes where the registry reads it from
@@ -451,14 +538,127 @@ fn a_map_written_before_the_origin_existed_still_loads_and_applies() {
     std::fs::create_dir_all(&d).unwrap();
     std::fs::write(d.join(file_name(body)), &json).unwrap();
     // it applies to the files it was learnt from, with no origin known or with one
-    assert_eq!(fixes_for(body, "Z 7", [96, 64]).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
-    assert_eq!(fixes_for_at(body, "Z 7", [96, 64], Some([688, 0])).len(), 1);
+    assert_eq!(fixes_for_photo(body, &z7(None)).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
+    assert_eq!(fixes_for_photo(body, &z7(Some([688, 0]))).len(), 1);
     // the first file that says where its frame is gives the map its place, and then another place is refused
-    assert!(record_pixels_at(body, "Nikon", "Z 7", [96, 64], Some([688, 0]), &shot(400, 0, 0.01, 100), &[hot(9, 9)]).is_some());
+    assert!(learn(body, "Nikon", "Z 7", [96, 64], Some([688, 0]), shot(400, 0, 0.01, 100), &[hot(9, 9)]).is_taken());
     assert_eq!(get(body).unwrap().origin, Some([688, 0]));
-    assert!(fixes_for_at(body, "Z 7", [96, 64], Some([0, 0])).is_empty());
-    let saved = std::fs::read_to_string(d.join(file_name(body))).unwrap_or_default();
+    assert!(fixes_for_photo(body, &z7(Some([0, 0]))).is_empty());
     clear(body, true, true).unwrap();
     let _ = std::fs::remove_file(d.join(file_name(body)));
-    let _ = saved;
+}
+
+/// What the registry says about a photo it did not take is a typed outcome that tells "refused" from "counted already"
+/// (both used to be `None`), and a three-sample file is refused before anything is created or counted.
+#[test]
+fn offering_a_photo_says_what_the_map_did_with_it() {
+    let _maps = change_generation();
+    let body = "outcome-body";
+    let one = shot(7000, 0, 0.01, 100);
+    assert_eq!(learn(body, "Nikon", "Z 7", [96, 64], None, one.clone(), &[hot(9, 9)]), PixelOutcome::Counted { changed: false });
+    assert_eq!(learn(body, "Nikon", "Z 7", [96, 64], None, one, &[hot(9, 9)]), PixelOutcome::AlreadyCounted);
+    // three samples a pixel: the guard is the registry's, so no caller can leave it out
+    let linear = PhotoSensor { cpp: 3, ..z7(None) };
+    let photos = get(body).unwrap().photos;
+    assert_eq!(learn_pixels_from(body, &linear, || shot(7001, 5, 0.01, 100), &[hot(9, 9)], false), PixelOutcome::Refused(Refusal::ThreeSamples));
+    assert_eq!(fixes_for_photo_checked(body, &linear), Err(Refusal::ThreeSamples));
+    assert_eq!(get(body).unwrap().photos, photos);
+    assert!(get("outcome-none").is_none() && !learn_pixels_from("outcome-none", &linear, || shot(1, 0, 0.01, 100), &[], false).is_taken());
+    assert!(get("outcome-none").is_none(), "a three-sample file creates no map");
+    // a detector that read the scene teaches nothing
+    assert_eq!(learn_pixels_from(body, &z7(None), || shot(7002, 9, 0.01, 100), &[], true), PixelOutcome::Refused(Refusal::TooManyCandidates));
+    assert_eq!(get(body).unwrap().photos, photos);
+    // the names job output uses are a closed list
+    let keys: Vec<&str> = [
+        PixelOutcome::Counted { changed: true },
+        PixelOutcome::AlreadyCounted,
+        PixelOutcome::Refused(Refusal::ThreeSamples),
+        PixelOutcome::Refused(Refusal::OtherSize),
+        PixelOutcome::Refused(Refusal::OtherPlace),
+        PixelOutcome::Refused(Refusal::TooManyCandidates),
+    ]
+    .iter()
+    .map(|o| o.key())
+    .collect();
+    assert_eq!(keys, ["counted", "alreadyCounted", "threeSamples", "otherSize", "otherPlace", "tooManyCandidates"]);
+    clear(body, true, true).unwrap();
+}
+
+/// A map that takes its place from a file changes which photos it corrects: the previews cached under the old corrections
+/// are out of date, so the body's number in the preview keys moves; a repeated or refused photo stamps nothing; the place
+/// is in `camera.pixelMap.status`; clearing the pixels forgets it so a rebuild can learn another crop mode.
+#[test]
+fn the_place_is_taken_when_a_photo_is_counted_and_moves_the_keys_and_clear_forgets_it() {
+    let _maps = change_generation();
+    let body = "stamp-body";
+    let (here, there) = (Some([688, 0]), Some([688, 440]));
+    // an old map: confirmed pixels, no place
+    let mut old = BodyMap::new(body, "Nikon", "Z 7", [96, 64]);
+    for k in 0..3 {
+        old.record_pixels(&shot(8000 + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]);
+    }
+    let d = dir().unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join(file_name(body)), serde_json::to_string(&old).unwrap()).unwrap();
+    let key = |m: &BodyMap| body_term(body, m);
+    let unplaced = get(body).unwrap();
+    assert_eq!(unplaced.origin, None);
+    assert!(unplaced.summary()["origin"].is_null());
+    // a photo already counted (its shot is in the old map) stamps nothing and saves nothing
+    assert_eq!(learn(body, "Nikon", "Z 7", [96, 64], here, shot(8000, 0, 0.01, 100), &[hot(9, 9)]), PixelOutcome::AlreadyCounted);
+    assert_eq!(get(body).unwrap().origin, None, "a photo that was not counted gives the map no place");
+    // a new photo at `here` places it, and that counts as a change of corrections: the keys move
+    let outcome = learn(body, "Nikon", "Z 7", [96, 64], here, shot(8100, 60, 0.01, 100), &[hot(9, 9)]);
+    assert_eq!(outcome, PixelOutcome::Counted { changed: true });
+    let placed = get(body).unwrap();
+    assert_eq!(placed.origin, here);
+    assert_ne!(key(&placed), key(&unplaced), "photos of other crop modes stop being corrected: their cached previews are stale");
+    assert_eq!(placed.summary()["origin"], serde_json::json!([688, 0]));
+    // the place is part of what the keys are made of
+    let mut other_place = placed.clone();
+    other_place.origin = there;
+    assert_ne!(key(&other_place), key(&placed));
+    // a map without confirmed pixels has no corrections, whatever its place
+    let mut empty = BodyMap::new("stamp-empty", "Nikon", "Z 7", [96, 64]);
+    empty.origin = here;
+    assert_eq!(body_term("stamp-empty", &empty), 0);
+    // another place is now refused; clearing the pixels forgets the place (and keeps the dust's)
+    assert_eq!(learn(body, "Nikon", "Z 7", [96, 64], there, shot(8200, 90, 0.01, 100), &[hot(9, 9)]), PixelOutcome::Refused(Refusal::OtherPlace));
+    update(body, "", "Z 7", [96, 64], Half::Dust, here, |m| m.dust_photos = 1).unwrap();
+    clear(body, true, false).unwrap();
+    let cleared = get(body).unwrap();
+    assert_eq!((cleared.origin, cleared.dust_origin, cleared.pixels.len(), cleared.photos), (None, here, 0, 0));
+    assert!(learn(body, "Nikon", "Z 7", [96, 64], there, shot(8300, 100, 0.01, 100), &[hot(9, 9)]).is_taken());
+    assert_eq!(get(body).unwrap().origin, there, "a rebuilt map is learnt from whatever mode its photos are in");
+    clear(body, false, true).unwrap();
+    assert_eq!(get(body).unwrap().dust_origin, None, "clearing the dust forgets the dust's place");
+    clear(body, true, true).unwrap();
+    let _ = std::fs::remove_file(d.join(file_name(body)));
+}
+
+/// A dark frame goes through the same checks as a photo: it is refused when it is of three samples, of another size or of
+/// another crop mode than the map's, the refusal says which, and the first frame an unplaced map takes gives it its place.
+#[test]
+fn a_dark_frame_is_checked_like_a_photo_and_places_an_unplaced_map() {
+    let _maps = change_generation();
+    let body = "dark-place-body";
+    let (here, there) = (Some([688, 0]), Some([688, 440]));
+    let df = dark_frame("Z 7", [96, 64]);
+    let refused = |r: Result<usize, UpdateError>| match r {
+        Err(UpdateError::Refused { why, detail }) => (why, detail),
+        other => panic!("expected a refusal, got {other:?}"),
+    };
+    assert_eq!(refused(learn_dark_frame(body, &PhotoSensor { cpp: 3, ..z7(here) }, &df)).0, Refusal::ThreeSamples);
+    assert!(get(body).is_none(), "a three-sample dark frame creates no map");
+    assert_eq!(learn_dark_frame(body, &z7(here), &df).unwrap(), 2);
+    let m = get(body).unwrap();
+    assert_eq!((m.origin, m.fixes().len()), (here, 2), "the first frame gives the map its place");
+    let (why, detail) = refused(learn_dark_frame(body, &z7(there), &df));
+    assert_eq!(why, Refusal::OtherPlace);
+    assert!(detail.contains("another crop mode"), "{detail}");
+    assert_eq!(refused(learn_dark_frame(body, &photo("Z 7", [90, 64], here), &dark_frame("Z 7", [90, 64]))).0, Refusal::OtherSize);
+    assert_eq!(get(body).unwrap().fixes().len(), 2, "nothing was added by the refused frames");
+    // a frame whose place is not known is taken by size alone, like a photo
+    assert_eq!(learn_dark_frame(body, &z7(None), &df).unwrap(), 2);
+    clear(body, true, true).unwrap();
 }

@@ -216,6 +216,12 @@ pub struct PixelRepair {
     /// The full raw data size and camera model (what a body's map is for).
     pub sensor: [usize; 2],
     pub model: String,
+    /// Where the stored frame sits on the camera's sensor, when the file says (Nikon's crop modes): the body's maps are
+    /// only used and added to for the same place.
+    pub origin: Option<[usize; 2]>,
+    /// Why the body's pixel map was neither used for this photo nor added to by it (`threeSamples`, `otherSize`,
+    /// `otherPlace`, `tooManyCandidates`: the names of `lcc_engine::sensor_maps::Refusal::key`), when it was not.
+    pub map_refusal: Option<&'static str>,
 }
 
 impl Default for SourceInfo {
