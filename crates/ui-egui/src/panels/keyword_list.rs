@@ -60,6 +60,35 @@ pub(crate) fn header_drop(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     }
 }
 
+fn category_proposals(raw: &serde_json::Value) -> Vec<crate::state::KeywordCategoryProposal> {
+    raw.get("groups")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, items)| {
+            let keywords = items
+                .as_array()?
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(|path| crate::state::KeywordCategoryMember { path: path.to_string(), included: true })
+                .collect::<Vec<_>>();
+            (keywords.len() >= 2).then_some(crate::state::KeywordCategoryProposal {
+                name: crate::i18n::tr_format!("Suggested Category {n}", n = index + 1),
+                included: true,
+                keywords,
+            })
+        })
+        .collect()
+}
+
+fn open_category_review(app: &mut LccApp, proposed: Vec<crate::state::KeywordCategoryProposal>) {
+    let groups = if proposed.is_empty() { suggest_categories(&app.session.catalog) } else { proposed };
+    if !groups.is_empty() {
+        app.ui.dialog = Some(Dialog::KeywordCategories { groups });
+    }
+}
+
 /// The Keyword List panel body without a section header (for Classic panel stack `PanelId::KeywordList`).
 pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
@@ -99,34 +128,36 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
             .button(crate::i18n::tr("Suggest Categories"))
             .on_hover_text(crate::i18n::tr("Use CLIP text similarity when available, or local photo co-occurrence"));
         register(ui.ctx(), "keywordList:suggestCategories", suggest.rect);
+        let running_id = egui::Id::new("keyword-list:category-suggestions-running");
         if suggest.clicked() {
-            let clip_groups = app
-                .run("keyword.suggestCategories", json!({}))
-                .ok()
-                .and_then(|result| result.get("groups").and_then(serde_json::Value::as_array).cloned())
-                .map(|raw_groups| {
-                    raw_groups
-                        .into_iter()
-                        .enumerate()
-                        .filter_map(|(index, items)| {
-                            let keywords = items
-                                .as_array()?
-                                .iter()
-                                .filter_map(serde_json::Value::as_str)
-                                .map(|path| crate::state::KeywordCategoryMember { path: path.to_string(), included: true })
-                                .collect::<Vec<_>>();
-                            (keywords.len() >= 2).then_some(crate::state::KeywordCategoryProposal {
-                                name: format!("Suggested Category {}", index + 1),
-                                included: true,
-                                keywords,
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .filter(|groups| !groups.is_empty());
-            let groups = clip_groups.unwrap_or_else(|| suggest_categories(&app.session.catalog));
-            if !groups.is_empty() {
-                app.ui.dialog = Some(Dialog::KeywordCategories { groups });
+            match app.run("keyword.suggestCategories", json!({})) {
+                Ok(result) if result.get("running").and_then(serde_json::Value::as_bool) == Some(true) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, true));
+                }
+                Ok(result) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    open_category_review(app, category_proposals(&result));
+                }
+                Err(_) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    open_category_review(app, Vec::new());
+                }
+            }
+        }
+        let running = ui.ctx().data(|data| data.get_temp::<bool>(running_id).unwrap_or(false));
+        if running {
+            match app.run("keyword.suggestCategories", json!({"poll": true})) {
+                Ok(result) if result.get("running").and_then(serde_json::Value::as_bool) == Some(true) => {}
+                Ok(result) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    open_category_review(app, category_proposals(&result));
+                }
+                Err(error) => {
+                    ui.ctx().data_mut(|data| data.insert_temp(running_id, false));
+                    if !error.to_lowercase().contains("cancelled") {
+                        open_category_review(app, Vec::new());
+                    }
+                }
             }
         }
     });
@@ -271,7 +302,7 @@ fn suggest_categories(catalog: &Catalog) -> Vec<crate::state::KeywordCategoryPro
             members.sort_by_key(|path| path.to_lowercase());
             let number = groups.len().saturating_add(1);
             groups.push(crate::state::KeywordCategoryProposal {
-                name: format!("Suggested Category {number}"),
+                name: crate::i18n::tr_format!("Suggested Category {n}", n = number),
                 included: true,
                 keywords: members.into_iter().map(|path| crate::state::KeywordCategoryMember { path, included: true }).collect(),
             });

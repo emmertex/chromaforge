@@ -622,16 +622,13 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(
-            "keyword.suggestCategories",
+            query "keyword.suggestCategories",
             "Suggest Keyword Categories",
             [],
             None,
-            "{} → {groups: [[keyword paths]]}: suggest groups using the active CLIP text model; does not index or modify photos",
+            "{poll?: bool} → {running} | {done, groups: [[keyword paths]]}: start CLIP text suggestions in the background or poll their result; does not index or modify photos",
             always,
-            |s, _| {
-                let groups = s.keyword_category_suggestions()?;
-                Ok(json!({"groups": groups}))
-            }
+            |s, p| s.keyword_category_suggestions(p)
         ),
         cmd!(
             "keyword.categorize",

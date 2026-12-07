@@ -11,6 +11,9 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Receiver;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc::{TryRecvError, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -178,6 +181,158 @@ struct EmbedOutput {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct QueryOutput(Vec<f32>);
 
+#[cfg(not(target_arch = "wasm32"))]
+fn group_keyword_vectors(paths: &[String], vectors: &[Vec<f32>], threshold: f32) -> Vec<Vec<String>> {
+    fn similarity(a: &[f32], b: &[f32]) -> f32 {
+        if a.is_empty() || a.len() != b.len() {
+            return f32::NEG_INFINITY;
+        }
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+
+    // Complete-link grouping avoids connected-component chaining: every pair in a proposed
+    // category must meet the threshold, not just a path through intermediate labels.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (index, vector) in vectors.iter().enumerate() {
+        let best = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(group_index, group)| {
+                let weakest = group
+                    .iter()
+                    .filter_map(|member| vectors.get(*member))
+                    .map(|other| similarity(vector, other))
+                    .fold(f32::INFINITY, f32::min);
+                (weakest >= threshold).then_some((group_index, weakest))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(group_index, _)| group_index);
+        if let Some(group_index) = best {
+            if let Some(group) = groups.get_mut(group_index) {
+                group.push(index);
+            }
+        } else {
+            groups.push(vec![index]);
+        }
+    }
+
+    groups
+        .into_iter()
+        .filter(|group| group.len() >= 2)
+        .map(|group| {
+            let mut members: Vec<String> = group.into_iter().filter_map(|index| paths.get(index).cloned()).collect();
+            members.sort_by_key(|path| path.to_lowercase());
+            members
+        })
+        .collect()
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod keyword_category_tests {
+    use super::group_keyword_vectors;
+
+    #[test]
+    fn clip_groups_do_not_chain_weakly_related_keywords() {
+        let paths = vec!["alpine lake".to_string(), "blue lake".to_string(), "blue cat".to_string()];
+        let vectors = vec![vec![1.0, 0.0], vec![0.8, 0.6], vec![0.28, 0.96]];
+        let groups = group_keyword_vectors(&paths, &vectors, 0.78);
+        assert_eq!(groups, vec![vec!["alpine lake".to_string(), "blue lake".to_string()]]);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_keyword_category_suggestions(
+    paths: Vec<String>,
+    model_dir: PathBuf,
+    preference: Preference,
+    device_choice: Arc<Mutex<Option<String>>>,
+    activity: Activity,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<Vec<String>>, String> {
+    const MIN_SIMILARITY: f32 = 0.78;
+    let total = paths.len() as u64;
+    let task = activity.start("mlCategories", "Suggesting keyword categories", Cancel::Flag(Arc::clone(&cancel)));
+    task.progress(0, total);
+    let encoder = Arc::new(
+        lcc_ml::Clip::load_lazy(&model_dir)
+            .map_err(|e| e.to_string())?
+            .with_accelerator(clip_accelerator_for(Arc::clone(&device_choice))),
+    );
+    let probe = make_gpu_probe(device_choice);
+    let queue = Queue::<Output>::new(Config { preference, ..Config::default() }, probe, None);
+    let keys: Vec<String> = (0..paths.len()).map(|index| format!("keyword-categories:{index}")).collect();
+    for (key, path) in keys.iter().zip(&paths) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("keyword category suggestions cancelled".into());
+        }
+        let model = Arc::clone(&encoder);
+        let name = path.clone();
+        queue
+            .submit(
+                Job::new(key.clone(), move |ctx: &Ctx| -> Result<Output, JobError> {
+                    ctx.check()?;
+                    let vector = model.encode_text(&name, ctx)?;
+                    Ok(Box::new(QueryOutput(vector)))
+                })
+                .name(path.clone())
+                .priority(Priority::Interactive),
+            )
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut vectors: Vec<Option<Vec<f32>>> = vec![None; paths.len()];
+    let mut done = 0usize;
+    while done < paths.len() {
+        if cancel.load(Ordering::Relaxed) {
+            for key in &keys {
+                queue.cancel(key);
+            }
+            return Err("keyword category suggestions cancelled".into());
+        }
+        let mut failure = None;
+        for finished in queue.drain() {
+            let Some(index) = finished
+                .key
+                .strip_prefix("keyword-categories:")
+                .and_then(|part| part.parse::<usize>().ok())
+            else {
+                continue;
+            };
+            match finished.outcome {
+                Outcome::Done(output) => match output.downcast::<QueryOutput>() {
+                    Ok(output) => {
+                        if let Some(slot) = vectors.get_mut(index) {
+                            *slot = Some(output.0);
+                            done = done.saturating_add(1);
+                            task.progress(done as u64, total);
+                            if let Some(path) = paths.get(index) {
+                                task.detail(path);
+                            }
+                        }
+                    }
+                    Err(_) => failure = Some("CLIP returned an invalid text embedding".to_string()),
+                },
+                Outcome::Failed(error) => failure = Some(error),
+                Outcome::Cancelled => failure = Some("keyword category suggestions cancelled".to_string()),
+            }
+        }
+        if let Some(error) = failure {
+            for key in &keys {
+                queue.cancel(key);
+            }
+            return Err(error);
+        }
+        if done < paths.len() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    let vectors: Vec<Vec<f32>> = vectors
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(|| "CLIP did not return every keyword embedding".to_string())?;
+    Ok(group_keyword_vectors(&paths, &vectors, MIN_SIMILARITY))
+}
+
 /// State of an ML model download.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadState {
@@ -307,6 +462,8 @@ pub(crate) struct State {
     query_seq: u64,
     /// Cached text query embedding for live semantic filter updates.
     pub(crate) last_query: Option<CachedQuery>,
+    /// The result channel for an off-thread keyword-category suggestion run.
+    keyword_suggestions: Option<Receiver<Result<Vec<Vec<String>>, String>>>,
 }
 
 impl Default for State {
@@ -342,6 +499,7 @@ impl Default for State {
             last_checked: None,
             query_seq: 0,
             last_query: None,
+            keyword_suggestions: None,
         }
     }
 }
@@ -1906,12 +2064,33 @@ impl Session {
         }))
     }
 
-    /// Group leaf keyword labels using the installed CLIP text tower. This reads only keyword
-    /// names and never schedules photo indexing; callers fall back to co-occurrence if unavailable.
+    /// Start or poll CLIP category suggestions. The command never waits for inference: a worker
+    /// loads the model, batches all leaf labels through the ML queue, and reports progress in Activity.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn keyword_category_suggestions(&mut self) -> crate::Result<Vec<Vec<String>>> {
+    pub(crate) fn keyword_category_suggestions(&mut self, p: &Value) -> crate::Result<Value> {
         const MAX_KEYWORDS: usize = 150;
-        const MIN_SIMILARITY: f32 = 0.78;
+        const C: &str = "keyword.suggestCategories";
+        if p.get("poll").and_then(Value::as_bool) == Some(true) {
+            let polled = match self.ml.keyword_suggestions.as_ref() {
+                Some(receiver) => receiver.try_recv(),
+                None => return Err(bad(C, "no keyword category suggestion is running")),
+            };
+            return match polled {
+                Ok(result) => {
+                    self.ml.keyword_suggestions = None;
+                    result.map(|groups| json!({"done": true, "groups": groups})).map_err(|e| bad(C, e))
+                }
+                Err(TryRecvError::Empty) => Ok(json!({"running": true})),
+                Err(TryRecvError::Disconnected) => {
+                    self.ml.keyword_suggestions = None;
+                    Err(bad(C, "the keyword category suggestion worker stopped"))
+                }
+            };
+        }
+        if self.ml.keyword_suggestions.is_some() {
+            return Ok(json!({"running": true}));
+        }
+
         fn leaf_paths(nodes: &[lcc_catalog::keywords::KeywordNode], out: &mut Vec<String>) {
             for node in nodes {
                 if node.children.is_empty() && node.count > 0 {
@@ -1922,60 +2101,31 @@ impl Session {
         }
         let mut paths = Vec::new();
         leaf_paths(&self.catalog.keyword_tree(), &mut paths);
+        if paths.is_empty() {
+            return Ok(json!({"done": true, "groups": []}));
+        }
         if paths.len() > MAX_KEYWORDS {
-            return Err(bad("keyword.suggestCategories", "too many keywords for an interactive CLIP suggestion; using local co-occurrence"));
+            return Err(bad(C, "too many keywords for interactive CLIP suggestions; use local photo co-occurrence"));
         }
-        let mut vectors = Vec::with_capacity(paths.len());
-        for path in &paths {
-            let (_, _, vector) = self.encode_query_vec("keyword.suggestCategories", path)?;
-            vectors.push(vector);
+        let models_dir = self.ml_models_dir.clone().ok_or_else(|| bad(C, "no AI models folder is configured"))?;
+        let model_id = self.selected_ml_model().ok_or_else(|| bad(C, "no CLIP text model is installed"))?;
+        let model_dir = models_dir.join(model_id);
+        let preference = self.ml.preference.unwrap_or_else(env_preference);
+        let device_choice = Arc::clone(&self.ml.device_choice);
+        let activity = self.activity.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let (tx, rx) = channel();
+        self.ml.keyword_suggestions = Some(rx);
+        let worker = std::thread::Builder::new().name("keyword-categories".into()).spawn(move || {
+            let result = run_keyword_category_suggestions(paths, model_dir, preference, device_choice, activity, worker_cancel);
+            let _ = tx.send(result);
+        });
+        if let Err(error) = worker {
+            self.ml.keyword_suggestions = None;
+            return Err(bad(C, format!("could not start the CLIP suggestion worker: {error}")));
         }
-        let mut adjacency = vec![Vec::new(); paths.len()];
-        for left in 0..vectors.len() {
-            for right in left + 1..vectors.len() {
-                let (Some(a), Some(b)) = (vectors.get(left), vectors.get(right)) else { continue };
-                let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-                if dot >= MIN_SIMILARITY {
-                    if let Some(items) = adjacency.get_mut(left) {
-                        items.push(right);
-                    }
-                    if let Some(items) = adjacency.get_mut(right) {
-                        items.push(left);
-                    }
-                }
-            }
-        }
-        let mut visited = vec![false; paths.len()];
-        let mut groups = Vec::new();
-        for start in 0..paths.len() {
-            if visited.get(start).copied().unwrap_or(true) || adjacency.get(start).is_none_or(Vec::is_empty) {
-                continue;
-            }
-            let mut stack = vec![start];
-            let mut members = Vec::new();
-            if let Some(value) = visited.get_mut(start) {
-                *value = true;
-            }
-            while let Some(index) = stack.pop() {
-                if let Some(path) = paths.get(index) {
-                    members.push(path.clone());
-                }
-                if let Some(neighbors) = adjacency.get(index) {
-                    for neighbor in neighbors {
-                        if !visited.get(*neighbor).copied().unwrap_or(true) {
-                            if let Some(value) = visited.get_mut(*neighbor) {
-                                *value = true;
-                            }
-                            stack.push(*neighbor);
-                        }
-                    }
-                }
-            }
-            if members.len() >= 2 {
-                groups.push(members);
-            }
-        }
-        Ok(groups)
+        Ok(json!({"running": true}))
     }
 
     /// Encode `text` using the active ML embedder (reusing `ml.last_query` when the text and model tag match).
@@ -2236,7 +2386,7 @@ impl Session {
         Err(bad("search.semantic", "semantic search is not available in the web build"))
     }
 
-    pub(crate) fn keyword_category_suggestions(&mut self) -> crate::Result<Vec<Vec<String>>> {
+    pub(crate) fn keyword_category_suggestions(&mut self, _p: &Value) -> crate::Result<Value> {
         Err(bad("keyword.suggestCategories", "CLIP suggestions are unavailable on this platform"))
     }
 
