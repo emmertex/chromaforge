@@ -842,6 +842,11 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
     if id == "ui.prompt" {
         return Some(prompt_command(app, p));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == lcc_engine::lightroom_publish::COMMAND {
+        // the catalog is read in the background (seconds on a large catalog)
+        return crate::lightroom_publish::command(app, p);
+    }
     if id == "photo.reload" {
         // the files are read in the background (a raw's decode takes a second or more)
         return crate::reload::command(app, p);

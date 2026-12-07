@@ -91,11 +91,11 @@ fn warn_unkeyed(table: &str, count: usize, outcome: &str, warnings: &mut Vec<Str
         n => warnings.push(format!("{table}: {n} records {outcome}; their image is not a photo id")),
     }
 }
-fn key(path: &str) -> String {
+pub(crate) fn key(path: &str) -> String {
     let p = path.replace('\\', "/");
     if cfg!(windows) { p.to_lowercase() } else { p }
 }
-fn source_path(p: &Photo) -> Option<&str> {
+pub(crate) fn source_path(p: &Photo) -> Option<&str> {
     match &p.source {
         Source::File { path } => Some(path),
         _ => None,
@@ -804,7 +804,7 @@ pub(crate) struct AppliedImport {
     pub(crate) index: ImportIndex,
 }
 
-fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
+pub(crate) fn identity(data: &CatalogImport, photo: &CatalogPhoto) -> String {
     if photo.uuid.is_empty() { format!("{}:{}", key(&data.source), photo.source_id) } else { photo.uuid.clone() }
 }
 
@@ -1319,7 +1319,13 @@ fn file_records(reader: &Reader, cancel: &AtomicBool) -> Result<HashMap<i64, Fil
     Ok(out)
 }
 
-fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel: &AtomicBool, done: &AtomicUsize) -> Result<CatalogImport, String> {
+pub(crate) fn read_lightroom(
+    path: &Path,
+    reader: Reader,
+    source_guard: SourceGuard,
+    cancel: &AtomicBool,
+    done: &AtomicUsize,
+) -> Result<CatalogImport, String> {
     let mut warnings = Vec::new();
     let table = |name: &str, required: bool| -> Result<Vec<Row>, String> {
         ensure_read_active(cancel)?;
