@@ -9,17 +9,29 @@
 //! `cullScore`, `suggestedStars`) continue to be written alongside `Photo.cull_report` for full
 //! backwards compatibility.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use lcc_catalog::{
     AlbumId, Analysis, CULL_REPORT_VERSION, ColorLabel, CullBadge, CullOverride, CullReasons, CullReport, CullThresholds, EyesState, FaceCullScore,
     Flag, Op, Photo, PhotoId, Source, StackId,
 };
+use lcc_preview::PreviewCache;
 use lcc_raster::Rgb32f;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd};
+use crate::activity::{Cancel, TaskGuard, TaskHandle};
 use crate::{LibrarySource, Result, Session};
+
+/// Photos decoded and scored side by side per background batch (`photo.analyze` and `cull.stackBursts`).
+const LANES: usize = 8;
+/// How long `wait: true` waits on a background run before returning its live progress with `timedOut: true`.
+const WAIT_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// Seconds between shots of the same burst at most (default of `burstGap`).
 const BURST_GAP: f64 = 10.0;
@@ -277,11 +289,11 @@ fn match_person(rect: [f32; 4], regions: &[lcc_meta::Region]) -> Option<String> 
     best.map(|(_, n)| n.to_string())
 }
 
-fn cached_eye_report(s: &Session, eye_dir: Option<&std::path::Path>, photo: &Photo) -> Option<crate::eyes::EyeReport> {
+fn cached_eye_report(rendered: &PreviewCache, eye_dir: Option<&std::path::Path>, photo: &Photo) -> Option<crate::eyes::EyeReport> {
     let dir = eye_dir?;
     let Source::File { path } = &photo.source else { return None };
     let key = crate::eye_store::file_key(path, dir)?;
-    crate::eye_store::read(&s.media.rendered, key, photo.id)
+    crate::eye_store::read(rendered, key, photo.id)
 }
 
 struct MeasuredPhoto {
@@ -321,10 +333,9 @@ fn measure_photo(
     stamp: String,
     eye_report: Option<&crate::eyes::EyeReport>,
     detector: Option<&super::face_detect::Finder>,
-    eyes_gap: &mut Option<EyesGapRun>,
     prev_manual: Option<CullOverride>,
     thresholds: CullThresholds,
-) -> (CullReport, [f32; 64], Option<f32>) {
+) -> (CullReport, [f32; 64], Option<f32>, Option<String>) {
     use crate::eyes::Lids;
     use lcc_pipeline::cull;
 
@@ -335,6 +346,7 @@ fn measure_photo(
         Regions(Vec<([f32; 4], Option<String>)>),
     }
 
+    let mut detect_failed: Option<String> = None;
     let raw = if let Some(er) = eye_report.filter(|er| !er.eyes.is_empty()) {
         RawFaces::EyeModel(er.eyes.clone())
     } else if let Some(det) = detector {
@@ -349,7 +361,7 @@ fn measure_photo(
             Ok(faces) if !faces.is_empty() => RawFaces::Detector(faces),
             Ok(_) => RawFaces::Regions(region_faces(regions)),
             Err(message) => {
-                let _ = note_eyes(Some(Err(message)), eyes_gap);
+                detect_failed = Some(message);
                 RawFaces::Regions(region_faces(regions))
             }
         }
@@ -363,7 +375,11 @@ fn measure_photo(
         RawFaces::Regions(regs) => regs.iter().map(|(r, _)| *r).collect(),
     };
 
-    let m = cull::measure_frame(src, &boxes);
+    let lm_specs: Vec<(&[(f32, f32)], f32)> = match &raw {
+        RawFaces::Detector(faces) => faces.iter().map(|f| (f.landmarks.as_slice(), (f.x1 - f.x0).abs())).collect(),
+        RawFaces::EyeModel(_) | RawFaces::Regions(_) => Vec::new(),
+    };
+    let (m, lm_eyes) = cull::measure_frame_with_landmarks(src, &boxes, &lm_specs);
     let mut legacy_eyes: Option<f32> = None;
     let mut face_scores: Vec<FaceCullScore> = Vec::with_capacity(boxes.len());
 
@@ -401,7 +417,7 @@ fn measure_photo(
                 let fw = (f.x1 - f.x0).abs();
                 let main = max_w <= 0.0 || fw >= max_w * 0.5;
                 let fsharp = m.face_sharpness.get(i).copied().flatten().unwrap_or(m.subject_focus);
-                let esharp = cull::eye_focus_landmarks(src, &f.landmarks, fw).or_else(|| m.eye_band_sharpness.get(i).copied().flatten());
+                let esharp = lm_eyes.get(i).copied().flatten().or_else(|| m.eye_band_sharpness.get(i).copied().flatten());
                 let open = cull::eyes_open(src, &f.landmarks);
                 if legacy_eyes.is_none() {
                     legacy_eyes = open;
@@ -482,7 +498,7 @@ fn measure_photo(
     report.evaluate(thresholds);
     report.overall = compute_overall(&report);
     report.evaluate(thresholds);
-    (report, m.signature, legacy_eyes)
+    (report, m.signature, legacy_eyes, detect_failed)
 }
 
 fn region_faces(regions: &[lcc_meta::Region]) -> Vec<([f32; 4], Option<String>)> {
@@ -985,38 +1001,541 @@ fn apply_batch_ops(
     Ok((ops, summary))
 }
 
+/// An in-flight worker batch channel together with how many of its items have arrived so far.
+struct Inflight<T> {
+    rx: Receiver<T>,
+    done: usize,
+    total: usize,
+}
+
+/// Parsed options carried across a background `photo.analyze` run.
+struct CullAnalyzeOptions {
+    reject_below: Option<f32>,
+    pick_best: bool,
+    apply_ratings: bool,
+    apply_flags: bool,
+    reset_overrides: bool,
+    ignore_timestamp: bool,
+    stack_bursts: bool,
+    collapsed: bool,
+    gap: f64,
+    same: f32,
+    thresholds: CullThresholds,
+    extra_apply_params: Option<Value>,
+}
+
+struct AnalyzeFrame {
+    photo: Photo,
+    stamp: String,
+    captured: Option<i64>,
+    source: crate::media::SourceRef,
+    prev_manual: Option<CullOverride>,
+}
+
+struct MeasuredWorkerPhoto {
+    row: MeasuredPhoto,
+    eyes_unmeasured: bool,
+    detect_failed: Option<String>,
+}
+
+struct AnalyzeOutcome {
+    id: PhotoId,
+    stamp: String,
+    result: std::result::Result<MeasuredWorkerPhoto, String>,
+}
+
+/// A background Assisted Culling scan (`photo.analyze` / `photo.analyzePump`): photos still to
+/// decode, the batch measuring now, cached/finished rows awaiting the single undo commit on finish,
+/// and the activity stack row ([`TaskGuard`]).
+pub struct CullAnalyzeRun {
+    queue: VecDeque<PhotoId>,
+    options: CullAnalyzeOptions,
+    eye_dir: Option<PathBuf>,
+    detector: Option<Arc<super::face_detect::Finder>>,
+    eyes_gap: Option<EyesGapRun>,
+    eyes_unmeasured: usize,
+    cancel: Arc<AtomicBool>,
+    inflight: Option<Inflight<AnalyzeOutcome>>,
+    rows: Vec<MeasuredPhoto>,
+    failed: Vec<Value>,
+    cached: usize,
+    measured: usize,
+    failed_worker: usize,
+    cancelled: bool,
+    total: u64,
+    task: TaskGuard,
+    /// Background runs (rank 3, `crate::sched`) wait when exports/imports/screen need the machine;
+    /// `wait: true` runs are not paced.
+    paced: bool,
+}
+
+impl CullAnalyzeRun {
+    fn done_count(&self) -> u64 {
+        (self.measured + self.failed_worker) as u64
+    }
+
+    fn progress(&self) -> Value {
+        let inflight = self.inflight.as_ref().map_or(0, |b| b.total.saturating_sub(b.done) as u64);
+        json!({
+            "active": true,
+            "done": false,
+            "photos": self.total,
+            "cached": self.cached,
+            "measured": self.measured,
+            "remaining": self.queue.len() as u64 + inflight,
+            "cancelled": self.cancel.load(Ordering::Relaxed),
+        })
+    }
+}
+
+fn has_extra_apply_params(p: &Value) -> bool {
+    [
+        "selectLabel",
+        "reviewLabel",
+        "rejectLabel",
+        "selectCollection",
+        "reviewCollection",
+        "rejectCollection",
+        "documentCollection",
+        "selectFlag",
+        "reviewFlag",
+        "rejectFlag",
+        "selectStars",
+        "reviewStars",
+        "rejectStars",
+    ]
+    .iter()
+    .any(|k| p.get(*k).is_some_and(|v| !v.is_null() && v.as_str() != Some("")))
+}
+
+fn spawn_analyze_batch(
+    frames: Vec<AnalyzeFrame>,
+    rendered: Arc<PreviewCache>,
+    eye_dir: Option<PathBuf>,
+    detector: Option<Arc<super::face_detect::Finder>>,
+    thresholds: CullThresholds,
+    handle: TaskHandle,
+) -> std::result::Result<Inflight<AnalyzeOutcome>, (Vec<PhotoId>, String)> {
+    let total = frames.len();
+    let ids: Vec<PhotoId> = frames.iter().map(|f| f.photo.id).collect();
+    let (tx, rx) = channel();
+    let spawned = std::thread::Builder::new().name("cull-analyze".into()).spawn(move || {
+        use rayon::prelude::*;
+        frames.into_par_iter().for_each_with(tx, |tx, frame| {
+            let id = frame.photo.id;
+            let stamp = frame.stamp;
+            let result = match frame.source.load() {
+                Ok(src) => {
+                    let er = cached_eye_report(&rendered, eye_dir.as_deref(), &frame.photo);
+                    let has_cached_eyes = er.as_ref().is_some_and(|r| !r.eyes.is_empty());
+                    let eyes_unmeasured = !has_cached_eyes && detector.is_none();
+                    let (report, sig, legacy_eyes, detect_failed) =
+                        measure_photo(&src, &frame.photo, stamp.clone(), er.as_ref(), detector.as_deref(), frame.prev_manual, thresholds);
+                    handle.item_done();
+                    Ok(MeasuredWorkerPhoto {
+                        row: MeasuredPhoto { id, captured: frame.captured, sig, report, legacy_eyes, cached: false },
+                        eyes_unmeasured,
+                        detect_failed,
+                    })
+                }
+                Err(e) => {
+                    handle.item_failed(e.clone());
+                    Err(e)
+                }
+            };
+            let _ = tx.send(AnalyzeOutcome { id, stamp, result });
+        });
+    });
+    match spawned {
+        Ok(_) => Ok(Inflight { rx, done: 0, total }),
+        Err(e) => {
+            let msg = format!("worker thread unavailable: {e}");
+            for _ in 0..total {
+                handle.item_failed(msg.clone());
+            }
+            Err((ids, msg))
+        }
+    }
+}
+
+impl Session {
+    /// One step of a background Assisted Culling scan (`photo.analyzePump`): drains finished worker
+    /// items and launches the next batch, or — once done or cancelled — commits all finished scores
+    /// in one undo step and returns the summary (`{active: false, done: true, …}`).
+    pub fn cull_analyze_advance(&mut self) -> Value {
+        let Some(mut run) = self.cull_analyze.take() else {
+            return json!({"active": false, "done": false});
+        };
+        loop {
+            let mut batch = run.inflight.take();
+            let mut finished = false;
+            if let Some(b) = batch.as_mut() {
+                let mut disconnected = false;
+                loop {
+                    match b.rx.try_recv() {
+                        Ok(outcome) => {
+                            match outcome.result {
+                                Ok(m) => {
+                                    self.signatures.insert(outcome.stamp, m.row.sig);
+                                    if m.eyes_unmeasured {
+                                        run.eyes_unmeasured += 1;
+                                    }
+                                    if let Some(msg) = m.detect_failed {
+                                        let _ = note_eyes(Some(Err(msg)), &mut run.eyes_gap);
+                                    }
+                                    run.rows.push(m.row);
+                                    run.measured += 1;
+                                }
+                                Err(e) => {
+                                    run.failed.push(json!([outcome.id.0, e]));
+                                    run.failed_worker += 1;
+                                }
+                            }
+                            b.done += 1;
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                    }
+                }
+                finished = b.done >= b.total || disconnected;
+            }
+            if let Some(b) = batch.take()
+                && !finished
+            {
+                run.inflight = Some(b);
+                run.task.progress(run.done_count(), run.total);
+                let progress = run.progress();
+                self.cull_analyze = Some(run);
+                return progress;
+            }
+            if run.cancel.load(Ordering::Relaxed) {
+                run.cancelled = true;
+            }
+            if run.cancelled || run.queue.is_empty() {
+                return match self.finish_cull_analyze(run) {
+                    Ok(summary) => summary,
+                    Err(e) => json!({"active": false, "done": true, "error": e.to_string()}),
+                };
+            }
+            if run.paced
+                && let Some(why) = self.spare_held()
+            {
+                run.task.progress(run.done_count(), run.total);
+                let mut progress = run.progress();
+                progress["heldBy"] = json!(why);
+                self.cull_analyze = Some(run);
+                return progress;
+            }
+            let next: Vec<PhotoId> = run.queue.drain(..LANES.min(run.queue.len())).collect();
+            let mut frames = Vec::with_capacity(next.len());
+            for id in next {
+                let Some(photo) = self.catalog.photo(id).cloned() else {
+                    run.failed.push(json!([id.0, "no such photo"]));
+                    run.failed_worker += 1;
+                    run.task.handle().item_failed("no such photo");
+                    continue;
+                };
+                let stamp = crate::media::content_key(&photo);
+                let captured = photo.captured.as_deref().and_then(secs);
+                let prev_manual = if run.options.reset_overrides { None } else { photo.cull_report.as_deref().and_then(|r| r.manual) };
+                let source = self.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
+                frames.push(AnalyzeFrame { photo, stamp, captured, source, prev_manual });
+            }
+            if frames.is_empty() {
+                continue;
+            }
+            match spawn_analyze_batch(
+                frames,
+                Arc::clone(&self.media.rendered),
+                run.eye_dir.clone(),
+                run.detector.clone(),
+                run.options.thresholds,
+                run.task.handle(),
+            ) {
+                Ok(inflight) => {
+                    run.inflight = Some(inflight);
+                    run.task.progress(run.done_count(), run.total);
+                    let progress = run.progress();
+                    self.cull_analyze = Some(run);
+                    return progress;
+                }
+                Err((lost, msg)) => {
+                    for id in lost {
+                        run.failed.push(json!([id.0, msg]));
+                        run.failed_worker += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_cull_analyze(&mut self, run: CullAnalyzeRun) -> Result<Value> {
+        let CullAnalyzeRun { options, mut eyes_gap, eyes_unmeasured, rows, failed, cached, measured, cancelled, task, .. } = run;
+        if let Some(gap) = eyes_gap.as_mut().filter(|g| g.reason != EyesGap::DetectFailed) {
+            gap.photos = eyes_unmeasured;
+        }
+        if eyes_gap.as_ref().is_some_and(|g| g.photos == 0) {
+            eyes_gap = None;
+        }
+        let summary = self.finish_cull_analyze_rows(&options, rows, failed, cached, measured, eyes_gap, cancelled);
+        drop(task);
+        summary
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_cull_analyze_rows(
+        &mut self,
+        options: &CullAnalyzeOptions,
+        mut rows: Vec<MeasuredPhoto>,
+        failed: Vec<Value>,
+        cached_count: usize,
+        measured_count: usize,
+        eyes_gap: Option<EyesGapRun>,
+        cancelled: bool,
+    ) -> Result<Value> {
+        const C: &str = "photo.analyze";
+        rows.sort_by_key(|r| (r.captured.unwrap_or(i64::MAX), r.id));
+        let group_of = assign_burst_groups(&rows, options.gap, options.same, options.ignore_timestamp);
+        let best = best_per_group(&rows, &group_of);
+
+        let mut ops = Vec::new();
+        let (mut rejected, mut picked) = (0usize, 0usize);
+        let (mut rated, mut flagged) = (0usize, 0usize);
+        let mut out = Vec::with_capacity(rows.len());
+        let mut report_map: HashMap<PhotoId, CullReport> = HashMap::with_capacity(rows.len());
+        let mut burst_members: HashMap<u32, Vec<PhotoId>> = HashMap::new();
+
+        for (i, row) in rows.iter_mut().enumerate() {
+            let g = group_of.get(i).copied().flatten();
+            let is_best = g.is_some_and(|gid| best.get(&gid).is_some_and(|&bi| bi == i));
+            row.report.burst_group = g;
+            row.report.burst_best = is_best;
+            row.report.overall = compute_overall(&row.report);
+            row.report.evaluate(options.thresholds);
+            if let Some(gid) = g {
+                burst_members.entry(gid).or_default().push(row.id);
+            }
+
+            let sharp = row.report.subject_focus;
+            let clip = row.report.clipped;
+            let aesthetic = row.report.aesthetic;
+            let score = lcc_pipeline::cull::cull_score(sharp, clip, is_best, g.is_some(), row.legacy_eyes, aesthetic);
+            let (stars, suggest) = suggestion(score);
+
+            let photo = self.catalog.photo(row.id);
+            let next_analysis = Analysis {
+                sharpness: sharp,
+                clipped: clip,
+                group: g,
+                best: is_best,
+                eyes_open: row.legacy_eyes,
+                aesthetic: Some(aesthetic),
+                cull_score: score,
+                suggested: stars,
+                // preserve any Image Quality Scanner verdict/score on the photo
+                quality: photo.and_then(|ph| ph.analysis).and_then(|a| a.quality),
+            };
+            if photo.and_then(|ph| ph.analysis) != Some(next_analysis) {
+                ops.push(Op::SetAnalysis { id: row.id, analysis: Some(next_analysis) });
+            }
+            if photo.and_then(|ph| ph.cull_report.as_deref()) != Some(&row.report) {
+                ops.push(Op::SetCullReport { id: row.id, report: Some(Box::new(row.report.clone())) });
+            }
+
+            let flag = photo.map(|ph| ph.flag).unwrap_or_default();
+            if options.reject_below.is_some_and(|t| sharp < t) && flag != Flag::Reject {
+                ops.push(Op::SetFlag { id: row.id, flag: Flag::Reject });
+                rejected += 1;
+            } else if options.pick_best && is_best && flag == Flag::None {
+                ops.push(Op::SetFlag { id: row.id, flag: Flag::Pick });
+                picked += 1;
+            }
+            if let Some(stars) = stars
+                && options.apply_ratings
+                && photo.is_some_and(|ph| ph.rating == 0)
+            {
+                ops.push(Op::SetRating { id: row.id, rating: stars });
+                rated += 1;
+            }
+            if options.apply_flags && flag == Flag::None && suggest != 0 {
+                ops.push(Op::SetFlag { id: row.id, flag: if suggest == 2 { Flag::Reject } else { Flag::Pick } });
+                flagged += 1;
+            }
+
+            report_map.insert(row.id, row.report.clone());
+            let mut entry = report_json(row.id, &row.report);
+            if let Some(obj) = entry.as_object_mut() {
+                // Legacy fields preserved for full compatibility with existing callers/tests.
+                obj.insert("sharpness".into(), json!(round1(sharp)));
+                obj.insert("group".into(), json!(g));
+                obj.insert("best".into(), json!(is_best));
+                obj.insert("eyesOpen".into(), json!(row.legacy_eyes));
+                obj.insert("cullScore".into(), json!(score.map(round3)));
+                obj.insert("suggestedStars".into(), json!(stars));
+                obj.insert(
+                    "suggestedFlag".into(),
+                    json!(match suggest {
+                        1 => "pick",
+                        2 => "reject",
+                        _ => "",
+                    }),
+                );
+                obj.insert("cached".into(), json!(row.cached));
+            }
+            out.push(entry);
+        }
+
+        // Optional label/collection routing in the same undo step when requested on `photo.analyze`.
+        let extra_summary = if let Some(stripped) = options.extra_apply_params.as_ref() {
+            let target_ids: Vec<PhotoId> = rows.iter().map(|r| r.id).collect();
+            let (extra_ops, sum) = apply_batch_ops(self, &target_ids, Some(&report_map), stripped, C)?;
+            ops.extend(extra_ops);
+            Some(sum)
+        } else {
+            None
+        };
+
+        // Optional catalog stacking of detected bursts with the highest-ranked candidate on top.
+        let (mut stacks_created, mut stacked_photos) = (0usize, 0usize);
+        if options.stack_bursts && !best.is_empty() {
+            let mut gids: Vec<u32> = best.keys().copied().collect();
+            gids.sort_unstable();
+            let mut raw_groups = Vec::with_capacity(gids.len());
+            for gid in gids {
+                if let (Some(&bi), Some(members)) = (best.get(&gid), burst_members.get(&gid))
+                    && let Some(top_row) = rows.get(bi)
+                {
+                    raw_groups.push((top_row.id, top_row.report.burst_rank(), members.clone()));
+                }
+            }
+            let (stack_ops, sc, sp) = build_stack_ops(self, &raw_groups, options.collapsed);
+            ops.extend(stack_ops);
+            stacks_created = sc;
+            stacked_photos = sp;
+        }
+
+        let counts = count_badges(rows.iter().map(|r| r.report.effective_badge()));
+        if !ops.is_empty() {
+            self.commit("Assisted Culling", Op::Batch { ops })?;
+        }
+        let eyes_unavailable = eyes_gap.map(|g| json!({"reason": g.reason.as_str(), "message": g.message, "photos": g.photos}));
+        let mut resp = json!({
+            "active": false,
+            "done": true,
+            "cancelled": cancelled,
+            "photos": out,
+            "groups": best.len(),
+            "rejected": rejected,
+            "picked": picked,
+            "rated": rated,
+            "flagged": flagged,
+            "cached": cached_count,
+            "measured": measured_count,
+            "stacks": stacks_created,
+            "stacked": stacked_photos,
+            "counts": counts,
+            "failed": failed,
+            "eyesUnavailable": eyes_unavailable,
+        });
+        if let (Some(obj), Some(extra)) = (resp.as_object_mut(), extra_summary) {
+            let extra_flagged = extra.get("flagged").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let extra_rated = extra.get("rated").and_then(Value::as_u64).unwrap_or(0) as usize;
+            obj.insert("flagged".into(), json!(flagged + extra_flagged));
+            obj.insert("rated".into(), json!(rated + extra_rated));
+            obj.insert("labeled".into(), extra["labeled"].clone());
+            obj.insert("addedToCollections".into(), extra["addedToCollections"].clone());
+            obj.insert("removedFromCollection".into(), extra["removedFromCollection"].clone());
+        }
+        Ok(resp)
+    }
+
+    fn wait_for_cull_analyze(&mut self, limit: Duration) -> Value {
+        let began = Instant::now();
+        let mut last: Option<(Value, Value)> = None;
+        loop {
+            let step = self.cull_analyze_advance();
+            if step["done"] == true || step["active"] != true {
+                return step;
+            }
+            if began.elapsed() >= limit {
+                let mut progress = step;
+                progress["timedOut"] = json!(true);
+                return progress;
+            }
+            let now = (step["measured"].clone(), step["remaining"].clone());
+            if last.as_ref() == Some(&now) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            last = Some(now);
+        }
+    }
+}
+
 fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.analyze";
+    if p.get("cancel").and_then(Value::as_bool).unwrap_or(false) {
+        let cancelled = s.cull_analyze.as_ref().is_some_and(|run| {
+            run.cancel.store(true, Ordering::Relaxed);
+            true
+        });
+        return Ok(json!({"cancelled": cancelled}));
+    }
+    if p.get("status").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(match &s.cull_analyze {
+            Some(run) => run.progress(),
+            None => json!({"active": false, "done": false}),
+        });
+    }
     let ids = resolve_targets(s, p, C)?;
-    let reject_below = p.get("rejectBelow").and_then(Value::as_f64).map(|v| v as f32);
-    let pick_best = p.get("pickBest").and_then(Value::as_bool).unwrap_or(false);
-    let apply_ratings = p.get("applyRatings").and_then(Value::as_bool).unwrap_or(false);
-    let apply_flags = p.get("applyFlags").and_then(Value::as_bool).unwrap_or(false);
-    let rescan = p.get("rescan").and_then(Value::as_bool).unwrap_or(false);
-    let reset_overrides = p.get("resetOverrides").and_then(Value::as_bool).unwrap_or(false);
-    let ignore_timestamp = p.get("ignoreTimestamp").and_then(Value::as_bool).unwrap_or(false);
-    let stack_bursts = p.get("stackBursts").and_then(Value::as_bool).unwrap_or(false);
-    let collapsed = p.get("collapsed").and_then(Value::as_bool).unwrap_or(true);
     let (gap, same) = burst_params(p, C)?;
     let thresholds = parse_thresholds(p, C, CullThresholds::default())?;
+    let rescan = p.get("rescan").and_then(Value::as_bool).unwrap_or(false);
+    let reset_overrides = p.get("resetOverrides").and_then(Value::as_bool).unwrap_or(false);
+    let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let extra_apply_params = if has_extra_apply_params(p) {
+        let mut stripped = p.clone();
+        if let Some(obj) = stripped.as_object_mut() {
+            // Avoid double-applying legacy `applyFlags` / `applyRatings` handled above.
+            obj.insert("applyFlags".into(), json!(false));
+            obj.insert("applyRatings".into(), json!(false));
+        }
+        Some(stripped)
+    } else {
+        None
+    };
+    let options = CullAnalyzeOptions {
+        reject_below: p.get("rejectBelow").and_then(Value::as_f64).map(|v| v as f32),
+        pick_best: p.get("pickBest").and_then(Value::as_bool).unwrap_or(false),
+        apply_ratings: p.get("applyRatings").and_then(Value::as_bool).unwrap_or(false),
+        apply_flags: p.get("applyFlags").and_then(Value::as_bool).unwrap_or(false),
+        reset_overrides,
+        ignore_timestamp: p.get("ignoreTimestamp").and_then(Value::as_bool).unwrap_or(false),
+        stack_bursts: p.get("stackBursts").and_then(Value::as_bool).unwrap_or(false),
+        collapsed: p.get("collapsed").and_then(Value::as_bool).unwrap_or(true),
+        gap,
+        same,
+        thresholds,
+        extra_apply_params,
+    };
 
-    // Only touch optional face/eye detectors when at least one photo needs pixel measurement.
-    let mut eye_dir: Option<std::path::PathBuf> = None;
-    let mut detector: Option<std::sync::Arc<super::face_detect::Finder>> = None;
-    let mut eyes_gap: Option<EyesGapRun> = None;
-    let mut eyes_unmeasured = 0usize;
-    let mut detectors_checked = false;
+    if s.cull_analyze.as_ref().is_some_and(|run| !run.cancel.load(Ordering::Relaxed)) {
+        return Err(bad(C, "an Assisted Culling scan is in progress already (`{\"cancel\": true}` stops it)"));
+    }
 
     let mut rows: Vec<MeasuredPhoto> = Vec::with_capacity(ids.len());
+    let mut queue: VecDeque<PhotoId> = VecDeque::new();
     let mut failed = Vec::new();
-    let (mut cached_count, mut measured_count) = (0usize, 0usize);
+    let mut cached_count = 0usize;
 
     for id in ids {
-        let Some(photo) = s.catalog.photo(id).cloned() else {
+        let Some(photo) = s.catalog.photo(id) else {
             failed.push(json!([id.0, "no such photo"]));
             continue;
         };
-        let stamp = crate::media::content_key(&photo);
+        let stamp = crate::media::content_key(photo);
         let captured = photo.captured.as_deref().and_then(secs);
 
         // Reuse cached per-photo CullReport when source stamp matches and signature is stored.
@@ -1038,218 +1557,63 @@ fn analyze(s: &mut Session, p: &Value) -> Result<Value> {
             cached_count += 1;
             continue;
         }
-
-        if !detectors_checked {
-            use super::face_detect::NoDetector;
-            eye_dir = s.eye_model_dir();
-            // A missing or broken face model is reported with the answer, not hidden: culling still runs, without eyes.
-            (detector, eyes_gap) = match super::face_detect::detector(s) {
-                Ok(d) => (Some(d), None),
-                Err(NoDetector::NotInstalled(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelNotInstalled, message, photos: 0 })),
-                Err(NoDetector::Unusable(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelUnusable, message, photos: 0 })),
-            };
-            detectors_checked = true;
-        }
-
-        match s.source_now(id, crate::media::SourceLevel::Thumb) {
-            Ok(src) => {
-                let er = cached_eye_report(s, eye_dir.as_deref(), &photo);
-                let has_cached_eyes = er.as_ref().is_some_and(|r| !r.eyes.is_empty());
-                if !has_cached_eyes && detector.is_none() {
-                    eyes_unmeasured += 1;
-                }
-                let prev_manual = if reset_overrides { None } else { photo.cull_report.as_deref().and_then(|r| r.manual) };
-                let (report, sig, legacy_eyes) =
-                    measure_photo(&src, &photo, stamp.clone(), er.as_ref(), detector.as_deref(), &mut eyes_gap, prev_manual, thresholds);
-                s.signatures.insert(stamp, sig);
-                rows.push(MeasuredPhoto { id, captured, sig, report, legacy_eyes, cached: false });
-                measured_count += 1;
-            }
-            Err(e) => failed.push(json!([id.0, e])),
-        }
-    }
-    if let Some(gap) = eyes_gap.as_mut().filter(|g| g.reason != EyesGap::DetectFailed) {
-        gap.photos = eyes_unmeasured;
-    }
-    if eyes_gap.as_ref().is_some_and(|g| g.photos == 0) {
-        eyes_gap = None;
+        queue.push_back(id);
     }
 
-    // Burst / visual similarity grouping.
-    rows.sort_by_key(|r| (r.captured.unwrap_or(i64::MAX), r.id));
-    let group_of = assign_burst_groups(&rows, gap, same, ignore_timestamp);
-    let best = best_per_group(&rows, &group_of);
-
-    let mut ops = Vec::new();
-    let (mut rejected, mut picked) = (0usize, 0usize);
-    let (mut rated, mut flagged) = (0usize, 0usize);
-    let mut out = Vec::with_capacity(rows.len());
-    let mut report_map: HashMap<PhotoId, CullReport> = HashMap::with_capacity(rows.len());
-    let mut burst_members: HashMap<u32, Vec<PhotoId>> = HashMap::new();
-
-    for (i, row) in rows.iter_mut().enumerate() {
-        let g = group_of.get(i).copied().flatten();
-        let is_best = g.is_some_and(|gid| best.get(&gid).is_some_and(|&bi| bi == i));
-        row.report.burst_group = g;
-        row.report.burst_best = is_best;
-        row.report.overall = compute_overall(&row.report);
-        row.report.evaluate(thresholds);
-        if let Some(gid) = g {
-            burst_members.entry(gid).or_default().push(row.id);
-        }
-
-        let sharp = row.report.subject_focus;
-        let clip = row.report.clipped;
-        let aesthetic = row.report.aesthetic;
-        let score = lcc_pipeline::cull::cull_score(sharp, clip, is_best, g.is_some(), row.legacy_eyes, aesthetic);
-        let (stars, suggest) = suggestion(score);
-
-        let photo = s.catalog.photo(row.id);
-        let next_analysis = Analysis {
-            sharpness: sharp,
-            clipped: clip,
-            group: g,
-            best: is_best,
-            eyes_open: row.legacy_eyes,
-            aesthetic: Some(aesthetic),
-            cull_score: score,
-            suggested: stars,
-            // preserve any Image Quality Scanner verdict/score on the photo
-            quality: photo.and_then(|ph| ph.analysis).and_then(|a| a.quality),
-        };
-        if photo.and_then(|ph| ph.analysis) != Some(next_analysis) {
-            ops.push(Op::SetAnalysis { id: row.id, analysis: Some(next_analysis) });
-        }
-        if photo.and_then(|ph| ph.cull_report.as_deref()) != Some(&row.report) {
-            ops.push(Op::SetCullReport { id: row.id, report: Some(Box::new(row.report.clone())) });
-        }
-
-        let flag = photo.map(|ph| ph.flag).unwrap_or_default();
-        if reject_below.is_some_and(|t| sharp < t) && flag != Flag::Reject {
-            ops.push(Op::SetFlag { id: row.id, flag: Flag::Reject });
-            rejected += 1;
-        } else if pick_best && is_best && flag == Flag::None {
-            ops.push(Op::SetFlag { id: row.id, flag: Flag::Pick });
-            picked += 1;
-        }
-        if let Some(stars) = stars
-            && apply_ratings
-            && photo.is_some_and(|ph| ph.rating == 0)
-        {
-            ops.push(Op::SetRating { id: row.id, rating: stars });
-            rated += 1;
-        }
-        if apply_flags && flag == Flag::None && suggest != 0 {
-            ops.push(Op::SetFlag { id: row.id, flag: if suggest == 2 { Flag::Reject } else { Flag::Pick } });
-            flagged += 1;
-        }
-
-        report_map.insert(row.id, row.report.clone());
-        let mut entry = report_json(row.id, &row.report);
-        if let Some(obj) = entry.as_object_mut() {
-            // Legacy fields preserved for full compatibility with existing callers/tests.
-            obj.insert("sharpness".into(), json!(round1(sharp)));
-            obj.insert("group".into(), json!(g));
-            obj.insert("best".into(), json!(is_best));
-            obj.insert("eyesOpen".into(), json!(row.legacy_eyes));
-            obj.insert("cullScore".into(), json!(score.map(round3)));
-            obj.insert("suggestedStars".into(), json!(stars));
-            obj.insert(
-                "suggestedFlag".into(),
-                json!(match suggest {
-                    1 => "pick",
-                    2 => "reject",
-                    _ => "",
-                }),
-            );
-            obj.insert("cached".into(), json!(row.cached));
-        }
-        out.push(entry);
+    if queue.is_empty() {
+        // Every target is already cached (or missing): finish immediately without an empty activity row.
+        return s.finish_cull_analyze_rows(&options, rows, failed, cached_count, 0, None, false);
     }
 
-    // Optional label/collection routing in the same undo step when requested on `photo.analyze`.
-    let has_extra_apply = [
-        "selectLabel",
-        "reviewLabel",
-        "rejectLabel",
-        "selectCollection",
-        "reviewCollection",
-        "rejectCollection",
-        "documentCollection",
-        "selectFlag",
-        "reviewFlag",
-        "rejectFlag",
-        "selectStars",
-        "reviewStars",
-        "rejectStars",
-    ]
-    .iter()
-    .any(|k| p.get(*k).is_some_and(|v| !v.is_null() && v.as_str() != Some("")));
-
-    let extra_summary = if has_extra_apply {
-        let mut stripped = p.clone();
-        if let Some(obj) = stripped.as_object_mut() {
-            // Avoid double-applying legacy `applyFlags` / `applyRatings` handled above.
-            obj.insert("applyFlags".into(), json!(false));
-            obj.insert("applyRatings".into(), json!(false));
-        }
-        let target_ids: Vec<PhotoId> = rows.iter().map(|r| r.id).collect();
-        let (extra_ops, sum) = apply_batch_ops(s, &target_ids, Some(&report_map), &stripped, C)?;
-        ops.extend(extra_ops);
-        Some(sum)
-    } else {
-        None
+    use super::face_detect::NoDetector;
+    let eye_dir = s.eye_model_dir();
+    // A missing or broken face model is reported with the answer, not hidden: culling still runs, without eyes.
+    let (detector, eyes_gap) = match super::face_detect::detector(s) {
+        Ok(d) => (Some(d), None),
+        Err(NoDetector::NotInstalled(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelNotInstalled, message, photos: 0 })),
+        Err(NoDetector::Unusable(message)) => (None, Some(EyesGapRun { reason: EyesGap::ModelUnusable, message, photos: 0 })),
     };
 
-    // Optional catalog stacking of detected bursts with the highest-ranked candidate on top.
-    let (mut stacks_created, mut stacked_photos) = (0usize, 0usize);
-    if stack_bursts && !best.is_empty() {
-        let mut gids: Vec<u32> = best.keys().copied().collect();
-        gids.sort_unstable();
-        let mut raw_groups = Vec::with_capacity(gids.len());
-        for gid in gids {
-            if let (Some(&bi), Some(members)) = (best.get(&gid), burst_members.get(&gid))
-                && let Some(top_row) = rows.get(bi)
-            {
-                raw_groups.push((top_row.id, top_row.report.burst_rank(), members.clone()));
-            }
+    if s.cull_analyze.as_ref().is_some_and(|run| run.cancel.load(Ordering::Relaxed)) {
+        let _ = s.cull_analyze_advance();
+        if s.cull_analyze.as_ref().is_some_and(|run| run.cancel.load(Ordering::Relaxed)) {
+            s.cull_analyze = None;
         }
-        let (stack_ops, sc, sp) = build_stack_ops(s, &raw_groups, collapsed);
-        ops.extend(stack_ops);
-        stacks_created = sc;
-        stacked_photos = sp;
     }
 
-    let counts = count_badges(rows.iter().map(|r| r.report.effective_badge()));
-    if !ops.is_empty() {
-        s.commit("Assisted Culling", Op::Batch { ops })?;
-    }
-    let eyes_unavailable = eyes_gap.map(|g| json!({"reason": g.reason.as_str(), "message": g.message, "photos": g.photos}));
-    let mut resp = json!({
-        "photos": out,
-        "groups": best.len(),
-        "rejected": rejected,
-        "picked": picked,
-        "rated": rated,
-        "flagged": flagged,
-        "cached": cached_count,
-        "measured": measured_count,
-        "stacks": stacks_created,
-        "stacked": stacked_photos,
-        "counts": counts,
-        "failed": failed,
-        "eyesUnavailable": eyes_unavailable,
+    let total = queue.len() as u64;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let task = s.activity.start_batch("cullAnalyze", "Analyzing photos for culling", Cancel::Flag(cancel.clone()));
+    task.progress(0, total);
+    s.cull_analyze = Some(CullAnalyzeRun {
+        queue,
+        options,
+        eye_dir,
+        detector,
+        eyes_gap,
+        eyes_unmeasured: 0,
+        cancel,
+        inflight: None,
+        rows,
+        failed,
+        cached: cached_count,
+        measured: 0,
+        failed_worker: 0,
+        cancelled: false,
+        total,
+        task,
+        paced: !wait,
     });
-    if let (Some(obj), Some(extra)) = (resp.as_object_mut(), extra_summary) {
-        let extra_flagged = extra.get("flagged").and_then(Value::as_u64).unwrap_or(0) as usize;
-        let extra_rated = extra.get("rated").and_then(Value::as_u64).unwrap_or(0) as usize;
-        obj.insert("flagged".into(), json!(flagged + extra_flagged));
-        obj.insert("rated".into(), json!(rated + extra_rated));
-        obj.insert("labeled".into(), extra["labeled"].clone());
-        obj.insert("addedToCollections".into(), extra["addedToCollections"].clone());
-        obj.insert("removedFromCollection".into(), extra["removedFromCollection"].clone());
+    if wait {
+        return Ok(s.wait_for_cull_analyze(WAIT_LIMIT));
     }
-    Ok(resp)
+    Ok(json!({"started": true, "active": true, "done": false, "photos": total, "cached": cached_count}))
+}
+
+/// Cheap every frame: moves a background Assisted Culling scan along and answers its progress;
+/// the frame it ends, writes every score in one undo step and returns its summary once.
+pub fn analyze_pump(s: &mut Session, _: &Value) -> Result<Value> {
+    Ok(s.cull_analyze_advance())
 }
 
 /// Instant zero-decode re-evaluation of cached [`CullReport`] badges under new thresholds.
@@ -1346,138 +1710,449 @@ fn set_badge(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"changed": changed, "badge": badge_str.to_ascii_lowercase()}))
 }
 
+/// Parsed options carried across a background `cull.stackBursts` run.
+struct CullStackOptions {
+    gap: f64,
+    same: f32,
+    ignore_timestamp: bool,
+    collapsed: bool,
+    pick_best: bool,
+}
+
+struct StackFrame {
+    id: PhotoId,
+    stamp: String,
+    source: crate::media::SourceRef,
+}
+
+struct StackOutcome {
+    id: PhotoId,
+    stamp: String,
+    result: std::result::Result<[f32; 64], String>,
+}
+
+/// A background burst-stacking run (`cull.stackBursts` / `cull.stackBurstsPump`): decodes thumbnails
+/// only for photos without a cached signature, caches every signature as it arrives, and creates
+/// catalog stacks in one undo step when done.
+pub struct CullStackRun {
+    queue: VecDeque<PhotoId>,
+    options: CullStackOptions,
+    cancel: Arc<AtomicBool>,
+    inflight: Option<Inflight<StackOutcome>>,
+    rows: Vec<MeasuredPhoto>,
+    failed: Vec<Value>,
+    cached: usize,
+    measured: usize,
+    failed_worker: usize,
+    cancelled: bool,
+    total: u64,
+    task: TaskGuard,
+    paced: bool,
+}
+
+impl CullStackRun {
+    fn done_count(&self) -> u64 {
+        (self.measured + self.failed_worker) as u64
+    }
+
+    fn progress(&self) -> Value {
+        let inflight = self.inflight.as_ref().map_or(0, |b| b.total.saturating_sub(b.done) as u64);
+        json!({
+            "active": true,
+            "done": false,
+            "photos": self.total,
+            "cached": self.cached,
+            "measured": self.measured,
+            "remaining": self.queue.len() as u64 + inflight,
+            "cancelled": self.cancel.load(Ordering::Relaxed),
+        })
+    }
+}
+
+fn stack_row_for(photo: &Photo, stamp: String, sig: [f32; 64], cached: bool) -> MeasuredPhoto {
+    let captured = photo.captured.as_deref().and_then(secs);
+    let fallback_sharp = photo.analysis.map_or(0.0, |a| a.sharpness);
+    let report = photo.cull_report.as_deref().cloned().unwrap_or_else(|| CullReport {
+        version: 0,
+        content_stamp: Some(stamp),
+        subject_focus: fallback_sharp,
+        frame_focus: fallback_sharp,
+        face_aware: false,
+        eye_focus: None,
+        eyes: EyesState::None,
+        misfire: 0.0,
+        underexposed: 0.0,
+        overexposed: 0.0,
+        document: 0.0,
+        clipped: 0.0,
+        aesthetic: 5.0,
+        overall: fallback_sharp,
+        burst_group: None,
+        burst_best: false,
+        signature_q: lcc_pipeline::cull::quantize_signature(&sig),
+        faces: Vec::new(),
+        auto_badge: CullBadge::Review,
+        manual: None,
+        reasons: CullReasons::default(),
+        thresholds: CullThresholds::default(),
+    });
+    MeasuredPhoto { id: photo.id, captured, sig, report, legacy_eyes: None, cached }
+}
+
+fn spawn_stack_batch(frames: Vec<StackFrame>, handle: TaskHandle) -> std::result::Result<Inflight<StackOutcome>, (Vec<PhotoId>, String)> {
+    let total = frames.len();
+    let ids: Vec<PhotoId> = frames.iter().map(|f| f.id).collect();
+    let (tx, rx) = channel();
+    let spawned = std::thread::Builder::new().name("cull-stack-bursts".into()).spawn(move || {
+        use rayon::prelude::*;
+        frames.into_par_iter().for_each_with(tx, |tx, frame| {
+            let result = match frame.source.load() {
+                Ok(src) => {
+                    let sig = lcc_pipeline::cull::signature(&src);
+                    handle.item_done();
+                    Ok(sig)
+                }
+                Err(e) => {
+                    handle.item_failed(e.clone());
+                    Err(e)
+                }
+            };
+            let _ = tx.send(StackOutcome { id: frame.id, stamp: frame.stamp, result });
+        });
+    });
+    match spawned {
+        Ok(_) => Ok(Inflight { rx, done: 0, total }),
+        Err(e) => {
+            let msg = format!("worker thread unavailable: {e}");
+            for _ in 0..total {
+                handle.item_failed(msg.clone());
+            }
+            Err((ids, msg))
+        }
+    }
+}
+
+impl Session {
+    /// One step of a background burst-stacking run (`cull.stackBurstsPump`): drains finished
+    /// signatures into `self.signatures` and launches the next batch, or — once done — builds
+    /// catalog stacks in one undo step. Cancelling keeps every decoded signature cached and leaves
+    /// existing stacks untouched.
+    pub fn cull_stack_advance(&mut self) -> Value {
+        let Some(mut run) = self.cull_stack.take() else {
+            return json!({"active": false, "done": false});
+        };
+        loop {
+            let mut batch = run.inflight.take();
+            let mut finished = false;
+            if let Some(b) = batch.as_mut() {
+                let mut disconnected = false;
+                loop {
+                    match b.rx.try_recv() {
+                        Ok(outcome) => {
+                            match outcome.result {
+                                Ok(sig) => {
+                                    self.signatures.insert(outcome.stamp.clone(), sig);
+                                    if let Some(photo) = self.catalog.photo(outcome.id) {
+                                        run.rows.push(stack_row_for(photo, outcome.stamp, sig, false));
+                                    }
+                                    run.measured += 1;
+                                }
+                                Err(e) => {
+                                    run.failed.push(json!([outcome.id.0, e]));
+                                    run.failed_worker += 1;
+                                }
+                            }
+                            b.done += 1;
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(TryRecvError::Empty) => break,
+                    }
+                }
+                finished = b.done >= b.total || disconnected;
+            }
+            if let Some(b) = batch.take()
+                && !finished
+            {
+                run.inflight = Some(b);
+                run.task.progress(run.done_count(), run.total);
+                let progress = run.progress();
+                self.cull_stack = Some(run);
+                return progress;
+            }
+            if run.cancel.load(Ordering::Relaxed) {
+                run.cancelled = true;
+            }
+            if run.cancelled || run.queue.is_empty() {
+                return match self.finish_cull_stack(run) {
+                    Ok(summary) => summary,
+                    Err(e) => json!({"active": false, "done": true, "error": e.to_string()}),
+                };
+            }
+            if run.paced
+                && let Some(why) = self.spare_held()
+            {
+                run.task.progress(run.done_count(), run.total);
+                let mut progress = run.progress();
+                progress["heldBy"] = json!(why);
+                self.cull_stack = Some(run);
+                return progress;
+            }
+            let next: Vec<PhotoId> = run.queue.drain(..LANES.min(run.queue.len())).collect();
+            let mut frames = Vec::with_capacity(next.len());
+            for id in next {
+                let Some(photo) = self.catalog.photo(id).cloned() else {
+                    run.failed_worker += 1;
+                    continue;
+                };
+                let stamp = crate::media::content_key(&photo);
+                let source = self.media.source_ref(&photo, crate::media::SourceLevel::Thumb);
+                frames.push(StackFrame { id, stamp, source });
+            }
+            if frames.is_empty() {
+                continue;
+            }
+            match spawn_stack_batch(frames, run.task.handle()) {
+                Ok(inflight) => {
+                    run.inflight = Some(inflight);
+                    run.task.progress(run.done_count(), run.total);
+                    let progress = run.progress();
+                    self.cull_stack = Some(run);
+                    return progress;
+                }
+                Err((lost, msg)) => {
+                    for id in lost {
+                        run.failed.push(json!([id.0, msg]));
+                        run.failed_worker += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish_cull_stack(&mut self, run: CullStackRun) -> Result<Value> {
+        let CullStackRun { options, rows, failed, cached, measured, cancelled, task, .. } = run;
+        if cancelled {
+            drop(task);
+            return Ok(json!({
+                "active": false,
+                "done": true,
+                "cancelled": true,
+                "groups": [],
+                "stacks": 0,
+                "stacked": 0,
+                "picked": 0,
+                "cached": cached,
+                "measured": measured,
+                "failed": failed,
+            }));
+        }
+        let summary = self.finish_cull_stack_rows(&options, rows, failed, cached, measured);
+        drop(task);
+        summary
+    }
+
+    fn finish_cull_stack_rows(
+        &mut self,
+        options: &CullStackOptions,
+        mut rows: Vec<MeasuredPhoto>,
+        failed: Vec<Value>,
+        cached: usize,
+        measured: usize,
+    ) -> Result<Value> {
+        rows.sort_by_key(|r| (r.captured.unwrap_or(i64::MAX), r.id));
+        let group_of = assign_burst_groups(&rows, options.gap, options.same, options.ignore_timestamp);
+        let best = best_per_group(&rows, &group_of);
+
+        let mut ops = Vec::new();
+        let mut picked = 0usize;
+        let mut burst_members: HashMap<u32, Vec<PhotoId>> = HashMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            let g = group_of.get(i).copied().flatten();
+            let is_best = g.is_some_and(|gid| best.get(&gid).is_some_and(|&bi| bi == i));
+            if let Some(gid) = g {
+                burst_members.entry(gid).or_default().push(row.id);
+            }
+            if let Some(photo) = self.catalog.photo(row.id) {
+                if let Some(orig) = photo.cull_report.as_deref()
+                    && (orig.burst_group != g || orig.burst_best != is_best)
+                {
+                    let mut next = orig.clone();
+                    next.burst_group = g;
+                    next.burst_best = is_best;
+                    if next.is_measured() {
+                        next.overall = compute_overall(&next);
+                        next.evaluate(next.thresholds);
+                    }
+                    ops.push(Op::SetCullReport { id: row.id, report: Some(Box::new(next)) });
+                }
+                if let Some(mut a) = photo.analysis
+                    && (a.group != g || a.best != is_best)
+                {
+                    a.group = g;
+                    a.best = is_best;
+                    ops.push(Op::SetAnalysis { id: row.id, analysis: Some(a) });
+                }
+                if options.pick_best && is_best && photo.flag == Flag::None {
+                    ops.push(Op::SetFlag { id: row.id, flag: Flag::Pick });
+                    picked += 1;
+                }
+            }
+        }
+
+        let mut gids: Vec<u32> = best.keys().copied().collect();
+        gids.sort_unstable();
+        let mut raw_groups = Vec::with_capacity(gids.len());
+        let mut group_json = Vec::with_capacity(gids.len());
+        for gid in gids {
+            if let (Some(&bi), Some(members)) = (best.get(&gid), burst_members.get(&gid))
+                && let Some(top_row) = rows.get(bi)
+            {
+                raw_groups.push((top_row.id, top_row.report.burst_rank(), members.clone()));
+                group_json.push(json!({
+                    "group": gid,
+                    "top": top_row.id.0,
+                    "photos": members.iter().map(|id| id.0).collect::<Vec<_>>(),
+                }));
+            }
+        }
+        let (stack_ops, stacks, stacked) = build_stack_ops(self, &raw_groups, options.collapsed);
+        ops.extend(stack_ops);
+
+        if !ops.is_empty() {
+            self.commit("Stack Similar Bursts", Op::Batch { ops })?;
+        }
+        Ok(json!({
+            "active": false,
+            "done": true,
+            "cancelled": false,
+            "groups": group_json,
+            "stacks": stacks,
+            "stacked": stacked,
+            "picked": picked,
+            "cached": cached,
+            "measured": measured,
+            "failed": failed,
+        }))
+    }
+
+    fn wait_for_cull_stack(&mut self, limit: Duration) -> Value {
+        let began = Instant::now();
+        let mut last: Option<(Value, Value)> = None;
+        loop {
+            let step = self.cull_stack_advance();
+            if step["done"] == true || step["active"] != true {
+                return step;
+            }
+            if began.elapsed() >= limit {
+                let mut progress = step;
+                progress["timedOut"] = json!(true);
+                return progress;
+            }
+            let now = (step["measured"].clone(), step["remaining"].clone());
+            if last.as_ref() == Some(&now) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            last = Some(now);
+        }
+    }
+}
+
 /// Group rapid-fire bursts or visually near-identical frames into real catalog stacks, keeping the
-/// highest-ranked candidate on top for side-by-side comparison. Uses cached signatures whenever available.
+/// highest-ranked candidate on top for side-by-side comparison. Uses cached signatures immediately;
+/// photos lacking a cached signature are decoded in the background under an Activity row.
 fn stack_bursts(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "cull.stackBursts";
+    if p.get("cancel").and_then(Value::as_bool).unwrap_or(false) {
+        let cancelled = s.cull_stack.as_ref().is_some_and(|run| {
+            run.cancel.store(true, Ordering::Relaxed);
+            true
+        });
+        return Ok(json!({"cancelled": cancelled}));
+    }
+    if p.get("status").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(match &s.cull_stack {
+            Some(run) => run.progress(),
+            None => json!({"active": false, "done": false}),
+        });
+    }
     let ids = resolve_targets(s, p, C)?;
     let (gap, same) = burst_params(p, C)?;
-    let ignore_timestamp = p.get("ignoreTimestamp").and_then(Value::as_bool).unwrap_or(false);
-    let collapsed = p.get("collapsed").and_then(Value::as_bool).unwrap_or(true);
-    let pick_best = p.get("pickBest").and_then(Value::as_bool).unwrap_or(false);
+    let wait = p.get("wait").and_then(Value::as_bool).unwrap_or(false);
+    let options = CullStackOptions {
+        gap,
+        same,
+        ignore_timestamp: p.get("ignoreTimestamp").and_then(Value::as_bool).unwrap_or(false),
+        collapsed: p.get("collapsed").and_then(Value::as_bool).unwrap_or(true),
+        pick_best: p.get("pickBest").and_then(Value::as_bool).unwrap_or(false),
+    };
+
+    if s.cull_stack.as_ref().is_some_and(|run| !run.cancel.load(Ordering::Relaxed)) {
+        return Err(bad(C, "a burst-stacking run is in progress already (`{\"cancel\": true}` stops it)"));
+    }
 
     let mut rows: Vec<MeasuredPhoto> = Vec::with_capacity(ids.len());
-    let mut failed = Vec::new();
+    let mut queue: VecDeque<PhotoId> = VecDeque::new();
+    let mut cached = 0usize;
     for id in ids {
-        let Some(photo) = s.catalog.photo(id).cloned() else { continue };
-        let stamp = crate::media::content_key(&photo);
-        let captured = photo.captured.as_deref().and_then(secs);
+        let Some(photo) = s.catalog.photo(id) else { continue };
+        let stamp = crate::media::content_key(photo);
         let sig = photo
             .cull_report
             .as_deref()
             .and_then(|r| lcc_pipeline::cull::dequantize_signature(&r.signature_q))
             .or_else(|| s.signatures.get(&stamp).copied());
-        let sig = match sig {
-            Some(v) => v,
-            None => match s.source_now(id, crate::media::SourceLevel::Thumb) {
-                Ok(src) => {
-                    let v = lcc_pipeline::cull::signature(&src);
-                    s.signatures.insert(stamp.clone(), v);
-                    v
-                }
-                Err(e) => {
-                    failed.push(json!([id.0, e]));
-                    continue;
-                }
-            },
-        };
-        let fallback_sharp = photo.analysis.map_or(0.0, |a| a.sharpness);
-        let report = photo.cull_report.as_deref().cloned().unwrap_or_else(|| CullReport {
-            version: 0,
-            content_stamp: Some(stamp),
-            subject_focus: fallback_sharp,
-            frame_focus: fallback_sharp,
-            face_aware: false,
-            eye_focus: None,
-            eyes: EyesState::None,
-            misfire: 0.0,
-            underexposed: 0.0,
-            overexposed: 0.0,
-            document: 0.0,
-            clipped: 0.0,
-            aesthetic: 5.0,
-            overall: fallback_sharp,
-            burst_group: None,
-            burst_best: false,
-            signature_q: lcc_pipeline::cull::quantize_signature(&sig),
-            faces: Vec::new(),
-            auto_badge: CullBadge::Review,
-            manual: None,
-            reasons: CullReasons::default(),
-            thresholds: CullThresholds::default(),
-        });
-        rows.push(MeasuredPhoto { id, captured, sig, report, legacy_eyes: None, cached: true });
-    }
-
-    rows.sort_by_key(|r| (r.captured.unwrap_or(i64::MAX), r.id));
-    let group_of = assign_burst_groups(&rows, gap, same, ignore_timestamp);
-    let best = best_per_group(&rows, &group_of);
-
-    let mut ops = Vec::new();
-    let mut picked = 0usize;
-    let mut burst_members: HashMap<u32, Vec<PhotoId>> = HashMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        let g = group_of.get(i).copied().flatten();
-        let is_best = g.is_some_and(|gid| best.get(&gid).is_some_and(|&bi| bi == i));
-        if let Some(gid) = g {
-            burst_members.entry(gid).or_default().push(row.id);
-        }
-        if let Some(photo) = s.catalog.photo(row.id) {
-            if let Some(orig) = photo.cull_report.as_deref()
-                && (orig.burst_group != g || orig.burst_best != is_best)
-            {
-                let mut next = orig.clone();
-                next.burst_group = g;
-                next.burst_best = is_best;
-                if next.is_measured() {
-                    next.overall = compute_overall(&next);
-                    next.evaluate(next.thresholds);
-                }
-                ops.push(Op::SetCullReport { id: row.id, report: Some(Box::new(next)) });
-            }
-            if let Some(mut a) = photo.analysis
-                && (a.group != g || a.best != is_best)
-            {
-                a.group = g;
-                a.best = is_best;
-                ops.push(Op::SetAnalysis { id: row.id, analysis: Some(a) });
-            }
-            if pick_best && is_best && photo.flag == Flag::None {
-                ops.push(Op::SetFlag { id: row.id, flag: Flag::Pick });
-                picked += 1;
-            }
+        if let Some(sig) = sig {
+            rows.push(stack_row_for(photo, stamp, sig, true));
+            cached += 1;
+        } else {
+            queue.push_back(id);
         }
     }
 
-    let mut gids: Vec<u32> = best.keys().copied().collect();
-    gids.sort_unstable();
-    let mut raw_groups = Vec::with_capacity(gids.len());
-    let mut group_json = Vec::with_capacity(gids.len());
-    for gid in gids {
-        if let (Some(&bi), Some(members)) = (best.get(&gid), burst_members.get(&gid))
-            && let Some(top_row) = rows.get(bi)
-        {
-            raw_groups.push((top_row.id, top_row.report.burst_rank(), members.clone()));
-            group_json.push(json!({
-                "group": gid,
-                "top": top_row.id.0,
-                "photos": members.iter().map(|id| id.0).collect::<Vec<_>>(),
-            }));
+    if queue.is_empty() {
+        // All signatures are already cached: group and stack immediately without an empty activity row.
+        return s.finish_cull_stack_rows(&options, rows, Vec::new(), cached, 0);
+    }
+
+    if s.cull_stack.as_ref().is_some_and(|run| run.cancel.load(Ordering::Relaxed)) {
+        let _ = s.cull_stack_advance();
+        if s.cull_stack.as_ref().is_some_and(|run| run.cancel.load(Ordering::Relaxed)) {
+            s.cull_stack = None;
         }
     }
-    let (stack_ops, stacks, stacked) = build_stack_ops(s, &raw_groups, collapsed);
-    ops.extend(stack_ops);
 
-    if !ops.is_empty() {
-        s.commit("Stack Similar Bursts", Op::Batch { ops })?;
+    let total = queue.len() as u64;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let task = s.activity.start_batch("cullStackBursts", "Stacking similar bursts", Cancel::Flag(cancel.clone()));
+    task.progress(0, total);
+    s.cull_stack = Some(CullStackRun {
+        queue,
+        options,
+        cancel,
+        inflight: None,
+        rows,
+        failed: Vec::new(),
+        cached,
+        measured: 0,
+        failed_worker: 0,
+        cancelled: false,
+        total,
+        task,
+        paced: !wait,
+    });
+    if wait {
+        return Ok(s.wait_for_cull_stack(WAIT_LIMIT));
     }
-    Ok(json!({
-        "groups": group_json,
-        "stacks": stacks,
-        "stacked": stacked,
-        "picked": picked,
-        "failed": failed,
-    }))
+    Ok(json!({"started": true, "active": true, "done": false, "photos": total, "cached": cached}))
+}
+
+/// Cheap every frame: moves a background burst-stacking run along and answers its progress;
+/// the frame it ends, writes catalog stacks in one undo step and returns its summary once.
+pub fn stack_bursts_pump(s: &mut Session, _: &Value) -> Result<Value> {
+    Ok(s.cull_stack_advance())
 }
 
 /// Apply Assisted Culling badges in bulk to Pick Flags, Star Ratings, Color Labels, and/or Collections.
@@ -1635,13 +2310,22 @@ pub fn specs() -> Vec<CommandSpec> {
             find_similar
         ),
         cmd!(
-            "photo.analyze",
+            query "photo.analyze",
             "Assisted Culling",
             [],
             None,
-            "{ids?, scope?: auto|selection|view|folder|collection|catalog, path?, subfolders?: bool, collection?: id, rescan?: bool (false: reuse cached scores), resetOverrides?: bool, subjectFocus?: 0..100 (35), eyeFocus?: 0..100 (35), requireEyesOpen?: bool (true), mainOnly?: bool (true), detectMisfires?: bool (true), misfireSensitivity?: 0..100 (50), detectExposure?: bool (true), exposureSensitivity?: 0..100 (50), detectDocuments?: bool (true), documentSensitivity?: 0..100 (50), selectMin?: 0..100 (60), rejectBelow?: 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, selectLabel?, reviewLabel?, rejectLabel?, selectCollection?, reviewCollection?, rejectCollection?, documentCollection?, moveFromCollection?, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), stackBursts?: bool (false), collapsed?: bool (true)}: evaluate photos for face-aware subject focus, eye focus & open/closed/uncertain eyes (never guessed from a stored face box; reports `eyesUnavailable` when the face model is missing/unusable/fails), misfires, under/overexposure, documents/receipts, and burst similarity; caches per-photo reports in the catalog and optionally stacks bursts or applies flags/ratings/labels/collections in one undo step",
+            "{ids?, scope?: auto|selection|view|folder|collection|catalog, path?, subfolders?: bool, collection?: id, rescan?: bool (false: reuse cached scores), resetOverrides?: bool, subjectFocus?: 0..100 (35), eyeFocus?: 0..100 (35), requireEyesOpen?: bool (true), mainOnly?: bool (true), detectMisfires?: bool (true), misfireSensitivity?: 0..100 (50), detectExposure?: bool (true), exposureSensitivity?: 0..100 (50), detectDocuments?: bool (true), documentSensitivity?: 0..100 (50), selectMin?: 0..100 (60), rejectBelow?: 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, selectLabel?, reviewLabel?, rejectLabel?, selectCollection?, reviewCollection?, rejectCollection?, documentCollection?, moveFromCollection?, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), stackBursts?: bool (false), collapsed?: bool (true), wait?: bool, cancel?: bool, status?: bool}: evaluate photos for face-aware subject focus, eye focus & open/closed/uncertain eyes (never guessed from a stored face box; reports `eyesUnavailable` when the face model is missing/unusable/fails), misfires, under/overexposure, documents/receipts, and burst similarity; caches per-photo reports in the catalog and optionally stacks bursts or applies flags/ratings/labels/collections in one undo step; decodes uncached photos in the background (activity row, cancellable — cancelling keeps measured photos, pumped via `photo.analyzePump`), completes immediately when all targets are already cached, and `wait: true` runs to completion now",
             always,
             analyze
+        ),
+        cmd!(
+            query "photo.analyzePump",
+            "Assisted Culling: Take Results",
+            [],
+            None,
+            "{}: cheap every frame: moves a background Assisted Culling scan along and returns its progress {active, done, photos, cached, measured, remaining, cancelled}; the frame it ends, writes all finished scores in one undo step and answers its summary once",
+            always,
+            analyze_pump
         ),
         cmd!(
             "cull.reevaluate",
@@ -1662,13 +2346,22 @@ pub fn specs() -> Vec<CommandSpec> {
             set_badge
         ),
         cmd!(
-            "cull.stackBursts",
+            query "cull.stackBursts",
             "Stack Similar Bursts",
             ["Library"],
             None,
-            "{ids?, scope?, path?, subfolders?, collection?, burstGap?: 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), collapsed?: bool (true), pickBest?: bool (false)}: group rapid-fire bursts or visually similar photos into catalog stacks with the highest-ranked candidate on top, reusing cached signatures when present; one undo step → {groups, stacks, stacked, picked, failed}",
+            "{ids?, scope?, path?, subfolders?, collection?, burstGap?: 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), collapsed?: bool (true), pickBest?: bool (false), wait?: bool, cancel?: bool, status?: bool}: group rapid-fire bursts or visually similar photos into catalog stacks with the highest-ranked candidate on top, reusing cached signatures immediately; photos lacking a cached signature are decoded in the background (activity row, cancellable — cancelling keeps decoded signatures without writing partial stacks, pumped via `cull.stackBurstsPump`), and `wait: true` runs to completion now; one undo step → {active, done, cancelled, groups, stacks, stacked, picked, cached, measured, failed}",
             always,
             stack_bursts
+        ),
+        cmd!(
+            query "cull.stackBurstsPump",
+            "Stack Similar Bursts: Take Results",
+            [],
+            None,
+            "{}: cheap every frame: moves a background burst-stacking run along and returns its progress {active, done, photos, cached, measured, remaining, cancelled}; the frame it ends, writes catalog stacks in one undo step and answers its summary once",
+            always,
+            stack_bursts_pump
         ),
         cmd!(
             "cull.apply",
@@ -1743,17 +2436,17 @@ mod tests {
         let ids: Vec<u64> = vis.iter().take(3).map(|i| i.0).collect();
 
         // First scan measures pixels and caches CullReport
-        let r1 = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+        let r1 = s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap();
         assert_eq!(r1["measured"].as_u64(), Some(3));
         assert_eq!(r1["cached"].as_u64(), Some(0));
 
         // Second scan without rescan reuses cached reports
-        let r2 = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+        let r2 = s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap();
         assert_eq!(r2["measured"].as_u64(), Some(0));
         assert_eq!(r2["cached"].as_u64(), Some(3));
 
         // Rescan forces fresh pixel measurement
-        let r3 = s.execute("photo.analyze", &json!({"ids": ids, "rescan": true})).unwrap();
+        let r3 = s.execute("photo.analyze", &json!({"ids": ids, "rescan": true, "wait": true})).unwrap();
         assert_eq!(r3["measured"].as_u64(), Some(3));
 
         // Manual override + clear survive re-evaluation
@@ -1819,12 +2512,13 @@ mod tests {
         dup.captured = Some("2026-01-01T12:00:00".into());
         s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(dup) }).unwrap();
 
-        s.execute("photo.analyze", &json!({"ids": [first.0, dup_id.0]})).unwrap();
+        s.execute("photo.analyze", &json!({"ids": [first.0, dup_id.0], "wait": true})).unwrap();
         // Force `dup_id` to Select and `first` to Reject so `dup_id` becomes stack top
         s.execute("cull.setBadge", &json!({"ids": [dup_id.0], "badge": "select"})).unwrap();
         s.execute("cull.setBadge", &json!({"ids": [first.0], "badge": "reject"})).unwrap();
 
-        let st = s.execute("cull.stackBursts", &json!({"ids": [first.0, dup_id.0], "similarity": 0.99, "ignoreTimestamp": true})).unwrap();
+        let params = json!({"ids": [first.0, dup_id.0], "similarity": 0.99, "ignoreTimestamp": true, "wait": true});
+        let st = s.execute("cull.stackBursts", &params).unwrap();
         assert_eq!(st["stacks"].as_u64(), Some(1));
         let stack = s.catalog.stack_of(dup_id).expect("stacked");
         assert_eq!(stack.photos.first().copied(), Some(dup_id), "Select photo should sit on top of stack");
@@ -1832,5 +2526,78 @@ mod tests {
         let rep = s.execute("cull.report", &json!({"id": dup_id.0})).unwrap();
         assert_eq!(rep["badge"].as_str(), Some("select"));
         assert_eq!(rep["manual"].as_str(), Some("select"));
+    }
+
+    #[test]
+    fn background_analyze_runs_with_activity_row_and_commits_once() {
+        let mut s = Session::with_demo();
+        let ids: Vec<u64> = s.visible_cloned().iter().take(3).map(|i| i.0).collect();
+        let before_commits = s.commits();
+
+        let started = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+        assert_eq!(started["started"], true);
+        assert_eq!(started["done"], false);
+        assert!(s.activity.running_kind(&["cullAnalyze"]).is_some(), "activity row is active while scanning");
+        assert!(s.execute("photo.analyze", &json!({"ids": ids})).is_err(), "rejects concurrent scan");
+
+        let mut summary = None;
+        for _ in 0..500 {
+            let step = s.execute("photo.analyzePump", &json!({})).unwrap();
+            if step["done"] == true {
+                summary = Some(step);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let summary = summary.expect("background analyze finishes");
+        assert_eq!(summary["measured"].as_u64(), Some(3));
+        assert_eq!(summary["cancelled"], false);
+        assert_eq!(s.commits(), before_commits + 1, "single undo step for the whole background run");
+        assert!(s.activity.running_kind(&["cullAnalyze"]).is_none(), "activity row clears on finish");
+    }
+
+    #[test]
+    fn background_stack_bursts_runs_with_activity_row_and_supports_cancel() {
+        let mut s = Session::with_demo();
+        let vis = s.visible_cloned();
+        let first = vis[0];
+        let dup_id = s.catalog.alloc_photo_id();
+        let orig = s.catalog.photo(first).unwrap().clone();
+        let mut dup = lcc_catalog::Photo::new(dup_id, orig.source.clone(), "bg_dup.jpg", "demo", orig.width, orig.height, "2026-12-06T00:00:00Z");
+        dup.captured = Some("2026-01-01T12:00:00".into());
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(dup) }).unwrap();
+
+        let started = s.execute("cull.stackBursts", &json!({"ids": [first.0, dup_id.0], "similarity": 0.99, "ignoreTimestamp": true})).unwrap();
+        assert_eq!(started["started"], true);
+        assert_eq!(started["done"], false);
+        assert!(s.activity.running_kind(&["cullStackBursts"]).is_some());
+
+        let cancel = s.execute("cull.stackBursts", &json!({"cancel": true})).unwrap();
+        assert_eq!(cancel["cancelled"], true);
+        let stopped = s.execute("cull.stackBurstsPump", &json!({})).unwrap();
+        assert_eq!(stopped["done"], true);
+        assert_eq!(stopped["cancelled"], true);
+        assert!(s.catalog.stack_of(first).is_none(), "cancelled stacking writes no partial stacks");
+        assert!(s.activity.running_kind(&["cullStackBursts"]).is_none());
+
+        // Now run to completion in the background and verify the stack is created in one commit.
+        let before_commits = s.commits();
+        let started = s.execute("cull.stackBursts", &json!({"ids": [first.0, dup_id.0], "similarity": 0.99, "ignoreTimestamp": true})).unwrap();
+        let summary = if started["done"] == true {
+            started
+        } else {
+            let mut done = None;
+            for _ in 0..500 {
+                let step = s.execute("cull.stackBurstsPump", &json!({})).unwrap();
+                if step["done"] == true {
+                    done = Some(step);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            done.expect("background stack bursts finishes")
+        };
+        assert_eq!(summary["stacks"].as_u64(), Some(1));
+        assert_eq!(s.commits(), before_commits + 1);
     }
 }

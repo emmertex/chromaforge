@@ -50,6 +50,7 @@ pub mod comments_ui {
 }
 pub mod control;
 pub mod creations_ui;
+mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dng_update_task;
@@ -2933,6 +2934,7 @@ impl LccApp {
         panels::denoise::pump(self, ctx);
         panels::plugin_filters::pump(self, ctx);
         quality_scan::pump(self, ctx);
+        cull_scan::pump(self, ctx);
         panels::right::dust_pump(self, ctx);
         panels::faces::pump(self, ctx);
         focus_scan::pump(self, ctx);

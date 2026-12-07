@@ -742,36 +742,58 @@ fn crop_sharpness_luma(l: &[f32], w: usize, h: usize, rect: [f32; 4], min_px: us
     Some((finite_clamp(sharpness_luma(&crop, cw, ch), 0.0, 100.0), cw.saturating_mul(ch)))
 }
 
-/// Eye-patch sharpness (0..100) around two normalized eye landmark coordinates `(x, y)` on `img`,
-/// returning `None` if fewer than two finite coordinates exist or the image is too small.
-pub fn eye_focus_landmarks(img: &Rgb32f, landmarks: &[(f32, f32)], face_width: f32) -> Option<f32> {
+/// Eye-patch sharpness (0..100) around two normalized eye landmark coordinates `(x, y)` on a
+/// precomputed downscaled luma plane `(l, w, h)`.
+pub fn eye_focus_landmarks_luma(l: &[f32], w: usize, h: usize, landmarks: &[(f32, f32)], face_width: f32) -> Option<f32> {
     let eyes = match landmarks.get(0..2) {
         Some(e) if e.iter().all(|(x, y)| x.is_finite() && y.is_finite()) => e,
         _ => return None,
     };
-    let (l, w, h) = luma(img);
-    if w < 16 || h < 16 {
+    if w < 16 || h < 16 || w.checked_mul(h).is_none_or(|n| l.len() < n) {
         return None;
     }
     let half = if face_width.is_finite() && face_width > 0.02 { (face_width * 0.22).clamp(0.015, 0.16) } else { 0.04 };
     let mut best: Option<f32> = None;
     for &(nx, ny) in eyes {
         let rect = [nx - half, ny - half * 0.8, nx + half, ny + half * 0.8];
-        if let Some((s, _)) = crop_sharpness_luma(&l, w, h, rect, 6) {
+        if let Some((s, _)) = crop_sharpness_luma(l, w, h, rect, 6) {
             best = Some(best.map_or(s, |cur| cur.max(s)));
         }
     }
     best
 }
 
+/// Eye-patch sharpness (0..100) around two normalized eye landmark coordinates `(x, y)` on `img`,
+/// returning `None` if fewer than two finite coordinates exist or the image is too small.
+pub fn eye_focus_landmarks(img: &Rgb32f, landmarks: &[(f32, f32)], face_width: f32) -> Option<f32> {
+    let (l, w, h) = luma(img);
+    eye_focus_landmarks_luma(&l, w, h, landmarks, face_width)
+}
+
 /// Measure all classical Assisted Culling metrics in one luminance pass.
 /// `face_boxes` are normalized `[x0, y0, x1, y1]` rectangles (0..1); at most 64 are measured.
 pub fn measure_frame(img: &Rgb32f, face_boxes: &[[f32; 4]]) -> FrameCullMetrics {
     let (l, w, h) = luma(img);
-    let frame_focus = finite_clamp(sharpness_luma(&l, w, h), 0.0, 100.0);
+    measure_frame_from_luma(img, &l, w, h, face_boxes)
+}
+
+/// Measure all classical Assisted Culling metrics and per-face eye-landmark sharpness in a single
+/// luminance pass so multi-face photos never recompute full-frame luma per face.
+pub fn measure_frame_with_landmarks(
+    img: &Rgb32f,
+    face_boxes: &[[f32; 4]],
+    face_landmarks: &[(&[(f32, f32)], f32)],
+) -> (FrameCullMetrics, Vec<Option<f32>>) {
+    let (l, w, h) = luma(img);
+    let eye_focus = face_landmarks.iter().take(MAX_CULL_FACES).map(|&(lm, fw)| eye_focus_landmarks_luma(&l, w, h, lm, fw)).collect();
+    (measure_frame_from_luma(img, &l, w, h, face_boxes), eye_focus)
+}
+
+fn measure_frame_from_luma(img: &Rgb32f, l: &[f32], w: usize, h: usize, face_boxes: &[[f32; 4]]) -> FrameCullMetrics {
+    let frame_focus = finite_clamp(sharpness_luma(l, w, h), 0.0, 100.0);
     let clip = finite_clamp(clipped(img), 0.0, 1.0);
-    let exposure = exposure_issues_luma(&l);
-    let sig = signature_luma(&l, w, h);
+    let exposure = exposure_issues_luma(l);
+    let sig = signature_luma(l, w, h);
     let sat = mean_saturation(img);
     let aest = finite_clamp(aesthetic(img), 1.0, 10.0);
 
@@ -788,7 +810,7 @@ pub fn measure_frame(img: &Rgb32f, face_boxes: &[[f32; 4]]) -> FrameCullMetrics 
             eye_band_sharpness.push(None);
             continue;
         }
-        let fs = crop_sharpness_luma(&l, w, h, rect, MIN_FACE_PX);
+        let fs = crop_sharpness_luma(l, w, h, rect, MIN_FACE_PX);
         if let Some((s, area)) = fs {
             let wt = area as f32;
             focus_sum += s * wt;
@@ -807,7 +829,7 @@ pub fn measure_frame(img: &Rgb32f, face_boxes: &[[f32; 4]]) -> FrameCullMetrics 
             let y1 = rect[1].max(rect[3]);
             let fw = x1 - x0;
             let fh = y1 - y0;
-            crop_sharpness_luma(&l, w, h, [x0 + fw * 0.14, y0 + fh * 0.20, x0 + fw * 0.86, y0 + fh * 0.48], 6).map(|(s, _)| s)
+            crop_sharpness_luma(l, w, h, [x0 + fw * 0.14, y0 + fh * 0.20, x0 + fw * 0.86, y0 + fh * 0.48], 6).map(|(s, _)| s)
         } else {
             None
         };
@@ -816,8 +838,8 @@ pub fn measure_frame(img: &Rgb32f, face_boxes: &[[f32; 4]]) -> FrameCullMetrics 
 
     let (subject_focus, face_aware) = if area_sum > 0.0 { (finite_clamp(focus_sum / area_sum, 0.0, 100.0), true) } else { (frame_focus, false) };
     let has_faces = !face_boxes.is_empty();
-    let misfire = misfire_luma(&l, w, h, frame_focus.max(subject_focus), has_sharp_face);
-    let document = document_luma(&l, sat, w, h, has_faces);
+    let misfire = misfire_luma(l, w, h, frame_focus.max(subject_focus), has_sharp_face);
+    let document = document_luma(l, sat, w, h, has_faces);
 
     FrameCullMetrics {
         frame_focus,
@@ -1186,5 +1208,19 @@ mod tests {
         assert!(m.misfire.is_finite() && m.document.is_finite());
         assert!(m.exposure.underexposed.is_finite() && m.exposure.overexposed.is_finite());
         assert!(m.signature.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn measure_frame_with_landmarks_matches_standalone_eye_focus() {
+        let img = lcc_scenes::demo_library()[0].render(240, 160);
+        let boxes = [[0.15, 0.2, 0.45, 0.7], [0.55, 0.25, 0.85, 0.75]];
+        let lm_a = [(0.24, 0.36), (0.36, 0.36)];
+        let lm_b = [(0.64, 0.42), (0.76, 0.42)];
+        let (m, eyes) = measure_frame_with_landmarks(&img, &boxes, &[(&lm_a[..], 0.30), (&lm_b[..], 0.30)]);
+        assert_eq!(eyes.len(), 2);
+        assert_eq!(eyes[0], eye_focus_landmarks(&img, &lm_a, 0.30));
+        assert_eq!(eyes[1], eye_focus_landmarks(&img, &lm_b, 0.30));
+        assert_eq!(m.subject_focus, measure_frame(&img, &boxes).subject_focus);
+        assert_eq!(eye_focus_landmarks_luma(&[0.0; 4], 32, 32, &lm_a, 0.30), None);
     }
 }

@@ -256,6 +256,11 @@ pub fn to_run_args(args: &[String]) -> Result<Vec<String>, String> {
     } else if !params.contains_key("ids") && !params.contains_key("scope") && command != "cull.setBadge" {
         params.insert("scope".into(), json!("catalog"));
     }
+    // headless, the caller wants the answer; in the app (`--connect`), the activity stack shows it
+    let connect = prefix.iter().any(|o| o == "--connect");
+    if !connect && matches!(command, "photo.analyze" | "cull.stackBursts") {
+        params.insert("wait".into(), json!(true));
+    }
 
     prefix.push(command.into());
     prefix.push(Value::Object(params).to_string());
@@ -299,6 +304,11 @@ mod tests {
         assert_eq!(p["detectDocuments"], false);
         assert_eq!(p["stackBursts"], true);
         assert_eq!(p["ignoreTimestamp"], true);
+        assert_eq!(p["wait"], true);
+
+        let conn = to_run_args(&s(&["--connect", "--stack-only"])).unwrap();
+        assert_eq!(&conn[..2], &s(&["--connect", "cull.stackBursts"])[..]);
+        assert!(params(&conn).get("wait").is_none(), "--connect starts in the app's activity stack");
     }
 
     #[test]

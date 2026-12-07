@@ -100,6 +100,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/cull_scan.rs::show_message_toast::Toast::new::<text>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::DNG previews were updated in a different catalog",
    "class": "result"
   },
@@ -1006,15 +1010,15 @@
    "note": "a spot that cannot be read"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::{}: {cnt}",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Re-evaluated cached scores: {n}",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::{}: {cnt}#2",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Burst stacks updated: {n}",
    "class": "result"
   },
   {
-   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::{}: {cnt}#3",
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Applied culling badges: {n}",
    "class": "result"
   },
   {
