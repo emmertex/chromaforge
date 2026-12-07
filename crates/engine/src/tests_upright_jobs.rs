@@ -192,3 +192,22 @@ fn an_analysis_for_a_frame_the_photo_no_longer_has_is_not_landed() {
     assert_eq!(transform(&s, b), s.upright_now(b, Upright::Vertical).ok(), "b, which did not change, holds its own");
     assert!(!s.activity.list().iter().any(|t| t.kind == "upright"), "the row goes when done");
 }
+
+/// An Upright that tightens the crop under Constrain Crop keeps the crop locked, as the Crop tool shows an
+/// untouched photo's crop (the user, 6 Dec: "cropping after upright drops the aspect lock").
+#[test]
+fn upright_under_constrain_crop_keeps_the_crops_lock() {
+    let (mut s, [a, _, _]) = three(false);
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"geometry": {"constrain_crop": true}}, "label": "Constrain Crop"})).unwrap();
+    s.execute("geometry.upright", &json!({"mode": "vertical"})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert!(d.geometry.upright_transform.is_some(), "Upright found the posts");
+    assert!(d.crop.geometry.rect != lcc_develop::Crop::default().geometry.rect, "and the crop tightened");
+    let p = s.catalog.photo(a).unwrap();
+    let r = d.crop.geometry.rect_px(p.width as f64, p.height as f64);
+    let want = r.width() / r.height();
+    let lock = d.crop.aspect.map(|(w, h)| f64::from(w) / f64::from(h));
+    assert!(lock.is_some_and(|l| (l - want).abs() < 0.01), "the crop is still locked, at its ratio: {lock:?} vs {want}");
+}
