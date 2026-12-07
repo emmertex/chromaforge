@@ -942,6 +942,16 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                     continue;
                 }
             }
+            // The mask tool keys (Classic: M, K, Shift+M; Default: L, B, R) open Masking with their
+            // tool armed; pressed again while that tool is the armed one, they close Masking.
+            if let Some(tool) = f.strip_prefix("tool.").filter(|t| matches!(*t, "brush" | "linear" | "radial"))
+                && tool_panel(app) == crate::state::RightPanel::Masking
+                && app.ui.tool == tool
+            {
+                crate::panels::masking::disarm(app);
+                let _ = app.run("panel.masking", json!({}));
+                continue;
+            }
             // B: the brush while editing; in the grids, add to the target album (Quick Collection)
             if f == "album.toggleTarget"
                 || (f == "tool.brush" && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid))

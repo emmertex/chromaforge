@@ -25,9 +25,11 @@ pub const BAR_LOW: f64 = 1.4;
 pub const MIN_SELECTED: usize = 24;
 /// Most tiles kept per cell of 2 × 2 grid tiles.
 pub const PER_CELL: usize = 2;
-/// Minimum mean level above black (DN) of a usable tile, and the fraction of white above which it counts as clipped.
-pub const MIN_LEVEL: f64 = 200.0;
-pub const CLIP_FRACTION: f64 = 0.97;
+/// Minimum mean level above black (DN) of a tile to measure, and the fraction of white above which a sample in it
+/// counts as clipped. Stricter than the brightness-gain estimate's own limits ([`super::gain::GAIN_MIN_LEVEL`],
+/// [`super::gain::GAIN_CLIP_FRACTION`]), so that a selected tile is never one the gain estimate would reject.
+pub const SELECT_MIN_LEVEL: f64 = 200.0;
+pub const SELECT_CLIP_FRACTION: f64 = 0.97;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tile {
@@ -89,8 +91,8 @@ pub fn texture(p: &[f64], black: f64, noise: (f64, f64)) -> (f64, f64) {
     (g / n / (4.0 * var), mean - black)
 }
 
-/// Textured tiles of frame 0 with their score: score at least `bar`, mean level at least [`MIN_LEVEL`], no sample
-/// above [`CLIP_FRACTION`] of white, and the whole reference region inside the active area.
+/// Textured tiles of frame 0 with their score: score at least `bar`, mean level at least [`SELECT_MIN_LEVEL`], no sample
+/// above [`SELECT_CLIP_FRACTION`] of white, and the whole reference region inside the active area.
 pub fn scored_tiles(s: &GreenSeries, bar: f64) -> Vec<(Tile, f64)> {
     grid(s)
         .into_par_iter()
@@ -101,7 +103,7 @@ pub fn scored_tiles(s: &GreenSeries, bar: f64) -> Vec<(Tile, f64)> {
             let p = diamond_plane(s, 0, t.xc, t.yc)?;
             let (score, level) = texture(&p, s.black, s.noise);
             let mx = p.iter().cloned().fold(f64::MIN, f64::max);
-            (score >= bar && level >= MIN_LEVEL && mx <= CLIP_FRACTION * s.white).then_some((t, score))
+            (score >= bar && level >= SELECT_MIN_LEVEL && mx <= SELECT_CLIP_FRACTION * s.white).then_some((t, score))
         })
         .collect()
 }
@@ -192,7 +194,7 @@ mod tests {
         let (sf, lf) = texture(&diamond_plane(&flat, 0, 501, 400).unwrap(), flat.black, flat.noise);
         let (st, _) = texture(&diamond_plane(&tex, 0, 501, 400).unwrap(), tex.black, tex.noise);
         assert!((0.5..2.0).contains(&sf), "noise-only score {sf}");
-        assert!(lf > MIN_LEVEL);
+        assert!(lf > SELECT_MIN_LEVEL);
         assert!(st > 10.0 * sf, "textured {st} against flat {sf}");
         assert_eq!(texture(&[1.0, 2.0], 0.0, (1.0, 0.0)), (0.0, 0.0), "wrong length");
     }

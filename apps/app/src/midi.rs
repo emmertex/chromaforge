@@ -83,6 +83,7 @@ pub fn start(ctx: egui::Context) -> (Receiver<Action>, Reload, Option<String>, R
 }
 
 /// Does the port thread need `name` open: the map names it, or the surface uses it?
+#[cfg(any(windows, target_os = "macos", test))]
 fn wanted(map: &Map, surface: &std::collections::BTreeSet<String>, name: &str) -> bool {
     (!map.is_empty() && map.wants_input(name)) || surface.contains(name)
 }

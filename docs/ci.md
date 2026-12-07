@@ -64,7 +64,9 @@ touched before pushing (below; AGENTS.md, *Quality gates*).
 
 `cargo xtask ci --fast` runs fmt, brand, docs, notes (release-note entries, `docs/whats-new/README.md`), i18n (the fork
 catalogs sorted, [`localization.md`](localization.md)), windows (every `egui::Window` in `crates/ui-egui/src` is listed in
-`crates/ui-egui/windows.json` as a modal or an exception with its reason; it reads the source only), clippy
+`crates/ui-egui/windows.json` as a modal or an exception with its reason; it reads the source only), toasts (every on-screen message the app raises is listed in
+`crates/ui-egui/toasts.json`, and none that carries an error is a plain `toast`; source only; `--quick` runs it when
+`crates/` or `apps/` changed), clippy
 `-D warnings` (incl. the HEIF feature), the `stamp` step (the `plugin-stamp` tool in `sdk/stamp`, its own workspace: `cargo fmt --check` and
 `cargo clippy --all-targets --locked -- -D warnings` run inside `sdk/stamp`), parity refs, layers, assets, deny, the wasm check and the Android check (`cargo xtask android check`, see
 [`android.md`](android.md)); it skips

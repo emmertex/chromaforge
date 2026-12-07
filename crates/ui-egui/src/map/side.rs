@@ -662,7 +662,9 @@ fn geocode_section(app: &mut LccApp, ui: &mut egui::Ui) {
         }
         let busy = app.map.jobs.iter().any(|j| matches!(j, Job::Geocode(_)));
         let can = cur != "off" && !app.session.selection.ids.is_empty() && !busy;
-        if ui.add_enabled(can, egui::Button::new(tr("Look Up Selected Photos"))).clicked() {
+        let look_up = ui.add_enabled(can, egui::Button::new(tr("Look Up Selected Photos")));
+        crate::widgets::register(ui.ctx(), "button:mapLookUp", look_up.rect);
+        if look_up.clicked() {
             match app.run("map.lookup", json!({})) {
                 Ok(v) if v.get("pending").is_some() => app.toast(ui.ctx(), tr("Looking up locations…")),
                 Ok(v) if v.field("found").as_u64().unwrap_or(0) == 0 => {

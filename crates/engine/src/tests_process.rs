@@ -200,7 +200,7 @@ fn sidecar_settings_are_kept_in_range() {
     let Some(DevelopPatch::Full(d)) = parse_sidecar(&packet, crate::crs::Target::Rendered).unwrap().develop else { panic!("no lc:settings") };
     assert!(d.light.exposure <= 10.0, "exposure {}", d.light.exposure);
     assert_eq!(d.crop.geometry.angle, 45.0);
-    let (w, h) = lcc_pipeline::native_output_size(6000, 4000, &d);
+    let (w, h) = lcc_pipeline::native_output_size(6000, 4000, &d, None);
     assert!(w <= 12_000.0 && h <= 8_000.0, "{w} x {h}");
 }
 

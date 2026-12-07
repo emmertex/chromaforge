@@ -4,15 +4,27 @@
 //! [`Remote`] is a [`TileRunner`] that sends each tile to a server; [`serve`] runs one (`lcc-cli
 //! denoise-serve`). Both ends must run the same model, checked by its identity ([`ModelId`]) when they greet.
 //!
-//! Protocol (version 1). Each message is one JSON line (`\n`-terminated, ≤ 4 KiB), optionally followed by a payload of
+//! Protocol (version 2). Each message is one JSON line (`\n`-terminated, ≤ 4 KiB), optionally followed by a payload of
 //! `bytes` bytes: the tile's samples as little-endian half floats, byte-shuffled (every sample's low byte, then every
 //! high byte) and deflated, which roughly halves what crosses a slow link.
 //!
+//! A half float tops out at 65504, and a model's answer is in the model's own scale (a million times the picture's, for
+//! the default raw model), so a payload may carry a `scale`: a power of two, at most [`MAX_SCALE`], that every sample
+//! is divided by before it is packed and multiplied by after it is unpacked. It is left out when it is 1 (all that an
+//! input tile or a model with the picture's own scale needs), which is also what a peer that does not know it sends
+//! and reads. A payload holding infinity or NaN is refused by the reader, not read as a large number.
+//!
+//! Version 2 is version 1 plus `scale`. A version 1 peer ignores a field it does not know, so it would take a scaled
+//! answer for the model's own numbers and draw the picture a power of two too dark, with no error anywhere. The version
+//! is therefore checked exactly: a client and a server of different versions refuse each other on the first line
+//! ("protocol version N only"), the client gives up on that server, and the computer's own runner does every tile.
+//! Update both ends together.
+//!
 //! ```text
-//! → {"v":1,"token":"…","op":"hello"}
-//! ← {"ok":true,"v":1,"device":"GPU: …","model":{"id":"…","version":"…","sha256":"…"}}
-//! → {"v":1,"token":"…","op":"run","model":"<sha256>","tile":T,"bytes":N}   + N bytes (4 planes of T × T)
-//! ← {"ok":true,"tile":T,"bytes":N}                                        + N bytes (3 planes of 2T × 2T)
+//! → {"v":2,"token":"…","op":"hello"}
+//! ← {"ok":true,"v":2,"device":"GPU: …","model":{"id":"…","version":"…","sha256":"…"}}
+//! → {"v":2,"token":"…","op":"run","model":"<sha256>","tile":T,"bytes":N}   + N bytes (4 planes of T × T)
+//! ← {"ok":true,"tile":T,"bytes":N,"scale":S}                              + N bytes (3 planes of 2T × 2T)
 //! ← {"ok":false,"error":"…"}                                              (any failure)
 //! ```
 //!
@@ -35,12 +47,16 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::product::{from_f16, to_f16};
+use crate::product::{f16_is_finite, from_f16, to_f16};
 use crate::run::{Error, TileRunner};
 
-pub const PROTOCOL: u64 = 1;
+pub const PROTOCOL: u64 = 2;
 pub const DEFAULT_PORT: u16 = 7990;
 const MAX_LINE: usize = 4096;
+/// Largest `scale` a payload may carry (a power of two): a half float's 65504 times it is still a finite `f32`.
+pub const MAX_SCALE: f32 = 18_446_744_073_709_551_616.0;
+/// A payload's samples are divided by its scale until none is beyond this: well inside a half float's range.
+const SCALED_MAX: f32 = 32768.0;
 /// Largest tile side in cells (a 1024-cell tile is a 2048 × 2048 pixel answer).
 pub const MAX_TILE: usize = 1024;
 /// Shortest token a server accepts.
@@ -129,7 +145,19 @@ fn read_line(r: &mut impl BufRead) -> std::io::Result<Option<String>> {
     String::from_utf8(buf).map(Some).map_err(|_| bad("header is not UTF-8"))
 }
 
-/// Samples → half floats → byte-shuffled → deflated.
+/// The power of two, from 1 up, that brings every sample of `data` to at most 32768 in size (1 when none is beyond it,
+/// and for a NaN, which [`pack`] turns into 0 anyway).
+fn scale_for(data: &[f32]) -> f32 {
+    let biggest = data.iter().fold(0f32, |m, &v| m.max(v.abs()));
+    let mut scale = 1.0f32;
+    while biggest / scale > SCALED_MAX && scale < MAX_SCALE {
+        scale *= 2.0;
+    }
+    scale
+}
+
+/// Samples → half floats → byte-shuffled → deflated. Every sample must already be within a half float's range (65504;
+/// a larger one saturates to it): [`write_payload`] scales first.
 pub fn pack(data: &[f32]) -> Vec<u8> {
     let n = data.len();
     let mut b = vec![0u8; n * 2];
@@ -140,32 +168,57 @@ pub fn pack(data: &[f32]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec(&b, 1)
 }
 
-/// The inverse of [`pack`] for exactly `n` samples; refuses anything that inflates to more.
+/// The inverse of [`pack`] for exactly `n` samples; refuses anything that inflates to more, and any sample that is
+/// infinity or NaN (a half float can carry both; they are not read as the largest number).
 pub fn unpack(bytes: &[u8], n: usize) -> std::io::Result<Vec<f32>> {
     let b = miniz_oxide::inflate::decompress_to_vec_with_limit(bytes, n * 2).map_err(|_| bad("payload doesn't inflate to the tile size"))?;
     if b.len() != n * 2 {
         return Err(bad("payload size doesn't match the tile"));
     }
     let (lo, hi) = b.split_at(n);
-    Ok(lo.iter().zip(hi).map(|(l, h)| from_f16(u16::from_le_bytes([*l, *h]))).collect())
+    let bits = || lo.iter().zip(hi).map(|(l, h)| u16::from_le_bytes([*l, *h]));
+    if !bits().all(f16_is_finite) {
+        return Err(bad("payload holds values that aren't finite"));
+    }
+    Ok(bits().map(from_f16).collect())
+}
+
+/// A payload's `scale` from its message header: 1 when absent, else a finite number above 0 and at most [`MAX_SCALE`].
+fn scale_of(header: &Value) -> std::io::Result<f32> {
+    match header.get("scale") {
+        None => Ok(1.0),
+        Some(v) => v
+            .as_f64()
+            .filter(|s| s.is_finite() && *s > 0.0 && *s <= f64::from(MAX_SCALE))
+            .map(|s| s as f32)
+            .ok_or_else(|| bad("payload scale is not a number from above 0 to the largest allowed")),
+    }
 }
 
 fn write_payload(w: &mut impl Write, mut header: Value, data: &[f32]) -> std::io::Result<()> {
-    let packed = pack(data);
+    let scale = scale_for(data);
+    let packed = if scale == 1.0 { pack(data) } else { pack(&data.iter().map(|v| v / scale).collect::<Vec<f32>>()) };
     header["bytes"] = json!(packed.len());
+    if scale != 1.0 {
+        header["scale"] = json!(scale);
+    }
     writeln!(w, "{header}")?;
     w.write_all(&packed)
 }
 
 /// Read a `bytes`-byte payload holding `n` samples (`bytes` is capped by the tile, so a hostile header can't make us
 /// allocate more than an uncompressed tile plus slack).
-fn read_payload(r: &mut impl Read, bytes: usize, n: usize) -> std::io::Result<Vec<f32>> {
+fn read_payload(r: &mut impl Read, bytes: usize, n: usize, scale: f32) -> std::io::Result<Vec<f32>> {
     if bytes > n * 2 + 4096 {
         return Err(bad("payload larger than its tile"));
     }
     let mut b = vec![0u8; bytes];
     r.read_exact(&mut b)?;
-    unpack(&b, n)
+    let mut samples = unpack(&b, n)?;
+    if scale != 1.0 {
+        samples.iter_mut().for_each(|v| *v *= scale);
+    }
+    Ok(samples)
 }
 
 fn field(v: &Value, k: &str) -> Option<usize> {
@@ -309,7 +362,7 @@ fn handle(
                     break;
                 }
                 // the payload is read before any refusal below, so the stream stays in step
-                let input = match read_payload(&mut r, bytes, 4 * t * t) {
+                let input = match scale_of(&req).and_then(|scale| read_payload(&mut r, bytes, 4 * t * t, scale)) {
                     Ok(d) => d,
                     Err(e) => {
                         fail(&mut w, &e.to_string())?;
@@ -500,10 +553,12 @@ impl Remote {
             return Err(self.err("the answer is for another tile size"));
         }
         let bytes = field(&v, "bytes").ok_or_else(|| self.err("an answer without its size"))?;
-        let out = read_payload(&mut r, bytes, 3 * 4 * t * t).map_err(|e| self.err(e))?;
+        let scale = scale_of(&v).map_err(|e| self.err(e))?;
+        let out = read_payload(&mut r, bytes, 3 * 4 * t * t, scale).map_err(|e| self.err(e))?;
         self.pool.lock().unwrap_or_else(PoisonError::into_inner).push((r, s));
-        // the other computer's numbers go straight into the render: NaN or infinity (an f16 can carry
-        // both) is a failed tile, which `Shared` runs here instead
+        // the other computer's numbers go straight into the render. `unpack` already refuses the half-float patterns
+        // of infinity and NaN; this is the same check for what they became (a scale cannot make a finite sample
+        // infinite, but a failed tile is run here instead by `Shared` if it ever did)
         if !out.iter().all(|v| v.is_finite()) {
             return Err(self.err("the answer holds values that aren't finite"));
         }
@@ -624,13 +679,17 @@ mod tests {
             line
         };
         assert!(talk(b"not json\n").contains("malformed"));
-        let v2 = format!("{}\n", json!({"v": 2, "token": TOKEN, "op": "hello"}));
-        assert!(talk(v2.as_bytes()).contains("protocol"));
-        let big = format!("{}\n", json!({"v": 1, "token": TOKEN, "op": "run", "model": "aa11", "tile": 4096, "bytes": 10}));
+        // the version before this one (no `scale`) and the one after are both refused, by name, on the first line
+        for other in [PROTOCOL - 1, PROTOCOL + 1] {
+            let line = format!("{}\n", json!({"v": other, "token": TOKEN, "op": "hello"}));
+            let answer = talk(line.as_bytes());
+            assert!(answer.contains(&format!("protocol version {PROTOCOL} only")), "v{other}: {answer}");
+        }
+        let big = format!("{}\n", json!({"v": PROTOCOL, "token": TOKEN, "op": "run", "model": "aa11", "tile": 4096, "bytes": 10}));
         assert!(talk(big.as_bytes()).contains("8-cell"));
         // a payload that inflates past its tile
         let bomb = miniz_oxide::deflate::compress_to_vec(&vec![0u8; 1 << 20], 9);
-        let hdr = format!("{}\n", json!({"v": 1, "token": TOKEN, "op": "run", "model": "aa11", "tile": T, "bytes": bomb.len()}));
+        let hdr = format!("{}\n", json!({"v": PROTOCOL, "token": TOKEN, "op": "run", "model": "aa11", "tile": T, "bytes": bomb.len()}));
         assert!(talk(&[hdr.as_bytes(), &bomb].concat()).contains("false"));
         assert!(Remote::new(&addr, TOKEN, "aa11", T).hello().is_ok());
         assert!(same("abc", "abc") && !same("abc", "abd") && !same("abc", "abcd"));
@@ -706,5 +765,134 @@ mod tests {
         assert_eq!(Remote::new("tcp://100.1.2.3/", TOKEN, "a", T).address(), "100.1.2.3:7990");
         assert_eq!(Remote::new("box:8000", TOKEN, "a", T).address(), "box:8000");
         assert_eq!(Remote::new("[::1]", TOKEN, "a", T).address(), "[::1]:7990");
+    }
+
+    /// Half floats stop at 65504; the default raw model's answer is a million times the picture's. A tile of such
+    /// numbers crosses the wire whole, through the server and a client, to within half-float rounding.
+    #[test]
+    fn an_answer_in_a_models_own_large_scale_survives_the_wire() {
+        let addr = start("aa11", model(1.0e6));
+        let remote = Remote::new(&addr, TOKEN, "aa11", T);
+        remote.hello().unwrap();
+        let input = tile_input(0.3);
+        let got = remote.try_run(&input).unwrap().unwrap();
+        let want = model(1.0e6)(&input).unwrap();
+        assert_eq!(got.len(), want.len());
+        let biggest = want.iter().copied().fold(0f32, f32::max);
+        assert!(biggest > 65504.0 * 4.0, "the fixture reaches past what a half float holds ({biggest})");
+        for (a, b) in got.iter().zip(&want) {
+            assert!((a - b).abs() <= b.abs() * 1e-3 + 1e-3 * 1e6 * 2f32.powi(-14), "{a} vs {b}");
+        }
+        // the largest sample is not clamped to 65504
+        let (g, w) = (got.iter().copied().fold(0f32, f32::max), biggest);
+        assert!((g - w).abs() <= w * 1e-3, "{g} vs {w}");
+    }
+
+    #[test]
+    fn the_scale_a_payload_needs_is_a_power_of_two_that_brings_it_in_range() {
+        for (biggest, scale) in [
+            (0.0f32, 1.0f32),
+            (1.0, 1.0),
+            (32768.0, 1.0),
+            (32769.0, 2.0),
+            (65504.0, 2.0),
+            (65536.0, 2.0),
+            (65537.0, 4.0),
+            (1.0e6, 32.0),
+            (-1.0e6, 32.0),
+        ] {
+            assert_eq!(scale_for(&[0.5, biggest, -0.25]), scale, "{biggest}");
+        }
+        assert_eq!(scale_for(&[]), 1.0);
+        assert_eq!(scale_for(&[f32::NAN, 3.0]), 1.0);
+        // the extremes stop at the largest scale instead of looping
+        assert_eq!(scale_for(&[f32::MAX]), MAX_SCALE);
+        assert_eq!(scale_for(&[f32::INFINITY]), MAX_SCALE);
+        // a message says it only when it is not 1
+        let wire = |data: &[f32]| {
+            let mut v = Vec::new();
+            write_payload(&mut v, json!({"ok": true}), data).unwrap();
+            let line = v.split(|&b| b == b'\n').next().unwrap().to_vec();
+            serde_json::from_slice::<Value>(&line).unwrap()
+        };
+        assert!(wire(&[0.5, 1.0, 32768.0]).get("scale").is_none());
+        assert_eq!(wire(&[0.5, 1.0e6]).get("scale"), Some(&json!(32.0)));
+    }
+
+    #[test]
+    fn a_payload_scale_that_is_not_a_usable_number_is_refused() {
+        let scale = |v: Value| scale_of(&json!({"scale": v}));
+        assert_eq!(scale_of(&json!({})).unwrap(), 1.0);
+        assert_eq!(scale(json!(1)).unwrap(), 1.0);
+        assert_eq!(scale(json!(32.0)).unwrap(), 32.0);
+        assert_eq!(scale(json!(f64::from(MAX_SCALE))).unwrap(), MAX_SCALE);
+        for bad in [
+            json!(0),
+            json!(-2.0),
+            json!(f64::from(MAX_SCALE) * 2.0),
+            json!(1e300),
+            json!("32"),
+            json!(null),
+            json!([1]),
+            json!(true),
+            json!(f64::NAN),
+        ] {
+            assert!(scale(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// Half-float patterns of infinity and NaN are refused, not read as ±65504 (which made the client's finite check
+    /// unable to fail).
+    #[test]
+    fn a_payload_holding_infinity_or_nan_is_refused() {
+        let raw = |bits: &[u16]| {
+            let n = bits.len();
+            let mut b = vec![0u8; 2 * n];
+            for (i, h) in bits.iter().enumerate() {
+                b[i] = *h as u8;
+                b[n + i] = (*h >> 8) as u8;
+            }
+            miniz_oxide::deflate::compress_to_vec(&b, 1)
+        };
+        assert_eq!(unpack(&raw(&[0x3c00, 0x7bff, 0xfbff, 0x0001]), 4).unwrap(), [1.0, 65504.0, -65504.0, 2f32.powi(-24)]);
+        for bits in [0x7c00u16, 0xfc00, 0x7e00, 0x7c01, 0xffff] {
+            assert!(unpack(&raw(&[0x3c00, bits]), 2).is_err(), "{bits:#06x}");
+        }
+        // and the same through a whole answer: a server that sends one NaN in a tile
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            for stream in l.incoming() {
+                let Ok(stream) = stream else { continue };
+                let mut r = BufReader::new(stream.try_clone().unwrap());
+                let mut w = stream;
+                while let Ok(Some(line)) = read_line(&mut r) {
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    match req["op"].as_str() {
+                        Some("hello") => {
+                            let _ = writeln!(
+                                w,
+                                "{}",
+                                json!({"ok": true, "device": "x", "model": {"id": "t", "version": "1", "sha256": "aa11"}, "tile": T})
+                            );
+                        }
+                        _ => {
+                            let bytes = req["bytes"].as_u64().unwrap() as usize;
+                            let mut sink = vec![0u8; bytes];
+                            r.read_exact(&mut sink).unwrap();
+                            let mut bits = vec![0x3c00u16; 3 * 4 * T * T];
+                            bits[7] = 0x7e00;
+                            let packed = raw(&bits);
+                            let _ = writeln!(w, "{}", json!({"ok": true, "tile": T, "bytes": packed.len()}));
+                            let _ = w.write_all(&packed);
+                        }
+                    }
+                }
+            }
+        });
+        let remote = Remote::new(&addr, TOKEN, "aa11", T);
+        let e = remote.try_run(&tile_input(0.1)).unwrap().unwrap_err().to_string();
+        assert!(e.contains("aren't finite"), "{e}");
+        assert!(remote.last_error().unwrap().contains("aren't finite"));
     }
 }
