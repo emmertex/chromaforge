@@ -3272,7 +3272,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "この読み込みで追加されるすべての写真に、XMP サイドカーと上のプリセットの後で適用されます。カタログにすでにある写真はそのままです。既定値のままのスライダーは何も変更しません。プリセットとして保存しない限り、何も保存されません。",
   "Set up face recognition": "顔認識を設定",
   "Set up name suggestions…": "名前の提案を設定…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "自動の選択・確認・却下バッジのみを設定します。適用しない限りピック／却下フラグ (P / X) は変更されません。",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "自動の選択・確認・却下バッジのみを設定します。適用しない限りピック／却下フラグ (P / X) は変更されません。",
   "Setting up the chosen graphics card…": "選択したグラフィックカードを準備しています…",
   "Settings (JSON)": "設定（JSON）",
   "Settings Categories": "設定のカテゴリ",

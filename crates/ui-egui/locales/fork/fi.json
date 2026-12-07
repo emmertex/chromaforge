@@ -3337,7 +3337,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Asetetaan jokaiselle tämän tuonnin lisäämälle kuvalle sen XMP-sivutiedoston ja yllä olevan esiasetuksen jälkeen; katalogissa jo olevia kuvia ei muuteta. Oletusarvoonsa jätetty liukusäädin ei muuta mitään. Mitään ei tallenneta, ellet tallenna sitä esiasetuksena.",
   "Set up face recognition": "Määritä kasvojentunnistus",
   "Set up name suggestions…": "Määritä nimiehdotukset…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Asettaa vain automaattiset Valitse-, Tarkista- ja Hylkää-merkit — ei muuta lippuja (P / X), ellet käytä niitä.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Asettaa vain automaattiset Valitse-, Tarkista- ja Hylkää-merkit; ei muuta lippuja (P / X), ellet käytä niitä.",
   "Setting up the chosen graphics card…": "Valittua näytönohjainta otetaan käyttöön…",
   "Settings (JSON)": "Asetukset (JSON)",
   "Settings Categories": "Asetusten luokat",

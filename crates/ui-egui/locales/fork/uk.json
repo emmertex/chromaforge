@@ -3158,7 +3158,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Застосовується до кожного фото, яке додає цей імпорт, після його супровідного файлу XMP і набору вище; фото, які вже є в каталозі, не змінюються. Повзунок у типовому положенні нічого не змінює. Нічого не зберігається, якщо ви не збережете це як набір.",
   "Set up face recognition": "Налаштувати розпізнавання облич",
   "Set up name suggestions…": "Налаштувати підказки імен…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Задає лише автоматичні позначки «Вибрати», «Переглянути» та «Відхилити» — прапорці (P / X) не змінюються до застосування.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Задає лише автоматичні позначки «Вибрати», «Переглянути» та «Відхилити»; прапорці (P / X) не змінюються до застосування.",
   "Setting up the chosen graphics card…": "Підготовка вибраної відеокарти…",
   "Settings (JSON)": "Налаштування (JSON)",
   "Settings Categories": "Розділи налаштувань",

@@ -3271,7 +3271,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Aplicado a cada foto que esta importação adiciona, depois do sidecar XMP e da predefinição acima; as fotos que o catálogo já tem não são alteradas. Um controle deslizante deixado no padrão não muda nada. Nada é salvo a menos que você salve como predefinição.",
   "Set up face recognition": "Configurar o reconhecimento facial",
   "Set up name suggestions…": "Configurar sugestões de nomes…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Define apenas os selos automáticos Selecionar, Revisar e Rejeitar — não altera sinalizadores (P / X) até serem aplicados.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Define apenas os selos automáticos Selecionar, Revisar e Rejeitar; não altera sinalizadores (P / X) até serem aplicados.",
   "Setting up the chosen graphics card…": "Preparando a placa de vídeo escolhida…",
   "Settings (JSON)": "Configurações (JSON)",
   "Settings Categories": "Categorias das configurações",

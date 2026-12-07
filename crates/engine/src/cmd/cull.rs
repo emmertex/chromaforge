@@ -2318,7 +2318,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Assisted Culling",
             [],
             None,
-            "{ids?, scope?: auto|selection|view|folder|collection|catalog, path?, subfolders?: bool, collection?: id, rescan?: bool (false: reuse cached scores), resetOverrides?: bool, subjectFocus?: 0..100 (35), eyeFocus?: 0..100 (35), requireEyesOpen?: bool (true), mainOnly?: bool (true), detectMisfires?: bool (true), misfireSensitivity?: 0..100 (50), detectExposure?: bool (true), exposureSensitivity?: 0..100 (50), detectDocuments?: bool (true), documentSensitivity?: 0..100 (50), selectMin?: 0..100 (60), rejectBelow?: 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, selectLabel?, reviewLabel?, rejectLabel?, selectCollection?, reviewCollection?, rejectCollection?, documentCollection?, moveFromCollection?, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), stackBursts?: bool (false), collapsed?: bool (true), wait?: bool, cancel?: bool, status?: bool}: evaluate photos for face-aware subject focus, eye focus & open/closed/uncertain eyes (never guessed from a stored face box; reports `eyesUnavailable` when the face model is missing/unusable/fails), misfires, under/overexposure, documents/receipts, and burst similarity; caches per-photo reports in the catalog and optionally stacks bursts or applies flags/ratings/labels/collections in one undo step; decodes uncached photos in the background (activity row, cancellable — cancelling keeps measured photos, pumped via `photo.analyzePump`), completes immediately when all targets are already cached, and `wait: true` runs to completion now",
+            "{ids?, scope?: auto|selection|view|folder|collection|catalog, path?, subfolders?: bool, collection?: id, rescan?: bool (false: reuse cached scores), resetOverrides?: bool, subjectFocus?: 0..100 (35), eyeFocus?: 0..100 (35), requireEyesOpen?: bool (true), mainOnly?: bool (true), detectMisfires?: bool (true), misfireSensitivity?: 0..100 (50), detectExposure?: bool (true), exposureSensitivity?: 0..100 (50), detectDocuments?: bool (true), documentSensitivity?: 0..100 (50), selectMin?: 0..100 (60), rejectBelow?: 0..100, pickBest?: bool, applyRatings?: bool, applyFlags?: bool, selectLabel?, reviewLabel?, rejectLabel?, selectCollection?, reviewCollection?, rejectCollection?, documentCollection?, moveFromCollection?, burstGap?: seconds 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), stackBursts?: bool (false), collapsed?: bool (true), wait?: bool, cancel?: bool, status?: bool}: evaluate photos for face-aware subject focus, eye focus & open/closed/uncertain eyes (never guessed from a stored face box; reports `eyesUnavailable` when the face model is missing/unusable/fails), misfires, under/overexposure, documents/receipts, and burst similarity; caches per-photo reports in the catalog and optionally stacks bursts or applies flags/ratings/labels/collections in one undo step; decodes uncached photos in the background (activity row, cancellable; cancelling keeps measured photos; pumped via `photo.analyzePump`), completes immediately when all targets are already cached, and `wait: true` runs to completion now",
             always,
             analyze
         ),
@@ -2354,7 +2354,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Stack Similar Bursts",
             ["Library"],
             None,
-            "{ids?, scope?, path?, subfolders?, collection?, burstGap?: 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), collapsed?: bool (true), pickBest?: bool (false), wait?: bool, cancel?: bool, status?: bool}: group rapid-fire bursts or visually similar photos into catalog stacks with the highest-ranked candidate on top, reusing cached signatures immediately; photos lacking a cached signature are decoded in the background (activity row, cancellable — cancelling keeps decoded signatures without writing partial stacks, pumped via `cull.stackBurstsPump`), and `wait: true` runs to completion now; one undo step → {active, done, cancelled, groups, stacks, stacked, picked, cached, measured, failed}",
+            "{ids?, scope?, path?, subfolders?, collection?, burstGap?: 0..86400 (10), similarity?: 0..1 (0.93), ignoreTimestamp?: bool (false), collapsed?: bool (true), pickBest?: bool (false), wait?: bool, cancel?: bool, status?: bool}: group rapid-fire bursts or visually similar photos into catalog stacks with the highest-ranked candidate on top, reusing cached signatures immediately; photos lacking a cached signature are decoded in the background (activity row, cancellable; cancelling keeps decoded signatures without writing partial stacks; pumped via `cull.stackBurstsPump`), and `wait: true` runs to completion now; one undo step → {active, done, cancelled, groups, stacks, stacked, picked, cached, measured, failed}",
             always,
             stack_bursts
         ),
@@ -2438,11 +2438,20 @@ mod tests {
         let vis = s.visible_cloned();
         assert!(vis.len() >= 3);
         let ids: Vec<u64> = vis.iter().take(3).map(|i| i.0).collect();
+        // The demo library ships with pre-populated ratings and flags (`demo.rs`); start from
+        // cleared marks so `cull.apply` overwrite guards are exercised against a known baseline.
+        s.execute("photo.flag", &json!({"ids": ids, "flag": "none"})).unwrap();
+        s.execute("photo.rate", &json!({"ids": ids, "rating": 0})).unwrap();
+        s.execute("photo.label", &json!({"ids": ids, "label": null})).unwrap();
 
-        // First scan measures pixels and caches CullReport
+        // First scan measures pixels and caches CullReport without altering ratings/flags/labels
         let r1 = s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap();
         assert_eq!(r1["measured"].as_u64(), Some(3));
         assert_eq!(r1["cached"].as_u64(), Some(0));
+        for &raw in &ids {
+            let p = s.catalog.photo(PhotoId(raw)).unwrap();
+            assert_eq!((p.flag, p.rating, p.label), (Flag::None, 0, None));
+        }
 
         // Second scan without rescan reuses cached reports
         let r2 = s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap();
@@ -2471,6 +2480,10 @@ mod tests {
         let keep_col = s.execute("album.create", &json!({"name": "Keepers"})).unwrap()["id"].as_u64().unwrap();
         s.execute("album.addPhotos", &json!({"id": src_col, "ids": ids})).unwrap();
 
+        // Give photo 0 a user rating first to verify default `overwrite: false` preserves it while
+        // still rating unrated photo 1.
+        s.execute("photo.rate", &json!({"ids": [ids[0]], "rating": 3})).unwrap();
+
         let applied = s
             .execute(
                 "cull.apply",
@@ -2492,7 +2505,7 @@ mod tests {
 
         let p0 = s.catalog.photo(PhotoId(ids[0])).unwrap();
         let p1 = s.catalog.photo(PhotoId(ids[1])).unwrap();
-        assert_eq!((p0.flag, p0.rating, p0.label), (Flag::Pick, 5, Some(ColorLabel::Green)));
+        assert_eq!((p0.flag, p0.rating, p0.label), (Flag::Pick, 3, Some(ColorLabel::Green)));
         assert_eq!((p1.flag, p1.rating, p1.label), (Flag::Reject, 1, Some(ColorLabel::Red)));
         assert!(s.catalog.album_photos(lcc_catalog::AlbumId(keep_col)).contains(&PhotoId(ids[0])));
         assert!(!s.catalog.album_photos(lcc_catalog::AlbumId(src_col)).contains(&PhotoId(ids[0])));
@@ -2500,8 +2513,16 @@ mod tests {
         // Single undo reverts the whole batch apply
         s.execute("edit.undo", &json!({})).unwrap();
         let p0 = s.catalog.photo(PhotoId(ids[0])).unwrap();
-        assert_eq!((p0.flag, p0.rating, p0.label), (Flag::None, 0, None));
+        let p1 = s.catalog.photo(PhotoId(ids[1])).unwrap();
+        assert_eq!((p0.flag, p0.rating, p0.label), (Flag::None, 3, None));
+        assert_eq!((p1.flag, p1.rating, p1.label), (Flag::None, 0, None));
         assert!(s.catalog.album_photos(lcc_catalog::AlbumId(src_col)).contains(&PhotoId(ids[0])));
+
+        // Explicit `overwrite: true` replaces existing user ratings (and undoes cleanly)
+        s.execute("cull.apply", &json!({"ids": [ids[0]], "selectStars": 5, "overwrite": true})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(ids[0])).unwrap().rating, 5);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.catalog.photo(PhotoId(ids[0])).unwrap().rating, 3);
     }
 
     #[test]

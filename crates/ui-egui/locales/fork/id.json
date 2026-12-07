@@ -3344,7 +3344,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Diterapkan pada setiap foto yang ditambahkan impor ini, setelah sidecar XMP-nya dan preset di atas; foto yang sudah ada di katalog tidak diubah. Slider yang dibiarkan pada nilai default tidak mengubah apa pun. Tidak ada yang disimpan kecuali Anda menyimpannya sebagai preset.",
   "Set up face recognition": "Siapkan pengenalan wajah",
   "Set up name suggestions…": "Siapkan saran nama…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Hanya mengatur lencana otomatis Pilih, Tinjau, dan Tolak — tidak mengubah bendera (P / X) kecuali diterapkan.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Hanya mengatur lencana otomatis Pilih, Tinjau, dan Tolak; tidak mengubah bendera (P / X) kecuali diterapkan.",
   "Setting up the chosen graphics card…": "Menyiapkan kartu grafis yang dipilih…",
   "Settings (JSON)": "Pengaturan (JSON)",
   "Settings Categories": "Kategori pengaturan",

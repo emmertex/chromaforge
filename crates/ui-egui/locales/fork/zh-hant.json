@@ -3270,7 +3270,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "套用於此次匯入新增的每張照片，在其 XMP 附屬檔案及上方預設集之後套用；目錄中已有的照片不受影響。維持預設值的滑桿不會變更任何內容。除非儲存為預設集，否則不會儲存任何內容。",
   "Set up face recognition": "設定人臉識別",
   "Set up name suggestions…": "設定姓名建議…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "僅設定自動的「精選 / 待審 / 捨棄」篩選徽章——除非手動套用，否則不會變更旗標 (P / X)。",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "僅設定自動的「精選 / 待審 / 捨棄」篩選徽章；除非手動套用，否則不會變更旗標 (P / X)。",
   "Setting up the chosen graphics card…": "正在準備所選顯示卡…",
   "Settings (JSON)": "設定（JSON）",
   "Settings Categories": "設定類別",

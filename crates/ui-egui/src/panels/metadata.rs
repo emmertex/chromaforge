@@ -943,7 +943,7 @@ pub(crate) fn cull_tooltip(r: &lcc_catalog::CullReport) -> String {
     };
     let reasons = cull_reason_labels(&r.reasons);
     if !reasons.is_empty() {
-        tip.push_str(" — ");
+        tip.push_str(" · ");
         tip.push_str(&reasons.join(", "));
     }
     if r.burst_group.is_some() && r.burst_best {

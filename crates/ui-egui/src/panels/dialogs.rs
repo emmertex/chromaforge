@@ -690,7 +690,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             crate::dialog_frame::note(
                                 ui,
                                 egui::RichText::new(crate::i18n::tr(
-                                    "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.",
+                                    "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.",
                                 ))
                                 .color(t.text_dim),
                             );

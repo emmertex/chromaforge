@@ -3405,7 +3405,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Anges på varje foto som den här importen lägger till, efter dess XMP-sidofil och förinställningen ovan; foton som redan finns i katalogen lämnas orörda. Ett reglage som står kvar på standardvärdet ändrar ingenting. Inget sparas om du inte sparar det som en förinställning.",
   "Set up face recognition": "Konfigurera ansiktsigenkänning",
   "Set up name suggestions…": "Konfigurera namnförslag…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Ställer endast in automatiska urvalsmärken (Välj, Granska, Avvisa) — ändrar inte flaggor (P / X) förrän de tillämpas.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Ställer endast in automatiska urvalsmärken (Välj, Granska, Avvisa); ändrar inte flaggor (P / X) förrän de tillämpas.",
   "Setting up the chosen graphics card…": "Det valda grafikkortet förbereds…",
   "Settings (JSON)": "Inställningar (JSON)",
   "Settings Categories": "Inställningskategorier",

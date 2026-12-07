@@ -3175,7 +3175,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Použije se na každou fotografii, kterou tento import přidá, po jejím přidruženém souboru XMP a přednastavení výše; fotografií, které už v katalogu jsou, se nedotkne. Posuvník ponechaný na výchozí hodnotě nic nemění. Nic se neuloží, dokud to neuložíte jako přednastavení.",
   "Set up face recognition": "Nastavit rozpoznávání obličejů",
   "Set up name suggestions…": "Nastavit návrhy jmen…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Nastavuje pouze automatické štítky Vybrat, Zkontrolovat a Odmítnout — nemění příznaky Výběr / Odmítnutí (P / X), dokud je nepoužijete.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Nastavuje pouze automatické štítky Vybrat, Zkontrolovat a Odmítnout; nemění příznaky Výběr / Odmítnutí (P / X), dokud je nepoužijete.",
   "Setting up the chosen graphics card…": "Připravuje se zvolená grafická karta…",
   "Settings (JSON)": "Nastavení (JSON)",
   "Settings Categories": "Kategorie nastavení",

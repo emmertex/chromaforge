@@ -3539,7 +3539,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Áp dụng cho mọi ảnh mà lần nhập này thêm vào, sau sidecar XMP của ảnh và thiết lập sẵn ở trên; ảnh đã có trong catalog không bị đụng tới. Thanh trượt để ở mặc định không thay đổi gì. Không có gì được lưu trừ khi bạn lưu thành thiết lập sẵn.",
   "Set up face recognition": "Thiết lập nhận diện khuôn mặt",
   "Set up name suggestions…": "Thiết lập gợi ý tên…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Chỉ đặt huy hiệu tự động Chọn, Xem lại và Loại — không đổi cờ (P / X) trừ khi bạn áp dụng.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Chỉ đặt huy hiệu tự động Chọn, Xem lại và Loại; không đổi cờ (P / X) trừ khi bạn áp dụng.",
   "Setting up the chosen graphics card…": "Đang chuẩn bị card đồ họa đã chọn…",
   "Settings (JSON)": "Cài đặt (JSON)",
   "Settings Categories": "Danh mục cài đặt",

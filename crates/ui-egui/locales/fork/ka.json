@@ -3506,7 +3506,7 @@
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "ყენდება ამ იმპორტით დამატებულ ყველა ფოტოზე, მისი XMP თანმხლები ფაილისა და ზემოთ მითითებული პრესეტის შემდეგ; კატალოგში უკვე არსებულ ფოტოებს არ ეხება. ნაგულისხმევზე დატოვებული სლაიდერი არაფერს ცვლის. არაფერი ინახება, თუ პრესეტად არ შეინახავთ.",
   "Set up face recognition": "სახის ამოცნობის დაყენება",
   "Set up name suggestions…": "სახელების შეთავაზებების დაყენება…",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "აყენებს მხოლოდ ავტომატურ არჩევის, გადახედვის და უარყოფის ნიშნებს — არ ცვლის დროშებს (P / X) გამოყენებამდე.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "აყენებს მხოლოდ ავტომატურ არჩევის, გადახედვის და უარყოფის ნიშნებს; არ ცვლის დროშებს (P / X) გამოყენებამდე.",
   "Setting up the chosen graphics card…": "არჩეული გრაფიკული ბარათი მზადდება…",
   "Settings (JSON)": "პარამეტრები (JSON)",
   "Settings Categories": "პარამეტრების კატეგორიები",

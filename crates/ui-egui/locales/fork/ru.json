@@ -3267,7 +3267,7 @@
   "Set for This Folder": "Задать для этой папки",
   "Set name": "Имя набора",
   "Set on every photo this import adds, after its XMP sidecar and the preset above; photos the catalog already has are left alone. A slider left at its default changes nothing. Nothing is saved unless you save it as a preset.": "Задаётся для каждого фото, добавляемого этим импортом, после его XMP-файла и пресета выше; фото, уже имеющиеся в каталоге, не затрагиваются. Ползунок в значении по умолчанию ничего не меняет. Ничего не сохраняется, пока вы не сохраните это как пресет.",
-  "Sets automatic Select, Review, and Reject cull badges only — does not change Pick / Reject (P / X) flags unless applied.": "Задаёт только автоматические значки «Выбрать», «Проверить» и «Отклонить» — флажки (P / X) не меняются до применения.",
+  "Sets automatic Select, Review, and Reject cull badges only; does not change Pick / Reject (P / X) flags unless applied.": "Задаёт только автоматические значки «Выбрать», «Проверить» и «Отклонить»; флажки (P / X) не меняются до применения.",
   "Setting up the chosen graphics card…": "Подготовка выбранной видеокарты…",
   "Settings (JSON)": "Настройки (JSON)",
   "Settings Categories": "Разделы настроек",
