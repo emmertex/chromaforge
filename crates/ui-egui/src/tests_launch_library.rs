@@ -387,6 +387,38 @@ fn remove_from_list_forgets_one_library_and_deletes_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One click on a catalog in the window opens it, as Return does for the highlighted one; a missing catalog is
+/// only highlighted.
+#[test]
+fn one_click_on_a_catalog_in_the_window_opens_it() {
+    let dir = temp("click-opens");
+    let (a, b) = (make_library(&dir.join("Alpha")), make_library(&dir.join("Beta")));
+    let gone = dir.join("Gone").to_string_lossy().into_owned();
+    let mut h = asking(vec![a.clone(), gone.clone(), b.clone()], &a, None);
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:1"}), T);
+    settle(&mut h);
+    assert!(h.app.session.library.is_none() && h.app.library_problem.is_some(), "a missing catalog doesn't open");
+    assert_eq!(h.app.library_problem.as_ref().unwrap().chooser.as_ref().unwrap().selected, Some(1), "it is highlighted");
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:2"}), T);
+    settle(&mut h);
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(b.clone()), "one click opens Beta");
+    assert!(h.app.library_problem.is_none(), "and the window goes away");
+    drop(h);
+
+    // over the catalog on show, a click on that one goes back to it
+    let dir2 = temp("click-keeps");
+    let (mut h, first, _) = opened_last(&dir2);
+    h.app.run("catalog.chooser", json!({})).unwrap();
+    settle(&mut h);
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:0"}), T);
+    settle(&mut h);
+    assert!(h.app.library_problem.is_none());
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(first));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
 /// File ▸ Libraries' items (the recent libraries; upstream's Open Recent Library).
 fn open_recent(app: &LccApp) -> Vec<crate::menubar::MenuNode> {
     use crate::menubar::MenuNode;
@@ -549,6 +581,100 @@ fn alt_held_as_the_window_appears_asks_once_over_the_last_library() {
     settle(&mut h);
     assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(second2));
     assert!(h.app.library_problem.is_none());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// The close request the host sends for ⌘W and the close button.
+fn close_from_host(h: &mut Headless) {
+    h.host_close = true;
+    settle(h);
+}
+
+fn kept_open(h: &Headless) -> bool {
+    h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose))
+}
+
+/// Outside macOS the window's × stays a quit: no list, and the close is let through.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn closing_the_window_still_quits_outside_macos() {
+    let dir = temp("close-quits");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    close_from_host(&mut h);
+    assert!(!kept_open(&h), "the close isn't cancelled");
+    assert!(h.app.library_problem.is_none(), "and no list opens");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ⌘W (and the close button, the same request) leaves the app running and shows Open Catalog over the
+/// catalog on show; Esc goes back to it, and a second ⌘W shows the list again.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_opens_the_catalog_list_instead_of_quitting() {
+    let dir = temp("close-opens");
+    let (mut h, first, _) = opened_last(&dir);
+    settle(&mut h);
+    close_from_host(&mut h);
+    assert!(kept_open(&h), "the close is cancelled");
+    assert!(!h.quit_requested(), "the app keeps running");
+    let c = h.app.library_problem.as_ref().and_then(|p| p.chooser.clone()).expect("Open Catalog shows");
+    assert!(c.over.is_some(), "over the catalog on show");
+    // ⌘W again with the list up: nothing more happens
+    close_from_host(&mut h);
+    assert!(!h.quit_requested() && h.app.library_problem.is_some());
+    // Esc returns to the catalog
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    assert!(h.app.library_problem.is_none() && !h.quit_requested());
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(first));
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()), "the next ⌘W shows it again");
+    // its Quit button quits
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryQuit"}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit quits");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Quit (⌘Q) is not taken over: it quits with or without Open Catalog up, and the close request the host
+/// sends back for the app's own close doesn't bring the list up.
+#[test]
+fn quit_still_quits_with_and_without_the_catalog_list() {
+    let dir = temp("close-quit");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    assert_eq!(h.request("app.quit", json!({}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit quits");
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.is_none(), "the app's own close brings no list");
+    drop(h);
+
+    // the quit the app's own windows and menus start (`ui.quit`) is answered the same way
+    let dir3 = temp("close-quit-ui");
+    let (mut h, _, _) = opened_last(&dir3);
+    settle(&mut h);
+    h.app.ui.quit = true;
+    settle(&mut h);
+    assert!(h.quit_requested());
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.is_none(), "its close brings no list either");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir3);
+
+    let dir2 = temp("close-quit-over");
+    let (mut h, _, _) = opened_last(&dir2);
+    h.app.run("catalog.chooser", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(h.request("app.quit", json!({}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit reaches its handler over the list");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
