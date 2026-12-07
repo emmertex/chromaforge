@@ -1,6 +1,6 @@
 # Sensor defects: hot, dead and stuck pixels, and sensor dust
 
-> **Last updated:** 2026-10-14 · **Change:** new (LR-PIX-MAP, LR-DUST-AUTO)
+> **Last updated:** 2026-12-07 · **Change:** body maps know their place on the sensor; one rule for what a photo gives a map (LR-PIX-MAP, LR-DUST-AUTO)
 
 Chromaforge fixes two things a camera's sensor leaves on photos, and remembers both per camera body:
 
@@ -53,15 +53,30 @@ corrected or learnt from that photo.
   `_` (`_71_1377.CR3` → `file:71`). A map also records the camera model, the raw size and, when the file says it
   (Nikon's maker note, `lcc_raw::sensor_window`), the origin of the stored frame on the full sensor (`origin`; the
   coordinates are in that frame), and is used and learnt from only for files that match: a Nikon crop mode stores a
-  different part of the sensor, and two modes can store the same size at different places. An unknown origin (a
-  camera that doesn't say, or a map written before the field existed, which has no `origin` in its file and keeps
-  `version` 1) matches by size alone, and a map that has none takes the first one a file states. One map per body: a
-  second crop mode neither uses nor adds to it. (The same body rule as camera profiles per body.)
+  different part of the sensor, and two modes can store the same size at different places. The origin is the active
+  area's window, and only a window of the active area's size is read: a file whose window can't be read, or that has
+  none, has an unknown origin. **An unknown origin matches by size alone**, on either side: a camera that doesn't say,
+  a file without a readable window, and a map written before the field existed (no `origin` in its file, `version`
+  still 1) all work as they always did. An unplaced map takes the origin of the first photo it counts (a photo
+  already counted, or refused, gives it none), and from then on photos at another origin are refused with the reason
+  `otherPlace`. The dust has its own origin (`dustOrigin`, dust positions are fractions of the stored frame) decided
+  the same way. One map per body: a second crop mode neither uses nor adds to it, until the map is cleared; clearing
+  the pixels (**Clear Hot Pixel Map**, and **Rebuild Hot Pixel Map**, which clears first) forgets the origin, so a
+  rebuild re-decides the map's place from the photos it is rebuilt from. `camera.pixelMap.status` shows `origin` and
+  `dustOrigin`. When the origin first becomes known the body's corrections apply to fewer photos than before, so the
+  body's previews are rendered again. (The same body rule as camera profiles per body.)
 - **Who learns and who only uses:** photos developed for display, AI Denoise and the commands above learn. The raw
   frames of merges and Enhance use the body's confirmed pixels and learn nothing (`RawOptions::learn`). Three-sample
   data (a merged or demosaiced file) is neither learnt from nor corrected by a body map: the map is of the sensor's
   mosaic. Every consumer repairs through `files::repair_decoded`, so the plain development, the denoiser's input and
   the merge frames start from the same mosaic.
+- **One rule for what a photo gives a map and takes from it:** `sensor_maps::PhotoSensor` (model, raw size, origin,
+  samples a pixel) and the three entries `fixes_for_photo`, `learn_pixels_from` and `learn_dark_frame` carry the
+  three-sample guard, the model and size check and the origin check once; the decode, `camera.pixelMap.rebuild` /
+  `learn`, `camera.pixelMap.calibrate` and `photo.pixelDefects` all go through them, and `sensor_maps::update` (dust
+  and tests) takes the origin as an argument. What they did with a photo is a typed outcome (`counted`,
+  `alreadyCounted`, or refused as `threeSamples`, `otherSize`, `otherPlace` or `tooManyCandidates`), never a bare
+  "nothing".
 - **Learning:** every decode records the photo's candidates once (a shot fingerprint: samples, capture time,
   exposure, ISO). A pixel found in **3 photos from 3 different 5-minute periods** is **confirmed** and from then on
   corrected on every photo of the body — including the faint ones a single photo would not touch. A burst or a
@@ -75,15 +90,23 @@ corrected or learnt from that photo.
   library — the map survives new libraries, re-imports and removed folders, and one body shooting into several
   libraries builds one map. Damaged files are renamed `.bad` and a new map starts. No image content is stored.
 - **Commands:** `camera.pixelMap.status {body?|"all", list?}`, `camera.pixelMap.rebuild {body?, ids?, clear?, wait?}`
-  (reads the photos in the background, activity row *Mapping hot pixels*), `camera.pixelMap.learn`,
-  `camera.pixelMap.clear {body}`, `photo.pixelDefects {id?}` (what a photo's decode corrects, read-only).
+  (reads the photos in the background, activity row *Mapping hot pixels*, oldest capture first: the lanes decode in
+  parallel but the map is written in that order, so the first photo the map takes decides its place),
+  `camera.pixelMap.learn`, `camera.pixelMap.clear {body}`, `photo.pixelDefects {id?}` (what a photo's decode
+  corrects, read-only, and `mapRefusal` when the body's map gives it nothing: `threeSamples`, `otherSize`,
+  `otherPlace`). The job's output counts the photos by what the map did: `counted`, `alreadyCounted` and
+  `refused {reason: n}` with `refusedNotes`; a body is listed in `bodies` only when the map took a photo of it.
   Photo ▸ Develop Settings ▸ Rebuild Hot Pixel Map.
 
 ### Dark frames (`crates/raw/src/darkframe.rs`)
 
 A raw shot with the lens cap on (and the viewfinder covered), at the exposure and ISO you use, shows every hot
 pixel at once. `camera.pixelMap.calibrate {paths: [...], body?}` measures each frame and adds its hot pixels to the
-body's map as confirmed (they never expire by misses; `clear` removes them). It refuses a frame that isn't dark: its median sample must sit within 0.01 of the black level and at most one sample in a
+body's map as confirmed (they never expire by misses; `clear` removes them). A frame goes through the same checks as
+a photo: a three-sample file (a linear or merged raw), a frame of another model or raw size and a frame of another
+crop mode than the map's (a different origin) are **skipped**, not added, and the result says which and why
+(`{file, skipped: "threeSamples" | "otherSize" | "otherPlace", reason}`, and `skipped {reason: n}` in all); the first
+frame an unplaced map takes gives it its place, so give the frames in the order you want that decided. It refuses a frame that isn't dark: its median sample must sit within 0.01 of the black level and at most one sample in a
 hundred may be lit (above 0.03), judged on a grid over the whole frame in every channel (a linear raw lit in one
 channel only is not dark).
 
@@ -138,8 +161,10 @@ photo alone); with Visualize Spots on they are drawn bolder, to review them agai
   as it is (nothing is deleted), but its spots are not given to any photo and no photo is added to it. `spot.findDust`
   says `map: "stale"` with a `mapNote`, a build job lists the body in `mapIssues`, and `camera.dustMap.status` shows
   `dust.stale`. `camera.dustMap.rebuild {body}` (which clears the dust first) relearns it; `camera.dustMap.clear` also
-  ends the stale state. A map with no dust yet, or one that is for another sensor size (`map: "otherSensor"`), is not
-  stale and is reported on its own terms.
+  ends the stale state. A map with no dust yet, or one that is for another sensor size (`map: "otherSensor"`) or another
+  crop mode (`map: "otherPlace"`: the same stored size at another place on the sensor, so the fractions mean other
+  places), is not stale and is reported on its own terms; the dust map's place (`dustOrigin`) is decided by the first
+  photo it takes and forgotten when the dust is cleared.
 - **Confirmed** after 3 photos over 2 different 5-minute periods within one time window.
 - **Time windows:** dust moves when lenses change or the sensor cleans itself. A spot's window extends while it keeps
   being seen; a photo where the place is *testable* (smooth, bright, aperture at least as small as the widest it was
