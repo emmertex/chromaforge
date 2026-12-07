@@ -75,6 +75,16 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
     // In library badge is functional — a browsed file the library has already — and always shows
     let cell_badges = albums.is_some();
     let mut badges: Vec<(&str, Icon, String, Color32)> = Vec::new();
+    if let Some(badge) = p.cull_report.as_deref().and_then(|r| r.effective_badge())
+        && let Some(report) = p.cull_report.as_deref()
+    {
+        let (icon, color) = match badge {
+            lcc_catalog::CullBadge::Select => (Icon::Check, t.pick),
+            lcc_catalog::CullBadge::Review => (Icon::Eye, t.caution),
+            lcc_catalog::CullBadge::Reject => (Icon::Close, t.reject),
+        };
+        badges.push(("cull", icon, super::metadata::cull_tooltip(report), color));
+    }
     if cell_badges {
         if cropped(&p.develop) {
             badges.push(("cropped", Icon::Crop, crate::i18n::tr("Cropped").to_string(), Color32::WHITE));
@@ -143,6 +153,7 @@ pub fn extras(app: &mut LccApp, ui: &egui::Ui, id: PhotoId, r: Rect, square: boo
         if resp.clicked() {
             let _ = app.run("library.select", json!({"ids": [id.0]}));
             let panel = match key {
+                "cull" => Some("panel.info"),
                 "keywords" => Some("panel.keywords"),
                 "metadataConflict" => Some("panel.info"),
                 "companion" => Some("panel.info"),

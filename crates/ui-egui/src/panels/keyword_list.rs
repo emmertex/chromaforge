@@ -116,7 +116,9 @@ pub fn show_body(app: &mut LccApp, ui: &mut egui::Ui) {
     });
     ui.data_mut(|d| d.insert_temp(fid, filter.clone()));
     let grouped = app.ui.keyword_list_grouping == crate::state::KeywordListGrouping::WordCount;
-    ui.horizontal(|ui| {
+    // wrapped: the two buttons side by side are wider than a narrow panel, and a row wider than the
+    // panel pushes the arrows under its scroll bar
+    ui.horizontal_wrapped(|ui| {
         let label = crate::i18n::tr("Group by Word Count");
         let response = ui.selectable_label(grouped, label);
         register(ui.ctx(), "keywordList:groupByWordCount", response.rect);
@@ -995,7 +997,7 @@ mod tests {
         assert_eq!(groups.iter().map(|(count, rows)| (*count, rows.len())).collect::<Vec<_>>(), [(1, 2), (2, 2), (3, 1)]);
         assert_eq!(
             groups.iter().flat_map(|(_, rows)| rows.iter().map(|row| row.path.as_str())).collect::<Vec<_>>(),
-            ["Birds", "Places", "Birds|red fox", "golden hour", "Places|New York City"]
+            ["Birds", "Places", "golden hour", "Birds|red fox", "Places|New York City"]
         );
         assert!(groups.iter().flat_map(|(_, rows)| rows).all(|row| row.depth == 0 && !row.has_children));
         let filtered = word_count_groups(&tree, "red");

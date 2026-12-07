@@ -122,7 +122,8 @@ fn a_keyword_below_gives_its_parent_a_dash() {
 /// The arrow on a row shows the photos with that keyword.
 #[test]
 fn the_arrow_shows_the_photos_with_the_keyword() {
-    let (mut h, _) = keywords_panel();
+    // tall: "mountains" lies far down the alphabetical list, below the header rows
+    let (mut h, _) = keywords_panel_at([1400.0, 1200.0]);
     ask(&mut h, "ui.hoverWidget", json!({"id": "keywordRow:mountains"}));
     ask(&mut h, "ui.clickWidget", json!({"id": "keywordShow:mountains"}));
     assert_eq!(h.app.session.filter.keyword.as_deref(), Some("mountains"));
