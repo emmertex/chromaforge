@@ -343,9 +343,9 @@ without importing the catalog again: only publish data is written, never a photo
   asset as the render (`r:<asset id>`). A photo Lightroom lists under Modified Photos to Re-Publish has no
   fingerprint, so it is Modified; the others are Published. A regular collection keeps Lightroom's members (a
   photo published and taken out since is to remove). A smart collection keeps its rules (`lightroom_smart`) when they
-  convert and find at least half of the photos published in it, tried on a copy of the catalog first; otherwise it
-  holds the photos published in it, with a warning, so a rule that matches differently here can't take them off the
-  service. The collection's Immich album id goes to its album state file, so the first run uses that album.
+  convert and find at least half of the photos published in it, tried first without making the album
+  (`Catalog::smart_photos`); otherwise it holds the photos published in it, with a warning, so a rule that matches
+  differently here can't take them off the service. The collection's Immich album id goes to its album state file, so the first run uses that album.
 - Other services (Flickr, folder publishers, …) are reported (photos, collections, servers), not imported. A service
   whose name is already a library's publish service is skipped, so a second run makes no second service.
 - `dryRun` reports the same numbers and changes nothing.
