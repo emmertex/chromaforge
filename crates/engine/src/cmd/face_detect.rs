@@ -328,7 +328,10 @@ pub(crate) fn offer_tensorrt(s: &Session, embedder: Arc<lcc_faces::runtime::Embe
         match embedder.enable_tensorrt() {
             Ok(provider) => {
                 log::info!("faces: recognition uses {provider}");
-                set_gpu_state("recognition", GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() });
+                set_gpu_state(
+                    "recognition",
+                    GpuState { device: Some("TensorRT (ONNX Runtime)".into()), precision: Some("fp16"), ..GpuState::default() },
+                );
             }
             Err(why) => {
                 log::warn!("faces: TensorRT recognition setup failed; the verified Rust/wgpu fallback stays active: {why}");

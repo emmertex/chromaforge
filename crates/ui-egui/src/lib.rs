@@ -3068,9 +3068,7 @@ impl LccApp {
         {
             self.ml_device_applied = Some(ml_device);
         }
-        let backend = if cfg!(any(target_os = "windows", target_os = "linux"))
-            && self.ui.settings.ml_onnx_backend.eq_ignore_ascii_case("tensorrt")
-        {
+        let backend = if cfg!(any(target_os = "windows", target_os = "linux")) && self.ui.settings.ml_onnx_backend.eq_ignore_ascii_case("tensorrt") {
             "tensorrt"
         } else {
             "auto"

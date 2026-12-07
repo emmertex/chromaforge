@@ -297,15 +297,8 @@ fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape:
         std::env::var_os("CUDA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy(),
         std::env::var_os("NVIDIA_VISIBLE_DEVICES").unwrap_or_default().to_string_lossy()
     );
-    let prefix = tensorrt_cache_prefix(
-        bytes,
-        rt.version.as_deref().unwrap_or("unknown-ort-version"),
-        fixed,
-        shape,
-        &visible_devices,
-        DEVICE_ID,
-        FP16,
-    );
+    let prefix =
+        tensorrt_cache_prefix(bytes, rt.version.as_deref().unwrap_or("unknown-ort-version"), fixed, shape, &visible_devices, DEVICE_ID, FP16);
     let base = ep::TensorRT::default().with_device_id(DEVICE_ID as i32).with_fp16(FP16);
     let Some(dir) = tensorrt_cache_dir() else {
         return (base, "TensorRT engine caching is disabled; building engines for this session".into());
@@ -314,18 +307,14 @@ fn tensorrt_provider(rt: &Runtime, bytes: &[u8], fixed: &[(String, i64)], shape:
         log::warn!("Cannot create TensorRT engine cache {}: {e}; caching disabled", dir.display());
         return (base, "TensorRT engine caching is unavailable; building engines for this session".into());
     }
-    let cached = std::fs::read_dir(&dir).ok().is_some_and(|entries| {
-        entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-    });
+    let cached =
+        std::fs::read_dir(&dir).ok().is_some_and(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(&prefix)));
     let message = if cached {
         format!("Loading cached TensorRT engine ({prefix})")
     } else {
         format!("Building TensorRT engine ({prefix}); later runs reuse the disk cache")
     };
-    (
-        base.with_engine_cache(true).with_engine_cache_path(dir.display().to_string()).with_engine_cache_prefix(prefix),
-        message,
-    )
+    (base.with_engine_cache(true).with_engine_cache_path(dir.display().to_string()).with_engine_cache_prefix(prefix), message)
 }
 
 /// User override first; otherwise follow the platform's per-user cache convention. An explicit `off` opts out.

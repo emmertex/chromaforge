@@ -125,7 +125,11 @@ impl Embedder {
             lcc_onnxrt::Session::load_for_shape(&self.model_path, lcc_onnxrt::Want::TensorRt, &shape)
                 .map_err(|e| RuntimeError::Load(e.to_string()))?,
         );
-        let pixels = self.width.checked_mul(self.height).and_then(|n| n.checked_mul(3)).ok_or_else(|| RuntimeError::Input("the face image size overflows".into()))?;
+        let pixels = self
+            .width
+            .checked_mul(self.height)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| RuntimeError::Input("the face image size overflows".into()))?;
         let probe: Vec<u8> = (0..pixels).map(|i| (i.wrapping_mul(37) % 251) as u8).collect();
         let input = self.input(&probe)?;
         let native = guarded("checking TensorRT", || {
@@ -134,9 +138,7 @@ impl Embedder {
             self.unit(output.data.clone())
         })?;
         let ort_input = lcc_onnxrt::Tensor::new(input.shape.clone(), input.data.clone()).map_err(|e| RuntimeError::Input(e.to_string()))?;
-        let accelerated = session
-            .run_one(ort_input)
-            .map_err(|e| RuntimeError::Run(format!("TensorRT probe failed: {e}")))?;
+        let accelerated = session.run_one(ort_input).map_err(|e| RuntimeError::Run(format!("TensorRT probe failed: {e}")))?;
         let accelerated = self.unit(accelerated.data).map_err(|e| RuntimeError::Run(format!("TensorRT probe failed: {e}")))?;
         let similarity = native.iter().zip(&accelerated).map(|(a, b)| a * b).sum::<f32>();
         if !similarity.is_finite() || similarity < 0.999 {

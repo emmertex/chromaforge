@@ -326,14 +326,16 @@ fn gpu_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, gpu: &Value) {
         let combo = crate::widgets::combo_box("settingsFacesOnnxBackend").selected_text(current).width(260.0).show_ui(ui, |ui| {
             let r = ui.pick_value(&mut backend, "auto".to_string(), backend_auto);
             register(ui.ctx(), "button:settingsFacesOnnxBackend-auto", r.rect);
-            let r = ui
-                .add_enabled_ui(trt_supported, |ui| ui.pick_value(&mut backend, "tensorrt".to_string(), backend_trt))
-                .inner;
+            let r = ui.add_enabled_ui(trt_supported, |ui| ui.pick_value(&mut backend, "tensorrt".to_string(), backend_trt)).inner;
             register(ui.ctx(), "button:settingsFacesOnnxBackend-tensorrt", r.rect);
         });
         register(ui.ctx(), "combo:settingsFacesOnnxBackend", combo.response.rect);
     });
-    hint(ui, t, crate::i18n::tr("TensorRT applies to ONNX face recognition only. Face detection and FaceMesh use TFLite and keep their existing runner."));
+    hint(
+        ui,
+        t,
+        crate::i18n::tr("TensorRT applies to ONNX face recognition only. Face detection and FaceMesh use TFLite and keep their existing runner."),
+    );
     if backend != backend_before {
         match app.run("faces.gpu", json!({"onnxBackend": backend})) {
             Ok(_) => app.caches.faces_epoch += 1,

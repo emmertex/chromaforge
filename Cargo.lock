@@ -5059,7 +5059,9 @@ name = "lcc-faces"
 version = "26.49.3"
 dependencies = [
  "lcc-brand",
+ "lcc-onnxrt",
  "lcc-testkit",
+ "log",
  "matrixmultiply",
  "ndarray",
  "proptest",
@@ -5380,6 +5382,7 @@ dependencies = [
  "lcc-testkit",
  "log",
  "ort",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
 ]
 

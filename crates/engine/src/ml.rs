@@ -810,10 +810,7 @@ impl Session {
     /// `ml.status {preference?, device?}`.
     pub(crate) fn ml_status(&mut self, p: &Value) -> crate::Result<Value> {
         if let Some(value) = p.get("onnxBackend") {
-            let backend = value
-                .as_str()
-                .ok_or_else(|| bad("ml.status", "`onnxBackend` must be `auto` or `tensorrt`"))?
-                .trim();
+            let backend = value.as_str().ok_or_else(|| bad("ml.status", "`onnxBackend` must be `auto` or `tensorrt`"))?.trim();
             match backend.to_ascii_lowercase().as_str() {
                 "auto" => lcc_onnxrt::set_tensorrt_preferred(false),
                 "tensorrt" => lcc_onnxrt::set_tensorrt_preferred(true),
@@ -980,6 +977,7 @@ impl Session {
                         "backend": a.backend,
                         "kind": "gpu",
                         "usable": a.usable,
+                        "nvidia": a.key.vendor == 0x10de,
                         "whyNot": a.why_not,
                     })
                 })
@@ -1012,10 +1010,7 @@ impl Session {
             obj.insert("indexedPhotos".into(), json!(indexed));
             obj.insert("unindexedPhotos".into(), json!(unindexed));
             obj.insert("deviceChoice".into(), json!(device_choice.as_deref().unwrap_or("auto")));
-            obj.insert(
-                "onnxBackendPreference".into(),
-                json!(if lcc_onnxrt::tensorrt_preferred() { "tensorrt" } else { "auto" }),
-            );
+            obj.insert("onnxBackendPreference".into(), json!(if lcc_onnxrt::tensorrt_preferred() { "tensorrt" } else { "auto" }));
             obj.insert("availableDevices".into(), Value::Array(available_devices));
             // ONNX Runtime (#491): where the AI models can run on the graphics card; never loaded by this query
             obj.insert("onnxRuntime".into(), json!(lcc_onnxrt::status()));
