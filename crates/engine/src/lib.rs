@@ -1464,6 +1464,8 @@ impl Session {
         }
         if added_photo {
             self.ml.photo_added();
+            // the cap of `subject-masks/` grows with the library: an import's export keeps what its previews found
+            crate::subject_store::library_grew(self.catalog.len());
         }
         for id in &replaced {
             self.ml.content_replaced(*id);
