@@ -1271,10 +1271,9 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
                 ui.spacing_mut().item_spacing.y = 2.0;
                 for (i, library) in chooser.libraries.iter().enumerate() {
                     let r = recent_row(ui, &t, i, library, chooser.selected == Some(i), open_now.as_deref() == Some(Path::new(&library.path)));
-                    if r.double_clicked() {
-                        clicked_row = Some((i, true));
-                    } else if r.clicked() {
-                        clicked_row = Some((i, false));
+                    // one click opens it, as Return does for the highlighted row (one that can't be opened is only highlighted)
+                    if r.clicked() {
+                        clicked_row = Some(i);
                     }
                 }
             });
@@ -1303,11 +1302,9 @@ fn show_chooser(app: &mut LccApp, ctx: &egui::Context, problem: &LibraryProblem,
                 });
             });
         });
-    if let Some((i, open)) = clicked_row {
+    if let Some(i) = clicked_row {
         select(app, i);
-        if open {
-            act(app, Choice::Open);
-        }
+        act(app, Choice::Open);
     }
     if let Some(c) = choice {
         act(app, c);
