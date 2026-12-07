@@ -85,6 +85,8 @@ pub mod legacy;
 pub mod libtools;
 pub mod lightroom_destination;
 pub mod lightroom_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lightroom_publish;
 pub mod links;
 pub mod loupe_timing;
 pub mod lrc_menus;
@@ -363,6 +365,8 @@ mod tests_library_problem;
 mod tests_libtools;
 #[cfg(test)]
 mod tests_lightroom_destination;
+#[cfg(test)]
+mod tests_lightroom_publish;
 #[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]

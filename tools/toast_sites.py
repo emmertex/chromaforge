@@ -243,6 +243,8 @@ def merged(found, old):
         row = {"key": s["key"], "class": cls}
         if prev.get("note"):
             row["note"] = prev["note"]
+        if prev.get("mixed"):
+            row["mixed"] = prev["mixed"]
         sites.append(row)
     return sites
 

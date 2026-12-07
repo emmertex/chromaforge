@@ -796,6 +796,10 @@ pub struct AppSettings {
     /// Presets panel: list the "User Presets" group first, after Favorites (issue #476; off by
     /// default, as Lightroom Classic keeps groups in name order).
     pub user_presets_first: bool,
+    /// Panes the user made taller or shorter by their grip (pane key → height in points; see
+    /// [`crate::panels::pane_size`]).
+    #[serde(deserialize_with = "lenient", skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pane_heights: std::collections::BTreeMap<String, f32>,
     /// The preset groups in the order the user dragged them to in the Presets Manager (group
     /// paths; the Presets panel and the Manager share it, see [`crate::preset_order`]).
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Vec::is_empty")]
@@ -972,6 +976,7 @@ impl Default for AppSettings {
             hide_filter_in_develop: false,
             metadata_target_only: false,
             user_presets_first: false,
+            pane_heights: std::collections::BTreeMap::new(),
             preset_group_order: Vec::new(),
             loupe_info: LoupeInfo::default(),
             lightroom_import: LightroomImport::Ask,
@@ -1218,6 +1223,16 @@ pub enum KeywordingView {
     Keywords,
     Containing,
     WillExport,
+}
+
+/// How the library's Keyword List presents existing tags. Grouping is a read-only view; the
+/// catalog's hierarchy and photo assignments are unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum KeywordListGrouping {
+    #[default]
+    Tree,
+    WordCount,
 }
 
 /// Where Toggle Zoom (Space / Z) centres the zoomed photo (View ▸ Space Zooms To).
@@ -2038,6 +2053,8 @@ pub struct UiState {
     /// `keywordList`); the others are open.
     #[serde(deserialize_with = "lenient_ids")]
     pub folded_sections: Vec<String>,
+    /// Whether the Keyword List stays as a tree or groups all keywords by the number of words in their names.
+    pub keyword_list_grouping: KeywordListGrouping,
     /// The Keyword List's open levels (lower-case paths).
     pub keyword_list_open: Vec<String>,
     /// The keyword picked in the Keyword List (− deletes it, Edit edits it).
@@ -2233,6 +2250,19 @@ pub struct NameEdit {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct KeywordCategoryMember {
+    pub path: String,
+    pub included: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct KeywordCategoryProposal {
+    pub name: String,
+    pub included: bool,
+    pub keywords: Vec<KeywordCategoryMember>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Dialog {
     /// Tools ▸ Crop Guide Overlay ▸ Choose Overlays to Cycle…: the guides `view.cropOverlay` visits.
@@ -2385,6 +2415,10 @@ pub enum Dialog {
         /// Save as a new set, leaving the edited one (Lightroom Classic's Save as New Preset).
         #[serde(default)]
         as_new: bool,
+    },
+    /// Suggested keyword categories based on co-occurrence, reviewed before one atomic catalog edit.
+    KeywordCategories {
+        groups: Vec<KeywordCategoryProposal>,
     },
     /// Move a keyword inside `parent` (`None`: the top level) where one of its name is already:
     /// asks before merging the two.
@@ -3150,6 +3184,7 @@ impl Default for UiState {
             keywording_view: KeywordingView::default(),
             keyword_chips_all: None,
             folded_sections: Vec::new(),
+            keyword_list_grouping: KeywordListGrouping::default(),
             keyword_list_open: Vec::new(),
             keyword_list_selected: None,
             dragging_keyword: None,
