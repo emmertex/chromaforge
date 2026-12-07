@@ -198,11 +198,8 @@ fn group_keyword_vectors(paths: &[String], vectors: &[Vec<f32>], threshold: f32)
             .iter()
             .enumerate()
             .filter_map(|(group_index, group)| {
-                let weakest = group
-                    .iter()
-                    .filter_map(|member| vectors.get(*member))
-                    .map(|other| similarity(vector, other))
-                    .fold(f32::INFINITY, f32::min);
+                let weakest =
+                    group.iter().filter_map(|member| vectors.get(*member)).map(|other| similarity(vector, other)).fold(f32::INFINITY, f32::min);
                 (weakest >= threshold).then_some((group_index, weakest))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -253,11 +250,8 @@ fn run_keyword_category_suggestions(
     let total = paths.len() as u64;
     let task = activity.start("mlCategories", "Suggesting keyword categories", Cancel::Flag(Arc::clone(&cancel)));
     task.progress(0, total);
-    let encoder = Arc::new(
-        lcc_ml::Clip::load_lazy(&model_dir)
-            .map_err(|e| e.to_string())?
-            .with_accelerator(clip_accelerator_for(Arc::clone(&device_choice))),
-    );
+    let encoder =
+        Arc::new(lcc_ml::Clip::load_lazy(&model_dir).map_err(|e| e.to_string())?.with_accelerator(clip_accelerator_for(Arc::clone(&device_choice))));
     let probe = make_gpu_probe(device_choice);
     let queue = Queue::<Output>::new(Config { preference, ..Config::default() }, probe, None);
     let keys: Vec<String> = (0..paths.len()).map(|index| format!("keyword-categories:{index}")).collect();
@@ -291,11 +285,7 @@ fn run_keyword_category_suggestions(
         }
         let mut failure = None;
         for finished in queue.drain() {
-            let Some(index) = finished
-                .key
-                .strip_prefix("keyword-categories:")
-                .and_then(|part| part.parse::<usize>().ok())
-            else {
+            let Some(index) = finished.key.strip_prefix("keyword-categories:").and_then(|part| part.parse::<usize>().ok()) else {
                 continue;
             };
             match finished.outcome {
@@ -326,10 +316,8 @@ fn run_keyword_category_suggestions(
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    let vectors: Vec<Vec<f32>> = vectors
-        .into_iter()
-        .collect::<Option<_>>()
-        .ok_or_else(|| "CLIP did not return every keyword embedding".to_string())?;
+    let vectors: Vec<Vec<f32>> =
+        vectors.into_iter().collect::<Option<_>>().ok_or_else(|| "CLIP did not return every keyword embedding".to_string())?;
     Ok(group_keyword_vectors(&paths, &vectors, MIN_SIMILARITY))
 }
 
