@@ -491,7 +491,7 @@ fn command_sweep() {
         }
         // empty params scan the photos in view, a real scan of the demo library on a thread of
         // its own (its own tests run it, and cancel it)
-        if c.id == "photo.qualityScan" {
+        if matches!(c.id, "photo.qualityScan" | "photo.analyze" | "cull.stackBursts") {
             continue;
         }
         let _ = s.execute(c.id, &Value::Null);
