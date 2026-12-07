@@ -34,8 +34,9 @@ On black-subtracted values (1 = white), each sample is compared with the up to 8
 | stuck | hot at the clip level while the neighbours sit below 0.6 (no median term) |
 | dead | neighbours lit (median > 0.08 / 0.05) and the sample below 0.15 / 0.25 of their median |
 
-σ is the photo's own noise per colour (median absolute difference of same-colour samples along rows), raised on
-texture by the neighbours' spread, so thresholds follow ISO and exposure. Then two guards keep real light:
+σ is the photo's own noise per colour (median absolute difference of same-colour samples along rows, read at row and
+column strides that visit every phase of the CFA whatever the image size, so red and blue are always measured),
+raised on texture by the neighbours' spread, so thresholds follow ISO and exposure. Then two guards keep real light:
 
 - **Isolation:** the 8 adjacent samples are compared with the background 3–4 pixels away. A star, a catchlight, a
   glint or a small highlight lifts them (optics, low-pass filter, diffraction); a hot pixel doesn't. Two adjacent
@@ -72,7 +73,9 @@ corrected or learnt from that photo.
 
 A raw shot with the lens cap on (and the viewfinder covered), at the exposure and ISO you use, shows every hot
 pixel at once. `camera.pixelMap.calibrate {paths: [...], body?}` measures each frame and adds its hot pixels to the
-body's map as confirmed (they never expire by misses; `clear` removes them). It refuses a frame that isn't dark.
+body's map as confirmed (they never expire by misses; `clear` removes them). It refuses a frame that isn't dark: its median sample must sit within 0.01 of the black level and at most one sample in a
+hundred may be lit (above 0.03), judged on a grid over the whole frame in every channel (a linear raw lit in one
+channel only is not dark).
 
 Each frame's record is kept as `<config>/sensor-maps/dark-frames/<body>-<time>-iso<N>.json` for other tools (dark-frame
 noise calibration for AI denoise can read the same figures). Format version 1 (`DarkFrame`, camelCase JSON):
@@ -87,7 +90,7 @@ noise calibration for AI denoise can read the same figures). Format version 1 (`
 | `offset` `[r, g, b]` | median level above the file's black level (the true black offset) |
 | `noise` `[r, g, b]` | read noise sigma (1.4826 × median absolute deviation) |
 | `rowNoise`, `columnNoise` | sigma of the row and column means (green): banding |
-| `hot` `[{x, y, s, kind, level}]` | samples above `offset + max(10 σ, 0.004)`, strongest first (`kind`: hot / stuck) |
+| `hot` `[{x, y, s, kind, level}]` | samples above `offset + max(10 σ, 0.004)`, strongest first (`kind`: stuck from 0.97 up, else hot), in the part of the active area the correction reaches (3 pixels in from its edge) |
 
 All levels are normalised: 0 = the file's black level, 1 = its white level.
 
