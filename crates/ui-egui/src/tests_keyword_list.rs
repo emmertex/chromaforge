@@ -71,6 +71,22 @@ fn the_keyword_list_shows_every_keyword() {
     assert_eq!(rows, ["Events", "Events|Weddings"]);
 }
 
+/// Group by Word Count is available from the Keyword List and is a view-only toggle.
+#[test]
+fn the_keyword_list_can_group_existing_tags_by_word_count() {
+    let (mut h, _) = keywords_panel();
+    run(&mut h, "keyword.create", json!({"name": "Word Count Test"}));
+    run(&mut h, "keyword.create", json!({"name": "Word Count"}));
+    let before = h.app.session.catalog.keyword_tree();
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordList:groupByWordCount"}));
+    assert_eq!(h.app.ui.keyword_list_grouping, crate::state::KeywordListGrouping::WordCount);
+    assert!(has(&h, "keywordList:wordCount:oneWord") && has(&h, "keywordList:wordCount:twoWords"));
+    assert!(has(&h, "keywordRow:Word Count Test") && has(&h, "keywordRow:Word Count"));
+    assert_eq!(h.app.session.catalog.keyword_tree(), before, "grouping does not modify catalog keywords");
+    ask(&mut h, "ui.clickWidget", json!({"id": "keywordList:groupByWordCount"}));
+    assert_eq!(h.app.ui.keyword_list_grouping, crate::state::KeywordListGrouping::Tree);
+}
+
 /// The tick box gives the keyword to every selected photo, then takes it away; with only some of
 /// them having it, a click gives it to all.
 #[test]
