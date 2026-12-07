@@ -109,7 +109,8 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     h.app.ui.brush_erase = true;
     // (the eraser keeps its own settings: the same as the brush's here)
     h.app.ui.erase_brush = h.app.ui.brush_set(false);
-    brush_at(&mut h, 0.5, 0.5);
+    // (a little off the mask's pin: a press on a pin grabs the pin and never paints)
+    brush_at(&mut h, 0.5, 0.54);
     assert!(mask_coverage(&h, 0, 50, 50) > 0.99);
     click(&mut h, "button:maskPlus:1");
     click(&mut h, "maskComp:add:brush");
@@ -138,7 +139,8 @@ fn new_brush_starts_a_separate_mask_in_paint_mode() {
     h.app.ui.brush_erase = true;
     // (the eraser keeps its own settings: the same as the brush's here)
     h.app.ui.erase_brush = h.app.ui.brush_set(false);
-    brush_at(&mut h, 0.5, 0.5);
+    // (a little off the mask's pin: a press on a pin grabs the pin and never paints)
+    brush_at(&mut h, 0.5, 0.54);
     assert!(mask_coverage(&h, 1, 50, 50) < 0.01);
     exec(&mut h, "edit.undo", json!({}));
     assert!(mask_coverage(&h, 1, 50, 50) > 0.99);
@@ -3553,12 +3555,14 @@ fn the_brush_key_on_a_photo_with_a_gradient_arms_a_new_mask_and_leaves_the_gradi
         h.step();
         let before = develop(&h).masks.clone();
         assert_eq!(before.len(), 1, "{what}");
-        assert_eq!(h.app.session.active_mask, None, "{what}: nothing is selected on arrival");
+        // (the mask the user made on this photo in this visit is selected again; the linked copy is put away)
+        assert_eq!(h.app.session.active_mask.is_some(), land == e, "{what}: only a mask picked on this photo in this visit is selected on arrival");
         exec(&mut h, "tool.brush", json!({}));
         h.step();
         assert_eq!(h.app.session.active_mask, None, "{what}: no old mask is selected, so no handles or guide lines");
         assert!(h.app.ui.mask_new.is_some() && h.app.ui.tool == "brush", "{what}: a new brush mask is armed");
-        brush_at(&mut h, 0.5, 0.5);
+        // (away from both masks' pins: a click on a pin picks that mask and paints nothing)
+        brush_at(&mut h, 0.3, 0.7);
         let after = develop(&h).masks;
         assert_eq!(after.len(), 2, "{what}: the stroke made a mask of its own");
         assert_eq!(after[0], before[0], "{what}: the gradient is as it was");
@@ -3582,7 +3586,8 @@ fn dragging_a_brush_masks_pin_moves_the_mask_and_paints_nothing() {
     let mut h = detail("panel.masking");
     h.app.ui.brush_auto_mask = false;
     exec(&mut h, "tool.brush", json!({"new": true}));
-    pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.5}, {"kind": "drag", "x": 0.4, "y": 0.5}, {"kind": "up", "x": 0.4, "y": 0.5}]));
+    // (a click: the pin sits exactly where the press was; a drag's first point is where the drag began to move)
+    brush_at(&mut h, 0.3, 0.5);
     h.step();
     h.step();
     let mid = h.app.session.active_mask.expect("the stroke made a mask");
