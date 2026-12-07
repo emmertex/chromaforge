@@ -448,6 +448,11 @@ pub struct Photo {
     /// Assisted culling scores (`None` until analysed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analysis: Option<Analysis>,
+    /// Detailed Assisted Culling report: face-aware focus, per-face eye focus/openness,
+    /// reject categories (misfires, exposure issues, documents/receipts), cached burst signature,
+    /// thresholds, and manual badge overrides (`None` until evaluated). Catalog format 26.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_report: Option<Box<CullReport>>,
     /// A raw file whose sensor data can't be decoded yet (an unsupported raw variant): why (the
     /// raw decoder's reason, e.g. "Nikon Huffman-compressed NEF …"). The photo is shown and
     /// edited from the camera's embedded JPEG preview — a rendered image with the camera's
@@ -692,6 +697,511 @@ impl QualityVerdict {
     }
 }
 
+/// Current schema/scoring version written into [`CullReport::version`].
+pub const CULL_REPORT_VERSION: u16 = 1;
+
+/// Assisted Culling review badge (issue #1996).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CullBadge {
+    /// Keeper candidate meeting the active focus, eye, and reject criteria.
+    Select,
+    /// Borderline, uncertain eyes (`Can't Tell`), or non-top burst candidate needing user review.
+    #[default]
+    Review,
+    /// Flagged by one or more active reject criteria (soft subject/eyes, closed eyes, misfire,
+    /// exposure issue, or document/receipt).
+    Reject,
+}
+
+impl CullBadge {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CullBadge::Select => "select",
+            CullBadge::Review => "review",
+            CullBadge::Reject => "reject",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CullBadge> {
+        if s.eq_ignore_ascii_case("select") {
+            Some(CullBadge::Select)
+        } else if s.eq_ignore_ascii_case("review") {
+            Some(CullBadge::Review)
+        } else if s.eq_ignore_ascii_case("reject") {
+            Some(CullBadge::Reject)
+        } else {
+            None
+        }
+    }
+
+    /// Priority when choosing the best candidate for the top of a burst stack (higher is better).
+    pub const fn rank(self) -> u8 {
+        match self {
+            CullBadge::Select => 3,
+            CullBadge::Review => 2,
+            CullBadge::Reject => 0,
+        }
+    }
+}
+
+/// Eye-openness classification for a face or aggregated across a photo's subjects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum EyesState {
+    /// No faces were detected in the photo.
+    None,
+    /// Eyes appear open.
+    Open,
+    /// Eyes appear closed (or blinking).
+    Closed,
+    /// Could not determine reliably (`Can't Tell`: sunglasses, occlusion, small face, borderline score, or no eye landmarks).
+    #[default]
+    Uncertain,
+}
+
+impl EyesState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            EyesState::None => "none",
+            EyesState::Open => "open",
+            EyesState::Closed => "closed",
+            EyesState::Uncertain => "uncertain",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<EyesState> {
+        if s.eq_ignore_ascii_case("none") {
+            Some(EyesState::None)
+        } else if s.eq_ignore_ascii_case("open") {
+            Some(EyesState::Open)
+        } else if s.eq_ignore_ascii_case("closed") {
+            Some(EyesState::Closed)
+        } else if s.eq_ignore_ascii_case("uncertain") {
+            Some(EyesState::Uncertain)
+        } else {
+            None
+        }
+    }
+}
+
+/// Explicit user override on a photo's Assisted Culling badge (`cull.setBadge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CullOverride {
+    Select,
+    Reject,
+    /// Badge cleared explicitly by the user; preserved across threshold re-evaluation until changed.
+    Cleared,
+}
+
+impl CullOverride {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            CullOverride::Select => "select",
+            CullOverride::Reject => "reject",
+            CullOverride::Cleared => "cleared",
+        }
+    }
+}
+
+/// Which criteria triggered a photo's Assisted Culling `Reject` or `Review` state under the active thresholds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CullReasons {
+    pub soft_subject: bool,
+    pub soft_eyes: bool,
+    pub closed_eyes: bool,
+    pub eyes_uncertain: bool,
+    pub misfire: bool,
+    pub underexposed: bool,
+    pub overexposed: bool,
+    pub document: bool,
+    pub burst_duplicate: bool,
+}
+
+impl CullReasons {
+    /// Any active hard-reject criterion.
+    pub const fn has_hard_reject(&self) -> bool {
+        self.soft_subject || self.soft_eyes || self.closed_eyes || self.misfire || self.underexposed || self.overexposed || self.document
+    }
+
+    pub const fn any(&self) -> bool {
+        self.has_hard_reject() || self.eyes_uncertain || self.burst_duplicate
+    }
+
+    /// Match a filter key from `Filter::cull_reason` (`"exposure"` matches either under- or over-exposed).
+    pub fn matches_key(&self, key: &str) -> bool {
+        match key {
+            "softSubject" => self.soft_subject,
+            "softEyes" => self.soft_eyes,
+            "closedEyes" => self.closed_eyes,
+            "eyesUncertain" => self.eyes_uncertain,
+            "misfire" => self.misfire,
+            "underexposed" => self.underexposed,
+            "overexposed" => self.overexposed,
+            "exposure" => self.underexposed || self.overexposed,
+            "document" => self.document,
+            "burstDuplicate" => self.burst_duplicate,
+            _ => false,
+        }
+    }
+
+    /// Canonical camelCase keys for all active criteria (stable order).
+    pub fn keys(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.soft_subject {
+            out.push("softSubject");
+        }
+        if self.soft_eyes {
+            out.push("softEyes");
+        }
+        if self.closed_eyes {
+            out.push("closedEyes");
+        }
+        if self.eyes_uncertain {
+            out.push("eyesUncertain");
+        }
+        if self.misfire {
+            out.push("misfire");
+        }
+        if self.underexposed {
+            out.push("underexposed");
+        }
+        if self.overexposed {
+            out.push("overexposed");
+        }
+        if self.document {
+            out.push("document");
+        }
+        if self.burst_duplicate {
+            out.push("burstDuplicate");
+        }
+        out
+    }
+}
+
+/// Per-face focus and eye inspection score kept inside [`CullReport::faces`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FaceCullScore {
+    /// Normalized bounding box `[x0, y0, x1, y1]` (0..1, origin top-left).
+    pub rect: [f32; 4],
+    /// Person name matched from the photo's catalog face regions, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// True when this face is at least half as wide as the largest face in the frame.
+    #[serde(default)]
+    pub main_subject: bool,
+    /// Focus score measured inside this face box (0..100).
+    pub face_sharpness: f32,
+    /// Focus score measured specifically around this face's eye(s) (0..100), when measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_sharpness: Option<f32>,
+    /// Eye-openness classification for this face (`Open`, `Closed`, or `Uncertain`).
+    pub eyes: EyesState,
+    /// Raw openness estimate (0..1), when measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_openness: Option<f32>,
+    /// Sunglasses detected by the optional eye model.
+    #[serde(default)]
+    pub sunglasses: bool,
+    /// True when populated from the optional MediaPipe eye report cache (`eye_store`).
+    #[serde(default)]
+    pub from_eye_model: bool,
+}
+
+/// Adjustable strictness and sensitivity thresholds for Assisted Culling evaluation.
+/// Every number is in `0..=100`; higher sensitivity catches more borderline rejects.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CullThresholds {
+    /// Minimum subject focus (0..100); `0` disables subject-focus rejection.
+    pub subject_focus: f32,
+    /// Minimum eye focus (0..100) when eye sharpness is measured; `0` disables eye-focus rejection.
+    pub eye_focus: f32,
+    /// Flag photos with closed eyes as Reject (and uncertain eyes as Review).
+    pub require_eyes_open: bool,
+    /// Evaluate eye focus and eyes-open only on main subjects (faces >= half the largest face width).
+    pub main_subjects_only: bool,
+    /// Detect accidental captures (lens cap, pocket, blank, uniform motion smear).
+    pub detect_misfires: bool,
+    /// Sensitivity (0..100) for misfire detection; higher flags more frames.
+    pub misfire_sensitivity: f32,
+    /// Detect severe underexposure and highlight clipping.
+    pub detect_exposure: bool,
+    /// Sensitivity (0..100) for exposure issues; higher flags milder deviations.
+    pub exposure_sensitivity: f32,
+    /// Detect photos of documents, receipts, whiteboards, or screens (with face guard).
+    pub detect_documents: bool,
+    /// Sensitivity (0..100) for document/receipt detection; higher flags more frames.
+    pub document_sensitivity: f32,
+    /// Minimum overall keeper score (0..100) required for an automatic `Select` badge.
+    pub select_min: f32,
+}
+
+impl Default for CullThresholds {
+    fn default() -> Self {
+        Self {
+            subject_focus: 35.0,
+            eye_focus: 35.0,
+            require_eyes_open: true,
+            main_subjects_only: true,
+            detect_misfires: true,
+            misfire_sensitivity: 50.0,
+            detect_exposure: true,
+            exposure_sensitivity: 50.0,
+            detect_documents: true,
+            document_sensitivity: 50.0,
+            select_min: 60.0,
+        }
+    }
+}
+
+#[inline]
+fn finite_or(v: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { fallback }
+}
+
+impl CullThresholds {
+    /// Convert a 0..100 sensitivity slider into the raw-score cutoff (20..95) that triggers a flag.
+    /// Sensitivity 50 → cutoff 65; sensitivity 100 → cutoff 30; sensitivity 0 → disabled by caller.
+    pub fn cutoff(sensitivity: f32) -> f32 {
+        let s = finite_or(sensitivity, 50.0, 0.0, 100.0);
+        (100.0 - 0.7 * s).clamp(20.0, 95.0)
+    }
+
+    /// Return a copy with every float finite and clamped to `0..=100`.
+    pub fn sanitized(self) -> Self {
+        let d = Self::default();
+        Self {
+            subject_focus: finite_or(self.subject_focus, d.subject_focus, 0.0, 100.0),
+            eye_focus: finite_or(self.eye_focus, d.eye_focus, 0.0, 100.0),
+            require_eyes_open: self.require_eyes_open,
+            main_subjects_only: self.main_subjects_only,
+            detect_misfires: self.detect_misfires,
+            misfire_sensitivity: finite_or(self.misfire_sensitivity, d.misfire_sensitivity, 0.0, 100.0),
+            detect_exposure: self.detect_exposure,
+            exposure_sensitivity: finite_or(self.exposure_sensitivity, d.exposure_sensitivity, 0.0, 100.0),
+            detect_documents: self.detect_documents,
+            document_sensitivity: finite_or(self.document_sensitivity, d.document_sensitivity, 0.0, 100.0),
+            select_min: finite_or(self.select_min, d.select_min, 0.0, 100.0),
+        }
+    }
+}
+
+/// Cached per-photo Assisted Culling scores, criteria breakdown, burst signature, and manual override.
+/// Stored as `Option<Box<CullReport>>` on [`Photo`] (Catalog format 26) so threshold changes
+/// re-evaluate badges without re-decoding image pixels.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CullReport {
+    /// Scoring version ([`CULL_REPORT_VERSION`]); `0` marks a manual-only badge with no scan yet.
+    #[serde(default)]
+    pub version: u16,
+    /// Fingerprint of the photo's source identity so relinked or replaced files invalidate the cache.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_stamp: Option<String>,
+    /// Face-aware subject focus (0..100); matches `frame_focus` when no face box was measurable.
+    pub subject_focus: f32,
+    /// Whole-frame 90th-percentile focus score (0..100).
+    pub frame_focus: f32,
+    /// True when `subject_focus` was measured inside detected face boxes (ignoring bokeh background).
+    #[serde(default)]
+    pub face_aware: bool,
+    /// Lowest eye-focus score (0..100) across the evaluated subject faces, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eye_focus: Option<f32>,
+    /// Aggregate eye state across the evaluated subject faces (`None` when no faces exist).
+    pub eyes: EyesState,
+    /// Accidental-capture likelihood (0..100; lens cap, pocket, blank, severe uniform smear).
+    pub misfire: f32,
+    /// Underexposure severity (0..100).
+    pub underexposed: f32,
+    /// Overexposure / highlight-clipping severity (0..100).
+    pub overexposed: f32,
+    /// Document / receipt / screen likelihood (0..100; dampened when faces exist).
+    pub document: f32,
+    /// Share of clipped pixels (0..1).
+    pub clipped: f32,
+    /// Classical aesthetic heuristic (1..10).
+    pub aesthetic: f32,
+    /// Combined overall keeper score (0..100).
+    pub overall: f32,
+    /// Burst/similarity group number from the latest run (`None` when ungrouped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_group: Option<u32>,
+    /// True when this photo ranked best in its `burst_group`.
+    #[serde(default)]
+    pub burst_best: bool,
+    /// Quantized 8 × 8 luminance signature (64 bytes) cached for zero-decode burst re-stacking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signature_q: Vec<u8>,
+    /// Per-face focus and eye breakdown (sorted largest face first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub faces: Vec<FaceCullScore>,
+    /// Automatic badge calculated from raw scores against `thresholds`.
+    pub auto_badge: CullBadge,
+    /// User's explicit override (`Select`, `Reject`, or `Cleared`), taking precedence over `auto_badge`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manual: Option<CullOverride>,
+    /// Criteria triggered under `thresholds`.
+    #[serde(default)]
+    pub reasons: CullReasons,
+    /// Thresholds that produced `auto_badge` and `reasons`.
+    #[serde(default)]
+    pub thresholds: CullThresholds,
+}
+
+impl CullReport {
+    /// Minimal placeholder report created when the user assigns a manual badge to an unscanned photo.
+    pub fn manual_only(manual: CullOverride) -> Self {
+        let auto_badge = match manual {
+            CullOverride::Select => CullBadge::Select,
+            CullOverride::Reject => CullBadge::Reject,
+            CullOverride::Cleared => CullBadge::Review,
+        };
+        Self {
+            version: 0,
+            content_stamp: None,
+            subject_focus: 0.0,
+            frame_focus: 0.0,
+            face_aware: false,
+            eye_focus: None,
+            eyes: EyesState::None,
+            misfire: 0.0,
+            underexposed: 0.0,
+            overexposed: 0.0,
+            document: 0.0,
+            clipped: 0.0,
+            aesthetic: 1.0,
+            overall: 0.0,
+            burst_group: None,
+            burst_best: false,
+            signature_q: Vec::new(),
+            faces: Vec::new(),
+            auto_badge,
+            manual: Some(manual),
+            reasons: CullReasons::default(),
+            thresholds: CullThresholds::default(),
+        }
+    }
+
+    /// True when this report carries measured pixel scores (not only a manual badge placeholder).
+    pub const fn is_measured(&self) -> bool {
+        self.version > 0
+    }
+
+    /// The visible badge, honoring any manual override (`None` when explicitly cleared).
+    pub const fn effective_badge(&self) -> Option<CullBadge> {
+        match self.manual {
+            Some(CullOverride::Select) => Some(CullBadge::Select),
+            Some(CullOverride::Reject) => Some(CullBadge::Reject),
+            Some(CullOverride::Cleared) => None,
+            None => Some(self.auto_badge),
+        }
+    }
+
+    /// Filter/rule key: `"select"`, `"review"`, `"reject"`, or `"cleared"`.
+    pub const fn badge_key(&self) -> &'static str {
+        match self.effective_badge() {
+            Some(b) => b.as_str(),
+            None => "cleared",
+        }
+    }
+
+    /// Ensure every stored float is finite and clamped into its documented domain so the catalog's
+    /// finite-number check always accepts the record.
+    pub fn sanitize(&mut self) {
+        self.subject_focus = finite_or(self.subject_focus, 0.0, 0.0, 100.0);
+        self.frame_focus = finite_or(self.frame_focus, 0.0, 0.0, 100.0);
+        self.eye_focus = self.eye_focus.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+        self.misfire = finite_or(self.misfire, 0.0, 0.0, 100.0);
+        self.underexposed = finite_or(self.underexposed, 0.0, 0.0, 100.0);
+        self.overexposed = finite_or(self.overexposed, 0.0, 0.0, 100.0);
+        self.document = finite_or(self.document, 0.0, 0.0, 100.0);
+        self.clipped = finite_or(self.clipped, 0.0, 0.0, 1.0);
+        self.aesthetic = finite_or(self.aesthetic, 1.0, 1.0, 10.0);
+        self.overall = finite_or(self.overall, 0.0, 0.0, 100.0);
+        for f in &mut self.faces {
+            for edge in &mut f.rect {
+                *edge = finite_or(*edge, 0.0, 0.0, 1.0);
+            }
+            f.face_sharpness = finite_or(f.face_sharpness, 0.0, 0.0, 100.0);
+            f.eye_sharpness = f.eye_sharpness.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 100.0));
+            f.eye_openness = f.eye_openness.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));
+        }
+        self.thresholds = self.thresholds.sanitized();
+    }
+
+    /// Re-evaluate `eyes`, `eye_focus`, `reasons`, and `auto_badge` directly from the cached raw
+    /// scores under `thresholds`. Never alters `self.manual`.
+    pub fn evaluate(&mut self, thresholds: CullThresholds) {
+        let t = thresholds.sanitized();
+        self.sanitize();
+        self.thresholds = t;
+        if !self.is_measured() {
+            return;
+        }
+        let has_main = self.faces.iter().any(|f| f.main_subject);
+        let mut any_face = false;
+        let mut any_closed = false;
+        let mut any_uncertain = false;
+        let mut min_eye: Option<f32> = None;
+        for face in &self.faces {
+            if t.main_subjects_only && has_main && !face.main_subject {
+                continue;
+            }
+            any_face = true;
+            match face.eyes {
+                EyesState::Closed => any_closed = true,
+                EyesState::Uncertain => any_uncertain = true,
+                EyesState::Open | EyesState::None => {}
+            }
+            if let Some(es) = face.eye_sharpness {
+                min_eye = Some(min_eye.map_or(es, |cur| cur.min(es)));
+            }
+        }
+        self.eyes = if !any_face {
+            EyesState::None
+        } else if any_closed {
+            EyesState::Closed
+        } else if any_uncertain {
+            EyesState::Uncertain
+        } else {
+            EyesState::Open
+        };
+        self.eye_focus = min_eye;
+
+        let reasons = CullReasons {
+            soft_subject: t.subject_focus > 0.0 && self.subject_focus < t.subject_focus,
+            soft_eyes: t.eye_focus > 0.0 && self.eye_focus.is_some_and(|e| e < t.eye_focus),
+            closed_eyes: t.require_eyes_open && self.eyes == EyesState::Closed,
+            eyes_uncertain: t.require_eyes_open && self.eyes == EyesState::Uncertain,
+            misfire: t.detect_misfires && t.misfire_sensitivity > 0.0 && self.misfire >= CullThresholds::cutoff(t.misfire_sensitivity),
+            underexposed: t.detect_exposure && t.exposure_sensitivity > 0.0 && self.underexposed >= CullThresholds::cutoff(t.exposure_sensitivity),
+            overexposed: t.detect_exposure && t.exposure_sensitivity > 0.0 && self.overexposed >= CullThresholds::cutoff(t.exposure_sensitivity),
+            document: t.detect_documents && t.document_sensitivity > 0.0 && self.document >= CullThresholds::cutoff(t.document_sensitivity),
+            burst_duplicate: self.burst_group.is_some() && !self.burst_best,
+        };
+        self.auto_badge = if reasons.has_hard_reject() {
+            CullBadge::Reject
+        } else if reasons.eyes_uncertain || reasons.burst_duplicate || self.overall < t.select_min {
+            CullBadge::Review
+        } else {
+            CullBadge::Select
+        };
+        self.reasons = reasons;
+    }
+
+    /// Sorting rank tuple for picking the best shot in a burst stack (higher is better).
+    pub fn burst_rank(&self) -> (u8, i32) {
+        let badge_r = self.effective_badge().map_or(1, CullBadge::rank);
+        let score_r = (finite_or(self.overall, 0.0, 0.0, 100.0) * 100.0).round() as i32;
+        (badge_r, score_r)
+    }
+}
+
 /// Raw formats whose files carry vendor white-balance multipliers but no colour matrices: their starting
 /// look is fitted to the file's own JPEG (the engine's `camera_preview::file_local_look` lists the same
 /// formats). `format` is the file's extension or Lightroom's `fileFormat` name, in any case. Whether such a
@@ -806,6 +1316,7 @@ impl Photo {
             exported: None,
             merge_sources: None,
             analysis: None,
+            cull_report: None,
             preview_only: None,
             preview_checked: String::new(),
             local_baseline: None,

@@ -78,8 +78,7 @@ pub struct QualityFactors {
     /// measure), 0..100. Measured inside the photo's face boxes when they are given and measurable
     /// ([`QualityFactors::measure_with_faces`]), else across the whole frame.
     pub sharpness: f32,
-    /// Freedom from noise: 100 × (1 − the grain this photo carries against the reference below),
-    /// 0..100.
+    /// Freedom from noise: 100 × (1 − this photo's grain / the visible-grain limit below), 0..100.
     pub noise: f32,
     /// Exposure: the share of the photo that isn't clipped, plus how close its tones sit to a
     /// well-exposed middle, 0..100.
@@ -175,10 +174,12 @@ fn combine(sharpness: f32, noise: f32, exposure: f32, compression: Option<f32>, 
     (weight > 0.0).then(|| (sum / weight).clamp(0.0, 100.0))
 }
 
-/// The grain a photo is measured against: the mean |photo − 3 × 3 smooth| in a clean photo's
-/// flattest areas at this measurement size. A crisp photo's fine detail lands near it; a noisy
-/// one reads well above, a smoothed one below (and scores full marks).
-const NOISE_REFERENCE: f32 = 0.0035;
+/// The mean |photo − 3 × 3 smooth| that earns the full noise penalty: eight display-code levels at
+/// this measurement size. The luminance is sRGB-encoded, so keeping the calibration in that code
+/// scale distinguishes ordinary one- or two-level thumbnail/JPEG variation from visible grain.
+/// The old sub-code reference (`0.0035`, less than one 8-bit level) called ordinary fine detail
+/// maximum noise and collapsed the three-factor score when compression was not measurable (#1939).
+const NOISE_FULL_PENALTY: f32 = 8.0 / 255.0;
 
 /// The 3 × 3 mean of `l` (`w` × `h`), clamped at the borders: the grain and JPEG blocks a real
 /// measure should not count as detail. Length matches `l`, zero where `l` is short.
@@ -326,7 +327,7 @@ fn noise_luma(l: &[f32], w: usize, h: usize) -> f32 {
     } else {
         return 100.0;
     };
-    (100.0 * (1.0 - (grain / NOISE_REFERENCE).clamp(0.0, 1.0))).clamp(0.0, 100.0)
+    (100.0 * (1.0 - (grain / NOISE_FULL_PENALTY).clamp(0.0, 1.0))).clamp(0.0, 100.0)
 }
 
 /// Exposure 0..100: 60 % the share of the photo that isn't clipped (blown highlights or crushed
@@ -478,6 +479,27 @@ mod tests {
         let b = QualityFactors::measure(&noisy, QualityWeights::default(), true);
         assert!(b.noise < a.noise, "grainy {} vs clean {}", b.noise, a.noise);
         assert!(b.score.unwrap() < a.score.unwrap(), "the combined score follows");
+    }
+
+    /// Low-level variation in an 8-bit thumbnail is not maximum noise: one or two code levels can
+    /// come from ordinary fine detail, resampling and JPEG quantisation. Clearly visible grain still
+    /// scores low. Keeping those apart prevents the available-factor score collapsing when a large
+    /// JPEG's compression factor cannot be measured (#1939).
+    #[test]
+    fn thumbnail_detail_stays_distinct_from_visible_grain() {
+        let texture = |amplitude: i32| {
+            image(128, 128, |x, y| {
+                let span = (amplitude * 2 + 1) as usize;
+                let offset = ((x * 17 + y * 31) % span) as i32 - amplitude;
+                let encoded = (112 + offset) as f32 / 255.0;
+                lcc_color::transfer::srgb_to_linear(encoded)
+            })
+        };
+        let subtle = noise_score(&texture(2));
+        let visible = noise_score(&texture(16));
+        assert!(subtle > 75.0, "one- or two-level thumbnail detail reads as noise {subtle}");
+        assert!(visible < 20.0, "visible grain reads as freedom from noise {visible}");
+        assert!(subtle > visible + 60.0, "subtle {subtle} vs visible {visible}");
     }
 
     /// A blown-out or crushed photo reads worse for exposure than a mid-toned one.

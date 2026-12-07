@@ -20,7 +20,7 @@ pub(crate) mod convert;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod credentials;
 pub mod crop_aspects;
-mod cull;
+pub mod cull;
 pub mod curves;
 pub mod dcp_profiles;
 pub(crate) mod denoise;
@@ -398,6 +398,8 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(immich::specs());
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(publish::specs());
+        #[cfg(not(target_arch = "wasm32"))]
+        v.extend(crate::lightroom_publish::specs());
         #[cfg(not(target_arch = "wasm32"))]
         v.extend(tether::specs());
         #[cfg(not(target_arch = "wasm32"))]

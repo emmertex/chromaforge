@@ -442,6 +442,9 @@ pub struct QualityScanRun {
     total: u64,
     /// The activity row: dropped, the row goes.
     task: TaskGuard,
+    /// A background run (rank 3, `crate::sched`): no new batch starts while an export, an import or the photo on
+    /// screen needs the machine. A run asked to `wait` is not paced.
+    paced: bool,
 }
 
 impl QualityScanRun {
@@ -561,7 +564,16 @@ impl Session {
                     Err(e) => json!({"active": false, "done": true, "error": e.to_string()}),
                 };
             }
-            // 3. the next batch
+            // 3. the next batch, once there is spare capacity for it (the batch measuring finishes on its own)
+            if run.paced
+                && let Some(why) = self.spare_held()
+            {
+                run.task.progress(run.measured, run.total);
+                let mut progress = run.progress();
+                progress["heldBy"] = json!(why);
+                self.quality_scan = Some(run);
+                return progress;
+            }
             let next: Vec<PhotoId> = run.queue.drain(..LANES.min(run.queue.len())).collect();
             let handle = run.task.handle();
             match self.quality_scan_batch(next, run.options, handle) {
@@ -747,6 +759,7 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
             clips,
             total,
             task,
+            paced: false,
         });
         // run the state machine to the end right here: the frame it ends on is the summary
         return Ok(s.wait_for_quality_scan(WAIT_LIMIT));
@@ -774,6 +787,7 @@ fn quality_scan(s: &mut Session, p: &Value) -> Result<Value> {
         clips,
         total,
         task,
+        paced: true,
     });
     Ok(json!({"started": true, "done": false, "photos": total, "skipped": skipped, "clips": clips}))
 }
@@ -919,6 +933,37 @@ mod tests {
             small.preview_only = Some("unsupported variant".into());
             assert!(jpeg_encoded(&small) && !blockiness_measured(&small), "{w}x{h}");
         }
+    }
+
+    /// A clean, modestly sharp thumbnail with ordinary low-level 8-bit variation still uses the
+    /// rating scale when its large JPEG has no measurable compression factor. The former sub-code
+    /// noise calibration read that variation as maximum noise; once compression stopped supplying
+    /// a false clean 100, this fixture scored 38 and every similar photo fell into the 1★ band
+    /// (#1939).
+    #[test]
+    fn a_large_clean_jpeg_does_not_collapse_to_one_star() {
+        let (width, height) = (512, 341);
+        let mut data = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                // Broad, clean tonal detail with one or two display-code levels of thumbnail/JPEG
+                // variation: texture, not visible grain.
+                let patch = if (x / 48 + y / 48) % 2 == 0 { 64 } else { 160 };
+                let texture = ((x * 17 + y * 31) % 5) as i32 - 2;
+                let v = lcc_color::transfer::srgb_to_linear((patch + texture) as f32 / 255.0);
+                data.push([v; 3]);
+            }
+        }
+        let thumbnail = lcc_raster::Rgb32f { width, height, data };
+        let photo = Photo::new(PhotoId(1), Source::Demo { scene: 0 }, "large.jpg", "JPEG", 6000, 4000, "2026-01-01");
+        let options = ScanOptions { auto_rate: true, ..ScanOptions::default() };
+        let scan = score(&thumbnail, &options, blockiness_measured(&photo));
+
+        assert!(scan.compression.is_none(), "the thumbnail cannot reveal the source JPEG's block grid");
+        assert!(scan.noise > 75.0, "ordinary low-level texture reads as freedom from noise: {scan:?}");
+        assert!(scan.score >= 55.0, "the available-factor score stays out of the 1★ band: {scan:?}");
+        assert!(star_of(scan.score, &options.star_breaks) >= 3, "the score uses the rating scale: {scan:?}");
+        assert!(rating_after(&photo, None, &scan, &options) >= 3, "the rating written follows that score");
     }
 
     /// A scan nothing could be scored for is not a bad scan (REVIEW3-34): with only compression weighted, and compression not

@@ -109,6 +109,8 @@ pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_print;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
 pub mod link;
@@ -798,6 +800,10 @@ pub struct Session {
     /// written as one undo step when it ends, and the frame it ends on answers with its summary
     /// (`photo.qualityScanPump`).
     pub quality_scan: Option<quality_scan::QualityScanRun>,
+    /// Assisted Culling's background scan (`photo.analyze` / `photo.analyzePump`), when one runs.
+    pub cull_analyze: Option<cmd::cull::CullAnalyzeRun>,
+    /// Assisted Culling's background burst-stacking run (`cull.stackBursts` / `cull.stackBurstsPump`), when one runs.
+    pub cull_stack: Option<cmd::cull::CullStackRun>,
     /// Video playback, trim and poster (M14.4/M14.6): the decoder backend and the player.
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
@@ -1122,6 +1128,8 @@ impl Session {
             folder_new: Default::default(),
             activity: Default::default(),
             quality_scan: None,
+            cull_analyze: None,
+            cull_stack: None,
             video: Default::default(),
             genfill: Default::default(),
             edge_fill: Default::default(),
@@ -1460,6 +1468,8 @@ impl Session {
         }
         if added_photo {
             self.ml.photo_added();
+            // the cap of `subject-masks/` grows with the library: an import's export keeps what its previews found
+            crate::subject_store::library_grew(self.catalog.len());
         }
         for id in &replaced {
             self.ml.content_replaced(*id);
@@ -2981,6 +2991,33 @@ impl Session {
             self.selection.ids.iter().copied().filter(there).collect()
         }
     }
+
+    /// [`Self::selected`], where a selected photo of a collapsed stack stands for all the stack's photos, each
+    /// photo once (as ratings, flags, labels and Photo Merge take their selection).
+    pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
+        self.expand_collapsed_stacks(self.selected())
+    }
+
+    /// Targets of the commands where a collapsed stack stands for its photos: [`Self::targets`], with that expansion
+    /// for the selection. Explicit `ids` / `id` are kept as given.
+    pub fn mark_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
+        let targets = self.targets(p)?;
+        let explicit = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+        if explicit("ids") || explicit("id") {
+            return Ok(targets);
+        }
+        Ok(self.expand_collapsed_stacks(targets))
+    }
+
+    fn expand_collapsed_stacks(&self, ids: Vec<PhotoId>) -> Vec<PhotoId> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<PhotoId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let members = self.catalog.stack_of(id).filter(|st| st.collapsed).map_or_else(|| vec![id], |st| st.photos.clone());
+            out.extend(members.into_iter().filter(|m| seen.insert(*m)));
+        }
+        out
+    }
 }
 
 /// The first entry of an `ids` array that is not a photo id, described for an error message
@@ -3211,6 +3248,8 @@ mod tests_library;
 mod tests_lightroom_folder;
 #[cfg(test)]
 mod tests_lightroom_history;
+#[cfg(test)]
+mod tests_lightroom_publish;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_marketplace;

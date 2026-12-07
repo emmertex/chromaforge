@@ -431,10 +431,12 @@ pub const MODEL_EDGE: usize = 1024;
 /// instead of running the model again for every photo (six export workers each
 /// waited 10–38 s for the model per photo, of photos whose previews had found their subject already).
 pub trait SubjectStore: Send + Sync {
-    /// The selection kept under `key` ([`photo_key`] of the photo), if there is one.
-    fn get(&self, key: u64) -> Option<Plane>;
+    /// The selection kept under `key` ([`photo_key`] of the photo), if there is one. `photo` is the photo's
+    /// [`crate::SourceIdentity::key`] (`None`: a source without one), so a store with a size cap can keep the
+    /// selections of the photos that are open.
+    fn get(&self, key: u64, photo: Option<u64>) -> Option<Plane>;
     /// Keep `plane` under `key`. Failures are the store's to log: the selection is in memory either way.
-    fn put(&self, key: u64, plane: &Plane);
+    fn put(&self, key: u64, photo: Option<u64>, plane: &Plane);
 }
 
 static SUBJECT_STORE: std::sync::RwLock<Option<Arc<dyn SubjectStore>>> = std::sync::RwLock::new(None);
@@ -445,9 +447,9 @@ pub fn set_subject_store(store: Option<Arc<dyn SubjectStore>>) {
 }
 
 /// A selection the store keeps under `key` that fits: the same shape rules as the model's own output.
-fn stored_subject(key: u64) -> Option<Plane> {
+fn stored_subject(key: u64, photo: Option<u64>) -> Option<Plane> {
     let store = SUBJECT_STORE.read().unwrap_or_else(PoisonError::into_inner).clone()?;
-    store.get(key).filter(|p| p.width > 0 && p.height > 0 && p.data.len() == p.width.saturating_mul(p.height))
+    store.get(key, photo).filter(|p| p.width > 0 && p.height > 0 && p.data.len() == p.width.saturating_mul(p.height))
 }
 
 /// Remember `p` under `key` in memory, unless a model was installed or removed since `stamp` ([`keep`]). Returns
@@ -508,7 +510,8 @@ fn model_subject_with(model: &SubjectModel, stamp: u64, src: &Rgb32f, info: &Sou
         return Some(p);
     }
     // (looked up before waiting for a run of the same photo: a kept selection never waits)
-    if let Some(p) = stored_subject(key) {
+    let photo = info.identity.map(|id| id.key);
+    if let Some(p) = stored_subject(key, photo) {
         remember_subject(stamp, key, &p);
         return Some(p);
     }
@@ -525,7 +528,7 @@ fn model_subject_with(model: &SubjectModel, stamp: u64, src: &Rgb32f, info: &Sou
     if remember_subject(stamp, key, &p)
         && let Some(store) = SUBJECT_STORE.read().unwrap_or_else(PoisonError::into_inner).clone()
     {
-        store.put(key, &p);
+        store.put(key, photo, &p);
     }
     Some(p)
 }
@@ -910,10 +913,10 @@ mod tests {
         #[derive(Default)]
         struct Kept(Mutex<std::collections::HashMap<u64, Plane>>);
         impl SubjectStore for Kept {
-            fn get(&self, key: u64) -> Option<Plane> {
+            fn get(&self, key: u64, _: Option<u64>) -> Option<Plane> {
                 self.0.lock().unwrap().get(&key).cloned()
             }
-            fn put(&self, key: u64, plane: &Plane) {
+            fn put(&self, key: u64, _: Option<u64>, plane: &Plane) {
                 self.0.lock().unwrap().insert(key, plane.clone());
             }
         }

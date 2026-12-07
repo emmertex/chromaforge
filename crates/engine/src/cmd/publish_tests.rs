@@ -127,6 +127,49 @@ fn hard_drive_publish_cycle() {
     assert!(s2.catalog.album(lcc_catalog::AlbumId(set)).is_none());
 }
 
+/// A smart published collection (Lightroom: Create Smart Collection… in a publish service) publishes the photos its
+/// rules match: a photo that starts matching is new, one that stops matching is taken off the service.
+#[test]
+fn smart_published_collection_publishes_what_its_rules_match() {
+    let (root, mut s) = library("smart");
+    let ids = import(&mut s, &root, 3);
+    let out = root.join("published");
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+    )
+    .unwrap();
+    for id in [ids[0], ids[1]] {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("photo.rate", &json!({"rating": 4})).unwrap();
+    }
+    let rules = json!({"rating": 3, "ratingOp": "atLeast"});
+    let bad = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Both", "rules": rules, "addSelected": true}));
+    assert!(bad.is_err(), "rules and addSelected together are refused");
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Best", "rules": rules})).unwrap();
+    let coll = st["collection"].as_u64().unwrap();
+    assert!(s.catalog.album(lcc_catalog::AlbumId(coll)).unwrap().is_smart(), "the collection is a smart album");
+    let mut new: Vec<u64> = st["new"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    new.sort_unstable();
+    assert_eq!(new, vec![ids[0], ids[1]], "the photos the rules match are new: {st}");
+
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 2, "{r}");
+    assert_eq!(files(&out.join("Best")), vec!["p0.jpg", "p1.jpg"]);
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0, "published photos stay published");
+
+    // p2 starts matching, p1 stops: one to send, one to take off
+    s.execute("library.select", &json!({"ids": [ids[2]]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 5})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1]]})).unwrap();
+    s.execute("photo.rate", &json!({"rating": 1})).unwrap();
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!((st["new"].clone(), st["toRemove"].clone()), (json!([ids[2]]), json!([ids[1]])), "{st}");
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(files(&out.join("Best")), vec!["p0.jpg", "p2.jpg"]);
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+}
+
 /// #1635: removing a photo from a Hard Drive collection deleted, for good, every `{stem}.xmp` beside the published
 /// file, here the user's own sidecar of a catalogued original that lives in the collection's folder. Only the files
 /// the collection wrote go, and to the trash.
