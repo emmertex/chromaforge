@@ -1680,3 +1680,92 @@ fn a_crafted_second_merge_listing_the_same_frames_with_wrong_data_finds_none_and
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the frames of a merge are repaired before anything reads them (review finding F03)
+
+/// The scene a pixel-shift series samples: a smooth gradient with a little deterministic noise, at output node `(x, y)`
+/// of colour `c`, in the synthetic DNG's counts (black 256, white 16000).
+fn series_scene(x: usize, y: usize, c: usize) -> u16 {
+    let h =
+        (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (c as u64 + 1).wrapping_mul(0x1656_67B1);
+    (3000 + 3 * x + 2 * y + 150 * c + (h >> 33) as usize % 21) as u16
+}
+
+/// Writes the 16 frames of a pixel-shift series of a `w × h` RGGB sensor into `dir` (named `<prefix>-NN.dng`); every
+/// frame holds a hot photosite at site `hot` when it is given, +11000 counts, the same site in every frame (a sensor
+/// defect). Returns their paths.
+fn write_series(dir: &std::path::Path, prefix: &str, (w, h): (usize, usize), hot: Option<(usize, usize)>) -> Vec<String> {
+    let cfa = lcc_raw::Cfa::bayer("RGGB").unwrap();
+    lcc_merge::pixelshift::SHOT_16
+        .shifts
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| {
+            let mut data: Vec<u16> =
+                (0..w * h).map(|i| series_scene(2 * (i % w) + dx, 2 * (i / w) + dy, cfa.color_at(i % w, i / w) as usize)).collect();
+            if let Some((x, y)) = hot {
+                data[y * w + x] += 11_000;
+            }
+            let path = dir.join(format!("{prefix}-{:02}.dng", k + 1));
+            std::fs::write(&path, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default())).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// The plain pixel-shift merge of the 16 files at `paths` (a job of its own: the frames need no catalog), decoded.
+fn merge_series_files(paths: &[String]) -> lcc_raw::RawImage {
+    use crate::merge::{MergeJob, PixelShiftFrame, PixelShiftPlan};
+    let (kind, finish) = crate::merge::parse("merge.pixelShift", &json!({"method": "plain"})).unwrap();
+    let job = MergeJob {
+        kind,
+        finish,
+        sources: paths.iter().enumerate().map(|(i, p)| (lcc_catalog::PhotoId(i as u64 + 1), p.clone())).collect(),
+        pixel_shift: Some(PixelShiftPlan {
+            count: 16,
+            frames: (1..=16)
+                .map(|i| PixelShiftFrame {
+                    index: i,
+                    file_name: format!("f{i}.dng"),
+                    captured: "2030-05-06T07:08:09".into(),
+                    counter: 5000 + u32::from(i),
+                })
+                .collect(),
+            metadata: Default::default(),
+            memory_limited: false,
+        }),
+        preview: None,
+        album: None,
+        read: std::sync::Arc::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())),
+        frames: None,
+        repair: Default::default(),
+    };
+    let out = job.run(&|_, _| true).unwrap();
+    lcc_raw::decode(&out.dng).unwrap()
+}
+
+/// A sensor defect is in the same place in every frame of a Pixel Shift series, and a merge puts each frame's sample on its
+/// own node of a 4 × 4 block: unrepaired, the one hot photosite is a 4 × 4 block of identical outliers in the merged DNG
+/// that nothing can tell from the scene afterwards. Repaired as each frame is read, the merge is the merge of the clean
+/// series (within what replacing one photosite by its neighbours' median costs), and nothing is learnt into the camera
+/// body's map.
+#[test]
+fn a_defective_photosite_in_every_pixel_shift_frame_is_not_a_block_of_outliers_in_the_merge() {
+    let _maps = crate::sensor_maps::change_generation();
+    let dir = temp_dir("ps-defect");
+    let size = (48usize, 40usize);
+    let clean = merge_series_files(&write_series(&dir, "_Zm-clean", size, None));
+    // (the body of `_Zn…` files is `file:Zn`: nothing has a map for it)
+    let hot = merge_series_files(&write_series(&dir, "_Zn", size, Some((20, 16))));
+    let (lcc_raw::RawData::U16(a), lcc_raw::RawData::U16(b)) = (&clean.data, &hot.data) else { panic!("merged samples are 16-bit") };
+    assert_eq!((clean.width, clean.height, a.len()), (hot.width, hot.height, b.len()));
+    assert_eq!(clean.cpp, 3);
+    // the node block of the defective site: (40..44, 32..36), in the red channel (site (20, 16) of an RGGB sensor)
+    let worst = a.iter().zip(b).map(|(x, y)| i32::from(*x).abs_diff(i32::from(*y))).max().unwrap();
+    let blocks = a.iter().zip(b).filter(|(x, y)| i32::from(**x).abs_diff(i32::from(**y)) > 1000).count();
+    assert_eq!(blocks, 0, "{blocks} samples of the merge sit more than 1000 counts off the clean merge");
+    assert!(worst < 400, "the repaired photosite costs {worst} counts against 11000 for the defect");
+    assert!(crate::sensor_maps::get("file:Zn").is_none(), "a merge learns nothing into the camera body's map");
+    let _ = std::fs::remove_dir_all(&dir);
+}

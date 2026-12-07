@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::activity::{Cancel, TaskGuard};
 use crate::denoise::{Loader, RunOn, STACK, installed_models, read_settings};
 use crate::export::{ExportFormat, ExportOptions};
+use crate::files::MosaicRepair;
 use crate::{EngineError, Result, Session};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +191,9 @@ pub struct EnhanceWork {
     pub path: String,
     read: ByteReader,
     ai: Option<AiPlan>,
+    /// How the photo's mosaic is repaired before it is developed: its photo's pixel-repair and outlier settings, as its
+    /// plain development has them ([`crate::files::repair_for_merge`]).
+    repair: MosaicRepair,
 }
 
 /// The finished pixels of one photo.
@@ -202,6 +206,12 @@ pub struct Enhanced {
 }
 
 impl EnhanceWork {
+    /// The repair of this photo's mosaic, before anything reads its samples (the photo's own settings, nothing learnt
+    /// into the camera body's map).
+    fn prepare(&self) -> impl Fn(&mut lcc_raw::RawImage, &[u8]) + Sync + '_ {
+        move |raw, bytes| crate::files::repair_for_merge(raw, bytes, &self.path, &self.repair)
+    }
+
     /// Decode, enhance and encode. `cancelled()` is checked between stages and Super Resolution's passes.
     pub fn run(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> std::result::Result<Enhanced, String> {
         if let (Some(ai), Some(factor)) = (&self.ai, self.kind.ai_factor()) {
@@ -222,8 +232,9 @@ impl EnhanceWork {
         if self.kind == EnhanceKind::RawDetails && !is_raw {
             return Err(format!("{}: Raw Details needs a raw photo", self.path));
         }
-        let frame = lcc_merge::load_frame_full(&bytes, &crate::camera_preview::starting_colour_tags, lcc_raw::Method::Detail)
-            .map_err(|e| format!("{}: {e}", self.path))?;
+        let frame =
+            lcc_merge::load_frame_full_prepared(&bytes, &crate::camera_preview::starting_colour_tags, lcc_raw::Method::Detail, &self.prepare())
+                .map_err(|e| format!("{}: {e}", self.path))?;
         drop(bytes);
         if cancelled() {
             return Err("cancelled".into());
@@ -321,7 +332,8 @@ impl EnhanceWork {
             return Err(format!("{}: Raw Details needs a raw photo", self.path));
         }
         let colour = &crate::camera_preview::starting_colour_tags;
-        let load = |m| lcc_merge::load_frame_full(&bytes, colour, m).map_err(|e| format!("{}: {e}", self.path));
+        let prepare = self.prepare();
+        let load = |m| lcc_merge::load_frame_full_prepared(&bytes, colour, m, &prepare).map_err(|e| format!("{}: {e}", self.path));
         let base = load(lcc_raw::Method::Ahd)?;
         if cancelled() {
             return Err("cancelled".into());
@@ -431,6 +443,7 @@ impl Session {
             match &p.source {
                 Source::File { path } => {
                     let path = path.clone();
+                    let repair = MosaicRepair::of(&crate::media::LoadOptions::for_photo(p));
                     // an AI result is the photo as an export renders it: its edits, crop and masks go into the model
                     let ai = match (&upscaler, kind.ai_factor()) {
                         (Some((i, run_on)), Some(factor)) => {
@@ -450,7 +463,7 @@ impl Session {
                         }
                         _ => None,
                     };
-                    out.push(EnhanceWork { kind, id: *id, path, read: read.clone(), ai });
+                    out.push(EnhanceWork { kind, id: *id, path, read: read.clone(), ai, repair });
                 }
                 Source::Demo { .. } => {
                     return Err(EngineError::Other(format!("{} is a demo photo; {} needs the photo's file", p.file_name, kind.label())));

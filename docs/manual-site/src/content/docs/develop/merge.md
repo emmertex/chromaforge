@@ -7,6 +7,7 @@ sidebar:
 
 - **Photo ▸ Photo Merge**: select the photos, then **HDR…** (`Ctrl+H`), **Panorama…** (`Ctrl+M`), **HDR Panorama…** or **Focus Stack…** (beyond Lightroom).
 - **Dialog** previews at a small size and updates when an option changes; click the preview to zoom, drag to pan.
+- **Raw frames are repaired first**: every merge here repairs the hot, dead and stuck pixels and the outlier photosites of its raw frames before merging, with each photo's own **Fix hot and dead pixels** and **Hot pixel removal** settings. A merge never adds to the camera body's pixel map.
 - **HDR**: Auto Align, Auto Tone, Deghost amount. Result `<name>-HDR.dng`. HDR is partial: local shifts such as parallax are only handled in part. The photos of a bracket may mix portrait and landscape (each is turned upright before the sizes are compared), but must then be the same size; a bracket of more than 32 photos, or whose exposure data puts two photos more than 60 EV apart (damaged EXIF), is refused with a message instead of merged.
 - **Panorama**: Spherical, Cylindrical, Perspective or Auto projection; **Boundary Warp**, **Fill Edges**, **Auto Crop** (set as the crop, so it stays adjustable). Result `<name>-Pano.dng`.
 - **HDR Panorama**: brackets grouped by EXIF, merged one set at a time.

@@ -395,3 +395,70 @@ fn an_old_map_with_no_dust_is_not_stale_and_learns_in_the_new_convention() {
     counted.dust_photos = 1;
     assert!(counted.dust_stale());
 }
+
+/// Three photos of different scenes confirm the hot pixel at (9, 9) in `body`'s map from frames at `origin`.
+fn learn_at(body: &str, origin: Option<[usize; 2]>, first_shot: u64) {
+    for k in 0..3 {
+        let _ = record_pixels_at(body, "Nikon", "Z 7", [96, 64], origin, &shot(first_shot + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]);
+    }
+}
+
+/// Nikon's crop modes store different parts of one sensor (a 5:4 frame and the full one differ in size, but two
+/// modes can also store the same number of pixels at different places): a map is for the place it was learnt at. A file
+/// whose frame is somewhere else neither takes its corrections (they would land on the wrong photosites) nor teaches
+/// it (its defects are other photosites'); files that don't say where their frame is (other makes) match as before.
+#[test]
+fn a_map_is_used_and_added_to_only_for_frames_at_its_own_place_on_the_sensor() {
+    let _maps = change_generation();
+    let body = "crop-origin-body";
+    let (here, there) = (Some([688, 0]), Some([0, 0]));
+    learn_at(body, here, 1000);
+    assert_eq!(fixes_for_at(body, "Z 7", [96, 64], here).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
+    assert_eq!(get(body).unwrap().origin, here, "the map records where its frames sit");
+    // the same stored size at another place: nothing is applied, and nothing is learnt
+    assert!(fixes_for_at(body, "Z 7", [96, 64], there).is_empty(), "the other crop's coordinates are other photosites");
+    let before = get(body).unwrap();
+    assert_eq!(record_pixels_at(body, "Nikon", "Z 7", [96, 64], there, &shot(2000, 90, 0.01, 100), &[hot(1, 1), hot(9, 9)]), None);
+    let after = get(body).unwrap();
+    assert_eq!((after.photos, after.pixels.len(), after.origin), (before.photos, before.pixels.len(), before.origin), "the map is untouched");
+    // a file that does not say where its frame is matches by size, as every file did before the origin existed
+    assert_eq!(fixes_for_at(body, "Z 7", [96, 64], None).len(), 1);
+    assert_eq!(fixes_for(body, "Z 7", [96, 64]).len(), 1);
+    // and another size is refused whatever its place
+    assert!(fixes_for_at(body, "Z 7", [90, 64], here).is_empty());
+    assert_eq!(record_pixels_at(body, "Nikon", "Z 7", [90, 64], here, &shot(2001, 100, 0.01, 100), &[hot(9, 9)]), None);
+    clear(body, true, true).unwrap();
+}
+
+/// A map written before maps knew where their frames sit (no `origin` in its file) loads, corrects the files it was learnt
+/// from as before, and takes the place of the first file that states one; its file stays readable by the old reader (the
+/// field is not written while unknown). The format version does not change.
+#[test]
+fn a_map_written_before_the_origin_existed_still_loads_and_applies() {
+    let _maps = change_generation();
+    let body = "pre-origin-body";
+    let mut old = BodyMap::new(body, "Nikon", "Z 7", [96, 64]);
+    for k in 0..3 {
+        old.record_pixels(&shot(300 + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]);
+    }
+    assert_eq!(old.fixes().len(), 1);
+    let json = serde_json::to_string(&old).unwrap();
+    assert!(!json.contains("\"origin\""), "an unknown origin is not written: the file is what the old version wrote");
+    assert_eq!(serde_json::from_str::<BodyMap>(&json).unwrap().origin, None);
+    assert_eq!(VERSION, 1, "the persisted format version is unchanged");
+    // the file goes where the registry reads it from
+    let d = dir().unwrap();
+    std::fs::create_dir_all(&d).unwrap();
+    std::fs::write(d.join(file_name(body)), &json).unwrap();
+    // it applies to the files it was learnt from, with no origin known or with one
+    assert_eq!(fixes_for(body, "Z 7", [96, 64]).as_slice(), &[Fix { x: 9, y: 9, s: 0 }]);
+    assert_eq!(fixes_for_at(body, "Z 7", [96, 64], Some([688, 0])).len(), 1);
+    // the first file that says where its frame is gives the map its place, and then another place is refused
+    assert!(record_pixels_at(body, "Nikon", "Z 7", [96, 64], Some([688, 0]), &shot(400, 0, 0.01, 100), &[hot(9, 9)]).is_some());
+    assert_eq!(get(body).unwrap().origin, Some([688, 0]));
+    assert!(fixes_for_at(body, "Z 7", [96, 64], Some([0, 0])).is_empty());
+    let saved = std::fs::read_to_string(d.join(file_name(body))).unwrap_or_default();
+    clear(body, true, true).unwrap();
+    let _ = std::fs::remove_file(d.join(file_name(body)));
+    let _ = saved;
+}

@@ -113,6 +113,53 @@ impl From<&Defect> for Fix {
     }
 }
 
+/// What a merge's frame loader repairs on a decoded mosaic ([`RawImage::repair_for_merge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergeRepair {
+    /// Correct the clear hot, dead and stuck pixels this frame shows ([`detect`] at [`Thresholds::CORRECT`]).
+    pub defects: bool,
+    /// Replace single outlier photosites ([`RawImage::suppress_hot_pixels`]).
+    pub outliers: bool,
+}
+
+impl Default for MergeRepair {
+    /// Both on: what a photo's plain development does with the app's default settings.
+    fn default() -> Self {
+        MergeRepair { defects: true, outliers: true }
+    }
+}
+
+/// How many samples [`RawImage::repair_for_merge`] rewrote.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MergeRepaired {
+    /// Defective samples corrected ([`correct`]'s count).
+    pub defects: usize,
+    /// Outlier photosites replaced.
+    pub outliers: usize,
+}
+
+impl RawImage {
+    /// The repair a frame of a merge gets before anything reads its samples, by itself (no camera body's map is read
+    /// or written): its clear defects ([`detect`] at [`Thresholds::CORRECT`], then [`correct`]), then its single
+    /// outlier photosites. Without it, one defective photosite in every one of 16 Pixel Shift frames becomes a 4 × 4
+    /// block of identical outliers in the merged image, and in an HDR or panorama a hot dot in every frame; neither
+    /// can be told apart from the scene afterwards. Callers that know the photo's own settings and body map (the app's
+    /// loaders) repair with those instead and hand the result to the merge already repaired; this is what a merge
+    /// frame loaded on its own gets.
+    pub fn repair_for_merge(&mut self, what: MergeRepair) -> MergeRepaired {
+        let mut done = MergeRepaired::default();
+        if what.defects {
+            let found = detect(self, &Thresholds::CORRECT);
+            let fixes: Vec<Fix> = found.defects.iter().map(Fix::from).collect();
+            done.defects = correct(self, &fixes);
+        }
+        if what.outliers {
+            done.outliers = self.suppress_hot_pixels();
+        }
+        done
+    }
+}
+
 /// The margin (pixels) inside the active area left alone: neighbours reach this far.
 const MARGIN: usize = 3;
 /// How far around a candidate the context guard looks (pixels).

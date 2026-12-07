@@ -35,6 +35,7 @@ use lcc_preview::Hasher128;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::files::MosaicRepair;
 use crate::media::{DenoiseSpec, MakeProduct, PairLoader};
 use crate::merge::ByteReader;
 use crate::model_download::Downloads;
@@ -47,8 +48,9 @@ pub const DIR: &str = "denoise";
 /// What the cache may take up unless the user says otherwise (GB). A product is about as large as the raw file's
 /// decoded samples, compressed: ~100 MB for 24 megapixels.
 pub const DEFAULT_CACHE_GB: u32 = 20;
-/// Samples at or above this (white = 1) are clipped: the model leaves them as the camera recorded them.
-const CLIP: f32 = 0.99;
+/// Samples at or above this (white = 1) are clipped: the model leaves them as the camera recorded them
+/// ([`lcc_raw::SENSOR_CLIP_LEVEL`]: the level every other part of the app calls clipped).
+pub(crate) const CLIP: f32 = lcc_raw::SENSOR_CLIP_LEVEL;
 /// Most photos waiting in the queue.
 const MAX_QUEUE: usize = 5000;
 /// Most selected photos the automatic queue looks at in one pump.
@@ -1439,11 +1441,22 @@ pub(crate) fn eligible(p: &Photo) -> bool {
     domain_of(p).is_some() && matches!(p.source, Source::File { .. }) && !p.deleted
 }
 
-/// A product's name: what it was made from and with.
-pub(crate) fn product_key(fingerprint: &str, p: &Photo) -> String {
+/// A product's name: what it was made from and with. `mosaic` is everything beyond the file that decides the mosaic the
+/// model reads (the photo's pixel-repair and outlier settings, the decoder that reads its camera): a product made
+/// without those is another picture, so changing one of them makes a new name, never a stale hit.
+pub(crate) fn product_key(fingerprint: &str, p: &Photo, mosaic: &MosaicRepair) -> String {
     let mut h = Hasher128::new();
     h.str("lcdn").u64(u64::from(product::ALGORITHM)).str(fingerprint).str(&crate::media::content_key(p));
+    // (a finished picture has no mosaic: its product doesn't depend on how a raw would be repaired)
+    if domain_of(p) == Some(Domain::BayerToRgb) {
+        mosaic.hash_into(&mut h);
+    }
     h.finish().to_string()
+}
+
+/// The mosaic settings of photo `p` as its plain development reads them (`LoadOptions::for_photo`).
+pub(crate) fn mosaic_of(p: &Photo) -> MosaicRepair {
+    MosaicRepair::of(&crate::media::LoadOptions::for_photo(p))
 }
 
 pub(crate) fn product_path(dir: &Path, key: &str) -> PathBuf {
@@ -1510,6 +1523,9 @@ pub(crate) struct JobSpec {
     pub parallel: usize,
     /// Where the model runs (the setting).
     pub run_on: RunOn,
+    /// How the photo's mosaic is repaired before the model reads it: the settings its plain development uses
+    /// ([`MosaicRepair`]).
+    pub repair: MosaicRepair,
 }
 
 /// Why a product was not made.
@@ -1573,6 +1589,26 @@ pub(crate) fn layout_of(cfa: &lcc_raw::Cfa) -> Option<Layout> {
     Layout::from_cell([cfa.color_at(0, 0), cfa.color_at(1, 0), cfa.color_at(0, 1), cfa.color_at(1, 1)])
 }
 
+/// The mosaic the model reads: the file at `path` decoded and repaired as `repair` says (the photo's plain development
+/// does the same: `files::decode_repaired`), black-subtracted and white-normalised.
+pub(crate) fn input_mosaic(bytes: Vec<u8>, path: &str, repair: &MosaicRepair) -> Result<lcc_raw::Normalized, MakeError> {
+    if lcc_raw::probe(&bytes).is_none() {
+        return Err(MakeError::Unsupported("not a raw file".into()));
+    }
+    let (raw, _) = match crate::files::decode_repaired(&bytes, path, repair) {
+        Ok(r) => r,
+        Err(lcc_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
+        Err(e) => return Err(MakeError::Failed(e.to_string())),
+    };
+    drop(bytes);
+    if raw.cpp != 1 || raw.cfa.is_none() {
+        return Err(MakeError::Unsupported(
+            "only raw files with a colour filter array can be denoised (this one is monochrome or already demosaiced)".into(),
+        ));
+    }
+    raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))
+}
+
 /// Make the product of `spec` unless it is there: decode the photo, run the model over its mosaic, write the result.
 /// `Ok(true)` when it was made now, `Ok(false)` when it already existed.
 pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Result<bool, MakeError> {
@@ -1596,24 +1632,7 @@ pub(crate) fn make_product(spec: &JobSpec, progress: Option<&Progress>) -> Resul
     // the decode and the normalised mosaic wait their turn at the process-wide memory gate, as every decode does
     let (mosaic, layout) = {
         let _held = crate::memory::work_gate().acquire(bytes.len().saturating_mul(4));
-        if lcc_raw::probe(&bytes).is_none() {
-            return Err(MakeError::Unsupported("not a raw file".into()));
-        }
-        let mut raw = match lcc_raw::decode(&bytes) {
-            Ok(r) => r,
-            Err(lcc_raw::RawError::Unsupported(why)) => return Err(MakeError::Unsupported(why)),
-            Err(e) => return Err(MakeError::Failed(e.to_string())),
-        };
-        drop(bytes);
-        // hot, dead and stuck pixels go before the denoiser sees them, as in the plain development
-        crate::files::repair_pixels(&mut raw, &crate::files::RawOptions::for_path(&spec.path, true));
-        if raw.cpp != 1 || raw.cfa.is_none() {
-            return Err(MakeError::Unsupported(
-                "only raw files with a colour filter array can be denoised (this one is monochrome or already demosaiced)".into(),
-            ));
-        }
-        let n = raw.normalized().map_err(|e| MakeError::Failed(e.to_string()))?;
-        drop(raw);
+        let n = input_mosaic(bytes, &spec.path, &spec.repair)?;
         let layout = n.cfa.as_ref().and_then(layout_of);
         (n, layout)
     };
@@ -2074,8 +2093,13 @@ impl Session {
     }
 
     fn denoise_spec(&self, p: &Photo) -> Option<(DenoiseSpec, String)> {
+        self.denoise_spec_with(p, &mosaic_of(p))
+    }
+
+    /// [`Self::denoise_spec`] for the mosaic settings `mosaic` (an export's, which may differ from the catalog's).
+    fn denoise_spec_with(&self, p: &Photo, mosaic: &MosaicRepair) -> Option<(DenoiseSpec, String)> {
         let (dir, active) = (self.denoise_products_dir()?, self.denoise_active_for(p)?);
-        let key = product_key(&active.fingerprint, p);
+        let key = product_key(&active.fingerprint, p, mosaic);
         Some((DenoiseSpec { product: product_path(&dir, &key), key: key.clone(), make: None }, key))
     }
 
@@ -2093,7 +2117,7 @@ impl Session {
             if !names.is_empty() {
                 for p in self.catalog.photos().filter(|p| eligible(p) && !running.contains(&p.id)) {
                     let Some(active) = self.denoise_active_for(p) else { continue };
-                    let key = product_key(&active.fingerprint, p);
+                    let key = product_key(&active.fingerprint, p, &mosaic_of(p));
                     if names.contains(&key) {
                         now.insert(p.id, DenoiseSpec { product: product_path(&dir, &key), key, make: None });
                     }
@@ -2290,9 +2314,13 @@ impl Session {
             .collect()
     }
 
-    fn denoise_job_spec(&self, p: &Photo, parallel: usize) -> Option<JobSpec> {
+    /// The job that makes photo `p`'s product. `settings`: the develop settings an export renders with, when they are
+    /// not the catalog's (the product is then the one those settings read: the picture is made from the mosaic as
+    /// the export's plain development has it); `None`: the photo's own.
+    fn denoise_job_spec(&self, p: &Photo, parallel: usize, settings: Option<&DevelopSettings>) -> Option<JobSpec> {
         let Source::File { path } = &p.source else { return None };
-        let (spec, _) = self.denoise_spec(p)?;
+        let repair = settings.map_or_else(|| mosaic_of(p), |s| MosaicRepair::of(&crate::media::LoadOptions::of(s)));
+        let (spec, _) = self.denoise_spec_with(p, &repair)?;
         let active = self.denoise_active_for(p)?;
         Some(JobSpec {
             path: path.clone(),
@@ -2305,6 +2333,7 @@ impl Session {
             loader: self.denoise.loader.clone(),
             parallel,
             run_on: self.denoise.settings.run_on(),
+            repair,
         })
     }
 
@@ -2315,7 +2344,7 @@ impl Session {
             if !eligible(&p) || self.media.denoise.spec(id).is_some() {
                 continue;
             }
-            let Some(spec) = self.denoise_job_spec(&p, parallel) else { continue };
+            let Some(spec) = self.denoise_job_spec(&p, parallel, None) else { continue };
             // another session or an export may have made it since it was queued
             if product::is_current(&spec.product, &spec.key) {
                 self.denoise_check_photo(id);
@@ -2640,7 +2669,9 @@ impl Session {
             return Err(format!("{name}: Denoise needs a catalog on disk to keep its pictures in"));
         }
         self.denoise_check_photo(id);
-        let Some(job) = self.denoise_job_spec(&p, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None)) else {
+        let Some(job) =
+            self.denoise_job_spec(&p, Pace::Full.parallel(std::thread::available_parallelism().map_or(1, |n| n.get()), None), Some(settings))
+        else {
             return Ok(None);
         };
         let label = name.clone();

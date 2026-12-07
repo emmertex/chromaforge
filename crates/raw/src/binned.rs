@@ -279,6 +279,24 @@ struct BinGeometry {
 }
 
 impl RawImage {
+    /// The last steps of binned development for camera RGB made some other way (a denoiser that demosaics too): `rgb`
+    /// is the whole active area as `k × k` block means (whole blocks, from the area's corner: `width / k` by
+    /// `height / k`), as [`Self::develop_binned`] makes it for a file with an `OpcodeList3`. Applies that list
+    /// re-expressed for the binned scale, then the default crop at that scale, and so gives exactly the size and place
+    /// the binned development has. `None` when this file's binned development is not made that way: it cannot bin by
+    /// `k`, its `OpcodeList3` needs every pixel, it has none (the default crop alone is then binned: read that part of
+    /// the picture instead), or `rgb` is not the size said.
+    pub fn finish_binned_demosaiced(&self, rgb: Rgb32f, k: usize) -> Option<Rgb32f> {
+        if !self.can_bin(k) {
+            return None;
+        }
+        let BinGeometry { list3, crop, bw, bh, .. } = self.bin_geometry(k)?;
+        if list3.is_empty() || (rgb.width, rgb.height) != (bw, bh) {
+            return None;
+        }
+        Some(finish_binned(rgb, vec![0u8; bw * bh], &list3, crop, k).0)
+    }
+
     /// The geometry of binning `k × k` blocks, or `None` when `OpcodeList3` holds an operation that needs every pixel
     /// ([`crate::opcodes::Opcode::binned`]) or fewer than one block fits (`k` is 0, or the region is under `k` across).
     fn bin_geometry(&self, k: usize) -> Option<BinGeometry> {

@@ -167,6 +167,13 @@ pub fn unclipped_level(img: &Rgb32f) -> f32 {
 /// file's own tags). Called with the decoded raw, its samples still there, and the file's bytes.
 pub type RawColour<'a> = dyn Fn(&mut lcc_raw::RawImage, &[u8]) -> Option<ColorData> + Sync + 'a;
 
+/// What a caller does to a decoded raw's mosaic before the frame is developed from it (given the file's bytes too):
+/// the app's loaders repair it with the photo's own settings and its camera body's map (`lcc_engine::files`). Without
+/// one, a raw frame gets [`lcc_raw::RawImage::repair_for_merge`] with its defaults. Either way a frame's defective
+/// photosites are gone before anything reads its samples: a Pixel Shift merge places each frame's samples on a 4 × 4
+/// block of the merged image, and the merge of 16 frames with one hot photosite is a 4 × 4 block of identical outliers.
+pub type RawPrepare<'a> = dyn Fn(&mut RawImage, &[u8]) + Sync + 'a;
+
 /// Decode a photo (raw or standard format) into a frame no larger than `max_edge` (when given).
 /// `orient` applies the EXIF orientation to the pixels.
 pub fn load_frame(bytes: &[u8], max_edge: Option<usize>, orient: bool) -> Result<Frame> {
@@ -176,20 +183,44 @@ pub fn load_frame(bytes: &[u8], max_edge: Option<usize>, orient: bool) -> Result
 /// [`load_frame`] with a raw's colour tags from `colour`: a raw without colour matrices of its own
 /// (CR2, NEF, ARW…) starts from a colour the app works out (issue #965).
 pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, orient: bool, colour: &RawColour) -> Result<Frame> {
-    load_frame_method(bytes, max_edge, orient, colour, lcc_raw::Method::Ahd)
+    load_frame_method(bytes, max_edge, orient, colour, lcc_raw::Method::Ahd, None)
+}
+
+/// [`load_frame_with`] with the caller's own repair of a raw's mosaic (`prepare`, see [`RawPrepare`]).
+pub fn load_frame_prepared(bytes: &[u8], max_edge: Option<usize>, orient: bool, colour: &RawColour, prepare: &RawPrepare) -> Result<Frame> {
+    load_frame_method(bytes, max_edge, orient, colour, lcc_raw::Method::Ahd, Some(prepare))
 }
 
 /// [`load_frame_with`] at full size, unturned, with a raw demosaiced by `method` (Enhance ▸ Raw Details uses
 /// [`lcc_raw::Method::Detail`]). Other files load as [`load_frame_with`] loads them.
 pub fn load_frame_full(bytes: &[u8], colour: &RawColour, method: lcc_raw::Method) -> Result<Frame> {
-    load_frame_method(bytes, None, false, colour, method)
+    load_frame_method(bytes, None, false, colour, method, None)
 }
 
-fn load_frame_method(bytes: &[u8], max_edge: Option<usize>, orient: bool, colour: &RawColour, method: lcc_raw::Method) -> Result<Frame> {
+/// [`load_frame_full`] with the caller's own repair of a raw's mosaic (`prepare`, see [`RawPrepare`]).
+pub fn load_frame_full_prepared(bytes: &[u8], colour: &RawColour, method: lcc_raw::Method, prepare: &RawPrepare) -> Result<Frame> {
+    load_frame_method(bytes, None, false, colour, method, Some(prepare))
+}
+
+fn load_frame_method(
+    bytes: &[u8],
+    max_edge: Option<usize>,
+    orient: bool,
+    colour: &RawColour,
+    method: lcc_raw::Method,
+    prepare: Option<&RawPrepare>,
+) -> Result<Frame> {
     let metadata = lcc_meta::extract(bytes);
     let exposure = exif_exposure(&metadata);
     if lcc_raw::probe(bytes).is_some() {
-        let raw = lcc_raw::decode(bytes).map_err(|e| MergeError::Decode(e.to_string()))?;
+        let mut raw = lcc_raw::decode(bytes).map_err(|e| MergeError::Decode(e.to_string()))?;
+        // (before anything reads the samples: the colour tags, the clip level and the development all do)
+        match prepare {
+            Some(prepare) => prepare(&mut raw, bytes),
+            None => {
+                raw.repair_for_merge(lcc_raw::defects::MergeRepair::default());
+            }
+        }
         return raw_frame(raw, bytes, metadata, exposure, (max_edge, method), orient, colour);
     }
     let opts = match max_edge {
@@ -229,7 +260,7 @@ fn develop(raw: &RawImage, max_edge: Option<usize>, method: lcc_raw::Method) -> 
     let crop = raw.develop_crop(raw.active_area.width, raw.active_area.height);
     for k in (2..=crop.width.max(crop.height) / m).rev() {
         if raw.can_bin(k)
-            && let Some(img) = raw.develop_binned(k, 0.99).map_err(err)?
+            && let Some(img) = raw.develop_binned(k, lcc_raw::SENSOR_CLIP_LEVEL).map_err(err)?
         {
             return Ok(img);
         }
@@ -450,6 +481,104 @@ mod tests {
         // a file that gives none gives none
         assert_eq!(frame_of(mosaic(None), &|_, _| None).wb_multipliers, None);
         assert_eq!(Frame::from_linear_rec2020(Rgb32f::new(2, 2), None).wb_multipliers, None);
+    }
+
+    /// A smooth 64 × 48 RGGB mosaic with a little noise, as a DNG; `hot` photosites raised by `add` of the range.
+    fn dng_mosaic(hot: &[(usize, usize)], add: u16) -> Vec<u8> {
+        use lcc_raw::{BlackLevel, Cfa, OpcodeLists, RawData, RawFormat, Rect};
+        let (w, h) = (64usize, 48usize);
+        let mut n = 12345u64;
+        let mut data: Vec<u16> = (0..w * h)
+            .map(|i| {
+                n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (3000 + 5 * (i % w) + 3 * (i / w) + ((n >> 40) % 21) as usize) as u16
+            })
+            .collect();
+        for &(x, y) in hot {
+            data[y * w + x] += add;
+        }
+        let raw = RawImage {
+            format: RawFormat::Dng,
+            width: w,
+            height: h,
+            cpp: 1,
+            data: RawData::U16(data),
+            cfa: Cfa::bayer("RGGB"),
+            bits: 14,
+            black: BlackLevel::uniform(256.0),
+            white: vec![16000.0],
+            active_area: Rect::new(0, 0, w, h),
+            crop: Rect::new(0, 0, w, h),
+            orientation: Orientation::Normal,
+            color: ColorData {
+                illuminant: [17, 21],
+                color_matrix: [
+                    Some(Mat3([[0.9, 0.2, -0.15], [-0.3, 1.25, 0.08], [0.02, -0.12, 0.85]])),
+                    Some(Mat3([[0.7, 0.3, -0.1], [-0.35, 1.3, 0.1], [0.05, -0.2, 1.0]])),
+                ],
+                as_shot_neutral: Some([0.5, 1.0, 0.7]),
+                ..Default::default()
+            },
+            wb_multipliers: None,
+            linearized: false,
+            opcodes: OpcodeLists::default(),
+            lens_metadata: Default::default(),
+            pixel_aspect: 1.0,
+            metadata: Metadata::default(),
+        };
+        lcc_raw::write_dng(&raw, &Default::default()).unwrap()
+    }
+
+    /// Largest difference between two frames' samples.
+    fn worst(a: &Frame, b: &Frame) -> f32 {
+        a.image.data.iter().zip(&b.image.data).flat_map(|(p, q)| (0..3).map(move |c| (p[c] - q[c]).abs())).fold(0.0, f32::max)
+    }
+
+    /// Any raw a merge loads is repaired before anything reads its samples: a hot photosite (the same one in every frame
+    /// of a series, a sensor's defect) comes out as its neighbours, in the frame at full size and in the quick binned
+    /// development of a preview, and a caller that repairs the frame itself (`prepare`) is not repaired a second time
+    /// by the default.
+    #[test]
+    fn a_raw_frame_is_repaired_before_it_is_developed() {
+        let clean = dng_mosaic(&[], 0);
+        let planted = dng_mosaic(&[(30, 20), (11, 9)], 11_000);
+        let none: &RawColour = &|_, _| None;
+        let noop: &RawPrepare = &|_, _| {};
+        let (full, small) = (None, Some(32));
+        for (what, edge) in [("full size", full), ("binned preview", small)] {
+            let method = lcc_raw::Method::Bilinear;
+            let load = |bytes: &[u8]| load_frame_method(bytes, edge, false, none, method, None).unwrap();
+            let (reference, repaired) = (load(&clean), load(&planted));
+            let off = load_frame_method(&planted, edge, false, none, method, Some(noop)).unwrap();
+            let (cost, spike) = (worst(&reference, &repaired), worst(&reference, &off));
+            assert!(spike > 0.1, "{what}: without repair the hot photosites show: {spike}");
+            assert!(cost < 0.03, "{what}: repaired, the frame is the clean one within {cost}");
+            assert!(cost * 5.0 < spike, "{what}: {cost} against {spike}");
+        }
+    }
+
+    /// The clip level a frame's binned development uses is the sensor's ([`lcc_raw::SENSOR_CLIP_LEVEL`]): a sample a hair
+    /// above it makes its block's green the block's brightest sample (clipped), one a hair below it is averaged.
+    #[test]
+    fn a_frames_binned_development_clips_at_the_sensors_level() {
+        use lcc_raw::SENSOR_CLIP_LEVEL;
+        let (black, white) = (256.0f32, 16000.0f32);
+        let at = |v: f32| (black + v * (white - black)).round() as u16;
+        let with_sample = |v: f32| {
+            let mut raw = mosaic(None);
+            raw.black = lcc_raw::BlackLevel::uniform(black);
+            raw.white = vec![white];
+            raw.data = lcc_raw::RawData::U16(vec![at(0.5); raw.width * raw.height]);
+            if let lcc_raw::RawData::U16(d) = &mut raw.data {
+                d[2 * raw.width + 3] = at(v); // a green site of the block (2, 0)
+            }
+            raw
+        };
+        let block_green = |v: f32| develop(&with_sample(v), Some(4), lcc_raw::Method::Bilinear).unwrap().get(0, 0)[1];
+        let above = block_green(SENSOR_CLIP_LEVEL + 0.004);
+        let below = block_green(SENSOR_CLIP_LEVEL - 0.004);
+        assert!(above > SENSOR_CLIP_LEVEL, "a clipped sample keeps the block's green at the clip level: {above}");
+        assert!(below < 0.8, "an unclipped one is averaged with the rest: {below}");
     }
 
     fn voter(wb_multipliers: Option<[f32; 3]>) -> Frame {

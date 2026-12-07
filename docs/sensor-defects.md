@@ -50,8 +50,18 @@ corrected or learnt from that photo.
 ### Camera body maps (`crates/engine/src/sensor_maps.rs`)
 
 - **Body:** the body serial number in the file; else `file:XX`, the first two characters of the file name after any
-  `_` (`_71_1377.CR3` → `file:71`). A map also records the camera model and raw size and is used only for files that
-  match. (The same body rule as camera profiles per body.)
+  `_` (`_71_1377.CR3` → `file:71`). A map also records the camera model, the raw size and, when the file says it
+  (Nikon's maker note, `lcc_raw::sensor_window`), the origin of the stored frame on the full sensor (`origin`; the
+  coordinates are in that frame), and is used and learnt from only for files that match: a Nikon crop mode stores a
+  different part of the sensor, and two modes can store the same size at different places. An unknown origin (a
+  camera that doesn't say, or a map written before the field existed, which has no `origin` in its file and keeps
+  `version` 1) matches by size alone, and a map that has none takes the first one a file states. One map per body: a
+  second crop mode neither uses nor adds to it. (The same body rule as camera profiles per body.)
+- **Who learns and who only uses:** photos developed for display, AI Denoise and the commands above learn. The raw
+  frames of merges and Enhance use the body's confirmed pixels and learn nothing (`RawOptions::learn`). Three-sample
+  data (a merged or demosaiced file) is neither learnt from nor corrected by a body map: the map is of the sensor's
+  mosaic. Every consumer repairs through `files::repair_decoded`, so the plain development, the denoiser's input and
+  the merge frames start from the same mosaic.
 - **Learning:** every decode records the photo's candidates once (a shot fingerprint: samples, capture time,
   exposure, ISO). A pixel found in **3 photos from 3 different 5-minute periods** is **confirmed** and from then on
   corrected on every photo of the body — including the faint ones a single photo would not touch. A burst or a

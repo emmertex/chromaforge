@@ -1,0 +1,4 @@
+### AI Denoise follows the photo's pixel repair
+- A denoised raw is now made from the same mosaic the photo is developed from: **Fix hot and dead pixels** and the **Hot pixel removal** box under Noise Reduction apply to it exactly as they do to the plain photo. Before, the denoised picture always had pixels repaired, whatever the photo said, and never had its outlier photosites replaced, so a photo showed one set of hot photosites with Denoise at 0 and another at 100.
+- Changing either setting (or the raw decoder chosen for the camera) now makes the denoised picture again, in the background; pictures made before this update are made again the first time they are needed.
+- A DNG with a gain map (lens shading) now shows its denoised picture in previews and the loupe, where before the picture was silently left out and the Amount slider did nothing.

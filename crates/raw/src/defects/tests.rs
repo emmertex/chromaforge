@@ -1583,3 +1583,72 @@ fn the_constants_the_dark_frame_shares_are_the_detectors() {
     assert_eq!((CLIP, STUCK_NEIGHBOURS_BELOW, MIN_LIT_EXCESS, DEAD_HALF), (0.97, 0.6, 0.004, 0.5));
     assert_eq!(MIN_NEIGHBOURS, 4);
 }
+
+/// A frame of a merge is repaired before anything reads it: the defects it shows and its single outlier photosites,
+/// each by its own switch, and a frame with neither is untouched.
+#[test]
+fn a_merge_frame_is_repaired_by_each_of_its_switches() {
+    let truth = mosaic(160, 120, Cfa::bayer("RGGB"), 1, 0.004, sky);
+    let mut planted = truth.clone();
+    let hot = get(&planted, 40, 30, 0) + 0.25;
+    set(&mut planted, 40, 30, 0, hot);
+    set(&mut planted, 81, 60, 1, 0.0); // dead green, lit neighbours
+    let err = |raw: &RawImage, x: usize, y: usize| (get(raw, x, y, 0) - get(&truth, x, y, 0)).abs();
+
+    // neither switch: the frame is left as it is
+    let mut none = planted.clone();
+    assert_eq!(none.repair_for_merge(MergeRepair { defects: false, outliers: false }), MergeRepaired::default());
+    assert_eq!(none.data, planted.data);
+
+    // the defect pass alone corrects both, and says how many
+    let mut by_defects = planted.clone();
+    let done = by_defects.repair_for_merge(MergeRepair { defects: true, outliers: false });
+    assert!(done.defects >= 2 && done.outliers == 0, "{done:?}");
+    assert!(err(&by_defects, 40, 30) < 0.03, "the hot photosite is replaced: {}", err(&by_defects, 40, 30));
+    assert!((get(&by_defects, 81, 60, 1) - get(&truth, 81, 60, 1)).abs() < 0.03, "the dead one too");
+
+    // the outlier pass alone replaces the hot photosite
+    let mut by_outliers = planted.clone();
+    let done = by_outliers.repair_for_merge(MergeRepair { defects: false, outliers: true });
+    assert!(done.defects == 0 && done.outliers >= 1, "{done:?}");
+    assert!(err(&by_outliers, 40, 30) < 0.03, "{}", err(&by_outliers, 40, 30));
+
+    // the default is both, and a clean frame comes out of it unchanged where nothing is wrong
+    assert_eq!(MergeRepair::default(), MergeRepair { defects: true, outliers: true });
+    let mut both = planted.clone();
+    both.repair_for_merge(MergeRepair::default());
+    assert!(err(&both, 40, 30) < 0.03);
+    let mut clean = truth.clone();
+    let done = clean.repair_for_merge(MergeRepair::default());
+    assert_eq!(done, MergeRepaired::default(), "a clean frame has nothing to repair");
+    assert_eq!(clean.data, truth.data);
+}
+
+/// Hostile frames reach the merge repair too: nothing panics and nothing is rewritten.
+#[test]
+fn merge_repair_of_hostile_frames_does_not_panic() {
+    let all = MergeRepair::default();
+    // too small for either pass
+    let mut tiny = mosaic(4, 4, Cfa::bayer("RGGB"), 1, 0.0, sky);
+    assert_eq!(tiny.repair_for_merge(all), MergeRepaired::default());
+    // no samples at all, and a buffer that doesn't match the size
+    let mut empty = mosaic(160, 120, Cfa::bayer("RGGB"), 1, 0.004, sky);
+    empty.data = RawData::U16(Vec::new());
+    assert_eq!(empty.repair_for_merge(all), MergeRepaired::default());
+    let mut short = mosaic(160, 120, Cfa::bayer("RGGB"), 1, 0.004, sky);
+    if let RawData::U16(d) = &mut short.data {
+        d.truncate(100);
+    }
+    assert_eq!(short.repair_for_merge(all), MergeRepaired::default());
+    // an active area that is not inside the data, and a missing CFA on single-sample data
+    let mut out = mosaic(160, 120, Cfa::bayer("RGGB"), 1, 0.004, sky);
+    out.active_area = Rect::new(usize::MAX - 10, 0, 100, 100);
+    let _ = out.repair_for_merge(all);
+    let mut no_cfa = mosaic(160, 120, None, 1, 0.004, sky);
+    no_cfa.cfa = None;
+    let _ = no_cfa.repair_for_merge(all);
+    // float samples are left alone by the outlier pass
+    let mut f = mosaic(160, 120, Cfa::bayer("RGGB"), 1, 0.004, sky);
+    f.data = RawData::F32(vec![0.5; 160 * 120]);
+    let _ = f.repair_for_merge(all);
+}

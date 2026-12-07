@@ -9,7 +9,9 @@
 //!
 //! **Body:** [`body_key`] — the body's serial number when the file has one, else `file:XX` from the first two
 //! characters of the file name (as `feat/camera-profiling` names bodies, so the two agree). A map also records its
-//! camera model and the raw data size, and is only used for files of that model and size.
+//! camera model, the raw data size and, where the file says it, where the stored frame sits on the camera's sensor
+//! ([`BodyMap::origin`]: Nikon's crop modes), and is only used for files of that model, size and place. One map per
+//! body: a file of another size or place neither takes its corrections nor adds to it.
 //!
 //! **Pixels:** every raw decode looks for defects at the learning threshold (`lcc_raw::defects`) and the
 //! candidates are recorded here once per shot (a fingerprint of capture time, exposure and samples). A pixel seen
@@ -272,6 +274,15 @@ pub struct BodyMap {
     pub model: String,
     /// Full raw data size the pixel coordinates are in.
     pub sensor: [usize; 2],
+    /// Where the stored frame sits on the camera's full sensor (`lcc_raw::SensorWindow::origin`, Nikon's maker note
+    /// records it) for the files this map was learnt from; the pixel coordinates are in that frame. Nikon's crop modes
+    /// (FX, DX, 1:1, 16:9) store different parts of the sensor, and two of them can store the same number of pixels at
+    /// different places: a file whose frame is somewhere else neither takes this map's corrections nor adds to it
+    /// ([`BodyMap::fits_window`]). `None`: unknown. Absent in a file written before this field existed (and for every
+    /// camera whose files don't say): such a map is used by size alone, as before, and takes the origin of the first
+    /// file that states one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[usize; 2]>,
     /// Photos analysed for pixels.
     pub photos: u32,
     pub seen: Vec<u64>,
@@ -353,6 +364,13 @@ impl BodyMap {
     /// Whether the map describes a sensor of this model and size (an empty map takes any).
     pub fn fits(&self, model: &str, sensor: [usize; 2]) -> bool {
         (self.model.is_empty() || self.model == model) && (self.sensor == [0, 0] || self.sensor == sensor)
+    }
+
+    /// [`Self::fits`], and the file's frame sits where this map's does: the origins must be the same when both are
+    /// known (an unknown one on either side matches, so cameras that never state theirs, and maps older than the
+    /// field, work as before).
+    pub fn fits_window(&self, model: &str, sensor: [usize; 2], origin: Option<[usize; 2]>) -> bool {
+        self.fits(model, sensor) && !matches!((self.origin, origin), (Some(mine), Some(theirs)) if mine != theirs)
     }
 
     /// The samples every photo of the body has corrected.
@@ -1042,9 +1060,16 @@ impl Registry {
 }
 
 /// The corrections for a photo of `body` (`model`, raw data size `sensor`): its confirmed pixels, when the map fits.
+/// For a photo whose frame's place on the sensor is unknown; see [`fixes_for_at`].
 pub fn fixes_for(body: &str, model: &str, sensor: [usize; 2]) -> Arc<Vec<Fix>> {
+    fixes_for_at(body, model, sensor, None)
+}
+
+/// [`fixes_for`] for a photo whose stored frame starts at `origin` on the camera's sensor (`None`: not known): a map
+/// learnt from frames elsewhere on the sensor corrects nothing ([`BodyMap::fits_window`]).
+pub fn fixes_for_at(body: &str, model: &str, sensor: [usize; 2], origin: Option<[usize; 2]>) -> Arc<Vec<Fix>> {
     with(|r| {
-        let fits = r.map(body).is_some_and(|m| m.fits(model, sensor));
+        let fits = r.map(body).is_some_and(|m| m.fits_window(model, sensor, origin));
         if fits { r.fixes.get(body).cloned().unwrap_or_default() } else { Arc::default() }
     })
 }
@@ -1053,19 +1078,37 @@ pub fn fixes_for(body: &str, model: &str, sensor: [usize; 2]) -> Arc<Vec<Fix>> {
 /// changed (a pixel was confirmed or expired), `None` when the map doesn't fit this file (another model or size
 /// under the same key) or the shot was counted already.
 pub fn record_pixels(body: &str, make: &str, model: &str, sensor: [usize; 2], shot: &Shot, found: &[Defect]) -> Option<bool> {
+    record_pixels_at(body, make, model, sensor, None, shot, found)
+}
+
+/// [`record_pixels`] for a photo whose stored frame starts at `origin` on the camera's sensor (`None`: not known). A
+/// map learns from frames of one place on the sensor: a photo from another one (a different crop mode of the same body)
+/// is refused with `None`, as one of another size is. A new map takes `origin`, and so does one that had none.
+pub fn record_pixels_at(
+    body: &str,
+    make: &str,
+    model: &str,
+    sensor: [usize; 2],
+    origin: Option<[usize; 2]>,
+    shot: &Shot,
+    found: &[Defect],
+) -> Option<bool> {
     with(|r| {
         let m = match r.map(body) {
             Some(m) => m,
             None => {
-                r.maps.insert(body.to_string(), BodyMap::new(body, make, model, sensor));
+                r.maps.insert(body.to_string(), BodyMap { origin, ..BodyMap::new(body, make, model, sensor) });
                 r.maps.get_mut(body)?
             }
         };
-        if !m.fits(model, sensor) {
+        if !m.fits_window(model, sensor, origin) {
             return None;
         }
         if m.sensor == [0, 0] {
             (m.sensor, m.model, m.make) = (sensor, model.to_string(), make.to_string());
+        }
+        if m.origin.is_none() {
+            m.origin = origin;
         }
         let before = m.confirmed_set();
         if !m.record_pixels(shot, found) {

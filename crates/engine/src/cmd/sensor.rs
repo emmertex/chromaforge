@@ -276,6 +276,7 @@ fn learn_pixels(path: &str, only: Option<&str>, clear: bool, cleared: &Mutex<Has
     let _permit = crate::memory::work_gate().acquire(len.saturating_mul(3));
     let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let raw = crate::raw_decoder::decode(&bytes).map_err(|e| e.to_string())?;
+    let origin = crate::files::window_origin(&raw, &bytes);
     drop(bytes);
     let name = std::path::Path::new(path).file_name().and_then(|n| n.to_str());
     let m = &raw.metadata;
@@ -288,9 +289,10 @@ fn learn_pixels(path: &str, only: Option<&str>, clear: bool, cleared: &Mutex<Has
         sensor_maps::clear(&body, true, false)?;
     }
     let found = detect(&raw, &Thresholds::LEARN);
-    if !found.overflow {
+    // (a body's map is of its sensor's mosaic: not of a merged or demosaiced file of three samples a pixel)
+    if !found.overflow && raw.cpp == 1 {
         let (make, model) = (m.make.clone().unwrap_or_default(), m.model.clone().unwrap_or_default());
-        let _ = sensor_maps::record_pixels(&body, &make, &model, [raw.width, raw.height], &crate::files::shot_of(&raw), &found.defects);
+        let _ = sensor_maps::record_pixels_at(&body, &make, &model, [raw.width, raw.height], origin, &crate::files::shot_of(&raw), &found.defects);
     }
     crate::memory::release();
     Ok(Some(body))
@@ -544,7 +546,9 @@ fn pixel_defects(s: &mut Session, p: &Value) -> Result<Value> {
     let body = sensor_maps::body_key(m.serial_number.as_deref(), Some(&ph.file_name));
     let found = detect(&raw, &Thresholds::LEARN);
     let strict = refine(&raw, &found, &Thresholds::CORRECT);
-    let map = body.as_deref().map(|b| sensor_maps::fixes_for(b, m.model.as_deref().unwrap_or(""), [raw.width, raw.height])).unwrap_or_default();
+    let origin = crate::files::window_origin(&raw, &bytes);
+    let map =
+        body.as_deref().map(|b| sensor_maps::fixes_for_at(b, m.model.as_deref().unwrap_or(""), [raw.width, raw.height], origin)).unwrap_or_default();
     let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(500).min(20_000) as usize;
     Ok(json!({
         "on": on,

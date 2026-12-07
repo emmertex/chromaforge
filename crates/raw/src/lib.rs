@@ -91,6 +91,13 @@ pub use preview::{
 pub use semantic::{SemanticMask, semantic_masks};
 pub use sensor_window::{SensorWindow, sensor_window};
 
+/// The sensor's clip level on normalised samples (black subtracted, white = 1): a sample at or above it counts as
+/// clipped. The one number the preview's look fit (`sensor_clip`), the loupe and export's binned development, the
+/// denoiser's clip handling and the merge frames' binned development all use, so a clipped highlight is the same
+/// clipped highlight in each. (The preview scales it by a CR3's white extension, as a function of this level.)
+/// [`RawImage::develop_binned`] and [`RawImage::develop_binned_masked`] take it as their `clip` argument.
+pub const SENSOR_CLIP_LEVEL: f32 = 0.99;
+
 use lcc_color::Xy;
 use lcc_tiff::{Tiff, TiffError};
 use serde::{Deserialize, Serialize};
