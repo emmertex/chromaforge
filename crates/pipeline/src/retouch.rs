@@ -109,7 +109,9 @@ pub fn apply(img: &mut Rgb32f, s: &DevelopSettings, frame: &Frame, ppl: f64) {
 }
 
 /// The coverage of `grid` over the output pixels it touches: the box's top-left corner and the
-/// coverage there (`None` when it covers nothing of the output).
+/// coverage there (`None` when it covers nothing of the output). The grid's own contour, which the tests of the
+/// mapping compare against; the render uses [`refined_coverage`].
+#[cfg(test)]
 pub(crate) fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Option<(usize, usize, Plane)> {
     // the stored grid is on the photo before the warp: its coordinates go through the frame's mask seam
     let b = grid.bounds_above(crate::skin::MIN_LOGIT)?;
@@ -117,7 +119,7 @@ pub(crate) fn coverage(grid: &SegGrid, frame: &Frame, w: usize, h: usize) -> Opt
     Some((x0, y0, crate::skin::grid_coverage(grid, frame, w, h, (x0, x1, y0, y1))))
 }
 
-/// [`coverage`] with the photo's own edges in it. The model's grid is much coarser than the output (its cells are tens of
+/// The coverage of `grid` over the output pixels it touches, with the photo's own edges in it. The model's grid is much coarser than the output (its cells are tens of
 /// pixels on a full-size photo) and the bilinear contour passes up to half a cell from the real edge, which shows as
 /// blocks along a tooth. As for an AI mask, the grid's logits are guided-filtered by the photo's log luminance
 /// ([`refine_seg_logits`]) so the contour lands on the tooth's edge, and the box grows by the filter's window (two cells)
