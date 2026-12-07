@@ -741,6 +741,9 @@ impl Cfa {
         let pattern = (0..self.height).flat_map(|y| (0..self.width).map(move |x| (x, y))).map(|(x, y)| self.color_at(x + dx, y + dy)).collect();
         Cfa { width: self.width, height: self.height, pattern }
     }
+    /// A Bayer mosaic: a 2×2 cell of one red, one blue and two greens, the greens on a diagonal (a checkerboard,
+    /// which every Bayer demosaic reads). A 2×2 cell with its greens in one row or column (`RGBG`, `RBGG`, ...) is
+    /// not Bayer: it is a stripe pattern, demosaiced like any other non-Bayer one.
     pub fn is_bayer(&self) -> bool {
         if self.width != 2 || self.height != 2 {
             return false;
@@ -752,7 +755,8 @@ impl Cfa {
             }
             c[p as usize] += 1;
         }
-        c == [1, 2, 1]
+        let green = |i: usize| self.pattern.get(i) == Some(&1);
+        c == [1, 2, 1] && ((green(0) && green(3)) || (green(1) && green(2)))
     }
     /// Pattern name like `"RGGB"` for 2×2 patterns.
     pub fn name(&self) -> String {
@@ -2267,6 +2271,58 @@ mod tests {
                 assert!(cfa.color_at_signed(x, y) <= 2, "{name} ({x}, {y})");
             }
         }
+    }
+
+    /// Bayer is a checkerboard of greens: all four real orders, and nothing else. Every other arrangement of one red,
+    /// one blue and two greens in a 2 × 2 cell has its greens in a row or a column, which no Bayer demosaic reads
+    /// correctly. The same colours in other counts, other sizes, short patterns and colour 3 are no Bayer either.
+    #[test]
+    fn is_bayer_is_a_checkerboard_of_greens() {
+        let cell = |p: &[u8]| Cfa { width: 2, height: 2, pattern: p.to_vec() };
+        for name in ["RGGB", "BGGR", "GRBG", "GBRG"] {
+            assert!(Cfa::bayer(name).expect(name).is_bayer(), "{name}");
+        }
+        // every placement of {R, G, G, B} in the cell: 12, of which exactly the 4 with the greens diagonal are Bayer
+        let (mut bayer, mut all) = (0, 0);
+        for a in 0..3u8 {
+            for b in 0..3u8 {
+                for c in 0..3u8 {
+                    for d in 0..3u8 {
+                        let mut counts = [0; 3];
+                        [a, b, c, d].iter().for_each(|&v| counts[v as usize] += 1);
+                        if counts != [1, 2, 1] {
+                            continue;
+                        }
+                        all += 1;
+                        let diagonal = (a == 1 && d == 1) || (b == 1 && c == 1);
+                        assert_eq!(cell(&[a, b, c, d]).is_bayer(), diagonal, "{a}{b}{c}{d}");
+                        bayer += usize::from(diagonal);
+                    }
+                }
+            }
+        }
+        assert_eq!((all, bayer), (12, 4));
+        // the stripe layouts by name: greens in a column (RGBG, BGRG) and in a row (RBGG, GGRB, ...)
+        for p in [[0u8, 1, 2, 1], [2, 1, 0, 1], [1, 0, 1, 2], [1, 2, 1, 0], [0, 2, 1, 1], [2, 0, 1, 1], [1, 1, 0, 2], [1, 1, 2, 0]] {
+            assert!(!cell(&p).is_bayer(), "{p:?}");
+        }
+        // wrong colour counts, a fourth colour, wrong sizes, a pattern that is not width × height long
+        for p in [[0u8, 0, 1, 2], [1, 1, 1, 1], [0, 1, 1, 3], [0, 1, 3, 2]] {
+            assert!(!cell(&p).is_bayer(), "{p:?}");
+        }
+        assert!(!Cfa::xtrans().is_bayer());
+        assert!(!Cfa { width: 2, height: 2, pattern: vec![0, 1, 1] }.is_bayer());
+        assert!(!Cfa { width: 2, height: 2, pattern: vec![0, 1, 1, 2, 1] }.is_bayer());
+        assert!(!Cfa { width: 4, height: 1, pattern: vec![0, 1, 1, 2] }.is_bayer());
+        assert!(!Cfa { width: 1, height: 4, pattern: vec![0, 1, 1, 2] }.is_bayer());
+        assert!(!Cfa { width: 0, height: 0, pattern: vec![] }.is_bayer());
+        // shifting a Bayer pattern (a crop to an odd offset) keeps it Bayer; shifting a stripe keeps it a stripe
+        for name in ["RGGB", "BGGR", "GRBG", "GBRG"] {
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1), (3, 5)] {
+                assert!(Cfa::bayer(name).expect(name).shifted(dx, dy).is_bayer(), "{name} {dx},{dy}");
+            }
+        }
+        assert!(!cell(&[0, 1, 2, 1]).shifted(1, 1).is_bayer());
     }
 }
 
