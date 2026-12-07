@@ -1138,8 +1138,8 @@ mod tests {
         let (w, h) = (256, 256);
         // Smooth bokeh background with a sharp checkered face box in the centre
         let mut sharp_face_img = solid(w, h, [0.25, 0.28, 0.30]);
-        for y in 96..160 {
-            for x in 96..160 {
+        for y in 96usize..160 {
+            for x in 96usize..160 {
                 let v = if (x + y).is_multiple_of(2) { 0.85 } else { 0.05 };
                 sharp_face_img.data[y * w + x] = [v, v, v];
             }
