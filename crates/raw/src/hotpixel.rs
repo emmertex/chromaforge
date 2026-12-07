@@ -397,6 +397,10 @@ fn lit_around(v: &View<'_>, x: usize, y: usize, black: f32, noise: Noise, buf: &
 }
 
 #[cfg(test)]
+#[path = "hotpixel_tests.rs"]
+mod boundary_tests;
+
+#[cfg(test)]
 mod tests {
     use crate::*;
 
