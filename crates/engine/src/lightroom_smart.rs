@@ -426,10 +426,12 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                 "state" => "state",
                 _ => return Err(unsupported()),
             };
-            // Lightroom's Folder holds the folder's name; Cf's holds its whole path, so only a substring test carries over.
-            // Any Searchable Text has no empty or exact test.
+            // Lightroom's Folder tests the names of the folders a photo is in, its own and the ones above it (a photo in
+            // `Trip 2017/extras/` is in a "begins with Trip 20" collection); Cf's holds the folder's whole path. So a
+            // substring test carries over, and "begins with X" is a folder in the path whose name starts with X: the
+            // path contains `/X`. Any Searchable Text has no empty or exact test.
             let allowed: &[&str] = match target {
-                "folder" => &["all", "words", "any"],
+                "folder" => &["all", "words", "any", "beginsWith"],
                 "text" | "iptcText" | "exifText" => &["all", "words", "any", "noneOf"],
                 // Lightroom offers only is, is not, is empty and isn't empty, and its text is the standard name; a
                 // name the person gave a label isn't one Cf's field holds
@@ -445,7 +447,12 @@ fn criterion(c: &Lua, collections: &[(&str, AlbumId)]) -> Result<Rule, String> {
                     return Err(unsupported());
                 }
             }
-            text_rule(target, op, value.and_then(Lua::str).unwrap_or_default()).ok_or_else(unsupported)
+            let text = value.and_then(Lua::str).unwrap_or_default();
+            if target == "folder" && op == "beginsWith" {
+                let name = text.trim().trim_matches(['/', '\\']);
+                return if name.is_empty() { Err(unsupported()) } else { Ok(field("folder", "contains", json!(format!("/{name}")))) };
+            }
+            text_rule(target, op, text).ok_or_else(unsupported)
         }
     }
 }
@@ -632,6 +639,25 @@ mod tests {
         assert!((value[1].as_f64().unwrap() - 16.0).abs() < 0.2); // APEX 8 -> f/16
     }
 
+    /// Lightroom's "folder begins with" tests every folder the photo is in, the one above too: here a photo in a
+    /// subfolder of `Trip 2017` is in, and a folder whose name only contains the text further on is out.
+    #[test]
+    fn folder_begins_with_matches_a_folder_in_the_path_by_its_name() {
+        use lcc_catalog::{Catalog, Photo, PhotoId, Source};
+        let set = smart_rules(r#"s = { { criteria = "folder", operation = "beginsWith", value = "Trip 20" }, combine = "intersect" }"#, &[]).unwrap();
+        let cat = Catalog::new();
+        let at = |path: &str| {
+            let p = Photo::new(PhotoId(1), Source::File { path: path.into() }, "a.jpg", "JPEG", 10, 10, "2026-01-01T00:00:00");
+            set.matches(&p, &cat)
+        };
+        assert!(at("/Photos/Trip 2017/a.jpg"), "its own folder");
+        assert!(at("/Photos/Trip 2017/extras/a.jpg"), "a subfolder of one");
+        assert!(at("D:\\Photos\\trip 2024\\a.jpg"), "either separator, any case");
+        assert!(!at("/Photos/Old Trip 2017/a.jpg"), "a name that only contains it");
+        assert!(!at("/Photos/Trip 1999/a.jpg"), "a name that doesn't begin with it");
+        assert!(!at("/Photos/a Trip 2017.jpg"), "the file name isn't a folder");
+    }
+
     /// One table for the newer criteria: a rule Lightroom stores, and either the rule it
     /// imports to (field, operator, value) or `None` when it stays a static collection.
     #[test]
@@ -643,6 +669,8 @@ mod tests {
             (r#"criteria = "location", operation = "==", value = "Marina""#, Some(("sublocation", "is", json!("Marina")))),
             (r#"criteria = "folder", operation = "any", value = "images""#, Some(("folder", "contains", json!("images")))),
             (r#"criteria = "folder", operation = "==", value = "images""#, None),
+            (r#"criteria = "folder", operation = "beginsWith", value = "Trip 20""#, Some(("folder", "contains", json!("/Trip 20")))),
+            (r#"criteria = "folder", operation = "beginsWith", value = " ""#, None),
             (r#"criteria = "all", operation = "words", value = "calm""#, Some(("text", "contains", json!("calm")))),
             (r#"criteria = "metadata", operation = "any", value = "calm""#, Some(("text", "contains", json!("calm")))),
             (r#"criteria = "all", operation = "empty", value = """#, None),

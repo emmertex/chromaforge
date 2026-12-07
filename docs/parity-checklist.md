@@ -117,6 +117,7 @@ under the UI command that wraps it (a no-op error); the UI command now wins.
 
 | Action | Ours | Lightroom desktop | Why |
 |---|---|---|---|
+| 2026-12-07 | patch | LRC-LIB-CATALOG-IMPORT: a Lightroom smart collection's Folder "begins with" converts to "folder path contains /X" (Lightroom tests the folders the photo is in, subfolders included), where it kept the collection static. |
 | 2026-10-20 | minor | LR-VID-PLAY, LRC-SS-MUSIC: default macOS / Windows builds play sound through cpal (CoreAudio / WASAPI); `audio-out` is now an opt-in for other targets; status unchanged (🟡) |
 | Pick flag | P | Z | Z = toggle zoom (Classic convention); P is the Classic pick key |
 | Photos panel (left) | ⌘⇧L | P | P = pick |
