@@ -3163,7 +3163,7 @@ fn merge_filter(base: &lcc_catalog::Filter, patch: &Value, c: &str) -> Result<lc
 /// `patch` merged onto `base`, refused when the rule set it sets has problems (`RuleSet::check_for`;
 /// `owner` is the smart album the rules are for, so testing an album that leads back to it is a
 /// problem too).
-fn merge_rules(
+pub(crate) fn merge_rules(
     base: &lcc_catalog::Filter,
     patch: &Value,
     c: &str,

@@ -8,7 +8,11 @@ may be cut off"). Quit Anyway asks the tasks that can stop to stop, and waits fo
 (`Activity::quit_waits_for`; `lcc_engine::activity::QUIT_DRAIN`, 5 s) before the library closes: after half a second the prompt's buttons give way to a spinner naming what is
 still stopping, the prompt takes every click and key (Esc included), and control, CLI and MCP requests are refused with
 "the app is shutting down". Every task still listed when the window closes, or when the wait ends, is logged
-(`quit: <label> was still running …`). `PLUGIN_QUIT_WINDOW` (2 s) is the budget a plug-in's shutdown will get; it is kept shorter than the app's timer.
+(`quit: <label> was still running …`). A stop says why (`StopReason`: `User` for ✕ and `activity.cancel`, `Shutdown`
+for Quit Anyway), so plug-ins can tell a quit from the user. A task running a plug-in's code (a job, a program wait)
+winds down (`TaskGuard::wind_down`): after Quit Anyway it gets `PLUGIN_QUIT_WINDOW` (2 s, kept shorter than the app's
+timer), and past it the drain gives up on it (`Activity::abandon_lapsed`; the plug-in's log says so) and no longer
+waits for it (`docs/plugins.md` → Quitting).
 Agents see the same list through `activity.list` / `activity.cancel`, and `ui.inspect`
 reports it as `activity`.
 

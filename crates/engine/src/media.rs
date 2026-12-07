@@ -2430,7 +2430,7 @@ pub fn source_info(p: &Photo) -> SourceInfo {
 
 /// [`SourceInfo::identity`] of `p`: its pixels' key ([`pixels_key`]), the same at every decoded
 /// size (`None` for the procedural demo scenes, drawn afresh at each size).
-fn source_identity(p: &Photo) -> Option<lcc_pipeline::SourceIdentity> {
+pub(crate) fn source_identity(p: &Photo) -> Option<lcc_pipeline::SourceIdentity> {
     if matches!(p.source, Source::Demo { .. }) {
         return None;
     }

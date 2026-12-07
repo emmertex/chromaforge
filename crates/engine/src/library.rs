@@ -961,7 +961,7 @@ impl Session {
             }
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
-        crate::subject_store::install(on_disk.then_some(dir.as_path()));
+        crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
