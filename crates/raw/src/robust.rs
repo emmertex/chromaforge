@@ -59,8 +59,7 @@ pub(crate) fn median_upper(v: &mut [f32]) -> Option<f32> {
 }
 
 /// The mean of the middle pair of `v` in any order (`v` is reordered); `None` when empty. Odd `n`: the middle sample.
-// consumed by hotpixel.rs (the next batch replaces its own `median` with it); defects use the sorted form
-#[allow(dead_code)]
+// (the hot-pixel pass takes this form for its large samples; defects use the sorted one)
 pub(crate) fn median_mid_mean(v: &mut [f32]) -> Option<f32> {
     if v.is_empty() {
         return None;

@@ -19,12 +19,20 @@
 //!    pairs, so a single lit neighbour doesn't count.
 //! 4. The rest are replaced by the median of their same-colour neighbours.
 //!
-//! If more than [`MAX_SHARE`] of the photosites would be replaced, the image doesn't fit the model
-//! (a synthetic pattern, a star field shot through a pinhole) and nothing is changed.
+//! If more than [`MAX_SHARE`] of the photosites are *candidates* (step 2, counted before the real-light filter of step 3,
+//! so a star field whose stars would all be kept still counts them), the image doesn't fit the model (a synthetic
+//! pattern, a star field shot through a pinhole) and nothing is changed: a genuine hot pixel in such a frame stays too.
+//! That is the more conservative of the two readings, and the one the tests pin.
 
-use crate::cfa_offsets::{FlatOffsets, MAX_NEIGHBOURS, MIN_NEIGHBOURS};
-use crate::{RawData, RawImage};
+use crate::cfa_offsets::{FlatOffsets, MAX_NEIGHBOURS, MIN_NEIGHBOURS, same_colour_offsets};
+use crate::robust::{MAD_TO_SIGMA, median_mid_mean, median_mid_mean_sorted};
+use crate::{Cfa, RawData, RawImage};
 use rayon::prelude::*;
+
+// the tuning diagnostics (`CHROMAFORGE_PROFILE_HOT_PIXELS`), in a file of their own so this one reads as the pass;
+// a child module, so that they see the pass's private types without those being widened to the crate
+#[path = "hotpixel_profile.rs"]
+mod profile;
 
 /// A candidate stands more than this many σ above the brightest of its same-colour neighbours (pure noise
 /// hardly reaches 4.5 σ above the brightest of eight; measured on two ILCE-7M4 files at ISO 3200 and 25600).
@@ -40,12 +48,13 @@ const BINS: usize = 32;
 const MIN_BIN_SAMPLES: usize = 64;
 /// Photosites this close to the active area's edge are left alone (their neighbourhood is cut).
 const MARGIN: usize = 4;
-/// More replaced than this share of the photosites and the result is discarded.
+/// More candidates (photosites that pass the [`K_HOT`] test, before the real-light filter of [`MIN_LIT`]/[`K_SPOT`]) than
+/// this share of the photosites and the result is discarded.
 const MAX_SHARE: f64 = 2e-3;
 
 /// How far (photosites, each way) [`phases`] looks for same-colour neighbours. [`MARGIN`] must cover it, and the
 /// 1 photosite ring of direct neighbours [`lit_around`] looks at on top of it.
-const WINDOW_RADIUS: isize = 2;
+const WINDOW_RADIUS: usize = 2;
 
 /// For one position in the CFA pattern: the offsets of the nearest same-colour photosites (at most
 /// [`MAX_NEIGHBOURS`], within [`WINDOW_RADIUS`] photosites) and of the 8 direct neighbours.
@@ -55,23 +64,11 @@ struct Phase {
     around: [(isize, isize); 8],
 }
 
-fn phases(cfa: &crate::Cfa) -> Vec<Phase> {
+fn phases(cfa: &Cfa) -> Vec<Phase> {
     let around = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
-    let (pw, ph) = (cfa.width, cfa.height);
-    (0..ph)
-        .flat_map(|j| (0..pw).map(move |i| (i, j)))
-        .map(|(i, j)| {
-            // anchored far enough from 0 that i + dx stays positive
-            let (x0, y0) = (i + WINDOW_RADIUS as usize * pw, j + WINDOW_RADIUS as usize * ph);
-            let c = cfa.color_at(x0, y0);
-            let mut same: Vec<(isize, isize)> = (-WINDOW_RADIUS..=WINDOW_RADIUS)
-                .flat_map(|dy| (-WINDOW_RADIUS..=WINDOW_RADIUS).map(move |dx| (dx, dy)))
-                .filter(|&(dx, dy)| (dx, dy) != (0, 0) && cfa.color_at((x0 as isize + dx) as usize, (y0 as isize + dy) as usize) == c)
-                .collect();
-            same.sort_by_key(|&(dx, dy)| dx * dx + dy * dy);
-            same.truncate(MAX_NEIGHBOURS);
-            Phase { same, around }
-        })
+    (0..cfa.height)
+        .flat_map(|j| (0..cfa.width).map(move |i| (i, j)))
+        .map(|(i, j)| Phase { same: same_colour_offsets(cfa, i, j, WINDOW_RADIUS), around })
         .collect()
 }
 
@@ -83,64 +80,73 @@ struct Noise {
 }
 
 impl Noise {
-    /// σ never goes below this (counts): a photosite no more than `K_HOT * MIN_SIGMA` counts above its brightest
-    /// neighbour can't be a candidate whatever the model says, which the candidate test uses to skip the median.
-    const MIN_SIGMA: f32 = 1.0;
+    /// σ never goes below this many counts (the floor of the σ, not of the variance it is the root of): a photosite no
+    /// more than `K_HOT * SIGMA_FLOOR` counts above its brightest neighbour can't be a candidate whatever the model says,
+    /// which the candidate test uses to skip the median.
+    const SIGMA_FLOOR: f32 = 1.0;
 
     fn sigma(&self, level: f32) -> f32 {
-        (self.a * level.max(0.0) + self.b).max(Self::MIN_SIGMA).sqrt()
+        // (a NaN variance, from a NaN model or an inf·0, comes out of `max` as the floor)
+        (self.a * level.max(0.0) + self.b).sqrt().max(Self::SIGMA_FLOOR)
     }
 }
 
+/// The 8-input comparator network of [`median`]: 18 compare-exchanges (min to the lower index) on `t`. NOT a full sort,
+/// and not a partition either. What holds for every input (`min`/`max` of NaN-free values, checked over all 8! orders
+/// of distinct values and all 4^8 inputs with ties by the tests): `t[0]` is the smallest, `t[7]` the largest, and
+/// `t[3] + t[4]` is the sum of the sorted middle pair, which is all the median needs (`0.5 * (a + b)` is symmetric).
+/// What does not: that the four smallest are in `t[0..4]` (false for 18 432 of the 40 320 orders of 8 distinct values),
+/// or that `t[3] <= t[4]`. Don't read `t[3]` or `t[4]` alone, nor anything but `t[0]`, `t[7]` and that sum.
+/// (A few comparators are redundant for that much, e.g. `(1, 2)` with `(5, 6)`, or `(1, 4)` with `(3, 6)`; they stay until
+/// someone measures that dropping them is faster, and the exhaustive tests will say whether the median survives.)
+fn network8(mut t: [f32; 8]) -> [f32; 8] {
+    for (i, j) in [
+        (0, 1),
+        (2, 3),
+        (4, 5),
+        (6, 7),
+        (0, 2),
+        (1, 3),
+        (4, 6),
+        (5, 7),
+        (1, 2),
+        (5, 6),
+        (0, 4),
+        (3, 7),
+        (1, 5),
+        (2, 6),
+        (1, 4),
+        (3, 6),
+        (2, 4),
+        (3, 5),
+    ] {
+        let (lo, hi) = (t[i].min(t[j]), t[i].max(t[j]));
+        t[i] = lo;
+        t[j] = hi;
+    }
+    t
+}
+
+/// The median of `v` (reordered): the middle sample, or the mean of the middle pair for an even count
+/// ([`median_mid_mean`]'s convention); 0 for no samples (the hot-pixel pass has no use for "none").
 fn median(v: &mut [f32]) -> f32 {
-    if v.is_empty() {
-        return 0.0;
+    // The noise model puts thousands of samples in each brightness bin. Only its middle value(s) are needed: partition
+    // once instead of ordering the whole bin. Keep sorting the tiny neighbourhoods, for which partitioning has no advantage.
+    if v.len() > 16 {
+        return median_mid_mean(v).unwrap_or(0.0);
     }
-    let n = v.len();
-    // The noise model puts thousands of samples in each brightness bin. Only its middle
-    // value(s) are needed: partition once instead of ordering the whole bin. Keep sorting the
-    // tiny neighbourhoods, for which partitioning has no advantage.
-    if n > 16 {
-        let (lower, middle, _) = v.select_nth_unstable_by(n / 2, f32::total_cmp);
-        let upper = *middle;
-        return if n % 2 == 1 { upper } else { 0.5 * (lower.iter().copied().max_by(f32::total_cmp).unwrap_or(upper) + upper) };
-    }
-    if n == 8 && v.iter().all(|x| !x.is_nan()) {
-        // An 18-comparator network that puts the four smallest in t[0..4] and the four largest in t[4..8], but is NOT a full
-        // sort: t[3] and t[4] may come out swapped. Only their sum is guaranteed to equal the sorted pair's, and that is all
-        // the median needs (0.5 * (a + b) is symmetric). Don't read t[3] or t[4] alone.
-        // crates/pipeline/src/nrc_joint.rs has its own `median8` network, with another comparator order and another NaN
-        // policy (this one is only taken when no value is NaN); crates/raw cannot depend on pipeline, so the two are
-        // separate on purpose: a change to one does not carry over to the other.
-        let mut t = [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]];
-        for (i, j) in [
-            (0, 1),
-            (2, 3),
-            (4, 5),
-            (6, 7),
-            (0, 2),
-            (1, 3),
-            (4, 6),
-            (5, 7),
-            (1, 2),
-            (5, 6),
-            (0, 4),
-            (3, 7),
-            (1, 5),
-            (2, 6),
-            (1, 4),
-            (3, 6),
-            (2, 4),
-            (3, 5),
-        ] {
-            let (lo, hi) = (t[i].min(t[j]), t[i].max(t[j]));
-            t[i] = lo;
-            t[j] = hi;
-        }
+    // The 8 same-colour neighbours of the hot loop: the network, when no value is NaN (a NaN would be dropped by `min`/`max`).
+    // crates/pipeline/src/nrc_joint.rs has its own `median8` network, with another comparator order and another NaN
+    // policy (this one is only taken when no value is NaN); crates/raw cannot depend on pipeline, so the two are
+    // separate on purpose: a change to one does not carry over to the other.
+    if let Ok(t) = <[f32; 8]>::try_from(&*v)
+        && t.iter().all(|x| !x.is_nan())
+    {
+        let t = network8(t);
         return 0.5 * (t[3] + t[4]);
     }
     v.sort_by(f32::total_cmp);
-    if n % 2 == 1 { v[n / 2] } else { 0.5 * (v[n / 2 - 1] + v[n / 2]) }
+    median_mid_mean_sorted(v).unwrap_or(0.0)
 }
 
 /// The sample view the passes work on: the u16 mosaic, its width, the active area, the CFA phases.
@@ -178,19 +184,25 @@ impl View<'_> {
 
 impl RawImage {
     /// Replace isolated hot photosites by the median of their same-colour neighbours (see the module docs).
-    /// Returns how many were replaced. Only single-plane integer CFA data is examined.
+    /// Returns how many were replaced. Only single-plane integer CFA data is examined: float data, several samples a
+    /// photosite, a missing or unusable CFA, a non-finite black level, a buffer that doesn't match the dimensions, an
+    /// active area that is not inside the image or is under `4 * MARGIN` photosites either way, an image too small to
+    /// fit the noise model, and a CFA some of whose positions have too few same-colour neighbours are all left as they
+    /// are (0 replaced), without a message: a damaged file is the decoder's to report, not this pass's.
     pub fn suppress_hot_pixels(&mut self) -> usize {
         let Some(cfa) = self.cfa.clone() else { return 0 };
         let (w, h, a) = (self.width, self.height, self.active_area);
         let black = self.black.mean();
         let RawData::U16(d) = &mut self.data else { return 0 };
+        // (the active area's far edges are computed with checked adds: a hostile rectangle must not wrap, or panic in a debug build)
+        let (Some(x_end), Some(y_end)) = (a.x.checked_add(a.width), a.y.checked_add(a.height)) else { return 0 };
         if self.cpp != 1
             || !cfa.valid()
             || w.checked_mul(h) != Some(d.len())
             || a.width < 4 * MARGIN
             || a.height < 4 * MARGIN
-            || a.x + a.width > w
-            || a.y + a.height > h
+            || x_end > w
+            || y_end > h
             || !black.is_finite()
         {
             return 0;
@@ -199,13 +211,15 @@ impl RawImage {
         if !phases_usable(&phases) {
             return 0;
         }
-        let (x0, x1, y0, y1) = (a.x + MARGIN, a.x + a.width - MARGIN, a.y + MARGIN, a.y + a.height - MARGIN);
+        // (inside the image, and a margin from its edges: `x_end - MARGIN` and the like can't wrap)
+        let (x0, x1, y0, y1) = (a.x + MARGIN, x_end - MARGIN, a.y + MARGIN, y_end - MARGIN);
         let range = (self.white.iter().copied().fold(0.0f32, f32::max) - black).max(1.0);
         let fixes = {
             let v = View { d: d.as_slice(), w, pw: cfa.width, ph: cfa.height, phases: &phases };
             let Some(noise) = noise_model(&v, (x0, x1, y0, y1), black, range) else { return 0 };
             let candidates = candidates(&v, (x0, x1, y0, y1), black, noise);
             let sites = (x1 - x0) * (y1 - y0);
+            // the share of CANDIDATES, before the real-light filter below (see the module docs)
             if candidates.len() as f64 > MAX_SHARE * sites as f64 {
                 return 0;
             }
@@ -214,90 +228,16 @@ impl RawImage {
             let kept: Vec<_> = candidates.into_iter().filter(|&(x, y, _)| !lit_around(&v, x, y, black, noise, &mut buf)).collect();
             // (full-image passes for tuning, seconds a photo: on their own switch, not with every profile)
             if lcc_brand::env_is_set("PROFILE_HOT_PIXELS") {
-                eprintln!(
-                    "  hot pixels: noise σ² = {:.3}·L + {:.1} (σ at 0: {:.1}, at 1 %: {:.1}), {n_cand} candidates, {} real light",
-                    noise.a,
-                    noise.b,
-                    noise.sigma(0.0),
-                    noise.sigma(0.01 * range),
-                    n_cand - kept.len()
-                );
-                // the strongest excesses below the threshold, to see how far the dots are
-                let mut hist = [0usize; 12];
-                let mut buf2 = Vec::with_capacity(8);
-                for y in (y0..y1).step_by(1) {
-                    for x in x0..x1 {
-                        let s = v.at(x as isize, y as isize);
-                        let max = v.neighbours(x, y, &mut buf2);
-                        if s <= max {
-                            continue;
-                        }
-                        let m = median(&mut buf2);
-                        let k = ((s - max) / noise.sigma(m - black)) as usize;
-                        hist[k.min(11)] += 1;
-                    }
-                }
-                eprintln!("  hot pixels: photosites by (s - max neighbour) / σ, 0..11+: {hist:?}");
-                // very bright photosites in dark surroundings, whatever the verdict
-                let mut bright = 0;
-                let mut buf4 = Vec::with_capacity(8);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let s = v.at(x as isize, y as isize) - black;
-                        if s < 1500.0 {
-                            continue;
-                        }
-                        v.neighbours(x, y, &mut buf4);
-                        let m = median(&mut buf4) - black;
-                        if m > 300.0 {
-                            continue;
-                        }
-                        bright += 1;
-                        if bright <= 4 {
-                            eprintln!(
-                                "  bright at ({x}, {y}), colour {}, s {s:.0}, median {m:.0}, lit {}:",
-                                cfa.color_at(x, y),
-                                lit_around(&v, x, y, black, noise, &mut buf4)
-                            );
-                            for dy in -3isize..=3 {
-                                let row: Vec<String> =
-                                    (-3isize..=3).map(|dx| format!("{:6.0}", v.at(x as isize + dx, y as isize + dy) - black)).collect();
-                                eprintln!("    {}", row.join(" "));
-                            }
-                        }
-                    }
-                }
-                eprintln!("  bright photosites in dark surroundings: {bright}");
-                // a few candidates rejected as real light: their 5 × 5 neighbourhood above black
-                let mut shown = 0;
-                let mut buf3 = Vec::with_capacity(8);
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        if shown >= 6 {
-                            break;
-                        }
-                        let s = v.at(x as isize, y as isize);
-                        let max = v.neighbours(x, y, &mut buf3);
-                        if s <= max {
-                            continue;
-                        }
-                        let m = median(&mut buf3);
-                        if s - max > 8.0 * noise.sigma(m - black) && lit_around(&v, x, y, black, noise, &mut buf3) {
-                            shown += 1;
-                            eprintln!("  rejected at ({x}, {y}), colour {}:", cfa.color_at(x, y));
-                            for dy in -2isize..=2 {
-                                let row: Vec<String> =
-                                    (-2isize..=2).map(|dx| format!("{:6.0}", v.at(x as isize + dx, y as isize + dy) - black)).collect();
-                                eprintln!("    {}", row.join(" "));
-                            }
-                        }
-                    }
-                }
+                let run = profile::Run { v: &v, cfa: &cfa, bounds: (x0, x1, y0, y1), black, range, noise, candidates: n_cand, kept: kept.len() };
+                eprintln!("{}", profile::report(&run));
             }
             kept
         };
         for &(x, y, r) in &fixes {
-            d[y * w + x] = r;
+            // (inside the image: the candidates come from the active area, which was checked against it)
+            if let Some(site) = d.get_mut(y * w + x) {
+                *site = r;
+            }
         }
         fixes.len()
     }
@@ -333,7 +273,7 @@ fn noise_model(v: &View<'_>, (x0, x1, y0, y1): (usize, usize, usize, usize), bla
         .into_iter()
         .filter(|(dev, _, n)| *n >= MIN_BIN_SAMPLES && !dev.is_empty())
         .map(|(mut dev, sum, n)| {
-            let s = 1.4826 * median(&mut dev) as f64;
+            let s = f64::from(MAD_TO_SIGMA) * f64::from(median(&mut dev));
             (sum / n as f64, s * s, n as f64)
         })
         .collect();
@@ -372,8 +312,8 @@ fn accept(site: u16, nb: &[u16; MAX_NEIGHBOURS], n: usize, black: f32, noise: No
     // (the entries of `nb` past `n` are 0, which no maximum of counts notices)
     let max = nb.iter().copied().max().unwrap_or(0);
     let excess = f32::from(site) - f32::from(max);
-    // (σ is never below MIN_SIGMA, so an excess of K_HOT * MIN_SIGMA counts or less can't pass the test below: skip the median)
-    if excess <= K_HOT * Noise::MIN_SIGMA {
+    // (σ is never below SIGMA_FLOOR, so an excess of K_HOT * SIGMA_FLOOR counts or less can't pass the test below: skip the median)
+    if excess <= K_HOT * Noise::SIGMA_FLOOR {
         return None;
     }
     let mut buf: [f32; MAX_NEIGHBOURS] = std::array::from_fn(|k| f32::from(nb[k]));
@@ -744,12 +684,12 @@ mod tests {
     }
 
     #[test]
-    fn sigma_is_never_below_one() {
-        // the candidate loop skips the median for an excess of K_HOT counts or less, which holds only while this does
+    fn sigma_is_never_below_the_floor() {
+        // the candidate loop skips the median for an excess of K_HOT floors or less, which holds only while this does
         for (a, b) in [(0.0, 0.0), (0.0, 0.5), (0.4, 30.0), (1e-9, 0.0), (f32::NAN, f32::NAN), (-3.0, -3.0)] {
             for level in [-5000.0f32, 0.0, 1.0, 12.0, 65535.0, f32::NAN] {
                 let s = super::Noise { a, b }.sigma(level);
-                assert!(s >= 1.0, "a {a} b {b} level {level}: {s}");
+                assert!(s >= super::Noise::SIGMA_FLOOR, "a {a} b {b} level {level}: {s}");
             }
         }
     }
@@ -889,12 +829,12 @@ mod tests {
     #[test]
     fn the_margin_covers_the_window_and_no_phase_outgrows_the_arrays() {
         // (the ring of direct neighbours is 1 photosite out, and each of them reads its own window)
-        assert!(super::MARGIN as isize > super::WINDOW_RADIUS);
+        const { assert!(super::MARGIN > super::WINDOW_RADIUS) };
         for cfa in [Cfa::bayer("RGGB"), Cfa::bayer("GBRG"), Some(Cfa::xtrans())].into_iter().flatten() {
             for p in super::phases(&cfa) {
                 assert!(p.same.len() <= super::MAX_NEIGHBOURS);
                 for &(dx, dy) in p.same.iter().chain(p.around.iter()) {
-                    assert!(dx.abs().max(dy.abs()) <= super::WINDOW_RADIUS, "({dx}, {dy})");
+                    assert!(dx.unsigned_abs().max(dy.unsigned_abs()) <= super::WINDOW_RADIUS, "({dx}, {dy})");
                 }
                 // (the window is full wherever it holds more same-colour photosites than the cap)
                 assert_eq!(super::FlatOffsets::new(&p.same, 64).n, p.same.len());

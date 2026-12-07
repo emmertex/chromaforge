@@ -107,38 +107,22 @@ mod tests {
         v
     }
 
-    /// The same-colour part of `hotpixel::phases` as it is today: radius 2, anchored `2` periods in, sorted by squared
-    /// distance only (a stable sort over the row-major scan, i.e. ties by row then column). Kept until the hot-pixel pass
-    /// calls the shared finder.
-    fn legacy_hotpixel_finder(cfa: &Cfa, i: usize, j: usize) -> Vec<(isize, isize)> {
-        const R: isize = 2;
-        let (x0, y0) = (i + R as usize * cfa.width, j + R as usize * cfa.height);
-        let c = cfa.color_at(x0, y0);
-        let mut same: Vec<(isize, isize)> = (-R..=R)
-            .flat_map(|dy| (-R..=R).map(move |dx| (dx, dy)))
-            .filter(|&(dx, dy)| (dx, dy) != (0, 0) && cfa.color_at((x0 as isize + dx) as usize, (y0 as isize + dy) as usize) == c)
-            .collect();
-        same.sort_by_key(|&(dx, dy)| dx * dx + dy * dy);
-        same.truncate(MAX_NEIGHBOURS);
-        same
-    }
-
     /// The shared finder at radius 3 gives, for every phase of every layout, exactly what `defects` computed before
-    /// (same offsets, same order); at radius 2 exactly what `hotpixel::phases` computes.
+    /// (same offsets, same order). (At radius 2 it gave exactly what `hotpixel::phases` computed, until that call was
+    /// replaced by this finder; the hot-pixel pass's own tests now pin what it does with them.)
     #[test]
-    fn the_shared_finder_reproduces_both_legacy_finders_bit_for_bit() {
+    fn the_shared_finder_reproduces_the_legacy_defects_finder_bit_for_bit() {
         let mut compared = 0;
         for (name, cfa) in layouts() {
             for py in 0..cfa.height {
                 for px in 0..cfa.width {
                     assert_eq!(same_colour_offsets(&cfa, px, py, 3), legacy_defects_finder(&cfa, px, py), "{name} ({px}, {py}) radius 3");
-                    assert_eq!(same_colour_offsets(&cfa, px, py, 2), legacy_hotpixel_finder(&cfa, px, py), "{name} ({px}, {py}) radius 2");
-                    compared += 2;
+                    compared += 1;
                 }
             }
         }
-        // 4 Bayer phases x 4 layouts + 36 X-Trans phases, twice
-        assert_eq!(compared, 2 * (4 * 4 + 36));
+        // 4 Bayer phases x 4 layouts + 36 X-Trans phases
+        assert_eq!(compared, 4 * 4 + 36);
     }
 
     /// The finder is a function of the position in the pattern, not of how far into the pattern period the caller counts.
@@ -177,7 +161,8 @@ mod tests {
     }
 
     /// The fewest neighbours any phase of `cfa` keeps at `radius`, and whether the hot-pixel pass (which refuses a whole
-    /// photo when one phase has fewer than [`MIN_NEIGHBOURS`], `hotpixel::phases_usable`) can use that table.
+    /// photo when one phase has fewer than [`MIN_NEIGHBOURS`], `hotpixel::phases_usable`) can use that table. (The hot-pixel
+    /// pass's own tests repair a planted hot pixel on every layout, end to end.)
     fn smallest_phase(cfa: &Cfa, radius: usize) -> (usize, bool) {
         let least = (0..cfa.height)
             .flat_map(|py| (0..cfa.width).map(move |px| (px, py)))
