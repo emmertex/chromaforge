@@ -4026,7 +4026,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         "compare.swap" | "compare.makeSelect" | "compare.set" => app.ui.view == ViewMode::Compare,
         "slideshow.togglePause" | "slideshow.next" | "slideshow.previous" | "slideshow.end" => app.ui.slideshow.is_some(),
         s if s.starts_with("dialog.merge") || (s.starts_with("merge.") && s.ends_with("Last")) => {
-            app.session.selected().len() >= 2 && app.merge.final_task.is_none()
+            app.session.selected_with_stacks().len() >= 2 && app.merge.final_task.is_none()
         }
         _ => true,
     }

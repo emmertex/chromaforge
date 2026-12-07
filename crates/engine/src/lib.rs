@@ -2991,6 +2991,33 @@ impl Session {
             self.selection.ids.iter().copied().filter(there).collect()
         }
     }
+
+    /// [`Self::selected`], where a selected photo of a collapsed stack stands for all the stack's photos, each
+    /// photo once (as ratings, flags, labels and Photo Merge take their selection).
+    pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
+        self.expand_collapsed_stacks(self.selected())
+    }
+
+    /// Targets of the commands where a collapsed stack stands for its photos: [`Self::targets`], with that expansion
+    /// for the selection. Explicit `ids` / `id` are kept as given.
+    pub fn mark_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
+        let targets = self.targets(p)?;
+        let explicit = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+        if explicit("ids") || explicit("id") {
+            return Ok(targets);
+        }
+        Ok(self.expand_collapsed_stacks(targets))
+    }
+
+    fn expand_collapsed_stacks(&self, ids: Vec<PhotoId>) -> Vec<PhotoId> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<PhotoId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let members = self.catalog.stack_of(id).filter(|st| st.collapsed).map_or_else(|| vec![id], |st| st.photos.clone());
+            out.extend(members.into_iter().filter(|m| seen.insert(*m)));
+        }
+        out
+    }
 }
 
 /// The first entry of an `ids` array that is not a photo id, described for an error message
