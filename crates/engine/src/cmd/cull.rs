@@ -1119,6 +1119,7 @@ fn spawn_analyze_batch(
     let total = frames.len();
     let ids: Vec<PhotoId> = frames.iter().map(|f| f.photo.id).collect();
     let (tx, rx) = channel();
+    let worker_handle = handle.clone();
     let spawned = std::thread::Builder::new().name("cull-analyze".into()).spawn(move || {
         use rayon::prelude::*;
         frames.into_par_iter().for_each_with(tx, |tx, frame| {
@@ -1131,7 +1132,7 @@ fn spawn_analyze_batch(
                     let eyes_unmeasured = !has_cached_eyes && detector.is_none();
                     let (report, sig, legacy_eyes, detect_failed) =
                         measure_photo(&src, &frame.photo, stamp.clone(), er.as_ref(), detector.as_deref(), frame.prev_manual, thresholds);
-                    handle.item_done();
+                    worker_handle.item_done();
                     Ok(MeasuredWorkerPhoto {
                         row: MeasuredPhoto { id, captured: frame.captured, sig, report, legacy_eyes, cached: false },
                         eyes_unmeasured,
@@ -1139,7 +1140,7 @@ fn spawn_analyze_batch(
                     })
                 }
                 Err(e) => {
-                    handle.item_failed(&e);
+                    worker_handle.item_failed(&e);
                     Err(e)
                 }
             };
@@ -1232,12 +1233,13 @@ impl Session {
             let next: Vec<PhotoId> = run.queue.drain(..LANES.min(run.queue.len())).collect();
             let mut frames = Vec::with_capacity(next.len());
             for id in next {
-                let Some(photo) = self.catalog.photo(id).cloned() else {
+                let Some(photo) = self.catalog.photo(id) else {
                     run.failed.push(json!([id.0, "no such photo"]));
                     run.failed_worker += 1;
                     run.task.item_failed("no such photo");
                     continue;
                 };
+                let photo = Photo::clone(photo);
                 let stamp = crate::media::content_key(&photo);
                 let captured = photo.captured.as_deref().and_then(secs);
                 let prev_manual = if run.options.reset_overrides { None } else { photo.cull_report.as_deref().and_then(|r| r.manual) };
@@ -1803,17 +1805,18 @@ fn spawn_stack_batch(frames: Vec<StackFrame>, handle: TaskHandle) -> std::result
     let total = frames.len();
     let ids: Vec<PhotoId> = frames.iter().map(|f| f.id).collect();
     let (tx, rx) = channel();
+    let worker_handle = handle.clone();
     let spawned = std::thread::Builder::new().name("cull-stack-bursts".into()).spawn(move || {
         use rayon::prelude::*;
         frames.into_par_iter().for_each_with(tx, |tx, frame| {
             let result = match frame.source.load() {
                 Ok(src) => {
                     let sig = lcc_pipeline::cull::signature(&src);
-                    handle.item_done();
+                    worker_handle.item_done();
                     Ok(sig)
                 }
                 Err(e) => {
-                    handle.item_failed(&e);
+                    worker_handle.item_failed(&e);
                     Err(e)
                 }
             };
