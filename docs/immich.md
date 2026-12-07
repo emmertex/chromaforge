@@ -247,6 +247,12 @@ of the original. Re-publishing
 uploads the new render, moves album membership and sends the old render to Immich's trash; removing a photo from the
 collection takes it out of the album (its render goes to the trash only with `deleteRemoved`).
 
+A library imported from Lightroom Classic can take over what Lightroom's Immich Publisher plug-in published:
+`library.importLightroomPublish` ([lightroom-catalog-import.md](lightroom-catalog-import.md), *Publish services*)
+makes the service and its collections and records each published asset as the photo's render, so a run sends only
+new and modified photos. Re-publishing such a photo leaves the plug-in's asset in Immich (taken out of the album, not
+trashed: only assets the app uploaded are).
+
 The album is remembered by id (`<library>/Immich/publish/<service>-<collection>.album`): renaming the collection, or
 moving it into another collection set, renames the same Immich album on the next publish run. Collection sets inside
 the service's set become name prefixes (`Trips / Paris`; Immich albums are flat); make one with `album.create
