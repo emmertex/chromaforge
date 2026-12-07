@@ -1709,6 +1709,7 @@
   "Imported the faces of {} photos from Immich": "Zaimportowano z Immich twarze ze zdjęć: {}",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Zaimportowane z Immich: {} (już w katalogu: {}, nieudane: {})",
   "Importing Capture One catalog": "Importowanie katalogu Capture One",
+  "Importing Lightroom publish services": "Importowanie usług publikowania Lightrooma",
   "Importing from Immich": "Importowanie z Immich",
   "Importing people from Immich": "Importowanie osób z Immich",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Importowanie wyszukuje zdjęcia w źródle; nie dodaje folderu do ulubionych.",

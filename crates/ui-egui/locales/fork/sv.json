@@ -1707,6 +1707,7 @@
   "Imported the faces of {} photos from Immich": "Ansikten för {} foton importerade från Immich",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Importerade {} från Immich ({} fanns redan i katalogen, {} misslyckades)",
   "Importing Capture One catalog": "Importerar Capture One-katalog",
+  "Importing Lightroom publish services": "Importerar Lightrooms publiceringstjänster",
   "Importing from Immich": "Importerar från Immich",
   "Importing people from Immich": "Importerar människor från Immich",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Importen söker efter foton i källan; den lägger inte till mappen i Favoriter.",

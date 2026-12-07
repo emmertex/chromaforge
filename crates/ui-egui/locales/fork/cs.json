@@ -1602,6 +1602,7 @@
   "Imported the faces of {} photos from Immich": "Z Immich importovány obličeje u fotografií: {}",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Importováno z Immich: {} (již v katalogu: {}, selhalo: {})",
   "Importing Capture One catalog": "Import katalogu Capture One",
+  "Importing Lightroom publish services": "Importují se publikační služby Lightroomu",
   "Importing from Immich": "Import z Immich",
   "Importing people from Immich": "Import osob z Immich",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Import hledá ve zdroji fotografie; nepřidává složku do oblíbených.",

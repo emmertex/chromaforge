@@ -1783,6 +1783,7 @@
   "Imported the faces of {} photos from Immich": "Đã nhập khuôn mặt của {} ảnh từ Immich",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Đã nhập {} từ Immich ({} đã có trong catalog, {} thất bại)",
   "Importing Capture One catalog": "Đang nhập catalog Capture One",
+  "Importing Lightroom publish services": "Đang nhập dịch vụ xuất bản Lightroom",
   "Importing from Immich": "Đang nhập từ Immich",
   "Importing people from Immich": "Đang nhập người từ Immich",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Nhập sẽ quét nguồn để tìm ảnh; không thêm thư mục vào Yêu thích.",

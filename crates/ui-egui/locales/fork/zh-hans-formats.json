@@ -1,5 +1,6 @@
 {
   " ({n} could not be read)": "（{n} 张无法读取）",
+  " ({n} warnings, listed in the log)": "（{n} 条警告，已记录在日志中）",
   " · copies left unfinished: {n} (a file may still appear in {folder}, outside the library)": " · 未完成的拷贝：{n} 个（文件仍可能出现在图库之外的 {folder} 中）",
   " · copies left unfinished: {n} (files may still appear in their destination folders, outside the library)": " · 未完成的拷贝：{n} 个（文件仍可能出现在图库之外的目标文件夹中）",
   " · {n} not added to the library: {e}": " · {n} 个未添加到图库：{e}",
@@ -136,6 +137,9 @@
   "Last synced {n} h ago": "上次同步于 {n} 小时前",
   "Last synced {n} min ago": "上次同步于 {n} 分钟前",
   "Licence: {name}": "许可证：{name}",
+  "Lightroom publish import failed: {e}": "导入 Lightroom 发布失败：{e}",
+  "Lightroom publish services checked: {services} to import, {photos} photos already published": "已检查 Lightroom 发布服务：{services} 个待导入，{photos} 张照片已发布",
+  "Lightroom publish services imported: {services}, {photos} photos already published": "已导入 Lightroom 发布服务：{services} 个，{photos} 张照片已发布",
   "Location {n}": "位置 {n}",
   "Log in to the saved upload server {name} with its saved password or key": "使用保存的密码或密钥登录已保存的上传服务器 {name}",
   "Making the denoised picture… {}%": "正在生成降噪结果… {}%",

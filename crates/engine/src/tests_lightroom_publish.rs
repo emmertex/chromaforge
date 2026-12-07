@@ -14,7 +14,8 @@ const SECRET: &str = "never-copy-this-key";
 
 /// A catalog of two photos (p1 rated 5, p2 unrated) published through the Immich plug-in, in a regular collection
 /// ("Web": p1 published and current, p2 published, to re-publish and taken out of the collection since) and a smart
-/// one ("Best": rating ≥ 4, p1), and one photo published through Flickr.
+/// one ("Best": rating ≥ 4, p1), an empty collection in a collection set ("Trips" / "Later"), and one photo published
+/// through Flickr.
 fn catalog(dir: &std::path::Path) -> std::path::PathBuf {
     let originals = dir.join("originals");
     std::fs::create_dir_all(originals.join("Photos")).unwrap();
@@ -49,6 +50,9 @@ fn catalog(dir: &std::path::Path) -> std::path::PathBuf {
             collection(11, "com.adobe.ag.library.collection.published", "Web", 10, Some("album-web-1")),
             collection(12, "com.adobe.ag.library.smart_collection.published", "Best", 10, None),
             collection(13, "com.adobe.ag.library.smart_collection.published", "Ones", 10, None),
+            // a collection set with a collection in it (nothing published there yet)
+            collection(14, "com.adobe.ag.library.group", "Trips", 10, None),
+            collection(15, "com.adobe.ag.library.collection.published", "Later", 14, None),
             service(20, "Flickr"),
             collection(21, "com.adobe.ag.library.collection.published", "Holiday", 20, Some("72157")),
         ],
@@ -199,10 +203,63 @@ fn immich_services_come_across_with_their_collections_and_what_was_published() {
         assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()), "{} holds the plug-in's key", f.display());
     }
 
+    // the collection set comes across, with its collection inside
+    let later = coll("Later");
+    let trips = s.catalog.album(AlbumId(later)).unwrap().parent.unwrap();
+    assert_eq!(s.catalog.album(trips).unwrap().name, "Trips");
+
     // nothing else about the photos changed, and a second run makes no second service
     assert_eq!(s.catalog.photo(p1).unwrap().rating, 5);
     let again = s.execute("library.importLightroomPublish", &json!({"path": source.to_string_lossy()})).unwrap();
     assert!(service(&again, "Immich")["skipped"].as_str().unwrap().contains("already called"), "{again}");
+
+    // the service can be deleted, collection set and all
+    s.execute("publish.deleteService", &json!({"service": svc})).unwrap();
+    assert!(s.catalog.album(trips).is_none() && s.catalog.album(AlbumId(web)).is_none());
+    assert!(!s.catalog.remote_links().iter().any(|r| r.service == lcc_publish::SERVICE), "its links went with it");
+}
+
+/// What a failed import leaves: nothing of the service it was making, so the next run makes it whole.
+#[test]
+fn a_service_that_fails_partway_is_taken_away_again() {
+    let (root, mut s, source, ..) = library("rollback");
+    let albums = s.catalog.albums().count();
+    crate::lightroom_publish::FAIL_AFTER_LINKS.with(|f| f.set(true));
+    let e = s.execute("library.importLightroomPublish", &json!({"path": source.to_string_lossy()})).unwrap_err().to_string();
+    crate::lightroom_publish::FAIL_AFTER_LINKS.with(|f| f.set(false));
+    assert!(e.contains("taken away again"), "the error says what became of it: {e}");
+    assert!(s.execute("publish.services", &json!({})).unwrap()["services"].as_array().unwrap().is_empty());
+    assert_eq!(s.catalog.albums().count(), albums, "no service set, collection set or collection is left");
+    assert!(!s.catalog.remote_links().iter().any(|r| r.service == lcc_publish::SERVICE), "no publish link is left");
+    assert!(walk(&root.join("lib/Immich")).iter().all(|f| f.extension().is_none_or(|x| x != "album")), "no album id is left");
+
+    let r = s.execute("library.importLightroomPublish", &json!({"path": source.to_string_lossy()})).unwrap();
+    assert!(service(&r, "Immich")["service"]["id"].is_string(), "the next run makes the service: {r}");
+}
+
+/// The command holds a Lightroom row while it runs (gone once it ends), refuses to start beside another Lightroom
+/// catalog task, and a read that is stopped changes nothing.
+#[test]
+fn the_read_runs_under_a_row_that_stops_it() {
+    let (_root, mut s, source, ..) = library("row");
+    let commits = s.commits();
+    let busy = s.activity.start("lightroom", "Importing Lightroom catalog", crate::activity::Cancel::Yes);
+    let e = s.execute("library.importLightroomPublish", &json!({"path": source.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("already running"), "{e}");
+    drop(busy);
+
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let (total, done) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+    assert!(crate::lightroom_publish::prepare(&source, &stop, &total, &done).is_err(), "a stopped read reads nothing");
+    let go = std::sync::atomic::AtomicBool::new(false);
+    let prepared = crate::lightroom_publish::prepare(&source, &go, &total, &done).unwrap();
+    assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), total.load(std::sync::atomic::Ordering::Relaxed), "every table counted");
+    assert_eq!(s.commits(), commits);
+
+    let r = crate::lightroom_publish::apply(&mut s, &json!({"dryRun": true}), prepared).unwrap();
+    assert_eq!(service(&r, "Immich")["inLibrary"], 4, "what was read applies as the command would: {r}");
+    s.execute("library.importLightroomPublish", &json!({"path": source.to_string_lossy(), "dryRun": true})).unwrap();
+    assert!(!s.activity.list().iter().any(|t| t.kind == "lightroom"), "the row is gone once the command ends");
 }
 
 #[test]

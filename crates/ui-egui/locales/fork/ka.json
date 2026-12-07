@@ -1763,6 +1763,7 @@
   "Imported the faces of {} photos from Immich": "Immich-იდან იმპორტირდა {} ფოტოს სახეები",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Immich-იდან იმპორტირებულია: {} ({} უკვე კატალოგშია, {} ვერ შემოვიდა)",
   "Importing Capture One catalog": "Capture One-ის კატალოგის იმპორტი",
+  "Importing Lightroom publish services": "Lightroom-ის გამოქვეყნების სერვისების იმპორტი",
   "Importing from Immich": "იმპორტი Immich-იდან",
   "Importing people from Immich": "ადამიანების იმპორტი Immich-იდან",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "იმპორტი წყაროში ფოტოებს ეძებს; საქაღალდეს რჩეულებში არ ამატებს.",

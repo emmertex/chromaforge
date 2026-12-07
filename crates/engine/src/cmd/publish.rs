@@ -203,7 +203,7 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null))
 }
 
-fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.deleteService";
     let (dir, mut cfg) = load(s, C)?;
     let id = service_id(&cfg, p, C)?;
@@ -214,6 +214,8 @@ fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut ops: Vec<Op> = svc.collections.iter().filter(|c| s.catalog.album(c.album).is_some()).map(|c| Op::RemoveAlbum { id: c.album }).collect();
     if let Some(set) = svc.set.filter(|a| s.catalog.album(*a).is_some()) {
+        // the collection sets inside it (a Lightroom import makes them), each emptied before it goes
+        ops.extend(nested_sets(&s.catalog, set).into_iter().map(|id| Op::RemoveAlbum { id }));
         ops.push(Op::RemoveAlbum { id: set });
     }
     if !ops.is_empty() {
@@ -222,6 +224,23 @@ fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     cfg.services.retain(|x| x.id != id);
     save(s, &dir, &cfg, C)?;
     services(s)
+}
+
+/// The collection sets inside `set` at any depth (bounded), the deepest first.
+fn nested_sets(catalog: &lcc_catalog::Catalog, set: AlbumId) -> Vec<AlbumId> {
+    let mut out: Vec<AlbumId> = Vec::new();
+    let mut level = vec![set];
+    for _ in 0..32 {
+        let next: Vec<AlbumId> =
+            catalog.albums().filter(|a| a.folder && a.parent.is_some_and(|p| level.contains(&p)) && !out.contains(&a.id)).map(|a| a.id).collect();
+        if next.is_empty() {
+            break;
+        }
+        out.extend(&next);
+        level = next;
+    }
+    out.reverse();
+    out
 }
 
 fn unlink_collection(s: &mut Session, service: &str, album: AlbumId) -> Result<()> {

@@ -1319,7 +1319,13 @@ fn file_records(reader: &Reader, cancel: &AtomicBool) -> Result<HashMap<i64, Fil
     Ok(out)
 }
 
-fn read_lightroom(path: &Path, reader: Reader, source_guard: SourceGuard, cancel: &AtomicBool, done: &AtomicUsize) -> Result<CatalogImport, String> {
+pub(crate) fn read_lightroom(
+    path: &Path,
+    reader: Reader,
+    source_guard: SourceGuard,
+    cancel: &AtomicBool,
+    done: &AtomicUsize,
+) -> Result<CatalogImport, String> {
     let mut warnings = Vec::new();
     let table = |name: &str, required: bool| -> Result<Vec<Row>, String> {
         ensure_read_active(cancel)?;

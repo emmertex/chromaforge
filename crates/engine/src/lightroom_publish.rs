@@ -21,11 +21,19 @@
 //! The service's settings are read for the plug-in's name and server address only; the rest (which can hold the
 //! plug-in's credentials) is never kept, logged or reported.
 //!
+//! It runs in two parts: [`prepare`] reads the catalog (opened once: the publish tables, then the tables the catalog
+//! import reads to find each image) and needs no session, so the app runs it on a worker thread with a row in the
+//! activity stack that can stop it ([`LABEL`]); [`apply`] then makes the services on the owner thread. The command
+//! itself runs both in place, holding the same row, so `activity.cancel` stops it while the catalog is read. A
+//! service that fails partway is taken away again (its collections, sets, links and remembered album ids), so the
+//! next run finds no half-made service under its name.
+//!
 //! Sources: own design; the catalog's tables as read from a Lightroom Classic catalog.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lcc_catalog::{AlbumId, Catalog, Op, PhotoId, RemoteIdentity, SyncState};
 use serde_json::{Value, json};
@@ -33,7 +41,15 @@ use serde_json::{Value, json};
 use crate::lightroom_catalog::{self as lrcat, Row};
 use crate::preset_import::{Lua, parse_lua};
 
-const COMMAND: &str = "library.importLightroomPublish";
+pub const COMMAND: &str = "library.importLightroomPublish";
+/// The activity row's kind: a Lightroom catalog task, as the catalog import's (one runs at a time).
+pub const KIND: &str = "lightroom";
+/// The activity row's label (translated by the app).
+pub const LABEL: &str = "Importing Lightroom publish services";
+/// The publish tables [`prepare`] reads before the catalog import's own, for the row's count.
+const PUBLISH_TABLES: usize = 5;
+/// The tables (and validation stage) the catalog import counts (`lightroom_catalog::read_with_progress`).
+const CATALOG_TABLES: usize = 15;
 /// `AgLibraryPublishedCollection.creationId` of a publish service (its collections sit below it).
 const SERVICE_ROW: &str = "com.adobe.ag.export.service.connection";
 /// `AgLibraryPublishedCollectionContent.owningModule` of a smart published collection's rules.
@@ -168,17 +184,45 @@ fn service_settings(content: &str) -> Result<(String, Option<String>), String> {
     Ok((provider, url))
 }
 
-/// Read the publish tables of the catalog at `path` (read-only; a catalog without them has published nothing).
-pub(crate) fn read(path: &Path, cancel: &AtomicBool) -> Result<LrPublish, String> {
+/// What [`prepare`] read from a catalog: its publish data and the images the catalog import would find.
+pub struct Prepared {
+    publish: LrPublish,
+    catalog: lrcat::CatalogImport,
+}
+
+/// Read the catalog at `path` for [`apply`], opened once (read-only): its publish tables (a catalog without them has
+/// published nothing), then what the catalog import reads to find each image. Needs no session, so it can run on a
+/// worker thread; counts the tables read in `total` / `done` and stops when `cancel` is set.
+pub fn prepare(path: &Path, cancel: &AtomicBool, total: &AtomicUsize, done: &AtomicUsize) -> Result<Prepared, String> {
+    if crate::capture_one_catalog::is_capture_one(path) {
+        return Err("a Capture One catalog has no Lightroom publish services".into());
+    }
+    total.store(PUBLISH_TABLES + CATALOG_TABLES, Ordering::Relaxed);
+    done.store(0, Ordering::Relaxed);
     let (reader, guard) = lrcat::open_catalog(path, cancel)?;
-    let rows = reader.table("AgLibraryPublishedCollection", false, cancel)?;
-    let contents = reader.table("AgLibraryPublishedCollectionContent", false, cancel)?;
-    let remote = reader.table("AgRemotePhoto", false, cancel)?;
-    let images = reader.table("AgLibraryPublishedCollectionImage", false, cancel)?;
+    let publish = read_tables(&reader, cancel, done)?;
+    // checks, as it ends, that the catalog didn't change while either part was read
+    let catalog = lrcat::read_lightroom(path, reader, guard, cancel, done)?;
+    Ok(Prepared { publish, catalog })
+}
+
+/// The publish tables of an open catalog.
+fn read_tables(reader: &lrcat::Reader, cancel: &AtomicBool, done: &AtomicUsize) -> Result<LrPublish, String> {
+    let table = |name: &str| -> Result<Vec<Row>, String> {
+        lrcat::ensure_read_active(cancel)?;
+        let rows = reader.table(name, false, cancel)?;
+        done.fetch_add(1, Ordering::Relaxed);
+        Ok(rows)
+    };
+    let rows = table("AgLibraryPublishedCollection")?;
+    let contents = table("AgLibraryPublishedCollectionContent")?;
+    let remote = table("AgRemotePhoto")?;
+    let images = table("AgLibraryPublishedCollectionImage")?;
     // each image's current develop settings digest (the settings text itself is dropped row by row)
     let mut digests: HashMap<i64, String> = HashMap::new();
     let mut published: HashSet<i64> = remote.iter().filter_map(|r| id(r, "photo")).collect();
     published.shrink_to_fit();
+    lrcat::ensure_read_active(cancel)?;
     reader.each_row("Adobe_imageDevelopSettings", false, false, cancel, |r, _| {
         if let Some(image) = id(&r, "image").filter(|i| published.contains(i)) {
             let d = text(&r, "digest");
@@ -188,7 +232,7 @@ pub(crate) fn read(path: &Path, cancel: &AtomicBool) -> Result<LrPublish, String
         }
         Ok(())
     })?;
-    guard.verify()?;
+    done.fetch_add(1, Ordering::Relaxed);
     let mut out = LrPublish::default();
     let by_id: HashMap<i64, &Row> = rows.iter().filter_map(|r| Some((id(r, "id_local")?, r))).collect();
     let service_ids: HashSet<i64> = rows.iter().filter(|r| text(r, "creationId") == SERVICE_ROW).filter_map(|r| id(r, "id_local")).collect();
@@ -264,8 +308,7 @@ pub(crate) fn read(path: &Path, cancel: &AtomicBool) -> Result<LrPublish, String
 
 /// Catalog image id → library photo, as the catalog import finds an image on a re-import: by the import index (the
 /// photo must still have that original), else, for a master, by its original's path. Deleted photos are left out.
-fn photo_map(s: &crate::Session, catalog: &Path) -> crate::Result<HashMap<i64, PhotoId>> {
-    let data = lrcat::read(catalog).map_err(error)?;
+fn photo_map(s: &crate::Session, data: &lrcat::CatalogImport) -> crate::Result<HashMap<i64, PhotoId>> {
     let index_path = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.join("Interop").join("lightroom-index.json"));
     let index = lrcat::load_index(index_path.as_deref())?;
     let live = |id: PhotoId| s.catalog.photo(id).is_some_and(|p| !p.deleted);
@@ -278,7 +321,7 @@ fn photo_map(s: &crate::Session, catalog: &Path) -> crate::Result<HashMap<i64, P
     let mut out = HashMap::new();
     for src in &data.photos {
         let indexed =
-            index.photos.get(&lrcat::identity(&data, src)).copied().map(PhotoId).filter(|id| {
+            index.photos.get(&lrcat::identity(data, src)).copied().map(PhotoId).filter(|id| {
                 s.catalog.photo(*id).is_some_and(|p| lrcat::source_path(p).is_some_and(|path| lrcat::key(path) == lrcat::key(&src.path)))
             });
         let master = src.image.get("masterImage").and_then(Value::as_f64).is_some_and(|m| m != 0.0);
@@ -323,16 +366,43 @@ fn pick_account(s: &mut crate::Session, want: Option<&str>, url: Option<&str>) -
     }
 }
 
+/// The catalog `p` names, once the parameters and the library allow the import (before anything is read), and no
+/// other Lightroom catalog task is running.
+pub fn check(s: &crate::Session, p: &Value) -> crate::Result<PathBuf> {
+    let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).ok_or_else(|| error("missing path"))?;
+    if !s.library.as_ref().is_some_and(|l| l.on_disk) {
+        return Err(error("publish services need a catalog on disk"));
+    }
+    if s.activity.list().iter().any(|t| t.kind == KIND) {
+        return Err(error("a Lightroom catalog task is already running"));
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// The command in place (CLI, MCP, `wait: true`): read the catalog under an activity row whose ✕ stops the read,
+/// then apply what was read.
 fn run(s: &mut crate::Session, p: &Value) -> crate::Result<Value> {
-    let path = p.get("path").and_then(Value::as_str).ok_or_else(|| error("missing path"))?;
+    let path = check(s, p)?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let row = s.activity.start(KIND, LABEL, crate::activity::Cancel::Flag(cancel.clone()));
+    let (total, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let prepared = prepare(&path, &cancel, &total, &done).map_err(error)?;
+    // making the services runs to the end (a service that fails partway is taken away again)
+    row.set_cancellable(false);
+    let r = apply(s, p, prepared);
+    drop(row);
+    r
+}
+
+/// Make the services [`prepare`] found (or, with `dryRun`, only report them). Runs on the owner thread.
+pub fn apply(s: &mut crate::Session, p: &Value, prepared: Prepared) -> crate::Result<Value> {
     let dry = p.get("dryRun").and_then(Value::as_bool).unwrap_or(false);
     let want_account = p.get("account").and_then(Value::as_str).map(str::trim).filter(|a| !a.is_empty());
     let want_name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty());
     let lib_dir = s.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone()).ok_or_else(|| error("publish services need a catalog on disk"))?;
-    let catalog = Path::new(path);
-    let cancel = AtomicBool::new(false);
-    let data = read(catalog, &cancel).map_err(error)?;
-    let photos = photo_map(s, catalog)?;
+    let Prepared { publish: data, catalog } = prepared;
+    let photos = photo_map(s, &catalog)?;
+    drop(catalog);
     let existing = lcc_publish::PublishConfig::load(&lib_dir).map_err(|e| error(e.to_string()))?;
 
     let mut plans = Vec::new();
@@ -382,6 +452,7 @@ fn run(s: &mut crate::Session, p: &Value) -> crate::Result<Value> {
 
     let mut report = Vec::new();
     let mut warnings = data.warnings.clone();
+    let mut made_names: Vec<&str> = Vec::new();
     for plan in &plans {
         let mut r = json!({
             "name": plan.lr.name, "provider": plan.lr.provider, "kind": plan.kind,
@@ -395,8 +466,19 @@ fn run(s: &mut crate::Session, p: &Value) -> crate::Result<Value> {
         } else {
             r["account"] = json!(plan.account);
             if !dry {
-                let made = apply_service(s, plan, want_name, &data, &photos, &mut warnings)?;
-                r["service"] = made;
+                match apply_service(s, plan, want_name, &data, &photos, &mut warnings) {
+                    Ok(made) => r["service"] = made,
+                    Err(e) => {
+                        // the services made before it stay, saved; the report says which
+                        if !made_names.is_empty() {
+                            let _ = s.persist();
+                        }
+                        let kept =
+                            if made_names.is_empty() { String::new() } else { format!("; imported before it, and kept: {}", made_names.join(", ")) };
+                        return Err(error(format!("{e}{kept}")));
+                    }
+                }
+                made_names.push(want_name.unwrap_or(&plan.lr.name));
             }
         }
         report.push(r);
@@ -407,7 +489,14 @@ fn run(s: &mut crate::Session, p: &Value) -> crate::Result<Value> {
     Ok(json!({"dryRun": dry, "services": report, "warnings": warnings}))
 }
 
-/// Make the publish service, its collection sets and collections, their members and the photos' publish links.
+#[cfg(test)]
+thread_local! {
+    /// Tests: making a service fails once its links are recorded, as a later step failing would.
+    pub(crate) static FAIL_AFTER_LINKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the publish service, its collection sets and collections, their members and the photos' publish links. A step
+/// that fails takes the service away again; the error says so, or how to remove it when that fails too.
 fn apply_service(
     s: &mut crate::Session,
     plan: &ServicePlan,
@@ -415,14 +504,48 @@ fn apply_service(
     data: &LrPublish,
     photos: &HashMap<i64, PhotoId>,
     warnings: &mut Vec<String>,
-) -> crate::Result<Value> {
+) -> Result<Value, String> {
     let name = want_name.unwrap_or(&plan.lr.name);
     let account = plan.account.clone().unwrap_or_default();
     let svc = crate::cmd::publish::create_service(
         s,
         &json!({"kind": lcc_publish::KIND_IMMICH, "name": name, "settings": {"account": account, "send": "rendered", "deleteRemoved": false}}),
-    )?;
-    let svc_id = svc.get("id").and_then(Value::as_str).ok_or_else(|| error("the new service has no id"))?.to_string();
+    )
+    .map_err(|e| format!("publish service `{name}` can't be made: {e}"))?;
+    let Some(svc_id) = svc.get("id").and_then(Value::as_str).map(str::to_string) else {
+        return Err(format!("publish service `{name}` has no id"));
+    };
+    let mut state_files = Vec::new();
+    let e = match fill_service(s, plan, name, &svc, &svc_id, data, photos, warnings, &mut state_files) {
+        Ok(made) => return Ok(made),
+        Err(e) => e,
+    };
+    // the album ids it remembered, then the service with its collections, sets and links
+    for f in &state_files {
+        let _ = std::fs::remove_file(f);
+    }
+    match crate::cmd::publish::delete_service(s, &json!({"service": svc_id})) {
+        Ok(_) => Err(format!("publish service `{name}`: {e}; it was taken away again, so the import can run again")),
+        Err(gone) => Err(format!(
+            "publish service `{name}`: {e}; it couldn't be taken away again ({gone}): delete it in the Publish Services panel, then run the import again"
+        )),
+    }
+}
+
+/// [`apply_service`] once the service is made: its sets, collections, members and links. Each album id file it writes
+/// is added to `state_files`.
+#[allow(clippy::too_many_arguments)]
+fn fill_service(
+    s: &mut crate::Session,
+    plan: &ServicePlan,
+    name: &str,
+    svc: &Value,
+    svc_id: &str,
+    data: &LrPublish,
+    photos: &HashMap<i64, PhotoId>,
+    warnings: &mut Vec<String>,
+    state_files: &mut Vec<PathBuf>,
+) -> crate::Result<Value> {
     let set = svc.get("set").and_then(Value::as_u64).map(AlbumId);
     // collection sets first (parents before children), then collections
     let mut albums: HashMap<i64, AlbumId> = HashMap::new();
@@ -498,7 +621,6 @@ fn apply_service(
     let mut made = Vec::new();
     let mut member_ops = Vec::new();
     let mut link_ops = Vec::new();
-    let mut state_files = 0usize;
     for c in plan.collections.iter().filter(|c| !c.set) {
         let mut params = json!({"service": svc_id, "name": c.name});
         if let Some(parent) = c.parent.and_then(|p| albums.get(&p)) {
@@ -540,7 +662,7 @@ fn apply_service(
             member_ops.push(Op::SetAlbumCover { id: album, cover: members.first().copied() });
             member_ops.push(Op::SetAlbumPhotos { id: album, photos: members.clone() });
         }
-        let acct = lcc_publish::account_id(&svc_id, album);
+        let acct = lcc_publish::account_id(svc_id, album);
         let mut linked = 0usize;
         let mut bad = 0usize;
         for l in &links {
@@ -570,9 +692,9 @@ fn apply_service(
             && let Some(dir) = s.immich_dir()
         {
             let coll = lcc_publish::CollectionConfig { album, folder: String::new(), sidecars: Default::default() };
-            let file = dir.join("publish").join(crate::cmd::immich::publish::state_name(&svc_id, &coll));
+            let file = dir.join("publish").join(crate::cmd::immich::publish::state_name(svc_id, &coll));
             match file.parent().map(std::fs::create_dir_all).unwrap_or(Ok(())).and_then(|_| std::fs::write(&file, remote)) {
-                Ok(()) => state_files += 1,
+                Ok(()) => state_files.push(file),
                 // not fatal: the album is found by name on the first run
                 Err(e) => warnings.push(format!("collection `{}`: its Immich album id can't be kept ({e})", c.name)),
             }
@@ -587,7 +709,11 @@ fn apply_service(
         // publish links are app bookkeeping, as a publish run writes them (not an undo step)
         s.apply_system(Op::Batch { ops: link_ops })?;
     }
-    Ok(json!({"id": svc_id, "collections": made, "albumsRemembered": state_files}))
+    #[cfg(test)]
+    if FAIL_AFTER_LINKS.with(std::cell::Cell::get) {
+        return Err(error("a step failed (test)"));
+    }
+    Ok(json!({"id": svc_id, "collections": made, "albumsRemembered": state_files.len()}))
 }
 
 pub(crate) fn specs() -> Vec<crate::cmd::CommandSpec> {

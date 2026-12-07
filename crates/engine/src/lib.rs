@@ -110,7 +110,7 @@ pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_print;
 #[cfg(not(target_arch = "wasm32"))]
-mod lightroom_publish;
+pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
 pub mod link;

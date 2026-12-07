@@ -1545,6 +1545,7 @@
   "Imported the faces of {} photos from Immich": "Gesichter von {} Fotos aus Immich importiert",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "{} aus Immich importiert ({} bereits im Katalog, {} fehlgeschlagen)",
   "Importing Capture One catalog": "Capture-One-Katalog wird importiert",
+  "Importing Lightroom publish services": "Lightroom-Veröffentlichungsdienste werden importiert",
   "Importing from Immich": "Aus Immich importieren",
   "Importing people from Immich": "Personen aus Immich importieren",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Beim Import wird die Quelle nach Fotos durchsucht; der Ordner wird nicht zu den Favoriten hinzugefügt.",

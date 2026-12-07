@@ -349,6 +349,17 @@ without importing the catalog again: only publish data is written, never a photo
 - Other services (Flickr, folder publishers, …) are reported (photos, collections, servers), not imported. A service
   whose name is already a library's publish service is skipped, so a second run makes no second service.
 - `dryRun` reports the same numbers and changes nothing.
+- Running: the catalog is opened once, read-only. `prepare` reads the publish tables and then what the catalog import
+  reads to find each image, with no session, so the app runs it on a worker thread
+  (`crates/ui-egui/src/lightroom_publish.rs`, `tasks::spawn_tracked`) under an activity row ("Importing Lightroom
+  publish services", kind `lightroom`) that counts the tables and whose ✕ stops the read; `apply` then makes the
+  services on the owner thread through `Session::execute_fn`. In the app the command returns `{background: true}`
+  and says how it went in a toast (warnings go to the log); without `path` it asks for the catalog. `wait: true`,
+  the CLI and MCP run it in place, holding the same row. One Lightroom catalog task runs at a time.
+- A service that fails partway (after it was made) is taken away again with its collections, collection sets,
+  links and album state files, and the error says so; if that fails too, it says to delete the service in the
+  Publish Services panel and run the import again. Services imported before it in the same run stay.
+  `publish.deleteService` removes the collection sets inside a service (deepest first) with it.
 
 ## Capture One catalogs
 

@@ -1670,6 +1670,7 @@
   "Imported the faces of {} photos from Immich": "Wajah dari {} foto diimpor dari Immich",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Diimpor dari Immich: {} ({} sudah ada di katalog, {} gagal)",
   "Importing Capture One catalog": "Mengimpor katalog Capture One",
+  "Importing Lightroom publish services": "Mengimpor layanan publikasi Lightroom",
   "Importing from Immich": "Mengimpor dari Immich",
   "Importing people from Immich": "Mengimpor orang dari Immich",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Impor memindai sumber untuk mencari foto; folder tidak ditambahkan ke Favorit.",

@@ -1662,6 +1662,7 @@
   "Imported the faces of {} photos from Immich": "Импортированы лица из Immich для фото: {}",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Импортировано из Immich: {} (уже в каталоге: {}, ошибок: {})",
   "Importing Capture One catalog": "Импорт каталога Capture One",
+  "Importing Lightroom publish services": "Импорт служб публикации Lightroom",
   "Importing from Immich": "Импорт из Immich",
   "Importing people from Immich": "Импорт людей из Immich",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "При импорте источник сканируется на фото; папка не добавляется в «Избранное».",

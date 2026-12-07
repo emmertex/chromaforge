@@ -1671,6 +1671,7 @@
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Tuotu Immichistä: {} ({} jo katalogissa, {} epäonnistui)",
   "Importing Capture One catalog": "Tuodaan Capture One -katalogia",
   "Importing Lightroom catalog": "Tuodaan Lightroom-katalogia",
+  "Importing Lightroom publish services": "Tuodaan Lightroomin julkaisupalveluita",
   "Importing from Immich": "Tuodaan Immichistä",
   "Importing people from Immich": "Tuodaan henkilöitä Immichistä",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Tuonti etsii lähteestä kuvia; se ei lisää kansiota suosikkeihin.",

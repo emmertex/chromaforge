@@ -1,5 +1,6 @@
 {
   " ({n} could not be read)": " (не читается: {n})",
+  " ({n} warnings, listed in the log)": " (предупреждений: {n}, перечислены в журнале)",
   " · copies left unfinished: {n} (a file may still appear in {folder}, outside the library)": " · незавершённые копии: {n} (файл ещё может появиться в {folder}, вне библиотеки)",
   " · copies left unfinished: {n} (files may still appear in their destination folders, outside the library)": " · незавершённые копии: {n} (файлы ещё могут появиться в папках назначения, вне библиотеки)",
   " · {n} not added to the library: {e}": " · не добавлено в библиотеку: {n} ({e})",
@@ -136,6 +137,9 @@
   "Last synced {n} h ago": "Последняя синхронизация {n} ч назад",
   "Last synced {n} min ago": "Последняя синхронизация {n} мин назад",
   "Licence: {name}": "Лицензия: {name}",
+  "Lightroom publish import failed: {e}": "Не удалось импортировать публикацию Lightroom: {e}",
+  "Lightroom publish services checked: {services} to import, {photos} photos already published": "Службы публикации Lightroom проверены: к импорту {services}, уже опубликовано фото: {photos}",
+  "Lightroom publish services imported: {services}, {photos} photos already published": "Службы публикации Lightroom импортированы: {services}, уже опубликовано фото: {photos}",
   "Location {n}": "Место {n}",
   "Log in to the saved upload server {name} with its saved password or key": "Войти на сохранённый сервер загрузки {name} с его сохранённым паролем или ключом",
   "Making the denoised picture… {}%": "Создание изображения без шума… {}%",

@@ -1580,6 +1580,7 @@
   "Imported the faces of {} photos from Immich": "Імпортовано обличчя з Immich для фото: {}",
   "Imported {} from Immich ({} already in the catalog, {} failed)": "Імпортовано {} з Immich ({} вже в каталозі, {} з помилкою)",
   "Importing Capture One catalog": "Імпорт каталогу Capture One",
+  "Importing Lightroom publish services": "Імпорт служб публікації Lightroom",
   "Importing from Immich": "Імпорт з Immich",
   "Importing people from Immich": "Імпорт людей з Immich",
   "Importing scans the source for photos; it doesn't add the folder to Favorites.": "Імпорт сканує джерело фото; він не додає теку до улюблених.",
