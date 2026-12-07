@@ -1192,11 +1192,11 @@ fn every_reason_a_series_is_not_registered_has_words() {
     use lcc_merge::pixelshift_registered::gate::{GateResult, GateVerdict};
     use lcc_merge::pixelshift_registered::register::FallbackReason as F;
     let worse = GateResult { verdict: GateVerdict::Worse, holdout: 3, e_nom: 1.0, e_meas: 2.0, gain: -1.0, t: -5.0, t_crit: 2.9 };
-    let all = [F::NoTexture, F::NoStart, F::FrameCount(8), F::TooFewTiles { usable: 3, needed: 8 }, F::MeasuredWorse(worse)];
+    let all = [F::NoTexture, F::NoStart, F::FrameCount(8), F::DeadFrame, F::TooFewTiles { usable: 3, needed: 8 }, F::MeasuredWorse(worse)];
     let codes: Vec<&str> = all.iter().map(reason_code).chain([REASON_MEMORY]).collect();
-    assert_eq!(codes, ["noTexture", "noMatch", "noMatch", "tooFewTiles", "measuredWorse", "memory"]);
+    assert_eq!(codes, ["noTexture", "noMatch", "noMatch", "deadFrame", "tooFewTiles", "measuredWorse", "memory"]);
     let words: std::collections::BTreeSet<&str> = codes.iter().map(|c| reason_message(c)).collect();
-    assert_eq!(words.len(), 4, "texture, matching, reliability, memory: {words:?}");
+    assert_eq!(words.len(), 5, "texture, matching, a dead frame, reliability, memory: {words:?}");
     assert!(words.iter().all(|w| w.chars().next().is_some_and(char::is_lowercase) && !w.ends_with('.')), "{words:?}");
 }
 

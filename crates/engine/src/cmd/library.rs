@@ -706,30 +706,34 @@ fn row_step(p: &Value) -> isize {
     p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as isize
 }
 
-/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with its crop and masks.
+/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with every store of
+/// coordinates of the oriented photo ([`lcc_pipeline::settings_turn::turn_stores`]: crop, masks, spots, red eye,
+/// Lens Blur, Guided Upright, the stored Upright and the Transform sliders).
 pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: bool, quarter_turns: u8) -> DevelopSettings {
     let mut d = before.clone();
     for i in 0..quarter_turns % 4 {
         d.orientation = d.orientation.rotated(cw);
-        // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
-        let turn = lcc_geom::Orientation::Normal.rotated(cw);
-        d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
-        // and so do the masks: on the photo first (an old one), then turned with it
+        // old masks go on the photo first (from the frame they were drawn on), then turn with it
+        // (with an automatic Upright pending there is no frame to attach them through: they turn with the corrected frame they are on)
         if i == 0 {
-            s.attach_masks(id, before, &mut d);
+            let _ = s.attach_masks(id, before, &mut d);
         }
-        for m in &mut d.masks {
-            lcc_pipeline::mask_space::turn(m, turn);
-        }
-        d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+        lcc_pipeline::settings_turn::turn_stores(&mut d, lcc_geom::Orientation::Normal.rotated(cw));
     }
     d
 }
 
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
+    let cmd = if cw { "photo.rotateRight" } else { "photo.rotateLeft" };
     let targets = s.targets(p)?;
+    // a clip's frames are drawn as they were shot ([`lcc_pipeline::grade::video_develop`] keeps no orientation), so
+    // a turn stored for one would turn its crop and Transform under a picture that did not turn: clips are left out
+    let (clips, photos): (Vec<PhotoId>, Vec<PhotoId>) = targets.into_iter().partition(|id| s.is_clip(*id));
+    if photos.is_empty() && !clips.is_empty() {
+        return Err(bad(cmd, "a video clip can't be rotated (its frames are shown as they were shot); Flip and Crop do apply to a clip"));
+    }
     let mut ops = Vec::new();
-    for id in targets {
+    for id in photos {
         if let Some(before) = s.develop_of(id) {
             let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
@@ -737,7 +741,11 @@ fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     }
     let n = ops.len();
     s.commit(if cw { "Rotate Right" } else { "Rotate Left" }, Op::Batch { ops })?;
-    Ok(json!({"changed": n}))
+    let mut out = json!({"changed": n});
+    if !clips.is_empty() {
+        out["skippedClips"] = json!(clips.len());
+    }
+    Ok(out)
 }
 
 fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
@@ -949,15 +957,10 @@ fn next_seed(prev: u64, now: &str) -> u64 {
     (lcc_catalog::mix64(prev.wrapping_add(1)) ^ t) & (MAX_SEED - 1)
 }
 
-/// A valid month/day for Memories. The leap year admits February 29 while rejecting impossible dates.
+/// A valid month/day for Memories: the catalog's reading of it ([`lcc_catalog::valid_month_day`], which admits
+/// February 29 and rejects impossible dates).
 pub(crate) fn valid_memories_day(day: &str) -> bool {
-    let bytes = day.as_bytes();
-    if bytes.len() != 5 || bytes.get(2) != Some(&b'-') || !bytes.iter().enumerate().all(|(i, b)| i == 2 || b.is_ascii_digit()) {
-        return false;
-    }
-    let Some(month) = day.get(..2).and_then(|part| part.parse::<u32>().ok()) else { return false };
-    let Some(date) = day.get(3..).and_then(|part| part.parse::<u32>().ok()) else { return false };
-    chrono::NaiveDate::from_ymd_opt(2000, month, date).is_some()
+    lcc_catalog::valid_month_day(day)
 }
 
 pub(crate) fn today_month_day(s: &Session) -> String {
@@ -967,16 +970,10 @@ pub(crate) fn today_month_day(s: &Session) -> String {
 /// The Memories fields of a filter set by a command (`library.filter`, a smart collection's
 /// rules): a day that can't match, or a year without a day, is an error, not an empty view.
 pub(crate) fn check_memories_fields(f: &Filter) -> Result<()> {
-    if f.capture_month_day.as_deref().is_some_and(|day| !valid_memories_day(day)) {
-        return Err(bad("library.filter", "captureMonthDay must be a valid MM-DD date"));
+    match f.memories_problem() {
+        Some(message) => Err(bad("library.filter", message)),
+        None => Ok(()),
     }
-    if f.capture_before_year.is_some_and(|year| !(1..=9999).contains(&year)) {
-        return Err(bad("library.filter", "captureBeforeYear must be a year from 1 to 9999"));
-    }
-    if f.capture_before_year.is_some() && f.capture_month_day.is_none() {
-        return Err(bad("library.filter", "captureBeforeYear needs captureMonthDay"));
-    }
-    Ok(())
 }
 
 /// `library.source`: show the source `p` names (the part of it that is not Go Back's bookkeeping).
@@ -1984,14 +1981,30 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| { cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: None }))) }
         ),
         // ---- orientation
-        cmd!("photo.rotateLeft", "Rotate Left", ["Photo", "Rotate & Flip"], Some("Cmd+["), "{ids?}", has_selection, |s, p| rotate(s, p, false)),
-        cmd!("photo.rotateRight", "Rotate Right", ["Photo", "Rotate & Flip"], Some("Cmd+]"), "{ids?}", has_selection, |s, p| rotate(s, p, true)),
+        cmd!(
+            "photo.rotateLeft",
+            "Rotate Left",
+            ["Photo", "Rotate & Flip"],
+            Some("Cmd+["),
+            "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+            has_selection,
+            |s, p| rotate(s, p, false)
+        ),
+        cmd!(
+            "photo.rotateRight",
+            "Rotate Right",
+            ["Photo", "Rotate & Flip"],
+            Some("Cmd+]"),
+            "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+            has_selection,
+            |s, p| rotate(s, p, true)
+        ),
         cmd!(
             "photo.autoOrient",
             "Auto Orient (AI)",
             ["Photo", "Rotate & Flip"],
             None,
-            "{ids?, minConfidence?: 0..1 (default: the classifier's own), apply?: true, wait?: false, budgetMs?: 60000} → {done, checked, total, turnedCount, uncertain, minConfidence, photos: [{id, turn: 0 | 90 | 180 | 270, confidence, applied}], failed, skipped} (or {done: false, queued} while it runs): find the selected photos (or `ids`) that are shown the wrong way up with the active CLIP model and an orientation classifier, and turn those it is sure about, in one undoable step (as Rotate Left/Right: the file is never touched). Runs in the background with a `mlOrient` row in the activity stack (its ✕ stops it, nothing turned); `wait: true` waits for the answer; `apply: false` only reports. Needs the CLIP model (Settings ▸ AI Models)",
+            "{ids?, minConfidence?: 0..1 (default: the classifier's own), apply?: true, wait?: false, budgetMs?: 60000} → {done, checked, total, turnedCount, uncertain, minConfidence, photos: [{id, turn: 0 | 90 | 180 | 270, confidence, applied, notApplied: null | noTurnNeeded | notSure | applyOff | turnedMeanwhile | videoClip | notSaved}], failed, skipped} (or {done: false, queued} while it runs): find the selected photos (or `ids`) that are shown the wrong way up with the active CLIP model and an orientation classifier, and turn those it is sure about, in one undoable step (as Rotate Left/Right: the file is never touched; a video clip is never turned and says `videoClip`; a photo not turned says why in `notApplied`). Runs in the background with a `mlOrient` row in the activity stack (its ✕ stops it, nothing turned); `wait: true` waits for the answer; `apply: false` only reports. Needs the CLIP model (Settings ▸ AI Models)",
             has_selection,
             |s, p| s.photo_auto_orient(p)
         ),
@@ -2448,7 +2461,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Collection",
             [],
             None,
-            "{id}: deletes the collection or folder and its descendants, keeping photos in the library; one undo step",
+            "{id} → {ok, smartCollectionsAffected: [{id, name}]}: deletes the collection or folder and its descendants, keeping photos in the library; one undo step. smartCollectionsAffected are the smart collections left that test what was deleted (directly or through another smart collection): they list fewer photos now, and Undo brings them back",
             always,
             |s, p| {
                 let id = album_param(p, "id", "album.delete")?;
@@ -2474,11 +2487,19 @@ pub fn specs() -> Vec<CommandSpec> {
                         pending.extend(nested);
                     }
                 }
+                // the smart collections that stay and test what goes (directly or through another smart collection): their
+                // lists change, so the caller can say so
+                let affected: Vec<Value> = s
+                    .catalog
+                    .albums()
+                    .filter(|a| a.is_smart() && !removed.contains(&a.id) && removed.iter().any(|gone| s.catalog.album_reaches(a.id, *gone)))
+                    .map(|a| json!({"id": a.id.0, "name": a.name}))
+                    .collect();
                 let ops = order.into_iter().rev().map(|id| Op::RemoveAlbum { id }).collect();
                 // a deleted album that was being shown gives way to All Photos, as after any
                 // other way it goes (`Session::reconcile_view`)
                 s.commit(if folder { "Delete Folder" } else { "Delete Collection" }, Op::Batch { ops })?;
-                ok()
+                Ok(json!({"ok": true, "smartCollectionsAffected": affected}))
             }
         ),
         cmd!("album.move", "Move Collection", [], None, "{id, parent?: folderId|null}", always, |s, p| {
@@ -3142,7 +3163,7 @@ fn merge_filter(base: &lcc_catalog::Filter, patch: &Value, c: &str) -> Result<lc
 /// `patch` merged onto `base`, refused when the rule set it sets has problems (`RuleSet::check_for`;
 /// `owner` is the smart album the rules are for, so testing an album that leads back to it is a
 /// problem too).
-fn merge_rules(
+pub(crate) fn merge_rules(
     base: &lcc_catalog::Filter,
     patch: &Value,
     c: &str,

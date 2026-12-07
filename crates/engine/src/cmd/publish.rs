@@ -257,6 +257,15 @@ fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
     let album = s.catalog.alloc_album_id();
     let mut al = Album::new(album, name);
     al.parent = parent;
+    // a smart published collection publishes the photos its rules match (Lightroom: Create Smart Collection…)
+    let smart = match p.get("rules").filter(|r| !r.is_null()) {
+        Some(_) if super::bool_or(p, "addSelected", false) => {
+            return Err(bad(C, "a smart collection's photos come from its rules, not `addSelected`"));
+        }
+        Some(r) => Some(super::library::merge_rules(&lcc_catalog::Filter::default(), r, C, &s.catalog, Some(album))?),
+        None => None,
+    };
+    al.smart = smart.map(Box::new);
     let mut ops = vec![Op::AddAlbum { album: al }];
     let photos = if super::bool_or(p, "addSelected", false) { s.targets(&Value::Null)? } else { Vec::new() };
     if !photos.is_empty() {
@@ -875,7 +884,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Published Collection…",
             [],
             None,
-            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool}: a published collection (an album in the service's set) → publish.status",
+            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool, rules?: smart-collection rules as album.createSmart takes them (a smart published collection publishes what they match; not with addSelected)}: a published collection (an album in the service's set) → publish.status",
             always,
             create_collection
         ),

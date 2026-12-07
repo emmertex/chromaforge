@@ -1756,10 +1756,13 @@ fn a_trained_person_and_an_untrained_one_are_scored_the_same_way() {
     set_regions(&mut s, b, vec![region(0.1, Some("Ann")), region(0.5, Some("Bob"))]);
     // the two people look exactly alike (the same two faces each), so one query must score them the same — whether
     // one of them was trained or not: training narrows what is matched, it does not move them onto another scale
-    for id in [a, b] {
-        s.faces.index.insert(id.0, &region(0.1, None).rect, unit64(&[(0, 1.0)]));
-        s.faces.index.insert(id.0, &region(0.5, None).rect, unit64(&[(0, 0.8), (1, 0.6)]));
-    }
+    // (each has one of either face: with two identical faces a person's centroid would be that face, and the
+    // last check below could not tell a centroid score from a face score)
+    let (straight, turned) = (unit64(&[(0, 1.0)]), unit64(&[(0, 0.8), (1, 0.6)]));
+    s.faces.index.insert(a.0, &region(0.1, None).rect, straight.clone());
+    s.faces.index.insert(a.0, &region(0.5, None).rect, turned.clone());
+    s.faces.index.insert(b.0, &region(0.1, None).rect, turned);
+    s.faces.index.insert(b.0, &region(0.5, None).rect, straight);
     s.execute("faces.trainPrototypes", &json!({"people": ["Ann"], "recognizeAfter": false})).unwrap();
     assert_eq!(s.execute("faces.prototypes", &json!({"name": "Ann"})).unwrap()["prototypes"][0]["faces"], 2);
     let gallery = crate::face_gallery::references(&s);

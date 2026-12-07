@@ -279,6 +279,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::DeleteKeyword { .. } => "Delete Keyword",
         Dialog::MoveKeyword { .. } => "Merge Keywords",
         Dialog::KeywordSet { .. } => "Edit Keyword Set",
+        Dialog::KeywordCategories { .. } => "Review Keyword Categories",
         Dialog::MergeKeywords { .. } => "Merge Keywords",
         Dialog::NewSmartAlbum { .. } => "Create Smart Collection",
         Dialog::AllMetadata { .. } => "All Metadata",
@@ -1640,6 +1641,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         crate::widgets::register(ui.ctx(), id, r.rect);
                     }
                 }
+                Dialog::KeywordCategories { groups } => crate::panels::keyword_list::categorize_review(ui, groups),
                 Dialog::KeywordSet { replaces, name, slots, as_new } => {
                     crate::dialog_frame::note(ui, egui::RichText::new(crate::i18n::tr("Set name")).color(t.text_dim));
                     let r = crate::text_field::TextField::singleline("field:keywordSetName", name)
@@ -2102,6 +2104,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     // (not "Merge": that is photo merging, HDR / panorama, in some languages)
                     Dialog::MoveKeyword { .. } => "Merge Keywords",
                     Dialog::KeywordSet { .. } => "Save",
+                    Dialog::KeywordCategories { .. } => "Create",
                     Dialog::NewPhotoDefault { .. } => "Save",
                     Dialog::KeywordTag { editing: None, .. } => "Create",
                     Dialog::KeywordTag { .. } => "Save",
@@ -2281,6 +2284,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         | Dialog::SmartRules { .. }
                         | Dialog::KeywordTag { .. }
                         | Dialog::KeywordSet { .. }
+                        | Dialog::KeywordCategories { .. }
                         | Dialog::SynchronizeFolder { .. }
                         | Dialog::SaveEffect { .. }
                         | Dialog::CaptureTime { .. }
@@ -2363,6 +2367,14 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Err(e) if matches!(dlg, Dialog::LightroomDestination { .. }) => {
                 close = !crate::lightroom_destination::keeps_open_on_error(app, &dlg);
                 app.toast_error(ctx, e);
+            }
+            // Assisted Culling says when eyes-open could not be scored (no face model, or it failed), instead of leaving
+            // scores without an eyes term unexplained
+            Ok(r) if matches!(dlg, Dialog::Cull { .. }) && cull_eyes_gap_text(&r).is_some() => {
+                if let Some(text) = cull_eyes_gap_text(&r) {
+                    app.toast(ctx, text);
+                }
+                close = true;
             }
             Ok(_) if keeps_open(app, &dlg) => {
                 if let Dialog::SamModel { error, .. } = &mut dlg {
@@ -2628,6 +2640,24 @@ pub fn cull_params(
         *p.field_mut("applyFlags") = json!(true);
     }
     p
+}
+
+/// What the Assisted Culling answer (`photo.analyze`) says about eyes-open when it could not be scored: the toast text for
+/// its `eyesUnavailable.reason` (`None`: it was scored, or no photo had a face to score). The reasons are a closed list
+/// of the engine's; one this build does not know still gets a message, from the model's own words.
+pub fn cull_eyes_gap_text(answer: &serde_json::Value) -> Option<String> {
+    let gap = answer.get("eyesUnavailable").filter(|g| g.is_object())?;
+    Some(match gap.field("reason").as_str() {
+        Some("modelNotInstalled") => {
+            crate::i18n::tr("Eyes Open was not scored: the face model is not downloaded (Settings ▸ AI Models).").to_string()
+        }
+        Some("modelUnusable") => crate::i18n::tr("Eyes Open was not scored: the face model can't be used here.").to_string(),
+        Some("detectFailed") => crate::i18n::tr_format!(
+            "Eyes Open could not be scored for some photos ({photos}): the face model failed.",
+            photos = gap.field("photos").as_u64().unwrap_or(0)
+        ),
+        _ => crate::i18n::tr("Eyes Open was not scored: the face model can't be used here.").to_string(),
+    })
 }
 
 /// `90` → `1 min 30 s`.
@@ -2927,6 +2957,31 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             }
         }
         Dialog::DeleteKeyword { keyword, .. } => app.run("keyword.delete", json!({"keyword": keyword})),
+        Dialog::KeywordCategories { groups } => {
+            let selected: Vec<_> = groups
+                .iter()
+                .filter(|group| group.included)
+                .filter_map(|group| {
+                    let keywords: Vec<&str> = group.keywords.iter().filter(|member| member.included).map(|member| member.path.as_str()).collect();
+                    (keywords.len() >= 2 && !group.name.trim().is_empty()).then_some(json!({"name": group.name.trim(), "keywords": keywords}))
+                })
+                .collect();
+            if selected.is_empty() {
+                return Err(crate::i18n::tr("Choose a category with at least two keywords").to_string());
+            }
+            let result = app.run("keyword.categorize", json!({"groups": selected}));
+            if result.is_ok() {
+                for group in groups.iter().filter(|group| {
+                    group.included && !group.name.trim().is_empty() && group.keywords.iter().filter(|member| member.included).count() >= 2
+                }) {
+                    for member in group.keywords.iter().filter(|member| member.included) {
+                        let leaf = member.path.rsplit('|').next().unwrap_or(&member.path);
+                        crate::panels::keyword_list::follow(app, &member.path, &format!("{}|{leaf}", group.name.trim()));
+                    }
+                }
+            }
+            result
+        }
         Dialog::KeywordSet { replaces, name, slots, as_new } => {
             use lcc_catalog::keywords::same;
             let name = name.trim();
@@ -5414,6 +5469,28 @@ mod gap_tests {
         let back = parse_gap(&shown);
         crate::i18n::set_language(crate::i18n::Locale::En);
         assert_eq!((shown.as_str(), back), ("1 Tag", Some(86400.0)));
+    }
+
+    /// Each reason the engine gives for a missing eyes-open has its own text, a count where it has one, and an answer that
+    /// measured the eyes (or had no face to measure) has none.
+    #[test]
+    fn the_cull_toast_names_why_the_eyes_were_not_scored() {
+        use super::cull_eyes_gap_text;
+        use serde_json::json;
+        let gap = |reason: &str, photos: u64| json!({"photos": [], "eyesUnavailable": {"reason": reason, "message": "m", "photos": photos}});
+        assert_eq!(cull_eyes_gap_text(&json!({"photos": [], "eyesUnavailable": null})), None);
+        assert_eq!(cull_eyes_gap_text(&json!({"photos": []})), None);
+        let (missing, unusable, failed) = (
+            cull_eyes_gap_text(&gap("modelNotInstalled", 5)),
+            cull_eyes_gap_text(&gap("modelUnusable", 5)),
+            cull_eyes_gap_text(&gap("detectFailed", 7)),
+        );
+        let (missing, unusable, failed) = (missing.unwrap(), unusable.unwrap(), failed.unwrap());
+        assert!(missing.contains("not downloaded"), "{missing}");
+        assert!(failed.contains('7'), "the number of photos it failed on: {failed}");
+        assert!(missing != unusable && unusable != failed && missing != failed, "a text each");
+        // a reason from a newer engine still gets a message
+        assert!(cull_eyes_gap_text(&gap("somethingNew", 1)).is_some());
     }
 
     #[test]

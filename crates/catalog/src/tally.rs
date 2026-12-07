@@ -128,7 +128,9 @@ impl Members {
     }
 }
 
-/// [`Catalog::album_count`] of every album, as of one revision of the catalog.
+/// [`Catalog::album_count`] of every album that is not a collection set, as of one revision of the catalog. (A set's
+/// count works its smart collections out again and goes stale when one of them changes without an op on the set:
+/// the sidebar shows none, so none is kept; ask [`Catalog::album_count`].)
 #[derive(Clone, Debug)]
 pub struct AlbumTally {
     revision: u64,
@@ -179,7 +181,7 @@ impl AlbumTally {
             counts.insert(*id, held.len());
             members.insert(*id, held);
         }
-        for album in cat.albums().filter(|a| !a.is_smart()) {
+        for album in cat.albums().filter(|a| !a.is_smart() && !a.folder) {
             counts.insert(album.id, cat.album_count(album.id));
         }
         AlbumTally { revision: cat.revision, generation: crate::rules::numeric_fields_generation(), counts, members }
@@ -231,7 +233,7 @@ impl AlbumTally {
             self.counts.insert(*album, held.len());
         }
         if changed.any_of(Aspects::PRESENCE) {
-            for album in cat.albums().filter(|a| !a.is_smart()) {
+            for album in cat.albums().filter(|a| !a.is_smart() && !a.folder) {
                 self.counts.insert(album.id, cat.album_count(album.id));
             }
         }

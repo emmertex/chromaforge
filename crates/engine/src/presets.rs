@@ -240,6 +240,36 @@ pub fn expand_preset_paths(paths: &[String]) -> Vec<String> {
 /// overlapping roots of one import (an alias, a folder inside another) yield each preset once, under
 /// the first path that reached it (adapted from upstream #1638).
 pub(crate) fn expand_preset_paths_with_seen(paths: &[String], seen: &mut std::collections::HashSet<std::path::PathBuf>) -> Vec<String> {
+    expand_preset_paths_reporting(paths, seen, crate::walk::Limits::default()).files
+}
+
+/// What the walk of one folder named in an import left out, kept by [`expand_preset_paths_reporting`]
+/// (only a folder with something to say gets one; files that are not presets are not a failure and are not counted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FolderWalk {
+    /// The folder as it was named.
+    pub folder: String,
+    /// The walk stopped at its depth or entry limit: there may be more preset files below.
+    pub truncated: bool,
+    /// Folders inside it whose contents couldn't be listed (permissions, gone offline).
+    pub unreadable: usize,
+}
+
+/// The files [`expand_preset_paths_with_seen`] gives, and for each folder whether its walk was cut
+/// or could not list a folder inside it. `limits` bounds each folder's walk.
+#[derive(Debug, Default)]
+pub(crate) struct Expanded {
+    pub files: Vec<String>,
+    pub folders: Vec<FolderWalk>,
+}
+
+/// [`expand_preset_paths_with_seen`] that also says what each folder's walk left out, for the
+/// importers that report it.
+pub(crate) fn expand_preset_paths_reporting(
+    paths: &[String],
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    limits: crate::walk::Limits,
+) -> Expanded {
     let preset_file = |p: &Path| {
         let ext = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
         lcc_brand::preset_exts().any(|e| e == ext)
@@ -256,17 +286,21 @@ pub(crate) fn expand_preset_paths_with_seen(paths: &[String], seen: &mut std::co
             .contains(&ext.as_str())
     };
     let mut out = Vec::new();
+    let mut folders = Vec::new();
     for p in paths {
         let path = Path::new(p);
         if path.is_dir() {
-            let w = crate::walk::files_in_with_seen(path, None, crate::walk::Limits::default(), preset_file, None, seen);
+            let w = crate::walk::files_in_with_seen(path, None, limits, preset_file, None, seen);
+            if w.truncated || w.unreadable > 0 {
+                folders.push(FolderWalk { folder: p.clone(), truncated: w.truncated, unreadable: w.unreadable });
+            }
             out.extend(w.files.into_iter().map(|f| f.to_string_lossy().to_string()));
         } else {
             out.push(p.clone());
         }
     }
     out.retain(|p| std::fs::canonicalize(p).map_or(true, |real| seen.insert(real)));
-    out
+    Expanded { files: out, folders }
 }
 
 /// `preset` applied to a photo's settings `current` at `amount` (1.0 = 100 %), each setting it names
@@ -710,6 +744,12 @@ impl Session {
         Some((name, group))
     }
 
+    /// Why the imported profile `id` is listed but its table is not loaded (so applying it does
+    /// nothing), or `None` when it loaded or is not an imported profile.
+    pub fn lut_unloaded_reason(&self, id: &str) -> Option<&str> {
+        self.lut_profiles_unloaded.iter().find(|u| u.id == id).map(|u| u.reason.as_str())
+    }
+
     /// Remember `id` as the most recently applied profile.
     pub fn note_profile_used(&mut self, id: &str) {
         self.profile_recent.retain(|p| p != id);
@@ -722,10 +762,14 @@ impl Session {
         let item =
             |p: &ProfileInfo| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == p.id)});
         let lut_item = |id: &str| {
-            self.lut_profiles
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.contains(&p.id), "imported": true}))
+            self.lut_profiles.iter().find(|p| p.id == id).map(|p| {
+                let mut v =
+                    json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.contains(&p.id), "imported": true});
+                if let Some(why) = self.lut_unloaded_reason(&p.id) {
+                    v["unloaded"] = json!(why);
+                }
+                v
+            })
         };
         let shown = |id: &str| !self.profile_hidden.iter().any(|h| h == id) && !self.profile_edits.removed.iter().any(|r| r == id);
         let renamed = |mut v: Value| {
@@ -750,6 +794,9 @@ impl Session {
                             json!({"id": p.id, "name": p.name, "group": p.group, "favorite": self.profile_favorites.iter().any(|f| f == &p.id)});
                         if p.kind == "lut" {
                             v["imported"] = json!(true);
+                            if let Some(why) = self.lut_unloaded_reason(&p.id) {
+                                v["unloaded"] = json!(why);
+                            }
                         }
                         v
                     })

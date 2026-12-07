@@ -10,6 +10,11 @@
 //! the program has exited: after ✕ the thread keeps waiting for the program, which may still use
 //! the folder. If the app quits first, the folder stays and a later start sweeps it
 //! (`lcc_plugins::programs::sweep_old_runs`).
+//!
+//! Quit Anyway stops the wait with status `quit` (✕ gives `cancelled`): the hook gets the app's
+//! plug-in window ([`crate::activity::PLUGIN_QUIT_WINDOW`]) to reply, its relayed requests are
+//! refused once the window has lapsed, and the program is left running; the plug-in's log and the
+//! app's say which.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -22,7 +27,7 @@ use serde_json::Value;
 
 use super::plugins::{HostRequest, RelayHost, Relayed, manager_for};
 use crate::Session;
-use crate::activity::Cancel;
+use crate::activity::{Cancel, StopReason, TaskHandle};
 
 /// How long a start is watched for a program that fails at once (it can't be started).
 const QUICK_FAILURE: Duration = Duration::from_millis(300);
@@ -119,11 +124,15 @@ pub fn hooks_running() -> bool {
 /// What a `program.end` hook sees: catalog requests relayed to the session's thread when the app
 /// answers them (refused at once otherwise), and the session's desktop to look programs up.
 /// Starting a program from there is refused: a run starts from a command, whose user is there
-/// (unless the program's entry says `hooks: true`, a standing grant).
-struct HookHost(RelayHost);
+/// (unless the program's entry says `hooks: true`, a standing grant). `.1`: the run's row, once the
+/// app has given up on it after Quit Anyway its requests are refused.
+struct HookHost(RelayHost, Option<TaskHandle>);
 
 impl HookHost {
     fn reachable(&self) -> Result<(), String> {
+        if self.1.as_ref().is_some_and(TaskHandle::is_abandoned) {
+            return Err("shutting down: the app stopped waiting for program.end".into());
+        }
         if ANSWERED.load(Ordering::Relaxed) { Ok(()) } else { Err("the catalog can't be reached from a program's end in this session".into()) }
     }
 }
@@ -273,7 +282,7 @@ pub(super) fn run_now(desktop: &dyn crate::desktop::Desktop, run: StartRequest, 
 /// The host a `program.end` hook gets (tests).
 #[cfg(test)]
 pub(super) fn hook_host(relay: RelayHost) -> impl HostApi {
-    HookHost(relay)
+    HookHost(relay, None)
 }
 
 /// Starts and watches a run for the session `s` (see the module docs). An error means nothing is
@@ -301,17 +310,41 @@ pub(super) fn start(s: &mut Session, run: StartRequest) -> Result<(), String> {
     guard.detail("The results come back when {program} closes");
     guard.warn_on_stop("What {program} makes from now on won't come back to the catalog, and {program} keeps running.");
     let library = s.plugin_library.clone();
-    let host = HookHost(RelayHost::new(relay_sender(), s));
+    // false once the program has exited on its own (the lapse line then doesn't say it was left running)
+    let runs_on = Arc::new(AtomicBool::new(true));
+    {
+        let (library, plugin, name, window) = (library.clone(), run.plugin.clone(), run.program.name.clone(), s.activity.plugin_window());
+        let runs_on = runs_on.clone();
+        guard.wind_down(move || {
+            let left = if runs_on.load(Ordering::Acquire) { format!(", and {name} was left running") } else { String::new() };
+            super::plugin_jobs::quit_log(
+                &library,
+                &plugin,
+                format!("quit: program.end for {name} didn't reply within {window:?} of the app shutting down; the app stopped waiting for it{left}"),
+            );
+        });
+    }
+    let host = HookHost(RelayHost::new(relay_sender(), s), Some(guard.handle()));
     let work = move || {
         let StartRequest { plugin, program, dir, reservation, .. } = run;
         let (status, code) = wait_for_end(child.as_mut(), &cancel);
+        // Quit Anyway, not the user's ✕ (a program that exited first still reports `exited`)
+        let shutdown = guard.stop_reason() == Some(StopReason::Shutdown);
+        let status = if status == EndStatus::Cancelled && shutdown { EndStatus::Quit } else { status };
+        runs_on.store(matches!(status, EndStatus::Cancelled | EndStatus::Quit), Ordering::Release);
         HOOKS.fetch_add(1, Ordering::Relaxed);
-        call_end(&library, &plugin, reservation.run(), &program.id, (status, code), dir.path(), host);
+        call_end(&library, &plugin, reservation.run(), &program.id, (status, code), dir.path(), host, &guard.handle());
         HOOKS.fetch_sub(1, Ordering::Relaxed);
+        let in_time = guard.finish_in_time();
+        if shutdown {
+            let how = if in_time { "ended within its window" } else { "ended after its window" };
+            let left = if status == EndStatus::Quit { format!("; {} was left running", program.name) } else { String::new() };
+            super::plugin_jobs::quit_log(&library, &plugin, format!("quit: program.end ({}) for {} {how}{left}", status.as_str(), program.name));
+        }
         // the run is over: its row goes, and the plug-in may start the program again
         drop(guard);
         drop(reservation);
-        if status == EndStatus::Cancelled {
+        if matches!(status, EndStatus::Cancelled | EndStatus::Quit) {
             wait_for_exit(child.as_mut());
         }
         dir.remove();
@@ -324,7 +357,9 @@ pub(super) fn start(s: &mut Session, run: StartRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Calls plug-in `plugin`'s `program.end`, waiting while the plug-in is busy. Failures go to its log.
+/// Calls plug-in `plugin`'s `program.end`, waiting while the plug-in is busy (not once the app has
+/// given up on `task` after Quit Anyway). Failures go to its log.
+#[allow(clippy::too_many_arguments)]
 fn call_end(
     library: &str,
     plugin: &str,
@@ -333,6 +368,7 @@ fn call_end(
     (status, code): (EndStatus, Option<i32>),
     dir: &std::path::Path,
     mut host: HookHost,
+    task: &TaskHandle,
 ) {
     let started = std::time::Instant::now();
     let mut pending = loop {
@@ -341,7 +377,9 @@ fn call_end(
         let r = super::plugin_jobs::begin_hook(library, plugin, &mut host, until, |m| m.program_end_call(plugin, run, program, status, code, dir));
         match r {
             Ok(p) => break p,
-            Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT => std::thread::sleep(Duration::from_millis(200)),
+            Err(lcc_plugins::Error::Busy(..)) if started.elapsed() < BUSY_WAIT && !task.is_abandoned() => {
+                std::thread::sleep(Duration::from_millis(200))
+            }
             Err(e) => {
                 log::warn!("{plugin}: program.end for {run} could not run: {e}");
                 return;
@@ -412,7 +450,7 @@ impl BackgroundTo {
         running: &dyn Fn(),
     ) -> Result<(), String> {
         use crate::plugin_background::Event;
-        let mut host = HookHost(self.host.clone());
+        let mut host = HookHost(self.host.clone(), None);
         let started = std::time::Instant::now();
         let mut pending = loop {
             let until = std::time::Instant::now() + super::plugin_jobs::HOOK_WAIT;

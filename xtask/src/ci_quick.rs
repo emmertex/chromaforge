@@ -9,6 +9,7 @@
 //!   an API change), the whole workspace when a workspace-wide file changed;
 //! - the tests of the changed packages only (not their dependents), built with `-p`;
 //! - heif when `lcc-codecs` / `lcc-heif` changed;
+//! - toasts when a file under `crates/` or `apps/` changed (it only reads the source);
 //! - clippy of `sdk/stamp` when a file under it changed, or a root lint, toolchain or cargo config file
 //!   its build reads (its own workspace, so no package above covers it; its fmt check runs with every `--quick`);
 //! - parity when the tracker docs, a command/control crate, or a file's path changed (renames and
@@ -54,6 +55,8 @@ const EMBEDDED: &[(&str, &[&str])] = &[
     ("assets/surface-icons/", &["lcc-surface"]),
     ("brand.toml", &["lcc-brand"]),
     ("docs/whats-new.md", &["lcc-ui-egui"]),
+    // `tests_gpu_text.rs` checks the LR-BEHAV-GPU row against the code
+    ("docs/parity-checklist.md", &["lcc-engine"]),
     ("docs/midi/smc-mixer.toml", &["lcc-engine", "lcc-ui-egui"]),
     ("docs/raw/coverage-sweep.tsv", &["lcc-raw"]),
     ("docs/raf-corpus.sha256", &["lcc-raw"]),
@@ -85,6 +88,8 @@ pub struct Plan {
     pub parity: bool,
     /// A file under `sdk/stamp/`, or a root config file its build reads, changed: its clippy runs (`ci --quick`).
     pub stamp: bool,
+    /// A file under `crates/` or `apps/` changed: the list of on-screen messages is checked (`cargo xtask toasts`).
+    pub toasts: bool,
     /// What the changes were measured against, for the log and the report.
     pub base: String,
     pub files: usize,
@@ -108,6 +113,9 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
         if PARITY_DOCS.contains(&path) || c.gone {
             p.parity = true;
         }
+        if path.starts_with("crates/") || path.starts_with("apps/") || path.starts_with("xtask/src/toasts") {
+            p.toasts = true;
+        }
         if path.starts_with(STAMP_DIR) || STAMP_CONFIG.contains(&path) || STAMP_CONFIG_DIRS.iter().any(|d| path.starts_with(d)) {
             p.stamp = true;
         }
@@ -125,6 +133,8 @@ pub fn plan(changed: &[Changed], packages: &[(String, String)], base: String) ->
             }
         }
     }
+
+    p.toasts |= p.workspace_wide;
     p.heif = p.workspace_wide || HEIF_PACKAGES.iter().any(|h| p.packages.contains(*h));
     p.parity |= p.workspace_wide || PARITY_PACKAGES.iter().any(|h| p.packages.contains(*h));
     p
@@ -278,6 +288,14 @@ mod tests {
         assert!(with_dependents(&set(&[]), &deps).is_empty());
         // hostile metadata: no packages array
         assert!(workspace_deps(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn the_toast_list_is_checked_when_the_source_it_reads_changes() {
+        assert!(plan(&[ch("crates/ui-egui/src/menus.rs")], &pkgs(), "b".into()).toasts);
+        assert!(plan(&[ch("apps/web/src/web.rs")], &pkgs(), "b".into()).toasts);
+        assert!(plan(&[ch("Cargo.lock")], &pkgs(), "b".into()).toasts, "a workspace-wide change checks everything");
+        assert!(!plan(&[ch("docs/gaps.md")], &pkgs(), "b".into()).toasts);
     }
 
     #[test]

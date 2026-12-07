@@ -790,8 +790,7 @@ const ANALYSIS_LONG: usize = 1024;
 /// segment detection and vanishing points. Cached per source + optics settings.
 pub fn analyze_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Analysis {
     static CACHE: Mutex<Vec<(u64, Analysis)>> = Mutex::new(Vec::new());
-    let key = crate::optics::fingerprint(src)
-        ^ lcc_develop::DevelopSettings { optics: s.optics.clone(), orientation: s.orientation, ..Default::default() }.hash64().rotate_left(17);
+    let key = crate::optics::fingerprint(src) ^ analysis_basis(info, s).rotate_left(17);
     if let Ok(c) = CACHE.lock()
         && let Some((_, a)) = c.iter().find(|(k, _)| *k == key)
     {
@@ -805,6 +804,23 @@ pub fn analyze_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> A
         }
     }
     a
+}
+
+/// What an Upright analysis of a source depends on besides the source's pixels: the frame it looks at
+/// ([`analysis_luminance`]: [`crate::frame_for`] of the settings with no crop or perspective) and the image the engine
+/// hands it ([`crate::source_stage::aux_source`]). That is the orientation, the Optics settings and the Optics
+/// section's eye (the only section `frame_for` reads), the file's embedded lens, the vignetting calibration's gain
+/// ([`crate::vignetting_calibration::field_for`], by the map's content, not only the id the settings name), and the
+/// Source filter stack with film dust ([`crate::source_stage::aux_key`]). Nothing else counts: another section's eye
+/// or any other edit keeps the basis. Two settings with the same basis have the same analysis of the same pixels: it
+/// keys the analysis cache ([`analyze_source`]), and a result worked out for one basis is not for a photo whose
+/// settings have another (the engine's background worker lands a result only when the photo's basis is still the one
+/// it was computed for). The estimated lateral CA is read from the pixels, which the cache key has: only the
+/// `remove_ca` switch is here.
+pub fn analysis_basis(info: &SourceInfo, s: &DevelopSettings) -> u64 {
+    let framing = lcc_develop::DevelopSettings { optics: s.optics.clone(), orientation: s.orientation, ..Default::default() };
+    let gain = crate::vignetting_calibration::field_for(info, s, s.orientation).map(|f| (f.key, f.amount.to_bits()));
+    crate::hash_of((framing.hash64(), s.section_enabled("optics"), format!("{:?}", info.lens), gain, crate::source_stage::aux_key(info, s)))
 }
 
 /// The most Auto straighten turns a photo (degrees). Measured on 68 photos straightened by hand
@@ -924,5 +940,261 @@ pub fn homography(g: &Geometry, ow: f64, oh: f64) -> Homography {
             solve_guided(&segs)
         }
         _ => g.upright_transform.or_else(|| g.lrc_upright.as_ref().and_then(|m| from_lrc(m, ow, oh))).unwrap_or(Homography::IDENTITY),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A segment at `deg` degrees from the x axis through `(0, y)`, 1.6 long (half a long edge each way).
+    fn horizontal_line(deg: f64, y: f64) -> Segment {
+        let (s, c) = deg.to_radians().sin_cos();
+        Segment { a: Point::new(-0.8 * c, y - 0.8 * s), b: Point::new(0.8 * c, y + 0.8 * s) }
+    }
+
+    fn horizontals(deg: f64, n: usize) -> Analysis {
+        Analysis { horizontal: (0..n).map(|i| horizontal_line(deg, -0.3 + 0.15 * i as f64)).collect(), ..Analysis::default() }
+    }
+
+    /// Auto straighten answers for at most `STRAIGHTEN_MAX_DEGREES`, with at least `STRAIGHTEN_MIN_LINES` agreeing
+    /// lines. At, below and above each: 9.9° is leveled (and with the sign the crop angle takes), 10.1° and 15.1° are
+    /// left alone, and two lines are too few where three are enough.
+    #[test]
+    fn auto_straighten_acts_up_to_ten_degrees_and_from_three_lines() {
+        for (deg, want) in
+            [(0.0, Some(0.0)), (4.0, Some(-4.0)), (-9.9, Some(9.9)), (9.9, Some(-9.9)), (10.1, None), (-10.1, None), (15.1, None), (45.0, None)]
+        {
+            let got = straighten_angle(&horizontals(deg, 3));
+            match (got, want) {
+                (Some(g), Some(w)) => assert!((g - w).abs() < 1e-9, "{deg}°: {g}"),
+                (g, w) => assert_eq!(g, w, "{deg}°"),
+            }
+        }
+        assert_eq!(straighten_angle(&horizontals(4.0, 2)), None, "two lines are too few");
+        assert_eq!(straighten_angle(&horizontals(4.0, 1)), None, "one is");
+        assert!(straighten_angle(&horizontals(4.0, 3)).is_some() && straighten_angle(&horizontals(4.0, 5)).is_some());
+        // lines that do not agree (a median 4° with the others 3°+ away) are texture, not a horizon
+        let mixed =
+            Analysis { horizontal: vec![horizontal_line(4.0, -0.3), horizontal_line(8.5, -0.1), horizontal_line(-0.6, 0.1)], ..Analysis::default() };
+        assert_eq!(straighten_angle(&mixed), None);
+    }
+
+    /// Auto's own level: a horizon up to 5° is leveled, past it left alone (and says why), whatever it was elsewhere
+    /// (Level, which takes any angle, still levels it).
+    #[test]
+    fn upright_auto_levels_a_horizon_up_to_five_degrees() {
+        for (deg, acts) in [(0.0, true), (2.0, true), (4.9, true), (-4.9, true), (5.1, false), (-5.1, false), (9.0, false), (-9.0, false)] {
+            let a = horizontals(deg, 2);
+            let h = solve(Upright::Auto, &a);
+            assert_eq!(shortfall(Upright::Auto, &a).is_none(), acts, "{deg}°: the note says what Auto did");
+            if deg != 0.0 {
+                assert_eq!(h != Homography::IDENTITY, acts, "{deg}°");
+                // Level is not held to it
+                assert_ne!(solve(Upright::Level, &a), Homography::IDENTITY, "{deg}°: Level still levels");
+            }
+            if acts && deg != 0.0 {
+                // the rotation that levels it: the horizon's right end, at `deg`° from the axis, comes back to it
+                let end = horizontal_line(deg, 0.0).b;
+                assert!(h.apply(end).y.abs() < end.y.abs() * 0.05, "{deg}°: the end of the line is at {:?}", h.apply(end));
+            }
+        }
+    }
+
+    /// Two vanishing points of a camera pitched `pitch`° and yawed `yaw`° (the vertical one straight above the
+    /// centre, so Auto's roll check passes), for the focal length the correction assumes.
+    fn camera_vps(pitch: f64, yaw: f64) -> ([f64; 3], [f64; 3]) {
+        let (sp, cp) = pitch.to_radians().sin_cos();
+        let (sy, cy) = yaw.to_radians().sin_cos();
+        let f = DEFAULT_FOCAL;
+        // R = Rx(pitch) · Ry(yaw); its image of the vertical axis and of the horizontal one
+        let (dv, dh) = ([0.0, cp, sp], [cy, sy * sp, -sy * cp]);
+        ([f * dv[0], f * dv[1], dv[2]], [f * dh[0], f * dh[1], dh[2]])
+    }
+
+    /// The rotation angle (degrees) of the full correction for the camera of [`camera_vps`].
+    fn full_angle(pitch: f64, yaw: f64) -> f64 {
+        let (v, h) = camera_vps(pitch, yaw);
+        let f = focal_from_vps(v, h).unwrap_or(DEFAULT_FOCAL);
+        rotation_angle(&solve_full(v, h, f)).to_degrees()
+    }
+
+    /// A yaw (degrees) at which the full correction of a camera pitched `pitch`° turns by `target`°.
+    fn yaw_for(pitch: f64, target: f64) -> f64 {
+        let (mut lo, mut hi) = (0.0, 60.0);
+        for _ in 0..60 {
+            let mid = (lo + hi) / 2.0;
+            if full_angle(pitch, mid) < target { lo = mid } else { hi = mid }
+        }
+        (lo + hi) / 2.0
+    }
+
+    /// Auto does the full correction only when it is moderate (< 20°), else only the vertical one: a correction that
+    /// turns the camera 19° is the full one; at 21° it is the vertical one alone.
+    #[test]
+    fn upright_auto_does_the_full_correction_only_under_twenty_degrees() {
+        let pitch = 12.0;
+        for (target, full) in [(15.0, true), (19.0, true), (21.0, false), (28.0, false)] {
+            let yaw = yaw_for(pitch, target);
+            let (v, h) = camera_vps(pitch, yaw);
+            let got = full_angle(pitch, yaw);
+            assert!((got - target).abs() < 1e-6, "the test's camera turns {got}° (wanted {target}°)");
+            let a = Analysis { vertical_vp: Some(v), horizontal_vp: Some(h), ..Analysis::default() };
+            let f = focal_from_vps(v, h).unwrap_or(DEFAULT_FOCAL);
+            let full_h = recentre(&rotation_homography(&solve_full(v, h, f), f));
+            let vertical_h = recentre(&rotation_homography(&solve_vertical(v, DEFAULT_FOCAL), DEFAULT_FOCAL));
+            assert!(full_h != vertical_h, "the two corrections differ for this camera");
+            let got = solve(Upright::Auto, &a);
+            assert_eq!(got, if full { full_h } else { vertical_h }, "{target}°: {}", if full { "the full correction" } else { "the vertical one" });
+            assert_eq!(shortfall(Upright::Auto, &a), None);
+        }
+    }
+
+    /// A vertical family backs a vanishing point with at least three inlier lines: two long, spread lines that agree
+    /// are too few ("too few straight lines"), three are enough. (Lines leaning in toward a point far above the photo.)
+    #[test]
+    fn a_vertical_vanishing_point_needs_three_agreeing_lines() {
+        // posts leaning together toward (0, −14.4): x = ±0.5 at y = 0.6, ±0.46 at y = −0.6, and the middle one straight
+        let post = |x0: f64, x1: f64| Segment { a: Point::new(x0, 0.6), b: Point::new(x1, -0.6) };
+        let (left, right, middle) = (post(-0.5, -0.46), post(0.5, 0.46), post(0.0, 0.0));
+        let two = analyze(&[left, right]);
+        assert!(two.vertical_vp.is_none(), "{:?}", two.vertical_vp);
+        assert_eq!(two.vertical_why, Some(Reject::TooFew));
+        let three = analyze(&[left, right, middle]);
+        assert!(three.vertical_vp.is_some(), "{:?}", three.vertical_why);
+        assert_eq!(three.vertical_why, None);
+        // the vanishing point is where the posts meet: far above the photo, on the axis
+        let v = three.vertical_vp.unwrap_or_default();
+        assert!(v[0].abs() < 1e-6 * v[1].abs().max(1.0) && (v[1] / v[2] + 14.4).abs() < 0.5, "{v:?}");
+    }
+
+    fn barrel_lens() -> lcc_develop::EmbeddedLens {
+        lcc_develop::EmbeddedLens {
+            warp: Some(lcc_develop::EmbeddedWarp { planes: [[1.0, -0.12, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
+            ..Default::default()
+        }
+    }
+
+    /// The basis of an analysis is what the lens-corrected frame depends on, no more: orientation, the Optics settings,
+    /// the Optics section's switch and the embedded lens change it; the rest of an edit (exposure, crop, the Upright mode
+    /// itself, Transform sliders) does not, so those edits keep their cached analysis.
+    #[test]
+    fn the_analysis_basis_is_what_the_lens_corrected_frame_depends_on() {
+        let info = SourceInfo { lens: Some(barrel_lens()), ..Default::default() };
+        let base = DevelopSettings::default();
+        let b = analysis_basis(&info, &base);
+        assert_eq!(analysis_basis(&info, &base.clone()), b, "deterministic");
+        let changes = |edit: &dyn Fn(&mut DevelopSettings)| {
+            let mut s = base.clone();
+            edit(&mut s);
+            analysis_basis(&info, &s) != b
+        };
+        assert!(changes(&|s| s.orientation = lcc_geom::Orientation::Rotate90), "orientation");
+        assert!(changes(&|s| s.optics.distortion = 20.0), "manual distortion");
+        assert!(changes(&|s| s.optics.lens_profile = true), "the profile switch");
+        assert!(changes(&|s| s.optics.remove_ca = true), "Remove CA");
+        assert!(changes(&|s| s.disabled_sections.push("optics".into())), "the Optics section's eye");
+        assert!(analysis_basis(&SourceInfo::default(), &base) != b, "the embedded lens");
+        let mut other = barrel_lens();
+        if let Some(w) = other.warp.as_mut() {
+            w.planes[0][1] = -0.05;
+        }
+        assert!(analysis_basis(&SourceInfo { lens: Some(other), ..Default::default() }, &base) != b, "another lens");
+        assert!(!changes(&|s| s.light.exposure = 1.0), "exposure");
+        assert!(!changes(&|s| s.crop.geometry.rect = lcc_geom::Rect::new(0.1, 0.1, 0.9, 0.9)), "the crop");
+        assert!(!changes(&|s| s.geometry.upright = Upright::Auto), "the Upright mode");
+        assert!(!changes(&|s| s.geometry.rotate = 3.0), "the Transform sliders");
+    }
+
+    /// The basis is what the analysis reads and nothing it does not (D12, I-A03, I-B07). Another section's eye keeps it;
+    /// a Source filter that renders (the analysis reads the filtered source), the vignetting calibration's gain (the
+    /// frame carries it), its amount and the map's arrival in the catalog's table change it. A filter that does not
+    /// render (another stage, switched off, the Plug-in Filters section's eye off) does not. And it is sound against
+    /// the analysis itself: whenever the plane Upright looks at differs, so does the basis.
+    #[test]
+    fn the_analysis_basis_follows_the_filters_and_the_calibration_and_not_the_other_sections() {
+        use crate::tests_plugin_filters::{info as filter_info, with};
+        use crate::vignetting_calibration::tests::{raw_scene, settings};
+        let (img, map, raw_info) = raw_scene();
+        let plugins = filter_info();
+        let base = DevelopSettings::default();
+        let b0 = analysis_basis(&plugins, &base);
+        // sections whose eye the analysis does not read
+        for section in ["light", "color", "curve", "detail", "geometry", "effects", "retouch", "calibration", "pluginFilters"] {
+            let mut s = base.clone();
+            s.disabled_sections.push(section.into());
+            assert_eq!(analysis_basis(&plugins, &s), b0, "the {section} section's eye");
+        }
+        // Source filters
+        let source = with(&[lcc_develop::FilterStage::Source], "t.invert");
+        assert_ne!(analysis_basis(&plugins, &source), b0, "a Source filter that renders");
+        let display = with(&[lcc_develop::FilterStage::Display], "t.invert");
+        assert_eq!(analysis_basis(&plugins, &display), b0, "a Display filter is not read");
+        let mut off = source.clone();
+        off.plugin_filters[0].enabled = false;
+        assert_eq!(analysis_basis(&plugins, &off), b0, "a filter switched off");
+        let mut eye = source.clone();
+        eye.disabled_sections.push("pluginFilters".into());
+        assert_eq!(analysis_basis(&plugins, &eye), b0, "the Plug-in Filters section's eye off: no filter renders");
+        // the calibration
+        let (cal, cal_half) = (settings(Some(map.clone()), 100.0), settings(Some(map.clone()), 50.0));
+        let raw_base = analysis_basis(&raw_info, &base);
+        assert_ne!(analysis_basis(&raw_info, &cal), raw_base, "the calibration applies");
+        assert_ne!(analysis_basis(&raw_info, &cal), analysis_basis(&raw_info, &cal_half), "its amount");
+        let no_map = SourceInfo { vignetting_maps: None, ..raw_info.clone() };
+        assert_ne!(analysis_basis(&no_map, &cal), analysis_basis(&raw_info, &cal), "the map arriving in the catalog's table (same settings)");
+        let mut optics_off = cal.clone();
+        optics_off.disabled_sections.push("optics".into());
+        // sound against the plane the analysis looks at
+        let look = |info: &SourceInfo, s: &DevelopSettings| {
+            let aux = crate::source_stage::aux_source(&img, info, s);
+            analysis_luminance(aux.as_deref().unwrap_or(&img), info, s, 128)
+        };
+        let raw_plugins = SourceInfo { filters: plugins.filters.clone(), ..raw_info.clone() };
+        let mut cases: Vec<(&str, DevelopSettings)> = vec![("calibration", cal.clone()), ("half calibration", cal_half), ("source filter", source)];
+        cases.push(("calibration and Optics eye off", optics_off));
+        let mut turned = base.clone();
+        turned.orientation = lcc_geom::Orientation::Rotate90;
+        cases.push(("orientation", turned));
+        let mut exposed = base.clone();
+        exposed.light.exposure = 1.0;
+        cases.push(("exposure", exposed));
+        let mut hidden = cal.clone();
+        hidden.disabled_sections.push("light".into());
+        cases.push(("calibration and another eye", hidden));
+        let reference = look(&raw_plugins, &base);
+        for (what, s) in cases {
+            let differs = look(&raw_plugins, &s) != reference;
+            let rekeyed = analysis_basis(&raw_plugins, &s) != analysis_basis(&raw_plugins, &base);
+            assert!(!differs || rekeyed, "{what}: the analysis plane changed but the basis did not");
+        }
+        assert!(look(&raw_plugins, &cal) != reference, "the calibration changes what the analysis sees (else this checks nothing)");
+        assert!(look(&raw_plugins, &with(&[lcc_develop::FilterStage::Source], "t.invert")) != reference, "a Source filter does too");
+    }
+
+    /// The cached analysis is the analysis of the settings it is asked for: asking after another basis (the Optics section
+    /// switched off, another lens) answers for the new one, not the old one's lines.
+    #[test]
+    fn the_cached_analysis_follows_the_optics_section_and_the_lens() {
+        use crate::tests_geometry::{grid_value, synth};
+        let (w, h) = (600usize, 400usize);
+        // posts 37 px apart (a spacing no other test uses, so no other test shares the cache entry)
+        let src = synth(w, h, |p| p, |p| [grid_value(p, 37.0); 3]);
+        let lens = SourceInfo { lens: Some(barrel_lens()), ..Default::default() };
+        let mut on = DevelopSettings::default();
+        on.optics.lens_profile = true;
+        let mut off = on.clone();
+        off.disabled_sections.push("optics".into());
+        let fresh = |info: &SourceInfo, s: &DevelopSettings| analyze(&detect_segments(&analysis_luminance(&src, info, s, ANALYSIS_LONG)));
+        let (lines_on, lines_off) = (fresh(&lens, &on), fresh(&lens, &off));
+        assert!(lines_on.vertical != lines_off.vertical, "the profile moves the lines (else this test sees nothing)");
+        // cached: first with the profile on, then asked with the section off (same pixels, same optics settings)
+        assert_eq!(analyze_source(&src, &lens, &on).vertical, lines_on.vertical);
+        assert_eq!(analyze_source(&src, &lens, &off).vertical, lines_off.vertical, "the section switched off");
+        // and without the file's lens at all
+        let plain = SourceInfo::default();
+        let lines_plain = fresh(&plain, &on);
+        assert!(lines_plain.vertical != lines_on.vertical);
+        assert_eq!(analyze_source(&src, &plain, &on).vertical, lines_plain.vertical, "no embedded lens");
     }
 }
