@@ -1309,7 +1309,9 @@ fn fix_pixels(buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>
 /// thousands of times. Real DNGs carry at most a couple; passes past the cap are skipped.
 const MAX_LIST3_PASSES: usize = 8;
 
-/// Apply `OpcodeList3` (on the demosaiced RGB image, values normalised to [0, 1]). A warp makes a second picture-sized
+/// Apply `OpcodeList3` (on the demosaiced RGB image, values normalised to [0, 1]). Every warp and vignette runs in list order, each on the
+/// picture the one before made (up to [`MAX_LIST3_PASSES`] in all); the develop pipeline's lens (`embedded_lens`) keeps fewer and reads a
+/// vignette at the source position whatever its order, see `engine/src/tests_lens_parity.rs`. A warp makes a second picture-sized
 /// buffer next to the image; it is reserved fallibly ([`Rgb32f::try_new`], as [`crate::RawImage::develop`] reserves
 /// its own), and when the machine cannot hold it the error is returned with `img` as the opcodes before it left it.
 /// The other opcodes work on `img` in place.

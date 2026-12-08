@@ -7,7 +7,9 @@
 //! transformed px → (inverse perspective) → lens-corrected px → (manual distortion, embedded DNG warp,
 //! per-channel lateral CA scale) → source px
 //!
-//! plus a radial vignetting gain evaluated at the source position. Every parameter is relative (normalized radii,
+//! plus a radial vignetting gain evaluated at the source position (an embedded `FixVignetteRadial` too, whatever its
+//! place in the file's opcode list: `lcc_raw::opcodes::apply_list3` follows the list order, so a list that warps first
+//! differs from this render; `engine/src/tests_lens_parity.rs` pins both). Every parameter is relative (normalized radii,
 //! dimensionless scales), so a 400 px preview and a full-size export are warped identically.
 //!
 //! Also here: automatic lateral chromatic aberration estimation ([`estimate_lateral_ca`]) and [`defringe`].
@@ -405,6 +407,8 @@ pub fn embedded_stage(st: &EmbeddedWarpStage, p: Point, ch: usize, w: f64, h: f6
     Point::new(x, y)
 }
 
+/// A `reciprocalRadial` stage whose radial factor is exactly 0 leaves the position as it is (as `lcc_raw::opcodes::rectilinear2_source`
+/// does; its factor `1 / f` is then not finite; a denormal `f` whose reciprocal overflows is not treated alike).
 /// [`embedded_stage`] for any [`Real`]: DNG specification 1.6.0.0, "WarpRectilinear2" — the radial term is
 /// `f(clamp(r, min_valid_radius, max_valid_radius))` with `f(r) = Σ krₚ rᵖ` (p = 0..14), used as `d·f` or, with
 /// `reciprocalRadial`, `d/f`; the tangential terms are those of `WarpRectilinear` (with the unclamped `r`).
@@ -419,6 +423,11 @@ fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w
     let mut f = r * k[14] + k[13];
     for &c in k[..13].iter().rev() {
         f = f * r + c;
+    }
+    // `reciprocalRadial` with a factor of 0 has no source radius: the pixel stays where it is, as `lcc_raw`'s
+    // `rectilinear2_source` leaves it (not a division by 0: infinite or NaN positions)
+    if st.reciprocal && f.is_zero() {
+        return (x, y);
     }
     let (rx, ry) = if st.reciprocal { (dx / f, dy / f) } else { (dx * f, dy * f) };
     let sx = rx + dx * (k[15] * 2.0) * dy + (r2 + dx * 2.0 * dx) * k[16];

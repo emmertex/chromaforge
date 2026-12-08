@@ -70,6 +70,11 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
 /// Lens corrections embedded in a raw's `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`: a DNG's own, or the
 /// raw reader's equivalent of the camera's correction, e.g. Panasonic / Leica RW2 distortion), re-expressed for the
 /// default-cropped, EXIF-oriented image. These are the only "profile" corrections the app applies.
+///
+/// What the lens keeps is not the whole list: without a `WarpRectilinear2` the first `WarpRectilinear` and the first
+/// `FixVignetteRadial`, with one up to `WARP_STAGES` warp stages in list order (the rest are not drawn), and the
+/// vignette is read at the source position whatever its place in the list. `lcc_raw::opcodes::apply_list3` applies
+/// every opcode in list order instead; `tests_lens_parity.rs` pins where the two agree and where they do not.
 pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens> {
     use lcc_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp, EmbeddedWarpStage, WARP_STAGES};
     use lcc_geom::Point;

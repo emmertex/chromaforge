@@ -26,6 +26,9 @@ pub trait Real:
     fn sqrt_nonneg(self) -> Self;
     /// `self` limited to `lo..=hi` (`lo <= hi`).
     fn clamp_range(self, lo: f64, hi: f64) -> Self;
+    /// Whether the value is exactly 0 (for an [`Interval`], every value in it is: `[0, 0]`; one that merely contains 0 is
+    /// not, and dividing by it is undecided anyway). For a caller that must leave a point alone where its divisor is 0.
+    fn is_zero(self) -> bool;
 }
 
 impl Real for f64 {
@@ -37,6 +40,9 @@ impl Real for f64 {
     }
     fn clamp_range(self, lo: f64, hi: f64) -> f64 {
         if lo <= hi { self.clamp(lo, hi) } else { self }
+    }
+    fn is_zero(self) -> bool {
+        self == 0.0
     }
 }
 
@@ -193,6 +199,10 @@ impl Real for Interval {
         }
         Interval::new(self.lo.clamp(lo, hi), self.hi.clamp(lo, hi))
     }
+
+    fn is_zero(self) -> bool {
+        self.lo == 0.0 && self.hi == 0.0
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +244,16 @@ mod tests {
             let cl = ib.clamp_range(-1.0, 2.0);
             prop_assert!(contains(cl, b.clamp_range(-1.0, 2.0)));
         }
+    }
+
+    #[test]
+    fn only_an_exact_zero_is_zero() {
+        assert!(0.0f64.is_zero() && (-0.0f64).is_zero());
+        assert!(!f64::MIN_POSITIVE.is_zero() && !f64::NAN.is_zero() && !(-1e-300f64).is_zero());
+        assert!(Interval::new(0.0, 0.0).is_zero());
+        assert!(!Interval::new(0.0, 1e-300).is_zero() && !Interval::new(-1e-300, 0.0).is_zero());
+        assert!(!Interval::new(-1.0, 1.0).is_zero(), "containing 0 is not being 0");
+        assert!(!Interval::UNDECIDED.is_zero());
     }
 
     #[test]

@@ -228,3 +228,126 @@ fn apply_list3_samples_where_the_pipeline_samples() {
     }
     assert!(compared > 5000, "{compared}");
 }
+
+// ---------------------------------------------------------------------------------------- vignette with a warp
+
+/// A distortion strong enough that a gain read before or after the warp differs visibly, and a vignette to go with it.
+fn strong_warp(centre: [f64; 2]) -> Opcode {
+    Opcode::WarpRectilinear { planes: vec![[0.93, 0.12, -0.03, 0.01, 0.0, 0.0]], center: centre }
+}
+fn strong_vignette(centre: [f64; 2]) -> Opcode {
+    Opcode::FixVignetteRadial { k: [0.5, -0.1, 0.0, 0.0, 0.0], center: centre }
+}
+
+/// What a flat image of ones becomes under `list` through `apply_list3`, and the pipeline's own value for the same
+/// pixel: its gain at the position its lens samples (`Warp::gain(src)`). Pairs for pixels away from the border.
+fn gains_raw_and_pipeline(size: (usize, usize), crop: Rect, list: &[Opcode]) -> Vec<(f64, f64)> {
+    let raw = raw_with(size, list, crop);
+    let (aw, ah) = (raw.active_area.width, raw.active_area.height);
+    let c = raw.crop.clipped(aw, ah);
+    let lens = embedded_lens(&raw).unwrap();
+    let vignette = lens.vignette.expect("the vignette reaches the pipeline");
+    let mut img = Rgb32f::filled(aw, ah, [1.0; 3]);
+    apply_list3(list, &mut img).unwrap();
+    let mut pairs = Vec::new();
+    for y in (0..c.height).step_by(9) {
+        for x in (0..c.width).step_by(7) {
+            let (wx, wy) = ((x + c.x) as f64, (y + c.y) as f64);
+            if [wx, wy].iter().zip([aw, ah]).any(|(&v, n)| v < MARGIN || v > n as f64 - 1.0 - MARGIN) {
+                continue;
+            }
+            for ch in 0..3 {
+                let (sx, sy) = pipeline_source(&lens, c, ch, (x, y));
+                let src = Point::new(sx - c.x as f64 + 0.5, sy - c.y as f64 + 0.5);
+                pairs.push((
+                    f64::from(img.data[(y + c.y) * aw + x + c.x][ch]),
+                    embedded_vignette_gain(&vignette, src, c.width as f64, c.height as f64),
+                ));
+            }
+        }
+    }
+    pairs
+}
+
+/// The list shape the Fujifilm reader emits (`raf_lens::corrections`: the vignette gain, then the warp; its table is the
+/// illumination at the recorded image's radius): `apply_list3`, which acts in list order, gives each pixel the gain at the
+/// position the warp samples it from, which is how the pipeline reads a vignette. The two consumers agree on it.
+#[test]
+fn a_vignette_then_a_warp_gains_the_same_through_the_raw_applier_and_the_pipeline() {
+    let mut compared = 0;
+    for (size, crop) in cases() {
+        for centre in [[0.5, 0.5], [0.48, 0.53]] {
+            let list = [strong_vignette(centre), strong_warp(centre)];
+            for (raw_gain, pipeline_gain) in gains_raw_and_pipeline(size, crop, &list) {
+                // (the raw side interpolates the gain between pixels: second order, far below the gap pinned next)
+                assert!((raw_gain - pipeline_gain).abs() < 2e-4, "{size:?} {crop:?} {centre:?}: {raw_gain} vs {pipeline_gain}");
+                compared += 1;
+            }
+        }
+    }
+    assert!(compared > 3000, "{compared}");
+}
+
+/// The one difference left between the consumers, pinned (review pass 20261207-99c6): the pipeline stores a warp and a
+/// vignette separately and reads the vignette at the source position whatever order the list had, so a list that
+/// warps first (a foreign DNG's `[WarpRectilinear, FixVignetteRadial]`) is drawn as if the vignette came first, while
+/// `apply_list3` (the DNG tone and colour fits) gains the corrected picture. Which order such a file means is a
+/// reading of the DNG specification this repository has no copy of, so neither side is changed; if the pipeline ever
+/// keeps the order, this test is the place to change.
+#[test]
+fn a_warp_then_a_vignette_is_read_at_the_source_by_the_pipeline_whatever_the_order() {
+    let centre = [0.5, 0.5];
+    let (size, crop) = ((480, 320), Rect::new(0, 0, 480, 320));
+    let warp_first = gains_raw_and_pipeline(size, crop, &[strong_warp(centre), strong_vignette(centre)]);
+    let vignette_first = gains_raw_and_pipeline(size, crop, &[strong_vignette(centre), strong_warp(centre)]);
+    assert_eq!(warp_first.len(), vignette_first.len());
+    // the pipeline's gains do not depend on the order
+    assert!(warp_first.iter().zip(&vignette_first).all(|(a, b)| (a.1 - b.1).abs() < 1e-12));
+    // the raw applier's do: by half a percent of gain somewhere, 25 times the interpolation noise
+    let apart = warp_first.iter().map(|&(raw, pipeline)| (raw - pipeline).abs()).fold(0.0, f64::max);
+    assert!(apart > 0.005, "{apart}");
+}
+
+/// `reciprocalRadial` with a radial factor of 0 (no coefficient but the tangential ones): both consumers leave the pixel
+/// where it is. The pipeline used to divide by 0 and sample at infinity or NaN.
+#[test]
+fn a_degenerate_reciprocal_factor_leaves_the_pixel_in_place_in_both_consumers() {
+    let degenerate = wr2_set(&[], [0.001, -0.0005], [0.0, 1.0]);
+    let list = [Opcode::WarpRectilinear2 { planes: vec![degenerate], center: [0.5, 0.5], reciprocal: true, optional: false }];
+    let (size, crop) = ((480, 320), Rect::new(10, 6, 452, 304));
+    let raw = raw_with(size, &list, crop);
+    let active = (raw.active_area.width, raw.active_area.height);
+    let c = raw.crop.clipped(active.0, active.1);
+    let lens = embedded_lens(&raw).expect("the stage reaches the pipeline");
+    for (x, y) in [(0, 0), (c.width - 1, c.height - 1), (100, 200), (226, 152)] {
+        let whole = ((x + c.x) as f64, (y + c.y) as f64);
+        let (rx, ry) = raw_source(&list, active, 1, whole);
+        let (px, py) = pipeline_source(&lens, c, 1, (x, y));
+        assert_eq!((rx, ry), whole, "raw ({x}, {y})");
+        assert!((px - whole.0).abs() < 1e-9 && (py - whole.1).abs() < 1e-9, "pipeline ({x}, {y}): {px}, {py}");
+    }
+}
+
+/// What the pipeline keeps of a list longer than its lens has room for, pinned (`apply_list3` applies up to its pass
+/// cap of every kind): the first `WarpRectilinear` when there is no `WarpRectilinear2`, the first `FixVignetteRadial`,
+/// and the first `WARP_STAGES` stages of a chain. The rest is not drawn.
+#[test]
+fn the_pipeline_keeps_the_first_of_each_kind_and_the_first_stages_of_a_chain() {
+    let (size, crop) = ((480, 320), Rect::new(0, 0, 480, 320));
+    let wr = |k0: f64| Opcode::WarpRectilinear { planes: vec![[k0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+    let vig = |k0: f64| Opcode::FixVignetteRadial { k: [k0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] };
+    let lens = embedded_lens(&raw_with(size, &[wr(0.9), vig(0.2), wr(0.8), vig(0.3)], crop)).unwrap();
+    assert_eq!(lens.warp.map(|w| w.planes[0][0]), Some(0.9));
+    assert_eq!(lens.vignette.map(|v| v.k[0]), Some(0.2));
+    assert!(!lens.has_stages());
+    let wr2 = |k0: f64| {
+        let mut set = [0.0; WR2_LEN];
+        (set[0], set[18]) = (k0, 1.0);
+        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, optional: false }
+    };
+    let list: Vec<Opcode> = [1.01, 1.02, 1.03, 1.04, 1.05].map(wr2).to_vec();
+    let lens = embedded_lens(&raw_with(size, &list, crop)).unwrap();
+    let kept: Vec<f64> = lens.stages.iter().flatten().map(|s| s.planes[0][0]).collect();
+    assert_eq!(kept, vec![1.01, 1.02, 1.03]);
+    assert!(lens.warp.is_none());
+}
