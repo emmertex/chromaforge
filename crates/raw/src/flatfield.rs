@@ -470,6 +470,59 @@ mod tests {
         v.iter().sum::<f64>() / v.len() as f64
     }
 
+    /// The lattice's size rules, at / just below / just above each threshold (spacing 86 px, so the long side's point count
+    /// is `round(long / 86) + 1` before the clamp, `.5` rounding up; the short side's is `round(short / long * (n − 1)) + 1`
+    /// before its floor of 3). Orientation: the long side's count goes to the long axis, and a square frame is the wide case.
+    #[test]
+    fn the_lattice_is_clamped_to_17_to_97_points_along_the_long_side_and_never_below_3_across() {
+        // the cap: 97 points are reached at 8213 px (95.5 spacings, rounds to 96, plus one) and the count holds from there
+        // (8299 px is 96.5 spacings: 98 before the clamp)
+        for (long, want) in [(8212, 96), (8213, 97), (8214, 97), (8298, 97), (8299, 97), (12000, 97), (40000, 97)] {
+            assert_eq!(lattice(long, long)[0], want, "{long} px square");
+        }
+        assert_eq!(lattice(12000, 8000), [97, 65], "a 96 MP frame: the cap on the long side, the short side keeps the spacing square");
+        assert_eq!(lattice(8000, 12000), [65, 97], "and the other way up");
+        // the long side's floor: 17 points up to 1418 px (16.5 spacings is 18), 18 from 1419; below it everything is 17
+        for (long, want) in [(68, 17), (1247, 17), (1332, 17), (1333, 17), (1334, 17), (1418, 17), (1419, 18)] {
+            assert_eq!(lattice(long, long)[0], want, "{long} px square");
+        }
+        // the short side keeps the spacing square from 3 points: 2.5 lattice steps of the 48-point 4000 px side are at 212.8 px,
+        // 1.5 at 127.7 px; a narrower strip is floored to 3
+        for (short, want) in [(68, 3), (127, 3), (128, 3), (212, 3), (213, 4)] {
+            assert_eq!(lattice(short, 4000), [want, 48], "{short} × 4000");
+            assert_eq!(lattice(4000, short), [48, want], "4000 × {short}");
+        }
+        // a strip whose short side would round to a single point (or none) still has 3: a lattice of one point has no spacing
+        assert_eq!(lattice(68, 20000), [3, 97]);
+        assert_eq!(lattice(20000, 68), [97, 3]);
+    }
+
+    /// A narrow reference (68 px, the smallest side measured, by 4000 or 20000): the short axis keeps its 3 lattice points, so
+    /// the map's spacing (`1 / (points − 1)`) is finite, the gains are finite and in range, and the fit still flattens the
+    /// strip's long axis. (With fewer points the spacing is `1/0`, and the gains NaN.)
+    #[test]
+    fn a_narrow_reference_gets_a_finite_fit() {
+        for (w, h) in [(68, 4000), (4000, 68), (68, 20000)] {
+            let reference = mosaic(w, h, |x, y, c| 0.6 * vignette(w, h, x, y, c));
+            let ff = fit(&reference).unwrap();
+            assert_eq!(ff.ops.len(), 4, "{w} × {h}: one map per Bayer site");
+            let [ph, pv] = lattice(w, h);
+            for op in &ff.ops {
+                let Opcode::GainMap { points_v, points_h, spacing, gains, .. } = op else { panic!("{w} × {h}: a gain map expected") };
+                assert_eq!((*points_h as usize, *points_v as usize), (ph, pv), "{w} × {h}");
+                assert!(*points_h >= 3 && *points_v >= 3, "{w} × {h}: three points on each axis at least");
+                assert!(spacing.iter().all(|s| s.is_finite() && *s > 0.0 && *s <= 0.5), "{w} × {h}: spacing {spacing:?}");
+                assert_eq!(gains.len(), ph * pv);
+                assert!(gains.iter().all(|g| g.is_finite() && (MIN_GAIN..=MAX_GAIN).contains(g)), "{w} × {h}: gains finite and in range");
+            }
+            // applying it to a target of the same layout works and leaves finite samples
+            let mut target = mosaic(w, h, |x, y, c| 0.3 * vignette(w, h, x, y, c));
+            apply(&ff, &mut target).unwrap();
+            let n = crate::decode(&crate::write_dng(&target, &Default::default()).unwrap()).unwrap().normalized().unwrap();
+            assert!(n.data.iter().all(|v| v.is_finite()), "{w} × {h}");
+        }
+    }
+
     /// A steep fall-off is followed to the corners and edges: corrected, every colour is within 0.03 EV of the middle
     /// there. The frame is large enough for a lattice as dense, relative to the fall-off, as a real raw's (43 points
     /// along the long side here, 97 on a 45 MP raw). A degree-4 surface through 17 × 17 points missed by more.
