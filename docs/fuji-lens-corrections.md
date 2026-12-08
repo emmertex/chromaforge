@@ -65,7 +65,14 @@ one before made, and the table is the illumination at the radius in the *recorde
 recorded picture and the warp then moves the gained pixels. The develop pipeline reads a vignette at the source position
 whatever the list order (the same thing for this order), so the render and the raw reader's own `apply_list3` agree on
 a RAF (`crates/engine/src/tests_lens_parity.rs`). Written the other way round, `apply_list3` would gain the corrected
-picture instead: about half a percent of gain at the corners of a strongly distorted frame.
+picture instead, the gain at the position it writes, not at the one the warp samples: for the strongly distorted test
+lens of that file (source radius `0.93 r + 0.12 r³ − 0.03 r⁵ + 0.01 r⁷` in units of the farthest corner, gain
+`1 + 0.5 r² − 0.1 r⁴`) the two gains differ by up to 0.95 % of gain inside the frame (the `apply_list3` one the larger, out to
+r = 0.76, where this warp pulls the sample inward) and by 1.8 % at the corners (the pipeline's the larger). The test
+measures both figures from the formulas and bounds the real difference by them. Which order a foreign DNG's
+`[WarpRectilinear, FixVignetteRadial]` means is a reading of the DNG specification this repository has no copy of, so
+neither consumer is changed for it; if the pipeline is made to keep the list order the difference is 0 and that test
+still passes.
 
 ## Validation
 

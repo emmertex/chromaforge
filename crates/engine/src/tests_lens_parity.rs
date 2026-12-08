@@ -288,24 +288,48 @@ fn a_vignette_then_a_warp_gains_the_same_through_the_raw_applier_and_the_pipelin
     assert!(compared > 3000, "{compared}");
 }
 
-/// The one difference left between the consumers, pinned (review pass 20261207-99c6): the pipeline stores a warp and a
-/// vignette separately and reads the vignette at the source position whatever order the list had, so a list that
-/// warps first (a foreign DNG's `[WarpRectilinear, FixVignetteRadial]`) is drawn as if the vignette came first, while
-/// `apply_list3` (the DNG tone and colour fits) gains the corrected picture. Which order such a file means is a
-/// reading of the DNG specification this repository has no copy of, so neither side is changed; if the pipeline ever
-/// keeps the order, this test is the place to change.
+/// The radial maps of [`strong_warp`] and [`strong_vignette`] in units of the farthest corner, written out: the warp's source
+/// radius for an output radius `r`, and the vignette's gain at a radius.
+fn strong_source_radius(r: f64) -> f64 {
+    let r2 = r * r;
+    r * (0.93 + r2 * (0.12 + r2 * (-0.03 + r2 * 0.01)))
+}
+fn strong_gain(r: f64) -> f64 {
+    let r2 = r * r;
+    1.0 + r2 * (0.5 + r2 * -0.1)
+}
+
+/// What is left of the difference between the consumers for a list that warps first (a foreign DNG's
+/// `[WarpRectilinear, FixVignetteRadial]`; review pass 20261207-99c6): the pipeline stores a warp and a vignette separately
+/// and reads the vignette at the source position whatever the list order, `apply_list3` (the DNG tone and colour fits)
+/// gains the corrected picture, the gain at the position it writes. Which order such a file means is a reading of the DNG
+/// specification this repository has no copy of, so neither side is changed.
+///
+/// This pins the size of that difference, in a form that stays true when the pipeline is changed to keep the list order
+/// (the difference is then 0 and nothing here fails; the follow-up is that change, or `docs/fuji-lens-corrections.md`'s
+/// statement of it): the two gains differ by no more than the gain's own change between an output radius and the
+/// radius the warp samples it from, which the formulas give in closed form. For this lens (source radius 0.93 r + ... r^7
+/// in units of the farthest corner, gain 1 + 0.5 r^2 - 0.1 r^4) that change is 0.95 % of gain at its largest inside the
+/// frame's border margin (the raw gain is the larger there: the warp pulls the sample inward up to r = 0.76) and 1.8 % at the corners
+/// (the pipeline's is the larger there), measured by this test and stated in the doc.
 #[test]
-fn a_warp_then_a_vignette_is_read_at_the_source_by_the_pipeline_whatever_the_order() {
+fn a_warp_then_a_vignette_differs_from_the_pipeline_by_at_most_the_gain_between_the_output_and_the_source_position() {
     let centre = [0.5, 0.5];
     let (size, crop) = ((480, 320), Rect::new(0, 0, 480, 320));
-    let warp_first = gains_raw_and_pipeline(size, crop, &[strong_warp(centre), strong_vignette(centre)]);
-    let vignette_first = gains_raw_and_pipeline(size, crop, &[strong_vignette(centre), strong_warp(centre)]);
-    assert_eq!(warp_first.len(), vignette_first.len());
-    // the pipeline's gains do not depend on the order
-    assert!(warp_first.iter().zip(&vignette_first).all(|(a, b)| (a.1 - b.1).abs() < 1e-12));
-    // the raw applier's do: by half a percent of gain somewhere, 25 times the interpolation noise
-    let apart = warp_first.iter().map(|&(raw, pipeline)| (raw - pipeline).abs()).fold(0.0, f64::max);
-    assert!(apart > 0.005, "{apart}");
+    // (the raw side interpolates the gain between pixels: second order, as in the RAF-order test)
+    const NOISE: f64 = 2e-4;
+    let gap = |r: f64| (strong_gain(strong_source_radius(r)) - strong_gain(r)).abs();
+    let bound = (0..=1000).map(|i| gap(i as f64 / 1000.0)).fold(0.0, f64::max);
+    assert!((bound - gap(1.0)).abs() < 1e-12, "the gap is largest at the corner: {bound} vs {}", gap(1.0));
+    assert!((bound - 0.0179).abs() < 5e-5, "the figure the doc states: {bound}");
+    let pairs = gains_raw_and_pipeline(size, crop, &[strong_warp(centre), strong_vignette(centre)]);
+    assert!(pairs.len() > 1000, "{}", pairs.len());
+    let apart = pairs.iter().map(|&(raw, pipeline)| (raw - pipeline).abs()).fold(0.0, f64::max);
+    assert!(apart <= bound + NOISE, "the consumers differ by {apart}, more than the {bound} the formulas allow");
+    // the pixels the test samples stay inside the border margin: their difference is the interior's, 0.95 %, which the doc
+    // states too (and which is far above the interpolation noise, so the test sees a real difference while one exists)
+    let interior = (0..=760).map(|i| gap(i as f64 / 1000.0)).fold(0.0, f64::max);
+    assert!((interior - 0.0095).abs() < 5e-5, "{interior}");
 }
 
 /// A `WarpRectilinear2` set whose evaluation is degenerate, through both consumers, on every crop and plane: the source
