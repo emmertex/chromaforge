@@ -28,13 +28,23 @@
 //!
 //! # Input contract
 //!
-//! [`Normalized`] data is expected to be finite ([`crate::RawImage::normalized`] guarantees it). The Bayer methods
-//! still never panic on anything else and always return finite pixels: when a scan of the samples finds a
-//! non-finite one (NaN, ±∞ of a damaged float raw), the mosaic is read with those samples as 0 ("black"), so
-//! every method treats them alike, and only the pixels around a bad sample differ from what a clean mosaic gives.
-//! Finite samples are never altered (the ones past about 1e30 in magnitude have no meaning to a picture and are not
-//! promised a finite result), so the common path pays one scan and no copy. A mosaic that is not consistent
-//! (see [`try_demosaic_with`]) is refused: [`demosaic_with`] returns a 0 × 0 picture for it.
+//! [`Normalized`] data is expected to be finite ([`crate::RawImage::normalized`] guarantees it). What the entry points
+//! do with anything else, exactly:
+//!
+//! - **One sample a pixel with a colour filter array** (every method, Bayer or not): the samples are scanned, and the
+//!   mosaic is read with every non-finite one (NaN, ±∞ of a damaged float raw) as 0 ("black"), so every method treats them
+//!   alike. A finite sample is never altered (the common path pays one scan and no copy), whatever its size. The picture the
+//!   method returns is scanned too: a pixel that came out NaN or ±∞ anyway, because the interpolation overflowed on a huge
+//!   finite sample (it starts from about 1e36 with [`Method::Detail`] and about 2e38 with the others, whose
+//!   Hamilton–Adams estimate doubles a sample), reads 0. So the picture is always finite, and only the pixels around
+//!   such a sample differ from what a clean mosaic gives. Values below 0 are read by [`Method::Rcd`] as 0 (its ratios
+//!   need it); the other methods keep them. Past that, no method clamps: normalised data carries headroom above white.
+//! - **Three or more samples a pixel, and one sample a pixel without a colour filter array** (a monochrome sensor): copied
+//!   as they are (a fourth sample is dropped), non-finite ones included. They are not scanned.
+//! - **A mosaic that is not consistent** (see [`try_demosaic_with`]) is refused: [`demosaic_with`] returns a 0 × 0 picture
+//!   for it.
+//!
+//! No method panics on any of it.
 
 mod ahd;
 mod bilinear;
@@ -217,11 +227,31 @@ fn all_finite(data: &[f32]) -> bool {
     data.par_chunks(1 << 16).all(|c| c.iter().fold(true, |ok, v| ok & v.is_finite()))
 }
 
+/// The samples as the methods read them: every non-finite one as 0, the rest as they are (borrowed untouched when all
+/// are finite).
+fn finite_samples(data: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    if all_finite(data) {
+        std::borrow::Cow::Borrowed(data)
+    } else {
+        std::borrow::Cow::Owned(data.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect())
+    }
+}
+
+/// Every non-finite value of `v` set to 0, after one scan that finds none in the usual case (a picture from finite
+/// samples is finite unless the interpolation overflowed).
+fn zero_non_finite(v: &mut [f32]) {
+    if !all_finite(v) {
+        for x in v.iter_mut().filter(|x| !x.is_finite()) {
+            *x = 0.0;
+        }
+    }
+}
+
 /// [`demosaic_with`] that says why it refused. A `Normalized` is consistent when `cpp` is at least 1, `data` holds
 /// exactly `width × height × cpp` samples (a zero side is an empty picture, of the size it names) and, for one
 /// sample a pixel with a colour filter array, that array is a valid pattern (non-empty, at most 16 × 16, exactly
-/// `width × height` entries, only colours 0 to 2). Samples that are not finite are read as 0 (see the module docs);
-/// three-sample and monochrome data pass through as they are.
+/// `width × height` entries, only colours 0 to 2). On a mosaic, samples that are not finite are read as 0 and pixels that
+/// overflowed come out 0; three-sample and monochrome data pass through as they are (see the module docs).
 pub fn try_demosaic_with(n: &Normalized, method: Method, opts: Options) -> Result<Rgb32f, DemosaicError> {
     let (w, h, cpp) = (n.width, n.height, n.cpp);
     if cpp == 0 {
@@ -259,14 +289,10 @@ pub fn try_demosaic_with(n: &Normalized, method: Method, opts: Options) -> Resul
         (None, _) => Rgb32f { width: w, height: h, data: n.data.iter().map(|&v| [v; 3]).collect() },
         (Some(cfa), _) => {
             // the one place that handles a sample that is not finite, so every method sees the same mosaic
-            let cleaned: Vec<f32>;
-            let data: &[f32] = if all_finite(&n.data) {
-                &n.data
-            } else {
-                cleaned = n.data.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect();
-                &cleaned
-            };
-            dispatch(&Mosaic { w, h, data, cfa }, method, opts)
+            let data = finite_samples(&n.data);
+            let mut rgb = dispatch(&Mosaic { w, h, data: &data, cfa }, method, opts);
+            zero_non_finite(rgb.data.as_flattened_mut());
+            rgb
         }
     })
 }
@@ -290,7 +316,8 @@ pub fn try_demosaic_with(n: &Normalized, method: Method, opts: Options) -> Resul
 /// `None` when the mosaic is not one this can rebuild: already demosaiced data (`cpp != 1`), no CFA, a
 /// CFA that is already Bayer (read that one as it is), a pattern whose size does not match its colours
 /// or holding a colour that is not red, green or blue (RGBE, CYGM) or missing one of the three, or a
-/// size that does not match the samples.
+/// size that does not match the samples. The samples are read as [`try_demosaic_with`] reads a mosaic: a sample that is not
+/// finite as 0, and a value that came out not finite (an overflow on a huge sample) as 0.
 pub fn remosaic_rggb(n: &Normalized) -> Option<Normalized> {
     let cfa = n.cfa.as_ref()?;
     if n.cpp != 1 || cfa.is_bayer() {
@@ -305,7 +332,9 @@ pub fn remosaic_rggb(n: &Normalized) -> Option<Normalized> {
     if n.width == 0 || n.height == 0 || n.width.checked_mul(n.height) != Some(n.data.len()) {
         return None;
     }
-    let data = xtrans::rggb(&Mosaic { w: n.width, h: n.height, data: &n.data, cfa });
+    let samples = finite_samples(&n.data);
+    let mut data = xtrans::rggb(&Mosaic { w: n.width, h: n.height, data: &samples, cfa });
+    zero_non_finite(&mut data);
     Some(Normalized { width: n.width, height: n.height, cpp: 1, data, cfa: Some(Cfa::bayer_static("RGGB")) })
 }
 
@@ -372,6 +401,34 @@ mod tests {
 
     fn run(img: &Rgb32f, cfa: &Cfa, m: Method) -> Rgb32f {
         demosaic(&mosaic_from_rgb(img, cfa), m)
+    }
+
+    /// F38: the Bayer methods take mosaics from 4 × 4 up; a mosaic under 4 on either axis is bilinear whatever the method asked
+    /// for. At, one under and one over the gate on each axis (and every combination): the answer of every method is the bilinear
+    /// one exactly where an axis is under 4, and is the method's own (not the bilinear picture) where both are 4 or more.
+    #[test]
+    fn a_bayer_mosaic_under_four_pixels_on_either_axis_is_bilinear_whatever_the_method() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let mut seed = 99u32;
+        for w in 1usize..=6 {
+            for h in 1usize..=6 {
+                let data: Vec<f32> = (0..w * h)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        0.05 + 0.9 * (seed >> 8) as f32 / (1u32 << 24) as f32
+                    })
+                    .collect();
+                let n = Normalized { width: w, height: h, cpp: 1, data, cfa: Some(cfa.clone()) };
+                let bilinear = demosaic(&n, Method::Bilinear);
+                for m in [Method::Ppg, Method::Ahd, Method::Detail, Method::Rcd] {
+                    let out = demosaic(&n, m);
+                    assert_eq!((out.width, out.height), (w, h), "{m:?} {w}x{h}");
+                    assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())), "{m:?} {w}x{h}");
+                    let same = out.data.iter().zip(&bilinear.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits));
+                    assert_eq!(same, w < 4 || h < 4, "{m:?} {w}x{h}: the bilinear picture exactly when an axis is under 4");
+                }
+            }
+        }
     }
 
     #[test]

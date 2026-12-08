@@ -235,3 +235,83 @@ fn detail_green_survives_gradients_past_the_float_range() {
         assert!(all_finite(&out));
     }
 }
+
+/// The mosaic `side` × `side` of a flat 0.5 with `spots` samples of `v` (a 3 × 3 cluster of them from the centre, row by row).
+fn with_spots(pat: Option<Cfa>, side: usize, v: f32, spots: usize) -> Normalized {
+    let mut data = vec![0.5f32; side * side];
+    let c = side / 2;
+    for k in 0..spots {
+        data[(c + k % 3) * side + c + k / 3] = v;
+    }
+    Normalized { width: side, height: side, cpp: 1, data, cfa: pat }
+}
+
+/// F21: a finite sample of any size gives a finite picture, from every method on a Bayer and on an X-Trans mosaic (the
+/// interpolation overflows on huge samples, and a pixel that overflowed reads 0), and the damage stays near the sample.
+#[test]
+fn a_finite_sample_of_any_size_gives_a_finite_picture_in_every_method() {
+    let layouts = [
+        ("RGGB", Cfa::bayer("RGGB"), 24usize),
+        ("GRBG", Cfa::bayer("GRBG"), 24),
+        ("X-Trans", Some(Cfa::xtrans()), 36),
+        ("small X-Trans", Some(Cfa::xtrans()), 12),
+    ];
+    for (name, cfa, side) in layouts {
+        for m in METHODS {
+            for v in [1e30f32, 1e36, 1e37, 5e37, 1e38, 2e38, 3e38, 3.3e38, f32::MAX] {
+                for sign in [1.0f32, -1.0] {
+                    for spots in [1usize, 2, 9] {
+                        let out = demosaic(&with_spots(cfa.clone(), side, sign * v, spots), m);
+                        assert_eq!((out.width, out.height), (side, side), "{name} {m:?}");
+                        assert!(all_finite(&out), "{name} {m:?} {} spots of {}", spots, sign * v);
+                    }
+                }
+            }
+            // the whole picture at the largest finite value
+            let full = Normalized { width: side, height: side, cpp: 1, data: vec![f32::MAX; side * side], cfa: cfa.clone() };
+            assert!(all_finite(&demosaic(&full, m)), "{name} {m:?} all at f32::MAX");
+            let full = Normalized { data: vec![f32::MIN; side * side], ..full };
+            assert!(all_finite(&demosaic(&full, m)), "{name} {m:?} all at f32::MIN");
+        }
+    }
+    // (the same for the RGGB rebuild of a mosaic that is not Bayer)
+    for v in [3e38f32, f32::MAX, -f32::MAX] {
+        let re = remosaic_rggb(&with_spots(Some(Cfa::xtrans()), 36, v, 9)).expect("an X-Trans mosaic");
+        assert!(re.data.iter().all(|x| x.is_finite()), "{v}");
+        // (a sample that is not a number is a 0: the same rebuild as with the zero written in)
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let nan = remosaic_rggb(&with_spots(Some(Cfa::xtrans()), 36, bad, 9)).expect("an X-Trans mosaic");
+            let zero = remosaic_rggb(&with_spots(Some(Cfa::xtrans()), 36, 0.0, 9)).expect("an X-Trans mosaic");
+            assert!(nan.data.iter().all(|x| x.is_finite()));
+            assert_eq!(nan.data.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), zero.data.iter().map(|x| x.to_bits()).collect::<Vec<_>>(), "{bad}");
+        }
+    }
+    // locality on a Bayer mosaic: a pixel 16 or more away from a huge sample is what it is without it
+    let (side, c) = (48usize, 24usize);
+    for m in METHODS {
+        let clean = demosaic(&with_spots(Cfa::bayer("RGGB"), side, 0.5, 1), m);
+        for v in [1e30f32, 3e38, f32::MAX] {
+            let out = demosaic(&with_spots(Cfa::bayer("RGGB"), side, v, 1), m);
+            let far = (0..side).flat_map(|y| (0..side).map(move |x| (x, y))).filter(|&(x, y)| x.abs_diff(c) >= 16 || y.abs_diff(c) >= 16);
+            for (x, y) in far {
+                assert_eq!(out.get(x, y).map(f32::to_bits), clean.get(x, y).map(f32::to_bits), "{m:?} {v}: ({x}, {y})");
+            }
+        }
+    }
+}
+
+/// F21: the limits the module docs state. Without the final scan the interpolation does overflow: Detail from about 1e36 (it is
+/// finite at 1e34), the other Bayer methods from about 2e38 (finite at 1e38, a sample being doubled by the Hamilton–Adams
+/// estimate), and that is what the scan repairs (`demosaic` itself is finite on both sides).
+#[test]
+fn the_stated_overflow_limits_are_where_the_interpolation_gives_out() {
+    let cfa = Cfa::bayer("RGGB").unwrap();
+    for (m, below, above) in [(Method::Detail, 1e34f32, 1e37f32), (Method::Ahd, 1e38, 3e38), (Method::Rcd, 1e38, 3e38)] {
+        for (v, overflows) in [(below, false), (above, true)] {
+            let n = with_spots(Some(cfa.clone()), 24, v, 9);
+            let raw = dispatch(&Mosaic { w: 24, h: 24, data: &n.data, cfa: &cfa }, m, Options::default());
+            assert_eq!(!all_finite(&raw), overflows, "{m:?} at {v}");
+            assert!(all_finite(&demosaic(&n, m)), "{m:?} at {v}");
+        }
+    }
+}
