@@ -3526,3 +3526,48 @@ fn with_the_overlay_off_a_brush_stroke_is_never_drawn_in_the_overlay_colour() {
     stroke(&mut h, 0.8, true);
     h.settle(SETTLE);
 }
+
+/// The Brush key on a photo whose mask came selected (landed on, or carried from the photo before) arms a
+/// NEW mask: no old mask shows its handles, and the first stroke makes a mask of its own instead of
+/// going into the gradient.
+#[test]
+fn the_brush_key_on_a_photo_with_a_gradient_arms_a_new_mask_and_leaves_the_gradient_alone() {
+    let mut h = detail("panel.masking");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let (a, b, e) = (ids[0], ids[1], ids[2]);
+    // a gradient on a, synced to b; another one on e alone
+    exec(&mut h, "library.select", json!({"ids": [e]}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    exec(&mut h, "library.select", json!({"ids": [a, b], "active": a}));
+    exec(&mut h, "develop.autoSync", json!({"on": true}));
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.3], "end": [0.5, 0.6]}));
+    exec(&mut h, "develop.autoSync", json!({"on": false}));
+    for (what, land) in [("the linked copy carried over", b), ("a mask landed on", e)] {
+        exec(&mut h, "library.select", json!({"ids": [if land == b { a } else { b }]}));
+        h.step();
+        exec(&mut h, "library.select", json!({"ids": [land]}));
+        h.step();
+        h.step();
+        let before = develop(&h).masks.clone();
+        assert_eq!(before.len(), 1, "{what}");
+        assert_eq!(h.app.session.active_mask, Some(before[0].id), "{what}: the gradient is selected on arrival");
+        exec(&mut h, "tool.brush", json!({}));
+        h.step();
+        assert_eq!(h.app.session.active_mask, None, "{what}: no old mask is selected, so no handles or guide lines");
+        assert!(h.app.ui.mask_new.is_some() && h.app.ui.tool == "brush", "{what}: a new brush mask is armed");
+        // (clear of both gradients' pins: a click on another mask's pin selects that mask)
+        brush_at(&mut h, 0.2, 0.8);
+        let after = develop(&h).masks;
+        assert_eq!(after.len(), 2, "{what}: the stroke made a mask of its own");
+        assert_eq!(after[0], before[0], "{what}: the gradient is as it was");
+        assert!(matches!(after[1].components[0].shape, MaskShape::Brush { .. }), "{what}");
+        // a mask picked on purpose is painted into by the key
+        exec(&mut h, "mask.select", json!({"id": before[0].id}));
+        exec(&mut h, "tool.brush", json!({}));
+        assert_eq!(h.app.session.active_mask, Some(before[0].id), "{what}: picked on purpose, kept");
+        h.settle(SETTLE);
+        // (back to one mask on the photo for the next round)
+        exec(&mut h, "mask.delete", json!({"id": after[1].id}));
+        exec(&mut h, "tool.none", json!({}));
+    }
+}
