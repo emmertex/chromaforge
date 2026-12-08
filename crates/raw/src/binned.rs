@@ -74,7 +74,10 @@ impl RawImage {
 
     /// Like [`RawImage::develop`] at `1/k` of the size (camera RGB, white = 1.0, `OpcodeList3` and the default crop
     /// applied, not oriented). `None` when the data cannot be binned ([`RawImage::can_bin`]) or its `OpcodeList3`
-    /// holds an operation that needs every pixel ([`crate::opcodes::Opcode::binned`]); callers then demosaic.
+    /// holds an operation that needs every pixel ([`crate::opcodes::Opcode::binned`]); callers then demosaic. A gain
+    /// map, a lens warp or a vignette correction of the `OpcodeList3` is applied to the binned picture re-expressed
+    /// for it, and gives what developing at full size and then binning gives, within the bounds stated there, also
+    /// when the active area is not a multiple of `k`.
     pub fn develop_binned(&self, k: usize, clip: f32) -> Result<Option<Rgb32f>> {
         Ok(self.bin(k, clip, true)?.map(|(img, _)| img))
     }
@@ -305,8 +308,8 @@ impl RawImage {
     fn bin_geometry(&self, k: usize) -> Option<BinGeometry> {
         // `OpcodeList3` (lens shading as a gain map, lens corrections) works on the demosaiced active area: its
         // operations re-expressed for the binned image, or a full-size develop when one needs every pixel
-        let list3 = self.opcodes.list3.iter().map(|op| op.binned(k)).collect::<Option<Vec<_>>>()?;
         let a = self.active_area;
+        let list3 = self.opcodes.list3.iter().map(|op| op.binned(k, a.width, a.height)).collect::<Option<Vec<_>>>()?;
         let whole = crate::Rect::new(0, 0, a.width, a.height);
         let crop = self.crop.clipped(a.width, a.height);
         let crop = if crop.width < k || crop.height < k { whole } else { crop };
@@ -1168,7 +1171,7 @@ mod list3_tests {
                 map_planes: 1,
                 gains: vec![1.0]
             }
-            .binned(2)
+            .binned(2, 32, 24)
             .is_none()
         );
     }
@@ -1416,5 +1419,217 @@ mod list3_tests {
         assert!(raw.can_bin(2));
         raw.pixel_aspect = 1.0;
         assert!(raw.can_bin(super::MAX_BIN_FACTOR) && !raw.can_bin(super::MAX_BIN_FACTOR + 1) && !raw.can_bin(usize::MAX));
+    }
+
+    // ---- developing binned agrees with developing full size and then binning (OpcodeList3) ----
+
+    /// A smooth three-sample picture of `w × h` pixels (a ramp in each direction and a bit of curvature, a different
+    /// slope in each channel) as sensor values for [`rgb_raw`]: no sample is near the clip level, and a block's mean is
+    /// close to its middle sample, so the two ways of developing differ only by what the list does to the block.
+    fn ramp(w: usize, h: usize) -> impl Fn(usize, usize, usize) -> u16 {
+        move |x, y, c| {
+            let (u, v) = (x as f32 / (w - 1) as f32, y as f32 / (h - 1) as f32);
+            (3000.0 + 4000.0 * u + 2000.0 * v * (1.0 + 0.5 * c as f32) + 1000.0 * u * v + 600.0 * c as f32) as u16
+        }
+    }
+
+    /// The whole-image area of `w × h`, every plane.
+    fn all_of(w: usize, h: usize) -> Area {
+        Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 }
+    }
+
+    /// A lens-shading gain map over the whole image that is the plane `0.8 + 1.0·h + 0.6·v` (h, v the relative column and
+    /// row), as a 3 × 4 grid that starts away from the image's edges (origin 0.05 / 0.1, spacing 0.45 / 0.3): the
+    /// grid points are exactly on the plane, so between them the gain is exact and beyond them it is held.
+    fn shading(w: usize, h: usize) -> Opcode {
+        let gains = (0..3)
+            .flat_map(|iy| (0..4).map(move |ix| 0.8 + 1.0 * (0.1 + 0.3 * ix as f64) + 0.6 * (0.05 + 0.45 * iy as f64)))
+            .map(|g| g as f32)
+            .collect();
+        Opcode::GainMap { area: all_of(w, h), points_v: 3, points_h: 4, spacing: [0.45, 0.3], origin: [0.05, 0.1], map_planes: 1, gains }
+    }
+
+    fn falloff() -> Opcode {
+        Opcode::FixVignetteRadial { k: [-0.35, 0.1, 0.0, 0.0, 0.0], center: [0.48, 0.55] }
+    }
+
+    /// Pulls the picture in towards its centre by 20 % (30 % at the far corner): every source position is
+    /// inside the picture, so the two ways of developing are not compared on the clamped edge (see
+    /// [`an_outward_warp_agrees_away_from_the_edge`]).
+    fn pull_in() -> Opcode {
+        Opcode::WarpRectilinear { planes: vec![[0.8, -0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52] }
+    }
+
+    fn pull_in2() -> Opcode {
+        let mut set = [0.0; crate::opcodes::WR2_LEN];
+        (set[0], set[2], set[18]) = (0.8, -0.12, 1.0);
+        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.52, 0.46], reciprocal: false, optional: false }
+    }
+
+    /// The mean of each `k × k` block of `img` from its corner, `width / k` by `height / k` of them.
+    fn block_means(img: &Rgb32f, k: usize) -> Rgb32f {
+        let (bw, bh) = (img.width / k, img.height / k);
+        Rgb32f::from_fn(bw, bh, |bx, by| {
+            let mut sum = [0.0f32; 3];
+            for (x, y) in (0..k * k).map(|i| (bx * k + i % k, by * k + i / k)) {
+                for (s, v) in sum.iter_mut().zip(img.get(x, y)) {
+                    *s += v;
+                }
+            }
+            sum.map(|s| s / (k * k) as f32)
+        })
+    }
+
+    /// The largest difference of any sample of `a` and `b` (the same size).
+    fn max_diff(a: &Rgb32f, b: &Rgb32f) -> f32 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.data.iter().flatten().zip(b.data.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max)
+    }
+
+    /// The largest difference of any sample of `a` and `b` that is at least `margin` pixels from the edge (the same size).
+    fn max_diff_inside(a: &Rgb32f, b: &Rgb32f, margin: usize) -> f32 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        (margin..a.height.saturating_sub(margin))
+            .flat_map(|y| (margin..a.width.saturating_sub(margin)).map(move |x| (x, y)))
+            .flat_map(|(x, y)| (0..3).map(move |c| (a.get(x, y)[c] - b.get(x, y)[c]).abs()))
+            .fold(0.0, f32::max)
+    }
+
+    /// `raw` with `list` as its `OpcodeList3`, developed at full size and then binned by `k` (block means from the
+    /// corner) and developed binned: the two pictures.
+    fn both_ways(mut raw: RawImage, k: usize, list: &[Opcode]) -> (Rgb32f, Rgb32f) {
+        raw.opcodes.list3 = list.to_vec();
+        let full_then_binned = block_means(&raw.develop(Method::Bilinear).unwrap(), k);
+        let binned = raw.develop_binned(k, 0.99).unwrap().expect("binned");
+        (binned, full_then_binned)
+    }
+
+    /// The largest difference of binned development and full-size development then binning, for `list` on the ramp
+    /// picture of `w × h` pixels.
+    fn disagreement(w: usize, h: usize, k: usize, list: &[Opcode]) -> f32 {
+        let (binned, reference) = both_ways(rgb_raw(RawFormat::Nef, w, h, ramp(w, h)), k, list);
+        max_diff(&binned, &reference)
+    }
+
+    /// What binned development gives when `list` is re-expressed with each lens opcode's centre and each gain map's
+    /// origin one binned pixel off (to the right): the difference from the reference, to show what a tolerance
+    /// would let through.
+    fn disagreement_one_pixel_off(w: usize, h: usize, k: usize, list: &[Opcode]) -> f32 {
+        let bw = (w / k) as f64;
+        let off = |op: Opcode| match op {
+            Opcode::WarpRectilinear { planes, center } => Opcode::WarpRectilinear { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]] },
+            Opcode::WarpRectilinear2 { planes, center, reciprocal, optional } => {
+                Opcode::WarpRectilinear2 { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]], reciprocal, optional }
+            }
+            Opcode::FixVignetteRadial { k, center } => Opcode::FixVignetteRadial { k, center: [center[0] + 1.0 / (bw - 1.0), center[1]] },
+            Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains } => {
+                Opcode::GainMap { area, points_v, points_h, spacing, origin: [origin[0], origin[1] + 1.0 / bw], map_planes, gains }
+            }
+            other => other,
+        };
+        let (_, reference) = both_ways(rgb_raw(RawFormat::Nef, w, h, ramp(w, h)), k, list);
+        let mut plain = rgb_raw(RawFormat::Nef, w, h, ramp(w, h)).develop_binned(k, 0.99).unwrap().unwrap();
+        let moved: Vec<Opcode> = list.iter().map(|op| off(op.binned(k, w, h).expect("re-expressed"))).collect();
+        crate::opcodes::apply_list3(&moved, &mut plain).unwrap();
+        max_diff(&plain, &reference)
+    }
+
+    /// The sizes of the pictures compared: multiples of every block size used (48 × 36) and sizes that are not a
+    /// multiple of any of them (the last columns and rows are then not in the binned picture).
+    const SIZES: [(usize, usize); 5] = [(48, 36), (50, 37), (53, 41), (47, 31), (56, 40)];
+    const BLOCKS: [usize; 3] = [2, 3, 4];
+
+    /// A lens-shading gain map, a vignette correction and a warp re-expressed by [`Opcode::binned`] give, on the binned
+    /// picture, what the full-size development gives after binning: in every case of `SIZES × BLOCKS`, whatever the size
+    /// is a multiple of. The bound is a difference of at most 0.006 in a sample of 0 to 1 for a gain map that changes by
+    /// 1.0 across the picture, 0.001 for the vignette (a 35 % fall to the corner), 0.0003 for a warp that pulls the
+    /// picture in 20 to 30 % (with a gradient of a hundredth of the range per pixel), 0.003 for the three together; what
+    /// is left is the curvature of the correction over a block, and a gain map's grid ends (a block that has one inside it).
+    /// Each is far from what a binned development one binned pixel off in its centre gives, so the bound has teeth:
+    /// that difference is checked to be at least twice it.
+    #[test]
+    fn binned_development_agrees_with_full_size_development_then_binning() {
+        for (w, h) in SIZES {
+            for k in BLOCKS {
+                let cases: [(&str, Vec<Opcode>, f32); 5] = [
+                    ("gain map", vec![shading(w, h)], 0.006),
+                    ("vignette", vec![falloff()], 0.001),
+                    ("warp", vec![pull_in()], 0.0003),
+                    ("warp 2", vec![pull_in2()], 0.0003),
+                    ("all three", vec![shading(w, h), falloff(), pull_in()], 0.003),
+                ];
+                for (what, list, tolerance) in cases {
+                    let got = disagreement(w, h, k, &list);
+                    assert!(got <= tolerance, "{what} {w}x{h} k {k}: binned differs from full size then binned by {got} (limit {tolerance})");
+                    let off = disagreement_one_pixel_off(w, h, k, &list);
+                    assert!(
+                        off >= 2.0 * tolerance,
+                        "{what} {w}x{h} k {k}: a centre one binned pixel off differs by {off}, which the limit {tolerance} must not let through"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A warp that pushes the picture out (barrel, up to 12 % at the far corner) reads past the picture's edge, which the
+    /// full-size picture and the binned one hold differently (the binned one starts `(k - 1)/2` pixels in): away from the
+    /// edge (3 binned pixels) the same limit holds.
+    #[test]
+    fn an_outward_warp_agrees_away_from_the_edge() {
+        let push_out = Opcode::WarpRectilinear { planes: vec![[1.0, 0.12, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52] };
+        for (w, h) in SIZES {
+            for k in BLOCKS {
+                let (binned, reference) = both_ways(rgb_raw(RawFormat::Nef, w, h, ramp(w, h)), k, std::slice::from_ref(&push_out));
+                let got = max_diff_inside(&binned, &reference, 3);
+                assert!(got <= 0.0003, "{w}x{h} k {k}: {got}");
+            }
+        }
+    }
+
+    /// The same through a mosaic (the Bayer path of the binned development, not the merged-RGB one): a flat scene, so
+    /// the demosaic adds nothing and what is compared is the list. The limits are the ramp picture's scaled to this
+    /// one's brighter blue (0.6): the part of the difference that is a gain map's grid end inside a block is
+    /// proportional to the sample.
+    #[test]
+    fn a_mosaic_bins_its_list3_where_the_full_development_has_it() {
+        let flat = |w: usize, h: usize| {
+            let img = Rgb32f::filled(w, h, [0.2, 0.4, 0.6]);
+            let n = mosaic_from_rgb(&img, &Cfa::bayer("RGGB").unwrap());
+            RawImage {
+                format: RawFormat::Dng,
+                width: w,
+                height: h,
+                cpp: 1,
+                data: RawData::U16(n.data.iter().map(|&v| (v * 16383.0).round() as u16).collect()),
+                cfa: n.cfa.clone(),
+                bits: 14,
+                black: BlackLevel::uniform(0.0),
+                white: vec![16383.0],
+                active_area: Rect::new(0, 0, w, h),
+                crop: Rect::new(0, 0, w, h),
+                orientation: Orientation::Normal,
+                color: ColorData::default(),
+                wb_multipliers: None,
+                linearized: false,
+                pixel_aspect: 1.0,
+                opcodes: OpcodeLists::default(),
+                metadata: Metadata::default(),
+                lens_metadata: Default::default(),
+            }
+        };
+        for (w, h) in [(48usize, 36usize), (50, 38), (54, 42)] {
+            for k in [2usize, 4] {
+                for (what, list, tolerance) in [
+                    ("gain map", vec![shading(w, h)], 0.008f32),
+                    ("vignette", vec![falloff()], 0.0015),
+                    ("both", vec![shading(w, h), falloff()], 0.008),
+                ] {
+                    let (binned, reference) = both_ways(flat(w, h), k, &list);
+                    assert_eq!((binned.width, binned.height), (w / k, h / k));
+                    let got = max_diff(&binned, &reference);
+                    assert!(got <= tolerance, "{what} {w}x{h} k {k}: {got} (limit {tolerance})");
+                }
+            }
+        }
     }
 }

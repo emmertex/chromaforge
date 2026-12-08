@@ -337,42 +337,75 @@ impl Opcode {
         matches!(self, Opcode::WarpRectilinear { .. } | Opcode::WarpRectilinear2 { .. } | Opcode::FixVignetteRadial { .. })
     }
 
-    /// This `OpcodeList3` operation for the image binned by `k` (each pixel the mean of a `k × k` block, the binned
-    /// image `1/k` of the size): the warps and `FixVignetteRadial` work in coordinates relative to the image and stay
-    /// as they are; `GainMap`, `MapTable` and `MapPolynomial` work over an area in pixels, which is scaled (a gain map's
-    /// own grid is relative to the image). `None` for the rest (per-row / per-column tables, bad pixels, areas that
-    /// skip rows or columns), which need every pixel: the caller develops at full size instead. Opcodes that
-    /// [`apply_list3`] skips stay as they are.
-    pub fn binned(&self, k: usize) -> Option<Opcode> {
-        let k = u32::try_from(k).ok().filter(|&k| k >= 1)?;
+    /// This `OpcodeList3` operation for the `width × height` image binned by `k`: each pixel of the binned image the mean
+    /// of a `k × k` block, from the corner, `width / k` by `height / k` of them (the last `width % k` columns and
+    /// `height % k` rows are not in it). `None` for what has to run at full size (per-row / per-column tables, bad
+    /// pixels, areas that skip rows or columns, a lens correction or gain map that cannot be re-expressed): the caller
+    /// develops at full size instead. An opcode [`apply_list3`] leaves out stays as it is.
+    ///
+    /// The binned pixel `i` stands where the middle of its block is in the full-size image, index `i·k + (k - 1)/2`
+    /// (both axes), and each operation is re-expressed so that it gives that position the value the full-size image has
+    /// there:
+    /// - `GainMap`: its relative grid (`origin`, `spacing`: fractions of the image, the pixel's own `index / size`)
+    ///   is mapped onto the binned image's own fractions (`i / (size / k)`), exactly: a gain read at a binned pixel is
+    ///   the gain at the middle of its block, whatever the size is a multiple of.
+    /// - `WarpRectilinear`, `WarpRectilinear2` and `FixVignetteRadial`: the optical centre and the radius move into the
+    ///   binned image's frame ([`OpticalFrame::binned`]) and the coefficients are rescaled to that radius (as
+    ///   [`Self::cropped`] does for a crop), exactly: the binned frame's normalised position of a pixel is the full-size
+    ///   frame's of the middle of its block, so the correction is the same function of it.
+    /// - `MapTable`, `MapPolynomial`: pointwise on the value, so the same at every pixel; only the area moves, its
+    ///   edges to the block edges outside them (`top / k`, `bottom.div_ceil(k)`, so a pixel of the binned image is in it
+    ///   when any pixel of its block is).
+    ///
+    /// What is kept is what the opcode does to the *block mean* where the full-size image does it to each pixel of the
+    /// block and then takes the mean. For a gain, a warp that samples bilinearly, and a vignette that is smooth over a
+    /// block these differ by the second-order term only (the curvature of the correction over `k` pixels); a table or a
+    /// polynomial that is not affine differs by the same kind of term, and by the whole step at an area's edge when it is
+    /// not on a block edge (at most one block wide). The binned image's own edge pixels are block means, so a warp that
+    /// reads past it reads the edge block where the full-size picture has `(k - 1)/2` more pixels.
+    pub fn binned(&self, k: usize, width: usize, height: usize) -> Option<Opcode> {
+        let k = u32::try_from(k).ok().filter(|&k| k >= 1)? as usize;
+        let (bw, bh) = (width / k, height / k);
+        if bw == 0 || bh == 0 {
+            return None;
+        }
+        if !self.is_applied() {
+            return Some(self.clone());
+        }
         let area = |a: &Area| {
+            let k = k as u32;
             (a.pitches() == (1, 1)).then(|| Area { top: a.top / k, left: a.left / k, bottom: a.bottom.div_ceil(k), right: a.right.div_ceil(k), ..*a })
         };
-        match self {
-            Opcode::WarpRectilinear { .. }
-            | Opcode::WarpRectilinear2 { .. }
-            | Opcode::FixVignetteRadial { .. }
-            | Opcode::WarpFisheye { .. }
-            | Opcode::TrimBounds { .. }
-            | Opcode::Unknown { .. } => Some(self.clone()),
-            Opcode::GainMap { area: a, points_v, points_h, spacing, origin, map_planes, gains } => Some(Opcode::GainMap {
-                area: area(a)?,
-                points_v: *points_v,
-                points_h: *points_h,
-                spacing: *spacing,
-                origin: *origin,
-                map_planes: *map_planes,
-                gains: gains.clone(),
-            }),
-            Opcode::MapTable { area: a, table } => Some(Opcode::MapTable { area: area(a)?, table: table.clone() }),
-            Opcode::MapPolynomial { area: a, coefficients } => Some(Opcode::MapPolynomial { area: area(a)?, coefficients: coefficients.clone() }),
+        let binned = match self {
+            Opcode::WarpRectilinear { .. } | Opcode::WarpRectilinear2 { .. } | Opcode::FixVignetteRadial { .. } => self.reframed(|c| {
+                let (frame, s) = OpticalFrame::new(width, height, c).binned(k, bw, bh)?;
+                Some((frame.relative_centre(), s))
+            })?,
+            Opcode::GainMap { area: a, points_v, points_h, spacing, origin, map_planes, gains } => {
+                let (v, h) = (binned_grid_axis(spacing[0], origin[0], height, bh, k), binned_grid_axis(spacing[1], origin[1], width, bw, k));
+                Opcode::GainMap {
+                    area: area(a)?,
+                    points_v: *points_v,
+                    points_h: *points_h,
+                    spacing: [v.0, h.0],
+                    origin: [v.1, h.1],
+                    map_planes: *map_planes,
+                    gains: gains.clone(),
+                }
+            }
+            Opcode::MapTable { area: a, table } => Opcode::MapTable { area: area(a)?, table: table.clone() },
+            Opcode::MapPolynomial { area: a, coefficients } => Opcode::MapPolynomial { area: area(a)?, coefficients: coefficients.clone() },
             Opcode::FixBadPixelsConstant { .. }
             | Opcode::FixBadPixelsList { .. }
             | Opcode::DeltaPerRow { .. }
             | Opcode::DeltaPerColumn { .. }
             | Opcode::ScalePerRow { .. }
-            | Opcode::ScalePerColumn { .. } => None,
-        }
+            | Opcode::ScalePerColumn { .. } => return None,
+            // (not applied: returned above)
+            Opcode::WarpFisheye { .. } | Opcode::TrimBounds { .. } | Opcode::Unknown { .. } => return Some(self.clone()),
+        };
+        // (a result a file could not carry is one the appliers would leave out: full size instead)
+        binned.is_well_formed().then_some(binned)
     }
 
     /// This lens correction re-expressed for the part `crop` of the `width × height` image it was written for: applied
@@ -393,10 +426,18 @@ impl Opcode {
             return None;
         }
         // the optical centre in the crop, and the ratio of the crop's radius to the image's
-        let reframe = |c: [f64; 2]| -> Option<([f64; 2], f64)> {
+        self.reframed(|c| {
             let (frame, s) = OpticalFrame::new(width, height, c).within(crop)?;
             Some((frame.relative_centre(), s))
-        };
+        })
+    }
+
+    /// This lens correction for another image that holds the same optical scene (a crop, a binned copy): `reframe` gives,
+    /// for the opcode's relative centre, the centre in that image (relative to it, as an opcode carries it) and the ratio
+    /// `s` of its radius to the original's ([`OpticalFrame::within`], [`OpticalFrame::binned`]). The centre moves and
+    /// the coefficients are rescaled by `s`. `None` for other opcodes and when `reframe` has no answer. The one
+    /// re-expression of the lens opcodes, whatever the other image is.
+    fn reframed(&self, reframe: impl Fn([f64; 2]) -> Option<([f64; 2], f64)>) -> Option<Opcode> {
         match self {
             // source radius r·(kr0 + kr1 r² + kr2 r⁴ + kr3 r⁶) and tangential terms quadratic in r: with r = r'·s,
             // kr_i scales by s^2i and kt by s
@@ -879,6 +920,21 @@ fn area_iter(a: &Area, w: usize, h: usize, cpp: usize) -> impl Iterator<Item = (
     })
 }
 
+/// One axis of a gain map's relative grid (`spacing` and `origin`, fractions of the image's `size`: a pixel's `index /
+/// size`) for the image binned into `blocks` blocks of `k`, where the binned pixel `i` reads the grid at `i / blocks`
+/// and stands at the index `i·k + (k - 1)/2` of the original. The binned fraction `f` is the original's
+/// `(f · blocks · k + (k - 1)/2) / size`, so the grid is `origin' = (origin - (k - 1)/(2 size)) / q` and
+/// `spacing' = spacing / q` with `q = blocks · k / size`. Exact (`q` is 1 when `size` is a multiple of `k`, and the
+/// shift stays). A spacing of 0 or less reads the first point whatever the position ([`GainGrid::at`]) and is kept.
+fn binned_grid_axis(spacing: f64, origin: f64, size: usize, blocks: usize, k: usize) -> (f64, f64) {
+    if spacing.is_nan() || spacing <= 0.0 || size == 0 {
+        return (spacing, origin);
+    }
+    let q = (blocks * k) as f64 / size as f64;
+    let shift = (k as f64 - 1.0) / (2.0 * size as f64);
+    (spacing / q, (origin - shift) / q)
+}
+
 /// A gain map's grid, checked: `points_v × points_h × map_planes` gains, none of the three 0. `at` is then the bilinear
 /// gain at a relative position with edge replication, and cannot index outside `gains`.
 struct GainGrid<'a> {
@@ -993,6 +1049,25 @@ impl OpticalFrame {
         let centre = [self.centre[0] - crop.x as f64, self.centre[1] - crop.y as f64];
         let frame = Self::from_index_centre(span, centre);
         let s = frame.radius / self.radius;
+        (s.is_finite() && s > 0.0 && centre.iter().all(|c| c.is_finite())).then_some((frame, s))
+    }
+
+    /// The same optical centre in this image binned by `k` into `bw × bh` blocks from its corner (each pixel the mean of
+    /// a `k × k` block, the binned pixel `i` standing at the index `i·k + (k - 1)/2` of this image): the binned image's
+    /// frame (the centre at the binned index of this one, the radius that of its own `(bw - 1) × (bh - 1)` box, as every
+    /// frame has) and the ratio `s` of that radius to this one's seen from the binned image (this radius over `k`), what
+    /// the coefficients are rescaled by ([`Self::within`]'s `s` for a crop). The normalised position of a binned pixel in
+    /// the returned frame is then that of the middle of its block in this one, so a correction that is a function of it
+    /// is the same. `None` when the binned image is under 2 × 2 (its frame has no span to put a relative centre in),
+    /// `k` is 0, or the centre or the ratio is not finite and positive.
+    pub fn binned(&self, k: usize, bw: usize, bh: usize) -> Option<(OpticalFrame, f64)> {
+        if k == 0 || bw < 2 || bh < 2 {
+            return None;
+        }
+        let (kf, half) = (k as f64, (k as f64 - 1.0) / 2.0);
+        let centre = [(self.centre[0] - half) / kf, (self.centre[1] - half) / kf];
+        let frame = Self::from_index_centre([bw as f64 - 1.0, bh as f64 - 1.0], centre);
+        let s = frame.radius / (self.radius / kf);
         (s.is_finite() && s > 0.0 && centre.iter().all(|c| c.is_finite())).then_some((frame, s))
     }
 
@@ -1955,8 +2030,8 @@ pub(crate) mod tests {
         assert!(near(pass(0), times(0.5, 1.01, 3 * LIST_PASS_BUDGET)), "one plane of three: {} passes' worth", 3 * LIST_PASS_BUDGET);
         assert_eq!(pass(1), 0.5, "the other planes are not in the area");
 
-        let Opcode::ScalePerRow { area, scales } = whole_pass(w, h, 1.01) else { unreachable!() };
-        let half = Opcode::ScalePerRow { area: Area { bottom: h as u32 / 2, ..area }, scales };
+        let rows = Area { top: 0, left: 0, bottom: h as u32 / 2, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+        let half = Opcode::ScalePerRow { area: rows, scales: vec![1.01; h] };
         let mut buf = vec![0.5f32; w * h];
         apply_list(&repeated(&half, 2 * LIST_PASS_BUDGET + 5), &mut buf, w, h, 1, None, 1.0);
         assert!(near(buf[0], times(0.5, 1.01, 2 * LIST_PASS_BUDGET)), "half the rows: {}", buf[0]);
@@ -2512,7 +2587,7 @@ pub(crate) mod tests {
     /// sizes follow the constant: what is pinned is that exactly that many pixels are listed, not its value).
     const CAP_WIDTH: usize = 2048;
     const CAP_ROWS: usize = MAX_BAD_PIXELS / CAP_WIDTH;
-    const _: () = assert!(MAX_BAD_PIXELS % CAP_WIDTH == 0 && CAP_ROWS >= 3, "the cap tests need a cap of whole rows, and some of them");
+    const _: () = assert!(CAP_ROWS * CAP_WIDTH == MAX_BAD_PIXELS && CAP_ROWS >= 3, "the cap tests need a cap of whole rows, and some of them");
 
     /// A mosaic equal to the bad-pixel constant, or one rectangle over the whole image, used to list every pixel as
     /// bad: w × h entries (plus a set of them), tens of GB at the decoder's size limit. The cap is [`MAX_BAD_PIXELS`]
@@ -3177,5 +3252,152 @@ pub(crate) mod tests {
         assert!(warps[0].cropped(1, h, crate::Rect::new(0, 0, 1, h)).is_none());
         assert!(warps[0].cropped(w, h, crate::Rect::new(30, 0, 70, 50)).is_none());
         assert!(warps[0].cropped(w, h, crate::Rect::new(usize::MAX, 0, 70, 50)).is_none());
+    }
+
+    /// The frame of a binned image gives each of its pixels the normalised position that the middle of its block has in
+    /// the full-size frame, once the radius is rescaled by `s` (the full-size normalised position is `s` times the
+    /// binned one): for sizes that are and are not multiples of `k`, centres inside and outside the image.
+    #[test]
+    fn a_binned_frame_gives_each_pixel_the_position_of_the_middle_of_its_block() {
+        for (w, h) in [(48usize, 36usize), (50, 37), (53, 41), (47, 31)] {
+            for k in [1usize, 2, 3, 4, 6] {
+                for c in [[0.5, 0.5], [0.47, 0.52], [0.3, 0.8], [1.1, -0.2]] {
+                    let frame = OpticalFrame::new(w, h, c);
+                    let (bw, bh) = (w / k, h / k);
+                    let (binned, s) = frame.binned(k, bw, bh).unwrap();
+                    let half = (k as f64 - 1.0) / 2.0;
+                    for j in 0..bh {
+                        for i in 0..bw {
+                            let (bx, by) = binned.normalised(i as f64, j as f64);
+                            let (fx, fy) = frame.normalised((i * k) as f64 + half, (j * k) as f64 + half);
+                            assert!((bx * s - fx).abs() < 1e-12 && (by * s - fy).abs() < 1e-12, "{w}x{h} k {k} centre {c:?} pixel ({i}, {j})");
+                        }
+                    }
+                    // the binned frame is one like any other: its centre is a fraction of its own span
+                    let rel = binned.relative_centre();
+                    assert_eq!(OpticalFrame::new(bw, bh, rel).centre().map(|v| (v * 1e9).round()), binned.centre().map(|v| (v * 1e9).round()));
+                }
+            }
+        }
+        // the identity at k = 1, and no frame under 2 x 2 or for a block of none
+        let frame = OpticalFrame::new(48, 36, [0.47, 0.52]);
+        let (same, s) = frame.binned(1, 48, 36).unwrap();
+        assert_eq!((same, s), (frame, 1.0));
+        assert!(frame.binned(0, 48, 36).is_none() && frame.binned(24, 2, 1).is_none() && frame.binned(24, 1, 2).is_none());
+        assert!(frame.binned(18, 2, 2).is_some());
+    }
+
+    /// A binned gain map reads, at binned pixel `(i, j)`, the gain the original reads at the middle of its block: its
+    /// grid is the original's in the binned image's own fractions, for every plane, sizes that are and are not a
+    /// multiple of `k`, and grids that start inside the picture, at its edge and with spacings past its size.
+    #[test]
+    fn a_binned_gain_map_reads_the_gain_at_the_middle_of_each_block() {
+        let gains: Vec<f32> = (0..2 * 3 * 2).map(|i| 0.6 + 0.13 * i as f32 + 0.05 * (i * i % 7) as f32).collect();
+        for (w, h) in [(48usize, 36usize), (50, 37), (53, 41), (47, 31)] {
+            for k in [1usize, 2, 3, 4] {
+                for (origin, spacing) in
+                    [([0.0, 0.0], [1.0, 1.0]), ([0.05, 0.1], [0.45, 0.3]), ([0.25, 0.25], [0.25, 0.25]), ([-0.2, 0.3], [0.7, 0.4])]
+                {
+                    let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 2, row_pitch: 1, col_pitch: 1 };
+                    let op = Opcode::GainMap { area, points_v: 2, points_h: 3, spacing, origin, map_planes: 2, gains: gains.clone() };
+                    let Some(Opcode::GainMap { spacing: bs, origin: bo, gains: bg, .. }) = op.binned(k, w, h) else {
+                        panic!("{w}x{h} k {k}: not binned")
+                    };
+                    assert_eq!(bg, gains, "the gains are the gains");
+                    let (full, binned) = (GainGrid::new(2, 3, spacing, origin, 2, &gains).unwrap(), GainGrid::new(2, 3, bs, bo, 2, &gains).unwrap());
+                    let (bw, bh) = (w / k, h / k);
+                    let half = (k as f64 - 1.0) / 2.0;
+                    for j in 0..bh {
+                        for i in 0..bw {
+                            for p in 0..2 {
+                                let want = full.at(((j * k) as f64 + half) / h as f64, ((i * k) as f64 + half) / w as f64, p);
+                                let got = binned.at(j as f64 / bh as f64, i as f64 / bw as f64, p);
+                                assert!(
+                                    (got - want).abs() < 1e-5,
+                                    "{w}x{h} k {k} origin {origin:?} spacing {spacing:?} ({i}, {j}) plane {p}: {got} vs {want}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // a spacing that cannot be walked reads the first point wherever it is: kept as it is, with its origin
+        let area = Area { top: 0, left: 0, bottom: 36, right: 48, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+        let flat = |spacing| Opcode::GainMap { area, points_v: 1, points_h: 1, spacing, origin: [0.3, 0.3], map_planes: 1, gains: vec![1.5] };
+        let Some(Opcode::GainMap { spacing, origin, .. }) = flat([0.0, -1.0]).binned(3, 48, 36) else { panic!("not binned") };
+        assert_eq!((spacing, origin), ([0.0, -1.0], [0.3, 0.3]));
+    }
+
+    /// What `binned` keeps, moves and refuses: the areas of the pointwise tables move to the block edges outside them, an
+    /// opcode the appliers leave out is passed on as it is, what needs every pixel (or cannot be re-expressed) is `None`.
+    #[test]
+    fn binned_moves_areas_outward_passes_on_what_is_left_out_and_refuses_what_needs_every_pixel() {
+        let area = Area { top: 5, left: 3, bottom: 13, right: 10, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+        let table = Opcode::MapTable { area, table: vec![0, 30000, 65535] };
+        let poly = Opcode::MapPolynomial { area, coefficients: vec![0.0, 2.0] };
+        for op in [&table, &poly] {
+            let (Some(Opcode::MapTable { area: a, .. }) | Some(Opcode::MapPolynomial { area: a, .. })) = op.binned(4, 40, 40) else {
+                panic!("{op:?}")
+            };
+            assert_eq!((a.top, a.left, a.bottom, a.right), (1, 0, 4, 3), "the edges 5, 3, 13, 10 at k = 4: down, down, up, up");
+            assert_eq!((a.plane, a.planes, a.row_pitch, a.col_pitch), (0, 1, 1, 1));
+            // at k = 1 the area is the area
+            assert_eq!(op.binned(1, 40, 40).as_ref(), Some(op));
+        }
+        // an area that skips rows or columns needs every pixel
+        for pitch in [(2, 1), (1, 2)] {
+            let skipping = Opcode::MapTable { area: Area { row_pitch: pitch.0, col_pitch: pitch.1, ..area }, table: vec![0, 65535] };
+            assert!(skipping.binned(2, 40, 40).is_none(), "pitch {pitch:?}");
+        }
+        // per-row and per-column tables and bad pixels need every pixel
+        for op in [
+            Opcode::DeltaPerRow { area, deltas: vec![0.0; 8] },
+            Opcode::DeltaPerColumn { area, deltas: vec![0.0; 7] },
+            Opcode::ScalePerRow { area, scales: vec![1.0; 8] },
+            Opcode::ScalePerColumn { area, scales: vec![1.0; 7] },
+            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 },
+            Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(1, 1)], rects: vec![] },
+        ] {
+            assert!(op.binned(2, 40, 40).is_none(), "{op:?}");
+        }
+        // an opcode the appliers leave out is left out of the binned list too, as it is: not a reason to develop at full size
+        let malformed =
+            Opcode::GainMap { area, points_v: 2, points_h: 2, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![f32::NAN; 4] };
+        let nan_centre = Opcode::FixVignetteRadial { k: [0.1; 5], center: [f64::NAN, 0.5] };
+        let out_of_reach = Opcode::WarpRectilinear { planes: vec![[1.0; 6]; 5], center: [0.5, 0.5] };
+        for op in [
+            Opcode::WarpFisheye { planes: vec![[1.0; 4]], center: [0.5, 0.5] },
+            Opcode::TrimBounds { top: 0, left: 0, bottom: 4, right: 4 },
+            Opcode::Unknown { id: 99, flags: 0, params: vec![1] },
+            malformed,
+            nan_centre,
+            out_of_reach,
+            Opcode::DeltaPerRow { area, deltas: vec![f32::NAN; 8] },
+        ] {
+            let kept = op.binned(2, 40, 40);
+            if matches!(op, Opcode::DeltaPerRow { .. }) {
+                assert!(kept.is_some(), "a malformed per-row table is left out, not a reason for full size: {op:?}");
+            }
+            // (compared as text: a NaN is not equal to itself)
+            assert_eq!(format!("{kept:?}"), format!("{:?}", Some(&op)), "{op:?}");
+        }
+        // a picture under one block, or a block of none, has no binned image; a lens opcode needs 2 x 2 blocks
+        let warp = Opcode::WarpRectilinear { planes: vec![[1.0, 0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        assert!(table.binned(0, 40, 40).is_none() && table.binned(2, 1, 40).is_none() && table.binned(2, 40, 1).is_none());
+        assert!(warp.binned(20, 40, 40).is_some() && warp.binned(21, 40, 40).is_none() && warp.binned(20, 39, 40).is_none());
+        // a lens opcode that the full-size picture reads is re-expressed with the same kind of coefficients, and is
+        // still an opcode a file could carry
+        for op in [warp, Opcode::FixVignetteRadial { k: [-0.3, 0.1, 0.0, 0.0, 0.0], center: [0.5, 0.5] }] {
+            let b = op.binned(3, 50, 37).unwrap();
+            assert!(b.is_well_formed() && b.is_applied() && std::mem::discriminant(&b) == std::mem::discriminant(&op), "{b:?}");
+            assert_ne!(b, op, "the frame changed, so the opcode did");
+        }
+        // at k = 1 the lens opcodes and the gain map are the opcode itself
+        let wr2 = Opcode::WarpRectilinear2 { planes: vec![wr2_set(&[(0, 0.9), (2, -0.1)])], center: [0.47, 0.52], reciprocal: false, optional: true };
+        assert_eq!(wr2.binned(1, 48, 36).as_ref(), Some(&wr2));
+        let shading =
+            Opcode::GainMap { area, points_v: 1, points_h: 2, spacing: [1.0, 0.5], origin: [0.0, 0.1], map_planes: 1, gains: vec![1.0, 1.2] };
+        assert_eq!(shading.binned(1, 48, 36).as_ref(), Some(&shading));
     }
 }
