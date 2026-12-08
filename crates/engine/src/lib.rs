@@ -16,6 +16,8 @@
 extern crate lcc_denoise_core as lcc_denoise;
 
 pub mod activity;
+#[cfg(any(feature = "sam", test))]
+mod analysis_pool;
 pub mod app_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;

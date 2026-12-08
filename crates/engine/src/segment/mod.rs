@@ -28,6 +28,8 @@ pub mod subject;
 #[cfg(feature = "sam")]
 mod worker;
 
+#[cfg(test)]
+pub(crate) use skin::SKIPPED;
 #[cfg(feature = "sam")]
 pub(crate) use skin::face_model;
 pub use skin::{FoundFace, SkinFound};
@@ -183,6 +185,10 @@ pub struct Segmenter {
     pub(crate) skin: skin::SkinJobs,
     /// Retouch ▸ Teeth requests ([`parts`]).
     pub(crate) parts: parts::RetouchJobs,
+    /// The queues those two run their per-photo analyses on: a few at a time behind one activity row each, however
+    /// many photos ask at once ([`crate::analysis_pool`]).
+    #[cfg(any(feature = "sam", test))]
+    pub(crate) pools: crate::analysis_pool::Pools,
     /// Photos whose Object / Describe selections should be computed at the next poll (a preset,
     /// paste or redo brought them without a segmentation).
     pub(crate) wanted: Vec<PhotoId>,
@@ -220,6 +226,8 @@ impl Default for Segmenter {
             messages: Vec::new(),
             skin: skin::SkinJobs::default(),
             parts: parts::RetouchJobs::default(),
+            #[cfg(any(feature = "sam", test))]
+            pools: crate::analysis_pool::Pools::default(),
             wanted: Vec::new(),
             recompute: None,
             run_seq: 0,
@@ -279,6 +287,40 @@ impl Segmenter {
         self.recompute.is_some()
     }
 
+    /// Whether the user stopped work an import finish started: the Recompute AI Masks batch (its ✕ sets its flag) or a
+    /// skin / teeth queue ([`crate::analysis_pool`]; asking clears the queue's mark).
+    pub(crate) fn stopped_by_user(&mut self) -> bool {
+        let masks = self.recompute.as_ref().is_some_and(|r| r.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(any(feature = "sam", test))]
+        let queues = self.pools.take_stopped();
+        #[cfg(not(any(feature = "sam", test)))]
+        let queues = false;
+        masks || queues
+    }
+
+    /// Stop every analysis queue now ([`Session::stop_background`]): → how many waiting requests were dropped.
+    pub(crate) fn stop_queues(&mut self) -> usize {
+        self.cancel_recompute(None);
+        // asked for but not yet handed to a pool: forgotten, and free to be asked for again
+        let mut waiting = 0;
+        for (key, _) in std::mem::take(&mut self.skin.queued) {
+            self.skin.pending.retain(|k| *k != key);
+            waiting += 1;
+        }
+        for key in std::mem::take(&mut self.parts.queued) {
+            self.parts.pending.retain(|k| *k != key);
+            waiting += 1;
+        }
+        #[cfg(any(feature = "sam", test))]
+        {
+            self.pools.cancel_all() + waiting
+        }
+        #[cfg(not(any(feature = "sam", test)))]
+        {
+            waiting
+        }
+    }
+
     /// Stop the Recompute AI Masks batch (all of it, or only when it works on `photo`): queued
     /// selections are skipped and late results dropped.
     pub(crate) fn cancel_recompute(&mut self, photo: Option<PhotoId>) {
@@ -307,6 +349,12 @@ impl Segmenter {
             return lcc_segment::is_model_dir(dir);
         }
         false
+    }
+
+    /// Whether Smooth Skin or teeth analyses are waiting or running for some photo (each one stored changes its photo's
+    /// settings: [`crate::Session::resync_due`] waits for the last).
+    pub(crate) fn analyses_in_flight(&self) -> bool {
+        !self.skin.pending.is_empty() || !self.parts.pending.is_empty()
     }
 
     /// Whether requests are queued or running (loading, analyzing the photo, a click…).

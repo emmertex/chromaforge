@@ -203,6 +203,9 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         ui.set_max_height((ctx.content_rect().height() - top - 16.0).max(80.0));
         frame.show(ui, |ui| {
             picked = rows(ui, &t, tasks.get(..shown).unwrap_or(&tasks), &open, max_height);
+            if any_stoppable(&tasks) && stop_all_link(ui, &t) {
+                picked.stop_all = true;
+            }
             if hidden > 0 || (app.activity_expanded && tasks.len() > MAX_ROWS) {
                 ui.add_space(4.0);
                 let text = if hidden > 0 { tr_format!("+{n} more", n = hidden) } else { tr("Show less").to_string() };
@@ -224,6 +227,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
 /// job's pause, resume or gear.
 #[derive(Default)]
 struct Picked {
+    /// "Stop all": every background action (`activity.cancel` with `all`).
+    stop_all: bool,
     cancel: Option<u64>,
     stop: Option<(u64, String, String)>,
     fold: Option<u64>,
@@ -282,6 +287,9 @@ fn icons_width(task: &TaskInfo, cross: bool) -> f32 {
 }
 
 fn apply(app: &mut LccApp, picked: Picked) {
+    if picked.stop_all {
+        stop_all(app);
+    }
     if let Some(id) = picked.cancel {
         cancel(app, id);
     }
@@ -367,7 +375,12 @@ fn list(app: &mut LccApp, ctx: &egui::Context, tasks: &[(&TaskInfo, u8, usize)],
     let area = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(origin).show(ctx, |ui| {
         // as the Modern card: lay out in all the room below, not last frame's size, so the list grows with its rows
         ui.set_max_height((ctx.content_rect().bottom() - origin.y - 16.0).max(80.0));
-        frame.show(ui, |ui| picked = rows(ui, &t, tasks, &open, max_height));
+        frame.show(ui, |ui| {
+            picked = rows(ui, &t, tasks, &open, max_height);
+            if any_stoppable(tasks) && stop_all_link(ui, &t) {
+                picked.stop_all = true;
+            }
+        });
     });
     register(ctx, LIST, area.response.rect);
     app.activity_bottom = Some(area.response.rect.bottom());
@@ -524,9 +537,17 @@ pub fn plate(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
 /// stands on its own.
 fn ordered<'a>(tasks: &[&'a TaskInfo], open: &std::collections::HashSet<u64>) -> Vec<(&'a TaskInfo, u8, usize)> {
     let ids: std::collections::HashSet<u64> = tasks.iter().map(|t| t.id).collect();
+    // (one pass over the rows, not one per row: a batch of hundreds of photos has hundreds of children, and this runs
+    // several times a frame)
+    let mut kids_of: std::collections::HashMap<u64, Vec<&'a TaskInfo>> = std::collections::HashMap::new();
+    for k in tasks {
+        if let Some(p) = k.parent {
+            kids_of.entry(p).or_default().push(k);
+        }
+    }
     let mut out = Vec::with_capacity(tasks.len());
     for t in tasks.iter().filter(|t| t.parent.is_none_or(|p| !ids.contains(&p))) {
-        let kids: Vec<&TaskInfo> = tasks.iter().filter(|k| k.parent == Some(t.id)).copied().collect();
+        let kids = kids_of.remove(&t.id).unwrap_or_default();
         out.push((*t, 0, kids.len()));
         if open.contains(&t.id) {
             out.extend(kids.into_iter().map(|k| (k, 1, 0)));
@@ -555,6 +576,25 @@ fn announce_finished(app: &mut LccApp, ctx: &egui::Context) {
             app.toast(ctx, text);
         }
     }
+}
+
+/// Stop all: every background action at once, the import finish included (`activity.cancel` with `all`). Flags and
+/// queues only, so the window never waits for the work to stop.
+pub(crate) fn stop_all(app: &mut LccApp) {
+    let _ = app.session.execute("activity.cancel", &json!({"all": true}));
+}
+
+/// Whether "Stop all" has anything to stop: a task that can be cancelled and isn't stopping yet.
+fn any_stoppable(tasks: &[(&TaskInfo, u8, usize)]) -> bool {
+    tasks.iter().any(|(t, _, _)| t.cancellable && !t.cancelling)
+}
+
+/// The "Stop all" link under the rows; `true` when clicked.
+fn stop_all_link(ui: &mut egui::Ui, t: &Tokens) -> bool {
+    ui.add_space(4.0);
+    let r = ui.add(egui::Label::new(RichText::new(tr("Stop all")).font(t.font(11.0)).color(t.accent)).sense(Sense::click()));
+    register(ui.ctx(), "activity:stopAll", r.rect);
+    r.clicked()
 }
 
 /// ✕ on task `id`'s row. The task may have just finished or stopped being cancellable: nothing to tell the user then,

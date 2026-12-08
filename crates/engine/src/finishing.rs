@@ -76,7 +76,8 @@ impl Session {
             }
         }
         let Some(f) = &self.finishing else { return false };
-        let stopped = f.build.as_ref().is_some_and(|b| b.cancel.load(Ordering::Relaxed));
+        // stopped from any of its rows (the previews', the AI masks', the skin queue's ✕, or Stop all)
+        let stopped = f.build.as_ref().is_some_and(|b| b.cancel.load(Ordering::Relaxed)) | self.segmenter.stopped_by_user();
         let built = f.build.as_ref().is_none_or(|b| b.finished.load(Ordering::Relaxed));
         if !stopped && !(built && !self.finishing_analyses(&f.plan.ids)) {
             return true;
@@ -87,6 +88,42 @@ impl Session {
         self.finishing = None;
         self.save_finishing(None);
         false
+    }
+
+    /// Stop every background action at once (Stop all, `activity.cancel` with `all`): the import finish (its previews,
+    /// AI masks and skin), every queue of analyses and every other task that can be cancelled. What waits is dropped
+    /// now, what runs stops at its next photo or step. A stopped finish is forgotten, in memory and in the library's
+    /// file, so a restart does not take it up again. Never waits for the work: it only sets flags and empties queues.
+    /// → how many tasks and requests were stopped.
+    pub fn stop_background(&mut self) -> usize {
+        let mut n = self.stop_finishing();
+        n += self.segmenter.stop_queues();
+        // the scans that keep their queue (the face scan, search indexing) stop by pausing: Resume picks them up
+        for t in self.activity.list() {
+            if let Ok(Some(c)) = self.activity.controls(t.id)
+                && !c.paused
+                && self.execute(c.pause, &serde_json::json!({})).is_ok()
+            {
+                n += 1;
+            }
+        }
+        n + self.activity.cancel_all()
+    }
+
+    /// Forget the finish at work or waiting to be taken up, and stop its preview build. → 1 if there was one.
+    fn stop_finishing(&mut self) -> usize {
+        let had = self.finishing.is_some() || self.finish_pending.is_some();
+        if let Some(f) = self.finishing.take()
+            && let Some(b) = &f.build
+        {
+            b.cancel.store(true, Ordering::Relaxed);
+        }
+        self.finish_pending = None;
+        if had {
+            log::info!("finishing import: stopped by Stop all; not taken up again");
+            self.save_finishing(None);
+        }
+        usize::from(had)
     }
 
     /// Whether the AI masks or the Smooth Skin analysis of photos `ids` are still being worked out.
