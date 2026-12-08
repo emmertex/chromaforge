@@ -414,9 +414,6 @@ fn develop_without_import_needs_a_browse_and_a_photo() {
 #[test]
 fn browse_show_all_marks_photos_in_the_library() {
     let mut h = app([1400.0, 900.0], "classic");
-    // the bar is crowded: this test keeps the columns at the widths it was written for (230 and 330), not the shared 320
-    h.app.ui.import_sources_width = 230.0;
-    h.app.ui.import_settings_width = 330.0;
     h.app.session = lcc_engine::Session::new().with_fs();
     h.settle(SETTLE);
     let dir = folder("show-all", 2);
@@ -581,12 +578,12 @@ fn the_import_bar_keeps_its_controls_and_the_breadcrumb_gives_way() {
     let img = lcc_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 40, 255]);
     std::fs::write(deep.join("p.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
     let mut seen_gives_way = false;
-    // (window width, the controls its bar holds): at 1100 only Show and Include subfolders fit beside Import and
-    // Develop, from 1300 Take too; the breadcrumb used to push each of them out
+    // (window width, the controls its bar holds): at 1200 only Show and Include subfolders fit beside Import and
+    // Develop (with the Import columns at their shared 320), from 1400 Take too; the breadcrumb used to push each of them out
     let cases: [(f32, &[&str]); 4] = [
-        (1100.0, &["check:includeSubfolders", "button:browseShow-0"]),
-        (1300.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
-        (1500.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
+        (1200.0, &["check:includeSubfolders", "button:browseShow-0"]),
+        (1400.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
+        (1600.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
         (1800.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
     ];
     for (width, controls) in cases {
@@ -609,7 +606,7 @@ fn the_import_bar_keeps_its_controls_and_the_breadcrumb_gives_way() {
         if label.is_none() {
             assert_eq!(crumbs, 0, "{width}: no room for the label means no breadcrumb, and no lone … either");
         }
-        if width == 1100.0 {
+        if width == 1200.0 {
             assert!(label.is_none(), "{width}: the controls leave no room for the label, so it is left out");
         }
         if width == 1800.0 {

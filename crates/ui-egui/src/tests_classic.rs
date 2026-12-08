@@ -502,8 +502,7 @@ fn the_navigator_stays_at_the_top_while_the_panels_scroll_under_it() {
     // a module keeps the edges it was left with, and this one starts with the column out of the
     // way: switch first, then show it (see `develop_demo`)
     run(&mut h, "module.library", json!({}));
-    // (at the 268 width it was written for)
-    h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "right": "none", "leftWidth": 268.0}), T);
+    h.request("ui.set", json!({"view": "photoGrid", "leftPanel": true, "right": "none"}), T);
     h.settle(SETTLE);
     // better than the 1400 × 900 `demo()`: four panels under the Navigator overflow 600 points
     let nav = h.app.widgets.iter().find(|(w, _)| w == "sidebarSection:navigator").map(|(_, r)| *r).expect("the Navigator is drawn");
@@ -512,7 +511,9 @@ fn the_navigator_stays_at_the_top_while_the_panels_scroll_under_it() {
     let all = |h: &Headless| h.app.widgets.iter().find(|(w, _)| w == "source:all").map(|(_, r)| r.top()).expect("All Photos");
     let before = all(&h);
     // the wheel scrolls the column the pointer is over
-    h.request("ui.move", json!({"x": 120.0, "y": 300.0}), T);
+    // over a row of the panels below the Navigator, not over its image, which takes the wheel itself (and
+    // grows with the column)
+    h.request("ui.move", json!({"x": 120.0, "y": before + 4.0}), T);
     let r = h.request("ui.scroll", json!({"dy": -220.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..40 {

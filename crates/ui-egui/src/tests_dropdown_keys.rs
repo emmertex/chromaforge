@@ -25,7 +25,8 @@ fn filter_bar() -> Headless {
     let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
     h.app.ui.view = crate::state::ViewMode::PhotoGrid;
     h.app.ui.filter_bar = true;
-    // (the column widths these tests were written for: the bar wraps with the room)
+    // fixed column widths: with both at 320 the second ↓ in a menu leaves the menu in this headless layout (the focus
+    // lands on a widget behind it, and Enter chooses nothing); these tests are about the menu's keys, not about that
     h.app.ui.left_width = 268.0;
     h.app.ui.right_width = 270.0;
     h.settle(SETTLE);

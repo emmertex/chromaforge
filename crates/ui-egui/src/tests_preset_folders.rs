@@ -17,10 +17,9 @@ fn rect(h: &Headless, id: &str) -> Option<egui::Rect> {
 #[test]
 fn preset_folders_and_subfolders_hierarchy() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    // (the column widths it was written for)
-    h.app.ui.left_width = 268.0;
-    h.app.ui.right_width = 270.0;
+    let mut h = Headless::new(app, [1200.0, 1000.0], 1.0);
+    // tall enough for the whole preset list: the list draws only the rows in view, and the rows this test looks for
+    // sit below the Navigator and the folders above them
     h.settle(SETTLE);
     h.app.run("panel.presets", json!({})).unwrap();
 

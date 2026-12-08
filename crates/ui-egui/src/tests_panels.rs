@@ -222,6 +222,15 @@ fn masking_contents_fit_the_right_panel_at_any_width() {
             assert_inside_right_panel(&h, &what);
         }
     }
+    // at the minimum the panel cuts its contents at the edge on purpose, but cutting is all it does: nothing is drawn
+    // over the photo area
+    let r = h.request("ui.set", json!({"rightWidth": RIGHT_WIDTH.min, "tool": ""}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let (panel, canvas) = (widget(&h, "panel:right_panel"), h.app.canvas_rect.expect("the photo area is drawn"));
+    assert_eq!(panel.width(), RIGHT_WIDTH.min);
+    assert!(canvas.right() <= panel.left() + 1.0, "at the minimum width the photo area {canvas:?} stays clear of the panel {panel:?}");
 }
 
 /// The modules that lay out their own sides (Web, Map, Print, Book, Slideshow) resize them by the inner edge too,
@@ -2250,7 +2259,8 @@ fn deep_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     }
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     let mut h = folders_app_sized(&paths, size);
-    // the width these tests were written for: whether a deep tree fits depends on it
+    // a left column narrower than these deep paths need: at 320 the 26-level chain fits even at the narrowest step (no
+    // sideways bar) and the long library path fits at full steps (no narrowing), so neither test would see its subject
     let r = h.request("ui.set", json!({"leftWidth": 268.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -2288,7 +2298,7 @@ fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     let mut h = deep_folders_app(deep, [1400.0, 1700.0]);
     let xs = chevron_xs(&h, deep);
     let step = crate::panels::left::MIN_INDENT_STEP;
-    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), step, "26 levels do not fit the default panel even at the narrowest step");
+    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), step, "26 levels do not fit a 268-point panel even at the narrowest step");
     assert!(xs.len() == 26 && xs.windows(2).all(|w| (w[1] - w[0] - step).abs() < 0.5), "every level steps right by one indent: {xs:?}");
     let panel = widget(&h, "panel:left_panel");
     assert!(crate::panels::left::content_width(&h.view.ctx) > panel.width(), "the content is wider than the panel: the bar appears");
@@ -2305,7 +2315,7 @@ fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "the row's middle is the row, not its chevron");
 }
 
-/// A library below a deep path (issue #2298): in the default panel the levels step right by
+/// A library below a deep path (issue #2298): in a 268-point panel the levels step right by
 /// less than a full step, so the deepest folder's name has room and nothing scrolls sideways;
 /// a wide panel goes back to full steps, and a shallow tree never narrows.
 #[test]
@@ -2314,7 +2324,7 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     let mut h = deep_folders_app(deep, [1400.0, 1200.0]);
     let full = crate::panels::left::INDENT_STEP;
     let narrow = crate::panels::left::indent_step(&h.view.ctx);
-    assert!(narrow < full && narrow >= crate::panels::left::MIN_INDENT_STEP, "the step narrows in the default panel: {narrow}");
+    assert!(narrow < full && narrow >= crate::panels::left::MIN_INDENT_STEP, "the step narrows in a 268-point panel: {narrow}");
     let xs = chevron_xs(&h, deep);
     assert!(xs.windows(2).all(|w| (w[1] - w[0] - narrow).abs() < 0.5), "every level still steps right by the same amount: {xs:?}");
     let panel = widget(&h, "panel:left_panel");
@@ -2329,7 +2339,7 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a wide panel indents by the full step");
     let xs = chevron_xs(&h, deep);
     assert!(xs.windows(2).all(|w| (w[1] - w[0] - full).abs() < 0.5), "{xs:?}");
-    // a shallow tree keeps the full step in the default panel
+    // a shallow tree keeps the full step in a 268-point panel
     let h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
     assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a shallow tree is drawn as before");
 }

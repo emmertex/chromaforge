@@ -159,8 +159,8 @@ pub fn side_rect(area: &mut Rect, left: bool, width: f32, limits: crate::state::
     (col, max)
 }
 
-/// The drag of a side column's inner edge, `col` from [`side_rect`]: a module whose contents reach the column's inner edge calls it after drawing them,
-/// so the handle is the later widget and takes the drag.
+/// The drag of a side column's inner edge, `col` from [`side_rect`]: a module whose contents reach the column's inner
+/// edge calls it after drawing them, so the handle is the later widget and takes the drag.
 pub fn side_handle(ui: &mut egui::Ui, col: Rect, left: bool, id: &str, limits: crate::state::PanelWidth, max: f32) -> Option<SideDrag> {
     let edge_x = if left { col.right() } else { col.left() };
     let handle = Rect::from_min_max(pos2(edge_x - 3.0, col.top()), pos2(edge_x + 3.0, col.bottom()));

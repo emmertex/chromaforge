@@ -502,9 +502,6 @@ mod in_the_loupe {
     #[test]
     fn side_by_side_at_one_to_one_compares_like_with_like() {
         let (mut h, native) = detail();
-        // (at the 268 / 270 widths it was written for)
-        h.request("ui.set", json!({"leftWidth": 268.0, "rightWidth": 270.0}), T);
-        h.settle(SETTLE);
         h.app.ui.before_after = crate::state::BeforeAfter::SideBySide;
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.settle(SETTLE);
@@ -515,7 +512,14 @@ mod in_the_loupe {
         assert_eq!(a, b, "the same window of each");
         let main = h.app.renderer.textures.get(&Slot::Main).unwrap();
         let before_main = h.app.renderer.textures.get(&Slot::Before).unwrap();
-        assert_eq!(main.size, before_main.size, "and the same whole-frame size under them");
+        // (to a pixel: each side is fitted to the same box from its own render, and one may come from a larger cached
+        // render, so a size that falls on a half pixel rounds differently: 725 × 1087 beside 725 × 1088)
+        assert!(
+            main.size[0].abs_diff(before_main.size[0]) <= 1 && main.size[1].abs_diff(before_main.size[1]) <= 1,
+            "and the same whole-frame size under them: {:?} {:?}",
+            main.size,
+            before_main.size
+        );
         // (an unedited photo: the Before and the After have the same look, and still a tile each)
         assert!(!side_tiles(&h, false).is_empty() && !side_tiles(&h, true).is_empty(), "{:?}", h.app.renderer.tiles.keys().collect::<Vec<_>>());
         // the Before view turned off: its window is freed
