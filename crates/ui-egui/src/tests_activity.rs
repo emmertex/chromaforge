@@ -785,6 +785,91 @@ fn import_cancelled_by_command_reports_cancelled() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A publish run from the Publish panel has a row the stack can stop (it was one that could only finish, so Quit
+/// named it but nothing could end it): a stop before the first photo sends none (the engine tests cover a stop part-way).
+#[test]
+fn a_publish_run_has_a_row_that_can_be_stopped() {
+    let n = 4usize;
+    let dir = lcc_testkit::TempDir::new("lc-activity-publish-row");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut s = lcc_engine::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let paths: Vec<String> = (0..n)
+        .map(|i| {
+            let p = src.join(format!("p{i}.png"));
+            image::RgbImage::from_pixel(32, 24, image::Rgb([i as u8 * 40, 90, 160])).save(&p).unwrap();
+            p.to_string_lossy().to_string()
+        })
+        .collect();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let mut h = Headless::new(LccApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.settle(T);
+    let out = dir.join("out");
+    let s = &mut h.app.session;
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.selectAll", &json!({})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    // the worker starts after the stop, so none of the photos is reached
+    h.app.tasks.start_delay = Some(Duration::from_millis(300));
+    crate::panels::publish::publish(&mut h.app, &egui::Context::default(), coll);
+    // the row stands until the app applies the result, so it is there to read whatever the worker has done
+    let rows = h.app.session.activity.list();
+    let row = rows.iter().find(|t| t.kind == "publish").unwrap_or_else(|| panic!("no publish row in {rows:?}"));
+    assert!(row.cancellable, "the row can be stopped: {row:?}");
+    h.app.session.activity.cancel(row.id).unwrap();
+    assert!(crate::tasks::wait(&mut h.app, &egui::Context::default(), T), "the run ended");
+    assert!(h.app.session.activity.list().is_empty(), "the row ended with the run");
+    let st = h.app.session.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!(st["pending"], n, "nothing was sent, so every photo is still to send: {st}");
+    let sent = std::fs::read_dir(out.join("Web")).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(sent, 0, "a run stopped before its first photo sends none");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A publish run from the panel records its photos when they are sent, then tells the service it is over (a second
+/// row for that), and the toast reports the whole run.
+#[test]
+fn a_publish_run_records_before_it_finishes_and_reports_once() {
+    let n = 3usize;
+    let dir = lcc_testkit::TempDir::new("lc-activity-publish-two");
+    let _ = std::fs::remove_dir_all(&dir);
+    let src = dir.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let mut s = lcc_engine::Session::new().with_fs();
+    s.open_library(dir.join("lib"), false).unwrap();
+    let paths: Vec<String> = (0..n)
+        .map(|i| {
+            let p = src.join(format!("p{i}.png"));
+            image::RgbImage::from_pixel(32, 24, image::Rgb([i as u8 * 40, 90, 160])).save(&p).unwrap();
+            p.to_string_lossy().to_string()
+        })
+        .collect();
+    s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let mut h = Headless::new(LccApp::new(s, Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);
+    h.settle(T);
+    let out = dir.join("out");
+    let s = &mut h.app.session;
+    s.execute("publish.createService", &json!({"name": "Disk", "dir": out.to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}))
+        .unwrap();
+    s.execute("library.selectAll", &json!({})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    crate::panels::publish::publish(&mut h.app, &egui::Context::default(), coll);
+    assert!(crate::tasks::wait(&mut h.app, &egui::Context::default(), T), "both halves of the run ended");
+    assert!(h.app.session.activity.list().is_empty(), "no row is left");
+    let st = h.app.session.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!(st["pending"], 0, "every photo is recorded: {st}");
+    let toast = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
+    assert!(toast.starts_with(&format!("{} {n}", crate::i18n::tr("Published"))), "one report for the whole run: {toast:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A photo chosen while an import runs stays the active one when the import ends: the import
 /// selects its first photo only if nobody picked something else meanwhile (issue #1446).
 #[test]
