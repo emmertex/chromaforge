@@ -1005,6 +1005,20 @@ impl OpticalFrame {
     }
 }
 
+/// Largest radius a `WarpRectilinear` set converted by [`rectilinear_as_rectilinear2`] is valid to: the opcode has no
+/// radius limit, and no real radius (a multiple of the farthest corner's) comes near it.
+const UNLIMITED_RADIUS: f64 = 1e6;
+
+/// A `WarpRectilinear` coefficient set (`kr0..kr3`, `kt0`, `kt1`) as the `WarpRectilinear2` set with the same source
+/// positions: its even-power radial terms in slots 0, 2, 4, 6, the tangential terms, and valid radii from 0 to
+/// [`UNLIMITED_RADIUS`]. How a warp chain that has a `WarpRectilinear2` holds its `WarpRectilinear` steps.
+pub fn rectilinear_as_rectilinear2(k: &[f64; 6]) -> [f64; WR2_LEN] {
+    let mut s = [0.0; WR2_LEN];
+    (s[0], s[2], s[4], s[6]) = (k[0], k[1], k[2], k[3]);
+    (s[15], s[16], s[17], s[18]) = (k[4], k[5], 0.0, UNLIMITED_RADIUS);
+    s
+}
+
 /// `FixVignetteRadial`'s gain at squared normalised radius `r2`: `1 + k0 r2 + k1 r2² + … + k4 r2⁵`.
 pub fn vignette_gain(k: &[f64; 5], r2: f64) -> f64 {
     1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))))
@@ -2552,6 +2566,28 @@ pub(crate) mod tests {
         for reciprocal in [false, true] {
             let out = warp_rectilinear2(&img, &[k], [0.5, 0.5], reciprocal).unwrap();
             assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        }
+    }
+
+    /// A `WarpRectilinear` set held as a `WarpRectilinear2` set ([`rectilinear_as_rectilinear2`], how a chain with a
+    /// `WarpRectilinear2` keeps it) has the same source positions, tangential terms and all, across the image and well
+    /// past its corners (no radius limit).
+    #[test]
+    fn a_rectilinear_set_converted_to_rectilinear2_has_the_same_source_positions() {
+        let sets = [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0], [0.97, 0.05, -0.012, 0.002, 0.001, -0.0005], [1.1, -0.2, 0.3, -0.1, -0.004, 0.003]];
+        for k in sets {
+            let k2 = rectilinear_as_rectilinear2(&k);
+            assert!(wr2_set_ok(&k2) || k2[18] > 1.0, "{k2:?}");
+            for (w, h, c) in [(480usize, 320usize, [0.5, 0.5]), (97, 61, [0.3, 0.8]), (480, 320, [1.4, -0.2])] {
+                let frame = OpticalFrame::new(w, h, c);
+                for (x, y) in [(0.0, 0.0), (w as f64 - 1.0, h as f64 - 1.0), (12.5, 200.25), (-3000.0, 4000.0), (240.0, 160.0)] {
+                    let (a, b) = (rectilinear_source(&frame, &k, x, y), rectilinear2_source(&frame, &k2, false, x, y));
+                    assert!(
+                        (a.0 - b.0).abs() < 1e-6 * a.0.abs().max(1.0) && (a.1 - b.1).abs() < 1e-6 * a.1.abs().max(1.0),
+                        "{k:?} ({x}, {y}): {a:?} vs {b:?}"
+                    );
+                }
+            }
         }
     }
 

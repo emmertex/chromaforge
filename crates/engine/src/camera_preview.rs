@@ -1672,8 +1672,8 @@ pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Optio
 }
 
 /// A raw's lens-correction warp, as its camera applied it to the embedded JPEG: the first `WarpRectilinear` of
-/// `OpcodeList3` (its green plane; the in-file corrections the app reads have no tangential terms). `None` without
-/// one, or for a DNG 1.6 `WarpRectilinear2` chain (phone DNGs, which carry colour matrices and are not fitted).
+/// `OpcodeList3` (its green plane; radial terms only). `None` without
+/// one, for one with tangential terms, or for a DNG 1.6 `WarpRectilinear2` chain (phone DNGs, which carry colour matrices and are not fitted).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LensGeometry {
     /// `kr0..kr3`: source radius = r * (kr0 + kr1 r^2 + kr2 r^4 + kr3 r^6), r over the farthest corner distance.
@@ -1688,15 +1688,16 @@ pub(crate) fn lens_geometry(list3: &[lcc_raw::Opcode]) -> Option<LensGeometry> {
     if ops.iter().any(|op| matches!(op, Opcode::WarpRectilinear2 { .. })) {
         return None;
     }
-    ops.into_iter().find_map(|op| match op {
-        Opcode::WarpRectilinear { planes, center } => {
-            let p = planes.get(1).or(planes.first())?;
-            let k = [p[0], p[1], p[2], p[3]];
-            (k.iter().chain(center).all(|v| v.is_finite()) && (0.0..=1.0).contains(&center[0]) && (0.0..=1.0).contains(&center[1]))
-                .then_some(LensGeometry { k, center: *center })
-        }
-        _ => None,
-    })
+    // the first `WarpRectilinear` decides: one that is refused leaves no geometry, not the next one's
+    let Some(Opcode::WarpRectilinear { planes, center }) = ops.into_iter().find(|op| matches!(op, Opcode::WarpRectilinear { .. })) else {
+        return None;
+    };
+    let p = planes.get(1).or(planes.first())?;
+    let k = [p[0], p[1], p[2], p[3]];
+    // (the tangential terms `kt0`, `kt1` are not part of this geometry: a warp that has them is not the one it models)
+    let radial_only = p[4] == 0.0 && p[5] == 0.0;
+    (radial_only && k.iter().chain(center).all(|v| v.is_finite()) && (0.0..=1.0).contains(&center[0]) && (0.0..=1.0).contains(&center[1]))
+        .then_some(LensGeometry { k, center: *center })
 }
 
 /// How well two same-size proxies line up: the correlation of their high-passed log luminance over the pixels both
@@ -3554,6 +3555,13 @@ mod tests {
         assert!(lens_geometry(&[]).is_none());
         assert!(lens_geometry(&[warp(1.0, [1.5, 0.5])]).is_none());
         assert!(lens_geometry(&[warp(f64::NAN, [0.5, 0.5])]).is_none());
+        // tangential terms in the green plane: not this geometry (they were dropped silently), and not the next warp's either
+        let tangential = |kt0: f64, kt1: f64| Opcode::WarpRectilinear { planes: vec![[1.0, 0.1, 0.0, 0.0, kt0, kt1]], center: [0.5, 0.5] };
+        assert!(lens_geometry(&[tangential(0.001, 0.0)]).is_none());
+        assert!(lens_geometry(&[tangential(0.0, -0.001)]).is_none());
+        assert!(lens_geometry(&[tangential(f64::MIN_POSITIVE, 0.0)]).is_none());
+        assert!(lens_geometry(&[tangential(0.0, 0.0)]).is_some());
+        assert!(lens_geometry(&[tangential(0.001, 0.0), single.clone()]).is_none());
         let mut p = [0.0; lcc_raw::opcodes::WR2_LEN];
         p[0] = 1.0;
         p[18] = 1e6;

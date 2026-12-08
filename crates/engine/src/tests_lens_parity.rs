@@ -5,9 +5,9 @@
 //! same source positions and gains (review pass 20261207-99c6).
 
 use lcc_geom::{Orientation, Point};
-use lcc_pipeline::optics::embedded_vignette_gain;
+use lcc_pipeline::optics::{embedded_stage, embedded_vignette_gain, embedded_warp};
 use lcc_raster::Rgb32f;
-use lcc_raw::opcodes::{OpticalFrame, apply_list3};
+use lcc_raw::opcodes::{OpticalFrame, WR2_LEN, apply_list3, rectilinear_source, rectilinear2_source};
 use lcc_raw::{Opcode, RawInfo, Rect};
 
 use crate::files::embedded_lens;
@@ -86,4 +86,145 @@ fn the_pipelines_vignette_centre_and_radius_are_the_optical_frames() {
             assert!((v.radius * c.width.max(c.height) as f64 - frame.radius()).abs() < 1e-9, "{size:?} {crop:?} {centre:?}");
         }
     }
+}
+
+/// A `WarpRectilinear2` coefficient set: radial terms `kr`, tangential `kt`, valid radii.
+fn wr2_set(kr: &[f64], kt: [f64; 2], radii: [f64; 2]) -> [f64; WR2_LEN] {
+    let mut k = [0.0; WR2_LEN];
+    k[..kr.len()].copy_from_slice(kr);
+    (k[15], k[16], k[17], k[18]) = (kt[0], kt[1], radii[0], radii[1]);
+    k
+}
+
+/// The warp lists the parity runs over: a `WarpRectilinear` with a plane per colour and tangential terms, and with one
+/// plane; `WarpRectilinear2` forward and reciprocal, whole and clamped valid radii, with tangential terms; and chains
+/// of both kinds in both orders (each opcode warps what the one before made).
+fn warp_lists(centre: [f64; 2]) -> Vec<Vec<Opcode>> {
+    let wr = |planes: Vec<[f64; 6]>| Opcode::WarpRectilinear { planes, center: centre };
+    let wr2 = |planes: Vec<[f64; WR2_LEN]>, reciprocal| Opcode::WarpRectilinear2 { planes, center: centre, reciprocal, optional: false };
+    let three = vec![
+        [0.97, 0.05, -0.012, 0.002, 0.001, -0.0005],
+        [0.98, 0.04, -0.010, 0.001, 0.0008, -0.0004],
+        [0.99, 0.03, -0.008, 0.0005, 0.0006, -0.0003],
+    ];
+    let forward = wr2_set(&[0.98, 0.01, 0.04, -0.01, 0.02, 0.0, -0.01], [0.0007, -0.0004], [0.0, 1.0]);
+    let clamped = wr2_set(&[1.0, -0.02, 0.05, 0.01], [0.0, 0.0], [0.15, 0.8]);
+    let reciprocal = wr2_set(&[1.02, 0.01, -0.03, 0.01], [-0.0006, 0.0003], [0.0, 1.0]);
+    vec![
+        vec![wr(three.clone())],
+        vec![wr(vec![[0.96, 0.06, -0.01, 0.003, 0.0, 0.0]])],
+        vec![wr2(vec![forward, clamped, reciprocal], false)],
+        vec![wr2(vec![clamped], false)],
+        vec![wr2(vec![reciprocal], true)],
+        vec![wr(three.clone()), wr2(vec![forward], false)],
+        vec![wr2(vec![reciprocal], true), wr(three)],
+    ]
+}
+
+/// The source position (a pixel index in the whole image) an output pixel of the whole image samples, by the raw
+/// crate's own warp functions, the opcodes of `list` applied in list order (so the last one maps the output first).
+fn raw_source(list: &[Opcode], active: (usize, usize), ch: usize, (x, y): (f64, f64)) -> (f64, f64) {
+    list.iter().rev().fold((x, y), |(x, y), op| match op {
+        Opcode::WarpRectilinear { planes, center } => {
+            rectilinear_source(&OpticalFrame::new(active.0, active.1, *center), &planes[ch.min(planes.len() - 1)], x, y)
+        }
+        Opcode::WarpRectilinear2 { planes, center, reciprocal, .. } => {
+            rectilinear2_source(&OpticalFrame::new(active.0, active.1, *center), &planes[ch.min(planes.len() - 1)], *reciprocal, x, y)
+        }
+        _ => (x, y),
+    })
+}
+
+/// The same position by the pipeline's lens (`embedded_lens`, then `embedded_warp` / `embedded_stage`, the stages last
+/// to first as `Warp::corrected_to_source` runs them), for output pixel `(x, y)` of the crop `c`, as a pixel index in
+/// the whole image.
+fn pipeline_source(lens: &lcc_develop::EmbeddedLens, c: Rect, ch: usize, (x, y): (usize, usize)) -> (f64, f64) {
+    let (w, h) = (c.width as f64, c.height as f64);
+    let mut p = Point::new(x as f64 + 0.5, y as f64 + 0.5);
+    if let Some(wp) = &lens.warp {
+        p = embedded_warp(wp, p, ch, w, h);
+    }
+    for st in lens.stages.iter().rev().flatten() {
+        p = embedded_stage(st, p, ch, w, h);
+    }
+    (p.x - 0.5 + c.x as f64, p.y - 0.5 + c.y as f64)
+}
+
+/// The warps' source positions are the same through `lcc_raw`'s `rectilinear_source` / `rectilinear2_source` (what
+/// `apply_list3` samples with) and through the pipeline's `embedded_warp` / `embedded_stage`, on every colour plane,
+/// to 1e-9 px, for every list of `warp_lists`, size, crop and centre: so the radius normalisation, the centre, the
+/// crop's origin, the tangential terms, the valid-radius clamps, `reciprocalRadial`, the order of a chain and the
+/// `WarpRectilinear` to `WarpRectilinear2` conversion all agree.
+#[test]
+fn the_warp_source_positions_are_the_same_through_the_raw_functions_and_the_pipeline() {
+    let mut compared = 0;
+    for (size, crop) in cases() {
+        for centre in CENTRES {
+            for list in warp_lists(centre) {
+                let raw = raw_with(size, &list, crop);
+                let active = (raw.active_area.width, raw.active_area.height);
+                let c = raw.crop.clipped(active.0, active.1);
+                let lens = embedded_lens(&raw).expect("the warp reaches the pipeline");
+                for ch in 0..3 {
+                    for y in (0..c.height).step_by(11).chain([c.height - 1]) {
+                        for x in (0..c.width).step_by(13).chain([c.width - 1]) {
+                            let whole = ((x + c.x) as f64, (y + c.y) as f64);
+                            let (rx, ry) = raw_source(&list, active, ch, whole);
+                            let (px, py) = pipeline_source(&lens, c, ch, (x, y));
+                            assert!(
+                                (rx - px).abs() < 1e-9 && (ry - py).abs() < 1e-9,
+                                "{size:?} {crop:?} {centre:?} {list:?} ch {ch} ({x}, {y}): {rx},{ry} vs {px},{py}"
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 20_000, "{compared}");
+}
+
+/// Pixels this close to the edge of the image are left out of the pixel comparison (px).
+const MARGIN: f64 = 45.0;
+
+/// The same, as pixels: `apply_list3` on a linear ramp (which bilinear sampling reproduces exactly) gives, away from
+/// the borders, the ramp's value at the position the pipeline's lens samples, on each colour plane.
+#[test]
+fn apply_list3_samples_where_the_pipeline_samples() {
+    let ramp = |c: usize, x: f64, y: f64| ((c as f64 + 1.0) * x + 0.5 * y) * 1e-3;
+    let mut compared = 0;
+    for (size, crop) in cases() {
+        for centre in [[0.5, 0.5], [0.48, 0.53], [0.2, 0.8]] {
+            for list in warp_lists(centre) {
+                let raw = raw_with(size, &list, crop);
+                let (aw, ah) = (raw.active_area.width, raw.active_area.height);
+                let c = raw.crop.clipped(aw, ah);
+                let lens = embedded_lens(&raw).unwrap();
+                let mut img = Rgb32f::from_fn(aw, ah, |x, y| std::array::from_fn(|ch| ramp(ch, x as f64, y as f64) as f32));
+                apply_list3(&list, &mut img).unwrap();
+                for y in (0..c.height).step_by(9) {
+                    for x in (0..c.width).step_by(7) {
+                        for ch in 0..3 {
+                            // (a position near the border is clamped by the sampler, and in a chain so is what the first
+                            // warp reads of the picture the second made: the ramp is not; the warps move a pixel by far less)
+                            let (wx, wy) = ((x + c.x) as f64, (y + c.y) as f64);
+                            if [wx, wy].iter().zip([aw, ah]).any(|(&v, n)| v < MARGIN || v > n as f64 - 1.0 - MARGIN) {
+                                continue;
+                            }
+                            let (sx, sy) = pipeline_source(&lens, c, ch, (x, y));
+                            let got = f64::from(img.data[(y + c.y) * aw + x + c.x][ch]);
+                            assert!(
+                                (got - ramp(ch, sx, sy)).abs() < 2e-5,
+                                "{size:?} {crop:?} {centre:?} {list:?} ch {ch} ({x}, {y}): {got} vs {}",
+                                ramp(ch, sx, sy)
+                            );
+                            compared += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(compared > 5000, "{compared}");
 }

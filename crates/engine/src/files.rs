@@ -103,20 +103,9 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: *reciprocal });
             }
             Opcode::WarpRectilinear { planes, center } if chain && !planes.is_empty() => {
-                // WarpRectilinear is the even-power case: kr0 + kr1 r² + kr2 r⁴ + kr3 r⁶, no radius limit
+                // WarpRectilinear is the even-power case of the WarpRectilinear2 set, with no radius limit
                 let (center, radius) = centre(*center);
-                let p = |i: usize| {
-                    let k = planes[i.min(planes.len() - 1)];
-                    let mut s = [0.0; lcc_raw::opcodes::WR2_LEN];
-                    s[0] = k[0];
-                    s[2] = k[1];
-                    s[4] = k[2];
-                    s[6] = k[3];
-                    s[15] = k[4];
-                    s[16] = k[5];
-                    s[18] = 1e6;
-                    s
-                };
+                let p = |i: usize| lcc_raw::opcodes::rectilinear_as_rectilinear2(&planes[i.min(planes.len() - 1)]);
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: false });
             }
             Opcode::WarpRectilinear { planes, center } if !chain && !planes.is_empty() && lens.warp.is_none() => {
