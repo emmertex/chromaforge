@@ -51,6 +51,7 @@ pub mod comments_ui {
 }
 pub mod control;
 pub mod creations_ui;
+mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dng_update_task;
@@ -1062,6 +1063,12 @@ pub struct LccApp {
     /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
     /// through without asking again (a task that can't be stopped is still running) or logging twice.
     pub quit_closing: bool,
+    /// The system asked the app to quit (Dock ▸ Quit, logout, shutdown) and is waiting for the answer: owed until
+    /// the app ends or the user cancels ([`panels::notices::system_quit`]).
+    pub system_quit_owed: bool,
+    /// The app itself asked the window to close (Quit, the Update window's relaunch): that close request is a quit.
+    /// One the host starts (⌘W, the close button) opens Open Catalog instead, on macOS.
+    pub app_closing: bool,
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
@@ -1380,6 +1387,30 @@ pub struct LccApp {
 }
 
 impl LccApp {
+    /// A close the host started (⌘W, the close button) is answered by Open Catalog over the library on show, and the
+    /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
+    /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
+    /// the close then goes on as a quit. On macOS only: elsewhere the window's × is how the app is quit, and a
+    /// cancelled close would also stand in the way of a logoff or shutdown.
+    #[cfg(target_os = "macos")]
+    fn close_opens_catalogs(&mut self) -> bool {
+        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+            return false;
+        }
+        // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)
+        let listed = self.library_problem.as_ref().is_some_and(|p| p.chooser.is_some());
+        if !listed && keyboard::modal_open(self) {
+            return false;
+        }
+        panels::library_problem::offer_list(self).is_ok()
+    }
+
+    /// (other systems: the close is a quit, as it always was)
+    #[cfg(not(target_os = "macos"))]
+    fn close_opens_catalogs(&mut self) -> bool {
+        false
+    }
+
     /// A cell on screen or the loupe has no picture yet in frame `pass` ([`render::Renderer::frame`]),
     /// its first one on its way: this window's own background requests (the neighbours prepared
     /// ahead, real thumbnails behind stand-ins) wait, and so does the engine's background work
@@ -1449,23 +1480,6 @@ impl LccApp {
         self.ui.settings.compact_layout && !self.ui.modern.enabled
     }
 
-    /// The right panel's default width follows the layout (Compact: [`state::COMPACT_RIGHT_WIDTH`],
-    /// LAYOUT-DENSE, ported from OneSlips) while it is at the other layout's default; a width the
-    /// user dragged to stays.
-    fn follow_compact_width(&mut self, ctx: &egui::Context) {
-        let key = egui::Id::new("compact-right-width");
-        let now = self.compact();
-        let was = ctx.data(|d| d.get_temp::<bool>(key));
-        if was == Some(now) {
-            return;
-        }
-        ctx.data_mut(|d| d.insert_temp(key, now));
-        // (at launch only Compact moves it: Classic's default needs no change)
-        if was.is_some() || now {
-            self.ui.right_width = state::follow_compact_width(self.ui.right_width, now);
-        }
-    }
-
     pub fn new(mut session: Session, services: Services) -> Self {
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
@@ -1511,6 +1525,8 @@ impl LccApp {
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
+            system_quit_owed: false,
+            app_closing: false,
             exit_backup: None,
             control_rx: None,
             midi_rx: None,
@@ -2700,7 +2716,6 @@ impl LccApp {
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
-        self.follow_compact_width(ctx);
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         if !self.styled {
@@ -2731,8 +2746,13 @@ impl LccApp {
         panels::cells::auto_read(self);
         // closing the window (or Quit) with changes only in memory: retry, else ask first; the request that comes
         // back for a close the quit questions already allowed goes through
-        if ctx.input(|i| i.viewport().close_requested()) && !std::mem::take(&mut self.quit_closing) && !panels::notices::may_close(self) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let own = std::mem::take(&mut self.app_closing);
+            let allowed = std::mem::take(&mut self.quit_closing);
+            // (on macOS ⌘W and the close button leave the app running: Open Catalog comes over the catalog)
+            if !allowed && ((!own && self.close_opens_catalogs()) || !panels::notices::may_close(self)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
         // (once a frame: a pass drawn again after a discard has no input of its own, and still the
         // widgets of the pass thrown away, where a request would find them out of place)
@@ -2935,6 +2955,7 @@ impl LccApp {
         panels::denoise::pump(self, ctx);
         panels::plugin_filters::pump(self, ctx);
         quality_scan::pump(self, ctx);
+        cull_scan::pump(self, ctx);
         panels::right::dust_pump(self, ctx);
         panels::faces::pump(self, ctx);
         focus_scan::pump(self, ctx);
@@ -2942,6 +2963,8 @@ impl LccApp {
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
         self.sync_overlay();
+        // the crop tool's remembered "free" decides whether Constrain Crop's first fit locks the crop
+        self.session.crop_default_free = self.ui.crop_default_aspect == Some(serde_json::json!("free"));
         enhance_pump::pump(self, ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
@@ -3473,6 +3496,7 @@ impl LccApp {
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
         if std::mem::take(&mut self.ui.quit) {
+            self.app_closing = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.library_changed(&ctx);
