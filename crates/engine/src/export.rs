@@ -4532,7 +4532,12 @@ fn run_batch_placing(
     for k in 0..threads {
         let q = queue.clone();
         // a lane that can't start leaves its photos to the others (and to this thread)
-        if std::thread::Builder::new().name(format!("export-{}", k + 1)).spawn(move || crate::memory::holding_freed_memory(|| q.work())).is_err() {
+        // (below normal priority, as the render workers run: the window and the photo being edited come first)
+        let lane = move || {
+            lcc_sysmem::lower_thread_priority();
+            crate::memory::holding_freed_memory(|| q.work())
+        };
+        if std::thread::Builder::new().name(format!("export-{}", k + 1)).spawn(lane).is_err() {
             break;
         }
         queue.lanes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

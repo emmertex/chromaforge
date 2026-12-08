@@ -505,43 +505,51 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if wide {
         pane = Pane::Photos;
     }
-    // the Folders panel's right edge drags it wider (long folder names), as Library's left panel does; the width is
-    // kept in the UI state
+    // each column's inner edge drags it (the handles are drawn after the contents, below); the widths are kept in the UI
+    // state
+    let limits = crate::state::LEFT_WIDTH;
     let (sources_r, rest) = if wide {
         let mut rest = area;
-        let limits = crate::state::IMPORT_SOURCES_WIDTH;
-        let r = crate::panels::split_side(ui, &mut rest, true, "importSources", &mut app.ui.import_sources_width, limits);
-        (Some(r), rest)
+        let (r, max) = crate::panels::side_rect(&mut rest, true, app.ui.import_sources_width, limits, crate::state::RIGHT_WIDTH.min);
+        (Some((r, max)), rest)
     } else {
         (None, area)
     };
-    // (the settings column's left edge is dragged to resize it, as the side panels are; the width
-    // is kept in the UI state)
     let (middle, settings_r) = if wide {
         let mut middle = rest;
-        let limits = crate::state::IMPORT_SETTINGS_WIDTH;
-        let r = crate::panels::split_side(ui, &mut middle, false, "importSettings", &mut app.ui.import_settings_width, limits);
-        (middle, Some(r))
+        let (r, max) = crate::panels::side_rect(&mut middle, false, app.ui.import_settings_width, limits, 0.0);
+        (middle, Some((r, max)))
     } else {
         (rest, None)
     };
-    if let Some(r) = sources_r {
+    if let Some((r, _)) = sources_r {
         ui.painter().rect_filled(r, 0.0, t.chrome);
         ui.painter().vline(r.right(), r.y_range(), Stroke::new(1.0, t.divider));
-        // (its rows and scroll bar stop short of the right edge, which is the resize handle's: they took the drag)
-        let inner = Rect::from_min_max(r.min, pos2((r.right() - 4.0).max(r.left()), r.bottom()));
-        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-sources").max_rect(inner));
+        let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-sources").max_rect(r));
+        child.set_clip_rect(r.intersect(ui.clip_rect()));
         let mut lap = crate::now_ms();
         sources(app, &mut child);
         app.lap(&mut lap, "import.sources");
     }
-    if let Some(r) = settings_r {
+    if let Some((r, _)) = settings_r {
         ui.painter().rect_filled(r, 0.0, t.chrome);
         ui.painter().vline(r.left(), r.y_range(), Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().id_salt("import-tab-settings").max_rect(r.shrink2(vec2(10.0, 0.0))));
+        child.set_clip_rect(r.intersect(ui.clip_rect()));
         let mut lap = crate::now_ms();
         settings(app, &mut child);
         app.lap(&mut lap, "import.settings");
+    }
+    // the handles after the contents, so a row reaching a column's edge doesn't take the drag
+    if let Some((r, max)) = sources_r
+        && let Some(d) = crate::panels::side_handle(ui, r, true, "importSources", limits, max)
+    {
+        app.ui.import_sources_width = d.width;
+    }
+    if let Some((r, max)) = settings_r
+        && let Some(d) = crate::panels::side_handle(ui, r, false, "importSettings", limits, max)
+    {
+        app.ui.import_settings_width = d.width;
     }
     // Library's toolbar under the browsed photos (View ▸ Show Toolbar): view modes, sort, flags,
     // rating, colour labels and thumbnail size, for culling the card in place

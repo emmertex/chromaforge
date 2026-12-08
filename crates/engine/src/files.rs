@@ -759,23 +759,37 @@ impl MosaicRepair {
     }
 }
 
-/// Where a raw file's active area sits on its camera's full sensor, from the file's own header: Nikon's maker note says,
-/// and only a window of the active area's size counts (`lcc_raw::read_sensor_window`). What the file did say decides:
+/// Where a raw file's stored frame sits on its camera's full sensor, from the file's own header: Nikon's maker note says,
+/// and only a window of the size of the active area or of the stored frame counts (`lcc_raw::read_sensor_window`).
+/// What the file did say decides:
 /// - a window of the active area's size: [`Place::At`] its origin;
+/// - a window of the stored frame's size, when the decoder trimmed the active area inside the frame (trailing masked
+///   columns: the D5100 and D7000 write 8, and a dark right edge can be taken for them on any body): [`Place::At`] the
+///   frame's origin. The maps' pixel coordinates are in the stored frame, so a trim that varies from file to file must
+///   not change a photo's place (5 of 38 D7100 files in one catalog were refused before);
 /// - nothing (a camera that doesn't record one): [`Place::Unstated`], and a map is matched by size alone, as before
 ///   windows were read ([`crate::sensor_maps::BodyMap::origin`]);
-/// - a window of another size, or a tag that cannot be read: [`Place::Unplaced`]. The frame may be any crop mode, so no
-///   map is applied to it and nothing is taught from it.
+/// - a window of another size than both, or a tag that cannot be read: [`Place::Unplaced`]. The frame may be any crop
+///   mode, so no map is applied to it and nothing is taught from it.
 ///
 /// `raw` is the file decoded. Everything that places a photo on a body's maps asks
 /// [`crate::sensor_maps::PhotoSensor::of_file`], which calls this.
 pub(crate) fn window_place(raw: &lcc_raw::RawImage, bytes: &[u8]) -> crate::sensor_maps::Place {
     use crate::sensor_maps::Place;
     use lcc_raw::WindowRead;
-    match lcc_raw::read_sensor_window(bytes, [raw.active_area.width, raw.active_area.height]) {
+    let a = raw.active_area;
+    match lcc_raw::read_sensor_window(bytes, [a.width, a.height]) {
         WindowRead::Window(w) => Place::At(w.origin),
         WindowRead::NotStated => Place::Unstated,
-        WindowRead::DoesNotMatchTheActiveArea(_) | WindowRead::Unparsed => Place::Unplaced,
+        WindowRead::DoesNotMatchTheActiveArea(_) => {
+            // (the active area must lie inside the stored frame: both ends checked, the numbers are the file's)
+            let inside = a.x.checked_add(a.width).is_some_and(|e| e <= raw.width) && a.y.checked_add(a.height).is_some_and(|e| e <= raw.height);
+            match lcc_raw::read_sensor_window(bytes, [raw.width, raw.height]) {
+                WindowRead::Window(w) if inside => Place::At(w.origin),
+                _ => Place::Unplaced,
+            }
+        }
+        WindowRead::Unparsed => Place::Unplaced,
     }
 }
 
