@@ -31,6 +31,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: 0
+  # Test binaries inherit dev, but set this explicitly so workspace tests never emit full debug info.
+  CARGO_PROFILE_TEST_DEBUG: 0
   RUST_BACKTRACE: 1
   # Fonts (optional build input): the CJK font tests run instead of skipping.
   CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
@@ -125,6 +127,17 @@ jobs:
             trap cleanup_linux_target EXIT
           fi
           if [ -n "$FULL_CI" ]; then cargo xtask ci; else cargo xtask ci --fast; fi
+      # Keep the structured CI summary even when a test command fails (raw runner logs are very large).
+      - name: Upload Linux CI report
+        if: ${{ always() && env.FULL_CI == '1' && runner.os == 'Linux' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-ci-report-${{ github.run_id }}
+          path: |
+            target/ci/report.json
+            target/ci/summary.md
+          if-no-files-found: ignore
+          retention-days: 7
       # Software-in-the-loop suite (docs/testing-sil.md), in full runs; skipped until `cargo xtask sil` exists.
       - name: SIL suite
         if: env.FULL_CI == '1'
