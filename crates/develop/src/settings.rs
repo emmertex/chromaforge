@@ -96,19 +96,55 @@ impl DevelopSettings {
     /// Whether `self` and `other` are the same settings but for the analyses (a Version or History step against the
     /// photo's current settings).
     pub fn same_ignoring_analyses(&self, other: &DevelopSettings) -> bool {
-        if self == other {
-            return true;
+        // Compared field by field, without a copy: the Versions panel asks this every frame for every Version, and an
+        // analysis is a few hundred KB. Every field is named, so a new one fails to compile until it is listed here.
+        macro_rules! same {
+            ($($field:ident),+) => {{
+                let DevelopSettings { $($field,)+ skin_analysis: _, retouch_analysis: _ } = self;
+                true $(&& *$field == other.$field)+
+            }};
         }
-        if !self.holds_analyses() && !other.holds_analyses() {
-            return false;
-        }
-        let strip = |d: &DevelopSettings| {
-            let mut c = d.clone();
-            c.skin_analysis = None;
-            c.retouch_analysis = None;
-            c
-        };
-        strip(self) == strip(other)
+        same!(
+            version,
+            process,
+            profile,
+            treatment,
+            wb,
+            light,
+            hdr,
+            curve,
+            color,
+            mixer,
+            point_colors,
+            bw_mix,
+            grading,
+            primaries,
+            levels,
+            tone_eq,
+            hsl_curves,
+            effects,
+            vignette,
+            glow,
+            grain,
+            detail,
+            optics,
+            geometry,
+            crop,
+            orientation,
+            masks,
+            spots,
+            red_eye,
+            lens_blur,
+            enhance,
+            calibration,
+            skin,
+            retouch,
+            sensor,
+            film_dust,
+            disabled_sections,
+            plugin_filters,
+            edge_fill
+        )
     }
 
     /// Some list holds more than its limit (`MAX_MASKS` and the rest): settings built in code, or
