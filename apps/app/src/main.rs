@@ -185,6 +185,19 @@ impl eframe::App for App {
             eframe::App::on_exit(self, None);
             std::process::exit(0);
         }
+        // Dock ▸ Quit, logout, shutdown: the system waits (it was told "later") while the same questions as Cmd-Q
+        // run; a quit ends as the menu's does, and a cancel tells the system the app stays
+        #[cfg(target_os = "macos")]
+        match lcc_ui_egui::panels::notices::system_quit(&mut self.0, ctx, lcc_quitrequest::take()) {
+            lcc_ui_egui::panels::notices::SystemQuit::Wait => {}
+            lcc_ui_egui::panels::notices::SystemQuit::Terminate => {
+                eframe::App::on_exit(self, None);
+                // AppKit ends the process itself once told it may; the exit is for when it doesn't
+                lcc_quitrequest::reply(true);
+                std::process::exit(0);
+            }
+            lcc_ui_egui::panels::notices::SystemQuit::Cancel => lcc_quitrequest::reply(false),
+        }
         self.0.logic(ctx);
         self.1.tick(&mut self.0, ctx);
     }
@@ -1723,6 +1736,8 @@ fn run() -> eframe::Result {
     // macOS hands photos opened from Finder, the Dock or Open With to the running app, not as
     // arguments; installed before the event loop exists, so the ones it was launched with arrive too
     lcc_opendocs::install();
+    // and so are its quit requests (Dock ▸ Quit, logout, shutdown), which run the quit questions as Cmd-Q does
+    lcc_quitrequest::install();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lcc_brand::DISPLAY_NAME,
@@ -1731,6 +1746,8 @@ fn run() -> eframe::Result {
                 // opened files that arrive from now on wake the window, which takes them as drops
                 let opened_ctx = cc.egui_ctx.clone();
                 lcc_opendocs::set_waker(move || opened_ctx.request_repaint());
+                let quit_ctx = cc.egui_ctx.clone();
+                lcc_quitrequest::set_waker(move || quit_ctx.request_repaint());
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);

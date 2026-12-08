@@ -129,3 +129,34 @@ fn dialogs_open_on_their_name_and_tab_escape_and_return_work_from_there() {
     assert!(h.app.ui.dialog.is_none(), "Enter confirmed the dialog after the click");
     assert!(h.app.session.catalog.albums().any(|a| a.name == "Trip"), "the album was made after the click");
 }
+
+/// A dialog that opens with no field focused (Smart Collection rules, Settings) still owns Tab: the
+/// first Tab moves the focus onto one of its controls, and the side panels behind it stay as they
+/// were, then and after the dialog closes.
+#[test]
+fn tab_in_smart_rules_and_settings_stays_in_the_dialog_and_leaves_the_panels_alone() {
+    let mut h = demo_with_selection();
+    let panels = |h: &Headless| (h.app.ui.left_panel, h.app.ui.right_collapsed, h.app.ui.filmstrip);
+    let before = panels(&h);
+
+    open(&mut h, Dialog::SmartRules { id: None, name: String::new(), rules: Default::default(), parent: None, publish: None });
+    assert_eq!(focused(&h).as_deref(), Some("field:smartName"), "Smart Collection rules open on the name");
+    let name = h.view.ctx.memory(|m| m.focused());
+    key(&mut h, json!({"key": "Tab"}));
+    let next = h.view.ctx.memory(|m| m.focused());
+    assert!(next.is_some() && next != name, "Tab carries the focus on from the name to the rules");
+    key(&mut h, json!({"key": "Tab"}));
+    assert_eq!(panels(&h), before, "Tab did not toggle the panels while the dialog was open");
+    key(&mut h, json!({"key": "Escape"}));
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!(panels(&h), before, "no Tab waits to toggle the panels once the dialog closed");
+
+    let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "general"}}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(T);
+    key(&mut h, json!({"key": "Tab"}));
+    assert_eq!(focused(&h).as_deref(), Some("settingsSearch"), "the first Tab focuses Settings' first input, the search field");
+    assert_eq!(panels(&h), before, "Tab did not toggle the panels while Settings was open");
+}
