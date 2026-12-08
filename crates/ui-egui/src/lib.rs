@@ -1058,6 +1058,9 @@ pub struct LccApp {
     /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
     /// through without asking again (a task that can't be stopped is still running) or logging twice.
     pub quit_closing: bool,
+    /// The system asked the app to quit (Dock ▸ Quit, logout, shutdown) and is waiting for the answer: owed until
+    /// the app ends or the user cancels ([`panels::notices::system_quit`]).
+    pub system_quit_owed: bool,
     /// The app itself asked the window to close (Quit, the Update window's relaunch): that close request is a quit.
     /// One the host starts (⌘W, the close button) opens Open Catalog instead, on macOS.
     pub app_closing: bool,
@@ -1484,23 +1487,6 @@ impl LccApp {
         self.ui.settings.compact_layout && !self.ui.modern.enabled
     }
 
-    /// The right panel's default width follows the layout (Compact: [`state::COMPACT_RIGHT_WIDTH`],
-    /// LAYOUT-DENSE, ported from OneSlips) while it is at the other layout's default; a width the
-    /// user dragged to stays.
-    fn follow_compact_width(&mut self, ctx: &egui::Context) {
-        let key = egui::Id::new("compact-right-width");
-        let now = self.compact();
-        let was = ctx.data(|d| d.get_temp::<bool>(key));
-        if was == Some(now) {
-            return;
-        }
-        ctx.data_mut(|d| d.insert_temp(key, now));
-        // (at launch only Compact moves it: Classic's default needs no change)
-        if was.is_some() || now {
-            self.ui.right_width = state::follow_compact_width(self.ui.right_width, now);
-        }
-    }
-
     pub fn new(mut session: Session, services: Services) -> Self {
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
@@ -1546,6 +1532,7 @@ impl LccApp {
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
+            system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
             control_rx: None,
@@ -2738,7 +2725,6 @@ impl LccApp {
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
-        self.follow_compact_width(ctx);
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         if !self.styled {

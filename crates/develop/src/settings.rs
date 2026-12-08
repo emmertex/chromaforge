@@ -73,6 +73,80 @@ where
 }
 
 impl DevelopSettings {
+    /// Whether it holds what the models found for Smooth Skin or Retouch (`skin_analysis`, `retouch_analysis`): data of
+    /// its own, a few hundred KB a photo, found again from the photo whenever it is missing.
+    pub fn holds_analyses(&self) -> bool {
+        self.skin_analysis.is_some() || self.retouch_analysis.is_some()
+    }
+
+    /// `s` as the History and the Versions keep it: without the analyses ([`DevelopSettings::holds_analyses`]), so a
+    /// photo's steps never carry a copy each of what the models found (50 steps meant 50 copies in every record written:
+    /// a 748-photo library grew from 106 MB to 852 MB in 25 minutes). Going to such a step finds the analysis again
+    /// (kept while it still fits, else from the session's cache or the models). `s` itself when it holds none.
+    pub fn lean(s: &std::sync::Arc<DevelopSettings>) -> std::sync::Arc<DevelopSettings> {
+        if !s.holds_analyses() {
+            return s.clone();
+        }
+        let mut d = (**s).clone();
+        d.skin_analysis = None;
+        d.retouch_analysis = None;
+        std::sync::Arc::new(d)
+    }
+
+    /// Whether `self` and `other` are the same settings but for the analyses (a Version or History step against the
+    /// photo's current settings).
+    pub fn same_ignoring_analyses(&self, other: &DevelopSettings) -> bool {
+        // Compared field by field, without a copy: the Versions panel asks this every frame for every Version, and an
+        // analysis is a few hundred KB. Every field is named, so a new one fails to compile until it is listed here.
+        macro_rules! same {
+            ($($field:ident),+) => {{
+                let DevelopSettings { $($field,)+ skin_analysis: _, retouch_analysis: _ } = self;
+                true $(&& *$field == other.$field)+
+            }};
+        }
+        same!(
+            version,
+            process,
+            profile,
+            treatment,
+            wb,
+            light,
+            hdr,
+            curve,
+            color,
+            mixer,
+            point_colors,
+            bw_mix,
+            grading,
+            primaries,
+            levels,
+            tone_eq,
+            hsl_curves,
+            effects,
+            vignette,
+            glow,
+            grain,
+            detail,
+            optics,
+            geometry,
+            crop,
+            orientation,
+            masks,
+            spots,
+            red_eye,
+            lens_blur,
+            enhance,
+            calibration,
+            skin,
+            retouch,
+            sensor,
+            film_dust,
+            disabled_sections,
+            plugin_filters,
+            edge_fill
+        )
+    }
+
     /// Some list holds more than its limit (`MAX_MASKS` and the rest): settings built in code, or
     /// stored before the limits existed. The same lists as [`DevelopSettings::cap_lists`].
     pub fn over_list_limits(&self) -> bool {

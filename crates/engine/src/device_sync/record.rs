@@ -323,12 +323,12 @@ pub(super) fn apply(s: &mut Session, id: PhotoId, field: &str, v: &Value) -> Res
 /// an edit made here that the other device never saw.
 pub(super) fn keep_version(s: &mut Session, id: PhotoId, from: &str) {
     let Some(p) = s.catalog.photo(id) else { return };
-    if develop_is_default(&p.develop) || p.versions.last().is_some_and(|v| *v.settings == *p.develop) {
+    if develop_is_default(&p.develop) || p.versions.last().is_some_and(|v| v.settings.same_ignoring_analyses(&p.develop)) {
         return;
     }
     let mut versions = p.versions.clone();
     let created = (s.clock)();
     let name: String = format!("Before sync from {from}").chars().take(120).collect();
-    versions.push(lcc_catalog::Version { name, created, settings: p.develop.clone(), auto: false });
+    versions.push(lcc_catalog::Version { name, created, settings: lcc_develop::DevelopSettings::lean(&p.develop), auto: false });
     let _ = s.apply_system(Op::SetVersions { id, versions });
 }

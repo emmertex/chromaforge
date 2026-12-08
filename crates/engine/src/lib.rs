@@ -1567,13 +1567,14 @@ impl Session {
     /// Saved with the library but not an undo step.
     pub fn auto_version(&mut self, id: PhotoId) {
         let Some(p) = self.catalog.photo(id) else { return };
-        if !p.is_edited() || p.versions.last().is_some_and(|v| *v.settings == *p.develop) || self.interaction.is_some() {
+        if !p.is_edited() || p.versions.last().is_some_and(|v| v.settings.same_ignoring_analyses(&p.develop)) || self.interaction.is_some() {
             return;
         }
         let mut versions = p.versions.clone();
         let created = (self.clock)();
         let name = lcc_catalog::dates::display_time(&created);
-        versions.push(lcc_catalog::Version { name, created, settings: p.develop.clone(), auto: true });
+        // (a version keeps no analyses either: every automatic version is written again with each change of the list)
+        versions.push(lcc_catalog::Version { name, created, settings: DevelopSettings::lean(&p.develop), auto: true });
         let autos = versions.iter().filter(|v| v.auto).count();
         if autos > AUTO_VERSIONS
             && let Some(i) = versions.iter().position(|v| v.auto)
@@ -2229,12 +2230,16 @@ impl Session {
         {
             return Some(op);
         }
-        let step = lcc_catalog::HistoryStep { label: label.into(), settings: settings.clone(), batch: None };
+        // (a step keeps no analyses: [`DevelopSettings::lean`])
+        let step = lcc_catalog::HistoryStep { label: label.into(), settings: DevelopSettings::lean(&settings), batch: None };
         let first = p.history.is_empty();
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to
         if let Some(start) = before.filter(|_| first) {
-            ops.push(Op::PushHistory { id, step: lcc_catalog::HistoryStep { label: "Import".into(), settings: start, batch: None } });
+            ops.push(Op::PushHistory {
+                id,
+                step: lcc_catalog::HistoryStep { label: "Import".into(), settings: DevelopSettings::lean(&start), batch: None },
+            });
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
@@ -2245,7 +2250,10 @@ impl Session {
     /// step). The cursor stays on the new step unless it is the latest.
     pub fn history_rewrite_op(&self, id: PhotoId, at: usize, settings: &Arc<DevelopSettings>, label: &str) -> Option<Op> {
         let p = self.catalog.photo(id)?;
-        let r = history_groups::rewrite(&p.history, at, (**settings).clone(), label)?;
+        let mut new = (**settings).clone();
+        new.skin_analysis = None;
+        new.retouch_analysis = None;
+        let r = history_groups::rewrite(&p.history, at, new, label)?;
         let (mut history, mut at) = (r.history, r.at);
         let over = history.len().saturating_sub(lcc_catalog::HISTORY_LIMIT);
         history.drain(..over);
@@ -3106,6 +3114,8 @@ mod tests_album_remove;
 #[cfg(test)]
 mod tests_albums_local;
 #[cfg(test)]
+mod tests_analysis_size;
+#[cfg(test)]
 mod tests_app_store;
 #[cfg(test)]
 mod tests_auto_import;
@@ -3346,6 +3356,8 @@ mod tests_reload_sha1;
 #[cfg(test)]
 mod tests_render_lens;
 #[cfg(test)]
+mod tests_repair_defaults;
+#[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]
 mod tests_sched;
@@ -3355,6 +3367,8 @@ mod tests_segment;
 mod tests_select_menu;
 #[cfg(test)]
 mod tests_sensor;
+#[cfg(test)]
+mod tests_sensor_crop;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]
