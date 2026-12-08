@@ -5,8 +5,14 @@ fn shot(k: u64, minute: i64, exposure: f64, iso: u32) -> Shot {
     Shot { fingerprint: k, captured: Some(lcc_catalog::dates::civil(t)), exposure: Some(exposure), iso: Some(iso), f_number: Some(8.0) }
 }
 
+impl PhotoSensor {
+    fn with_place(self, place: Place) -> PhotoSensor {
+        PhotoSensor { place, ..self }
+    }
+}
+
 fn photo(model: &str, sensor: [usize; 2], origin: Option<[usize; 2]>) -> PhotoSensor {
-    PhotoSensor { make: "Nikon".into(), model: model.into(), sensor, origin, cpp: 1 }
+    PhotoSensor { make: "Nikon".into(), model: model.into(), sensor, place: origin.into(), cpp: 1 }
 }
 
 /// Offer one photo's candidates to `body`'s map through the one entry the decode and the commands use.
@@ -659,5 +665,79 @@ fn a_dark_frame_is_checked_like_a_photo_and_places_an_unplaced_map() {
     assert_eq!(get(body).unwrap().fixes().len(), 2, "nothing was added by the refused frames");
     // a frame whose place is not known is taken by size alone, like a photo
     assert_eq!(learn_dark_frame(body, &z7(None), &df).unwrap(), 2);
+    clear(body, true, true).unwrap();
+}
+
+/// A frame whose place is not known (its file states a window that is not its own, or one that cannot be read) is served by
+/// no map, old or new, and teaches none anything, through every entry the maps have: the rule is `BodyMap::refusal`'s, and
+/// the writers refuse before they make a map. An unstated place still matches by size, and a stated one by its origin.
+#[test]
+fn an_unplaced_frame_matches_no_map_and_gives_none_a_place() {
+    let _maps = change_generation();
+    let unplaced = |model: &str, sensor: [usize; 2]| photo(model, sensor, None).with_place(Place::Unplaced);
+    // the rule on a map with a place, a map without (an old one), and each half
+    let mut placed = BodyMap::new("p", "Nikon", "Z 7", [96, 64]);
+    placed.origin = Some([688, 0]);
+    placed.dust_origin = Some([688, 0]);
+    let old = BodyMap::new("o", "Nikon", "Z 7", [96, 64]);
+    for (name, m) in [("a map with a place", &placed), ("a map without", &old)] {
+        for half in [Half::Pixels, Half::Dust] {
+            assert_eq!(m.refusal(half, "Z 7", [96, 64], Place::Unplaced), Some(Refusal::UnplacedFrame), "{name} {half:?}");
+            assert_eq!(m.refusal(half, "Z 7", [96, 64], Place::Unstated), None, "{name} {half:?}: no place stated matches by size");
+            // (another model or size is the first thing wrong with a file, placed or not)
+            assert_eq!(m.refusal(half, "Z 8", [96, 64], Place::Unplaced), Some(Refusal::OtherSize), "{name} {half:?}");
+            assert_eq!(m.refusal(half, "Z 7", [90, 64], Place::Unplaced), Some(Refusal::OtherSize), "{name} {half:?}");
+        }
+        assert!(!m.fits_window("Z 7", [96, 64], Place::Unplaced), "{name}");
+        assert!(m.fits_window("Z 7", [96, 64], None), "{name}");
+    }
+    assert_eq!(placed.refusal(Half::Pixels, "Z 7", [96, 64], Some([688, 0])), None);
+    assert_eq!(placed.refusal(Half::Pixels, "Z 7", [96, 64], Some([688, 440])), Some(Refusal::OtherPlace));
+    // the keys and notes of the refusal, for the jobs that print them
+    assert_eq!(Refusal::UnplacedFrame.key(), "unplacedFrame");
+    assert!(Refusal::UnplacedFrame.note().contains("not known"));
+    // the origins that may be unknown convert as before, and an unplaced one has no origin to take
+    assert_eq!((Place::from(None), Place::from(Some([1, 2]))), (Place::Unstated, Place::At([1, 2])));
+    assert_eq!((Place::Unplaced.origin(), Place::Unstated.origin(), Place::At([1, 2]).origin()), (None, None, Some([1, 2])));
+    assert_eq!(Place::from_parts(Some([1, 2]), true), Place::Unplaced);
+    assert_eq!(Place::from_parts(Some([1, 2]), false), Place::At([1, 2]));
+    assert_eq!(Place::from_parts(None, false), Place::Unstated);
+
+    // the readers: a body with a map that has a place, and one with an old map without
+    let body = "unplaced-body";
+    let here = Some([688, 0]);
+    for k in 0..3 {
+        assert!(learn(body, "Nikon", "Z 7", [96, 64], here, shot(9000 + k, k as i64 * 20, 0.01, 100), &[hot(9, 9)]).is_taken());
+    }
+    assert_eq!(fixes_for_photo(body, &z7(here)).len(), 1);
+    assert_eq!(fixes_for_photo_checked(body, &unplaced("Z 7", [96, 64])), Err(Refusal::UnplacedFrame));
+    assert!(fixes_for_photo(body, &unplaced("Z 7", [96, 64])).is_empty());
+    assert_eq!(
+        fixes_for_photo_checked(body, &PhotoSensor { cpp: 3, ..unplaced("Z 7", [96, 64]) }),
+        Err(Refusal::ThreeSamples),
+        "three samples first"
+    );
+    // the writers refuse, and say it, and change nothing
+    let before = get(body).unwrap();
+    let outcome = learn_pixels_from(body, &unplaced("Z 7", [96, 64]), || shot(9100, 600, 0.01, 100), &[hot(9, 9)], false);
+    assert_eq!(outcome, PixelOutcome::Refused(Refusal::UnplacedFrame));
+    assert_eq!(get(body).unwrap(), before, "an unplaced photo added nothing");
+    let df = dark_frame("Z 7", [96, 64]);
+    let err = learn_dark_frame(body, &unplaced("Z 7", [96, 64]), &df).unwrap_err();
+    assert_eq!(err.refusal(), Some(Refusal::UnplacedFrame));
+    assert!(err.to_string().contains("not known"), "{err}");
+    assert_eq!(get(body).unwrap(), before);
+    let dust = update(body, "", "Z 7", [96, 64], Half::Dust, Place::Unplaced, |m| m.dust_photos += 1);
+    assert_eq!(dust.unwrap_err().refusal(), Some(Refusal::UnplacedFrame));
+    assert_eq!(get(body).unwrap(), before);
+    // ... and make no map for a body that has none (nothing is counted, nothing exists to be counted into)
+    let fresh = "unplaced-fresh-body";
+    assert_eq!(
+        learn_pixels_from(fresh, &unplaced("Z 7", [96, 64]), || shot(9200, 0, 0.01, 100), &[hot(9, 9)], false),
+        PixelOutcome::Refused(Refusal::UnplacedFrame)
+    );
+    assert!(learn_dark_frame(fresh, &unplaced("Z 7", [96, 64]), &df).is_err());
+    assert!(update(fresh, "", "Z 7", [96, 64], Half::Dust, Place::Unplaced, |_| ()).is_err());
+    assert!(get(fresh).is_none(), "no empty map was made for a photo nobody can place");
     clear(body, true, true).unwrap();
 }

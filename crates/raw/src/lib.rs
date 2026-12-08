@@ -90,7 +90,7 @@ pub use preview::{
     embedded_preview_dynamic_range_optimized, embedded_preview_from_range,
 };
 pub use semantic::{SemanticMask, semantic_masks};
-pub use sensor_window::{SensorWindow, sensor_window};
+pub use sensor_window::{SensorWindow, WindowRead, read_sensor_window, sensor_window};
 
 /// The sensor's clip level on normalised samples (black subtracted, white = 1): a sample at or above it counts as
 /// clipped. The one number the preview's look fit (`sensor_clip`), the loupe and export's binned development, the

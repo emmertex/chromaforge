@@ -57,9 +57,12 @@ corrected or learnt from that photo.
   coordinates are in that frame), and is used and learnt from only for files that match: a Nikon crop mode stores a
   different part of the sensor, and two modes can store the same size at different places. The origin is the active
   area's window, and only a window of the active area's size is read: a file whose window can't be read, or that has
-  none, has an unknown origin. **An unknown origin matches by size alone**, on either side: a camera that doesn't say,
-  a file without a readable window, and a map written before the field existed (no `origin` in its file, `version`
-  still 1) all work as they always did. An unplaced map takes the origin of the first photo it counts (a photo
+  none, has an unknown origin. **An unknown origin matches by size alone**, on either side: a camera that doesn't say
+  (`lcc_raw::WindowRead::NotStated`) and a map written before the field existed (no `origin` in its file, `version`
+  still 1) work as they always did. **A frame that is known to be unplaceable matches no map** (`Place::Unplaced`): a
+  file whose window is not its active area's (`DoesNotMatchTheActiveArea`) or whose tag cannot be read (`Unparsed`) may be any
+  crop mode, so no map is used for it, none learns from it, and it gives an unplaced map no place; the refusal is
+  `unplacedFrame`, for pixels, dark frames and dust alike (`BodyMap::refusal` is the one rule). An unplaced map takes the origin of the first photo it counts (a photo
   already counted, or refused, gives it none), and from then on photos at another origin are refused with the reason
   `otherPlace`. The dust has its own origin (`dustOrigin`, dust positions are fractions of the stored frame) decided
   the same way. One map per body: a second crop mode neither uses nor adds to it, until the map is cleared; clearing
@@ -91,7 +94,7 @@ corrected or learnt from that photo.
   three-sample guard, the model and size check and the origin check once; the decode, `camera.pixelMap.rebuild` /
   `learn`, `camera.pixelMap.calibrate` and `photo.pixelDefects` all go through them, and `sensor_maps::update` (dust
   and tests) takes the origin as an argument. What they did with a photo is a typed outcome (`counted`,
-  `alreadyCounted`, or refused as `threeSamples`, `otherSize`, `otherPlace` or `tooManyCandidates`), never a bare
+  `alreadyCounted`, or refused as `threeSamples`, `otherSize`, `otherPlace`, `unplacedFrame` or `tooManyCandidates`), never a bare
   "nothing".
 - **Learning:** every decode records the photo's candidates once (a shot fingerprint: samples, capture time,
   exposure, ISO). A pixel found in **3 photos from 3 different 5-minute periods** is **confirmed** and from then on
@@ -110,7 +113,7 @@ corrected or learnt from that photo.
   parallel but the map is written in that order, so the first photo the map takes decides its place),
   `camera.pixelMap.learn`, `camera.pixelMap.clear {body}`, `photo.pixelDefects {id?}` (what a photo's decode
   corrects, read-only, and `mapRefusal` when the body's map gives it nothing: `threeSamples`, `otherSize`,
-  `otherPlace`). The job's output counts the photos by what the map did: `counted`, `alreadyCounted` and
+  `otherPlace`, `unplacedFrame`). The job's output counts the photos by what the map did: `counted`, `alreadyCounted` and
   `refused {reason: n}` with `refusedNotes`; a body is listed in `bodies` only when the map took a photo of it.
   Photo ▸ Develop Settings ▸ Rebuild Hot Pixel Map.
 
@@ -121,7 +124,7 @@ pixel at once. `camera.pixelMap.calibrate {paths: [...], body?}` measures each f
 body's map as confirmed (they never expire by misses; `clear` removes them). A frame goes through the same checks as
 a photo: a three-sample file (a linear or merged raw), a frame of another model or raw size and a frame of another
 crop mode than the map's (a different origin) are **skipped**, not added, and the result says which and why
-(`{file, skipped: "threeSamples" | "otherSize" | "otherPlace", reason}`, and `skipped {reason: n}` in all); the first
+(`{file, skipped: "threeSamples" | "otherSize" | "otherPlace" | "unplacedFrame", reason}`, and `skipped {reason: n}` in all); the first
 frame an unplaced map takes gives it its place, so give the frames in the order you want that decided. It refuses a frame that isn't dark: its median sample must sit within 0.01 of the black level and at most one sample in a
 hundred may be lit (above 0.03), judged on a grid over the whole frame in every channel (a linear raw lit in one
 channel only is not dark).
@@ -179,7 +182,8 @@ photo alone); with Visualize Spots on they are drawn bolder, to review them agai
   `dust.stale`. `camera.dustMap.rebuild {body}` (which clears the dust first) relearns it; `camera.dustMap.clear` also
   ends the stale state. A map with no dust yet, or one that is for another sensor size (`map: "otherSensor"`) or another
   crop mode (`map: "otherPlace"`: the same stored size at another place on the sensor, so the fractions mean other
-  places), is not stale and is reported on its own terms; the dust map's place (`dustOrigin`) is decided by the first
+  places; or `map: "unplacedFrame"`: the file does not say where its frame is in a way that matches it), is not stale and is
+  reported on its own terms; the dust map's place (`dustOrigin`) is decided by the first
   photo it takes and forgotten when the dust is cleared.
 - **Confirmed** after 3 photos over 2 different 5-minute periods within one time window.
 - **Time windows:** dust moves when lenses change or the sensor cleans itself. A spot's window extends while it keeps

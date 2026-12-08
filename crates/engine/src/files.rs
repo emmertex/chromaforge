@@ -680,14 +680,14 @@ pub struct RawOptions {
     /// Add what the photo shows to its camera body's map. Off for the frames of a merge: they use the body's confirmed
     /// pixels, but a merge learns nothing (a burst of frames is one scene, and a merge must not write the app's maps).
     pub learn: bool,
-    /// Where the file's stored frame starts on the camera's sensor, when the file says so
-    /// ([`window_origin`]; Nikon's crop modes): the body's map is only used and added to for the same place.
-    pub origin: Option<[usize; 2]>,
+    /// Where the file's stored frame sits on the camera's sensor ([`window_place`]; Nikon's crop modes): the body's map
+    /// is only used and added to for the same place. `None`: read it from the file.
+    pub place: Option<crate::sensor_maps::Place>,
 }
 
 impl Default for RawOptions {
     fn default() -> Self {
-        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, origin: None }
+        RawOptions { file_name: None, path: None, pixel_fix: true, learn: true, place: None }
     }
 }
 
@@ -759,13 +759,24 @@ impl MosaicRepair {
     }
 }
 
-/// Where a raw file's active area starts on its camera's full sensor, from the file's own header: Nikon's maker note
-/// says, and only a window of the active area's size counts (`lcc_raw::sensor_window`). `None` is "not known", which
-/// is a camera that doesn't say, a file whose window is not the active area, and a header that doesn't read alike: a
-/// map of unknown place is matched by size alone ([`crate::sensor_maps::BodyMap::origin`]). `raw` is the file decoded.
-/// Everything that places a photo on a body's maps asks [`crate::sensor_maps::PhotoSensor::of_file`], which calls this.
-pub(crate) fn window_origin(raw: &lcc_raw::RawImage, bytes: &[u8]) -> Option<[usize; 2]> {
-    lcc_raw::sensor_window(bytes, [raw.active_area.width, raw.active_area.height]).map(|w| w.origin)
+/// Where a raw file's active area sits on its camera's full sensor, from the file's own header: Nikon's maker note says,
+/// and only a window of the active area's size counts (`lcc_raw::read_sensor_window`). What the file did say decides:
+/// - a window of the active area's size: [`Place::At`] its origin;
+/// - nothing (a camera that doesn't record one): [`Place::Unstated`], and a map is matched by size alone, as before
+///   windows were read ([`crate::sensor_maps::BodyMap::origin`]);
+/// - a window of another size, or a tag that cannot be read: [`Place::Unplaced`]. The frame may be any crop mode, so no
+///   map is applied to it and nothing is taught from it.
+///
+/// `raw` is the file decoded. Everything that places a photo on a body's maps asks
+/// [`crate::sensor_maps::PhotoSensor::of_file`], which calls this.
+pub(crate) fn window_place(raw: &lcc_raw::RawImage, bytes: &[u8]) -> crate::sensor_maps::Place {
+    use crate::sensor_maps::Place;
+    use lcc_raw::WindowRead;
+    match lcc_raw::read_sensor_window(bytes, [raw.active_area.width, raw.active_area.height]) {
+        WindowRead::Window(w) => Place::At(w.origin),
+        WindowRead::NotStated => Place::Unstated,
+        WindowRead::DoesNotMatchTheActiveArea(_) | WindowRead::Unparsed => Place::Unplaced,
+    }
 }
 
 /// A decoded raw's mosaic as every consumer of its samples must have it, before anything reads them: hot, dead and
@@ -776,7 +787,7 @@ pub(crate) fn window_origin(raw: &lcc_raw::RawImage, bytes: &[u8]) -> Option<[us
 /// place of its frame on the sensor. Readers that deliberately do not repair (the learning commands, DNG export, the
 /// measuring tools) and why: `docs/sensor-defects.md`, "Who repairs, and who deliberately does not".
 pub(crate) fn repair_decoded(raw: &mut lcc_raw::RawImage, bytes: &[u8], opts: &RawOptions, outliers: bool) -> lcc_pipeline::PixelRepair {
-    let opts = RawOptions { origin: opts.origin.or_else(|| crate::sensor_maps::PhotoSensor::of_file(raw, bytes).origin), ..opts.clone() };
+    let opts = RawOptions { place: Some(opts.place.unwrap_or_else(|| crate::sensor_maps::PhotoSensor::of_file(raw, bytes).place)), ..opts.clone() };
     let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(raw, &opts));
     // single outlier photosites, replaced in the mosaic before anything is developed from it (#1345)
     if outliers {
@@ -832,7 +843,8 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
         crate::sensor_maps::remember_path(p, b);
     }
     let c = raw.develop_crop(raw.active_area.width, raw.active_area.height);
-    let photo = crate::sensor_maps::PhotoSensor::of(raw, opts.origin);
+    // (a caller that did not place the photo from its file leaves the place unstated: matched by size alone)
+    let photo = crate::sensor_maps::PhotoSensor::of(raw, opts.place.unwrap_or(crate::sensor_maps::Place::Unstated));
     let base = lcc_pipeline::PixelRepair {
         on: false,
         body: body.clone(),
@@ -840,7 +852,8 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
         developed: [c.width, c.height],
         sensor: photo.sensor,
         model: photo.model.clone(),
-        origin: photo.origin,
+        origin: photo.place.origin(),
+        unplaced: photo.place == crate::sensor_maps::Place::Unplaced,
         ..Default::default()
     };
     if !opts.pixel_fix {

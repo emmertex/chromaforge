@@ -35,9 +35,9 @@ pub struct PhotoContext {
     pub body: Option<String>,
     pub model: String,
     pub sensor: [usize; 2],
-    /// Where the photo's stored frame sits on the camera's sensor, when the file says ([`crate::sensor_maps::PhotoSensor::origin`]):
+    /// Where the photo's stored frame sits on the camera's sensor ([`crate::sensor_maps::PhotoSensor::place`]):
     /// dust positions are fractions of that frame, so the body's dust map is only used and added to for the same place.
-    pub origin: Option<[usize; 2]>,
+    pub place: crate::sensor_maps::Place,
     /// The file's orientation (the user's is in [`Self::frame`]).
     pub exif: Orientation,
     /// The developed area (before rotation), for the map's aspect.
@@ -105,6 +105,9 @@ pub enum MapUse {
     /// The body's dust map is for the same raw size at another place on the sensor (another crop mode: a speck sits at
     /// another fraction of the frame): neither used nor added to.
     OtherPlace,
+    /// The photo's file states a window that is not its frame's, or one that cannot be read, so which crop mode it is is not
+    /// known: the body's dust map is neither used nor added to (a speck's place on it could be any other mode's).
+    UnplacedFrame,
     /// The map was not saved (the reason is logged): this photo's lesson is in memory for this run only.
     NotSaved,
 }
@@ -121,6 +124,9 @@ impl MapUse {
             ),
             MapUse::OtherPlace => Some(
                 "this camera body's dust map was learnt in another crop mode (the frame sits at another place on the sensor), so this photo neither uses nor adds to it (camera.dustMap.clear for the body starts a map for this crop mode)",
+            ),
+            MapUse::UnplacedFrame => Some(
+                "this photo's file does not say where its frame sits on the sensor in a way that matches the frame (so which crop mode it is is not known), so it neither uses nor adds to this camera body's dust map",
             ),
             MapUse::NotSaved => Some("this camera body's dust map could not be saved; what this photo taught it is kept for this run only"),
             MapUse::Alone | MapUse::NoMapYet | MapUse::Used => None,
@@ -253,8 +259,9 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
     out.map = match body.map(sensor_maps::get) {
         None => MapUse::Alone,
         Some(None) => MapUse::NoMapYet,
-        Some(Some(m)) => match m.refusal(Half::Dust, &ctx.model, ctx.sensor, ctx.origin) {
+        Some(Some(m)) => match m.refusal(Half::Dust, &ctx.model, ctx.sensor, ctx.place) {
             Some(Refusal::OtherPlace) => MapUse::OtherPlace,
+            Some(Refusal::UnplacedFrame) => MapUse::UnplacedFrame,
             Some(_) => MapUse::OtherSensor,
             None if m.dust_stale() => MapUse::Stale,
             None => MapUse::Used,
@@ -279,7 +286,7 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
             field.probe(px, py, r).map(|p| DustCheck { dip: p.dip, testable: p.testable })
         };
         let aspect = if ctx.developed[1] > 0 { ctx.developed[0] as f64 / ctx.developed[1] as f64 } else { 1.5 };
-        match sensor_maps::update(b, "", &ctx.model, ctx.sensor, Half::Dust, ctx.origin, |m| {
+        match sensor_maps::update(b, "", &ctx.model, ctx.sensor, Half::Dust, ctx.place, |m| {
             if !(m.aspect.is_finite() && m.aspect > 0.0) {
                 m.aspect = aspect;
             }
@@ -291,6 +298,7 @@ pub fn analyse(img: &Rgba8, ctx: &PhotoContext, sensitivity: f32, use_map: bool,
                 log::warn!("dust map {b}: {e}");
                 out.map = match e.refusal() {
                     Some(Refusal::OtherPlace) => MapUse::OtherPlace,
+                    Some(Refusal::UnplacedFrame) => MapUse::UnplacedFrame,
                     Some(_) => MapUse::OtherSensor,
                     None => MapUse::NotSaved,
                 };
@@ -531,7 +539,7 @@ mod tests {
             body: Some(body.into()),
             model: "M".into(),
             sensor: [100, 100],
-            origin,
+            place: origin.into(),
             shot: Shot { fingerprint: k, ..Default::default() },
             ..Default::default()
         };
@@ -550,6 +558,18 @@ mod tests {
         let r = analyse(&img, &ctx(there, 4), 50.0, true, true);
         assert_eq!((r.map, r.learnt), (MapUse::Used, true));
         assert_eq!(crate::sensor_maps::get(body).unwrap().dust_origin, there);
+        // a photo whose file states a window that is not its frame's (or one that cannot be read) is no crop mode of the map's:
+        // it neither uses the map nor adds to it, and says so; it gives a map without a place none
+        let lost = |k: u64| PhotoContext { place: crate::sensor_maps::Place::Unplaced, ..ctx(None, k) };
+        let before = crate::sensor_maps::get(body).unwrap();
+        let r = analyse(&img, &lost(5), 50.0, true, true);
+        assert_eq!((r.map, r.learnt, r.from_map), (MapUse::UnplacedFrame, false, 0));
+        assert!(r.map.note().is_some_and(|n| n.contains("not known")));
+        assert_eq!(crate::sensor_maps::get(body).unwrap(), before, "it was not added to");
+        let _ = crate::sensor_maps::clear(body, false, true);
+        let r = analyse(&img, &lost(6), 50.0, true, true);
+        assert_eq!((r.map, r.learnt), (MapUse::UnplacedFrame, false), "a map that has no place is refused it as well");
+        assert_eq!(crate::sensor_maps::get(body).unwrap().dust_origin, None, "and takes no place from it");
         let _ = crate::sensor_maps::clear(body, true, true);
     }
 

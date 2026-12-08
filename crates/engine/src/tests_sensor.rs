@@ -770,8 +770,13 @@ pub(crate) fn learn_pixel(body: &str, x: u32, shots: u32) -> bool {
             iso: Some(400),
             f_number: Some(8.0),
         };
-        let photo =
-            crate::sensor_maps::PhotoSensor { make: "Testmaker".into(), model: "Sensor Test 1".into(), sensor: [96, 64], origin: None, cpp: 1 };
+        let photo = crate::sensor_maps::PhotoSensor {
+            make: "Testmaker".into(),
+            model: "Sensor Test 1".into(),
+            sensor: [96, 64],
+            place: crate::sensor_maps::Place::Unstated,
+            cpp: 1,
+        };
         changed |= crate::sensor_maps::learn_pixels_from(body, &photo, || shot, &found, false)
             == crate::sensor_maps::PixelOutcome::Counted { changed: true };
     }

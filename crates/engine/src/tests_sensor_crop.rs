@@ -4,7 +4,7 @@
 //!
 //! Nikon's crop modes store different parts of one sensor, and two of them can store the same number of pixels at
 //! different places. The fixtures are NEF files whose maker note says where the stored frame sits (`0x001b`, the
-//! tag `lcc_raw::sensor_window` reads), written here with the TIFF writer: the same stored size, the same body (named by
+//! tag `lcc_raw::read_sensor_window` reads), written here with the TIFF writer: the same stored size, the same body (named by
 //! the file name), three different places.
 
 use lcc_tiff::tags::{self as t, compression, photometric};
@@ -12,7 +12,7 @@ use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
 use serde_json::{Value as Json, json};
 
 use crate::Session;
-use crate::sensor_maps::{self, Half};
+use crate::sensor_maps::{self, Half, Place};
 use crate::tests_xmp::temp_dir;
 
 const W: usize = 96;
@@ -41,6 +41,13 @@ fn mosaic16(seed: u64, hot: &[(usize, usize, f32)]) -> Vec<u16> {
 /// A Nikon NEF of `data` (`W` x `H` samples) taken at `minute` past ten on 2026-09-27, whose maker note says the stored
 /// frame starts at `origin` on the `SENSOR` sized sensor (`None`: the maker note says nothing).
 fn nikon_nef(data: &[u16], minute: u32, origin: Option<[usize; 2]>) -> Vec<u8> {
+    // [mode, sensor width, sensor height, stored width, stored height, x, y]
+    nikon_nef_stating(data, minute, origin.map(|[x, y]| vec![3, SENSOR[0] as u16, SENSOR[1] as u16, W as u16, H as u16, x as u16, y as u16]))
+}
+
+/// [`nikon_nef`] with the maker note's `0x001b` tag written as `window` says (`None`: no tag), whatever it holds: a window of
+/// another size than the stored frame, or values that describe no window.
+fn nikon_nef_stating(data: &[u16], minute: u32, window: Option<Vec<u16>>) -> Vec<u8> {
     let order = ByteOrder::Big;
     let mut raw = IfdBuilder::new();
     raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
@@ -57,10 +64,9 @@ fn nikon_nef(data: &[u16], minute: u32, origin: Option<[usize; 2]>) -> Vec<u8> {
     ifd0.set(t::MODEL, Value::Ascii("NIKON Z 7".into()));
     let mut exif = IfdBuilder::new();
     exif.set(t::DATE_TIME_ORIGINAL, Value::Ascii(format!("2026:09:27 {:02}:{:02}:00", 10 + minute / 60, minute % 60)));
-    if let Some([x, y]) = origin {
+    if let Some(values) = window {
         let mut mn = IfdBuilder::new();
-        // [mode, sensor width, sensor height, stored width, stored height, x, y]
-        mn.set(0x001b, Value::Short(vec![3, SENSOR[0] as u16, SENSOR[1] as u16, W as u16, H as u16, x as u16, y as u16]));
+        mn.set(0x001b, Value::Short(values));
         let mut note = b"Nikon\0\x02\x10\0\0".to_vec();
         note.extend(TiffWriter::new(order, false).write(&[mn]).unwrap());
         exif.set(t::MAKER_NOTE, Value::Undefined(note));
@@ -133,10 +139,10 @@ fn decoding_applies_a_bodys_pixels_to_its_own_crop_mode_only() {
     // the fixture states its place (and the lookup reads it back)
     let probe = nikon_nef(&mosaic16(1, &[]), 0, Some(A));
     let raw = lcc_raw::decode(&probe).unwrap();
-    assert_eq!(crate::files::window_origin(&raw, &probe), Some(A), "the maker note is read as the origin of the active area");
+    assert_eq!(crate::files::window_place(&raw, &probe), Place::At(A), "the maker note is read as the origin of the active area");
     assert_eq!(
-        crate::files::window_origin(&lcc_raw::decode(&nikon_nef(&mosaic16(1, &[]), 0, None)).unwrap(), &nikon_nef(&mosaic16(1, &[]), 0, None)),
-        None
+        crate::files::window_place(&lcc_raw::decode(&nikon_nef(&mosaic16(1, &[]), 0, None)).unwrap(), &nikon_nef(&mosaic16(1, &[]), 0, None)),
+        Place::Unstated
     );
     // photos in mode A, three capture periods or more apart: the map confirms the faint sample after the third that shows it
     // (whether one shows it depends on its noise, so the test goes by what the map holds)
@@ -168,6 +174,78 @@ fn decoding_applies_a_bodys_pixels_to_its_own_crop_mode_only() {
     assert_ne!(sample(&raw, FAINT.0, FAINT.1), faint_sample(&bytes));
     let (_, px) = decode(&nikon_nef(&mosaic16(201, &[FAINT]), 210, None), &name(13));
     assert_eq!((px.origin, px.from_map), (None, 1), "no place stated: matched by size");
+    sensor_maps::clear(body, true, true).unwrap();
+}
+
+/// A file whose maker note states a window that is not its frame's, or one that describes no window, is [`Place::Unplaced`]:
+/// no body's map is applied to it (the other crop mode's photosites would be repaired) and it teaches no map anything,
+/// through the decode-time repair, `photo.pixelDefects` and the learning commands; a file that states nothing is still
+/// matched by size. Reading the window as "unknown, matches any" (the old reading) repairs the wrong photosites and adds the
+/// photo to the map.
+#[test]
+fn a_file_whose_window_is_not_its_frame_is_unplaced_and_no_map_serves_it_or_learns_from_it() {
+    let _maps = sensor_maps::change_generation();
+    let body = "file:C5";
+    let _ = sensor_maps::clear(body, true, true);
+    let name = |k: u32| format!("_C5_{k:04}.NEF");
+    // the body's map, learnt in mode A
+    for (k, minute) in [0u32, 25, 50, 75, 100, 125].into_iter().enumerate() {
+        decode(&nikon_nef(&mosaic16(10 + k as u64, &[FAINT]), minute, Some(A)), &name(k as u32));
+    }
+    let learnt = sensor_maps::get(body).unwrap();
+    assert_eq!((learnt.origin, learnt.photos, learnt.fixes().len()), (Some(A), 6, 1));
+    let stored = |x: u16, y: u16| [3, SENSOR[0] as u16, SENSOR[1] as u16, W as u16, H as u16, x, y];
+    // what the files state: a window of another size than the stored frame (narrower, taller, the whole sensor), and values
+    // that describe no window (past the sensor's edge, no width, too few numbers, one too many)
+    let unplaced: Vec<(&str, Vec<u16>)> = vec![
+        ("narrower", vec![3, SENSOR[0] as u16, SENSOR[1] as u16, W as u16 - 2, H as u16, 20, 0]),
+        ("taller", vec![3, SENSOR[0] as u16, SENSOR[1] as u16, W as u16, H as u16 + 1, 20, 0]),
+        ("the whole sensor", vec![11, SENSOR[0] as u16, SENSOR[1] as u16, SENSOR[0] as u16, SENSOR[1] as u16, 0, 0]),
+        ("past the sensor", stored(SENSOR[0] as u16, 0).to_vec()),
+        ("no width", vec![3, SENSOR[0] as u16, SENSOR[1] as u16, 0, H as u16, 20, 0]),
+        ("too few numbers", vec![3, SENSOR[0] as u16, SENSOR[1] as u16]),
+        ("too many numbers", {
+            let mut v = stored(20, 0).to_vec();
+            v.push(7);
+            v
+        }),
+    ];
+    for (k, (what, window)) in unplaced.iter().enumerate() {
+        let bytes = nikon_nef_stating(&mosaic16(300 + k as u64, &[FAINT]), 200 + k as u32, Some(window.clone()));
+        let (raw, px) = decode(&bytes, &name(20 + k as u32));
+        assert!(px.unplaced && px.origin.is_none(), "{what}: {px:?}");
+        assert_eq!((px.from_map, px.map_refusal), (0, Some("unplacedFrame")), "{what}: {px:?}");
+        assert_eq!(sample(&raw, FAINT.0, FAINT.1), faint_sample(&bytes), "{what}: the map's photosite is left as it was");
+    }
+    let after = sensor_maps::get(body).unwrap();
+    assert_eq!((after.origin, after.photos, after.fixes().len()), (Some(A), 6, 1), "and they taught the map nothing");
+    // a file that states nothing is matched by size, as before; one of this mode is served
+    let (_, px) = decode(&nikon_nef(&mosaic16(400, &[FAINT]), 300, None), &name(40));
+    assert_eq!((px.unplaced, px.from_map, px.map_refusal), (false, 1, None), "{px:?}");
+    let (_, px) = decode(&nikon_nef(&mosaic16(401, &[FAINT]), 310, Some(A)), &name(41));
+    assert_eq!((px.unplaced, px.from_map, px.map_refusal), (false, 1, None), "{px:?}");
+    // the commands read the same: `photo.pixelDefects` and the learning commands
+    let photos_before = sensor_maps::get(body).unwrap().photos;
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for (k, (_, window)) in unplaced.iter().enumerate() {
+        files.push((name(60 + k as u32), nikon_nef_stating(&mosaic16(500 + k as u64, &[FAINT]), 400 + k as u32, Some(window.clone()))));
+    }
+    let (mut s, _dir) = session_with("sensor-crop-unplaced", &files);
+    for (n, _) in &files {
+        let r = s.execute("photo.pixelDefects", &json!({"id": id_of(&s, n)})).unwrap();
+        assert_eq!((r["fromMapCount"].clone(), r["mapRefusal"].clone()), (json!(0), json!("unplacedFrame")), "{n}: {r}");
+    }
+    let ids: Vec<u64> = files.iter().map(|(n, _)| id_of(&s, n)).collect();
+    let job = s.execute("camera.pixelMap.learn", &json!({"ids": ids, "wait": true})).unwrap();
+    assert_eq!((job["counted"].clone(), job["refused"].clone()), (json!(0), json!({"unplacedFrame": unplaced.len()})), "{job}");
+    assert!(job["refusedNotes"].to_string().contains("not known"), "{job}");
+    assert_eq!(sensor_maps::get(body).unwrap().photos, photos_before, "learning from them added nothing");
+    // an unplaced file does not give an unplaced map its place either: a map that has none stays without
+    sensor_maps::clear(body, true, true).unwrap();
+    let (_, px) = decode(&nikon_nef_stating(&mosaic16(600, &[FAINT]), 500, Some(unplaced[0].1.clone())), &name(80));
+    assert_eq!(px.map_refusal, Some("unplacedFrame"), "the photo is told as unplaced even where there is no map to refuse it");
+    let m = sensor_maps::get(body);
+    assert!(m.is_none_or(|m| (m.photos, m.origin, m.pixels.len()) == (0, None, 0)), "an unplaced photo is not counted, and gives no place");
     sensor_maps::clear(body, true, true).unwrap();
 }
 
@@ -373,5 +451,41 @@ fn calibrate_skips_dark_frames_the_map_cannot_take_and_says_why() {
     let r = s.execute("camera.pixelMap.calibrate", &json!({"paths": [b1]})).unwrap();
     assert_eq!(r["frames"][0]["hot"], 1, "{r}");
     assert_eq!(sensor_maps::get(body).unwrap().origin, Some(B));
+    sensor_maps::clear(body, true, true).unwrap();
+}
+
+/// Sensor dust through the real commands: a photo whose file states a window that is not its frame's is no crop mode of the
+/// body's dust map, so `camera.dustMap.rebuild` does not add it, and `spot.findDust` says why it did not use the map
+/// (`MapUse::UnplacedFrame`), while a file of the map's own mode is used and one that states nothing is matched by size.
+#[test]
+fn dust_commands_treat_an_unplaced_file_as_no_crop_mode_of_the_map() {
+    let _maps = sensor_maps::change_generation();
+    let body = "file:C6";
+    let _ = sensor_maps::clear(body, true, true);
+    let wrong = vec![3, SENSOR[0] as u16, SENSOR[1] as u16, W as u16 - 2, H as u16, 20, 0];
+    let files: Vec<(String, Vec<u8>)> = vec![
+        ("_C6_0000.NEF".into(), nikon_nef(&mosaic16(700, &[]), 0, Some(A))),
+        ("_C6_0001.NEF".into(), nikon_nef(&mosaic16(701, &[]), 30, Some(A))),
+        ("_C6_0002.NEF".into(), nikon_nef_stating(&mosaic16(702, &[]), 60, Some(wrong))),
+        ("_C6_0003.NEF".into(), nikon_nef(&mosaic16(703, &[]), 90, None)),
+    ];
+    let (mut s, _dir) = session_with("sensor-crop-dust-unplaced", &files);
+    let ids: Vec<u64> = files.iter().map(|(n, _)| id_of(&s, n)).collect();
+    let job = s.execute("camera.dustMap.rebuild", &json!({"ids": ids, "wait": true})).unwrap();
+    assert_eq!(job["failed"], 0, "{job}");
+    let m = sensor_maps::get(body).unwrap();
+    assert_eq!(m.dust_origin, Some(A), "the first placed photo decides the dust map's place");
+    assert_eq!(m.dust_photos, 3, "the two of its mode and the one that states nothing; not the unplaced one: {job}");
+    let notes = job.to_string();
+    assert!(notes.contains("not known"), "the job says why a photo was left out: {job}");
+    // the finder on each: the unplaced one says it could not use the map
+    let note_of = |s: &mut Session, id: u64| {
+        s.execute("library.select", &json!({"ids": [id]})).unwrap();
+        s.execute("spot.findDust", &json!({"add": false})).unwrap()
+    };
+    let r = note_of(&mut s, ids[2]);
+    assert!(r["mapNote"].as_str().is_some_and(|n| n.contains("not known")), "{r}");
+    let r = note_of(&mut s, ids[0]);
+    assert!(r["mapNote"].is_null(), "a photo of the map's own mode is served: {r}");
     sensor_maps::clear(body, true, true).unwrap();
 }
