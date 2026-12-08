@@ -1,0 +1,2 @@
+### DNGs with a linearization table and a raw-value opcode list
+- A DNG that carries both a linearization table and an OpcodeList1 (per-row or per-column deltas, maps, polynomials, gain maps, bad-pixel fixes) now has the list applied to the stored sample values first and the table after, as the list's own contract says. Before, the list saw values the table had already mapped, so its corrections were applied in the wrong range. Files with only one of the two are unchanged.

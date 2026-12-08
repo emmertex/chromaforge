@@ -552,7 +552,9 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
         let (version2, bytes) = map.to_bytes(opts.order);
         ifd.set(if version2 { t::PROFILE_GAIN_TABLE_MAP_2 } else { t::PROFILE_GAIN_TABLE_MAP }, Value::Undefined(bytes));
     }
-    for (list, tag) in [(&raw.opcodes.list1, t::OPCODE_LIST_1), (&raw.opcodes.list2, t::OPCODE_LIST_2), (&raw.opcodes.list3, t::OPCODE_LIST_3)] {
+    for (list, tag) in
+        [(raw.opcodes.pending_list1(), t::OPCODE_LIST_1), (&raw.opcodes.list2, t::OPCODE_LIST_2), (&raw.opcodes.list3, t::OPCODE_LIST_3)]
+    {
         if !list.is_empty() {
             ifd.set(tag, Value::Undefined(opcodes::write_list(list)));
         }
@@ -742,7 +744,7 @@ fn dng_versions(ifd: &IfdBuilder, opcodes: &crate::OpcodeLists) -> ([u8; 4], [u8
     for (tag, version) in TAG_REQUIRES {
         require(version, ifd.entries.contains_key(&tag));
     }
-    for list in [&opcodes.list1, &opcodes.list2, &opcodes.list3] {
+    for list in [opcodes.pending_list1(), &opcodes.list2, &opcodes.list3] {
         if let Some(v) = opcodes::required_dng_version(list) {
             require(v, true);
         }

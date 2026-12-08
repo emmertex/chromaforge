@@ -1108,12 +1108,13 @@ impl RawImage {
         let (w, cpp) = (self.width, self.cpp);
         let a = self.active_area;
         // stage 1 (full image) opcodes need a mutable float copy only when present
-        let stage1: Option<Vec<f32>> = if self.opcodes.list1.is_empty() {
+        let list1 = self.opcodes.pending_list1();
+        let stage1: Option<Vec<f32>> = if list1.is_empty() {
             None
         } else {
             let mut v = normalized_buffer(self.data.len(), self.width, self.height)?;
             v.iter_mut().enumerate().for_each(|(i, o)| *o = self.data.get(i));
-            opcodes::apply_list(&self.opcodes.list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), 65535.0);
+            opcodes::apply_list(list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), opcodes::LIST1_INTEGER_SCALE);
             Some(v)
         };
         let src = |i: usize| match &stage1 {
@@ -1189,7 +1190,7 @@ impl RawImage {
     /// (as large as the picture: 2.2 GB for a 181 MP merge) never exists next to it. `None` for data with opcode
     /// lists on the raw or normalised values (those need the whole copy) or with other than three samples.
     fn develop_three_samples(&self) -> Result<Option<Rgb32f>> {
-        if self.cpp != 3 || !self.opcodes.list1.is_empty() || !self.opcodes.list2.is_empty() {
+        if self.cpp != 3 || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() {
             return Ok(None);
         }
         self.validate()?;

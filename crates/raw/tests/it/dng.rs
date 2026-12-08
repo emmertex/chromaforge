@@ -611,6 +611,112 @@ fn lj92_strips_and_levels_and_linearization() {
     assert_eq!((rgb.width, rgb.height), (12, 6));
 }
 
+/// A 12-bit single-sample CFA DNG of `w × h` samples all stored as `stored`, black 0, white 8190, with the optional
+/// `LinearizationTable` `i -> 2 i` and the given `OpcodeList1`: the DNG order is stored sample, list 1, table.
+fn list1_dng(stored: u16, table: bool, list1: &[Opcode]) -> Vec<u8> {
+    let (w, h) = (16usize, 8usize);
+    let px = vec![stored; w * h];
+    let mut raw = base_ifd(w, h, 12, 1, true);
+    raw.set(t::COMPRESSION, Value::Short(vec![1]));
+    let strips: Vec<Vec<u8>> = px.chunks(w * 4).map(|c| pack_msb(c, 12, w)).collect();
+    raw.set_image(ImageData::Strips { rows_per_strip: 4, strips });
+    raw.set(t::BLACK_LEVEL, Value::Rational(vec![(0, 1)]));
+    raw.set(t::WHITE_LEVEL, Value::Short(vec![8190]));
+    if table {
+        raw.set(t::LINEARIZATION_TABLE, Value::Short((0..4096u16).map(|i| 2 * i).collect()));
+    }
+    if !list1.is_empty() {
+        raw.set(t::OPCODE_LIST_1, Value::Undefined(lcc_raw::opcodes::write_list(list1)));
+    }
+    dng(raw, ByteOrder::Little)
+}
+
+/// `DeltaPerRow` over the whole 16 x 8 image adding `counts` raw counts (list 1 values are on the 65535 scale).
+fn add_counts(counts: f32) -> Opcode {
+    let area = Area { top: 0, left: 0, bottom: 8, right: 16, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+    Opcode::DeltaPerRow { area, deltas: vec![counts / 65535.0; 8] }
+}
+
+/// OpcodeList1 acts on the stored samples, before the LinearizationTable maps them (the order `lcc_raw::opcodes` documents
+/// for the lists): a stored 100 with a table `i -> 2 i` and a list that adds 50 counts is (100 + 50) * 2 = 300, not the
+/// 2 * 100 + 50 = 250 of a list that sees the linearized value. Every other combination is as it always was.
+#[test]
+fn opcode_list_1_runs_on_the_stored_samples_before_the_linearization_table() {
+    let white = 8190.0;
+    let values = |img: &RawImage| match &img.data {
+        RawData::U16(v) => v.clone(),
+        RawData::F32(_) => panic!("integer data expected"),
+    };
+    let level = |img: &RawImage| {
+        let n = img.normalized().unwrap();
+        // every sample of the picture is the same here
+        assert!(n.data.iter().all(|v| (v - n.data[0]).abs() < 1e-6), "a uniform picture stays uniform");
+        n.data[0] * white
+    };
+    let add50 = [add_counts(50.0)];
+
+    // the table and the list: stored value, list 1, table
+    let both = decode(&list1_dng(100, true, &add50)).unwrap();
+    assert!(values(&both).iter().all(|&v| v == 300), "(100 + 50) * 2");
+    assert!(both.opcodes.list1_applied && both.opcodes.list1 == add50, "applied while reading, and still listed for the summary");
+    assert!(both.opcodes.pending_list1().is_empty());
+    assert!((level(&both) - 300.0).abs() < 0.05, "normalized() does not run the list a second time: {}", level(&both));
+
+    // the table alone, the list alone, neither
+    let table_only = decode(&list1_dng(100, true, &[])).unwrap();
+    assert!(values(&table_only).iter().all(|&v| v == 200) && !table_only.opcodes.list1_applied);
+    assert!((level(&table_only) - 200.0).abs() < 0.05);
+    let list_only = decode(&list1_dng(100, false, &add50)).unwrap();
+    assert!(values(&list_only).iter().all(|&v| v == 100), "no table: the samples stay as stored and normalized() applies the list");
+    assert!(!list_only.opcodes.list1_applied && list_only.opcodes.pending_list1() == add50);
+    assert!((level(&list_only) - 150.0).abs() < 0.05, "{}", level(&list_only));
+    let neither = decode(&list1_dng(100, false, &[])).unwrap();
+    assert!(values(&neither).iter().all(|&v| v == 100) && (level(&neither) - 100.0).abs() < 0.05);
+
+    // a list with nothing to apply (an opcode the reader does not know) is not "applied": it is left as it was read
+    let unknown = [Opcode::Unknown { id: 99, flags: 1, params: vec![] }];
+    let ignored = decode(&list1_dng(100, true, &unknown)).unwrap();
+    assert!(values(&ignored).iter().all(|&v| v == 200) && !ignored.opcodes.list1_applied && ignored.opcodes.list1 == unknown);
+
+    // a header-only read has no samples to run the list on: it reports the list as the file has it
+    let info = lcc_raw::probe_info(&list1_dng(100, true, &add50)).unwrap();
+    assert!(!info.opcodes.list1_applied && info.opcodes.list1 == add50);
+}
+
+/// Stored samples that a list 1 pushes outside the 16 bits a table is indexed by read as the table's ends: no panic, no
+/// wrap (a hostile or broken list is a clipped picture, not a crash).
+#[test]
+fn opcode_list_1_results_outside_the_table_index_are_clipped() {
+    let table_ends = |counts: f32| match decode(&list1_dng(100, true, &[add_counts(counts)])).unwrap().data {
+        RawData::U16(v) => v,
+        RawData::F32(_) => panic!("integer data expected"),
+    };
+    assert!(table_ends(1.0e6).iter().all(|&v| v == 2 * 4095), "far above the table: its last entry");
+    assert!(table_ends(-1.0e6).iter().all(|&v| v == 0), "far below: its first entry");
+    // at the edges of the table: 100 + 3995 = 4095 is the last index, one more reads as the last entry too
+    assert!(table_ends(3995.0).iter().all(|&v| v == 2 * 4095));
+    assert!(table_ends(3994.0).iter().all(|&v| v == 2 * 4094));
+    assert!(table_ends(3996.0).iter().all(|&v| v == 2 * 4095));
+}
+
+/// What a decoded DNG with a table and a list 1 writes back is what it reads as: the writer stores the samples past the
+/// table (and no table), so the list that was applied while reading must not be written (or read) again.
+#[test]
+fn a_dng_with_a_table_and_a_list_1_round_trips_through_the_writer() {
+    let first = decode(&list1_dng(100, true, &[add_counts(50.0)])).unwrap();
+    let bytes = write_dng(&first, &DngWriteOptions::default()).unwrap();
+    let back = decode(&bytes).unwrap();
+    assert_eq!(back.data, first.data);
+    assert!(back.opcodes.list1.is_empty() && !back.opcodes.list1_applied, "the applied list is not written");
+    let (a, b) = (first.normalized().unwrap(), back.normalized().unwrap());
+    assert_eq!(a.data, b.data);
+    // a list 1 that is still to run is written, as before
+    let pending = decode(&list1_dng(100, false, &[add_counts(50.0)])).unwrap();
+    let back = decode(&write_dng(&pending, &DngWriteOptions::default()).unwrap()).unwrap();
+    assert_eq!(back.opcodes.list1, pending.opcodes.list1);
+    assert_eq!(pending.normalized().unwrap().data, back.normalized().unwrap().data);
+}
+
 #[test]
 fn opcodes_are_parsed_and_applied() {
     let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);

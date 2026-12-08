@@ -62,7 +62,7 @@ impl RawImage {
         }
         if self.merged_rgb() {
             // block means of a picture with no mosaic keep no phase: any block size, but only plain levels
-            return self.opcodes.list1.is_empty() && self.opcodes.list2.is_empty();
+            return self.opcodes.pending_list1().is_empty() && self.opcodes.list2.is_empty();
         }
         let Some(cfa) = &self.cfa else { return false };
         if self.cpp != 1 || !cfa.valid() || (cfa.is_bayer() && !k.is_multiple_of(2)) {
@@ -106,7 +106,8 @@ impl RawImage {
         let Some(BinGeometry { list3, a, c, crop, bw, bh }) = self.bin_geometry(k) else { return Ok(None) };
         // Opcode lists 1/2 need the normalised copy (already per site, as everything below); plain files are normalised
         // row by row with the same per-site rule ([`SiteNorm`]).
-        let norm: Option<Normalized> = if self.opcodes.list1.is_empty() && self.opcodes.list2.is_empty() { None } else { Some(self.normalized()?) };
+        let norm: Option<Normalized> =
+            if self.opcodes.pending_list1().is_empty() && self.opcodes.list2.is_empty() { None } else { Some(self.normalized()?) };
         let cfa = cfa.shifted(a.x, a.y);
         let norms = SiteNorms::new(self);
         // colour of every sample of a block, per pattern phase of the block's corner

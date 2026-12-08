@@ -13,8 +13,11 @@
 //! `WarpFisheye` that immediately follows an *optional* `WarpRectilinear2` is skipped (the older opcode is the
 //! fallback for readers that don't know opcode 14).
 //!
-//! Value convention: list 1 runs on raw sample values (16-bit scale), lists 2 and 3 on values normalised to
-//! [0, 1]; table/polynomial/delta opcodes are defined on the normalised range and are rescaled accordingly.
+//! Value convention: list 1 runs on the stored sample values, before the file's `LinearizationTable` (so the DNG reader
+//! applies it to the stored samples and then maps them through the table, and marks it [`OpcodeLists::list1_applied`]);
+//! lists 2 and 3 run on values normalised to [0, 1], list 2 after the black level and white level are applied.
+//! Table, polynomial and delta opcodes are defined on the normalised range and are rescaled to the buffer's own `scale`
+//! (see [`apply_list`], [`LIST1_INTEGER_SCALE`]).
 
 use crate::{Cfa, Rgb32f};
 use lcc_raster::AllocError;
@@ -492,9 +495,22 @@ pub struct OpcodeLists {
     /// reads ([`MAX_LIST_OPCODES`]) or past the end of its data (a truncated list). 0 for a list made another way.
     #[serde(default)]
     pub unread: usize,
+    /// Whether `list1` has already acted on the samples in [`crate::RawImage::data`]: the DNG reader runs list 1 on the
+    /// stored samples before the file's `LinearizationTable` maps them, so a file with both has its list 1 applied while
+    /// it is read (the samples are then past the table, and the list stays here for the summary only). Nothing else
+    /// applies it again or writes it back; ask [`Self::pending_list1`], not `list1`, for the list that is still to run.
+    #[serde(default)]
+    pub list1_applied: bool,
 }
 
 impl OpcodeLists {
+    /// The part of list 1 that is still to be applied to [`crate::RawImage::data`]: all of it, or nothing once the DNG
+    /// reader has applied it before the linearization table ([`Self::list1_applied`]). The one place that decides:
+    /// `normalized`, the binned path's "is there a list" test and the DNG writer all read list 1 through here.
+    pub fn pending_list1(&self) -> &[Opcode] {
+        if self.list1_applied { &[] } else { &self.list1 }
+    }
+
     /// What the three lists hold, by what a reader does with each opcode ([`summarize`]), and how many the file
     /// declares that are not here ([`Self::unread`]).
     pub fn summary(&self) -> OpcodeSummary {
@@ -954,6 +970,11 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
         Opcode::WarpFisheye { .. } | Opcode::TrimBounds { .. } | Opcode::Unknown { .. } => 0,
     }
 }
+
+/// The value `OpcodeList1` treats as 1.0 on integer samples ([`apply_list`]'s `scale`): 65535, whatever the bit depth of
+/// the samples (they are held at their stored counts, not rescaled to 16 bits). Read by `normalized` and by the DNG reader
+/// (which runs list 1 before a linearization table).
+pub const LIST1_INTEGER_SCALE: f32 = 65535.0;
 
 /// Apply a list to an interleaved `w × h × cpp` buffer. `cfa` (when the data is a mosaic) is used by the
 /// bad-pixel opcodes. `scale` is the value of 1.0 in the buffer: 65535 for list 1 (raw 16-bit values), 1 for
@@ -1437,7 +1458,7 @@ pub(crate) mod tests {
         );
         assert_eq!((s.mandatory_left_out(), s.left_out()), (4, 8));
         // the lists add up, with what the file declared and not read
-        let lists = OpcodeLists { list1: list.clone(), list2: list[..1].to_vec(), list3: vec![], unread: 7 };
+        let lists = OpcodeLists { list1: list.clone(), list2: list[..1].to_vec(), list3: vec![], unread: 7, ..Default::default() };
         let all = lists.summary();
         assert_eq!((all.applied, all.skipped_by_rule, all.unread, all.mandatory_left_out()), (3, 1, 7, 11));
         assert_eq!(OpcodeLists::default().summary(), OpcodeSummary::default());
