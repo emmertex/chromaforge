@@ -1058,6 +1058,9 @@ pub struct LccApp {
     /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
     /// through without asking again (a task that can't be stopped is still running) or logging twice.
     pub quit_closing: bool,
+    /// The system asked the app to quit (Dock ▸ Quit, logout, shutdown) and is waiting for the answer: owed until
+    /// the app ends or the user cancels ([`panels::notices::system_quit`]).
+    pub system_quit_owed: bool,
     /// The app itself asked the window to close (Quit, the Update window's relaunch): that close request is a quit.
     /// One the host starts (⌘W, the close button) opens Open Catalog instead, on macOS.
     pub app_closing: bool,
@@ -1529,6 +1532,7 @@ impl LccApp {
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
+            system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
             control_rx: None,

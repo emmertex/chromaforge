@@ -139,7 +139,7 @@ fn tab_in_smart_rules_and_settings_stays_in_the_dialog_and_leaves_the_panels_alo
     let panels = |h: &Headless| (h.app.ui.left_panel, h.app.ui.right_collapsed, h.app.ui.filmstrip);
     let before = panels(&h);
 
-    open(&mut h, Dialog::SmartRules { id: None, name: String::new(), rules: Default::default(), parent: None });
+    open(&mut h, Dialog::SmartRules { id: None, name: String::new(), rules: Default::default(), parent: None, publish: None });
     assert_eq!(focused(&h).as_deref(), Some("field:smartName"), "Smart Collection rules open on the name");
     let name = h.view.ctx.memory(|m| m.focused());
     key(&mut h, json!({"key": "Tab"}));

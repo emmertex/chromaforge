@@ -293,6 +293,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         Dialog::FaceMaintenance { mode, .. } if mode == "reset" => "Reset Face Data",
         Dialog::FaceMaintenance { .. } => "Face Maintenance",
         Dialog::QualityScanner { .. } => "Image Quality Scanner",
+        Dialog::SmartRules { id: None, publish: Some(_), .. } => "Create Smart Published Collection",
         Dialog::SmartRules { id: None, .. } => "Create Smart Collection",
         Dialog::SmartRules { .. } => "Edit Smart Collection",
         Dialog::AutoStack { .. } => "Auto-Stack by Capture Time",
@@ -3600,16 +3601,18 @@ pub fn confirm_dialog(app: &mut LccApp, dlg: &Dialog) -> Result<serde_json::Valu
             });
             app.run("photo.qualityScan", p)
         }
-        Dialog::SmartRules { id, name, rules, parent } => {
+        Dialog::SmartRules { id, name, rules, parent, publish } => {
             // refused before anything changes (not even the name)
             if let Some(problem) = rules.check_for(&app.session.catalog, id.map(lcc_catalog::AlbumId)).first() {
                 return Err(problem.to_string());
             }
             let name = if name.trim().is_empty() { "Smart Collection".to_string() } else { name.trim().to_string() };
-            match id {
+            match (id, publish) {
                 // the name and the rules together: one undo step, both or neither
-                Some(id) => app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": {"ruleSet": rules}})),
-                None => created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent})),
+                (Some(id), _) => app.run("album.setRules", json!({"id": id, "name": name, "replace": true, "rules": {"ruleSet": rules}})),
+                // a smart published collection: in the service's collection set, published by it
+                (None, Some(service)) => app.run("publish.createCollection", json!({"service": service, "name": name, "rules": {"ruleSet": rules}})),
+                (None, None) => created_in(app, "album.createSmart", json!({"name": name, "rules": {"ruleSet": rules}, "parent": parent})),
             }
         }
         Dialog::NewSmartAlbum { name, parent } => {
