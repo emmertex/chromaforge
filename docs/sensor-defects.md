@@ -68,8 +68,22 @@ corrected or learnt from that photo.
 - **Who learns and who only uses:** photos developed for display, AI Denoise and the commands above learn. The raw
   frames of merges and Enhance use the body's confirmed pixels and learn nothing (`RawOptions::learn`). Three-sample
   data (a merged or demosaiced file) is neither learnt from nor corrected by a body map: the map is of the sensor's
-  mosaic. Every consumer repairs through `files::repair_decoded`, so the plain development, the denoiser's input and
-  the merge frames start from the same mosaic.
+  mosaic.
+- **Who repairs, and who deliberately does not:** the consumers that make a *picture* from a photo's mosaic repair it
+  through `files::repair_decoded` (the one function that applies the photo's pixel switch, the body's map and the
+  outlier pass): the plain development (`files::load_bytes_now`), the AI-denoised picture (`files::decode_repaired`),
+  and the frames of every merge and Enhance (`files::repair_for_merge`: HDR, Panorama, Focus Stack, Pixel Shift,
+  Raw Details, Super Resolution). They also read the file with the same decoder, the one chosen for the photo's camera
+  (`raw_decoder::decode_with`; `lcc_merge`'s loaders take the decode as a hook, because that crate cannot call the
+  engine). Readers that deliberately do **not** repair, and why: `camera.pixelMap.rebuild` / `learn` / `calibrate` and
+  `photo.pixelDefects` (`cmd/sensor.rs`) feed the detector and report what the repair does, so they must see the
+  uncorrected samples; DNG export (`export.rs`) and `photo.convertToDng` (`cmd/convert.rs`) write the camera's raw data
+  as it is (a copy that bakes this body's learnt pixels in is not the raw any more, and the repair runs again when the
+  DNG is opened); measuring readers (camera-profile calibration `camera_profiles::Pool::add`, chart profiling,
+  `colour_export`, `source_report`, flat-field and vignetting calibration, the colourfit tools) measure patches,
+  medians and fitted curves of the mosaic, where a handful of stuck photosites change nothing and a repair would hide
+  what the measurement is of. Of these, calibration and chart profiling and the vignetting tools read with `lcc-raw`
+  directly rather than the camera's chosen decoder.
 - **One rule for what a photo gives a map and takes from it:** `sensor_maps::PhotoSensor` (model, raw size, origin,
   samples a pixel) and the three entries `fixes_for_photo`, `learn_pixels_from` and `learn_dark_frame` carry the
   three-sample guard, the model and size check and the origin check once; the decode, `camera.pixelMap.rebuild` /
