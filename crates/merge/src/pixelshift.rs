@@ -130,8 +130,8 @@ impl Merger {
         let mut state = Vec::new();
         state.try_reserve_exact(width * height).map_err(|_| MergeError::Output("not enough memory for the merged image".into()))?;
         state.resize(width * height, 0);
-        let c = first.crop.clipped(a.width, a.height);
-        let crop = if c.width == 0 || c.height == 0 { [0, 0, a.width, a.height] } else { [c.x, c.y, c.width, c.height] };
+        let c = first.crop.default_crop(a.width, a.height, 1);
+        let crop = [c.x, c.y, c.width, c.height];
         Ok(Merger {
             pattern,
             raw_w: first.width,
@@ -317,6 +317,8 @@ pub fn write_dng(merged: Merged, source: DngSource, packing: DngPacking) -> Resu
         active_area: Rect::new(0, 0, w, h),
         crop: Rect::new(cx, cy, cw, ch),
         orientation: source.orientation,
+        // the whole active area at the merged scale (see above): `write_dng` takes this look through
+        // `for_picture(ActiveArea)`, so a gain table map of frame 01's keeps its place
         color: source.color,
         wb_multipliers: None,
         linearized: false,
@@ -441,6 +443,25 @@ mod tests {
             assert_eq!(check(&m, 2), 36 * 26);
             assert_eq!(m.crop, [2, 2, 36, 26]);
             assert!(m.filled <= 2 * 40 + 2 * 30, "{}", m.filled);
+        }
+    }
+
+    /// The merged default crop is the frames' crop as `RawImage::develop_crop` takes it: a crop one pixel wide or high, or
+    /// an empty one, is none and the whole active area stands; two pixels is a crop.
+    #[test]
+    fn a_one_pixel_crop_is_the_whole_area_and_a_two_pixel_one_is_kept() {
+        let full = Rect::new(0, 0, 40, 30);
+        for (crop, want) in [
+            (Rect::new(2, 2, 1, 26), [0, 0, 40, 30]),
+            (Rect::new(2, 2, 36, 1), [0, 0, 40, 30]),
+            (Rect::new(2, 2, 2, 2), [2, 2, 2, 2]),
+            (Rect::new(2, 2, 2, 26), [2, 2, 2, 26]),
+            (Rect::new(2, 2, 0, 26), [0, 0, 40, 30]),
+            (Rect::new(2, 2, 36, 0), [0, 0, 40, 30]),
+            (Rect::new(0, 0, 0, 0), [0, 0, 40, 30]),
+        ] {
+            let m = run(&SET, 4, 40, 30, "RGGB", full, crop);
+            assert_eq!(m.crop, want, "{crop:?}");
         }
     }
 
@@ -635,6 +656,48 @@ mod dng_tests_support {
             assert!(raw.can_bin(2) && raw.can_bin(4));
             let b = raw.develop_binned(4, 0.99).unwrap().unwrap();
             assert!(b.width > 0 && b.height > 0);
+        }
+    }
+
+    /// A pixel-shift merge is the frames' whole active area at the merged scale (its active area is the whole merged image
+    /// and the crop is the frames' crop), so frame 01's gain table map, a grid of fractions of that active area, still fits
+    /// and goes into the file with the rest of its look, whatever the packing (`write_dng` takes the look through
+    /// `for_picture(ActiveArea)`); a source without one writes none. The other merges drop it (`output.rs`).
+    #[test]
+    fn a_pixel_shift_dng_keeps_the_sources_gain_table_map() {
+        let full = Rect::new(0, 0, 36, 24);
+        let map = lcc_raw::gaintable::GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+            gamma: 1.0,
+            gains: vec![1.0, 2.0],
+        };
+        for packing in [DngPacking::Deflate, DngPacking::LosslessJpeg, DngPacking::Uncompressed] {
+            let mut with = source();
+            with.color.profile.gain_table_map = Some(map.clone());
+            with.color.profile.tone_curve = Some(lcc_raw::profile::ToneCurve { points: vec![[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]] });
+            let m = run(&SHOT_16, 16, 36, 24, "RGGB", full, Rect::new(4, 4, 28, 16));
+            let in_file = |bytes: &[u8]| {
+                // the file's own tags: this app's reader leaves a merge's colour tags to other converters, so they are read raw
+                let tiff = lcc_tiff::Tiff::parse(bytes).unwrap();
+                let ifd = tiff.ifds.first().unwrap();
+                let tag = lcc_tiff::tags::PROFILE_GAIN_TABLE_MAP;
+                (
+                    ifd.bytes(tag).and_then(|b| lcc_raw::gaintable::GainTableMap::parse(b, tiff.order, false)),
+                    ifd.contains(lcc_tiff::tags::PROFILE_TONE_CURVE),
+                )
+            };
+            let (stored, curve) = in_file(&write_dng(m, with, packing).unwrap());
+            assert_eq!(stored.as_ref(), Some(&map), "{packing:?}: the map is kept");
+            assert!(curve, "{packing:?}: so is the rest of the look");
+            let m = run(&SHOT_16, 16, 36, 24, "RGGB", full, Rect::new(4, 4, 28, 16));
+            assert_eq!(in_file(&write_dng(m, source(), packing).unwrap()).0, None, "{packing:?}: no map in, none out");
         }
     }
 }

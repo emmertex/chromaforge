@@ -42,6 +42,7 @@ pub mod dngupdate;
 pub mod dngwrite;
 pub mod flatfield;
 pub mod gaintable;
+mod grid_stats;
 pub mod highlight;
 mod hotpixel;
 #[cfg(feature = "jxl")]
@@ -640,13 +641,12 @@ pub fn stretched_height(height: usize, aspect: f32) -> usize {
 }
 
 /// Size of the developed image before orientation, from a default `crop`, the `active_area` and the pixel aspect: the crop
-/// (clipped to the area), else the whole area when the crop is a pixel or less on either side, with the rows stretched for
-/// non-square pixels. The one rule [`RawInfo::developed_size`] and the readers that put the developed size in their metadata
+/// (clipped to the area), else the whole area when the crop is a pixel or less on either side ([`Rect::default_crop`], as
+/// [`RawImage::develop`] keeps it), with the rows stretched for non-square pixels. The one rule [`RawInfo::developed_size`] and the readers that put the developed size in their metadata
 /// ([`RawImage::metadata`]'s `width`/`height`) share.
 pub(crate) fn developed_size_of(crop: Rect, active_area: Rect, pixel_aspect: f32) -> (usize, usize) {
-    let c = crop.clipped(active_area.width, active_area.height);
-    let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (active_area.width, active_area.height) };
-    (w, stretched_height(h, pixel_aspect))
+    let c = crop.default_crop(active_area.width, active_area.height, 1);
+    (c.width, stretched_height(c.height, pixel_aspect))
 }
 
 impl RawInfo {
@@ -654,6 +654,12 @@ impl RawInfo {
     /// stretched for non-square pixels.
     pub fn developed_size(&self) -> (usize, usize) {
         developed_size_of(self.crop, self.active_area, self.pixel_aspect)
+    }
+
+    /// The part of the active area (at the origin: `width × height` of it) that a develop keeps: the default crop, or all
+    /// of it when there is none ([`Rect::default_crop`], the rule of [`RawImage::develop_crop`]).
+    pub fn default_crop(&self) -> Rect {
+        self.crop.default_crop(self.active_area.width, self.active_area.height, 1)
     }
 }
 
@@ -674,6 +680,15 @@ impl RawData {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// The value `OpcodeList1` treats as 1.0 on this data ([`opcodes::apply_list`]'s `scale`): 65535 for integer samples
+    /// ([`opcodes::LIST1_INTEGER_SCALE`], whatever their bit depth: a 12-bit sample is held at its stored count, not
+    /// rescaled to 16 bits) and 1 for float samples, which are already 0 to 1. The one place `normalized` asks.
+    pub fn opcode_scale(&self) -> f32 {
+        match self {
+            RawData::U16(_) => opcodes::LIST1_INTEGER_SCALE,
+            RawData::F32(_) => 1.0,
+        }
     }
     #[inline]
     pub fn get(&self, i: usize) -> f32 {
@@ -775,6 +790,9 @@ impl Cfa {
     }
 }
 
+/// The fewest pixels a default crop may have in a direction and still be one ([`Rect::default_crop`]).
+pub const MIN_CROP_SIDE: usize = 2;
+
 /// Integer rectangle (pixels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rect {
@@ -793,6 +811,26 @@ impl Rect {
         let x = self.x.min(w);
         let y = self.y.min(h);
         Rect { x, y, width: self.width.min(w - x), height: self.height.min(h - y) }
+    }
+
+    /// The one rule for "the default crop within a `w × h` area (a raw's active area), or the whole area when there is
+    /// none": this rectangle clipped to the area, and the whole area when the clipped one is under [`MIN_CROP_SIDE`] (2)
+    /// pixels wide or high, or under `block` when the develop bins blocks. Everything that needs the picture a raw
+    /// develops reads it through here ([`RawImage::develop_crop`], [`RawInfo::default_crop`], the developed size, the
+    /// binned develop's frame, the engine's lens frame and sensor placement, the merges' crop), so they cannot disagree
+    /// at the margin.
+    ///
+    /// A crop one pixel wide or high is no crop: it is not a picture a lens frame, a block or a warp can be placed in
+    /// (the same floor as [`OpticalFrame::within`](crate::opcodes::OpticalFrame::within) and [`RawImage::can_bin`]), and
+    /// the whole area is the better answer to a stray tag. (Before this one rule `RawImage::develop` kept a 1-pixel
+    /// crop while `developed_size` and the bin factors took the whole area, and the lens and the placement took the
+    /// crop.) `block` is 1 for a full-size develop and the block size `k` for one that bins `k × k` blocks: a crop that does
+    /// not hold one block is not binned, the whole area is. A caller that only has the block size to *predict* what a
+    /// binned develop gives (the bin factors) passes the same `k`.
+    pub fn default_crop(self, w: usize, h: usize, block: usize) -> Rect {
+        let c = self.clipped(w, h);
+        let min = block.max(MIN_CROP_SIDE);
+        if c.width < min || c.height < min { Rect::new(0, 0, w, h) } else { c }
     }
 }
 
@@ -1016,7 +1054,7 @@ impl RawImage {
             orientation: self.orientation,
             color: stated_color(self.color.clone()),
             wb_multipliers: self.wb_multipliers,
-            opcodes: self.opcodes.clone(),
+            opcodes: self.opcodes.clone().declared(),
             metadata: self.metadata.clone(),
             lens_metadata: self.lens_metadata.clone(),
             pixel_aspect: self.pixel_aspect,
@@ -1037,7 +1075,7 @@ impl RawImage {
             orientation: self.orientation,
             color: stated_color(self.color),
             wb_multipliers: self.wb_multipliers,
-            opcodes: self.opcodes,
+            opcodes: self.opcodes.declared(),
             metadata: self.metadata,
             lens_metadata: self.lens_metadata,
             pixel_aspect: self.pixel_aspect,
@@ -1101,19 +1139,21 @@ impl RawImage {
         self.white.get(s).or_else(|| self.white.first()).copied().unwrap_or(65535.0)
     }
 
-    /// Black-subtract, white-scale and crop to the active area, applying `OpcodeList1` (on raw values) first and
-    /// `OpcodeList2` (on normalised values) after. 1.0 = white level.
+    /// Black-subtract, white-scale and crop to the active area, applying `OpcodeList1` (on the samples as held, at
+    /// [`RawData::opcode_scale`]; skipped when the DNG reader already ran it before a linearization table, see
+    /// [`OpcodeLists::pending_list1`]) first and `OpcodeList2` (on normalised values) after. 1.0 = white level.
     pub fn normalized(&self) -> Result<Normalized> {
         self.validate()?;
         let (w, cpp) = (self.width, self.cpp);
         let a = self.active_area;
         // stage 1 (full image) opcodes need a mutable float copy only when present
-        let stage1: Option<Vec<f32>> = if self.opcodes.list1.is_empty() {
+        let list1 = self.opcodes.pending_list1();
+        let stage1: Option<Vec<f32>> = if list1.is_empty() {
             None
         } else {
             let mut v = normalized_buffer(self.data.len(), self.width, self.height)?;
             v.iter_mut().enumerate().for_each(|(i, o)| *o = self.data.get(i));
-            opcodes::apply_list(&self.opcodes.list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), 65535.0);
+            opcodes::apply_list(list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), self.data.opcode_scale());
             Some(v)
         };
         let src = |i: usize| match &stage1 {
@@ -1148,7 +1188,7 @@ impl RawImage {
     /// The result is camera RGB (not white balanced), white level = 1.0, not oriented.
     pub fn develop(&self, method: Method) -> Result<Rgb32f> {
         if let Some(rgb) = self.develop_three_samples()? {
-            return Ok(self.finish_demosaiced(rgb));
+            return self.finish_demosaiced(rgb);
         }
         let n = self.normalized()?;
         // the demosaiced picture is the biggest buffer: refuse it with an error rather than abort on allocation
@@ -1156,7 +1196,7 @@ impl RawImage {
         // (X-Trans interpolates the white-balanced mosaic; Bayer methods ignore the gains)
         let rgb = demosaic::demosaic_with(&n, method, demosaic::Options { balance: self.wb_multipliers });
         drop(n);
-        Ok(self.finish_demosaiced(rgb))
+        self.finish_demosaiced(rgb)
     }
 
     /// [`Self::develop`] with [`Method::Ahd`], the Bayer demosaic handed to `accel` first (a GPU: issue #1377). It gets
@@ -1165,7 +1205,7 @@ impl RawImage {
     /// three-sample data and a result of the wrong size).
     pub fn develop_ahd_with(&self, accel: impl FnOnce(usize, usize, &[f32], [u8; 4]) -> Option<Rgb32f>) -> Result<Rgb32f> {
         if let Some(rgb) = self.develop_three_samples()? {
-            return Ok(self.finish_demosaiced(rgb));
+            return self.finish_demosaiced(rgb);
         }
         let n = self.normalized()?;
         drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
@@ -1181,7 +1221,7 @@ impl RawImage {
             None => demosaic::demosaic_with(&n, Method::Ahd, demosaic::Options { balance: self.wb_multipliers }),
         };
         drop(n);
-        Ok(self.finish_demosaiced(rgb))
+        self.finish_demosaiced(rgb)
     }
 
     /// [`Self::normalized`] and the pass-through "demosaic" of three-sample data in one step: the camera RGB of the
@@ -1189,7 +1229,7 @@ impl RawImage {
     /// (as large as the picture: 2.2 GB for a 181 MP merge) never exists next to it. `None` for data with opcode
     /// lists on the raw or normalised values (those need the whole copy) or with other than three samples.
     fn develop_three_samples(&self) -> Result<Option<Rgb32f>> {
-        if self.cpp != 3 || !self.opcodes.list1.is_empty() || !self.opcodes.list2.is_empty() {
+        if self.cpp != 3 || !self.opcodes.pending_list1().is_empty() || !self.opcodes.list2.is_empty() {
             return Ok(None);
         }
         self.validate()?;
@@ -1212,24 +1252,24 @@ impl RawImage {
     }
 
     /// The last steps of [`Self::develop`] for camera RGB made some other way (a denoiser that demosaics too) from
-    /// [`Self::normalized`]'s mosaic: apply `OpcodeList3`, then the default crop.
-    pub fn finish_demosaiced(&self, mut rgb: Rgb32f) -> Rgb32f {
-        opcodes::apply_list3(&self.opcodes.list3, &mut rgb);
+    /// [`Self::normalized`]'s mosaic: apply `OpcodeList3`, then the default crop. An error when a warp of that list
+    /// cannot get the second picture-sized buffer it needs ([`opcodes::apply_list3`]).
+    pub fn finish_demosaiced(&self, mut rgb: Rgb32f) -> Result<Rgb32f> {
+        opcodes::apply_list3(&self.opcodes.list3, &mut rgb).map_err(develop_alloc_error)?;
         let c = self.develop_crop(rgb.width, rgb.height);
         let rgb =
             if c.x == 0 && c.y == 0 && c.width == rgb.width && c.height == rgb.height { rgb } else { rgb.into_crop(c.x, c.y, c.width, c.height) };
         let h = stretched_height(rgb.height, self.pixel_aspect);
         if h == rgb.height {
-            return rgb;
+            return Ok(rgb);
         }
-        lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell)
+        Ok(lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell))
     }
 
     /// The part of a `width × height` demosaiced picture (the active area) that [`Self::develop`] keeps: the default
-    /// crop, or all of it when there is none.
+    /// crop, or all of it when there is none ([`Rect::default_crop`]: an empty crop or one a pixel wide or high is none).
     pub fn develop_crop(&self, width: usize, height: usize) -> Rect {
-        let c = self.crop.clipped(width, height);
-        if c.width == 0 || c.height == 0 { Rect::new(0, 0, width, height) } else { c }
+        self.crop.default_crop(width, height, 1)
     }
 }
 
@@ -1452,7 +1492,7 @@ mod tests {
                 RawImage { white: vec![white, white * 0.9, white * 0.8], ..raw.clone() },
             ];
             for raw in variants {
-                let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Ahd));
+                let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Ahd)).unwrap();
                 assert_eq!(raw.develop(Method::Ahd).unwrap(), by_hand);
                 assert_eq!(raw.develop(Method::Bilinear).unwrap(), by_hand, "the method doesn't matter without a mosaic");
             }
@@ -1572,7 +1612,7 @@ mod tests {
             lens_metadata: Default::default(),
         };
         let direct = raw.develop(Method::Bilinear).unwrap();
-        let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Bilinear));
+        let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Bilinear)).unwrap();
         assert_eq!((direct.width, direct.height), (5, 4));
         assert_eq!(direct, by_hand);
         // the crop is what develop keeps; no usable crop keeps everything
@@ -1584,6 +1624,21 @@ mod tests {
         // a crop that pokes out is clipped to the picture
         whole.crop = Rect::new(6, 4, 10, 10);
         assert_eq!(whole.develop_crop(8, 6), Rect::new(6, 4, 2, 2));
+        // a crop one pixel wide or high is none (the develop, the developed size and the info's crop all say so), two is a crop
+        for (crop, want) in [
+            (Rect::new(1, 1, 1, 4), Rect::new(0, 0, 8, 6)),
+            (Rect::new(1, 1, 5, 1), Rect::new(0, 0, 8, 6)),
+            (Rect::new(1, 1, 2, 2), Rect::new(1, 1, 2, 2)),
+            (Rect::new(7, 1, 5, 4), Rect::new(0, 0, 8, 6)),
+        ] {
+            whole.crop = crop;
+            assert_eq!(whole.develop_crop(8, 6), want, "{crop:?}");
+            assert_eq!(whole.crop.default_crop(8, 6, 1), want, "{crop:?}");
+            let d = whole.develop(Method::Bilinear).unwrap();
+            assert_eq!((d.width, d.height), (want.width, want.height), "{crop:?}");
+            assert_eq!(whole.info().developed_size(), (want.width, want.height), "{crop:?}");
+            assert_eq!(whole.info().default_crop(), want, "{crop:?}");
+        }
 
         // tall pixels (D1X: 2.0) are stretched to square ones: the rows double, `developed_size` says so
         let mut tall = raw.clone();
