@@ -95,6 +95,11 @@ jobs:
         # One cache per runner instance (several can share a machine and run at once); a runner's
         # .env may set CARGO_TARGET_DIR itself.
         run: echo "CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$HOME/.cache/lcc-ci-target-$RUNNER_NAME}" >> "$GITHUB_ENV"
+      # Run before installing sccache/toolchains: their downloads also need free space on a full runner.
+      - name: Free disk space (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: bash .github/scripts/free-linux-ci-target.sh
       - uses: ./.github/actions/sccache
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
         with:
@@ -106,12 +111,6 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-nextest
-      # Linux runners retain their target dir between runs. Drop only generated debug artifacts when
-      # the volume is low, keeping downloaded crates and the cache for healthy runs.
-      - name: Free disk space (Linux)
-        if: env.FULL_CI == '1' && runner.os == 'Linux'
-        shell: bash
-        run: bash .github/scripts/free-linux-ci-target.sh
       # full run (CI=true): the test stage runs cargo-nextest with retries and ci/quarantine.toml (docs/ci.md)
       - name: cargo xtask ci (--fast on PRs to staging; full elsewhere)
         shell: bash
