@@ -196,3 +196,171 @@ fn a_million_strips_without_byte_counts_listed_backwards_are_one_hole() {
     assert!(run.loaded.contains(data + n - 1, data + n), "the first listed strip is read");
     assert!(!run.loaded.overlaps(data, data + n - 1), "the others are held back");
 }
+
+// ---- the thresholds: what is read whole, what is held back, and the head that is kept -----------------------------------
+
+/// An image whose strips hold fewer bytes than this in all is read whole; from this many on, the strip bytes past the first 64
+/// KiB of the first strip are held back. (The contract the planner documents, not read from its constant: a changed
+/// threshold is a changed contract, and this is where it shows.)
+const BULK: u64 = 256 * KIB;
+/// The head of the first strip that is kept: at least this much (a lossless-JPEG frame header or a compression header
+/// fits), and well under the threshold above, or nothing would be held back of a strip just over it.
+const HEAD_AT_LEAST: u64 = 64 * KIB;
+
+const CFA: u16 = lcc_tiff::tags::photometric::CFA;
+const LINEAR_RAW: u16 = lcc_tiff::tags::photometric::LINEAR_RAW;
+const RGB: u16 = lcc_tiff::tags::photometric::RGB;
+
+/// A DNG whose one image (photometric `photometric`) lists strips of `counts` bytes, in the order given, laid out in the
+/// file in that order from [`DATA_AT`], 16 bytes apart. Returns the file and each strip's `(offset, count)`.
+/// Where the first strip of [`dng_with_strips`] starts: past the 64 KiB the plan's first read loads.
+const DATA_AT: u64 = 128 * KIB;
+
+fn dng_with_strips(photometric: u16, counts: &[u64]) -> (Vec<u8>, Vec<(u64, u64)>) {
+    let mut at = DATA_AT;
+    let strips: Vec<(u64, u64)> = counts
+        .iter()
+        .map(|&c| {
+            let s = (at, c);
+            at += c + 16;
+            s
+        })
+        .collect();
+    let mut t = Tiff::new(false, false);
+    t.write_ifd(&dng_ifd_entries(false, photometric, &strips), 0);
+    t.zero_to(DATA_AT);
+    let mut file = std::mem::take(&mut t.out);
+    file.resize(at as usize - 16, 0xC3);
+    (file, strips)
+}
+
+/// What a finished plan of a file with one raw image of `total` strip bytes in `strips` must have loaded: everything when
+/// the image is under the threshold, else everything but the strip bytes held back (the first listed strip's past its kept
+/// head, every other strip's whole).
+fn assert_strips_read_or_held(file: &[u8], strips: &[(u64, u64)], run: &Run, what: &str) {
+    let total: u64 = strips.iter().map(|s| s.1).sum();
+    assert_eq!(run.plan, HeaderPlan::Ready, "{what}");
+    if total < BULK {
+        assert_eq!(run.loaded.total(), file.len() as u64, "{what}: {total} strip bytes are under the threshold: the file is read whole");
+        return;
+    }
+    let (first, rest) = strips.split_first().expect("a strip");
+    assert!(run.loaded.contains(first.0, first.0 + HEAD_AT_LEAST.min(first.1)), "{what}: the head of the first strip is kept");
+    if first.1 > 2 * HEAD_AT_LEAST {
+        assert!(!run.loaded.overlaps(first.0 + 2 * HEAD_AT_LEAST, first.0 + first.1), "{what}: the first strip past its head is held back");
+    }
+    for &(a, c) in rest {
+        assert!(!run.loaded.overlaps(a, a + c), "{what}: strip at {a} is held back whole");
+    }
+    assert!(run.loaded.total() < file.len() as u64, "{what}: something is held back");
+}
+
+/// One strip of `BULK - 1`, `BULK` and `BULK + 1` bytes, in a CFA image and a linear one, in the header plan and in the
+/// preview plan: read whole just under the threshold, held back from it on, with the first 64 KiB kept (C6a `<` to
+/// `<=`, C6b the threshold raised, C6c the kept head dropped).
+#[test]
+fn one_strip_is_read_whole_under_the_threshold_and_held_back_from_it() {
+    for photometric in [CFA, LINEAR_RAW] {
+        for count in [BULK - 1, BULK, BULK + 1] {
+            let (file, strips) = dng_with_strips(photometric, &[count]);
+            for (name, run) in [("header", run(&file, 64 * KIB, 0)), ("preview", run_preview(&file, 64 * KIB, 0))] {
+                assert_strips_read_or_held(&file, &strips, &run, &format!("photometric {photometric}, {count} bytes, {name} plan"));
+            }
+        }
+    }
+}
+
+/// A preview reads the strips of every image that is not the raw one, so an RGB image over the threshold is loaded for a
+/// preview plan and held back for a header plan.
+#[test]
+fn a_rendered_image_over_the_threshold_is_read_for_a_preview_and_held_back_for_a_header() {
+    let (file, strips) = dng_with_strips(RGB, &[BULK + 1]);
+    let header = run(&file, 64 * KIB, 0);
+    assert_strips_read_or_held(&file, &strips, &header, "header plan");
+    let preview = run_preview(&file, 64 * KIB, 0);
+    assert_eq!(preview.plan, HeaderPlan::Ready);
+    assert_eq!(preview.loaded.total(), file.len() as u64, "the preview plan reads the whole image");
+}
+
+/// The threshold is on the bytes of all of an image's strips together, and only the first listed strip keeps a head: two
+/// strips of half the threshold are held back (the second whole), one byte less in all is read whole.
+#[test]
+fn the_threshold_counts_all_strips_of_an_image_and_only_the_first_listed_keeps_a_head() {
+    for (counts, held) in
+        [([BULK / 2, BULK / 2], true), ([BULK / 2, BULK / 2 - 1], false), ([BULK / 2 - 1, BULK / 2], false), ([BULK / 2 + 1, BULK / 2], true)]
+    {
+        let (file, strips) = dng_with_strips(CFA, &counts);
+        let r = run(&file, 64 * KIB, 0);
+        assert_strips_read_or_held(&file, &strips, &r, &format!("strips {counts:?}"));
+        assert_eq!(r.loaded.total() < file.len() as u64, held, "strips {counts:?}");
+    }
+    // listed from the one at the higher offset: that one is the first listed, and the lower one is held back whole
+    let (file, strips) = dng_with_strips(CFA, &[BULK, BULK]);
+    let listed_backwards: Vec<(u64, u64)> = strips.iter().rev().copied().collect();
+    let mut t = Tiff::new(false, false);
+    t.write_ifd(&dng_ifd_entries(false, CFA, &listed_backwards), 0);
+    t.zero_to(DATA_AT);
+    let mut reversed = std::mem::take(&mut t.out);
+    reversed.extend_from_slice(&file[DATA_AT as usize..]);
+    let r = run(&reversed, 64 * KIB, 0);
+    assert_strips_read_or_held(&reversed, &listed_backwards, &r, "listed from the highest offset");
+    assert!(!r.loaded.overlaps(strips[0].0, strips[0].0 + strips[0].1), "the strip at the lowest offset is held back whole when it is listed second");
+}
+
+/// A Fujifilm RAF: the 160-byte header, then the raw container (a TIFF with the raw IFD's pointer in tag 0xf000), whose
+/// raw IFD gives the CFA strip's offset (0xf007) and length (0xf008). Returns the file and where the strip starts.
+fn raf_with_strip(strip: u64) -> (Vec<u8>, u64) {
+    let mut c = Tiff::new(false, false);
+    let entries0 = |raw: u64| vec![E::long(0xf000, &[raw as u32])];
+    let raw_at = (8 + c.ifd_size(&entries0(0))).div_ceil(2) * 2;
+    c.write_ifd(&entries0(raw_at), 0);
+    let strip_rel = 128u64;
+    let w = c.write_ifd(&[E::long(0xf007, &[strip_rel as u32]), E::long(0xf008, &[strip as u32])], 0);
+    assert_eq!(w.at, raw_at);
+    c.zero_to(strip_rel);
+    let mut container = std::mem::take(&mut c.out);
+    container.resize((strip_rel + strip) as usize, 0x6C);
+    let mut file = b"FUJIFILMCCD-RAW 0201FF383501".to_vec();
+    file.resize(160, 0);
+    file[100..104].copy_from_slice(&160u32.to_be_bytes());
+    file[104..108].copy_from_slice(&(container.len() as u32).to_be_bytes());
+    file.extend_from_slice(&container);
+    (file, 160 + strip_rel)
+}
+
+/// The RAF plan holds back the CFA strip from `BULK` bytes on (C6d `>=` to `>`), keeping its first 64 KiB; under it the
+/// file is read whole.
+#[test]
+fn a_raf_strip_is_held_back_from_the_threshold_on() {
+    for strip in [BULK - 1, BULK, BULK + 1] {
+        let (file, at) = raf_with_strip(strip);
+        let r = run(&file, 64 * KIB, 0);
+        assert_eq!(r.plan, HeaderPlan::Ready, "{strip} bytes");
+        if strip < BULK {
+            assert_eq!(r.loaded.total(), file.len() as u64, "{strip} bytes: read whole");
+        } else {
+            assert!(r.loaded.contains(at, at + HEAD_AT_LEAST), "{strip} bytes: the compression header at the strip's start is kept");
+            assert!(!r.loaded.overlaps(at + 2 * HEAD_AT_LEAST, at + strip), "{strip} bytes: the strip past its head is held back");
+            assert!(r.loaded.total() < file.len() as u64);
+        }
+    }
+}
+
+/// A Panasonic RW2's raw data runs from its `RawDataOffset` to the end of the file, outside any TIFF image: held back past
+/// its first 64 KiB however short (there is no bulk threshold on it), nothing held back of a tail that is no longer than
+/// the head.
+#[test]
+fn an_rw2_tail_is_held_back_past_its_first_64_kib() {
+    for tail in [HEAD_AT_LEAST - 1, HEAD_AT_LEAST, HEAD_AT_LEAST + 1, 4 * HEAD_AT_LEAST] {
+        let mut t = Tiff::new(false, false);
+        t.patch(2, &[0x55, 0]);
+        t.write_ifd(&[E::long(0x0118, &[4096])], 0);
+        t.zero_to(4096);
+        let mut file = std::mem::take(&mut t.out);
+        file.resize((4096 + tail) as usize, 0x3C);
+        let r = run(&file, 64 * KIB, 0);
+        assert_eq!(r.plan, HeaderPlan::Ready, "{tail} bytes");
+        let held = tail.saturating_sub(HEAD_AT_LEAST);
+        assert_eq!(r.loaded.total(), file.len() as u64 - held, "an RW2 tail of {tail} bytes: {held} held back");
+    }
+}
