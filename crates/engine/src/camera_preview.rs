@@ -63,7 +63,12 @@ use lcc_raw::{
 /// black level and reads a non-finite sample as 0, as the full-size development does (review pass 20261207-446b): under
 /// per-colour blacks a clipped highlight now reads exactly white, where it read a little off and tinted, so a fit that
 /// samples bright pixels can come out differently for such a file.
-pub const LOOK_VERSION: u32 = 30;
+/// 31: the same DNG corrections pass (review 20261207-99c6 and its follow-up `20261208-21dd`): the fit's sensor proxies
+/// of a file with opcode lists follow the corrected development (`OpcodeList1` before the `LinearizationTable`, binned
+/// lens corrections for an area that is not a multiple of the block, `FixVignetteRadial`'s frame, a Fujifilm RAF's list
+/// order), the DNG tone and colour fits read those pictures, and [`lens_geometry`] refuses a `WarpRectilinear` with
+/// tangential terms, which changes which files get a fitted look at all.
+pub const LOOK_VERSION: u32 = 31;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
