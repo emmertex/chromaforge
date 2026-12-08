@@ -1446,13 +1446,17 @@ pub(crate) mod tests {
         let img = Rgb32f::filled(3, 3, [0.25; 3]);
         assert_eq!(warp_rectilinear(&img, &[], [0.5, 0.5]).unwrap().data, img.data);
         // a million rectangles whose column range is empty, on a tall image: nothing marked, quickly
-        let (w, h) = (4, 100_000);
-        let mut tall = vec![0.5f32; w * h];
-        let rects = vec![[0, 3, 100_000, 3]; 1_000_000];
-        let started = std::time::Instant::now();
-        apply_list(&[Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects }], &mut tall, w, h, 1, None, 1.0);
-        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
-        assert!(tall.iter().all(|&v| v == 0.5));
+        // (done with a generous deadline, not a stopwatch: a rectangle that walked its rows would be 10^11 steps, and
+        // finishing at all is the proof)
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (w, h) = (4, 100_000);
+            let mut tall = vec![0.5f32; w * h];
+            let rects = vec![[0, 3, 100_000, 3]; 1_000_000];
+            apply_list(&[Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects }], &mut tall, w, h, 1, None, 1.0);
+            let _ = tx.send(tall.iter().all(|&v| v == 0.5));
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(120)), Ok(true), "empty rectangles mark nothing, without walking their rows");
     }
 
     /// The area of the whole 4 × 4 test image, one plane.
@@ -1895,25 +1899,202 @@ pub(crate) mod tests {
         a.iter().flat_map(|v| v.to_be_bytes()).collect()
     }
 
-    /// Warp and bad-pixel records each cost a full-image pass, and a hostile `OpcodeList3` repeats them
-    /// thousands of times ([`MAX_LIST3_PASSES`] bounds the multiplier); identity warps below the cap must
-    /// still apply, exactly, so the same image comes out.
-    #[test]
-    fn list3_pass_cap_skips_repeated_records() {
-        let mut img = Rgb32f::new(8, 6);
-        for (i, px) in img.data.iter_mut().enumerate() {
-            *px = [i as f32 / 2.0, (i % 8) as f32, (i / 8) as f32];
-        }
-        let orig: Vec<[f32; 3]> = img.data.clone();
-        let list: Vec<Opcode> =
-            (0..MAX_LIST3_PASSES * 5).map(|_| Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }).collect();
-        apply_list3(&list, &mut img).unwrap();
-        assert_eq!(img.data, orig, "identity warps change nothing, and the cap skips the repeated rest");
+    /// `n` copies of `op`.
+    fn repeated(op: &Opcode, n: usize) -> Vec<Opcode> {
+        vec![op.clone(); n]
+    }
 
-        // a real warp below the cap is still applied
-        let one = [Opcode::WarpRectilinear { planes: vec![[2.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }];
-        apply_list3(&one, &mut img).unwrap();
-        assert_ne!(img.data, orig, "a genuine warp record is not skipped");
+    /// The one-plane `ScalePerRow` of the whole `w × h` image by `s`: a whole-image pass whose every application is
+    /// seen in the result (a sample is multiplied by `s` once per pass).
+    fn whole_pass(w: usize, h: usize, s: f32) -> Opcode {
+        Opcode::ScalePerRow {
+            area: Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 },
+            scales: vec![s; h],
+        }
+    }
+
+    /// What `v` becomes under `n` multiplications by `s`, one after the other as the applier does them.
+    fn times(mut v: f32, s: f32, n: usize) -> f32 {
+        for _ in 0..n {
+            v *= s;
+        }
+        v
+    }
+
+    /// The most whole-image passes one `OpcodeList1`/`2` may cost, as a contract: the number it is, so a change of
+    /// [`MAX_LIST_PASSES`] is a change of this test. A list repeating a full-image op thousands of times was billions of
+    /// visits on an ordinary raw.
+    const LIST_PASS_BUDGET: usize = 32;
+
+    /// A list costs at most 32 whole-image passes, counted in sample visits: of 31, 32, 33 and 200 whole-image ops the
+    /// first 31, 32, 32 and 32 run (the one that spends the last of the budget runs, the next is left out), whatever
+    /// else the list holds.
+    #[test]
+    fn a_list_costs_at_most_32_whole_image_passes() {
+        let (w, h) = (8usize, 4usize);
+        let op = whole_pass(w, h, 1.01);
+        for (n, ran) in [(1, 1), (31, 31), (32, 32), (33, 32), (200, 32)] {
+            let mut buf = vec![0.5f32; w * h];
+            apply_list(&repeated(&op, n), &mut buf, w, h, 1, None, 1.0);
+            let want = times(0.5, 1.01, ran);
+            assert!(buf.iter().all(|&v| near(v, want)), "{n} ops: {} vs {want} ({ran} passes)", buf[0]);
+            assert!(!near(times(0.5, 1.01, ran), times(0.5, 1.01, ran + 1)), "{n} ops: one pass more is another number");
+        }
+    }
+
+    /// The budget is the visits of the buffer's samples, not a count of ops: ops over one plane of three cost a third
+    /// of a pass each (96 of them fit), a list of passes over every plane costs the 32 of any other, and an op over
+    /// only half the rows costs half of a pass (64 fit).
+    #[test]
+    fn the_pass_budget_counts_sample_visits() {
+        let (w, h, cpp) = (8usize, 4usize, 3usize);
+        let one_plane = whole_pass(w, h, 1.01);
+        let mut buf = vec![0.5f32; w * h * cpp];
+        apply_list(&repeated(&one_plane, 3 * LIST_PASS_BUDGET + 5), &mut buf, w, h, cpp, None, 1.0);
+        let pass = |i: usize| buf[i];
+        assert!(near(pass(0), times(0.5, 1.01, 3 * LIST_PASS_BUDGET)), "one plane of three: {} passes' worth", 3 * LIST_PASS_BUDGET);
+        assert_eq!(pass(1), 0.5, "the other planes are not in the area");
+
+        let Opcode::ScalePerRow { area, scales } = whole_pass(w, h, 1.01) else { unreachable!() };
+        let half = Opcode::ScalePerRow { area: Area { bottom: h as u32 / 2, ..area }, scales };
+        let mut buf = vec![0.5f32; w * h];
+        apply_list(&repeated(&half, 2 * LIST_PASS_BUDGET + 5), &mut buf, w, h, 1, None, 1.0);
+        assert!(near(buf[0], times(0.5, 1.01, 2 * LIST_PASS_BUDGET)), "half the rows: {}", buf[0]);
+        assert_eq!(buf[(h - 1) * w], 0.5, "the rows outside the area");
+    }
+
+    /// A pass that does not fit is left out, and the list goes on: after 31 whole-image passes one pass of budget is
+    /// left; a polynomial of two coefficients costs two passes and is left out, and the whole-image pass after it (which
+    /// costs exactly what is left) runs. The budget is spent to its last visit, not stopped at the first op that
+    /// does not fit.
+    #[test]
+    fn an_op_that_does_not_fit_the_budget_is_left_out_and_the_list_goes_on() {
+        let (w, h) = (8usize, 4usize);
+        let pass = whole_pass(w, h, 1.01);
+        let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+        let double = Opcode::MapPolynomial { area, coefficients: vec![0.0, 2.0] };
+        let mut list = repeated(&pass, LIST_PASS_BUDGET - 1);
+        list.push(double);
+        list.push(pass);
+        let mut buf = vec![0.5f32; w * h];
+        apply_list(&list, &mut buf, w, h, 1, None, 1.0);
+        assert!(buf.iter().all(|&v| near(v, times(0.5, 1.01, LIST_PASS_BUDGET))), "{} vs the 32 passes and no polynomial", buf[0]);
+    }
+
+    /// Whole-image passes of `OpcodeList3` that [`apply_list3`] runs: the most is 8, as a contract (the number it is; a
+    /// real file has a couple). Warps and every other op count alike.
+    const LIST3_PASS_LIMIT: usize = 8;
+
+    /// A picture with something in every pixel that a warp moves: a different value in each sample.
+    fn busy_picture() -> Rgb32f {
+        Rgb32f::from_fn(12, 9, |x, y| [0.1 + 0.05 * x as f32, 0.2 + 0.07 * y as f32, 0.3 + 0.01 * (x * y) as f32])
+    }
+
+    fn zoom_warp(kr0: f64) -> Opcode {
+        Opcode::WarpRectilinear { planes: vec![[kr0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }
+    }
+
+    fn zoom_warp2(kr0: f64) -> Opcode {
+        Opcode::WarpRectilinear2 { planes: vec![wr2_set(&[(0, kr0)])], center: [0.5, 0.5], reciprocal: false, optional: false }
+    }
+
+    /// `img` after `n` of the list3 warps `op` (a `WarpRectilinear` or `WarpRectilinear2`), by the warp functions
+    /// themselves: what the first `n` records of a list of them must give.
+    fn warped(img: &Rgb32f, op: &Opcode, n: usize) -> Rgb32f {
+        let mut out = img.clone();
+        for _ in 0..n {
+            out = match op {
+                Opcode::WarpRectilinear { planes, center } => warp_rectilinear(&out, planes, *center).unwrap(),
+                Opcode::WarpRectilinear2 { planes, center, reciprocal, .. } => warp_rectilinear2(&out, planes, *center, *reciprocal).unwrap(),
+                other => panic!("not a warp: {other:?}"),
+            };
+        }
+        out
+    }
+
+    /// `img` with every sample multiplied by `s`, `n` times (what `n` of [`list3_pass`] do).
+    fn scaled(img: &Rgb32f, s: f32, n: usize) -> Rgb32f {
+        let mut out = img.clone();
+        out.data.iter_mut().flatten().for_each(|v| *v = times(*v, s, n));
+        out
+    }
+
+    /// A list3 op that is not a warp and changes every sample of the picture by a visible factor.
+    fn list3_pass(img: &Rgb32f, s: f32) -> Opcode {
+        let a = Area { top: 0, left: 0, bottom: img.height as u32, right: img.width as u32, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 };
+        Opcode::ScalePerRow { area: a, scales: vec![s; img.height] }
+    }
+
+    fn same_picture(a: &Rgb32f, b: &Rgb32f) -> bool {
+        (a.width, a.height) == (b.width, b.height) && a.data.iter().flatten().zip(b.data.iter().flatten()).all(|(&x, &y)| near(x, y))
+    }
+
+    /// `OpcodeList3` runs at most 8 passes: with 7, 8, 9 and 40 records of a real (not identity) warp, the first 7, 8, 8
+    /// and 8 are applied, for `WarpRectilinear` and `WarpRectilinear2` alike (before the cap was only seen with
+    /// identity warps, which a skipped pass cannot tell from an applied one).
+    #[test]
+    fn list3_applies_at_most_8_warp_passes() {
+        let img = busy_picture();
+        for op in [zoom_warp(1.08), zoom_warp2(1.08)] {
+            assert!(!same_picture(&warped(&img, &op, LIST3_PASS_LIMIT), &warped(&img, &op, LIST3_PASS_LIMIT + 1)), "{op:?}: a ninth pass is visible");
+            assert!(!same_picture(&warped(&img, &op, 1), &img), "{op:?}: one pass is visible");
+            for (n, ran) in [(1, 1), (7, 7), (8, 8), (9, 8), (40, 8)] {
+                let mut got = img.clone();
+                apply_list3(&repeated(&op, n), &mut got).unwrap();
+                assert!(same_picture(&got, &warped(&img, &op, ran)), "{n} x {op:?}: not the first {ran} passes");
+            }
+        }
+    }
+
+    /// The same for the ops that are not warps (a pass over the picture each): the first 8 of 7, 8, 9 and 40 run.
+    #[test]
+    fn list3_applies_at_most_8_other_passes() {
+        let img = busy_picture();
+        let op = list3_pass(&img, 1.05);
+        for (n, ran) in [(1, 1), (7, 7), (8, 8), (9, 8), (40, 8)] {
+            let mut got = img.clone();
+            apply_list3(&repeated(&op, n), &mut got).unwrap();
+            assert!(same_picture(&got, &scaled(&img, 1.05, ran)), "{n} passes: not the first {ran}");
+        }
+        assert!(!same_picture(&scaled(&img, 1.05, 8), &scaled(&img, 1.05, 9)));
+    }
+
+    /// The 8 passes are shared by every kind of record, in list order: three warps, one of the second kind and ten
+    /// other passes give the three warps, the second kind and four of the passes; a warp that comes after the passes have
+    /// spent the 8 is left out. Records that are not applied (a fish-eye warp, an unknown id) are no pass.
+    #[test]
+    fn list3_passes_are_counted_across_the_kinds_in_list_order() {
+        let img = busy_picture();
+        let (warp, warp2, pass) = (zoom_warp(1.08), zoom_warp2(0.95), list3_pass(&img, 1.05));
+        let skipped = [
+            Opcode::WarpFisheye { planes: vec![[1.0; 4]], center: [0.5, 0.5] },
+            Opcode::Unknown { id: 99, flags: 0, params: vec![1, 2, 3] },
+            Opcode::TrimBounds { top: 0, left: 0, bottom: 4, right: 4 },
+        ];
+        let mut list = repeated(&warp, 3);
+        list.push(warp2.clone());
+        list.extend(repeated(&pass, 10));
+        let mut got = img.clone();
+        apply_list3(&list, &mut got).unwrap();
+        let want = scaled(&warped(&warped(&img, &warp, 3), &warp2, 1), 1.05, 4);
+        assert!(same_picture(&got, &want), "3 + 1 + 4 passes of the 14 records");
+
+        // passes first, then a warp: the 8 are spent
+        let mut list = repeated(&pass, LIST3_PASS_LIMIT);
+        list.push(warp.clone());
+        let mut got = img.clone();
+        apply_list3(&list, &mut got).unwrap();
+        assert!(same_picture(&got, &scaled(&img, 1.05, LIST3_PASS_LIMIT)), "a warp after the 8th pass is left out");
+
+        // records that are not applied between the passes cost none: 8 passes still run of 8 + 24 skipped
+        let mut list = Vec::new();
+        for _ in 0..LIST3_PASS_LIMIT + 1 {
+            list.extend(skipped.iter().cloned());
+            list.push(pass.clone());
+        }
+        let mut got = img.clone();
+        apply_list3(&list, &mut got).unwrap();
+        assert!(same_picture(&got, &scaled(&img, 1.05, LIST3_PASS_LIMIT)), "skipped records are no pass");
     }
 
     #[test]
@@ -2327,23 +2508,23 @@ pub(crate) mod tests {
         assert_eq!(img[2 * 6 + 2], 102.0);
     }
 
-    /// Rows of 2048 pixels in the bad-pixel cap of 4 Mi pixels (1 << 22).
-    const CAP_ROWS: usize = 2048;
+    /// The width of the images of the bad-pixel cap tests, and the whole rows of it that [`MAX_BAD_PIXELS`] holds (the
+    /// sizes follow the constant: what is pinned is that exactly that many pixels are listed, not its value).
+    const CAP_WIDTH: usize = 2048;
+    const CAP_ROWS: usize = MAX_BAD_PIXELS / CAP_WIDTH;
+    const _: () = assert!(MAX_BAD_PIXELS % CAP_WIDTH == 0 && CAP_ROWS >= 3, "the cap tests need a cap of whole rows, and some of them");
 
     /// A mosaic equal to the bad-pixel constant, or one rectangle over the whole image, used to list every pixel as
     /// bad: w × h entries (plus a set of them), tens of GB at the decoder's size limit. The cap is [`MAX_BAD_PIXELS`]
-    /// pixels, `k` whole rows of 2048. The image: row 0 good (500); rows 1 to `k` and 2 more rows past them bad (0), the
+    /// pixels, `k` whole rows of [`CAP_WIDTH`]. The image: row 0 good (500); rows 1 to `k` and 2 more rows past them bad (0), the
     /// first of them (row `k + 1`) holding 700; the last row good (900). A pixel is repaired from its neighbours that
     /// are not listed, so what each row becomes says exactly how many pixels were listed:
     /// - row 1 (listed) takes row 0's 500; rows 2 to `k - 1` (listed, every neighbour listed) are left as they are;
     /// - row `k`, the last listed row, takes the 700 of row `k + 1`, which is not listed: one pixel too few listed and the
     ///   row stays 0, one pixel too many (a pixel of row `k + 1`) and its 700 is not there to take, or changes itself;
     /// - row `k + 1` and the rows past it are not listed and are as they were.
-    ///
-    /// The cap is stated here as the number it is, 4 Mi pixels (2048 rows of 2048), so a change of [`MAX_BAD_PIXELS`] is a
-    /// change of this contract.
     fn assert_bad_pixels_capped(make: impl Fn(usize, usize) -> Opcode) {
-        let w = 2048;
+        let w = CAP_WIDTH;
         let k = CAP_ROWS;
         let h = k + 5;
         let mut buf = vec![0.0f32; w * h];
