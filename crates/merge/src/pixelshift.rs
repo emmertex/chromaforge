@@ -625,7 +625,7 @@ mod dng_tests_support {
                 .collect(),
             registration: None,
         };
-        let lens = vec![Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }];
+        let lens = vec![Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
         DngSource { metadata, color, orientation: Orientation::Normal, lens, provenance, preview: None }
     }
 

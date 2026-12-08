@@ -440,7 +440,7 @@ pub(crate) mod tests {
     #[test]
     fn the_distortion_correction_applies_at_the_merged_size_with_the_stored_optical_centre() {
         let warp = |img: &crate::RawImage| match img.opcodes.list3.as_slice() {
-            [crate::Opcode::WarpRectilinear { planes, center }] => Some((planes.clone(), *center)),
+            [crate::Opcode::WarpRectilinear { planes, center, .. }] => Some((planes.clone(), *center)),
             _ => None,
         };
         let centred = warp(&crate::decode(&with_lens((0.0, 0.0))).unwrap()).expect("the in-file distortion becomes a warp at the merged size");

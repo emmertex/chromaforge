@@ -106,18 +106,18 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
                 let p = |i: usize| planes[i.min(planes.len() - 1)];
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: *reciprocal });
             }
-            Opcode::WarpRectilinear { planes, center } if chain && !planes.is_empty() => {
+            Opcode::WarpRectilinear { planes, center, .. } if chain && !planes.is_empty() => {
                 // WarpRectilinear is the even-power case of the WarpRectilinear2 set, with no radius limit
                 let (center, radius) = centre(*center);
                 let p = |i: usize| lcc_raw::opcodes::rectilinear_as_rectilinear2(&planes[i.min(planes.len() - 1)]);
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: false });
             }
-            Opcode::WarpRectilinear { planes, center } if !chain && !planes.is_empty() && lens.warp.is_none() => {
+            Opcode::WarpRectilinear { planes, center, .. } if !chain && !planes.is_empty() && lens.warp.is_none() => {
                 let (center, radius) = centre(*center);
                 let p = |i: usize| planes[i.min(planes.len() - 1)];
                 lens.warp = Some(EmbeddedWarp { planes: [p(0), p(1), p(2)], center, radius });
             }
-            Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
+            Opcode::FixVignetteRadial { k, center, .. } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
                 lens.vignette = Some(EmbeddedVignette { k: *k, center, radius });
             }
@@ -2988,7 +2988,7 @@ pub(crate) mod tests {
         let mut raw = lcc_raw::decode(&plain).unwrap();
         raw.color.profile.tone_curve = lcc_raw::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
         let before = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
-        raw.opcodes.list3 = vec![lcc_raw::Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] }];
+        raw.opcodes.list3 = vec![lcc_raw::Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }];
         let corrected = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
         let (before, expected) = load_bytes(&before, 64).unwrap();
         let (after, info) = load_bytes(&corrected, 64).unwrap();
@@ -3026,8 +3026,8 @@ pub(crate) mod tests {
         };
         let plain = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
         raw.opcodes.list3 = vec![
-            Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
-            Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+            Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
+            Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
         ];
         let t = lcc_raw::color::camera_transform(&raw, lcc_raw::color::as_shot_white_xy(&raw));
         let corrected = raw.develop(lcc_raw::Method::Bilinear).unwrap();

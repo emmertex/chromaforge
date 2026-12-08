@@ -201,8 +201,12 @@ fn hdr_merge_keeps_the_reference_frames_lens_corrections() {
             raw.orientation = orientation;
             raw.metadata.orientation = Some(orientation);
             raw.opcodes.list3 = vec![
-                Opcode::WarpRectilinear { planes: vec![[0.96, 0.05, -0.012, 0.002, 0.001, -0.0005]], center: [0.48, 0.53] },
-                Opcode::FixVignetteRadial { k: [0.35, -0.05, 0.01, 0.0, 0.0], center: [0.48, 0.53] },
+                Opcode::WarpRectilinear {
+                    planes: vec![[0.96, 0.05, -0.012, 0.002, 0.001, -0.0005]],
+                    center: [0.48, 0.53],
+                    header: Default::default(),
+                },
+                Opcode::FixVignetteRadial { k: [0.35, -0.05, 0.01, 0.0, 0.0], center: [0.48, 0.53], header: Default::default() },
             ];
             let p = dir.join(format!("IMG_{i}.dng"));
             std::fs::write(&p, lcc_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
@@ -250,7 +254,8 @@ fn hdr_merge_keeps_a_warp_rectilinear2_reference_frames_lens_correction() {
     for (i, b) in lcc_merge::synth::bracket_dngs(480, 320, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
         let mut raw = lcc_raw::decode(&b).unwrap();
         raw.crop = lcc_raw::Rect::new(10, 6, 452, 304);
-        raw.opcodes.list3 = vec![Opcode::WarpRectilinear2 { planes: vec![set; 3], center: [0.48, 0.53], reciprocal: false, optional: false }];
+        raw.opcodes.list3 =
+            vec![Opcode::WarpRectilinear2 { planes: vec![set; 3], center: [0.48, 0.53], reciprocal: false, header: Default::default() }];
         let p = dir.join(format!("IMG_{i}.dng"));
         std::fs::write(&p, lcc_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
         paths.push(p.to_string_lossy().to_string());

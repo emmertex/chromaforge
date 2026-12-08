@@ -6,7 +6,7 @@ use lcc_geom::Orientation;
 use lcc_meta::Metadata;
 use lcc_raster::Rgb32f;
 use lcc_raster::resample::{Filter, fit};
-use lcc_raw::{ColorData, Opcode, RawImage};
+use lcc_raw::{ColorData, Opcode, OpcodeHeader, RawImage};
 
 use rayon::prelude::*;
 
@@ -319,7 +319,10 @@ fn raw_frame(
 ) -> Result<Frame> {
     // Lens corrections stay with the develop settings ("profile corrections"): frames are merged uncorrected, and
     // the output DNG carries the reference frame's corrections, re-expressed for the default crop `develop` keeps.
-    // The DNG 1.6 skip rule is applied here, so no `WarpRectilinear2` is left optional.
+    // The DNG 1.6 skip rule is applied here: the `WarpRectilinear` / `WarpFisheye` that follows an optional `WarpRectilinear2`
+    // is dropped, so the `WarpRectilinear2` left has no fallback and is made required (flag bit 0 cleared, a reader that
+    // cannot apply it must say so rather than leave the picture uncorrected). Every other part of an opcode's header (its
+    // version word, the other flag bits) is the file's and stays, as it does through `cropped`.
     // A correction `cropped` cannot express (a crop of under about an eighth of the image, far from the optical centre:
     // never a default crop) is left out, as `Frame::orient` leaves them all out; there is no report channel in the merge for it.
     let (aw, ah) = (raw.active_area.width, raw.active_area.height);
@@ -328,7 +331,10 @@ fn raw_frame(
         .filter(|op| op.is_lens_correction())
         .filter_map(|op| op.cropped(aw, ah, crop))
         .map(|op| match op {
-            Opcode::WarpRectilinear2 { planes, center, reciprocal, .. } => Opcode::WarpRectilinear2 { planes, center, reciprocal, optional: false },
+            Opcode::WarpRectilinear2 { .. } => {
+                let header = op.header().without_flags(OpcodeHeader::FLAG_OPTIONAL);
+                op.with_header(header)
+            }
             op => op,
         })
         .collect();
@@ -521,6 +527,28 @@ mod tests {
         // a file that gives none gives none
         assert_eq!(frame_of(mosaic(None), &|_, _| None).wb_multipliers, None);
         assert_eq!(Frame::from_linear_rec2020(Rgb32f::new(2, 2), None).wb_multipliers, None);
+    }
+
+    /// The lens corrections a frame hands to the merged DNG keep the header words of the file's opcodes (version word, every
+    /// flag bit) through the re-expression for the default crop, with one change: the `WarpRectilinear2` that is left once
+    /// the skip rule has dropped the `WarpRectilinear` behind it is made required (flag bit 0 cleared, the others stay).
+    #[test]
+    fn a_frames_lens_corrections_keep_their_headers_but_the_optional_bit_of_a_warp_rectilinear2() {
+        use lcc_raw::opcodes::WR2_LEN;
+        let header = |id, version, flags| OpcodeHeader::read(id, version, flags);
+        let mut set = [0.0; WR2_LEN];
+        set[0] = 1.0;
+        set[18] = 1.0;
+        let vignette = Opcode::FixVignetteRadial { k: [0.1, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: header(3, 0x0108_0000, 0x8000_0003) };
+        let wr2 = Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, header: header(14, 0x0107_0000, 0x8000_0003) };
+        let fallback = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
+        let mut raw = mosaic(None);
+        raw.opcodes.list3 = vec![vignette.clone(), wr2.clone(), fallback];
+        let f = frame_of(raw, &|_, _| None);
+        let [v, w] = f.lens.as_slice() else { panic!("the vignette and the warp the skip rule leaves: {:?}", f.lens) };
+        assert_eq!(v, &vignette, "the vignette is the file's, header and all");
+        assert!(matches!(w, Opcode::WarpRectilinear2 { .. }), "{w:?}");
+        assert_eq!((w.version_word(), w.header().flags(), w.is_optional()), (0x0107_0000, 0x8000_0002, false));
     }
 
     /// A smooth 64 × 48 RGGB mosaic with a little noise, as a DNG; `hot` photosites raised by `add` of the range.

@@ -85,7 +85,7 @@ pub use lcc_geom::Orientation;
 pub use lcc_meta::Metadata;
 pub use lcc_raster::Rgb32f;
 pub use lens_metadata::LensMetadata;
-pub use opcodes::{Opcode, OpcodeLists};
+pub use opcodes::{Opcode, OpcodeHeader, OpcodeLists};
 pub use preview::{
     PREVIEW_PREFIX, PreviewColorSpace, PreviewRange, bounded_preview, embedded_preview, embedded_preview_color_space, embedded_preview_covering,
     embedded_preview_dynamic_range_optimized, embedded_preview_from_range,
@@ -1434,7 +1434,7 @@ mod tests {
         limit(None);
         assert!(matches!(out, Err(RawError::Limit(_))), "output buffer: {:?}", out.map(|n| n.data.len()));
         // the float copy for a raw-value opcode list is a buffer of its own: the output fits, the copy does not
-        raw.opcodes.list1.push(Opcode::Unknown { id: 0x7fff, flags: 1, params: Vec::new() });
+        raw.opcodes.list1.push(Opcode::Unknown { id: 0x7fff, params: Vec::new(), header: OpcodeHeader::OPTIONAL });
         limit(Some(23));
         let copy = raw.normalized();
         limit(None);

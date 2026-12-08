@@ -480,7 +480,8 @@ pub(super) mod tests {
             if expected == 0 {
                 continue;
             }
-            let [crate::Opcode::FixVignetteRadial { .. }, crate::Opcode::WarpRectilinear { planes, center }] = full.opcodes.list3.as_slice() else {
+            let [crate::Opcode::FixVignetteRadial { .. }, crate::Opcode::WarpRectilinear { planes, center, .. }] = full.opcodes.list3.as_slice()
+            else {
                 panic!("{model}: {:?}", full.opcodes.list3)
             };
             assert_eq!((planes.len(), *center), (1, [0.5, 0.5]), "{model}");

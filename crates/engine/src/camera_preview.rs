@@ -1694,7 +1694,7 @@ pub(crate) fn lens_geometry(list3: &[lcc_raw::Opcode]) -> Option<LensGeometry> {
         return None;
     }
     // the first `WarpRectilinear` decides: one that is refused leaves no geometry, not the next one's
-    let Some(Opcode::WarpRectilinear { planes, center }) = ops.into_iter().find(|op| matches!(op, Opcode::WarpRectilinear { .. })) else {
+    let Some(Opcode::WarpRectilinear { planes, center, .. }) = ops.into_iter().find(|op| matches!(op, Opcode::WarpRectilinear { .. })) else {
         return None;
     };
     let p = planes.get(1).or(planes.first())?;
@@ -3552,15 +3552,20 @@ mod tests {
         let warp = |k0: f64, c: [f64; 2]| Opcode::WarpRectilinear {
             planes: vec![[9.0, 0.0, 0.0, 0.0, 0.0, 0.0], [k0, 0.1, -0.02, 0.003, 0.0, 0.0], [9.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
             center: c,
+            header: Default::default(),
         };
         assert_eq!(lens_geometry(&[warp(0.97, [0.5, 0.4])]), Some(LensGeometry { k: [0.97, 0.1, -0.02, 0.003], center: [0.5, 0.4] }));
-        let single = Opcode::WarpRectilinear { planes: vec![[1.02, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let single = Opcode::WarpRectilinear { planes: vec![[1.02, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
         assert_eq!(lens_geometry(std::slice::from_ref(&single)).map(|g| g.k[0]), Some(1.02));
         assert!(lens_geometry(&[]).is_none());
         assert!(lens_geometry(&[warp(1.0, [1.5, 0.5])]).is_none());
         assert!(lens_geometry(&[warp(f64::NAN, [0.5, 0.5])]).is_none());
         // tangential terms in the green plane: not this geometry (they were dropped silently), and not the next warp's either
-        let tangential = |kt0: f64, kt1: f64| Opcode::WarpRectilinear { planes: vec![[1.0, 0.1, 0.0, 0.0, kt0, kt1]], center: [0.5, 0.5] };
+        let tangential = |kt0: f64, kt1: f64| Opcode::WarpRectilinear {
+            planes: vec![[1.0, 0.1, 0.0, 0.0, kt0, kt1]],
+            center: [0.5, 0.5],
+            header: Default::default(),
+        };
         assert!(lens_geometry(&[tangential(0.001, 0.0)]).is_none());
         assert!(lens_geometry(&[tangential(0.0, -0.001)]).is_none());
         assert!(lens_geometry(&[tangential(f64::MIN_POSITIVE, 0.0)]).is_none());
@@ -3569,7 +3574,7 @@ mod tests {
         let mut p = [0.0; lcc_raw::opcodes::WR2_LEN];
         p[0] = 1.0;
         p[18] = 1e6;
-        let chain = Opcode::WarpRectilinear2 { planes: vec![p], center: [0.5, 0.5], reciprocal: false, optional: false };
+        let chain = Opcode::WarpRectilinear2 { planes: vec![p], center: [0.5, 0.5], reciprocal: false, header: Default::default() };
         assert!(lens_geometry(&[chain, single]).is_none());
     }
 
@@ -5668,7 +5673,7 @@ mod tests {
         let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
         let mut raw = lcc_raw::decode(&bytes).unwrap();
         raw.data = lcc_raw::RawData::U16(vec![4000; raw.width * raw.height]);
-        raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] }];
+        raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }];
         let proxy = sensor_proxy(&raw, 2, 32).expect("a corrected proxy");
         let center = proxy.data[(proxy.height / 2) * proxy.width + proxy.width / 2][1];
         let corner = proxy.data[0][1];

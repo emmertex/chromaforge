@@ -2,7 +2,9 @@
 
 use lcc_raw::gaintable::GainTableMap;
 use lcc_raw::opcodes::{Area, Opcode, WR2_LEN};
-use lcc_raw::{BlackLevel, Cfa, ColorData, DngCompression, DngWriteOptions, Method, OpcodeLists, Orientation, RawData, RawFormat, RawImage, Rect};
+use lcc_raw::{
+    BlackLevel, Cfa, ColorData, DngCompression, DngWriteOptions, Method, OpcodeHeader, OpcodeLists, Orientation, RawData, RawFormat, RawImage, Rect,
+};
 use proptest::prelude::*;
 
 /// The area of the 24 x 16 seed picture (one plane).
@@ -17,9 +19,9 @@ fn seed_opcodes() -> OpcodeLists {
     (wr2[17], wr2[18]) = (0.0, 1.0);
     OpcodeLists {
         list1: vec![
-            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 },
-            Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![[1, 1, 3, 3]] },
-            Opcode::MapTable { area: SEED_AREA, table: (0..4096u16).map(|i| i.saturating_mul(16)).collect() },
+            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0, header: Default::default() },
+            Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![[1, 1, 3, 3]], header: Default::default() },
+            Opcode::MapTable { area: SEED_AREA, table: (0..4096u16).map(|i| i.saturating_mul(16)).collect(), header: Default::default() },
         ],
         list2: vec![
             Opcode::GainMap {
@@ -30,14 +32,15 @@ fn seed_opcodes() -> OpcodeLists {
                 origin: [0.0, 0.0],
                 map_planes: 1,
                 gains: vec![1.0, 1.1, 0.9, 1.0],
+                header: Default::default(),
             },
-            Opcode::ScalePerColumn { area: SEED_AREA, scales: vec![1.0; 24] },
-            Opcode::DeltaPerRow { area: SEED_AREA, deltas: vec![0.0; 16] },
+            Opcode::ScalePerColumn { area: SEED_AREA, scales: vec![1.0; 24], header: Default::default() },
+            Opcode::DeltaPerRow { area: SEED_AREA, deltas: vec![0.0; 16], header: Default::default() },
         ],
         list3: vec![
-            Opcode::WarpRectilinear2 { planes: vec![wr2; 3], center: [0.5, 0.5], reciprocal: false, optional: false },
-            Opcode::FixVignetteRadial { k: [0.1, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
-            Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+            Opcode::WarpRectilinear2 { planes: vec![wr2; 3], center: [0.5, 0.5], reciprocal: false, header: Default::default() },
+            Opcode::FixVignetteRadial { k: [0.1, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
+            Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
         ],
         ..Default::default()
     }
@@ -328,7 +331,12 @@ const FULL: [u32; 8] = [0, 0, 16, 32, 0, 1, 1, 1];
 
 /// One opcode as a list stores it: id, version, flags, size, parameters.
 fn frame(id: u32, flags: u32, params: &[u8]) -> Vec<u8> {
-    cat(&[&u(&[id, 0x0103_0000, flags, params.len() as u32]), params])
+    frame_versioned(id, 0x0103_0000, flags, params)
+}
+
+/// [`frame`] with the version word given.
+fn frame_versioned(id: u32, version: u32, flags: u32, params: &[u8]) -> Vec<u8> {
+    cat(&[&u(&[id, version, flags, params.len() as u32]), params])
 }
 
 /// A list: the count it declares, then the frames.
@@ -338,13 +346,14 @@ fn list(declared: u32, frames: &[&[u8]]) -> Vec<u8> {
 
 /// The two opcodes of the real writer a hostile one is put between: they must read back as they were written.
 fn good_a() -> Opcode {
-    Opcode::FixBadPixelsConstant { constant: 7, bayer_phase: 0 }
+    Opcode::FixBadPixelsConstant { constant: 7, bayer_phase: 0, header: Default::default() }
 }
 
 fn good_b() -> Opcode {
     Opcode::DeltaPerRow {
         area: Area { top: 0, left: 0, bottom: 16, right: 32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 },
         deltas: vec![0.0; 16],
+        header: Default::default(),
     }
 }
 
@@ -679,19 +688,26 @@ fn damaged_opcode_list_framing_is_counted_and_never_panics() {
     }
 }
 
-/// Opcode flags through a file and back. `WarpRectilinear2` keeps flag bit 0 (optional) and no other: a set bit 1 or any
-/// higher bit reads as an applied opcode and is not written back (current behaviour, pinned); an opcode this reader has no
-/// variant for keeps all 32 bits and its parameter bytes as they were.
+/// Opcode header words through a file and back: every opcode, `WarpRectilinear2` and an opcode this reader has no variant for
+/// alike, keeps all 32 flag bits, its version word (whatever it holds: a later specification's, zero, all ones) and its
+/// parameter bytes as they were, nothing about them stops the decode or the develop, and the file written from it reads back
+/// the same.
 #[test]
-fn opcode_flags_survive_the_file_round_trip_as_far_as_the_reader_keeps_them() {
+fn opcode_header_words_survive_the_file_round_trip() {
     let one = wr2_params(1, &[wr2_set(0.0, 1.0)], [0.5, 0.5], 0);
-    for flags in [0u32, 1, 2, 3, 0x8000_0000, 0x8000_0001, u32::MAX] {
-        let blob = list(2, &[&frame(14, flags, &one), &frame(0xcafe, flags, &[1, 2, 3])]);
-        let img = decode_and_apply(&dng_with_blobs(&[(LIST_TAGS[2], blob)]), &format!("flags {flags:#x}"));
-        let read = &img.opcodes.list3;
-        assert!(matches!(read[0], Opcode::WarpRectilinear2 { optional, .. } if optional == (flags & 1 != 0)), "flags {flags:#x}: {:?}", read[0]);
-        assert_eq!(read[1], Opcode::Unknown { id: 0xcafe, flags, params: vec![1, 2, 3] }, "flags {flags:#x}: kept whole");
-        let back = lcc_raw::decode(&lcc_raw::write_dng(&img, &DngWriteOptions::default()).unwrap()).unwrap();
-        assert_eq!(back.opcodes.list3, img.opcodes.list3, "flags {flags:#x}: the file written from it reads back the same");
+    for version in [0x0103_0000u32, 0x0106_0000, 0x0108_0000, 0x0200_0000, 0, u32::MAX] {
+        for flags in [0u32, 1, 2, 3, 0x8000_0000, 0x8000_0001, u32::MAX] {
+            let blob = list(2, &[&frame_versioned(14, version, flags, &one), &frame_versioned(0xcafe, version, flags, &[1, 2, 3])]);
+            let what = format!("version {version:#x}, flags {flags:#x}");
+            let img = decode_and_apply(&dng_with_blobs(&[(LIST_TAGS[2], blob)]), &what);
+            let read = &img.opcodes.list3;
+            assert!(matches!(read[0], Opcode::WarpRectilinear2 { .. }), "{what}: {:?}", read[0]);
+            assert_eq!((read[0].header().flags(), read[0].version_word()), (flags, version), "{what}");
+            assert_eq!(read[0].is_optional(), flags & 1 != 0, "{what}");
+            let unknown = Opcode::Unknown { id: 0xcafe, params: vec![1, 2, 3], header: OpcodeHeader::read(0xcafe, version, flags) };
+            assert_eq!(read[1], unknown, "{what}: kept whole");
+            let back = lcc_raw::decode(&lcc_raw::write_dng(&img, &DngWriteOptions::default()).unwrap()).unwrap();
+            assert_eq!(back.opcodes.list3, img.opcodes.list3, "{what}: the file written from it reads back the same");
+        }
     }
 }

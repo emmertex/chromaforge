@@ -9,6 +9,12 @@
 //! finite numbers, bounded magnitudes), which [`parse_list`] reads by, [`Opcode::cropped`] must produce and the appliers
 //! check before they touch a buffer. Others are left out; [`Opcode::disposition`] says which.
 //!
+//! Every opcode keeps the header the list gave it, besides its id: the DNG version word and the flag bits
+//! ([`OpcodeHeader`], one field on every [`Opcode`]). [`write_list`] writes them back as they were, so a rewritten file
+//! has the optional opcodes optional and a newer specification's opcode with its own version; an opcode the app builds
+//! has the version of its id and no flags. Opcodes the app re-expresses ([`Opcode::cropped`], [`Opcode::binned`]) keep
+//! theirs.
+//!
 //! Opcodes run in list order, except for the DNG 1.6 skip rule ([`applied_ops`]): a `WarpRectilinear` or
 //! `WarpFisheye` that immediately follows an *optional* `WarpRectilinear2` is skipped (the older opcode is the
 //! fallback for readers that don't know opcode 14).
@@ -89,6 +95,65 @@ pub mod id {
     pub(super) const VERSION_1_3: u32 = 0x0103_0000;
     /// Opcode header version of DNG 1.6, which added `WarpRectilinear2`.
     pub(super) const VERSION_1_6: u32 = 0x0106_0000;
+
+    /// The DNG specification version that defined opcode `op_id`, as an opcode header states it (major, minor, patch,
+    /// build, one byte each): 1.6 for `WarpRectilinear2` (14), 1.3 for the rest of the set this reader has variants for.
+    /// An id this reader does not know is given the 1.3 of the set it was first listed with: the version a header
+    /// carries beyond that is the file's statement ([`super::OpcodeHeader`]), which is never replaced by this.
+    pub const fn native_version(op_id: u32) -> u32 {
+        if op_id == WARP_RECTILINEAR2 { VERSION_1_6 } else { VERSION_1_3 }
+    }
+}
+
+/// The two header words of an opcode in a list besides its id and parameter size (DNG 1.7.1.0, chapter 7, "Opcode List
+/// Processing"): the DNG specification version in which the opcode id was defined ("a DNG reader should never attempt to
+/// process an opcode with a version higher than [the] DNG specification it was written to support"), and the flag bits
+/// (bit 0: the opcode is optional, a reader may skip it or an id it does not understand; bit 1: it can be skipped at
+/// preview quality; the other bits are carried as they are). Every [`Opcode`] carries one, the same field on every
+/// variant, so that what a file states survives a read and a rewrite ([`write_list`]) and every opcode the app builds
+/// itself has the header of an opcode the app writes (the version of its id, mandatory). [`Opcode::header`] and
+/// [`Opcode::header_mut`] are the only readers and writers of it; [`Opcode::version_word`] and
+/// [`Opcode::is_optional`] the only places it is interpreted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpcodeHeader {
+    /// The version word of the file when it is not the one the opcode's id was defined in ([`id::native_version`]);
+    /// `None` for that, so an opcode read from a file and the same opcode built here are equal.
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(default)]
+    flags: u32,
+}
+
+impl OpcodeHeader {
+    /// Flag bit 0: a reader may skip the opcode.
+    pub const FLAG_OPTIONAL: u32 = 1;
+    /// Flag bit 1: the opcode needs applying only at full quality, not for a preview.
+    pub const FLAG_PREVIEW_SKIPPABLE: u32 = 2;
+    /// The header of an opcode this app makes: the version of its id, no flags (a required opcode).
+    pub const REQUIRED: OpcodeHeader = OpcodeHeader { version: None, flags: 0 };
+    /// [`Self::REQUIRED`] with flag bit 0 set.
+    pub const OPTIONAL: OpcodeHeader = OpcodeHeader { version: None, flags: Self::FLAG_OPTIONAL };
+
+    /// The header a file states for opcode `op_id`: `version` and `flags` as read, whatever they hold (the version of the
+    /// id's own definition is not stored, see the field).
+    pub fn read(op_id: u32, version: u32, flags: u32) -> OpcodeHeader {
+        OpcodeHeader { version: (version != id::native_version(op_id)).then_some(version), flags }
+    }
+
+    /// The header of an opcode this app makes with the given flag bits (the version of its id).
+    pub const fn with_flags(flags: u32) -> OpcodeHeader {
+        OpcodeHeader { version: None, flags }
+    }
+
+    /// This header without the flag bits of `mask` (its version word and the other bits as they are).
+    pub const fn without_flags(self, mask: u32) -> OpcodeHeader {
+        OpcodeHeader { version: self.version, flags: self.flags & !mask }
+    }
+
+    /// The flag word, all 32 bits as the file has them.
+    pub const fn flags(&self) -> u32 {
+        self.flags
+    }
 }
 
 /// What a reader does with one opcode of a list ([`Opcode::disposition`]): the one classification the appliers
@@ -164,53 +229,72 @@ fn gain_grid_len(points_v: u32, points_h: u32, map_planes: u32) -> Option<usize>
     (n != 0).then_some(n)
 }
 
+/// One opcode of a list. Every variant carries its [`OpcodeHeader`] (`header`: the version word and the flags the list states,
+/// kept whole through a read and a write), then its own parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Opcode {
     /// Per-plane radial (kr0..kr3) + tangential (kt0, kt1) coefficients and the relative optical centre.
     WarpRectilinear {
         planes: Vec<[f64; 6]>,
         center: [f64; 2],
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     WarpFisheye {
         planes: Vec<[f64; 4]>,
         center: [f64; 2],
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     /// DNG 1.6 `WarpRectilinear2` (opcode 14; DNG specification 1.6.0.0, chapter 7, "WarpRectilinear2"). Per plane
     /// `[kr0 .. kr14, kt0, kt1, min_valid_radius, max_valid_radius]` ([`WR2_LEN`] values, see [`wr2_factor`]),
-    /// the relative optical centre, and `reciprocalRadial`. `optional` is opcode flag bit 0, which turns on the skip
-    /// rule for the next warp opcode.
+    /// the relative optical centre, and `reciprocalRadial`. Its header's optional flag (bit 0, [`Opcode::is_optional`])
+    /// turns on the skip rule for the next warp opcode.
     WarpRectilinear2 {
         planes: Vec<[f64; WR2_LEN]>,
         center: [f64; 2],
         reciprocal: bool,
-        optional: bool,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     FixVignetteRadial {
         k: [f64; 5],
         center: [f64; 2],
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     FixBadPixelsConstant {
         constant: u32,
         bayer_phase: u32,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     FixBadPixelsList {
         bayer_phase: u32,
         points: Vec<(u32, u32)>,
         rects: Vec<[u32; 4]>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     TrimBounds {
         top: u32,
         left: u32,
         bottom: u32,
         right: u32,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     MapTable {
         area: Area,
         table: Vec<u16>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     MapPolynomial {
         area: Area,
         coefficients: Vec<f64>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     GainMap {
         area: Area,
@@ -220,27 +304,40 @@ pub enum Opcode {
         origin: [f64; 2],
         map_planes: u32,
         gains: Vec<f32>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     DeltaPerRow {
         area: Area,
         deltas: Vec<f32>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     DeltaPerColumn {
         area: Area,
         deltas: Vec<f32>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     ScalePerRow {
         area: Area,
         scales: Vec<f32>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
     ScalePerColumn {
         area: Area,
         scales: Vec<f32>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
+    /// An opcode this reader has no variant for, or a known one whose parameters were refused: its id, header and parameter
+    /// bytes as the file has them.
     Unknown {
         id: u32,
-        flags: u32,
         params: Vec<u8>,
+        #[serde(default)]
+        header: OpcodeHeader,
     },
 }
 
@@ -295,12 +392,14 @@ impl Opcode {
     /// or divide by zero). The checks are the structure of each opcode here and the value rules of its parameters.
     pub fn is_well_formed(&self) -> bool {
         match self {
-            Opcode::WarpRectilinear { planes, center } => {
+            Opcode::WarpRectilinear { planes, center, .. } => {
                 warp_planes_ok(planes.len()) && planes.iter().all(|k| coefficients_ok(k)) && centre_ok(center)
             }
-            Opcode::WarpFisheye { planes, center } => warp_planes_ok(planes.len()) && planes.iter().all(|k| coefficients_ok(k)) && centre_ok(center),
+            Opcode::WarpFisheye { planes, center, .. } => {
+                warp_planes_ok(planes.len()) && planes.iter().all(|k| coefficients_ok(k)) && centre_ok(center)
+            }
             Opcode::WarpRectilinear2 { planes, center, .. } => warp_planes_ok(planes.len()) && planes.iter().all(wr2_set_ok) && centre_ok(center),
-            Opcode::FixVignetteRadial { k, center } => coefficients_ok(k) && centre_ok(center),
+            Opcode::FixVignetteRadial { k, center, .. } => coefficients_ok(k) && centre_ok(center),
             Opcode::MapTable { table, .. } => !table.is_empty() && table.len() <= MAX_TABLE_LEN,
             Opcode::MapPolynomial { coefficients, .. } => (1..=MAX_POLY_DEGREE + 1).contains(&coefficients.len()) && coefficients_ok(coefficients),
             Opcode::GainMap { points_v, points_h, spacing, origin, map_planes, gains, .. } => {
@@ -317,14 +416,63 @@ impl Opcode {
         }
     }
 
-    /// Opcode flag bit 0: the file allows a reader to ignore this opcode. Only an [`Opcode::Unknown`] (its flags as read) and a
-    /// `WarpRectilinear2` (its `optional`) keep it; the others are written with no flags, so are not optional.
-    pub fn is_optional(&self) -> bool {
+    /// The header this opcode carries ([`OpcodeHeader`]). The one place that names it on every variant.
+    pub fn header(&self) -> &OpcodeHeader {
         match self {
-            Opcode::Unknown { flags, .. } => flags & 1 != 0,
-            Opcode::WarpRectilinear2 { optional, .. } => *optional,
-            _ => false,
+            Opcode::WarpRectilinear { header, .. }
+            | Opcode::WarpFisheye { header, .. }
+            | Opcode::WarpRectilinear2 { header, .. }
+            | Opcode::FixVignetteRadial { header, .. }
+            | Opcode::FixBadPixelsConstant { header, .. }
+            | Opcode::FixBadPixelsList { header, .. }
+            | Opcode::TrimBounds { header, .. }
+            | Opcode::MapTable { header, .. }
+            | Opcode::MapPolynomial { header, .. }
+            | Opcode::GainMap { header, .. }
+            | Opcode::DeltaPerRow { header, .. }
+            | Opcode::DeltaPerColumn { header, .. }
+            | Opcode::ScalePerRow { header, .. }
+            | Opcode::ScalePerColumn { header, .. }
+            | Opcode::Unknown { header, .. } => header,
         }
+    }
+
+    /// [`Self::header`] to replace (a different set of flags on the same opcode).
+    fn header_mut(&mut self) -> &mut OpcodeHeader {
+        match self {
+            Opcode::WarpRectilinear { header, .. }
+            | Opcode::WarpFisheye { header, .. }
+            | Opcode::WarpRectilinear2 { header, .. }
+            | Opcode::FixVignetteRadial { header, .. }
+            | Opcode::FixBadPixelsConstant { header, .. }
+            | Opcode::FixBadPixelsList { header, .. }
+            | Opcode::TrimBounds { header, .. }
+            | Opcode::MapTable { header, .. }
+            | Opcode::MapPolynomial { header, .. }
+            | Opcode::GainMap { header, .. }
+            | Opcode::DeltaPerRow { header, .. }
+            | Opcode::DeltaPerColumn { header, .. }
+            | Opcode::ScalePerRow { header, .. }
+            | Opcode::ScalePerColumn { header, .. }
+            | Opcode::Unknown { header, .. } => header,
+        }
+    }
+
+    /// This opcode with `header` in place of its own (a header read from a file, or [`OpcodeHeader::OPTIONAL`]).
+    pub fn with_header(mut self, header: OpcodeHeader) -> Opcode {
+        *self.header_mut() = header;
+        self
+    }
+
+    /// The version word [`write_list`] writes for this opcode: the header's, or the version its id was defined in.
+    pub fn version_word(&self) -> u32 {
+        self.header().version.unwrap_or_else(|| id::native_version(self.id()))
+    }
+
+    /// Opcode flag bit 0: the file allows a reader to ignore this opcode ([`OpcodeHeader::FLAG_OPTIONAL`]). Every opcode keeps
+    /// the flags it was read with.
+    pub fn is_optional(&self) -> bool {
+        self.header().flags & OpcodeHeader::FLAG_OPTIONAL != 0
     }
 
     /// Whether [`apply_list`] / [`apply_list3`] implement this opcode ([`Self::disposition`] is `Applied`).
@@ -383,7 +531,7 @@ impl Opcode {
                 let (frame, s) = OpticalFrame::new(width, height, c).binned(k, bw, bh)?;
                 Some((frame.relative_centre(), s))
             })?,
-            Opcode::GainMap { area: a, points_v, points_h, spacing, origin, map_planes, gains } => {
+            Opcode::GainMap { area: a, points_v, points_h, spacing, origin, map_planes, gains, header } => {
                 let (v, h) = (binned_grid_axis(spacing[0], origin[0], height, bh, k), binned_grid_axis(spacing[1], origin[1], width, bw, k));
                 Opcode::GainMap {
                     area: area(a)?,
@@ -393,10 +541,13 @@ impl Opcode {
                     origin: [v.1, h.1],
                     map_planes: *map_planes,
                     gains: gains.clone(),
+                    header: *header,
                 }
             }
-            Opcode::MapTable { area: a, table } => Opcode::MapTable { area: area(a)?, table: table.clone() },
-            Opcode::MapPolynomial { area: a, coefficients } => Opcode::MapPolynomial { area: area(a)?, coefficients: coefficients.clone() },
+            Opcode::MapTable { area: a, table, header } => Opcode::MapTable { area: area(a)?, table: table.clone(), header: *header },
+            Opcode::MapPolynomial { area: a, coefficients, header } => {
+                Opcode::MapPolynomial { area: area(a)?, coefficients: coefficients.clone(), header: *header }
+            }
             Opcode::FixBadPixelsConstant { .. }
             | Opcode::FixBadPixelsList { .. }
             | Opcode::DeltaPerRow { .. }
@@ -443,7 +594,7 @@ impl Opcode {
         match self {
             // source radius r·(kr0 + kr1 r² + kr2 r⁴ + kr3 r⁶) and tangential terms quadratic in r: with r = r'·s,
             // kr_i scales by s^2i and kt by s
-            Opcode::WarpRectilinear { planes, center } => {
+            Opcode::WarpRectilinear { planes, center, header } => {
                 let (center, s) = reframe(*center)?;
                 let planes = planes
                     .iter()
@@ -453,14 +604,14 @@ impl Opcode {
                         k
                     })
                     .collect();
-                Some(Opcode::WarpRectilinear { planes, center })
+                Some(Opcode::WarpRectilinear { planes, center, header: *header })
             }
             // radial factor Σ kr_i r^i between the valid radii: kr_i scales by s^i, the radii by 1/s. A file's valid radii
             // end at 1 ([`wr2_set_ok`]) but 1/s is above it for every crop that does not keep the farthest corner. Every
             // pixel of the crop has a radius of at most 1 (that is what `s` normalises by), so a range that ends at 1 is
             // the same range for all of them: the upper radius is clamped to 1. A lower radius at or past 1 means the
             // factor is the same constant over the whole crop, its value at that radius, and is written as such
-            Opcode::WarpRectilinear2 { planes, center, reciprocal, optional } => {
+            Opcode::WarpRectilinear2 { planes, center, reciprocal, header } => {
                 let (center, s) = reframe(*center)?;
                 let planes = planes
                     .iter()
@@ -478,14 +629,14 @@ impl Opcode {
                         k
                     })
                     .collect();
-                Some(Opcode::WarpRectilinear2 { planes, center, reciprocal: *reciprocal, optional: *optional })
+                Some(Opcode::WarpRectilinear2 { planes, center, reciprocal: *reciprocal, header: *header })
             }
             // gain 1 + Σ k_i r^(2i+2)
-            Opcode::FixVignetteRadial { k, center } => {
+            Opcode::FixVignetteRadial { k, center, header } => {
                 let (center, s) = reframe(*center)?;
                 let mut k = *k;
                 rescale_vignette(&mut k, s);
-                Some(Opcode::FixVignetteRadial { k, center })
+                Some(Opcode::FixVignetteRadial { k, center, header: *header })
             }
             _ => None,
         }
@@ -499,7 +650,7 @@ pub fn applied_ops(list: &[Opcode]) -> impl Iterator<Item = &Opcode> {
     let mut skip = false;
     list.iter().filter(move |op| {
         let skipped = skip && matches!(op, Opcode::WarpRectilinear { .. } | Opcode::WarpFisheye { .. });
-        skip = matches!(op, Opcode::WarpRectilinear2 { optional: true, .. });
+        skip = matches!(op, Opcode::WarpRectilinear2 { .. }) && op.is_optional();
         !skipped
     })
 }
@@ -603,7 +754,8 @@ pub struct OpcodeSummary {
     pub applied: usize,
     /// `WarpRectilinear` / `WarpFisheye` opcodes the DNG 1.6 skip rule leaves out ([`applied_ops`]): by design.
     pub skipped_by_rule: usize,
-    /// Known opcodes this reader does not implement (`WarpFisheye`, `TrimBounds`); the opcode does not keep its flags.
+    /// Known opcodes this reader does not implement (`WarpFisheye`, `TrimBounds`), whatever their flags (they keep them, but the
+    /// report does not split them by the optional bit).
     pub not_implemented: usize,
     /// Opcodes with an id this reader has no variant for, flagged optional.
     pub unrecognised_optional: usize,
@@ -632,7 +784,7 @@ impl OpcodeSummary {
     }
 
     /// Opcodes the file marks as needed (not optional) that are not in the picture: unrecognised or refused ones, and
-    /// any not read. Not `not_implemented` (the opcode keeps no flags) or `skipped_by_rule`.
+    /// any not read. Not `not_implemented` (not split by the optional bit) or `skipped_by_rule`.
     pub fn mandatory_left_out(&self) -> usize {
         self.unrecognised_mandatory + self.malformed_mandatory + self.unread
     }
@@ -711,7 +863,7 @@ impl Rd<'_> {
     }
 }
 
-fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
+fn parse_one(id: u32, header: OpcodeHeader, params: &[u8]) -> Option<Opcode> {
     let mut r = Rd { d: params, p: 0 };
     let f = |r: &mut Rd| r.f64().filter(|v| v.is_finite());
     let op = match id {
@@ -724,7 +876,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             for _ in 0..n {
                 planes.push([f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?]);
             }
-            Opcode::WarpRectilinear { planes, center: [f(&mut r)?, f(&mut r)?] }
+            Opcode::WarpRectilinear { planes, center: [f(&mut r)?, f(&mut r)?], header }
         }
         id::WARP_FISHEYE => {
             let n = r.u32()? as usize;
@@ -735,7 +887,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             for _ in 0..n {
                 planes.push([f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?]);
             }
-            Opcode::WarpFisheye { planes, center: [f(&mut r)?, f(&mut r)?] }
+            Opcode::WarpFisheye { planes, center: [f(&mut r)?, f(&mut r)?], header }
         }
         id::WARP_RECTILINEAR2 => {
             let n = r.u32()? as usize;
@@ -752,12 +904,12 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
                 planes.push(k);
             }
             let center = [f(&mut r)?, f(&mut r)?];
-            Opcode::WarpRectilinear2 { planes, center, reciprocal: r.u32()? != 0, optional: flags & 1 != 0 }
+            Opcode::WarpRectilinear2 { planes, center, reciprocal: r.u32()? != 0, header }
         }
         id::FIX_VIGNETTE_RADIAL => {
-            Opcode::FixVignetteRadial { k: [f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?], center: [f(&mut r)?, f(&mut r)?] }
+            Opcode::FixVignetteRadial { k: [f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?], center: [f(&mut r)?, f(&mut r)?], header }
         }
-        id::FIX_BAD_PIXELS_CONSTANT => Opcode::FixBadPixelsConstant { constant: r.u32()?, bayer_phase: r.u32()? },
+        id::FIX_BAD_PIXELS_CONSTANT => Opcode::FixBadPixelsConstant { constant: r.u32()?, bayer_phase: r.u32()?, header },
         id::FIX_BAD_PIXELS_LIST => {
             let bayer_phase = r.u32()?;
             let (np, nr) = (r.u32()? as usize, r.u32()? as usize);
@@ -766,16 +918,16 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
             let points = (0..np).map(|_| Some((r.u32()?, r.u32()?))).collect::<Option<_>>()?;
             let rects = (0..nr).map(|_| Some([r.u32()?, r.u32()?, r.u32()?, r.u32()?])).collect::<Option<_>>()?;
-            Opcode::FixBadPixelsList { bayer_phase, points, rects }
+            Opcode::FixBadPixelsList { bayer_phase, points, rects, header }
         }
-        id::TRIM_BOUNDS => Opcode::TrimBounds { top: r.u32()?, left: r.u32()?, bottom: r.u32()?, right: r.u32()? },
+        id::TRIM_BOUNDS => Opcode::TrimBounds { top: r.u32()?, left: r.u32()?, bottom: r.u32()?, right: r.u32()?, header },
         id::MAP_TABLE => {
             let area = r.area()?;
             let n = r.u32()? as usize;
             if n == 0 || n > MAX_TABLE_LEN || n * 2 > r.remaining() {
                 return None;
             }
-            Opcode::MapTable { area, table: (0..n).map(|_| r.u16()).collect::<Option<_>>()? }
+            Opcode::MapTable { area, table: (0..n).map(|_| r.u16()).collect::<Option<_>>()?, header }
         }
         id::MAP_POLYNOMIAL => {
             let area = r.area()?;
@@ -783,7 +935,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             if deg > MAX_POLY_DEGREE {
                 return None;
             }
-            Opcode::MapPolynomial { area, coefficients: (0..=deg).map(|_| f(&mut r)).collect::<Option<_>>()? }
+            Opcode::MapPolynomial { area, coefficients: (0..=deg).map(|_| f(&mut r)).collect::<Option<_>>()?, header }
         }
         id::GAIN_MAP => {
             let area = r.area()?;
@@ -796,7 +948,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
                 return None;
             }
             let gains = (0..n).map(|_| r.f32()).collect::<Option<_>>()?;
-            Opcode::GainMap { area, points_v: pv, points_h: ph, spacing, origin, map_planes: mp, gains }
+            Opcode::GainMap { area, points_v: pv, points_h: ph, spacing, origin, map_planes: mp, gains, header }
         }
         id::DELTA_PER_ROW..=id::SCALE_PER_COLUMN => {
             let area = r.area()?;
@@ -806,13 +958,13 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
             let v: Vec<f32> = (0..n).map(|_| r.f32()).collect::<Option<_>>()?;
             match id {
-                id::DELTA_PER_ROW => Opcode::DeltaPerRow { area, deltas: v },
-                id::DELTA_PER_COLUMN => Opcode::DeltaPerColumn { area, deltas: v },
-                id::SCALE_PER_ROW => Opcode::ScalePerRow { area, scales: v },
-                _ => Opcode::ScalePerColumn { area, scales: v },
+                id::DELTA_PER_ROW => Opcode::DeltaPerRow { area, deltas: v, header },
+                id::DELTA_PER_COLUMN => Opcode::DeltaPerColumn { area, deltas: v, header },
+                id::SCALE_PER_ROW => Opcode::ScalePerRow { area, scales: v, header },
+                _ => Opcode::ScalePerColumn { area, scales: v, header },
             }
         }
-        _ => Opcode::Unknown { id, flags, params: params.to_vec() },
+        _ => Opcode::Unknown { id, params: params.to_vec(), header },
     };
     // the one rule for what a file may carry: the structure and values `is_well_formed` states
     op.is_well_formed().then_some(op)
@@ -824,56 +976,55 @@ fn put_area(o: &mut Vec<u8>, a: &Area) {
     }
 }
 
-/// The header flags and the parameter bytes of `op` (its id is [`Opcode::id`]).
-fn params(op: &Opcode) -> (u32, Vec<u8>) {
+/// The parameter bytes of `op` (its id is [`Opcode::id`], its header words [`Opcode::header`]).
+fn params(op: &Opcode) -> Vec<u8> {
     let mut o = Vec::new();
     let f64s = |o: &mut Vec<u8>, v: &[f64]| v.iter().for_each(|x| o.extend_from_slice(&x.to_be_bytes()));
     let u32s = |o: &mut Vec<u8>, v: &[u32]| v.iter().for_each(|x| o.extend_from_slice(&x.to_be_bytes()));
     let f32s = |o: &mut Vec<u8>, v: &[f32]| v.iter().for_each(|x| o.extend_from_slice(&x.to_be_bytes()));
     match op {
-        Opcode::WarpRectilinear { planes, center } => {
+        Opcode::WarpRectilinear { planes, center, .. } => {
             u32s(&mut o, &[planes.len() as u32]);
             planes.iter().for_each(|p| f64s(&mut o, p));
             f64s(&mut o, center);
         }
-        Opcode::WarpFisheye { planes, center } => {
+        Opcode::WarpFisheye { planes, center, .. } => {
             u32s(&mut o, &[planes.len() as u32]);
             planes.iter().for_each(|p| f64s(&mut o, p));
             f64s(&mut o, center);
         }
-        Opcode::WarpRectilinear2 { planes, center, reciprocal, optional } => {
+        Opcode::WarpRectilinear2 { planes, center, reciprocal, .. } => {
             u32s(&mut o, &[planes.len() as u32]);
             planes.iter().for_each(|p| f64s(&mut o, p));
             f64s(&mut o, center);
             u32s(&mut o, &[*reciprocal as u32]);
-            return (*optional as u32, o);
         }
-        Opcode::FixVignetteRadial { k, center } => {
+        Opcode::FixVignetteRadial { k, center, .. } => {
             f64s(&mut o, k);
             f64s(&mut o, center);
         }
-        Opcode::FixBadPixelsConstant { constant, bayer_phase } => {
+        Opcode::FixBadPixelsConstant { constant, bayer_phase, .. } => {
             u32s(&mut o, &[*constant, *bayer_phase]);
         }
-        Opcode::FixBadPixelsList { bayer_phase, points, rects } => {
+        Opcode::FixBadPixelsList { bayer_phase, points, rects, .. } => {
             u32s(&mut o, &[*bayer_phase, points.len() as u32, rects.len() as u32]);
             points.iter().for_each(|&(r, c)| u32s(&mut o, &[r, c]));
             rects.iter().for_each(|r| u32s(&mut o, r));
         }
-        Opcode::TrimBounds { top, left, bottom, right } => {
+        Opcode::TrimBounds { top, left, bottom, right, .. } => {
             u32s(&mut o, &[*top, *left, *bottom, *right]);
         }
-        Opcode::MapTable { area, table } => {
+        Opcode::MapTable { area, table, .. } => {
             put_area(&mut o, area);
             u32s(&mut o, &[table.len() as u32]);
             table.iter().for_each(|v| o.extend_from_slice(&v.to_be_bytes()));
         }
-        Opcode::MapPolynomial { area, coefficients } => {
+        Opcode::MapPolynomial { area, coefficients, .. } => {
             put_area(&mut o, area);
             u32s(&mut o, &[coefficients.len().saturating_sub(1) as u32]);
             f64s(&mut o, coefficients);
         }
-        Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains } => {
+        Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains, .. } => {
             put_area(&mut o, area);
             u32s(&mut o, &[*points_v, *points_h]);
             f64s(&mut o, spacing);
@@ -881,38 +1032,41 @@ fn params(op: &Opcode) -> (u32, Vec<u8>) {
             u32s(&mut o, &[*map_planes]);
             f32s(&mut o, gains);
         }
-        Opcode::DeltaPerRow { area, deltas: v }
-        | Opcode::DeltaPerColumn { area, deltas: v }
-        | Opcode::ScalePerRow { area, scales: v }
-        | Opcode::ScalePerColumn { area, scales: v } => {
+        Opcode::DeltaPerRow { area, deltas: v, .. }
+        | Opcode::DeltaPerColumn { area, deltas: v, .. }
+        | Opcode::ScalePerRow { area, scales: v, .. }
+        | Opcode::ScalePerColumn { area, scales: v, .. } => {
             put_area(&mut o, area);
             u32s(&mut o, &[v.len() as u32]);
             f32s(&mut o, v);
         }
-        Opcode::Unknown { flags, params, .. } => return (*flags, params.clone()),
+        Opcode::Unknown { params, .. } => o.extend_from_slice(params),
     }
-    (0, o)
+    o
 }
 
-/// The DNG specification version that introduced opcode `id`, as the opcode header states it (major, minor, patch, build):
-/// `WarpRectilinear2` (14) is DNG 1.6, every other opcode this writer makes is in the 1.3 set.
-fn opcode_version(op_id: u32) -> u32 {
-    if op_id == id::WARP_RECTILINEAR2 { id::VERSION_1_6 } else { id::VERSION_1_3 }
-}
-
-/// The oldest DNG specification (major, minor) that has every opcode of `list`: what [`write_list`] writes in each header,
-/// the highest of them. `None` for an empty list.
+/// The oldest DNG specification (major, minor) a reader must implement to read `list` as the file means it (DNG 1.7.1.0,
+/// Compatibility Issue 7, "writers should not set the DNGBackwardVersion to a version less than the DNG version for any
+/// opcode that is not marked optional"; Issue 16 for a required `WarpRectilinear2`): the highest version word of the
+/// opcodes whose optional flag is clear, but never below the version their id was defined in ([`id::native_version`]: a
+/// file's `WarpRectilinear2` that says 1.3 is still a 1.6 opcode). An optional opcode asks nothing of a reader, which may
+/// skip it. `None` when the list holds no required opcode. The version word may be any number: the result is only held to
+/// what fits the two bytes of a backward version, and the caller holds it to what it can read.
 pub(crate) fn required_dng_version(list: &[Opcode]) -> Option<(u8, u8)> {
-    list.iter().map(|op| opcode_version(op.id())).max().map(|v| ((v >> 24) as u8, (v >> 16) as u8))
+    list.iter()
+        .filter(|op| !op.is_optional())
+        .map(|op| op.version_word().max(id::native_version(op.id())))
+        .max()
+        .map(|v| ((v >> 24) as u8, (v >> 16) as u8))
 }
 
-/// Serialise an opcode list (inverse of [`parse_list`]).
+/// Serialise an opcode list (inverse of [`parse_list`]): each opcode's id, its header's version word (the version its id
+/// was defined in unless the opcode carries another, [`Opcode::version_word`]) and flags, and its parameters.
 pub fn write_list(list: &[Opcode]) -> Vec<u8> {
     let mut out = (list.len() as u32).to_be_bytes().to_vec();
     for op in list {
-        let (flags, p) = params(op);
-        let op_id = op.id();
-        for v in [op_id, opcode_version(op_id), flags, p.len() as u32] {
+        let p = params(op);
+        for v in [op.id(), op.version_word(), op.header().flags(), p.len() as u32] {
             out.extend_from_slice(&v.to_be_bytes());
         }
         out.extend_from_slice(&p);
@@ -924,18 +1078,20 @@ pub fn write_list(list: &[Opcode]) -> Vec<u8> {
 pub const MAX_LIST_OPCODES: usize = 4096;
 
 /// Parse an opcode list blob into its opcodes, and the number of opcodes the blob declares that are not among them
-/// (cut at [`MAX_LIST_OPCODES`], or the data ends first). Malformed opcodes become [`Opcode::Unknown`] with their id,
-/// flags and parameter bytes as read (so [`write_list`] writes them back unchanged); the reason is
+/// (cut at [`MAX_LIST_OPCODES`], or the data ends first). Every opcode keeps the version word and flags of its header
+/// ([`OpcodeHeader`]), and malformed ones become [`Opcode::Unknown`] with their id, header and parameter bytes as read (so
+/// [`write_list`] writes them back unchanged); the reason is
 /// [`Opcode::disposition`]. A blob without a count reads as empty with nothing unread.
 pub fn parse_list_report(d: &[u8]) -> (Vec<Opcode>, usize) {
     let mut r = Rd { d, p: 0 };
     let Some(count) = r.u32() else { return (vec![], 0) };
     let mut out = Vec::new();
     for _ in 0..(count as usize).min(MAX_LIST_OPCODES) {
-        let (Some(id), Some(_ver), Some(flags), Some(size)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { break };
+        let (Some(id), Some(version), Some(flags), Some(size)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { break };
         let Some(params) = d.get(r.p..r.p.saturating_add(size as usize)) else { break };
         r.p += size as usize;
-        out.push(parse_one(id, flags, params).unwrap_or(Opcode::Unknown { id, flags, params: params.to_vec() }));
+        let header = OpcodeHeader::read(id, version, flags);
+        out.push(parse_one(id, header, params).unwrap_or(Opcode::Unknown { id, params: params.to_vec(), header }));
     }
     let unread = (count as usize).saturating_sub(out.len());
     (out, unread)
@@ -1206,7 +1362,7 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
         return 0;
     }
     match op {
-        Opcode::MapPolynomial { area, coefficients } => visits(area).saturating_mul(coefficients.len().max(1)),
+        Opcode::MapPolynomial { area, coefficients, .. } => visits(area).saturating_mul(coefficients.len().max(1)),
         Opcode::MapTable { area, .. }
         | Opcode::GainMap { area, .. }
         | Opcode::DeltaPerRow { area, .. }
@@ -1284,7 +1440,7 @@ pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: us
                 | Opcode::FixVignetteRadial { .. }
         );
         match op {
-            Opcode::MapTable { area, table } => {
+            Opcode::MapTable { area, table, .. } => {
                 let Some(last) = table.len().checked_sub(1) else { continue };
                 for (x, y, p) in area_iter(area, w, h, cpp) {
                     let Some(v) = buf.get_mut((y * w + x) * cpp + p) else { continue };
@@ -1292,7 +1448,7 @@ pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: us
                     *v = table.get(idx).copied().map_or(*v, |t| t as f32 / 65535.0 * scale);
                 }
             }
-            Opcode::MapPolynomial { area, coefficients } => {
+            Opcode::MapPolynomial { area, coefficients, .. } => {
                 for (x, y, p) in area_iter(area, w, h, cpp) {
                     let Some(v) = buf.get_mut((y * w + x) * cpp + p) else { continue };
                     let t = (*v / scale) as f64;
@@ -1300,7 +1456,7 @@ pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: us
                     *v = r as f32 * scale;
                 }
             }
-            Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains } => {
+            Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains, .. } => {
                 let Some(grid) = GainGrid::new(*points_v, *points_h, *spacing, *origin, *map_planes, gains) else { continue };
                 // the rows of `area_iter`, each on its own (a phone's DNG carries four over 50 MP)
                 use rayon::prelude::*;
@@ -1323,7 +1479,7 @@ pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: us
                     },
                 );
             }
-            Opcode::DeltaPerRow { area, deltas } | Opcode::DeltaPerColumn { area, deltas } => {
+            Opcode::DeltaPerRow { area, deltas, .. } | Opcode::DeltaPerColumn { area, deltas, .. } => {
                 let per_row = matches!(op, Opcode::DeltaPerRow { .. });
                 let (row_pitch, col_pitch) = area.pitches();
                 for (x, y, p) in area_iter(area, w, h, cpp) {
@@ -1333,7 +1489,7 @@ pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: us
                     }
                 }
             }
-            Opcode::ScalePerRow { area, scales } | Opcode::ScalePerColumn { area, scales } => {
+            Opcode::ScalePerRow { area, scales, .. } | Opcode::ScalePerColumn { area, scales, .. } => {
                 let per_row = matches!(op, Opcode::ScalePerRow { .. });
                 let (row_pitch, col_pitch) = area.pitches();
                 for (x, y, p) in area_iter(area, w, h, cpp) {
@@ -1345,7 +1501,7 @@ pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: us
             }
             // the gain at each pixel's index, in the opcode's [`OpticalFrame`] (the one `cropped`, the warps and the develop
             // pipeline use; the specification's own convention, see that type)
-            Opcode::FixVignetteRadial { k, center } => {
+            Opcode::FixVignetteRadial { k, center, .. } => {
                 let frame = OpticalFrame::new(w, h, *center);
                 for y in 0..h {
                     for x in 0..w {
@@ -1483,7 +1639,7 @@ pub fn apply_list3(list: &[Opcode], img: &mut Rgb32f) -> Result<(), AllocError> 
             continue;
         }
         match op {
-            Opcode::WarpRectilinear { planes, center } => {
+            Opcode::WarpRectilinear { planes, center, .. } => {
                 if passes < MAX_LIST3_PASSES {
                     passes += 1;
                     *img = warp_rectilinear(img, planes, *center)?;
@@ -1607,7 +1763,7 @@ pub(crate) mod tests {
     fn degenerate_opcode_lists_are_harmless() {
         let area = Area { top: 0, left: 0, bottom: 4, right: 4, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
         let mut buf = vec![0.5f32; 16];
-        apply_list(&[Opcode::MapTable { area, table: vec![] }], &mut buf, 4, 4, 1, None, 1.0);
+        apply_list(&[Opcode::MapTable { area, table: vec![], header: Default::default() }], &mut buf, 4, 4, 1, None, 1.0);
         assert!(buf.iter().all(|&v| v == 0.5));
         let img = Rgb32f::filled(3, 3, [0.25; 3]);
         assert_eq!(warp_rectilinear(&img, &[], [0.5, 0.5]).unwrap().data, img.data);
@@ -1619,7 +1775,15 @@ pub(crate) mod tests {
             let (w, h) = (4, 100_000);
             let mut tall = vec![0.5f32; w * h];
             let rects = vec![[0, 3, 100_000, 3]; 1_000_000];
-            apply_list(&[Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects }], &mut tall, w, h, 1, None, 1.0);
+            apply_list(
+                &[Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects, header: Default::default() }],
+                &mut tall,
+                w,
+                h,
+                1,
+                None,
+                1.0,
+            );
             let _ = tx.send(tall.iter().all(|&v| v == 0.5));
         });
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(120)), Ok(true), "empty rectangles mark nothing, without walking their rows");
@@ -1652,6 +1816,7 @@ pub(crate) mod tests {
             origin: [0.0, 0.0],
             map_planes,
             gains,
+            header: Default::default(),
         };
         vec![
             ("map_planes 0", map(2, 2, 0, vec![2.0; 4])),
@@ -1673,10 +1838,10 @@ pub(crate) mod tests {
         let (v4, v1) = (vec![0.25f32, 0.5, 0.75, 1.0], vec![0.25f32; 4]);
         let ops = |area| {
             [
-                ("DeltaPerRow", Opcode::DeltaPerRow { area, deltas: v4.clone() }),
-                ("DeltaPerColumn", Opcode::DeltaPerColumn { area, deltas: v4.clone() }),
-                ("ScalePerRow", Opcode::ScalePerRow { area, scales: v4.clone() }),
-                ("ScalePerColumn", Opcode::ScalePerColumn { area, scales: v1.clone() }),
+                ("DeltaPerRow", Opcode::DeltaPerRow { area, deltas: v4.clone(), header: Default::default() }),
+                ("DeltaPerColumn", Opcode::DeltaPerColumn { area, deltas: v4.clone(), header: Default::default() }),
+                ("ScalePerRow", Opcode::ScalePerRow { area, scales: v4.clone(), header: Default::default() }),
+                ("ScalePerColumn", Opcode::ScalePerColumn { area, scales: v1.clone(), header: Default::default() }),
             ]
         };
         ops(a0).into_iter().zip(ops(whole_4x4())).map(|((name, zero), (_, one))| (name, zero, one)).collect()
@@ -1706,11 +1871,11 @@ pub(crate) mod tests {
     #[test]
     fn a_warp_that_cannot_get_its_buffer_is_an_error_not_an_abort() {
         let huge = || Rgb32f { width: 1 << 31, height: 1 << 31, data: Vec::new() };
-        let wr = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let wr = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
         let mut set = [0.0; WR2_LEN];
         (set[0], set[18]) = (1.0, 1.0);
-        let wr2 = Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, optional: false };
-        let scale = Opcode::ScalePerRow { area: whole_4x4(), scales: vec![2.0; 4] };
+        let wr2 = Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, header: Default::default() };
+        let scale = Opcode::ScalePerRow { area: whole_4x4(), scales: vec![2.0; 4], header: Default::default() };
         for op in [wr, wr2] {
             let mut img = huge();
             let e = apply_list3(&[scale.clone(), op.clone(), scale.clone()], &mut img).unwrap_err();
@@ -1772,12 +1937,21 @@ pub(crate) mod tests {
         let all = lists.summary();
         assert_eq!((all.applied, all.skipped_by_rule, all.unread, all.mandatory_left_out()), (3, 1, 7, 11));
         assert_eq!(OpcodeLists::default().summary(), OpcodeSummary::default());
-        // an opcode that was not understood, or refused, is written back as it was read: id, flags and parameters
-        for (op, flags, params) in [(500u32, 0u32, &[1u8][..]), (501, 1, &[]), (id::GAIN_MAP, 1, &nan_gain)] {
-            let again = write_list(&parse_list(&ListWriter::new().op_flagged(op, flags, params).finish()));
+        // an opcode that was not understood, or refused, is written back as it was read: id, version word, flags and
+        // parameters (the version word of an id from a newer specification is the file's statement, never rewritten)
+        for (op, version, flags, params) in [
+            (500u32, 0x0103_0000u32, 0u32, &[1u8][..]),
+            (501, 0x0103_0000, 1, &[]),
+            (502, 0x0108_0000, 0, &[7]),
+            (503, 0x0200_0001, 3, &[]),
+            (id::GAIN_MAP, 0x0103_0000, 1, &nan_gain),
+            (id::GAIN_MAP, 0x0109_0000, 2, &nan_gain),
+        ] {
+            let again = write_list(&parse_list(&ListWriter::new().op_headed(op, version, flags, params).finish()));
             assert_eq!(
-                [again.get(4..8), again.get(12..16), again.get(20..)],
-                [Some(&op.to_be_bytes()[..]), Some(&flags.to_be_bytes()[..]), Some(params)]
+                [again.get(4..8), again.get(8..12), again.get(12..16), again.get(20..)],
+                [Some(&op.to_be_bytes()[..]), Some(&version.to_be_bytes()[..]), Some(&flags.to_be_bytes()[..]), Some(params)],
+                "id {op}, version {version:#x}, flags {flags:#x}"
             );
         }
     }
@@ -1887,7 +2061,7 @@ pub(crate) mod tests {
         let gain = parsed(id::GAIN_MAP, &gain_map_bytes(&[big; 4]));
         let scale = parsed(id::SCALE_PER_ROW, &per_line_bytes(&[big; 4]));
         let delta = parsed(id::DELTA_PER_COLUMN, &per_line_bytes(&[big; 4]));
-        let vignette = Opcode::FixVignetteRadial { k: [MAX_COEF; 5], center: [-MAX_CENTRE, MAX_CENTRE] };
+        let vignette = Opcode::FixVignetteRadial { k: [MAX_COEF; 5], center: [-MAX_CENTRE, MAX_CENTRE], header: Default::default() };
         let mut polynomial = area([0, 0, 4, 4, 0, 1, 1, 1]);
         polynomial.extend_from_slice(&8u32.to_be_bytes());
         polynomial.extend(be(&[MAX_COEF; 9]));
@@ -1910,18 +2084,19 @@ pub(crate) mod tests {
     #[test]
     fn hand_built_non_finite_parameters_are_left_out() {
         let a = whole_4x4();
-        let warp = |kr0: f64, center: [f64; 2]| Opcode::WarpRectilinear { planes: vec![[kr0, 0.0, 0.0, 0.0, 0.0, 0.0]], center };
+        let warp =
+            |kr0: f64, center: [f64; 2]| Opcode::WarpRectilinear { planes: vec![[kr0, 0.0, 0.0, 0.0, 0.0, 0.0]], center, header: Default::default() };
         let ops = [
             warp(1.7e308, [0.5, 0.5]),
             warp(f64::NAN, [0.5, 0.5]),
             warp(1.0, [1e308, 0.5]),
-            Opcode::FixVignetteRadial { k: [1.0; 5], center: [1e308, 0.5] },
-            Opcode::FixVignetteRadial { k: [f64::INFINITY, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
-            Opcode::MapPolynomial { area: a, coefficients: vec![0.0, f64::MAX] },
-            Opcode::DeltaPerRow { area: a, deltas: vec![f32::NAN; 4] },
-            Opcode::DeltaPerColumn { area: a, deltas: vec![f32::INFINITY; 4] },
-            Opcode::ScalePerRow { area: a, scales: vec![f32::NAN; 4] },
-            Opcode::ScalePerColumn { area: a, scales: vec![f32::MAX; 4] },
+            Opcode::FixVignetteRadial { k: [1.0; 5], center: [1e308, 0.5], header: Default::default() },
+            Opcode::FixVignetteRadial { k: [f64::INFINITY, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
+            Opcode::MapPolynomial { area: a, coefficients: vec![0.0, f64::MAX], header: Default::default() },
+            Opcode::DeltaPerRow { area: a, deltas: vec![f32::NAN; 4], header: Default::default() },
+            Opcode::DeltaPerColumn { area: a, deltas: vec![f32::INFINITY; 4], header: Default::default() },
+            Opcode::ScalePerRow { area: a, scales: vec![f32::NAN; 4], header: Default::default() },
+            Opcode::ScalePerColumn { area: a, scales: vec![f32::MAX; 4], header: Default::default() },
         ];
         for op in &ops {
             assert!(!op.is_well_formed() && op.disposition() == Disposition::Malformed, "{op:?}");
@@ -1948,6 +2123,7 @@ pub(crate) mod tests {
             origin: [0.0, 0.0],
             map_planes: 1,
             gains: vec![2.0; 4],
+            header: Default::default(),
         };
         assert!(run_both(&good).0.iter().all(|&v| v == 1.0), "the unpatched map doubles the data");
         for (field, value) in [
@@ -1962,13 +2138,17 @@ pub(crate) mod tests {
             assert!(mosaic.iter().chain(&plane).all(|&v| v == 0.5), "{field}: {op:?}");
         }
         // an area that is all zeros (as `Area::default()` deserialised from `{}` fields would be): empty, nothing to do
-        let empty = patched(&Opcode::DeltaPerRow { area: whole_4x4(), deltas: vec![1.0] }, "area", serde_json::to_value(Area::default()).unwrap());
+        let empty = patched(
+            &Opcode::DeltaPerRow { area: whole_4x4(), deltas: vec![1.0], header: Default::default() },
+            "area",
+            serde_json::to_value(Area::default()).unwrap(),
+        );
         assert!(run_both(&empty).0.iter().all(|&v| v == 0.5));
         // a pitch of 0 as the document says it
         let area0 = serde_json::json!({"top": 0, "left": 0, "bottom": 4, "right": 4, "plane": 0, "planes": 1, "row_pitch": 0, "col_pitch": 0});
         for op in [
-            Opcode::DeltaPerRow { area: whole_4x4(), deltas: vec![0.25, 0.5, 0.75, 1.0] },
-            Opcode::ScalePerColumn { area: whole_4x4(), scales: vec![0.25; 4] },
+            Opcode::DeltaPerRow { area: whole_4x4(), deltas: vec![0.25, 0.5, 0.75, 1.0], header: Default::default() },
+            Opcode::ScalePerColumn { area: whole_4x4(), scales: vec![0.25; 4], header: Default::default() },
         ] {
             let zero = patched(&op, "area", area0.clone());
             assert_eq!(run_both(&zero), run_both(&op), "{op:?}");
@@ -1980,10 +2160,19 @@ pub(crate) mod tests {
     #[test]
     fn a_buffer_shorter_than_its_dimensions_is_left_alone() {
         let ops = [
-            Opcode::ScalePerRow { area: whole_4x4(), scales: vec![2.0; 4] },
-            Opcode::FixVignetteRadial { k: [1.0; 5], center: [0.5, 0.5] },
-            Opcode::GainMap { area: whole_4x4(), points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![2.0] },
-            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 },
+            Opcode::ScalePerRow { area: whole_4x4(), scales: vec![2.0; 4], header: Default::default() },
+            Opcode::FixVignetteRadial { k: [1.0; 5], center: [0.5, 0.5], header: Default::default() },
+            Opcode::GainMap {
+                area: whole_4x4(),
+                points_v: 1,
+                points_h: 1,
+                spacing: [1.0, 1.0],
+                origin: [0.0, 0.0],
+                map_planes: 1,
+                gains: vec![2.0],
+                header: Default::default(),
+            },
+            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0, header: Default::default() },
         ];
         for op in &ops {
             for len in [0usize, 1, 15] {
@@ -2015,7 +2204,7 @@ pub(crate) mod tests {
         assert_eq!(wr2_factor(&k, false, 0.5), Some(1.0));
         let img = Rgb32f::filled(5, 5, [0.5; 3]);
         k[18] = f64::NAN;
-        assert!(!Opcode::WarpRectilinear2 { planes: vec![k], center: [0.5, 0.5], reciprocal: false, optional: false }.is_well_formed());
+        assert!(!Opcode::WarpRectilinear2 { planes: vec![k], center: [0.5, 0.5], reciprocal: false, header: Default::default() }.is_well_formed());
         assert_eq!(warp_rectilinear2(&img, &[k], [0.5, 0.5], false).unwrap().data.len(), 25);
     }
 
@@ -2083,10 +2272,10 @@ pub(crate) mod tests {
         }
         gain_map.extend(be(&[1.0, 1.0, 0.0, 0.0]));
         gain_map.extend_from_slice(&1u32.to_be_bytes());
-        assert!(parse_one(9, 0, &gain_map).is_none());
+        assert!(parse_one(9, OpcodeHeader::REQUIRED, &gain_map).is_none());
         let mut delta = area([0, 0, 1, 1, 0, 1, 1, 1]);
         delta.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(parse_one(10, 0, &delta).is_none());
+        assert!(parse_one(10, OpcodeHeader::REQUIRED, &delta).is_none());
     }
 
     pub(crate) struct ListWriter(pub Vec<u8>, pub u32);
@@ -2099,7 +2288,11 @@ pub(crate) mod tests {
             self.op_flagged(id, 0, params)
         }
         pub fn op_flagged(&mut self, id: u32, flags: u32, params: &[u8]) -> &mut Self {
-            for v in [id, opcode_version(id), flags, params.len() as u32] {
+            self.op_headed(id, id::native_version(id), flags, params)
+        }
+        /// An opcode with the header words given (any version word, any flags).
+        pub fn op_headed(&mut self, id: u32, version: u32, flags: u32, params: &[u8]) -> &mut Self {
+            for v in [id, version, flags, params.len() as u32] {
                 self.0.extend_from_slice(&v.to_be_bytes());
             }
             self.0.extend_from_slice(params);
@@ -2131,6 +2324,7 @@ pub(crate) mod tests {
         Opcode::ScalePerRow {
             area: Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 },
             scales: vec![s; h],
+            header: Default::default(),
         }
     }
 
@@ -2170,8 +2364,8 @@ pub(crate) mod tests {
     fn list_runs_names_the_opcodes_apply_list_runs() {
         let (w, h) = (8usize, 4usize);
         let pass = whole_pass(w, h, 1.01);
-        let unknown = Opcode::Unknown { id: 0x7f01, flags: 0, params: vec![] };
-        let warp = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let unknown = Opcode::Unknown { id: 0x7f01, params: vec![], header: Default::default() };
+        let warp = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
         let mut list = repeated(&pass, 33);
         list.insert(1, unknown);
         list.insert(2, warp);
@@ -2201,7 +2395,7 @@ pub(crate) mod tests {
     /// nothing, and everything run leaves an empty (but recorded) remainder.
     #[test]
     fn marking_what_ran_leaves_the_rest_pending_in_order() {
-        let ops: Vec<Opcode> = (0..4).map(|i| Opcode::Unknown { id: 0x7f00 + i, flags: 0, params: vec![] }).collect();
+        let ops: Vec<Opcode> = (0..4).map(|i| Opcode::Unknown { id: 0x7f00 + i, params: vec![], header: Default::default() }).collect();
         let mut lists = OpcodeLists { list1: ops.clone(), ..Default::default() };
         assert!(!lists.list1_applied() && lists.pending_list1() == &ops[..]);
         lists.mark_list1_run(&[false; 4]);
@@ -2237,7 +2431,7 @@ pub(crate) mod tests {
         assert_eq!(pass(1), 0.5, "the other planes are not in the area");
 
         let rows = Area { top: 0, left: 0, bottom: h as u32 / 2, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-        let half = Opcode::ScalePerRow { area: rows, scales: vec![1.01; h] };
+        let half = Opcode::ScalePerRow { area: rows, scales: vec![1.01; h], header: Default::default() };
         let mut buf = vec![0.5f32; w * h];
         apply_list(&repeated(&half, 2 * LIST_PASS_BUDGET + 5), &mut buf, w, h, 1, None, 1.0);
         assert!(near(buf[0], times(0.5, 1.01, 2 * LIST_PASS_BUDGET)), "half the rows: {}", buf[0]);
@@ -2253,7 +2447,7 @@ pub(crate) mod tests {
         let (w, h) = (8usize, 4usize);
         let pass = whole_pass(w, h, 1.01);
         let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-        let double = Opcode::MapPolynomial { area, coefficients: vec![0.0, 2.0] };
+        let double = Opcode::MapPolynomial { area, coefficients: vec![0.0, 2.0], header: Default::default() };
         let mut list = repeated(&pass, LIST_PASS_BUDGET - 1);
         list.push(double);
         list.push(pass);
@@ -2272,11 +2466,11 @@ pub(crate) mod tests {
     }
 
     fn zoom_warp(kr0: f64) -> Opcode {
-        Opcode::WarpRectilinear { planes: vec![[kr0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }
+        Opcode::WarpRectilinear { planes: vec![[kr0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }
     }
 
     fn zoom_warp2(kr0: f64) -> Opcode {
-        Opcode::WarpRectilinear2 { planes: vec![wr2_set(&[(0, kr0)])], center: [0.5, 0.5], reciprocal: false, optional: false }
+        Opcode::WarpRectilinear2 { planes: vec![wr2_set(&[(0, kr0)])], center: [0.5, 0.5], reciprocal: false, header: Default::default() }
     }
 
     /// `img` after `n` of the list3 warps `op` (a `WarpRectilinear` or `WarpRectilinear2`), by the warp functions
@@ -2285,7 +2479,7 @@ pub(crate) mod tests {
         let mut out = img.clone();
         for _ in 0..n {
             out = match op {
-                Opcode::WarpRectilinear { planes, center } => warp_rectilinear(&out, planes, *center).unwrap(),
+                Opcode::WarpRectilinear { planes, center, .. } => warp_rectilinear(&out, planes, *center).unwrap(),
                 Opcode::WarpRectilinear2 { planes, center, reciprocal, .. } => warp_rectilinear2(&out, planes, *center, *reciprocal).unwrap(),
                 other => panic!("not a warp: {other:?}"),
             };
@@ -2303,7 +2497,7 @@ pub(crate) mod tests {
     /// A list3 op that is not a warp and changes every sample of the picture by a visible factor.
     fn list3_pass(img: &Rgb32f, s: f32) -> Opcode {
         let a = Area { top: 0, left: 0, bottom: img.height as u32, right: img.width as u32, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 };
-        Opcode::ScalePerRow { area: a, scales: vec![s; img.height] }
+        Opcode::ScalePerRow { area: a, scales: vec![s; img.height], header: Default::default() }
     }
 
     fn same_picture(a: &Rgb32f, b: &Rgb32f) -> bool {
@@ -2348,9 +2542,9 @@ pub(crate) mod tests {
         let img = busy_picture();
         let (warp, warp2, pass) = (zoom_warp(1.08), zoom_warp2(0.95), list3_pass(&img, 1.05));
         let skipped = [
-            Opcode::WarpFisheye { planes: vec![[1.0; 4]], center: [0.5, 0.5] },
-            Opcode::Unknown { id: 99, flags: 0, params: vec![1, 2, 3] },
-            Opcode::TrimBounds { top: 0, left: 0, bottom: 4, right: 4 },
+            Opcode::WarpFisheye { planes: vec![[1.0; 4]], center: [0.5, 0.5], header: Default::default() },
+            Opcode::Unknown { id: 99, params: vec![1, 2, 3], header: Default::default() },
+            Opcode::TrimBounds { top: 0, left: 0, bottom: 4, right: 4, header: Default::default() },
         ];
         let mut list = repeated(&warp, 3);
         list.push(warp2.clone());
@@ -2437,7 +2631,16 @@ pub(crate) mod tests {
     /// The gain map of [`edge_grid_gains`] over `area`: origin 0.25 and spacing 0.25 on both axes, so its points are at
     /// relative rows 0.25 and 0.5 and relative columns 0.25, 0.5 and 0.75: none on the edge of the image.
     fn edge_grid_op(area: Area) -> Opcode {
-        Opcode::GainMap { area, points_v: 2, points_h: 3, spacing: [0.25, 0.25], origin: [0.25, 0.25], map_planes: 2, gains: edge_grid_gains() }
+        Opcode::GainMap {
+            area,
+            points_v: 2,
+            points_h: 3,
+            spacing: [0.25, 0.25],
+            origin: [0.25, 0.25],
+            map_planes: 2,
+            gains: edge_grid_gains(),
+            header: Default::default(),
+        }
     }
 
     /// What the grid gives at relative position (`rv`, `rh`) for map plane `p`, by the rule the DNG gives for the ends of
@@ -2558,7 +2761,7 @@ pub(crate) mod tests {
         let (w, h) = (10usize, 8usize);
         let cfa = Cfa::bayer("RGGB").unwrap();
         let mut buf = bad_pixel_image(w, h, 1);
-        let op = Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![] };
+        let op = Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![], header: Default::default() };
         apply_list(&[op], &mut buf, w, h, 1, Some(&cfa), 1.0);
         // row 3, column 4: the pixel at x = 4, y = 3, from the eight sites two away
         let two_away = [(2, 3), (6, 3), (4, 1), (4, 5), (2, 1), (6, 5), (2, 5), (6, 1)];
@@ -2575,7 +2778,7 @@ pub(crate) mod tests {
     fn a_bad_pixel_repair_skips_neighbours_outside_the_image_and_those_listed() {
         let (w, h) = (10usize, 8usize);
         let cfa = Cfa::bayer("RGGB").unwrap();
-        let list = |points: Vec<(u32, u32)>| Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![] };
+        let list = |points: Vec<(u32, u32)>| Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![], header: Default::default() };
         let run = |points: Vec<(u32, u32)>| {
             let mut buf = bad_pixel_image(w, h, 1);
             apply_list(&[list(points)], &mut buf, w, h, 1, Some(&cfa), 1.0);
@@ -2601,7 +2804,7 @@ pub(crate) mod tests {
     /// shorter side, not the 1 of no pattern). Images that are not square, a point with every neighbour inside.
     #[test]
     fn a_bad_pixel_repair_on_other_patterns_steps_by_the_longer_side_of_the_pattern() {
-        let list = |row, col| Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(row, col)], rects: vec![] };
+        let list = |row, col| Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(row, col)], rects: vec![], header: Default::default() };
         let (w, h) = (15usize, 14usize);
         let mut buf = bad_pixel_image(w, h, 1);
         apply_list(&[list(7, 6)], &mut buf, w, h, 1, Some(&Cfa::xtrans()), 1.0);
@@ -2623,7 +2826,7 @@ pub(crate) mod tests {
     fn a_bad_pixel_repair_without_a_pattern_reads_the_adjacent_samples_of_each_plane() {
         let (w, h, cpp) = (7usize, 5usize, 3usize);
         let mut buf = bad_pixel_image(w, h, cpp);
-        let op = Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(2, 3)], rects: vec![] };
+        let op = Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(2, 3)], rects: vec![], header: Default::default() };
         apply_list(&[op], &mut buf, w, h, cpp, None, 1.0);
         // row 2, column 3: the pixel at x = 3, y = 2 and its eight neighbours
         let adjacent = [(2, 1), (3, 1), (4, 1), (2, 2), (4, 2), (2, 3), (3, 3), (4, 3)];
@@ -2651,9 +2854,9 @@ pub(crate) mod tests {
         };
         let two_away = [(2, 3), (6, 3), (4, 1), (4, 5), (2, 1), (6, 5), (2, 5), (6, 1)];
         for phase in 0..4 {
-            let by_list = run(Opcode::FixBadPixelsList { bayer_phase: phase, points: vec![(3, 4)], rects: vec![] });
+            let by_list = run(Opcode::FixBadPixelsList { bayer_phase: phase, points: vec![(3, 4)], rects: vec![], header: Default::default() });
             assert!(near(by_list[3 * w + 4], mean_of(&two_away, 0)), "list, phase {phase}: {}", by_list[3 * w + 4]);
-            let by_constant = run(Opcode::FixBadPixelsConstant { constant: 6000, bayer_phase: phase });
+            let by_constant = run(Opcode::FixBadPixelsConstant { constant: 6000, bayer_phase: phase, header: Default::default() });
             assert!(near(by_constant[3 * w + 4], mean_of(&two_away, 0)), "constant, phase {phase}: {}", by_constant[3 * w + 4]);
         }
     }
@@ -2667,7 +2870,7 @@ pub(crate) mod tests {
     fn map_table_follows_the_scale_of_the_buffer() {
         // a table whose entry i is 3 i / 2 (rounded down): every index in the buffer's range is a different entry
         let table: Vec<u16> = (0..=65535u32).map(|i| (i * 3 / 2).min(65535) as u16).collect();
-        let op = Opcode::MapTable { area: whole_4x4(), table: table.clone() };
+        let op = Opcode::MapTable { area: whole_4x4(), table: table.clone(), header: Default::default() };
         for scale in SCALES {
             // samples at table indices 0, 1, 2, 100, 20000 and 43690 (3 i / 2 = 65535)
             let indices = [0usize, 1, 2, 100, 20000, 43690, 50000];
@@ -2686,7 +2889,7 @@ pub(crate) mod tests {
     #[test]
     fn map_polynomial_follows_the_scale_of_the_buffer() {
         // y = 0.1 + 0.5 x + x^2 on the normalised range
-        let op = Opcode::MapPolynomial { area: whole_4x4(), coefficients: vec![0.1, 0.5, 1.0] };
+        let op = Opcode::MapPolynomial { area: whole_4x4(), coefficients: vec![0.1, 0.5, 1.0], header: Default::default() };
         for scale in SCALES {
             let inputs = [0.0f32, 0.1, 0.25, 0.5];
             let mut buf = vec![0.0f32; 16];
@@ -2710,9 +2913,10 @@ pub(crate) mod tests {
         let scales = vec![1.0, 2.0, 0.5, 0.25];
         for scale in SCALES {
             let start = 0.25 * scale;
-            for (op, per_row) in
-                [(Opcode::DeltaPerRow { area: a, deltas: deltas.clone() }, true), (Opcode::DeltaPerColumn { area: a, deltas: deltas.clone() }, false)]
-            {
+            for (op, per_row) in [
+                (Opcode::DeltaPerRow { area: a, deltas: deltas.clone(), header: Default::default() }, true),
+                (Opcode::DeltaPerColumn { area: a, deltas: deltas.clone(), header: Default::default() }, false),
+            ] {
                 let mut buf = vec![start; 16];
                 apply_list(&[op], &mut buf, 4, 4, 1, None, scale);
                 for (i, v) in buf.iter().enumerate() {
@@ -2721,9 +2925,10 @@ pub(crate) mod tests {
                     assert!((v - want).abs() <= want.abs() * 1e-5 + 1e-6, "scale {scale} at {x},{y}: {v} vs {want}");
                 }
             }
-            for (op, per_row) in
-                [(Opcode::ScalePerRow { area: a, scales: scales.clone() }, true), (Opcode::ScalePerColumn { area: a, scales: scales.clone() }, false)]
-            {
+            for (op, per_row) in [
+                (Opcode::ScalePerRow { area: a, scales: scales.clone(), header: Default::default() }, true),
+                (Opcode::ScalePerColumn { area: a, scales: scales.clone(), header: Default::default() }, false),
+            ] {
                 let mut buf = vec![start; 16];
                 apply_list(&[op], &mut buf, 4, 4, 1, None, scale);
                 for (i, v) in buf.iter().enumerate() {
@@ -2732,8 +2937,16 @@ pub(crate) mod tests {
                     assert!((v - want).abs() <= want.abs() * 1e-5 + 1e-6, "scale {scale} at {x},{y}: {v} vs {want}");
                 }
             }
-            let gain =
-                Opcode::GainMap { area: a, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.5] };
+            let gain = Opcode::GainMap {
+                area: a,
+                points_v: 1,
+                points_h: 1,
+                spacing: [1.0, 1.0],
+                origin: [0.0, 0.0],
+                map_planes: 1,
+                gains: vec![1.5],
+                header: Default::default(),
+            };
             let mut buf = vec![start; 16];
             apply_list(&[gain], &mut buf, 4, 4, 1, None, scale);
             assert!(buf.iter().all(|v| (v - start * 1.5).abs() <= start * 1e-5), "scale {scale}: {buf:?}");
@@ -2745,7 +2958,7 @@ pub(crate) mod tests {
     #[test]
     fn the_bad_pixel_constant_is_in_counts_of_65535_at_every_scale() {
         let cfa = Cfa::bayer("RGGB").unwrap();
-        let op = Opcode::FixBadPixelsConstant { constant: 6000, bayer_phase: 0 };
+        let op = Opcode::FixBadPixelsConstant { constant: 6000, bayer_phase: 0, header: Default::default() };
         for scale in SCALES {
             let good = 0.5 * scale;
             let bad = 6000.0 / 65535.0 * scale;
@@ -2825,13 +3038,18 @@ pub(crate) mod tests {
 
     #[test]
     fn bad_pixels_constant_is_capped() {
-        assert_bad_pixels_capped(|_, _| Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 });
+        assert_bad_pixels_capped(|_, _| Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0, header: Default::default() });
     }
 
     #[test]
     fn bad_pixels_list_is_capped_inside_a_rectangle() {
         // top, left, bottom, right: every row but the first and the last
-        assert_bad_pixels_capped(|w, h| Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects: vec![[1, 0, h as u32 - 1, w as u32]] });
+        assert_bad_pixels_capped(|w, h| Opcode::FixBadPixelsList {
+            bayer_phase: 0,
+            points: vec![],
+            rects: vec![[1, 0, h as u32 - 1, w as u32]],
+            header: Default::default(),
+        });
     }
 
     /// The points of a list are capped too: the first [`MAX_BAD_PIXELS`] of them, in list order; a row of points past them
@@ -2842,7 +3060,7 @@ pub(crate) mod tests {
             let k = CAP_ROWS;
             let mut points: Vec<(u32, u32)> = (1..=k as u32).flat_map(|r| (0..w as u32).map(move |c| (r, c))).collect();
             points.extend((k as u32 + 2..h as u32 - 1).flat_map(|r| (0..w as u32).map(move |c| (r, c))));
-            Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![] }
+            Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![], header: Default::default() }
         });
     }
 
@@ -2853,7 +3071,7 @@ pub(crate) mod tests {
             let k = CAP_ROWS;
             let points: Vec<(u32, u32)> = (1..=k as u32 - 1).flat_map(|r| (0..w as u32).map(move |c| (r, c))).collect();
             // the rectangle supplies the last row within the cap, and then more than the cap has room for
-            Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![[k as u32, 0, h as u32 - 1, w as u32]] }
+            Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![[k as u32, 0, h as u32 - 1, w as u32]], header: Default::default() }
         });
     }
 
@@ -3061,26 +3279,35 @@ pub(crate) mod tests {
     fn one_of_each() -> Vec<Opcode> {
         let a = Area { top: 1, left: 2, bottom: 30, right: 40, plane: 0, planes: 3, row_pitch: 1, col_pitch: 2 };
         vec![
-            Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, -0.002, 0.0, 1e-4, -2e-4]; 3], center: [0.5, 0.49] },
-            Opcode::WarpFisheye { planes: vec![[1.0, 0.1, 0.0, 0.0]], center: [0.5, 0.5] },
-            Opcode::FixVignetteRadial { k: [0.1, 0.2, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
-            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 1 },
-            Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![[1, 1, 2, 2]] },
-            Opcode::TrimBounds { top: 1, left: 1, bottom: 9, right: 9 },
-            Opcode::MapTable { area: a, table: vec![0, 100, 65535] },
-            Opcode::MapPolynomial { area: a, coefficients: vec![0.0, 1.0, -0.1] },
-            Opcode::GainMap { area: a, points_v: 2, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.0, 1.5] },
-            Opcode::DeltaPerRow { area: a, deltas: vec![0.1, 0.2] },
-            Opcode::DeltaPerColumn { area: a, deltas: vec![0.3] },
-            Opcode::ScalePerRow { area: a, scales: vec![1.1] },
-            Opcode::ScalePerColumn { area: a, scales: vec![0.9, 1.0] },
+            Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, -0.002, 0.0, 1e-4, -2e-4]; 3], center: [0.5, 0.49], header: Default::default() },
+            Opcode::WarpFisheye { planes: vec![[1.0, 0.1, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
+            Opcode::FixVignetteRadial { k: [0.1, 0.2, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
+            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 1, header: Default::default() },
+            Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![[1, 1, 2, 2]], header: Default::default() },
+            Opcode::TrimBounds { top: 1, left: 1, bottom: 9, right: 9, header: Default::default() },
+            Opcode::MapTable { area: a, table: vec![0, 100, 65535], header: Default::default() },
+            Opcode::MapPolynomial { area: a, coefficients: vec![0.0, 1.0, -0.1], header: Default::default() },
+            Opcode::GainMap {
+                area: a,
+                points_v: 2,
+                points_h: 1,
+                spacing: [1.0, 1.0],
+                origin: [0.0, 0.0],
+                map_planes: 1,
+                gains: vec![1.0, 1.5],
+                header: Default::default(),
+            },
+            Opcode::DeltaPerRow { area: a, deltas: vec![0.1, 0.2], header: Default::default() },
+            Opcode::DeltaPerColumn { area: a, deltas: vec![0.3], header: Default::default() },
+            Opcode::ScalePerRow { area: a, scales: vec![1.1], header: Default::default() },
+            Opcode::ScalePerColumn { area: a, scales: vec![0.9, 1.0], header: Default::default() },
             Opcode::WarpRectilinear2 {
                 planes: vec![wr2_set(&[(0, 0.5), (3, 0.1)]), wr2_set(&[(0, 0.25)])],
                 center: [0.5, 0.49],
                 reciprocal: true,
-                optional: true,
+                header: OpcodeHeader::OPTIONAL,
             },
-            Opcode::Unknown { id: 77, flags: 1, params: vec![1, 2, 3] },
+            Opcode::Unknown { id: 77, params: vec![1, 2, 3], header: OpcodeHeader::OPTIONAL },
         ]
     }
 
@@ -3088,6 +3315,166 @@ pub(crate) mod tests {
     fn write_parse_roundtrip() {
         let list = one_of_each();
         assert_eq!(parse_list(&write_list(&list)), list);
+    }
+
+    /// The version words and flag words a header can carry in these tests: the native versions (the stored `None`), the
+    /// neighbours of 1.6 and 1.7, a version from a later specification, one with patch bits, zero and the largest word;
+    /// flags with bit 0, bit 1, both, one past them, the top bit alone and with them, and all bits.
+    const VERSIONS: [u32; 10] = [0x0103_0000, 0x0105_0000, 0x0106_0000, 0x0107_0000, 0x0108_0000, 0x0200_0000, 0x0103_0001, 0, u32::MAX, 0x0106_ffff];
+    const FLAGS: [u32; 9] = [0, 1, 2, 3, 4, 0x8000_0000, 0x8000_0001, 0x8000_0003, u32::MAX];
+
+    /// Every kind of opcode, with every combination of the flag bits and a header version above 1.7, below 1.3 and past
+    /// anything, is read back with the header words it was written with, and the words are the ones in the list's bytes:
+    /// the version word at bytes 8..12 and the flags at 12..16 of the opcode's frame, whatever the variant.
+    #[test]
+    fn every_opcode_keeps_its_version_word_and_flags_through_write_and_parse() {
+        for op in one_of_each() {
+            for version in VERSIONS {
+                for flags in FLAGS {
+                    let op = op.clone().with_header(OpcodeHeader::read(op.id(), version, flags));
+                    let bytes = write_list(std::slice::from_ref(&op));
+                    let what = format!("id {} version {version:#x} flags {flags:#x}", op.id());
+                    assert_eq!(bytes.get(8..12), Some(&version.to_be_bytes()[..]), "{what}: version word in the bytes");
+                    assert_eq!(bytes.get(12..16), Some(&flags.to_be_bytes()[..]), "{what}: flags in the bytes");
+                    let (read, unread) = parse_list_report(&bytes);
+                    assert_eq!((read.as_slice(), unread), (std::slice::from_ref(&op), 0), "{what}");
+                    assert_eq!(read[0].version_word(), version, "{what}");
+                    assert_eq!(read[0].is_optional(), flags & 1 != 0, "{what}");
+                    // and a second write is the same bytes
+                    assert_eq!(write_list(&read), bytes, "{what}");
+                }
+            }
+        }
+    }
+
+    /// An opcode the app builds has the header of an opcode it writes (the version its id was defined in, no flags), and a
+    /// header read from a file whose version is that one is the same header: where "the native version" ends is contract
+    /// (1.6 is the version of id 14 only, 1.3 of every other id).
+    #[test]
+    fn the_native_header_is_the_one_an_opcode_the_app_builds_has() {
+        for op in one_of_each() {
+            assert_eq!(*op.clone().with_header(OpcodeHeader::REQUIRED).header(), OpcodeHeader::default());
+            let native: u32 = if op.id() == 14 { 0x0106_0000 } else { 0x0103_0000 };
+            let other: u32 = if op.id() == 14 { 0x0103_0000 } else { 0x0106_0000 };
+            assert_eq!(OpcodeHeader::read(op.id(), native, 0), OpcodeHeader::REQUIRED, "id {}", op.id());
+            assert_ne!(OpcodeHeader::read(op.id(), other, 0), OpcodeHeader::REQUIRED, "id {}: another version is the file's statement", op.id());
+            assert_ne!(OpcodeHeader::read(op.id(), native + 1, 0), OpcodeHeader::REQUIRED, "id {}: one past the native word", op.id());
+            assert_ne!(OpcodeHeader::read(op.id(), native - 1, 0), OpcodeHeader::REQUIRED, "id {}: one below the native word", op.id());
+            assert_eq!(op.clone().with_header(OpcodeHeader::read(op.id(), native, 0)).version_word(), native);
+        }
+        assert_eq!(OpcodeHeader::OPTIONAL.flags(), 1);
+        assert_eq!(OpcodeHeader::read(14, 0x0106_0000, 1), OpcodeHeader::OPTIONAL);
+    }
+
+    /// A parsed list of hostile header words never panics and never changes what the opcode does: a known opcode with a
+    /// version word from a later specification, or flags with every bit set, is read as the opcode it is (the reader does
+    /// not refuse a known id for its version word), and a blob cut inside a header reads as the opcodes before it.
+    #[test]
+    fn hostile_header_words_are_kept_and_never_panic() {
+        let delta = ListWriter::new().op_headed(id::DELTA_PER_ROW, u32::MAX, u32::MAX, &per_line_bytes(&[1.0])).finish();
+        let (read, unread) = parse_list_report(&delta);
+        assert_eq!(unread, 0);
+        assert!(matches!(read[..], [Opcode::DeltaPerRow { .. }]), "{read:?}");
+        assert_eq!((read[0].version_word(), read[0].header().flags()), (u32::MAX, u32::MAX));
+        assert_eq!(write_list(&read), delta);
+        for cut in 0..delta.len() {
+            let (read, unread) = parse_list_report(&delta[..cut]);
+            assert!(read.is_empty() && unread == usize::from(cut >= 4), "cut at {cut}: {read:?}, {unread}");
+        }
+        // the optional bit is the least significant one only: flags 2 and the top bit alone are required opcodes
+        assert!(
+            [2u32, 0x8000_0000, 0xffff_fffe]
+                .iter()
+                .all(|&f| !Opcode::Unknown { id: 9, params: vec![], header: OpcodeHeader::with_flags(f) }.is_optional())
+        );
+        assert!(
+            [1u32, 3, 0x8000_0001, u32::MAX]
+                .iter()
+                .all(|&f| Opcode::Unknown { id: 9, params: vec![], header: OpcodeHeader::with_flags(f) }.is_optional())
+        );
+    }
+
+    /// An opcode re-expressed for a crop or for a binned image keeps the header it had (the version of its id is the same
+    /// id, and the flags are the file's), for every opcode `cropped` and `binned` can re-express: the lens corrections, a
+    /// gain map, a table and a polynomial.
+    #[test]
+    fn re_expressed_opcodes_keep_their_header() {
+        let (w, h) = (90usize, 64usize);
+        let all = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+        let mut wr2 = wr2_set(&[(0, 1.0), (1, 0.01)]);
+        (wr2[17], wr2[18]) = (0.0, 1.0);
+        let header = |id| OpcodeHeader::read(id, 0x0108_0000, 0x8000_0003);
+        let ops = [
+            Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: header(id::WARP_RECTILINEAR) },
+            Opcode::WarpRectilinear2 { planes: vec![wr2], center: [0.5, 0.5], reciprocal: false, header: header(id::WARP_RECTILINEAR2) },
+            Opcode::FixVignetteRadial { k: [0.1, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: header(id::FIX_VIGNETTE_RADIAL) },
+            Opcode::GainMap {
+                area: all,
+                points_v: 2,
+                points_h: 2,
+                spacing: [1.0, 1.0],
+                origin: [0.0, 0.0],
+                map_planes: 1,
+                gains: vec![1.0; 4],
+                header: header(id::GAIN_MAP),
+            },
+            Opcode::MapTable { area: all, table: vec![0, 1, 2], header: header(id::MAP_TABLE) },
+            Opcode::MapPolynomial { area: all, coefficients: vec![0.0, 1.0], header: header(id::MAP_POLYNOMIAL) },
+        ];
+        for op in &ops {
+            assert_ne!(*op.header(), OpcodeHeader::default());
+            let binned = op.binned(2, w, h).unwrap_or_else(|| panic!("{op:?} binned"));
+            assert_eq!(binned.header(), op.header(), "binned {op:?}");
+            if op.is_lens_correction() {
+                let cropped = op.cropped(w, h, crate::Rect::new(10, 8, 60, 40)).unwrap_or_else(|| panic!("{op:?} cropped"));
+                assert_eq!(cropped.header(), op.header(), "cropped {op:?}");
+            }
+        }
+    }
+
+    /// The backward version a list asks of a reader (DNG 1.7.1.0, Compatibility Issues 7 and 16): the highest version word of
+    /// the opcodes not marked optional, never below the version their id was defined in; an optional opcode asks for none.
+    #[test]
+    fn the_required_version_of_a_list_is_the_highest_of_its_required_opcodes() {
+        let unknown = |version: u32, flags: u32| Opcode::Unknown { id: 0x7000, params: vec![], header: OpcodeHeader::read(0x7000, version, flags) };
+        let wr2 = |version: u32, flags: u32| Opcode::WarpRectilinear2 {
+            planes: vec![wr2_set(&[(0, 1.0)])],
+            center: [0.5, 0.5],
+            reciprocal: false,
+            header: OpcodeHeader::read(14, version, flags),
+        };
+        assert_eq!(required_dng_version(&[]), None);
+        assert_eq!(required_dng_version(&[unknown(0x0109_0000, 1)]), None, "only an optional opcode");
+        assert_eq!(required_dng_version(&[unknown(0x0109_0000, 3)]), None, "optional with the preview bit as well");
+        assert_eq!(required_dng_version(&[unknown(0x0105_0000, 0)]), Some((1, 5)));
+        assert_eq!(required_dng_version(&[unknown(0x0105_0000, 2)]), Some((1, 5)), "the preview bit alone is not the optional bit");
+        assert_eq!(required_dng_version(&[unknown(0x0105_0000, 0), unknown(0x0107_0000, 1)]), Some((1, 5)), "the optional one is left out");
+        assert_eq!(required_dng_version(&[unknown(0x0105_0000, 0), unknown(0x0107_0000, 0)]), Some((1, 7)));
+        assert_eq!(required_dng_version(&[unknown(0, 0)]), Some((1, 3)), "never below the 1.3 set");
+        assert_eq!(required_dng_version(&[wr2(0x0106_0000, 0)]), Some((1, 6)));
+        assert_eq!(required_dng_version(&[wr2(0x0106_0000, 1)]), None, "an optional WarpRectilinear2 asks for nothing");
+        assert_eq!(required_dng_version(&[wr2(0x0103_0000, 0)]), Some((1, 6)), "id 14 is a 1.6 opcode whatever its header says");
+        assert_eq!(required_dng_version(&[wr2(0x0106_0000, 1), wr2(0x0106_0000, 0)]), Some((1, 6)));
+        assert_eq!(required_dng_version(&[unknown(u32::MAX, 0)]), Some((255, 255)), "any word fits the two bytes");
+    }
+
+    /// The DNG 1.6 skip rule follows the optional bit (bit 0) of the `WarpRectilinear2` and nothing else of its flags, and
+    /// only a `WarpRectilinear2` the reader understood starts it.
+    #[test]
+    fn the_skip_rule_follows_the_optional_bit_of_a_warp_rectilinear2() {
+        let wr = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
+        let wr2 = |flags: u32| Opcode::WarpRectilinear2 {
+            planes: vec![wr2_set(&[(0, 1.0)])],
+            center: [0.5, 0.5],
+            reciprocal: false,
+            header: OpcodeHeader::with_flags(flags),
+        };
+        for (flags, skips) in [(0u32, false), (1, true), (2, false), (3, true), (0x8000_0000, false), (0x8000_0001, true), (u32::MAX, true)] {
+            let list = [wr2(flags), wr.clone()];
+            assert_eq!(applied_ops(&list).count(), if skips { 1 } else { 2 }, "flags {flags:#x}");
+        }
+        let refused_optional = Opcode::Unknown { id: id::WARP_RECTILINEAR2, params: vec![], header: OpcodeHeader::OPTIONAL };
+        assert_eq!(applied_ops(&[refused_optional, wr.clone()]).count(), 2, "a refused WarpRectilinear2 starts no skip");
     }
 
     /// The id a variant reports is the one the writer puts in its header and the one the reader maps back to the same
@@ -3103,11 +3490,14 @@ pub(crate) mod tests {
         for op in &list {
             let bytes = write_list(std::slice::from_ref(op));
             assert_eq!(bytes.get(4..8), Some(&op.id().to_be_bytes()[..]), "{op:?}");
-            let version = if op.id() == id::WARP_RECTILINEAR2 { id::VERSION_1_6 } else { id::VERSION_1_3 };
+            // (the numbers of the specification: DNG 1.3 defined ids 1 to 13, DNG 1.6 id 14; an id this reader does not know
+            // is written as it was read, 1.3 here)
+            let version: u32 = if op.id() == 14 { 0x0106_0000 } else { 0x0103_0000 };
             assert_eq!(bytes.get(8..12), Some(&version.to_be_bytes()[..]), "{op:?}");
             assert_eq!(parse_list(&bytes).first().map(Opcode::id), Some(op.id()));
         }
-        assert_eq!(required_dng_version(&list), Some((1, 6)));
+        // (the list's `WarpRectilinear2` is optional: a reader may skip it, so it asks for nothing)
+        assert_eq!(required_dng_version(&list), Some((1, 3)));
         assert_eq!(required_dng_version(&list[..2]), Some((1, 3)));
         assert_eq!(required_dng_version(&[]), None);
     }
@@ -3125,8 +3515,8 @@ pub(crate) mod tests {
             assert_eq!(d, want, "id {i}");
         }
         // a known id read as Unknown is a refused opcode, not an unrecognised one
-        assert_eq!(Opcode::Unknown { id: id::GAIN_MAP, flags: 0, params: vec![] }.disposition(), Disposition::Malformed);
-        assert_eq!(Opcode::Unknown { id: 15, flags: 0, params: vec![] }.disposition(), Disposition::Unrecognised);
+        assert_eq!(Opcode::Unknown { id: id::GAIN_MAP, params: vec![], header: Default::default() }.disposition(), Disposition::Malformed);
+        assert_eq!(Opcode::Unknown { id: 15, params: vec![], header: Default::default() }.disposition(), Disposition::Unrecognised);
         // the cost accounting charges a skipped opcode nothing and the others (but the list-3 warps) something
         for op in one_of_each() {
             let cost = op_cost(&op, 16, 16, 1);
@@ -3178,11 +3568,16 @@ pub(crate) mod tests {
         let list = parse_list(&blob);
         assert_eq!(
             list,
-            vec![Opcode::WarpRectilinear2 { planes: vec![k, wr2_set(&[(0, 1.0)])], center: [0.5, 0.25], reciprocal: true, optional: false }]
+            vec![Opcode::WarpRectilinear2 {
+                planes: vec![k, wr2_set(&[(0, 1.0)])],
+                center: [0.5, 0.25],
+                reciprocal: true,
+                header: Default::default()
+            }]
         );
         assert!(list[0].is_applied() && list[0].is_lens_correction());
         // written back as opcode 14, version 1.6.0.0, optional flag kept
-        let again = vec![Opcode::WarpRectilinear2 { planes: vec![k], center: [0.5, 0.5], reciprocal: false, optional: true }];
+        let again = vec![Opcode::WarpRectilinear2 { planes: vec![k], center: [0.5, 0.5], reciprocal: false, header: OpcodeHeader::OPTIONAL }];
         let bytes = write_list(&again);
         assert_eq!(bytes.get(4..8), Some(&14u32.to_be_bytes()[..]));
         assert_eq!(bytes.get(8..12), Some(&0x0106_0000u32.to_be_bytes()[..]));
@@ -3303,10 +3698,15 @@ pub(crate) mod tests {
 
     #[test]
     fn warp_list_order_and_the_optional_skip_rule() {
-        let wr2 = |optional| Opcode::WarpRectilinear2 { planes: vec![wr2_set(&[(0, 1.0)])], center: [0.5, 0.5], reciprocal: false, optional };
-        let wr = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
-        let fish = Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
-        let vig = Opcode::FixVignetteRadial { k: [0.0; 5], center: [0.5, 0.5] };
+        let wr2 = |optional: bool| Opcode::WarpRectilinear2 {
+            planes: vec![wr2_set(&[(0, 1.0)])],
+            center: [0.5, 0.5],
+            reciprocal: false,
+            header: if optional { OpcodeHeader::OPTIONAL } else { OpcodeHeader::REQUIRED },
+        };
+        let wr = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
+        let fish = Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
+        let vig = Opcode::FixVignetteRadial { k: [0.0; 5], center: [0.5, 0.5], header: Default::default() };
         let d = std::mem::discriminant::<Opcode>;
         let ids = |l: &[Opcode]| applied_ops(l).map(d).collect::<Vec<_>>();
         // WarpRectilinear2 (optional) then WarpRectilinear / WarpFisheye: the second is skipped
@@ -3335,7 +3735,7 @@ pub(crate) mod tests {
         assert_eq!(list.len(), 2);
         assert_eq!(applied_ops(&list).count(), 1);
         // a refused (Unknown) opcode 14 triggers no skip
-        let bad = Opcode::Unknown { id: 14, flags: 1, params: vec![] };
+        let bad = Opcode::Unknown { id: 14, params: vec![], header: OpcodeHeader::OPTIONAL };
         assert!(applied_ops(&[bad, wr]).any(|o| matches!(o, Opcode::WarpRectilinear { .. })));
     }
 
@@ -3352,14 +3752,19 @@ pub(crate) mod tests {
             (k[15], k[16], k[17], k[18]) = (0.001, -0.0005, lo, hi);
             k
         };
-        let wr2 = |planes: Vec<[f64; WR2_LEN]>, reciprocal, optional| Opcode::WarpRectilinear2 { planes, center: [0.5, 0.49], reciprocal, optional };
+        let wr2 = |planes: Vec<[f64; WR2_LEN]>, reciprocal, optional: bool| Opcode::WarpRectilinear2 {
+            planes,
+            center: [0.5, 0.49],
+            reciprocal,
+            header: if optional { OpcodeHeader::OPTIONAL } else { OpcodeHeader::REQUIRED },
+        };
         let ops = [
-            Opcode::WarpRectilinear { planes: vec![[1.0, 0.04, -0.01, 0.002, 0.003, -0.002]; 3], center: [0.5, 0.49] },
+            Opcode::WarpRectilinear { planes: vec![[1.0, 0.04, -0.01, 0.002, 0.003, -0.002]; 3], center: [0.5, 0.49], header: Default::default() },
             wr2(vec![set(0.0, 1.0)], false, false),
             wr2(vec![set(0.0, 1.0), set(0.1, 1.0), set(0.0, 0.8)], true, true),
             wr2(vec![set(0.05, 0.9)], false, false),
             wr2(vec![set(0.97, 1.0)], false, false),
-            Opcode::FixVignetteRadial { k: [-0.3, 0.1, -0.05, 0.02, -0.01], center: [0.5, 0.49] },
+            Opcode::FixVignetteRadial { k: [-0.3, 0.1, -0.05, 0.02, -0.01], center: [0.5, 0.49], header: Default::default() },
         ];
         let crop = crate::Rect::new;
         // (crop, whether the crop's farthest corner is the image's)
@@ -3395,7 +3800,10 @@ pub(crate) mod tests {
             assert_eq!(op.cropped(w, h, crop(0, 0, 2, 2)), None, "{op:?}");
         }
         // unsupported opcodes still have none
-        assert_eq!(Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }.cropped(w, h, kept[0].0), None);
+        assert_eq!(
+            Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }.cropped(w, h, kept[0].0),
+            None
+        );
     }
 
     /// A `WarpRectilinear2` whose lower valid radius is, once rescaled for the crop, just below, exactly at and just above 1
@@ -3415,7 +3823,7 @@ pub(crate) mod tests {
         {
             let mut k = wr2_set(&[(0, 1.0), (1, 0.05), (2, -0.03), (3, 0.002)]);
             (k[15], k[16], k[17], k[18]) = (0.001, -0.0005, lo, 1.0);
-            let op = Opcode::WarpRectilinear2 { planes: vec![k], center: centre, reciprocal: false, optional: false };
+            let op = Opcode::WarpRectilinear2 { planes: vec![k], center: centre, reciprocal: false, header: Default::default() };
             assert!(op.is_well_formed(), "{what}");
             let cropped = op.cropped(w, h, crop).unwrap_or_else(|| panic!("{what}: the correction is dropped"));
             assert!(cropped.is_well_formed());
@@ -3456,12 +3864,12 @@ pub(crate) mod tests {
         let mut high_min = wr2;
         (high_min[17], high_min[18]) = (0.98, 1.0);
         let warps = [
-            Opcode::WarpRectilinear { planes: vec![[0.97, 0.04, -0.01, 0.002, 0.003, -0.002]], center: [0.47, 0.53] },
-            Opcode::WarpRectilinear2 { planes: vec![wr2], center: [0.52, 0.46], reciprocal: false, optional: true },
-            Opcode::WarpRectilinear2 { planes: vec![wr2], center: [0.52, 0.46], reciprocal: true, optional: false },
-            Opcode::WarpRectilinear2 { planes: vec![to_one], center: [0.52, 0.46], reciprocal: false, optional: false },
-            Opcode::WarpRectilinear2 { planes: vec![to_one], center: [0.52, 0.46], reciprocal: true, optional: false },
-            Opcode::WarpRectilinear2 { planes: vec![high_min], center: [0.52, 0.46], reciprocal: false, optional: false },
+            Opcode::WarpRectilinear { planes: vec![[0.97, 0.04, -0.01, 0.002, 0.003, -0.002]], center: [0.47, 0.53], header: Default::default() },
+            Opcode::WarpRectilinear2 { planes: vec![wr2], center: [0.52, 0.46], reciprocal: false, header: OpcodeHeader::OPTIONAL },
+            Opcode::WarpRectilinear2 { planes: vec![wr2], center: [0.52, 0.46], reciprocal: true, header: Default::default() },
+            Opcode::WarpRectilinear2 { planes: vec![to_one], center: [0.52, 0.46], reciprocal: false, header: Default::default() },
+            Opcode::WarpRectilinear2 { planes: vec![to_one], center: [0.52, 0.46], reciprocal: true, header: Default::default() },
+            Opcode::WarpRectilinear2 { planes: vec![high_min], center: [0.52, 0.46], reciprocal: false, header: Default::default() },
         ];
         for op in &warps {
             let mut whole = ramp.clone();
@@ -3479,7 +3887,7 @@ pub(crate) mod tests {
             assert!(worst < 1e-4, "{op:?} → {re:?}: {worst}");
         }
         // the vignette: the corrected crop is the crop of the corrected whole, through `apply_list3` itself
-        let vignette = Opcode::FixVignetteRadial { k: [-0.3, 0.1, -0.05, 0.02, -0.01], center: [0.45, 0.55] };
+        let vignette = Opcode::FixVignetteRadial { k: [-0.3, 0.1, -0.05, 0.02, -0.01], center: [0.45, 0.55], header: Default::default() };
         let flat = Rgb32f::filled(w, h, [1.0; 3]);
         let mut whole = flat.clone();
         apply_list3(std::slice::from_ref(&vignette), &mut whole).unwrap();
@@ -3492,7 +3900,7 @@ pub(crate) mod tests {
         assert!(worst < 1e-6, "{worst}");
         // no change for a full-frame "crop"; nothing for other opcodes, tiny images or a crop past the edge
         assert_eq!(warps[0].cropped(w, h, crate::Rect::new(0, 0, w, h)).unwrap(), warps[0]);
-        assert!(Opcode::TrimBounds { top: 0, left: 0, bottom: 2, right: 2 }.cropped(w, h, crop).is_none());
+        assert!(Opcode::TrimBounds { top: 0, left: 0, bottom: 2, right: 2, header: Default::default() }.cropped(w, h, crop).is_none());
         assert!(warps[0].cropped(1, h, crate::Rect::new(0, 0, 1, h)).is_none());
         assert!(warps[0].cropped(w, h, crate::Rect::new(30, 0, 70, 50)).is_none());
         assert!(warps[0].cropped(w, h, crate::Rect::new(usize::MAX, 0, 70, 50)).is_none());
@@ -3543,7 +3951,16 @@ pub(crate) mod tests {
                     [([0.0, 0.0], [1.0, 1.0]), ([0.05, 0.1], [0.45, 0.3]), ([0.25, 0.25], [0.25, 0.25]), ([-0.2, 0.3], [0.7, 0.4])]
                 {
                     let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 2, row_pitch: 1, col_pitch: 1 };
-                    let op = Opcode::GainMap { area, points_v: 2, points_h: 3, spacing, origin, map_planes: 2, gains: gains.clone() };
+                    let op = Opcode::GainMap {
+                        area,
+                        points_v: 2,
+                        points_h: 3,
+                        spacing,
+                        origin,
+                        map_planes: 2,
+                        gains: gains.clone(),
+                        header: Default::default(),
+                    };
                     let Some(Opcode::GainMap { spacing: bs, origin: bo, gains: bg, .. }) = op.binned(k, w, h) else {
                         panic!("{w}x{h} k {k}: not binned")
                     };
@@ -3568,7 +3985,16 @@ pub(crate) mod tests {
         }
         // a spacing that cannot be walked reads the first point wherever it is: kept as it is, with its origin
         let area = Area { top: 0, left: 0, bottom: 36, right: 48, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-        let flat = |spacing| Opcode::GainMap { area, points_v: 1, points_h: 1, spacing, origin: [0.3, 0.3], map_planes: 1, gains: vec![1.5] };
+        let flat = |spacing| Opcode::GainMap {
+            area,
+            points_v: 1,
+            points_h: 1,
+            spacing,
+            origin: [0.3, 0.3],
+            map_planes: 1,
+            gains: vec![1.5],
+            header: Default::default(),
+        };
         let Some(Opcode::GainMap { spacing, origin, .. }) = flat([0.0, -1.0]).binned(3, 48, 36) else { panic!("not binned") };
         assert_eq!((spacing, origin), ([0.0, -1.0], [0.3, 0.3]));
     }
@@ -3578,8 +4004,8 @@ pub(crate) mod tests {
     #[test]
     fn binned_moves_areas_outward_passes_on_what_is_left_out_and_refuses_what_needs_every_pixel() {
         let area = Area { top: 5, left: 3, bottom: 13, right: 10, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-        let table = Opcode::MapTable { area, table: vec![0, 30000, 65535] };
-        let poly = Opcode::MapPolynomial { area, coefficients: vec![0.0, 2.0] };
+        let table = Opcode::MapTable { area, table: vec![0, 30000, 65535], header: Default::default() };
+        let poly = Opcode::MapPolynomial { area, coefficients: vec![0.0, 2.0], header: Default::default() };
         for op in [&table, &poly] {
             let (Some(Opcode::MapTable { area: a, .. }) | Some(Opcode::MapPolynomial { area: a, .. })) = op.binned(4, 40, 40) else {
                 panic!("{op:?}")
@@ -3591,33 +4017,42 @@ pub(crate) mod tests {
         }
         // an area that skips rows or columns needs every pixel
         for pitch in [(2, 1), (1, 2)] {
-            let skipping = Opcode::MapTable { area: Area { row_pitch: pitch.0, col_pitch: pitch.1, ..area }, table: vec![0, 65535] };
+            let skipping =
+                Opcode::MapTable { area: Area { row_pitch: pitch.0, col_pitch: pitch.1, ..area }, table: vec![0, 65535], header: Default::default() };
             assert!(skipping.binned(2, 40, 40).is_none(), "pitch {pitch:?}");
         }
         // per-row and per-column tables and bad pixels need every pixel
         for op in [
-            Opcode::DeltaPerRow { area, deltas: vec![0.0; 8] },
-            Opcode::DeltaPerColumn { area, deltas: vec![0.0; 7] },
-            Opcode::ScalePerRow { area, scales: vec![1.0; 8] },
-            Opcode::ScalePerColumn { area, scales: vec![1.0; 7] },
-            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 },
-            Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(1, 1)], rects: vec![] },
+            Opcode::DeltaPerRow { area, deltas: vec![0.0; 8], header: Default::default() },
+            Opcode::DeltaPerColumn { area, deltas: vec![0.0; 7], header: Default::default() },
+            Opcode::ScalePerRow { area, scales: vec![1.0; 8], header: Default::default() },
+            Opcode::ScalePerColumn { area, scales: vec![1.0; 7], header: Default::default() },
+            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0, header: Default::default() },
+            Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(1, 1)], rects: vec![], header: Default::default() },
         ] {
             assert!(op.binned(2, 40, 40).is_none(), "{op:?}");
         }
         // an opcode the appliers leave out is left out of the binned list too, as it is: not a reason to develop at full size
-        let malformed =
-            Opcode::GainMap { area, points_v: 2, points_h: 2, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![f32::NAN; 4] };
-        let nan_centre = Opcode::FixVignetteRadial { k: [0.1; 5], center: [f64::NAN, 0.5] };
-        let out_of_reach = Opcode::WarpRectilinear { planes: vec![[1.0; 6]; 5], center: [0.5, 0.5] };
+        let malformed = Opcode::GainMap {
+            area,
+            points_v: 2,
+            points_h: 2,
+            spacing: [1.0, 1.0],
+            origin: [0.0, 0.0],
+            map_planes: 1,
+            gains: vec![f32::NAN; 4],
+            header: Default::default(),
+        };
+        let nan_centre = Opcode::FixVignetteRadial { k: [0.1; 5], center: [f64::NAN, 0.5], header: Default::default() };
+        let out_of_reach = Opcode::WarpRectilinear { planes: vec![[1.0; 6]; 5], center: [0.5, 0.5], header: Default::default() };
         for op in [
-            Opcode::WarpFisheye { planes: vec![[1.0; 4]], center: [0.5, 0.5] },
-            Opcode::TrimBounds { top: 0, left: 0, bottom: 4, right: 4 },
-            Opcode::Unknown { id: 99, flags: 0, params: vec![1] },
+            Opcode::WarpFisheye { planes: vec![[1.0; 4]], center: [0.5, 0.5], header: Default::default() },
+            Opcode::TrimBounds { top: 0, left: 0, bottom: 4, right: 4, header: Default::default() },
+            Opcode::Unknown { id: 99, params: vec![1], header: Default::default() },
             malformed,
             nan_centre,
             out_of_reach,
-            Opcode::DeltaPerRow { area, deltas: vec![f32::NAN; 8] },
+            Opcode::DeltaPerRow { area, deltas: vec![f32::NAN; 8], header: Default::default() },
         ] {
             let kept = op.binned(2, 40, 40);
             if matches!(op, Opcode::DeltaPerRow { .. }) {
@@ -3627,21 +4062,34 @@ pub(crate) mod tests {
             assert_eq!(format!("{kept:?}"), format!("{:?}", Some(&op)), "{op:?}");
         }
         // a picture under one block, or a block of none, has no binned image; a lens opcode needs 2 x 2 blocks
-        let warp = Opcode::WarpRectilinear { planes: vec![[1.0, 0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let warp = Opcode::WarpRectilinear { planes: vec![[1.0, 0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
         assert!(table.binned(0, 40, 40).is_none() && table.binned(2, 1, 40).is_none() && table.binned(2, 40, 1).is_none());
         assert!(warp.binned(20, 40, 40).is_some() && warp.binned(21, 40, 40).is_none() && warp.binned(20, 39, 40).is_none());
         // a lens opcode that the full-size picture reads is re-expressed with the same kind of coefficients, and is
         // still an opcode a file could carry
-        for op in [warp, Opcode::FixVignetteRadial { k: [-0.3, 0.1, 0.0, 0.0, 0.0], center: [0.5, 0.5] }] {
+        for op in [warp, Opcode::FixVignetteRadial { k: [-0.3, 0.1, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }] {
             let b = op.binned(3, 50, 37).unwrap();
             assert!(b.is_well_formed() && b.is_applied() && std::mem::discriminant(&b) == std::mem::discriminant(&op), "{b:?}");
             assert_ne!(b, op, "the frame changed, so the opcode did");
         }
         // at k = 1 the lens opcodes and the gain map are the opcode itself
-        let wr2 = Opcode::WarpRectilinear2 { planes: vec![wr2_set(&[(0, 0.9), (2, -0.1)])], center: [0.47, 0.52], reciprocal: false, optional: true };
+        let wr2 = Opcode::WarpRectilinear2 {
+            planes: vec![wr2_set(&[(0, 0.9), (2, -0.1)])],
+            center: [0.47, 0.52],
+            reciprocal: false,
+            header: OpcodeHeader::OPTIONAL,
+        };
         assert_eq!(wr2.binned(1, 48, 36).as_ref(), Some(&wr2));
-        let shading =
-            Opcode::GainMap { area, points_v: 1, points_h: 2, spacing: [1.0, 0.5], origin: [0.0, 0.1], map_planes: 1, gains: vec![1.0, 1.2] };
+        let shading = Opcode::GainMap {
+            area,
+            points_v: 1,
+            points_h: 2,
+            spacing: [1.0, 0.5],
+            origin: [0.0, 0.1],
+            map_planes: 1,
+            gains: vec![1.0, 1.2],
+            header: Default::default(),
+        };
         assert_eq!(shading.binned(1, 48, 36).as_ref(), Some(&shading));
     }
 
