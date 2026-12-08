@@ -1,0 +1,3 @@
+## Fixes
+
+- **`FixVignetteRadial` in the raw crate follows the optical frame the render uses:** `apply_list` evaluated the vignette with centre `c*w`, pixel centre `x+0.5` and the `w × h` box's corner, while the warps, a crop's re-expression and the pipeline use `c*(w-1)`, pixel index `x` and the `(w-1) × (h-1)` box; a cropped vignette in a merged DNG was thus read under another convention than the one it was written for. It now takes the gain from `OpticalFrame` like everything else, so the DNG tone fit, the colour fits and the merges move by a sub-pixel amount (centre 0.5 px at most, radius 1/w); the in-app render is unchanged. Which convention the DNG specification itself intends was not checked against a copy.

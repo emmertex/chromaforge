@@ -1,2 +1,3 @@
 ### Previews read from part of a raw file
 - When the app shows a raw's embedded preview without reading the whole file, it now keeps every place the file may hold that preview: its maker note's, Nikon's second preview directory, Olympus's camera-settings preview and a RAF's own JPEG, as well as the ones it looked for before. A preview that lies inside the raw data is read whole instead of cut off.
+- A lossy DNG's picture is itself a JPEG kept as one large tile of the raw image. A preview of such a file read from part of it used to read only the first 64 KiB of that JPEG when the tile was over 256 KiB and hand a cut-off picture on; it is now read whole. A lossless raw's single tile is still not read for a preview.
