@@ -579,7 +579,8 @@ fn the_import_bar_keeps_its_controls_and_the_breadcrumb_gives_way() {
     std::fs::write(deep.join("p.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
     let mut seen_gives_way = false;
     // (window width, the controls its bar holds): at 1200 only Show and Include subfolders fit beside Import and
-    // Develop (with the Import columns at their shared 320), from 1400 Take too; the breadcrumb used to push each of them out
+    // Develop (with the Import columns at their shared default of 290), from 1400 Take too; the breadcrumb used to
+    // push each of them out
     let cases: [(f32, &[&str]); 4] = [
         (1200.0, &["check:includeSubfolders", "button:browseShow-0"]),
         (1400.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),

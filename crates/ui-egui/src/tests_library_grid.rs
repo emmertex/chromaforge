@@ -15,13 +15,8 @@ const SETTLE: Duration = Duration::from_secs(120);
 fn library() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
-    // fixed column widths: with the left column at 320 and the right at 290 or more, a window this wide leaves the
-    // toolbar no room for the rating, flag and colour-label group, and these tests look for it
-    let r = h.request(
-        "ui.set",
-        json!({"module": "library", "view": "photoGrid", "leftPanel": true, "right": "none", "leftWidth": 268.0, "rightWidth": 270.0}),
-        T,
-    );
+    // the shipped column widths: at 1600 points the toolbar still has room for the rating, flag and colour-label group
+    let r = h.request("ui.set", json!({"module": "library", "view": "photoGrid", "leftPanel": true, "right": "none"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     h

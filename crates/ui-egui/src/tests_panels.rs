@@ -2260,8 +2260,9 @@ fn deep_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     }
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     let mut h = folders_app_sized(&paths, size);
-    // a left column narrower than these deep paths need: at 320 the 26-level chain fits even at the narrowest step (no
-    // sideways bar) and the long library path fits at full steps (no narrowing), so neither test would see its subject
+    // a left column narrower than these deep paths need: a wider one could fit the 26-level chain even at the
+    // narrowest step (no sideways bar) and the long library path fits at full steps (no narrowing), so neither test
+    // would see its subject
     let r = h.request("ui.set", json!({"leftWidth": 268.0}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);

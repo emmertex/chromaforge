@@ -1193,10 +1193,11 @@ impl PanelWidth {
 /// 1.0 to 2.0, three UI font sizes and five languages: the widest column needs about 270 to 340 points in English at
 /// the default font and 400 to 440 in the longest languages at the largest font. The minimum is a floor, not a fit (a
 /// column's contents are cut at its edge, the person widens it to taste; Develop's sliders keep a usable track down to
-/// 200, and two 200-point columns leave a 900-point window 500 for the photo); the default fits every column in English
-/// at the default font but one; the maximum is above everything measured, and the same on both sides so Shift-drag can
-/// give equal widths.
-pub const SIDE_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 320.0, max: 520.0 };
+/// 200, and two 200-point columns leave a 900-point window 500 for the photo); the default, 290, is a little under the
+/// widest English column's need (so that a 1600-point window still leaves the Library toolbar room for its rating, flag
+/// and label group; a few of the widest columns are then cut at their edge in English at the default font); the
+/// maximum is above everything measured, and the same on both sides so Shift-drag can give equal widths.
+pub const SIDE_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 290.0, max: 520.0 };
 /// The left sidebar (sources, albums, folders).
 pub const LEFT_WIDTH: PanelWidth = SIDE_WIDTH;
 /// The right panel (Edit, Masking, Info, …).
