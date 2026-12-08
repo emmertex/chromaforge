@@ -869,7 +869,7 @@ pub fn repair_pixels(raw: &mut lcc_raw::RawImage, opts: &RawOptions) -> lcc_pipe
                 fixes.extend(known.iter().copied());
                 // a known pixel's cluster mates (they fail the single-photo checks one by one)
                 if !known.is_empty() {
-                    let grown = lcc_raw::defects::grow(raw, &known);
+                    let grown = lcc_raw::defects::grow(raw, &known, &found);
                     grow_truncated = grown.truncated;
                     fixes.extend(grown.fixes);
                 }

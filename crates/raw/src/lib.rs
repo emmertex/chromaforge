@@ -842,9 +842,23 @@ impl SiteNorm {
     /// The normalised value of raw sample `v` (1.0 at the white level, 0.0 for a non-finite result).
     #[inline(always)]
     pub(crate) fn apply(self, v: f32) -> f32 {
-        let d = v - self.black;
-        let n = if d == self.range { 1.0 } else { d * self.scale };
+        let n = self.scaled(v);
         if n.is_finite() { n } else { 0.0 }
+    }
+
+    /// [`SiteNorm::apply`] without the guard on the result: 1.0 at the white level, a non-finite value stays one. For the
+    /// defect detectors, which judge an overflowing sample as such (`defects::View::judge` refuses a non-finite excess)
+    /// rather than reading it as black.
+    #[inline(always)]
+    pub(crate) fn scaled(self, v: f32) -> f32 {
+        let d = v - self.black;
+        if d == self.range { 1.0 } else { d * self.scale }
+    }
+
+    /// The raw sample a normalised value `n` stands for at this site: the inverse of [`SiteNorm::scaled`] (up to rounding).
+    #[inline(always)]
+    pub(crate) fn raw_of(self, n: f32) -> f32 {
+        n / self.scale + self.black
     }
 }
 

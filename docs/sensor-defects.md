@@ -26,7 +26,9 @@ camera recorded it.
 
 ### How one photo is judged (`crates/raw/src/defects.rs`)
 
-On black-subtracted values (1 = white), each sample is compared with the up to 8 nearest samples of its colour:
+On black-subtracted values (1 = white, each sample read against its own site's black level and range, the rule of
+`normalized()`: a sample at the white level is exactly 1 whatever the black levels differ by), each sample is compared with
+the up to 8 nearest samples of its colour:
 
 | | condition (photo correction / map learning) |
 |---|---|
@@ -139,7 +141,7 @@ noise calibration for AI denoise can read the same figures). Format version 1 (`
 | `rowNoise`, `columnNoise` | sigma of the row and column means (green): banding |
 | `hot` `[{x, y, s, kind, level}]` | samples above `offset + max(10 σ, 0.004)`, strongest first (`kind`: stuck from 0.97 up, else hot), in the part of the active area the correction reaches (3 pixels in from its edge) |
 
-All levels are normalised: 0 = the file's black level, 1 = its white level.
+All levels are normalised: 0 = the site's black level, 1 = its white level (`range` is white − the mean black level).
 
 ## Sensor dust
 

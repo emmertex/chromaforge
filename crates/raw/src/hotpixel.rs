@@ -19,6 +19,12 @@
 //!    pairs, so a single lit neighbour doesn't count.
 //! 4. The rest are replaced by the median of their same-colour neighbours.
 //!
+//! **Black levels.** The pass works in counts above one black level. Where the photo's black level differs from site to
+//! site (a repeat pattern, row and column offsets) every sample is first read against its own site's black and range, the
+//! rule of `normalized()` ([`SiteNorm`]), and put back on the mean black level ([`equalised`]), so that a photosite is
+//! compared with its neighbours' light and not with their black level; a replacement goes back through the same rule. With
+//! one black level for every site this is skipped and the samples are read as they are.
+//!
 //! If more than [`MAX_SHARE`] of the photosites are *candidates* (step 2, counted before the real-light filter of step 3,
 //! so a star field whose stars would all be kept still counts them), the image doesn't fit the model (a synthetic
 //! pattern, a star field shot through a pinhole) and nothing is changed: a genuine hot pixel in such a frame stays too.
@@ -26,7 +32,7 @@
 
 use crate::cfa_offsets::{FlatOffsets, MAX_NEIGHBOURS, MIN_NEIGHBOURS, same_colour_offsets};
 use crate::robust::{MAD_TO_SIGMA, median_mid_mean, median_mid_mean_sorted};
-use crate::{Cfa, RawData, RawImage};
+use crate::{BlackLevel, Cfa, RawData, RawImage, Rect, SiteNorm};
 use rayon::prelude::*;
 
 // the tuning diagnostics (the app's `PROFILE_HOT_PIXELS` environment variable), in a file of their own so this one reads as the pass;
@@ -182,10 +188,46 @@ impl View<'_> {
     }
 }
 
+/// The photo's samples of the active area read against their own site's black level and put back on the mean black level
+/// (`mean`) and range (`white − mean`): the site's normalised value ([`SiteNorm`]) as counts of the mean site. `None` when
+/// every site's black level is the mean (nothing to equalise: the samples are used as they are). `Err(())` when a black
+/// level entry is not a finite number or the black levels overflow.
+fn equalised(d: &[u16], w: usize, a: Rect, black: &BlackLevel, white: f32) -> Result<Option<Vec<u16>>, ()> {
+    let slack = crate::defects::black_deviation(black, a);
+    if !slack.is_finite() {
+        return Err(());
+    }
+    if slack == 0.0 {
+        return Ok(None);
+    }
+    let mean = SiteNorm::new(white, black.mean());
+    let mut out = d.to_vec();
+    out.par_chunks_mut(w).enumerate().skip(a.y).take(a.height).for_each(|(y, row)| {
+        for x in a.x..a.x + a.width {
+            let Some(site) = row.get_mut(x) else { continue };
+            let own = SiteNorm::new(white, black.at(x - a.x, y - a.y, 0, 1));
+            *site = counts(mean.raw_of(own.scaled(f32::from(*site))));
+        }
+    });
+    Ok(Some(out))
+}
+
+/// A replacement value found on the mean black level, on the black level and range of its own site.
+fn on_site(value: u16, (x, y): (usize, usize), a: Rect, black: &BlackLevel, white: f32) -> u16 {
+    let mean = SiteNorm::new(white, black.mean());
+    let own = SiteNorm::new(white, black.at(x.saturating_sub(a.x), y.saturating_sub(a.y), 0, 1));
+    counts(own.raw_of(mean.scaled(f32::from(value))))
+}
+
+/// Stored counts from a computed value (rounded, within the `u16` range; a NaN reads 0).
+fn counts(v: f32) -> u16 {
+    v.round().clamp(0.0, f32::from(u16::MAX)) as u16
+}
+
 impl RawImage {
     /// Replace isolated hot photosites by the median of their same-colour neighbours (see the module docs).
     /// Returns how many were replaced. Only single-plane integer CFA data is examined: float data, several samples a
-    /// photosite, a missing or unusable CFA, a non-finite black level, a buffer that doesn't match the dimensions, an
+    /// photosite, a missing or unusable CFA, a non-finite black level (or a non-finite entry in its pattern or offsets), a buffer that doesn't match the dimensions, an
     /// active area that is not inside the image or is under `4 * MARGIN` photosites either way, an image too small to
     /// fit the noise model, and a CFA some of whose positions have too few same-colour neighbours are all left as they
     /// are (0 replaced), without a message: a damaged file is the decoder's to report, not this pass's.
@@ -213,9 +255,12 @@ impl RawImage {
         }
         // (inside the image, and a margin from its edges: `x_end - MARGIN` and the like can't wrap)
         let (x0, x1, y0, y1) = (a.x + MARGIN, x_end - MARGIN, a.y + MARGIN, y_end - MARGIN);
-        let range = (self.white.iter().copied().fold(0.0f32, f32::max) - black).max(1.0);
+        let white = self.white.iter().copied().fold(0.0f32, f32::max);
+        let range = (white - black).max(1.0);
+        // (every site's black level read as the mean one, when they differ: see the module docs)
+        let Ok(equal) = equalised(d.as_slice(), w, a, &self.black, white) else { return 0 };
         let fixes = {
-            let v = View { d: d.as_slice(), w, pw: cfa.width, ph: cfa.height, phases: &phases };
+            let v = View { d: equal.as_deref().unwrap_or(d.as_slice()), w, pw: cfa.width, ph: cfa.height, phases: &phases };
             let Some(noise) = noise_model(&v, (x0, x1, y0, y1), black, range) else { return 0 };
             let candidates = candidates(&v, (x0, x1, y0, y1), black, noise);
             let sites = (x1 - x0) * (y1 - y0);
@@ -236,7 +281,7 @@ impl RawImage {
         for &(x, y, r) in &fixes {
             // (inside the image: the candidates come from the active area, which was checked against it)
             if let Some(site) = d.get_mut(y * w + x) {
-                *site = r;
+                *site = if equal.is_some() { on_site(r, (x, y), a, &self.black, white) } else { r };
             }
         }
         fixes.len()

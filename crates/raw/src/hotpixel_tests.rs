@@ -799,3 +799,108 @@ fn the_profile_report_counts_what_the_pass_found() {
     assert!(quiet_text.contains("bright photosites in dark surroundings: 1"), "{quiet_text}");
     assert!(quiet_text.contains("1 candidates, 1 real light"), "{quiet_text}");
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// F07: black levels that differ from site to site
+
+/// A 256 × 256 RGGB mosaic of one normalised light (`LEVEL` counts above black at the mean black level, the same
+/// fraction of each site's own range everywhere), plus a little noise (±4 counts), on the black level `black`.
+fn lit_on(black: BlackLevel, seed: u64) -> RawImage {
+    let mut r = flat(256, 256);
+    let light = f32::from(LEVEL) / (16383.0 - f32::from(BLACK));
+    let mut draw = Draw(seed);
+    let w = r.width;
+    r.data = RawData::U16(
+        (0..w * 256)
+            .map(|i| {
+                let b = black.at(i % w, i / w, 0, 1);
+                (b + light * (16383.0 - b) + 2.0 * draw.normal()).round().clamp(0.0, 65535.0) as u16
+            })
+            .collect(),
+    );
+    r.black = black;
+    r
+}
+
+/// The 2 × 2 black pattern of a spread of `s` counts between the two greens, red and blue between them.
+fn pattern(s: f32) -> BlackLevel {
+    let b = f32::from(BLACK);
+    BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![b, b + s, b, b + s / 2.0], delta_h: vec![], delta_v: vec![] }
+}
+
+/// Row and column offsets that differ at random, up to `s` counts: a same-colour neighbour is on another black level.
+fn offsets(s: f32, seed: u64) -> BlackLevel {
+    let mut draw = Draw(seed);
+    let mut table = |n: usize| (0..n).map(|_| (draw.uniform() + 0.5) * s).collect::<Vec<f32>>();
+    BlackLevel { repeat_rows: 1, repeat_cols: 1, values: vec![f32::from(BLACK)], delta_h: table(256), delta_v: table(256) }
+}
+
+/// Hot photosites of every colour (red, both greens, blue) 1500 counts above their surroundings, far apart.
+const SITES: [(usize, usize); 4] = [(100, 100), (141, 100), (100, 141), (141, 141)];
+
+/// F07: a hot photosite is found, and replaced by what its surroundings say, whatever the spread of the black levels
+/// (0, 5, 20 and 100 counts), on a 2 × 2 pattern and on random row and column offsets; and the same photo without it has
+/// nothing to replace. With the black level of every site read as the mean one, a pattern of 20 counts or more makes the
+/// greens of one phase look lit beside a red or blue hot photosite (it is taken for light and left), and random offsets make
+/// so many photosites candidates that the whole pass discards its result.
+#[test]
+fn hot_photosites_are_found_whatever_the_spread_of_the_black_levels() {
+    for s in [0.0f32, 5.0, 20.0, 100.0] {
+        for (name, black) in [("pattern", pattern(s)), ("offsets", offsets(s, 17))] {
+            let clean = lit_on(black.clone(), 5);
+            let mut r = clean.clone();
+            assert_eq!(r.suppress_hot_pixels(), 0, "{name} {s}: a clean photo has nothing to replace");
+            assert_eq!(r.data, clean.data, "{name} {s}");
+            let mut r = clean.clone();
+            for &(x, y) in &SITES {
+                bump(&mut r, x, y, 1500);
+            }
+            assert_eq!(r.suppress_hot_pixels(), SITES.len(), "{name} {s}");
+            for &(x, y) in &SITES {
+                // (back on its own site's black level: within the noise of what the clean photo has there)
+                let (got, want) = (f32::from(px(&r, x, y)), f32::from(px(&clean, x, y)));
+                assert!((got - want).abs() <= 12.0 + s * 0.01 * 2000.0 / 15000.0, "{name} {s} ({x}, {y}): {got} vs {want}");
+            }
+        }
+    }
+}
+
+/// F07: the same black level for every site is read as it is: nothing is copied or rescaled (the result of a photo with the
+/// pattern's four entries equal, or one value, is the same).
+#[test]
+fn one_black_level_for_every_site_is_not_equalised() {
+    let a = lit_on(BlackLevel::uniform(f32::from(BLACK)), 9);
+    let mut b = a.clone();
+    b.black = pattern(0.0);
+    let (mut a, mut b) = (a, b);
+    for r in [&mut a, &mut b] {
+        for &(x, y) in &SITES {
+            bump(r, x, y, 1500);
+        }
+    }
+    assert_eq!((a.suppress_hot_pixels(), b.suppress_hot_pixels()), (4, 4));
+    assert_eq!(a.data, b.data);
+    assert!(equalised(samples(&a), 256, Rect::new(0, 0, 256, 256), &BlackLevel::uniform(512.0), 16383.0) == Ok(None));
+    assert!(equalised(samples(&a), 256, Rect::new(0, 0, 256, 256), &pattern(0.0), 16383.0) == Ok(None));
+    assert!(matches!(equalised(samples(&a), 256, Rect::new(0, 0, 256, 256), &pattern(1.0), 16383.0), Ok(Some(_))));
+}
+
+/// F07: a black level entry that is not a finite number leaves the photo as it is (0 replaced), the pattern, the column
+/// offsets and the row offsets alike.
+#[test]
+fn a_non_finite_black_level_entry_leaves_the_photo_alone() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for black in [
+            BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![512.0, 512.0, bad, 512.0], delta_h: vec![], delta_v: vec![] },
+            BlackLevel { repeat_rows: 1, repeat_cols: 1, values: vec![512.0], delta_h: vec![0.0, bad], delta_v: vec![] },
+            BlackLevel { repeat_rows: 1, repeat_cols: 1, values: vec![512.0], delta_h: vec![], delta_v: vec![bad] },
+        ] {
+            let mut r = lit_on(BlackLevel::uniform(512.0), 3);
+            bump(&mut r, 100, 100, 1500);
+            r.black = black;
+            let before = r.data.clone();
+            assert_eq!(r.suppress_hot_pixels(), 0, "{bad}");
+            assert_eq!(r.data, before, "{bad}");
+        }
+    }
+}

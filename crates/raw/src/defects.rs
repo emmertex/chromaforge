@@ -36,7 +36,7 @@
 
 use crate::cfa_offsets::{FlatOffsets, MIN_NEIGHBOURS};
 use crate::robust::{median_mid_mean_sorted, median_upper, median_upper_sorted, sigma_of_median_abs_difference};
-use crate::{Cfa, RawData, RawImage, Rect};
+use crate::{Cfa, RawData, RawImage, Rect, SiteNorm};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -220,7 +220,11 @@ pub(crate) struct View<'a> {
     w: usize,
     pub(crate) cpp: usize,
     pub(crate) area: Rect,
-    /// 1 / (white − black) per sample.
+    /// The white level per sample (`RawImage::white_at`).
+    white: Vec<f32>,
+    /// 1 / (white − the mean black level) per sample: the conversion between normalised values and stored counts that the
+    /// quick test and the pre-filter of [`detect`] work with (they compare counts, see [`BlackSlack`]). NOT how a sample is
+    /// normalised: [`View::val`] reads each site against its own black level ([`SiteNorm`], the rule of `normalized()`).
     pub(crate) scale: Vec<f32>,
     /// Same-colour neighbour offsets per CFA position (nearest first, at most 8); one entry without a CFA.
     table: Vec<Vec<(isize, isize)>>,
@@ -235,9 +239,11 @@ impl<'a> View<'a> {
             return None;
         }
         let cfa = raw.cfa.as_ref().filter(|_| raw.cpp == 1);
-        let scale = (0..raw.cpp)
-            .map(|s| {
-                let range = raw.white_at(s) - raw.black.mean();
+        let white: Vec<f32> = (0..raw.cpp).map(|s| raw.white_at(s)).collect();
+        let scale = white
+            .iter()
+            .map(|w| {
+                let range = w - raw.black.mean();
                 if range > 0.0 && range.is_finite() { 1.0 / range } else { 1.0 }
             })
             .collect();
@@ -248,7 +254,7 @@ impl<'a> View<'a> {
         if table.iter().any(|t| t.len() < MIN_VIEW_NEIGHBOURS) {
             return None;
         }
-        Some(View { raw, w: raw.width, cpp: raw.cpp, area, scale, table, cfa })
+        Some(View { raw, w: raw.width, cpp: raw.cpp, area, white, scale, table, cfa })
     }
 
     #[inline]
@@ -297,10 +303,21 @@ impl<'a> View<'a> {
         self.raw.black.at(x.saturating_sub(self.area.x), y.saturating_sub(self.area.y), s, self.cpp)
     }
 
-    /// Black-subtracted, white-normalised value.
+    /// How sample `s` at `(x, y)` is normalised: against its own black level, so that a sample at the white level reads
+    /// exactly 1.0 whatever the black spread, as in `normalized()`, the three-sample develop and the binned develop
+    /// ([`SiteNorm`] is the one rule). A site whose range (white − black) is not a finite number reads unscaled.
+    #[inline]
+    fn site(&self, x: usize, y: usize, s: usize) -> SiteNorm {
+        let black = self.black(x, y, s);
+        let white = self.white.get(s).copied().unwrap_or(65535.0);
+        SiteNorm::new(if (white - black).is_finite() { white } else { f32::NAN }, black)
+    }
+
+    /// Black-subtracted, white-normalised value ([`View::site`]). An overflowing float sample stays non-finite (`judge`
+    /// refuses it), unlike `normalized()`, which reads it as black.
     #[inline]
     pub(crate) fn val(&self, x: usize, y: usize, s: usize) -> f32 {
-        (self.raw_at(x, y, s) - self.black(x, y, s)) * self.scale.get(s).copied().unwrap_or(1.0)
+        self.site(x, y, s).scaled(self.raw_at(x, y, s))
     }
 
     fn offsets(&self, x: usize, y: usize) -> &[(isize, isize)] {
@@ -310,6 +327,14 @@ impl<'a> View<'a> {
     /// The pattern's period `(columns, rows)`: `(1, 1)` without a CFA.
     pub(crate) fn cfa_period(&self) -> (usize, usize) {
         self.cfa.map_or((1, 1), |c| (c.width.max(1), c.height.max(1)))
+    }
+
+    /// The smallest `white − mean black level` over the samples: the range [`View::scale`] is the reciprocal of, 0 when any is
+    /// not a positive finite number (the scale then falls back to 1, and the stored-count tests let everything through).
+    pub(crate) fn mean_range(&self) -> f32 {
+        let mean = self.raw.black.mean();
+        let r = self.white.iter().map(|w| w - mean).fold(f32::INFINITY, f32::min);
+        if r > 0.0 && r.is_finite() { r } else { 0.0 }
     }
 
     /// The part of the active area the checks and the correction reach: [`MARGIN`] pixels in from each edge. Exactly the
@@ -327,15 +352,24 @@ impl<'a> View<'a> {
         within(x, a.x, a.width) && within(y, a.y, a.height)
     }
 
-    /// Values of the same-colour neighbours, sorted ascending, into `buf`.
-    fn neighbours(&self, x: usize, y: usize, s: usize, buf: &mut Vec<f32>) {
+    /// Values of the same-colour neighbours of sample `s` at `(x, y)` inside the active area, sorted ascending, into
+    /// `buf`: the one gathering of "what the neighbours say", for the checks (`known` is `None`: every neighbour), for
+    /// [`grow`] and for [`correct`] (`known`: the samples listed as defects, which do not count as neighbours).
+    fn neighbours_except(&self, x: usize, y: usize, s: usize, known: Option<&Known>, buf: &mut Vec<f32>) {
         buf.clear();
         for &(dx, dy) in self.offsets(x, y) {
-            if let Some((nx, ny)) = self.step(x, y, dx, dy) {
-                buf.push(self.val(nx, ny, s));
+            let Some((nx, ny)) = self.step(x, y, dx, dy) else { continue };
+            if known.is_some_and(|k| k.contains(&Fix { x: nx as u32, y: ny as u32, s: s as u8 })) {
+                continue;
             }
+            buf.push(self.val(nx, ny, s));
         }
         buf.sort_by(f32::total_cmp);
+    }
+
+    /// Values of the same-colour neighbours, sorted ascending, into `buf`.
+    fn neighbours(&self, x: usize, y: usize, s: usize, buf: &mut Vec<f32>) {
+        self.neighbours_except(x, y, s, None, buf);
     }
 
     /// Robust noise sigma per colour: the median absolute difference of same-colour samples along sampled rows, as a
@@ -528,6 +562,10 @@ pub(crate) fn coprime_stride(min: usize, period: usize) -> usize {
     (min.max(1)..).take(period + 1).find(|&n| gcd(n, period) == 1).unwrap_or(1)
 }
 
+/// The samples known to be defects: what [`grow`] and [`correct`] leave out of a neighbourhood. Keyed by position and
+/// sample (the one key type of both), not by data index: a listed sample outside the frame must not alias a real one.
+type Known = std::collections::HashSet<Fix>;
+
 /// The 8 pixels around one.
 fn ring8() -> Vec<(isize, isize)> {
     let mut v: Vec<(isize, isize)> = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))).filter(|&o| o != (0, 0)).collect();
@@ -545,24 +583,30 @@ pub fn same_colour_offsets(cfa: &Cfa, px: usize, py: usize) -> Vec<(isize, isize
 /// [`MIN_NEIGHBOURS`] nearest same-colour neighbours, by the floor `fr` (in counts), or darker than [`DEAD_HALF`] of `mn`,
 /// the darkest of them, above `black` (the full check follows only then).
 ///
-/// `black` is the mean black level and the samples sit on per-site black levels, so the stored counts are not the
-/// black-subtracted ones `judge` works with. `slack` ([`BlackSlack`]) widens each test by what the black levels can move
-/// it: the bright test by the black *spread* (`v` and a neighbour differ in black by at most that), the dark one by the
-/// black *deviation* from the mean (each of the two black-subtractions here is off by up to that: `v` counts in full,
-/// the neighbour `DEAD_HALF` of it). With a uniform black both are 0 and this is the plain comparison. The same slack
-/// the [`Prefilter`] takes, so the two tests drop nothing `judge` takes on a per-site black.
+/// `black` is the mean black level, and `judge` reads each sample against the black level of its own site
+/// ([`SiteNorm`]: `(count − black_site) / (white − black_site)`), so the stored counts are not the normalised values it
+/// works with. `slack` ([`BlackSlack`]) widens each test by what the black levels can move it, in two ways:
+/// - the black levels themselves: the bright test by the black *spread* (`v` and a neighbour differ in black by at most
+///   that), the dark one by the black *deviation* from the mean (each of the two black-subtractions here is off by up to
+///   that: `v` counts in full, the neighbour `DEAD_HALF` of it);
+/// - the range each site is divided by, `white − black_site`, which is not the mean one: a normalised value is off by at
+///   most the share `rel` ([`BlackSlack::rel`]) of its size, `|count − black|` (plus the deviation), whichever way.
+///
+/// With a uniform black all three are 0 and this is the plain comparison. The same slack the [`Prefilter`] takes, so the two
+/// tests drop nothing `judge` takes on a per-site black.
 #[inline]
 fn quick_test(v: f32, mx: f32, mn: f32, fr: f32, black: f32, slack: &BlackSlack) -> bool {
-    let bright = v > mx + fr - slack.spread;
-    let dark = v - black < DEAD_HALF * (mn - black) + (1.0 + DEAD_HALF) * slack.deviation && mn - black + slack.deviation > 0.0;
+    let bright = v > mx + fr - slack.widen(v, mx, black);
+    let by_range = slack.by_range((v - black).abs() + DEAD_HALF * (mn - black).abs() + (1.0 + DEAD_HALF) * slack.deviation);
+    let dark = v - black < DEAD_HALF * (mn - black) + (1.0 + DEAD_HALF) * slack.deviation + by_range && mn - black + slack.deviation > 0.0;
     bright || dark
 }
 
 /// What per-site black levels can move the stored-count tests of [`detect`] by (see [`quick_test`] and [`Prefilter`]), over
 /// the positions of an area (stored counts). Each bound runs over the entries [`crate::BlackLevel::at`] can read there (the
 /// first `area.width` of `delta_h`, the first `area.height` of `delta_v`), a missing entry counting as the 0.0 `at` adds
-/// for it. Both are infinite when any entry of the three tables isn't a finite number (`f32::min`/`max` would swallow a
-/// NaN), a bound that lets everything through, and both are 0 for a uniform black.
+/// for it. All are infinite when any entry of the three tables isn't a finite number (`f32::min`/`max` would swallow a
+/// NaN), a bound that lets everything through, and all are 0 for a uniform black.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BlackSlack {
     /// The most two positions' black levels differ by: the ranges of the repeat pattern and of the row and column deltas,
@@ -571,13 +615,39 @@ struct BlackSlack {
     /// The most any position's black level differs from the mean black level (`BlackLevel::mean`, the repeat pattern's
     /// mean): the farthest repeat entry from it, plus the largest delta in magnitude (columns and rows).
     deviation: f32,
+    /// How far a site's own range (`white − black_site`) is from the mean-black one (`white − mean`), as a share of its own:
+    /// at most `deviation / (range − deviation)`, so a normalised value `n` of one reading is within `rel × |n|` of the
+    /// other's. 0 for a uniform black; infinite when the deviation reaches the range (or there is no range: the scale falls
+    /// back to 1 and nothing can be said about the sites that don't).
+    rel: f32,
+}
+
+impl BlackSlack {
+    /// The most the range can move a quantity whose magnitude (in stored counts) is at most `mag`.
+    #[inline]
+    fn by_range(&self, mag: f32) -> f32 {
+        if self.rel == 0.0 {
+            0.0
+        } else if self.rel.is_finite() {
+            self.rel * mag
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    /// The most the black levels and the ranges together can move the difference of two stored counts `a` and `b` (one
+    /// of them a sample, the other a neighbour) from the difference of their normalised values, in counts.
+    #[inline]
+    fn widen(&self, a: f32, b: f32, black: f32) -> f32 {
+        self.spread + self.by_range((a - black).abs() + (b - black).abs() + 2.0 * self.deviation)
+    }
 }
 
 /// The [`BlackSlack`] of `b` over `area`: the entries `BlackLevel::at` can read there, a missing delta entry counting as
-/// the 0.0 `at` adds for it.
-fn black_slack(b: &crate::BlackLevel, area: Rect) -> BlackSlack {
+/// the 0.0 `at` adds for it. `range` is [`View::mean_range`].
+fn black_slack(b: &crate::BlackLevel, area: Rect, range: f32) -> BlackSlack {
     if !b.values.iter().chain(&b.delta_h).chain(&b.delta_v).all(|v| v.is_finite()) {
-        return BlackSlack { spread: f32::INFINITY, deviation: f32::INFINITY };
+        return BlackSlack { spread: f32::INFINITY, deviation: f32::INFINITY, rel: f32::INFINITY };
     }
     // the smallest and largest of the first `len` entries of `v`, the ones past its end reading as 0.0; None if it reads none
     let extent = |v: &[f32], len: usize| {
@@ -587,40 +657,62 @@ fn black_slack(b: &crate::BlackLevel, area: Rect) -> BlackSlack {
         }
         (lo <= hi).then_some((lo, hi))
     };
-    let range = |e: Option<(f32, f32)>| e.map_or(0.0, |(lo, hi)| hi - lo);
+    let range_of = |e: Option<(f32, f32)>| e.map_or(0.0, |(lo, hi)| hi - lo);
     let reach = |e: Option<(f32, f32)>, centre: f32| e.map_or(0.0, |(lo, hi)| (hi - centre).max(centre - lo).max(0.0));
     let (values, dh, dv) = (extent(&b.values, b.values.len()), extent(&b.delta_h, area.width), extent(&b.delta_v, area.height));
     let finite = |x: f32| if x.is_finite() { x } else { f32::INFINITY };
-    BlackSlack { spread: finite(range(values) + range(dh) + range(dv)), deviation: finite(reach(values, b.mean()) + reach(dh, 0.0) + reach(dv, 0.0)) }
+    let spread = finite(range_of(values) + range_of(dh) + range_of(dv));
+    let deviation = finite(reach(values, b.mean()) + reach(dh, 0.0) + reach(dv, 0.0));
+    // (every site's range is at least `range − deviation`; a deviation of 0 leaves every site on the mean black)
+    let rel = if deviation == 0.0 {
+        0.0
+    } else if range > deviation {
+        finite(deviation / (range - deviation))
+    } else {
+        f32::INFINITY
+    };
+    BlackSlack { spread, deviation, rel }
+}
+
+/// The most any position's black level in `area` differs from the mean black level ([`BlackSlack::deviation`]): 0 for a
+/// black level that is the same everywhere (what the hot-pixel pass takes as nothing to equalise), infinite for a
+/// non-finite entry.
+pub(crate) fn black_deviation(b: &crate::BlackLevel, area: Rect) -> f32 {
+    black_slack(b, area, 0.0).deviation
 }
 
 /// The second, tighter test of the fast loop in `detect`: a necessary condition of [`View::judge`] in stored counts, so
 /// that a sample that can't be a defect never reaches `judge`. It may let a non-defect through; it must never drop one
 /// `judge` takes (`detect_plain` in the tests is the oracle, and the boundary tests pin each term).
 ///
-/// What `judge` needs, in black-subtracted, white-normalised values (`scale` = 1 / (white − black)), `hi` and `lo` the
-/// brightest and darkest of ALL the neighbours:
+/// What `judge` needs, in black-subtracted, white-normalised values (`scale` = 1 / (white − mean black), `hi` and `lo` the
+/// brightest and darkest of ALL the neighbours):
 /// - hot or stuck: `v − hi > need` with `need = max(k·σ, [ratio·median,] floor) >= floor`, so `v − hi > floor`;
 /// - dead: `median > dead_min` and `lo − v > max(k·σ, DEAD_HALF·median)`, so `lo − v > DEAD_HALF·dead_min`.
 ///
 /// In stored counts that is `v − hi > floor / scale` and `lo − v > DEAD_HALF·dead_min / scale`, give or take the black levels
-/// of the two positions, which differ by at most `spread` ([`BlackSlack`], the same slack [`quick_test`] takes): hence the `− spread` slack in each bound.
-/// 0.999 keeps rounding in `scale` and the f32 sums from ever dropping a sample exactly on a bound. The constants of
-/// `judge` this mirrors are `floor`, `dead_min` and [`DEAD_HALF`]; if `judge` changes, change this.
+/// of the two positions, which differ by at most `spread`, and the ranges the two are divided by, which move each
+/// normalised value by at most the share `rel` of its size ([`BlackSlack`], the same slack [`quick_test`] takes; both come
+/// together in [`BlackSlack::widen`]). 0.999 keeps rounding in `scale` and the f32 sums from ever dropping a sample exactly
+/// on a bound. The constants of `judge` this mirrors are `floor`, `dead_min` and [`DEAD_HALF`]; if `judge` changes, change this.
 struct Prefilter {
     bright_over: f32,
     dark_under: f32,
+    /// The mean black level (what `slack` is measured from).
+    black: f32,
+    slack: BlackSlack,
 }
 
 impl Prefilter {
-    fn new(floor_raw: f32, dead_min: f32, scale: f32, spread: f32) -> Prefilter {
-        Prefilter { bright_over: floor_raw * 0.999 - spread, dark_under: DEAD_HALF * dead_min / scale * 0.999 - spread }
+    fn new(floor_raw: f32, dead_min: f32, scale: f32, black: f32, slack: BlackSlack) -> Prefilter {
+        Prefilter { bright_over: floor_raw * 0.999, dark_under: DEAD_HALF * dead_min / scale * 0.999, black, slack }
     }
 
     /// Might `judge` take the sample of stored value `v` among neighbours of stored values `lo..=hi`?
     #[inline(always)]
     fn passes(&self, v: f32, hi: u16, lo: u16) -> bool {
-        v > f32::from(hi) + self.bright_over || v < f32::from(lo) - self.dark_under
+        let (hi, lo) = (f32::from(hi), f32::from(lo));
+        v > hi + (self.bright_over - self.slack.widen(v, hi, self.black)) || v < lo - (self.dark_under - self.slack.widen(v, lo, self.black))
     }
 }
 
@@ -638,7 +730,7 @@ pub fn detect(raw: &RawImage, t: &Thresholds) -> Detection {
     let (y0, y1) = (a.y + MARGIN, a.y + a.height - MARGIN);
     let (x0, x1) = (a.x + MARGIN, a.x + a.width - MARGIN);
     let black = raw.black.mean();
-    let slack = black_slack(&raw.black, a);
+    let slack = black_slack(&raw.black, a, view.mean_range());
     let floor_raw: Vec<f32> = view.scale.iter().map(|s| t.floor / s).collect();
     let fast = match (&raw.data, view.cpp, view.cfa) {
         (RawData::U16(d), 1, Some(c)) if c.width > 0 && c.height > 0 => Some((d.as_slice(), c.width, c.height)),
@@ -655,7 +747,7 @@ pub fn detect(raw: &RawImage, t: &Thresholds) -> Detection {
         })
         .collect();
     // the second, tighter test of the fast loop (see [`Prefilter`])
-    let pre = Prefilter::new(floor_raw.first().copied().unwrap_or(0.0), t.dead_min, view.scale.first().copied().unwrap_or(1.0), slack.spread);
+    let pre = Prefilter::new(floor_raw.first().copied().unwrap_or(0.0), t.dead_min, view.scale.first().copied().unwrap_or(1.0), black, slack);
     let found: Vec<Defect> = (y0..y1)
         .into_par_iter()
         .flat_map_iter(|y| {
@@ -776,23 +868,19 @@ fn grow_cap(seeds: usize) -> usize {
 /// the seed's excess and by the noise (a saturated defect blooms into its neighbours) — are defects too: returned, up
 /// to [`GROW_STEPS`] (two) steps out from the seeds, and while the list stays within `4 × seeds + 64` samples; past that
 /// the next step is not taken and [`Grown::truncated`] says so (a very large cluster is more likely a smear than a cluster).
-pub fn grow(raw: &RawImage, seeds: &[Fix]) -> Grown {
+///
+/// `found` is the [`detect`] of this same `raw`: its measured noise is the one the thresholds above are scaled by (the photo's
+/// noise is measured once, not again here).
+pub fn grow(raw: &RawImage, seeds: &[Fix], found: &Detection) -> Grown {
     let Some(view) = View::new(raw) else { return Grown::default() };
-    let noise = view.noise();
-    let mut have: std::collections::HashSet<(u32, u32, u8)> = seeds.iter().map(|f| (f.x, f.y, f.s)).collect();
+    let noise = found.noise;
+    let mut have: Known = seeds.iter().copied().collect();
     let mut out = Vec::new();
     let mut truncated = false;
     let mut buf = Vec::with_capacity(8);
     // (the median of a sample's same-colour neighbours that aren't known defects)
-    let base = |x: usize, y: usize, s: usize, have: &std::collections::HashSet<(u32, u32, u8)>, buf: &mut Vec<f32>| {
-        buf.clear();
-        for &(dx, dy) in view.offsets(x, y) {
-            let Some((nx, ny)) = view.step(x, y, dx, dy) else { continue };
-            if !have.contains(&(nx as u32, ny as u32, s as u8)) {
-                buf.push(view.val(nx, ny, s));
-            }
-        }
-        buf.sort_by(f32::total_cmp);
+    let base = |x: usize, y: usize, s: usize, have: &Known, buf: &mut Vec<f32>| {
+        view.neighbours_except(x, y, s, Some(have), buf);
         median_upper_sorted(buf)
     };
     let mut frontier: Vec<(Fix, f32)> = Vec::new();
@@ -814,8 +902,8 @@ pub fn grow(raw: &RawImage, seeds: &[Fix]) -> Grown {
                         continue;
                     };
                     for ns in 0..view.cpp {
-                        let key = (nx as u32, ny as u32, ns as u8);
-                        if have.contains(&key) {
+                        let fix = Fix { x: nx as u32, y: ny as u32, s: ns as u8 };
+                        if have.contains(&fix) {
                             continue;
                         }
                         let Some(m) = base(nx, ny, ns, &have, &mut buf) else { continue };
@@ -824,8 +912,7 @@ pub fn grow(raw: &RawImage, seeds: &[Fix]) -> Grown {
                         // (a saturated defect blooms into its neighbours: a halo far fainter than itself, still a
                         // bright ring on a dark exposure)
                         if e > (excess / GROW_EXCESS_DIV).max(GROW_SIGMAS * sigma).max(MIN_LIT_EXCESS) && e > GROW_LEVEL_SHARE * m.max(0.0) {
-                            have.insert(key);
-                            let fix = Fix { x: key.0, y: key.1, s: key.2 };
+                            have.insert(fix);
                             out.push(fix);
                             next.push((fix, e));
                         }
@@ -858,8 +945,7 @@ pub fn correct(raw: &mut RawImage, fixes: &[Fix]) -> usize {
     }
     let new: Vec<(usize, f32)> = {
         let Some(view) = View::new(raw) else { return 0 };
-        let set: std::collections::HashSet<usize> =
-            fixes.iter().filter(|f| (f.s as usize) < view.cpp).filter_map(|f| view.index(f.x as usize, f.y as usize, f.s as usize)).collect();
+        let known: Known = fixes.iter().copied().collect();
         let mut written: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut buf = Vec::with_capacity(8);
         fixes
@@ -869,20 +955,12 @@ pub fn correct(raw: &mut RawImage, fixes: &[Fix]) -> usize {
                 if s >= view.cpp || !view.inner(x, y) {
                     return None;
                 }
-                buf.clear();
-                for &(dx, dy) in view.offsets(x, y) {
-                    let Some((nx, ny)) = view.step(x, y, dx, dy) else { continue };
-                    if view.index(nx, ny, s).is_some_and(|i| !set.contains(&i)) {
-                        buf.push(view.val(nx, ny, s));
-                    }
-                }
-                buf.sort_by(f32::total_cmp);
+                view.neighbours_except(x, y, s, Some(&known), &mut buf);
                 // (None for no usable neighbour: the sample is left as it is)
                 let med = median_mid_mean_sorted(&buf)?;
-                let scale = view.scale.get(s).copied().unwrap_or(1.0);
                 let i = view.index(x, y, s)?;
                 // (a sample listed twice gets the same value both times: write it once)
-                written.insert(i).then_some((i, med / scale + view.black(x, y, s)))
+                written.insert(i).then_some((i, view.site(x, y, s).raw_of(med)))
             })
             .collect()
     };

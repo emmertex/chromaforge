@@ -76,6 +76,12 @@ pub(crate) fn sky(x: f32, y: f32) -> [f32; 3] {
     [0.10 + 0.05 * t, 0.18 + 0.06 * t + 0.0002 * x, 0.30 + 0.04 * t]
 }
 
+/// [`super::grow`] with the noise measured on the photo itself, as the `detect` of the same photo has it.
+fn grow(raw: &RawImage, seeds: &[Fix]) -> Grown {
+    let noise = View::new(raw).map(|v| v.noise()).unwrap_or_default();
+    super::grow(raw, seeds, &Detection { noise, ..Default::default() })
+}
+
 fn has(d: &Detection, x: usize, y: usize) -> Option<DefectKind> {
     d.defects.iter().find(|q| q.x as usize == x && q.y as usize == y).map(|q| q.kind)
 }
@@ -396,7 +402,7 @@ fn detect_plain(raw: &RawImage, t: &Thresholds) -> Detection {
     let (y0, y1) = (a.y + MARGIN, a.y + a.height - MARGIN);
     let (x0, x1) = (a.x + MARGIN, a.x + a.width - MARGIN);
     let black = raw.black.mean();
-    let slack = black_slack(&raw.black, a);
+    let slack = black_slack(&raw.black, a, view.mean_range());
     let floor_raw: Vec<f32> = view.scale.iter().map(|s| t.floor / s).collect();
     let mut found: Vec<Defect> = Vec::new();
     let mut buf = Vec::with_capacity(8);
@@ -719,7 +725,9 @@ fn a_dead_sample_whose_darkest_neighbour_is_on_a_lower_black_is_kept() {
     let mut dv = vec![0.0f32; 70];
     dh[x - 2] = -150.0;
     dv[y - 2] = -150.0;
-    let raw = black_scene(delta_black(dh, dv), 800, x, y, 160);
+    // (900 counts above black: each site is read against its own range, and a neighbour on a lower black has a larger one, so
+    // the 800 counts that were just over `dead_min` of the mean range are just under it there)
+    let raw = black_scene(delta_black(dh, dv), 900, x, y, 160);
     assert_prefilter_is_transparent(&raw, &Thresholds::LEARN, (x, y), Some(DefectKind::Dead));
 }
 
@@ -774,7 +782,7 @@ fn odd_black_and_white_levels_do_not_make_the_prefilter_drop_defects() {
 #[test]
 fn black_slack_spread_covers_what_the_black_level_can_read_in_the_area() {
     let area = Rect::new(0, 0, 10, 8);
-    let spread = |b: &BlackLevel| black_slack(b, area).spread;
+    let spread = |b: &BlackLevel| black_slack(b, area, RANGE).spread;
     let with = |values: Vec<f32>, dh: Vec<f32>, dv: Vec<f32>| BlackLevel { repeat_rows: 2, repeat_cols: 2, values, delta_h: dh, delta_v: dv };
     // nothing varies
     assert_eq!(spread(&BlackLevel::uniform(BLACK)), 0.0);
@@ -1255,12 +1263,13 @@ fn float_data_is_replaced_without_rounding() {
     assert_eq!(counts_at(&r, 30, 30), 4501.0);
 }
 
-/// A black level that varies by position, and by active-area origin: the replacement is `median / scale + black at the
-/// sample`, with the neighbours each read against their own black.
+/// A black level that varies by position, and by active-area origin: the replacement is the neighbours' median, each read
+/// against its own site's black and range, put back on the sample's own site (`SiteNorm`).
 #[test]
 fn the_replacement_follows_the_black_level_of_its_own_position() {
     let (ax, ay, aw, ah) = (7usize, 5usize, 50usize, 44usize);
-    let level = 3000.0f32;
+    // (the same normalised light everywhere, so the expected value is exact whatever the site's range)
+    let light = 3000.0f32 / RANGE;
     let black = BlackLevel {
         repeat_rows: 1,
         repeat_cols: 1,
@@ -1272,14 +1281,20 @@ fn the_replacement_follows_the_black_level_of_its_own_position() {
         let mut raw = flat(64, 56, Cfa::bayer("RGGB"), 0);
         raw.active_area = Rect::new(ax, ay, aw, ah);
         raw.black = black.clone();
-        let stored: Vec<f32> = (0..64usize * 56).map(|i| black.at((i % 64).saturating_sub(ax), (i / 64).saturating_sub(ay), 0, 1) + level).collect();
+        let stored: Vec<f32> = (0..64usize * 56)
+            .map(|i| {
+                let b = black.at((i % 64).saturating_sub(ax), (i / 64).saturating_sub(ay), 0, 1);
+                b + light * (raw.white[0] - b)
+            })
+            .collect();
         raw.data = if float { RawData::F32(stored) } else { RawData::U16(stored.iter().map(|v| v.round() as u16).collect()) };
         raw
     };
     for (x, y) in [(30usize, 25usize), (ax + MARGIN, ay + MARGIN), (ax + aw - MARGIN - 1, ay + ah - MARGIN - 1)] {
         for float in [false, true] {
             let mut raw = build(float);
-            let want = black.at(x - ax, y - ay, 0, 1) + level;
+            let b = black.at(x - ax, y - ay, 0, 1);
+            let want = b + light * (raw.white[0] - b);
             let i = y * 64 + x;
             // the sample is hot: far above its own black + level
             match &mut raw.data {
@@ -1289,7 +1304,7 @@ fn the_replacement_follows_the_black_level_of_its_own_position() {
             assert_eq!(correct(&mut raw, &[Fix { x: x as u32, y: y as u32, s: 0 }]), 1);
             let got = raw.data.get(i);
             assert!(
-                (got - want).abs() <= 0.51,
+                (got - want).abs() <= 1.01,
                 "({x}, {y}) float {float}: {got} vs {want} (a black level taken from the wrong position is off by tens)"
             );
         }
@@ -1536,45 +1551,66 @@ fn a_dead_sample_beside_a_neighbour_on_a_lower_black_is_still_found() {
 #[test]
 fn the_black_slack_bounds_what_per_site_black_levels_can_do() {
     let area = Rect::new(0, 0, 10, 8);
-    let slack = |b: &BlackLevel| black_slack(b, area);
+    let slack = |b: &BlackLevel| black_slack(b, area, RANGE);
+    // (a deviation `d` moves a site's range, `RANGE − mean black`... by at most the share d / (RANGE − d) of its own)
+    let rel = |d: f32| d / (RANGE - d);
     let with = |values: Vec<f32>, dh: Vec<f32>, dv: Vec<f32>| BlackLevel { repeat_rows: 2, repeat_cols: 2, values, delta_h: dh, delta_v: dv };
-    assert_eq!(slack(&BlackLevel::uniform(BLACK)), BlackSlack { spread: 0.0, deviation: 0.0 });
-    assert_eq!(slack(&with(vec![], vec![], vec![])), BlackSlack { spread: 0.0, deviation: 0.0 });
+    assert_eq!(slack(&BlackLevel::uniform(BLACK)), BlackSlack { spread: 0.0, deviation: 0.0, rel: 0.0 });
+    assert_eq!(slack(&with(vec![], vec![], vec![])), BlackSlack { spread: 0.0, deviation: 0.0, rel: 0.0 });
     // pattern 10 25 12 20: mean 16.75, range 15, farthest entry from the mean 8.25
-    assert_eq!(slack(&with(vec![10.0, 25.0, 12.0, 20.0], vec![], vec![])), BlackSlack { spread: 15.0, deviation: 8.25 });
+    assert_eq!(slack(&with(vec![10.0, 25.0, 12.0, 20.0], vec![], vec![])), BlackSlack { spread: 15.0, deviation: 8.25, rel: rel(8.25) });
     // a column delta of 100 on every column: no spread, a deviation of 100 (the mean black does not include it)
-    assert_eq!(slack(&with(vec![10.0], vec![100.0; 10], vec![])), BlackSlack { spread: 0.0, deviation: 100.0 });
+    assert_eq!(slack(&with(vec![10.0], vec![100.0; 10], vec![])), BlackSlack { spread: 0.0, deviation: 100.0, rel: rel(100.0) });
     // ... and on fewer columns than the area: the missing ones read 0, so a spread of 100 and the same deviation
-    assert_eq!(slack(&with(vec![10.0], vec![100.0; 9], vec![])), BlackSlack { spread: 100.0, deviation: 100.0 });
-    assert_eq!(slack(&with(vec![10.0], vec![-30.0; 4], vec![50.0, -70.0])), BlackSlack { spread: 30.0 + 120.0, deviation: 30.0 + 70.0 });
+    assert_eq!(slack(&with(vec![10.0], vec![100.0; 9], vec![])), BlackSlack { spread: 100.0, deviation: 100.0, rel: rel(100.0) });
+    assert_eq!(
+        slack(&with(vec![10.0], vec![-30.0; 4], vec![50.0, -70.0])),
+        BlackSlack { spread: 30.0 + 120.0, deviation: 30.0 + 70.0, rel: rel(100.0) }
+    );
     for bad in [f32::NAN, f32::INFINITY] {
         let s = slack(&with(vec![10.0], vec![0.0, bad], vec![]));
-        assert_eq!((s.spread, s.deviation), (f32::INFINITY, f32::INFINITY));
+        assert_eq!((s.spread, s.deviation, s.rel), (f32::INFINITY, f32::INFINITY, f32::INFINITY));
     }
     // entries whose spread overflows: an infinite spread, and a deviation that is at least as large as any count
     let s = slack(&with(vec![f32::MAX, -f32::MAX], vec![], vec![]));
     assert_eq!(s.spread, f32::INFINITY);
     assert!(s.deviation >= f32::MAX);
+    assert_eq!(s.rel, f32::INFINITY);
+    // the share is infinite when the deviation reaches the range (or no range is known: 0), 0 for a deviation of 0 whatever the range
+    let dev100 = with(vec![10.0], vec![100.0; 10], vec![]);
+    assert_eq!(black_slack(&dev100, area, 100.0).rel, f32::INFINITY, "deviation == range");
+    assert!(black_slack(&dev100, area, 100.5).rel.is_finite(), "deviation just under the range");
+    assert_eq!(black_slack(&dev100, area, 0.0).rel, f32::INFINITY);
+    assert_eq!(black_slack(&BlackLevel::uniform(BLACK), area, 0.0).rel, 0.0);
 }
 
 /// The quick test on its own: the slack widens each side and a uniform black leaves it the plain comparison.
 #[test]
 fn the_quick_test_takes_the_slack_on_each_side() {
-    let none = BlackSlack { spread: 0.0, deviation: 0.0 };
+    let none = BlackSlack { spread: 0.0, deviation: 0.0, rel: 0.0 };
     // bright: v > mx + fr
     assert!(!quick_test(110.0, 100.0, 90.0, 10.0, 0.0, &none));
     assert!(quick_test(110.5, 100.0, 90.0, 10.0, 0.0, &none));
-    let spread = BlackSlack { spread: 4.0, deviation: 0.0 };
+    let spread = BlackSlack { spread: 4.0, deviation: 0.0, rel: 0.0 };
     assert!(quick_test(106.5, 100.0, 90.0, 10.0, 0.0, &spread));
     assert!(!quick_test(106.0, 100.0, 90.0, 10.0, 0.0, &spread));
     // dark: v − black < 0.5 (mn − black) and mn − black > 0
     assert!(quick_test(40.0, 100.0, 100.0, 1000.0, 0.0, &none) && !quick_test(50.0, 100.0, 100.0, 1000.0, 0.0, &none));
     assert!(!quick_test(-5.0, 0.0, 0.0, 1000.0, 0.0, &none), "no lit neighbour: not a dark candidate");
-    let dev = BlackSlack { spread: 0.0, deviation: 10.0 };
+    let dev = BlackSlack { spread: 0.0, deviation: 10.0, rel: 0.0 };
     assert!(quick_test(64.0, 100.0, 100.0, 1000.0, 0.0, &dev) && !quick_test(65.0, 100.0, 100.0, 1000.0, 0.0, &dev), "0.5 × 100 + 1.5 × 10 = 65");
     // an infinite slack lets everything through
-    let inf = BlackSlack { spread: f32::INFINITY, deviation: f32::INFINITY };
+    let inf = BlackSlack { spread: f32::INFINITY, deviation: f32::INFINITY, rel: f32::INFINITY };
     assert!(quick_test(0.0, 1e9, 0.0, 1.0, 0.0, &inf));
+    // the range's share (1 %) of the magnitudes: bright, v > mx + fr − rel × (|v − black| + |mx − black| + 2 × deviation)
+    let rel = BlackSlack { spread: 0.0, deviation: 0.0, rel: 0.01 };
+    // (110 vs 100 and a floor of 10: the plain test refuses; the 1 % of 210 counts = 2.1 admits it)
+    assert!(!quick_test(110.0, 100.0, 90.0, 10.0, 0.0, &none));
+    assert!(quick_test(108.0, 100.0, 90.0, 10.0, 0.0, &rel), "108 > 100 + 10 − 0.01 × 208 = 107.92");
+    assert!(!quick_test(107.9, 100.0, 90.0, 10.0, 0.0, &rel), "107.9 < 107.921");
+    // ... and the dark test: v < 0.5 mn + rel × (v + 0.5 mn), i.e. v < 51.0101 for mn = 100
+    assert!(quick_test(51.0, 100.0, 100.0, 1000.0, 0.0, &rel) && !quick_test(51.1, 100.0, 100.0, 1000.0, 0.0, &rel));
+    assert!(!quick_test(51.0, 100.0, 100.0, 1000.0, 0.0, &none));
 }
 
 /// The numbers the detector and the dark frame share are one set.
@@ -1651,4 +1687,196 @@ fn merge_repair_of_hostile_frames_does_not_panic() {
     let mut f = mosaic(160, 120, Cfa::bayer("RGGB"), 1, 0.004, sky);
     f.data = RawData::F32(vec![0.5; 160 * 120]);
     let _ = f.repair_for_merge(all);
+}
+
+// ---- F07: one normalisation rule (SiteNorm) for the detectors -----------------------------------------------------------------
+
+/// The 2 × 2 black pattern of a spread of `s` counts between the two greens, red and blue in between (RGGB: red, green on a
+/// red row, green on a blue row, blue).
+fn site_pattern(s: f32) -> BlackLevel {
+    BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![BLACK, BLACK + s, BLACK, BLACK + s / 2.0], delta_h: vec![], delta_v: vec![] }
+}
+
+/// Column and row offsets of up to `s` counts, a different one at every column and row.
+fn site_offsets(s: f32, seed: u64) -> BlackLevel {
+    let mut n = Noise(seed);
+    let mut table = |len: usize| (0..len).map(|_| (n.next() * 0.3 + 0.5).clamp(0.0, 1.0) * s).collect::<Vec<f32>>();
+    BlackLevel { repeat_rows: 1, repeat_cols: 1, values: vec![BLACK], delta_h: table(80), delta_v: table(70) }
+}
+
+/// An 80 × 70 RGGB mosaic of one normalised `light` (0..1 of each site's own range, `WHITE` the white level) and a little
+/// noise, on the position-dependent `black`.
+fn lit_on_site_black(black: BlackLevel, light: f32) -> RawImage {
+    let mut raw = mosaic(80, 70, Cfa::bayer("RGGB"), 1, 0.0015, |_, _| [light; 3]);
+    let w = raw.width;
+    if let RawData::U16(d) = &mut raw.data {
+        for (i, v) in d.iter_mut().enumerate() {
+            let n = (f32::from(*v) - BLACK) / (WHITE - BLACK);
+            let b = black.at(i % w, i / w, 0, 1);
+            *v = (b + n * (WHITE - b)).round().clamp(0.0, 65535.0) as u16;
+        }
+    }
+    raw.black = black;
+    raw
+}
+
+/// `count` of sample `(x, y)` that reads `light` of its own site's range.
+fn site_count(raw: &RawImage, x: usize, y: usize, light: f32) -> u16 {
+    let b = raw.black.at(x, y, 0, 1);
+    (b + light * (WHITE - b)).round() as u16
+}
+
+/// F07: a sample at the white level reads exactly 1.0 and one at its own black level 0.0, at every site, whatever the black
+/// levels differ by: the rule of `normalized()` (`SiteNorm`), not a range taken against the mean black level (which reads
+/// `(white − black) / (white − mean)`: above 1 for a site under the mean, below it for one over).
+#[test]
+fn a_sample_at_white_reads_exactly_one_at_every_site() {
+    for s in [0.0f32, 5.0, 20.0, 100.0, 800.0] {
+        for (name, black) in [("pattern", site_pattern(s)), ("offsets", site_offsets(s, 3))] {
+            for white in [WHITE, 4095.0, 65535.0, 15999.0] {
+                let mut raw = lit_on_site_black(black.clone(), 0.2);
+                raw.white = vec![white];
+                let (w, h) = (raw.width, raw.height);
+                let at_white: Vec<u16> = vec![white as u16; w * h];
+                let own_black: Vec<u16> = (0..w * h).map(|i| raw.black.at(i % w, i / w, 0, 1).round() as u16).collect();
+                for (what, data, want) in [("white", at_white, 1.0f32), ("black", own_black, 0.0)] {
+                    raw.data = RawData::U16(data);
+                    let view = View::new(&raw).expect("view");
+                    for (x, y) in [(10usize, 10usize), (11, 10), (10, 11), (11, 11), (37, 29), (60, 50)] {
+                        // (a pattern or offset entry that is not a whole number of counts reads off by the rounding)
+                        let got = view.val(x, y, 0);
+                        assert!(
+                            if what == "white" { got == want } else { got.abs() < 5e-4 },
+                            "{name} spread {s} white {white}: the sample at {what} at ({x}, {y}) reads {got}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// F07: a planted hot pixel and a planted stuck pixel (at the white level) are found, as what they are, and a clean photo of
+/// the same light has no defects at all, at a black spread of 0, 5, 20 and 100 counts, on a 2 × 2 pattern and on random row
+/// and column offsets, at both thresholds; every loop agrees with the one that judges every sample.
+#[test]
+fn a_planted_hot_and_stuck_pixel_are_found_at_every_black_spread_and_a_clean_photo_has_none() {
+    let mut found = 0;
+    for s in [0.0f32, 5.0, 20.0, 100.0] {
+        for (name, black) in [("pattern", site_pattern(s)), ("offsets", site_offsets(s, 11))] {
+            let clean = lit_on_site_black(black, 0.2);
+            for t in [&Thresholds::LEARN, &Thresholds::CORRECT] {
+                let all = detect_exhaustive(&clean, t);
+                assert!(all.defects.is_empty(), "{name} {s}: false defects {:?}", all.defects);
+                assert_eq!(detect(&clean, t), all, "{name} {s}");
+            }
+            let mut raw = clean.clone();
+            let (hot, stuck) = ((30usize, 30usize), (51usize, 41usize));
+            let (hi, si) = (hot.1 * raw.width + hot.0, stuck.1 * raw.width + stuck.0);
+            let (hc, sc) = (site_count(&raw, hot.0, hot.1, 0.35), site_count(&raw, stuck.0, stuck.1, 1.0));
+            if let RawData::U16(d) = &mut raw.data {
+                d[hi] = hc;
+                d[si] = sc;
+            }
+            for t in [&Thresholds::LEARN, &Thresholds::CORRECT] {
+                let all = detect_exhaustive(&raw, t);
+                assert_eq!(has(&all, hot.0, hot.1), Some(DefectKind::Hot), "{name} {s}: {all:?}");
+                assert_eq!(has(&all, stuck.0, stuck.1), Some(DefectKind::Stuck), "{name} {s}: {all:?}");
+                assert_eq!(all.defects.len(), 2, "{name} {s}: {:?}", all.defects);
+                assert_eq!(detect(&raw, t), all, "{name} {s}");
+                assert_eq!(detect_plain(&raw, t), all, "{name} {s}");
+                found += all.defects.len();
+            }
+        }
+    }
+    assert_eq!(found, 4 * 2 * 2 * 2);
+}
+
+/// F07, the clip boundary: a sample at 0.975 of its OWN site's range is clipped (`CLIP` 0.97) and stuck, even where its black
+/// level is 500 counts over the mean one (read against the mean range it would be 0.944 and only hot); one at 0.965 is hot.
+#[test]
+fn the_clip_level_is_a_share_of_the_sites_own_range() {
+    // greens on a red row 800 counts over, blue 400 over: mean + 300, so the green candidate's site is 500 over it
+    let black =
+        BlackLevel { repeat_rows: 2, repeat_cols: 2, values: vec![BLACK, BLACK + 800.0, BLACK, BLACK + 400.0], delta_h: vec![], delta_v: vec![] };
+    let (x, y) = (31usize, 30usize);
+    assert_eq!(black.at(x, y, 0, 1), BLACK + 800.0);
+    for (light, want) in [(0.975f32, DefectKind::Stuck), (0.965, DefectKind::Hot)] {
+        let mut raw = lit_on_site_black(black.clone(), 0.2);
+        let c = site_count(&raw, x, y, light);
+        let i = y * raw.width + x;
+        if let RawData::U16(d) = &mut raw.data {
+            d[i] = c;
+        }
+        for t in [&Thresholds::LEARN, &Thresholds::CORRECT] {
+            let all = detect_exhaustive(&raw, t);
+            assert_eq!(has(&all, x, y), Some(want), "light {light}: {all:?}");
+            assert_eq!(detect(&raw, t), all, "light {light}");
+        }
+    }
+}
+
+/// F07: the stored-count tests (quick test, pre-filter) drop nothing `judge` takes when the range each site is divided by
+/// differs from the mean one: bright photos, samples past the white level, large black spreads. Many small photos, judged
+/// every way.
+#[test]
+fn the_stored_count_tests_drop_nothing_on_bright_photos_with_per_site_black_levels() {
+    let mut n = Noise(4242);
+    let mut rnd = move |amp: f32| n.next() * amp;
+    let mut compared = 0;
+    for round in 0..300u64 {
+        let cfa = if round % 5 == 4 { Cfa::xtrans() } else { Cfa::bayer(["RGGB", "BGGR", "GRBG", "GBRG"][(round % 4) as usize]).expect("bayer") };
+        // bright fields (0.5 .. 1.1 of the range: some past the white level), black levels that move by up to ~400 counts
+        let level = 0.5 + 0.015 * (round % 40) as f32;
+        let mut raw = mosaic(56, 56, Some(cfa), 1, 0.0015, |_, _| [level, level * 1.02, level * 0.98]);
+        let amp = [40.0, 120.0, 300.0][(round % 3) as usize];
+        let black = BlackLevel {
+            repeat_rows: 2,
+            repeat_cols: 2,
+            values: (0..4).map(|_| BLACK + rnd(amp)).collect(),
+            delta_h: (0..56).map(|_| rnd(amp)).collect(),
+            delta_v: (0..56).map(|_| rnd(amp)).collect(),
+        };
+        let w = raw.width;
+        if let RawData::U16(d) = &mut raw.data {
+            for (i, v) in d.iter_mut().enumerate() {
+                let light = (f32::from(*v) - BLACK) / (WHITE - BLACK);
+                let b = black.at(i % w, i / w, 0, 1);
+                *v = (b + light * (WHITE - b)).round().clamp(0.0, 65535.0) as u16;
+            }
+        }
+        raw.black = black;
+        sprinkle(&mut raw, round * 29 + 3);
+        for t in [&Thresholds::LEARN, &Thresholds::CORRECT] {
+            let want = detect_exhaustive(&raw, t);
+            assert_eq!(detect_plain(&raw, t), want, "round {round}: the quick test dropped a defect judge takes");
+            assert_eq!(detect(&raw, t), want, "round {round}: the pre-filter dropped a defect judge takes");
+            compared += want.defects.len();
+        }
+    }
+    assert!(compared > 300, "only {compared} defects compared");
+}
+
+/// F07, the range term of the slack: every site's black level is 400 counts over the mean one (a column offset on every
+/// column: no spread at all), so each is divided by a range 400 counts under the mean one (`RANGE`) and a hot sample clears
+/// the floor by `floor × (RANGE − 400)`, which is 3 counts under what the mean range says. The stored-count tests (quick test
+/// and pre-filter) must keep the samples in that gap, which `judge` takes.
+#[test]
+fn a_hot_sample_in_the_gap_between_the_mean_range_and_its_own_is_still_found() {
+    let (x, y) = (40usize, 30usize);
+    let t = Thresholds::LEARN;
+    let own = t.floor * (RANGE - 400.0); // 127.87
+    let by_mean = 0.999 * t.floor * RANGE; // 130.9
+    assert!(own < 128.0 && 130.0 < by_mean && by_mean < 131.0, "{own} {by_mean}");
+    for e in 124u16..=134 {
+        let mut raw = scene_with_deltas(0, vec![400.0; 80], vec![]);
+        if let RawData::U16(d) = &mut raw.data {
+            d[y * 80 + x] += e;
+        }
+        let all = detect_exhaustive(&raw, &t);
+        // (judge: `excess > floor` in the site's own range, so from 128 counts on)
+        assert_eq!(has(&all, x, y), (e >= 128).then_some(DefectKind::Hot), "excess {e}: {all:?}");
+        assert_eq!(detect_plain(&raw, &t), all, "excess {e}: quick test");
+        assert_eq!(detect(&raw, &t), all, "excess {e}: pre-filter");
+    }
 }
