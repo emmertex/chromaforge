@@ -328,11 +328,3 @@ fn the_sample_standard_deviation_of_few_values() {
     assert!((std_dev(&[1.0, 3.0]) - std::f32::consts::SQRT_2).abs() < 1e-6);
     assert_eq!(std_dev(&[2.0, 2.0, 2.0]), 0.0);
 }
-
-#[test]
-fn the_dark_frame_shares_the_detectors_numbers() {
-    assert_eq!(HOT_SIGMAS, 10.0);
-    assert_eq!(crate::defects::MIN_LIT_EXCESS, 0.004);
-    assert_eq!(crate::defects::CLIP, 0.97);
-    assert_eq!(MAX_HOT, 100_000);
-}

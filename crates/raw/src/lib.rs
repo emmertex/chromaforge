@@ -1502,6 +1502,51 @@ mod tests {
         assert!(grey.data.iter().all(|p| *p == [0.5; 3]));
     }
 
+    /// F38: the accelerator is offered a Bayer mosaic only from 4 × 4 up (the Bayer methods, and so its kernel, start there):
+    /// at 3, 4 and 5 on each axis it is asked exactly when both are 4 or more, and a refusal (or no ask) is the CPU's picture.
+    #[test]
+    fn the_accelerator_is_offered_a_mosaic_from_four_by_four_up() {
+        let (w, h) = (12usize, 10usize);
+        for aw in 3usize..=5 {
+            for ah in 3usize..=5 {
+                let raw = RawImage {
+                    format: RawFormat::Dng,
+                    width: w,
+                    height: h,
+                    cpp: 1,
+                    data: RawData::U16((0..w * h).map(|i| (100 + (i * 37) % 900) as u16).collect()),
+                    cfa: Cfa::bayer("RGGB"),
+                    bits: 12,
+                    black: BlackLevel::uniform(64.0),
+                    white: vec![1023.0],
+                    active_area: Rect::new(2, 2, aw, ah),
+                    crop: Rect::new(0, 0, aw, ah),
+                    orientation: Orientation::Normal,
+                    color: ColorData::default(),
+                    wb_multipliers: None,
+                    linearized: false,
+                    pixel_aspect: 1.0,
+                    opcodes: OpcodeLists::default(),
+                    metadata: Metadata::default(),
+                    lens_metadata: Default::default(),
+                };
+                let mut asked = None;
+                let out = raw
+                    .develop_ahd_with(|w, h, _, _| {
+                        asked = Some((w, h));
+                        Some(Rgb32f::from_fn(w, h, |_, _| [0.25; 3]))
+                    })
+                    .unwrap();
+                let offered = aw >= 4 && ah >= 4;
+                assert_eq!(asked, offered.then_some((aw, ah)), "{aw} x {ah}");
+                assert_eq!(out.data.iter().all(|p| *p == [0.25; 3]), offered, "{aw} x {ah}: the accelerator's picture exactly when it was asked");
+                if !offered {
+                    assert_eq!(out, raw.develop(Method::Ahd).unwrap(), "{aw} x {ah}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_picture_made_elsewhere_is_finished_like_develop_does() {
         let (w, h) = (12usize, 10usize);

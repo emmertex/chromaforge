@@ -1613,11 +1613,20 @@ fn the_quick_test_takes_the_slack_on_each_side() {
     assert!(!quick_test(51.0, 100.0, 100.0, 1000.0, 0.0, &none));
 }
 
-/// The numbers the detector and the dark frame share are one set.
+/// The floor of what `grow` takes in around a trusted pixel is `MIN_LIT_EXCESS`, the number the dark frame's hot list floors at
+/// too (their own boundaries: `darkframe`'s hot-floor test): a sample next to a bright seed on a dark field is a cluster mate
+/// from the first count whose normalised level is above 0.004 (65.536 counts at the 16384 range), not at or under it. The seed's
+/// own excess over a hundred (0.003) is under it, so the floor is what binds.
 #[test]
-fn the_constants_the_dark_frame_shares_are_the_detectors() {
-    assert_eq!((CLIP, STUCK_NEIGHBOURS_BELOW, MIN_LIT_EXCESS, DEAD_HALF), (0.97, 0.6, 0.004, 0.5));
-    assert_eq!(MIN_NEIGHBOURS, 4);
+fn grow_takes_in_a_neighbour_only_above_the_lit_floor() {
+    for (counts, want) in [(0u16, false), (64, false), (65, false), (66, true), (67, true), (200, true)] {
+        let mut raw = flat(80, 70, Cfa::bayer("RGGB"), 0);
+        put(&mut raw, 40, 30, 5000); // the trusted pixel: 0.305 over its field
+        put(&mut raw, 41, 30, counts); // the next photosite along the row, a green one
+        let grown = grow(&raw, &[Fix { x: 40, y: 30, s: 0 }]);
+        let took = grown.fixes.contains(&Fix { x: 41, y: 30, s: 0 });
+        assert_eq!(took, want, "{counts} counts: {:?}", grown.fixes);
+    }
 }
 
 /// A frame of a merge is repaired before anything reads it: the defects it shows and its single outlier photosites,

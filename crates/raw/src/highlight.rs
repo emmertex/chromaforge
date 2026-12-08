@@ -160,7 +160,9 @@ fn sane_white(white: [f32; 3]) -> [f32; 3] {
 /// Clip every channel of `wb ⊙ img` at `min_c(wb_c) · clip` — i.e. at the lowest channel's clip level after WB —
 /// then divide the multipliers back out. `clip` is the sensor clip in normalised units (≈ 1.0). A multiplier that
 /// is not finite and above 0 counts as 1; a `clip` that is not finite and above 0 leaves `img` as it is. A sample
-/// that comes out not finite (minus infinity) becomes the clip level.
+/// that is not a number reads as black (as the demosaic and `normalized()` read one), and so does minus infinity (one
+/// that is, or a finite negative one whose product with its multiplier overflows); plus infinity is above the clip
+/// level like any sample past it, and is clipped to it.
 pub fn clip_neutral(img: &mut Rgb32f, wb: [f32; 3], clip: f32) {
     if !valid_clip(clip) {
         return;
@@ -172,8 +174,15 @@ pub fn clip_neutral(img: &mut Rgb32f, wb: [f32; 3], clip: f32) {
     }
     for p in &mut img.data {
         for c in 0..3 {
-            let v = (p[c] * wb[c]).min(limit) / wb[c];
-            p[c] = if v.is_finite() { v } else { limit / wb[c] };
+            let x = p[c] * wb[c];
+            // (`f32::min` returns the other number for a NaN: it would come out as the clip level)
+            p[c] = if x.is_nan() {
+                0.0
+            } else {
+                // (what is not finite here is minus infinity: `x` is at most `limit`, and the multiplier is positive and finite)
+                let v = x.min(limit) / wb[c];
+                if v.is_finite() { v } else { 0.0 }
+            };
         }
     }
 }
@@ -1360,6 +1369,42 @@ mod tests {
         assert!(a.data == b.data);
     }
 
+    /// F22: a sample that is not finite after the multipliers: not a number and minus infinity read as black, plus infinity
+    /// is clipped to the clip level; finite samples are as before (clipped above the lowest channel's clip level, negative ones
+    /// left); and it holds for every multiplier, a tiny positive one included. Samples whose product with a multiplier
+    /// overflows are the same.
+    #[test]
+    fn clip_neutral_reads_non_finite_samples_by_their_direction() {
+        let clip = 0.9f32;
+        for wb in [[1.0f32; 3], WB, [2.0, 1.0, 1.5], [1e-30, 1.0, 1.0]] {
+            let limit = wb.iter().cloned().fold(f32::MAX, f32::min) * clip;
+            let mut img = Rgb32f::from_fn(6, 1, |x, _| match x {
+                0 => [f32::INFINITY, f32::NEG_INFINITY, f32::NAN],
+                1 => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+                2 => [f32::NEG_INFINITY, f32::NAN, f32::INFINITY],
+                3 => [0.2, -0.5, 5.0],
+                4 => [1e38, -1e38, 0.0],
+                _ => [-3.0e38, 3.0e38, 0.5],
+            });
+            clip_neutral(&mut img, wb, clip);
+            for c in 0..3 {
+                let top = limit / wb[c];
+                let at = |x: usize| img.get(x, 0)[c];
+                // (the first three pixels hold plus infinity, minus infinity and NaN, each once in every channel)
+                assert_eq!(at(0), [top, 0.0, 0.0][c], "wb {wb:?} pixel 0 channel {c}");
+                assert_eq!(at(1), [0.0, top, 0.0][c], "wb {wb:?} pixel 1 channel {c}");
+                assert_eq!(at(2), [0.0, 0.0, top][c], "wb {wb:?} pixel 2 channel {c}");
+            }
+            assert!(img.data.iter().flatten().all(|v| v.is_finite()), "wb {wb:?}");
+            // finite samples: clipped at the lowest clip level, divided back; a negative one stays
+            assert!((img.get(3, 0)[0] - 0.2f32.min(limit / wb[0])).abs() < 1e-6, "wb {wb:?}");
+            assert!((img.get(3, 0)[1] - -0.5).abs() < 1e-6, "wb {wb:?}");
+            assert!((img.get(3, 0)[2] - 5.0f32.min(limit / wb[2])).abs() < 1e-6 * 5.0, "wb {wb:?}");
+            assert_eq!(img.get(4, 0)[0], limit / wb[0]);
+            assert_eq!(img.get(4, 0)[2], 0.0);
+        }
+    }
+
     /// The same count from every mode on the same input, with and without a mask.
     #[test]
     fn every_mode_counts_the_same_pixels() {
@@ -1401,7 +1446,6 @@ mod tests {
     #[test]
     fn a_marked_channel_is_a_lower_bound_in_every_mode() {
         let (img, mask, speckles, disc) = speckle_scene();
-        let w = img.width;
         let mut rebuilt = vec![];
         for mode in MODES {
             let mut out = img.clone();
@@ -1435,7 +1479,28 @@ mod tests {
             assert_eq!(reconstruct_mode(&mut out, [1.0; 3], 0.99, [1.0; 3], mode, Some(&mask)), 1, "{mode:?}");
             assert!(out.get(16, 16).iter().all(|&v| v >= 0.99 - 1e-4), "{mode:?}: {:?}", out.get(16, 16));
         }
-        let _ = w;
+    }
+
+    /// The mask rule of [`prepare`]: a mask the length of the image's samples (3 a pixel) is used; one a sample shorter or
+    /// longer, or twice as long, is dropped and clipping is told by the values alone.
+    #[test]
+    fn a_mask_is_used_only_at_exactly_the_images_length() {
+        let base = Rgb32f::from_fn(32, 32, |x, _| if x >= 16 { [0.2, 0.5, 0.25] } else { [0.5, 0.5, 0.5] });
+        let n = base.data.len();
+        let marks = |len: usize| -> Vec<u8> { (0..len).map(|i| if i % 32 >= 16 { CLIPPED_R } else { 0 }).collect() };
+        let pixel = [0.2f32, 0.5, 0.25];
+        for (len, used) in [(n - 1, false), (n, true), (n + 1, false), (2 * n, false), (n + 32 * 32, false), (0, false)] {
+            let mask = marks(len);
+            let p = prepare(&base, [1.0; 3], 0.99, [1.0; 3], Some(&mask)).expect("a picture with pixels");
+            // (pixel 16 of row 0 is marked in red by the mask when it is used)
+            assert_eq!(p.clipped(16, &pixel)[0], used, "a mask of {len} for {n} pixels");
+            let mut img = base.clone();
+            let counted = reconstruct_masked(&mut img, [1.0; 3], 0.99, [1.0; 3], &mask);
+            assert_eq!(counted, if used { 512 } else { 0 }, "a mask of {len} for {n} pixels");
+            if !used {
+                assert!(img.data == base.data, "a mask of {len} changed the picture");
+            }
+        }
     }
 
     /// The Laplacian declines a picture that needs more working memory than its budget, and the default mode then

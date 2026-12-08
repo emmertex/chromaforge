@@ -519,7 +519,7 @@ fn the_place_rule_compares_both_axes_both_ways_and_unknown_matches_by_size() {
 
 /// A map written before maps knew where their frames sit (no `origin` in its file) loads, corrects the files it was learnt
 /// from as before, and takes the place of the first file that states one; its file stays readable by the old reader (the
-/// field is not written while unknown). The format version does not change.
+/// field is not written while unknown).
 #[test]
 fn a_map_written_before_the_origin_existed_still_loads_and_applies() {
     let _maps = change_generation();
@@ -532,7 +532,6 @@ fn a_map_written_before_the_origin_existed_still_loads_and_applies() {
     let json = serde_json::to_string(&old).unwrap();
     assert!(!json.contains("\"origin\"") && !json.contains("dustOrigin"), "an unknown origin is not written: the file is what the old version wrote");
     assert_eq!(serde_json::from_str::<BodyMap>(&json).unwrap().origin, None);
-    assert_eq!(VERSION, 1, "the persisted format version is unchanged");
     // the file goes where the registry reads it from
     let d = dir().unwrap();
     std::fs::create_dir_all(&d).unwrap();

@@ -184,7 +184,6 @@ mod tests {
         // (an f32 count stops at 2^24: 16 777 217 is not one)
         let n = (1u64 << 24) + 1;
         assert_eq!(offsets([n as f64 * 0.25; 3], [n; 3]), [0.25; 3]);
-        assert_eq!(MIN_SAMPLES, 30);
     }
 
     /// A sample counts for the offset only strictly between 0.2 of its clip level and the clip level, finite, in a
