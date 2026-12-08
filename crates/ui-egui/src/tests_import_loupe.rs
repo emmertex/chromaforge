@@ -100,7 +100,7 @@ fn the_import_folders_panel_resizes_by_its_right_edge_and_remembers_it() {
         h.step();
     }
     let before = widget(&h, "panel:importSources").expect("the Folders panel is drawn");
-    assert!((before.width() - crate::state::IMPORT_SOURCES_WIDTH.default).abs() <= 1.0, "{before:?}");
+    assert!((before.width() - crate::state::LEFT_WIDTH.default).abs() <= 1.0, "{before:?}");
     // grabbed over a row of the panel (a drive's folder tree), as in the app, where the rows took the drag
     let x = before.right() - 1.0;
     let row = h.app.widgets.iter().find(|(w, r)| w.starts_with("source:") && before.contains(r.center())).map(|(w, r)| (w.clone(), *r));
@@ -111,7 +111,7 @@ fn the_import_folders_panel_resizes_by_its_right_edge_and_remembers_it() {
     assert_eq!(r["ok"], true, "{r}");
     steps(&mut h, 3);
     let w = h.app.ui.import_sources_width;
-    assert!((w - (crate::state::IMPORT_SOURCES_WIDTH.default + 150.0)).abs() <= 2.0, "{w}");
+    assert!((w - (crate::state::LEFT_WIDTH.default + 150.0)).abs() <= 2.0, "{w}");
     assert!((widget(&h, "panel:importSources").unwrap().width() - w).abs() <= 1.0);
     // kept in the saved UI state, and a hostile value comes back in range
     let saved = serde_json::to_value(&h.app.ui).unwrap();
@@ -120,7 +120,7 @@ fn the_import_folders_panel_resizes_by_its_right_edge_and_remembers_it() {
     let mut bad = back.clone();
     bad.import_sources_width = f32::NAN;
     bad.clamp_ranges();
-    assert_eq!(bad.import_sources_width, crate::state::IMPORT_SOURCES_WIDTH.default);
+    assert_eq!(bad.import_sources_width, crate::state::LEFT_WIDTH.default);
 }
 
 /// No mask tool works in the Import tab, so its loupe never says "Overlay on · O", whatever the right panel was
