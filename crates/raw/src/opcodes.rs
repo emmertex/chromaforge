@@ -1178,16 +1178,17 @@ pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usi
                     }
                 }
             }
+            // the gain at each pixel's index, in the opcode's [`OpticalFrame`] (the one `cropped`, the warps and the develop
+            // pipeline use; the spec's own convention is from memory, see that type)
             Opcode::FixVignetteRadial { k, center } => {
-                let (cx, cy) = (center[0] * w as f64, center[1] * h as f64);
-                let m = max_radius(cx, cy, w as f64, h as f64);
+                let frame = OpticalFrame::new(w, h, *center);
                 for y in 0..h {
                     for x in 0..w {
-                        let r2 = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)) / (m * m);
-                        let g = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))));
+                        let (dx, dy) = frame.normalised(x as f64, y as f64);
+                        let g = vignette_gain(k, dx * dx + dy * dy) as f32;
                         for p in 0..cpp {
                             if let Some(v) = buf.get_mut((y * w + x) * cpp + p) {
-                                *v *= g as f32;
+                                *v *= g;
                             }
                         }
                     }
@@ -2693,21 +2694,18 @@ pub(crate) mod tests {
             }
             assert!(worst < 1e-4, "{op:?} → {re:?}: {worst}");
         }
-        // the vignette, in the warps' centre convention the develop pipeline reads it with
-        let gain = |k: &[f64; 5], c: [f64; 2], w: usize, h: usize, x: f64, y: f64| {
-            let (aw, ah) = (w as f64 - 1.0, h as f64 - 1.0);
-            let (px, py) = (c[0] * aw, c[1] * ah);
-            let r2 = ((x - px).powi(2) + (y - py).powi(2)) / max_radius(px, py, aw, ah).powi(2);
-            1.0 + (0..5).map(|i| k[i] * r2.powi(i as i32 + 1)).sum::<f64>()
-        };
-        let (k, center) = ([-0.3, 0.1, -0.05, 0.02, -0.01], [0.45, 0.55]);
-        let Some(Opcode::FixVignetteRadial { k: k2, center: c2 }) = (Opcode::FixVignetteRadial { k, center }).cropped(w, h, crop) else {
-            panic!("vignette")
-        };
-        for (x, y) in [(0.0, 0.0), (69.0, 49.0), (33.5, 20.0), (69.0, 0.0), (12.0, 40.0)] {
-            let (a, b) = (gain(&k, center, w, h, x + crop.x as f64, y + crop.y as f64), gain(&k2, c2, crop.width, crop.height, x, y));
-            assert!((a - b).abs() < 1e-12, "({x}, {y}): {a} vs {b}");
-        }
+        // the vignette: the corrected crop is the crop of the corrected whole, through `apply_list3` itself
+        let vignette = Opcode::FixVignetteRadial { k: [-0.3, 0.1, -0.05, 0.02, -0.01], center: [0.45, 0.55] };
+        let flat = Rgb32f::filled(w, h, [1.0; 3]);
+        let mut whole = flat.clone();
+        apply_list3(std::slice::from_ref(&vignette), &mut whole).unwrap();
+        let mut part = flat.into_crop(crop.x, crop.y, crop.width, crop.height);
+        apply_list3(&[vignette.cropped(w, h, crop).unwrap()], &mut part).unwrap();
+        let worst = (0..crop.height)
+            .flat_map(|y| (0..crop.width).map(move |x| (x, y)))
+            .map(|(x, y)| (whole.data[(y + crop.y) * w + x + crop.x][0] - part.data[y * crop.width + x][0]).abs())
+            .fold(0f32, f32::max);
+        assert!(worst < 1e-6, "{worst}");
         // no change for a full-frame "crop"; nothing for other opcodes, tiny images or a crop past the edge
         assert_eq!(warps[0].cropped(w, h, crate::Rect::new(0, 0, w, h)).unwrap(), warps[0]);
         assert!(Opcode::TrimBounds { top: 0, left: 0, bottom: 2, right: 2 }.cropped(w, h, crop).is_none());

@@ -3260,6 +3260,8 @@ mod tests_lens_blur;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_lens_db;
 #[cfg(test)]
+mod tests_lens_parity;
+#[cfg(test)]
 mod tests_levels;
 #[cfg(test)]
 mod tests_libops;
