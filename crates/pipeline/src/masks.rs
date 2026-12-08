@@ -511,6 +511,12 @@ impl SegGrid {
 
     /// The normalized box of the cells whose logit is above `min` (`None`: no such cell).
     pub(crate) fn bounds_above(&self, min: f32) -> Option<[f64; 4]> {
+        self.bounds_above_padded(min, 0.0)
+    }
+
+    /// [`Self::bounds_above`] grown by `cells` grid cells on every side (the contour of a bilinear
+    /// sample, and the window of an edge refinement, reach past the cells above `min`).
+    pub(crate) fn bounds_above_padded(&self, min: f32, cells: f64) -> Option<[f64; 4]> {
         let side = self.side;
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
         for (i, l) in self.logits.iter().enumerate() {
@@ -524,7 +530,13 @@ impl SegGrid {
         }
         let (rw, rh) = (self.r[2] - self.r[0], self.r[3] - self.r[1]);
         let s = side as f64;
-        Some([self.r[0] + x0 as f64 / s * rw, self.r[1] + y0 as f64 / s * rh, self.r[0] + x1 as f64 / s * rw, self.r[1] + y1 as f64 / s * rh])
+        let (px, py) = (cells * rw / s, cells * rh / s);
+        Some([
+            self.r[0] + x0 as f64 / s * rw - px,
+            self.r[1] + y0 as f64 / s * rh - py,
+            self.r[0] + x1 as f64 / s * rw + px,
+            self.r[1] + y1 as f64 / s * rh + py,
+        ])
     }
 
     pub(crate) fn contains(&self, n: Point) -> bool {
@@ -600,6 +612,17 @@ fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Fram
         guided_cross_fast(guide, out, (SEG_WINDOW * cell) as f32, SEG_EPS, |mean| 1.0 - smooth(3.0 * gain, 7.0 * gain, mean.abs()));
     }
     out.map_in_place(|l| 1.0 / (1.0 + (-l).exp()));
+}
+
+/// [`sample_seg`]'s edge refinement for a box of the output: `logits` is `grid`'s logit at each pixel of the
+/// box (any size, from an output `w` pixels wide), `guide` the photo's log luminance over the same box.
+/// Where the grid is coarser than the output the logits are guided-filtered, so the contour lands on the
+/// photo's edge, as for an AI mask (Retouch's parts used the bilinear contour, which shows as blocks).
+pub(crate) fn refine_seg_logits(grid: &SegGrid, frame: &Frame, w: usize, guide: &Plane, logits: &mut Plane) {
+    let cell = grid.cell_px(frame, w);
+    if cell >= 1.0 {
+        guided_cross_fast(guide, logits, (SEG_WINDOW * cell) as f32, SEG_EPS, |mean| 1.0 - smooth(3.0, 7.0, mean.abs()));
+    }
 }
 
 fn frame_px(frame: &Frame, w: usize) -> f32 {
