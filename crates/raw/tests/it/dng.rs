@@ -631,6 +631,88 @@ fn opcodes_are_parsed_and_applied() {
     }
 }
 
+/// A lens correction re-expressed for a crop (as a merge does for the default crop it keeps) is what a reader gets back
+/// from the written DNG, and is applied: a `WarpRectilinear2` whose valid radii end at 1 came back as an unknown opcode
+/// when the crop did not keep the image's farthest corner, and the merged DNG lost its correction without a word.
+#[test]
+fn a_cropped_lens_correction_comes_back_from_the_dng_and_is_applied() {
+    let mut raw = synthetic(64, 48, Some(Cfa::bayer("RGGB").unwrap()), 1);
+    let (aw, ah) = (raw.active_area.width, raw.active_area.height);
+    let crop = Rect::new(3, 2, aw - 9, ah - 7);
+    let mut set = [0.0; lcc_raw::opcodes::WR2_LEN];
+    set[..3].copy_from_slice(&[1.0, 0.05, -0.2]);
+    (set[17], set[18]) = (0.0, 1.0);
+    let wr2 = |reciprocal| Opcode::WarpRectilinear2 { planes: vec![set; 3], center: [0.5, 0.5], reciprocal, optional: false };
+    let sources = [
+        Opcode::WarpRectilinear { planes: vec![[1.0, -0.3, 0.1, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+        wr2(false),
+        wr2(true),
+        Opcode::FixVignetteRadial { k: [0.4, -0.1, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
+    ];
+    let plain = {
+        let mut r = raw.clone();
+        r.opcodes = OpcodeLists::default();
+        r.develop(Method::Bilinear).unwrap()
+    };
+    for source in sources {
+        let cropped = source.cropped(aw, ah, crop).unwrap();
+        raw.opcodes.list3 = vec![cropped.clone()];
+        let back = decode(&write_dng(&raw, &DngWriteOptions::default()).unwrap()).unwrap();
+        assert_eq!(back.opcodes.list3, vec![cropped], "{source:?}");
+        assert!(back.opcodes.list3[0].is_lens_correction() && back.opcodes.list3[0].is_applied());
+        let developed = back.develop(Method::Bilinear).unwrap();
+        assert_ne!(developed.data, plain.data, "{source:?}: the correction was not applied");
+    }
+}
+
+/// Non-finite and absurd numbers in opcode lists of all three kinds (as a hostile or broken writer could put them)
+/// read as refused opcodes and change nothing: no NaN reaches `normalized` or the developed picture. A list the reader
+/// accepts at the largest allowed values still gives a finite picture.
+#[test]
+fn hostile_numbers_in_opcode_lists_never_reach_the_picture() {
+    let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
+    let area = Area { top: 0, left: 0, bottom: 24, right: 32, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 };
+    let nan_gain = Opcode::GainMap {
+        area,
+        points_v: 2,
+        points_h: 2,
+        spacing: [1.0, 1.0],
+        origin: [0.0, 0.0],
+        map_planes: 1,
+        gains: vec![1.0, f32::NAN, 1.0, 1.0],
+    };
+    let plain = {
+        let mut r = raw.clone();
+        r.opcodes = OpcodeLists::default();
+        (r.normalized().unwrap(), r.develop(Method::Ppg).unwrap())
+    };
+    raw.opcodes.list1 = vec![Opcode::DeltaPerRow { area, deltas: vec![f32::NAN; 24] }];
+    raw.opcodes.list2 = vec![nan_gain.clone(), Opcode::ScalePerColumn { area, scales: vec![f32::INFINITY; 32] }];
+    raw.opcodes.list3 = vec![
+        nan_gain,
+        Opcode::FixVignetteRadial { k: [1.0; 5], center: [1e308, 0.5] },
+        Opcode::WarpRectilinear { planes: vec![[1.7e308, 1.7e308, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+    ];
+    let back = decode(&write_dng(&raw, &DngWriteOptions::default()).unwrap()).unwrap();
+    for list in [&back.opcodes.list1, &back.opcodes.list2, &back.opcodes.list3] {
+        assert!(list.iter().all(|op| matches!(op, Opcode::Unknown { .. }) && !op.is_applied()), "{list:?}");
+    }
+    let (n, rgb) = (back.normalized().unwrap(), back.develop(Method::Ppg).unwrap());
+    assert!(n.data.iter().all(|v| v.is_finite()) && rgb.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    assert_eq!(n.data, plain.0.data, "a refused opcode changes nothing");
+    assert_eq!(rgb.data, plain.1.data);
+
+    // accepted, at the limits: many of them multiply, and the result is still finite
+    let vignette = Opcode::FixVignetteRadial { k: [1e9; 5], center: [4.0, -4.0] };
+    let gain = Opcode::GainMap { area, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.0e6] };
+    raw.opcodes = OpcodeLists { list1: vec![], list2: vec![gain.clone(); 12], list3: vec![vignette; 8] };
+    let back = decode(&write_dng(&raw, &DngWriteOptions::default()).unwrap()).unwrap();
+    assert!(back.opcodes.list2.iter().chain(&back.opcodes.list3).all(|op| op.is_applied()), "the extremes are accepted");
+    let rgb = back.develop(Method::Ppg).unwrap();
+    assert!(back.normalized().unwrap().data.iter().all(|v| v.is_finite()));
+    assert!(rgb.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+}
+
 #[test]
 fn preview_and_probe() {
     let raw = synthetic(16, 16, Some(Cfa::bayer("RGGB").unwrap()), 1);

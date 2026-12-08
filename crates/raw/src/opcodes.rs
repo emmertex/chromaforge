@@ -5,6 +5,10 @@
 //! `FixBadPixelsConstant`, `FixBadPixelsList`, `MapTable`, `MapPolynomial`, `GainMap`, `DeltaPerRow/Column`,
 //! `ScalePerRow/Column`. `TrimBounds` and `WarpFisheye` are recorded but not applied.
 //!
+//! An opcode takes effect only if it is [`Opcode::is_well_formed`]: the one rule for what a file may carry (shapes,
+//! finite numbers, bounded magnitudes), which [`parse_list`] reads by, [`Opcode::cropped`] must produce and the appliers
+//! check before they touch a buffer. Others are left out; [`Opcode::disposition`] says which.
+//!
 //! Opcodes run in list order, except for the DNG 1.6 skip rule ([`applied_ops`]): a `WarpRectilinear` or
 //! `WarpFisheye` that immediately follows an *optional* `WarpRectilinear2` is skipped (the older opcode is the
 //! fallback for readers that don't know opcode 14).
@@ -26,6 +30,22 @@ pub struct Area {
     pub planes: u32,
     pub row_pitch: u32,
     pub col_pitch: u32,
+}
+
+impl Area {
+    /// The row and column pitch as step sizes: at least 1. The reader never makes a pitch of 0 ([`Rd::area`]), but
+    /// `Area` is `Default` and `Deserialize`, so a list built another way can hold one; it steps like a pitch of 1.
+    /// Every site that steps or divides by a pitch asks here.
+    pub(crate) fn pitches(&self) -> (usize, usize) {
+        (self.row_pitch.max(1) as usize, self.col_pitch.max(1) as usize)
+    }
+
+    /// The planes of a `cpp`-plane buffer this area covers (`planes` of 0 covers one): `plane ..` up to `cpp`, empty
+    /// when `plane` is past it. Sums saturate, so no `plane` / `planes` pair overflows.
+    pub(crate) fn plane_range(&self, cpp: usize) -> std::ops::Range<usize> {
+        let p0 = self.plane as usize;
+        p0..(p0.saturating_add(self.planes.max(1) as usize)).min(cpp).max(p0)
+    }
 }
 
 /// The opcode ids of the DNG opcode list (DNG 1.7 chapter 7) and the specification version that introduced each:
@@ -77,11 +97,60 @@ pub enum Disposition {
 /// Values per coefficient set of `WarpRectilinear2`: 15 radial (`kr0..kr14`), 2 tangential (`kt0`, `kt1`),
 /// `min_valid_radius`, `max_valid_radius`.
 pub const WR2_LEN: usize = 19;
-/// Most coefficient sets (planes) a `WarpRectilinear2` may carry.
-const WR2_MAX_PLANES: usize = 4;
-/// Largest magnitude accepted for a `WarpRectilinear2` coefficient (a real lens fit is far below this; it keeps the
-/// polynomial finite for any radius up to 1).
-const WR2_MAX_COEF: f64 = 1e9;
+/// Most coefficient sets (planes) a warp opcode (`WarpRectilinear`, `WarpFisheye`, `WarpRectilinear2`) may carry.
+const MAX_WARP_PLANES: usize = 4;
+/// Most entries a `MapTable` may carry (one per 16-bit input value).
+const MAX_TABLE_LEN: usize = 65536;
+/// Highest degree a `MapPolynomial` may have (its coefficient count is one more).
+const MAX_POLY_DEGREE: usize = 8;
+
+/// Whether `n` sets is a coefficient-set count a warp opcode accepts.
+fn warp_planes_ok(n: usize) -> bool {
+    (1..=MAX_WARP_PLANES).contains(&n)
+}
+/// Largest magnitude accepted for an opcode's `f64` parameter: a warp, vignette or polynomial coefficient, a gain map's
+/// spacing or origin (a real lens fit or calibration is far below this; it keeps the polynomials finite for any radius up
+/// to 1 and any sample value near the white level).
+const MAX_COEF: f64 = 1e9;
+/// Largest magnitude accepted for an `f32` parameter: a gain, a per-row or per-column delta or scale (real ones are
+/// about 1: a gain map's gains from 0.2 to 20, deltas below 1). Many opcodes multiply, so the bound keeps one of them
+/// finite, and [`sanitize_non_finite`] the product of many.
+const MAX_F32_PARAM: f32 = 1e6;
+/// Magnitude samples are held to after the opcodes that multiply have run (white is 1.0, or 65535 for list 1): far
+/// above any real sample and far below `f32::MAX`, so the next multiplication or sum stays finite.
+const SAMPLE_CEILING: f32 = 1e18;
+/// Largest magnitude of an optical centre (`WarpRectilinear`, `WarpFisheye`, `WarpRectilinear2`, `FixVignetteRadial`), in
+/// image sizes from the first pixel (a real lens centre sits within a few percent of the middle of the image).
+const MAX_CENTRE: f64 = 4.0;
+
+/// Whether one `WarpRectilinear2` coefficient set is one the reader accepts: finite coefficients within
+/// [`MAX_COEF`] and the valid radii in order, `0 <= min_valid_radius < max_valid_radius <= 1` (as the spec has
+/// it, from memory: the evaluators do not need the bound).
+fn wr2_set_ok(k: &[f64; WR2_LEN]) -> bool {
+    coefficients_ok(k) && k[17] >= 0.0 && k[17] < k[18] && k[18] <= 1.0
+}
+
+/// Whether every value is finite and within [`MAX_COEF`].
+fn coefficients_ok(v: &[f64]) -> bool {
+    v.iter().all(|x| x.is_finite() && x.abs() <= MAX_COEF)
+}
+
+/// Whether every value is finite and within [`MAX_F32_PARAM`].
+fn f32_params_ok(v: &[f32]) -> bool {
+    v.iter().all(|x| x.is_finite() && x.abs() <= MAX_F32_PARAM)
+}
+
+/// Whether an optical centre is finite and within [`MAX_CENTRE`].
+fn centre_ok(c: &[f64; 2]) -> bool {
+    c.iter().all(|v| v.is_finite() && v.abs() <= MAX_CENTRE)
+}
+
+/// Entries of a gain map's grid: `points_v × points_h × map_planes`, `None` when one of them is 0 or the product
+/// overflows. Both the reader and [`GainGrid`] hold a map to this.
+fn gain_grid_len(points_v: u32, points_h: u32, map_planes: u32) -> Option<usize> {
+    let n = (points_v as usize).checked_mul(points_h as usize)?.checked_mul(map_planes as usize)?;
+    (n != 0).then_some(n)
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Opcode {
@@ -192,6 +261,7 @@ impl Opcode {
             Opcode::WarpFisheye { .. } | Opcode::TrimBounds { .. } => Disposition::NotImplemented,
             Opcode::Unknown { id, .. } if id::is_known(*id) => Disposition::Malformed,
             Opcode::Unknown { .. } => Disposition::Unrecognised,
+            _ if !self.is_well_formed() => Disposition::Malformed,
             Opcode::WarpRectilinear { .. }
             | Opcode::WarpRectilinear2 { .. }
             | Opcode::FixVignetteRadial { .. }
@@ -204,6 +274,34 @@ impl Opcode {
             | Opcode::DeltaPerColumn { .. }
             | Opcode::ScalePerRow { .. }
             | Opcode::ScalePerColumn { .. } => Disposition::Applied,
+        }
+    }
+
+    /// Whether the parameters are ones this reader works with: what [`parse_list`] accepts from a file and
+    /// [`write_list`] writes back, what [`Self::cropped`] must produce, and what [`apply_list`] / [`apply_list3`]
+    /// require before they touch a buffer (so a list built or deserialised another way cannot index outside its data
+    /// or divide by zero). The checks are the structure of each opcode here and the value rules of its parameters.
+    pub fn is_well_formed(&self) -> bool {
+        match self {
+            Opcode::WarpRectilinear { planes, center } => {
+                warp_planes_ok(planes.len()) && planes.iter().all(|k| coefficients_ok(k)) && centre_ok(center)
+            }
+            Opcode::WarpFisheye { planes, center } => warp_planes_ok(planes.len()) && planes.iter().all(|k| coefficients_ok(k)) && centre_ok(center),
+            Opcode::WarpRectilinear2 { planes, center, .. } => warp_planes_ok(planes.len()) && planes.iter().all(wr2_set_ok) && centre_ok(center),
+            Opcode::FixVignetteRadial { k, center } => coefficients_ok(k) && centre_ok(center),
+            Opcode::MapTable { table, .. } => !table.is_empty() && table.len() <= MAX_TABLE_LEN,
+            Opcode::MapPolynomial { coefficients, .. } => (1..=MAX_POLY_DEGREE + 1).contains(&coefficients.len()) && coefficients_ok(coefficients),
+            Opcode::GainMap { points_v, points_h, spacing, origin, map_planes, gains, .. } => {
+                GainGrid::new(*points_v, *points_h, *spacing, *origin, *map_planes, gains).is_some()
+                    && coefficients_ok(spacing)
+                    && coefficients_ok(origin)
+                    && f32_params_ok(gains)
+            }
+            Opcode::DeltaPerRow { deltas: v, .. }
+            | Opcode::DeltaPerColumn { deltas: v, .. }
+            | Opcode::ScalePerRow { scales: v, .. }
+            | Opcode::ScalePerColumn { scales: v, .. } => f32_params_ok(v),
+            Opcode::FixBadPixelsConstant { .. } | Opcode::FixBadPixelsList { .. } | Opcode::TrimBounds { .. } | Opcode::Unknown { .. } => true,
         }
     }
 
@@ -228,13 +326,7 @@ impl Opcode {
     pub fn binned(&self, k: usize) -> Option<Opcode> {
         let k = u32::try_from(k).ok().filter(|&k| k >= 1)?;
         let area = |a: &Area| {
-            (a.row_pitch <= 1 && a.col_pitch <= 1).then(|| Area {
-                top: a.top / k,
-                left: a.left / k,
-                bottom: a.bottom.div_ceil(k),
-                right: a.right.div_ceil(k),
-                ..*a
-            })
+            (a.pitches() == (1, 1)).then(|| Area { top: a.top / k, left: a.left / k, bottom: a.bottom.div_ceil(k), right: a.right.div_ceil(k), ..*a })
         };
         match self {
             Opcode::WarpRectilinear { .. }
@@ -267,8 +359,15 @@ impl Opcode {
     /// to the cropped image it gives the crop of the corrected whole. The centre moves into the crop and the
     /// coefficients are rescaled for the crop's farthest corner, the radius every coordinate is normalised by. Centres
     /// use the warps' convention (0 and 1 at the first and last pixel), also for `FixVignetteRadial`, as the develop
-    /// pipeline reads them. `None` for other opcodes, an image or crop under 2 × 2, or a crop outside the image.
+    /// pipeline reads them. `None` for other opcodes, an image or crop under 2 × 2, a crop outside the image, and a
+    /// crop so small and far from the optical centre that the re-framed centre lies outside what a file may carry
+    /// ([`Opcode::is_well_formed`]): whatever this returns is an opcode [`write_list`] writes and [`parse_list`]
+    /// reads back unchanged, never one the reader would turn into [`Opcode::Unknown`].
     pub fn cropped(&self, width: usize, height: usize, crop: crate::Rect) -> Option<Opcode> {
+        self.cropped_unchecked(width, height, crop).filter(Opcode::is_well_formed)
+    }
+
+    fn cropped_unchecked(&self, width: usize, height: usize, crop: crate::Rect) -> Option<Opcode> {
         let fits = crop.x.checked_add(crop.width).is_some_and(|r| r <= width) && crop.y.checked_add(crop.height).is_some_and(|b| b <= height);
         if width < 2 || height < 2 || crop.width < 2 || crop.height < 2 || !fits {
             return None;
@@ -301,7 +400,11 @@ impl Opcode {
                     .collect();
                 Some(Opcode::WarpRectilinear { planes, center })
             }
-            // radial factor Σ kr_i r^i between the valid radii: kr_i scales by s^i, the radii by 1/s
+            // radial factor Σ kr_i r^i between the valid radii: kr_i scales by s^i, the radii by 1/s. A file's valid radii
+            // end at 1 ([`wr2_set_ok`]) but 1/s is above it for every crop that does not keep the farthest corner. Every
+            // pixel of the crop has a radius of at most 1 (that is what `s` normalises by), so a range that ends at 1 is
+            // the same range for all of them: the upper radius is clamped to 1. A lower radius at or past 1 means the
+            // factor is the same constant over the whole crop, its value at that radius, and is written as such
             Opcode::WarpRectilinear2 { planes, center, reciprocal, optional } => {
                 let (center, s) = reframe(*center)?;
                 let planes = planes
@@ -313,8 +416,14 @@ impl Opcode {
                         }
                         k[15] *= s;
                         k[16] *= s;
-                        k[17] /= s;
-                        k[18] /= s;
+                        let (lo, hi) = (k[17] / s, k[18] / s);
+                        if lo >= 1.0 {
+                            let constant = k[..15].iter().rev().fold(0.0, |acc, &c| acc * lo + c);
+                            k[..15].fill(0.0);
+                            (k[0], k[17], k[18]) = (constant, 0.0, 1.0);
+                        } else {
+                            (k[17], k[18]) = (lo, hi.min(1.0));
+                        }
                         k
                     })
                     .collect();
@@ -351,7 +460,12 @@ pub fn applied_ops(list: &[Opcode]) -> impl Iterator<Item = &Opcode> {
 /// `[min_valid_radius, max_valid_radius]`, so `r_real = r · f` — or `r / f` when `reciprocalRadial` is non-zero.
 /// `None` when the factor is not finite (a degenerate set, or `f = 0` with `reciprocalRadial`).
 pub fn wr2_factor(k: &[f64; WR2_LEN], reciprocal: bool, r: f64) -> Option<f64> {
-    let rc = r.clamp(k[17].min(k[18]), k[17].max(k[18]));
+    // (`f64::clamp` panics on NaN bounds or min > max: two NaN radii leave NaN here, as `min`/`max` skip a lone NaN)
+    let (lo, hi) = (k[17].min(k[18]), k[17].max(k[18]));
+    if lo.is_nan() || hi.is_nan() {
+        return None;
+    }
+    let rc = r.clamp(lo, hi);
     let f = k[..15].iter().rev().fold(0.0, |acc, &c| acc * rc + c);
     let f = if reciprocal { 1.0 / f } else { f };
     f.is_finite().then_some(f)
@@ -411,10 +525,10 @@ impl Rd<'_> {
 fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
     let mut r = Rd { d: params, p: 0 };
     let f = |r: &mut Rd| r.f64().filter(|v| v.is_finite());
-    Some(match id {
+    let op = match id {
         id::WARP_RECTILINEAR => {
             let n = r.u32()? as usize;
-            if n == 0 || n > 4 {
+            if !warp_planes_ok(n) {
                 return None;
             }
             let mut planes = Vec::with_capacity(n);
@@ -425,7 +539,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
         }
         id::WARP_FISHEYE => {
             let n = r.u32()? as usize;
-            if n == 0 || n > 4 {
+            if !warp_planes_ok(n) {
                 return None;
             }
             let mut planes = Vec::with_capacity(n);
@@ -437,22 +551,18 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
         id::WARP_RECTILINEAR2 => {
             let n = r.u32()? as usize;
             // N sets of 19 doubles, then the centre (2 doubles) and reciprocalRadial (LONG); nothing else
-            if n == 0 || n > WR2_MAX_PLANES || params.len() != 4 + n * WR2_LEN * 8 + 16 + 4 {
+            if !warp_planes_ok(n) || params.len() != 4 + n * WR2_LEN * 8 + 16 + 4 {
                 return None;
             }
             let mut planes = Vec::with_capacity(n);
             for _ in 0..n {
                 let mut k = [0.0; WR2_LEN];
                 for v in k.iter_mut() {
-                    *v = f(&mut r).filter(|v| v.abs() <= WR2_MAX_COEF)?;
-                }
-                // the spec requires 0 <= min_valid_radius < max_valid_radius <= 1
-                if !(k[17] >= 0.0 && k[17] < k[18] && k[18] <= 1.0) {
-                    return None;
+                    *v = f(&mut r)?;
                 }
                 planes.push(k);
             }
-            let center = [f(&mut r).filter(|v| v.abs() <= 4.0)?, f(&mut r).filter(|v| v.abs() <= 4.0)?];
+            let center = [f(&mut r)?, f(&mut r)?];
             Opcode::WarpRectilinear2 { planes, center, reciprocal: r.u32()? != 0, optional: flags & 1 != 0 }
         }
         id::FIX_VIGNETTE_RADIAL => {
@@ -473,7 +583,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
         id::MAP_TABLE => {
             let area = r.area()?;
             let n = r.u32()? as usize;
-            if n == 0 || n > 65536 || n * 2 > r.remaining() {
+            if n == 0 || n > MAX_TABLE_LEN || n * 2 > r.remaining() {
                 return None;
             }
             Opcode::MapTable { area, table: (0..n).map(|_| r.u16()).collect::<Option<_>>()? }
@@ -481,7 +591,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
         id::MAP_POLYNOMIAL => {
             let area = r.area()?;
             let deg = r.u32()? as usize;
-            if deg > 8 {
+            if deg > MAX_POLY_DEGREE {
                 return None;
             }
             Opcode::MapPolynomial { area, coefficients: (0..=deg).map(|_| f(&mut r)).collect::<Option<_>>()? }
@@ -492,8 +602,8 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             let spacing = [f(&mut r)?, f(&mut r)?];
             let origin = [f(&mut r)?, f(&mut r)?];
             let mp = r.u32()?;
-            let n = (pv as usize).checked_mul(ph as usize)?.checked_mul(mp as usize)?;
-            if n == 0 || n > r.remaining() / 4 {
+            let n = gain_grid_len(pv, ph, mp)?;
+            if n > r.remaining() / 4 {
                 return None;
             }
             let gains = (0..n).map(|_| r.f32()).collect::<Option<_>>()?;
@@ -514,7 +624,9 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
         }
         _ => Opcode::Unknown { id, flags, params: params.to_vec() },
-    })
+    };
+    // the one rule for what a file may carry: the structure and values `is_well_formed` states
+    op.is_well_formed().then_some(op)
 }
 
 fn put_area(o: &mut Vec<u8>, a: &Area) {
@@ -636,25 +748,54 @@ pub fn parse_list(d: &[u8]) -> Vec<Opcode> {
 fn area_iter(a: &Area, w: usize, h: usize, cpp: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
     let (t, l) = (a.top as usize, a.left as usize);
     let (b, r) = ((a.bottom as usize).min(h), (a.right as usize).min(w));
-    let (p0, p1) = (a.plane as usize, (a.plane as usize + a.planes.max(1) as usize).min(cpp));
-    (t..b.max(t))
-        .step_by(a.row_pitch.max(1) as usize)
-        .flat_map(move |y| (l..r.max(l)).step_by(a.col_pitch.max(1) as usize).flat_map(move |x| (p0..p1.max(p0)).map(move |p| (x, y, p))))
+    let (row_pitch, col_pitch) = a.pitches();
+    let planes = a.plane_range(cpp);
+    (t..b.max(t)).step_by(row_pitch).flat_map(move |y| {
+        (l..r.max(l)).step_by(col_pitch).flat_map({
+            let planes = planes.clone();
+            move |x| planes.clone().map(move |p| (x, y, p))
+        })
+    })
 }
 
-fn gain_at(points_v: u32, points_h: u32, spacing: [f64; 2], origin: [f64; 2], map_planes: u32, gains: &[f32], rv: f64, rh: f64, plane: usize) -> f32 {
-    let (pv, ph) = (points_v as usize, points_h as usize);
-    let mp = map_planes as usize;
-    let p = plane.min(mp - 1);
-    let fy = if spacing[0] > 0.0 { ((rv - origin[0]) / spacing[0]).clamp(0.0, (pv - 1) as f64) } else { 0.0 };
-    let fx = if spacing[1] > 0.0 { ((rh - origin[1]) / spacing[1]).clamp(0.0, (ph - 1) as f64) } else { 0.0 };
-    let (y0, x0) = (fy.floor() as usize, fx.floor() as usize);
-    let (y1, x1) = ((y0 + 1).min(pv - 1), (x0 + 1).min(ph - 1));
-    let (ty, tx) = ((fy - y0 as f64) as f32, (fx - x0 as f64) as f32);
-    let g = |y: usize, x: usize| gains[(y * ph + x) * mp + p];
-    let top = g(y0, x0) + (g(y0, x1) - g(y0, x0)) * tx;
-    let bot = g(y1, x0) + (g(y1, x1) - g(y1, x0)) * tx;
-    top + (bot - top) * ty
+/// A gain map's grid, checked: `points_v × points_h × map_planes` gains, none of the three 0. `at` is then the bilinear
+/// gain at a relative position with edge replication, and cannot index outside `gains`.
+struct GainGrid<'a> {
+    points_v: usize,
+    points_h: usize,
+    map_planes: usize,
+    spacing: [f64; 2],
+    origin: [f64; 2],
+    gains: &'a [f32],
+}
+
+impl<'a> GainGrid<'a> {
+    /// `None` for a grid whose sizes are 0 or do not match `gains` (what [`Opcode::is_well_formed`] refuses).
+    fn new(points_v: u32, points_h: u32, spacing: [f64; 2], origin: [f64; 2], map_planes: u32, gains: &'a [f32]) -> Option<Self> {
+        (gain_grid_len(points_v, points_h, map_planes)? == gains.len()).then_some(Self {
+            points_v: points_v as usize,
+            points_h: points_h as usize,
+            map_planes: map_planes as usize,
+            spacing,
+            origin,
+            gains,
+        })
+    }
+
+    /// The gain at relative position (`rv`, `rh`) for map plane `plane` (the last plane serves the planes past it).
+    fn at(&self, rv: f64, rh: f64, plane: usize) -> f32 {
+        let (pv, ph, mp) = (self.points_v, self.points_h, self.map_planes);
+        let p = plane.min(mp - 1);
+        let fy = if self.spacing[0] > 0.0 { ((rv - self.origin[0]) / self.spacing[0]).clamp(0.0, (pv - 1) as f64) } else { 0.0 };
+        let fx = if self.spacing[1] > 0.0 { ((rh - self.origin[1]) / self.spacing[1]).clamp(0.0, (ph - 1) as f64) } else { 0.0 };
+        let (y0, x0) = (fy.floor() as usize, fx.floor() as usize);
+        let (y1, x1) = ((y0 + 1).min(pv - 1), (x0 + 1).min(ph - 1));
+        let (ty, tx) = ((fy - y0 as f64) as f32, (fx - x0 as f64) as f32);
+        let g = |y: usize, x: usize| self.gains.get((y * ph + x) * mp + p).copied().unwrap_or(1.0);
+        let top = g(y0, x0) + (g(y0, x1) - g(y0, x0)) * tx;
+        let bot = g(y1, x0) + (g(y1, x1) - g(y1, x0)) * tx;
+        top + (bot - top) * ty
+    }
 }
 
 /// Radius normaliser: distance from the centre to the farthest image corner.
@@ -675,10 +816,10 @@ const MAX_LIST_PASSES: usize = 32;
 /// Sample visits `op` costs on a `w × h × cpp` buffer (coefficient evaluations for a polynomial).
 fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
     let visits = |a: &Area| {
-        let rows = (a.bottom as usize).min(h).saturating_sub(a.top as usize).div_ceil(a.row_pitch.max(1) as usize);
-        let cols = (a.right as usize).min(w).saturating_sub(a.left as usize).div_ceil(a.col_pitch.max(1) as usize);
-        let planes = (a.plane as usize).saturating_add(a.planes.max(1) as usize).min(cpp).saturating_sub(a.plane as usize);
-        rows.saturating_mul(cols).saturating_mul(planes)
+        let (row_pitch, col_pitch) = a.pitches();
+        let rows = (a.bottom as usize).min(h).saturating_sub(a.top as usize).div_ceil(row_pitch);
+        let cols = (a.right as usize).min(w).saturating_sub(a.left as usize).div_ceil(col_pitch);
+        rows.saturating_mul(cols).saturating_mul(a.plane_range(cpp).len())
     };
     if !op.is_applied() {
         return 0;
@@ -703,9 +844,17 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
 
 /// Apply a list to an interleaved `w × h × cpp` buffer. `cfa` (when the data is a mosaic) is used by the
 /// bad-pixel opcodes. `scale` is the value of 1.0 in the buffer: 65535 for list 1 (raw 16-bit values), 1 for
-/// lists 2 and 3 (normalised values).
+/// lists 2 and 3 (normalised values). An opcode that is not [`Opcode::is_well_formed`] (a list built or deserialised
+/// other than by [`parse_list`]) is left out, and so is the whole list when `buf` is shorter than `w × h × cpp`
+/// (or that overflows): nothing here indexes outside the buffer or divides by a zero pitch.
 pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>, scale: f32) {
-    let mut budget = w.saturating_mul(h).saturating_mul(cpp).max(1).saturating_mul(MAX_LIST_PASSES);
+    let Some(samples) = w.checked_mul(h).and_then(|n| n.checked_mul(cpp)) else { return };
+    if samples == 0 || buf.len() < samples {
+        return;
+    }
+    let mut budget = samples.saturating_mul(MAX_LIST_PASSES);
+    // whether an opcode that multiplies or adds ran: the one case a sample can leave finite
+    let mut arithmetic = false;
     for op in list {
         if !op.is_applied() {
             continue;
@@ -715,41 +864,48 @@ pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usi
             continue;
         }
         budget -= cost;
+        arithmetic |= matches!(
+            op,
+            Opcode::MapPolynomial { .. }
+                | Opcode::GainMap { .. }
+                | Opcode::DeltaPerRow { .. }
+                | Opcode::DeltaPerColumn { .. }
+                | Opcode::ScalePerRow { .. }
+                | Opcode::ScalePerColumn { .. }
+                | Opcode::FixVignetteRadial { .. }
+        );
         match op {
             Opcode::MapTable { area, table } => {
-                // `parse_one` refuses an empty table; a list built otherwise (deserialised) leaves the data as it is
                 let Some(last) = table.len().checked_sub(1) else { continue };
                 for (x, y, p) in area_iter(area, w, h, cpp) {
-                    let v = &mut buf[(y * w + x) * cpp + p];
+                    let Some(v) = buf.get_mut((y * w + x) * cpp + p) else { continue };
                     let idx = ((*v / scale * 65535.0).round().max(0.0) as usize).min(last);
                     *v = table.get(idx).copied().map_or(*v, |t| t as f32 / 65535.0 * scale);
                 }
             }
             Opcode::MapPolynomial { area, coefficients } => {
                 for (x, y, p) in area_iter(area, w, h, cpp) {
-                    let v = &mut buf[(y * w + x) * cpp + p];
+                    let Some(v) = buf.get_mut((y * w + x) * cpp + p) else { continue };
                     let t = (*v / scale) as f64;
                     let r = coefficients.iter().rev().fold(0.0, |acc, &c| acc * t + c);
                     *v = r as f32 * scale;
                 }
             }
             Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains } => {
+                let Some(grid) = GainGrid::new(*points_v, *points_h, *spacing, *origin, *map_planes, gains) else { continue };
                 // the rows of `area_iter`, each on its own (a phone's DNG carries four over 50 MP)
                 use rayon::prelude::*;
                 let (t, l) = (area.top as usize, area.left as usize);
                 let (b, r) = ((area.bottom as usize).min(h), (area.right as usize).min(w));
-                let (p0, p1) = (area.plane as usize, (area.plane as usize + area.planes.max(1) as usize).min(cpp));
-                let (row_pitch, col_pitch) = (area.row_pitch.max(1) as usize, area.col_pitch.max(1) as usize);
-                if w * cpp == 0 {
-                    continue;
-                }
-                buf.par_chunks_mut(w * cpp).enumerate().filter(|&(y, _)| (t..b).contains(&y) && (y - t).is_multiple_of(row_pitch)).for_each(
+                let planes = area.plane_range(cpp);
+                let (row_pitch, col_pitch) = area.pitches();
+                buf.par_chunks_mut(w * cpp).take(h).enumerate().filter(|&(y, _)| (t..b).contains(&y) && (y - t).is_multiple_of(row_pitch)).for_each(
                     |(y, row)| {
                         let rv = y as f64 / h as f64;
                         for x in (l..r.max(l)).step_by(col_pitch) {
                             let rh = x as f64 / w as f64;
-                            for p in p0..p1.max(p0) {
-                                let g = gain_at(*points_v, *points_h, *spacing, *origin, *map_planes, gains, rv, rh, p - area.plane as usize);
+                            for p in planes.clone() {
+                                let g = grid.at(rv, rh, p - area.plane as usize);
                                 if let Some(v) = row.get_mut(x * cpp + p) {
                                     *v *= g;
                                 }
@@ -760,21 +916,21 @@ pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usi
             }
             Opcode::DeltaPerRow { area, deltas } | Opcode::DeltaPerColumn { area, deltas } => {
                 let per_row = matches!(op, Opcode::DeltaPerRow { .. });
+                let (row_pitch, col_pitch) = area.pitches();
                 for (x, y, p) in area_iter(area, w, h, cpp) {
-                    let i =
-                        if per_row { (y - area.top as usize) / area.row_pitch as usize } else { (x - area.left as usize) / area.col_pitch as usize };
-                    if let Some(d) = deltas.get(i) {
-                        buf[(y * w + x) * cpp + p] += d * scale;
+                    let i = if per_row { (y - area.top as usize) / row_pitch } else { (x - area.left as usize) / col_pitch };
+                    if let (Some(d), Some(v)) = (deltas.get(i), buf.get_mut((y * w + x) * cpp + p)) {
+                        *v += d * scale;
                     }
                 }
             }
             Opcode::ScalePerRow { area, scales } | Opcode::ScalePerColumn { area, scales } => {
                 let per_row = matches!(op, Opcode::ScalePerRow { .. });
+                let (row_pitch, col_pitch) = area.pitches();
                 for (x, y, p) in area_iter(area, w, h, cpp) {
-                    let i =
-                        if per_row { (y - area.top as usize) / area.row_pitch as usize } else { (x - area.left as usize) / area.col_pitch as usize };
-                    if let Some(s) = scales.get(i) {
-                        buf[(y * w + x) * cpp + p] *= s;
+                    let i = if per_row { (y - area.top as usize) / row_pitch } else { (x - area.left as usize) / col_pitch };
+                    if let (Some(s), Some(v)) = (scales.get(i), buf.get_mut((y * w + x) * cpp + p)) {
+                        *v *= s;
                     }
                 }
             }
@@ -786,15 +942,20 @@ pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usi
                         let r2 = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)) / (m * m);
                         let g = 1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))));
                         for p in 0..cpp {
-                            buf[(y * w + x) * cpp + p] *= g as f32;
+                            if let Some(v) = buf.get_mut((y * w + x) * cpp + p) {
+                                *v *= g as f32;
+                            }
                         }
                     }
                 }
             }
             Opcode::FixBadPixelsConstant { constant, .. } => {
                 let c = (*constant as f64 / 65535.0 * scale as f64) as f32;
-                let bad: Vec<(usize, usize)> =
-                    (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| cpp == 1 && buf[y * w + x] == c).take(MAX_BAD_PIXELS).collect();
+                let bad: Vec<(usize, usize)> = (0..h)
+                    .flat_map(|y| (0..w).map(move |x| (x, y)))
+                    .filter(|&(x, y)| cpp == 1 && buf.get(y * w + x) == Some(&c))
+                    .take(MAX_BAD_PIXELS)
+                    .collect();
                 fix_pixels(buf, w, h, cpp, cfa, &bad);
             }
             Opcode::FixBadPixelsList { points, rects, .. } => {
@@ -826,6 +987,26 @@ pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usi
             | Opcode::Unknown { .. } => {}
         }
     }
+    if arithmetic && let Some(samples) = buf.get_mut(..samples) {
+        sanitize_non_finite(samples);
+    }
+}
+
+/// Hold every sample to a finite value within [`SAMPLE_CEILING`]: NaN reads as 0 (black, as the DNG reader reads a NaN
+/// float sample) and a larger magnitude, infinity included, as the ceiling with its sign. Samples already in range are
+/// not touched. One opcode's parameters are bounded ([`Opcode::is_well_formed`]) so its result is finite; this is for
+/// the product of the many a list may hold, which no bound on one of them can keep finite.
+fn sanitize_non_finite(buf: &mut [f32]) {
+    use rayon::prelude::*;
+    buf.par_chunks_mut(1 << 16).for_each(|chunk| {
+        for v in chunk {
+            if v.is_nan() {
+                *v = 0.0;
+            } else if v.abs() > SAMPLE_CEILING {
+                *v = SAMPLE_CEILING.copysign(*v);
+            }
+        }
+    });
 }
 
 /// Replace listed pixels with the mean of the nearest same-colour neighbours that are not themselves bad.
@@ -851,11 +1032,14 @@ fn fix_pixels(buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>
                 if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize || is_bad.contains(&(nx as usize, ny as usize)) {
                     continue;
                 }
-                sum += buf[(ny as usize * w + nx as usize) * cpp + p];
+                let Some(v) = buf.get((ny as usize * w + nx as usize) * cpp + p) else { continue };
+                sum += v;
                 n += 1;
             }
-            if n > 0 {
-                buf[(y * w + x) * cpp + p] = sum / n as f32;
+            if n > 0
+                && let Some(v) = buf.get_mut((y * w + x) * cpp + p)
+            {
+                *v = sum / n as f32;
             }
         }
     }
@@ -987,6 +1171,302 @@ pub(crate) mod tests {
         apply_list(&[Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects }], &mut tall, w, h, 1, None, 1.0);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
         assert!(tall.iter().all(|&v| v == 0.5));
+    }
+
+    /// The area of the whole 4 × 4 test image, one plane.
+    fn whole_4x4() -> Area {
+        Area { top: 0, left: 0, bottom: 4, right: 4, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 }
+    }
+
+    /// `op` applied to a 4 × 4 buffer of 0.5 by `apply_list` (one sample per pixel) and by `apply_list3` (its first
+    /// colour plane): both results, so a test can compare the two entry points.
+    fn run_both(op: &Opcode) -> (Vec<f32>, Vec<f32>) {
+        let mut mosaic = vec![0.5f32; 16];
+        apply_list(std::slice::from_ref(op), &mut mosaic, 4, 4, 1, None, 1.0);
+        let mut rgb = Rgb32f::filled(4, 4, [0.5; 3]);
+        apply_list3(std::slice::from_ref(op), &mut rgb);
+        (mosaic, rgb.data.iter().map(|p| p[0]).collect())
+    }
+
+    /// The nine hand-built lists that panicked (review pass 20261207-99c6, phase 3 part D4), as values `serde` can
+    /// also make from a document: a gain map with no planes, no rows, no columns, fewer gains than its grid or none,
+    /// and the four per-row / per-column opcodes with a pitch of 0.
+    fn hand_built_gain_maps() -> Vec<(&'static str, Opcode)> {
+        let map = |points_v, points_h, map_planes, gains: Vec<f32>| Opcode::GainMap {
+            area: whole_4x4(),
+            points_v,
+            points_h,
+            spacing: [1.0, 1.0],
+            origin: [0.0, 0.0],
+            map_planes,
+            gains,
+        };
+        vec![
+            ("map_planes 0", map(2, 2, 0, vec![2.0; 4])),
+            ("points_v 0", map(0, 2, 1, vec![2.0; 4])),
+            ("points_h 0", map(2, 0, 1, vec![2.0; 4])),
+            ("one gain of four", map(2, 2, 1, vec![2.0])),
+            ("no gains", map(2, 2, 1, vec![])),
+            ("more gains than the grid", map(2, 2, 1, vec![2.0; 9])),
+            ("a grid whose size overflows", map(u32::MAX, u32::MAX, u32::MAX, vec![2.0; 4])),
+            ("a NaN gain", map(2, 2, 1, vec![2.0, f32::NAN, 2.0, 2.0])),
+            ("an infinite gain", map(2, 2, 1, vec![2.0, f32::INFINITY, 2.0, 2.0])),
+            ("a gain past the limit", map(2, 2, 1, vec![2.0, 2.0e6, 2.0, 2.0])),
+        ]
+    }
+
+    fn zero_pitch_ops() -> Vec<(&'static str, Opcode, Opcode)> {
+        let mut a0 = whole_4x4();
+        (a0.row_pitch, a0.col_pitch) = (0, 0);
+        let (v4, v1) = (vec![0.25f32, 0.5, 0.75, 1.0], vec![0.25f32; 4]);
+        let ops = |area| {
+            [
+                ("DeltaPerRow", Opcode::DeltaPerRow { area, deltas: v4.clone() }),
+                ("DeltaPerColumn", Opcode::DeltaPerColumn { area, deltas: v4.clone() }),
+                ("ScalePerRow", Opcode::ScalePerRow { area, scales: v4.clone() }),
+                ("ScalePerColumn", Opcode::ScalePerColumn { area, scales: v1.clone() }),
+            ]
+        };
+        ops(a0).into_iter().zip(ops(whole_4x4())).map(|((name, zero), (_, one))| (name, zero, one)).collect()
+    }
+
+    /// A list that `parse_one` would never make must not panic in `apply_list` or `apply_list3`, in a build that
+    /// checks overflow (the unsigned subtraction in a gain map's clamp) or not (the division by a zero pitch):
+    /// the malformed gain maps leave the data as it is, a pitch of 0 steps like a pitch of 1.
+    #[test]
+    fn hand_built_lists_with_impossible_sizes_are_left_out_not_a_panic() {
+        for (what, op) in hand_built_gain_maps() {
+            assert!(!op.is_well_formed() && !op.is_applied() && op.disposition() == Disposition::Malformed, "{what}");
+            let (mosaic, plane) = run_both(&op);
+            assert!(mosaic.iter().chain(&plane).all(|&v| v == 0.5), "{what}: the data was changed");
+        }
+        for (what, zero, one) in zero_pitch_ops() {
+            assert!(zero.is_well_formed() && zero.is_applied(), "{what}");
+            let (a, b) = (run_both(&zero), run_both(&one));
+            assert_eq!(a, b, "{what}: a pitch of 0 steps like 1");
+            assert!(a.0.iter().any(|&v| v != 0.5), "{what}: the opcode did something");
+        }
+    }
+
+    /// A 4 × 4 gain map (a 2 × 2 grid, one plane) over the whole of a 4 × 4 image, as an opcode's parameter bytes.
+    fn gain_map_bytes(gains: &[f32]) -> Vec<u8> {
+        let mut p = area([0, 0, 4, 4, 0, 1, 1, 1]);
+        for v in [2u32, 2] {
+            p.extend_from_slice(&v.to_be_bytes());
+        }
+        p.extend(be(&[1.0, 1.0, 0.0, 0.0]));
+        p.extend_from_slice(&1u32.to_be_bytes());
+        p.extend(gains.iter().flat_map(|g| g.to_be_bytes()));
+        p
+    }
+
+    /// The parameter bytes of a per-row / per-column opcode (ids 10 to 13) over a 4 × 4 image.
+    fn per_line_bytes(values: &[f32]) -> Vec<u8> {
+        let mut p = area([0, 0, 4, 4, 0, 1, 1, 1]);
+        p.extend_from_slice(&(values.len() as u32).to_be_bytes());
+        p.extend(values.iter().flat_map(|g| g.to_be_bytes()));
+        p
+    }
+
+    /// The one opcode `parse_list` makes of `params` under `id`.
+    fn parsed(id: u32, params: &[u8]) -> Opcode {
+        let mut list = parse_list(&ListWriter::new().op(id, params).finish());
+        assert_eq!(list.len(), 1);
+        list.remove(0)
+    }
+
+    fn is_refused(id: u32, params: &[u8]) -> bool {
+        matches!(parsed(id, params), Opcode::Unknown { id: got, params: kept, .. } if got == id && kept == params)
+    }
+
+    /// Non-finite or absurd numbers in an opcode's parameters are refused where the file is read (read as `Unknown`,
+    /// the bytes kept), in every opcode that has them: `f32` gains, deltas and scales (only the `f64` ones were
+    /// checked), and the magnitudes of `f64` coefficients and centres of ids 1, 2, 3, 8 and 9 (only id 14 was).
+    #[test]
+    fn non_finite_and_absurd_parameters_are_refused_by_the_reader() {
+        // f32: a gain map's gains, the deltas and scales
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1.0e7, -1.0e7, f32::MAX] {
+            assert!(is_refused(id::GAIN_MAP, &gain_map_bytes(&[1.0, 1.0, bad, 1.0])), "gain {bad}");
+            for i in id::DELTA_PER_ROW..=id::SCALE_PER_COLUMN {
+                assert!(is_refused(i, &per_line_bytes(&[0.5, bad])), "id {i}: {bad}");
+            }
+        }
+        assert!(parsed(id::GAIN_MAP, &gain_map_bytes(&[1.0, 2.0, 0.5, 1.0])).is_applied());
+        // f64: warp coefficients, vignette coefficients and centres, polynomial coefficients, gain map spacing
+        let warp = |v: f64, at: usize| {
+            let mut p = 1u32.to_be_bytes().to_vec();
+            let mut vals = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+            vals[at] = v;
+            p.extend(be(&vals));
+            p
+        };
+        for bad in [f64::NAN, 1.7e308, -1.7e308, 1e10] {
+            for at in [0, 3, 5, 6, 7] {
+                assert!(is_refused(id::WARP_RECTILINEAR, &warp(bad, at)), "WarpRectilinear value {at}: {bad}");
+            }
+            let mut fish = 1u32.to_be_bytes().to_vec();
+            fish.extend(be(&[1.0, 0.0, 0.0, bad, 0.5, 0.5]));
+            assert!(is_refused(id::WARP_FISHEYE, &fish), "WarpFisheye {bad}");
+            for at in [0usize, 4, 5, 6] {
+                let mut vals = [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+                vals[at] = bad;
+                assert!(is_refused(id::FIX_VIGNETTE_RADIAL, &be(&vals[..7])), "FixVignetteRadial value {at}: {bad}");
+            }
+            let mut poly = area([0, 0, 4, 4, 0, 1, 1, 1]);
+            poly.extend_from_slice(&1u32.to_be_bytes());
+            poly.extend(be(&[0.0, bad]));
+            assert!(is_refused(id::MAP_POLYNOMIAL, &poly), "MapPolynomial {bad}");
+        }
+        let mut gm = gain_map_bytes(&[1.0; 4]);
+        gm[40..48].copy_from_slice(&1.7e308f64.to_be_bytes());
+        assert!(parsed(id::GAIN_MAP, &gain_map_bytes(&[1.0; 4])).is_applied(), "the same map with the spacing it had");
+        assert!(is_refused(id::GAIN_MAP, &gm), "a spacing of 1.7e308");
+        // an optical centre within the limit, and beyond it
+        assert!(parsed(id::WARP_RECTILINEAR, &warp(-4.0, 7)).is_applied());
+        assert!(is_refused(id::WARP_RECTILINEAR, &warp(4.5, 7)));
+        assert!(is_refused(id::FIX_VIGNETTE_RADIAL, &be(&[0.0, 0.0, 0.0, 0.0, 0.0, 1e308, 0.5])));
+    }
+
+    /// Lists a reader accepts still never make a NaN or an infinity: one opcode's bounded parameters keep its result
+    /// finite, and the product of the 32 a list may spend (each at its largest allowed gain) is held to the sample
+    /// ceiling. Before, one NaN gain filled the image with NaN and a centre of 1e308 gave a NaN vignette.
+    #[test]
+    fn accepted_lists_never_leave_a_non_finite_sample() {
+        let finite = |v: &[f32]| v.iter().all(|x| x.is_finite() && x.abs() <= SAMPLE_CEILING);
+        let big = f32::MAX.min(MAX_F32_PARAM);
+        let gain = parsed(id::GAIN_MAP, &gain_map_bytes(&[big; 4]));
+        let scale = parsed(id::SCALE_PER_ROW, &per_line_bytes(&[big; 4]));
+        let delta = parsed(id::DELTA_PER_COLUMN, &per_line_bytes(&[big; 4]));
+        let vignette = Opcode::FixVignetteRadial { k: [MAX_COEF; 5], center: [-MAX_CENTRE, MAX_CENTRE] };
+        let mut polynomial = area([0, 0, 4, 4, 0, 1, 1, 1]);
+        polynomial.extend_from_slice(&8u32.to_be_bytes());
+        polynomial.extend(be(&[MAX_COEF; 9]));
+        let polynomial = parsed(id::MAP_POLYNOMIAL, &polynomial);
+        for op in [&gain, &scale, &delta, &vignette, &polynomial] {
+            assert!(op.is_applied(), "{op:?}");
+            let list = vec![op.clone(); 40];
+            // a mosaic on the raw scale, with a NaN already in it, and the RGB image of list 3
+            let mut buf = vec![0.5f32; 16];
+            buf[5] = f32::NAN;
+            apply_list(&list, &mut buf, 4, 4, 1, None, 65535.0);
+            assert!(finite(&buf), "{op:?}: {buf:?}");
+            let mut rgb = Rgb32f::filled(4, 4, [0.5; 3]);
+            apply_list3(&list, &mut rgb);
+            assert!(finite(rgb.data.as_flattened()), "{op:?}");
+        }
+    }
+
+    /// The same bad numbers in a list built by hand (as a deserialised one could be): left out, the data as it is.
+    #[test]
+    fn hand_built_non_finite_parameters_are_left_out() {
+        let a = whole_4x4();
+        let warp = |kr0: f64, center: [f64; 2]| Opcode::WarpRectilinear { planes: vec![[kr0, 0.0, 0.0, 0.0, 0.0, 0.0]], center };
+        let ops = [
+            warp(1.7e308, [0.5, 0.5]),
+            warp(f64::NAN, [0.5, 0.5]),
+            warp(1.0, [1e308, 0.5]),
+            Opcode::FixVignetteRadial { k: [1.0; 5], center: [1e308, 0.5] },
+            Opcode::FixVignetteRadial { k: [f64::INFINITY, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
+            Opcode::MapPolynomial { area: a, coefficients: vec![0.0, f64::MAX] },
+            Opcode::DeltaPerRow { area: a, deltas: vec![f32::NAN; 4] },
+            Opcode::DeltaPerColumn { area: a, deltas: vec![f32::INFINITY; 4] },
+            Opcode::ScalePerRow { area: a, scales: vec![f32::NAN; 4] },
+            Opcode::ScalePerColumn { area: a, scales: vec![f32::MAX; 4] },
+        ];
+        for op in &ops {
+            assert!(!op.is_well_formed() && op.disposition() == Disposition::Malformed, "{op:?}");
+            let (mosaic, plane) = run_both(op);
+            assert!(mosaic.iter().chain(&plane).all(|&v| v == 0.5), "{op:?}: the data was changed");
+        }
+    }
+
+    /// The same lists as a document would carry them (`Opcode` is `Deserialize`): the values are the files' to choose,
+    /// and the one place that reads them is the same.
+    #[test]
+    fn deserialised_lists_with_impossible_sizes_are_left_out_not_a_panic() {
+        let patched = |op: &Opcode, field: &str, value: serde_json::Value| -> Opcode {
+            let mut v = serde_json::to_value(op).unwrap();
+            let body = v.as_object_mut().unwrap().values_mut().next().unwrap();
+            body[field] = value;
+            serde_json::from_value(v).unwrap()
+        };
+        let good = Opcode::GainMap {
+            area: whole_4x4(),
+            points_v: 2,
+            points_h: 2,
+            spacing: [1.0, 1.0],
+            origin: [0.0, 0.0],
+            map_planes: 1,
+            gains: vec![2.0; 4],
+        };
+        assert!(run_both(&good).0.iter().all(|&v| v == 1.0), "the unpatched map doubles the data");
+        for (field, value) in [
+            ("points_v", 0.into()),
+            ("points_h", 0.into()),
+            ("map_planes", 0.into()),
+            ("gains", serde_json::json!([])),
+            ("gains", serde_json::json!([2.0])),
+        ] {
+            let op = patched(&good, field, value);
+            let (mosaic, plane) = run_both(&op);
+            assert!(mosaic.iter().chain(&plane).all(|&v| v == 0.5), "{field}: {op:?}");
+        }
+        // an area that is all zeros (as `Area::default()` deserialised from `{}` fields would be): empty, nothing to do
+        let empty = patched(&Opcode::DeltaPerRow { area: whole_4x4(), deltas: vec![1.0] }, "area", serde_json::to_value(Area::default()).unwrap());
+        assert!(run_both(&empty).0.iter().all(|&v| v == 0.5));
+        // a pitch of 0 as the document says it
+        let area0 = serde_json::json!({"top": 0, "left": 0, "bottom": 4, "right": 4, "plane": 0, "planes": 1, "row_pitch": 0, "col_pitch": 0});
+        for op in [
+            Opcode::DeltaPerRow { area: whole_4x4(), deltas: vec![0.25, 0.5, 0.75, 1.0] },
+            Opcode::ScalePerColumn { area: whole_4x4(), scales: vec![0.25; 4] },
+        ] {
+            let zero = patched(&op, "area", area0.clone());
+            assert_eq!(run_both(&zero), run_both(&op), "{op:?}");
+        }
+    }
+
+    /// `apply_list` takes whatever buffer the caller has: one shorter than `w × h × cpp`, or sizes whose product
+    /// overflows, leave it as it is.
+    #[test]
+    fn a_buffer_shorter_than_its_dimensions_is_left_alone() {
+        let ops = [
+            Opcode::ScalePerRow { area: whole_4x4(), scales: vec![2.0; 4] },
+            Opcode::FixVignetteRadial { k: [1.0; 5], center: [0.5, 0.5] },
+            Opcode::GainMap { area: whole_4x4(), points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![2.0] },
+            Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 },
+        ];
+        for op in &ops {
+            for len in [0usize, 1, 15] {
+                let mut buf = vec![1.0f32; len];
+                apply_list(std::slice::from_ref(op), &mut buf, 4, 4, 1, None, 1.0);
+                assert!(buf.iter().all(|&v| v == 1.0), "{op:?} on {len} samples");
+            }
+            let mut buf = vec![0.5f32; 16];
+            apply_list(std::slice::from_ref(op), &mut buf, usize::MAX, 4, 1, None, 1.0);
+            apply_list(std::slice::from_ref(op), &mut buf, 4, 4, usize::MAX, None, 1.0);
+            apply_list(std::slice::from_ref(op), &mut buf, 4, 4, 0, None, 1.0);
+            assert!(buf.iter().all(|&v| v == 0.5), "{op:?}");
+        }
+        // an area whose plane range cannot overflow however it is set
+        let wild = Area { plane: u32::MAX, planes: u32::MAX, ..whole_4x4() };
+        assert!(wild.plane_range(3).is_empty() && Area { plane: 1, planes: u32::MAX, ..whole_4x4() }.plane_range(3) == (1..3));
+        assert_eq!(Area { planes: 0, ..whole_4x4() }.plane_range(3), 0..1, "planes of 0 covers one");
+    }
+
+    /// `f64::clamp` panics on NaN bounds: a `WarpRectilinear2` set with NaN valid radii (built by hand, `parse_one`
+    /// refuses it) gives no factor instead.
+    #[test]
+    fn wr2_factor_with_nan_valid_radii_is_none_not_a_panic() {
+        let mut k = wr2_set(&[(0, 1.0)]);
+        (k[17], k[18]) = (f64::NAN, f64::NAN);
+        assert_eq!(wr2_factor(&k, false, 0.5), None);
+        // one NaN bound: `min`/`max` skip it, the other bound serves for both (no panic)
+        k[17] = 0.25;
+        assert_eq!(wr2_factor(&k, false, 0.5), Some(1.0));
+        let img = Rgb32f::filled(5, 5, [0.5; 3]);
+        k[18] = f64::NAN;
+        assert!(!Opcode::WarpRectilinear2 { planes: vec![k], center: [0.5, 0.5], reciprocal: false, optional: false }.is_well_formed());
+        assert_eq!(warp_rectilinear2(&img, &[k], [0.5, 0.5], false).data.len(), 25);
     }
 
     /// Opcode counts whose byte size overflows `usize` (32-bit targets) or exceeds the data are refused.
@@ -1440,6 +1920,65 @@ pub(crate) mod tests {
         assert!(applied_ops(&[bad, wr]).any(|o| matches!(o, Opcode::WarpRectilinear { .. })));
     }
 
+    /// What `cropped` makes, a writer writes and a reader reads back unchanged: a file's own `WarpRectilinear2` (valid
+    /// radii ending at 1) cropped by anything that does not keep the farthest corner used to come back from
+    /// `parse_list` as `Unknown`, and with it the merged DNG's lens correction. For every lens opcode kind, source
+    /// ranges of valid radii, and crops that keep the farthest corner, lose it, centre on the optical centre, and the
+    /// extremes.
+    #[test]
+    fn cropped_lens_corrections_survive_the_file_round_trip() {
+        let (w, h) = (8280usize, 5520usize);
+        let set = |lo: f64, hi: f64| {
+            let mut k = wr2_set(&[(0, 1.0), (1, 0.01), (2, -0.03), (3, 0.002)]);
+            (k[15], k[16], k[17], k[18]) = (0.001, -0.0005, lo, hi);
+            k
+        };
+        let wr2 = |planes: Vec<[f64; WR2_LEN]>, reciprocal, optional| Opcode::WarpRectilinear2 { planes, center: [0.5, 0.49], reciprocal, optional };
+        let ops = [
+            Opcode::WarpRectilinear { planes: vec![[1.0, 0.04, -0.01, 0.002, 0.003, -0.002]; 3], center: [0.5, 0.49] },
+            wr2(vec![set(0.0, 1.0)], false, false),
+            wr2(vec![set(0.0, 1.0), set(0.1, 1.0), set(0.0, 0.8)], true, true),
+            wr2(vec![set(0.05, 0.9)], false, false),
+            wr2(vec![set(0.97, 1.0)], false, false),
+            Opcode::FixVignetteRadial { k: [-0.3, 0.1, -0.05, 0.02, -0.01], center: [0.5, 0.49] },
+        ];
+        let crop = crate::Rect::new;
+        // (crop, whether the crop's farthest corner is the image's)
+        let kept = [(crop(0, 0, w, h), true), (crop(0, 0, w - 1, h), true), (crop(1, 1, w - 2, h - 2), true)];
+        let lost = [
+            (crop(4, 3, 8272, 5514), false),
+            (crop(500, 400, 6000, 4000), false),
+            (crop(1000, 700, 3000, 2000), false),
+            (crop(4040, 2660, 200, 150), false), // around the optical centre: the radii are a few percent of the image's
+        ];
+        for op in &ops {
+            for (c, _) in kept.iter().chain(&lost) {
+                let cropped = op.cropped(w, h, *c).unwrap_or_else(|| panic!("{op:?} for {c:?}"));
+                assert!(cropped.is_well_formed(), "{cropped:?}");
+                let back = parse_list(&write_list(std::slice::from_ref(&cropped)));
+                assert_eq!(back, vec![cropped.clone()], "{op:?} for {c:?}: not what was written");
+                assert!(back[0].is_applied() && back[0].is_lens_correction());
+                if let Opcode::WarpRectilinear2 { planes, .. } = &cropped {
+                    assert!(planes.iter().all(|k| k[18] <= 1.0 && k[17] < k[18]), "{planes:?}");
+                }
+            }
+        }
+        // a crop that keeps the farthest corner leaves the valid radii alone; one that loses it ends them at 1
+        let before = wr2(vec![set(0.0, 1.0)], false, false);
+        assert_eq!(before.cropped(w, h, kept[0].0), Some(before.clone()));
+        let Some(Opcode::WarpRectilinear2 { planes, .. }) = before.cropped(w, h, lost[0].0) else { panic!("cropped") };
+        assert_eq!((planes[0][17], planes[0][18]), (0.0, 1.0));
+        // a crop so small and far from the optical centre that the re-framed centre cannot be written is refused,
+        // not turned into an opcode the reader refuses
+        for op in &ops {
+            assert_eq!(op.cropped(w, h, crop(8000, 5000, 50, 40)), None, "{op:?}");
+            assert_eq!(op.cropped(w, h, crop(0, 0, 2, 5000)), None, "{op:?}");
+            assert_eq!(op.cropped(w, h, crop(0, 0, 2, 2)), None, "{op:?}");
+        }
+        // unsupported opcodes still have none
+        assert_eq!(Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }.cropped(w, h, kept[0].0), None);
+    }
+
     /// `cropped` re-expresses a lens correction for a crop: the corrected crop is the crop of the corrected whole. A
     /// linear ramp makes bilinear sampling exact, so only the borders (where the warp reaches past the crop) differ.
     #[test]
@@ -1453,10 +1992,19 @@ pub(crate) mod tests {
         wr2[16] = -0.001;
         wr2[17] = 0.05;
         wr2[18] = 0.9;
+        // valid radii that end at 1 (a file's usual): the crop's 1/s is past it, and the clamp must change no pixel
+        let mut to_one = wr2;
+        (to_one[17], to_one[18]) = (0.0, 1.0);
+        // and a lower valid radius the whole crop lies inside (the factor is one constant over it)
+        let mut high_min = wr2;
+        (high_min[17], high_min[18]) = (0.98, 1.0);
         let warps = [
             Opcode::WarpRectilinear { planes: vec![[0.97, 0.04, -0.01, 0.002, 0.003, -0.002]], center: [0.47, 0.53] },
             Opcode::WarpRectilinear2 { planes: vec![wr2], center: [0.52, 0.46], reciprocal: false, optional: true },
             Opcode::WarpRectilinear2 { planes: vec![wr2], center: [0.52, 0.46], reciprocal: true, optional: false },
+            Opcode::WarpRectilinear2 { planes: vec![to_one], center: [0.52, 0.46], reciprocal: false, optional: false },
+            Opcode::WarpRectilinear2 { planes: vec![to_one], center: [0.52, 0.46], reciprocal: true, optional: false },
+            Opcode::WarpRectilinear2 { planes: vec![high_min], center: [0.52, 0.46], reciprocal: false, optional: false },
         ];
         for op in &warps {
             let mut whole = ramp.clone();

@@ -234,6 +234,47 @@ fn hdr_merge_keeps_the_reference_frames_lens_corrections() {
     }
 }
 
+/// The same for a `WarpRectilinear2` (DNG 1.6, opcode 14) reference frame, whose valid radii end at 1: re-expressed for
+/// the default crop (which loses the image's farthest corner, so the crop's radii are 1 / s past that) the merged DNG
+/// used to carry an opcode its own reader refuses, and the correction was gone with no sign of it.
+#[test]
+fn hdr_merge_keeps_a_warp_rectilinear2_reference_frames_lens_correction() {
+    use lcc_geom::Point;
+    use lcc_pipeline::optics::embedded_stage;
+    use lcc_raw::Opcode;
+    let dir = temp_dir("hdr-lens-wr2");
+    let mut set = [0.0; lcc_raw::opcodes::WR2_LEN];
+    set[..4].copy_from_slice(&[0.97, 0.03, -0.02, 0.004]);
+    (set[15], set[16], set[17], set[18]) = (0.001, -0.0005, 0.0, 1.0);
+    let mut paths = Vec::new();
+    for (i, b) in lcc_merge::synth::bracket_dngs(480, 320, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+        let mut raw = lcc_raw::decode(&b).unwrap();
+        raw.crop = lcc_raw::Rect::new(10, 6, 452, 304);
+        raw.opcodes.list3 = vec![Opcode::WarpRectilinear2 { planes: vec![set; 3], center: [0.48, 0.53], reciprocal: false, optional: false }];
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, lcc_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let r = s.execute("merge.hdr", &json!({"ids": ids})).unwrap();
+    let merged = s.catalog.photo(lcc_catalog::PhotoId(r["id"].as_u64().unwrap())).unwrap().clone();
+    let reference = s.catalog.photo(lcc_catalog::PhotoId(ids[1])).unwrap().clone();
+    let a = reference.embedded_lens.clone().expect("the source's correction");
+    let b = merged.embedded_lens.clone().expect("the merged DNG carries the reference frame's WarpRectilinear2 correction");
+    let (sa, sb) = (a.stages[0].as_ref().expect("the source's stage"), b.stages[0].as_ref().expect("the merged DNG's stage"));
+    let (w, h) = (452.0, 304.0);
+    // (at pixel centres: the radii of every pixel are at most 1, which is all the clamp to 1 may rely on)
+    for (x, y) in [(0.5, 0.5), (w - 0.5, h - 0.5), (w - 0.5, 0.5), (0.5, h - 0.5), (w * 0.3, h * 0.7), (w * 0.5, h * 0.5)] {
+        let p = Point::new(x, y);
+        for ch in 0..3 {
+            let (pa, pb) = (embedded_stage(sa, p, ch, w, h), embedded_stage(sb, p, ch, w, h));
+            assert!((pa.x - pb.x).abs() < 1e-6 && (pa.y - pb.y).abs() < 1e-6, "{p:?}: {pa:?} vs {pb:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Raws without colour matrices of their own (CR2, NEF, ARW…) merge into a DNG with the colour they open with,
 /// not with no colour at all (issue #965: an HDR merge of CR2s rendered green and dark).
 #[test]
