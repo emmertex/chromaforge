@@ -1696,8 +1696,10 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
                     let Some(dst) = buf.get_mut(a..b) else { return Ok(None) };
                     file.seek(SeekFrom::Start(start)).map_err(|e| format!("{path}: {e}"))?;
                     file.read_exact(dst).map_err(|e| format!("{path}: {e}"))?;
-                    loaded.insert(start, end);
                 }
+                // all of the round's ranges in one merge: an insert apiece moves every span after it (a file of a
+                // million strips names a million ranges a round)
+                loaded.extend(ranges.spans().iter().copied());
             }
             lcc_raw::sparse::HeaderPlan::Ready => {
                 // the plan loads every preview's strips, so the JPEG picked for `max_edge` is the whole file's pick

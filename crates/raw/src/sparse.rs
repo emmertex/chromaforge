@@ -55,52 +55,67 @@ const MAX_PENDING: usize = MAX_IFDS;
 const RAF_RAW_IFD: u16 = 0xf000;
 
 /// Byte ranges `[start, end)` of a file: sorted, disjoint and not touching.
+///
+/// Every query is a binary search or one linear merge: the lists are as long as a file's strips and
+/// out-of-line values (a hostile TIFF can have millions of them), so a scan from the first span per
+/// query is quadratic over a plan. [`Ranges::insert`] is for the odd range; many go through
+/// [`Ranges::extend`] (one sort and merge), which is what a plan's loader does with the ranges it read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ranges(Vec<(u64, u64)>);
+
+/// Append `span` to the sorted spans `out` (whose starts are not past `span`'s), merged with the last
+/// one when they overlap or touch.
+fn push_merged(out: &mut Vec<(u64, u64)>, span: (u64, u64)) {
+    match out.last_mut() {
+        Some(last) if span.0 <= last.1 => last.1 = last.1.max(span.1),
+        _ => out.push(span),
+    }
+}
 
 impl Ranges {
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add `[start, end)` (nothing when it is empty).
+    /// Add `[start, end)` (nothing when it is empty). One binary search and one splice: the cost of
+    /// moving the spans after it, so a loop of inserts over thousands of spans wants [`Ranges::extend`].
     pub fn insert(&mut self, start: u64, end: u64) {
         if start >= end {
             return;
         }
+        // spans before `lo` end before `start` (not even touching it), spans from `hi` on start after `end`:
+        // the ones between overlap or touch the new range and become one with it
+        let lo = self.0.partition_point(|&(_, b)| b < start);
+        let hi = self.0.partition_point(|&(a, _)| a <= end).max(lo);
         let (mut start, mut end) = (start, end);
-        let mut out = Vec::with_capacity(self.0.len() + 1);
-        let mut placed = false;
-        for &(a, b) in &self.0 {
-            if b < start {
-                out.push((a, b));
-            } else if a > end {
-                if !placed {
-                    out.push((start, end));
-                    placed = true;
-                }
-                out.push((a, b));
-            } else {
-                start = start.min(a);
-                end = end.max(b);
-            }
+        if let Some(merged) = self.0.get(lo..hi)
+            && let (Some(first), Some(last)) = (merged.first(), merged.last())
+        {
+            start = start.min(first.0);
+            end = end.max(last.1);
         }
-        if !placed {
-            out.push((start, end));
-        }
-        self.0 = out;
+        self.0.splice(lo..hi, std::iter::once((start, end)));
     }
 
     /// Add every `[start, end)` of `spans` in one sort and merge (empty ones add nothing).
     pub fn extend(&mut self, spans: impl IntoIterator<Item = (u64, u64)>) {
-        let mut all: Vec<(u64, u64)> = std::mem::take(&mut self.0);
-        all.extend(spans.into_iter().filter(|&(a, b)| a < b));
-        all.sort_unstable();
-        let mut out: Vec<(u64, u64)> = Vec::with_capacity(all.len());
-        for (a, b) in all {
-            match out.last_mut() {
-                Some(last) if a <= last.1 => last.1 = last.1.max(b),
-                _ => out.push((a, b)),
+        let mut add: Vec<(u64, u64)> = spans.into_iter().filter(|&(a, b)| a < b).collect();
+        if add.is_empty() {
+            return;
+        }
+        add.sort_unstable();
+        let old = std::mem::take(&mut self.0);
+        let mut out: Vec<(u64, u64)> = Vec::with_capacity(old.len().saturating_add(add.len()));
+        let (mut old, mut add) = (old.into_iter().peekable(), add.into_iter().peekable());
+        loop {
+            let next = match (old.peek(), add.peek()) {
+                (Some(o), Some(a)) if o <= a => old.next(),
+                (Some(_), Some(_)) | (None, Some(_)) => add.next(),
+                (Some(_), None) => old.next(),
+                (None, None) => break,
+            };
+            if let Some(span) = next {
+                push_merged(&mut out, span);
             }
         }
         self.0 = out;
@@ -108,12 +123,13 @@ impl Ranges {
 
     /// Whether all of `[start, end)` is covered (an empty range always is).
     pub fn contains(&self, start: u64, end: u64) -> bool {
-        start >= end || self.0.iter().any(|&(a, b)| a <= start && end <= b)
+        // only the first span that ends after `start` can hold it: the spans are apart
+        start >= end || self.0.get(self.0.partition_point(|&(_, b)| b <= start)).is_some_and(|&(a, b)| a <= start && end <= b)
     }
 
     /// Whether some of `[start, end)` is covered.
     pub fn overlaps(&self, start: u64, end: u64) -> bool {
-        start < end && self.0.iter().any(|&(a, b)| a < end && start < b)
+        start < end && self.0.get(self.0.partition_point(|&(_, b)| b <= start)).is_some_and(|&(a, _)| a < end)
     }
 
     pub fn spans(&self) -> &[(u64, u64)] {
@@ -131,13 +147,14 @@ impl Ranges {
 
     /// The parts of `[start, end)` not covered.
     pub fn gaps(&self, start: u64, end: u64) -> Ranges {
-        // the gaps come in order, apart from each other: pushed, not merged in one by one
         let mut out = Vec::new();
+        if start >= end {
+            return Ranges(out);
+        }
+        // the gaps come in order, apart from each other: pushed, not merged in one by one
         let mut at = start;
-        for &(a, b) in &self.0 {
-            if b <= at {
-                continue;
-            }
+        let first = self.0.partition_point(|&(_, b)| b <= start);
+        for &(a, b) in self.0.get(first..).unwrap_or_default() {
             if a >= end {
                 break;
             }
@@ -152,11 +169,40 @@ impl Ranges {
         Ranges(out)
     }
 
-    /// These ranges without the ones in `other`.
+    /// These ranges without the ones in `other`: one pass over both lists (after a binary search for where
+    /// `other` first matters).
     pub fn minus(&self, other: &Ranges) -> Ranges {
-        let mut out = Ranges::new();
-        out.extend(self.0.iter().flat_map(|&(a, b)| other.gaps(a, b).0));
-        out
+        let mut out = Vec::new();
+        let others = other.0.as_slice();
+        // `j`: the first span of `other` that ends after the current span of `self` starts; it only moves forward,
+        // the spans of `self` being in order
+        let mut j = self.0.first().map_or(0, |&(a, _)| others.partition_point(|&(_, b)| b <= a));
+        for &(a, b) in &self.0 {
+            while others.get(j).is_some_and(|&(_, ob)| ob <= a) {
+                j += 1;
+            }
+            let mut at = a;
+            let mut k = j;
+            while let Some(&(oa, ob)) = others.get(k) {
+                if oa >= b {
+                    break;
+                }
+                if oa > at {
+                    out.push((at, oa));
+                }
+                at = at.max(ob);
+                if ob > b {
+                    break;
+                }
+                k += 1;
+            }
+            if at < b {
+                out.push((at, b));
+            }
+            // (a span of `other` reaching past `b` may cut the next span of `self` too: `j` stays at it)
+            j = k;
+        }
+        Ranges(out)
     }
 }
 
@@ -606,6 +652,241 @@ mod tests {
         cut.insert(15, 32);
         assert_eq!(r.minus(&cut).spans(), &[(10, 15), (32, 40)]);
         assert_eq!(r.total(), 20);
+    }
+
+    /// The reference the span list is held to: one flag per byte of a small file, everything computed by looking at
+    /// every byte. (Touching ranges are one range here by construction, as they are in [`Ranges`].)
+    #[derive(Clone)]
+    struct Model(Vec<bool>);
+
+    const UNIVERSE: u64 = 48;
+
+    impl Model {
+        fn new() -> Self {
+            Model(vec![false; UNIVERSE as usize])
+        }
+
+        fn insert(&mut self, a: u64, b: u64) {
+            for i in a..b.min(UNIVERSE) {
+                self.0[i as usize] = true;
+            }
+        }
+
+        fn covered(&self, i: u64) -> bool {
+            self.0.get(i as usize).copied().unwrap_or(false)
+        }
+
+        /// The runs of bytes in `[a, b)` that are `covered` (or not), as `[start, end)`.
+        fn runs(&self, a: u64, b: u64, covered: bool) -> Vec<(u64, u64)> {
+            let mut out: Vec<(u64, u64)> = Vec::new();
+            for i in a..b {
+                if self.covered(i) == covered {
+                    match out.last_mut() {
+                        Some(last) if last.1 == i => last.1 = i + 1,
+                        _ => out.push((i, i + 1)),
+                    }
+                }
+            }
+            out
+        }
+
+        fn spans(&self) -> Vec<(u64, u64)> {
+            self.runs(0, UNIVERSE, true)
+        }
+
+        fn contains(&self, a: u64, b: u64) -> bool {
+            a >= b || (a..b).all(|i| self.covered(i))
+        }
+
+        fn overlaps(&self, a: u64, b: u64) -> bool {
+            (a..b).any(|i| self.covered(i))
+        }
+
+        fn gaps(&self, a: u64, b: u64) -> Vec<(u64, u64)> {
+            self.runs(a, b, false)
+        }
+
+        fn minus(&self, other: &Model) -> Model {
+            Model((0..UNIVERSE).map(|i| self.covered(i) && !other.covered(i)).collect())
+        }
+    }
+
+    /// A deterministic stream (xorshift64*): the same cases on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        /// A number in `0..=max`.
+        fn upto(&mut self, max: u64) -> u64 {
+            (self.next() >> 11) % (max + 1)
+        }
+
+        /// A range of the small file: empty, inverted (end before start), a point away from everything or a stretch.
+        fn range(&mut self) -> (u64, u64) {
+            let a = self.upto(UNIVERSE);
+            match self.upto(5) {
+                0 => (a, a),
+                1 => (a, self.upto(UNIVERSE)),
+                2 => (a, (a + 1).min(UNIVERSE)),
+                _ => (a, (a + self.upto(9)).min(UNIVERSE)),
+            }
+        }
+    }
+
+    /// The invariant every list keeps: sorted, each span non-empty, and apart from the next (not even touching).
+    fn assert_invariant(r: &Ranges, context: &str) {
+        for w in r.spans().windows(2) {
+            assert!(w[0].1 < w[1].0, "{context}: {:?} touches or overlaps {:?} in {:?}", w[0], w[1], r.spans());
+        }
+        assert!(r.spans().iter().all(|&(a, b)| a < b), "{context}: an empty span in {:?}", r.spans());
+    }
+
+    /// A random set, in the model and as ranges, built by single inserts in any order and by bulk extends.
+    fn random_set(rng: &mut Rng) -> (Ranges, Model) {
+        let (mut r, mut m) = (Ranges::new(), Model::new());
+        for _ in 0..rng.upto(10) {
+            if rng.upto(3) == 0 {
+                let batch: Vec<(u64, u64)> = (0..rng.upto(6)).map(|_| rng.range()).collect();
+                for &(a, b) in &batch {
+                    m.insert(a, b);
+                }
+                r.extend(batch);
+            } else {
+                let (a, b) = rng.range();
+                m.insert(a, b);
+                r.insert(a, b);
+            }
+            assert_invariant(&r, "building");
+        }
+        (r, m)
+    }
+
+    /// Every operation of [`Ranges`] equals the byte-by-byte model over hundreds of random sets: touching, overlapping,
+    /// nested, empty, inverted, adjacent and out-of-order ranges, singly and in bulk.
+    #[test]
+    fn ranges_equal_the_byte_model() {
+        for seed in 1..=600u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let (r, m) = random_set(&mut rng);
+            let (o, om) = random_set(&mut rng);
+            let ctx = format!("seed {seed}: {:?} / {:?}", r.spans(), o.spans());
+            assert_eq!(r.spans(), m.spans().as_slice(), "{ctx}");
+            assert_eq!(r.is_empty(), m.spans().is_empty(), "{ctx}");
+            assert_eq!(r.total(), m.0.iter().filter(|&&c| c).count() as u64, "{ctx}");
+            for _ in 0..40 {
+                let (a, b) = rng.range();
+                assert_eq!(r.contains(a, b), m.contains(a, b), "{ctx}: contains({a}, {b})");
+                assert_eq!(r.overlaps(a, b), m.overlaps(a, b), "{ctx}: overlaps({a}, {b})");
+                let gaps = r.gaps(a, b);
+                assert_invariant(&gaps, &ctx);
+                assert_eq!(gaps.spans(), m.gaps(a, b).as_slice(), "{ctx}: gaps({a}, {b})");
+            }
+            let diff = r.minus(&o);
+            assert_invariant(&diff, &ctx);
+            assert_eq!(diff.spans(), m.minus(&om).spans().as_slice(), "{ctx}: minus");
+            // a range added to the set as it is: singly, and in a bulk with the same range
+            let (a, b) = rng.range();
+            let (mut one, mut bulk, mut mm) = (r.clone(), r.clone(), m.clone());
+            one.insert(a, b);
+            bulk.extend([(a, b)]);
+            mm.insert(a, b);
+            assert_eq!(one.spans(), mm.spans().as_slice(), "{ctx}: insert({a}, {b})");
+            assert_eq!(bulk, one, "{ctx}: extend([({a}, {b})]) is insert");
+            // two sets joined: extend with another set's spans (already sorted) equals inserting each of them
+            let mut joined = r.clone();
+            joined.extend(o.spans().iter().copied());
+            let mut each = r.clone();
+            for &(a, b) in o.spans() {
+                each.insert(a, b);
+            }
+            assert_eq!(joined, each, "{ctx}: extend of a set is inserts of its spans");
+            assert_invariant(&joined, &ctx);
+        }
+    }
+
+    /// The edge cases of the order of insertion, named: a range touching a span on the right, on the left, bridging two
+    /// (touching both), swallowing three, nested in one, equal to one, and added before the first or after the last.
+    #[test]
+    fn insert_merges_every_touching_and_overlapping_neighbour() {
+        let base = || {
+            let mut r = Ranges::new();
+            r.extend([(10, 20), (30, 40), (50, 60)]);
+            r
+        };
+        for (add, want) in [
+            ((20, 25), vec![(10, 25), (30, 40), (50, 60)]),           // touches the end of one
+            ((5, 10), vec![(5, 20), (30, 40), (50, 60)]),             // touches the start of one
+            ((20, 30), vec![(10, 40), (50, 60)]),                     // bridges two, touching both
+            ((0, 100), vec![(0, 100)]),                               // swallows all
+            ((12, 18), vec![(10, 20), (30, 40), (50, 60)]),           // nested
+            ((10, 20), vec![(10, 20), (30, 40), (50, 60)]),           // equal
+            ((0, 5), vec![(0, 5), (10, 20), (30, 40), (50, 60)]),     // before the first, apart
+            ((70, 80), vec![(10, 20), (30, 40), (50, 60), (70, 80)]), // after the last, apart
+            ((60, 70), vec![(10, 20), (30, 40), (50, 70)]),           // touches the last on its right
+            ((21, 29), vec![(10, 20), (21, 29), (30, 40), (50, 60)]), // between, apart from both
+            ((15, 55), vec![(10, 60)]),                               // overlaps the first and the last
+            ((40, 50), vec![(10, 20), (30, 60)]),                     // bridges the last two exactly
+            ((0, 10), vec![(0, 20), (30, 40), (50, 60)]),             // touches the first on its left
+        ] {
+            let mut r = base();
+            r.insert(add.0, add.1);
+            assert_eq!(r.spans(), want.as_slice(), "insert{add:?}");
+            let mut r = base();
+            r.extend([add]);
+            assert_eq!(r.spans(), want.as_slice(), "extend([{add:?}])");
+        }
+        let mut r = Ranges::new();
+        r.insert(u64::MAX - 8, u64::MAX);
+        r.insert(0, 4);
+        r.insert(u64::MAX - 20, u64::MAX - 8);
+        assert_eq!(r.spans(), &[(0, 4), (u64::MAX - 20, u64::MAX)]);
+        assert!(r.contains(u64::MAX - 20, u64::MAX) && !r.contains(u64::MAX - 21, u64::MAX));
+    }
+
+    /// Every primitive over a million spans (a hostile TIFF can list that many strips) in a bounded time: each query is a
+    /// binary search and the set operations are one merge. A scan from the first span per query is a million times a
+    /// million steps and does not end inside the deadline.
+    #[test]
+    fn ranges_over_a_million_spans_are_not_quadratic() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let n = 1_000_000u64;
+            let mut r = Ranges::new();
+            r.extend((0..n).rev().map(|i| (i * 16, i * 16 + 8)));
+            let mut shifted = Ranges::new();
+            shifted.extend((0..n).map(|i| (i * 16 + 4, i * 16 + 12)));
+            let mut ok = r.spans().len() as u64 == n && shifted.spans().len() as u64 == n;
+            for i in 0..n {
+                let a = i * 16;
+                ok &= r.contains(a, a + 8) && !r.contains(a, a + 9) && !r.contains(a + 8, a + 9);
+                ok &= r.overlaps(a + 7, a + 9) && !r.overlaps(a + 8, a + 16);
+            }
+            let gaps = r.gaps(0, n * 16);
+            ok &= gaps.spans().len() as u64 == n && gaps.total() == n * 8;
+            let cut = r.minus(&shifted);
+            ok &= cut.total() == n * 4 && cut.spans().len() as u64 == n;
+            // a hole list against a loaded list, the way `finish` uses them
+            let need = gaps.minus(&shifted);
+            ok &= need.total() == n * 4;
+            // a range of many spans against a list of one, and the reverse
+            let mut all = Ranges::new();
+            all.insert(0, n * 16);
+            ok &= r.minus(&all).is_empty() && all.minus(&r).total() == n * 8;
+            // singly, in ascending order
+            let mut grown = Ranges::new();
+            for i in 0..200_000u64 {
+                grown.insert(i * 16, i * 16 + 8);
+            }
+            ok &= grown.spans().len() == 200_000;
+            let _ = tx.send(ok);
+        });
+        assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(60)), Ok(true), "the operations over a million spans are wrong or took over 60 s");
     }
 
     #[test]

@@ -56,10 +56,27 @@ pub struct Read {
     pub total: u64,
 }
 
+/// The bytes `[a, b)` of `file` into `buf` (no record of it).
+fn fill(file: &mut std::fs::File, buf: &mut [u8], a: u64, b: u64) -> Option<()> {
+    use std::io::{Read as _, Seek, SeekFrom};
+    let dst = buf.get_mut(usize::try_from(a).ok()?..usize::try_from(b).ok()?)?;
+    file.seek(SeekFrom::Start(a)).ok()?;
+    file.read_exact(dst).ok()
+}
+
+/// `[start, end)` of `file` (cut to its `total` length) into `buf`, but for what `loaded` holds already; recorded in `loaded`.
+fn load(file: &mut std::fs::File, buf: &mut [u8], loaded: &mut lcc_raw::sparse::Ranges, total: u64, start: u64, end: u64) -> Option<()> {
+    let end = end.min(total);
+    for &(a, b) in loaded.gaps(start, end).spans() {
+        fill(file, buf, a, b)?;
+    }
+    loaded.insert(start, end);
+    Some(())
+}
+
 /// The placement of the raw at `path`, from its header only (see the module docs). Blocking: for a worker thread,
 /// or for the synchronous mode.
 pub fn read(path: &str) -> Option<Read> {
-    use std::io::{Read as _, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let total = file.metadata().ok()?.len();
     let len = usize::try_from(total).ok()?;
@@ -69,23 +86,15 @@ pub fn read(path: &str) -> Option<Read> {
     // the file's length, zeros where nothing is loaded (pages nobody touches are never committed)
     let mut buf = vec![0u8; len];
     let mut loaded = lcc_raw::sparse::Ranges::new();
-    let mut load = |buf: &mut Vec<u8>, loaded: &mut lcc_raw::sparse::Ranges, start: u64, end: u64| -> Option<()> {
-        let end = end.min(total);
-        for &(a, b) in loaded.gaps(start, end).spans() {
-            let dst = buf.get_mut(usize::try_from(a).ok()?..usize::try_from(b).ok()?)?;
-            file.seek(SeekFrom::Start(a)).ok()?;
-            file.read_exact(dst).ok()?;
-        }
-        loaded.insert(start, end);
-        Some(())
-    };
-    load(&mut buf, &mut loaded, 0, PLAN_PREFIX)?;
+    load(&mut file, &mut buf, &mut loaded, total, 0, PLAN_PREFIX)?;
     for _ in 0..PLAN_ROUNDS {
         match lcc_raw::sparse::header_plan(&buf, &loaded) {
             lcc_raw::sparse::HeaderPlan::Need(ranges) => {
+                // (none of them loaded yet: read them all, then record them in one merge, not a splice apiece)
                 for &(a, b) in ranges.spans() {
-                    load(&mut buf, &mut loaded, a, b)?;
+                    fill(&mut file, &mut buf, a, b)?;
                 }
+                loaded.extend(ranges.spans().iter().copied());
             }
             lcc_raw::sparse::HeaderPlan::Ready => {
                 return Some(Read { placed: crate::files::placement_of(&buf), read: loaded.total(), total });
@@ -95,7 +104,7 @@ pub fn read(path: &str) -> Option<Read> {
         }
     }
     for prefix in PREFIXES {
-        load(&mut buf, &mut loaded, 0, prefix)?;
+        load(&mut file, &mut buf, &mut loaded, total, 0, prefix)?;
         if let Some(p) = crate::files::placement_of(&buf) {
             return Some(Read { placed: Some(p), read: loaded.total(), total });
         }
@@ -106,7 +115,7 @@ pub fn read(path: &str) -> Option<Read> {
     // A raw whose header probe decodes all of its samples (a High Efficiency NEF's wavelet codestream decodes whole):
     // read the rest. Only such a raw gets here; in the app this runs on the worker, never on the UI thread.
     if lcc_raw::probe(&buf).is_some() {
-        load(&mut buf, &mut loaded, 0, total)?;
+        load(&mut file, &mut buf, &mut loaded, total, 0, total)?;
         return Some(Read { placed: crate::files::placement_of(&buf), read: loaded.total(), total });
     }
     Some(Read { placed: None, read: loaded.total(), total })
