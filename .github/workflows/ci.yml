@@ -111,21 +111,20 @@ jobs:
       - name: Free disk space (Linux)
         if: env.FULL_CI == '1' && runner.os == 'Linux'
         shell: bash
-        run: |
-          dir="${CARGO_TARGET_DIR:-target}"
-          free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
-          echo "free: $((free_kb / 1024 / 1024)) GB; target dir: $dir ($(du -sh "$dir" 2>/dev/null | cut -f1))"
-          if [ "${free_kb:-0}" -lt 41943040 ]; then
-            if [ -d "$dir/debug" ] && [ "$dir" != "/" ]; then
-              rm -rf -- "$dir/debug"
-              free_after=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
-              echo "removed $dir/debug; free now: $((free_after / 1024 / 1024)) GB"
-            fi
-          fi
+        run: bash .github/scripts/free-linux-ci-target.sh
       # full run (CI=true): the test stage runs cargo-nextest with retries and ci/quarantine.toml (docs/ci.md)
       - name: cargo xtask ci (--fast on PRs to staging; full elsewhere)
         shell: bash
         run: |
+          if [ -n "$FULL_CI" ] && [ "$RUNNER_OS" = "Linux" ]; then
+            cleanup_linux_target() {
+              result=$?
+              trap - EXIT
+              bash .github/scripts/free-linux-ci-target.sh || true
+              exit "$result"
+            }
+            trap cleanup_linux_target EXIT
+          fi
           if [ -n "$FULL_CI" ]; then cargo xtask ci; else cargo xtask ci --fast; fi
       # Software-in-the-loop suite (docs/testing-sil.md), in full runs; skipped until `cargo xtask sil` exists.
       - name: SIL suite
