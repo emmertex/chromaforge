@@ -146,6 +146,41 @@ fn new_brush_starts_a_separate_mask_in_paint_mode() {
     h.settle(SETTLE);
 }
 
+/// A mask tool starts nothing from a press beside the photo, on the grey around it (the user, 6 Dec:
+/// "clicking with a mask tool outside the image should not apply it or START a stroke"); a stroke
+/// that starts on the photo still paints.
+#[test]
+fn a_press_beside_the_photo_starts_no_stroke_or_mask() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    // (only presses that land on the canvas, the grey beside the photo, test anything)
+    let (img, canvas) = (h.app.image_rect.expect("photo on screen"), h.app.canvas_rect.expect("canvas"));
+    let beside: Vec<(f64, f64)> = [(-0.04, 0.5), (1.04, 0.5), (0.5, -0.04), (0.5, 1.04)]
+        .into_iter()
+        .filter(|(x, y)| canvas.contains(egui::pos2(img.left() + *x as f32 * img.width(), img.top() + *y as f32 * img.height())))
+        .collect();
+    assert!(!beside.is_empty(), "the photo has grey canvas beside it: {img:?} in {canvas:?}");
+    for (x, y) in beside {
+        brush_at(&mut h, x, y);
+        pointer(&mut h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "move", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+        h.step();
+        h.step();
+        assert!(develop(&h).masks.is_empty(), "a press at ({x}, {y}) made a mask");
+        assert_eq!(h.app.session.active_mask, None);
+    }
+    brush_at(&mut h, 0.5, 0.5);
+    assert_eq!(develop(&h).masks.len(), 1, "a press on the photo still paints");
+    // a click beside the photo with Radial armed makes no gradient either
+    click(&mut h, "maskNew:radial");
+    brush_at(&mut h, -0.04, 0.5);
+    h.step();
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 1, "a Radial click beside the photo made a mask");
+    h.settle(SETTLE);
+}
+
 /// One rule for the mask overlay (upstream PR 2920, adapted): a mask shows its overlay by itself only
 /// while it has no settings; one with settings is judged by its effect when picked, added to or
 /// duplicated — after a short peek (issue #1109) so the user still sees which mask is on. O (or the
