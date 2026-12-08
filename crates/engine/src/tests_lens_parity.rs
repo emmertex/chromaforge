@@ -308,23 +308,54 @@ fn a_warp_then_a_vignette_is_read_at_the_source_by_the_pipeline_whatever_the_ord
     assert!(apart > 0.005, "{apart}");
 }
 
-/// `reciprocalRadial` with a radial factor of 0 (no coefficient but the tangential ones): both consumers leave the pixel
-/// where it is. The pipeline used to divide by 0 and sample at infinity or NaN.
+/// A `WarpRectilinear2` set whose evaluation is degenerate, through both consumers, on every crop and plane: the source
+/// position is the same one (to 1e-9 px) and always a number. Both consumers evaluate `lcc_raw::opcodes::
+/// rectilinear2_offsets`, so a set the raw appliers leave alone is left alone by the pipeline too: `reciprocalRadial` with
+/// a radial factor of exactly 0 (no coefficient but the tangential ones; the pipeline used to divide by 0 and sample at
+/// infinity or NaN), one that is denormal (its reciprocal overflows), a NaN coefficient, a NaN valid radius (a lone one
+/// is skipped by `min`/`max`, both leave the factor undefined) and valid radii in the wrong order (taken in either order).
 #[test]
-fn a_degenerate_reciprocal_factor_leaves_the_pixel_in_place_in_both_consumers() {
-    let degenerate = wr2_set(&[], [0.001, -0.0005], [0.0, 1.0]);
-    let list = [Opcode::WarpRectilinear2 { planes: vec![degenerate], center: [0.5, 0.5], reciprocal: true, optional: false }];
+fn a_degenerate_wr2_set_is_evaluated_the_same_in_both_consumers() {
+    let tangential = [0.001, -0.0005];
+    // (name, set, reciprocal, the pixel stays where it is)
+    let cases: Vec<(&str, [f64; WR2_LEN], bool, bool)> = vec![
+        ("zero factor, reciprocal", wr2_set(&[], tangential, [0.0, 1.0]), true, true),
+        ("denormal factor, reciprocal", wr2_set(&[f64::MIN_POSITIVE / 4.0], tangential, [0.0, 1.0]), true, true),
+        ("denormal factor, forward", wr2_set(&[f64::MIN_POSITIVE / 4.0], tangential, [0.0, 1.0]), false, false),
+        ("NaN coefficient", wr2_set(&[1.0, f64::NAN], tangential, [0.0, 1.0]), false, true),
+        ("NaN coefficient, reciprocal", wr2_set(&[1.0, f64::NAN], tangential, [0.0, 1.0]), true, true),
+        ("both valid radii NaN", wr2_set(&[1.02, 0.01], tangential, [f64::NAN, f64::NAN]), false, true),
+        ("one valid radius NaN", wr2_set(&[1.02, 0.01, -0.03], tangential, [f64::NAN, 0.8]), false, false),
+        ("other valid radius NaN", wr2_set(&[1.02, 0.01, -0.03], tangential, [0.15, f64::NAN]), true, false),
+        ("valid radii in the wrong order", wr2_set(&[1.02, 0.01, -0.03], tangential, [0.8, 0.15]), false, false),
+    ];
     let (size, crop) = ((480, 320), Rect::new(10, 6, 452, 304));
-    let raw = raw_with(size, &list, crop);
-    let active = (raw.active_area.width, raw.active_area.height);
-    let c = raw.crop.clipped(active.0, active.1);
-    let lens = embedded_lens(&raw).expect("the stage reaches the pipeline");
-    for (x, y) in [(0, 0), (c.width - 1, c.height - 1), (100, 200), (226, 152)] {
-        let whole = ((x + c.x) as f64, (y + c.y) as f64);
-        let (rx, ry) = raw_source(&list, active, 1, whole);
-        let (px, py) = pipeline_source(&lens, c, 1, (x, y));
-        assert_eq!((rx, ry), whole, "raw ({x}, {y})");
-        assert!((px - whole.0).abs() < 1e-9 && (py - whole.1).abs() < 1e-9, "pipeline ({x}, {y}): {px}, {py}");
+    for (name, set, reciprocal, stays) in cases {
+        for centre in [[0.5, 0.5], [0.48, 0.53], [0.2, 0.8]] {
+            let list = [Opcode::WarpRectilinear2 { planes: vec![set], center: centre, reciprocal, optional: false }];
+            let raw = raw_with(size, &list, crop);
+            let active = (raw.active_area.width, raw.active_area.height);
+            let c = raw.crop.clipped(active.0, active.1);
+            let lens = embedded_lens(&raw).expect("the stage reaches the pipeline");
+            for ch in 0..3 {
+                for (x, y) in [(0, 0), (c.width - 1, c.height - 1), (100, 200), (226, 152), (5, 290)] {
+                    let whole = ((x + c.x) as f64, (y + c.y) as f64);
+                    let (rx, ry) = raw_source(&list, active, ch, whole);
+                    let (px, py) = pipeline_source(&lens, c, ch, (x, y));
+                    assert!(rx.is_finite() && ry.is_finite() && px.is_finite() && py.is_finite(), "{name}: ({x}, {y}): {rx},{ry} vs {px},{py}");
+                    assert!(
+                        (rx - px).abs() < 1e-9 && (ry - py).abs() < 1e-9,
+                        "{name} {centre:?} ch {ch} ({x}, {y}): raw {rx},{ry} vs pipeline {px},{py}"
+                    );
+                    if stays {
+                        assert!((px - whole.0).abs() < 1e-9 && (py - whole.1).abs() < 1e-9, "{name} stays: pipeline ({x}, {y}): {px}, {py}");
+                        assert!((rx - whole.0).abs() < 1e-9 && (ry - whole.1).abs() < 1e-9, "{name} stays: raw ({x}, {y}): {rx}, {ry}");
+                    } else {
+                        assert!((px - whole.0).abs() > 1e-6 || (py - whole.1).abs() > 1e-6, "{name} does not stay: ({x}, {y})");
+                    }
+                }
+            }
+        }
     }
 }
 

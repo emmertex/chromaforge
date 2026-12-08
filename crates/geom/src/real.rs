@@ -18,6 +18,7 @@ pub trait Real:
     + Sub<f64, Output = Self>
     + Mul<f64, Output = Self>
     + Div<f64, Output = Self>
+    + From<f64>
 {
     /// `if |v| < tiny { tiny } else { v }`: the guard of a denominator against zero ([`crate::Homography::apply`]).
     fn clamp_tiny(self, tiny: f64) -> Self;
@@ -26,9 +27,10 @@ pub trait Real:
     fn sqrt_nonneg(self) -> Self;
     /// `self` limited to `lo..=hi` (`lo <= hi`).
     fn clamp_range(self, lo: f64, hi: f64) -> Self;
-    /// Whether the value is exactly 0 (for an [`Interval`], every value in it is: `[0, 0]`; one that merely contains 0 is
-    /// not, and dividing by it is undecided anyway). For a caller that must leave a point alone where its divisor is 0.
-    fn is_zero(self) -> bool;
+    /// `None` when the value is certainly NaN or infinite, the value otherwise. An [`Interval`] is never `None`: its
+    /// undecided state means "cannot say", not "certainly not finite", and a caller that leaves a point alone where a
+    /// factor is not finite must not do so for a block of points some of which have a finite one.
+    fn finite(self) -> Option<Self>;
 }
 
 impl Real for f64 {
@@ -41,8 +43,8 @@ impl Real for f64 {
     fn clamp_range(self, lo: f64, hi: f64) -> f64 {
         if lo <= hi { self.clamp(lo, hi) } else { self }
     }
-    fn is_zero(self) -> bool {
-        self == 0.0
+    fn finite(self) -> Option<f64> {
+        self.is_finite().then_some(self)
     }
 }
 
@@ -200,8 +202,8 @@ impl Real for Interval {
         Interval::new(self.lo.clamp(lo, hi), self.hi.clamp(lo, hi))
     }
 
-    fn is_zero(self) -> bool {
-        self.lo == 0.0 && self.hi == 0.0
+    fn finite(self) -> Option<Interval> {
+        Some(self)
     }
 }
 
@@ -247,13 +249,15 @@ mod tests {
     }
 
     #[test]
-    fn only_an_exact_zero_is_zero() {
-        assert!(0.0f64.is_zero() && (-0.0f64).is_zero());
-        assert!(!f64::MIN_POSITIVE.is_zero() && !f64::NAN.is_zero() && !(-1e-300f64).is_zero());
-        assert!(Interval::new(0.0, 0.0).is_zero());
-        assert!(!Interval::new(0.0, 1e-300).is_zero() && !Interval::new(-1e-300, 0.0).is_zero());
-        assert!(!Interval::new(-1.0, 1.0).is_zero(), "containing 0 is not being 0");
-        assert!(!Interval::UNDECIDED.is_zero());
+    fn only_a_certainly_non_finite_value_is_none() {
+        assert_eq!(1.5f64.finite(), Some(1.5));
+        assert_eq!(0.0f64.finite(), Some(0.0));
+        assert_eq!(f64::MAX.finite(), Some(f64::MAX));
+        assert!(f64::NAN.finite().is_none() && f64::INFINITY.finite().is_none() && f64::NEG_INFINITY.finite().is_none());
+        let i = Interval::new(-1.0, 1.0);
+        assert!(i.finite().is_some_and(|v| v.lo() == -1.0 && v.hi() == 1.0));
+        assert!(Interval::new(0.0, 0.0).finite().is_some());
+        assert!(Interval::UNDECIDED.finite().is_some(), "undecided is 'cannot say', so it flows on instead of standing for a stay");
     }
 
     #[test]

@@ -387,17 +387,12 @@ pub fn embedded_warp(wp: &EmbeddedWarp, p: Point, ch: usize, w: f64, h: f64) -> 
     Point::new(x, y)
 }
 
-/// [`embedded_warp`] for any [`Real`].
+/// [`embedded_warp`] for any [`Real`]: the frame (centre, radius) of the lens in the image's edge units around
+/// `lcc_raw`'s one definition of the model ([`lcc_raw::opcodes::rectilinear_offsets`]).
 fn embedded_warp_real<T: Real>(wp: &EmbeddedWarp, x: T, y: T, ch: usize, w: f64, h: f64) -> (T, T) {
     let (cx, cy) = (wp.center.x * w, wp.center.y * h);
     let m = (wp.radius * w.max(h)).max(1e-9);
-    let [kr0, kr1, kr2, kr3, kt0, kt1] = wp.planes[ch.min(2)];
-    let dx = (x - cx) / m;
-    let dy = (y - cy) / m;
-    let r2 = dx * dx + dy * dy;
-    let f = (((r2 * kr3 + kr2) * r2 + kr1) * r2) + kr0;
-    let sx = dx * f + dx * (kt0 * 2.0) * dy + (r2 + dx * 2.0 * dx) * kt1;
-    let sy = dy * f + dx * (kt1 * 2.0) * dy + (r2 + dy * 2.0 * dy) * kt0;
+    let (sx, sy) = lcc_raw::opcodes::rectilinear_offsets(&wp.planes[ch.min(2)], (x - cx) / m, (y - cy) / m);
     (sx * m + cx, sy * m + cy)
 }
 
@@ -407,31 +402,14 @@ pub fn embedded_stage(st: &EmbeddedWarpStage, p: Point, ch: usize, w: f64, h: f6
     Point::new(x, y)
 }
 
-/// A `reciprocalRadial` stage whose radial factor is exactly 0 leaves the position as it is (as `lcc_raw::opcodes::rectilinear2_source`
-/// does; its factor `1 / f` is then not finite; a denormal `f` whose reciprocal overflows is not treated alike).
-/// [`embedded_stage`] for any [`Real`]: DNG specification 1.6.0.0, "WarpRectilinear2" — the radial term is
-/// `f(clamp(r, min_valid_radius, max_valid_radius))` with `f(r) = Σ krₚ rᵖ` (p = 0..14), used as `d·f` or, with
-/// `reciprocalRadial`, `d/f`; the tangential terms are those of `WarpRectilinear` (with the unclamped `r`).
+/// [`embedded_stage`] for any [`Real`]: the frame (centre, radius) of the stage in the image's edge units around
+/// `lcc_raw`'s one definition of the model ([`lcc_raw::opcodes::rectilinear2_offsets`], DNG specification 1.6.0.0,
+/// "WarpRectilinear2"), so a degenerate set (a factor that is not finite, NaN valid radii) leaves a pixel alone here
+/// exactly as it does in the raw appliers.
 fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w: f64, h: f64) -> (T, T) {
     let (cx, cy) = (st.center.x * w, st.center.y * h);
     let m = (st.radius * w.max(h)).max(1e-9);
-    let k = &st.planes[ch.min(2)];
-    let dx = (x - cx) / m;
-    let dy = (y - cy) / m;
-    let r2 = dx * dx + dy * dy;
-    let r = r2.sqrt_nonneg().clamp_range(k[17], k[18]);
-    let mut f = r * k[14] + k[13];
-    for &c in k[..13].iter().rev() {
-        f = f * r + c;
-    }
-    // `reciprocalRadial` with a factor of 0 has no source radius: the pixel stays where it is, as `lcc_raw`'s
-    // `rectilinear2_source` leaves it (not a division by 0: infinite or NaN positions)
-    if st.reciprocal && f.is_zero() {
-        return (x, y);
-    }
-    let (rx, ry) = if st.reciprocal { (dx / f, dy / f) } else { (dx * f, dy * f) };
-    let sx = rx + dx * (k[15] * 2.0) * dy + (r2 + dx * 2.0 * dx) * k[16];
-    let sy = ry + dx * (k[16] * 2.0) * dy + (r2 + dy * 2.0 * dy) * k[15];
+    let (sx, sy) = lcc_raw::opcodes::rectilinear2_offsets(&st.planes[ch.min(2)], st.reciprocal, (x - cx) / m, (y - cy) / m);
     (sx * m + cx, sy * m + cy)
 }
 
@@ -1032,6 +1010,51 @@ mod tests {
             // strong distortion leaves blank margins wide enough for whole blocks
             assert!(blank > 0 || i < 2, "case {i}: no blank block decided");
             assert_eq!(wp.block_coverage(&o2t, 5, 5, 0, 1), None, "empty block");
+        }
+    }
+
+    /// A stage whose radial factor is degenerate (exactly 0 or a denormal with `reciprocalRadial`, a NaN coefficient: the
+    /// pixel stays where it is, as in `lcc_raw`) is evaluated block-wise as it is pixel-wise: a block is decided only when
+    /// every pixel in it agrees, and a block whose factor cannot be told finite is left to the pixels.
+    #[test]
+    fn block_coverage_with_degenerate_stages_agrees_with_every_pixel() {
+        let c = Point::new(0.52, 0.48);
+        let tangential = [(15, 0.002), (16, -0.001)];
+        let mk = |kr: &[(usize, f64)], reciprocal| stage(&[kr, &tangential].concat(), c, 0.6, reciprocal);
+        let ordinary = mk(&[(0, 1.0), (1, -0.04), (2, 0.02)], false);
+        let degenerate = [
+            ("zero factor", mk(&[], true)),
+            ("denormal factor", mk(&[(0, f64::MIN_POSITIVE / 4.0)], true)),
+            ("NaN coefficient", mk(&[(0, 1.0), (1, f64::NAN)], false)),
+        ];
+        let mut s = DevelopSettings::default();
+        s.optics.lens_profile = true;
+        s.geometry.horizontal = -10.0;
+        for (name, bad) in degenerate {
+            for stages in [[bad, ordinary], [ordinary, bad]] {
+                let mut lens = EmbeddedLens::default();
+                for (slot, st) in lens.stages.iter_mut().zip(stages) {
+                    *slot = Some(st);
+                }
+                let f = crate::geometry::Frame::with_lens(900, 600, &s, true, Some(&lens));
+                let wp = f.warp.as_ref().expect("warp");
+                let (w, h) = f.fit(400, 400);
+                let o2t = f.out_to_oriented(w, h);
+                // (a block whose factor cannot be told finite is undecided, so there may be little or nothing to compare)
+                for (tw, th) in [(32, 8), (7, 5)] {
+                    for y0 in (0..h).step_by(th) {
+                        for x0 in (0..w).step_by(tw) {
+                            let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                            let Some(all) = wp.block_coverage(&o2t, x0, x1, y0, y1) else { continue };
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    assert_eq!(wp.covers(&o2t, x, y), all, "{name}: pixel {x},{y} in block {x0}..{x1} × {y0}..{y1}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

@@ -26,6 +26,7 @@
 //! today's behaviour until it is.
 
 use crate::{Cfa, Rgb32f};
+use lcc_geom::Real;
 use lcc_raster::AllocError;
 use serde::{Deserialize, Serialize};
 
@@ -506,16 +507,26 @@ pub fn applied_ops(list: &[Opcode]) -> impl Iterator<Item = &Opcode> {
 /// (specification 1.6.0.0, "WarpRectilinear2"): `f(r) = Σ kr_p · r^p` (p = 0..14) evaluated at `r` clamped to
 /// `[min_valid_radius, max_valid_radius]`, so `r_real = r · f` — or `r / f` when `reciprocalRadial` is non-zero.
 /// `None` when the factor is not finite (a degenerate set, or `f = 0` with `reciprocalRadial`).
+/// [`wr2_factor_real`] for `f64`.
 pub fn wr2_factor(k: &[f64; WR2_LEN], reciprocal: bool, r: f64) -> Option<f64> {
+    wr2_factor_real(k, reciprocal, r)
+}
+
+/// [`wr2_factor`] for any [`Real`]: the one definition, which this crate's appliers evaluate with `f64` and the develop
+/// pipeline's lens with `f64` and with `Interval`s (bounds over a block of pixels), so the two cannot disagree on a
+/// degenerate set. `None` for NaN valid radii (a lone NaN one is skipped by `min`/`max` and leaves a range of the other
+/// alone) and for a factor that is certainly not finite ([`Real::finite`]: a NaN or infinite one, a denormal `f` whose
+/// reciprocal overflows, `f = 0` with `reciprocalRadial`); the radii are taken in either order.
+pub fn wr2_factor_real<T: Real>(k: &[f64; WR2_LEN], reciprocal: bool, r: T) -> Option<T> {
     // (`f64::clamp` panics on NaN bounds or min > max: two NaN radii leave NaN here, as `min`/`max` skip a lone NaN)
     let (lo, hi) = (k[17].min(k[18]), k[17].max(k[18]));
     if lo.is_nan() || hi.is_nan() {
         return None;
     }
-    let rc = r.clamp(lo, hi);
-    let f = k[..15].iter().rev().fold(0.0, |acc, &c| acc * rc + c);
-    let f = if reciprocal { 1.0 / f } else { f };
-    f.is_finite().then_some(f)
+    let rc = r.clamp_range(lo, hi);
+    let f = k[..15].iter().rev().fold(T::from(0.0), |acc, &c| acc * rc + c);
+    let f = if reciprocal { T::from(1.0) / f } else { f };
+    f.finite()
 }
 
 /// The three opcode lists of a DNG raw IFD.
@@ -1493,27 +1504,42 @@ fn try_copy(img: &Rgb32f) -> Result<Rgb32f, AllocError> {
 
 /// DNG `WarpRectilinear` source position, in pixel indices, of output pixel `(x, y)` for one coefficient set `k`
 /// (`kr0..kr3`, `kt0`, `kt1`) in `frame`: the radial + tangential model around the optical centre, offsets normalised
-/// by the frame's radius.
+/// by the frame's radius ([`rectilinear_offsets`]).
 pub fn rectilinear_source(frame: &OpticalFrame, k: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
-    let [kr0, kr1, kr2, kr3, kt0, kt1] = *k;
     let (dx, dy) = frame.normalised(x, y);
+    let (sx, sy) = rectilinear_offsets(k, dx, dy);
+    frame.to_index(sx, sy)
+}
+
+/// The `WarpRectilinear` model itself, in units of the radius: the source offsets from the optical centre of the output
+/// offsets `(dx, dy)`, for one coefficient set `k`. The one definition, for any [`Real`]: this crate's appliers
+/// ([`rectilinear_source`]) use it with `f64`, the develop pipeline's lens with `f64` and with `Interval`s.
+pub fn rectilinear_offsets<T: Real>(k: &[f64; 6], dx: T, dy: T) -> (T, T) {
+    let [kr0, kr1, kr2, kr3, kt0, kt1] = *k;
     let r2 = dx * dx + dy * dy;
-    let f = kr0 + r2 * (kr1 + r2 * (kr2 + r2 * kr3));
-    frame.to_index(dx * f + kt0 * 2.0 * dx * dy + kt1 * (r2 + 2.0 * dx * dx), dy * f + kt1 * 2.0 * dx * dy + kt0 * (r2 + 2.0 * dy * dy))
+    let f = (((r2 * kr3 + kr2) * r2 + kr1) * r2) + kr0;
+    (dx * f + dx * (kt0 * 2.0) * dy + (r2 + dx * 2.0 * dx) * kt1, dy * f + dx * (kt1 * 2.0) * dy + (r2 + dy * 2.0 * dy) * kt0)
 }
 
 /// DNG 1.6 `WarpRectilinear2` source position, in pixel indices, of output pixel `(x, y)` for one coefficient set `k`
 /// in `frame`: [`rectilinear_source`]'s geometry with the radial factor of [`wr2_factor`] in place of the even
-/// polynomial in `r²`. A pixel whose factor is not finite (`f = 0` with `reciprocalRadial`, or a degenerate set)
-/// stays where it is: the pixel's own position, with the tangential terms left out.
+/// polynomial in `r²` ([`rectilinear2_offsets`]). A pixel whose factor is not finite (`f = 0` with `reciprocalRadial`,
+/// or a degenerate set) stays where it is: the pixel's own position, with the tangential terms left out.
 pub fn rectilinear2_source(frame: &OpticalFrame, k: &[f64; WR2_LEN], reciprocal: bool, x: f64, y: f64) -> (f64, f64) {
     let (dx, dy) = frame.normalised(x, y);
-    let r2 = dx * dx + dy * dy;
-    let (sx, sy) = match wr2_factor(k, reciprocal, r2.sqrt()) {
-        Some(f) => (dx * f + k[15] * 2.0 * dx * dy + k[16] * (r2 + 2.0 * dx * dx), dy * f + k[16] * 2.0 * dx * dy + k[15] * (r2 + 2.0 * dy * dy)),
-        None => (dx, dy),
-    };
+    let (sx, sy) = rectilinear2_offsets(k, reciprocal, dx, dy);
     frame.to_index(sx, sy)
+}
+
+/// The `WarpRectilinear2` model itself, in units of the radius, for any [`Real`] (as [`rectilinear_offsets`]): the radial
+/// factor of [`wr2_factor_real`] at the output radius, the tangential terms of `WarpRectilinear` with the unclamped
+/// radius. Where the factor is not finite the offsets stay as they are, the tangential terms left out.
+pub fn rectilinear2_offsets<T: Real>(k: &[f64; WR2_LEN], reciprocal: bool, dx: T, dy: T) -> (T, T) {
+    let r2 = dx * dx + dy * dy;
+    match wr2_factor_real(k, reciprocal, r2.sqrt_nonneg()) {
+        Some(f) => (dx * f + dx * (k[15] * 2.0) * dy + (r2 + dx * 2.0 * dx) * k[16], dy * f + dx * (k[16] * 2.0) * dy + (r2 + dy * 2.0 * dy) * k[15]),
+        None => (dx, dy),
+    }
 }
 
 /// DNG `WarpRectilinear`: for each output pixel, the source position is the radial + tangential model around the
@@ -1976,6 +2002,61 @@ pub(crate) mod tests {
         k[18] = f64::NAN;
         assert!(!Opcode::WarpRectilinear2 { planes: vec![k], center: [0.5, 0.5], reciprocal: false, optional: false }.is_well_formed());
         assert_eq!(warp_rectilinear2(&img, &[k], [0.5, 0.5], false).unwrap().data.len(), 25);
+    }
+
+    /// The one definition of the source maths is generic over `Real`: with an `f64` it is the raw appliers' result (a
+    /// degenerate set leaves the offsets alone: a zero or denormal factor with `reciprocalRadial`, a NaN coefficient, radii
+    /// given in the wrong order are taken in either order), with an `Interval` it bounds the `f64` results over a block
+    /// and never decides a stay for the block: a factor that cannot be told finite flows on as undecided.
+    #[test]
+    fn the_source_offsets_are_one_definition_for_f64_and_for_intervals() {
+        use lcc_geom::Interval;
+        let (dx, dy) = (0.31, -0.27);
+        let mut stays = wr2_set(&[]);
+        (stays[15], stays[16]) = (0.001, -0.0005);
+        let mut denormal = wr2_set(&[(0, f64::MIN_POSITIVE / 4.0)]);
+        denormal[15] = 0.002;
+        let mut nan_coefficient = wr2_set(&[(0, 1.0), (1, f64::NAN)]);
+        nan_coefficient[16] = 0.003;
+        let mut ordinary = wr2_set(&[(0, 0.98), (1, 0.01), (2, 0.04)]);
+        (ordinary[15], ordinary[16]) = (0.0007, -0.0004);
+        // reversed valid radii give the same factor as the same radii in order
+        let mut reversed = ordinary;
+        (reversed[17], reversed[18]) = (ordinary[18], ordinary[17]);
+        for r in [0.5, 1.5] {
+            assert_eq!(wr2_factor(&reversed, false, r), wr2_factor(&ordinary, false, r), "r = {r}");
+        }
+        assert_ne!(wr2_factor(&ordinary, false, 1.5), wr2_factor(&ordinary, false, 1.0 - 0.3), "the upper radius clamps");
+        for (name, k, reciprocal, stays_put) in [
+            ("zero factor, reciprocal", stays, true, true),
+            ("denormal factor, reciprocal", denormal, true, true),
+            ("NaN coefficient", nan_coefficient, false, true),
+            ("NaN coefficient, reciprocal", nan_coefficient, true, true),
+            ("denormal factor, forward", denormal, false, false),
+            ("ordinary", ordinary, false, false),
+            ("ordinary, reciprocal", ordinary, true, false),
+        ] {
+            let at = rectilinear2_offsets(&k, reciprocal, dx, dy);
+            assert_eq!(at == (dx, dy), stays_put, "{name}: {at:?}");
+            assert!(at.0.is_finite() && at.1.is_finite(), "{name}: {at:?}");
+            // a block around the point: the interval result is undecided or bounds the f64 result at every point in it
+            let (ix, iy) = (Interval::new(dx - 0.01, dx + 0.01), Interval::new(dy - 0.01, dy + 0.01));
+            let (bx, by) = rectilinear2_offsets(&k, reciprocal, ix, iy);
+            if bx.is_decided() && by.is_decided() {
+                for (qx, qy) in [(dx, dy), (dx - 0.01, dy + 0.01), (dx + 0.01, dy - 0.01)] {
+                    let q = rectilinear2_offsets(&k, reciprocal, qx, qy);
+                    assert!(bx.lo() <= q.0 && q.0 <= bx.hi() && by.lo() <= q.1 && q.1 <= by.hi(), "{name}: {q:?} outside {bx:?} {by:?}");
+                }
+            }
+        }
+        // the block of a set whose factor is exactly 0 is not decided to stay (some of its points may not): it is undecided
+        let (bx, _) = rectilinear2_offsets(&stays, true, Interval::new(0.2, 0.4), Interval::new(0.1, 0.3));
+        assert!(!bx.is_decided());
+        // and the model of `WarpRectilinear` is the f64 one at a point
+        let k6 = [0.97, 0.05, -0.012, 0.002, 0.001, -0.0005];
+        let (fx, fy) = rectilinear_offsets(&k6, dx, dy);
+        let (ix, iy) = rectilinear_offsets(&k6, Interval::new(dx, dx), Interval::new(dy, dy));
+        assert!(ix.lo() <= fx && fx <= ix.hi() && iy.lo() <= fy && fy <= iy.hi());
     }
 
     /// Opcode counts whose byte size overflows `usize` (32-bit targets) or exceeds the data are refused.
