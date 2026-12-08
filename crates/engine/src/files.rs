@@ -3772,78 +3772,52 @@ pub(crate) mod tests {
         assert!(preview_reason(cr3, RawError::Corrupt("bad".into())).is_ok_and(|w| w.starts_with("CR3 ")));
     }
 
+    /// A raw, browsed in the Import tab or imported, shows only renders in the loupe and the grid: never its camera
+    /// JPEG nor a draft made from it. Once rendered, the loupe shows the cached render (any size), the grid its cached
+    /// thumbnail, and after an edit the latest render with a look close enough.
     #[test]
-    fn quick_jobs_show_embedded_previews_then_cached_renders() {
+    fn quick_jobs_show_only_renders_then_cached_ones() {
         use crate::media::QuickSource;
-        let dir = std::env::temp_dir().join(format!("lc-quick-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("a.cr3");
-        std::fs::write(&path, cr3_with_preview(96, 64)).unwrap();
-        let mut s = crate::Session::new().with_fs();
-        let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
-        let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
-        // (browsed, not imported: only those stand in with their camera JPEG)
-        s.catalog.apply(lcc_catalog::Op::SetLocal { id, local: true }).unwrap();
-        // loupe: an unedited raw opens on its embedded preview…
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Embedded));
-        let img = q.rendered.unwrap().image;
-        assert_eq!((img.width, img.height), (96, 64));
-        // …and once the loupe has rendered it, on that render (any size)
-        let full = s.loupe_job(id, 48, 32, true).unwrap().run();
-        assert!(full.rendered.is_ok() && full.quick.is_none());
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Cached));
-        assert_eq!(q.rendered.unwrap().image.width, 48);
-        // grid: embedded first, then the real thumbnail (final, with the thumbnail job's key)
-        let job = s.thumb_job(id, 128).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!((q.quick, q.key), (Some(QuickSource::Embedded), job.key));
-        drop(job.clone().run());
-        assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Cached));
-        // an edited raw never shows its camera JPEG (unedited, uncropped), nor a render made as
-        // shot: the fast draft with its settings…
-        s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.3})).unwrap();
-        let job = s.thumb_job(id, 128).unwrap();
-        assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Draft));
-        assert!(!s.embedded_thumb_is_final(s.catalog.photo(id).unwrap()));
-        // …and once an edit of it is rendered, that render, with the settings before the next edit
-        drop(job.clone().run());
-        let full = s.loupe_job(id, 48, 32, true).unwrap().run();
-        assert!(full.rendered.is_ok());
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.6})).unwrap();
-        let job = s.thumb_job(id, 128).unwrap();
-        assert_eq!(s.quick_thumb_job(&job).unwrap().run().quick, Some(QuickSource::Last));
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Last));
-        assert_eq!(q.rendered.unwrap().image.width, 48, "the loupe's last render");
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 3.0})).unwrap();
-        let far = s.thumb_job(id, 128).unwrap();
-        assert_eq!(s.quick_thumb_job(&far).unwrap().run().quick, Some(QuickSource::Draft), "a look far from the last render");
-        s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.6})).unwrap();
-        // a raw edited before anything of it was rendered: a fast draft with its settings from the
-        // camera JPEG, in the grid and the loupe (cropped as edited, never the camera JPEG itself)
-        s.media.rendered.clear();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!((q.quick, q.key), (Some(QuickSource::Draft), job.key));
-        assert!(q.rendered.is_ok());
-        let mut d = (*s.catalog.photo(id).unwrap().develop).clone();
-        d.crop.geometry.rect = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 1.0 };
-        s.set_develop(id, d, "Crop").unwrap();
-        let q = s.quick_view_job(id, 1600, true).unwrap().run();
-        assert_eq!(q.quick, Some(QuickSource::Draft));
-        let img = q.rendered.unwrap().image;
-        assert!(img.width * 2 < img.height * 2 && img.width > 0, "the crop applied: {}x{}", img.width, img.height);
-        let _ = std::fs::remove_dir_all(&dir);
+        let camera = |q: &crate::media::QuickJob| q.embedded.is_some() || q.draft.is_some();
+        for local in [true, false] {
+            let dir = std::env::temp_dir().join(format!("lc-quick-{}-{local}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("a.cr3");
+            std::fs::write(&path, cr3_with_preview(96, 64)).unwrap();
+            let mut s = crate::Session::new().with_fs();
+            let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
+            let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
+            s.catalog.apply(lcc_catalog::Op::SetLocal { id, local }).unwrap();
+            // loupe: before any render, no camera JPEG
+            let q = s.quick_view_job(id, 1600, true).unwrap();
+            assert!(!camera(&q), "local {local}: the loupe's first picture is a render");
+            assert!(!matches!(q.run().quick, Some(QuickSource::Embedded | QuickSource::Draft)), "local {local}");
+            // …and once the loupe has rendered it, that render (any size)
+            let full = s.loupe_job(id, 48, 32, true).unwrap().run();
+            assert!(full.rendered.is_ok() && full.quick.is_none());
+            let q = s.quick_view_job(id, 1600, true).unwrap().run();
+            assert_eq!(q.quick, Some(QuickSource::Cached), "local {local}");
+            assert_eq!(q.rendered.unwrap().image.width, 48);
+            // grid: the thumbnail is rendered (no camera JPEG first), then served from the cache
+            let job = s.thumb_job(id, 128).unwrap();
+            assert!(s.quick_thumb_job(&job).is_none_or(|q| !camera(&q)), "local {local}: the grid's");
+            assert!(job.clone().run().rendered.is_ok());
+            let job = s.thumb_job(id, 128).unwrap();
+            assert!(s.quick_thumb_job(&job).is_none_or(|q| !camera(&q)));
+            // an edit: never a draft from the camera JPEG; the latest render with a close look stands in
+            s.execute("library.select", &serde_json::json!({"ids": [id.0]})).unwrap();
+            s.execute("develop.set", &serde_json::json!({"control": "light.exposure", "value": 0.3})).unwrap();
+            let job = s.thumb_job(id, 128).unwrap();
+            assert!(s.quick_thumb_job(&job).is_none_or(|q| !camera(&q)), "local {local}: an edit's grid stand-in");
+            assert!(!s.quick_view_job(id, 1600, true).is_some_and(|q| camera(&q)), "local {local}: an edit's loupe stand-in");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
-    /// Issue #1448: the grid renders nothing behind an unedited raw's quick thumbnail, so when the
-    /// embedded preview can't be read (and nothing is cached) the quick job itself must render the
-    /// raw, or the cell stays empty for good ("no quick preview").
+    /// Issue #1448: a raw's grid cell must never stay empty. No view shows the camera JPEG first, so the grid renders
+    /// the raw's thumbnail itself, whether or not its embedded preview can be read.
     #[test]
-    fn a_quick_thumbnail_without_an_embedded_preview_renders_the_raw() {
-        use crate::media::QuickSource;
+    fn a_raw_thumbnail_is_rendered_whether_or_not_its_preview_reads() {
         let dir = std::env::temp_dir().join(format!("lc-quick-none-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a.cr3");
@@ -3851,12 +3825,13 @@ pub(crate) mod tests {
         let mut s = crate::Session::new().with_fs();
         let r = s.execute("library.import", &serde_json::json!({"paths": [path.to_string_lossy()]})).unwrap();
         let id = lcc_catalog::PhotoId(r["imported"][0].as_u64().unwrap());
-        // (browsed, not imported: only those stand in with their camera JPEG)
+        // (browsed, not imported)
         s.catalog.apply(lcc_catalog::Op::SetLocal { id, local: true }).unwrap();
         s.media.preview_loader = Some(std::sync::Arc::new(|_: &str, _| None));
+        assert!(!s.embedded_thumb_is_final(s.catalog.photo(id).unwrap()), "the grid queues the render");
         let job = s.thumb_job(id, 128).unwrap();
-        let q = s.quick_thumb_job(&job).unwrap().run();
-        assert_eq!((q.quick, q.key), (Some(QuickSource::Small), job.key));
+        assert!(s.quick_thumb_job(&job).is_none(), "nothing stands in: the render is the first picture");
+        let q = job.run();
         assert!(q.rendered.is_ok(), "{:?}", q.rendered.err());
         let _ = std::fs::remove_dir_all(&dir);
     }

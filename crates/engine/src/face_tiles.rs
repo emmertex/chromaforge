@@ -8,8 +8,8 @@
 //! to read and how large it must be; [`crate::media::RenderJob::run`] tries it before the job's own
 //! source and falls back to that source when the preview can't serve.
 //!
-//! Only a raw that still looks the way it was imported gets one: that is the photo whose grid
-//! thumbnail is the same embedded JPEG ([`crate::Session::embedded_thumb_is_final`]). An edited raw
+//! Only a raw that still looks the way it was imported gets one: the camera's JPEG is a fair
+//! picture of a face there, and no view swaps a face tile for a render. An edited raw
 //! needs its edits rendered, which the camera's display-referred JPEG can't take the way the raw
 //! does, so it keeps the full develop render.
 

@@ -1137,11 +1137,10 @@ fn group_header(app: &mut LccApp, ui: &mut egui::Ui, run: &DateRun, ids: &[Photo
     }
 }
 
-/// Request a grid/filmstrip thumbnail at `priority`. An unedited raw without a thumbnail texture
-/// gets its embedded camera preview, and the render of the raw behind it follows in the background
-/// — except where that render would only redraw what the embedded JPEG already shows (see
-/// [`lcc_engine::media::Session::embedded_thumb_is_final`]), which for a folder of raws on a
-/// network share is the difference between reading every file whole and reading a preview each.
+/// Request a grid/filmstrip thumbnail at `priority`. A raw's thumbnail is always the app's own render of it, never
+/// its embedded camera preview ([`lcc_engine::media::Session::embedded_thumb_is_final`]): a cached render shows at
+/// once, and otherwise the cell fills when the render arrives. For a raw without a reduced decode that means reading
+/// the whole file.
 pub fn request_thumb(app: &mut LccApp, id: PhotoId, size: usize, priority: u32) {
     // A slider drag changes the photos it edits every frame (the active one, the others of a
     // multi-photo edit, and those Auto Sync carries along). Under the loupe their thumbnails follow

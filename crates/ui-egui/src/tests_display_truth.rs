@@ -178,9 +178,9 @@ fn coming_back_to_an_edited_or_synced_photo_shows_its_edit_not_the_camera_jpeg()
     }
 }
 
-/// An imported raw is shown as Lightroom Classic shows it (note 16 of the 28 Nov cull): never the camera's JPEG,
+/// An imported raw is shown as Lightroom Classic shows it (#1907): never the camera's JPEG,
 /// a small render of its own first, then the sharp render of the same look, and once it has a picture, never an
-/// empty frame on the way to the sharp one. A browsed (not imported) raw still gets its camera JPEG at once.
+/// empty frame on the way to the sharp one.
 #[test]
 fn an_imported_raw_shows_only_its_renders_small_first() {
     let mut h = raws(4, Duration::from_millis(400));
@@ -208,18 +208,38 @@ fn an_imported_raw_shows_only_its_renders_small_first() {
     }
 }
 
-/// A browsed raw (Import tab, not imported) keeps its camera JPEG as its first picture.
+/// A browsed raw (Import tab, not imported) is shown like an imported one: never its camera JPEG (in-camera lens
+/// correction frames it tighter, and its colour and tone differ from the render), only renders of its own, the small
+/// one first, then the sharp one, and once it has a picture, never an empty frame. Its filmstrip cells too.
 #[test]
-fn a_browsed_raw_still_shows_its_camera_jpeg_first() {
-    let mut h = raws_where(4, Duration::from_millis(800), true);
+fn a_browsed_raw_never_shows_its_camera_jpeg() {
+    let mut h = raws_where(4, Duration::from_millis(400), true);
+    assert!(h.app.session.catalog.photo(PhotoId(2)).is_some_and(|p| p.local), "browsed, not imported");
     exec(&mut h, "library.select", json!({"ids": [2]}));
     let r = h.request("ui.set", json!({"view": "detail"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let mut seen = Vec::new();
-    // (until its first picture, whichever comes: on a loaded machine the render may beat a wait
-    // for the camera JPEG alone, and then fail only after the whole wait)
-    assert!(frames(&mut h, T, &mut seen, |h| h.app.loupe_shown.is_some_and(|(p, s)| p == PhotoId(2) && s != "none")), "{seen:?}");
-    assert_eq!(h.app.loupe_shown, Some((PhotoId(2), "embedded")), "its first picture: {seen:?}");
+    assert!(frames(&mut h, T, &mut seen, |h| rendered(h, PhotoId(2))), "its render comes: {seen:?}");
+    let mine: Vec<&str> = seen.iter().filter(|(p, _)| *p == PhotoId(2)).map(|(_, s)| *s).collect();
+    assert!(!mine.contains(&"embedded") && !mine.contains(&"draft"), "the camera JPEG stood in for the render: {mine:?}");
+    let first = mine.iter().position(|s| *s != "none").unwrap_or(mine.len());
+    assert!(mine.iter().skip(first).all(|s| *s != "none"), "an empty frame after the first picture: {mine:?}");
+    // its neighbours' cells, asked for as the Import grid and the filmstrip ask (the library's filmstrip leaves browsed
+    // photos out, so ask here)
+    let t0 = Instant::now();
+    while !(1..=4).all(|id| h.app.renderer.thumb(PhotoId(id)).is_some()) {
+        assert!(t0.elapsed() < T, "cells empty");
+        for id in 1..=4 {
+            crate::panels::grid::request_thumb(&mut h.app, PhotoId(id), 192, 10);
+        }
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for id in 1..=4 {
+        if let Some(t) = h.app.renderer.thumb(PhotoId(id)) {
+            assert_ne!(t.quick, Some(lcc_engine::media::QuickSource::Embedded), "photo {id}'s cell");
+        }
+    }
 }
 
 /// An edited raw that was never rendered (edited by a preset at import, synced before it was ever

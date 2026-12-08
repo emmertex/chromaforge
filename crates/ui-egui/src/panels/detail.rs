@@ -1501,9 +1501,9 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
         && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
-        // stepping fast through imported photos: their thumbnails show (the filmstrip's, made ahead), and their
-        // second picture (a reduced raw decode) waits until the photo stays, as the render does
-        if settling && app.session.catalog.photo(id).is_some_and(|p| !p.local) && q.small.is_some() {
+        // stepping fast through photos (browsed or imported): their thumbnails show (the filmstrip's, made ahead), and
+        // their second picture (a reduced raw decode) waits until the photo stays, as the render does
+        if settling && q.small.is_some() {
             q.small = None;
             q.key ^= SETTLING_SALT;
         }

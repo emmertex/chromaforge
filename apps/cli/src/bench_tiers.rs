@@ -1,13 +1,14 @@
-//! `<cli> bench-tiers FOLDER --out DIR`: the culling tiers of imported raws, headless, on real files.
+//! `<cli> bench-tiers FOLDER --out DIR [--browse]`: the culling tiers of raws, headless, on real files.
 //!
 //! Imports every raw in FOLDER in place into a fresh library under `--work` (nothing is written next to the
-//! photos) and, for each photo:
+//! photos), or with `--browse` only browses the folder (the Import tab: photos not imported), and, for each photo:
 //! - times the grid thumbnail (512 px, the loupe's first picture) the way it was made before (the whole raw
 //!   decoded) and now (a CR3's coarsest wavelet levels only, `lcc_raw::decode_reduced`);
 //! - renders the loupe's second picture (1600 px, `Session::better_job`) and its sharp picture (2560 px);
 //! - measures how far the tiers differ in colour, brightness and framing: each picture is averaged into a 48-cell
 //!   wide grid and compared cell by cell in CIELAB (ΔE 1976), so detail (what the tiers are meant to add) does not
 //!   count, while a colour, tone or framing change does;
+//! - checks that no view (grid cell, loupe, 1:1) would show the camera's embedded JPEG first;
 //! - checks that stepping back to a photo shows its cached render (no render).
 //!
 //! Writes `tiers.json` and, per photo, `NAME-t1.ppm` (512), `NAME-t1-old.ppm`, `NAME-t3.ppm` (2560) under `--out`.
@@ -19,7 +20,7 @@ use lcc_engine::Session;
 use lcc_engine::catalog::PhotoId;
 use serde_json::{Value, json};
 
-const USAGE: &str = "bench-tiers FOLDER --out DIR [--work DIR] [--files K]";
+const USAGE: &str = "bench-tiers FOLDER --out DIR [--work DIR] [--files K] [--browse]";
 const GRID: usize = 48;
 
 fn ms_since(t: Instant) -> f64 {
@@ -104,6 +105,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut work = None;
     let mut out_dir = None;
     let mut files = usize::MAX;
+    let mut browse = false;
     let mut i = 0;
     while i < args.len() {
         let Some(arg) = args.get(i) else { break };
@@ -117,6 +119,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
                 out_dir = Some(PathBuf::from(value(i)?));
                 i += 1;
             }
+            "--browse" => browse = true,
             "--files" => {
                 files = value(i)?.parse().map_err(|_| "--files needs a number".to_string())?;
                 i += 1;
@@ -147,12 +150,32 @@ pub fn run(args: &[String]) -> Result<(), String> {
         .collect();
     list.sort();
     list.truncate(files);
-    let r = s.execute("library.import", &json!({"paths": list, "mode": "add"})).map_err(|e| e.to_string())?;
-    let ids: Vec<PhotoId> = r.get("imported").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(PhotoId).collect();
-    println!("imported {} photos", ids.len());
+    let ids: Vec<PhotoId> = if browse {
+        // the Import tab: the folder's photos are browsed (catalogued as not imported), never imported
+        s.execute("library.browse", &json!({"path": folder.display().to_string(), "subfolders": false})).map_err(|e| e.to_string())?;
+        let file_name = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let names: std::collections::HashSet<String> = list.iter().map(|p| file_name(p)).collect();
+        let mut v: Vec<(String, PhotoId)> = s
+            .catalog
+            .photos()
+            .filter(|p| p.local)
+            .filter_map(|p| match &p.source {
+                // (the browse spells the folder its own way: matched by file name)
+                lcc_engine::catalog::Source::File { path } if names.contains(&file_name(path)) => Some((path.clone(), p.id)),
+                _ => None,
+            })
+            .collect();
+        v.sort();
+        v.into_iter().map(|(_, id)| id).collect()
+    } else {
+        let r = s.execute("library.import", &json!({"paths": list, "mode": "add"})).map_err(|e| e.to_string())?;
+        r.get("imported").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(PhotoId).collect()
+    };
+    println!("{} {} photos", if browse { "browsed" } else { "imported" }, ids.len());
     let reduced = s.media.reduced_loader.clone();
     let mut rows = Vec::new();
     let (mut old_ms, mut new_ms, mut t2_ms, mut t3_ms) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut camera_jpeg_views = 0usize;
     for id in &ids {
         let name = match s.catalog.photo(*id).map(|p| p.source.clone()) {
             Some(lcc_engine::catalog::Source::File { path }) => {
@@ -160,6 +183,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
             _ => continue,
         };
+        // the views' first pictures: would any be the camera JPEG (or a draft made from it)?
+        let thumb = s.thumb_job(*id, 512).ok_or("no thumbnail job")?;
+        let grid_jpeg = s.quick_thumb_job(&thumb).is_some_and(|q| q.embedded.is_some() || q.draft.is_some());
+        let loupe_jpeg = s.quick_view_job(*id, 2560, true).is_some_and(|q| q.embedded.is_some() || q.draft.is_some());
+        let full_jpeg = s.embedded_full_job(*id, 8192).is_some();
+        let camera_jpeg = grid_jpeg || loupe_jpeg || full_jpeg;
+        camera_jpeg_views += usize::from(camera_jpeg);
         s.media.reduced_loader = None;
         let old = s.thumb_job(*id, 512).ok_or("no thumbnail job")?;
         let (t_old, img_old, _) = render_cold(old)?;
@@ -176,6 +206,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         write_ppm(&out_dir.join(format!("{name}-t2.ppm")), &img_better)?;
         let row = json!({
             "photo": name,
+            "cameraJpegFirst": {"grid": grid_jpeg, "loupe": loupe_jpeg, "oneToOne": full_jpeg},
             "thumbOldMs": t_old.round(),
             "thumbNewMs": t_new.round(),
             "loupeMs": t_full.round(),
@@ -206,7 +237,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         s.accept(&r);
     }
     // (a view render is kept in the cache on a background thread)
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    let waited = std::time::Instant::now();
+    while s.media.rendered.queued_bytes() > 0 && waited.elapsed() < std::time::Duration::from_secs(30) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     for id in ids.iter().take(6) {
         let q = s.quick_view_job(*id, 2560, true).ok_or("no quick job")?;
         let r = q.run();
@@ -218,6 +252,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let summary = json!({
         "photos": rows.len(),
+        "browsed": browse,
+        "photosWithCameraJpegFirst": camera_jpeg_views,
         "thumbOldMedianMs": median(&mut old_ms).round(),
         "thumbNewMedianMs": median(&mut new_ms).round(),
         "loupeMedianMs": median(&mut t3_ms).round(),
