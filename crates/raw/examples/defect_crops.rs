@@ -52,7 +52,11 @@ fn main() {
     let mut fixes: Vec<Fix> = found.defects.iter().map(Fix::from).collect();
     let asked: Vec<Fix> = points.iter().map(|&(x, y)| Fix { x: x as u32, y: y as u32, s: 0 }).collect();
     // given positions are treated as a camera body's known pixels: their cluster mates go too
-    fixes.extend(grow(&raw, &asked));
+    let grown = grow(&raw, &asked, &found);
+    if grown.truncated {
+        eprintln!("the cluster is larger than grow follows: only part of it is listed");
+    }
+    fixes.extend(grown.fixes);
     fixes.extend(asked);
     fixes.sort_by_key(|f| (f.x, f.y));
     fixes.dedup();

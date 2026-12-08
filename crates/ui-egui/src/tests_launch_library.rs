@@ -603,6 +603,9 @@ fn closing_the_window_still_quits_outside_macos() {
     let dir = temp("close-quits");
     let (mut h, _, _) = opened_last(&dir);
     settle(&mut h);
+    // (a fresh catalog is due its exit backup, which the quit questions ask about first: answered, so the
+    // close that follows is the plain one under test)
+    h.app.exit_backup = Some(false);
     close_from_host(&mut h);
     assert!(!kept_open(&h), "the close isn't cancelled");
     assert!(h.app.library_problem.is_none(), "and no list opens");

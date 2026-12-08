@@ -421,8 +421,9 @@ impl Session {
     }
 
     /// Give photo `id` Smooth Skin's analysis `a` wherever its settings want it (an edit made meanwhile wins): its
-    /// settings, every undo and redo step, an interaction's starting points and the History steps
-    /// ([`Session::merge_background`]). Saved like any change, without an undo step: the app found it, not the user.
+    /// settings, every undo and redo step and an interaction's starting points ([`Session::merge_derived`]; the History
+    /// keeps no analyses, see [`lcc_develop::DevelopSettings::lean`]). Saved like any change, without an undo step: the app
+    /// found it, not the user.
     pub(crate) fn store_skin_analysis(&mut self, id: PhotoId, a: &SkinAnalysis) -> crate::Result<()> {
         let give = |d: &mut DevelopSettings| {
             if !a.is_for(&d.skin, d.orientation) || d.skin_analysis.as_ref() == Some(a) {
@@ -431,7 +432,7 @@ impl Session {
             d.skin_analysis = Some(a.clone());
             true
         };
-        self.merge_background(id, "Find Skin", false, &give).map(|_| ())
+        self.merge_derived(id, "Find Skin", &give).map(|_| ())
     }
 
     /// Whether photo `id`'s Smooth Skin wants an analysis it doesn't have (`Some(key)`).

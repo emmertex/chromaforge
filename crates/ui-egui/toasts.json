@@ -1838,20 +1838,20 @@
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<msg>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast::<msg>",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e.to_string()>#2",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::show_result::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::show_result::toast::<msg>",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/quick_develop.rs::show::toast_error::<e>",
