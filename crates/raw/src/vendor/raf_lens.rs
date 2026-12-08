@@ -324,7 +324,12 @@ pub(super) fn corrections(model: &str, raw: &Ifd, active: Rect) -> Vec<Opcode> {
     if !VALIDATED.contains(&model) || active.width < 2 || active.height < 2 {
         return Vec::new();
     }
-    warp(model, raw, active.width, active.height).into_iter().chain(vignette(model, raw, active.width, active.height)).collect()
+    // Vignette first, then warp. The vignetting table is the relative illumination at the radius in the recorded image
+    // (see the module docs), so the gain belongs to the picture as recorded: an opcode list acts in order, each opcode
+    // on the picture the one before made, and the warp that follows then moves the gained pixels. (The develop
+    // pipeline reads a vignette at the source position whatever the list order, which is the same thing for this
+    // order and not for the reverse.)
+    vignette(model, raw, active.width, active.height).into_iter().chain(warp(model, raw, active.width, active.height)).collect()
 }
 
 #[cfg(test)]
@@ -370,7 +375,7 @@ mod tests {
     #[test]
     fn x_t4_tables_become_a_warp_and_a_vignette_gain() {
         let ops = corrections("X-T4", &xt4(), XT4_AREA);
-        let [Opcode::WarpRectilinear { planes, center }, Opcode::FixVignetteRadial { k, center: vc }] = ops.as_slice() else { panic!("{ops:?}") };
+        let [Opcode::FixVignetteRadial { k, center: vc }, Opcode::WarpRectilinear { planes, center }] = ops.as_slice() else { panic!("{ops:?}") };
         assert_eq!((*center, *vc), ([0.5, 0.5], [0.5, 0.5]));
         assert_eq!(planes.len(), 1, "no colour planes: lateral CA is not applied");
         // barrel distortion: zoomed to fill the frame, the corner samples inside the raw (-6.4 % bracket; the measured
@@ -397,7 +402,9 @@ mod tests {
         // model: source = s · r · (1 + k1 r² + k2 r⁴ + k3 r⁶), r in half diagonals.
         let measured = [1.0299688, -0.1024252, 0.0195257, 0.0183398];
         let ops = corrections("X-T4", &xt4(), XT4_AREA);
-        let Opcode::WarpRectilinear { planes, .. } = &ops[0] else { panic!() };
+        let Some(Opcode::WarpRectilinear { planes, .. }) = ops.iter().find(|op| matches!(op, Opcode::WarpRectilinear { .. })) else {
+            panic!("{ops:?}")
+        };
         for i in 2..=20 {
             let r = i as f64 / 20.0;
             let r2 = r * r;
@@ -482,7 +489,7 @@ mod tests {
         };
         // X-S20 on its uncropped 26 MP sensor emits both WarpRectilinear and FixVignetteRadial
         let ops = corrections("X-S20", &ifd, XT4_AREA);
-        let [Opcode::WarpRectilinear { planes, center: wc }, Opcode::FixVignetteRadial { k, center: vc }] = ops.as_slice() else {
+        let [Opcode::FixVignetteRadial { k, center: vc }, Opcode::WarpRectilinear { planes, center: wc }] = ops.as_slice() else {
             panic!("expected warp and vignette for X-S20: {ops:?}");
         };
         assert_eq!((*wc, *vc), ([0.5, 0.5], [0.5, 0.5]));

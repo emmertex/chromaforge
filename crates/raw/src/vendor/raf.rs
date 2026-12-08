@@ -461,9 +461,14 @@ pub(super) mod tests {
             let full = crate::decode(&bytes).unwrap();
             assert_eq!(header.info(), full.info(), "{model}");
             assert_eq!(full.opcodes.list3.len(), expected, "{model}");
-            let Some(crate::Opcode::WarpRectilinear { planes, center }) = full.opcodes.list3.first() else { continue };
+            // (the vignette gain first, then the warp: see `raf_lens::corrections`)
+            if expected == 0 {
+                continue;
+            }
+            let [crate::Opcode::FixVignetteRadial { .. }, crate::Opcode::WarpRectilinear { planes, center }] = full.opcodes.list3.as_slice() else {
+                panic!("{model}: {:?}", full.opcodes.list3)
+            };
             assert_eq!((planes.len(), *center), (1, [0.5, 0.5]), "{model}");
-            assert!(matches!(full.opcodes.list3[1], crate::Opcode::FixVignetteRadial { .. }));
             let dng = crate::write_dng(&full, &Default::default()).unwrap();
             assert_eq!(crate::decode(&dng).unwrap().opcodes.list3, full.opcodes.list3, "{model}");
         }

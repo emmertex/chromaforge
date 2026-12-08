@@ -60,6 +60,13 @@ and interpolation between knots are not reproduced beyond linear interpolation b
 Vignetting is the gain `100 / V(r)` at the source radius, fitted by a 5-term minimax polynomial in `r²`
 (`FixVignetteRadial`); a fit more than 0.025 off the table is rejected.
 
+The two opcodes are written vignette first, then warp. A DNG opcode list acts in order, each opcode on the picture the
+one before made, and the table is the illumination at the radius in the *recorded* image, so the gain acts on the
+recorded picture and the warp then moves the gained pixels. The develop pipeline reads a vignette at the source position
+whatever the list order (the same thing for this order), so the render and the raw reader's own `apply_list3` agree on
+a RAF (`crates/engine/src/tests_lens_parity.rs`). Written the other way round, `apply_list3` would gain the corrected
+picture instead: about half a percent of gain at the corners of a strongly distorted frame.
+
 ## Validation
 
 The tables were first read with the last knot at the corner (`ρ = knot_last · r`). For the 11-knot and GFX 50 tables,
