@@ -717,6 +717,48 @@ fn a_dng_with_a_table_and_a_list_1_round_trips_through_the_writer() {
     assert_eq!(pending.normalized().unwrap().data, back.normalized().unwrap().data);
 }
 
+/// A float DNG's list 1 runs at the float scale, 1.0 = white: a delta of 0.1 adds 0.1 to a sample of 0.5, a polynomial
+/// is evaluated at the sample itself. (It ran at 65535 for every sample type, so a delta of 0.1 added 6553.5.)
+#[test]
+fn opcode_list_1_on_float_samples_is_at_the_float_scale() {
+    let (w, h) = (32usize, 24usize);
+    let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+    let delta = Opcode::DeltaPerRow { area, deltas: vec![0.1; h] };
+    let square = Opcode::MapPolynomial { area, coefficients: vec![0.0, 0.0, 1.0] };
+    for compression in [DngCompression::Uncompressed, DngCompression::Deflate { tile: 16, half: false }] {
+        for (list, want) in [(vec![delta.clone()], 0.6f32), (vec![square.clone()], 0.25), (vec![delta.clone(), square.clone()], 0.36)] {
+            let mut raw = synthetic(w, h, Some(Cfa::bayer("RGGB").unwrap()), 1);
+            raw.data = RawData::F32(vec![0.5; w * h]);
+            raw.black = BlackLevel::uniform(0.0);
+            raw.white = vec![1.0];
+            raw.opcodes.list1 = list.clone();
+            let back = decode(&write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).unwrap()).unwrap();
+            assert_eq!(back.opcodes.list1, list, "the list is read back");
+            assert!(matches!(back.data, RawData::F32(_)) && !back.opcodes.list1_applied);
+            let n = back.normalized().unwrap();
+            assert!(n.data.iter().all(|v| (v - want).abs() < 1e-5), "{list:?}: {} vs {want}", n.data[0]);
+        }
+    }
+}
+
+/// PINS THE CURRENT BEHAVIOUR, pending a check against the DNG specification: integer samples are held at their stored
+/// counts and list 1 runs at 65535 whatever the bit depth, so on a 12-bit file (white 8190 here) a delta of 0.01 adds
+/// 0.01 * 65535 = 655 counts, not 1 % of the white level. If the specification scales the samples by 65535 / WhiteLevel
+/// first, this test (and `RawData::opcode_scale`) change together.
+#[test]
+fn opcode_list_1_on_integer_samples_below_16_bits_is_at_the_65535_scale_pending_a_spec_check() {
+    let area = Area { top: 0, left: 0, bottom: 8, right: 16, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+    let delta = [Opcode::DeltaPerRow { area, deltas: vec![0.01; 8] }];
+    let img = decode(&list1_dng(100, false, &delta)).unwrap();
+    assert_eq!(img.data.opcode_scale(), 65535.0);
+    let n = img.normalized().unwrap();
+    let counts = n.data[0] * 8190.0;
+    assert!((counts - (100.0 + 0.01 * 65535.0)).abs() < 0.05, "{counts}");
+    // the same list in front of a table is read at the same scale on the stored count
+    let mapped = decode(&list1_dng(100, true, &delta)).unwrap();
+    assert!(matches!(&mapped.data, RawData::U16(v) if v.iter().all(|&s| s == 2 * 755)), "{:?}", mapped.data);
+}
+
 #[test]
 fn opcodes_are_parsed_and_applied() {
     let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);

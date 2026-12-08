@@ -675,6 +675,15 @@ impl RawData {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+    /// The value `OpcodeList1` treats as 1.0 on this data ([`opcodes::apply_list`]'s `scale`): 65535 for integer samples
+    /// ([`opcodes::LIST1_INTEGER_SCALE`], whatever their bit depth: a 12-bit sample is held at its stored count, not
+    /// rescaled to 16 bits) and 1 for float samples, which are already 0 to 1. The one place `normalized` asks.
+    pub fn opcode_scale(&self) -> f32 {
+        match self {
+            RawData::U16(_) => opcodes::LIST1_INTEGER_SCALE,
+            RawData::F32(_) => 1.0,
+        }
+    }
     #[inline]
     pub fn get(&self, i: usize) -> f32 {
         match self {
@@ -1101,8 +1110,9 @@ impl RawImage {
         self.white.get(s).or_else(|| self.white.first()).copied().unwrap_or(65535.0)
     }
 
-    /// Black-subtract, white-scale and crop to the active area, applying `OpcodeList1` (on raw values) first and
-    /// `OpcodeList2` (on normalised values) after. 1.0 = white level.
+    /// Black-subtract, white-scale and crop to the active area, applying `OpcodeList1` (on the samples as held, at
+    /// [`RawData::opcode_scale`]; skipped when the DNG reader already ran it before a linearization table, see
+    /// [`OpcodeLists::pending_list1`]) first and `OpcodeList2` (on normalised values) after. 1.0 = white level.
     pub fn normalized(&self) -> Result<Normalized> {
         self.validate()?;
         let (w, cpp) = (self.width, self.cpp);
@@ -1114,7 +1124,7 @@ impl RawImage {
         } else {
             let mut v = normalized_buffer(self.data.len(), self.width, self.height)?;
             v.iter_mut().enumerate().for_each(|(i, o)| *o = self.data.get(i));
-            opcodes::apply_list(list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), opcodes::LIST1_INTEGER_SCALE);
+            opcodes::apply_list(list1, &mut v, self.width, self.height, cpp, self.cfa.as_ref(), self.data.opcode_scale());
             Some(v)
         };
         let src = |i: usize| match &stage1 {

@@ -16,8 +16,14 @@
 //! Value convention: list 1 runs on the stored sample values, before the file's `LinearizationTable` (so the DNG reader
 //! applies it to the stored samples and then maps them through the table, and marks it [`OpcodeLists::list1_applied`]);
 //! lists 2 and 3 run on values normalised to [0, 1], list 2 after the black level and white level are applied.
-//! Table, polynomial and delta opcodes are defined on the normalised range and are rescaled to the buffer's own `scale`
-//! (see [`apply_list`], [`LIST1_INTEGER_SCALE`]).
+//! Table, polynomial and delta opcodes are defined on the normalised range and are rescaled to the buffer's own `scale`,
+//! the value of 1.0 in it ([`apply_list`]). For list 1 that is [`LIST1_INTEGER_SCALE`] (65535) on integer samples, at
+//! whatever bit depth they are stored: a 12-bit DNG (white 4095) is not rescaled to 16 bits first, so a delta of `d` adds
+//! `d * 65535` stored counts, a `MapPolynomial` is evaluated at `count / 65535`, a `MapTable` is indexed by the count
+//! itself and a `FixBadPixelsConstant` compares against its constant as given. On float samples (0 to 1) it is 1.
+//! Whether the DNG specification defines the integer case on the stored count, as here, or on the count scaled by
+//! `65535 / WhiteLevel` is not checked (no specification copy in the repository); `normalized` and the reader keep
+//! today's behaviour until it is.
 
 use crate::{Cfa, Rgb32f};
 use lcc_raster::AllocError;
@@ -977,8 +983,9 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
 pub const LIST1_INTEGER_SCALE: f32 = 65535.0;
 
 /// Apply a list to an interleaved `w × h × cpp` buffer. `cfa` (when the data is a mosaic) is used by the
-/// bad-pixel opcodes. `scale` is the value of 1.0 in the buffer: 65535 for list 1 (raw 16-bit values), 1 for
-/// lists 2 and 3 (normalised values). An opcode that is not [`Opcode::is_well_formed`] (a list built or deserialised
+/// bad-pixel opcodes. `scale` is the value of 1.0 in the buffer: for list 1 that of the samples
+/// ([`crate::RawData::opcode_scale`]: 65535 for integers at their stored counts, 1 for floats), 1 for lists 2 and 3
+/// (normalised values). An opcode that is not [`Opcode::is_well_formed`] (a list built or deserialised
 /// other than by [`parse_list`]) is left out, and so is the whole list when `buf` is shorter than `w × h × cpp`
 /// (or that overflows): nothing here indexes outside the buffer or divides by a zero pitch.
 pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>, scale: f32) {
