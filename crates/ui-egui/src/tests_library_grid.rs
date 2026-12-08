@@ -15,6 +15,7 @@ const SETTLE: Duration = Duration::from_secs(120);
 fn library() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
+    // the shipped column widths: at 1600 points the toolbar still has room for the rating, flag and colour-label group
     let r = h.request("ui.set", json!({"module": "library", "view": "photoGrid", "leftPanel": true, "right": "none"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);

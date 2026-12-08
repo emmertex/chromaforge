@@ -188,7 +188,9 @@ fn masking_contents_fit_the_right_panel_at_any_width() {
     let long = "The person standing beside the very long fence across the background";
     let r = h.request("engine.execute", json!({"command": "mask.rename", "params": {"id": 1, "name": long}}), T);
     assert_eq!(r["ok"], true, "{r}");
-    for width in [RIGHT_WIDTH.min, RIGHT_WIDTH.default, 330.0, RIGHT_WIDTH.max] {
+    // (from 250: the minimum, 200, cuts the panel's contents at its edge on purpose, for a person who wants a very narrow
+    // panel; the default and wider fit)
+    for width in [250.0, RIGHT_WIDTH.default, 330.0, RIGHT_WIDTH.max] {
         // a long Describe prompt being typed: the field and its Select button stay in the panel
         h.app.ui.describe = Some(("new".into(), long.repeat(2)));
         h.step();
@@ -220,14 +222,29 @@ fn masking_contents_fit_the_right_panel_at_any_width() {
             assert_inside_right_panel(&h, &what);
         }
     }
+    // at the minimum the panel cuts its contents at the edge on purpose, but cutting is all it does: nothing is drawn
+    // over the photo area
+    let r = h.request("ui.set", json!({"rightWidth": RIGHT_WIDTH.min, "tool": ""}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    let (panel, canvas) = (widget(&h, "panel:right_panel"), h.app.canvas_rect.expect("the photo area is drawn"));
+    assert_eq!(panel.width(), RIGHT_WIDTH.min);
+    assert!(canvas.right() <= panel.left() + 1.0, "at the minimum width the photo area {canvas:?} stays clear of the panel {panel:?}");
 }
 
-/// The modules that lay out their own sides (Web, Map, Print) resize them by the inner edge too,
+/// The modules that lay out their own sides (Web, Map, Print, Book, Slideshow) resize them by the inner edge too,
 /// into the same right width the Library and Develop panels use (so it carries across modules).
 #[test]
 fn module_side_columns_resize_by_their_inner_edge_and_share_the_width() {
     let mut h = demo([1400.0, 900.0], json!({}));
-    for (module, panel) in [("web", "panel:web:settings"), ("map", "panel:map:side"), ("print", "panel:print:right")] {
+    for (module, panel) in [
+        ("web", "panel:web:settings"),
+        ("map", "panel:map:side"),
+        ("print", "panel:print:right"),
+        ("book", "panel:book:right"),
+        ("slideshow", "panel:slideshow-right"),
+    ] {
         let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(SETTLE);
@@ -238,6 +255,44 @@ fn module_side_columns_resize_by_their_inner_edge_and_share_the_width() {
         drag(&mut h, col.left() + 1.0, -grow);
         assert!((h.app.ui.right_width - (before + grow)).abs() <= 2.0, "{module}: {} after a drag from {before}", h.app.ui.right_width);
         assert!((widget(&h, panel).width() - h.app.ui.right_width).abs() <= 1.0, "{module}");
+    }
+    // the left columns, into the left width
+    for (module, panel) in [("print", "panel:print:left"), ("book", "panel:book:left"), ("slideshow", "panel:slideshow-left")] {
+        let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        // (a module keeps its own edges: show the left one)
+        h.request("ui.set", json!({"leftPanel": true}), T);
+        h.settle(SETTLE);
+        let before = h.app.ui.left_width;
+        let col = widget(&h, panel);
+        assert!((col.width() - before).abs() <= 1.0, "{module}: {col:?} vs {before}");
+        let grow = if before + 60.0 <= LEFT_WIDTH.max { 60.0 } else { -60.0 };
+        drag(&mut h, col.right() - 1.0, grow);
+        assert!((h.app.ui.left_width - (before + grow)).abs() <= 2.0, "{module}: {} after a drag from {before}", h.app.ui.left_width);
+        assert!((widget(&h, panel).width() - h.app.ui.left_width).abs() <= 1.0, "{module}");
+    }
+}
+
+/// Dragging the right edge toward the right (narrowing the column) leaves the photo area clear of it.
+#[test]
+fn narrowing_the_right_column_by_a_drag_never_overlaps_the_photo_area() {
+    for module in ["develop", "library"] {
+        let mut h = demo([1400.0, 900.0], json!({"view": "detail", "right": "none"}));
+        let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(SETTLE);
+        let col = widget(&h, "panel:right_panel");
+        let mut x = col.left() + 2.0;
+        for step in 0..12 {
+            let r = h.request("ui.drag", json!({"x": x, "y": 500.0, "toX": x + 30.0, "toY": 500.0, "steps": 4}), T);
+            assert_eq!(r["ok"], true, "{r}");
+            h.settle(SETTLE);
+            let col = widget(&h, "panel:right_panel");
+            let canvas = h.app.canvas_rect.unwrap();
+            assert!(canvas.right() <= col.left() + 1.0, "{module} step {step}: canvas {canvas:?} overlaps panel {col:?}");
+            x = col.left() + 2.0;
+        }
     }
 }
 
@@ -2205,6 +2260,12 @@ fn deep_folders_app(deep: &str, size: [f32; 2]) -> Headless {
     }
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     let mut h = folders_app_sized(&paths, size);
+    // a left column narrower than these deep paths need: a wider one could fit the 26-level chain even at the
+    // narrowest step (no sideways bar) and the long library path fits at full steps (no narrowing), so neither test
+    // would see its subject
+    let r = h.request("ui.set", json!({"leftWidth": 268.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
     // each level is opened once its row is drawn (a slow machine may need more than a frame)
     for level in &levels[..levels.len() - 1] {
         let toggle = format!("libraryFolderToggle:{level}");
@@ -2239,7 +2300,7 @@ fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     let mut h = deep_folders_app(deep, [1400.0, 1700.0]);
     let xs = chevron_xs(&h, deep);
     let step = crate::panels::left::MIN_INDENT_STEP;
-    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), step, "26 levels do not fit the default panel even at the narrowest step");
+    assert_eq!(crate::panels::left::indent_step(&h.view.ctx), step, "26 levels do not fit a 268-point panel even at the narrowest step");
     assert!(xs.len() == 26 && xs.windows(2).all(|w| (w[1] - w[0] - step).abs() < 0.5), "every level steps right by one indent: {xs:?}");
     let panel = widget(&h, "panel:left_panel");
     assert!(crate::panels::left::content_width(&h.view.ctx) > panel.width(), "the content is wider than the panel: the bar appears");
@@ -2256,7 +2317,7 @@ fn a_deep_chain_keeps_its_nesting_and_the_sidebar_scrolls_sideways() {
     assert_eq!(h.app.session.library_folder.as_deref(), Some(chosen), "the row's middle is the row, not its chevron");
 }
 
-/// A library below a deep path (issue #2298): in the default panel the levels step right by
+/// A library below a deep path (issue #2298): in a 268-point panel the levels step right by
 /// less than a full step, so the deepest folder's name has room and nothing scrolls sideways;
 /// a wide panel goes back to full steps, and a shallow tree never narrows.
 #[test]
@@ -2265,7 +2326,7 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     let mut h = deep_folders_app(deep, [1400.0, 1200.0]);
     let full = crate::panels::left::INDENT_STEP;
     let narrow = crate::panels::left::indent_step(&h.view.ctx);
-    assert!(narrow < full && narrow >= crate::panels::left::MIN_INDENT_STEP, "the step narrows in the default panel: {narrow}");
+    assert!(narrow < full && narrow >= crate::panels::left::MIN_INDENT_STEP, "the step narrows in a 268-point panel: {narrow}");
     let xs = chevron_xs(&h, deep);
     assert!(xs.windows(2).all(|w| (w[1] - w[0] - narrow).abs() < 0.5), "every level still steps right by the same amount: {xs:?}");
     let panel = widget(&h, "panel:left_panel");
@@ -2280,7 +2341,7 @@ fn a_deep_library_path_narrows_the_indent_instead_of_cutting_the_names() {
     assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a wide panel indents by the full step");
     let xs = chevron_xs(&h, deep);
     assert!(xs.windows(2).all(|w| (w[1] - w[0] - full).abs() < 0.5), "{xs:?}");
-    // a shallow tree keeps the full step in the default panel
+    // a shallow tree keeps the full step in a 268-point panel
     let h = folders_app(&["/pics/trip/a.jpg", "/pics/home/b.jpg"]);
     assert_eq!(crate::panels::left::indent_step(&h.view.ctx), full, "a shallow tree is drawn as before");
 }
@@ -3482,4 +3543,55 @@ fn face_maintenance_dialog_takes_confirmed_face_snapshots_and_caps_the_cap() {
     assert_eq!(*confirmed_count, 1, "the count follows the snapshot");
     assert_eq!(*max_per_person, 10_000, "the per-person cap stops at the engine's limit");
     assert!(*rebuild_embeddings);
+}
+
+/// Every saved column width (left, right and the Import tab's two) outside the limits, or not a number, loads
+/// clamped to them.
+#[test]
+fn saved_side_widths_outside_the_limits_load_clamped() {
+    use crate::state::{SIDE_WIDTH, UiState};
+    assert_eq!((LEFT_WIDTH, RIGHT_WIDTH), (SIDE_WIDTH, SIDE_WIDTH), "left and right share the limits");
+    let key = ["leftWidth", "rightWidth", "importSourcesWidth", "importSettingsWidth"];
+    let get = |ui: &UiState| [ui.left_width, ui.right_width, ui.import_sources_width, ui.import_settings_width];
+    for (saved, want) in [(json!(1.0), SIDE_WIDTH.min), (json!(99999.0), SIDE_WIDTH.max), (json!(-5.0), SIDE_WIDTH.min)] {
+        let mut v = serde_json::to_value(UiState::default()).unwrap();
+        for k in key {
+            v[k] = saved.clone();
+        }
+        let ui = serde_json::from_value::<UiState>(v).unwrap().sanitized();
+        assert_eq!(get(&ui), [want; 4], "saved {saved}");
+    } // (a NaN can't be written to the file, but `ui.set` and other code can leave one)
+    let mut ui = UiState {
+        left_width: f32::NAN,
+        right_width: f32::INFINITY,
+        import_sources_width: f32::NAN,
+        import_settings_width: f32::NAN,
+        ..UiState::default()
+    };
+    ui.clamp_ranges();
+    assert_eq!(get(&ui), [SIDE_WIDTH.default, SIDE_WIDTH.default, SIDE_WIDTH.default, SIDE_WIDTH.default]);
+}
+
+/// In a window too narrow for both columns at their saved widths, each column leaves the other its minimum and the photo
+/// area keeps its minimum, in every module with two side columns (the Book, Print and Slideshow, and the Import tab (tests_import_tab), cut the
+/// first column off the whole width, so the second was left what remained: about 250 at 900 with both at 520).
+#[test]
+fn two_side_columns_in_a_narrow_window_leave_the_photo_area_its_minimum() {
+    for (module, left, right) in [
+        ("library", "panel:left_panel", "panel:right_panel"),
+        ("develop", "panel:left_panel", "panel:right_panel"),
+        ("book", "panel:book:left", "panel:book:right"),
+        ("print", "panel:print:left", "panel:print:right"),
+        ("slideshow", "panel:slideshow-left", "panel:slideshow-right"),
+    ] {
+        let mut h = demo([900.0, 700.0], json!({"view": "detail", "right": "edit", "leftPanel": true, "leftWidth": 520.0, "rightWidth": 520.0}));
+        let r = h.request("engine.execute", json!({"command": "module.switch", "params": {"module": module}}), T);
+        assert_eq!(r["ok"], true, "{module}: {r}");
+        // (a module keeps its own edges: show both)
+        h.request("ui.set", json!({"leftWidth": 520.0, "rightWidth": 520.0}), T);
+        h.settle(SETTLE);
+        let (l, r) = (widget(&h, left), widget(&h, right));
+        assert!(r.left() - l.right() >= MIN_PHOTO_WIDTH - 1.0, "{module}: the photo area is {} wide ({l:?} {r:?})", r.left() - l.right());
+        assert!(l.width() >= LEFT_WIDTH.min - 0.5 && r.width() >= RIGHT_WIDTH.min - 0.5, "{module}: {l:?} {r:?}");
+    }
 }
