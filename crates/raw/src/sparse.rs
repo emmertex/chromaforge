@@ -14,13 +14,16 @@
 //! track where Canon puts the as-shot white balance), a RAF's CFA strip (keeping its compression
 //! header) and a Panasonic RW2's raw data. Formats whose header probe reads samples (NEF: masked
 //! columns; ORF: bit depth and CFA phase; PEF: dark borders; ARW6, for its header plan only: the
-//! start of every tile) and anything else get [`HeaderPlan::Whole`], as does a structure that is
-//! incomplete, inconsistent or keeps metadata inside its sample data: the plan never guesses.
+//! start of every tile) and anything else get [`HeaderPlan::Whole`] (which formats read samples is one table, `header_probe_of`), as
+//! does a structure that is incomplete, inconsistent (a directory the reader cannot read, a child pointer it drops) or keeps
+//! metadata inside its sample data: the plan never guesses. The directories it walks are the ones `lcc_tiff`'s reader reads, by
+//! the reader's own primitives and child-pointer list ([`lcc_tiff::CHILD_IFD_TAGS`]); `tests/it/sparse_synthetic.rs` holds that
+//! agreement, and every threshold, on synthetic files.
 
 use std::collections::HashSet;
 
 use lcc_meta::cr3::{Cr3TrackKind, MAX_BOXES, XMP_UUID, is_cr3, parse_cr3};
-use lcc_tiff::{ByteOrder, FieldType, Tiff, tags as t};
+use lcc_tiff::{ByteOrder, CHILD_IFD_TAGS, Tiff, TiffError, decode_value, directory_entries, entry_span, tags as t};
 
 use crate::RawFormat;
 
@@ -231,6 +234,39 @@ pub fn preview_plan(bytes: &[u8], loaded: &Ranges) -> HeaderPlan {
     plan(bytes, loaded, true)
 }
 
+/// What the walk of a TIFF-structured file's directories found, before any decision about its image data
+/// ([`tiff_structure`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Structure {
+    /// Not a TIFF container (CR3, RAF's header, another raw layout): there is no directory structure to walk.
+    NotTiff,
+    /// The walk refuses the structure (a cap passed, a directory or child pointer the reader cannot read): why.
+    Refused(&'static str),
+    /// Every directory table and out-of-line value the walk reaches lies in `loaded`: these ranges (the header, the tables,
+    /// the values). What the readers of the file's structure (its tags, a maker note's values) look at is all there.
+    Loaded(Ranges),
+    /// The walk needs these ranges, none of them loaded, to go on.
+    Need(Ranges),
+}
+
+/// The directory structure of the TIFF-structured file in `bytes` (the file's length; only the ranges in `loaded` hold its
+/// bytes) as the plan walks it: [`Structure::Loaded`] when all of it lies in `loaded`, which says that no tag, value or maker
+/// note of the file lies past the loaded bytes (its sample data may). The check behind a reader that opens part of a file
+/// and must know the part held every tag.
+pub fn tiff_structure(bytes: &[u8], loaded: &Ranges) -> Structure {
+    if Tiff::sniff(bytes).is_none() {
+        return Structure::NotTiff;
+    }
+    let mut w = Want::new(bytes, loaded);
+    match walk_tiff(&mut w, 0, bytes, &[]) {
+        Err(why) => Structure::Refused(why),
+        Ok(meta) => match w.into_plan() {
+            Some(HeaderPlan::Need(need)) => Structure::Need(need),
+            _ => Structure::Loaded(meta),
+        },
+    }
+}
+
 fn plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     let mut w = Want::new(bytes, loaded);
     if !w.want(0, 16) {
@@ -241,12 +277,51 @@ fn plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     } else if bytes.starts_with(b"FUJIFILMCCD-RAW") {
         // (its preview, the embedded JPEG, is read anyway: its metadata are there)
         raf_plan(bytes, loaded)
-    } else if bytes.get(..4).is_some_and(|m| matches!(m, b"IIRO" | b"IIRS" | b"MMOR")) {
-        HeaderPlan::Whole("an ORF header probe reads samples")
+    } else if let Some(why) = header_probe_reads_samples(crate::probe(bytes), None) {
+        HeaderPlan::Whole(why)
     } else if Tiff::sniff(bytes).is_some() {
         tiff_plan(bytes, loaded, preview)
     } else {
         HeaderPlan::Whole("not a raw layout read in part")
+    }
+}
+
+/// What a header probe ([`crate::probe_info`]) of a file of one format reads. The one table every site of the plan asks
+/// (`match` without a wildcard: a format added to [`RawFormat`] has to be put in a row here, not planned by default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HeaderProbe {
+    /// The container's structure and the coding headers at the start of the sample data: what the plan's ranges hold.
+    Headers,
+    /// Sample data too (NEF's masked columns, ORF's bit depth and CFA phase, PEF's dark borders, ERF's and MEF's blocks): the
+    /// whole file.
+    Samples,
+    /// Planned by a function of its own (CR3, RAF) or not described in part (the rest): not by the TIFF plan.
+    NotPlannedHere,
+}
+
+fn header_probe_of(format: RawFormat) -> HeaderProbe {
+    match format {
+        RawFormat::Nef | RawFormat::Nrw | RawFormat::Orf | RawFormat::Pef | RawFormat::Erf | RawFormat::Mef => HeaderProbe::Samples,
+        RawFormat::Dng | RawFormat::Cr2 | RawFormat::Arw | RawFormat::Rw2 | RawFormat::Srw | RawFormat::CfaTiff | RawFormat::KodakDcs => {
+            HeaderProbe::Headers
+        }
+        RawFormat::Cr3 | RawFormat::Raf | RawFormat::Crw | RawFormat::Mrw | RawFormat::X3f | RawFormat::Fits | RawFormat::OtherTiff => {
+            HeaderProbe::NotPlannedHere
+        }
+    }
+}
+
+/// Why a header probe of a file of `format` whose raw image is coded `compression` (when known) reads sample data, if it
+/// does: then the plan is the whole file. Every site that decides it asks here: the format alone (before any image is
+/// known) and per image (Sony's Compressed RAW 2, whose probe decodes the start of every tile, in any container; Samsung's
+/// compressed strips, whose probe decodes the strip for the CFA phase and bit depth: 32770 also covers plain 12-bit packing,
+/// which is read whole too rather than told apart here).
+fn header_probe_reads_samples(format: Option<RawFormat>, compression: Option<u16>) -> Option<&'static str> {
+    match (format, compression) {
+        (Some(f), _) if header_probe_of(f) == HeaderProbe::Samples => Some("its header probe reads samples"),
+        (_, Some(32766)) => Some("an ARW6 header probe reads its tiles"),
+        (Some(RawFormat::Srw), Some(32770 | 32772 | 32773)) => Some("a compressed SRW header probe decodes its strip"),
+        _ => None,
     }
 }
 
@@ -312,8 +387,9 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         return plan;
     }
     // (the Make is usually in the first kilobytes: a NEF, PEF or ORF is known before the rest is read)
-    if matches!(crate::probe(bytes), Some(RawFormat::Nef | RawFormat::Nrw | RawFormat::Orf | RawFormat::Pef | RawFormat::Erf | RawFormat::Mef)) {
-        return HeaderPlan::Whole("its header probe reads samples");
+    let format = crate::probe(bytes);
+    if let Some(why) = header_probe_reads_samples(format, None) {
+        return HeaderPlan::Whole(why);
     }
     let Ok(tiff) = Tiff::parse(bytes) else { return HeaderPlan::Whole("TIFF structure") };
     let mut holes = Ranges::new();
@@ -322,14 +398,13 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         let chunks: Vec<(u64, u64)> = match ifd.image() {
             // a preview's strips are read when the preview is wanted: only the raw image is skipped
             Ok(info) if preview && !matches!(info.photometric, t::photometric::CFA | t::photometric::LINEAR_RAW) => continue,
-            // (Sony Compressed RAW 2: the header probe decodes the start of every tile; a preview reads none)
-            Ok(info) if !preview && info.compression == 32766 => return HeaderPlan::Whole("an ARW6 header probe reads its tiles"),
-            // (a compressed Samsung SRW's header probe decodes its strip for the CFA phase and bit depth; 32770 also
-            // covers plain 12-bit packing, which is read whole too rather than told apart here)
-            Ok(info) if !preview && matches!(info.compression, 32770 | 32772 | 32773) && crate::probe(bytes) == Some(RawFormat::Srw) => {
-                return HeaderPlan::Whole("a compressed SRW header probe decodes its strip");
+            Ok(info) => {
+                // (a header probe that decodes sample data of this image; a preview reads none)
+                if !preview && let Some(why) = header_probe_reads_samples(format, Some(info.compression)) {
+                    return HeaderPlan::Whole(why);
+                }
+                info.chunks(len).iter().map(|c| (c.offset, c.len)).collect()
             }
-            Ok(info) => info.chunks(len).iter().map(|c| (c.offset, c.len)).collect(),
             // a raw IFD without the tags a TIFF image needs (an older CR2's) still lists its strips
             Err(_) => match (ifd.u64s(t::STRIP_OFFSETS), ifd.u64s(t::STRIP_BYTE_COUNTS)) {
                 (Some(offsets), Some(counts)) if offsets.len() == counts.len() => offsets.into_iter().zip(counts).collect(),
@@ -353,19 +428,23 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     {
         holes.insert(off.saturating_add(HEAD), len);
     }
-    finish(len, loaded, &holes, &meta, || match crate::probe(bytes) {
-        Some(RawFormat::Nef | RawFormat::Nrw | RawFormat::Orf | RawFormat::Pef | RawFormat::Erf | RawFormat::Mef) => {
-            HeaderPlan::Whole("its header probe reads samples")
-        }
-        Some(f) if f.is_supported() => HeaderPlan::Ready,
-        _ => HeaderPlan::Whole("not a supported raw"),
+    // (the format was probed above, from these bytes: a probe that reads samples has returned already)
+    finish(len, loaded, &holes, &meta, || match format.map(header_probe_of) {
+        Some(HeaderProbe::Headers) => HeaderPlan::Ready,
+        Some(HeaderProbe::Samples) => HeaderPlan::Whole("its header probe reads samples"),
+        Some(HeaderProbe::NotPlannedHere) | None => HeaderPlan::Whole("not a supported raw"),
     })
 }
 
 /// Walk the IFDs of the TIFF in `data` (which starts at `origin` in the file) as `lcc_tiff`'s
-/// reader does — the chain, `SubIFDs`, Exif, GPS and Interop, plus the `extra` pointer tags —
-/// asking for every IFD table and for the values that locate IFDs and image chunks. Returns the IFD
-/// tables and out-of-line values found (absolute ranges); incomplete while `w` needs more.
+/// reader does — the chain, `SubIFDs`, Exif, GPS and Interop ([`CHILD_IFD_TAGS`]), plus the `extra` pointer tags — through
+/// the reader's own [`directory_entries`] and [`entry_span`], so a directory and an entry it drops are dropped here too.
+/// Asks for every IFD table and for the values that locate IFDs and image chunks. Returns the IFD tables and out-of-line
+/// values found (absolute ranges); incomplete while `w` needs more.
+///
+/// A directory the reader cannot read because it ends inside its entry table, and a pointer to a child directory that the
+/// reader drops as unreadable, are refused (the plan is the whole file): over-reading is safe, a walk that carries on past
+/// what the reader stopped at is not a description of what the reader reads.
 fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ranges, &'static str> {
     let len = data.len() as u64;
     let at = |rel: u64| origin.saturating_add(rel);
@@ -405,70 +484,74 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
         if !w.want(at(off), at(off.saturating_add(head))) {
             continue;
         }
-        let Ok(pos) = usize::try_from(off) else { continue };
-        let n = if big { order.read_u64(data, pos) } else { order.read_u16(data, pos).map(u64::from) }.unwrap_or(0);
-        let table = off.saturating_add(head);
-        let n_read = n.min(len.saturating_sub(table) / entry).min(MAX_ENTRIES);
-        if n_read == 0 {
-            continue;
-        }
-        entries_read += n_read;
+        let dir = match directory_entries(data, off, order, big, MAX_ENTRIES as usize) {
+            Ok(dir) => dir,
+            // an empty directory: the reader skips it (and reads nothing from it) as well
+            Err(TiffError::Invalid(_)) => continue,
+            // a count the file ends before, or no room for one entry: the reader fails the directory, and this walk
+            // does not decide what the file's structure is past that
+            Err(_) => return Err("a directory that ends inside its entry table"),
+        };
+        let read = dir.read() as u64;
+        entries_read = entries_read.saturating_add(read);
         if entries_read > MAX_TOTAL_ENTRIES {
             return Err("too many IFD entries to walk");
         }
-        let table_end = table.saturating_add(n_read * entry);
+        let table = off.saturating_add(head);
+        let table_end = table.saturating_add(read.saturating_mul(entry));
         // the reader reads the next-IFD pointer only when every entry fits
-        let complete = n_read == n;
+        let complete = read == dir.declared();
         let end = if complete { table_end.saturating_add(inline).min(len) } else { table_end };
         if !w.want(at(off), at(end)) {
             continue;
         }
         spans.push((at(off), at(end)));
-        for i in 0..n_read {
-            let p = table + i * entry;
-            let Ok(pu) = usize::try_from(p) else { continue };
-            let (Some(tag), Some(typ)) = (order.read_u16(data, pu), order.read_u16(data, pu + 2).and_then(FieldType::from_u16)) else { continue };
-            let count = if big { order.read_u64(data, pu + 4) } else { order.read_u32(data, pu + 4).map(u64::from) };
-            let Some(count) = count else { continue };
-            let field = p + if big { 12 } else { 8 };
-            let Some(total) = count.checked_mul(typ.size() as u64) else { continue };
-            let start = if total <= inline {
-                field
-            } else {
-                match offset_at(field) {
-                    Some(v) => v,
-                    None => continue,
+        for p in dir.positions() {
+            let Some(tag) = order.read_u16(data, p) else { continue };
+            let child = CHILD_IFD_TAGS.contains(&tag) || extra.contains(&tag);
+            let Some(span) = entry_span(data, p, order, big, 0) else {
+                // the reader drops this entry (an unknown type, a count that overflows, values past the file): a pointer
+                // to a directory is then a directory it never reads, which the plan does not take as read
+                if child {
+                    return Err("a child IFD pointer the reader cannot read");
                 }
+                continue;
             };
-            let Some(value_end) = start.checked_add(total).filter(|&e| e <= len) else { continue };
-            if total > inline {
-                spans.push((at(start), at(value_end)));
+            let value_end = span.start.saturating_add(span.len);
+            if span.len > inline {
+                spans.push((at(span.start), at(value_end)));
             }
-            let child = matches!(tag, t::SUB_IFDS | t::EXIF_IFD | t::GPS_IFD | t::INTEROP_IFD) || extra.contains(&tag);
             let locates = child || matches!(tag, t::STRIP_OFFSETS | t::STRIP_BYTE_COUNTS | t::TILE_OFFSETS | t::TILE_BYTE_COUNTS);
-            if !locates || !w.want(at(start), at(value_end)) || !child {
+            if !locates || !w.want(at(span.start), at(value_end)) || !child {
                 continue;
             }
             // the reader follows every `SubIFDs` value and the first value of the other pointers: a list this walk
             // would cut short is a list it did not see, so it is refused, never truncated
-            if tag == t::SUB_IFDS && count > MAX_CHILDREN {
+            if tag == t::SUB_IFDS && span.count > MAX_CHILDREN {
                 return Err("too many SubIFDs values in one entry to walk");
             }
-            let take = if tag == t::SUB_IFDS { count } else { count.min(1) };
-            child_values += take;
+            let take = if tag == t::SUB_IFDS { span.count } else { span.count.min(1) };
+            child_values = child_values.saturating_add(take);
             if child_values > MAX_TOTAL_CHILD_VALUES {
                 return Err("too many SubIFDs values to walk");
             }
-            for k in 0..take {
-                if let Some(v) = unsigned(data, order, typ, start + k * typ.size() as u64) {
-                    if v == 0 || v >= len || !queued.insert(v) {
-                        continue;
-                    }
-                    if stack.len() >= MAX_PENDING {
-                        return Err("too many child IFDs queued to visit");
-                    }
-                    stack.push(v);
+            // the values as the reader takes them: whole numbers only (a negative one, or a value of a type that is not
+            // an integer, is not a pointer to it), `SubIFDs` up to the first that is not
+            let bytes = usize::try_from(span.start)
+                .ok()
+                .zip(usize::try_from(take.saturating_mul(span.field_type.size() as u64)).ok())
+                .and_then(|(a, n)| data.get(a..a.checked_add(n)?));
+            let Some(bytes) = bytes else { return Err("a child IFD pointer the reader cannot read") };
+            let value = decode_value(order, span.field_type, bytes);
+            let pointers = if tag == t::SUB_IFDS { value.to_u64_vec() } else { value.get_u64(0).into_iter().collect() };
+            for v in pointers {
+                if v == 0 || v >= len || !queued.insert(v) {
+                    continue;
                 }
+                if stack.len() >= MAX_PENDING {
+                    return Err("too many child IFDs queued to visit");
+                }
+                stack.push(v);
             }
         }
         if complete && let Some(next) = offset_at(table_end).filter(|&next| next != 0 && next < len && queued.insert(next)) {
@@ -482,25 +565,12 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
     Ok(meta)
 }
 
-/// One unsigned value of type `typ` at `pos`.
-fn unsigned(data: &[u8], order: ByteOrder, typ: FieldType, pos: u64) -> Option<u64> {
-    let pos = usize::try_from(pos).ok()?;
-    match typ.size() {
-        1 => data.get(pos).map(|&b| u64::from(b)),
-        2 => order.read_u16(data, pos).map(u64::from),
-        4 => order.read_u32(data, pos).map(u64::from),
-        _ => order.read_u64(data, pos),
-    }
-}
-
 fn be32(bytes: &[u8], at: u64) -> Option<u64> {
-    let at = usize::try_from(at).ok()?;
-    bytes.get(at..at.checked_add(4)?).map(|s| u64::from(u32::from_be_bytes([s[0], s[1], s[2], s[3]])))
+    ByteOrder::Big.read_u32(bytes, usize::try_from(at).ok()?).map(u64::from)
 }
 
 fn be64(bytes: &[u8], at: u64) -> Option<u64> {
-    let at = usize::try_from(at).ok()?;
-    bytes.get(at..at.checked_add(8)?).map(|s| u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+    ByteOrder::Big.read_u64(bytes, usize::try_from(at).ok()?)
 }
 
 /// A CR3 is read where `lcc_meta::cr3::parse_cr3` and the CR3 decoder look: the file type,
@@ -560,8 +630,10 @@ fn cr3_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     }
     if let Some(track) = crate::vendor::cr3::main_track(&cr3.tracks)
         && let Some((offset, size)) = track.data
-        && let Some(coding) = track.compression(bytes)
     {
+        // a raw track whose coding descriptor cannot be read names no coding-header ranges: the plan does not go on as if
+        // its coding had none (the header probe's own reading of it is not one this plan has seen)
+        let Some(coding) = track.compression(bytes) else { return HeaderPlan::Whole("CR3 coding descriptor") };
         let o = offset as u64;
         if w.want(o, o.saturating_add(u64::from(coding.header_size)))
             && let Some(sample) = bytes.get(offset..offset.saturating_add(size))
@@ -1225,24 +1297,24 @@ mod tests {
         assert_eq!(run(&whole, whole.len(), 0).0, HeaderPlan::Whole("too many CR3 boxes"));
     }
 
-    /// A CR3 whose raw track names a coding descriptor whose headers cannot be read (a sample shorter than the header it
-    /// declares) is the whole file: the plan used to carry on with no coding-header ranges and say Ready.
-    #[test]
-    fn a_cr3_whose_coding_headers_cannot_be_read_is_whole() {
-        // the CMP1 descriptor of a 6888 x 4546 14-bit RGGB lossless sample with a 216-byte header, in a 16-byte sample
-        let mut cmp1 = vec![0u8; 52];
-        cmp1[0..2].copy_from_slice(&0xff00u16.to_be_bytes());
-        cmp1[2..4].copy_from_slice(&48u16.to_be_bytes());
-        cmp1[4..6].copy_from_slice(&0x100u16.to_be_bytes());
+    /// A CR3 whose one raw track (6888 x 4546, 14-bit RGGB lossless, 216-byte header) has a 16-byte sample at 4096, with its
+    /// `CMP1` coding descriptor when `cmp1`.
+    fn cr3_with_raw_track(cmp1: bool) -> Vec<u8> {
+        let mut cmp1_body = vec![0u8; 52];
+        cmp1_body[0..2].copy_from_slice(&0xff00u16.to_be_bytes());
+        cmp1_body[2..4].copy_from_slice(&48u16.to_be_bytes());
+        cmp1_body[4..6].copy_from_slice(&0x100u16.to_be_bytes());
         for (at, value) in [(8, 6888u32), (12, 4546), (16, 3444), (20, 4546), (28, 216)] {
-            cmp1[at..at + 4].copy_from_slice(&value.to_be_bytes());
+            cmp1_body[at..at + 4].copy_from_slice(&value.to_be_bytes());
         }
-        cmp1[24] = 14;
-        cmp1[25] = 0x40;
+        cmp1_body[24] = 14;
+        cmp1_body[25] = 0x40;
         let mut entry = vec![0u8; 82];
         entry[24..26].copy_from_slice(&6888u16.to_be_bytes());
         entry[26..28].copy_from_slice(&4546u16.to_be_bytes());
-        entry.extend(bx(b"CMP1", &cmp1));
+        if cmp1 {
+            entry.extend(bx(b"CMP1", &cmp1_body));
+        }
         let mut stsd = 1u32.to_be_bytes().to_vec();
         stsd.extend(bx(b"CRAW", &entry));
         let stsz = [0u32, 1, 16].into_iter().flat_map(u32::to_be_bytes).collect::<Vec<_>>();
@@ -1252,11 +1324,35 @@ mod tests {
         let mut file = bx(b"ftyp", b"crx \0\0\0\x01crx isom");
         file.extend(bx(b"moov", &bx(b"trak", &bx(b"mdia", &bx(b"minf", &bx(b"stbl", &stbl))))));
         file.resize(4096 + 512, 0);
+        file
+    }
+
+    /// A CR3 whose raw track names a coding descriptor whose headers cannot be read (a sample shorter than the header it
+    /// declares) is the whole file: the plan used to carry on with no coding-header ranges and say Ready.
+    #[test]
+    fn a_cr3_whose_coding_headers_cannot_be_read_is_whole() {
+        let file = cr3_with_raw_track(true);
         let cr3 = parse_cr3(&file).expect("a CR3");
         let track = crate::vendor::cr3::main_track(&cr3.tracks).expect("the raw track");
         let coding = track.compression(&file).expect("its coding descriptor");
         assert_eq!(track.data, Some((4096, 16)));
         assert!(crate::vendor::crx::header_ranges(&file[4096..4112], &coding).is_err(), "the premise: its headers cannot be read");
         assert_eq!(run(&file, file.len(), 0).0, HeaderPlan::Whole("CRX coding headers"));
+    }
+
+    /// A raw track whose coding descriptor (`CMP1`) is missing, or present but not one the parser reads, is the whole file
+    /// too, where the plan used to skip the track's coding headers and say Ready.
+    #[test]
+    fn a_cr3_whose_raw_track_has_no_readable_coding_descriptor_is_whole() {
+        let file = cr3_with_raw_track(false);
+        let cr3 = parse_cr3(&file).expect("a CR3");
+        let track = crate::vendor::cr3::main_track(&cr3.tracks).expect("the raw track is found without its descriptor");
+        assert!(track.data.is_some() && track.compression(&file).is_none(), "the premise");
+        assert_eq!(run(&file, file.len(), 0).0, HeaderPlan::Whole("CR3 coding descriptor"));
+        // a descriptor that is there but cut short: the parser has none either
+        let mut short = cr3_with_raw_track(true);
+        let at = short.windows(4).position(|w| w == b"CMP1").expect("the descriptor");
+        short[at..at + 4].copy_from_slice(b"CMPx");
+        assert_eq!(run(&short, short.len(), 0).0, HeaderPlan::Whole("CR3 coding descriptor"));
     }
 }

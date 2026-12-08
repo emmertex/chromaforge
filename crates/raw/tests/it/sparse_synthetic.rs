@@ -364,3 +364,455 @@ fn an_rw2_tail_is_held_back_past_its_first_64_kib() {
         assert_eq!(r.loaded.total(), file.len() as u64 - held, "an RW2 tail of {tail} bytes: {held} held back");
     }
 }
+
+// ---- agreement with the reader: the planner walks the directories lcc_tiff reads, and drops the entries it drops ---------
+
+use lcc_raw::sparse::{Structure, tiff_structure};
+use lcc_tiff::tags as t;
+
+/// A file and what its author knows a walk of it covers and a reader reads of it.
+struct Fixture {
+    name: String,
+    file: Vec<u8>,
+    /// What a complete walk of the directories covers.
+    expected: Ranges,
+    /// The offsets of the directories the reader visits.
+    visited: Vec<u64>,
+    /// Tags of entries the reader drops (each appears once in the file).
+    dropped: Vec<u16>,
+}
+
+impl Fixture {
+    fn of(name: impl Into<String>, t: Tiff, dropped: &[u16]) -> Fixture {
+        Fixture { name: name.into(), expected: t.expected(), visited: t.visited.clone(), file: t.out, dropped: dropped.to_vec() }
+    }
+}
+
+fn all_loaded(file: &[u8]) -> Ranges {
+    let mut r = Ranges::new();
+    r.insert(0, file.len() as u64);
+    r
+}
+
+/// A DNG-like file: IFD0 with `SubIFDs` (two raw images), an Exif directory (with an Interop directory under it), a GPS
+/// directory, a second directory in the chain, entries the reader drops (an unknown type, a count whose size overflows or
+/// passes the file's end, values past the file), and a directory only an unknown tag points at (which the reader never
+/// visits). In `big` BigTIFF form, in `be` byte order.
+fn family(big: bool, be: bool) -> Fixture {
+    let mut t = Tiff::new(big, be);
+    // 64 bytes of sample data right after the header, which every image's one strip is
+    t.append(&[0x3C; 64]);
+    let strips = [(8u64, 64u64)];
+    let interop = t.write_ifd(&[E::ascii(1, "R98")], 0).at;
+    let exif = t
+        .write_ifd(
+            &[
+                E::bytes(t::EXPOSURE_TIME, RATIONAL, [1u32.to_be_bytes(), 250u32.to_be_bytes()].concat()),
+                E::ascii(t::DATE_TIME_ORIGINAL, "2026:12:08 12:00:00"),
+                E::pointer(big, t::INTEROP_IFD, &[interop]),
+            ],
+            0,
+        )
+        .at;
+    let gps = t.write_ifd(&[E::bytes(0, BYTE, vec![2, 3, 0, 0]), E::ascii(1, "N"), E::ascii(2, "a latitude, as text")], 0).at;
+    let image = |t: &mut Tiff, photometric| t.write_ifd(&dng_ifd_entries(big, photometric, &strips), 0).at;
+    let (sub1, sub2) = (image(&mut t, CFA), image(&mut t, LINEAR_RAW));
+    // a directory only an unknown tag points at: not read
+    let unvisited = t.write_ifd_unvisited(&[E::ascii(t::MAKE, "never read: an unreferenced directory")], 0).at;
+    let ifd1 = t.write_ifd(&[E::ascii(t::MODEL, "the second directory of the chain, with a value out of line")], 0).at;
+    let past_the_file = t.len() + 10_000;
+    let bad_count = if big { E::raw(60_001, RATIONAL, 1 << 61, 100) } else { E::raw(60_001, DOUBLE, u64::from(u32::MAX), 100) };
+    let ifd0 = t.write_ifd(
+        &[
+            E::ascii(t::MAKE, "A Make that is long enough to be out of line"),
+            E::ascii(t::MODEL, "A Model"),
+            E::pointer(big, t::SUB_IFDS, &[sub1, sub2]),
+            E::pointer(big, t::EXIF_IFD, &[exif]),
+            E::pointer(big, t::GPS_IFD, &[gps]),
+            E::bytes(t::DNG_VERSION, BYTE, vec![1, 4, 0, 0]),
+            E::raw(60_000, 99, 1, 0),
+            bad_count,
+            E::raw(60_002, LONG, 4, past_the_file),
+            E::pointer(big, 0xf000, &[unvisited]),
+        ],
+        ifd1,
+    );
+    t.set_first(ifd0.at);
+    Fixture::of(format!("family big={big} be={be}"), t, &[60_000, 60_001, 60_002])
+}
+
+/// Pointers a reader reads differently from the obvious: an Exif pointer with a second value (only the first is followed), a
+/// `SubIFDs` list of signed values whose second is negative (the reader stops there), a GPS pointer typed as a rational (not
+/// a whole number: no directory), an Interop pointer to the directory that holds it (a loop), and a pointer under an unknown
+/// tag. The directories none of them leads the reader to are not visited, and the walk does not cover them.
+fn odd_pointers(big: bool) -> Fixture {
+    let mut t = Tiff::new(big, false);
+    let leaf = |t: &mut Tiff, text: &str, visited: bool| {
+        let e = [E::ascii(t::MAKE, text)];
+        if visited { t.write_ifd(&e, 0).at } else { t.write_ifd_unvisited(&e, 0).at }
+    };
+    let first = leaf(&mut t, "first value of the Exif pointer: read", true);
+    let second = leaf(&mut t, "second value of the Exif pointer: not read", false);
+    let third = leaf(&mut t, "the SubIFDs value before the negative one: read", true);
+    let fourth = leaf(&mut t, "the SubIFDs value after the negative one: not read", false);
+    let fifth = leaf(&mut t, "under an unknown tag: not read", false);
+    t.pad_even();
+    let ifd0_at = t.len();
+    let signed: Vec<u8> = if big {
+        [third, u64::MAX, fourth].iter().flat_map(|v| v.to_le_bytes()).collect()
+    } else {
+        [third as u32, u32::MAX, fourth as u32].iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
+    let rational = [(first as u32).to_le_bytes(), 1u32.to_le_bytes()].concat();
+    let ifd0 = t.write_ifd(
+        &[
+            E::pointer(big, t::SUB_IFDS, &[]).typed(if big { 17 } else { 9 }).with_bytes(signed, 3),
+            E::pointer(big, t::EXIF_IFD, &[first, second]),
+            E::bytes(t::GPS_IFD, RATIONAL, rational).counting(1),
+            E::pointer(big, t::INTEROP_IFD, &[ifd0_at]),
+            E::pointer(big, 0xf000, &[fifth]),
+        ],
+        0,
+    );
+    assert_eq!(ifd0.at, ifd0_at);
+    t.set_first(ifd0.at);
+    Fixture::of(format!("odd pointers big={big}"), t, &[])
+}
+
+/// One directory named by three pointers (two `SubIFDs` values and the Exif pointer): the reader reads it three times, the
+/// walk once; the bytes they cover are the same.
+fn shared_child(big: bool) -> Fixture {
+    let mut t = Tiff::new(big, true);
+    let child = t.write_ifd(&[E::ascii(t::MAKE, "a child named three times")], 0).at;
+    let ifd0 = t.write_ifd(&[E::pointer(big, t::SUB_IFDS, &[child, child]), E::pointer(big, t::EXIF_IFD, &[child])], 0);
+    t.set_first(ifd0.at);
+    let mut f = Fixture::of(format!("shared child big={big}"), t, &[]);
+    f.visited.dedup();
+    f
+}
+
+/// A directory that declares 100 entries and holds 3 before the file ends: the reader reads the 3 and no next-directory
+/// pointer (it follows only a directory it read whole), so the walk covers the table up to the third entry and nothing after.
+fn truncated_directory(big: bool) -> Fixture {
+    let mut t = Tiff::new(big, false);
+    let w = t.write_ifd(&[E::short(t::IMAGE_WIDTH, &[4]), E::short(t::IMAGE_LENGTH, &[4]), E::short(t::COMPRESSION, &[1])], 0);
+    let (head, entry) = if big { (8u64, 20u64) } else { (2, 12) };
+    let count = if big { t.u64(100).to_vec() } else { t.u16(100).to_vec() };
+    t.patch(w.at, &count);
+    let end = w.at + head + 3 * entry;
+    t.out.truncate(end as usize);
+    let mut f = Fixture::of(format!("truncated directory big={big}"), t, &[]);
+    let mut expected = Ranges::new();
+    expected.extend([(0, if big { 16 } else { 8 }), (w.at, end)]);
+    f.expected = expected;
+    f
+}
+
+/// Every fixture of the agreement tests.
+fn fixtures() -> Vec<Fixture> {
+    let mut v = Vec::new();
+    for big in [false, true] {
+        for be in [false, true] {
+            v.push(family(big, be));
+        }
+        v.push(odd_pointers(big));
+        v.push(shared_child(big));
+        v.push(truncated_directory(big));
+    }
+    v
+}
+
+/// The directories and out-of-line values the reader reads are the ones the walk covers, and the entries it drops are
+/// dropped: the walk's covered bytes equal what the fixture's author says, and the reader visits exactly the directories the
+/// author says (nothing behind a pointer it does not follow) and keeps none of the entries it drops.
+#[test]
+fn the_walk_covers_what_the_reader_reads_and_drops_what_it_drops() {
+    for f in fixtures() {
+        let tiff = lcc_tiff::Tiff::parse(&f.file).unwrap_or_else(|e| panic!("{}: the reader refuses it: {e}", f.name));
+        let mut read: Vec<u64> = tiff.all_ifds().iter().map(|i| i.offset).collect();
+        read.sort_unstable();
+        read.dedup();
+        let mut visited = f.visited.clone();
+        visited.sort_unstable();
+        assert_eq!(read, visited, "{}: the directories the reader visits", f.name);
+        for tag in &f.dropped {
+            assert!(tiff.all_ifds().iter().all(|i| !i.contains(*tag)), "{}: the reader keeps the entry {tag} it should drop", f.name);
+        }
+        match tiff_structure(&f.file, &all_loaded(&f.file)) {
+            Structure::Loaded(covered) => assert_eq!(covered, f.expected, "{}: what the walk covers", f.name),
+            other => panic!("{}: {other:?}", f.name),
+        }
+        // with nothing but the first 16 bytes loaded the walk asks for more, never for what is loaded
+        let mut head = Ranges::new();
+        head.insert(0, 16);
+        assert!(matches!(tiff_structure(&f.file, &head), Structure::Need(r) if !r.overlaps(0, 16)), "{}", f.name);
+    }
+}
+
+/// A tiny DNG (its one strip is 64 bytes) whose first directory has `entry` besides the tags of the image, and a leaf
+/// directory after the header's sample data for pointers that should find one. Returns the file and the leaf's offset.
+fn tiny_dng_with(big: bool, entry: impl FnOnce(u64) -> E) -> (Vec<u8>, u64) {
+    let mut t = Tiff::new(big, false);
+    t.append(&[0x3C; 64]);
+    let leaf = t.write_ifd(&[E::ascii(t::MAKE, "a leaf")], 0).at;
+    let mut entries = dng_ifd_entries(big, CFA, &[(8, 64)]);
+    entries.push(entry(leaf));
+    entries.sort_by_key(|e| e.tag);
+    let w = t.write_ifd(&entries, 0);
+    t.set_first(w.at);
+    (t.out, leaf)
+}
+
+/// A pointer to a child directory that the reader drops as unreadable is a directory the plan does not take as unread: the
+/// plan is the whole file. (The entry is dropped by the reader, and the same defect in an entry that is not a pointer to a
+/// directory changes nothing: the plan goes on, as it does for any entry the reader drops.)
+#[test]
+fn a_child_pointer_the_reader_drops_is_refused_not_skipped() {
+    for big in [false, true] {
+        for tag in lcc_tiff::CHILD_IFD_TAGS {
+            let defects: Vec<(&str, Box<dyn Fn(u64) -> E>)> = vec![
+                ("an unknown type", Box::new(move |leaf| E::pointer(big, tag, &[leaf]).typed(99).dropped())),
+                ("values past the end of the file", Box::new(|_| E::raw(tag, LONG, 4, 1 << 30))),
+                (
+                    "a count whose size overflows",
+                    Box::new(move |_| if big { E::raw(tag, LONG8, 1 << 61, 8) } else { E::raw(tag, DOUBLE, u64::from(u32::MAX), 8) }),
+                ),
+            ];
+            for (what, make) in defects {
+                let (file, _) = tiny_dng_with(big, make);
+                let tiff = lcc_tiff::Tiff::parse(&file).expect("the reader reads the rest");
+                assert!(!tiff.ifds[0].contains(tag), "big={big} tag {tag} with {what}: the reader drops the entry");
+                let plan = run(&file, file.len() as u64, 0).plan;
+                assert!(matches!(plan, HeaderPlan::Whole(_)), "big={big} tag {tag} with {what}: {plan:?}");
+            }
+        }
+        // the same defects in an entry that points at nothing: the plan goes on
+        let (file, _) = tiny_dng_with(big, |_| E::raw(60_000, 99, 1, 0));
+        assert_eq!(run(&file, file.len() as u64, 0).plan, HeaderPlan::Ready, "big={big}: an unknown type under a private tag");
+        // and a readable pointer is followed, not refused
+        let (file, leaf) = tiny_dng_with(big, |leaf| E::pointer(big, t::SUB_IFDS, &[leaf]));
+        assert_eq!(run(&file, file.len() as u64, 0).plan, HeaderPlan::Ready, "big={big}");
+        assert_eq!(lcc_tiff::Tiff::parse(&file).expect("reads").ifds[0].sub_ifds.iter().map(|i| i.offset).collect::<Vec<_>>(), vec![leaf]);
+    }
+}
+
+/// A directory the file ends inside of (its count, or its entry table, past the end) is one the reader fails: the plan
+/// does not carry on past it as if the structure were known, where it used to skip it. A directory that is empty the reader
+/// skips, and the plan skips it too.
+#[test]
+fn a_directory_that_ends_inside_its_entry_table_is_refused() {
+    for big in [false, true] {
+        for (what, refused) in [("its count is the file's last byte", true), ("room for no entry after its count", true), ("it is empty", false)] {
+            let mut t = Tiff::new(big, false);
+            t.append(&[0x3C; 64]);
+            // the pointer is patched below to a position past which the file ends
+            let mut entries = dng_ifd_entries(big, CFA, &[(8, 64)]);
+            entries.push(E::pointer(big, t::SUB_IFDS, &[0]));
+            entries.sort_by_key(|e| e.tag);
+            let w = t.write_ifd(&entries, 0);
+            t.set_first(w.at);
+            let target = t.len();
+            match what {
+                "its count is the file's last byte" => t.out.push(1),
+                "room for no entry after its count" => {
+                    t.out.extend_from_slice(&if big { 3u64.to_le_bytes().to_vec() } else { 3u16.to_le_bytes().to_vec() });
+                    t.out.extend_from_slice(&[0; 3]);
+                }
+                _ => t.out.extend_from_slice(&if big { 0u64.to_le_bytes().to_vec() } else { 0u16.to_le_bytes().to_vec() }),
+            }
+            let pointer_at = w.value_at(t::SUB_IFDS);
+            let pointer = t.offset_bytes(target);
+            t.patch(pointer_at, &pointer);
+            let file = t.out;
+            let parsed = lcc_tiff::Tiff::parse(&file).expect("the reader reads the first directory and drops what it cannot read");
+            assert!(parsed.ifds[0].sub_ifds.is_empty(), "big={big}, {what}: the reader reads no child");
+            let plan = run(&file, file.len() as u64, 0).plan;
+            if refused {
+                assert!(matches!(plan, HeaderPlan::Whole(_)), "big={big}, {what}: {plan:?}");
+            } else {
+                assert_eq!(plan, HeaderPlan::Ready, "big={big}, {what}");
+            }
+        }
+    }
+}
+
+/// A chain of directories longer than the reader's cap: the reader keeps the first 1024, and the walk, which cannot know which
+/// directories the reader read past its cap, refuses (it is the whole file).
+#[test]
+fn a_chain_past_the_readers_directory_cap_is_refused() {
+    let chain = |n: u64| {
+        let mut t = Tiff::new(false, false);
+        let mut next = 0;
+        let mut first = 0;
+        // written backwards so each directory knows its next
+        for i in (0..n).rev() {
+            let w = t.write_ifd(&[E::long(t::IMAGE_WIDTH, &[i as u32])], next);
+            next = w.at;
+            first = w.at;
+        }
+        t.set_first(first);
+        t.out
+    };
+    let cap = lcc_tiff::DEFAULT_MAX_IFDS as u64;
+    let at = chain(cap);
+    assert_eq!(lcc_tiff::Tiff::parse(&at).expect("reads").ifds.len() as u64, cap);
+    assert!(matches!(tiff_structure(&at, &all_loaded(&at)), Structure::Loaded(_)));
+    let over = chain(cap + 1);
+    assert_eq!(lcc_tiff::Tiff::parse(&over).expect("reads").ifds.len() as u64, cap, "the reader stops at its cap");
+    assert!(matches!(tiff_structure(&over, &all_loaded(&over)), Structure::Refused(_)));
+}
+
+// ---- Ready means what the whole file gives: real DNGs, every coding, with the observers a consumer runs -------------------
+
+use lcc_raw::{
+    BlackLevel, Cfa, ColorData, DngCompression, DngPreview, DngWriteOptions, Mat3, OpcodeLists, Orientation, RawData, RawFormat, RawImage, Rect,
+};
+
+/// A deterministic stream of 12-bit samples that does not compress (so the coded strips and tiles stay over the planner's
+/// threshold whatever the coding).
+fn noise(seed: u64) -> impl FnMut() -> u16 {
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    move || {
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        (x.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 52) as u16 & 0x0fff
+    }
+}
+
+fn noisy_mosaic(w: usize, h: usize, seed: u64) -> RawImage {
+    let mut n = noise(seed);
+    let data: Vec<u16> = (0..w * h).map(|_| 64 + n() % 3900).collect();
+    RawImage {
+        format: RawFormat::Dng,
+        width: w,
+        height: h,
+        cpp: 1,
+        data: RawData::U16(data),
+        cfa: Some(Cfa::bayer("RGGB").expect("a pattern")),
+        bits: 12,
+        black: BlackLevel::uniform(64.0),
+        white: vec![4095.0],
+        active_area: Rect::new(0, 0, w, h),
+        crop: Rect::new(2, 2, w - 4, h - 4),
+        orientation: Orientation::Rotate90,
+        color: ColorData {
+            illuminant: [21, 0],
+            color_matrix: [Some(Mat3([[0.7, -0.1, -0.05], [-0.4, 1.2, 0.2], [-0.1, 0.2, 0.6]])), None],
+            as_shot_neutral: Some([0.5, 1.0, 0.7]),
+            ..Default::default()
+        },
+        wb_multipliers: None,
+        linearized: false,
+        opcodes: OpcodeLists::default(),
+        metadata: lcc_meta::Metadata {
+            make: Some("Test".into()),
+            model: Some("Noise Cam".into()),
+            iso: Some(400),
+            exposure_time: Some(1.0 / 250.0),
+            f_number: Some(2.8),
+            focal_length: Some(35.0),
+            lens_model: Some("A lens whose name is long enough to be kept out of line".into()),
+            ..Default::default()
+        },
+        lens_metadata: Default::default(),
+        pixel_aspect: 1.0,
+    }
+}
+
+fn jpeg(w: u32, h: u32) -> Vec<u8> {
+    use lcc_codecs::{ChromaSubsampling, EncodeImage, EncodeMeta, Samples, encode_jpeg};
+    let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 29 % 241) as u8).collect();
+    encode_jpeg(&EncodeImage::new(w, h, 3, Samples::U8(&rgb)), 90, ChromaSubsampling::S420, &EncodeMeta::default()).expect("a JPEG")
+}
+
+/// When the plan says Ready, a consumer of the buffer sees what a consumer of the whole file sees, with the skipped bytes
+/// zero and again 0xFF: the header probe, the metadata an import reads, the embedded previews at several sizes with their
+/// colour space, and the sensor window. For every way a DNG's strips are coded, in both byte orders, with an Exif directory
+/// and a preview sub-image: and the plan is Ready, with sample bytes held back, so the test is not vacuous.
+#[test]
+fn a_ready_plan_of_a_dng_is_what_the_whole_file_gives() {
+    let codings: [(&str, DngCompression); 4] = [
+        ("uncompressed", DngCompression::Uncompressed),
+        ("lossless JPEG tiles", DngCompression::Lj92 { tile: 256 }),
+        ("deflate tiles", DngCompression::Deflate { tile: 128, half: false }),
+        ("lossy JPEG tiles", DngCompression::LossyJpeg { tile: 128, quality: 95, long_edge: None }),
+    ];
+    for (name, compression) in codings {
+        for order in [lcc_tiff::ByteOrder::Little, lcc_tiff::ByteOrder::Big] {
+            for with_preview in [false, true] {
+                let raw = noisy_mosaic(640, 480, 7);
+                let preview = with_preview.then(|| DngPreview { jpeg: jpeg(96, 64), color_space: Some(lcc_raw::PreviewColorSpace::AdobeRgb) });
+                let opts = DngWriteOptions { compression, order, exif: true, preview, ..Default::default() };
+                let file = lcc_raw::write_dng(&raw, &opts).expect("a DNG");
+                let what = format!("{name}, {order:?}, preview {with_preview}");
+                let whole = observe(&file);
+                assert_eq!(whole.format, Some(RawFormat::Dng), "{what}");
+                assert!(whole.info.starts_with("Ok("), "{what}: the whole file's probe fails: {}", whole.info);
+                assert_eq!(whole.preview.is_some(), with_preview, "{what}: the preview is what the file was given (the premise)");
+                for (plan_name, plan_fn) in [("header", run as fn(&[u8], u64, u8) -> Run), ("preview", run_preview as fn(&[u8], u64, u8) -> Run)] {
+                    for fill in [0u8, 0xFF] {
+                        let r = plan_fn(&file, 64 * KIB, fill);
+                        assert_eq!(r.plan, HeaderPlan::Ready, "{what}, {plan_name} plan, fill {fill:#x}");
+                        assert!(r.loaded.total() < file.len() as u64, "{what}, {plan_name} plan: nothing is held back (the premise)");
+                        assert_eq!(observe(&r.buf), whole, "{what}, {plan_name} plan, fill {fill:#x}: the buffer differs from the file");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A one-image TIFF of `make` (no DNG version) whose image is photometric `photometric` and coded `compression`.
+fn tiff_of_make(make: &str, photometric: u16, compression: u16) -> Vec<u8> {
+    let mut t = Tiff::new(false, false);
+    t.append(&[0x3C; 64]);
+    let mut entries = dng_ifd_entries(false, photometric, &[(8, 64)]);
+    entries.retain(|e| e.tag != t::DNG_VERSION && e.tag != t::COMPRESSION);
+    entries.push(E::short(t::COMPRESSION, &[compression]));
+    entries.push(E::ascii(t::MAKE, make));
+    entries.sort_by_key(|e| e.tag);
+    let w = t.write_ifd(&entries, 0);
+    t.set_first(w.at);
+    t.out
+}
+
+/// One table says which formats' header probes read samples, and every site of the plan asks it: the formats that do
+/// (NEF, ORF, PEF) are planned whole, an ORF before anything of it is loaded but its first bytes; a compressed Samsung strip
+/// is planned whole for a header plan and not for a preview, which decodes none; a TIFF raw no reader here decodes is not
+/// planned as if it were one; and a DNG is planned in part.
+#[test]
+fn the_formats_whose_header_probe_reads_samples_are_planned_whole() {
+    // an ORF: the plan knows from the magic, with only the first 16 bytes in hand
+    let mut orf = tiff_of_make("OLYMPUS", CFA, 1);
+    orf[2..4].copy_from_slice(b"RO");
+    assert_eq!(lcc_raw::probe(&orf), Some(RawFormat::Orf), "the premise");
+    assert!(lcc_tiff::Tiff::parse(&orf).is_ok(), "and the reader reads it");
+    let mut head = Ranges::new();
+    head.insert(0, 16);
+    assert!(matches!(lcc_raw::sparse::header_plan(&orf, &head), HeaderPlan::Whole(_)), "an ORF is planned whole at once");
+    assert!(matches!(lcc_raw::sparse::preview_plan(&orf, &head), HeaderPlan::Whole(_)), "and for a preview");
+
+    let plan_of = |file: &[u8]| (run(file, file.len() as u64, 0).plan, run_preview(file, file.len() as u64, 0).plan);
+    let whole = |p: &HeaderPlan| matches!(p, HeaderPlan::Whole(_));
+    // formats by their Make and a CFA image
+    for (make, format) in [("NIKON CORPORATION", RawFormat::Nrw), ("PENTAX", RawFormat::Pef)] {
+        let file = tiff_of_make(make, CFA, 1);
+        assert_eq!(lcc_raw::probe(&file), Some(format), "the premise: {make} reads as {format:?}");
+        let (header, preview) = plan_of(&file);
+        assert!(whole(&header) && whole(&preview), "{make}: {header:?} / {preview:?}");
+    }
+    // a compressed Samsung strip: its header probe decodes it; a preview plan does not read it
+    let srw = tiff_of_make("SAMSUNG", CFA, 32773);
+    assert_eq!(lcc_raw::probe(&srw), Some(RawFormat::Srw), "the premise");
+    let (header, preview) = plan_of(&srw);
+    assert_eq!(header, HeaderPlan::Whole("a compressed SRW header probe decodes its strip"));
+    assert_eq!(preview, HeaderPlan::Ready);
+    // a raw layout no reader here decodes: not planned as a supported raw
+    let other = tiff_of_make("Acme", CFA, 1);
+    assert_eq!(lcc_raw::probe(&other), Some(RawFormat::OtherTiff), "the premise");
+    assert_eq!(plan_of(&other).0, HeaderPlan::Whole("not a supported raw"));
+    // a DNG
+    let (dng, _) = tiny_dng_with(false, |_| E::raw(60_000, 99, 1, 0));
+    assert_eq!(plan_of(&dng), (HeaderPlan::Ready, HeaderPlan::Ready));
+}

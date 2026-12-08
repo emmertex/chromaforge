@@ -24,6 +24,9 @@ pub struct E {
     pub typ: u16,
     pub count: u64,
     pub val: Val,
+    /// The reader drops this entry (an unknown type, a count that overflows, values past the file): its values are not
+    /// among the bytes a walk of the file covers.
+    pub dropped: bool,
 }
 
 pub const BYTE: u16 = 1;
@@ -31,27 +34,24 @@ pub const ASCII: u16 = 2;
 pub const SHORT: u16 = 3;
 pub const LONG: u16 = 4;
 pub const RATIONAL: u16 = 5;
-pub const UNDEFINED: u16 = 7;
 pub const DOUBLE: u16 = 12;
-pub const IFD: u16 = 13;
 pub const LONG8: u16 = 16;
-pub const IFD8: u16 = 18;
 
 impl E {
     pub fn bytes(tag: u16, typ: u16, v: Vec<u8>) -> E {
-        E { tag, typ, count: v.len() as u64, val: Val::U8(v) }
+        E { tag, typ, count: v.len() as u64, val: Val::U8(v), dropped: false }
     }
 
     pub fn short(tag: u16, v: &[u16]) -> E {
-        E { tag, typ: SHORT, count: v.len() as u64, val: Val::U16(v.to_vec()) }
+        E { tag, typ: SHORT, count: v.len() as u64, val: Val::U16(v.to_vec()), dropped: false }
     }
 
     pub fn long(tag: u16, v: &[u32]) -> E {
-        E { tag, typ: LONG, count: v.len() as u64, val: Val::U32(v.to_vec()) }
+        E { tag, typ: LONG, count: v.len() as u64, val: Val::U32(v.to_vec()), dropped: false }
     }
 
     pub fn long8(tag: u16, v: &[u64]) -> E {
-        E { tag, typ: LONG8, count: v.len() as u64, val: Val::U64(v.to_vec()) }
+        E { tag, typ: LONG8, count: v.len() as u64, val: Val::U64(v.to_vec()), dropped: false }
     }
 
     /// An offset-sized pointer value of the file's own kind: `LONG` in a classic TIFF, `LONG8` in a BigTIFF.
@@ -67,7 +67,26 @@ impl E {
 
     /// An entry whose type, count and value field are exactly these (a pointer past the file, a count that overflows).
     pub fn raw(tag: u16, typ: u16, count: u64, field: u64) -> E {
-        E { tag, typ, count, val: Val::Field(field) }
+        E { tag, typ, count, val: Val::Field(field), dropped: true }
+    }
+
+    /// The entry as a reader drops it.
+    pub fn dropped(mut self) -> E {
+        self.dropped = true;
+        self
+    }
+
+    /// The entry with a type number of its own (the values stay as written).
+    pub fn typed(mut self, typ: u16) -> E {
+        self.typ = typ;
+        self
+    }
+
+    /// The entry with these value bytes and this count (the type stays).
+    pub fn with_bytes(mut self, bytes: Vec<u8>, count: u64) -> E {
+        self.val = Val::U8(bytes);
+        self.count = count;
+        self
     }
 
     /// The same entry claiming `count` values.
@@ -81,8 +100,6 @@ impl E {
 pub struct Written {
     /// The directory's table.
     pub at: u64,
-    /// The next-directory field.
-    pub next_at: u64,
     /// Where each entry's value bytes are: its tag and the absolute position of its inline field or out-of-line values.
     pub values: Vec<(u16, u64)>,
 }
@@ -98,21 +115,17 @@ pub struct Tiff {
     pub big: bool,
     pub be: bool,
     pub out: Vec<u8>,
-}
-
-fn type_size(typ: u16) -> u64 {
-    match typ {
-        SHORT | 8 => 2,
-        LONG | 9 | 11 | IFD => 4,
-        RATIONAL | 10 | DOUBLE | LONG8 | 17 | IFD8 => 8,
-        _ => 1,
-    }
+    /// What a walk of the file's directories covers, as its author knows it: the header, every directory written with
+    /// [`Tiff::write_ifd`] (table and next pointer), and the out-of-line values of its entries the reader keeps.
+    pub covered: Vec<(u64, u64)>,
+    /// The directories written with [`Tiff::write_ifd`]: the ones a reader visits.
+    pub visited: Vec<u64>,
 }
 
 impl Tiff {
     /// The header of a TIFF whose first directory is the next thing written (see [`Tiff::set_first`] for another).
     pub fn new(big: bool, be: bool) -> Tiff {
-        let mut t = Tiff { big, be, out: Vec::new() };
+        let mut t = Tiff { big, be, out: Vec::new(), covered: Vec::new(), visited: Vec::new() };
         t.out.extend_from_slice(if be { b"MM" } else { b"II" });
         if big {
             t.out.extend_from_slice(&t.u16(43));
@@ -123,6 +136,7 @@ impl Tiff {
             t.out.extend_from_slice(&t.u16(42));
             t.out.extend_from_slice(&t.u32(8));
         }
+        t.covered.push((0, t.len()));
         t
     }
 
@@ -145,6 +159,13 @@ impl Tiff {
 
     pub fn len(&self) -> u64 {
         self.out.len() as u64
+    }
+
+    /// The bytes a complete walk of the file covers ([`Tiff::covered`]).
+    pub fn expected(&self) -> Ranges {
+        let mut r = Ranges::new();
+        r.extend(self.covered.iter().copied());
+        r
     }
 
     pub fn set_first(&mut self, off: u64) {
@@ -192,6 +213,15 @@ impl Tiff {
     /// A directory: its table, then the values that do not fit an entry's value field. `entries` are written in the
     /// order given (a reader sorts them). Returns where it all went.
     pub fn write_ifd(&mut self, entries: &[E], next: u64) -> Written {
+        self.write_ifd_as(entries, next, true)
+    }
+
+    /// [`Tiff::write_ifd`] for a directory nothing points at that a reader follows: not among the ones visited or covered.
+    pub fn write_ifd_unvisited(&mut self, entries: &[E], next: u64) -> Written {
+        self.write_ifd_as(entries, next, false)
+    }
+
+    fn write_ifd_as(&mut self, entries: &[E], next: u64, visited: bool) -> Written {
         self.pad_even();
         let at = self.len();
         let (head, entry, inline) = if self.big { (8u64, 20u64, 8u64) } else { (2, 12, 4) };
@@ -221,22 +251,28 @@ impl Tiff {
                 }
                 positions.push((e.tag, values_at));
                 table.extend_from_slice(&self.offset_bytes(values_at));
+                if visited && !e.dropped {
+                    self.covered.push((values_at, values_at + bytes.len() as u64));
+                }
                 values_at += bytes.len() as u64;
                 out_of_line.extend_from_slice(&bytes);
             }
         }
-        let next_at = at + head + entry * entries.len() as u64;
         table.extend_from_slice(&self.offset_bytes(next));
         debug_assert_eq!(at + table.len() as u64, table_end);
         self.out.extend_from_slice(&table);
         self.out.extend_from_slice(&out_of_line);
-        Written { at, next_at, values: positions }
+        if visited {
+            self.covered.push((at, table_end));
+            self.visited.push(at);
+        }
+        Written { at, values: positions }
     }
 
     /// The size [`Tiff::write_ifd`] gives `entries` (table and out-of-line values), for laying out what follows: the same
     /// wherever it is written, a directory starting on an even position.
     pub fn ifd_size(&self, entries: &[E]) -> u64 {
-        let mut scratch = Tiff { big: self.big, be: self.be, out: Vec::new() };
+        let mut scratch = Tiff { big: self.big, be: self.be, out: Vec::new(), covered: Vec::new(), visited: Vec::new() };
         scratch.write_ifd(entries, 0);
         scratch.len()
     }
