@@ -225,6 +225,11 @@ fn chain_cut(bytes: &[u8], tiff: &Tiff) -> bool {
 
 /// The sub-second digits of `SubSecTimeOriginal` as milliseconds: ASCII digits only (`"5"` = 500 ms, `"05"` = 50 ms,
 /// `"123"` = 123 ms), the digits after the third cut off. Anything else (empty, a point, a sign, a letter) is `None`.
+///
+/// Not `lcc_meta::DateTime::with_subsec`, though it reads the same digits the same way: that one reads the leading digits
+/// of whatever it is given (`"12a"` and `"1.5"` become 120 and 100 ms) and keeps the old value for none, so it cannot say
+/// that the field is not a sub-second at all. This module needs that distinction (a series whose frames carry no usable
+/// sub-second is told by the clock's seconds alone, `CaptureTime::subsecond`), and the digits-only rule is pinned below.
 fn subsecond_ms(s: &str) -> Option<u16> {
     let s = s.trim_end_matches('\0').trim();
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {

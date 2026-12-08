@@ -7,7 +7,7 @@
 //!    neighbourhood, with `w_q = 1 / (d²(p, q) · (ε + |G(q) − G(p)|))` — spatially close samples on the same
 //!    side of an edge dominate.
 
-use super::Mosaic;
+use super::{Mosaic, Plane};
 use crate::Rgb32f;
 use lcc_raster::par_rows;
 
@@ -27,36 +27,18 @@ struct Offsets {
 impl Offsets {
     fn new(m: &Mosaic) -> Offsets {
         let (pw, ph) = (m.cfa.width.max(1), m.cfa.height.max(1));
-        // phases are evaluated far from the borders (pattern coordinates wrap)
-        let col = |x: isize, y: isize| m.cfa.color_at_signed(x, y);
+        // phases are evaluated far from the borders (pattern coordinates wrap); the windows are the shared scan, in scan
+        // order, for any colour and without a cap (NOT `same_colour_offsets`: that is the position's own colour, nearest
+        // first, at most 8; the sums here run in scan order)
+        let window = |px: usize, py: usize, colour: u8, radius: usize, with_origin: bool| {
+            crate::cfa_offsets::colour_offsets(m.cfa, px, py, colour, radius, with_origin)
+        };
         let mut green = Vec::new();
         let mut rb = Vec::new();
-        for py in 0..ph as isize {
-            for px in 0..pw as isize {
-                let ring = |r: isize| {
-                    let mut v = Vec::new();
-                    for dy in -r..=r {
-                        for dx in -r..=r {
-                            if (dx != 0 || dy != 0) && col(px + dx, py + dy) == 1 {
-                                v.push((dx, dy));
-                            }
-                        }
-                    }
-                    v
-                };
-                green.push((ring(1), ring(2)));
-                let of = |c: u8| {
-                    let mut v = Vec::new();
-                    for dy in -2isize..=2 {
-                        for dx in -2isize..=2 {
-                            if col(px + dx, py + dy) == c {
-                                v.push((dx, dy));
-                            }
-                        }
-                    }
-                    v
-                };
-                rb.push([of(0), of(2)]);
+        for py in 0..ph {
+            for px in 0..pw {
+                green.push((window(px, py, 1, 1, false), window(px, py, 1, 2, false)));
+                rb.push([window(px, py, 0, 2, true), window(px, py, 2, 2, true)]);
             }
         }
         Offsets { pw, ph, green, rb }
@@ -71,10 +53,11 @@ impl Offsets {
 #[inline]
 fn robust_mean(vals: &[f32]) -> f32 {
     let mut sorted = [0f32; 24];
-    let sorted = &mut sorted[..vals.len()];
+    let Some(sorted) = sorted.get_mut(..vals.len()) else { return 0.0 };
     sorted.copy_from_slice(vals);
     sorted.sort_unstable_by(|a, b| a.total_cmp(b));
-    let med = sorted[sorted.len() / 2];
+    // (the upper middle, `crate::robust`'s convention for a robust centre; nothing to average reads 0)
+    let Some(med) = crate::robust::median_upper_sorted(sorted) else { return 0.0 };
     let (mut s, mut ws) = (0.0f32, 0.0f32);
     for &v in vals {
         let wt = 1.0 / (EPS + (v - med).abs());
@@ -160,8 +143,7 @@ fn colour_inside(m: &Mosaic, g: &[f32], i: usize, gp: f32, list: &[(isize, isize
 /// neighbourhood read with reflection.
 #[inline]
 fn colour_at_border(m: &Mosaic, g: &[f32], x: isize, y: isize, gp: f32, c: usize) -> f32 {
-    let (w, h) = (m.w, m.h);
-    let gg = |x: isize, y: isize| g[super::reflect(y, h) * w + super::reflect(x, w)];
+    let gg = |x: isize, y: isize| Plane::new(m.w, m.h, g).get(x, y);
     let (mut s, mut ws) = (0.0f32, 0.0f32);
     for dy in -2isize..=2 {
         for dx in -2isize..=2 {
@@ -182,7 +164,7 @@ pub(crate) fn directional(m: &Mosaic) -> Rgb32f {
     let (w, h) = (m.w, m.h);
     let off = Offsets::new(m);
     let g = green(m, &off);
-    let gg = |x: isize, y: isize| g[super::reflect(y, h) * w + super::reflect(x, w)];
+    let gg = |x: isize, y: isize| Plane::new(w, h, &g).get(x, y);
     let mut out = Rgb32f::new(w, h);
     par_rows(&mut out.data, w, |y, row| {
         let interior_y = y >= 2 && y + 2 < h;
@@ -300,6 +282,22 @@ mod tests {
             }
             px
         })
+    }
+
+    /// The robust mean of nothing is 0 (it used to index an empty slice), of one sample that sample, and the centre is the
+    /// upper middle sample.
+    #[test]
+    fn the_robust_mean_has_a_value_for_every_count() {
+        assert_eq!(robust_mean(&[]), 0.0);
+        assert_eq!(robust_mean(&[0.25]), 0.25);
+        // three samples: the outlier is far from the median, so it hardly counts
+        let m = robust_mean(&[0.5, 0.5, 100.0]);
+        assert!((m - 0.5).abs() < 0.1, "{m}");
+        // two samples: the upper one is the centre (the upper-middle convention), so the lower one is the one weighted down
+        let two = robust_mean(&[0.0, 1.0]);
+        assert!((two - 1.0).abs() < 0.01, "{two}");
+        // more than the table of 24 holds: nothing to average (and no panic)
+        assert_eq!(robust_mean(&[0.5; 25]), 0.0);
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Same-colour neighbour offsets of a CFA position, shared by the two detectors that walk every photosite of a photo
 //! ([`crate::defects::detect`] and the hot-pixel pass): the one neighbour finder ([`same_colour_offsets`], parameterised
 //! by the radius each detector needs), the bound on how many neighbours a position keeps, the flat table, and the test
-//! that a whole row of reads stays inside the buffer.
+//! that a whole row of reads stays inside the buffer. Under it, the one windowed scan of "the photosites of colour `c`
+//! around a position" ([`colour_offsets`]) that the demosaic tables of the non-Bayer and bilinear paths use as well.
 
 use crate::Cfa;
 
@@ -21,19 +22,30 @@ pub(crate) const MIN_NEIGHBOURS: usize = 4;
 /// position of the pattern (the pattern repeats); the offsets are relative to it and read through
 /// [`Cfa::color_at_signed`], so they can point left of or above the pattern's anchor.
 pub(crate) fn same_colour_offsets(cfa: &Cfa, px: usize, py: usize, radius: usize) -> Vec<(isize, isize)> {
+    let own = cfa.color_at_signed(px as isize, py as isize);
+    let mut v = colour_offsets(cfa, px, py, own, radius, false);
+    v.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+    v.truncate(MAX_NEIGHBOURS);
+    v
+}
+
+/// The offsets `(dx, dy)` of the photosites of `colour` in the `(2 · radius + 1)`-sided square around CFA position
+/// `(px, py)`, in scan order (rows top to bottom, each left to right), with the position itself when it is of `colour`
+/// and `with_origin`. The one windowed scan of the layout's colours: [`same_colour_offsets`] sorts it by distance and
+/// caps it for the detectors; the demosaic tables (`demosaic::bilinear`, `demosaic::xtrans`) keep the scan order, because
+/// their sums run in that order (so their interior pixels match their border pixels bit for bit), and take every
+/// colour and no cap.
+pub(crate) fn colour_offsets(cfa: &Cfa, px: usize, py: usize, colour: u8, radius: usize, with_origin: bool) -> Vec<(isize, isize)> {
     let r = isize::try_from(radius).unwrap_or(isize::MAX / 4);
     let (px, py) = (px as isize, py as isize);
-    let own = cfa.color_at_signed(px, py);
     let mut v: Vec<(isize, isize)> = Vec::new();
     for dy in -r..=r {
         for dx in -r..=r {
-            if (dx, dy) != (0, 0) && cfa.color_at_signed(px + dx, py + dy) == own {
+            if (with_origin || (dx, dy) != (0, 0)) && cfa.color_at_signed(px + dx, py + dy) == colour {
                 v.push((dx, dy));
             }
         }
     }
-    v.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
-    v.truncate(MAX_NEIGHBOURS);
     v
 }
 
@@ -123,6 +135,36 @@ mod tests {
         }
         // 4 Bayer phases x 4 layouts + 36 X-Trans phases
         assert_eq!(compared, 4 * 4 + 36);
+    }
+
+    /// The windowed scan: scan order, any colour, the origin only when asked for, no cap; the same-colour finder is its
+    /// sorted and capped form.
+    #[test]
+    fn the_window_scan_is_in_scan_order_for_any_colour_and_the_finder_is_its_sorted_form() {
+        let cfa = Cfa::bayer("RGGB").expect("RGGB");
+        // position (0, 0) is red; in a 5 x 5 window the reds are every other photosite, the centre among them
+        let reds = [(-2, -2), (0, -2), (2, -2), (-2, 0), (0, 0), (2, 0), (-2, 2), (0, 2), (2, 2)];
+        assert_eq!(colour_offsets(&cfa, 0, 0, 0, 2, true), reds);
+        assert_eq!(colour_offsets(&cfa, 0, 0, 0, 2, false), reds.iter().copied().filter(|&o| o != (0, 0)).collect::<Vec<_>>());
+        // (and in a 3 x 3 window it is alone)
+        assert_eq!(colour_offsets(&cfa, 0, 0, 0, 1, true), [(0, 0)]);
+        // another colour than the position's own: the greens around a red, rows top to bottom, left to right
+        assert_eq!(colour_offsets(&cfa, 0, 0, 1, 1, true), [(0, -1), (-1, 0), (1, 0), (0, 1)]);
+        // radius 0 is the position alone, or nothing
+        assert_eq!(colour_offsets(&cfa, 0, 0, 0, 0, true), [(0, 0)]);
+        assert_eq!(colour_offsets(&cfa, 0, 0, 0, 0, false), []);
+        assert_eq!(colour_offsets(&cfa, 0, 0, 2, 0, true), []);
+        // a radius of 2 reads 25 photosites: every colour's offsets together are the whole window
+        let all: usize = (0..3).map(|c| colour_offsets(&cfa, 1, 0, c, 2, true).len()).sum();
+        assert_eq!(all, 25);
+        // the finder is the same photosites, nearest first and capped, without the origin
+        for (px, py) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let own = cfa.color_at(px, py);
+            let mut scan = colour_offsets(&cfa, px, py, own, 3, false);
+            scan.sort_by_key(|&(dx, dy)| (dx * dx + dy * dy, dy, dx));
+            scan.truncate(MAX_NEIGHBOURS);
+            assert_eq!(same_colour_offsets(&cfa, px, py, 3), scan);
+        }
     }
 
     /// The finder is a function of the position in the pattern, not of how far into the pattern period the caller counts.
