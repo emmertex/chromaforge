@@ -459,20 +459,21 @@ pub fn onnx_runtime_library_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens)
     }
     if probe {
         match app.run("ml.onnxRuntime.configure", json!({"path": selected, "probe": true})) {
-            Ok(status) if status["probeError"].as_str().is_some() => {
-                let error = status["probeError"].as_str().unwrap_or("runtime could not be loaded");
-                app.toast_error(ui.ctx(), error);
+            Ok(status) => {
+                let tensor_rt_available = status.get("tensorRtAvailable").and_then(Value::as_bool).unwrap_or(false);
+                let nvidia_gpu_detected = status.get("nvidiaGpuDetected").and_then(Value::as_bool).unwrap_or(false);
+                if let Some(error) = status.get("probeError").and_then(Value::as_str) {
+                    app.toast_error(ui.ctx(), error);
+                } else if tensor_rt_available && nvidia_gpu_detected {
+                    app.toast(ui.ctx(), tr("TensorRT provider and NVIDIA adapter detected."));
+                } else if tensor_rt_available {
+                    app.toast(ui.ctx(), tr("TensorRT provider detected, but no NVIDIA adapter was found."));
+                } else if nvidia_gpu_detected {
+                    app.toast(ui.ctx(), tr("NVIDIA adapter detected, but this ONNX Runtime has no TensorRT provider."));
+                } else {
+                    app.toast(ui.ctx(), tr("No TensorRT provider or NVIDIA adapter was detected."));
+                }
             }
-            Ok(status) if status["tensorRtAvailable"] == true && status["nvidiaGpuDetected"] == true => {
-                app.toast(ui.ctx(), tr("TensorRT provider and NVIDIA adapter detected."));
-            }
-            Ok(status) if status["tensorRtAvailable"] == true => {
-                app.toast(ui.ctx(), tr("TensorRT provider detected, but no NVIDIA adapter was found."));
-            }
-            Ok(status) if status["nvidiaGpuDetected"] == true => {
-                app.toast(ui.ctx(), tr("NVIDIA adapter detected, but this ONNX Runtime has no TensorRT provider."));
-            }
-            Ok(_) => app.toast(ui.ctx(), tr("No TensorRT provider or NVIDIA adapter was detected.")),
             Err(e) => app.toast_error(ui.ctx(), e),
         }
     }

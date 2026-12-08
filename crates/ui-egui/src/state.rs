@@ -3651,11 +3651,16 @@ mod loupe_info_tests {
     /// keeps the rest of its settings.
     #[test]
     fn view_options_lines_are_saved_with_the_settings() {
-        let mut settings = AppSettings::default();
-        settings.ml_onnx_backend = "tensorrt".into();
-        settings.onnx_runtime_library = "/opt/onnxruntime/libonnxruntime.so".into();
-        settings.loupe_info.info2 = [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName];
-        settings.loupe_info.briefly = InfoOverlay::Exposure;
+        let settings = AppSettings {
+            ml_onnx_backend: "tensorrt".into(),
+            onnx_runtime_library: "/opt/onnxruntime/libonnxruntime.so".into(),
+            loupe_info: LoupeInfo {
+                info2: [LoupeInfoField::Lens, LoupeInfoField::None, LoupeInfoField::FileName],
+                briefly: InfoOverlay::Exposure,
+                ..LoupeInfo::default()
+            },
+            ..AppSettings::default()
+        };
         let saved = serde_json::to_value(&settings).unwrap();
         assert_eq!(saved["loupeInfo"]["info2"], serde_json::json!(["lens", "none", "fileName"]));
         assert_eq!(saved["loupeInfo"]["briefly"], "exposure");
