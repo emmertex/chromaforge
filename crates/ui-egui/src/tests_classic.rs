@@ -710,3 +710,24 @@ fn the_no_photo_line_starts_where_the_panels_rows_do() {
         assert!((rect(&h, "label:noPhoto:history").left() - versions.left()).abs() < 1.0);
     }
 }
+
+/// The grip under Develop's Presets panel: a drag makes the panel taller and the panels below move
+/// down by as much, the height is kept in the settings, and a double-click gives the usual height
+/// back.
+#[test]
+fn the_presets_panel_grip_resizes_it_and_a_double_click_puts_it_back() {
+    let mut h = develop_demo();
+    assert!(has(&h, "paneGrip:presets"), "the grip is under the unfolded Presets panel");
+    let usual = top(&h, "classicPanel:versions");
+    let r = h.request("ui.dragWidget", json!({"id": "paneGrip:presets", "dy": 120, "steps": 10}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let taller = top(&h, "classicPanel:versions");
+    assert!((taller - usual - 120.0).abs() < 8.0, "the panels below moved down with the grip: {usual} -> {taller}");
+    assert!(h.app.ui.settings.pane_heights.contains_key("presets"), "the height is kept");
+    let r = h.request("ui.clickWidget", json!({"id": "paneGrip:presets", "count": 2}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert!(!h.app.ui.settings.pane_heights.contains_key("presets"), "a double-click forgets the height");
+    assert!((top(&h, "classicPanel:versions") - usual).abs() < 1.0, "the usual height is back");
+}

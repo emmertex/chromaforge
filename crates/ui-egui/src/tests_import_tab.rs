@@ -519,9 +519,9 @@ fn open_add_preset(h: &mut Headless) {
 }
 
 /// The import bar with main's Show All / Show Not Imported and Photo Grid / Grid / Detail segments and
-/// Develop without Import: the browsed folder's own name always shows whole (its parents fold into
-/// "…" first, then the segments go), and nothing of the bar runs over the panels beside it (at
-/// 1000 wide the segments wrapped and spilled over Import from).
+/// Develop without Import: with room the browsed folder's own name shows whole (its parents fold into "…"
+/// first), and at any width nothing of the bar runs over the panels beside it (at 1000 wide the segments
+/// wrapped and spilled over Import from).
 #[test]
 fn the_import_bar_keeps_the_folder_name_whole_and_stays_inside_its_row() {
     let root = folder("barfit", 0);
@@ -533,14 +533,17 @@ fn the_import_bar_keeps_the_folder_name_whole_and_stays_inside_its_row() {
     for size in [[1600.0, 1000.0], [1000.0, 800.0]] {
         let mut h = app(size, "compact");
         exec(&mut h, "library.browse", json!({"path": deep.to_string_lossy()}));
-        assert!(has_widget(&mut h, "label:importWhere"), "{size:?}: the bar is up");
+        assert!(has_widget(&mut h, "importGo"), "{size:?}: the bar is up");
         let bar = widget_rect(&h, "importBar").expect("the bar");
-        let label = widget_rect(&h, "label:importWhere").expect("the folder's label");
+        let label = widget_rect(&h, "label:importWhere");
         let name = h
             .view
             .ctx
             .fonts_mut(|f| f.layout_no_wrap("Ceremony Selects".to_string(), egui::FontId::proportional(12.5), egui::Color32::WHITE).size().x);
-        assert!(label.width() + 0.5 >= name, "{size:?}: the folder's name shows whole ({} of {name})", label.width());
+        if size[0] > 1500.0 {
+            let label = label.expect("the folder's label");
+            assert!(label.width() + 0.5 >= name, "{size:?}: the folder's name shows whole ({} of {name})", label.width());
+        }
         let items: Vec<(String, egui::Rect)> = h
             .app
             .widgets
@@ -558,12 +561,117 @@ fn the_import_bar_keeps_the_folder_name_whole_and_stays_inside_its_row() {
         assert!(items.iter().any(|(w, _)| w.contains("importGo")), "{size:?}: the Import button is on the bar");
         for (w, r) in &items {
             assert!(bar.expand(0.5).contains_rect(*r), "{size:?}: {w} {r:?} stays inside the bar {bar:?}");
-            if !w.starts_with("importCrumb:") {
+            if let Some(label) = label.filter(|_| !w.starts_with("importCrumb:")) {
                 assert!(r.left() >= label.right() - 0.5, "{size:?}: {w} {r:?} clears the folder's label {label:?}");
             }
         }
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The bar's controls come before the breadcrumb: the room they leave is all the breadcrumb gets, so a deep path
+/// on a window that used to cost the bar its Take or Show segments or Include subfolders loses its own parents
+/// (then its name) instead.
+#[test]
+fn the_import_bar_keeps_its_controls_and_the_breadcrumb_gives_way() {
+    let root = folder("barfirst", 0);
+    let deep = root.join("Archive").join("2026").join("November").join("Demo Shoot").join("Ceremony Selects");
+    std::fs::create_dir_all(&deep).unwrap();
+    let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+    let img = lcc_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 40, 255]);
+    std::fs::write(deep.join("p.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    let mut seen_gives_way = false;
+    // (window width, the controls its bar holds): at 1100 only Show and Include subfolders fit beside Import and
+    // Develop, from 1300 Take too; the breadcrumb used to push each of them out
+    let cases: [(f32, &[&str]); 4] = [
+        (1100.0, &["check:includeSubfolders", "button:browseShow-0"]),
+        (1300.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
+        (1500.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
+        (1800.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
+    ];
+    for (width, controls) in cases {
+        let mut h = app([width, 800.0], "compact");
+        exec(&mut h, "library.browse", json!({"path": deep.to_string_lossy()}));
+        assert!(has_widget(&mut h, "importGo"), "{width}: the bar is up");
+        for id in controls {
+            assert!(has_widget(&mut h, id), "{width}: {id} stays on the bar whatever the breadcrumb needs");
+        }
+        let bar = widget_rect(&h, "importBar").expect("the bar");
+        let label = widget_rect(&h, "label:importWhere");
+        // a label is left out below the bar's `label_min` ("Mmmmmm …"); the text is cut at a whole character, so
+        // one "M" of slack
+        let em = text_width12_5(&h, "M");
+        let label_min = text_width12_5(&h, "Mmmmmm …");
+        if let Some(label) = label {
+            assert!(label.width() + em >= label_min, "{width}: the folder's label is left out, never a stub ({} of {label_min})", label.width());
+        }
+        let crumbs = h.app.widgets.iter().filter(|(w, r)| w.starts_with("importCrumb:") && r.width() > 0.0).count();
+        if label.is_none() {
+            assert_eq!(crumbs, 0, "{width}: no room for the label means no breadcrumb, and no lone … either");
+        }
+        if width == 1100.0 {
+            assert!(label.is_none(), "{width}: the controls leave no room for the label, so it is left out");
+        }
+        if width == 1800.0 {
+            let parents = h
+                .app
+                .widgets
+                .iter()
+                .filter(|(w, r)| w.strip_prefix("importCrumb:").is_some_and(|n| n.parse::<usize>().is_ok()) && r.width() > 0.0)
+                .count();
+            assert!(parents > 0, "{width}: with room the parents are on the bar, not only under …");
+        }
+        for id in controls.iter().chain(&["importGo"]) {
+            let r = widget_rect(&h, id).expect(id);
+            assert!(bar.expand(0.5).contains_rect(r), "{width}: {id} {r:?} stays inside the bar {bar:?}");
+            if let Some(label) = label {
+                assert!(r.left() >= label.right() - 0.5, "{width}: {id} clears the folder's label");
+            }
+        }
+        // the breadcrumb is whole or shortened, never wider than the room: when it has been shortened, the
+        // top of the path is under "…" first
+        if has_widget(&mut h, "importCrumb:more") {
+            seen_gives_way = true;
+        }
+    }
+    assert!(seen_gives_way, "the deep path is shortened under … at some of these widths");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// As the window narrows the bar only ever loses things: what has gone (the label, the breadcrumb, Take, Show,
+/// Include subfolders) never comes back at a narrower width. Dropping a control used to free room that brought
+/// the breadcrumb back, so the bar alternated between losing controls and losing the breadcrumb.
+#[test]
+fn the_import_bar_only_loses_things_as_the_window_narrows() {
+    let root = folder("barmono", 0);
+    let deep = root.join("Archive").join("2026").join("November").join("Demo Shoot").join("Ceremony Selects");
+    std::fs::create_dir_all(&deep).unwrap();
+    let o = lcc_engine::export::ExportOptions { format: lcc_engine::export::ExportFormat::Png, ..Default::default() };
+    let img = lcc_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 40, 255]);
+    std::fs::write(deep.join("p.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
+    const ITEMS: [&str; 5] = ["label:importWhere", "importCrumb:", "button:importTake-", "button:browseShow-", "check:includeSubfolders"];
+    let mut gone = [false; 5];
+    let mut width = 2400.0;
+    // (below 900 the layout changes: the side columns fold away and the bar really does get more room)
+    while width >= 900.0 {
+        let mut h = app([width, 800.0], "compact");
+        exec(&mut h, "library.browse", json!({"path": deep.to_string_lossy()}));
+        assert!(has_widget(&mut h, "importGo"), "{width}: the bar is up");
+        for (i, item) in ITEMS.iter().enumerate() {
+            let here = h.app.widgets.iter().any(|(w, r)| w.starts_with(item) && r.width() > 0.0);
+            assert!(!(here && gone[i]), "{width}: {item} is back after it went at a wider window");
+            gone[i] |= !here;
+        }
+        width -= 50.0;
+    }
+    // (Include subfolders is the last to go, below this sweep)
+    assert!(gone[..4].iter().all(|g| *g), "the sweep reaches a width where each of them is gone: {gone:?}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A text's width in the bar's 12.5 point font.
+fn text_width12_5(h: &Headless, text: &str) -> f32 {
+    h.view.ctx.fonts_mut(|f| f.layout_no_wrap(text.to_string(), egui::FontId::proportional(12.5), egui::Color32::WHITE).size().x)
 }
 
 fn text_width(h: &Headless, text: &str) -> f32 {
@@ -643,8 +751,9 @@ fn the_import_bar_shows_the_folder_as_a_breadcrumb() {
     let browsed = h.app.session.browse.as_ref().map(|b| std::path::PathBuf::from(&b.path));
     assert_eq!(browsed.as_deref(), Some(deep.parent().unwrap()), "the parent opens");
 
-    // narrow: the top of the path hides under "…", and its menu opens a hidden folder
-    let mut h = app([900.0, 700.0], "compact");
+    // narrower: the controls take their room first, and the top of the path hides under "…", whose menu opens a
+    // hidden folder
+    let mut h = app([1500.0, 700.0], "compact");
     exec(&mut h, "library.browse", json!({"path": deep.to_string_lossy()}));
     assert!(has_widget(&mut h, "importCrumb:more"), "the parents that don't fit are under …");
     assert!(!has_widget(&mut h, "importCrumb:0"), "the first folder is hidden until the menu opens");

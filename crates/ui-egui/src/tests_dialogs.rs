@@ -365,7 +365,16 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         ("Share the New Collection?", |h| h.app.peer_sync.set_status_for_test(new_collection_undecided()), |h| click(h, "button:syncUndecidedLater")),
         ("Tethered Capture Settings", |h| drop(h.app.run("tether.start", json!({})).unwrap()), |h| click(h, "tether-settings:close")),
         ("a Dialog", |h| drop(h.app.run("dialog.copySettings", json!({})).unwrap()), |h| h.app.ui.dialog = None),
-        ("Edit Smart Collection…", |h| drop(h.app.run("dialog.smartAlbum", json!({"name": "Dates"})).unwrap()), |h| h.app.ui.dialog = None),
+        (
+            // (its name has the focus once it is drawn)
+            "Edit Smart Collection…",
+            |h| {
+                drop(h.app.run("dialog.smartAlbum", json!({"name": "Dates"})).unwrap());
+                h.step();
+                h.step();
+            },
+            |h| h.app.ui.dialog = None,
+        ),
         (
             "New Collection (a text field with the focus)",
             |h| {
@@ -450,7 +459,9 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         if photo.rating != 0 {
             leaks.push(format!("{name}: a plain key rated the photo behind it"));
         }
-        if photo.deleted || h.app.ui.zoom != zoom || h.app.ui.dialog != dialog {
+        // (Edit Smart Collection's name has the focus: ⌘⌫ deletes to the line's start, so its value changes)
+        let edits_its_field = typing && name == "Edit Smart Collection…";
+        if photo.deleted || h.app.ui.zoom != zoom || (!edits_its_field && h.app.ui.dialog != dialog) {
             leaks.push(format!("{name}: a command key reached the photo behind it"));
         }
         // (the window's own layer: it keeps out what isn't in the panels, a tap on the Modern grid;
