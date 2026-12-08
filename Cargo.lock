@@ -4632,6 +4632,7 @@ dependencies = [
  "lcc-opendocs",
  "lcc-pipeline",
  "lcc-preview",
+ "lcc-quitrequest",
  "lcc-raster",
  "lcc-surface",
  "lcc-sysmem",
@@ -4644,7 +4645,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "pollster 1.0.1",
- "quitrequest",
  "rayon",
  "rfd",
  "serde_json",
@@ -5538,6 +5538,17 @@ dependencies = [
  "lcc-testkit",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "lcc-quitrequest"
+version = "26.49.3"
+dependencies = [
+ "block2 0.6.2",
+ "log",
+ "objc2 0.6.4",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -7939,17 +7950,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "quitrequest"
-version = "26.49.3"
-dependencies = [
- "block2 0.6.2",
- "log",
- "objc2 0.6.4",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
 ]
 
 [[package]]

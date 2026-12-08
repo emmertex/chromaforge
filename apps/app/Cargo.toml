@@ -42,7 +42,7 @@ dnglab = ["lcc-engine/dnglab", "lcc-cli/dnglab"]
 lcc-cli = { path = "../cli", default-features = false }
 # photos macOS hands the app from Finder, the Dock or Open With (a no-op elsewhere)
 lcc-opendocs = { workspace = true }
-quitrequest = { workspace = true }
+lcc-quitrequest = { workspace = true }
 # reading the Logi plugin package's version (`logi_plugin`) and the control-surface e2e test
 lcc-surface = { workspace = true }
 lcc-brand = { workspace = true }

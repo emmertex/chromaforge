@@ -180,14 +180,15 @@ impl eframe::App for App {
         // Dock ▸ Quit, logout, shutdown: the system waits (it was told "later") while the same questions as Cmd-Q
         // run; a quit ends as the menu's does, and a cancel tells the system the app stays
         #[cfg(target_os = "macos")]
-        match lcc_ui_egui::panels::notices::system_quit(&mut self.0, ctx, quitrequest::take()) {
+        match lcc_ui_egui::panels::notices::system_quit(&mut self.0, ctx, lcc_quitrequest::take()) {
             lcc_ui_egui::panels::notices::SystemQuit::Wait => {}
             lcc_ui_egui::panels::notices::SystemQuit::Terminate => {
                 eframe::App::on_exit(self, None);
-                quitrequest::reply(true);
+                // AppKit ends the process itself once told it may; the exit is for when it doesn't
+                lcc_quitrequest::reply(true);
                 std::process::exit(0);
             }
-            lcc_ui_egui::panels::notices::SystemQuit::Cancel => quitrequest::reply(false),
+            lcc_ui_egui::panels::notices::SystemQuit::Cancel => lcc_quitrequest::reply(false),
         }
         self.0.logic(ctx);
         self.1.tick(&mut self.0, ctx);
@@ -1727,7 +1728,7 @@ fn run() -> eframe::Result {
     // arguments; installed before the event loop exists, so the ones it was launched with arrive too
     lcc_opendocs::install();
     // and so are its quit requests (Dock ▸ Quit, logout, shutdown), which run the quit questions as Cmd-Q does
-    quitrequest::install();
+    lcc_quitrequest::install();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lcc_brand::DISPLAY_NAME,
@@ -1737,7 +1738,7 @@ fn run() -> eframe::Result {
                 let opened_ctx = cc.egui_ctx.clone();
                 lcc_opendocs::set_waker(move || opened_ctx.request_repaint());
                 let quit_ctx = cc.egui_ctx.clone();
-                quitrequest::set_waker(move || quit_ctx.request_repaint());
+                lcc_quitrequest::set_waker(move || quit_ctx.request_repaint());
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
