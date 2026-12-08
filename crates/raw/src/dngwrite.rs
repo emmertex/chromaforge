@@ -524,8 +524,13 @@ pub fn write_dng(raw: &RawImage, opts: &DngWriteOptions) -> Result<Vec<u8>> {
     for (tag, value) in c.passthrough.iter().filter(|(tag, _)| crate::dng::PASSTHROUGH_TAGS.contains(tag)) {
         ifd.set(*tag, value.clone());
     }
-    // the source's own profile look travels with its data (conversions, smart previews, merges)
-    let p = &c.profile;
+    // the source's own profile look travels with its data (conversions, smart previews, merges). This writer keeps the raw's
+    // active area and crop as they are (both are written below), so a gain table map positioned on that active area still
+    // fits: the whole-active-area framing, said here once for every caller (the lossless, Deflate and uncompressed writers,
+    // convert-to-DNG, the pixel-shift merge). A caller that changes the picture (the lossy writer, the merge output) has
+    // taken its look through `for_picture(Other)` before it gets here, and this is then a no-op.
+    let look = c.profile.for_picture(crate::profile::PictureFraming::ActiveArea);
+    let p = &look;
     let table_tags = |ifd: &mut IfdBuilder, table: &crate::profile::HsvTable, dims: u16, enc: u16| {
         ifd.set(dims, Value::Long(vec![table.hue_divisions as u32, table.sat_divisions as u32, table.val_divisions as u32]));
         if table.srgb_value {
@@ -1500,6 +1505,35 @@ mod tests {
         let backward = |tags: Vec<(u16, Value)>| versions(&write_dng(&with(tags), &DngWriteOptions::default()).expect("writes")).1;
         assert_eq!(backward(vec![(t::DEFAULT_USER_CROP, Value::Rational(vec![(0, 1), (0, 1), (1, 1), (1, 1)]))]), [1, 4, 0, 0]);
         assert_eq!(backward(vec![(t::NOISE_PROFILE, Value::Double(vec![1e-3, 1e-5]))]), [1, 3, 0, 0]);
+    }
+
+    /// The writers that keep the raw's own geometry (the lossless, Deflate and uncompressed ones: what convert-to-DNG and the
+    /// pixel-shift merge call) keep a gain table map, with the active area whole or with a default crop inside it, since the
+    /// map is positioned on the active area, which they write as it is (review pass 20261208-21dd: the one gate is
+    /// `for_picture(ActiveArea)` in `write_dng`; the lossy writer's own framing is in `lossy_dng.rs`). Its colour look
+    /// rides with it, and a raw without a map gets none.
+    #[test]
+    fn the_writers_that_keep_the_geometry_keep_the_gain_table_map() {
+        let compressions = [
+            ("uncompressed", DngCompression::Uncompressed),
+            ("lossless JPEG", DngCompression::Lj92 { tile: 16 }),
+            ("deflate", DngCompression::Deflate { tile: 16, half: false }),
+        ];
+        let map = gain_map(2.0);
+        for (what, crop) in [("no crop", Rect::new(0, 0, 8, 8)), ("a default crop inside the active area", Rect::new(1, 1, 5, 6))] {
+            for (name, compression) in compressions {
+                let opts = DngWriteOptions { compression, ..DngWriteOptions::default() };
+                let mut raw = RawImage { crop, ..tiny_raw() };
+                raw.color.profile.gain_table_map = Some(map.clone());
+                raw.color.profile.tone_curve = crate::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.6, 1.0, 1.0]);
+                let back = crate::decode(&write_dng(&raw, &opts).expect("writes")).expect("decodes");
+                assert_eq!(back.color.profile.gain_table_map.as_ref(), Some(&map), "{name}, {what}: the map is kept");
+                assert_eq!(back.color.profile.tone_curve, raw.color.profile.tone_curve, "{name}, {what}: the rest of the look");
+                raw.color.profile.gain_table_map = None;
+                let back = crate::decode(&write_dng(&raw, &opts).expect("writes")).expect("decodes");
+                assert_eq!(back.color.profile.gain_table_map, None, "{name}, {what}: no map in, none out");
+            }
+        }
     }
 
     /// An 8×8 linear 12-bit raw.

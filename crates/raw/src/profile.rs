@@ -455,9 +455,14 @@ pub enum PictureFraming {
 
 impl ProfileLook {
     /// This look for a picture of the given `framing`. The ONE place that says when a gain table map goes with a picture:
-    /// every producer of a file or profile from a decoded raw's colour (the lossy DNG writer, the merge output, the
-    /// camera-profile export, a read `.dcp`) takes its look through here, so none can keep a map on a picture it no longer fits
-    /// (review pass 20261207-99c6). Everything else of the look is kept.
+    /// every producer of a file or profile from a decoded raw's colour takes its look through here, so none can keep a map
+    /// on a picture it no longer fits (review passes 20261207-99c6 and 20261208-21dd). The producers and their framings:
+    /// [`crate::write_dng`] (every DNG of every compression, so also the convert-to-DNG exports and the pixel-shift merge
+    /// that call it) says [`PictureFraming::ActiveArea`], because it writes the raw's own active area and crop; the lossy
+    /// writer first decides its own framing from the crop it develops to; the merge output, the camera-profile export and a
+    /// read `.dcp` say [`PictureFraming::Other`]. Everything else of the look is kept. A new producer of a file or profile
+    /// from a raw's colour goes through [`crate::write_dng`] or through here; `gain_table_map` itself stays a public field
+    /// because the readers (render, the source report, the preview) and the builders of a look need it as it is.
     pub fn for_picture(&self, framing: PictureFraming) -> ProfileLook {
         let mut look = self.clone();
         if framing == PictureFraming::Other {
@@ -727,6 +732,40 @@ mod tests {
         let c = [0.3, 0.2, 0.1];
         assert!(close(t.apply(c, 2.0), [0.6, 0.4, 0.2], 1e-4), "{:?}", t.apply(c, 2.0));
         assert!(ProfileTables::new(&ProfileLook::default(), 0.5).is_none());
+    }
+
+    /// `ProfileLook::for_picture`: a picture that shows the whole active area keeps the gain table map, any other drops
+    /// it, and nothing else of the look changes either way; a look without a map is the same look for both framings.
+    #[test]
+    fn a_gain_table_map_goes_only_with_a_picture_of_the_whole_active_area() {
+        let map = crate::gaintable::GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+            gamma: 1.0,
+            gains: vec![1.0, 2.0],
+        };
+        let table = identity(2, 2, 1);
+        let curve = ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.6, 1.0, 1.0]).unwrap();
+        let with =
+            ProfileLook { hue_sat_map: [Some(table.clone()), None], look_table: Some(table), tone_curve: Some(curve), gain_table_map: Some(map) };
+        assert_eq!(with.for_picture(PictureFraming::ActiveArea), with, "the whole active area: the look as it is, map included");
+        let other = with.for_picture(PictureFraming::Other);
+        assert!(other.gain_table_map.is_none(), "another picture: the map goes");
+        assert_eq!(ProfileLook { gain_table_map: None, ..with.clone() }, other, "and nothing else of the look");
+        assert!(!other.is_empty(), "the rest of the look is still a look");
+        assert!(with.gain_table_map.is_some(), "the look asked is not changed");
+        // a look without a map: the same look for both framings; the empty look stays empty
+        let no_map = other;
+        for framing in [PictureFraming::ActiveArea, PictureFraming::Other] {
+            assert_eq!(no_map.for_picture(framing), no_map, "{framing:?}");
+            assert!(ProfileLook::default().for_picture(framing).is_empty(), "{framing:?}");
+        }
     }
 
     #[test]

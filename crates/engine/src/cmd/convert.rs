@@ -60,6 +60,8 @@ pub(crate) fn write_dng_to(
         let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
         crate::camera_preview::with_starting_colour(&mut raw, &bytes);
         drop(bytes);
+        // the raw's own geometry is written as it is, so its look (a gain table map included) goes with it whole: `write_dng`
+        // takes it through `for_picture(ActiveArea)`
         let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
             .map_err(|e| e.to_string())?;
         check_written(&raw, &dng, path)?;
@@ -1234,6 +1236,23 @@ mod tests {
         assert!(got.as_ref().is_err_and(|e| e.contains("not a regular file")), "{got:?}");
         assert!(!dir.join("a.dng").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Convert / Copy as DNG writes the raw's own geometry as it is, so the gain table map of a raw that carries one (positioned
+    /// on its active area) goes into the DNG with the rest of its look, and a raw without one gets none.
+    #[test]
+    fn a_converted_dng_keeps_the_gain_table_map() {
+        let dir = crate::tests_xmp::temp_dir("convert-gain-map");
+        let (with, map) = crate::tests_xmp::synthetic_dng_with_gain_table_map();
+        let source = dir.join("a.nef");
+        std::fs::write(&source, &with).unwrap();
+        let out = write_dng_with(None, &source.to_string_lossy(), String::new()).unwrap();
+        let back = lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(back.color.profile.gain_table_map.as_ref(), Some(&map), "the map is kept");
+        let plain = dir.join("b.nef");
+        std::fs::write(&plain, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
+        let out = write_dng_with(None, &plain.to_string_lossy(), String::new()).unwrap();
+        assert!(lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap().color.profile.gain_table_map.is_none(), "no map in, none out");
     }
 
     /// A 64 x 64 RGGB mosaic (12-bit, black 528) whose samples stop at `clip`: a sensor that saturates before its stated white.
