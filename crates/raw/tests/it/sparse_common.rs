@@ -319,6 +319,9 @@ pub fn run_with(file: &[u8], prefix: u64, fill: u8, plan_fn: impl Fn(&[u8], &Ran
             HeaderPlan::Need(r) => {
                 for &(a, b) in r.spans() {
                     assert!(!loaded.overlaps(a, b), "asked again for {a}..{b}");
+                    // (no range of a plan lies past the file: a loader that reads what it names is never asked for bytes that
+                    // do not exist)
+                    assert!(a < b && b <= file.len() as u64, "asked for {a}..{b} of a file of {} bytes", file.len());
                     buf[a as usize..b as usize].copy_from_slice(&file[a as usize..b as usize]);
                 }
                 loaded.extend(r.spans().iter().copied());

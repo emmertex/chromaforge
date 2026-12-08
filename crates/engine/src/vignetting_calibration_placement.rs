@@ -101,11 +101,14 @@ pub fn read(path: &str) -> Option<Read> {
     for _ in 0..PLAN_ROUNDS {
         match lcc_raw::sparse::header_plan(&buf, &loaded) {
             lcc_raw::sparse::HeaderPlan::Need(ranges) => {
-                // (none of them loaded yet: read them all, then record them in one merge, not a splice apiece)
-                for &(a, b) in ranges.spans() {
+                // (none of them loaded yet: read them all, then record them in one merge, not a splice apiece. The planner
+                // clips every range to the file, which `sparse`'s tests pin; a range past it is cut here all the same, as the
+                // loads that came before this one cut it, rather than made a read that fails)
+                let spans: Vec<(u64, u64)> = ranges.spans().iter().map(|&(a, b)| (a, b.min(total))).filter(|&(a, b)| a < b).collect();
+                for &(a, b) in &spans {
                     fill(&mut file, &mut buf, a, b)?;
                 }
-                loaded.extend(ranges.spans().iter().copied());
+                loaded.extend(spans);
             }
             lcc_raw::sparse::HeaderPlan::Ready => {
                 return Some(Read { placed: crate::files::placement_of(&buf), read: loaded.total(), total });
@@ -207,8 +210,11 @@ impl Placements {
             {
                 return Lookup::Known(k.placed);
             }
-            let placed = read(path).and_then(|r| r.placed);
-            self.keep(id, path, now, placed);
+            let result = read(path);
+            // (a read that failed, from the file being unreadable for the moment, is not the file's answer: kept without a
+            // stamp, it is read again at the next ask, not held until the file changes)
+            let placed = result.and_then(|r| r.placed);
+            self.keep(id, path, if result.is_some() { now } else { None }, placed);
             return Lookup::Known(placed);
         };
         let mut s = self.lock();
@@ -274,8 +280,10 @@ impl Placements {
                 }
                 // (in a pool of its own: a High Efficiency NEF's probe decodes the whole raw, which must not take the
                 // cores previews are made on)
-                let placed = worker_pool().map_or_else(|| read(&path), |p| p.install(|| read(&path))).and_then(|r| r.placed);
-                me.keep(id, &path, now, placed);
+                let result = worker_pool().map_or_else(|| read(&path), |p| p.install(|| read(&path)));
+                let placed = result.and_then(|r| r.placed);
+                // (as in `get`: a failed read is not kept for the file's stamp)
+                me.keep(id, &path, if result.is_some() { now } else { None }, placed);
                 me.generation.fetch_add(1, Ordering::Relaxed);
                 wake();
             }

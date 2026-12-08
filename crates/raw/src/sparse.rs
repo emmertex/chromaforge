@@ -788,6 +788,9 @@ mod tests {
                 HeaderPlan::Need(r) => {
                     for &(a, b) in r.spans() {
                         assert!(!loaded.overlaps(a, b), "asked again for {a}..{b}");
+                        // (no range of a plan lies past the file: a reader that loads what it names, as the placement reader
+                        // does, is never asked for bytes that do not exist)
+                        assert!(a < b && b <= file.len() as u64, "asked for {a}..{b} of a file of {} bytes", file.len());
                         load(&mut buf, &mut loaded, a, b);
                     }
                 }

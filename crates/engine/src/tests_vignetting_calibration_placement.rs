@@ -224,6 +224,87 @@ fn a_prefix_that_holds_the_whole_header_is_taken_without_reading_further() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A monochrome 16-bit FITS image of `w` x `h` samples: a raw this build places (its header probe says the size) whose layout
+/// is not a TIFF, so the planner hands it back whole and `header_is_loaded` has no directories to check.
+fn fits(w: usize, h: usize) -> Vec<u8> {
+    let card = |text: String| format!("{text:<80}");
+    let kw = |name: &str, value: usize| card(format!("{name:<8}= {value:>20}"));
+    let cards =
+        [card("SIMPLE  =                    T".to_string()), kw("BITPIX", 16), kw("NAXIS", 2), kw("NAXIS1", w), kw("NAXIS2", h), card("END".into())];
+    let mut out: Vec<u8> = cards.concat().into_bytes();
+    out.resize(out.len().div_ceil(2880) * 2880, b' ');
+    out.resize(out.len() + w * h * 2, 0);
+    out.resize(out.len().div_ceil(2880) * 2880, 0);
+    out
+}
+
+/// A raw that is not TIFF-structured has no directories whose tags a prefix could cut off, so the first prefix answers for it as
+/// it did before the structure check (T05: without the arm that accepts it the check fails for it, and the file is read whole).
+#[test]
+fn a_raw_that_is_not_a_tiff_is_placed_from_the_first_prefix() {
+    let d = temp_dir("fits");
+    let bytes = fits(800, 800);
+    assert!(bytes.len() as u64 > super::PREFIXES[0], "the premise: the file is {} bytes, over the first prefix", bytes.len());
+    assert_eq!(lcc_raw::probe(&bytes), Some(RawFormat::Fits), "the premise: a raw that is not a TIFF");
+    let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+    let path = d.join("image.fits");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = read(path.to_str().unwrap()).expect("the file reads");
+    assert_eq!(r.placed, Some(whole), "the placement is the whole file's");
+    assert!(r.read <= super::PREFIXES[0], "read {} of {} bytes: the first prefix was enough", r.read, r.total);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A NEF over 8 MiB whose maker note is at 2 MiB (past the first prefix, inside the second) is placed from the second prefix, its
+/// window included, without reading the 7 MiB of sample data after it (T05).
+#[test]
+fn a_nef_with_its_note_inside_the_second_prefix_is_not_read_whole() {
+    let d = temp_dir("nef-second");
+    let bytes = nef_with_window(Some(2 << 20), 7 << 20);
+    let note_at = {
+        let tiff = lcc_tiff::Tiff::parse(&bytes).expect("a TIFF");
+        tiff.exif().and_then(|e| e.get(lcc_tiff::tags::MAKER_NOTE)).map(|e| e.offset).expect("a maker note")
+    };
+    assert!(note_at >= super::PREFIXES[0] && note_at + 4096 < super::PREFIXES[1], "the premise: the note is at {note_at}");
+    assert!(bytes.len() as u64 > super::PREFIXES[1], "the premise: the file is {} bytes, over the second prefix", bytes.len());
+    let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+    assert!(whole.window.is_some(), "the premise: the file states a window");
+    let path = d.join("second.nef");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = read(path.to_str().unwrap()).expect("the file reads");
+    assert_eq!(r.placed, Some(whole), "the placement is the whole file's, window included");
+    assert_eq!(r.read, super::PREFIXES[1], "the second prefix answered: read {} of {} bytes", r.read, r.total);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read that fails (the file can't be opened for the moment) is not the file's answer: it is not kept for the file's size and
+/// modification time, so the next ask reads it again instead of holding "not a raw" until the file changes.
+#[cfg(unix)]
+#[test]
+fn a_failed_read_is_not_kept_until_the_file_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = temp_dir("transient");
+    let path = d.join("flaky.dng");
+    std::fs::write(&path, dng(64, 48)).unwrap();
+    let whole = crate::files::placement_of(&std::fs::read(&path).unwrap()).expect("the file places");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        lcc_testkit::skip!(System, "this user reads files whatever their permissions");
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    let p = Placements::default();
+    let id = PhotoId(7);
+    assert_eq!(p.get(id, path.to_str().unwrap()), Lookup::Known(None), "unreadable: no placement");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(p.get(id, path.to_str().unwrap()), Lookup::Known(Some(whole)), "readable again, the same size and time: read again");
+    // and an answer that was read is kept: the file is not opened again (it is made unreadable, and the answer stays)
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(p.get(id, path.to_str().unwrap()), Lookup::Known(Some(whole)), "a read answer is kept for the file's stamp");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A measurement over real raws (not in CI): `LCC_PLACEMENT_DIRS="dir;dir" cargo test -p lcc-engine --lib
 /// placement_of_real_raws -- --ignored --nocapture`. Every raw the whole file places must be placed the same from
 /// its header, and the bytes read are printed.
