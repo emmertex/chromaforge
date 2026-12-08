@@ -850,6 +850,64 @@ fn the_formats_whose_header_probe_reads_samples_are_planned_whole() {
     assert_eq!(plan_of(&dng), (HeaderPlan::Ready, HeaderPlan::Ready));
 }
 
+/// A TIFF of `make` with a CFA image of the given width, bits and coding whose one strip is `strip` bytes (at 8, after 64
+/// bytes of sample data), with a second directory in the chain when `chain` (two directories are what tells a Nikon NEF from
+/// a Coolpix NRW).
+fn raw_tiff_of(make: &str, width: u32, bits: u16, compression: u16, strip: u64, chain: bool) -> Vec<u8> {
+    let mut t = Tiff::new(false, false);
+    t.append(&[0x3C; 64]);
+    let second = chain.then(|| t.write_ifd(&[E::long(t::IMAGE_WIDTH, &[1])], 0).at);
+    let mut entries = dng_ifd_entries(false, CFA, &[(8, strip)]);
+    entries.retain(|e| !matches!(e.tag, t::DNG_VERSION | t::IMAGE_WIDTH | t::COMPRESSION | t::BITS_PER_SAMPLE));
+    entries.push(E::long(t::IMAGE_WIDTH, &[width]));
+    entries.push(E::short(t::COMPRESSION, &[compression]));
+    entries.push(E::short(t::BITS_PER_SAMPLE, &[bits]));
+    entries.push(E::ascii(t::MAKE, make));
+    entries.sort_by_key(|e| e.tag);
+    let w = t.write_ifd(&entries, second.unwrap_or(0));
+    t.set_first(w.at);
+    t.out
+}
+
+/// Every format whose header probe reads sample data (`header_probe_of`'s `Samples` rows: NEF, NRW, ORF, PEF, Epson ERF and
+/// Mamiya MEF) is planned whole, for a header plan and for a preview plan, from a file of its own shape: a row dropped from
+/// the table would plan a file of that format in part and hand its header probe zeros where it reads samples. (The table is a
+/// `match` over every `RawFormat` variant with no wildcard arm, so a format added to the enum does not compile until it is
+/// given a row; this test is what holds each existing row to the planner's behaviour.)
+#[test]
+fn every_format_whose_header_probe_reads_samples_is_planned_whole() {
+    let mut orf = tiff_of_make("OLYMPUS", CFA, 1);
+    orf[2..4].copy_from_slice(b"RO");
+    let files: Vec<(RawFormat, Vec<u8>)> = vec![
+        // a Nikon whose file has a second directory is a NEF, one with a single directory an NRW
+        (RawFormat::Nef, raw_tiff_of("NIKON CORPORATION", 1, 16, 1, 64, true)),
+        (RawFormat::Nrw, raw_tiff_of("NIKON CORPORATION", 1, 16, 1, 64, false)),
+        (RawFormat::Orf, orf),
+        (RawFormat::Pef, raw_tiff_of("PENTAX", 1, 16, 1, 64, false)),
+        // Epson: 12 bits, coding 32769, a strip of 16-byte blocks of ten samples (a width that is a multiple of 10)
+        (RawFormat::Erf, raw_tiff_of("EPSON", 10, 12, 32769, 16, false)),
+        // Mamiya: 12 bits, uncompressed, 1.5 bytes a pixel (an even width)
+        (RawFormat::Mef, raw_tiff_of("Mamiya", 2, 12, 1, 3, false)),
+    ];
+    for (format, file) in &files {
+        assert_eq!(lcc_raw::probe(file), Some(*format), "the premise: this file is a {format:?}");
+        assert!(lcc_tiff::Tiff::parse(file).is_ok(), "{format:?}: the premise: the reader reads it");
+        for (what, r) in [("header", run(file, file.len() as u64, 0)), ("preview", run_preview(file, file.len() as u64, 0))] {
+            assert_eq!(r.plan, HeaderPlan::Whole("its header probe reads samples"), "{format:?}, {what} plan");
+        }
+        // and the plan of a fully loaded buffer says so at once, with no round of loading
+        let mut head = Ranges::new();
+        head.insert(0, file.len() as u64);
+        assert_eq!(lcc_raw::sparse::header_plan(file, &head), HeaderPlan::Whole("its header probe reads samples"), "{format:?}");
+    }
+    // the formats planned in part are not in that list: a DNG and a Sony ARW
+    let (dng, _) = tiny_dng_with(false, |_| E::raw(60_000, 99, 1, 0));
+    assert_eq!(run(&dng, dng.len() as u64, 0).plan, HeaderPlan::Ready);
+    let arw = raw_tiff_of("SONY", 1, 16, 1, 64, false);
+    assert_eq!(lcc_raw::probe(&arw), Some(RawFormat::Arw), "the premise");
+    assert_eq!(run(&arw, arw.len() as u64, 0).plan, HeaderPlan::Ready);
+}
+
 // ---- a preview that is the raw image's own strip: a lossy DNG's DCT picture, one tile over the threshold -----------------
 
 /// The single chunk of the first image coded `compression` in `file`: its `(offset, end)`.
