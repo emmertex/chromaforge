@@ -689,8 +689,12 @@ pub struct OpcodeLists {
     pub list3: Vec<Opcode>,
     /// Opcodes the file's three lists declare that were not read into them, all three together: past the 4096 a list
     /// reads ([`MAX_LIST_OPCODES`]) or past the end of its data (a truncated list). 0 for a list made another way.
-    /// Their bytes are not kept, so a DNG written from these lists ([`crate::write_dng`]) does not carry them: it declares
-    /// only the opcodes held, and `unread` of the image read back is 0 (the file it came from is the only place they are).
+    /// Their bytes are not kept, so these lists are not the file's: a DNG cannot be written from them without losing the
+    /// opcodes silently, and [`crate::write_dng`] refuses with [`crate::RawError::OpcodesUnread`] when this is not 0 (the
+    /// one check, [`Self::require_all_read`]). The exception is the lossy compression
+    /// ([`crate::DngCompression::LossyJpeg`]), which carries no opcode list: it bakes the opcodes that were read into its
+    /// pixels and writes none. A caller that builds these lists from a file's (a merge's reference frame) carries the count
+    /// along. `unread` of an image read back from a file this crate wrote is 0.
     #[serde(default)]
     pub unread: usize,
     /// The part of `list1` still to run on [`crate::RawImage::data`] once the DNG reader has run the rest on the stored
@@ -703,6 +707,13 @@ pub struct OpcodeLists {
 }
 
 impl OpcodeLists {
+    /// `Err` when the file these lists came from declared opcodes that were not read ([`Self::unread`]): the check that
+    /// every DNG written from the lists holds the file's opcodes, the one place that decides it ([`crate::write_dng`] calls it;
+    /// a job that would only find out at the end can ask first).
+    pub fn require_all_read(&self) -> crate::Result<()> {
+        if self.unread > 0 { Err(crate::RawError::OpcodesUnread { unread: self.unread }) } else { Ok(()) }
+    }
+
     /// The part of list 1 that is still to be applied to [`crate::RawImage::data`]: all of it, or what the DNG reader
     /// left after running the rest before the linearization table ([`Self::list1_left`]) — never an opcode already run,
     /// so nothing is applied twice, and never one dropped unrun, so a rewritten file keeps it. The one place that
@@ -1076,6 +1087,16 @@ pub fn write_list(list: &[Opcode]) -> Vec<u8> {
 
 /// The most opcodes one list is read to hold; a list that declares more is cut there (and the rest counted as unread).
 pub const MAX_LIST_OPCODES: usize = 4096;
+
+/// What a person is told when a DNG cannot be written because `unread` opcodes of its lists were not read
+/// ([`crate::RawError::OpcodesUnread`]): what is wrong with the file, what would have happened, and that nothing was done
+/// to it. One text, whoever shows it.
+pub fn unread_message(unread: usize) -> String {
+    format!(
+        "this file's opcode lists (the correction steps a DNG carries) are damaged or longer than the {MAX_LIST_OPCODES} an opcode list is read to hold: \
+         {unread} of its opcodes could not be read, so a copy would silently lose them. The original file is untouched and no copy was written"
+    )
+}
 
 /// Parse an opcode list blob into its opcodes, and the number of opcodes the blob declares that are not among them
 /// (cut at [`MAX_LIST_OPCODES`], or the data ends first). Every opcode keeps the version word and flags of its header

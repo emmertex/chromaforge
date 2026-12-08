@@ -642,16 +642,13 @@ fn hostile_opcode_blocks_never_panic_and_leave_their_neighbours_alone() {
     }
 }
 
-/// The list's own framing, damaged: a declared count that is not the opcodes present, a size past the data, a header cut
-/// short, a count past the 4096 a list reads, no count at all, bytes after the list. What is read is what the sizes make
-/// whole, and what a declared list did not deliver is counted in `unread` (and in the summary's `left_out`), never lost
-/// silently; the file always opens.
-#[test]
-fn damaged_opcode_list_framing_is_counted_and_never_panics() {
+/// The damaged framings of an opcode list the next two tests read (each in all three lists): `(what, blob, opcodes read,
+/// opcodes counted unread)`. A declared count that is not the opcodes present, a size past the data, a header cut short, a count
+/// past the 4096 a list reads (4095, 4096 the most, 4097 one past it), no count at all, bytes after the list.
+fn framing_cases() -> Vec<(&'static str, Vec<u8>, usize, usize)> {
     let (a, b) = (written(&good_a()), written(&good_b()));
     let many: Vec<u8> = (0..4100).flat_map(|_| a.iter().copied()).collect();
-    // (what, blob, opcodes read, opcodes counted unread)
-    let cases: Vec<(&str, Vec<u8>, usize, usize)> = vec![
+    vec![
         ("no bytes", vec![], 0, 0),
         ("two bytes, no count", vec![0, 1], 0, 0),
         ("a count of zero", list(0, &[]), 0, 0),
@@ -667,10 +664,18 @@ fn damaged_opcode_list_framing_is_counted_and_never_panics() {
         ("a size exactly the data", list(2, &[&a, &cat(&[&u(&[0xdead, 0, 0, 4]), &[1, 2, 3, 4]])]), 2, 0),
         ("bytes after the list", cat(&[&list(1, &[&a]), &[0xff; 64]]), 1, 0),
         ("4100 opcodes declared as 5000: the cap of 4096", cat(&[&u(&[5000]), &many]), 4096, 904),
+        ("4097 opcodes declared and present: one past the cap", cat(&[&u(&[4097]), &many[..4097 * a.len()]]), 4096, 1),
         ("4096 opcodes declared as 4096, the most", cat(&[&u(&[4096]), &many[..4096 * a.len()]]), 4096, 0),
-    ];
+        ("4095 opcodes declared as 4095, one below it", cat(&[&u(&[4095]), &many[..4095 * a.len()]]), 4095, 0),
+    ]
+}
+
+/// The list's own framing, damaged: what is read is what the sizes make whole, and what a declared list did not deliver is
+/// counted in `unread` (and in the summary's `left_out`), never lost silently; the file always opens.
+#[test]
+fn damaged_opcode_list_framing_is_counted_and_never_panics() {
     for tag in LIST_TAGS {
-        for (what, blob, read_n, unread) in &cases {
+        for (what, blob, read_n, unread) in &framing_cases() {
             let what = format!("{what} (list tag {tag})");
             let img = decode_and_apply(&dng_with_blobs(&[(tag, blob.clone())]), &what);
             let read = match tag {
@@ -684,6 +689,38 @@ fn damaged_opcode_list_framing_is_counted_and_never_panics() {
             if *read_n > 0 {
                 assert_eq!(read[0], good_a(), "{what}: the opcode before the damage is read");
             }
+        }
+    }
+}
+
+/// A file whose opcode lists were not read whole cannot be written as a DNG: every damaged framing above that leaves opcodes
+/// unread is refused by every compression that carries the lists, with the count the reader had (`RawError::OpcodesUnread`),
+/// and one that read everything is written. The boundary is the first unread opcode: 4095 and 4096 declared are written, 4097
+/// is refused with one unread. The lossy compression carries no list and writes them all.
+#[test]
+fn a_dng_is_not_written_from_opcode_lists_the_reader_did_not_read_whole() {
+    let compressions = [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 16 }, DngCompression::Deflate { tile: 16, half: false }];
+    for tag in LIST_TAGS {
+        for (what, blob, _, unread) in &framing_cases() {
+            let what = format!("{what} (list tag {tag})");
+            let img = decode_and_apply(&dng_with_blobs(&[(tag, blob.clone())]), &what);
+            assert_eq!(img.opcodes.unread, *unread, "{what}");
+            for compression in compressions {
+                let written = lcc_raw::write_dng(&img, &DngWriteOptions { compression, ..Default::default() });
+                match (unread, written) {
+                    (0, Ok(bytes)) => {
+                        let back = lcc_raw::decode(&bytes).unwrap_or_else(|e| panic!("{what} {compression:?}: {e}"));
+                        assert_eq!(back.opcodes.unread, 0, "{what} {compression:?}");
+                    }
+                    (n, Err(lcc_raw::RawError::OpcodesUnread { unread })) if *n > 0 => assert_eq!(unread, *n, "{what} {compression:?}"),
+                    (n, other) => panic!("{what} {compression:?}: {n} unread, got {:?}", other.map(|b| b.len())),
+                }
+            }
+            // the lossy picture has the opcodes that were read baked in and writes no list
+            let lossy = DngCompression::LossyJpeg { tile: 16, quality: 90, long_edge: None };
+            let bytes = lcc_raw::write_dng(&img, &DngWriteOptions { compression: lossy, ..Default::default() })
+                .unwrap_or_else(|e| panic!("{what}: the lossy compression carries no opcode list: {e}"));
+            assert_eq!(lcc_raw::decode(&bytes).unwrap().opcodes.unread, 0, "{what}");
         }
     }
 }

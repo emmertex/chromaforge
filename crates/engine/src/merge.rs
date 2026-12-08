@@ -427,6 +427,9 @@ impl MergeJob {
         let sub = |a: f32, b: f32| move |f: f32, s: &str| progress(a + (b - a) * f, s);
         // the reference frame's lens corrections (HDR); panoramas carry none
         let mut lens = Vec::new();
+        // the reference photo's unread opcodes and where it is, for the refusal when the DNG is written
+        let mut unread_opcodes = 0;
+        let mut reference_path = None;
         let mut layers = None;
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
@@ -450,6 +453,8 @@ impl MergeJob {
                     lcc_merge::merge_hdr_frames(frames, hdr, &p).map_err(err)?
                 };
                 lens = std::mem::take(&mut r.lens);
+                unread_opcodes = r.unread_opcodes;
+                reference_path = self.sources.get(r.reference).map(|s| s.1.as_str());
                 let info = json!({
                     "reference": self.sources[r.reference].0.0,
                     "ev": r.ev, "evExif": r.ev_exif,
@@ -503,6 +508,7 @@ impl MergeJob {
                         metadata: r.metadata,
                         baseline_exposure: r.baseline_exposure,
                         lens: Vec::new(),
+                        unread_opcodes: 0,
                         wb_multipliers: r.wb_multipliers,
                         display_referred: false,
                     };
@@ -559,6 +565,8 @@ impl MergeJob {
                 let p = sub(0.0, 0.9);
                 let mut r = lcc_merge::stack_focus(self.sources.len(), &load, focus, &p).map_err(err)?;
                 lens = std::mem::take(&mut r.lens);
+                unread_opcodes = r.unread_opcodes;
+                reference_path = self.sources.get(r.reference).map(|s| s.1.as_str());
                 let id = |i: usize| self.sources.get(i).map(|s| s.0.0);
                 let info = json!({
                     "reference": id(r.reference),
@@ -580,7 +588,13 @@ impl MergeJob {
             metadata.caption = Some(format!("Merged from {}", names.join(", ")));
         }
         metadata.software = Some(format!("{} Photo Merge", lcc_brand::DISPLAY_NAME));
-        let dng = lcc_merge::write_linear_dng(&image, &color, orientation, &metadata, baseline, samples, &lens).map_err(err)?;
+        let dng = lcc_merge::write_linear_dng(&image, &color, orientation, &metadata, baseline, samples, &lens, unread_opcodes).map_err(|e| {
+            match (&e, reference_path) {
+                // (the refusal is about one file: say which)
+                (lcc_merge::MergeError::OpcodesUnread(_), Some(path)) => format!("{path}: {e}"),
+                _ => err(e),
+            }
+        })?;
         info["width"] = json!(image.width);
         info["height"] = json!(image.height);
         let preview = match self.preview {

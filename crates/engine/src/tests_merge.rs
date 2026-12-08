@@ -183,6 +183,38 @@ fn hdr_merge_command_creates_and_imports_a_dng() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An HDR merge or a focus stack writes the reference photo's lens corrections into its DNG: a reference whose opcode list the
+/// reader could not read whole (4097 opcodes: one past the cap) is refused with the message that says so and names that
+/// photo, and no file is made; the list at the cap (4096) merges.
+#[test]
+fn an_hdr_merge_or_focus_stack_is_refused_when_the_reference_photos_opcode_list_was_not_read_whole() {
+    for (ops, whole) in [(4097usize, false), (4096, true)] {
+        let dir = temp_dir(&format!("hdr-unread-{ops}"));
+        let mut paths = Vec::new();
+        // (every photo is given the list: whichever the merge takes as its reference carries it)
+        for (i, b) in lcc_merge::synth::bracket_dngs(120, 80, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+            let p = dir.join(format!("IMG_{i}.dng"));
+            std::fs::write(&p, crate::tests_xmp::with_opcode_list3(&b, ops, None)).unwrap();
+            paths.push(p.to_string_lossy().to_string());
+        }
+        let mut s = Session::new().with_fs();
+        let ids = import(&mut s, paths.clone());
+        let before = std::fs::read_dir(&dir).unwrap().count();
+        for cmd in ["merge.hdr", "merge.focusStack"] {
+            let got = s.execute(cmd, &json!({"ids": ids, "align": false}));
+            if whole {
+                assert!(got.is_ok(), "{cmd}: {ops} opcodes are read whole: {got:?}");
+            } else {
+                let said = got.expect_err(cmd).to_string();
+                assert!(paths.iter().any(|p| said.contains(p.as_str())), "{cmd}: names the reference photo: {said}");
+                assert!(said.contains("1 of its opcodes could not be read, so a copy would silently lose them"), "{cmd}: {said}");
+                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), before, "{cmd}: no file was made");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// An HDR merge keeps the reference frame's lens corrections. The sources carry an off-centre `WarpRectilinear` and
 /// `FixVignetteRadial` for their active area and have a default crop; the merged DNG must give "Enable Profile
 /// Corrections" the same correction as the reference photo, upright and for a vertical bracket (whose DNG keeps the
@@ -926,7 +958,7 @@ fn an_imported_pixel_shift_dng_has_its_capture_time_and_keywords() {
     let color = ColorData { as_shot_neutral: Some([0.54, 1.0, 0.7]), ..Default::default() };
     let dng = write_dng(
         merged,
-        DngSource { metadata, color, orientation: Orientation::Normal, lens: vec![], provenance, preview: None },
+        DngSource { metadata, color, orientation: Orientation::Normal, lens: vec![], unread_opcodes: 0, provenance, preview: None },
         DngPacking::Deflate,
     )
     .unwrap();
@@ -1035,7 +1067,7 @@ fn synthetic_merged_dng_with(
     let color = ColorData { as_shot_neutral: Some([0.54, 1.0, 0.7]), baseline_exposure: 0.018, ..Default::default() };
     write_dng(
         merger.finish().unwrap(),
-        DngSource { metadata, color, orientation: Orientation::Normal, lens: vec![], provenance, preview: None },
+        DngSource { metadata, color, orientation: Orientation::Normal, lens: vec![], unread_opcodes: 0, provenance, preview: None },
         DngPacking::Deflate,
     )
     .unwrap()
@@ -1194,7 +1226,15 @@ fn merged_dng_made(registration: Option<lcc_raw::merge_provenance::Registration>
     let provenance = lcc_raw::merge_provenance::Provenance { engine, shot_count: 16, reference: 1, scale: 2, window: None, frames, registration };
     write_dng(
         merger.finish().unwrap(),
-        DngSource { metadata, color: ColorData::default(), orientation: Orientation::Normal, lens: vec![], provenance, preview: None },
+        DngSource {
+            metadata,
+            color: ColorData::default(),
+            orientation: Orientation::Normal,
+            lens: vec![],
+            unread_opcodes: 0,
+            provenance,
+            preview: None,
+        },
         DngPacking::Deflate,
     )
     .unwrap()
@@ -1813,6 +1853,93 @@ fn a_defective_photosite_in_every_pixel_shift_frame_is_not_a_block_of_outliers_i
     assert_eq!(blocks, 0, "{blocks} samples of the merge sit more than 1000 counts off the clean merge");
     assert!(worst < 400, "the repaired photosite costs {worst} counts against 11000 for the defect");
     assert!(crate::sensor_maps::get("file:Zn").is_none(), "a merge learns nothing into the camera body's map");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The pixel-shift merge job over the files at `paths`, as [`merge_series_files`] runs it, its result or its refusal, and how
+/// many files it read.
+fn run_series_files(paths: &[String]) -> (std::result::Result<crate::merge::MergeOutput, String>, usize) {
+    use crate::merge::{MergeJob, PixelShiftFrame, PixelShiftPlan};
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (kind, finish) = crate::merge::parse("merge.pixelShift", &json!({"method": "plain"})).unwrap();
+    let job = MergeJob {
+        kind,
+        finish,
+        sources: paths.iter().enumerate().map(|(i, p)| (lcc_catalog::PhotoId(i as u64 + 1), p.clone())).collect(),
+        pixel_shift: Some(PixelShiftPlan {
+            count: 16,
+            frames: (1..=16)
+                .map(|i| PixelShiftFrame {
+                    index: i,
+                    file_name: format!("f{i}.dng"),
+                    captured: "2030-05-06T07:08:09".into(),
+                    counter: 5000 + u32::from(i),
+                })
+                .collect(),
+            metadata: Default::default(),
+            memory_limited: false,
+        }),
+        preview: None,
+        album: None,
+        read: {
+            let reads = reads.clone();
+            std::sync::Arc::new(move |p: &str| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::fs::read(p).map_err(|e| e.to_string())
+            })
+        },
+        frames: None,
+        repair: Default::default(),
+    };
+    let got = job.run(&|_, _| true);
+    (got, reads.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A pixel-shift merge carries frame 01's opcode list into its DNG, so a frame 01 whose list the reader could not read whole
+/// (past the cap of 4096 opcodes, or truncated) is refused, before the merge is spent, with the message that says the list
+/// is damaged or too long and that the original is untouched; the boundary is the first opcode not read (4096 is merged, and
+/// carried whole, 4097 is not). The frames and the folder are as they were, and a damaged frame that is not frame 01 is
+/// not a reason (its list is not carried).
+#[test]
+fn a_pixel_shift_merge_is_refused_when_frame_01s_opcode_list_was_not_read_whole() {
+    let dir = temp_dir("ps-unread");
+    let size = (48usize, 40usize);
+    let paths = write_series(&dir, "_Zu", size, None);
+    let frame1 = std::fs::read(&paths[0]).unwrap();
+    let listing = |dir: &std::path::Path| {
+        let mut v: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| (e.file_name().to_string_lossy().to_string(), std::fs::read(e.path()).unwrap()))
+            .collect();
+        v.sort();
+        v
+    };
+    for (what, ops, declared, unread) in
+        [("4096, the most a list reads", 4096, None, 0usize), ("4097, one past it", 4097, None, 1), ("a truncated list", 2, Some(9u32), 7)]
+    {
+        std::fs::write(&paths[0], crate::tests_xmp::with_opcode_list3(&frame1, ops, declared)).unwrap();
+        let before = listing(&dir);
+        let (got, reads) = run_series_files(&paths);
+        assert_eq!(before, listing(&dir), "{what}: no file written, none touched");
+        if unread == 0 {
+            assert!(reads >= 16, "{what}: every frame was read to merge: {reads}");
+            let out = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+            let merged = lcc_raw::decode(&out.dng).unwrap();
+            assert_eq!((merged.opcodes.list3.len(), merged.opcodes.unread), (ops, 0), "{what}: the list is carried whole");
+        } else {
+            let e = got.err().unwrap_or_else(|| panic!("{what}: written"));
+            assert!(e.starts_with(&format!("{}: ", paths[0])), "{what}: names frame 01: {e}");
+            assert!(e.contains(&format!("{unread} of its opcodes could not be read, so a copy would silently lose them")), "{what}: {e}");
+            assert!(e.contains("original file is untouched"), "{what}: {e}");
+            assert_eq!(reads, 1, "{what}: refused after frame 01, before the other fifteen are read and merged");
+        }
+    }
+    // a frame that is not the first has its list cut: nothing of it is carried, so the merge goes on
+    std::fs::write(&paths[0], &frame1).unwrap();
+    let other = std::fs::read(&paths[5]).unwrap();
+    std::fs::write(&paths[5], crate::tests_xmp::with_opcode_list3(&other, 4097, None)).unwrap();
+    assert!(run_series_files(&paths).0.is_ok(), "only frame 01's opcodes are carried");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -195,6 +195,10 @@ pub enum RawError {
     Corrupt(String),
     #[error("limit exceeded: {0}")]
     Limit(&'static str),
+    /// A DNG cannot be written from a file whose opcode lists were not read whole ([`OpcodeLists::unread`]): the opcodes that
+    /// were not read cannot be carried over, so the copy would silently lose them. Carries how many.
+    #[error("{}", opcodes::unread_message(*.unread))]
+    OpcodesUnread { unread: usize },
     #[error(transparent)]
     Tiff(#[from] TiffError),
 }

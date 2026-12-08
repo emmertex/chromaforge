@@ -273,6 +273,9 @@ pub struct DngSource {
     /// Frame 01's lens correction (`OpcodeList3`). The warp is normalised to the active area and its optical-centre
     /// offset scales with the image, so the frame's own opcodes fit the merged image as they are.
     pub lens: Vec<Opcode>,
+    /// How many opcodes frame 01's file declared that could not be read ([`lcc_raw::OpcodeLists::unread`]): the merged DNG
+    /// cannot carry them, so [`write_dng`] refuses with [`MergeError::OpcodesUnread`] when this is not 0.
+    pub unread_opcodes: usize,
     pub provenance: Provenance,
     /// Frame 01's JPEG, kept as the merged file's preview: the colour look is fitted to it as it is for the camera's raw.
     pub preview: Option<lcc_raw::DngPreview>,
@@ -323,7 +326,7 @@ pub fn write_dng(merged: Merged, source: DngSource, packing: DngPacking) -> Resu
         wb_multipliers: None,
         linearized: false,
         pixel_aspect: 1.0,
-        opcodes: OpcodeLists { list3: source.lens, ..Default::default() },
+        opcodes: OpcodeLists { list3: source.lens, unread: source.unread_opcodes, ..Default::default() },
         metadata,
         lens_metadata: Default::default(),
     };
@@ -333,7 +336,7 @@ pub fn write_dng(merged: Merged, source: DngSource, packing: DngPacking) -> Resu
         DngPacking::Uncompressed => DngCompression::Uncompressed,
     };
     lcc_raw::write_dng(&raw, &DngWriteOptions { compression, xmp: Some(packet), exif: true, preview: source_preview, ..Default::default() })
-        .map_err(|e| MergeError::Output(e.to_string()))
+        .map_err(MergeError::from_dng_write)
 }
 
 /// Merge a series, loading one frame at a time with `load(index)` (0-based); each frame is dropped before the next
@@ -626,7 +629,24 @@ mod dng_tests_support {
             registration: None,
         };
         let lens = vec![Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() }];
-        DngSource { metadata, color, orientation: Orientation::Normal, lens, provenance, preview: None }
+        DngSource { metadata, color, orientation: Orientation::Normal, lens, unread_opcodes: 0, provenance, preview: None }
+    }
+
+    /// A merged DNG cannot carry what frame 01's file declared and the reader did not read: `write_dng` refuses it with the
+    /// typed error and the count, for every packing, and writes it when nothing is unread.
+    #[test]
+    fn a_merged_dng_is_refused_when_frame_01s_opcodes_were_not_all_read() {
+        let full = Rect::new(0, 0, 36, 24);
+        for packing in [DngPacking::Deflate, DngPacking::LosslessJpeg, DngPacking::Uncompressed] {
+            for unread in [0usize, 1, 7] {
+                let m = run(&SHOT_16, 16, 36, 24, "RGGB", full, Rect::new(4, 4, 28, 16));
+                let got = write_dng(m, DngSource { unread_opcodes: unread, ..source() }, packing);
+                match unread {
+                    0 => assert!(got.is_ok(), "{packing:?}"),
+                    n => assert_eq!(got, Err(MergeError::OpcodesUnread(n)), "{packing:?}"),
+                }
+            }
+        }
     }
 
     /// The written DNG decodes to the merged samples bit for bit, with the camera's levels, the crop, the lens data

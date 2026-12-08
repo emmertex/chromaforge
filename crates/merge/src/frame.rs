@@ -57,6 +57,11 @@ pub struct Frame {
     /// in order), re-expressed for `image` (the default crop, not yet turned), for the merged DNG to carry. Empty for
     /// other sources and once [`Frame::orient`] has turned the pixels.
     pub lens: Vec<Opcode>,
+    /// Raw files: how many opcodes the source's file declares that could not be read ([`lcc_raw::OpcodeLists::unread`]: a list
+    /// past the reader's cap or cut short). The output DNG carries the lens corrections above and bakes the rest of the
+    /// opcodes it read into the pixels; these were neither, so a result written from this frame is refused
+    /// ([`crate::MergeError::OpcodesUnread`]) rather than silently lacking them. Kept by [`Frame::orient`].
+    pub unread_opcodes: usize,
     /// Raw files: the as-shot white-balance multipliers from the vendor's maker notes (green = 1), for formats such
     /// as CR2 and NEF that have no `AsShotNeutral` of their own. `None` when the file doesn't say.
     pub wb_multipliers: Option<[f32; 3]>,
@@ -81,9 +86,17 @@ impl Frame {
             metadata: Metadata::default(),
             baseline_exposure: 0.0,
             lens: Vec::new(),
+            unread_opcodes: 0,
             wb_multipliers: None,
             display_referred: false,
         }
+    }
+
+    /// `Err` ([`crate::MergeError::OpcodesUnread`]) when the source's file declared opcodes that could not be read
+    /// ([`Frame::unread_opcodes`]): the check a job makes before spending its time on a result [`crate::write_linear_dng`]
+    /// would refuse. The same rule as the writer's ([`lcc_raw::OpcodeLists::require_all_read`]).
+    pub fn require_opcodes_read(&self) -> Result<()> {
+        lcc_raw::OpcodeLists { unread: self.unread_opcodes, ..Default::default() }.require_all_read().map_err(crate::MergeError::from_dng_write)
     }
 
     pub fn width(&self) -> usize {
@@ -275,6 +288,7 @@ fn load_frame_method(
         metadata,
         baseline_exposure: 0.0,
         lens: Vec::new(),
+        unread_opcodes: 0,
         wb_multipliers: None,
         display_referred: !d.float,
     };
@@ -360,6 +374,7 @@ fn raw_frame(
         metadata: if raw.metadata == Metadata::default() { metadata } else { raw.metadata.clone() },
         baseline_exposure: raw.color.baseline_exposure,
         lens,
+        unread_opcodes: raw.opcodes.unread,
         wb_multipliers: raw.wb_multipliers,
         display_referred: false,
     };
@@ -549,6 +564,23 @@ mod tests {
         assert_eq!(v, &vignette, "the vignette is the file's, header and all");
         assert!(matches!(w, Opcode::WarpRectilinear2 { .. }), "{w:?}");
         assert_eq!((w.version_word(), w.header().flags(), w.is_optional()), (0x0107_0000, 0x8000_0002, false));
+    }
+
+    /// A raw frame knows how many opcodes its file declared that the reader did not read, and keeps that through the turn to
+    /// the display orientation (which drops the lens corrections but not the fact that the file's opcodes were not all
+    /// carried); a whole list gives 0 and passes the check a job makes before it merges.
+    #[test]
+    fn a_raw_frame_carries_the_count_of_its_unread_opcodes() {
+        let mut raw = mosaic(None);
+        assert_eq!(frame_of(raw.clone(), &|_, _| None).require_opcodes_read(), Ok(()));
+        raw.opcodes.unread = 4;
+        raw.orientation = Orientation::Rotate90;
+        let mut f = frame_of(raw, &|_, _| None);
+        assert_eq!(f.unread_opcodes, 4, "the frame (already turned by `frame_of`'s orient) keeps the count");
+        assert_eq!(f.require_opcodes_read(), Err(crate::MergeError::OpcodesUnread(4)));
+        f.orient();
+        assert_eq!(f.unread_opcodes, 4);
+        assert_eq!(Frame::from_linear_rec2020(Rgb32f::new(2, 2), None).unread_opcodes, 0, "a file that is not a raw has no opcodes");
     }
 
     /// A smooth 64 × 48 RGGB mosaic with a little noise, as a DNG; `hot` photosites raised by `add` of the range.

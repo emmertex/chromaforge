@@ -792,19 +792,30 @@ fn a_list_1_opcode_past_the_cost_budget_is_kept_by_a_rewrite() {
     }
 }
 
-/// PINS WHAT A REWRITE DOES with opcodes the file declared but the reader did not read (a list cut at the reader's cap, or
-/// a truncated one): their bytes are not kept, so the written file declares only the opcodes that were held and reads
-/// back with nothing unread. The count of what was lost is the reading's `unread`, and only that reading has it.
+/// A rewrite of a file whose opcode lists were not read whole is refused: the opcodes the file declared and the reader did
+/// not read (a list cut at the reader's cap, or a truncated one) have no bytes to write, so a copy would silently lose them.
+/// The refusal is the typed `RawError::OpcodesUnread` with the count, from every compression that carries the lists; the
+/// lossy one writes none (its picture has the opcodes that were read baked in) and is not refused. The file read back from a
+/// rewrite of a whole list has nothing unread.
 #[test]
-fn a_rewrite_cannot_carry_the_opcodes_the_reader_did_not_read() {
+fn a_rewrite_is_refused_when_the_reader_did_not_read_every_opcode() {
     let kept = Opcode::Unknown { id: 0x7f01, params: vec![9], header: OpcodeHeader::OPTIONAL };
     let mut blob = lcc_raw::opcodes::write_list(std::slice::from_ref(&kept));
     blob[..4].copy_from_slice(&5u32.to_be_bytes()); // declares five, holds one
     let first = decode(&list1_dng_with(100, None, Some(blob))).unwrap();
     assert_eq!((first.opcodes.list1.clone(), first.opcodes.unread), (vec![kept.clone()], 4));
     assert_eq!(first.opcodes.summary().unread, 4);
-    let back = decode(&write_dng(&first, &DngWriteOptions::default()).unwrap()).unwrap();
-    assert_eq!((back.opcodes.list1, back.opcodes.unread), (vec![kept], 0), "the four are gone, and the file no longer says so");
+    for compression in [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 16 }, DngCompression::Deflate { tile: 16, half: false }] {
+        let e = write_dng(&first, &DngWriteOptions { compression, ..Default::default() }).unwrap_err();
+        assert!(matches!(e, lcc_raw::RawError::OpcodesUnread { unread: 4 }), "{compression:?}: {e:?}");
+        let said = e.to_string();
+        assert!(said.contains("4 of its opcodes could not be read") && said.contains("original file is untouched"), "{said}");
+    }
+    // the list as the file has it, whole: written, and read back with nothing unread
+    let mut whole = first.clone();
+    whole.opcodes.unread = 0;
+    let back = decode(&write_dng(&whole, &DngWriteOptions::default()).unwrap()).unwrap();
+    assert_eq!((back.opcodes.list1, back.opcodes.unread), (vec![kept], 0));
 }
 
 /// With a table the list's result is rounded to a whole count before the table indexes it; without one it stays a float

@@ -72,7 +72,10 @@ pub fn color_data(color: &FrameColor) -> ColorData {
 }
 
 /// Encode `img` (scene-linear, 1.0 = source white) as a LinearRaw DNG, with `lens` (lens corrections for `img`, not
-/// yet turned by `orientation`) as its `OpcodeList3`.
+/// yet turned by `orientation`) as its `OpcodeList3`. `unread_opcodes` is how many opcodes the reference photo's file
+/// declared that could not be read ([`crate::Frame::unread_opcodes`]): the result would silently lack them, so any but 0 is
+/// refused with [`MergeError::OpcodesUnread`] and nothing is written. A caller whose output carries no opcodes of a file's
+/// (layers, a panorama, a synthetic image) passes 0.
 pub fn write_linear_dng(
     img: &Rgb32f,
     color: &FrameColor,
@@ -81,6 +84,7 @@ pub fn write_linear_dng(
     baseline_exposure: f64,
     samples: DngSamples,
     lens: &[Opcode],
+    unread_opcodes: usize,
 ) -> Result<Vec<u8>> {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 {
@@ -126,23 +130,41 @@ pub fn write_linear_dng(
         wb_multipliers: None,
         linearized: false,
         pixel_aspect: 1.0,
-        opcodes: OpcodeLists { list3: lens.to_vec(), ..Default::default() },
+        opcodes: OpcodeLists { list3: lens.to_vec(), unread: unread_opcodes, ..Default::default() },
         metadata: meta,
         lens_metadata: Default::default(),
     };
     let compression = DngCompression::Deflate { tile: 256, half: samples == DngSamples::Half };
-    lcc_raw::write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).map_err(|e| MergeError::Output(e.to_string()))
+    lcc_raw::write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).map_err(MergeError::from_dng_write)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A DNG that would silently lack opcodes its reference photo's file declared (`unread_opcodes` above 0) is refused with
+    /// the typed error carrying the count, whatever the samples; 0 writes. The refusal is the raw writer's, mapped once
+    /// ([`MergeError::from_dng_write`]), not a message that callers match.
+    #[test]
+    fn a_result_that_would_lack_the_reference_files_opcodes_is_refused_with_their_count() {
+        let img = Rgb32f::from_fn(8, 8, |x, y| [x as f32 / 8.0, y as f32 / 8.0, 0.3]);
+        let color = FrameColor::Linear { to_xyz_d50: bradford(D65, D50).mul(&lcc_color::SRGB.to_xyz()) };
+        for samples in [DngSamples::Half, DngSamples::Float, DngSamples::U16] {
+            let write = |unread| write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, samples, &[], unread);
+            assert!(write(0).is_ok(), "{samples:?}");
+            for unread in [1usize, 2, 4097, usize::MAX] {
+                assert_eq!(write(unread), Err(MergeError::OpcodesUnread(unread)), "{samples:?}");
+            }
+        }
+        let said = MergeError::OpcodesUnread(3).to_string();
+        assert!(said.contains("3 of its opcodes could not be read") && said.contains("original file is untouched"), "{said}");
+    }
+
     #[test]
     fn linear_dng_round_trips_through_the_raw_decoder() {
         let img = Rgb32f::from_fn(80, 60, |x, y| [x as f32 / 20.0, y as f32 / 30.0, 0.3]);
         let color = FrameColor::Linear { to_xyz_d50: bradford(D65, D50).mul(&lcc_color::SRGB.to_xyz()) };
-        let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::Half, &[]).unwrap();
+        let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::Half, &[], 0).unwrap();
         let raw = lcc_raw::decode(&bytes).unwrap();
         assert_eq!((raw.width, raw.height, raw.cpp), (80, 60, 3));
         let gain = 2f32.powf(raw.color.baseline_exposure as f32);
@@ -165,7 +187,7 @@ mod tests {
         for c in 0..3 {
             assert!((red[c] / k - want[c]).abs() < 5e-3, "{red:?} vs {want:?}");
         }
-        let u16 = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[]).unwrap();
+        let u16 = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[], 0).unwrap();
         assert!(lcc_raw::decode(&u16).is_ok());
     }
 
@@ -181,7 +203,7 @@ mod tests {
         });
         let color = FrameColor::Linear { to_xyz_d50: bradford(D65, D50).mul(&lcc_color::SRGB.to_xyz()) };
         for samples in [DngSamples::Float, DngSamples::Half] {
-            let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, samples, &[]).unwrap();
+            let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, samples, &[], 0).unwrap();
             let raw = lcc_raw::decode(&bytes).unwrap();
             let RawData::F32(data) = &raw.data else { panic!("a float DNG reads back as floats: {samples:?}") };
             assert!(data.iter().all(|v| v.is_finite()), "{samples:?}");
@@ -217,7 +239,7 @@ mod tests {
         let color = FrameColor::Camera(Box::new(camera));
         assert!(color_data(&color).profile.gain_table_map.is_none());
         let img = Rgb32f::from_fn(16, 12, |x, y| [x as f32 / 16.0, y as f32 / 12.0, 0.3]);
-        let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[]).unwrap();
+        let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[], 0).unwrap();
         let back = lcc_raw::decode(&bytes).unwrap();
         assert!(back.color.profile.gain_table_map.is_none(), "the file has no map");
         assert!(back.color.profile.tone_curve.is_some(), "the rest of the look is kept");
