@@ -59,7 +59,11 @@ use lcc_raw::{
 /// 28: the fit's sensor proxy gets only the share of a lens's vignetting correction its camera JPEG shows
 /// ([`vignetting_shown`]; Canon EOS 6D frames had rendered 5-11 L* under their camera JPEGs).
 /// 29: the bundled Panasonic DMC-GM5 profile (upstream #4064).
-pub const LOOK_VERSION: u32 = 29;
+/// 30: the fit's binned sensor proxy ([`sensor_proxy`], `lcc_raw`'s binned development) normalises each site by its own
+/// black level and reads a non-finite sample as 0, as the full-size development does (review pass 20261207-446b): under
+/// per-colour blacks a clipped highlight now reads exactly white, where it read a little off and tinted, so a fit that
+/// samples bright pixels can come out differently for such a file.
+pub const LOOK_VERSION: u32 = 30;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {

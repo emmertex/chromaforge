@@ -62,7 +62,14 @@ impl SettingsHashes {
 }
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-pub const RENDER_CACHE_VERSION: u64 = 94;
+///
+/// 95: the raw fix pass of review 20261207-446b and the one after it (`20261207-5c4c`) changed what raws render as, with
+/// no setting changed: binned previews (thumbnails, fit-to-screen views, reduced-size exports) normalise each site by
+/// its own black level and read a non-finite sample as 0, so a clipped highlight reads white under per-colour blacks;
+/// Inpaint Opposed and Guided Laplacian treat a marked channel as a lower bound there; the defect detector's noise
+/// stride and the quick test's black slack choose other photosites to correct; and a body's map is used by the crop mode
+/// it was learnt in. (`camera_preview::LOOK_VERSION` 30 covers the fitted looks, which sample the binned proxy.)
+pub const RENDER_CACHE_VERSION: u64 = 95;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
