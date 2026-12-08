@@ -62,7 +62,14 @@ impl SettingsHashes {
 }
 
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-pub const RENDER_CACHE_VERSION: u64 = 94;
+///
+/// 95: the raw fix pass of review 20261207-446b and the one after it (`20261207-5c4c`) changed what raws render as, with
+/// no setting changed: binned previews (thumbnails, fit-to-screen views, reduced-size exports) normalise each site by
+/// its own black level and read a non-finite sample as 0, so a clipped highlight reads white under per-colour blacks;
+/// Inpaint Opposed and Guided Laplacian treat a marked channel as a lower bound there; the defect detector's noise
+/// stride and the quick test's black slack choose other photosites to correct; and a body's map is used by the crop mode
+/// it was learnt in. (`camera_preview::LOOK_VERSION` 30 covers the fitted looks, which sample the binned proxy.)
+pub const RENDER_CACHE_VERSION: u64 = 95;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -233,18 +240,12 @@ pub struct LoadOptions {
 }
 
 impl Default for LoadOptions {
+    /// What a raw nobody has edited loads with: the options of the settings a fresh raw starts from
+    /// ([`LoadOptions::fresh_raw`]), so pixel repair and the outlier pass are on. This is the one definition of the
+    /// default repair: [`crate::files::MosaicRepair::default`] and [`crate::merge::MergeJob::default_repair`] are made
+    /// from it, and a test pins that all three agree with the develop defaults.
     fn default() -> Self {
-        LoadOptions {
-            colour: Default::default(),
-            outliers: false,
-            camera: String::new(),
-            camera_look: true,
-            pixel_fix: true,
-            highlight: Default::default(),
-            decoders: crate::raw_decoder::key(),
-            path: None,
-            keep_binned: false,
-        }
+        LoadOptions::fresh_raw()
     }
 }
 
@@ -261,6 +262,13 @@ impl LoadOptions {
             path: None,
             keep_binned: false,
         }
+    }
+
+    /// The options of a raw that has never been edited: [`Self::of`] the settings a new raw starts from
+    /// ([`DevelopSettings::for_raw`]: Fix Hot and Dead Pixels on, Hot pixel removal on). The white balance given does
+    /// not change a decode.
+    pub fn fresh_raw() -> LoadOptions {
+        LoadOptions::of(&DevelopSettings::for_raw(6500.0, 0.0))
     }
 
     /// [`Self::of`] photo `p`'s settings, `camera_look` true when its camera profile has no look of its own (then the
@@ -2344,6 +2352,30 @@ pub(crate) fn sensor_key(p: &Photo) -> u64 {
     crate::sensor_maps::preview_key(p.develops_raw(), &p.meta.camera_serial, &p.file_name)
 }
 
+/// What the decode of a raw with this catalogued `serial` and `file_name` applies from its camera body's map, as one
+/// number: the body's confirmed pixels (and the crop mode they are for), summed over the bodies the photo may be of, and
+/// 0 for a photo no confirmed pixel can touch. It moves when those corrections do and at no other time: a body's map
+/// first appearing, or learning candidates that are not confirmed, leaves it where it was (which [`sensor_key`], made for
+/// previews, does not: it takes another value when a map first exists). That is what a name that is kept for a long
+/// time needs: a denoised product is ~100 MB and is made again whenever its name changes. A photo the catalog has no
+/// serial for and whose file-name body has nothing confirmed may be of a body its file names by serial, so any body's
+/// confirmed pixels count for it.
+pub(crate) fn corrections_term(serial: &str, file_name: &str) -> u64 {
+    let terms = crate::sensor_maps::body_corrections();
+    let by_serial = crate::sensor_maps::body_key(Some(serial), None);
+    let by_name = crate::sensor_maps::body_key(None, Some(file_name));
+    let of = |b: &Option<String>| b.as_ref().and_then(|b| terms.get(b)).copied().unwrap_or(0);
+    if by_serial.is_none() && of(&by_name) == 0 {
+        return terms.values().fold(0u64, |sum, t| sum.wrapping_add(*t));
+    }
+    of(&by_serial).wrapping_add(of(&by_name))
+}
+
+/// [`corrections_term`] of photo `p`: 0 for one that is not developed from a raw mosaic.
+pub(crate) fn photo_corrections(p: &Photo) -> u64 {
+    if p.develops_raw() { corrections_term(&p.meta.camera_serial, &p.file_name) } else { 0 }
+}
+
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
 /// `salt`.
@@ -4232,7 +4264,8 @@ mod tests {
             })),
             fallback: None,
             denoise: None,
-            options: Default::default(),
+            // (the photo's own options, as `source_ref` makes them: a source decoded with other options is not served again)
+            options: LoadOptions::for_photo(s.catalog.photo(id).unwrap()),
             reduced: None,
         };
         job.info = SourceInfo::default(); // Header facts cannot override decoder facts.

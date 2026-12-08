@@ -184,6 +184,54 @@ fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
+/// What the host does about the system's quit request ([`system_quit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemQuit {
+    /// Nothing yet: a quit question is up (or nothing was asked).
+    Wait,
+    /// Save as Cmd-Q does and end the app, then tell the system it may terminate.
+    Terminate,
+    /// Tell the system the app stays: the user cancelled, or a quit is already under way.
+    Cancel,
+}
+
+/// The system asks the app to quit (`requested`: Dock ▸ Quit, logout, shutdown) or is still waiting for the answer
+/// to an earlier request; call once a frame. A request runs the questions Cmd-Q runs ([`may_close`]); while one is
+/// up the system waits, and once the app ends ([`SystemQuit::Terminate`]) or the user cancels
+/// ([`SystemQuit::Cancel`]) the host answers it. A request that arrives while Quit Anyway is draining doesn't
+/// restart the wait: it is refused at once. A request that has to ask brings the window forward first.
+pub fn system_quit(app: &mut LccApp, ctx: &egui::Context, requested: bool) -> SystemQuit {
+    if requested && !app.system_quit_owed {
+        if app.quit_drain.is_some() {
+            return SystemQuit::Cancel;
+        }
+        app.system_quit_owed = true;
+        if may_close(app) {
+            app.system_quit_owed = false;
+            return SystemQuit::Terminate;
+        }
+        // the question is asked in the window: a minimized or hidden one would leave the system waiting behind a
+        // prompt nobody sees
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        return SystemQuit::Wait;
+    }
+    if !app.system_quit_owed {
+        return SystemQuit::Wait;
+    }
+    // a question's answer ended the quit (Quit Anyway, Try Saving Again…)
+    if app.ui.quit || app.quit_closing || app.app_closing {
+        app.system_quit_owed = false;
+        return SystemQuit::Terminate;
+    }
+    // no question left and no wait: the user cancelled
+    if app.quit_prompt.is_none() && app.quit_drain.is_none() {
+        app.system_quit_owed = false;
+        return SystemQuit::Cancel;
+    }
+    SystemQuit::Wait
+}
+
 /// The window closes now: the log names the tasks still running, which end with the process (once, and
 /// saying so when they outlasted the wait after Quit Anyway).
 fn closing(app: &mut LccApp) -> bool {

@@ -359,6 +359,7 @@ fn collections_plus(app: &mut LccApp, ui: &mut egui::Ui, ar: Rect, viewport: Rec
                 name: String::new(),
                 rules: lcc_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
                 parent: None,
+                publish: None,
             });
         }
         if ui.button(crate::i18n::tr("Create Smart Collection from Filter…")).clicked() {

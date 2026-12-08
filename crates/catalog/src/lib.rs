@@ -879,6 +879,14 @@ impl Catalog {
         })
     }
 
+    /// The photos a smart album with `filter` as its rules would hold (deleted ones left out), without making the
+    /// album: what [`Catalog::album_photos`] lists for it once made. Rules no album holds yet can't be tested by
+    /// another album, so they need no guard against a loop through themselves.
+    pub fn smart_photos(&self, filter: &Filter) -> Vec<PhotoId> {
+        let prepared = filter.prepare_album(self);
+        self.photos.values().filter(|p| !p.deleted && filter.matches_in(p, self, &prepared)).map(|p| p.id).collect()
+    }
+
     /// The photos of an album: the stored list, or a smart album's current matches (id order).
     pub fn album_photos(&self, id: AlbumId) -> Vec<PhotoId> {
         match self.albums.get(&id) {
