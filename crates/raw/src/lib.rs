@@ -28,6 +28,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod binned;
+pub use binned::MAX_BIN_FACTOR;
 mod cfa_offsets;
 pub mod color;
 pub mod darkframe;

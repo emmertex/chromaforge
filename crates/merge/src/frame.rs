@@ -287,12 +287,16 @@ fn load_frame_method(
 /// A raw's pixels at full size (AHD), or for a size limit of 1200 px or less a quick version: whole `k × k` blocks
 /// of the mosaic binned ([`lcc_raw::RawImage::develop_binned`]) to no less than the limit, else a bilinear
 /// demosaic. A preview of a 48 MP raw demosaiced at full size first took 1.7 GB and 2 s, and a panorama preview
-/// read a dozen at once.
+/// read a dozen at once. The block is at most [`lcc_raw::MAX_BIN_FACTOR`] across, so for a limit of under about a
+/// sixty-fourth of the picture the result is still larger than the limit (a 24 MP raw at a limit of 50 px comes back
+/// 93 × 62): the picture is only as small as the binning goes, and the caller fits it to the limit (`raw_frame` does).
 fn develop(raw: &RawImage, max_edge: Option<usize>, method: lcc_raw::Method) -> Result<Rgb32f> {
     let err = |e: lcc_raw::RawError| MergeError::Decode(e.to_string());
     let Some(m) = max_edge.filter(|m| (1..=1200).contains(m)) else { return raw.develop(method).map_err(err) };
     let crop = raw.develop_crop(raw.active_area.width, raw.active_area.height);
-    for k in (2..=crop.width.max(crop.height) / m).rev() {
+    // (a block larger than the binning takes is not asked for: the search starts at the largest it can do)
+    let largest = (crop.width.max(crop.height) / m).min(lcc_raw::MAX_BIN_FACTOR);
+    for k in (2..=largest).rev() {
         if raw.can_bin(k)
             && let Some(img) = raw.develop_binned(k, lcc_raw::SENSOR_CLIP_LEVEL).map_err(err)?
         {
@@ -648,6 +652,43 @@ mod tests {
         let below = block_green(SENSOR_CLIP_LEVEL - 0.004);
         assert!(above > SENSOR_CLIP_LEVEL, "a clipped sample keeps the block's green at the clip level: {above}");
         assert!(below < 0.8, "an unclipped one is averaged with the rest: {below}");
+    }
+
+    /// F26: the binned development takes blocks of at most `MAX_BIN_FACTOR` across, so for a very small limit it comes back
+    /// larger than the limit, and the frame is fitted to it afterwards: never bigger than `max_edge`, never empty. Around
+    /// the cap (on a 640-wide picture): a limit of 11 wants blocks of 58, one of 10 blocks of 64, one of 9 blocks of 71, which
+    /// the cap brings to 64 (a picture of 10, one more than the limit); a limit of 12 wants 53, which a Bayer mosaic cannot
+    /// bin (odd), so the search lands on 52.
+    #[test]
+    fn a_very_small_limit_gives_the_largest_binning_and_the_frame_is_fitted_to_the_limit() {
+        use lcc_raw::{MAX_BIN_FACTOR, RawData};
+        assert_eq!(MAX_BIN_FACTOR, 64);
+        let method = lcc_raw::Method::Bilinear;
+        let mut raw = mosaic(None);
+        let (w, h) = (640usize, 480usize);
+        raw.width = w;
+        raw.height = h;
+        raw.active_area = lcc_raw::Rect::new(0, 0, w, h);
+        raw.crop = lcc_raw::Rect::new(0, 0, w, h);
+        raw.data = RawData::U16((0..w * h).map(|i| (100 + (i * 37) % 900) as u16).collect());
+        // limit -> the binned size `develop` returns (width, height): 640 / limit blocks, at most 64, an even one
+        for (m, k) in [(1usize, 64usize), (5, 64), (9, 64), (10, 64), (11, 58), (12, 52), (20, 32)] {
+            let d = develop(&raw, Some(m), method).unwrap();
+            assert_eq!((d.width, d.height), (w / k, h / k), "limit {m}: blocks of {k}");
+            // (as large as the limit when a block of that size exists, else as small as the binning goes)
+            assert!(d.width >= m.min(w / MAX_BIN_FACTOR), "limit {m}: {}", d.width);
+        }
+        // a limit just below the cap's reach is larger than the limit before the fit, and the frame is at the limit
+        let none: &RawColour = &|_, _| None;
+        for m in [1usize, 2, 5, 9, 10, 11, 40] {
+            let f = raw_frame(raw.clone(), &[], Metadata::default(), None, (Some(m), method), false, none).unwrap();
+            assert!(
+                f.image.width.max(f.image.height) <= m && f.image.width >= 1 && f.image.height >= 1,
+                "limit {m}: {} x {}",
+                f.image.width,
+                f.image.height
+            );
+        }
     }
 
     fn voter(wb_multipliers: Option<[f32; 3]>) -> Frame {

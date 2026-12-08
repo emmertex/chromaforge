@@ -21,7 +21,7 @@ use crate::{BlackLevel, Normalized, RawData, RawImage, Result, Rgb32f, SiteNorm}
 use rayon::prelude::*;
 
 /// The largest block edge `k` that [`RawImage::can_bin`] accepts. The app asks for 2, 3, 4, 6 and 8 (`bin_factor`,
-/// `export_bin_factor`); 64 leaves room for any reduced size worth having (a 24 MP raw at `k = 64` is a 94 x 62 pixel
+/// `export_bin_factor`); 64 leaves room for any reduced size worth having (a 24 MP raw, 6000 x 4000, at `k = 64` is a 93 x 62 pixel
 /// thumbnail) while bounding what an arbitrary `usize` could ask for: the `k × k` layouts of each pattern phase (at most
 /// 4096 bytes each, 36 phases for X-Trans), the `k` sample rows of a worker's scratch, and the block count `k × k`,
 /// which has to stay exactly representable in `f32` (the block means are `sum / count`).
@@ -1259,6 +1259,73 @@ mod list3_tests {
         assert_eq!((c.width, c.height), (6, 4));
         let want = (0..9).map(|i| f32::from(smooth(3 + i % 3, 3 + i / 3, 2)) - blacks[2]).sum::<f32>() / 9.0 / (16383.0 - blacks[2]);
         assert!((c.get(0, 0)[2] - want).abs() < 1e-5);
+    }
+
+    /// F12: the app's own Pixel Shift merge (a DNG of 16-bit, three-sample, mosaic-free data whose `xmp:CreatorTool` is the
+    /// merge's provenance software, [`crate::merge_provenance::software`]) is binned by block means like a NEFX; any other
+    /// DNG is not (a LinearRaw DNG keeps developing whole), and each condition of the recognition is the one that decides.
+    #[test]
+    fn the_apps_own_pixel_shift_merge_dng_is_binned_as_merged_rgb_and_no_other_dng_is() {
+        let merged_software = crate::merge_provenance::software();
+        let merged_dng = |software: Option<String>| {
+            let mut raw = rgb_raw(RawFormat::Dng, 24, 18, smooth);
+            raw.metadata.software = software;
+            raw
+        };
+        let merged = merged_dng(Some(merged_software.clone()));
+        assert!(merged.merged_rgb());
+        // block means per channel, at the block sizes the app asks for and a size that is no multiple of the picture
+        let nef = rgb_raw(RawFormat::Nef, 24, 18, smooth);
+        for k in [2usize, 3, 4] {
+            assert!(merged.can_bin(k), "k = {k}");
+            let (m, mask) = merged.develop_binned_masked(k, 0.99).unwrap().unwrap_or_else(|| panic!("not binned at k = {k}"));
+            let (n, nmask) = nef.develop_binned_masked(k, 0.99).unwrap().expect("the NEFX is binned");
+            assert_eq!((m.width, m.height), (24 / k, 18 / k), "k = {k}");
+            assert!(m.data.iter().zip(&n.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits)), "the same block means as a NEFX at k = {k}");
+            assert_eq!(mask, nmask);
+        }
+        // anything else is not: other software, none, the same words in another case, the suffix of the name, a space more
+        for software in [
+            None,
+            Some(String::new()),
+            Some("Adobe Photoshop Lightroom Classic".to_string()),
+            Some(merged_software.to_lowercase()),
+            Some(format!("{merged_software} ")),
+            Some(format!(" {merged_software}")),
+            Some(merged_software.trim_end_matches(char::is_alphanumeric).to_string()),
+            Some(merged_software[..merged_software.len() - 1].to_string()),
+        ] {
+            let raw = merged_dng(software.clone());
+            assert!(!raw.merged_rgb(), "{software:?}");
+            for k in [2usize, 3, 4] {
+                assert!(!raw.can_bin(k), "{software:?} k = {k}");
+                assert!(raw.develop_binned_masked(k, 0.99).unwrap().is_none(), "{software:?} k = {k}");
+            }
+        }
+        // each other condition of the recognition on its own: float samples, a mosaic, one sample a pixel, another format
+        let mut float = merged.clone();
+        float.data = RawData::F32(vec![0.5; 24 * 18 * 3]);
+        assert!(!float.merged_rgb() && !float.can_bin(2));
+        let mut mosaic = merged.clone();
+        mosaic.cfa = Cfa::bayer("RGGB");
+        assert!(!mosaic.merged_rgb());
+        let mut single = merged.clone();
+        single.cpp = 1;
+        assert!(!single.merged_rgb());
+        let mut four = merged.clone();
+        four.cpp = 4;
+        assert!(!four.merged_rgb());
+        for format in [RawFormat::Arw, RawFormat::Cr3, RawFormat::Raf] {
+            let mut other = merged.clone();
+            other.format = format;
+            assert!(!other.merged_rgb(), "{format:?} with the merge's software is not the merge DNG");
+        }
+        // (the NEFX takes no software)
+        assert!(nef.merged_rgb());
+        // opcode lists on the raw values still decline it, as for the NEFX
+        let mut with_list = merged.clone();
+        with_list.opcodes.list2.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        assert!(!with_list.can_bin(2));
     }
 
     /// Operations that need every pixel, files with opcode lists on the raw values, and the header-only image still
