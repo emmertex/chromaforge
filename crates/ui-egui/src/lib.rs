@@ -119,6 +119,7 @@ pub mod notifications;
 pub mod onboarding;
 pub mod overlay;
 pub mod panels;
+pub mod popup_guard;
 pub mod pick;
 pub mod plate;
 mod pointer_repair;
@@ -231,6 +232,9 @@ mod tests_colour_export;
 mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
+#[cfg(test)]
+#[cfg(test)]
+mod tests_context_menus;
 #[cfg(test)]
 mod tests_context_targets;
 #[cfg(test)]
@@ -3793,7 +3797,9 @@ impl LccApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         // (issue #1363: at `ui=trace`, a UI thread that hangs here leaves `frame_layout` in the in-flight file)
         let span = lcc_diag::span_at(lcc_diag::Level::Trace, lcc_diag::Subsystem::Ui, "frame_layout", lcc_diag::Class::Top, &[]);
+        let ctx = ui.ctx().clone();
         self.layout(ui);
+        popup_guard::end(self, &ctx);
         popup_typeahead::settle(ui.ctx());
         span.finish(lcc_diag::Outcome::Ok);
     }
