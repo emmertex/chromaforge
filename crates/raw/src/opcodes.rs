@@ -28,6 +28,52 @@ pub struct Area {
     pub col_pitch: u32,
 }
 
+/// The opcode ids of the DNG opcode list (DNG 1.7 chapter 7) and the specification version that introduced each:
+/// the one place the numbers are written. [`Opcode::id`] names the id of every variant, the reader and the writer
+/// ([`write_list`]) match on these.
+pub mod id {
+    pub const WARP_RECTILINEAR: u32 = 1;
+    pub const WARP_FISHEYE: u32 = 2;
+    pub const FIX_VIGNETTE_RADIAL: u32 = 3;
+    pub const FIX_BAD_PIXELS_CONSTANT: u32 = 4;
+    pub const FIX_BAD_PIXELS_LIST: u32 = 5;
+    pub const TRIM_BOUNDS: u32 = 6;
+    pub const MAP_TABLE: u32 = 7;
+    pub const MAP_POLYNOMIAL: u32 = 8;
+    pub const GAIN_MAP: u32 = 9;
+    pub const DELTA_PER_ROW: u32 = 10;
+    pub const DELTA_PER_COLUMN: u32 = 11;
+    pub const SCALE_PER_ROW: u32 = 12;
+    pub const SCALE_PER_COLUMN: u32 = 13;
+    pub const WARP_RECTILINEAR2: u32 = 14;
+
+    /// Whether `id` is one of the opcodes above (they are numbered 1 to 14 without a gap): the ids this reader has a
+    /// variant for. An [`super::Opcode::Unknown`] with such an id is a known opcode whose parameters were refused.
+    pub const fn is_known(id: u32) -> bool {
+        id >= WARP_RECTILINEAR && id <= WARP_RECTILINEAR2
+    }
+
+    /// Opcode header version of the DNG 1.3 opcode set (every opcode but `WarpRectilinear2`).
+    pub(super) const VERSION_1_3: u32 = 0x0103_0000;
+    /// Opcode header version of DNG 1.6, which added `WarpRectilinear2`.
+    pub(super) const VERSION_1_6: u32 = 0x0106_0000;
+}
+
+/// What a reader does with one opcode of a list ([`Opcode::disposition`]): the one classification the appliers
+/// ([`apply_list`], [`apply_list3`]), their cost accounting and the report on a list ([`OpcodeLists::summary`])
+/// all consume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Disposition {
+    /// Implemented by [`apply_list`] / [`apply_list3`].
+    Applied,
+    /// A known opcode this reader records but does not implement (`WarpFisheye`, `TrimBounds`).
+    NotImplemented,
+    /// An id this reader has no variant for ([`Opcode::Unknown`]).
+    Unrecognised,
+    /// A known opcode whose parameters were refused: it was read as [`Opcode::Unknown`] with a known id.
+    Malformed,
+}
+
 /// Values per coefficient set of `WarpRectilinear2`: 15 radial (`kr0..kr14`), 2 tangential (`kt0`, `kt1`),
 /// `min_valid_radius`, `max_valid_radius`.
 pub const WR2_LEN: usize = 19;
@@ -118,9 +164,52 @@ pub enum Opcode {
 }
 
 impl Opcode {
-    /// Whether [`apply_list`] / [`apply_list3`] implement this opcode.
+    /// The opcode id of the DNG opcode list ([`id`]); an [`Opcode::Unknown`] keeps the one it was read with.
+    pub fn id(&self) -> u32 {
+        match self {
+            Opcode::WarpRectilinear { .. } => id::WARP_RECTILINEAR,
+            Opcode::WarpFisheye { .. } => id::WARP_FISHEYE,
+            Opcode::WarpRectilinear2 { .. } => id::WARP_RECTILINEAR2,
+            Opcode::FixVignetteRadial { .. } => id::FIX_VIGNETTE_RADIAL,
+            Opcode::FixBadPixelsConstant { .. } => id::FIX_BAD_PIXELS_CONSTANT,
+            Opcode::FixBadPixelsList { .. } => id::FIX_BAD_PIXELS_LIST,
+            Opcode::TrimBounds { .. } => id::TRIM_BOUNDS,
+            Opcode::MapTable { .. } => id::MAP_TABLE,
+            Opcode::MapPolynomial { .. } => id::MAP_POLYNOMIAL,
+            Opcode::GainMap { .. } => id::GAIN_MAP,
+            Opcode::DeltaPerRow { .. } => id::DELTA_PER_ROW,
+            Opcode::DeltaPerColumn { .. } => id::DELTA_PER_COLUMN,
+            Opcode::ScalePerRow { .. } => id::SCALE_PER_ROW,
+            Opcode::ScalePerColumn { .. } => id::SCALE_PER_COLUMN,
+            Opcode::Unknown { id, .. } => *id,
+        }
+    }
+
+    /// What a reader does with this opcode: the single classifier behind [`Self::is_applied`], the appliers' skips,
+    /// their cost accounting and [`OpcodeLists::summary`]. No other site decides which opcodes are implemented.
+    pub fn disposition(&self) -> Disposition {
+        match self {
+            Opcode::WarpFisheye { .. } | Opcode::TrimBounds { .. } => Disposition::NotImplemented,
+            Opcode::Unknown { id, .. } if id::is_known(*id) => Disposition::Malformed,
+            Opcode::Unknown { .. } => Disposition::Unrecognised,
+            Opcode::WarpRectilinear { .. }
+            | Opcode::WarpRectilinear2 { .. }
+            | Opcode::FixVignetteRadial { .. }
+            | Opcode::FixBadPixelsConstant { .. }
+            | Opcode::FixBadPixelsList { .. }
+            | Opcode::MapTable { .. }
+            | Opcode::MapPolynomial { .. }
+            | Opcode::GainMap { .. }
+            | Opcode::DeltaPerRow { .. }
+            | Opcode::DeltaPerColumn { .. }
+            | Opcode::ScalePerRow { .. }
+            | Opcode::ScalePerColumn { .. } => Disposition::Applied,
+        }
+    }
+
+    /// Whether [`apply_list`] / [`apply_list3`] implement this opcode ([`Self::disposition`] is `Applied`).
     pub fn is_applied(&self) -> bool {
-        !matches!(self, Opcode::Unknown { .. } | Opcode::TrimBounds { .. } | Opcode::WarpFisheye { .. })
+        self.disposition() == Disposition::Applied
     }
 
     /// Whether this is a lens correction (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`): from a DNG, or
@@ -165,7 +254,12 @@ impl Opcode {
             }),
             Opcode::MapTable { area: a, table } => Some(Opcode::MapTable { area: area(a)?, table: table.clone() }),
             Opcode::MapPolynomial { area: a, coefficients } => Some(Opcode::MapPolynomial { area: area(a)?, coefficients: coefficients.clone() }),
-            _ => None,
+            Opcode::FixBadPixelsConstant { .. }
+            | Opcode::FixBadPixelsList { .. }
+            | Opcode::DeltaPerRow { .. }
+            | Opcode::DeltaPerColumn { .. }
+            | Opcode::ScalePerRow { .. }
+            | Opcode::ScalePerColumn { .. } => None,
         }
     }
 
@@ -318,7 +412,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
     let mut r = Rd { d: params, p: 0 };
     let f = |r: &mut Rd| r.f64().filter(|v| v.is_finite());
     Some(match id {
-        1 => {
+        id::WARP_RECTILINEAR => {
             let n = r.u32()? as usize;
             if n == 0 || n > 4 {
                 return None;
@@ -329,7 +423,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
             Opcode::WarpRectilinear { planes, center: [f(&mut r)?, f(&mut r)?] }
         }
-        2 => {
+        id::WARP_FISHEYE => {
             let n = r.u32()? as usize;
             if n == 0 || n > 4 {
                 return None;
@@ -340,7 +434,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
             Opcode::WarpFisheye { planes, center: [f(&mut r)?, f(&mut r)?] }
         }
-        14 => {
+        id::WARP_RECTILINEAR2 => {
             let n = r.u32()? as usize;
             // N sets of 19 doubles, then the centre (2 doubles) and reciprocalRadial (LONG); nothing else
             if n == 0 || n > WR2_MAX_PLANES || params.len() != 4 + n * WR2_LEN * 8 + 16 + 4 {
@@ -361,9 +455,11 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             let center = [f(&mut r).filter(|v| v.abs() <= 4.0)?, f(&mut r).filter(|v| v.abs() <= 4.0)?];
             Opcode::WarpRectilinear2 { planes, center, reciprocal: r.u32()? != 0, optional: flags & 1 != 0 }
         }
-        3 => Opcode::FixVignetteRadial { k: [f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?], center: [f(&mut r)?, f(&mut r)?] },
-        4 => Opcode::FixBadPixelsConstant { constant: r.u32()?, bayer_phase: r.u32()? },
-        5 => {
+        id::FIX_VIGNETTE_RADIAL => {
+            Opcode::FixVignetteRadial { k: [f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?, f(&mut r)?], center: [f(&mut r)?, f(&mut r)?] }
+        }
+        id::FIX_BAD_PIXELS_CONSTANT => Opcode::FixBadPixelsConstant { constant: r.u32()?, bayer_phase: r.u32()? },
+        id::FIX_BAD_PIXELS_LIST => {
             let bayer_phase = r.u32()?;
             let (np, nr) = (r.u32()? as usize, r.u32()? as usize);
             if np.saturating_mul(8).saturating_add(nr.saturating_mul(16)) > r.remaining() {
@@ -373,8 +469,8 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             let rects = (0..nr).map(|_| Some([r.u32()?, r.u32()?, r.u32()?, r.u32()?])).collect::<Option<_>>()?;
             Opcode::FixBadPixelsList { bayer_phase, points, rects }
         }
-        6 => Opcode::TrimBounds { top: r.u32()?, left: r.u32()?, bottom: r.u32()?, right: r.u32()? },
-        7 => {
+        id::TRIM_BOUNDS => Opcode::TrimBounds { top: r.u32()?, left: r.u32()?, bottom: r.u32()?, right: r.u32()? },
+        id::MAP_TABLE => {
             let area = r.area()?;
             let n = r.u32()? as usize;
             if n == 0 || n > 65536 || n * 2 > r.remaining() {
@@ -382,7 +478,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
             Opcode::MapTable { area, table: (0..n).map(|_| r.u16()).collect::<Option<_>>()? }
         }
-        8 => {
+        id::MAP_POLYNOMIAL => {
             let area = r.area()?;
             let deg = r.u32()? as usize;
             if deg > 8 {
@@ -390,7 +486,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
             Opcode::MapPolynomial { area, coefficients: (0..=deg).map(|_| f(&mut r)).collect::<Option<_>>()? }
         }
-        9 => {
+        id::GAIN_MAP => {
             let area = r.area()?;
             let (pv, ph) = (r.u32()?, r.u32()?);
             let spacing = [f(&mut r)?, f(&mut r)?];
@@ -403,7 +499,7 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             let gains = (0..n).map(|_| r.f32()).collect::<Option<_>>()?;
             Opcode::GainMap { area, points_v: pv, points_h: ph, spacing, origin, map_planes: mp, gains }
         }
-        10..=13 => {
+        id::DELTA_PER_ROW..=id::SCALE_PER_COLUMN => {
             let area = r.area()?;
             let n = r.u32()? as usize;
             if n > r.remaining() / 4 {
@@ -411,9 +507,9 @@ fn parse_one(id: u32, flags: u32, params: &[u8]) -> Option<Opcode> {
             }
             let v: Vec<f32> = (0..n).map(|_| r.f32()).collect::<Option<_>>()?;
             match id {
-                10 => Opcode::DeltaPerRow { area, deltas: v },
-                11 => Opcode::DeltaPerColumn { area, deltas: v },
-                12 => Opcode::ScalePerRow { area, scales: v },
+                id::DELTA_PER_ROW => Opcode::DeltaPerRow { area, deltas: v },
+                id::DELTA_PER_COLUMN => Opcode::DeltaPerColumn { area, deltas: v },
+                id::SCALE_PER_ROW => Opcode::ScalePerRow { area, scales: v },
                 _ => Opcode::ScalePerColumn { area, scales: v },
             }
         }
@@ -427,61 +523,54 @@ fn put_area(o: &mut Vec<u8>, a: &Area) {
     }
 }
 
-fn params(op: &Opcode) -> (u32, u32, Vec<u8>) {
+/// The header flags and the parameter bytes of `op` (its id is [`Opcode::id`]).
+fn params(op: &Opcode) -> (u32, Vec<u8>) {
     let mut o = Vec::new();
     let f64s = |o: &mut Vec<u8>, v: &[f64]| v.iter().for_each(|x| o.extend_from_slice(&x.to_be_bytes()));
     let u32s = |o: &mut Vec<u8>, v: &[u32]| v.iter().for_each(|x| o.extend_from_slice(&x.to_be_bytes()));
     let f32s = |o: &mut Vec<u8>, v: &[f32]| v.iter().for_each(|x| o.extend_from_slice(&x.to_be_bytes()));
-    let id = match op {
+    match op {
         Opcode::WarpRectilinear { planes, center } => {
             u32s(&mut o, &[planes.len() as u32]);
             planes.iter().for_each(|p| f64s(&mut o, p));
             f64s(&mut o, center);
-            1
         }
         Opcode::WarpFisheye { planes, center } => {
             u32s(&mut o, &[planes.len() as u32]);
             planes.iter().for_each(|p| f64s(&mut o, p));
             f64s(&mut o, center);
-            2
         }
         Opcode::WarpRectilinear2 { planes, center, reciprocal, optional } => {
             u32s(&mut o, &[planes.len() as u32]);
             planes.iter().for_each(|p| f64s(&mut o, p));
             f64s(&mut o, center);
             u32s(&mut o, &[*reciprocal as u32]);
-            return (14, *optional as u32, o);
+            return (*optional as u32, o);
         }
         Opcode::FixVignetteRadial { k, center } => {
             f64s(&mut o, k);
             f64s(&mut o, center);
-            3
         }
         Opcode::FixBadPixelsConstant { constant, bayer_phase } => {
             u32s(&mut o, &[*constant, *bayer_phase]);
-            4
         }
         Opcode::FixBadPixelsList { bayer_phase, points, rects } => {
             u32s(&mut o, &[*bayer_phase, points.len() as u32, rects.len() as u32]);
             points.iter().for_each(|&(r, c)| u32s(&mut o, &[r, c]));
             rects.iter().for_each(|r| u32s(&mut o, r));
-            5
         }
         Opcode::TrimBounds { top, left, bottom, right } => {
             u32s(&mut o, &[*top, *left, *bottom, *right]);
-            6
         }
         Opcode::MapTable { area, table } => {
             put_area(&mut o, area);
             u32s(&mut o, &[table.len() as u32]);
             table.iter().for_each(|v| o.extend_from_slice(&v.to_be_bytes()));
-            7
         }
         Opcode::MapPolynomial { area, coefficients } => {
             put_area(&mut o, area);
             u32s(&mut o, &[coefficients.len().saturating_sub(1) as u32]);
             f64s(&mut o, coefficients);
-            8
         }
         Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains } => {
             put_area(&mut o, area);
@@ -490,7 +579,6 @@ fn params(op: &Opcode) -> (u32, u32, Vec<u8>) {
             f64s(&mut o, origin);
             u32s(&mut o, &[*map_planes]);
             f32s(&mut o, gains);
-            9
         }
         Opcode::DeltaPerRow { area, deltas: v }
         | Opcode::DeltaPerColumn { area, deltas: v }
@@ -499,36 +587,31 @@ fn params(op: &Opcode) -> (u32, u32, Vec<u8>) {
             put_area(&mut o, area);
             u32s(&mut o, &[v.len() as u32]);
             f32s(&mut o, v);
-            match op {
-                Opcode::DeltaPerRow { .. } => 10,
-                Opcode::DeltaPerColumn { .. } => 11,
-                Opcode::ScalePerRow { .. } => 12,
-                _ => 13,
-            }
         }
-        Opcode::Unknown { id, flags, params } => return (*id, *flags, params.clone()),
-    };
-    (id, 0, o)
+        Opcode::Unknown { flags, params, .. } => return (*flags, params.clone()),
+    }
+    (0, o)
 }
 
 /// The DNG specification version that introduced opcode `id`, as the opcode header states it (major, minor, patch, build):
 /// `WarpRectilinear2` (14) is DNG 1.6, every other opcode this writer makes is in the 1.3 set.
-fn opcode_version(id: u32) -> u32 {
-    if id == 14 { 0x0106_0000 } else { 0x0103_0000 }
+fn opcode_version(op_id: u32) -> u32 {
+    if op_id == id::WARP_RECTILINEAR2 { id::VERSION_1_6 } else { id::VERSION_1_3 }
 }
 
 /// The oldest DNG specification (major, minor) that has every opcode of `list`: what [`write_list`] writes in each header,
 /// the highest of them. `None` for an empty list.
 pub(crate) fn required_dng_version(list: &[Opcode]) -> Option<(u8, u8)> {
-    list.iter().map(|op| opcode_version(params(op).0)).max().map(|v| ((v >> 24) as u8, (v >> 16) as u8))
+    list.iter().map(|op| opcode_version(op.id())).max().map(|v| ((v >> 24) as u8, (v >> 16) as u8))
 }
 
 /// Serialise an opcode list (inverse of [`parse_list`]).
 pub fn write_list(list: &[Opcode]) -> Vec<u8> {
     let mut out = (list.len() as u32).to_be_bytes().to_vec();
     for op in list {
-        let (id, flags, p) = params(op);
-        for v in [id, opcode_version(id), flags, p.len() as u32] {
+        let (flags, p) = params(op);
+        let op_id = op.id();
+        for v in [op_id, opcode_version(op_id), flags, p.len() as u32] {
             out.extend_from_slice(&v.to_be_bytes());
         }
         out.extend_from_slice(&p);
@@ -597,6 +680,9 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
         let planes = (a.plane as usize).saturating_add(a.planes.max(1) as usize).min(cpp).saturating_sub(a.plane as usize);
         rows.saturating_mul(cols).saturating_mul(planes)
     };
+    if !op.is_applied() {
+        return 0;
+    }
     match op {
         Opcode::MapPolynomial { area, coefficients } => visits(area).saturating_mul(coefficients.len().max(1)),
         Opcode::MapTable { area, .. }
@@ -605,13 +691,13 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
         | Opcode::DeltaPerColumn { area, .. }
         | Opcode::ScalePerRow { area, .. }
         | Opcode::ScalePerColumn { area, .. } => visits(area),
-        // `apply_list` does nothing for these, so they spend none of the budget
-        Opcode::Unknown { .. }
-        | Opcode::TrimBounds { .. }
-        | Opcode::WarpFisheye { .. }
-        | Opcode::WarpRectilinear { .. }
-        | Opcode::WarpRectilinear2 { .. } => 0,
-        _ => w.saturating_mul(h).saturating_mul(cpp),
+        // `apply_list` does nothing for the warps (`apply_list3` runs them), so they spend none of the budget
+        Opcode::WarpRectilinear { .. } | Opcode::WarpRectilinear2 { .. } => 0,
+        Opcode::FixVignetteRadial { .. } | Opcode::FixBadPixelsConstant { .. } | Opcode::FixBadPixelsList { .. } => {
+            w.saturating_mul(h).saturating_mul(cpp)
+        }
+        // not applied: cost nothing (the guard above)
+        Opcode::WarpFisheye { .. } | Opcode::TrimBounds { .. } | Opcode::Unknown { .. } => 0,
     }
 }
 
@@ -621,6 +707,9 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
 pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>, scale: f32) {
     let mut budget = w.saturating_mul(h).saturating_mul(cpp).max(1).saturating_mul(MAX_LIST_PASSES);
     for op in list {
+        if !op.is_applied() {
+            continue;
+        }
         let cost = op_cost(op, w, h, cpp);
         if cost > budget {
             continue;
@@ -729,7 +818,12 @@ pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usi
                 }
                 fix_pixels(buf, w, h, cpp, cfa, &bad);
             }
-            _ => {}
+            // the warps are `apply_list3`'s, on the demosaiced image; the rest are not applied (the guard above)
+            Opcode::WarpRectilinear { .. }
+            | Opcode::WarpRectilinear2 { .. }
+            | Opcode::WarpFisheye { .. }
+            | Opcode::TrimBounds { .. }
+            | Opcode::Unknown { .. } => {}
         }
     }
 }
@@ -780,6 +874,9 @@ pub fn apply_list3(list: &[Opcode], img: &mut Rgb32f) {
     let (w, h) = (img.width, img.height);
     let mut passes = 0usize;
     for op in applied_ops(list) {
+        if !op.is_applied() {
+            continue;
+        }
         match op {
             Opcode::WarpRectilinear { planes, center } => {
                 if passes < MAX_LIST3_PASSES {
@@ -793,6 +890,7 @@ pub fn apply_list3(list: &[Opcode], img: &mut Rgb32f) {
                     *img = warp_rectilinear2(img, planes, *center, *reciprocal);
                 }
             }
+            // not applied (the guard above)
             Opcode::WarpFisheye { .. } | Opcode::TrimBounds { .. } | Opcode::Unknown { .. } => {}
             other => {
                 if passes >= MAX_LIST3_PASSES {
@@ -913,7 +1011,7 @@ pub(crate) mod tests {
             ListWriter(Vec::new(), 0)
         }
         pub fn op(&mut self, id: u32, params: &[u8]) -> &mut Self {
-            for v in [id, 0x01030000, 0, params.len() as u32] {
+            for v in [id, opcode_version(id), 0, params.len() as u32] {
                 self.0.extend_from_slice(&v.to_be_bytes());
             }
             self.0.extend_from_slice(params);
@@ -1082,10 +1180,10 @@ pub(crate) mod tests {
         assert!(bx >= 25, "{bx}");
     }
 
-    #[test]
-    fn write_parse_roundtrip() {
+    /// One opcode of every kind (all fourteen ids, and an unrecognised one), each well formed.
+    fn one_of_each() -> Vec<Opcode> {
         let a = Area { top: 1, left: 2, bottom: 30, right: 40, plane: 0, planes: 3, row_pitch: 1, col_pitch: 2 };
-        let list = vec![
+        vec![
             Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, -0.002, 0.0, 1e-4, -2e-4]; 3], center: [0.5, 0.49] },
             Opcode::WarpFisheye { planes: vec![[1.0, 0.1, 0.0, 0.0]], center: [0.5, 0.5] },
             Opcode::FixVignetteRadial { k: [0.1, 0.2, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
@@ -1106,8 +1204,57 @@ pub(crate) mod tests {
                 optional: true,
             },
             Opcode::Unknown { id: 77, flags: 1, params: vec![1, 2, 3] },
-        ];
+        ]
+    }
+
+    #[test]
+    fn write_parse_roundtrip() {
+        let list = one_of_each();
         assert_eq!(parse_list(&write_list(&list)), list);
+    }
+
+    /// The id a variant reports is the one the writer puts in its header and the one the reader maps back to the same
+    /// variant: all fourteen ids are used once each, the classifier knows each, and the writer's version header agrees.
+    #[test]
+    fn every_variant_has_its_own_id_through_the_writer_and_the_reader() {
+        let list = one_of_each();
+        let mut ids: Vec<u32> = list.iter().map(Opcode::id).collect();
+        assert_eq!(ids.pop(), Some(77), "the unrecognised one keeps its own id");
+        ids.sort_unstable();
+        assert_eq!(ids, (id::WARP_RECTILINEAR..=id::WARP_RECTILINEAR2).collect::<Vec<_>>(), "every id once");
+        assert!(ids.iter().all(|&i| id::is_known(i)) && !id::is_known(0) && !id::is_known(15) && !id::is_known(77));
+        for op in &list {
+            let bytes = write_list(std::slice::from_ref(op));
+            assert_eq!(bytes.get(4..8), Some(&op.id().to_be_bytes()[..]), "{op:?}");
+            let version = if op.id() == id::WARP_RECTILINEAR2 { id::VERSION_1_6 } else { id::VERSION_1_3 };
+            assert_eq!(bytes.get(8..12), Some(&version.to_be_bytes()[..]), "{op:?}");
+            assert_eq!(parse_list(&bytes).first().map(Opcode::id), Some(op.id()));
+        }
+        assert_eq!(required_dng_version(&list), Some((1, 6)));
+        assert_eq!(required_dng_version(&list[..2]), Some((1, 3)));
+        assert_eq!(required_dng_version(&[]), None);
+    }
+
+    /// What the appliers skip is what the classifier says they skip: exactly the applied opcodes change a buffer.
+    #[test]
+    fn the_classifier_says_which_opcodes_the_appliers_run() {
+        let by_id: Vec<(u32, Disposition)> = one_of_each().iter().map(|op| (op.id(), op.disposition())).collect();
+        for (i, d) in by_id {
+            let want = match i {
+                id::WARP_FISHEYE | id::TRIM_BOUNDS => Disposition::NotImplemented,
+                77 => Disposition::Unrecognised,
+                _ => Disposition::Applied,
+            };
+            assert_eq!(d, want, "id {i}");
+        }
+        // a known id read as Unknown is a refused opcode, not an unrecognised one
+        assert_eq!(Opcode::Unknown { id: id::GAIN_MAP, flags: 0, params: vec![] }.disposition(), Disposition::Malformed);
+        assert_eq!(Opcode::Unknown { id: 15, flags: 0, params: vec![] }.disposition(), Disposition::Unrecognised);
+        // the cost accounting charges a skipped opcode nothing and the others (but the list-3 warps) something
+        for op in one_of_each() {
+            let cost = op_cost(&op, 16, 16, 1);
+            assert_eq!(cost == 0, !op.is_applied() || op.is_lens_correction() && !matches!(op, Opcode::FixVignetteRadial { .. }), "{op:?}: {cost}");
+        }
     }
 
     #[test]
