@@ -1,5 +1,8 @@
 //! The running peer service: mDNS adverts out, adverts in, connections in, and the pairing in progress.
 //!
+//! Where it listens is the caller's [`Reach`]: the app asks for [`Reach::Lan`]; everything else
+//! gets [`Reach::Loopback`], which never opens a socket another machine could reach.
+//!
 //! Discovery is multicast DNS service discovery (RFC 6762 / RFC 6763, see [`crate::beacon`]):
 //! while looking for devices or when paired devices exist, one thread announces this device every
 //! couple of seconds (and a goodbye when it stops), and browses for the service type; one thread
@@ -82,6 +85,73 @@ const CHECK_RENAMED_AFTER: Duration = Duration::from_secs(10);
 /// values and each such connection may be one guess at it.
 const MAX_ABANDONED: usize = 16;
 
+/// Where a [`Service`] listens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Reach {
+    /// 127.0.0.1 only, and only services of this process find each other (a stand-in for the
+    /// multicast group): nothing outside the machine can connect, so no firewall asks about it.
+    /// What tests get.
+    #[default]
+    Loopback,
+    /// Every interface and the mDNS multicast group: what the app uses.
+    Lan,
+}
+
+impl Reach {
+    /// The address the connection listener is bound to.
+    fn bind_ip(self) -> Ipv4Addr {
+        match self {
+            Reach::Loopback => Ipv4Addr::LOCALHOST,
+            Reach::Lan => Ipv4Addr::UNSPECIFIED,
+        }
+    }
+
+    /// The address an advert gives for this device, if known.
+    fn advert_ip(self) -> Option<Ipv4Addr> {
+        match self {
+            Reach::Loopback => Some(Ipv4Addr::LOCALHOST),
+            Reach::Lan => local_ip(),
+        }
+    }
+
+    /// The discovery socket.
+    fn discovery_socket(self, port: u16) -> Result<UdpSocket> {
+        match self {
+            Reach::Loopback => {
+                let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+                udp.set_read_timeout(Some(Duration::from_millis(400)))?;
+                Ok(udp)
+            }
+            Reach::Lan => mdns_socket(port),
+        }
+    }
+}
+
+/// The multicast group's stand-in on [`Reach::Loopback`]: the discovery sockets of this process,
+/// each under the group port it would have joined. A message "to the group" goes to each of them.
+static LOOPBACK_GROUP: Mutex<Vec<(u16, SocketAddr)>> = Mutex::new(Vec::new());
+
+/// A loopback service's place in [`LOOPBACK_GROUP`], left when dropped. It holds the socket open
+/// until then, so the port can't pass to another service while it is still listed.
+struct Seat {
+    addr: SocketAddr,
+    _udp: UdpSocket,
+}
+
+impl Seat {
+    fn take(port: u16, udp: &UdpSocket) -> Result<Seat> {
+        let seat = Seat { addr: udp.local_addr()?, _udp: udp.try_clone()? };
+        lock(&LOOPBACK_GROUP).push((port, seat.addr));
+        Ok(seat)
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        lock(&LOOPBACK_GROUP).retain(|(_, a)| *a != self.addr);
+    }
+}
+
 /// Where a pairing is.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "stage", content = "message")]
@@ -162,6 +232,7 @@ impl State {
 }
 
 struct Inner {
+    reach: Reach,
     stop: AtomicBool,
     finding: AtomicBool,
     /// Ask the beacon thread to send now (a change worth announcing).
@@ -187,8 +258,9 @@ struct Inner {
 }
 
 impl Inner {
-    fn new(store: Store, store_path: PathBuf, tcp_port: u16, lost: Option<PathBuf>) -> Inner {
+    fn new(reach: Reach, store: Store, store_path: PathBuf, tcp_port: u16, lost: Option<PathBuf>) -> Inner {
         Inner {
+            reach,
             stop: AtomicBool::new(false),
             finding: AtomicBool::new(false),
             nudge: AtomicBool::new(true),
@@ -351,6 +423,10 @@ enum Reply {
 pub struct Service {
     inner: Arc<Inner>,
     threads: Vec<JoinHandle<()>>,
+    /// The discovery socket's and the connection listener's addresses.
+    bound: [SocketAddr; 2],
+    /// Dropped after the threads ended ([`Drop`] runs first).
+    _seat: Option<Seat>,
 }
 
 impl std::fmt::Debug for Service {
@@ -434,14 +510,18 @@ impl Service {
     /// Opens (or creates) the store at `store_path` and starts listening. `default_name` names a
     /// new device. `port` is the multicast DNS port ([`beacon::PORT`], 5353; tests pass their own
     /// so they neither hear the network nor each other). A store that can't be used is moved
-    /// aside and replaced ([`Service::pairings_lost`]).
-    pub fn start(store_path: PathBuf, default_name: &str, port: u16) -> Result<Service> {
+    /// aside and replaced ([`Service::pairings_lost`]). `reach` says who can reach it.
+    pub fn start(store_path: PathBuf, default_name: &str, port: u16, reach: Reach) -> Result<Service> {
         let (store, lost) = Store::load_or_recover(&store_path, default_name)?;
-        let udp = mdns_socket(port)?;
-        let tcp = TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        let udp = reach.discovery_socket(port)?;
+        let tcp = TcpListener::bind((reach.bind_ip(), 0))?;
         tcp.set_nonblocking(true)?;
-        let tcp_port = tcp.local_addr()?.port();
-        let inner = Arc::new(Inner::new(store, store_path, tcp_port, lost));
+        let bound = [udp.local_addr()?, tcp.local_addr()?];
+        let seat = match reach {
+            Reach::Loopback => Some(Seat::take(port, &udp)?),
+            Reach::Lan => None,
+        };
+        let inner = Arc::new(Inner::new(reach, store, store_path, bound[1].port(), lost));
         let mut threads = Vec::new();
         let spawn =
             |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f).map_err(|e| Error::Io(e.to_string()));
@@ -452,7 +532,12 @@ impl Service {
         threads.push(spawn("peer-listen", Box::new(move || listen_loop(&i, &udp)))?);
         let i = inner.clone();
         threads.push(spawn("peer-accept", Box::new(move || accept_loop(&i, &tcp)))?);
-        Ok(Service { inner, threads })
+        Ok(Service { inner, threads, bound, _seat: seat })
+    }
+
+    /// The addresses the service's sockets are bound to (discovery, then connections).
+    pub fn listening_on(&self) -> [SocketAddr; 2] {
+        self.bound
     }
 
     /// Looks for devices to pair with (or stops looking).
@@ -866,7 +951,7 @@ fn local_ip() -> Option<Ipv4Addr> {
 
 /// The records that advertise `b`: PTR (type → instance), SRV (instance → host, port), TXT, and A
 /// (host → address) when the address is known. `ttl` 0 is the goodbye.
-fn advert(b: &Beacon, stype: &str, ttl: u32) -> Message {
+fn advert(b: &Beacon, stype: &str, ttl: u32, ip: Option<Ipv4Addr>) -> Message {
     let instance = format!("{}.{stype}", b.device_id);
     let host = format!("{}.local", b.device_id);
     let mut records = vec![
@@ -874,25 +959,30 @@ fn advert(b: &Beacon, stype: &str, ttl: u32) -> Message {
         Record { name: instance.clone(), ttl, flush: true, data: Data::Srv { port: b.port, target: host.clone() } },
         Record { name: instance, ttl, flush: true, data: Data::Txt(b.txt()) },
     ];
-    if let Some(ip) = local_ip() {
+    if let Some(ip) = ip {
         records.push(Record { name: host, ttl, flush: true, data: Data::A(ip) });
     }
     Message { flags: dns::FLAGS_RESPONSE, questions: vec![], records }
 }
 
 /// Sends `msg` to the group; `false` when it couldn't be sent (no route: the network changed).
-fn send(udp: &UdpSocket, port: u16, msg: &Message) -> bool {
+fn send(udp: &UdpSocket, reach: Reach, port: u16, msg: &Message) -> bool {
     let Some(bytes) = msg.encode() else {
         log::debug!("peer: an mDNS message couldn't be encoded");
         return true;
     };
-    match udp.send_to(&bytes, SocketAddr::from((beacon::GROUP, port))) {
-        Ok(_) => true,
-        Err(e) => {
+    let to: Vec<SocketAddr> = match reach {
+        Reach::Loopback => lock(&LOOPBACK_GROUP).iter().filter(|(p, _)| *p == port).map(|(_, a)| *a).collect(),
+        Reach::Lan => vec![SocketAddr::from((beacon::GROUP, port))],
+    };
+    let mut sent = true;
+    for addr in to {
+        if let Err(e) = udp.send_to(&bytes, addr) {
             log::debug!("peer: mDNS message not sent: {e}");
-            false
+            sent = false;
         }
     }
+    sent
 }
 
 fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
@@ -907,14 +997,14 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
     let mut joined = vec![Ipv4Addr::UNSPECIFIED];
     let mut last_join: Option<Instant> = None;
     let say = |msg: &Message| {
-        if !send(udp, port, msg) {
+        if !send(udp, inner.reach, port, msg) {
             inner.rejoin.store(true, Ordering::Relaxed);
         }
     };
     while !inner.stop.load(Ordering::Relaxed) {
         let wanted = inner.finding.load(Ordering::Relaxed) || !lock(&inner.store).peers.is_empty();
         if wanted {
-            if rejoin_due(last_join, inner.rejoin.load(Ordering::Relaxed), Instant::now()) {
+            if inner.reach == Reach::Lan && rejoin_due(last_join, inner.rejoin.load(Ordering::Relaxed), Instant::now()) {
                 inner.rejoin.store(false, Ordering::Relaxed);
                 join_group(udp, &mut joined);
                 last_join = Some(Instant::now());
@@ -922,7 +1012,7 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
             let due = last_announce.is_none_or(|t| t.elapsed() >= BEACON_EVERY) || inner.nudge.swap(false, Ordering::Relaxed);
             if due {
                 if let Some(b) = my_beacon(inner) {
-                    say(&advert(&b, &stype, RECORD_TTL));
+                    say(&advert(&b, &stype, RECORD_TTL, inner.reach.advert_ip()));
                     announced = Some(b);
                 }
                 last_announce = Some(Instant::now());
@@ -936,7 +1026,7 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
                 check_one_due(inner);
             }
         } else if let Some(old) = announced.take() {
-            say(&advert(&old, &stype, 0));
+            say(&advert(&old, &stype, 0, inner.reach.advert_ip()));
             last_announce = None;
             // idle from here: whatever the network does meanwhile, join afresh when wanted again
             last_join = None;
@@ -944,7 +1034,7 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
         std::thread::sleep(Duration::from_millis(100));
     }
     if let Some(old) = announced {
-        send(udp, port, &advert(&old, &stype, 0));
+        send(udp, inner.reach, port, &advert(&old, &stype, 0, inner.reach.advert_ip()));
     }
 }
 
