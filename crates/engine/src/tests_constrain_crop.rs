@@ -116,3 +116,39 @@ fn a_hand_drawn_crop_is_kept_and_an_unrelated_section_eye_leaves_it() {
     s.execute("develop.sectionEnabled", &json!({"section": "geometry", "enabled": true})).unwrap();
     assert!(fits(&s), "the Geometry eye is one: the crop fits again");
 }
+
+/// The crop tool shows an untouched photo's crop locked to the photo's shape. The fit that tightens
+/// it (a Transform slider, Upright, a lens correction under Constrain Crop) is the first edit of that
+/// crop and keeps the lock, at the ratio the box has; a crop the user already shaped, or a free
+/// choice remembered by the app, stays unlocked.
+#[test]
+fn the_first_fit_of_an_untouched_crop_keeps_the_lock_the_tool_shows() {
+    let ratio = |s: &Session| {
+        let p = s.catalog.photo(s.active().unwrap()).unwrap();
+        let r = p.develop.crop.geometry.rect_px(p.width as f64, p.height as f64);
+        (p.develop.crop.aspect.map(|(a, b)| f64::from(a) / f64::from(b)), r.width() / r.height())
+    };
+    let mut s = Session::with_demo();
+    let photo = {
+        let p = s.catalog.photo(s.active().unwrap()).unwrap();
+        p.width as f64 / p.height as f64
+    };
+    constrain(&mut s, true);
+    vertical(&mut s, -60.0);
+    let (lock, rect) = ratio(&s);
+    assert!((rect - photo).abs() < 0.01, "the fit keeps the photo's shape: {rect} vs {photo}");
+    assert!(lock.is_some_and(|l| (l - photo).abs() < 0.01), "the lock the tool showed is stored: {lock:?}");
+    // a free choice remembered by the app is respected
+    let mut s = Session::with_demo();
+    s.crop_default_free = true;
+    constrain(&mut s, true);
+    vertical(&mut s, -60.0);
+    assert_eq!(ratio(&s).0, None, "free stays free");
+    // a crop already shaped by the user is not given a lock by a later fit
+    let mut s = Session::with_demo();
+    s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.7]})).unwrap();
+    s.execute("crop.aspect", &json!({"aspect": "free"})).unwrap();
+    constrain(&mut s, true);
+    vertical(&mut s, -60.0);
+    assert_eq!(ratio(&s).0, None, "a touched, free crop stays free");
+}

@@ -489,10 +489,32 @@ impl Plan {
         lcc_publish::RunInfo { new: self.jobs.len().saturating_sub(update), update, remove: self.removals.len() }
     }
 
+    /// [`Plan::execute`] for a run with an activity row: the row shows `done` of `total`, and its being
+    /// stopped (the ✕, `activity.cancel`, Quit Anyway) ends the run between photos, `finish` still following.
+    pub fn execute_tracked(self, task: &crate::activity::TaskHandle) -> Outcome {
+        self.send_tracked(task).finish()
+    }
+
+    /// [`Plan::send_photos`] with the row's progress and stop, as [`Plan::execute_tracked`].
+    pub fn send_tracked(self, task: &crate::activity::TaskHandle) -> Sent {
+        task.detail(&self.collection.folder);
+        self.send_photos(&mut |done, total| {
+            task.progress(done as u64, total as u64);
+            !task.is_cancelled()
+        })
+    }
+
     /// Render and send (no session needed: run it on a worker thread). `progress(done, total)`
     /// returns false to stop. The opened service is told `begin` first (its failure fails every
     /// photo) and `finish` last, after a cancel too.
     pub fn execute(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> Outcome {
+        self.send_photos(progress).finish()
+    }
+
+    /// The first half of [`Plan::execute`]: open the service, `begin` it and send the photos. The app records
+    /// what was sent ([`record`]) before the second half ([`Sent::finish`]), so a `finish` that is cut off
+    /// (Quit Anyway's timer) loses no link.
+    pub fn send_photos(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> Sent {
         let total = self.len();
         let info = self.run_info();
         let mut out = Outcome {
@@ -513,7 +535,7 @@ impl Plan {
             Ok(x) => x,
             Err(e) => {
                 out.failed.extend(self.jobs.iter().map(|j| (j.photo, e.to_string())));
-                return out;
+                return Sent { out, svc: None };
             }
         };
         if let Err(e) = svc.begin(&info) {
@@ -521,13 +543,31 @@ impl Plan {
             out.failed.extend(self.jobs.iter().map(|j| (j.photo, why.clone())));
             // a removal that didn't happen stays to remove next time
             out.failed.extend(self.removals.iter().map(|(p, _)| (*p, why.clone())));
-            return out;
+            return Sent { out, svc: None };
         }
         out.cancelled = !send(svc.as_mut(), self.removals, self.jobs, progress, &mut out, total);
-        let summary = lcc_publish::RunSummary { results: run_results(&out), cancelled: out.cancelled };
-        match svc.finish(&summary) {
-            Ok(url) => out.url = url,
-            Err(e) => out.warnings.push(format!("the service couldn't finish the run: {e}")),
+        Sent { out, svc: Some(svc) }
+    }
+}
+
+/// A run whose photos are sent and whose service has not yet been told it is over. Call [`Sent::finish`]:
+/// dropping it leaves a service that began without its `finish` (a plug-in never sees `publish.end`).
+pub struct Sent {
+    pub out: Outcome,
+    /// `None` when the service never began: it hears no `finish`.
+    svc: Option<Box<dyn lcc_publish::PublishService>>,
+}
+
+impl Sent {
+    /// Tell the service the run is over (`finish`, after a cancel too) and take its answer into the outcome.
+    pub fn finish(self) -> Outcome {
+        let Sent { mut out, svc } = self;
+        if let Some(mut svc) = svc {
+            let summary = lcc_publish::RunSummary { results: run_results(&out), cancelled: out.cancelled };
+            match svc.finish(&summary) {
+                Ok(url) => out.url = url,
+                Err(e) => out.warnings.push(format!("the service couldn't finish the run: {e}")),
+            }
         }
         out
     }
@@ -613,10 +653,17 @@ fn render_batch(batch: Vec<crate::export::PreparedExport>) -> Vec<std::result::R
 
 /// Record a run's links (app bookkeeping, not an undo step).
 pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
+    let warnings = record(s, &out)?;
+    Ok(report(&out, warnings))
+}
+
+/// Save what a run sent and removed (the links, the sidecar records): [`apply`] without the report. Returns the
+/// warnings of the records that couldn't be saved. The app calls it as soon as the photos are sent, before the
+/// service's `finish`, and [`report`] once that has answered.
+pub fn record(s: &mut Session, out: &Outcome) -> Result<Vec<String>> {
     let acct = lcc_publish::account_id(&out.service, out.album);
     let now = lcc_catalog::rules::now();
-    let mut warnings = record_sidecars(s, &out, &acct);
-    warnings.extend(out.warnings.iter().cloned());
+    let warnings = record_sidecars(s, out, &acct);
     let mut ops = Vec::new();
     for (photo, remote_id, fp, _) in &out.published {
         if s.catalog.photo(*photo).is_none() {
@@ -646,6 +693,12 @@ pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
     if !ops.is_empty() {
         s.apply_system(Op::Batch { ops })?;
     }
+    Ok(warnings)
+}
+
+/// A run's result: what [`record`] saved, plus the run's own warnings (the service couldn't finish it).
+pub fn report(out: &Outcome, mut warnings: Vec<String>) -> Value {
+    warnings.extend(out.warnings.iter().cloned());
     let mut r = json!({
         "collection": out.album.0,
         "published": out.published.iter().map(|(p, r, _, _)| json!({"id": p.0, "remoteId": r})).collect::<Vec<_>>(),
@@ -659,7 +712,7 @@ pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
-    Ok(r)
+    r
 }
 
 /// Keep the collection's record of the sidecars written with each published file (Hard Drive:
@@ -715,8 +768,15 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut runs = Vec::new();
     for a in albums {
         let plan = plan(s, a)?;
-        let out = plan.execute(&mut |_, _| true);
+        // a row of its own, so the run can be stopped; a stopped run ends the ones after it too
+        let row = s.activity.start("publish", "Publish", crate::activity::Cancel::Flag(Default::default()));
+        let out = plan.execute_tracked(&row.handle());
+        let stopped = out.cancelled;
+        drop(row);
         runs.push(apply(s, out)?);
+        if stopped {
+            break;
+        }
     }
     Ok(json!({"runs": runs}))
 }

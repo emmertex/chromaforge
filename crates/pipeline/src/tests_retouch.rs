@@ -219,3 +219,49 @@ fn the_box_a_part_covers_holds_all_of_it_under_a_strong_lens_correction() {
     }
     assert_eq!(outside_the_box, 0, "{outside_the_box} pixels of the strip fall outside the box {x0}..{x1} x {y0}..{y1}");
 }
+
+/// The teeth's mask from a model grid much coarser than the photo (16² cells of 50 px on 800 px) follows
+/// the tooth's edge, not the grid's cells: the half-coverage contour lies within a few pixels of the
+/// hard edge in the photo along its whole length, and moves smoothly from row to row (the model's
+/// bilinear contour was off by up to half a cell and showed as steps and blocks).
+#[test]
+fn the_mask_of_a_coarse_grid_follows_the_photos_edge_not_the_grids_cells() {
+    let (w, h) = (800usize, 600usize);
+    let tooth = |x: usize, y: usize| disc((x as f64 + 0.5) / w as f64, (y as f64 + 0.5) / h as f64);
+    let img = Rgb32f::from_fn(w, h, |x, y| if tooth(x, y) { [0.62, 0.55, 0.36] } else { [0.30, 0.30, 0.30] });
+    let side = 16;
+    let logits: Vec<f32> = (0..side * side)
+        .map(|i| {
+            let (x, y) = (((i % side) as f64 + 0.5) / side as f64, ((i / side) as f64 + 0.5) / side as f64);
+            if disc(x, y) { 12.0 } else { -12.0 }
+        })
+        .collect();
+    let grid = crate::masks::SegGrid::new(&SegMask::from_logits(side, &logits)).expect("a grid");
+    let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+    let (x0, y0, cover) = retouch::refined_coverage(&grid, &frame, &img, w, h).expect("the mask covers part of the photo");
+    // the photo's tooth: an ellipse of 120 × 90 px half axes at (280, 300)
+    let (cx, cy, rx, ry) = (0.35 * w as f64, 0.5 * h as f64, 0.15 * w as f64, 0.15 * h as f64);
+    let mut left = Vec::new();
+    let mut worst = 0.0_f64;
+    for y in (cy - 0.8 * ry) as usize..(cy + 0.8 * ry) as usize {
+        let Some(row) = y.checked_sub(y0).filter(|r| *r < cover.height).map(|r| &cover.data[r * cover.width..(r + 1) * cover.width]) else {
+            panic!("row {y} is outside the mask's box");
+        };
+        let u = (y as f64 + 0.5 - cy) / ry;
+        let half = rx * (1.0 - u * u).sqrt();
+        // (a contour that is nearly horizontal, near the tooth's top and bottom, moves sideways by a lot for a small
+        // step across it: the error is the distance to the edge across it, not along the row)
+        let across = 1.0 / (1.0 + (rx / ry * u / (1.0 - u * u).sqrt()).powi(2)).sqrt();
+        let found = row.iter().position(|c| *c >= 0.5).map(|x| (x + x0) as f64);
+        let found = found.expect("the mask reaches the tooth");
+        let right = row.iter().rposition(|c| *c >= 0.5).map(|x| (x + x0 + 1) as f64).expect("the mask reaches the tooth");
+        worst = f64::max(worst, f64::max((found - (cx - half)).abs(), (right - (cx + half)).abs()) * across);
+        left.push(found);
+    }
+    // (the model's cells say only "tooth" or "not" at their centres: where the photo's edge runs between two
+    // centres the contour can sit a few pixels off, a fifth of a cell at most; unrefined it sat up to half a cell
+    // off, 25 px, and showed as steps)
+    assert!(worst <= 8.0, "the mask's edge is {worst} px from the photo's, across the edge");
+    let steps = left.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0, f64::max);
+    assert!(steps <= 4.0, "the edge moves by {steps} px between two rows");
+}

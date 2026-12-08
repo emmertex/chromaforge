@@ -266,11 +266,20 @@ pub fn delete_sources(app: &mut LccApp, id: u64) -> Result<Value, String> {
 /// The refusal in the person's language.
 fn refusal_text(r: &lcc_engine::merge::PixelShiftRefusal) -> String {
     use lcc_engine::merge::PixelShiftRefusal as R;
-    use lcc_raw::pixel_shift::SeriesError as S;
+    use lcc_raw::pixel_shift::{HeaderError as H, SeriesError as S};
     let reason = match r {
         R::NotFiles { name } => crate::i18n::tr_format!("{name} is not a photo file", name = name),
         R::Unreadable { name, reason } => crate::i18n::tr_format!("{name} could not be read: {reason}", name = name, reason = reason),
-        R::NotFrame { name, .. } => crate::i18n::tr_format!("{name} is not a pixel-shift frame", name = name),
+        R::NotFrame { name, why } => match why {
+            // a file that could be a frame but is damaged or cut short is told apart from one that is not a frame
+            H::Malformed | H::NoExifIfd | H::MakerNoteUnreadable | H::IncompletePixelShiftTags => {
+                crate::i18n::tr_format!("{name} is damaged or cut short, so its Pixel Shift information cannot be read", name = name)
+            }
+            H::Unreadable(reason) => crate::i18n::tr_format!("{name} could not be read: {reason}", name = name, reason = reason),
+            H::NotTiff | H::NoMakerNote | H::NotPixelShift | H::UnknownMode(_) => {
+                crate::i18n::tr_format!("{name} is not a pixel-shift frame", name = name)
+            }
+        },
         R::Unsupported(n) => crate::i18n::tr_format!("{n}-shot pixel-shift series are not supported yet", n = n),
         R::Series(e) => match e {
             S::Empty => crate::i18n::tr("Select the frames of a pixel-shift series").to_string(),
@@ -284,6 +293,11 @@ fn refusal_text(r: &lcc_engine::merge::PixelShiftRefusal) -> String {
             S::MixedCamera => crate::i18n::tr("The photos are from different cameras or lenses").to_string(),
             S::MixedExposure => crate::i18n::tr("The photos have different exposure settings").to_string(),
             S::MixedGeometry => crate::i18n::tr("The photos have different image sizes or areas").to_string(),
+            S::IncompleteMetadata { photo, .. } => {
+                crate::i18n::tr_format!("Photo {n} lacks camera or exposure information that the other photos have", n = photo)
+            }
+            S::NoCounter(n) => crate::i18n::tr_format!("Photo {n} has no exposure counter", n = n),
+            S::NoTime(n) => crate::i18n::tr_format!("Photo {n} has no capture time", n = n),
             S::CounterGap => crate::i18n::tr("The frames are not one burst: their exposure counters do not follow each other").to_string(),
             S::TimeGap => crate::i18n::tr("The frames were not shot one right after the other").to_string(),
         },
@@ -813,6 +827,38 @@ mod tests {
 
     fn area() -> egui::Rect {
         egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(520.0, 360.0))
+    }
+
+    /// Every refusal of a pixel-shift series has its own sentence: the photo named is the one at fault, and a damaged file is
+    /// not said to be "not a frame".
+    #[test]
+    fn each_pixel_shift_refusal_says_its_cause() {
+        use lcc_engine::merge::PixelShiftRefusal as R;
+        use lcc_raw::pixel_shift::{HeaderError as H, MetadataField, SeriesError as S};
+        let text = |r: R| refusal_text(&r);
+        let frame = |why: H| text(R::NotFrame { name: "A.NEF".into(), why });
+        // the cause is in the key words (the wording may change; the file or photo named, and what is wrong with it, may not)
+        let says = |t: &str, words: &[&str], not: &[&str]| {
+            for w in words {
+                assert!(t.contains(w), "{t:?} should say {w:?}");
+            }
+            for w in not {
+                assert!(!t.contains(w), "{t:?} should not say {w:?}");
+            }
+        };
+        says(&frame(H::NotPixelShift), &["A.NEF", "pixel-shift"], &["damaged", "could not be read"]);
+        for damaged in [H::Malformed, H::NoExifIfd, H::MakerNoteUnreadable, H::IncompletePixelShiftTags] {
+            let t = frame(damaged.clone());
+            says(&t, &["A.NEF", "damaged"], &["is not a pixel-shift frame"]);
+        }
+        says(&frame(H::Unreadable("disk".into())), &["A.NEF", "disk", "read"], &["damaged", "is not a pixel-shift frame"]);
+        let no_time = text(R::Series(S::NoTime(3)));
+        let no_counter = text(R::Series(S::NoCounter(4)));
+        let lacks = text(R::Series(S::IncompleteMetadata { field: MetadataField::Lens, photo: 5 }));
+        says(&no_time, &["3", "time"], &["4", "5"]);
+        says(&no_counter, &["4", "counter"], &["3", "5"]);
+        says(&lacks, &["5"], &["3", "4"]);
+        assert!(no_time != no_counter && no_counter != lacks && no_time != lacks, "each series refusal has its own sentence");
     }
 
     #[test]
