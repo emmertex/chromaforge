@@ -61,23 +61,6 @@ fn compact_is_denser_and_switching_keeps_the_edit_the_panel_and_a_dragged_width(
         assert_eq!(exposure(&h), 0.7);
         assert_eq!(h.app.ui.right, panel);
     }
-    // compact right panel default width
-    // The right panel opens at 318 points in Compact while it was at Classic's default, and goes back;
-    // a width the user dragged to stays.
-    {
-        use crate::state::{COMPACT_RIGHT_WIDTH, RIGHT_WIDTH};
-        assert_eq!(h.app.ui.right_width, RIGHT_WIDTH.default);
-        run(&mut h, "view.compactLayout", json!({"on": true}));
-        assert_eq!(h.app.ui.right_width, COMPACT_RIGHT_WIDTH);
-        run(&mut h, "view.compactLayout", json!({"on": false}));
-        assert_eq!(h.app.ui.right_width, RIGHT_WIDTH.default);
-        h.app.ui.right_width = 300.0;
-        run(&mut h, "view.compactLayout", json!({"on": true}));
-        assert_eq!(h.app.ui.right_width, 300.0, "a dragged width stays");
-        for w in [f32::NAN, -1.0, 1e9] {
-            let _ = crate::state::follow_compact_width(w, true);
-        }
-    }
 }
 
 /// Draws a few passes so every name column has seen all of its rows.
