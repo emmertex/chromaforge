@@ -122,6 +122,11 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 form.coll_name.clear();
                 ui.close();
             }
+            // the rule editor, as Create Smart Collection…; Create makes it a collection of this service
+            if ui.button(crate::i18n::tr("Create Smart Published Collection…")).clicked() {
+                let _ = app.run("dialog.smartAlbum", json!({"service": sid}));
+                ui.close();
+            }
             if ui.button(crate::i18n::tr("Publish All")).clicked() {
                 for c in svc["collections"].as_array().into_iter().flatten() {
                     if let Some(a) = c["album"].as_u64() {
@@ -158,9 +163,14 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             if resp.clicked() {
                 let _ = app.run("library.source", json!({"kind": "album", "id": album}));
             }
+            let smart = app.session.catalog.album(lcc_catalog::AlbumId(album)).is_some_and(|a| a.is_smart());
             resp.context_menu(|ui| {
                 if ui.button(crate::i18n::tr("Publish Now")).clicked() {
                     publish(app, ui.ctx(), album);
+                    ui.close();
+                }
+                if smart && ui.button(crate::i18n::tr("Edit Smart Collection…")).clicked() {
+                    let _ = app.run("dialog.smartAlbum", json!({"id": album}));
                     ui.close();
                 }
                 if ui.button(crate::i18n::tr("Mark as Up-to-Date")).clicked() {
@@ -569,5 +579,37 @@ mod tests {
         assert!(f.settings().is_err());
         f.plugin_settings = r#"{"a": 1}"#.into();
         assert_eq!(f.settings().unwrap()["a"], 1);
+    }
+
+    /// Create Smart Published Collection… opens the rule editor for the service; Create makes a smart collection in the
+    /// service's set that the service publishes, and its rules then open in the same editor.
+    #[test]
+    fn a_smart_published_collection_is_made_in_the_rule_editor() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-smart-published");
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let mut app = LccApp::new(session, Default::default());
+        let out = dir.join("out");
+        let svc = app.run("publish.createService", json!({"name": "Web", "dir": out.to_string_lossy()})).unwrap();
+        let (sid, set) = (svc["id"].as_str().unwrap().to_string(), svc["set"].as_u64().unwrap());
+
+        app.run("dialog.smartAlbum", json!({"service": sid})).unwrap();
+        let Some(mut dlg) = app.ui.dialog.take() else { panic!("no rule editor") };
+        let crate::state::Dialog::SmartRules { id: None, name, rules, publish, .. } = &mut dlg else { panic!("not a new smart collection: {dlg:?}") };
+        assert_eq!(publish.as_deref(), Some(sid.as_str()), "the editor is for the service");
+        *name = "Best".into();
+        *rules = serde_json::from_value(json!({"rules": [{"field": "rating", "op": "gte", "value": 4}]})).unwrap();
+        crate::panels::dialogs::confirm_dialog(&mut app, &dlg).unwrap();
+
+        let list = app.run("publish.services", json!({})).unwrap();
+        let colls = list["services"][0]["collections"].as_array().cloned().unwrap_or_default();
+        let album = colls.iter().find(|c| c["name"] == "Best").and_then(|c| c["album"].as_u64()).expect("published by the service");
+        let made = app.session.catalog.album(lcc_catalog::AlbumId(album)).unwrap();
+        assert!(made.is_smart(), "it keeps its rules");
+        assert_eq!(made.parent, Some(lcc_catalog::AlbumId(set)), "in the service's collection set");
+
+        // Edit Smart Collection… on it opens its rules
+        app.run("dialog.smartAlbum", json!({"id": album})).unwrap();
+        assert!(matches!(&app.ui.dialog, Some(crate::state::Dialog::SmartRules { id: Some(id), name, .. }) if *id == album && name == "Best"));
     }
 }

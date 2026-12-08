@@ -339,13 +339,13 @@ without importing the catalog again: only publish data is written, never a photo
   photo's path, else a master's original path. Photos not in the library are counted and left out.
 - A service published through the Immich plug-in (`lrc-immich-plugin`) becomes an Immich publish service (rendered,
   `deleteRemoved` off) on the connected account at the plug-in's server (or `account`). Each published collection
-  becomes a published collection, inside its collection sets; each published photo gets a publish link with its
-  asset as the render (`r:<asset id>`). A photo Lightroom lists under Modified Photos to Re-Publish has no
-  fingerprint, so it is Modified; the others are Published. A regular collection keeps Lightroom's members (a
-  photo published and taken out since is to remove). A smart collection keeps its rules (`lightroom_smart`) when they
-  convert and find at least half of the photos published in it, tried first without making the album
-  (`Catalog::smart_photos`); otherwise it holds the photos published in it, with a warning, so a rule that matches
-  differently here can't take them off the service. The collection's Immich album id goes to its album state file, so the first run uses that album.
+  becomes a published collection, inside its collection sets; each published photo gets a publish link with its asset
+  as the render (`r:<asset id>`). A photo Lightroom lists under Modified Photos to Re-Publish has no fingerprint, so
+  it is Modified; the others are Published. A regular collection keeps Lightroom's members (a photo published and
+  taken out since is to remove). A smart collection keeps its rules (`lightroom_smart`) when they convert and find at
+  least half of the photos published in it, tried first without making the album (`Catalog::smart_photos`); otherwise
+  it holds the photos published in it, with a warning, so a rule that matches differently here can't take them off the
+  service. The collection's Immich album id goes to its album state file, so the first run uses that album.
 - Other services (Flickr, folder publishers, …) are reported (photos, collections, servers), not imported. A service
   whose name is already a library's publish service is skipped, so a second run makes no second service.
 - `dryRun` reports the same numbers and changes nothing.

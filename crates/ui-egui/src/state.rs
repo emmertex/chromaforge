@@ -2632,6 +2632,10 @@ pub enum Dialog {
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
+        /// The publish service a new smart collection is published by (a smart published collection; ignored when
+        /// editing).
+        #[serde(default)]
+        publish: Option<String>,
     },
     /// `groups`: the settings groups the preset includes (`SettingsGroup` ids).
     CreatePreset {
