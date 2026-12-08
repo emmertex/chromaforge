@@ -42,6 +42,7 @@ pub mod dngupdate;
 pub mod dngwrite;
 pub mod flatfield;
 pub mod gaintable;
+mod grid_stats;
 pub mod highlight;
 mod hotpixel;
 #[cfg(feature = "jxl")]

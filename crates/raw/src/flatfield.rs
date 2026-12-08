@@ -12,7 +12,7 @@
 //! samples on one side of the point; the plane carries the slope out to it, where a mean would stop short of the
 //! fall-off. Points without usable samples are filled from their neighbours; then a 3 × 3 median and a Gaussian of
 //! [`SMOOTHING`] points, both padded by odd reflection (`2·edge − inner`, which continues a slope, so the corners
-//! keep theirs). Each gain is `centre / level`, clamped to [`MIN_GAIN`, `MAX_GAIN`]. The lattice lies on the
+//! keep theirs; [`crate::grid_stats`], shared with the vignetting calibration). Each gain is `centre / level`, clamped to [`MIN_GAIN`, `MAX_GAIN`]. The lattice lies on the
 //! frame's edges (origin 0, spacing `1/(n − 1)`), so the decoder's bilinear interpolation never extrapolates. The
 //! opcode layout follows the DNG specification (1.3+, chapter 6); filmcraft's `crates/dng/src/opcode.rs` was not
 //! needed. Sources: own design (the window plane fit, odd-reflection padding; the cell statistics and smoothing as
@@ -20,6 +20,7 @@
 
 use rayon::prelude::*;
 
+use crate::grid_stats::{smooth_levels, trimmed_mean};
 use crate::opcodes::{Area, Opcode};
 use crate::{Cfa, RawImage};
 
@@ -107,7 +108,7 @@ pub fn fit(reference: &RawImage) -> Result<FlatField, FlatFieldError> {
         let mut levels = site.levels([ph, pv]);
         fill_holes(&mut levels, ph, pv)
             .ok_or_else(|| FlatFieldError::Reference("the flat-field reference has too few usable samples (black or clipped)".into()))?;
-        let smooth = gaussian(&median3(&levels, ph, pv), ph, pv, SMOOTHING);
+        let smooth = smooth_levels(&levels, ph, pv, SMOOTHING);
         // the frame centre's level (between lattice points when their count is even)
         let centre = bilinear(&smooth, ph, pv, 0.5, 0.5);
         if !(centre.is_finite() && centre > 1e-4f64.log2()) {
@@ -226,7 +227,10 @@ fn fit_point(s: &[(f64, f64, f64)]) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    let Some(first) = plane(s.iter()) else { return Some(trimmed_mean(s)) };
+    let Some(first) = plane(s.iter()) else {
+        let mut z: Vec<f64> = s.iter().map(|p| p.2).collect();
+        return Some(trimmed_mean(&mut z, OUTLIER_SHARE / 2.0, f64::NAN));
+    };
     let mut res: Vec<(f64, usize)> = s.iter().enumerate().map(|(k, &(x, y, z))| ((z - first.at(x, y)).abs(), k)).collect();
     let keep = s.len() - ((s.len() as f64 * OUTLIER_SHARE) as usize).min(s.len().saturating_sub(3));
     if keep < res.len() {
@@ -290,15 +294,6 @@ fn plane<'a>(pts: impl Iterator<Item = &'a (f64, f64, f64)>) -> Option<Plane> {
     (p.a.is_finite() && p.b.is_finite() && p.c.is_finite()).then_some(p)
 }
 
-/// Mean of the `z`s without the lowest and highest [`OUTLIER_SHARE`] / 2 each.
-fn trimmed_mean(s: &[(f64, f64, f64)]) -> f64 {
-    let mut z: Vec<f64> = s.iter().map(|p| p.2).collect();
-    z.sort_unstable_by(f64::total_cmp);
-    let k = ((z.len() as f64 * OUTLIER_SHARE / 2.0) as usize).min(z.len().saturating_sub(1) / 2);
-    let kept = z.get(k..z.len() - k).unwrap_or(&z);
-    kept.iter().sum::<f64>() / kept.len().max(1) as f64
-}
-
 /// Fill the NaN points of a `cols × rows` lattice from their valid neighbours, a ring at a time; `None` when no point
 /// is valid.
 fn fill_holes(v: &mut [f64], cols: usize, rows: usize) -> Option<()> {
@@ -337,81 +332,6 @@ fn fill_holes(v: &mut [f64], cols: usize, rows: usize) -> Option<()> {
     Some(())
 }
 
-/// Value of a `cols × rows` lattice at `(c, r)`, extended past its edges by odd reflection (`2·edge − mirror`), which
-/// continues a linear ramp exactly. Each axis is reflected in turn, so corners continue a plane too.
-fn padded(v: &[f64], cols: usize, rows: usize, c: isize, r: isize) -> f64 {
-    let (ci, ri) = (cols as isize, rows as isize);
-    // (edge index, mirrored index) for an index outside 0..n; a mirrored index still outside (a kernel wider than the
-    // lattice) is reflected again by the recursion, each bounce n − 1 ≥ 1 nearer, so any depth stays linear
-    let mirror = |i: isize, n: isize| -> (isize, isize) { if i < 0 { (0, -i) } else { (n - 1, 2 * (n - 1) - i) } };
-    // (an axis of one point has no slope to continue: it stays as it is)
-    if (c < 0 || c >= ci) && cols < 2 {
-        return padded(v, cols, rows, 0, r);
-    }
-    if (r < 0 || r >= ri) && rows < 2 {
-        return padded(v, cols, rows, c, 0);
-    }
-    if c < 0 || c >= ci {
-        let (e, m) = mirror(c, ci);
-        return 2.0 * padded(v, cols, rows, e, r) - padded(v, cols, rows, m, r);
-    }
-    if r < 0 || r >= ri {
-        let (e, m) = mirror(r, ri);
-        return 2.0 * padded(v, cols, rows, c, e) - padded(v, cols, rows, c, m);
-    }
-    v.get(r as usize * cols + c as usize).copied().unwrap_or(0.0)
-}
-
-/// 3 × 3 median, odd-reflection padded.
-fn median3(v: &[f64], cols: usize, rows: usize) -> Vec<f64> {
-    let mut out = Vec::with_capacity(v.len());
-    for r in 0..rows as isize {
-        for c in 0..cols as isize {
-            let mut k = [0.0f64; 9];
-            let mut i = 0;
-            for dr in -1..=1 {
-                for dc in -1..=1 {
-                    if let Some(slot) = k.get_mut(i) {
-                        *slot = padded(v, cols, rows, c + dc, r + dr);
-                    }
-                    i += 1;
-                }
-            }
-            k.sort_unstable_by(f64::total_cmp);
-            let [_, _, _, _, median, ..] = k;
-            out.push(median);
-        }
-    }
-    out
-}
-
-/// Separable Gaussian of σ `sigma` points, odd-reflection padded.
-fn gaussian(v: &[f64], cols: usize, rows: usize, sigma: f64) -> Vec<f64> {
-    if sigma.is_nan() || sigma <= 0.0 {
-        return v.to_vec();
-    }
-    let radius = (3.0 * sigma).ceil() as isize;
-    let kernel: Vec<f64> = (-radius..=radius).map(|i| (-(i * i) as f64 / (2.0 * sigma * sigma)).exp()).collect();
-    let sum: f64 = kernel.iter().sum();
-    let kernel: Vec<f64> = kernel.iter().map(|k| k / sum).collect();
-    let pass = |src: &[f64], horizontal: bool| -> Vec<f64> {
-        let mut out = Vec::with_capacity(src.len());
-        for r in 0..rows as isize {
-            for c in 0..cols as isize {
-                let mut acc = 0.0;
-                for (k, i) in kernel.iter().zip(-radius..=radius) {
-                    let (cc, rr) = if horizontal { (c + i, r) } else { (c, r + i) };
-                    acc += k * padded(src, cols, rows, cc, rr);
-                }
-                out.push(acc);
-            }
-        }
-        out
-    };
-    let horizontal = pass(v, true);
-    pass(&horizontal, false)
-}
-
 /// A `cols × rows` lattice (points at `i / (n − 1)`) at relative position `(u, v)`, bilinear.
 fn bilinear(g: &[f64], cols: usize, rows: usize, u: f64, v: f64) -> f64 {
     let fx = u.clamp(0.0, 1.0) * (cols - 1) as f64;
@@ -444,6 +364,7 @@ pub fn apply(ff: &FlatField, target: &mut RawImage) -> Result<(), FlatFieldError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid_stats::{gaussian, median3};
     use crate::{BlackLevel, OpcodeLists, RawData, RawFormat, Rect};
 
     /// A synthetic RGGB mosaic: `level(x, y, colour)` in [0, 1] over a 12-bit range with black 256.

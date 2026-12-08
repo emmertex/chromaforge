@@ -28,6 +28,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::gaintable::SourcePlacement;
+use crate::grid_stats::{smooth_levels, trimmed_mean};
 use crate::{Normalized, RawImage, Rect, SensorWindow, stretched_height};
 
 /// Version of the [`VignettingMeasurement`] record.
@@ -137,13 +138,18 @@ impl Default for VignettingCalibrationOptions {
     }
 }
 
+/// Whether a Gaussian smoothing σ (cells) is one a grid is smoothed with: finite, 0 to 16.
+fn smoothing_in_range(sigma: f64) -> bool {
+    sigma.is_finite() && (0.0..=16.0).contains(&sigma)
+}
+
 impl VignettingCalibrationOptions {
     fn validate(&self) -> Result<(), VignettingCalibrationError> {
         let bad = |why: &str| Err(VignettingCalibrationError::BadOptions(why.to_string()));
         if !(MIN_GRID..=MAX_GRID).contains(&self.long_cells) {
             return bad("the grid needs 2 to 256 cells along the long side");
         }
-        if !(self.smoothing.is_finite() && (0.0..=16.0).contains(&self.smoothing)) {
+        if !smoothing_in_range(self.smoothing) {
             return bad("smoothing must be 0 to 16 cells");
         }
         if !(self.trim.is_finite() && (0.0..0.5).contains(&self.trim)) {
@@ -289,7 +295,7 @@ pub fn cell_means(n: &Normalized, grid: [usize; 2], opts: &VignettingCalibration
                 if fraction > opts.max_clipped {
                     return Err(VignettingCalibrationError::Clipped { col, row, percent: fraction * 100.0 });
                 }
-                out.push(trimmed_mean(&mut buf, opts.trim));
+                out.push(trimmed_mean(&mut buf, opts.trim, f64::NAN));
             }
             Ok(out)
         })
@@ -302,91 +308,17 @@ pub fn cell_means(n: &Normalized, grid: [usize; 2], opts: &VignettingCalibration
     Ok(CellGrid { sensor: [w, h], grid, means })
 }
 
-/// The mean of `v` without its lowest and highest `trim` fraction.
-fn trimmed_mean(v: &mut [f32], trim: f64) -> f64 {
-    v.sort_unstable_by(f32::total_cmp);
-    let n = v.len();
-    let k = ((n as f64 * trim).floor() as usize).min(n.saturating_sub(1) / 2);
-    let kept = v.get(k..n - k).unwrap_or(v);
-    if kept.is_empty() {
-        return 0.0;
-    }
-    kept.iter().map(|&x| f64::from(x)).sum::<f64>() / kept.len() as f64
-}
-
-/// Value of a `cols × rows` grid at `(c, r)`, extended past its edges by odd reflection (`2·edge − mirror`), which
-/// continues a linear ramp exactly. Each axis is reflected in turn, so corners continue a plane too.
-fn padded(v: &[f64], cols: usize, rows: usize, c: isize, r: isize) -> f64 {
-    let (ci, ri) = (cols as isize, rows as isize);
-    let mirror = |i: isize, n: isize| -> (isize, isize) {
-        // (edge index, mirrored index) for an index outside 0..n; a mirrored index still outside (a kernel wider than
-        // the grid) is reflected again by the recursion, each bounce n − 1 ≥ 1 nearer, so any depth stays linear
-        if i < 0 { (0, -i) } else { (n - 1, 2 * (n - 1) - i) }
-    };
-    if c < 0 || c >= ci {
-        let (e, m) = mirror(c, ci);
-        return 2.0 * padded(v, cols, rows, e, r) - padded(v, cols, rows, m, r);
-    }
-    if r < 0 || r >= ri {
-        let (e, m) = mirror(r, ri);
-        return 2.0 * padded(v, cols, rows, c, e) - padded(v, cols, rows, c, m);
-    }
-    v.get(r as usize * cols + c as usize).copied().unwrap_or(0.0)
-}
-
-/// 3 × 3 median, odd-reflection padded.
-fn median3(v: &[f64], cols: usize, rows: usize) -> Vec<f64> {
-    let mut out = Vec::with_capacity(v.len());
-    for r in 0..rows as isize {
-        for c in 0..cols as isize {
-            let mut k = [0.0f64; 9];
-            let mut i = 0;
-            for dr in -1..=1 {
-                for dc in -1..=1 {
-                    if let Some(slot) = k.get_mut(i) {
-                        *slot = padded(v, cols, rows, c + dc, r + dr);
-                    }
-                    i += 1;
-                }
-            }
-            k.sort_unstable_by(f64::total_cmp);
-            let [_, _, _, _, median, ..] = k;
-            out.push(median);
-        }
-    }
-    out
-}
-
-/// Separable Gaussian of σ `sigma` cells, odd-reflection padded.
-fn gaussian(v: &[f64], cols: usize, rows: usize, sigma: f64) -> Vec<f64> {
-    if sigma.is_nan() || sigma <= 0.0 {
-        return v.to_vec();
-    }
-    let radius = (3.0 * sigma).ceil() as isize;
-    let kernel: Vec<f64> = (-radius..=radius).map(|i| (-(i * i) as f64 / (2.0 * sigma * sigma)).exp()).collect();
-    let sum: f64 = kernel.iter().sum();
-    let kernel: Vec<f64> = kernel.iter().map(|k| k / sum).collect();
-    let pass = |src: &[f64], horizontal: bool| -> Vec<f64> {
-        let mut out = Vec::with_capacity(src.len());
-        for r in 0..rows as isize {
-            for c in 0..cols as isize {
-                let mut acc = 0.0;
-                for (k, i) in kernel.iter().zip(-radius..=radius) {
-                    let (cc, rr) = if horizontal { (c + i, r) } else { (c, r + i) };
-                    acc += k * padded(src, cols, rows, cc, rr);
-                }
-                out.push(acc);
-            }
-        }
-        out
-    };
-    let h = pass(v, true);
-    pass(&h, false)
-}
-
 /// A grid of cell levels in log2 (EV), 3 × 3 median and Gaussian smoothed as [`build`] does. Higher = brighter.
 pub fn smooth_ev(cells: &CellGrid, opts: &VignettingCalibrationOptions) -> Result<Vec<f64>, VignettingCalibrationError> {
     let [cols, rows] = cells.grid;
+    // (a public entry: its grid and σ are not necessarily the ones `cell_means` and `validate` vetted. A grid whose size
+    // disagrees with its cells, or a σ whose kernel would be huge, is an error, not a hang or an allocation failure)
+    if cols.checked_mul(rows) != Some(cells.means.len()) {
+        return Err(VignettingCalibrationError::Invalid("the cells don't match their grid".into()));
+    }
+    if !smoothing_in_range(opts.smoothing) {
+        return Err(VignettingCalibrationError::BadOptions("smoothing must be 0 to 16 cells".into()));
+    }
     let mut ev = Vec::with_capacity(cells.means.len());
     for (i, &m) in cells.means.iter().enumerate() {
         if !(m.is_finite() && m > 1e-6) {
@@ -394,8 +326,7 @@ pub fn smooth_ev(cells: &CellGrid, opts: &VignettingCalibrationOptions) -> Resul
         }
         ev.push(m.log2());
     }
-    let ev = median3(&ev, cols, rows);
-    Ok(gaussian(&ev, cols, rows, opts.smoothing))
+    Ok(smooth_levels(&ev, cols, rows, opts.smoothing))
 }
 
 /// Measure a flat-field reference: `n` is the reference's [`RawImage::normalized`] data, with no vignetting or lens
