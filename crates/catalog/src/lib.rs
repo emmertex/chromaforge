@@ -267,6 +267,11 @@ pub enum Op {
         id: PhotoId,
         analysis: Option<crate::Analysis>,
     },
+    /// Detailed Assisted Culling report (Catalog format 26, issue #1996).
+    SetCullReport {
+        id: PhotoId,
+        report: Option<Box<crate::CullReport>>,
+    },
     /// Rename a photo: its file name and the source it points to. Applying the op never touches
     /// the disk — the engine moves the file before it commits (and on undo/redo).
     SetFile {
@@ -874,6 +879,14 @@ impl Catalog {
         })
     }
 
+    /// The photos a smart album with `filter` as its rules would hold (deleted ones left out), without making the
+    /// album: what [`Catalog::album_photos`] lists for it once made. Rules no album holds yet can't be tested by
+    /// another album, so they need no guard against a loop through themselves.
+    pub fn smart_photos(&self, filter: &Filter) -> Vec<PhotoId> {
+        let prepared = filter.prepare_album(self);
+        self.photos.values().filter(|p| !p.deleted && filter.matches_in(p, self, &prepared)).map(|p| p.id).collect()
+    }
+
     /// The photos of an album: the stored list, or a smart album's current matches (id order).
     pub fn album_photos(&self, id: AlbumId) -> Vec<PhotoId> {
         match self.albums.get(&id) {
@@ -1201,7 +1214,7 @@ impl Catalog {
             | Op::SetExported { .. }
             | Op::SetMergeSources { .. }
             | Op::SetCompanion { .. } => self.changes.now = Aspects::FILE,
-            Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
+            Op::SetAnalysis { .. } | Op::SetCullReport { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetDevelop { .. }
             | Op::SetVersions { .. }
             | Op::SetHistory { .. }
@@ -1546,6 +1559,10 @@ impl Catalog {
             Op::SetAnalysis { id, analysis } => {
                 let p = self.photo_mut(id)?;
                 Op::SetAnalysis { id, analysis: std::mem::replace(&mut p.analysis, analysis) }
+            }
+            Op::SetCullReport { id, report } => {
+                let p = self.photo_mut(id)?;
+                Op::SetCullReport { id, report: std::mem::replace(&mut p.cull_report, report) }
             }
             Op::SetCaptured { id, captured } => {
                 if let Some(c) = &captured
@@ -2014,6 +2031,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::Relink { .. }
         | Op::SetCompanion { .. }
         | Op::SetAnalysis { .. }
+        | Op::SetCullReport { .. }
         | Op::SetDevelop { .. }
         | Op::SetVersions { .. }
         | Op::SetHistory { .. }
@@ -2207,6 +2225,8 @@ mod tests_background;
 mod tests_backup_prune;
 #[cfg(test)]
 mod tests_close;
+#[cfg(test)]
+mod tests_cull;
 #[cfg(test)]
 mod tests_custom_order;
 #[cfg(test)]

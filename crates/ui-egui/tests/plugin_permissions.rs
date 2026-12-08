@@ -78,7 +78,7 @@ fn module_file(dir: &Path, id: &str, request: &str) -> String {
 
 /// A plug-in `id` with `manifest`, whose command `go` sends `request` (as [`module_file`]).
 fn write_module(dir: &Path, id: &str, manifest: &str, request: &str) -> String {
-    let esc = |s: &str| s.replace('"', "\\\"");
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let src = format!(
         r#"(module
   (import "host" "call" (func $call (param i32 i32) (result i32)))
@@ -109,7 +109,7 @@ fn prepare_module_file(dir: &Path, id: &str) -> String {
     let manifest = json!({"id": id, "name": "Preparer", "version": "1.0.0", "permissions": {"catalog": true},
         "commands": [{"id": "go", "label": "Go", "prepare": true}]})
     .to_string();
-    let esc = |s: &str| s.replace('"', "\\\"");
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let request = r#"{"method":"catalog.stats","params":{}}"#;
     let src = format!(
         r#"(module

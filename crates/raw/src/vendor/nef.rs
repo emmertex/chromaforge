@@ -169,14 +169,45 @@ pub(super) fn default_crop(mn: Option<&makernote::MakerNote>, w: usize, h: usize
 /// the origin centres it on the sensor.
 const CROP_HI_SPEED: u16 = 0x001b;
 
+/// What a file says about where its stored frame sits on the full sensor ([`CROP_HI_SPEED`]).
+pub(crate) enum Stated {
+    /// The tag describes a window inside the sensor: `(sensor size, origin, size)`.
+    Window([usize; 2], [usize; 2], [usize; 2]),
+    /// The file has no such tag (not a Nikon NEF, an older body, or a header that doesn't parse as TIFF with a maker note):
+    /// it says nothing.
+    Nothing,
+    /// The tag is there but its values don't describe a window inside the sensor (not seven numbers, a size of 0, a window
+    /// past the sensor, a number too large): the file says something that cannot be read.
+    Unreadable,
+}
+
+/// What the file states about where its stored frame sits ([`Stated`]). Only a tag that is present and unreadable is
+/// [`Stated::Unreadable`]: every other way of not having a window is [`Stated::Nothing`], which the callers treat as
+/// "not stated" (a photo of any other camera has none).
+pub(crate) fn stated_window(bytes: &[u8]) -> Stated {
+    let Ok(tiff) = Tiff::parse(bytes) else { return Stated::Nothing };
+    let make = tiff.ifds.first().and_then(|i| i.string(t::MAKE)).unwrap_or_default();
+    let Some(mn) =
+        tiff.exif().and_then(|x| x.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make))
+    else {
+        return Stated::Nothing;
+    };
+    let Some(values) = mn.ifd.u64s(CROP_HI_SPEED) else { return Stated::Nothing };
+    match window_from_crop_hi_speed(&values) {
+        Some((sensor, origin, size)) => Stated::Window(sensor, origin, size),
+        None => Stated::Unreadable,
+    }
+}
+
 /// Where a NEF's stored frame sits on the full sensor ([`CROP_HI_SPEED`]): `(sensor size, origin, size)`, or `None`
-/// when the file has no such tag or its values don't describe a window inside the sensor.
+/// when the file has no such tag or its values don't describe a window inside the sensor ([`stated_window`] tells the
+/// two apart).
+#[cfg(test)]
 pub(crate) fn sensor_window(bytes: &[u8]) -> Option<([usize; 2], [usize; 2], [usize; 2])> {
-    let tiff = Tiff::parse(bytes).ok()?;
-    let make = tiff.ifds.first()?.string(t::MAKE).unwrap_or_default();
-    let e = tiff.exif()?.get(t::MAKER_NOTE)?;
-    let mn = makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make)?;
-    window_from_crop_hi_speed(&mn.ifd.u64s(CROP_HI_SPEED)?)
+    match stated_window(bytes) {
+        Stated::Window(sensor, origin, size) => Some((sensor, origin, size)),
+        Stated::Nothing | Stated::Unreadable => None,
+    }
 }
 
 fn window_from_crop_hi_speed(v: &[u64]) -> Option<([usize; 2], [usize; 2], [usize; 2])> {
@@ -984,6 +1015,46 @@ pub(crate) mod tests {
         assert_eq!((w.sensor, w.origin, w.size), ([8288, 5520], [688, 0], [6912, 5520]));
         assert_eq!(crate::sensor_window(&bytes, [6900, 5520]), None, "a stored frame that isn't the active area");
         assert_eq!(crate::sensor_window(&bytes, [8288, 5520]), None);
+    }
+
+    /// What the file said, told apart (F28): a window of the active area's size, a window of another size, no tag or no
+    /// Nikon maker note at all, and a tag that cannot be read. The window-or-nothing reader gives the same answers as before
+    /// for every one of them.
+    #[test]
+    fn the_typed_window_reader_tells_what_the_file_said() {
+        use crate::{SensorWindow, WindowRead};
+        let with = |v: Vec<u16>| {
+            let mut mn = IfdBuilder::new();
+            mn.set(CROP_HI_SPEED, Value::Short(v));
+            nef_with_note(t::compression::NONE, 16, vec![vec![0; 8 * 4 * 2]], 8, 4, 4, Some(mn))
+        };
+        let five_four = SensorWindow { sensor: [8288, 5520], origin: [688, 0], size: [6912, 5520] };
+        let bytes = with(vec![3, 8288, 5520, 6912, 5520, 688, 0]);
+        assert_eq!(crate::read_sensor_window(&bytes, [6912, 5520]), WindowRead::Window(five_four));
+        // a stated window of another size than the active area's: told, with what it stated
+        for other in [[6900, 5520], [6912, 5519], [8288, 5520], [0, 0]] {
+            assert_eq!(crate::read_sensor_window(&bytes, other), WindowRead::DoesNotMatchTheActiveArea(five_four), "{other:?}");
+        }
+        // the tag is there and cannot be read: past the sensor, no width, too few numbers
+        for bad in [
+            vec![3, 8288, 5520, 6912, 5520, 1400, 0],
+            vec![3, 8288, 5520, 0, 5520, 0, 0],
+            vec![3, 8288, 5520],
+            vec![3, 8288, 5520, 6912, 5520, 688, 0, 9],
+        ] {
+            assert_eq!(crate::read_sensor_window(&with(bad.clone()), [6912, 5520]), WindowRead::Unparsed, "{bad:?}");
+            assert_eq!(crate::sensor_window(&with(bad.clone()), [6912, 5520]), None, "{bad:?}");
+        }
+        // it says nothing: no maker note tag, not a TIFF, not even bytes, an empty file
+        let silent = nef(t::compression::NONE, 16, vec![vec![0; 64]], 8, 4, 4);
+        for (what, bytes) in [("no tag", silent), ("not a tiff", b"not a tiff".to_vec()), ("empty", Vec::new())] {
+            assert_eq!(crate::read_sensor_window(&bytes, [8, 4]), WindowRead::NotStated, "{what}");
+        }
+        // (the window-or-nothing reader is the typed one's window)
+        assert_eq!(crate::read_sensor_window(&bytes, [6912, 5520]).window(), crate::sensor_window(&bytes, [6912, 5520]));
+        assert_eq!(WindowRead::NotStated.window(), None);
+        assert_eq!(WindowRead::Unparsed.window(), None);
+        assert_eq!(WindowRead::DoesNotMatchTheActiveArea(five_four).window(), None);
     }
 
     /// [`nef`] with an optional maker note (`Nikon\0` v2 header + embedded big-endian TIFF holding `note`).

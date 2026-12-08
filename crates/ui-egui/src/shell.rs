@@ -65,8 +65,17 @@ fn left(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 /// Tab outside a text field toggles panels (Classic): keep it from moving egui's focus. A Tab
-/// the keymap gives no command (the Alternative set's) moves the keyboard focus, as usual.
+/// the keymap gives no command (the Alternative set's) moves the keyboard focus, as usual. With a
+/// dialog or window over the app (`keyboard::modal_open`) Tab is the dialog's: it moves the focus,
+/// and nothing is held back.
 pub(crate) fn defer_tabs(app: &mut LccApp, raw: &mut egui::RawInput) {
+    // a dialog or window over the app owns Tab: it moves the focus through that surface, and a
+    // press held back here would wait in `deferred_tabs` and fold the side panels once it closes
+    // (checked first: a Tab queued on the frame the dialog opened goes even while a field is edited)
+    if crate::keyboard::modal_open(app) {
+        app.deferred_tabs.clear();
+        return;
+    }
     if app.text_focus || app.recording_shortcut.is_some() {
         return;
     }
@@ -108,6 +117,21 @@ mod tests {
         super::defer_tabs(&mut app, &mut raw);
         assert_eq!(raw.events.len(), 2, "Alternative: Tab moves the focus");
         assert!(app.deferred_tabs.is_empty());
+        crate::shortcuts::set_active(KeymapSet::Classic);
+        app.ui.settings.keymap_set = KeymapSet::Classic;
+        app.ui.dialog = Some(crate::state::Dialog::NewSmartAlbum { name: String::new(), parent: None });
+        let mut raw = egui::RawInput { events: vec![tab(false)], ..Default::default() };
+        app.deferred_tabs.push(egui::Modifiers::NONE);
+        app.text_focus = true;
+        super::defer_tabs(&mut app, &mut raw);
+        assert_eq!(raw.events.len(), 1, "a dialog is open: its Tab reaches egui's focus navigation");
+        assert!(app.deferred_tabs.is_empty(), "and no Tab waits to toggle the panels after it closes");
+        // the keymap editor recording a key inside a modal (Settings ▸ Shortcuts) still sees the Tab
+        app.text_focus = false;
+        app.recording_shortcut = Some(String::new());
+        let mut raw = egui::RawInput { events: vec![tab(false)], ..Default::default() };
+        super::defer_tabs(&mut app, &mut raw);
+        assert_eq!(raw.events.len(), 1, "a Tab pressed while recording a shortcut is left for the recorder");
         crate::shortcuts::set_active(KeymapSet::Classic);
     }
 }

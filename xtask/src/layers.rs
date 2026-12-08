@@ -49,6 +49,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("winjob", Class::Layer(0)),
     ("firstclick", Class::Layer(0)),
     ("opendocs", Class::Layer(0)),
+    ("quitrequest", Class::Layer(0)),
     // LibRaw (C++, opt-in) behind a C shim: the raw mosaic for `lcc_engine::raw_decoder`
     ("libraw", Class::Layer(0)),
     // dnglab's rawler (pure Rust, LGPL-2.1, opt-in): the raw mosaic for `lcc_engine::raw_decoder`

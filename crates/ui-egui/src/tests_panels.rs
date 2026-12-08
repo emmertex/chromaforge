@@ -1248,7 +1248,8 @@ fn album_dialogs_without_a_parent_still_deserialize() {
     assert!(matches!(d, Dialog::NewAlbum { parent: None, .. }));
     let d: Dialog = serde_json::from_value(json!({"kind": "newSmartAlbum", "name": "x"})).unwrap();
     assert!(matches!(d, Dialog::NewSmartAlbum { parent: None, .. }));
-    let mut v = serde_json::to_value(Dialog::SmartRules { id: None, name: "x".into(), rules: Default::default(), parent: Some(3) }).unwrap();
+    let mut v =
+        serde_json::to_value(Dialog::SmartRules { id: None, name: "x".into(), rules: Default::default(), parent: Some(3), publish: None }).unwrap();
     assert_eq!(v["parent"], 3);
     v.as_object_mut().unwrap().remove("parent");
     let d: Dialog = serde_json::from_value(v).unwrap();
@@ -3239,20 +3240,27 @@ fn assisted_culling_asks_about_the_eyes() {
     click(&mut h, "check:cullBlurryEyes");
     click(&mut h, "radio:cullSoftToo");
     click(&mut h, "check:cullMainOnly");
-    let Some(crate::state::Dialog::Cull { blurry_eyes, soft_eyes, everyone, closed_eyes, .. }) = h.app.ui.dialog.clone() else {
+    let Some(crate::state::Dialog::Cull { blurry_eyes, soft_eyes, everyone, closed_eyes, thresholds, .. }) = h.app.ui.dialog.clone() else {
         panic!("the dialog stays")
     };
-    assert!(blurry_eyes && soft_eyes && everyone && !closed_eyes);
+    assert!(blurry_eyes && soft_eyes && everyone && !closed_eyes && !thresholds.main_subjects_only);
 }
 
 /// Assisted Culling without a usable face model still scores, and says so: a toast names that Eyes Open was not scored
-/// (the answer's `eyesUnavailable`, which the dialog used to throw away).
+/// (the answer's `eyesUnavailable`, reported when the background scan completes).
 #[test]
 fn assisted_culling_says_when_the_eyes_were_not_scored() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
     exec(&mut h, "dialog.cull", json!({}));
     click(&mut h, "button:dialogOk");
-    assert!(h.app.ui.dialog.is_none(), "the dialog closes after the run");
+    assert!(h.app.ui.dialog.is_none(), "the dialog closes after the run starts");
+    let began = std::time::Instant::now();
+    while h.app.session.cull_analyze.is_some() && began.elapsed() < T {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    h.step();
+    assert!(h.app.session.cull_analyze.is_none(), "background analyze scan finished");
     assert!(
         h.app.ui.toasts.iter().any(|t| t.text.contains("Eyes Open was not scored")),
         "no face model in a test session, and the toast says Eyes Open was not scored: {:?}",

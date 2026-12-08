@@ -7,7 +7,7 @@
 //! 3. Blue at red sites (and red at blue): colour-difference average along the diagonal with the smaller
 //!    gradient (both diagonals when equal).
 
-use super::Mosaic;
+use super::{Mosaic, Plane};
 use crate::Rgb32f;
 use lcc_raster::par_rows;
 
@@ -51,7 +51,8 @@ pub(crate) fn green_plane(m: &Mosaic) -> Vec<f32> {
 pub(crate) fn ppg(m: &Mosaic) -> Rgb32f {
     let (w, h) = (m.w, m.h);
     let g = green_plane(m);
-    let gg = |x: isize, y: isize| g[super::reflect(y, h) * w + super::reflect(x, w)];
+    let gp = Plane::new(w, h, &g);
+    let gg = |x: isize, y: isize| gp.get(x, y);
     let mut out = Rgb32f::new(w, h);
     par_rows(&mut out.data, w, |y, row| {
         let y = y as isize;

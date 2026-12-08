@@ -122,6 +122,11 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
                 form.coll_name.clear();
                 ui.close();
             }
+            // the rule editor, as Create Smart Collection…; Create makes it a collection of this service
+            if ui.button(crate::i18n::tr("Create Smart Published Collection…")).clicked() {
+                let _ = app.run("dialog.smartAlbum", json!({"service": sid}));
+                ui.close();
+            }
             if ui.button(crate::i18n::tr("Publish All")).clicked() {
                 for c in svc["collections"].as_array().into_iter().flatten() {
                     if let Some(a) = c["album"].as_u64() {
@@ -158,9 +163,14 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             if resp.clicked() {
                 let _ = app.run("library.source", json!({"kind": "album", "id": album}));
             }
+            let smart = app.session.catalog.album(lcc_catalog::AlbumId(album)).is_some_and(|a| a.is_smart());
             resp.context_menu(|ui| {
                 if ui.button(crate::i18n::tr("Publish Now")).clicked() {
                     publish(app, ui.ctx(), album);
+                    ui.close();
+                }
+                if smart && ui.button(crate::i18n::tr("Edit Smart Collection…")).clicked() {
+                    let _ = app.run("dialog.smartAlbum", json!({"id": album}));
                     ui.close();
                 }
                 if ui.button(crate::i18n::tr("Mark as Up-to-Date")).clicked() {
@@ -493,50 +503,61 @@ pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
     if plan.is_empty() && plan.failed.is_empty() {
         return app.toast(ctx, crate::i18n::tr("Nothing to publish"));
     }
-    let work = move || plan.execute(&mut |_, _| true);
-    let done = |app: &mut LccApp, ctx: &egui::Context, out: lcc_engine::cmd::publish::Outcome| match lcc_engine::cmd::publish::apply(
-        &mut app.session,
-        out,
-    ) {
-        Ok(r) => {
-            let (p, rm, f) = (
-                r.field("published").as_array().map(Vec::len).unwrap_or(0),
-                r.field("removed").as_array().map(Vec::len).unwrap_or(0),
-                r.field("failed").as_array().map(Vec::len).unwrap_or(0),
-            );
-            let mut msg = format!("{} {p} · {} {rm}", crate::i18n::tr("Published"), crate::i18n::tr("removed"));
-            if f > 0 {
-                let first = r.field("failed")[0].field("error").as_str().unwrap_or_default();
-                msg.push_str(&format!(" · {} {f}: {first}", crate::i18n::tr("failed")));
-            }
-            // the service's last step failed (`publish.end`), or a record couldn't be saved
-            let warning = r.field("warnings")[0].as_str().filter(|w| !w.is_empty());
-            if let Some(w) = warning {
-                msg.push_str(&format!(" · {w}"));
-            }
-            if let Some(url) = r.field("url").as_str().filter(|u| !u.is_empty()) {
-                msg.push('\n');
-                msg.push_str(&crate::i18n::tr_format!("The collection is at {url}", url = url));
-            }
-            if f > 0 || warning.is_some() {
-                app.toast_error(ctx, msg);
-            } else {
-                app.toast(ctx, msg);
-            }
+    // two tasks: the photos are sent and then recorded here, and only then is the service told the run is over, so
+    // a `finish` that Quit Anyway cuts off loses no link
+    let work = move |task: lcc_engine::activity::TaskHandle| plan.send_tracked(&task);
+    let sent = |app: &mut LccApp, ctx: &egui::Context, sent: lcc_engine::cmd::publish::Sent| {
+        // links that can't be saved are told in the report; the service still hears the run is over
+        let warnings = match lcc_engine::cmd::publish::record(&mut app.session, &sent.out) {
+            Ok(w) => w,
+            Err(e) => vec![format!("the links couldn't be saved: {e}")],
+        };
+        let finish = crate::tasks::spawn(
+            app,
+            TASK,
+            crate::tasks::Row::Show(
+                "publish",
+                lcc_engine::activity::Cancel::MustFinish("the service is being told the run is over; the photos are already recorded"),
+            ),
+            move || sent.finish(),
+            move |app: &mut LccApp, ctx: &egui::Context, out: lcc_engine::cmd::publish::Outcome| {
+                show_result(app, ctx, lcc_engine::cmd::publish::report(&out, warnings));
+            },
+        );
+        if let Err(e) = finish {
+            app.toast_error(ctx, e);
         }
-        Err(e) => app.toast_error(ctx, e.to_string()),
     };
-    if let Err(e) = crate::tasks::spawn(
-        app,
-        TASK,
-        crate::tasks::Row::Show(
-            "publish",
-            lcc_engine::activity::Cancel::MustFinish("uploads and removes on the service; the links are recorded when it ends"),
-        ),
-        work,
-        done,
-    ) {
+    if let Err(e) = crate::tasks::spawn_tracked(app, TASK, "publish", Default::default(), work, sent) {
         app.toast_error(ctx, e);
+    }
+}
+
+/// The toast a finished run leaves: what it published, removed and failed, the service's warning, its address.
+fn show_result(app: &mut LccApp, ctx: &egui::Context, r: Value) {
+    let (p, rm, f) = (
+        r.field("published").as_array().map(Vec::len).unwrap_or(0),
+        r.field("removed").as_array().map(Vec::len).unwrap_or(0),
+        r.field("failed").as_array().map(Vec::len).unwrap_or(0),
+    );
+    let mut msg = format!("{} {p} · {} {rm}", crate::i18n::tr("Published"), crate::i18n::tr("removed"));
+    if f > 0 {
+        let first = r.field("failed")[0].field("error").as_str().unwrap_or_default();
+        msg.push_str(&format!(" · {} {f}: {first}", crate::i18n::tr("failed")));
+    }
+    // the service's last step failed (`publish.end`), or a record couldn't be saved
+    let warning = r.field("warnings")[0].as_str().filter(|w| !w.is_empty());
+    if let Some(w) = warning {
+        msg.push_str(&format!(" · {w}"));
+    }
+    if let Some(url) = r.field("url").as_str().filter(|u| !u.is_empty()) {
+        msg.push('\n');
+        msg.push_str(&crate::i18n::tr_format!("The collection is at {url}", url = url));
+    }
+    if f > 0 || warning.is_some() {
+        app.toast_error(ctx, msg);
+    } else {
+        app.toast(ctx, msg);
     }
 }
 
@@ -558,5 +579,37 @@ mod tests {
         assert!(f.settings().is_err());
         f.plugin_settings = r#"{"a": 1}"#.into();
         assert_eq!(f.settings().unwrap()["a"], 1);
+    }
+
+    /// Create Smart Published Collection… opens the rule editor for the service; Create makes a smart collection in the
+    /// service's set that the service publishes, and its rules then open in the same editor.
+    #[test]
+    fn a_smart_published_collection_is_made_in_the_rule_editor() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-smart-published");
+        let mut session = lcc_engine::Session::new().with_fs();
+        session.open_library(dir.join("lib"), false).unwrap();
+        let mut app = LccApp::new(session, Default::default());
+        let out = dir.join("out");
+        let svc = app.run("publish.createService", json!({"name": "Web", "dir": out.to_string_lossy()})).unwrap();
+        let (sid, set) = (svc["id"].as_str().unwrap().to_string(), svc["set"].as_u64().unwrap());
+
+        app.run("dialog.smartAlbum", json!({"service": sid})).unwrap();
+        let Some(mut dlg) = app.ui.dialog.take() else { panic!("no rule editor") };
+        let crate::state::Dialog::SmartRules { id: None, name, rules, publish, .. } = &mut dlg else { panic!("not a new smart collection: {dlg:?}") };
+        assert_eq!(publish.as_deref(), Some(sid.as_str()), "the editor is for the service");
+        *name = "Best".into();
+        *rules = serde_json::from_value(json!({"rules": [{"field": "rating", "op": "gte", "value": 4}]})).unwrap();
+        crate::panels::dialogs::confirm_dialog(&mut app, &dlg).unwrap();
+
+        let list = app.run("publish.services", json!({})).unwrap();
+        let colls = list["services"][0]["collections"].as_array().cloned().unwrap_or_default();
+        let album = colls.iter().find(|c| c["name"] == "Best").and_then(|c| c["album"].as_u64()).expect("published by the service");
+        let made = app.session.catalog.album(lcc_catalog::AlbumId(album)).unwrap();
+        assert!(made.is_smart(), "it keeps its rules");
+        assert_eq!(made.parent, Some(lcc_catalog::AlbumId(set)), "in the service's collection set");
+
+        // Edit Smart Collection… on it opens its rules
+        app.run("dialog.smartAlbum", json!({"id": album})).unwrap();
+        assert!(matches!(&app.ui.dialog, Some(crate::state::Dialog::SmartRules { id: Some(id), name, .. }) if *id == album && name == "Best"));
     }
 }
