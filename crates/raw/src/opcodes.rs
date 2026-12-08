@@ -625,14 +625,14 @@ impl OpcodeSummary {
         self.unrecognised_mandatory + self.malformed_mandatory + self.unread
     }
 
+    /// Known opcodes whose parameters were refused ([`Disposition::Malformed`]), optional or not.
+    pub fn refused(&self) -> usize {
+        self.malformed_optional + self.malformed_mandatory
+    }
+
     /// Everything the file declares that is not applied, except what the skip rule drops by design.
     pub fn left_out(&self) -> usize {
-        self.not_implemented
-            + self.unrecognised_optional
-            + self.unrecognised_mandatory
-            + self.malformed_optional
-            + self.malformed_mandatory
-            + self.unread
+        self.not_implemented + self.unrecognised_optional + self.unrecognised_mandatory + self.refused() + self.unread
     }
 }
 
