@@ -3156,6 +3156,8 @@ mod tests_crop_same;
 #[cfg(test)]
 mod tests_cull_suggest;
 #[cfg(test)]
+mod tests_default_crop;
+#[cfg(test)]
 mod tests_denoise;
 #[cfg(test)]
 #[cfg(feature = "denoise")]

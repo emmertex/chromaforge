@@ -546,8 +546,7 @@ pub struct SensorFrame {
 impl SensorFrame {
     pub fn new(active: [usize; 2], crop: Rect, pixel_aspect: f32, exif: Orientation) -> SensorFrame {
         let [aw, ah] = active;
-        let c = crop.clipped(aw, ah);
-        let crop = if c.width == 0 || c.height == 0 { Rect::new(0, 0, aw, ah) } else { c };
+        let crop = crop.default_crop(aw, ah, 1);
         let developed = [crop.width, stretched_height(crop.height, pixel_aspect)];
         SensorFrame { active, crop, developed, exif }
     }

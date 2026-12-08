@@ -311,8 +311,7 @@ impl RawImage {
         let a = self.active_area;
         let list3 = self.opcodes.list3.iter().map(|op| op.binned(k, a.width, a.height)).collect::<Option<Vec<_>>>()?;
         let whole = crate::Rect::new(0, 0, a.width, a.height);
-        let crop = self.crop.clipped(a.width, a.height);
-        let crop = if crop.width < k || crop.height < k { whole } else { crop };
+        let crop = self.crop.default_crop(a.width, a.height, k);
         // bin the default crop (relative to the active area) only, or all of it for `OpcodeList3` (cropped after)
         let c = if list3.is_empty() { crop } else { whole };
         let (bw, bh) = (c.width.checked_div(k)?, c.height.checked_div(k)?);
@@ -683,8 +682,7 @@ mod tests {
         let n = raw.normalized().unwrap();
         let cfa = n.cfa.clone().unwrap();
         let a = raw.active_area;
-        let crop = raw.crop.clipped(a.width, a.height);
-        let crop = if crop.width < k || crop.height < k { Rect::new(0, 0, a.width, a.height) } else { crop };
+        let crop = raw.crop.default_crop(a.width, a.height, k);
         let (bw, bh) = (crop.width / k, crop.height / k);
         let mut out = Rgb32f::new(bw, bh);
         let mut mask = vec![0u8; bw * bh];

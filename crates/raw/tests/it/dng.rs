@@ -1526,6 +1526,10 @@ fn malformed_gain_maps_profile_looks_and_semantic_masks_are_ignored() {
             let d = m.developed(Rect::new(0, 0, 8, 6), Rect::new(0, 0, 8, 6)).unwrap();
             assert_eq!((d.width, d.height), (m.width, m.height));
             assert!(m.developed(Rect::new(0, 0, 8, 6), Rect::new(8, 6, 0, 0)).is_none());
+            // a crop that is none (empty, or a pixel across: the develop keeps the whole area then) has no mask, one two across has
+            assert!(m.developed(Rect::new(0, 0, 8, 6), Rect::new(2, 1, 1, 4)).is_none());
+            assert!(m.developed(Rect::new(0, 0, 8, 6), Rect::new(2, 1, 4, 1)).is_none());
+            assert!(m.developed(Rect::new(0, 0, 8, 6), Rect::new(2, 1, 2, 2)).is_some());
         }
         // not a TIFF at all
         assert!(lcc_raw::semantic_masks(b"not a dng").is_empty());

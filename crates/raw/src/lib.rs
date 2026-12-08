@@ -641,13 +641,12 @@ pub fn stretched_height(height: usize, aspect: f32) -> usize {
 }
 
 /// Size of the developed image before orientation, from a default `crop`, the `active_area` and the pixel aspect: the crop
-/// (clipped to the area), else the whole area when the crop is a pixel or less on either side, with the rows stretched for
-/// non-square pixels. The one rule [`RawInfo::developed_size`] and the readers that put the developed size in their metadata
+/// (clipped to the area), else the whole area when the crop is a pixel or less on either side ([`Rect::default_crop`], as
+/// [`RawImage::develop`] keeps it), with the rows stretched for non-square pixels. The one rule [`RawInfo::developed_size`] and the readers that put the developed size in their metadata
 /// ([`RawImage::metadata`]'s `width`/`height`) share.
 pub(crate) fn developed_size_of(crop: Rect, active_area: Rect, pixel_aspect: f32) -> (usize, usize) {
-    let c = crop.clipped(active_area.width, active_area.height);
-    let (w, h) = if c.width > 1 && c.height > 1 { (c.width, c.height) } else { (active_area.width, active_area.height) };
-    (w, stretched_height(h, pixel_aspect))
+    let c = crop.default_crop(active_area.width, active_area.height, 1);
+    (c.width, stretched_height(c.height, pixel_aspect))
 }
 
 impl RawInfo {
@@ -655,6 +654,12 @@ impl RawInfo {
     /// stretched for non-square pixels.
     pub fn developed_size(&self) -> (usize, usize) {
         developed_size_of(self.crop, self.active_area, self.pixel_aspect)
+    }
+
+    /// The part of the active area (at the origin: `width × height` of it) that a develop keeps: the default crop, or all
+    /// of it when there is none ([`Rect::default_crop`], the rule of [`RawImage::develop_crop`]).
+    pub fn default_crop(&self) -> Rect {
+        self.crop.default_crop(self.active_area.width, self.active_area.height, 1)
     }
 }
 
@@ -785,6 +790,9 @@ impl Cfa {
     }
 }
 
+/// The fewest pixels a default crop may have in a direction and still be one ([`Rect::default_crop`]).
+pub const MIN_CROP_SIDE: usize = 2;
+
 /// Integer rectangle (pixels).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rect {
@@ -803,6 +811,26 @@ impl Rect {
         let x = self.x.min(w);
         let y = self.y.min(h);
         Rect { x, y, width: self.width.min(w - x), height: self.height.min(h - y) }
+    }
+
+    /// The one rule for "the default crop within a `w × h` area (a raw's active area), or the whole area when there is
+    /// none": this rectangle clipped to the area, and the whole area when the clipped one is under [`MIN_CROP_SIDE`] (2)
+    /// pixels wide or high, or under `block` when the develop bins blocks. Everything that needs the picture a raw
+    /// develops reads it through here ([`RawImage::develop_crop`], [`RawInfo::default_crop`], the developed size, the
+    /// binned develop's frame, the engine's lens frame and sensor placement, the merges' crop), so they cannot disagree
+    /// at the margin.
+    ///
+    /// A crop one pixel wide or high is no crop: it is not a picture a lens frame, a block or a warp can be placed in
+    /// (the same floor as [`OpticalFrame::within`](crate::opcodes::OpticalFrame::within) and [`RawImage::can_bin`]), and
+    /// the whole area is the better answer to a stray tag. (Before this one rule `RawImage::develop` kept a 1-pixel
+    /// crop while `developed_size` and the bin factors took the whole area, and the lens and the placement took the
+    /// crop.) `block` is 1 for a full-size develop and the block size `k` for one that bins `k × k` blocks: a crop that does
+    /// not hold one block is not binned, the whole area is. A caller that only has the block size to *predict* what a
+    /// binned develop gives (the bin factors) passes the same `k`.
+    pub fn default_crop(self, w: usize, h: usize, block: usize) -> Rect {
+        let c = self.clipped(w, h);
+        let min = block.max(MIN_CROP_SIDE);
+        if c.width < min || c.height < min { Rect::new(0, 0, w, h) } else { c }
     }
 }
 
@@ -1239,10 +1267,9 @@ impl RawImage {
     }
 
     /// The part of a `width × height` demosaiced picture (the active area) that [`Self::develop`] keeps: the default
-    /// crop, or all of it when there is none.
+    /// crop, or all of it when there is none ([`Rect::default_crop`]: an empty crop or one a pixel wide or high is none).
     pub fn develop_crop(&self, width: usize, height: usize) -> Rect {
-        let c = self.crop.clipped(width, height);
-        if c.width == 0 || c.height == 0 { Rect::new(0, 0, width, height) } else { c }
+        self.crop.default_crop(width, height, 1)
     }
 }
 
@@ -1597,6 +1624,21 @@ mod tests {
         // a crop that pokes out is clipped to the picture
         whole.crop = Rect::new(6, 4, 10, 10);
         assert_eq!(whole.develop_crop(8, 6), Rect::new(6, 4, 2, 2));
+        // a crop one pixel wide or high is none (the develop, the developed size and the info's crop all say so), two is a crop
+        for (crop, want) in [
+            (Rect::new(1, 1, 1, 4), Rect::new(0, 0, 8, 6)),
+            (Rect::new(1, 1, 5, 1), Rect::new(0, 0, 8, 6)),
+            (Rect::new(1, 1, 2, 2), Rect::new(1, 1, 2, 2)),
+            (Rect::new(7, 1, 5, 4), Rect::new(0, 0, 8, 6)),
+        ] {
+            whole.crop = crop;
+            assert_eq!(whole.develop_crop(8, 6), want, "{crop:?}");
+            assert_eq!(whole.crop.default_crop(8, 6, 1), want, "{crop:?}");
+            let d = whole.develop(Method::Bilinear).unwrap();
+            assert_eq!((d.width, d.height), (want.width, want.height), "{crop:?}");
+            assert_eq!(whole.info().developed_size(), (want.width, want.height), "{crop:?}");
+            assert_eq!(whole.info().default_crop(), want, "{crop:?}");
+        }
 
         // tall pixels (D1X: 2.0) are stretched to square ones: the rows double, `developed_size` says so
         let mut tall = raw.clone();

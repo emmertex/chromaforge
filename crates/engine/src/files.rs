@@ -83,9 +83,8 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
     if aw < 2.0 || ah < 2.0 {
         return None;
     }
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let (cx0, cy0, cw, ch) =
-        if c.width == 0 || c.height == 0 { (0.0, 0.0, aw, ah) } else { (c.x as f64, c.y as f64, c.width as f64, c.height as f64) };
+    let c = raw.default_crop();
+    let (cx0, cy0, cw, ch) = (c.x as f64, c.y as f64, c.width as f64, c.height as f64);
     // opcode centres are relative to the (uncropped) active area; the lens keeps them in the cropped image's pixel-edge units
     let centre = |rel: [f64; 2]| -> (Point, f64) {
         let frame = lcc_raw::opcodes::OpticalFrame::new(raw.active_area.width, raw.active_area.height, rel);
@@ -554,11 +553,20 @@ pub(crate) fn clipped_white(model: &lcc_color::Mat3) -> [f32; 3] {
 /// instead of a ~1.2 s full demosaic; zooming in still uses the full-size source).
 /// `None` = demosaic at full size.
 pub fn bin_factor(raw: &lcc_raw::RawImage, max_edge: usize) -> Option<usize> {
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { raw.active_area.width.max(raw.active_area.height) };
     let need = (max_edge.saturating_mul(9) / 10).max(1);
     let need3 = (max_edge.saturating_mul(3) / 4).max(1);
-    [8usize, 6, 4, 3, 2].into_iter().find(|&k| raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3)))
+    [8usize, 6, 4, 3, 2].into_iter().find(|&k| {
+        let long = binned_long_edge(raw, k);
+        raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3))
+    })
+}
+
+/// The long side, before binning, of the picture a `k`-binned develop of `raw` bins: its default crop, or the whole active
+/// area when the crop does not hold a block ([`lcc_raw::Rect::default_crop`] with the block size, the rule
+/// `RawImage::develop_binned` itself applies), so the factor a caller picks is for the picture it gets.
+fn binned_long_edge(raw: &lcc_raw::RawImage, k: usize) -> usize {
+    let c = raw.crop.default_crop(raw.active_area.width, raw.active_area.height, k);
+    c.width.max(c.height)
 }
 
 /// The block an export bins a raw by ([`crate::media::LoadOptions::keep_binned`], #1377): the smallest that the
@@ -566,9 +574,7 @@ pub fn bin_factor(raw: &lcc_raw::RawImage, max_edge: usize) -> Option<usize> {
 /// block aliases the detail between its own Nyquist limit and the output's (the `bin_sharpness` example's zone
 /// plate: SSIM 0.96 against a full demosaic with a block of 4 at 1024 px from 45 MP, 0.998 with a block of 2).
 pub fn export_bin_factor(raw: &lcc_raw::RawImage, edge: usize) -> Option<usize> {
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { raw.active_area.width.max(raw.active_area.height) };
-    [2usize, 3, 4, 6, 8].into_iter().find(|&k| raw.can_bin(k)).filter(|&k| long / k >= edge.max(1))
+    [2usize, 3, 4, 6, 8].into_iter().find(|&k| raw.can_bin(k)).filter(|&k| binned_long_edge(raw, k) / k >= edge.max(1))
 }
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
@@ -1351,7 +1357,7 @@ fn source_placement(
 }
 
 /// [`source_placement`] from the parts of a raw's facts it reads (the decode's and a header read's alike).
-fn placement_from(
+pub(crate) fn placement_from(
     a: lcc_raw::Rect,
     crop: lcc_raw::Rect,
     orientation: lcc_geom::Orientation,
@@ -1360,8 +1366,7 @@ fn placement_from(
 ) -> lcc_raw::gaintable::SourcePlacement {
     let (aw, ah) = (a.width.max(1) as f64, a.height.max(1) as f64);
     // (the default crop within the active area, the whole area without one: `RawImage::develop_crop`)
-    let c = crop.clipped(a.width, a.height);
-    let c = if c.width == 0 || c.height == 0 { lcc_raw::Rect::new(0, 0, a.width, a.height) } else { c };
+    let c = crop.default_crop(a.width, a.height, 1);
     let rect = [c.x as f64 / aw, c.y as f64 / ah, c.width as f64 / aw, c.height as f64 / ah];
     let window = window.filter(|w| Some(w.size) == full_active);
     lcc_raw::gaintable::SourcePlacement { active_size: full_active, window, ..lcc_raw::gaintable::SourcePlacement::new(rect, orientation) }

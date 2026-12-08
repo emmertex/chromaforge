@@ -130,8 +130,8 @@ impl Merger {
         let mut state = Vec::new();
         state.try_reserve_exact(width * height).map_err(|_| MergeError::Output("not enough memory for the merged image".into()))?;
         state.resize(width * height, 0);
-        let c = first.crop.clipped(a.width, a.height);
-        let crop = if c.width == 0 || c.height == 0 { [0, 0, a.width, a.height] } else { [c.x, c.y, c.width, c.height] };
+        let c = first.crop.default_crop(a.width, a.height, 1);
+        let crop = [c.x, c.y, c.width, c.height];
         Ok(Merger {
             pattern,
             raw_w: first.width,
@@ -441,6 +441,25 @@ mod tests {
             assert_eq!(check(&m, 2), 36 * 26);
             assert_eq!(m.crop, [2, 2, 36, 26]);
             assert!(m.filled <= 2 * 40 + 2 * 30, "{}", m.filled);
+        }
+    }
+
+    /// The merged default crop is the frames' crop as `RawImage::develop_crop` takes it: a crop one pixel wide or high, or
+    /// an empty one, is none and the whole active area stands; two pixels is a crop.
+    #[test]
+    fn a_one_pixel_crop_is_the_whole_area_and_a_two_pixel_one_is_kept() {
+        let full = Rect::new(0, 0, 40, 30);
+        for (crop, want) in [
+            (Rect::new(2, 2, 1, 26), [0, 0, 40, 30]),
+            (Rect::new(2, 2, 36, 1), [0, 0, 40, 30]),
+            (Rect::new(2, 2, 2, 2), [2, 2, 2, 2]),
+            (Rect::new(2, 2, 2, 26), [2, 2, 2, 26]),
+            (Rect::new(2, 2, 0, 26), [0, 0, 40, 30]),
+            (Rect::new(2, 2, 36, 0), [0, 0, 40, 30]),
+            (Rect::new(0, 0, 0, 0), [0, 0, 40, 30]),
+        ] {
+            let m = run(&SET, 4, 40, 30, "RGGB", full, crop);
+            assert_eq!(m.crop, want, "{crop:?}");
         }
     }
 

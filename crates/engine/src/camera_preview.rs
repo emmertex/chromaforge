@@ -1740,10 +1740,9 @@ fn alignment(a: &Rgb32f, b: &Rgb32f) -> f64 {
 /// smaller than a block, at `1/k`) moved into the camera JPEG's geometry: each pixel samples the proxy where `lens`
 /// maps it, and is NaN where that falls outside the proxy (the pairs leave it out). `None` for a proxy of another
 /// size (the demosaiced fallback of linear raws).
-fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometry) -> Option<Rgb32f> {
+pub(crate) fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometry) -> Option<Rgb32f> {
     let a = raw.active_area;
-    let c = raw.crop.clipped(a.width, a.height);
-    let c = if c.width < k || c.height < k { lcc_raw::Rect::new(0, 0, a.width, a.height) } else { c };
+    let c = raw.crop.default_crop(a.width, a.height, k);
     let (w, h) = (img.width, img.height);
     if k == 0 || w != c.width / k || h != c.height / k || w == 0 || h == 0 || a.width < 2 || a.height < 2 {
         return None;
