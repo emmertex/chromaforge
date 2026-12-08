@@ -53,7 +53,7 @@ pub fn photo_dcp(bytes: &[u8], choice: &str, name: &str, unique: Option<&str>) -
         forward_matrix: c.forward_matrix,
         camera_calibration: [None, None],
         baseline_exposure: if c.baseline_exposure.is_finite() { c.baseline_exposure } else { 0.0 },
-        profile: lcc_raw::profile::ProfileLook { gain_table_map: None, ..c.profile.clone() },
+        profile: c.profile.for_picture(lcc_raw::profile::PictureFraming::Other),
         ..Default::default()
     };
     let name = if name.trim().is_empty() { format!("{} {unique}", lcc_brand::DISPLAY_NAME) } else { name.trim().to_string() };

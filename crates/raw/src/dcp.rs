@@ -68,7 +68,7 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
     color.as_shot_white_xy = None;
     color.analog_balance = None;
     color.camera_calibration = [None, None];
-    color.profile.gain_table_map = None;
+    color.profile = color.profile.for_picture(crate::profile::PictureFraming::Other);
     if !crate::color::has_matrix(&color) {
         return Err("the profile has no colour matrix".into());
     }

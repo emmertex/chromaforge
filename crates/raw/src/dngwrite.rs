@@ -72,6 +72,13 @@ fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
     let inv = 1.0 / LOSSY_GAMMA as f32;
     let data: Vec<u16> = rgb.data.par_iter().flat_map_iter(|px| px.map(|v| lossy_code(v, inv))).collect();
     let full = crate::Rect::new(0, 0, w, h);
+    // what `develop` kept of the active area: the default crop (or all of it), the same rule `develop` itself uses
+    let (aw, ah) = (raw.active_area.width, raw.active_area.height);
+    let framing = if raw.develop_crop(aw, ah) == crate::Rect::new(0, 0, aw, ah) {
+        crate::profile::PictureFraming::ActiveArea
+    } else {
+        crate::profile::PictureFraming::Other
+    };
     Ok(RawImage {
         width: w,
         height: h,
@@ -88,7 +95,9 @@ fn lossy_source(raw: &RawImage, long_edge: Option<u32>) -> Result<RawImage> {
         linearized: true,
         // the picture is demosaiced, cropped and scaled: the camera's noise model, green split and user crop describe the
         // mosaic, not this
-        color: crate::ColorData { passthrough: Vec::new(), ..raw.color.clone() },
+        // (and its gain table map only when the picture still shows the whole active area: with a default crop the map's
+        // grid, a fraction of the active area, would be stretched over the crop instead)
+        color: crate::ColorData { passthrough: Vec::new(), profile: raw.color.profile.for_picture(framing), ..raw.color.clone() },
         // `develop` has stretched the rows already: the stored picture is square-pixelled, and the file says so (no
         // `DefaultScale`), else a reader would stretch it a second time
         pixel_aspect: 1.0,

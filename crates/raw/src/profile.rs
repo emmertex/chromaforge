@@ -441,7 +441,31 @@ pub struct ProfileLook {
     pub gain_table_map: Option<GainTableMap>,
 }
 
+/// What a picture made from a raw's samples shows of the raw's active area, which is what a gain table map is positioned
+/// on ([`crate::gaintable`]: its grid origin and spacing are fractions of the active area).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PictureFraming {
+    /// The whole active area, as it is or scaled (a position as a fraction of the picture is the same fraction of the
+    /// active area): the map still fits.
+    ActiveArea,
+    /// Something else: a crop, an aligned, oriented or stitched merge, a picture with no active area (a standalone
+    /// profile): the map would be stretched over the wrong part of the picture, so it goes.
+    Other,
+}
+
 impl ProfileLook {
+    /// This look for a picture of the given `framing`. The ONE place that says when a gain table map goes with a picture:
+    /// every producer of a file or profile from a decoded raw's colour (the lossy DNG writer, the merge output, the
+    /// camera-profile export, a read `.dcp`) takes its look through here, so none can keep a map on a picture it no longer fits
+    /// (review pass 20261207-99c6). Everything else of the look is kept.
+    pub fn for_picture(&self, framing: PictureFraming) -> ProfileLook {
+        let mut look = self.clone();
+        if framing == PictureFraming::Other {
+            look.gain_table_map = None;
+        }
+        look
+    }
+
     pub fn is_empty(&self) -> bool {
         self.hue_sat_map.iter().all(Option::is_none) && self.look_table.is_none() && self.tone_curve.is_none() && self.gain_table_map.is_none()
     }
