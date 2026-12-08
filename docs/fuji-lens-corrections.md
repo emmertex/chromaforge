@@ -69,10 +69,12 @@ picture instead, the gain at the position it writes, not at the one the warp sam
 lens of that file (source radius `0.93 r + 0.12 r³ − 0.03 r⁵ + 0.01 r⁷` in units of the farthest corner, gain
 `1 + 0.5 r² − 0.1 r⁴`) the two gains differ by up to 0.95 % of gain inside the frame (the `apply_list3` one the larger, out to
 r = 0.76, where this warp pulls the sample inward) and by 1.8 % at the corners (the pipeline's the larger). The test
-measures both figures from the formulas and bounds the real difference by them. Which order a foreign DNG's
-`[WarpRectilinear, FixVignetteRadial]` means is a reading of the DNG specification this repository has no copy of, so
-neither consumer is changed for it; if the pipeline is made to keep the list order the difference is 0 and that test
-still passes.
+measures both figures from the formulas and bounds the real difference by them. The specification (DNG 1.7.1.0, chapter 7) says each opcode is performed in sequence, so a foreign DNG's
+`[WarpRectilinear, FixVignetteRadial]` means the gain acts on the already-warped picture: `apply_list3` does that, the
+develop pipeline (which reads a vignette at the source position whatever the order) does not, so for such a file the
+render differs from the specification by the figures above. Carrying the list order with the lens data (a catalog
+change) is what would fix it, so neither consumer is changed here; if the pipeline is made to keep the list order the
+difference is 0 and that test still passes.
 
 ## Validation
 

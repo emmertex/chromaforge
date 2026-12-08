@@ -21,9 +21,10 @@
 //! whatever bit depth they are stored: a 12-bit DNG (white 4095) is not rescaled to 16 bits first, so a delta of `d` adds
 //! `d * 65535` stored counts, a `MapPolynomial` is evaluated at `count / 65535`, a `MapTable` is indexed by the count
 //! itself and a `FixBadPixelsConstant` compares against its constant as given. On float samples (0 to 1) it is 1.
-//! Whether the DNG specification defines the integer case on the stored count, as here, or on the count scaled by
-//! `65535 / WhiteLevel` is not checked (no specification copy in the repository); `normalized` and the reader keep
-//! today's behaviour until it is.
+//! The DNG specification (1.7.1.0, chapter 7) clips a list-1 result to 0 to 2^16 - 1 after each opcode on images of up
+//! to 16 bits (0 to 2^32 - 1 above that) and does not scale by `65535 / WhiteLevel`, so holding integer samples at their
+//! stored counts at any bit depth agrees with it. What the specification text leaves open is the unit of a FLOAT
+//! parameter (a delta or scale) on those counts: `65535 = 1.0` is this module's reading of it.
 
 use crate::{Cfa, Rgb32f};
 use lcc_geom::Real;
@@ -135,8 +136,8 @@ const SAMPLE_CEILING: f32 = 1e18;
 const MAX_CENTRE: f64 = 4.0;
 
 /// Whether one `WarpRectilinear2` coefficient set is one the reader accepts: finite coefficients within
-/// [`MAX_COEF`] and the valid radii in order, `0 <= min_valid_radius < max_valid_radius <= 1` (as the spec has
-/// it, from memory: the evaluators do not need the bound).
+/// [`MAX_COEF`] and the valid radii in order, `0 <= min_valid_radius < max_valid_radius <= 1` (the specification's own
+/// inequality, DNG 1.7.1.0 chapter 7, WarpRectilinear2; the evaluators do not need the bound).
 fn wr2_set_ok(k: &[f64; WR2_LEN]) -> bool {
     coefficients_ok(k) && k[17] >= 0.0 && k[17] < k[18] && k[18] <= 1.0
 }
@@ -594,8 +595,8 @@ impl OpcodeLists {
 
 /// What a list holds, counted by what a reader does with each opcode ([`Opcode::disposition`]): the typed report on
 /// opcodes that were in the file but are not in the picture, which nothing else says. "Optional" is opcode flag bit 0
-/// (the DNG spec, from memory: a reader may ignore an optional opcode it cannot apply, and must not claim a faithful
-/// rendering when it ignores one that is not).
+/// (DNG 1.7.1.0 chapter 7: a reader may skip an optional opcode, or one it does not understand; that a mandatory
+/// opcode left out means the rendering is not faithful is this report's reading, not the specification's wording).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OpcodeSummary {
     /// Opcodes [`apply_list`] / [`apply_list3`] run.
@@ -1038,7 +1039,10 @@ fn max_radius(cx: f64, cy: f64, w: f64, h: f64) -> f64 {
 /// Positions are pixel indices (the first pixel is 0, the last `width - 1`; a pixel's centre is its index). The
 /// relative centre `c` of an opcode is a fraction of that span, `c · (width - 1)`, and radius 1 is the distance from
 /// the centre to the farthest corner of the `(width - 1) × (height - 1)` box. (The span convention is the one the
-/// warps and the pipeline always had; the DNG specification's own wording is from memory, not checked against a copy.)
+/// warps and the pipeline always had, and the specification's own: DNG 1.7.1.0 chapter 7 puts `FixVignetteRadial`'s
+/// centre at `x0 + c (x1 - x0)` between the first and last pixel and measures `r` against the farthest pixel, and gives
+/// the warps' centre as a fraction of the same span, "(1, 0) is the top-right pixel". `GainMap` and
+/// `ProfileGainTableMap` positions are another convention, fractions of the image or of the active area.)
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OpticalFrame {
     /// The optical centre, pixel indices.
@@ -1340,7 +1344,7 @@ pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: us
                 }
             }
             // the gain at each pixel's index, in the opcode's [`OpticalFrame`] (the one `cropped`, the warps and the develop
-            // pipeline use; the spec's own convention is from memory, see that type)
+            // pipeline use; the specification's own convention, see that type)
             Opcode::FixVignetteRadial { k, center } => {
                 let frame = OpticalFrame::new(w, h, *center);
                 for y in 0..h {
@@ -2632,8 +2636,8 @@ pub(crate) mod tests {
     }
 
     /// `bayer_phase` of the two bad-pixel opcodes is read, kept and written back but not used: the repair is the same
-    /// whatever it says. This pins what the code does today, pending a check against the DNG specification of what the
-    /// phase is meant to select (it is not a finding closed by this test): if the phase starts to matter, this fails.
+    /// whatever it says. The specification (chapter 7) defines the phase as the CFA colour of the image's top-left pixel,
+    /// which the image's own CFA already says and the repair reads: if the phase starts to matter, this fails.
     #[test]
     fn the_bayer_phase_of_a_bad_pixel_opcode_is_not_used_today() {
         let (w, h) = (10usize, 8usize);

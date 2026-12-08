@@ -853,12 +853,12 @@ fn opcode_list_1_on_float_samples_is_at_the_float_scale() {
     }
 }
 
-/// PINS THE CURRENT BEHAVIOUR, pending a check against the DNG specification: integer samples are held at their stored
-/// counts and list 1 runs at 65535 whatever the bit depth, so on a 12-bit file (white 8190 here) a delta of 0.01 adds
-/// 0.01 * 65535 = 655 counts, not 1 % of the white level. If the specification scales the samples by 65535 / WhiteLevel
-/// first, this test (and `RawData::opcode_scale`) change together.
+/// Integer samples are held at their stored counts and list 1 runs at 65535 whatever the bit depth, so on a 12-bit file
+/// (white 8190 here) a delta of 0.01 adds 0.01 * 65535 = 655 counts, not 1 % of the white level. The specification
+/// (DNG 1.7.1.0 chapter 7) clips a list-1 result to 0 to 65535 up to 16 bits and does not scale by white level; the unit
+/// of a FLOAT delta on those counts is not stated there, `65535 = 1.0` is this crate's reading (`RawData::opcode_scale`).
 #[test]
-fn opcode_list_1_on_integer_samples_below_16_bits_is_at_the_65535_scale_pending_a_spec_check() {
+fn opcode_list_1_on_integer_samples_below_16_bits_is_at_the_65535_scale() {
     let area = Area { top: 0, left: 0, bottom: 8, right: 16, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
     let delta = [Opcode::DeltaPerRow { area, deltas: vec![0.01; 8] }];
     let img = decode(&list1_dng(100, false, &delta)).unwrap();
