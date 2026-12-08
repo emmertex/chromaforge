@@ -428,12 +428,52 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     {
         holes.insert(off.saturating_add(HEAD), len);
     }
+    // A preview plan reads what `embedded_preview` may take: a hole may not cut a JPEG it would pick, however raw the image
+    // it is stored as (a lossy DNG's picture is a DCT JPEG in a LinearRaw image).
+    if preview {
+        match previews_cut_by(&tiff, bytes, &holes) {
+            Ok(keep) if keep.is_empty() => {}
+            Ok(keep) => holes = holes.minus(&keep),
+            Err(why) => return HeaderPlan::Whole(why),
+        }
+    }
     // (the format was probed above, from these bytes: a probe that reads samples has returned already)
     finish(len, loaded, &holes, &meta, || match format.map(header_probe_of) {
         Some(HeaderProbe::Headers) => HeaderPlan::Ready,
         Some(HeaderProbe::Samples) => HeaderPlan::Whole("its header probe reads samples"),
         Some(HeaderProbe::NotPlannedHere) | None => HeaderPlan::Whole("not a supported raw"),
     })
+}
+
+/// The JPEGs a preview may be taken from (`crate::preview::jpeg_ranges`, the list `embedded_preview` reads) that `holes` cut,
+/// and so must be loaded whole instead. A JPEG whose first bytes are in a hole is loaded whole too (they cannot be looked at);
+/// one whose first bytes are loaded is judged from them as the preview reader judges it: a DCT frame header makes it a preview
+/// (kept), another coding (a lossless raw's) or not a JPEG makes it none (held back); a start that looks like a JPEG's but has
+/// no frame header within [`HEAD`] bytes cannot be judged, and the file is read whole. (A head that is not loaded yet reads as
+/// not a JPEG: the plan asks for it, since it lies outside the holes, and judges again with it.)
+fn previews_cut_by(tiff: &Tiff, bytes: &[u8], holes: &Ranges) -> Result<Ranges, &'static str> {
+    use crate::preview::{FrameKind, frame_kind, jpeg_ranges};
+    let len = bytes.len() as u64;
+    let mut keep = Ranges::new();
+    for ifd in tiff.all_ifds() {
+        for (start, end) in jpeg_ranges(ifd, 0, len) {
+            if !holes.overlaps(start, end) {
+                continue;
+            }
+            let head_end = start.saturating_add(HEAD).min(end);
+            if holes.overlaps(start, head_end) {
+                keep.insert(start, end);
+                continue;
+            }
+            let head = usize::try_from(start).ok().zip(usize::try_from(head_end).ok()).and_then(|(a, b)| bytes.get(a..b)).unwrap_or_default();
+            match frame_kind(head) {
+                FrameKind::Dct => keep.insert(start, end),
+                FrameKind::Other => {}
+                FrameKind::Undetermined => return Err("a preview JPEG whose frame header is not in its kept head"),
+            }
+        }
+    }
+    Ok(keep)
 }
 
 /// Walk the IFDs of the TIFF in `data` (which starts at `origin` in the file) as `lcc_tiff`'s

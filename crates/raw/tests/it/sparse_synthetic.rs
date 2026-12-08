@@ -816,3 +816,138 @@ fn the_formats_whose_header_probe_reads_samples_are_planned_whole() {
     let (dng, _) = tiny_dng_with(false, |_| E::raw(60_000, 99, 1, 0));
     assert_eq!(plan_of(&dng), (HeaderPlan::Ready, HeaderPlan::Ready));
 }
+
+// ---- a preview that is the raw image's own strip: a lossy DNG's DCT picture, one tile over the threshold -----------------
+
+/// The single chunk of the first image coded `compression` in `file`: its `(offset, end)`.
+fn single_chunk_of(file: &[u8], compression: u16) -> Option<(u64, u64)> {
+    let tiff = lcc_tiff::Tiff::parse(file).ok()?;
+    tiff.all_ifds().into_iter().filter(|i| i.u16(t::COMPRESSION) == Some(compression)).find_map(|i| {
+        let c = i.image().ok()?.single_chunk(file.len() as u64)?;
+        Some((c.offset, c.offset + c.len))
+    })
+}
+
+/// A DNG of 640 x 480 noise with its picture in one tile (the tile size is the format's largest) of the given coding, and a
+/// small JPEG preview sub-image beside it.
+fn one_tile_dng(compression: DngCompression) -> Vec<u8> {
+    let preview = Some(DngPreview { jpeg: jpeg(96, 64), color_space: None });
+    let opts = DngWriteOptions { compression, exif: true, preview, ..Default::default() };
+    lcc_raw::write_dng(&noisy_mosaic(640, 480, 11), &opts).expect("a DNG")
+}
+
+/// A lossy DNG's picture is a DCT JPEG in an image of LinearRaw photometry, and `embedded_preview` takes any single JPEG
+/// chunk of the file as a candidate, so when that picture is one tile over the planner's threshold it is a preview the whole
+/// file shows (here the largest, and what a request over the small preview's size gets) and a hole in the plan: Ready over
+/// its first 64 KiB and zeros used to hand the preview consumer a truncated JPEG with a zero tail. The preview plan now
+/// reads every JPEG a preview may be taken from; a lossless-JPEG image (not a displayable picture) is still held back.
+#[test]
+fn a_preview_plan_reads_a_lossy_dngs_picture_when_it_is_one_chunk() {
+    let file = one_tile_dng(DngCompression::LossyJpeg { tile: 2048, quality: 95, long_edge: None });
+    let (start, end) = single_chunk_of(&file, 34892).expect("the premise: the picture is one chunk");
+    assert!(end - start >= BULK, "the premise: the picture's JPEG is {} bytes", end - start);
+    let whole = observe(&file);
+    assert!(whole.preview.is_some_and(|(len, _)| len as u64 >= BULK - 1), "the premise: the whole file's preview is that picture");
+    let full = lcc_raw::embedded_preview(&file).expect("a preview");
+    assert_eq!(
+        lcc_raw::embedded_preview_covering(&file, 100_000).as_deref(),
+        Some(full.as_slice()),
+        "the premise: a request over the small preview's size gets it too"
+    );
+    for fill in [0u8, 0xFF] {
+        let r = run_preview(&file, 64 * KIB, fill);
+        assert_eq!(r.plan, HeaderPlan::Ready, "fill {fill:#x}");
+        assert!(r.loaded.contains(start, end), "fill {fill:#x}: the picture's JPEG is loaded whole");
+        assert_eq!(
+            lcc_raw::embedded_preview(&r.buf).as_deref(),
+            Some(full.as_slice()),
+            "fill {fill:#x}: the preview is the whole file's, byte for byte"
+        );
+        for edge in [1u32, 512, 1500, 100_000] {
+            assert_eq!(
+                lcc_raw::embedded_preview_covering(&r.buf, edge),
+                lcc_raw::embedded_preview_covering(&file, edge),
+                "fill {fill:#x}, edge {edge}: the JPEG a request of that size gets"
+            );
+        }
+        assert_eq!(observe(&r.buf), whole, "fill {fill:#x}");
+    }
+    // a header plan reads no preview: the same picture is held back
+    let header = run(&file, 64 * KIB, 0);
+    assert_eq!(header.plan, HeaderPlan::Ready);
+    assert!(
+        !header.loaded.contains(start, end) && header.loaded.total() < file.len() as u64 - (BULK - HEAD_AT_LEAST),
+        "a header plan holds the picture back"
+    );
+}
+
+/// A lossless-JPEG image (the raw's own coding) in one tile over the threshold is a candidate too, but not a displayable one,
+/// so a preview plan still holds it back: the fix does not read every single-chunk raw whole.
+#[test]
+fn a_preview_plan_still_holds_back_a_lossless_raw_in_one_chunk() {
+    let file = one_tile_dng(DngCompression::Lj92 { tile: 2048 });
+    let (start, end) = single_chunk_of(&file, 7).expect("the premise: the raw is one chunk");
+    assert!(end - start >= BULK, "the premise: {} bytes", end - start);
+    let whole = observe(&file);
+    let r = run_preview(&file, 64 * KIB, 0);
+    assert_eq!(r.plan, HeaderPlan::Ready);
+    assert!(!r.loaded.contains(start, end) && r.loaded.contains(start, start + HEAD_AT_LEAST), "the raw is held back past its head");
+    assert_eq!(observe(&r.buf), whole);
+}
+
+/// A candidate JPEG that starts like one but whose frame header is past the kept head (two 64 KiB application segments before
+/// it) cannot be judged from what the plan keeps: the plan is the whole file, not a Ready over a head that says nothing.
+#[test]
+fn a_preview_jpeg_whose_frame_header_is_past_the_kept_head_is_planned_whole() {
+    let real = jpeg(64, 48);
+    let mut strip = vec![0xFF, 0xD8];
+    for _ in 0..2 {
+        strip.extend_from_slice(&[0xFF, 0xE2, 0xFF, 0xFF]);
+        strip.extend(vec![0u8; 0xFFFF - 2]);
+    }
+    strip.extend_from_slice(&real[2..]);
+    // the file's own picture says nothing past the JPEG, which ends at its EOI
+    strip.resize(300 * 1024, 0);
+    let mut t = Tiff::new(false, false);
+    let mut entries = dng_ifd_entries(false, LINEAR_RAW, &[(DATA_AT, strip.len() as u64)]);
+    entries.retain(|e| e.tag != t::COMPRESSION);
+    entries.push(E::short(t::COMPRESSION, &[34892]));
+    entries.sort_by_key(|e| e.tag);
+    t.write_ifd(&entries, 0);
+    t.zero_to(DATA_AT);
+    let mut file = std::mem::take(&mut t.out);
+    file.extend_from_slice(&strip);
+    assert!(lcc_raw::embedded_preview(&file).is_some(), "the premise: the whole file shows this JPEG as its preview");
+    let r = run_preview(&file, 64 * KIB, 0);
+    assert_eq!(r.plan, HeaderPlan::Whole("a preview JPEG whose frame header is not in its kept head"));
+}
+
+/// A JPEG that a `JPEGInterchangeFormat` pointer names inside the raw image's strip (past the head the plan keeps) is read
+/// whole for a preview, and the rest of the strip is still held back: the plan cannot look at a JPEG whose first bytes it
+/// is not loading, so it loads it.
+#[test]
+fn a_preview_the_interchange_tags_name_inside_a_raw_strip_is_read_whole() {
+    let real = jpeg(64, 48);
+    let strip_len = 600 * KIB;
+    let jpeg_at = DATA_AT + 200 * KIB;
+    let mut t = Tiff::new(false, false);
+    let mut entries = dng_ifd_entries(false, CFA, &[(DATA_AT, strip_len)]);
+    entries.push(E::long(t::JPEG_INTERCHANGE_FORMAT, &[jpeg_at as u32]));
+    entries.push(E::long(t::JPEG_INTERCHANGE_FORMAT_LENGTH, &[real.len() as u32]));
+    entries.sort_by_key(|e| e.tag);
+    t.write_ifd(&entries, 0);
+    t.zero_to(DATA_AT);
+    let mut file = std::mem::take(&mut t.out);
+    file.resize((DATA_AT + strip_len) as usize, 0x3C);
+    file[jpeg_at as usize..jpeg_at as usize + real.len()].copy_from_slice(&real);
+    let whole = observe(&file);
+    assert!(whole.preview.is_some(), "the premise: the whole file shows that JPEG");
+    let r = run_preview(&file, 64 * KIB, 0);
+    assert_eq!(r.plan, HeaderPlan::Ready);
+    assert!(r.loaded.contains(jpeg_at, jpeg_at + real.len() as u64), "the JPEG is loaded");
+    assert!(
+        !r.loaded.overlaps(DATA_AT + 2 * HEAD_AT_LEAST, jpeg_at) && !r.loaded.overlaps(jpeg_at + real.len() as u64, DATA_AT + strip_len),
+        "and the rest of the strip is not"
+    );
+    assert_eq!(observe(&r.buf), whole);
+}

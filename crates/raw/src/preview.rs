@@ -144,6 +144,28 @@ fn is_dct_jpeg(b: &[u8]) -> bool {
     first_frame(b).is_some_and(|(m, _)| matches!(m, 0xc0..=0xc2))
 }
 
+/// What the first bytes of a candidate JPEG say about whether [`embedded_preview`] takes it as a displayable (DCT) picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameKind {
+    /// Its first frame header is a baseline or progressive DCT one: a preview.
+    Dct,
+    /// Not a JPEG, or its first frame header is another coding (a lossless raw's): never a preview.
+    Other,
+    /// Starts like a JPEG but its first frame header is not within these bytes: they cannot say.
+    Undetermined,
+}
+
+/// [`FrameKind`] of a JPEG from its first bytes `head` (a prefix of it, whole or not): what [`is_dct_jpeg`] finds in the
+/// whole JPEG when its first frame header lies within `head`.
+pub(crate) fn frame_kind(head: &[u8]) -> FrameKind {
+    match first_frame(head) {
+        Some((0xc0..=0xc2, _)) => FrameKind::Dct,
+        Some(_) => FrameKind::Other,
+        None if head.starts_with(&[0xff, 0xd8]) => FrameKind::Undetermined,
+        None => FrameKind::Other,
+    }
+}
+
 /// Width, height and component count of a displayable (DCT) JPEG, from its frame header.
 pub(crate) fn jpeg_frame(b: &[u8]) -> Option<(u32, u32, u8)> {
     let (_, i) = first_frame(b).filter(|(m, _)| matches!(m, 0xc0..=0xc2))?;
@@ -153,6 +175,31 @@ pub(crate) fn jpeg_frame(b: &[u8]) -> Option<(u32, u32, u8)> {
 }
 fn is_jxl(b: &[u8]) -> bool {
     b.starts_with(&[0xff, 0x0a]) || b.starts_with(&[0, 0, 0, 0x0c, b'J', b'X', b'L', b' ', 0x0d, 0x0a, 0x87, 0x0a])
+}
+
+/// The byte ranges `[start, end)` of a file of `data_len` bytes in which `ifd` (whose offsets are relative to `base`) holds a
+/// JPEG that [`embedded_preview`] may take as a preview: the one `JPEGInterchangeFormat` points at, then the one chunk of an
+/// image coded as JPEG (compression 6, 7 or the lossy DNG's 34892) that is not a mask or depth map, whatever its
+/// photometric interpretation. The one list [`candidates`] reads from and the byte-range planner (`crate::sparse`) asks, so
+/// the planner keeps loaded whatever a preview may be taken from.
+pub(crate) fn jpeg_ranges(ifd: &Ifd, base: u64, data_len: u64) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    if let (Some(off), Some(len)) = (ifd.u64(t::JPEG_INTERCHANGE_FORMAT), ifd.u64(t::JPEG_INTERCHANGE_FORMAT_LENGTH)) {
+        let off = off.saturating_add(base);
+        let end = off.saturating_add(len).min(data_len);
+        if off <= end {
+            out.push((off, end));
+        }
+    }
+    if matches!(ifd.u16(t::COMPRESSION), Some(6) | Some(7) | Some(34892))
+        && !is_mask_or_depth(ifd)
+        && let Ok(info) = ifd.image()
+        && let Some(chunk) = info.single_chunk(data_len)
+        && chunk.offset < data_len
+    {
+        out.push((chunk.offset, chunk.offset.saturating_add(chunk.len).min(data_len)));
+    }
+    out
 }
 
 fn candidates<'a>(data: &'a [u8], ifd: &Ifd, base: u64, out: &mut Vec<&'a [u8]>) {
@@ -166,19 +213,12 @@ fn candidates<'a>(data: &'a [u8], ifd: &Ifd, base: u64, out: &mut Vec<&'a [u8]>)
             out.push(s);
         }
     }
-    if let (Some(off), Some(len)) = (ifd.u64(t::JPEG_INTERCHANGE_FORMAT), ifd.u64(t::JPEG_INTERCHANGE_FORMAT_LENGTH)) {
-        let off = off.saturating_add(base);
-        if let Some(s) = data.get(off as usize..(off.saturating_add(len) as usize).min(data.len())) {
+    for (a, b) in jpeg_ranges(ifd, base, data.len() as u64) {
+        if let (Ok(a), Ok(b)) = (usize::try_from(a), usize::try_from(b))
+            && let Some(s) = data.get(a..b)
+        {
             out.push(s);
         }
-    }
-    if matches!(ifd.u16(t::COMPRESSION), Some(6) | Some(7) | Some(34892))
-        && !is_mask_or_depth(ifd)
-        && let Ok(info) = ifd.image()
-        && let Some(chunk) = info.single_chunk(data.len() as u64)
-        && let Some(s) = chunk_bytes(data, &chunk)
-    {
-        out.push(s);
     }
     // a rendered (RGB or grey, never CFA/LinearRaw/mask) JPEG XL preview in one chunk
     if ifd.u16(t::COMPRESSION) == Some(t::compression::JPEG_XL)
