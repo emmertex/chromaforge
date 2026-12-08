@@ -683,6 +683,92 @@ mod tests {
         assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)), Ok(None), "no PRVW candidate is a JPEG");
     }
 
+    /// Nikon's PreviewIFD (maker-note tag 0x0011) holds its `JPEGInterchangeFormat` relative to the note's own TIFF header,
+    /// which is not the file's start: a NEF whose maker note sits well into the file shows that preview only when the offset
+    /// is taken from the note's base. `jpeg` is placed inside the note after its two directories; returns the file.
+    fn nikon_note_with_preview_ifd(jpeg: &[u8]) -> Vec<u8> {
+        // the note: `Nikon\0`, a version, then a TIFF header at 10 (the base every offset in it is relative to), the note's IFD
+        // (one entry, the PreviewIFD pointer), the PreviewIFD (two entries) and the JPEG
+        let (preview_ifd, jpeg_at) = (26u32, 56u32);
+        let mut note = b"Nikon\0\x02\x10\0\0".to_vec();
+        note.extend_from_slice(b"II*\0");
+        note.extend_from_slice(&8u32.to_le_bytes());
+        note.extend_from_slice(&1u16.to_le_bytes());
+        for (tag, value) in [(0x0011u16, preview_ifd)] {
+            note.extend_from_slice(&tag.to_le_bytes());
+            note.extend_from_slice(&4u16.to_le_bytes());
+            note.extend_from_slice(&1u32.to_le_bytes());
+            note.extend_from_slice(&value.to_le_bytes());
+        }
+        note.extend_from_slice(&0u32.to_le_bytes());
+        note.extend_from_slice(&2u16.to_le_bytes());
+        for (tag, value) in [(t::JPEG_INTERCHANGE_FORMAT, jpeg_at), (t::JPEG_INTERCHANGE_FORMAT_LENGTH, jpeg.len() as u32)] {
+            note.extend_from_slice(&tag.to_le_bytes());
+            note.extend_from_slice(&4u16.to_le_bytes());
+            note.extend_from_slice(&1u32.to_le_bytes());
+            note.extend_from_slice(&value.to_le_bytes());
+        }
+        note.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(note.len() as u32, 10 + jpeg_at, "the layout the offsets above name");
+        note.extend_from_slice(jpeg);
+        let mut exif = IfdBuilder::new();
+        exif.set(t::MAKER_NOTE, Value::Undefined(note));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+        ifd0.set_child(t::EXIF_IFD, exif);
+        TiffWriter::default().write(&[ifd0]).unwrap()
+    }
+
+    /// The preview a Nikon maker note's PreviewIFD names comes from the note's base: offsets in it are not the file's
+    /// (T02: with the base left out the candidate lands on other bytes and the NEF shows no preview).
+    #[test]
+    fn a_nikon_preview_ifd_offset_is_relative_to_the_maker_note() {
+        let jpeg = sized_jpeg(160, 120, 3, 300);
+        let file = nikon_note_with_preview_ifd(&jpeg);
+        let tiff = Tiff::parse(&file).unwrap();
+        let e = tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).expect("a maker note");
+        let mn = makernote::parse_makernote(&file, e.offset, e.count() as u64, tiff.order, "NIKON CORPORATION").expect("a Nikon note");
+        assert!(mn.base >= 10, "the premise: the note's base is {} (not the file's start)", mn.base);
+        assert_eq!(embedded_preview(&file).as_deref(), Some(&jpeg[..]), "the JPEG at the PreviewIFD's pointer from the note's base");
+        assert_eq!(embedded_preview_covering(&file, 100).as_deref(), Some(&jpeg[..]));
+        // a note whose pointer is relative to the file's start instead would name other bytes: no preview there
+        let mut wrong = file.clone();
+        let at = mn.base as usize + 56;
+        wrong[at..at + jpeg.len()].fill(0);
+        assert_eq!(embedded_preview(&wrong), None, "the preview is read from where the pointer says, not found by scanning");
+    }
+
+    /// A `JPEGInterchangeFormat` whose length runs past the end of the file is a truncated file with a partial JPEG at its
+    /// end: the preview is what is there, as it was before the candidate ranges were one function (T08: without the cut to the
+    /// file's end the range lies outside it and the partial preview is lost).
+    #[test]
+    fn an_interchange_length_past_the_end_of_the_file_gives_the_partial_jpeg() {
+        let jpeg = sized_jpeg(160, 120, 3, 300);
+        let partial = &jpeg[..jpeg.len() / 2];
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set(t::JPEG_INTERCHANGE_FORMAT, Value::Long(vec![0]));
+        ifd0.set(t::JPEG_INTERCHANGE_FORMAT_LENGTH, Value::Long(vec![u32::try_from(jpeg.len() + 50_000).unwrap()]));
+        let mut file = TiffWriter::default().write(&[ifd0]).unwrap();
+        let tiff = Tiff::parse(&file).unwrap();
+        let at = file.len() as u32;
+        let pos = usize::try_from(tiff.find(t::JPEG_INTERCHANGE_FORMAT).expect("the entry").offset).unwrap();
+        let mut field = Vec::new();
+        tiff.order.put_u32(&mut field, at);
+        file[pos..pos + 4].copy_from_slice(&field);
+        file.extend_from_slice(partial);
+        assert_eq!(embedded_preview(&file).as_deref(), Some(partial), "the partial JPEG, cut at the file's end");
+        // the same length with the JPEG whole and the file ending after it: the whole JPEG
+        let mut whole = file[..at as usize].to_vec();
+        whole.extend_from_slice(&jpeg);
+        assert_eq!(embedded_preview(&whole).as_deref(), Some(&jpeg[..]));
+        // an offset past the end of the file names nothing
+        let mut beyond = file.clone();
+        let mut field = Vec::new();
+        tiff.order.put_u32(&mut field, at + 10_000);
+        beyond[pos..pos + 4].copy_from_slice(&field);
+        assert_eq!(embedded_preview(&beyond), None);
+    }
+
     /// A minimal RAF: the fixed header (JPEG offset/length at 84/88), the JPEG, then a raw tail the
     /// caller must not have to read. `jpeg_len` is written as declared, so a test can claim more than
     /// the JPEG holds the way a padded container does.
