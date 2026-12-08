@@ -3256,6 +3256,12 @@ impl crate::Session {
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
             return;
         }
+        // a browsed raw's profile is applied at render time and never stored, so neither is the white read through
+        // its matrices: recorded, the photo stopped counting as as shot and the loupe refused the pictures it had
+        // already made (renders use the decode's own white either way)
+        if self.browse_profile(p).is_some() {
+            return;
+        }
         let read = (info.as_shot_temp, info.as_shot_tint);
         if !(read.0.is_finite() && read.1.is_finite()) || p.as_shot_wb == Some(read) {
             return;
