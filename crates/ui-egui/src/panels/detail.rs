@@ -3411,7 +3411,7 @@ pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) ->
             opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
         };
     }
-    if shown && app.ui.right == RightPanel::Remove && app.ui.visualize_spots {
+    if shown && app.ui.right == RightPanel::Remove && app.ui.module == crate::module::ModuleId::Develop && app.ui.visualize_spots {
         return Overlay::Spots(app.ui.spots_threshold.clamp(0.0, 100.0).round() as u8);
     }
     let edit = app.ui.right == RightPanel::Edit;
@@ -4926,6 +4926,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| (k == "colorRange" || k == "object") && app.ui.tool == *k)
         && (resp.clicked() || resp.drag_started())
         && resp.interact_pointer_pos().is_none_or(|q| hit_pin(&grips, app.session.active_mask, q).is_none())
+        && press_on_photo(ui, resp, map)
     {
         match app.run_typed("mask.add", json!({"kind": kind})) {
             Ok(_) => {
@@ -4974,6 +4975,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         }
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
+            // (a click beside the photo adds no point, though a pin out there still answers)
+            && (map.rect.contains(q) || other_pin_at(&grips, app.session.active_mask, q).is_some() || own_pin_at(&grips, app.session.active_mask, q))
         {
             if let Some(mid) = other_pin_at(&grips, app.session.active_mask, q) {
                 app.ui.mask_new = None;
@@ -5102,6 +5105,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 // another mask or photo (`LccApp::cancel_brush_gesture`) paints nothing more until
                 // the button is let go
                 _ if !(resp.drag_started() || resp.clicked()) => {}
+                // a press beside the photo (the grey around it) starts no stroke; one that starts on
+                // the photo may run off its edge
+                _ if !press_on_photo(ui, resp, map) => {}
                 _ => {
                     app.brush_live = None;
                     let mut pressure = Vec::new();
@@ -5306,6 +5312,12 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
 }
 
+/// Whether the press of `resp`'s click or drag was on the photo, not on the grey around it: a mask
+/// tool starts nothing there.
+fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| map.rect.contains(q))
+}
+
 /// The erasing brush's centre: a minus (dark under light, so it reads on any photo).
 fn brush_minus(p: &egui::Painter, c: Pos2) {
     for (w, col) in [(3.5, Color32::from_black_alpha(140)), (1.5, Color32::WHITE)] {
@@ -5331,6 +5343,11 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
     }
     let kind = app.ui.tool.clone();
     let mmap = map.for_mask_id(d, None);
+    // a click or a Radial's drag beside the photo makes no mask (a Linear may be dragged in from
+    // beside the photo, its start off the edge)
+    if (resp.clicked() || (resp.drag_started() && kind != "linear")) && !press_on_photo(ui, resp, map) {
+        return;
+    }
     if resp.clicked()
         && app.ui.mask_drawing.is_none()
         && let Some(q) = resp.interact_pointer_pos()

@@ -4,9 +4,12 @@
 //! A raw's placement comes from its header ([`crate::files::placement_of`]): the active area, the default crop, the
 //! orientation and the sensor window. [`read`] loads only what that needs: the byte ranges the header planner names
 //! ([`lcc_raw::sparse::header_plan`]), or, for formats it hands back whole (a NEF, whose header probe looks at a few
-//! masked columns), the file's first [`PREFIXES`] bytes in a buffer of the file's length, the rest zeros. That
-//! places every raw measured but the High Efficiency NEF, whose header probe decodes its whole wavelet codestream:
-//! such a raw (a file the raw reader recognises but can't place from its start) is read whole, as before. A file
+//! masked columns), the file's first [`PREFIXES`] bytes in a buffer of the file's length, the rest zeros, taken when
+//! the prefix holds every directory and value of the file's TIFF structure, its maker note and the values the note's own
+//! directory points at ([`lcc_raw::sparse::tiff_structure`]: a tag past it would read as absent and still give a plausible
+//! placement; what a maker's decoder opens beyond the note's first directory is not checked) and otherwise not: the next prefix, then the whole
+//! file. That places every raw measured but the High Efficiency NEF, whose header probe decodes its whole wavelet
+//! codestream: such a raw (a file the raw reader recognises but can't place from its start) is read whole, as before. A file
 //! that isn't a raw is never read past [`PREFIXES`].
 //!
 //! The Optics panel asks for the placement whenever it shows a photo. In the app ([`Placements::run_in_background`])
@@ -56,10 +59,36 @@ pub struct Read {
     pub total: u64,
 }
 
+/// The bytes `[a, b)` of `file` into `buf` (no record of it).
+fn fill(file: &mut std::fs::File, buf: &mut [u8], a: u64, b: u64) -> Option<()> {
+    use std::io::{Read as _, Seek, SeekFrom};
+    let dst = buf.get_mut(usize::try_from(a).ok()?..usize::try_from(b).ok()?)?;
+    file.seek(SeekFrom::Start(a)).ok()?;
+    file.read_exact(dst).ok()
+}
+
+/// `[start, end)` of `file` (cut to its `total` length) into `buf`, but for what `loaded` holds already; recorded in `loaded`.
+fn load(file: &mut std::fs::File, buf: &mut [u8], loaded: &mut lcc_raw::sparse::Ranges, total: u64, start: u64, end: u64) -> Option<()> {
+    let end = end.min(total);
+    for &(a, b) in loaded.gaps(start, end).spans() {
+        fill(file, buf, a, b)?;
+    }
+    loaded.insert(start, end);
+    Some(())
+}
+
+/// Whether the TIFF structure of the file in `buf` (its directories, with their values: the tags, the maker notes) lies wholly
+/// in `loaded`, so what a header reader finds there is what the whole file holds. A layout that is not TIFF-structured has
+/// no directories to check, and its prefix is taken as it was before (the planner does not describe such a layout in part
+/// either); a structure the walk refuses (past its caps) or one that reaches past `loaded` is not confirmed.
+fn header_is_loaded(buf: &[u8], loaded: &lcc_raw::sparse::Ranges) -> bool {
+    use lcc_raw::sparse::{Structure, tiff_structure};
+    matches!(tiff_structure(buf, loaded), Structure::Loaded(_) | Structure::NotTiff)
+}
+
 /// The placement of the raw at `path`, from its header only (see the module docs). Blocking: for a worker thread,
 /// or for the synchronous mode.
 pub fn read(path: &str) -> Option<Read> {
-    use std::io::{Read as _, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let total = file.metadata().ok()?.len();
     let len = usize::try_from(total).ok()?;
@@ -69,23 +98,18 @@ pub fn read(path: &str) -> Option<Read> {
     // the file's length, zeros where nothing is loaded (pages nobody touches are never committed)
     let mut buf = vec![0u8; len];
     let mut loaded = lcc_raw::sparse::Ranges::new();
-    let mut load = |buf: &mut Vec<u8>, loaded: &mut lcc_raw::sparse::Ranges, start: u64, end: u64| -> Option<()> {
-        let end = end.min(total);
-        for &(a, b) in loaded.gaps(start, end).spans() {
-            let dst = buf.get_mut(usize::try_from(a).ok()?..usize::try_from(b).ok()?)?;
-            file.seek(SeekFrom::Start(a)).ok()?;
-            file.read_exact(dst).ok()?;
-        }
-        loaded.insert(start, end);
-        Some(())
-    };
-    load(&mut buf, &mut loaded, 0, PLAN_PREFIX)?;
+    load(&mut file, &mut buf, &mut loaded, total, 0, PLAN_PREFIX)?;
     for _ in 0..PLAN_ROUNDS {
         match lcc_raw::sparse::header_plan(&buf, &loaded) {
             lcc_raw::sparse::HeaderPlan::Need(ranges) => {
-                for &(a, b) in ranges.spans() {
-                    load(&mut buf, &mut loaded, a, b)?;
+                // (none of them loaded yet: read them all, then record them in one merge, not a splice apiece. The planner
+                // clips every range to the file, which `sparse`'s tests pin; a range past it is cut here all the same, as the
+                // loads that came before this one cut it, rather than made a read that fails)
+                let spans: Vec<(u64, u64)> = ranges.spans().iter().map(|&(a, b)| (a, b.min(total))).filter(|&(a, b)| a < b).collect();
+                for &(a, b) in &spans {
+                    fill(&mut file, &mut buf, a, b)?;
                 }
+                loaded.extend(spans);
             }
             lcc_raw::sparse::HeaderPlan::Ready => {
                 return Some(Read { placed: crate::files::placement_of(&buf), read: loaded.total(), total });
@@ -95,9 +119,16 @@ pub fn read(path: &str) -> Option<Read> {
         }
     }
     for prefix in PREFIXES {
-        load(&mut buf, &mut loaded, 0, prefix)?;
+        load(&mut file, &mut buf, &mut loaded, total, 0, prefix)?;
         if let Some(p) = crate::files::placement_of(&buf) {
-            return Some(Read { placed: Some(p), read: loaded.total(), total });
+            // A prefix answers for the file only when it holds all the file's header: a tag past it (a Nikon maker note's
+            // sensor window) reads as absent from the zero-padded buffer, and a placement without it is still a plausible
+            // placement. So the answer is taken when the prefix is the whole file or every directory and value of the
+            // TIFF structure lies inside what is loaded; otherwise the next, larger prefix is tried, and past the last
+            // one the whole file is read.
+            if prefix >= total || header_is_loaded(&buf, &loaded) {
+                return Some(Read { placed: Some(p), read: loaded.total(), total });
+            }
         }
         if prefix >= total {
             break;
@@ -106,7 +137,7 @@ pub fn read(path: &str) -> Option<Read> {
     // A raw whose header probe decodes all of its samples (a High Efficiency NEF's wavelet codestream decodes whole):
     // read the rest. Only such a raw gets here; in the app this runs on the worker, never on the UI thread.
     if lcc_raw::probe(&buf).is_some() {
-        load(&mut buf, &mut loaded, 0, total)?;
+        load(&mut file, &mut buf, &mut loaded, total, 0, total)?;
         return Some(Read { placed: crate::files::placement_of(&buf), read: loaded.total(), total });
     }
     Some(Read { placed: None, read: loaded.total(), total })
@@ -180,8 +211,11 @@ impl Placements {
             {
                 return Lookup::Known(k.placed);
             }
-            let placed = read(path).and_then(|r| r.placed);
-            self.keep(id, path, now, placed);
+            let result = read(path);
+            // (a read that failed, from the file being unreadable for the moment, is not the file's answer: kept without a
+            // stamp, it is read again at the next ask, not held until the file changes)
+            let placed = result.and_then(|r| r.placed);
+            self.keep(id, path, if result.is_some() { now } else { None }, placed);
             return Lookup::Known(placed);
         };
         let mut s = self.lock();
@@ -247,8 +281,10 @@ impl Placements {
                 }
                 // (in a pool of its own: a High Efficiency NEF's probe decodes the whole raw, which must not take the
                 // cores previews are made on)
-                let placed = worker_pool().map_or_else(|| read(&path), |p| p.install(|| read(&path))).and_then(|r| r.placed);
-                me.keep(id, &path, now, placed);
+                let result = worker_pool().map_or_else(|| read(&path), |p| p.install(|| read(&path)));
+                let placed = result.and_then(|r| r.placed);
+                // (as in `get`: a failed read is not kept for the file's stamp)
+                me.keep(id, &path, if result.is_some() { now } else { None }, placed);
                 me.generation.fetch_add(1, Ordering::Relaxed);
                 wake();
             }

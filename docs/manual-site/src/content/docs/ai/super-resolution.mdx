@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="ai-enhance" alt="Enhance Preview dialog: Raw Details, Super Resolution, and a note that AI Super Resolution and AI Sharpen need an upscaler" />
 
 - **Where**: Photo ▸ **Enhance…** (Ctrl+Alt+I, Cmd+Option+I on macOS). The dialog notes when no upscaler is installed and links **Open AI Models**.
-- **Classical** (no model): **Raw Details** and **Super Resolution** (2x per side) write a new linear DNG.
+- **Classical** (no model): **Raw Details** and **Super Resolution** (2x per side) write a new linear DNG. A raw photo's hot, dead and stuck pixels are corrected first, with the photo's own settings.
 - **AI Super Resolution**: twice the pixels across (four times the pixels); 4x across is possible by command. Filled in by a neural upscaler.
 - **AI Sharpen**: same upscaler, answer averaged back to the photo's own size: finer detail and slightly sharper edges.
 - **Output**: a new 16-bit TIFF next to the photo (`-Enhanced-SR`), imported and stacked with it (**Create Stack**). Nothing is replaced and the photo's edits are untouched.

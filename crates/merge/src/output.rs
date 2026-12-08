@@ -16,6 +16,7 @@ use lcc_color::{D50, D65, Mat3, bradford};
 use lcc_geom::Orientation;
 use lcc_meta::Metadata;
 use lcc_raster::Rgb32f;
+use lcc_raw::profile::PictureFraming;
 use lcc_raw::{BlackLevel, ColorData, DngCompression, DngWriteOptions, Opcode, OpcodeLists, RawData, RawFormat, RawImage, Rect};
 use rayon::prelude::*;
 
@@ -40,7 +41,7 @@ pub fn color_data(color: &FrameColor) -> ColorData {
     match color {
         FrameColor::Camera(c) => {
             let mut c = (**c).clone();
-            c.profile.gain_table_map = None;
+            c.profile = c.profile.for_picture(PictureFraming::Other);
             c.white_extension_ev = 0.0;
             // the merged picture is not a frame's mosaic: its noise model, green split and user crop do not describe it
             c.passthrough = Vec::new();
@@ -188,5 +189,37 @@ mod tests {
             // the finite peak 2.0 is scaled to 0.95: the scale is 0.475, not 0.95 / 65504
             assert!((data[3] - 0.95).abs() < 1e-3 && (data[4] - 0.475).abs() < 1e-3, "{samples:?}: {:?}", &data[3..6]);
         }
+    }
+
+    /// A merged picture is aligned, oriented, stitched and cropped: a source's gain table map is positioned on that one
+    /// capture's active area and is not written (the rest of the camera's look is).
+    #[test]
+    fn a_merged_dng_does_not_carry_the_sources_gain_table_map() {
+        let mut camera = lcc_raw::ColorData {
+            illuminant: [21, 0],
+            color_matrix: [Some(Mat3([[0.8, -0.2, -0.05], [-0.45, 1.3, 0.15], [-0.08, 0.22, 0.62]])), None],
+            as_shot_neutral: Some([0.5, 1.0, 0.7]),
+            ..Default::default()
+        };
+        camera.profile.tone_curve = Some(lcc_raw::profile::ToneCurve { points: vec![[0.0, 0.0], [0.5, 0.6], [1.0, 1.0]] });
+        camera.profile.gain_table_map = Some(lcc_raw::gaintable::GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+            gamma: 1.0,
+            gains: vec![1.0, 2.0],
+        });
+        let color = FrameColor::Camera(Box::new(camera));
+        assert!(color_data(&color).profile.gain_table_map.is_none());
+        let img = Rgb32f::from_fn(16, 12, |x, y| [x as f32 / 16.0, y as f32 / 12.0, 0.3]);
+        let bytes = write_linear_dng(&img, &color, Orientation::Normal, &Metadata::default(), 0.0, DngSamples::U16, &[]).unwrap();
+        let back = lcc_raw::decode(&bytes).unwrap();
+        assert!(back.color.profile.gain_table_map.is_none(), "the file has no map");
+        assert!(back.color.profile.tone_curve.is_some(), "the rest of the look is kept");
     }
 }

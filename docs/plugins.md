@@ -1467,9 +1467,11 @@ and tidy up once (write the index, close the album) instead of on every photo:
 
 Each hook is a call of its own, with its own time budget. The context is the plug-in's own
 data, handed back as it was given: it grants nothing (a folder or host named in it is checked
-against the plug-in's grants on every call like any other) and it is not kept after the run. If
-the app quits or stops in the middle of a run, no `publish.end` comes, so tidy up what an earlier
-run left behind in the next `publish.begin` or `publish.end`. Built-in services and plug-in
+against the plug-in's grants on every call like any other) and it is not kept after the run. A run
+stopped from its activity row, by `activity.cancel` or by Quit Anyway still ends: `publish.end`
+comes with `cancelled: true` and the photos reached (unless it outlasts Quit Anyway's wait, which cuts it off). If the app is killed outright or crashes, no
+`publish.end` comes, so tidy up what an earlier run left behind in the next `publish.begin` or
+`publish.end`. Built-in services and plug-in
 services without `batch` publish as before.
 
 `sdk/examples/publish-folder` uses it: `publish.begin` checks the gallery folder the user chose

@@ -7,7 +7,9 @@
 //! transformed px → (inverse perspective) → lens-corrected px → (manual distortion, embedded DNG warp,
 //! per-channel lateral CA scale) → source px
 //!
-//! plus a radial vignetting gain evaluated at the source position. Every parameter is relative (normalized radii,
+//! plus a radial vignetting gain evaluated at the source position (an embedded `FixVignetteRadial` too, whatever its
+//! place in the file's opcode list: `lcc_raw::opcodes::apply_list3` follows the list order, so a list that warps first
+//! differs from this render; `engine/src/tests_lens_parity.rs` pins both). Every parameter is relative (normalized radii,
 //! dimensionless scales), so a 400 px preview and a full-size export are warped identically.
 //!
 //! Also here: automatic lateral chromatic aberration estimation ([`estimate_lateral_ca`]) and [`defringe`].
@@ -385,17 +387,12 @@ pub fn embedded_warp(wp: &EmbeddedWarp, p: Point, ch: usize, w: f64, h: f64) -> 
     Point::new(x, y)
 }
 
-/// [`embedded_warp`] for any [`Real`].
+/// [`embedded_warp`] for any [`Real`]: the frame (centre, radius) of the lens in the image's edge units around
+/// `lcc_raw`'s one definition of the model ([`lcc_raw::opcodes::rectilinear_offsets`]).
 fn embedded_warp_real<T: Real>(wp: &EmbeddedWarp, x: T, y: T, ch: usize, w: f64, h: f64) -> (T, T) {
     let (cx, cy) = (wp.center.x * w, wp.center.y * h);
     let m = (wp.radius * w.max(h)).max(1e-9);
-    let [kr0, kr1, kr2, kr3, kt0, kt1] = wp.planes[ch.min(2)];
-    let dx = (x - cx) / m;
-    let dy = (y - cy) / m;
-    let r2 = dx * dx + dy * dy;
-    let f = (((r2 * kr3 + kr2) * r2 + kr1) * r2) + kr0;
-    let sx = dx * f + dx * (kt0 * 2.0) * dy + (r2 + dx * 2.0 * dx) * kt1;
-    let sy = dy * f + dx * (kt1 * 2.0) * dy + (r2 + dy * 2.0 * dy) * kt0;
+    let (sx, sy) = lcc_raw::opcodes::rectilinear_offsets(&wp.planes[ch.min(2)], (x - cx) / m, (y - cy) / m);
     (sx * m + cx, sy * m + cy)
 }
 
@@ -405,24 +402,14 @@ pub fn embedded_stage(st: &EmbeddedWarpStage, p: Point, ch: usize, w: f64, h: f6
     Point::new(x, y)
 }
 
-/// [`embedded_stage`] for any [`Real`]: DNG specification 1.6.0.0, "WarpRectilinear2" — the radial term is
-/// `f(clamp(r, min_valid_radius, max_valid_radius))` with `f(r) = Σ krₚ rᵖ` (p = 0..14), used as `d·f` or, with
-/// `reciprocalRadial`, `d/f`; the tangential terms are those of `WarpRectilinear` (with the unclamped `r`).
+/// [`embedded_stage`] for any [`Real`]: the frame (centre, radius) of the stage in the image's edge units around
+/// `lcc_raw`'s one definition of the model ([`lcc_raw::opcodes::rectilinear2_offsets`], DNG specification 1.6.0.0,
+/// "WarpRectilinear2"), so a degenerate set (a factor that is not finite, NaN valid radii) leaves a pixel alone here
+/// exactly as it does in the raw appliers.
 fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w: f64, h: f64) -> (T, T) {
     let (cx, cy) = (st.center.x * w, st.center.y * h);
     let m = (st.radius * w.max(h)).max(1e-9);
-    let k = &st.planes[ch.min(2)];
-    let dx = (x - cx) / m;
-    let dy = (y - cy) / m;
-    let r2 = dx * dx + dy * dy;
-    let r = r2.sqrt_nonneg().clamp_range(k[17], k[18]);
-    let mut f = r * k[14] + k[13];
-    for &c in k[..13].iter().rev() {
-        f = f * r + c;
-    }
-    let (rx, ry) = if st.reciprocal { (dx / f, dy / f) } else { (dx * f, dy * f) };
-    let sx = rx + dx * (k[15] * 2.0) * dy + (r2 + dx * 2.0 * dx) * k[16];
-    let sy = ry + dx * (k[16] * 2.0) * dy + (r2 + dy * 2.0 * dy) * k[15];
+    let (sx, sy) = lcc_raw::opcodes::rectilinear2_offsets(&st.planes[ch.min(2)], st.reciprocal, (x - cx) / m, (y - cy) / m);
     (sx * m + cx, sy * m + cy)
 }
 
@@ -431,13 +418,7 @@ pub fn embedded_vignette_gain(v: &EmbeddedVignette, p: Point, w: f64, h: f64) ->
     let (cx, cy) = (v.center.x * w, v.center.y * h);
     let m = (v.radius * w.max(h)).max(1e-9);
     let r2 = ((p.x - cx).powi(2) + (p.y - cy).powi(2)) / (m * m);
-    let mut g = 1.0;
-    let mut rp = r2;
-    for k in v.k {
-        g += k * rp;
-        rp *= r2;
-    }
-    g
+    lcc_raw::opcodes::vignette_gain(&v.k, r2)
 }
 
 /// Re-express embedded lens data (relative to a `w × h` image) for the image after orientation `o`.
@@ -496,33 +477,26 @@ pub fn reframe_lens(lens: &EmbeddedLens, from: [f64; 2], to: [f64; 2], origin: [
     // a centre (relative to `from`) relative to `to`, and the scale from a radius (relative to `from`) to `to`'s
     let centre = |c: Point| Point::new((c.x * fw - origin[0]) / tw.max(1e-9), (c.y * fh - origin[1]) / th.max(1e-9));
     let scale = |radius: f64| (to_radius * tw.max(th)) / (radius * fw.max(fh)).max(1e-9);
+    // the rescales are `lcc_raw`'s, the same ones `Opcode::cropped` writes a merged DNG's lens with
     let warp = lens.warp.map(|wp| {
         let s = scale(wp.radius);
-        let (s2, s4, s6) = (s * s, s.powi(4), s.powi(6));
-        let planes = wp.planes.map(|[a, b, c, d, kt0, kt1]| [a, b * s2, c * s4, d * s6, kt0 * s, kt1 * s]);
+        let planes = wp.planes.map(|mut k| {
+            lcc_raw::opcodes::rescale_rectilinear(&mut k, s);
+            k
+        });
         EmbeddedWarp { planes, center: centre(wp.center), radius: to_radius }
     });
     let vignette = lens.vignette.map(|v| {
         let s = scale(v.radius);
         let mut k = v.k;
-        let mut p = s * s;
-        for ki in &mut k {
-            *ki *= p;
-            p *= s * s;
-        }
+        lcc_raw::opcodes::rescale_vignette(&mut k, s);
         EmbeddedVignette { k, center: centre(v.center), radius: to_radius }
     });
     let stages = lens.stages.map(|st| {
         st.map(|st| {
             let s = scale(st.radius);
             let planes = st.planes.map(|mut k| {
-                let mut p = 1.0;
-                for kr in k.iter_mut().take(15) {
-                    *kr *= p;
-                    p *= s;
-                }
-                let [.., kt0, kt1, lo, hi] = &mut k;
-                (*kt0, *kt1, *lo, *hi) = (*kt0 * s, *kt1 * s, *lo / s, *hi / s);
+                lcc_raw::opcodes::rescale_rectilinear2(&mut k, s);
                 k
             });
             EmbeddedWarpStage { planes, center: centre(st.center), radius: to_radius, reciprocal: st.reciprocal }
@@ -1036,6 +1010,51 @@ mod tests {
             // strong distortion leaves blank margins wide enough for whole blocks
             assert!(blank > 0 || i < 2, "case {i}: no blank block decided");
             assert_eq!(wp.block_coverage(&o2t, 5, 5, 0, 1), None, "empty block");
+        }
+    }
+
+    /// A stage whose radial factor is degenerate (exactly 0 or a denormal with `reciprocalRadial`, a NaN coefficient: the
+    /// pixel stays where it is, as in `lcc_raw`) is evaluated block-wise as it is pixel-wise: a block is decided only when
+    /// every pixel in it agrees, and a block whose factor cannot be told finite is left to the pixels.
+    #[test]
+    fn block_coverage_with_degenerate_stages_agrees_with_every_pixel() {
+        let c = Point::new(0.52, 0.48);
+        let tangential = [(15, 0.002), (16, -0.001)];
+        let mk = |kr: &[(usize, f64)], reciprocal| stage(&[kr, &tangential].concat(), c, 0.6, reciprocal);
+        let ordinary = mk(&[(0, 1.0), (1, -0.04), (2, 0.02)], false);
+        let degenerate = [
+            ("zero factor", mk(&[], true)),
+            ("denormal factor", mk(&[(0, f64::MIN_POSITIVE / 4.0)], true)),
+            ("NaN coefficient", mk(&[(0, 1.0), (1, f64::NAN)], false)),
+        ];
+        let mut s = DevelopSettings::default();
+        s.optics.lens_profile = true;
+        s.geometry.horizontal = -10.0;
+        for (name, bad) in degenerate {
+            for stages in [[bad, ordinary], [ordinary, bad]] {
+                let mut lens = EmbeddedLens::default();
+                for (slot, st) in lens.stages.iter_mut().zip(stages) {
+                    *slot = Some(st);
+                }
+                let f = crate::geometry::Frame::with_lens(900, 600, &s, true, Some(&lens));
+                let wp = f.warp.as_ref().expect("warp");
+                let (w, h) = f.fit(400, 400);
+                let o2t = f.out_to_oriented(w, h);
+                // (a block whose factor cannot be told finite is undecided, so there may be little or nothing to compare)
+                for (tw, th) in [(32, 8), (7, 5)] {
+                    for y0 in (0..h).step_by(th) {
+                        for x0 in (0..w).step_by(tw) {
+                            let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                            let Some(all) = wp.block_coverage(&o2t, x0, x1, y0, y1) else { continue };
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    assert_eq!(wp.covers(&o2t, x, y), all, "{name}: pixel {x},{y} in block {x0}..{x1} × {y0}..{y1}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1598,5 +1617,41 @@ mod tests {
         }
         // the new radius is the frame's standard one
         assert!((rv.radius - to[0].hypot(to[1]) / 2.0 / to[0]).abs() < 1e-15);
+    }
+
+    /// `reframe_lens` keeps the lens database's half-diagonal radius where the DNG readers' frame (`lcc_raw`'s
+    /// `OpticalFrame`) uses the farthest corner, and that is only a convention: the same lens written with any other
+    /// radius and the coefficients rescaled for it (the shared `rescale_*` helpers) takes every position to the same source.
+    #[test]
+    fn a_reframed_lens_is_the_same_lens_in_any_radius_convention() {
+        use lcc_raw::opcodes::{rescale_rectilinear, rescale_rectilinear2, rescale_vignette};
+        let (from, to, origin) = ([8256.0, 5504.0], [6880.0, 5504.0], [688.0, 0.0]);
+        let warp = EmbeddedWarp { planes: [[1.0, 0.02, -0.01, 0.003, 0.0004, -0.0002]; 3], center: Point::new(0.49, 0.52), radius: 0.6 };
+        let mut k = [0.0; 19];
+        (k[0], k[1], k[2], k[15], k[16], k[18]) = (1.0, 0.03, -0.01, 0.0003, -0.0001, 0.9);
+        let stage = EmbeddedWarpStage { planes: [k; 3], center: Point::new(0.5, 0.5), radius: 0.6, reciprocal: false };
+        let vignette = EmbeddedVignette { k: [-0.6, 0.2, -0.05, 0.01, 0.0], center: Point::new(0.51, 0.49), radius: 0.6 };
+        let re = reframe_lens(&EmbeddedLens { warp: Some(warp), vignette: Some(vignette), stages: [Some(stage), None, None] }, from, to, origin);
+        let (rw, rst, rv) = (re.warp.unwrap(), re.stages[0].unwrap(), re.vignette.unwrap());
+        // another radius, `s` times the one reframe_lens chose
+        let s = 1.37;
+        let (mut w2, mut st2, mut v2) = (rw, rst, rv);
+        w2.planes.iter_mut().for_each(|k| rescale_rectilinear(k, s));
+        st2.planes.iter_mut().for_each(|k| rescale_rectilinear2(k, s));
+        rescale_vignette(&mut v2.k, s);
+        (w2.radius, st2.radius, v2.radius) = (rw.radius * s, rst.radius * s, rv.radius * s);
+        for j in 0..=6 {
+            for i in 0..=6 {
+                let p = Point::new(to[0] * i as f64 / 6.0, to[1] * j as f64 / 6.0);
+                let g = embedded_vignette_gain(&v2, p, to[0], to[1]) / embedded_vignette_gain(&rv, p, to[0], to[1]);
+                assert!((g - 1.0).abs() < 1e-12, "vignette at {p:?}: {g}");
+                for ch in 0..3 {
+                    let (a, b) = (embedded_warp(&w2, p, ch, to[0], to[1]), embedded_warp(&rw, p, ch, to[0], to[1]));
+                    assert!(a.dist(b) < 1e-7, "warp {ch} at {p:?}: {a:?} vs {b:?}");
+                    let (a, b) = (embedded_stage(&st2, p, ch, to[0], to[1]), embedded_stage(&rst, p, ch, to[0], to[1]));
+                    assert!(a.dist(b) < 1e-7, "stage {ch} at {p:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
     }
 }

@@ -1188,29 +1188,23 @@ impl PanelWidth {
     }
 }
 
+/// Width limits of every side column, left and right, in every module and layout (Classic and Compact), the Import tab's
+/// two included. Measured from the columns' narrowest width with nothing cut, wrapped or overflowing, at display scales
+/// 1.0 to 2.0, three UI font sizes and five languages: the widest column needs about 270 to 340 points in English at
+/// the default font and 400 to 440 in the longest languages at the largest font. The minimum is a floor, not a fit (a
+/// column's contents are cut at its edge, the person widens it to taste; Develop's sliders keep a usable track down to
+/// 200, and two 200-point columns leave a 900-point window 500 for the photo); the default, 290, is a little under the
+/// widest English column's need (so that a 1600-point window still leaves the Library toolbar room for its rating, flag
+/// and label group; a few of the widest columns are then cut at their edge in English at the default font); the
+/// maximum is above everything measured, and the same on both sides so Shift-drag can give equal widths.
+pub const SIDE_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 290.0, max: 520.0 };
 /// The left sidebar (sources, albums, folders).
-pub const LEFT_WIDTH: PanelWidth = PanelWidth { min: 200.0, default: 268.0, max: 480.0 };
+pub const LEFT_WIDTH: PanelWidth = SIDE_WIDTH;
+/// The right panel (Edit, Masking, Info, …).
+pub const RIGHT_WIDTH: PanelWidth = SIDE_WIDTH;
 /// The filmstrip's height (points; 142 was its fixed height): small enough for a few rows of
 /// tiny thumbnails, large enough to judge expressions on them. Its top edge drags it.
 pub const FILM_HEIGHT: PanelWidth = PanelWidth { min: 96.0, default: 142.0, max: 360.0 };
-/// The right panel (Edit, Masking, Info, …).
-pub const RIGHT_WIDTH: PanelWidth = PanelWidth { min: 250.0, default: 270.0, max: 520.0 };
-/// The right panel's default width in the Compact layout (LAYOUT-DENSE, ported from OneSlips): the
-/// tool row stands in the panel, so it gets the old strip's 48 points, and the tracks are about as
-/// long as Lightroom's.
-pub const COMPACT_RIGHT_WIDTH: f32 = 318.0;
-
-/// The right panel's width `w` after the layout turned Compact (`compact`) or Classic: a width at
-/// the other layout's default moves to this one's, any other stays.
-pub fn follow_compact_width(w: f32, compact: bool) -> f32 {
-    let (from, to) = if compact { (RIGHT_WIDTH.default, COMPACT_RIGHT_WIDTH) } else { (COMPACT_RIGHT_WIDTH, RIGHT_WIDTH.default) };
-    if (w - from).abs() < 0.5 { to } else { w }
-}
-/// The Import tab's settings column (Import Settings, on the right of the browsed photos).
-pub const IMPORT_SETTINGS_WIDTH: PanelWidth = PanelWidth { min: 260.0, default: 330.0, max: 720.0 };
-/// The Import tab's Folders panel (the cards, drives and folders on the left of the browsed photos): its right edge
-/// drags it wider to read long folder names.
-pub const IMPORT_SOURCES_WIDTH: PanelWidth = PanelWidth { min: 180.0, default: 230.0, max: 640.0 };
 /// The photo area the side panels always leave free (as far as their minimum widths allow).
 pub const MIN_PHOTO_WIDTH: f32 = 360.0;
 
@@ -1473,10 +1467,10 @@ pub struct UiState {
     pub profile_manager_size: Option<[f32; 2]>,
     pub right_width: f32,
     /// Width of the Import tab's settings column in points (its left edge is dragged to resize
-    /// it; within [`IMPORT_SETTINGS_WIDTH`]).
+    /// it; within [`RIGHT_WIDTH`]).
     pub import_settings_width: f32,
     /// Width of the Import tab's Folders panel in points (its right edge is dragged to resize it; within
-    /// [`IMPORT_SOURCES_WIDTH`]).
+    /// [`LEFT_WIDTH`]).
     pub import_sources_width: f32,
     /// Presets panel: show a live thumbnail of the photo with each preset.
     pub preset_thumbs: bool,
@@ -1764,6 +1758,11 @@ pub struct UiState {
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
+    /// Frames a dragged control's interaction has stayed open with no pointer button down (a drag whose end the
+    /// window never saw: see [`LccApp::end_lost_drag`]).
+    pub drag_idle_frames: u8,
+    /// The open drag has had a pointer button down (a drag that never had one is not a pointer's to end).
+    pub drag_saw_pointer: bool,
     pub search: String,
     /// Search box uses natural-language (semantic) search (`library.filter {"semantic": …}`) instead of text match.
     #[serde(skip)]
@@ -2632,6 +2631,10 @@ pub enum Dialog {
         /// The folder a new smart album is created in (ignored when editing).
         #[serde(default)]
         parent: Option<u64>,
+        /// The publish service a new smart collection is published by (a smart published collection; ignored when
+        /// editing).
+        #[serde(default)]
+        publish: Option<String>,
     },
     /// `groups`: the settings groups the preset includes (`SettingsGroup` ids).
     CreatePreset {
@@ -3015,8 +3018,8 @@ impl Default for UiState {
             presets_manager_size: None,
             profile_manager_size: None,
             right_width: RIGHT_WIDTH.default,
-            import_settings_width: IMPORT_SETTINGS_WIDTH.default,
-            import_sources_width: IMPORT_SOURCES_WIDTH.default,
+            import_settings_width: RIGHT_WIDTH.default,
+            import_sources_width: LEFT_WIDTH.default,
             right: RightPanel::Edit,
             toggle_return: None,
             tool_return: None,
@@ -3102,6 +3105,8 @@ impl Default for UiState {
             people_confirmed_anchor: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
+            drag_idle_frames: 0,
+            drag_saw_pointer: false,
             external_edits: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
@@ -3648,14 +3653,19 @@ impl UiState {
         FILM_HEIGHT.clamp(self.film_height)
     }
 
+    /// Store a drag of the left or right side column's edge: the column takes the width.
+    pub fn set_side_width(&mut self, left: bool, drag: crate::panels::SideDrag) {
+        if left { self.left_width = drag.width } else { self.right_width = drag.width }
+    }
+
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
         self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
-        self.import_settings_width = IMPORT_SETTINGS_WIDTH.clamp(self.import_settings_width);
-        self.import_sources_width = IMPORT_SOURCES_WIDTH.clamp(self.import_sources_width);
+        self.import_settings_width = RIGHT_WIDTH.clamp(self.import_settings_width);
+        self.import_sources_width = LEFT_WIDTH.clamp(self.import_sources_width);
         self.film_height = FILM_HEIGHT.clamp(self.film_height);
         // a histogram mode or scale another build wrote (or a hand-edited file) is the default
         if lcc_raster::HistogramMode::parse(&self.histogram_mode).is_none() {

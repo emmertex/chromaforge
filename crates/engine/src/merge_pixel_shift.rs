@@ -78,12 +78,17 @@ impl MergeJob {
         }
         // frame 01 gives the result its colour, lens data, metadata and place on the sensor
         let bytes = (self.read)(&self.sources[0].1)?;
-        let mut first = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
+        let mut first = self.decode(&self.sources[0].1)(&bytes).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
+        // (a defective photosite is in the same place in every frame: repaired here, before anything reads the samples, it
+        // never becomes the 4 × 4 block of identical outliers it is in a merged picture)
+        self.prepare(&self.sources[0].1)(&mut first, &bytes);
         let lens = first.opcodes.list3.clone();
         // the colour fit sees the raw without its lens warp, as when the photo opens
         first.opcodes.list3.retain(|op| !op.is_lens_correction());
         let tags = crate::camera_preview::starting_colour_tags(&mut first, &bytes);
         first.opcodes.list3.clone_from(&lens);
+        // (a pixel-shift merge is the whole active area at the merged scale: `lcc_merge::pixelshift::write_dng` keeps this
+        // look's gain table map through `for_picture(ActiveArea)`)
         let mut color = tags.unwrap_or_else(|| first.color.clone());
         if color.as_shot_neutral.is_none()
             && color.as_shot_white_xy.is_none()
@@ -121,7 +126,10 @@ impl MergeJob {
             }
             let path = &self.sources[i].1;
             let bytes = (self.read)(path)?;
-            crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))
+            let mut raw = self.decode(path)(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            // repaired before the merge places a single sample of it (registered or plain)
+            self.prepare(path)(&mut raw, &bytes);
+            Ok(raw)
         };
         let wanted = matches!(self.kind, MergeKind::PixelShift { registered: true });
         let (merged, registration, fallback) = if wanted && !plan.memory_limited {
