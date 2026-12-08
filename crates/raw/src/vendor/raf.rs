@@ -46,12 +46,27 @@ fn be32(b: &[u8], at: usize) -> Option<usize> {
     b.get(at..at + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
 }
 
-fn slice(b: &[u8], off: Option<usize>, len: Option<usize>) -> Option<&[u8]> {
+/// The range of `b` an (offset, length) pair of the header names, cut to the buffer; `None` for a zero offset or length, or a
+/// range with nothing in it.
+fn span(b: &[u8], off: Option<usize>, len: Option<usize>) -> Option<std::ops::Range<usize>> {
     let (o, l) = (off?, len?);
     if o == 0 || l == 0 {
         return None;
     }
-    b.get(o..o.checked_add(l)?.min(b.len())).filter(|s| !s.is_empty())
+    let range = o..o.checked_add(l)?.min(b.len());
+    b.get(range.clone()).filter(|s| !s.is_empty()).map(|_| range)
+}
+
+fn slice(b: &[u8], off: Option<usize>, len: Option<usize>) -> Option<&[u8]> {
+    span(b, off, len).and_then(|r| b.get(r))
+}
+
+/// Where the header's embedded JPEG (the one [`header`] gives as `jpeg`) is in `b`, cut to it: the range a preview is taken from.
+pub(crate) fn jpeg_range(b: &[u8]) -> Option<std::ops::Range<usize>> {
+    if !b.starts_with(b"FUJIFILMCCD-RAW") || b.len() < 108 {
+        return None;
+    }
+    span(b, be32(b, 84), be32(b, 88))
 }
 
 pub(crate) fn header(b: &[u8]) -> Result<Header<'_>> {

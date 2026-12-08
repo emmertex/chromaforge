@@ -1042,3 +1042,187 @@ fn a_preview_the_interchange_tags_name_inside_a_raw_strip_is_read_whole() {
     );
     assert_eq!(observe(&r.buf), whole);
 }
+
+// ---- every byte range a preview may be taken from is read whole, whichever the source ------------------------------------
+
+/// The bytes of a raw image's one strip (so over the threshold: held back past its first 64 KiB) that a preview source's
+/// JPEG is stored inside, as a camera that keeps its picture in its raw strip, or a crafted file, would.
+const SOURCE_STRIP: u64 = 600 * KIB;
+/// Where a source's picture lies inside that strip: past the 64 KiB head the plan keeps.
+const SOURCE_AT: u64 = DATA_AT + 200 * KIB;
+
+/// One kind of preview source (what `lcc_raw::embedded_preview` may take a picture from), as a file whose picture lies inside
+/// its raw image's strip: the file, the picture's bytes, and where they are.
+struct SourceFile {
+    name: &'static str,
+    file: Vec<u8>,
+    payload: Vec<u8>,
+    /// Where the picture starts.
+    at: u64,
+}
+
+/// A JPEG XL file as far as `embedded_preview` looks at one: the codestream signature and bytes after it.
+fn jxl_stub() -> Vec<u8> {
+    let mut v = vec![0xff, 0x0a];
+    v.extend((0..3000u32).map(|i| (i % 251) as u8));
+    v
+}
+
+/// A Nikon (version 3) maker note whose directory points at a PreviewIFD holding a `JPEGInterchangeFormat` pair: every offset
+/// in it is relative to the note's TIFF header, 10 bytes in. 66 bytes.
+fn nikon_note(rel: u32, len: u32) -> Vec<u8> {
+    let le32 = |v: u32| v.to_le_bytes().to_vec();
+    let entry = |tag: u16, v: u32| [tag.to_le_bytes().to_vec(), 4u16.to_le_bytes().to_vec(), le32(1), le32(v)].concat();
+    [
+        b"Nikon\0\x02\x10\0\0".to_vec(),
+        b"II*\0".to_vec(),
+        le32(8),
+        1u16.to_le_bytes().to_vec(),
+        entry(0x0011, 26),
+        le32(0),
+        2u16.to_le_bytes().to_vec(),
+        entry(t::JPEG_INTERCHANGE_FORMAT, rel),
+        entry(t::JPEG_INTERCHANGE_FORMAT_LENGTH, len),
+        le32(0),
+    ]
+    .concat()
+}
+
+/// An Olympus maker note (new style) whose directory points at a CameraSettings directory with the preview's start (relative
+/// to the note's start) and length. 60 bytes.
+fn olympus_note(rel: u32, len: u32) -> Vec<u8> {
+    let le32 = |v: u32| v.to_le_bytes().to_vec();
+    let entry = |tag: u16, v: u32| [tag.to_le_bytes().to_vec(), 4u16.to_le_bytes().to_vec(), le32(1), le32(v)].concat();
+    [
+        b"OLYMPUS\0II\x03\0".to_vec(),
+        1u16.to_le_bytes().to_vec(),
+        entry(0x2020, 30),
+        le32(0),
+        2u16.to_le_bytes().to_vec(),
+        entry(0x0101, rel),
+        entry(0x0102, len),
+        le32(0),
+    ]
+    .concat()
+}
+
+/// A plain maker note (a bare directory, absolute offsets) holding a `JPEGInterchangeFormat` pair. 30 bytes.
+fn plain_note(at: u32, len: u32) -> Vec<u8> {
+    let le32 = |v: u32| v.to_le_bytes().to_vec();
+    let entry = |tag: u16, v: u32| [tag.to_le_bytes().to_vec(), 4u16.to_le_bytes().to_vec(), le32(1), le32(v)].concat();
+    [2u16.to_le_bytes().to_vec(), entry(t::JPEG_INTERCHANGE_FORMAT, at), entry(t::JPEG_INTERCHANGE_FORMAT_LENGTH, len), le32(0)].concat()
+}
+
+/// A file of every source `embedded_preview` reads: a DNG-shaped TIFF whose one CFA strip is 600 KiB, with the source's
+/// picture inside the strip and the one tag, child directory or maker note that points at it.
+fn source_files() -> Vec<SourceFile> {
+    const UNDEFINED: u16 = 7;
+    let picture = jpeg(160, 120);
+    assert!(picture.len() > 1024, "the premise: a picture of {} bytes is an undefined-type value worth looking at", picture.len());
+    let len = picture.len() as u32;
+    let mut out = Vec::new();
+    let mut add = |name: &'static str, payload: Vec<u8>, build: &dyn Fn(&mut Tiff, &mut Vec<E>)| {
+        let mut t = Tiff::new(false, false);
+        let mut ifd0 = dng_ifd_entries(false, CFA, &[(DATA_AT, SOURCE_STRIP)]);
+        build(&mut t, &mut ifd0);
+        ifd0.sort_by_key(|e| e.tag);
+        let w = t.write_ifd(&ifd0, 0);
+        t.set_first(w.at);
+        assert!(t.len() <= DATA_AT, "{name}: the directories fit before the sample data");
+        t.zero_to(DATA_AT);
+        let mut file = std::mem::take(&mut t.out);
+        file.resize((DATA_AT + SOURCE_STRIP) as usize, 0x3C);
+        file[SOURCE_AT as usize..SOURCE_AT as usize + payload.len()].copy_from_slice(&payload);
+        out.push(SourceFile { name, file, payload, at: SOURCE_AT });
+    };
+    // a child image of another coding whose one chunk is the picture
+    let child = |t: &mut Tiff, compression: u16, payload_len: u64| {
+        let mut e = dng_ifd_entries(false, RGB, &[(SOURCE_AT, payload_len)]);
+        e.retain(|e| !matches!(e.tag, t::DNG_VERSION | t::COMPRESSION));
+        e.push(E::short(t::COMPRESSION, &[compression]));
+        e.sort_by_key(|e| e.tag);
+        t.write_ifd(&e, 0).at
+    };
+    add("an undefined-type tag value", picture.clone(), &|_, ifd0| ifd0.push(E::raw(0xc000, UNDEFINED, u64::from(len), SOURCE_AT)));
+    add("JPEGInterchangeFormat", picture.clone(), &|_, ifd0| {
+        ifd0.push(E::long(t::JPEG_INTERCHANGE_FORMAT, &[SOURCE_AT as u32]));
+        ifd0.push(E::long(t::JPEG_INTERCHANGE_FORMAT_LENGTH, &[len]));
+    });
+    add("the one chunk of a JPEG-coded image", picture.clone(), &|t, ifd0| {
+        let at = child(t, 7, u64::from(len));
+        ifd0.push(E::pointer(false, t::SUB_IFDS, &[at]));
+    });
+    let jxl = jxl_stub();
+    let jxl_len = jxl.len() as u64;
+    add("the one chunk of a JPEG XL image", jxl, &|t, ifd0| {
+        let at = child(t, t::compression::JPEG_XL, jxl_len);
+        ifd0.push(E::pointer(false, t::SUB_IFDS, &[at]));
+    });
+    add("a plain maker note's JPEGInterchangeFormat", picture.clone(), &|t, ifd0| {
+        let exif = t.write_ifd(&[E::bytes(t::MAKER_NOTE, UNDEFINED, plain_note(SOURCE_AT as u32, len))], 0).at;
+        ifd0.push(E::pointer(false, t::EXIF_IFD, &[exif]));
+    });
+    add("Nikon's PreviewIFD, relative to the maker note", picture.clone(), &|t, ifd0| {
+        let w = t.write_ifd(&[E::bytes(t::MAKER_NOTE, UNDEFINED, nikon_note(0, len))], 0);
+        let note_at = w.value_at(t::MAKER_NOTE);
+        let rel = SOURCE_AT - (note_at + 10);
+        t.patch(note_at, &nikon_note(rel as u32, len));
+        ifd0.push(E::pointer(false, t::EXIF_IFD, &[w.at]));
+    });
+    add("Olympus's CameraSettings preview", picture, &|t, ifd0| {
+        let w = t.write_ifd(&[E::bytes(t::MAKER_NOTE, UNDEFINED, olympus_note(0, len))], 0);
+        let note_at = w.value_at(t::MAKER_NOTE);
+        t.patch(note_at, &olympus_note((SOURCE_AT - note_at) as u32, len));
+        ifd0.push(E::pointer(false, t::EXIF_IFD, &[w.at]));
+    });
+    out
+}
+
+/// A Fujifilm RAF whose header names its embedded JPEG (offset at 84, length at 88) inside the raw image's strip.
+fn raf_with_the_jpeg_in_its_strip() -> SourceFile {
+    let (mut file, strip_at) = raf_with_strip(SOURCE_STRIP);
+    let payload = jpeg(160, 120);
+    let at = strip_at + 200 * KIB;
+    file[at as usize..at as usize + payload.len()].copy_from_slice(&payload);
+    file[84..88].copy_from_slice(&(at as u32).to_be_bytes());
+    file[88..92].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    SourceFile { name: "a RAF's header JPEG", file, payload, at }
+}
+
+/// Every kind of source a preview may be taken from, stored inside a raw image's strip (a range the plan holds back) is read
+/// whole by a preview plan and the preview is the whole file's: the planner and `embedded_preview` take their ranges from one
+/// function, so a source the reader reads cannot be one the plan forgets (a lossy DNG's chunk was the first, the ones in a maker
+/// note were not covered, Nikon's relative to the note's base, a RAF's JPEG was not asked for at all). The strip past the picture
+/// is still held back, so the plan is not just reading the file whole. Removing any source from `find_sources` fails here:
+/// the reader loses its preview, or the plan hands it a truncated one.
+#[test]
+fn every_source_of_a_preview_inside_a_raw_strip_is_read_whole() {
+    let mut files = source_files();
+    files.push(raf_with_the_jpeg_in_its_strip());
+    for f in files {
+        let (at, end) = (f.at, f.at + f.payload.len() as u64);
+        let whole = observe(&f.file);
+        assert_eq!(
+            lcc_raw::embedded_preview(&f.file).as_deref(),
+            Some(f.payload.as_slice()),
+            "{}: the premise: the whole file's preview is the picture",
+            f.name
+        );
+        // (a RAF's JPEG is read by a header plan as well, for its metadata; the other sources by a preview plan)
+        let mut plans: Vec<(&str, fn(&[u8], u64, u8) -> Run)> = vec![("preview", run_preview)];
+        if f.name.starts_with("a RAF") {
+            plans.push(("header", run));
+        }
+        for (plan_name, plan_fn) in plans {
+            for fill in [0u8, 0xFF] {
+                let r = plan_fn(&f.file, 64 * KIB, fill);
+                let what = format!("{}, {plan_name} plan, fill {fill:#x}", f.name);
+                assert_eq!(r.plan, HeaderPlan::Ready, "{what}");
+                assert!(r.loaded.contains(at, end), "{what}: the picture is loaded whole");
+                assert!(!r.loaded.overlaps(end + 8 * KIB, f.file.len() as u64), "{what}: the strip past the picture is held back");
+                assert_eq!(lcc_raw::embedded_preview(&r.buf).as_deref(), Some(f.payload.as_slice()), "{what}: the preview");
+                assert_eq!(observe(&r.buf), whole, "{what}");
+            }
+        }
+    }
+}

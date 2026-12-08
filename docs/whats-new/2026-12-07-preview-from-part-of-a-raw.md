@@ -1,0 +1,2 @@
+### Previews read from part of a raw file
+- When the app shows a raw's embedded preview without reading the whole file, it now keeps every place the file may hold that preview: its maker note's, Nikon's second preview directory, Olympus's camera-settings preview and a RAF's own JPEG, as well as the ones it looked for before. A preview that lies inside the raw data is read whole instead of cut off.

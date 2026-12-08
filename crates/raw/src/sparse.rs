@@ -228,8 +228,9 @@ pub fn header_plan(bytes: &[u8], loaded: &Ranges) -> HeaderPlan {
 }
 
 /// [`header_plan`] for a raw shown from its embedded preview (a coding not decoded yet): also what
-/// [`crate::embedded_preview`] reads — a CR3's JPEG track and preview boxes, the strips of a TIFF
-/// raw's preview images.
+/// [`crate::embedded_preview`] reads — a CR3's JPEG track and preview boxes, a RAF's JPEG, and for a TIFF raw every range a
+/// preview may be taken from (`crate::preview::find_sources`, the one list the reader and this plan share: the directories'
+/// JPEGs, the maker note's, Nikon's PreviewIFD, Olympus's CameraSettings preview, a plain CFA TIFF's RGB strips).
 pub fn preview_plan(bytes: &[u8], loaded: &Ranges) -> HeaderPlan {
     plan(bytes, loaded, true)
 }
@@ -433,52 +434,94 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
     {
         holes.insert(off.saturating_add(HEAD), len);
     }
-    // A preview plan reads what `embedded_preview` may take: a hole may not cut a JPEG it would pick, however raw the image
-    // it is stored as (a lossy DNG's picture is a DCT JPEG in a LinearRaw image).
+    // A preview plan reads what `embedded_preview` may take: a hole may not cut a source it would pick from, however raw the
+    // image it is stored as (a lossy DNG's picture is a DCT JPEG in a LinearRaw image).
+    let mut unread = Ranges::new();
     if preview {
-        match previews_cut_by(&tiff, bytes, &holes) {
-            Ok(keep) if keep.is_empty() => {}
-            Ok(keep) => holes = holes.minus(&keep),
+        match previews_cut_by(&tiff, bytes, loaded, &holes, format) {
+            Ok(cut) => {
+                holes = holes.minus(&cut.keep);
+                unread = cut.unread;
+            }
             Err(why) => return HeaderPlan::Whole(why),
         }
     }
     // (the format was probed above, from these bytes: a probe that reads samples has returned already)
-    finish(len, loaded, &holes, &meta, || match format.map(header_probe_of) {
+    let plan = finish(len, loaded, &holes, &meta, || match format.map(header_probe_of) {
         Some(HeaderProbe::Headers) => HeaderPlan::Ready,
         Some(HeaderProbe::Samples) => HeaderPlan::Whole("its header probe reads samples"),
         Some(HeaderProbe::NotPlannedHere) | None => HeaderPlan::Whole("not a supported raw"),
-    })
+    });
+    // What the preview sources were judged from and is not loaded: a plan that judged them over zeros is not Ready. (Whatever
+    // lies outside the holes is asked for above anyway; this is what makes that a rule of the plan, not a coincidence.)
+    match plan {
+        HeaderPlan::Ready if !unread.is_empty() => HeaderPlan::Need(unread),
+        HeaderPlan::Need(mut need) if !unread.is_empty() => {
+            need.extend(unread.spans().iter().copied());
+            HeaderPlan::Need(need)
+        }
+        other => other,
+    }
 }
 
-/// The JPEGs a preview may be taken from (`crate::preview::jpeg_ranges`, the list `embedded_preview` reads) that `holes` cut,
-/// and so must be loaded whole instead. A JPEG whose first bytes are in a hole is loaded whole too (they cannot be looked at);
-/// one whose first bytes are loaded is judged from them as the preview reader judges it: a DCT frame header makes it a preview
-/// (kept), another coding (a lossless raw's) or not a JPEG makes it none (held back); a start that looks like a JPEG's but has
-/// no frame header within [`HEAD`] bytes cannot be judged, and the file is read whole. (A head that is not loaded yet reads as
-/// not a JPEG: the plan asks for it, since it lies outside the holes, and judges again with it.)
-fn previews_cut_by(tiff: &Tiff, bytes: &[u8], holes: &Ranges) -> Result<Ranges, &'static str> {
-    use crate::preview::{FrameKind, frame_kind, jpeg_ranges};
+/// What [`previews_cut_by`] decided.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Cut {
+    /// Sources a hole cuts that a preview may be taken from: to be loaded whole, out of the holes.
+    keep: Ranges,
+    /// What the decision was made over and is not loaded: the plan is not Ready until it is.
+    unread: Ranges,
+}
+
+/// The sources a preview may be taken from ([`crate::preview::find_sources`], the list `embedded_preview` chooses from) that
+/// `holes` cut, and so must be loaded whole instead. A source whose first bytes are in a hole is loaded whole too (they cannot
+/// be looked at); one whose first bytes are loaded is judged from them as the preview reader judges it
+/// ([`crate::preview::Source::verdict`]): a displayable picture is kept, another coding (a lossless raw's) or not a JPEG is
+/// held back; a start that looks like a JPEG's but has no frame header within [`HEAD`] bytes cannot be judged, and the file is
+/// read whole. The plan fails closed where it cannot see: a head that is not loaded yet is not judged (it is [`Cut::unread`]:
+/// asked for, and judged again with it), the bytes the sources were found from (a maker note's, the directories in it) that
+/// are not loaded are `unread` too, and ones in a hole make the file read whole, as sources found over zeros are not the
+/// file's.
+fn previews_cut_by(tiff: &Tiff, bytes: &[u8], loaded: &Ranges, holes: &Ranges, format: Option<RawFormat>) -> Result<Cut, &'static str> {
+    use crate::preview::{Verdict, find_sources};
     let len = bytes.len() as u64;
-    let mut keep = Ranges::new();
-    for ifd in tiff.all_ifds() {
-        for (start, end) in jpeg_ranges(ifd, 0, len) {
-            if !holes.overlaps(start, end) {
-                continue;
-            }
-            let head_end = start.saturating_add(HEAD).min(end);
-            if holes.overlaps(start, head_end) {
-                keep.insert(start, end);
-                continue;
-            }
-            let head = usize::try_from(start).ok().zip(usize::try_from(head_end).ok()).and_then(|(a, b)| bytes.get(a..b)).unwrap_or_default();
-            match frame_kind(head) {
-                FrameKind::Dct => keep.insert(start, end),
-                FrameKind::Other => {}
-                FrameKind::Undetermined => return Err("a preview JPEG whose frame header is not in its kept head"),
-            }
+    let found = find_sources(bytes, tiff, format);
+    let mut cut = Cut::default();
+    let mut unread: Vec<(u64, u64)> = Vec::new();
+    let consult = |start: u64, end: u64, unread: &mut Vec<(u64, u64)>| {
+        let end = end.min(len);
+        unread.extend(loaded.gaps(start, end).spans().iter().copied());
+    };
+    for &(start, end) in &found.reads {
+        if holes.overlaps(start, end) {
+            return Err("a preview source found in sample data");
+        }
+        consult(start, end, &mut unread);
+    }
+    for source in &found.sources {
+        let (start, end) = (source.start, source.end);
+        if !holes.overlaps(start, end) {
+            continue;
+        }
+        let head_end = start.saturating_add(HEAD).min(end);
+        if holes.overlaps(start, head_end) {
+            cut.keep.insert(start, end);
+            continue;
+        }
+        if !loaded.contains(start, head_end) {
+            consult(start, head_end, &mut unread);
+            continue;
+        }
+        let head = usize::try_from(start).ok().zip(usize::try_from(head_end).ok()).and_then(|(a, b)| bytes.get(a..b));
+        match head.map(|h| source.verdict(h)) {
+            Some(Verdict::Taken) => cut.keep.insert(start, end),
+            Some(Verdict::Skipped) => {}
+            Some(Verdict::Undetermined) => return Err("a preview JPEG whose frame header is not in its kept head"),
+            None => return Err("a preview source outside the file"),
         }
     }
-    Ok(keep)
+    cut.unread.extend(unread);
+    Ok(cut)
 }
 
 /// Walk the IFDs of the TIFF in `data` (which starts at `origin` in the file) as `lcc_tiff`'s
@@ -717,6 +760,12 @@ fn raf_plan(bytes: &[u8], loaded: &Ranges) -> HeaderPlan {
     if strip >= BULK {
         let s = start.saturating_add(off);
         holes.insert(s.saturating_add(HEAD), s.saturating_add(strip).min(end));
+    }
+    // the embedded JPEG (what `embedded_preview` takes, and the file's metadata) is not held back, wherever the header puts it
+    if let Some(jpeg) = crate::vendor::raf::jpeg_range(bytes) {
+        let mut keep = Ranges::new();
+        keep.insert(jpeg.start as u64, jpeg.end as u64);
+        holes = holes.minus(&keep);
     }
     finish(len, loaded, &holes, &meta, || HeaderPlan::Ready)
 }
@@ -1399,5 +1448,121 @@ mod tests {
         let at = short.windows(4).position(|w| w == b"CMP1").expect("the descriptor");
         short[at..at + 4].copy_from_slice(b"CMPx");
         assert_eq!(run(&short, short.len(), 0).0, HeaderPlan::Whole("CR3 coding descriptor"));
+    }
+
+    /// A DCT JPEG's first bytes (SOI and a baseline frame header) and filler: `n` bytes in all.
+    fn jpeg_of(n: usize) -> Vec<u8> {
+        let mut j = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0, 1, 0, 1, 1, 1, 0x11, 0];
+        j.resize(n, 0x55);
+        j
+    }
+
+    const K: u64 = 1024;
+
+    /// A TIFF of one directory pointing a `JPEGInterchangeFormat` at `at` for `len` bytes, in a file padded to `size`.
+    fn interchange_file(at: u64, len: u64, size: usize) -> Vec<u8> {
+        use lcc_tiff::{IfdBuilder, TiffWriter, Value};
+        let mut ifd = IfdBuilder::new();
+        ifd.set(t::JPEG_INTERCHANGE_FORMAT, Value::Long(vec![at as u32]));
+        ifd.set(t::JPEG_INTERCHANGE_FORMAT_LENGTH, Value::Long(vec![len as u32]));
+        let mut file = TiffWriter::default().write(&[ifd]).expect("a TIFF");
+        file.resize(size, 0);
+        file
+    }
+
+    fn ranges(spans: &[(u64, u64)]) -> Ranges {
+        let mut r = Ranges::new();
+        r.extend(spans.iter().copied());
+        r
+    }
+
+    /// A preview source whose first bytes lie outside the holes and are not loaded is not judged over zeros (which read as not
+    /// a JPEG, so held back): they are what the plan still needs (`unread`, so the plan is not Ready); once they are loaded the
+    /// source is judged from them and kept whole.
+    #[test]
+    fn a_source_head_that_is_not_loaded_is_asked_for_not_judged() {
+        let (at, len) = (100 * K, 200 * K);
+        let mut file = interchange_file(at, len, 800 * K as usize);
+        let jpeg = jpeg_of(len as usize);
+        file[at as usize..(at + len) as usize].copy_from_slice(&jpeg);
+        // the source [100K, 300K) overlaps the hole [200K, 700K) and its head [100K, 164K) does not
+        let holes = ranges(&[(200 * K, 700 * K)]);
+        let mut loaded = ranges(&[(0, 4 * K)]);
+        let mut buf = vec![0u8; file.len()];
+        buf[..4 * K as usize].copy_from_slice(&file[..4 * K as usize]);
+        let tiff = Tiff::parse(&buf).expect("the directory is loaded");
+        let cut = previews_cut_by(&tiff, &buf, &loaded, &holes, None).expect("a decision");
+        assert!(cut.keep.is_empty(), "nothing is kept over zeros: {:?}", cut.keep);
+        assert_eq!(cut.unread, ranges(&[(at, at + HEAD)]), "the head is what is still needed");
+        // loaded: judged from it, a displayable picture is kept whole
+        buf[at as usize..(at + HEAD) as usize].copy_from_slice(&file[at as usize..(at + HEAD) as usize]);
+        loaded.insert(at, at + HEAD);
+        let cut = previews_cut_by(&tiff, &buf, &loaded, &holes, None).expect("a decision");
+        assert_eq!(cut, Cut { keep: ranges(&[(at, at + len)]), unread: Ranges::new() });
+        // a head that is loaded and not a JPEG is held back, not asked for again
+        buf[at as usize..(at + 16) as usize].fill(0);
+        let cut = previews_cut_by(&tiff, &buf, &loaded, &holes, None).expect("a decision");
+        assert_eq!(cut, Cut::default());
+    }
+
+    /// The bytes the sources were found from (here a maker note) that are not loaded are `unread`, as the sources they would
+    /// show have not been seen; in a hole they are sample data a preview cannot be found in, and the plan is the whole file.
+    #[test]
+    fn the_bytes_the_sources_were_found_from_are_loaded_or_the_plan_is_whole() {
+        use lcc_tiff::{IfdBuilder, TiffWriter, Value};
+        // a plain maker note: one directory with an interchange pointer
+        let mut note = 2u16.to_le_bytes().to_vec();
+        for (tag, v) in [(t::JPEG_INTERCHANGE_FORMAT, 100 * K as u32), (t::JPEG_INTERCHANGE_FORMAT_LENGTH, 4000)] {
+            note.extend([tag.to_le_bytes().to_vec(), 4u16.to_le_bytes().to_vec(), 1u32.to_le_bytes().to_vec(), v.to_le_bytes().to_vec()].concat());
+        }
+        note.extend(0u32.to_le_bytes());
+        let mut exif = IfdBuilder::new();
+        exif.set(t::MAKER_NOTE, Value::Undefined(note));
+        let mut ifd0 = IfdBuilder::new();
+        ifd0.set_child(t::EXIF_IFD, exif);
+        let mut file = TiffWriter::default().write(&[ifd0]).expect("a TIFF");
+        let tiff = Tiff::parse(&file).expect("the file");
+        let e = tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).expect("the note");
+        let (note_at, note_end) = (e.offset, e.offset + e.count() as u64);
+        file.resize(800 * K as usize, 0);
+        let all = ranges(&[(0, file.len() as u64)]);
+        // the note loaded, with no hole near it: found, and its source (outside the holes) needs nothing
+        let holes = ranges(&[(200 * K, 700 * K)]);
+        let cut = previews_cut_by(&tiff, &file, &all, &holes, None).expect("a decision");
+        assert_eq!(cut, Cut::default());
+        // the note not loaded (its bytes zero in the buffer): asked for
+        let mut buf = file.clone();
+        buf[note_at as usize..note_end as usize].fill(0);
+        let loaded = ranges(&[(0, note_at), (note_end, file.len() as u64)]);
+        let cut = previews_cut_by(&tiff, &buf, &loaded, &holes, None).expect("a decision");
+        assert_eq!(cut.unread, ranges(&[(note_at, note_end)]), "the note's bytes are needed");
+        // the note in a hole: not a place the sources are found in
+        let in_hole = ranges(&[(note_at, note_end)]);
+        assert_eq!(previews_cut_by(&tiff, &file, &all, &in_hole, None), Err("a preview source found in sample data"));
+    }
+
+    /// A Hasselblad's uncompressed RGB strips are the preview its reader wraps as a TIFF: a hole over them keeps them whole for
+    /// a plain CFA TIFF, and for no other format.
+    #[test]
+    fn a_plain_cfa_tiffs_rgb_strips_are_kept_when_a_hole_cuts_them() {
+        use lcc_tiff::{IfdBuilder, ImageData, TiffWriter, Value};
+        let mut ifd = IfdBuilder::new();
+        ifd.set(t::IMAGE_WIDTH, Value::Long(vec![8]));
+        ifd.set(t::IMAGE_LENGTH, Value::Long(vec![4]));
+        ifd.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::RGB]));
+        ifd.set(t::COMPRESSION, Value::Short(vec![t::compression::NONE]));
+        ifd.set(t::SAMPLES_PER_PIXEL, Value::Short(vec![3]));
+        ifd.set(t::BITS_PER_SAMPLE, Value::Short(vec![8, 8, 8]));
+        ifd.set_image(ImageData::Strips { rows_per_strip: 4, strips: vec![vec![0x42u8; 8 * 4 * 3]] });
+        let file = TiffWriter::default().write(&[ifd]).expect("a TIFF");
+        let tiff = Tiff::parse(&file).expect("the file");
+        let chunk = tiff.ifds[0].image().expect("an image").chunks(file.len() as u64)[0];
+        let all = ranges(&[(0, file.len() as u64)]);
+        let holes = ranges(&[(chunk.offset + 4, chunk.offset + chunk.len)]);
+        let cut = previews_cut_by(&tiff, &file, &all, &holes, Some(RawFormat::CfaTiff)).expect("a decision");
+        assert_eq!(cut.keep, ranges(&[(chunk.offset, chunk.offset + chunk.len)]));
+        for other in [None, Some(RawFormat::Dng)] {
+            assert_eq!(previews_cut_by(&tiff, &file, &all, &holes, other).expect("a decision").keep, Ranges::new(), "{other:?}");
+        }
     }
 }
