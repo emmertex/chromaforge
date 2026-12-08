@@ -200,6 +200,7 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     }
     let rows = menu_rows(&app.session.mask_effects, &st.search);
     // ↑ ↓ move through the list, Return applies
+    crate::popup_typeahead::own_arrows(ui);
     let (down, up, enter) = ui.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),

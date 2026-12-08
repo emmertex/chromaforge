@@ -6,8 +6,13 @@
 //! open builds up one search; a pause of [`RESET_AFTER`] seconds starts a new one. The item found
 //! takes the keyboard focus (the highlight: Enter chooses it, the arrows move on from it) and is
 //! scrolled into view. A text field with the focus, such as a menu's Search… box, keeps its typing.
+//!
+//! The arrow keys work the same way for every open popup (dropdowns, their submenus, context menus,
+//! the menu bar's menus): see [`navigate`]. A popup holds the keyboard for navigation, so egui's
+//! own arrow and Tab moves, which look for the nearest widget on any layer, never take the focus
+//! out of it.
 
-use egui::{Context, Event, Id, Order, Response, Ui, WidgetText};
+use egui::{Context, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Response, Ui, WidgetText};
 
 /// A pause this long (seconds) between two letters ends the search.
 const RESET_AFTER: f64 = 1.0;
@@ -23,8 +28,6 @@ struct Search {
     /// The frame of that pass: a frame with no popup items drawn between two calls means the
     /// popup closed, and its search goes with it.
     frame: u64,
-    /// The pass of a ↓ press that has yet to take the focus to the first item; 0 for none.
-    arrowed: u64,
     /// Letters came in this pass, so the first matching item takes the focus.
     fresh: bool,
 }
@@ -55,7 +58,6 @@ fn update(ctx: &Context) -> Search {
         let frame = ctx.cumulative_frame_nr();
         if frame > search.frame.saturating_add(1) {
             search.text.clear();
-            search.arrowed = 0;
         }
         search.frame = frame;
         let letters = typed(ctx);
@@ -85,25 +87,296 @@ fn hit(ctx: &Context, label: &str) -> bool {
     true
 }
 
-/// ↓ with nothing focused in the popup, or in its Search… field, takes the highlight to the first
-/// item (egui's arrows only move on from an item that has it already). The item takes the focus a
-/// frame after the key: in the frame of the press egui's own navigation would move on from it.
-fn arrow_claims(ctx: &Context) -> bool {
-    let id = Id::new("popup-typeahead");
-    let pass = ctx.cumulative_pass_nr();
-    let search = update(ctx);
-    if search.arrowed != 0 && search.arrowed < pass {
-        ctx.data_mut(|d| d.get_temp_mut_or_default::<Search>(id).arrowed = 0);
-        return true;
+/// One focusable row of an open popup, as it was drawn.
+#[derive(Clone, Copy)]
+struct Row {
+    id: Id,
+    /// Where it was drawn.
+    rect: egui::Rect,
+    /// The current choice of its list.
+    selected: bool,
+    /// A submenu's row (it opens a list of its own).
+    submenu: bool,
+}
+
+#[derive(Clone, Default)]
+struct Nav {
+    /// The rows drawn this pass, in order.
+    now: Vec<Row>,
+    /// The rows drawn on the pass before.
+    last: Vec<Row>,
+    /// The frontmost popup layer on the pass before.
+    front: Option<LayerId>,
+    /// The titles of the in-window menu bar, in order.
+    bar: Vec<Id>,
+    /// The layers a row was registered in, this pass and the one before: popups, whatever their id.
+    popups: Vec<LayerId>,
+    popups_last: Vec<LayerId>,
+    /// The popup layers that read the arrow keys themselves, this pass and the one before.
+    own: Vec<LayerId>,
+    own_last: Vec<LayerId>,
+    /// The row to scroll into view when it is drawn.
+    scroll: Option<Id>,
+    /// The submenu row to open, and the one to close, when it is drawn.
+    open: Option<Id>,
+    close: Option<Id>,
+}
+
+fn nav_id() -> Id {
+    Id::new("popup-nav")
+}
+
+fn with_nav<R>(ctx: &Context, f: impl FnOnce(&mut Nav) -> R) -> R {
+    ctx.data_mut(|d| f(d.get_temp_mut_or_default::<Nav>(nav_id())))
+}
+
+/// Record a row of an open popup, so the arrows can move the highlight over it. Does nothing
+/// outside a popup. `selected` marks the current choice of its list, `submenu` a row that opens
+/// another list.
+pub fn register(ui: &Ui, response: &Response, selected: bool, submenu: bool) {
+    let ctx = ui.ctx();
+    if ui.layer_id().order != Order::Foreground || !egui::Popup::is_any_open(ctx) {
+        return;
     }
-    if search.arrowed == 0
-        && (!ctx.memory(|m| m.focused().is_some()) || ctx.text_edit_focused())
-        && ctx.input(|i| i.key_pressed(egui::Key::ArrowDown))
-    {
-        ctx.data_mut(|d| d.get_temp_mut_or_default::<Search>(id).arrowed = pass);
+    let row = Row { id: response.id, rect: response.rect, selected, submenu };
+    let scroll = with_nav(ctx, |nav| {
+        nav.now.push(row);
+        if !nav.popups.contains(&ui.layer_id()) {
+            nav.popups.push(ui.layer_id());
+        }
+        nav.scroll == Some(row.id) && nav.scroll.take().is_some()
+    });
+    if scroll {
+        response.scroll_to_me(None);
+    }
+}
+
+/// Whether `row`'s submenu has to be opened (→) or closed (←) on this pass; each is taken once.
+pub fn submenu_request(ctx: &Context, row: Id) -> Option<bool> {
+    with_nav(ctx, |nav| {
+        if nav.open == Some(row) {
+            nav.open = None;
+            Some(true)
+        } else if nav.close == Some(row) {
+            nav.close = None;
+            Some(false)
+        } else {
+            None
+        }
+    })
+}
+
+/// The id egui gives the list a submenu row opens.
+fn submenu_layer(row: Id) -> Id {
+    egui::containers::menu::SubMenu::id_from_widget_id(row)
+}
+
+/// The focusable rows of `layer` as they were drawn on the pass before, in order. `known` says
+/// which of them are a list's current choice or a submenu's row (what only the list's own code knows).
+fn rows_of(ctx: &Context, layer: LayerId, known: &[Row]) -> Vec<Row> {
+    ctx.viewport(|v| {
+        let mut seen = std::collections::HashSet::new();
+        v.prev_pass
+            .widgets
+            .get_layer(layer)
+            .filter(|w| w.enabled && w.sense.is_focusable() && w.id != layer.id && w.id != layer.id.with("move") && seen.insert(w.id))
+            .map(|w| {
+                let meta = known.iter().find(|r| r.id == w.id);
+                Row { id: w.id, rect: w.rect, selected: meta.is_some_and(|r| r.selected), submenu: meta.is_some_and(|r| r.submenu) }
+            })
+            .collect()
+    })
+}
+
+/// A popup that reads ↑ ↓ itself (a search field with its own result list) says so from its
+/// contents: [`navigate`] still keeps egui's focus moves inside it, but leaves it the keys.
+pub fn own_arrows(ui: &Ui) {
+    let layer = ui.layer_id();
+    with_nav(ui.ctx(), |nav| {
+        if !nav.own.contains(&layer) {
+            nav.own.push(layer);
+        }
+    });
+}
+
+/// The titles of the in-window menu bar, in order: ← and → in an open menu move to the next.
+pub fn bar_titles(ctx: &Context, titles: &[Id]) {
+    with_nav(ctx, |nav| nav.bar = titles.to_vec());
+}
+
+/// The row to go to from `list[from]` when `(dx, dy)` is the direction of the arrow: the nearest
+/// row that lies that way and overlaps this one across the direction (the row below in a list, the
+/// same weekday a week on in a calendar), else the nearest that lies that way at all.
+fn step_from(list: &[Row], from: usize, dx: f32, dy: f32) -> Option<Row> {
+    let here = list.get(from)?.rect;
+    let c = here.center();
+    let mut best: Option<(f32, Row)> = None;
+    for (j, row) in list.iter().enumerate() {
+        if j == from {
+            continue;
+        }
+        let v = row.rect.center() - c;
+        let along = v.x * dx + v.y * dy;
+        if along <= 1.0 {
+            continue;
+        }
+        let across = (v.x * dy - v.y * dx).abs();
+        let overlaps = if dx == 0.0 { row.rect.x_range().intersects(here.x_range()) } else { row.rect.y_range().intersects(here.y_range()) };
+        // (sideways only along a row: a list's rows, differing in width, are not left or right of each other)
+        if dx != 0.0 && !overlaps {
+            continue;
+        }
+        let score = if overlaps { along + across * 0.25 } else { 1.0e6 + along + across * 2.0 };
+        if best.as_ref().is_none_or(|(b, _)| score < *b) {
+            best = Some((score, *row));
+        }
+    }
+    best.map(|(_, row)| row)
+}
+
+/// Arrow keys in an open popup, called once at the start of each pass. egui's own arrow and Tab
+/// moves look for the nearest focusable widget on any layer, so from a popup they reach the
+/// widgets behind it (a thumbnail the menu hangs over), and Enter then chooses that. While a popup
+/// is open they are cancelled, and the highlight moves within the frontmost popup's focusable
+/// widgets as they were drawn on the pass before (so it holds for any popup, whatever it is drawn
+/// with):
+/// - a list that has just opened puts the highlight on its current choice (its first row when it
+///   has none), so the first ↓ visibly moves on;
+/// - ↓ ↑ ← → move to the neighbouring row in that direction and stop at the ends (a list: the row
+///   below or above; a calendar: the day a week on or a day on);
+/// - → opens the highlighted submenu row, ← or Esc closes the submenu the highlight is in and goes
+///   back to its row; in a menu bar's menu, ← and → at the top level move to the neighbouring menu.
+///
+/// ← and → are taken only when they do one of those things, so a slider in the popup keeps them,
+/// and a popup whose contents read the arrows themselves says so with [`own_arrows`]. A text field
+/// with the focus keeps ← → and ↑ (the cursor); ↓ takes the highlight from it.
+pub fn navigate(ctx: &Context) {
+    if !egui::Popup::is_any_open(ctx) {
+        with_nav(ctx, |nav| *nav = Nav { bar: std::mem::take(&mut nav.bar), ..Nav::default() });
+        return;
+    }
+    let (known, was_front, bar, own, registered) = with_nav(ctx, |nav| {
+        nav.last = std::mem::take(&mut nav.now);
+        nav.own_last = std::mem::take(&mut nav.own);
+        nav.popups_last = std::mem::take(&mut nav.popups);
+        // (a request nothing drew a row for on its pass is stale)
+        nav.open = None;
+        nav.close = None;
+        nav.scroll = None;
+        (nav.last.clone(), nav.front, nav.bar.clone(), nav.own_last.clone(), nav.popups_last.clone())
+    });
+    ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+    // the frontmost popup: a layer that is an open popup's (a toast or a panel drawn above it is
+    // not), or a submenu one of the registered rows opened. A combo box's list has no id
+    // `is_id_open` knows, so a layer that registered a row counts too: that is only safe because
+    // `register` runs while some popup is open and only for `pick_label` / menu / calendar rows,
+    // which no other foreground area draws.
+    let layers: Vec<LayerId> = ctx.memory(|m| m.layer_ids().filter(|l| l.order == Order::Foreground).collect());
+    let is_popup =
+        |l: &LayerId| egui::Popup::is_id_open(ctx, l.id) || registered.contains(l) || known.iter().any(|r| r.submenu && submenu_layer(r.id) == l.id);
+    let drawn = |l: &LayerId| ctx.viewport(|v| v.prev_pass.widgets.get_layer(*l).next().is_some());
+    let Some(front) = layers.into_iter().rev().find(|l| is_popup(l) && drawn(l)) else {
+        return;
+    };
+    let list = rows_of(ctx, front, &known);
+    let focused = ctx.memory(|m| m.focused());
+    let text = ctx.text_edit_focused();
+    if list.is_empty() {
+        // nothing in it to take the keys: the widget that has the focus mustn't act on Enter or Space
+        if let Some(f) = focused.filter(|_| !text) {
+            ctx.memory_mut(|m| m.surrender_focus(f));
+        }
+        return;
+    }
+    with_nav(ctx, |nav| nav.front = Some(front));
+    if own.contains(&front) {
+        return;
+    }
+    let at = focused.and_then(|f| list.iter().position(|r| r.id == f));
+    let fresh = was_front != Some(front);
+    // a widget no popup holds (the button that opened it, a field of the dialog behind) gives
+    // up the focus, so Enter and Space can't act on it from behind the menu
+    if let Some(f) = focused.filter(|f| at.is_none() && !text && !list.iter().any(|r| r.id == *f) && !known.iter().any(|r| r.id == *f)) {
+        ctx.memory_mut(|m| m.surrender_focus(f));
+    }
+    // a key without modifiers pressed this pass, left in the input
+    let pressed = |key: Key| ctx.input(|i| i.key_pressed(key) && i.modifiers.is_none());
+    let take = |key: Key| pressed(key) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+    // the row whose submenu this list is
+    let owner = known.iter().find(|r| r.submenu && submenu_layer(r.id) == front.id).copied();
+    let mut target: Option<Row> = None;
+    // Esc closes the submenu only (egui would close the whole menu); the focus it cleared goes back
+    if let Some(row) = owner.filter(|_| pressed(Key::Escape)) {
+        take(Key::Escape);
+        with_nav(ctx, |nav| nav.close = Some(row.id));
+        target = Some(row);
+    }
+    // (the last current choice: a calendar's chosen day, not its selected tab above it)
+    let start = || list.iter().rev().find(|r| r.selected).or(list.first()).copied();
+    match (target, at) {
+        (Some(_), _) => {}
+        // (a text field outside the list, in the dialog behind, keeps its keys)
+        (None, None) if text => {}
+        (None, None) => {
+            let down = take(Key::ArrowDown);
+            let up = take(Key::ArrowUp);
+            if fresh || down || up {
+                target = start();
+            }
+        }
+        (None, Some(i)) => {
+            let go = |dx: f32, dy: f32| step_from(&list, i, dx, dy);
+            if take(Key::ArrowDown) {
+                target = go(0.0, 1.0);
+            } else if !text && take(Key::ArrowUp) {
+                target = go(0.0, -1.0);
+            } else if !text && pressed(Key::ArrowRight) {
+                if let Some(row) = list.get(i).filter(|r| r.submenu) {
+                    take(Key::ArrowRight);
+                    with_nav(ctx, |nav| nav.open = Some(row.id));
+                } else if bar_neighbour(&bar, front, 1).is_some() {
+                    take(Key::ArrowRight);
+                    switch_bar_menu(ctx, &bar, front, 1);
+                } else if let Some(row) = go(1.0, 0.0) {
+                    take(Key::ArrowRight);
+                    target = Some(row);
+                }
+            } else if !text && pressed(Key::ArrowLeft) {
+                if let Some(row) = owner {
+                    take(Key::ArrowLeft);
+                    with_nav(ctx, |nav| nav.close = Some(row.id));
+                    target = Some(row);
+                } else if let Some(row) = go(-1.0, 0.0) {
+                    take(Key::ArrowLeft);
+                    target = Some(row);
+                } else if bar_neighbour(&bar, front, -1).is_some() {
+                    take(Key::ArrowLeft);
+                    switch_bar_menu(ctx, &bar, front, -1);
+                }
+            }
+        }
+    }
+    if let Some(row) = target {
+        ctx.memory_mut(|m| m.request_focus(row.id));
+        with_nav(ctx, |nav| nav.scroll = Some(row.id));
         ctx.request_repaint();
     }
-    false
+}
+
+/// The title whose menu `step` places from the open one in the menu bar, when `front` is one of its
+/// top-level menus (it wraps round at the ends).
+fn bar_neighbour(bar: &[Id], front: LayerId, step: isize) -> Option<Id> {
+    let here = bar.iter().position(|t| t.with("popup") == front.id)?;
+    let next = here.checked_add_signed(step).filter(|n| *n < bar.len()).or_else(|| if step < 0 { bar.len().checked_sub(1) } else { Some(0) });
+    next.and_then(|n| bar.get(n)).copied()
+}
+
+/// ← or → in a top-level menu of the menu bar: open the next (or previous) title's menu.
+fn switch_bar_menu(ctx: &Context, bar: &[Id], front: LayerId, step: isize) {
+    if let Some(next) = bar_neighbour(bar, front, step) {
+        egui::Popup::open_id(ctx, next.with("popup"));
+        ctx.request_repaint();
+    }
 }
 
 /// Called with each item of a popup's list as it is drawn: when the typed text names it, it takes
@@ -111,11 +384,6 @@ fn arrow_claims(ctx: &Context) -> bool {
 pub fn feed(ui: &Ui, response: &Response, label: &str) {
     let ctx = ui.ctx();
     if ui.layer_id().order != Order::Foreground || !egui::Popup::is_any_open(ctx) {
-        return;
-    }
-    if arrow_claims(ctx) {
-        response.request_focus();
-        response.scroll_to_me(None);
         return;
     }
     if ctx.text_edit_focused() {
@@ -154,6 +422,7 @@ impl PopupItems for Ui {
         let text = text.into();
         let label = text.text().to_string();
         let response = self.selectable_label(selected, text);
+        register(self, &response, selected, false);
         feed(self, &response, &label);
         let ctx = self.ctx();
         let popup = self.layer_id().order == Order::Foreground && egui::Popup::is_any_open(ctx);

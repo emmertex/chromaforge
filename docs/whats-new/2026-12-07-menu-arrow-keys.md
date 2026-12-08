@@ -1,0 +1,2 @@
+### Arrow keys in menus
+- In any open menu (a dropdown such as the filter bar's Faces, the Edit Smart Collection field picker with its submenus, a right-click menu, the menu bar) the highlight now starts on the current choice, and ↓ and ↑ move it one item at a time without skipping one or leaving the menu. → opens a submenu and ← closes it; in the menu bar ← and → move between menus. Esc in a submenu closes just that submenu, and in a calendar ↑ ↓ move a week and ← → a day. Enter chooses the highlighted item and never selects a photo behind the menu.

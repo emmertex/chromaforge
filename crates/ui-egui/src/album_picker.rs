@@ -318,6 +318,7 @@ impl<'a> AlbumPicker<'a> {
                 } else {
                     let hits = search(entries, &state.query);
                     // ↑ / ↓ move through the results that can be picked, Enter picks one
+                    crate::popup_typeahead::own_arrows(ui);
                     let pickable: Vec<usize> = hits.iter().copied().filter(|&i| entries.get(i).is_some_and(|e| e.blocked.is_none())).collect();
                     let (down, up, enter) = ui.input_mut(|i| {
                         (
