@@ -1114,6 +1114,44 @@ mod tests {
         assert_eq!(walk(&one_subifds_entry(MAX_CHILDREN as u32 + 1)), Err("too many SubIFDs values in one entry to walk"));
     }
 
+    /// An IFD whose one `SubIFDs` entry lists `children` distinct offsets (each at zero bytes: a directory that reads
+    /// as empty, but is visited), with a next-IFD pointer to one more distinct offset when `next`.
+    fn tiff_with_children(children: u32, next: bool) -> Vec<u8> {
+        let values_at = 8 + 2 + 12 + 4;
+        let pad = values_at + 4 * children;
+        let next_at = if next { pad + 2 * children + 2 } else { 0 };
+        let mut tiff = b"II*\0\x08\0\0\0".to_vec();
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        for part in [t::SUB_IFDS.to_le_bytes().as_slice(), &4u16.to_le_bytes(), &children.to_le_bytes(), &values_at.to_le_bytes()] {
+            tiff.extend_from_slice(part);
+        }
+        tiff.extend_from_slice(&next_at.to_le_bytes());
+        tiff.extend((0..children).flat_map(|i| (pad + 2 * i).to_le_bytes()));
+        tiff.resize(tiff.len() + 2 * children as usize + 16, 0);
+        tiff
+    }
+
+    /// The pending-offset queue holds as many directories as the walk may visit (`MAX_PENDING` = `MAX_IFDS`) and refuses a
+    /// push past that: with the directory itself, 1023 children are the most that fit the visit cap, 1024 children queue
+    /// whole and then exceed the visit cap, 1025 are refused at the queue.
+    #[test]
+    fn the_pending_queue_is_refused_at_its_cap_for_children() {
+        let k = MAX_PENDING as u32;
+        assert!(walk(&tiff_with_children(k - 1, false)).is_ok(), "{} children: {} directories", k - 1, k);
+        assert_eq!(walk(&tiff_with_children(k, false)), Err("too many IFDs to walk"), "{k} children fit the queue, not the visits");
+        assert_eq!(walk(&tiff_with_children(k + 1, false)), Err("too many child IFDs queued to visit"), "{} children", k + 1);
+    }
+
+    /// The next-IFD pointer is queued under the same cap: after `MAX_PENDING` children are pending, a directory's own
+    /// chain pointer is the push that is refused.
+    #[test]
+    fn the_pending_queue_is_refused_at_its_cap_for_the_next_directory() {
+        let k = MAX_PENDING as u32;
+        assert!(walk(&tiff_with_children(k - 2, true)).is_ok(), "{} children and a next: {} directories", k - 2, k);
+        assert_eq!(walk(&tiff_with_children(k - 1, true)), Err("too many IFDs to walk"), "the next fits the queue, not the visits");
+        assert_eq!(walk(&tiff_with_children(k, true)), Err("too many child IFDs queued to visit"), "{k} children pending and a next");
+    }
+
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
         v.extend_from_slice(kind);
