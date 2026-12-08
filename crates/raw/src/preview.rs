@@ -322,6 +322,29 @@ fn ifd_reads(bytes: &[u8], ifd: &Ifd, order: lcc_tiff::ByteOrder, out: &mut Vec<
     }
 }
 
+/// The maker note of `tiff`'s Exif directory: where its bytes are (cut to the file), and what the maker-note parser
+/// ([`makernote::parse_makernote`]) makes of them, if it makes anything.
+fn maker_note_of(bytes: &[u8], tiff: &Tiff) -> Option<((u64, u64), Option<makernote::MakerNote>)> {
+    let e = tiff.exif()?.get(t::MAKER_NOTE)?;
+    let span = (e.offset, e.offset.saturating_add(e.count() as u64).min(bytes.len() as u64));
+    let make = tiff.find(t::MAKE).and_then(|e| e.value.as_str()).unwrap_or_default();
+    Some((span, makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make)))
+}
+
+/// What reading `tiff`'s maker note looks at in the file: its bytes, and where the note's parse went from them (its directory,
+/// the values of its entries, the directories under it), which for a note whose offsets point outside its own bytes is more than
+/// the note. The ranges a reader of the note's tags (Nikon's sensor window) needs loaded; [`find_sources`] lists the same.
+pub(crate) fn maker_note_reads(bytes: &[u8], tiff: &Tiff) -> Vec<(u64, u64)> {
+    let mut reads = Vec::new();
+    if let Some((span, parsed)) = maker_note_of(bytes, tiff) {
+        reads.push(span);
+        if let Some(mn) = parsed {
+            ifd_reads(bytes, &mn.ifd, mn.order, &mut reads);
+        }
+    }
+    reads
+}
+
 /// Every byte range [`embedded_preview`] may take a preview from in the TIFF-structured file `bytes` (`tiff` its parse, `format`
 /// its probe), and what it read to find them. The one list the reader chooses from and the byte-range planner
 /// ([`crate::sparse`]) asks, so the plan keeps loaded whatever a preview may be taken from: the directories' own sources
@@ -336,20 +359,14 @@ pub(crate) fn find_sources(bytes: &[u8], tiff: &Tiff, format: Option<crate::RawF
         ifd_sources(ifd, 0, len, &mut found.sources);
     }
     // maker-note preview IFDs (e.g. Nikon PreviewIFD 0x0011 holds JPEGInterchangeFormat relative to the note base)
-    if let Some(exif) = tiff.exif()
-        && let Some(e) = exif.get(t::MAKER_NOTE)
-    {
-        found.reads.push((e.offset, e.offset.saturating_add(e.count() as u64).min(len)));
-        let make = tiff.find(t::MAKE).and_then(|e| e.value.as_str()).unwrap_or_default();
-        if let Some(mn) = makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make) {
-            ifd_sources(&mn.ifd, mn.base, len, &mut found.sources);
-            ifd_reads(bytes, &mn.ifd, mn.order, &mut found.reads);
-            if let Some(at) = mn.ifd.u64(0x0011).and_then(|off| mn.base.checked_add(off))
-                && let Ok((pifd, _)) = lcc_tiff::parse_ifd_at(bytes, at, mn.order, mn.base, false, &Default::default())
-            {
-                ifd_sources(&pifd, mn.base, len, &mut found.sources);
-                ifd_reads(bytes, &pifd, mn.order, &mut found.reads);
-            }
+    found.reads.extend(maker_note_reads(bytes, tiff));
+    if let Some((_, Some(mn))) = maker_note_of(bytes, tiff) {
+        ifd_sources(&mn.ifd, mn.base, len, &mut found.sources);
+        if let Some(at) = mn.ifd.u64(0x0011).and_then(|off| mn.base.checked_add(off))
+            && let Ok((pifd, _)) = lcc_tiff::parse_ifd_at(bytes, at, mn.order, mn.base, false, &Default::default())
+        {
+            ifd_sources(&pifd, mn.base, len, &mut found.sources);
+            ifd_reads(bytes, &pifd, mn.order, &mut found.reads);
         }
     }
     // Olympus: CameraSettings preview

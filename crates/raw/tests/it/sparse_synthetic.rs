@@ -878,6 +878,150 @@ fn a_zero_child_pointer_is_a_directory_at_the_header_for_the_reader_and_for_the_
     );
 }
 
+/// What an ordinary raw's chain of directories ends with, or what a stale pointer in it names (the junk a real file's last
+/// directory or an Exif pointer may carry).
+#[derive(Clone, Copy, Debug)]
+enum Junk {
+    /// Nothing: the chain ends (a next pointer of 0) and there is no child pointer.
+    None,
+    /// A next pointer to the last byte of the file: no count to read there.
+    NextAtLastByte,
+    /// A next pointer 5 bytes before the end of the file, over zeros: an empty directory.
+    NextOverZeros,
+    /// A next pointer 5 bytes before the end of the file, over bytes that are not zero (a count the file cannot hold).
+    NextOverGarbage,
+    /// A next pointer into the middle of the raw strip (a stale offset).
+    NextIntoTheStrip,
+    /// An Exif pointer into the middle of the raw strip.
+    ExifIntoTheStrip,
+}
+
+/// A raw of one of the TIFF-structured layouts the planner holds back strips of (a DNG, a CR2 by its `CR` header, a Sony ARW
+/// by its Make, a Panasonic RW2 by its magic and `RawDataOffset`), a 600 KiB strip (the hole) at 128 KiB, and the `junk`.
+fn ordinary_layout(shape: &str, junk: Junk) -> Vec<u8> {
+    let (strip_at, strip) = (128 * KIB, 600 * KIB);
+    let len = strip_at + strip;
+    let mut t = Tiff::new(false, false);
+    let mut entries = match shape {
+        "RW2" => vec![E::long(0x0118, &[strip_at as u32])],
+        _ => dng_ifd_entries(false, CFA, &[(strip_at, strip)]),
+    };
+    match shape {
+        "CR2" => {
+            entries.retain(|e| e.tag != t::DNG_VERSION);
+            // the CR2 header: `CR`, its version, and the raw directory's offset, 8 bytes after the TIFF header's
+            t.append(&[b'C', b'R', 2, 0, 0, 0, 0, 0]);
+        }
+        "ARW" => {
+            entries.retain(|e| e.tag != t::DNG_VERSION);
+            entries.push(E::ascii(t::MAKE, "SONY"));
+        }
+        "RW2" => t.patch(2, &[0x55, 0]),
+        _ => {}
+    }
+    let next = match junk {
+        Junk::NextAtLastByte => len - 1,
+        Junk::NextOverZeros | Junk::NextOverGarbage => len - 5,
+        Junk::NextIntoTheStrip => strip_at + 10 * KIB,
+        _ => 0,
+    };
+    if matches!(junk, Junk::ExifIntoTheStrip) {
+        entries.push(E::pointer(false, t::EXIF_IFD, &[strip_at + 10 * KIB]));
+    }
+    entries.sort_by_key(|e| e.tag);
+    let w = t.write_ifd(&entries, next);
+    t.set_first(w.at);
+    t.zero_to(strip_at);
+    let mut file = std::mem::take(&mut t.out);
+    file.resize(len as usize, if matches!(junk, Junk::NextOverGarbage | Junk::NextIntoTheStrip | Junk::ExifIntoTheStrip) { 0x3C } else { 0 });
+    file
+}
+
+/// The planner's two fail-closed answers that used to be tolerated (a directory the reader cannot read: its count or first entry
+/// do not fit; a CR3 raw track whose coding descriptor cannot be read) over files shaped like the ordinary layouts, so what an
+/// ordinary file gets is pinned: the plan holds the raw strip back and is Ready for every layout when the chain just ends; a
+/// pointer that names a directory the file cannot hold, or bytes inside the strip the reader parses as a directory, is the
+/// whole file; one that names an empty directory is nothing to the reader and nothing to the plan.
+///
+/// Whether real files carry such pointers, or a CR3 raw track without a readable `CMP1`, is not known: this repository has no
+/// corpus of its own. The nightly corpus run (`sparse_corpus`) is where an ordinary file read whole for one of these reasons would
+/// show; the behaviour here is the safe direction (over-reading) and is not weakened.
+#[test]
+fn ordinary_layouts_stay_planned_in_part_and_junk_pointers_are_planned_whole() {
+    use Junk::*;
+    let cases: [(Junk, HeaderPlan); 6] = [
+        (None, HeaderPlan::Ready),
+        (NextAtLastByte, HeaderPlan::Whole("a directory that ends inside its entry table")),
+        (NextOverZeros, HeaderPlan::Ready),
+        (NextOverGarbage, HeaderPlan::Whole("a directory that ends inside its entry table")),
+        (NextIntoTheStrip, HeaderPlan::Whole("metadata inside sample data")),
+        (ExifIntoTheStrip, HeaderPlan::Whole("metadata inside sample data")),
+    ];
+    for (shape, format) in [("DNG", RawFormat::Dng), ("CR2", RawFormat::Cr2), ("ARW", RawFormat::Arw), ("RW2", RawFormat::Rw2)] {
+        for (junk, expected) in &cases {
+            let file = ordinary_layout(shape, *junk);
+            assert_eq!(lcc_raw::probe(&file), Some(format), "the premise: {shape} with {junk:?} is a {format:?}");
+            let reader = lcc_tiff::Tiff::parse(&file).unwrap_or_else(|e| panic!("{shape} {junk:?}: the reader reads it: {e}"));
+            assert!(!reader.ifds.is_empty(), "{shape} {junk:?}");
+            for (name, plan_fn) in [("header", run as fn(&[u8], u64, u8) -> Run), ("preview", run_preview)] {
+                let r = plan_fn(&file, 64 * KIB, 0);
+                assert_eq!(&r.plan, expected, "{shape} with {junk:?}, {name} plan");
+                if *expected == HeaderPlan::Ready {
+                    assert!(r.loaded.total() < file.len() as u64 - 400 * KIB, "{shape} with {junk:?}, {name} plan: the strip is held back");
+                }
+            }
+        }
+    }
+}
+
+/// A Nikon (version 3) maker note stating a sensor window (`CropHiSpeed`, 0x001b, seven shorts) whose values are not in the
+/// note: the entry's offset, relative to the note's TIFF header 10 bytes in, is `rel`. 36 bytes.
+fn nikon_note_with_distant_window(rel: u32) -> Vec<u8> {
+    let le32 = |v: u32| v.to_le_bytes().to_vec();
+    [
+        b"Nikon\0\x02\x10\0\0".to_vec(),
+        b"II*\0".to_vec(),
+        le32(8),
+        1u16.to_le_bytes().to_vec(),
+        [0x001bu16.to_le_bytes().to_vec(), 3u16.to_le_bytes().to_vec(), le32(7), le32(rel)].concat(),
+        le32(0),
+    ]
+    .concat()
+}
+
+/// What reading a maker note looks at is part of the structure: a note whose directory points at values outside the note's
+/// own bytes (here Nikon's sensor window, 14 bytes 1.5 MiB into the file) is not `Loaded` until those are, and the walk then
+/// asks for them. (The walk covers the note as one value; the directory inside it is what the maker-note parser opens, and its
+/// offsets are the note's own.)
+#[test]
+fn the_structure_includes_the_values_a_maker_notes_directory_points_at() {
+    let value_at = 3 * 512 * KIB;
+    let mut t = Tiff::new(false, false);
+    let exif = t.write_ifd(&[E::bytes(t::MAKER_NOTE, 7, nikon_note_with_distant_window(0))], 0);
+    let note_at = exif.value_at(t::MAKER_NOTE);
+    t.patch(note_at, &nikon_note_with_distant_window((value_at - (note_at + 10)) as u32));
+    let ifd0 = t.write_ifd(&[E::ascii(t::MAKE, "NIKON CORPORATION"), E::pointer(false, t::EXIF_IFD, &[exif.at])], 0);
+    t.set_first(ifd0.at);
+    t.zero_to(value_at);
+    let mut file = std::mem::take(&mut t.out);
+    file.extend([3u16, 100, 80, 8, 4, 36, 0].iter().flat_map(|v| v.to_le_bytes()));
+    file.resize(file.len() + 4 * KIB as usize, 0);
+    let window = lcc_raw::sensor_window(&file, [8, 4]);
+    assert!(window.is_some_and(|w| w.sensor == [100, 80] && w.origin == [36, 0]), "the premise: the file states a window: {window:?}");
+    let value = (value_at, value_at + 14);
+    match tiff_structure(&file, &all_loaded(&file)) {
+        Structure::Loaded(covered) => assert!(covered.contains(value.0, value.1), "the note's value is among what the structure covers"),
+        other => panic!("{other:?}"),
+    }
+    // everything but the value loaded: the walk asks for it, and does not say Loaded
+    let mut loaded = Ranges::new();
+    loaded.extend([(0, value.0), (value.1, file.len() as u64)]);
+    match tiff_structure(&file, &loaded) {
+        Structure::Need(r) => assert!(r.overlaps(value.0, value.1), "the walk asks for the value: {:?}", r.spans()),
+        other => panic!("without the value: {other:?}"),
+    }
+}
+
 /// A chain of directories longer than the reader's cap: the reader keeps the first 1024, and the walk, which cannot know which
 /// directories the reader read past its cap, refuses (it is the whole file).
 #[test]

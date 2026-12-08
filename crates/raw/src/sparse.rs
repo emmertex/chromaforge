@@ -19,6 +19,12 @@
 //! metadata inside its sample data: the plan never guesses. The directories it walks are the ones `lcc_tiff`'s reader reads, by
 //! the reader's own primitives and child-pointer list ([`lcc_tiff::CHILD_IFD_TAGS`]); `tests/it/sparse_synthetic.rs` holds that
 //! agreement, and every threshold, on synthetic files.
+//!
+//! Where the plan is the whole file for a reason an ordinary file might meet (a directory pointer within 13 bytes of the end of
+//! the file, a CR3 raw track whose `CMP1` descriptor cannot be read, a child pointer of 0 whose table reaches a held-back
+//! strip) it errs on the side of reading too much, which costs time and never a wrong answer; which of them real files hit is
+//! not known from this repository (it has no corpus of raws): the layouts are pinned on synthetic files, and whether any
+//! ordinary raw is read whole for one of those reasons is what `tests/it/sparse_corpus.rs` shows on the nightly corpus run.
 
 use std::collections::HashSet;
 
@@ -243,17 +249,21 @@ pub enum Structure {
     NotTiff,
     /// The walk refuses the structure (a cap passed, a directory or child pointer the reader cannot read): why.
     Refused(&'static str),
-    /// Every directory table and out-of-line value the walk reaches lies in `loaded`: these ranges (the header, the tables,
-    /// the values). What the readers of the file's structure (its tags, a maker note's values) look at is all there.
+    /// Every directory table and out-of-line value the walk reaches lies in `loaded`, and so do the maker note's bytes and what
+    /// the maker-note parser reads from them (the note's directory, the values of its entries): these ranges (the header, the
+    /// tables, the values, the note's reads). What the readers of the file's tags and of a maker note's tags (Nikon's sensor
+    /// window) look at is all there. (Not covered: directories a maker's own decoder opens beyond the note's first one, an
+    /// Olympus sub-directory or Sony's SR2Private, unless they lie within the note's bytes, as a maker note's directories do in
+    /// every layout this repository has a sample of; no corpus here shows a note whose later directories lie outside it.)
     Loaded(Ranges),
     /// The walk needs these ranges, none of them loaded, to go on.
     Need(Ranges),
 }
 
 /// The directory structure of the TIFF-structured file in `bytes` (the file's length; only the ranges in `loaded` hold its
-/// bytes) as the plan walks it: [`Structure::Loaded`] when all of it lies in `loaded`, which says that no tag, value or maker
-/// note of the file lies past the loaded bytes (its sample data may). The check behind a reader that opens part of a file
-/// and must know the part held every tag.
+/// bytes) as the plan walks it: [`Structure::Loaded`] when all of it lies in `loaded`, which says that no tag or value of the
+/// file's directories, no maker note and no tag of its first directory lies past the loaded bytes (its sample data may). The
+/// check behind a reader that opens part of a file and must know the part held every tag.
 pub fn tiff_structure(bytes: &[u8], loaded: &Ranges) -> Structure {
     if Tiff::sniff(bytes).is_none() {
         return Structure::NotTiff;
@@ -261,14 +271,20 @@ pub fn tiff_structure(bytes: &[u8], loaded: &Ranges) -> Structure {
     let mut w = Want::new(bytes, loaded);
     match walk_tiff(&mut w, 0, bytes, &[]) {
         Err(why) => Structure::Refused(why),
-        Ok(meta) => match w.into_plan() {
+        Ok(mut meta) => match w.into_plan() {
             Some(HeaderPlan::Need(need)) => Structure::Need(need),
             // (the walk asks for the tables and the values that locate directories and strips; the other values, a maker
-            // note's among them, are part of the structure too)
-            _ => match meta.minus(loaded) {
-                missing if missing.is_empty() => Structure::Loaded(meta),
-                missing => Structure::Need(missing),
-            },
+            // note's among them, are part of the structure too, and so is what the note's parse reads: a note's offsets may
+            // point past the note, as Nikon's sensor window would if its value lay there)
+            _ => {
+                if let Ok(tiff) = Tiff::parse(bytes) {
+                    meta.extend(crate::preview::maker_note_reads(bytes, &tiff));
+                }
+                match meta.minus(loaded) {
+                    missing if missing.is_empty() => Structure::Loaded(meta),
+                    missing => Structure::Need(missing),
+                }
+            }
         },
     }
 }

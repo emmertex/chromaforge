@@ -255,6 +255,57 @@ fn a_raw_that_is_not_a_tiff_is_placed_from_the_first_prefix() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// [`nef_with_window`]'s file with its maker note rewritten to state the same window through an entry whose values lie 1.5 MiB
+/// into the file, outside the note's own bytes, and `tail` bytes of zeros after them.
+fn nef_with_distant_window(tail: usize) -> Vec<u8> {
+    let mut bytes = nef_with_window(None, 0);
+    let note = {
+        let tiff = lcc_tiff::Tiff::parse(&bytes).expect("a TIFF");
+        let e = tiff.exif().and_then(|e| e.get(lcc_tiff::tags::MAKER_NOTE)).expect("a maker note");
+        (e.offset as usize, e.count())
+    };
+    let value_at = 3usize << 19;
+    // the note's TIFF header is 10 bytes in: `Nikon\0`, a version, then `II*\0`, the directory's offset (8), one entry
+    let mut blob = b"Nikon\0\x02\x10\0\0II*\0".to_vec();
+    blob.extend(8u32.to_le_bytes());
+    blob.extend(1u16.to_le_bytes());
+    for field in [
+        0x001bu16.to_le_bytes().to_vec(),
+        3u16.to_le_bytes().to_vec(),
+        7u32.to_le_bytes().to_vec(),
+        ((value_at - (note.0 + 10)) as u32).to_le_bytes().to_vec(),
+    ] {
+        blob.extend(field);
+    }
+    blob.extend(0u32.to_le_bytes());
+    assert!(blob.len() <= note.1, "the premise: the new note fits the old one's bytes");
+    blob.resize(note.1, 0);
+    bytes[note.0..note.0 + note.1].copy_from_slice(&blob);
+    bytes.resize(value_at, 0);
+    bytes.extend([3u16, 100, 80, 8, 4, 36, 0].iter().flat_map(|v| v.to_le_bytes()));
+    bytes.resize(bytes.len() + tail, 0);
+    bytes
+}
+
+/// A maker note whose directory points at values past the note's own bytes (and past the first prefix) is not whole in that
+/// prefix: its sensor window would read as absent from the zeros, and the placement without it is a plausible one (F15: the
+/// walk covered the note as one value, not what its parse reads). The second prefix holds the value and answers with the window.
+#[test]
+fn a_note_whose_values_lie_past_the_first_prefix_is_placed_from_the_second() {
+    let d = temp_dir("nef-distant");
+    let bytes = nef_with_distant_window(8 << 20);
+    let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+    assert!(whole.window.is_some(), "the premise: the file states a window");
+    let first = placed_from_prefix(&bytes, super::PREFIXES[0] as usize);
+    assert!(first.is_some() && first != Some(whole), "the premise: the first prefix places it, without the window: {first:?}");
+    let path = d.join("distant.nef");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = read(path.to_str().unwrap()).expect("the file reads");
+    assert_eq!(r.placed, Some(whole), "the placement is the whole file's, window included");
+    assert_eq!(r.read, super::PREFIXES[1], "the second prefix answered: read {} of {} bytes", r.read, r.total);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A NEF over 8 MiB whose maker note is at 2 MiB (past the first prefix, inside the second) is placed from the second prefix, its
 /// window included, without reading the 7 MiB of sample data after it (T05).
 #[test]

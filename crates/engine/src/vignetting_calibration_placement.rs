@@ -5,8 +5,9 @@
 //! orientation and the sensor window. [`read`] loads only what that needs: the byte ranges the header planner names
 //! ([`lcc_raw::sparse::header_plan`]), or, for formats it hands back whole (a NEF, whose header probe looks at a few
 //! masked columns), the file's first [`PREFIXES`] bytes in a buffer of the file's length, the rest zeros, taken when
-//! the prefix holds every directory and value of the file's TIFF structure ([`lcc_raw::sparse::tiff_structure`]: a tag past
-//! it would read as absent and still give a plausible placement) and otherwise not: the next prefix, then the whole
+//! the prefix holds every directory and value of the file's TIFF structure, its maker note and the values the note's own
+//! directory points at ([`lcc_raw::sparse::tiff_structure`]: a tag past it would read as absent and still give a plausible
+//! placement; what a maker's decoder opens beyond the note's first directory is not checked) and otherwise not: the next prefix, then the whole
 //! file. That places every raw measured but the High Efficiency NEF, whose header probe decodes its whole wavelet
 //! codestream: such a raw (a file the raw reader recognises but can't place from its start) is read whole, as before. A file
 //! that isn't a raw is never read past [`PREFIXES`].
