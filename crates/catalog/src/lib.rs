@@ -267,6 +267,11 @@ pub enum Op {
         id: PhotoId,
         analysis: Option<crate::Analysis>,
     },
+    /// Detailed Assisted Culling report (Catalog format 26, issue #1996).
+    SetCullReport {
+        id: PhotoId,
+        report: Option<Box<crate::CullReport>>,
+    },
     /// Rename a photo: its file name and the source it points to. Applying the op never touches
     /// the disk — the engine moves the file before it commits (and on undo/redo).
     SetFile {
@@ -808,11 +813,55 @@ impl Catalog {
     pub fn smart_album_problems(&self, id: AlbumId) -> Vec<rules::Problem> {
         let Some(filter) = self.albums.get(&id).and_then(|a| a.smart.as_deref()) else { return Vec::new() };
         let mut out: Vec<rules::Problem> = self.album_filter_problem(filter, Some(id)).into_iter().collect();
+        if let Some(message) = filter.memories_problem() {
+            out.push(rules::Problem { path: Vec::new(), field: None, issue: rules::Issue::BadMemoriesDay, message: message.into() });
+        }
         if let Some(mut rules) = filter.rule_set.clone() {
             rules.upgrade();
             out.extend(rules.check_for(self, Some(id)));
         }
+        // a smart collection one of its rules tests that needs fixing makes this one list less than it was meant to:
+        // said at that rule, unless the rule already has a problem of its own. (A collection filter on a smart
+        // collection is refused when it is saved, so only the rules are looked at.)
+        let mut nested = Vec::new();
+        if let Some(mut rules) = filter.rule_set.clone() {
+            rules.upgrade();
+            nested.extend(rules.nested_problems(self));
+        }
+        let fresh: Vec<rules::Problem> = nested.into_iter().filter(|n| !out.iter().any(|p| p.path == n.path && p.field == n.field)).collect();
+        out.extend(fresh);
         out
+    }
+
+    /// Whether smart album `id`, or a smart album it tests (to the depth [`rules::MAX_ALBUM_DEPTH`] allows), has
+    /// something wrong with its own rules: [`Catalog::smart_album_problems`] without the problems that come from the
+    /// albums it tests. A loop ends the walk (the album that closes it is reported on its own).
+    pub(crate) fn smart_album_needs_fixing(&self, id: AlbumId) -> bool {
+        let mut seen: std::collections::HashSet<AlbumId> = std::collections::HashSet::new();
+        let mut level = vec![id];
+        for _ in 0..=rules::MAX_ALBUM_DEPTH {
+            let mut next = Vec::new();
+            for a in level {
+                if !seen.insert(a) {
+                    continue;
+                }
+                let Some(filter) = self.albums.get(&a).and_then(|al| al.smart.as_deref()) else { continue };
+                let mut own = self.album_filter_problem(filter, Some(a)).is_some() || filter.memories_problem().is_some();
+                if !own && let Some(mut rules) = filter.rule_set.clone() {
+                    rules.upgrade();
+                    own = !rules.check_for(self, Some(a)).is_empty();
+                }
+                if own {
+                    return true;
+                }
+                next.extend(filter.albums_tested());
+            }
+            if next.is_empty() {
+                break;
+            }
+            level = next;
+        }
+        false
     }
 
     /// What is wrong with `filter`'s own album field (not its rules): it names an album that is
@@ -828,6 +877,14 @@ impl Catalog {
         (a == owner || self.album_reaches(a, owner)).then(|| {
             problem(rules::Issue::AlbumLoop, format!("its collection filter (collection {}) would make this collection include itself", a.0))
         })
+    }
+
+    /// The photos a smart album with `filter` as its rules would hold (deleted ones left out), without making the
+    /// album: what [`Catalog::album_photos`] lists for it once made. Rules no album holds yet can't be tested by
+    /// another album, so they need no guard against a loop through themselves.
+    pub fn smart_photos(&self, filter: &Filter) -> Vec<PhotoId> {
+        let prepared = filter.prepare_album(self);
+        self.photos.values().filter(|p| !p.deleted && filter.matches_in(p, self, &prepared)).map(|p| p.id).collect()
     }
 
     /// The photos of an album: the stored list, or a smart album's current matches (id order).
@@ -847,7 +904,9 @@ impl Catalog {
         }
     }
 
-    /// Number of photos shown for an album in the sources list (excludes deleted photos).
+    /// Number of photos shown for an album in the sources list (excludes deleted photos). A collection set counts the
+    /// photos of the collections in it, each once: that works every smart collection in it out again, so the
+    /// sidebar's counts ([`tally::AlbumTally`]) leave sets out.
     pub fn album_count(&self, id: AlbumId) -> usize {
         match self.albums.get(&id) {
             // counted in place: no id list is built just for its length
@@ -855,6 +914,8 @@ impl Catalog {
                 let prepared = rules.prepare_album(self);
                 self.photos.values().filter(|p| self.smart_album_has(id, rules, &prepared, p)).count()
             }
+            // a collection set holds the photos of the collections in it, each once (as its list and grid show them)
+            Some(a) if a.folder => self.album_photos(id).iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
             Some(a) => a.photos.iter().filter(|p| self.photos.get(p).is_some_and(|p| !p.deleted)).count(),
             None => 0,
         }
@@ -1153,7 +1214,7 @@ impl Catalog {
             | Op::SetExported { .. }
             | Op::SetMergeSources { .. }
             | Op::SetCompanion { .. } => self.changes.now = Aspects::FILE,
-            Op::SetAnalysis { .. } => self.changes.now = Aspects::ANALYSIS,
+            Op::SetAnalysis { .. } | Op::SetCullReport { .. } => self.changes.now = Aspects::ANALYSIS,
             Op::SetDevelop { .. }
             | Op::SetVersions { .. }
             | Op::SetHistory { .. }
@@ -1498,6 +1559,10 @@ impl Catalog {
             Op::SetAnalysis { id, analysis } => {
                 let p = self.photo_mut(id)?;
                 Op::SetAnalysis { id, analysis: std::mem::replace(&mut p.analysis, analysis) }
+            }
+            Op::SetCullReport { id, report } => {
+                let p = self.photo_mut(id)?;
+                Op::SetCullReport { id, report: std::mem::replace(&mut p.cull_report, report) }
             }
             Op::SetCaptured { id, captured } => {
                 if let Some(c) = &captured
@@ -1966,6 +2031,7 @@ fn changes_what_albums_test(op: &Op) -> bool {
         | Op::Relink { .. }
         | Op::SetCompanion { .. }
         | Op::SetAnalysis { .. }
+        | Op::SetCullReport { .. }
         | Op::SetDevelop { .. }
         | Op::SetVersions { .. }
         | Op::SetHistory { .. }
@@ -2031,7 +2097,8 @@ fn foresee<'a>(graph: &mut AlbumGraph, op: &'a Op, edited: &mut Vec<(AlbumId, Op
 
 /// What a repair changes (or, for [`Catalog::damage_found`], would change), by kind, so that whoever shows it needs no
 /// reading of the message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum RepairKind {
     /// A photo, collection or stack filed under an id that isn't its own.
     FiledAs,
@@ -2050,7 +2117,7 @@ pub enum RepairKind {
 }
 
 /// One change of a repair: what kind, and the sentence for a log or a message.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct RepairNote {
     pub kind: RepairKind,
     pub message: String,
@@ -2159,7 +2226,12 @@ mod tests_backup_prune;
 #[cfg(test)]
 mod tests_close;
 #[cfg(test)]
+mod tests_cull;
+#[cfg(test)]
 mod tests_custom_order;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod tests_damaged_format;
 #[cfg(test)]
 mod tests_folder_index;
 #[cfg(test)]

@@ -1,0 +1,3 @@
+### Old dust maps are kept, not used, until you rebuild them
+- A camera body's dust map learnt by an earlier version of the app holds positions that were mirrored by a flipped photo or displaced by a lens or perspective correction. It is kept as it is, but Remove Dust no longer places spots from it or adds photos to it, and says so ("stale") instead of silently learning nothing. Rebuild Sensor Dust Map (`camera.dustMap.rebuild`) learns it again from your photos; nothing is deleted until you do.
+- Remove Dust also says when a body's map is for another raw size or model (it neither uses nor adds to it), and counts the map's spots it left out because they lie off the photo or cannot be measured there.

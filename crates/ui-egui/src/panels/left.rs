@@ -711,6 +711,7 @@ fn new_album_menu(app: &mut LccApp, ui: &mut egui::Ui) {
             name: String::new(),
             rules: lcc_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
             parent: None,
+            publish: None,
         });
     }
     if ui.button(crate::i18n::tr("Create Smart Collection from Filter…")).clicked() {
@@ -1937,12 +1938,31 @@ fn folder_menu(app: &mut LccApp, resp: &egui::Response, a: &Album) {
         let delete =
             delete.on_hover_text(crate::i18n::tr("Photos stay in All Photos. Deleting a folder also deletes its albums. You can undo this."));
         if delete.clicked() {
-            if let Err(e) = app.run("album.delete", json!({"id": a.id.0})) {
-                app.toast_error(ui.ctx(), e);
+            match app.run("album.delete", json!({"id": a.id.0})) {
+                // smart collections that tested what went list fewer photos now: say which, with Undo at hand
+                Ok(done) => {
+                    if let Some(text) = smart_collections_affected_text(&done) {
+                        app.toast_with_action(ui.ctx(), text, crate::i18n::tr("Undo"), "edit.undo", json!({}));
+                    }
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
             }
             ui.close();
         }
     });
+}
+
+/// What `album.delete` tells the user when smart collections that stay tested what it deleted (the first few by
+/// name; nothing when there are none).
+pub(crate) fn smart_collections_affected_text(done: &serde_json::Value) -> Option<String> {
+    const SHOWN: usize = 3;
+    let names: Vec<&str> = done.get("smartCollectionsAffected")?.as_array()?.iter().filter_map(|a| a.get("name")?.as_str()).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let more = if names.len() > SHOWN { "…" } else { "" };
+    let shown = format!("{}{more}", names.iter().take(SHOWN).map(|n| format!("“{n}”")).collect::<Vec<_>>().join(", "));
+    Some(crate::i18n::tr_format!("Deleted. These smart collections tested it and now list fewer photos: {names}", names = shown))
 }
 
 /// Whether `id` is `ancestor` or lies inside it.
@@ -3033,5 +3053,33 @@ mod tests {
         let listed = super::list_subfolders(&dir.to_string_lossy());
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(listed.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[cfg(test)]
+mod tests_delete_notice {
+    use serde_json::json;
+
+    use super::smart_collections_affected_text;
+
+    fn affected(names: &[&str]) -> serde_json::Value {
+        json!({"ok": true, "smartCollectionsAffected": names.iter().enumerate().map(|(i, n)| json!({"id": i, "name": n})).collect::<Vec<_>>()})
+    }
+
+    /// Deleting a collection says which smart collections that tested it list fewer photos now: nothing when there are
+    /// none (or the answer has no list: an older engine), the first few names otherwise, and "…" after them when more.
+    #[test]
+    fn the_delete_notice_names_the_first_few_smart_collections_and_only_when_there_are_some() {
+        assert_eq!(smart_collections_affected_text(&affected(&[])), None);
+        assert_eq!(smart_collections_affected_text(&json!({"ok": true})), None, "no list: nothing to say");
+        assert_eq!(smart_collections_affected_text(&json!({"smartCollectionsAffected": "x"})), None);
+        let one = smart_collections_affected_text(&affected(&["Picks"])).unwrap();
+        assert!(one.contains("“Picks”") && !one.contains('…'), "{one}");
+        let three = smart_collections_affected_text(&affected(&["A", "B", "C"])).unwrap();
+        assert!(three.contains("“A”, “B”, “C”") && !three.contains('…'), "exactly the limit: all of them, no ellipsis: {three}");
+        let four = smart_collections_affected_text(&affected(&["A", "B", "C", "D"])).unwrap();
+        assert!(four.contains("“A”, “B”, “C”…") && !four.contains("“D”"), "past the limit: the first three and an ellipsis: {four}");
+        let nameless = smart_collections_affected_text(&json!({"smartCollectionsAffected": [{"id": 1}]}));
+        assert_eq!(nameless, None, "an entry with no name is not named");
     }
 }

@@ -107,6 +107,8 @@ const OPTIONAL: &[(&str, &str, &str)] = &[
     ("legacy.repositories", "LEGACY_REPOSITORIES", "&[&str] = &[]"),
     // no earlier display names: the macOS updater looks only for `<display_name>.app` in a disk image
     ("legacy.display_names", "LEGACY_DISPLAY_NAMES", "&[&str] = &[]"),
+    // no earlier DNG writer stamped a bare name: no DNG is read with the old CFA anchoring
+    ("legacy.bare_software_names", "LEGACY_BARE_SOFTWARE_NAMES", "&[&str] = &[]"),
     // the manifest names its files under `product.repository`
     ("product.release_repository", "RELEASE_REPOSITORY", "&str = \"\""),
 ];

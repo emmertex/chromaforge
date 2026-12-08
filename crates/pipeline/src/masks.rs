@@ -205,11 +205,7 @@ pub fn alpha_key(masks: &[Mask], ev: f32, w: usize, h: usize, mattes: Option<&Ma
     BuildHasherDefault::<DefaultHasher>::default().hash_one((parts, w, h, ev, models))
 }
 
-#[inline]
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// Bytes of alpha planes a render keeps at once for a pointer `bits` wide, and the fewest masks it always keeps: every
 /// evaluated mask retains a full-size `f32` plane, so a sidecar listing thousands of masks must not multiply the
@@ -515,6 +511,12 @@ impl SegGrid {
 
     /// The normalized box of the cells whose logit is above `min` (`None`: no such cell).
     pub(crate) fn bounds_above(&self, min: f32) -> Option<[f64; 4]> {
+        self.bounds_above_padded(min, 0.0)
+    }
+
+    /// [`Self::bounds_above`] grown by `cells` grid cells on every side (the contour of a bilinear
+    /// sample, and the window of an edge refinement, reach past the cells above `min`).
+    pub(crate) fn bounds_above_padded(&self, min: f32, cells: f64) -> Option<[f64; 4]> {
         let side = self.side;
         let (mut x0, mut y0, mut x1, mut y1) = (usize::MAX, usize::MAX, 0, 0);
         for (i, l) in self.logits.iter().enumerate() {
@@ -528,7 +530,13 @@ impl SegGrid {
         }
         let (rw, rh) = (self.r[2] - self.r[0], self.r[3] - self.r[1]);
         let s = side as f64;
-        Some([self.r[0] + x0 as f64 / s * rw, self.r[1] + y0 as f64 / s * rh, self.r[0] + x1 as f64 / s * rw, self.r[1] + y1 as f64 / s * rh])
+        let (px, py) = (cells * rw / s, cells * rh / s);
+        Some([
+            self.r[0] + x0 as f64 / s * rw - px,
+            self.r[1] + y0 as f64 / s * rh - py,
+            self.r[0] + x1 as f64 / s * rw + px,
+            self.r[1] + y1 as f64 / s * rh + py,
+        ])
     }
 
     pub(crate) fn contains(&self, n: Point) -> bool {
@@ -606,6 +614,17 @@ fn sample_seg(seg: Option<&SegMask>, detail: &[SegMask], gain: f32, frame: &Fram
     out.map_in_place(|l| 1.0 / (1.0 + (-l).exp()));
 }
 
+/// [`sample_seg`]'s edge refinement for a box of the output: `logits` is `grid`'s logit at each pixel of the
+/// box (any size, from an output `w` pixels wide), `guide` the photo's log luminance over the same box.
+/// Where the grid is coarser than the output the logits are guided-filtered, so the contour lands on the
+/// photo's edge, as for an AI mask (Retouch's parts used the bilinear contour, which shows as blocks).
+pub(crate) fn refine_seg_logits(grid: &SegGrid, frame: &Frame, w: usize, guide: &Plane, logits: &mut Plane) {
+    let cell = grid.cell_px(frame, w);
+    if cell >= 1.0 {
+        guided_cross_fast(guide, logits, (SEG_WINDOW * cell) as f32, SEG_EPS, |mean| 1.0 - smooth(3.0, 7.0, mean.abs()));
+    }
+}
+
 fn frame_px(frame: &Frame, w: usize) -> f32 {
     frame.px_per_long(w) as f32
 }
@@ -630,15 +649,7 @@ fn matte_alpha(mattes: &[&Image<u8>], frame: &Frame, w: usize, h: usize) -> Plan
         let (sx, sy) = ((base.width as f64 / frame.ow) as f32, (base.height as f64 / frame.oh) as f32);
         for_rows(&mut out.data, w, |y, row| {
             for (x, v) in row.iter_mut().enumerate() {
-                let s = match &frame.warp {
-                    Some(wp) => {
-                        let Some((_, s)) = wp.frame(&o2t, x, y) else {
-                            continue;
-                        };
-                        s
-                    }
-                    None => o2t.apply(Point::new(x as f64 + 0.5, y as f64 + 0.5)),
-                };
+                let Some((s, _)) = frame.out_pixel_to_photo(&o2t, x, y, false) else { continue };
                 *v = v.max(bilinear(&base, s.x as f32 * sx, s.y as f32 * sy) / 255.0);
             }
         });
@@ -1157,6 +1168,12 @@ pub fn auto_stroke_reach_in(bd: &BrushDabs, origin: (f64, f64), w: usize, h: usi
 /// its pixel-sharp cut.
 pub fn auto_stroke_sigma(bd: &BrushDabs) -> f32 {
     if bd.lrc.is_none() { auto_refine(bd.r).0 } else { 0.0 }
+}
+
+/// How far (px) past a dab's own radius an Auto Mask stroke's refine reaches ([`auto_stroke_reach_in`] adds it to the dabs'
+/// extent): what a window must hold around each dab beyond the dab itself.
+pub fn auto_stroke_margin(bd: &BrushDabs) -> f64 {
+    auto_stroke::refine_margin(auto_stroke_sigma(bd))
 }
 
 /// What an Auto Mask stroke's coverage depends on besides the pixels it reads: its dabs as placed

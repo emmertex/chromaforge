@@ -153,8 +153,30 @@ fn a_store_changed_by_another_writer_keeps_a_record_the_load_could_not_read() {
     assert_eq!(stored(s.path(), PHOTOS, key).as_deref(), Some(DAMAGED), "the record is still there, as it was");
 }
 
+/// The integrity report counts the records the load could not read, whatever their table, beside `ok()`. `ok()` is
+/// unchanged by them (the backup's integrity test goes by it, and
+/// `the_scheduled_backup_keeps_a_record_the_load_could_not_read` needs a library with an unreadable collection to be
+/// backed up): it fails for an unreadable photo only because the photo counts differ.
+#[test]
+fn the_integrity_report_counts_unreadable_records_of_every_table() {
+    for (name, table, photo) in
+        [("photos", PHOTOS, true), ("collections", COLLECTIONS, false), ("stacks", STACKS, false), ("previews", PREVIEWS, false)]
+    {
+        let s = library(&format!("unreadable-report-{name}"), 6);
+        damage(s.path(), table);
+        let (mut j, c, r) = open(s.path());
+        assert_eq!(r.unreadable, 1, "{name}");
+        let report = j.check_integrity(&c).unwrap();
+        assert_eq!(report.unreadable_records, 1, "{name}: {report:?}");
+        assert_eq!(report.ok(), !photo, "{name}: {report:?}");
+    }
+    let s = library("unreadable-report-none", 6);
+    let (mut j, c, _) = open(s.path());
+    assert_eq!(j.check_integrity(&c).unwrap().unreadable_records, 0);
+}
+
 /// The exit-time backup with "optimise" on: the backup is made, the optimise that would delete the skipped record
-/// is left out (the integrity test only sees photo records, so an unreadable album gets past it).
+/// is left out (the backup's integrity test, `ok()`, only sees photo records, so an unreadable album gets past it).
 #[test]
 fn the_scheduled_backup_keeps_a_record_the_load_could_not_read() {
     let s = library("unreadable-backup", 6);

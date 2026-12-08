@@ -5,6 +5,17 @@
 //! picture's edge), and the result is the sum of tile × weight divided by the sum of weights, so any set of
 //! overlapping tiles blends consistently and a seam between two tiles of slightly different scale is a smooth ramp.
 
+/// Largest tile side (in cells) a model may have.
+pub const MAX_TILE: usize = 2048;
+/// Smallest tile side the tiling accepts (a manifest asks for more: 64).
+pub const MIN_TILE: usize = 16;
+
+/// Whether tiles of `tile` cells may overlap by `overlap`: by less than half, or one tile's blend ramp would run into
+/// its other neighbour's. The one rule a manifest and a run share.
+pub fn overlap_fits(tile: usize, overlap: usize) -> bool {
+    overlap < tile.div_ceil(2)
+}
+
 /// Where the tiles start along one axis of `n` cells: `[0]` when the axis fits one tile (the tile is then padded by
 /// mirroring), else evenly spaced starts, the first at 0 and the last at `n − tile`, each tile sharing at least
 /// `overlap` cells with the next.
