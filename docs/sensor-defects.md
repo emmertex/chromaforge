@@ -194,6 +194,14 @@ photo alone); with Visualize Spots on they are drawn bolder, to review them agai
 - Detection costs about 0.1–0.3 s per 45 MP decode on a laptop CPU, on top of a ~1.2 s decode.
 - A sensor without a low-pass filter can record a very faint, very sharp star on one sample; such a star may be
   learnt as a candidate (never confirmed unless it sits in the same place in photos of different scenes).
-- The AI-denoised picture (`crates/engine/src/denoise.rs`) is made from a corrected mosaic whatever the photo's
-  switch says (it is made once per photo).
+- The AI-denoised picture (`crates/engine/src/denoise.rs`) is made from the mosaic the photo's plain development
+  starts from: the photo's own **Fix hot and dead pixels** and **Hot pixel removal** settings apply, and its name
+  changes with them, with the decoder chosen for its camera and with its camera body's confirmed pixels
+  (`MosaicRepair`, `sensor_maps::preview_key`), so a picture made before a pixel was confirmed is made again, in the
+  background, for that body's photos only.
+- **The default repair** (a photo nobody has edited: pixel repair and the outlier pass both on, as a new raw's develop
+  settings have them) is defined once, `LoadOptions::fresh_raw`, and `LoadOptions::default`, `MosaicRepair::default`
+  and `MergeJob::default_repair` are that. `lcc_raw::defects::MergeRepair::default` is the library's own variant for a
+  merge frame loaded without the app (no body map; the detector at the correcting thresholds, no cluster growth);
+  `tests_repair_defaults` pins how the two relate.
 - Dust detection works on the rendered photo: very dark or very textured places can't tell (those spots are skipped).

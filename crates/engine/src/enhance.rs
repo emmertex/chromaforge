@@ -212,6 +212,12 @@ impl EnhanceWork {
         move |raw, bytes| crate::files::repair_for_merge(raw, bytes, &self.path, &self.repair)
     }
 
+    /// The decode of this photo's raw: its camera's decoder, as the photo's plain development reads it (the reader the
+    /// repair carries).
+    fn decode(&self) -> impl Fn(&[u8]) -> lcc_raw::Result<lcc_raw::RawImage> + Sync + '_ {
+        move |bytes| crate::raw_decoder::decode_with(bytes, &self.repair.reader)
+    }
+
     /// Decode, enhance and encode. `cancelled()` is checked between stages and Super Resolution's passes.
     pub fn run(&self, cancelled: &(dyn Fn() -> bool + Sync)) -> std::result::Result<Enhanced, String> {
         if let (Some(ai), Some(factor)) = (&self.ai, self.kind.ai_factor()) {
@@ -232,9 +238,14 @@ impl EnhanceWork {
         if self.kind == EnhanceKind::RawDetails && !is_raw {
             return Err(format!("{}: Raw Details needs a raw photo", self.path));
         }
-        let frame =
-            lcc_merge::load_frame_full_prepared(&bytes, &crate::camera_preview::starting_colour_tags, lcc_raw::Method::Detail, &self.prepare())
-                .map_err(|e| format!("{}: {e}", self.path))?;
+        let frame = lcc_merge::load_frame_full_prepared(
+            &bytes,
+            &crate::camera_preview::starting_colour_tags,
+            lcc_raw::Method::Detail,
+            &self.decode(),
+            &self.prepare(),
+        )
+        .map_err(|e| format!("{}: {e}", self.path))?;
         drop(bytes);
         if cancelled() {
             return Err("cancelled".into());
@@ -332,8 +343,8 @@ impl EnhanceWork {
             return Err(format!("{}: Raw Details needs a raw photo", self.path));
         }
         let colour = &crate::camera_preview::starting_colour_tags;
-        let prepare = self.prepare();
-        let load = |m| lcc_merge::load_frame_full_prepared(&bytes, colour, m, &prepare).map_err(|e| format!("{}: {e}", self.path));
+        let (decode, prepare) = (self.decode(), self.prepare());
+        let load = |m| lcc_merge::load_frame_full_prepared(&bytes, colour, m, &decode, &prepare).map_err(|e| format!("{}: {e}", self.path));
         let base = load(lcc_raw::Method::Ahd)?;
         if cancelled() {
             return Err("cancelled".into());
@@ -443,7 +454,7 @@ impl Session {
             match &p.source {
                 Source::File { path } => {
                     let path = path.clone();
-                    let repair = MosaicRepair::of(&crate::media::LoadOptions::for_photo(p));
+                    let repair = MosaicRepair::of(&crate::media::LoadOptions::for_photo(p), p);
                     // an AI result is the photo as an export renders it: its edits, crop and masks go into the model
                     let ai = match (&upscaler, kind.ai_factor()) {
                         (Some((i, run_on)), Some(factor)) => {

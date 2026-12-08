@@ -78,7 +78,7 @@ impl MergeJob {
         }
         // frame 01 gives the result its colour, lens data, metadata and place on the sensor
         let bytes = (self.read)(&self.sources[0].1)?;
-        let mut first = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
+        let mut first = self.decode(&self.sources[0].1)(&bytes).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
         // (a defective photosite is in the same place in every frame: repaired here, before anything reads the samples, it
         // never becomes the 4 × 4 block of identical outliers it is in a merged picture)
         self.prepare(&self.sources[0].1)(&mut first, &bytes);
@@ -124,7 +124,7 @@ impl MergeJob {
             }
             let path = &self.sources[i].1;
             let bytes = (self.read)(path)?;
-            let mut raw = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            let mut raw = self.decode(path)(&bytes).map_err(|e| format!("{path}: {e}"))?;
             // repaired before the merge places a single sample of it (registered or plain)
             self.prepare(path)(&mut raw, &bytes);
             Ok(raw)

@@ -138,10 +138,14 @@ struct Setup {
     s: Session,
     dir: lcc_testkit::TempDir,
     runs: Arc<AtomicUsize>,
+    /// A denoised product is named by its camera body's corrections, so no test of them may change the body maps while a
+    /// session here looks its products up ([`crate::sensor_maps::keep_generation`]).
+    _keys: std::sync::RwLockReadGuard<'static, ()>,
 }
 
 /// A session with a library on disk holding one raw photo, and the stand-in model installed and chosen.
 fn setup(tag: &str, with_model: bool) -> Setup {
+    let keys = crate::sensor_maps::keep_generation();
     let dir = temp_dir(tag);
     let originals = dir.join("originals");
     std::fs::create_dir_all(&originals).unwrap();
@@ -158,7 +162,7 @@ fn setup(tag: &str, with_model: bool) -> Setup {
         let onnx = model_files(&dir, "stand-in");
         s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
     }
-    Setup { dir, s, runs }
+    Setup { dir, s, runs, _keys: keys }
 }
 
 fn photo(s: &Session) -> lcc_catalog::PhotoId {
@@ -1533,7 +1537,7 @@ fn the_denoise_input_is_the_plain_developments_mosaic_under_each_repair_setting(
     for pixel_fix in [false, true] {
         for outliers in [false, true] {
             let what = format!("pixel_fix {pixel_fix}, outliers {outliers}");
-            let repair = MosaicRepair { pixel_fix, outliers, decoders: crate::raw_decoder::key() };
+            let repair = MosaicRepair { pixel_fix, outliers, ..MosaicRepair::default() };
             let mosaic = input_mosaic(dng.clone(), path, &repair).unwrap();
             // the plain development's own definition of the mosaic: decode, correct pixels if the photo asks, replace outliers
             // if it asks
@@ -1560,8 +1564,9 @@ fn the_denoise_input_is_the_plain_developments_mosaic_under_each_repair_setting(
 }
 
 /// A product is named by everything that changes the mosaic the model read: toggling the photo's pixel repair, its
-/// outlier pass or the decoder that reads its camera names another product, so a cached denoised picture is never
-/// taken for one made under the old setting. The same settings give the same name.
+/// outlier pass, the decoder that reads its camera (`raw_decoder`'s tests) or its body's corrections names another
+/// product, so a cached denoised picture is never taken for one made under the old setting. The same settings give the
+/// same name.
 #[test]
 fn a_denoised_products_name_changes_with_the_settings_that_change_its_mosaic() {
     use crate::denoise::{mosaic_of, product_key};
@@ -1569,13 +1574,13 @@ fn a_denoised_products_name_changes_with_the_settings_that_change_its_mosaic() {
     let x = setup("mosaic-key", false);
     let id = photo(&x.s);
     let p = x.s.catalog.photo(id).unwrap().clone();
-    let base = MosaicRepair { pixel_fix: true, outliers: true, decoders: 7 };
+    let base = MosaicRepair { pixel_fix: true, outliers: true, ..MosaicRepair::default() };
     let key = |m: &MosaicRepair| product_key("fingerprint", &p, m);
     assert_eq!(key(&base), key(&base), "the same settings name the same product");
     for (what, other) in [
         ("pixel repair", MosaicRepair { pixel_fix: false, ..base }),
         ("outlier pass", MosaicRepair { outliers: false, ..base }),
-        ("decoder", MosaicRepair { decoders: 8, ..base }),
+        ("body corrections", MosaicRepair { sensor: base.sensor.wrapping_add(1), ..base }),
     ] {
         assert_ne!(key(&base), key(&other), "{what}");
     }

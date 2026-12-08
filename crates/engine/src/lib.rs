@@ -3298,6 +3298,8 @@ mod tests_reload_sha1;
 #[cfg(test)]
 mod tests_render_lens;
 #[cfg(test)]
+mod tests_repair_defaults;
+#[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]
 mod tests_sched;

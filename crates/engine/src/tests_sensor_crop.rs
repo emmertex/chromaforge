@@ -104,7 +104,9 @@ fn linear_dng(seed: u64) -> Vec<u8> {
 /// What decoding `bytes` as the file `name` (the body goes by it) does, as the plain development and the denoiser's input
 /// do: the repaired mosaic and what the repair reports.
 fn decode(bytes: &[u8], name: &str) -> (lcc_raw::RawImage, lcc_pipeline::PixelRepair) {
-    crate::files::decode_repaired(bytes, &format!("/photos/{name}"), &crate::files::MosaicRepair::default()).unwrap()
+    // (the outlier pass is off: it would replace the faint samples the maps are about, whatever the maps say)
+    let repair = crate::files::MosaicRepair { outliers: false, ..Default::default() };
+    crate::files::decode_repaired(bytes, &format!("/photos/{name}"), &repair).unwrap()
 }
 
 fn sample(raw: &lcc_raw::RawImage, x: usize, y: usize) -> u16 {

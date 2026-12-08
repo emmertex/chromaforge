@@ -219,13 +219,14 @@ pub struct MergeFinish {
 pub struct FrameCache(Arc<std::sync::Mutex<Vec<(FrameKey, Frame)>>>);
 
 #[derive(Clone, Debug, PartialEq)]
-struct FrameKey {
+pub(crate) struct FrameKey {
     path: String,
     len: u64,
     modified: Option<std::time::SystemTime>,
     edge: usize,
     orient: bool,
-    /// What the frame's mosaic was repaired with: a changed setting is another picture.
+    /// What the frame's mosaic was repaired and read with, and by which body corrections ([`MosaicRepair`]): a changed
+    /// setting, decoder or body map is another picture.
     repair: MosaicRepair,
 }
 
@@ -234,7 +235,7 @@ const FRAME_CACHE_BYTES: usize = 512 << 20;
 
 impl FrameCache {
     /// The key of `path` as it is on disk now; `None` when the file can't be looked at (no caching then).
-    fn key(path: &str, edge: usize, orient: bool, repair: MosaicRepair) -> Option<FrameKey> {
+    pub(crate) fn key(path: &str, edge: usize, orient: bool, repair: MosaicRepair) -> Option<FrameKey> {
         let m = std::fs::metadata(path).ok()?;
         Some(FrameKey { path: path.to_string(), len: m.len(), modified: m.modified().ok(), edge, orient, repair })
     }
@@ -318,13 +319,14 @@ impl MergeJob {
         self.load_sources(&self.sources, orient, progress, span)
     }
 
-    /// How a source is repaired when no photo's settings say ([`Self::repair`]): the app's defaults for a new raw (pixel
-    /// repair and the outlier pass on).
+    /// How a source is repaired when no photo's settings say ([`Self::repair`]): the repair of a raw nobody has edited,
+    /// [`MosaicRepair::default`] (pixel repair and the outlier pass on, as a new raw's develop settings have them). Every
+    /// source a command plans has its photo's own, so this is for a job built by hand.
     pub fn default_repair() -> MosaicRepair {
-        MosaicRepair { pixel_fix: true, outliers: true, decoders: crate::raw_decoder::key() }
+        MosaicRepair::default()
     }
 
-    /// How the mosaic of the source at `path` is repaired before anything reads it.
+    /// How the mosaic of the source at `path` is repaired before anything reads it, and which decoder reads it.
     pub(crate) fn repair_of(&self, path: &str) -> MosaicRepair {
         self.repair.get(path).copied().unwrap_or_else(Self::default_repair)
     }
@@ -338,8 +340,16 @@ impl MergeJob {
         move |raw, bytes| crate::files::repair_for_merge(raw, bytes, path, &repair)
     }
 
+    /// The hook that decodes the raw at `path` with its camera's decoder ([`crate::raw_decoder::decode_with`] of the
+    /// reader in [`Self::repair_of`], the one the preview cache's key names), as the photo's plain development and the
+    /// denoiser do. Every loader of a merge's raw frames decodes through it.
+    pub(crate) fn decode<'a>(&'a self, path: &'a str) -> impl Fn(&[u8]) -> lcc_raw::Result<lcc_raw::RawImage> + Sync + 'a {
+        let reader = self.repair_of(path).reader;
+        move |bytes| crate::raw_decoder::decode_with(bytes, &reader)
+    }
+
     /// One photo as a merge frame, from the preview cache when it holds it.
-    fn load_one(&self, path: &str, orient: bool) -> std::result::Result<Frame, String> {
+    pub(crate) fn load_one(&self, path: &str, orient: bool) -> std::result::Result<Frame, String> {
         let key = self.frames.as_ref().and(self.preview).and_then(|edge| FrameCache::key(path, edge, orient, self.repair_of(path)));
         if let (Some(cache), Some(k)) = (&self.frames, &key)
             && let Some(f) = cache.get(k)
@@ -348,8 +358,15 @@ impl MergeJob {
         }
         let bytes = (self.read)(path)?;
         // a raw without colour matrices of its own starts from the colour it has when opened alone (#965)
-        let f = lcc_merge::load_frame_prepared(&bytes, self.preview, orient, &crate::camera_preview::starting_colour_tags, &self.prepare(path))
-            .map_err(|e| format!("{path}: {e}"))?;
+        let f = lcc_merge::load_frame_prepared(
+            &bytes,
+            self.preview,
+            orient,
+            &crate::camera_preview::starting_colour_tags,
+            &self.decode(path),
+            &self.prepare(path),
+        )
+        .map_err(|e| format!("{path}: {e}"))?;
         if let (Some(cache), Some(k)) = (&self.frames, key) {
             cache.put(k, &f);
         }
@@ -527,6 +544,7 @@ impl MergeJob {
                         if what == Load::Align { small } else { self.preview },
                         false,
                         colour,
+                        &self.decode(path),
                         &self.prepare(path),
                     )
                     .map_err(|e| match e {
@@ -1122,7 +1140,10 @@ impl Session {
         // each source's mosaic is repaired as its photo's plain development repairs it
         let repair: std::collections::HashMap<String, MosaicRepair> = sources
             .iter()
-            .filter_map(|(id, path)| Some((path.clone(), MosaicRepair::of(&LoadOptions::for_photo(self.catalog.photo(*id)?)))))
+            .filter_map(|(id, path)| {
+                let photo = self.catalog.photo(*id)?;
+                Some((path.clone(), MosaicRepair::of(&LoadOptions::for_photo(photo), photo)))
+            })
             .collect();
         Ok(MergeJob { kind, finish, sources, pixel_shift, preview: preview_edge, album, read, frames, repair: Arc::new(repair) })
     }

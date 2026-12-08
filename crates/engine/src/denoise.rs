@@ -1442,8 +1442,10 @@ pub(crate) fn eligible(p: &Photo) -> bool {
 }
 
 /// A product's name: what it was made from and with. `mosaic` is everything beyond the file that decides the mosaic the
-/// model reads (the photo's pixel-repair and outlier settings, the decoder that reads its camera): a product made
-/// without those is another picture, so changing one of them makes a new name, never a stale hit.
+/// model reads (the photo's pixel-repair and outlier settings, the decoder that reads its camera, and the corrections
+/// of its camera body, which the decode applies): a product made without those is another picture, so changing one of
+/// them makes a new name, never a stale hit. The body's term moves only when that body's confirmed pixels (or the crop
+/// mode they are for) change, so a library's products are made again for the bodies whose map changed and no others.
 pub(crate) fn product_key(fingerprint: &str, p: &Photo, mosaic: &MosaicRepair) -> String {
     let mut h = Hasher128::new();
     h.str("lcdn").u64(u64::from(product::ALGORITHM)).str(fingerprint).str(&crate::media::content_key(p));
@@ -1456,7 +1458,7 @@ pub(crate) fn product_key(fingerprint: &str, p: &Photo, mosaic: &MosaicRepair) -
 
 /// The mosaic settings of photo `p` as its plain development reads them (`LoadOptions::for_photo`).
 pub(crate) fn mosaic_of(p: &Photo) -> MosaicRepair {
-    MosaicRepair::of(&crate::media::LoadOptions::for_photo(p))
+    MosaicRepair::of(&crate::media::LoadOptions::for_photo(p), p)
 }
 
 pub(crate) fn product_path(dir: &Path, key: &str) -> PathBuf {
@@ -2319,7 +2321,7 @@ impl Session {
     /// the export's plain development has it); `None`: the photo's own.
     fn denoise_job_spec(&self, p: &Photo, parallel: usize, settings: Option<&DevelopSettings>) -> Option<JobSpec> {
         let Source::File { path } = &p.source else { return None };
-        let repair = settings.map_or_else(|| mosaic_of(p), |s| MosaicRepair::of(&crate::media::LoadOptions::of(s)));
+        let repair = settings.map_or_else(|| mosaic_of(p), |s| MosaicRepair::of(&crate::media::LoadOptions::of(s), p));
         let (spec, _) = self.denoise_spec_with(p, &repair)?;
         let active = self.denoise_active_for(p)?;
         Some(JobSpec {

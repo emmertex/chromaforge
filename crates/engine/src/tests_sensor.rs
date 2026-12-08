@@ -47,7 +47,8 @@ fn decode_corrects_a_hot_pixel_unless_switched_off() {
     let _maps = crate::sensor_maps::change_generation();
     let (w, h) = (96usize, 64usize);
     let dng = synthetic_dng_of(w, h, "RGGB", mosaic(w, h, 1, &[(41, 30, 0.7)]), None, meta(0, None));
-    let on = crate::media::LoadOptions { path: Some("_P1_0001.dng".into()), ..Default::default() };
+    // (the outlier pass is off here: it would take a hot photosite out of the plain decode too, and what is tested is the switch)
+    let on = crate::media::LoadOptions { path: Some("_P1_0001.dng".into()), outliers: false, ..Default::default() };
     let off = crate::media::LoadOptions { pixel_fix: false, ..on.clone() };
     let (fixed, info) = crate::files::load_bytes_with(&dng, 4096, on.clone()).unwrap();
     let (plain, info_off) = crate::files::load_bytes_with(&dng, 4096, off).unwrap();
@@ -755,12 +756,13 @@ fn remove_dust_on_import_runs_on_new_raws() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Confirm a pixel on `body`'s map: the same sample found in photos of three capture periods.
-fn confirm_pixel(body: &str, x: u32) {
+/// Show `body`'s map the same sample (`x`, 7) in photos of the first `shots` capture periods: true when the map changed
+/// (it confirms the pixel at the third; fewer only leave a candidate, which changes no photo's corrections).
+pub(crate) fn learn_pixel(body: &str, x: u32, shots: u32) -> bool {
     use lcc_raw::defects::{Defect, DefectKind};
     let found = [Defect { x, y: 7, s: 1, kind: DefectKind::Hot, level: 0.2 }];
     let mut changed = false;
-    for k in 0..3u32 {
+    for k in 0..shots {
         let shot = crate::sensor_maps::Shot {
             fingerprint: 0x5e7_0000 + u64::from(x) * 16 + u64::from(k),
             captured: Some(format!("2026-09-27T1{k}:00:00")),
@@ -773,7 +775,12 @@ fn confirm_pixel(body: &str, x: u32) {
         changed |= crate::sensor_maps::learn_pixels_from(body, &photo, || shot, &found, false)
             == crate::sensor_maps::PixelOutcome::Counted { changed: true };
     }
-    assert!(changed, "{body}: the pixel is confirmed");
+    changed
+}
+
+/// Confirm a pixel on `body`'s map: the same sample found in photos of three capture periods.
+pub(crate) fn confirm_pixel(body: &str, x: u32) {
+    assert!(learn_pixel(body, x, 3), "{body}: the map took the pixel");
 }
 
 /// Confirming a hot pixel on one camera body changes the preview keys of that body's photos and of no other body's:

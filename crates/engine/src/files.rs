@@ -708,35 +708,54 @@ impl RawOptions {
 }
 
 /// What decides a raw's repaired mosaic beyond its bytes: the photo's `sensor.pixelFix` and `detail.nrOutliers`
-/// settings and which decoder reads the file ([`crate::raw_decoder::key`]). The plain development and the denoiser's
-/// input (and so the denoised product's name, [`crate::denoise::product_key`]) must agree on all three, or the denoised
-/// picture shows what the plain one has already left out, or the other way round.
+/// settings, which decoder reads its camera, and the corrections of its camera body's map. The plain development, the
+/// denoiser's input (and so the denoised product's name, [`crate::denoise::product_key`]) and the frames of a merge
+/// (and so the preview cache's key) must agree on all of them, or the denoised picture shows what the plain one has
+/// already left out, or the other way round, or a cached frame outlives the setting it was made under.
+///
+/// It is a snapshot: whoever names a product or a cached frame by it decodes with the same value
+/// ([`decode_repaired`], [`repair_for_merge`], [`crate::raw_decoder::decode_with`]), so a setting changed between the
+/// two cannot leave a picture named for one repair holding another's.
+///
+/// [`MosaicRepair::default`] is the repair a photo nobody has edited gets: made from [`LoadOptions::default`], which is
+/// made from the develop settings of a fresh raw ([`LoadOptions::fresh_raw`]); a test pins that these agree.
+/// (`lcc_raw::defects::MergeRepair::default` is the library's own variant without a body map, a different algorithm:
+/// see `tests_repair_defaults`.)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MosaicRepair {
     /// [`RawOptions::pixel_fix`].
     pub pixel_fix: bool,
     /// Replace single outlier photosites ([`lcc_raw::RawImage::suppress_hot_pixels`], `LoadOptions::outliers`).
     pub outliers: bool,
-    /// [`LoadOptions::decoders`].
-    pub decoders: u64,
+    /// What reads the photo's camera: the choice for that camera and not the other cameras' ([`crate::raw_decoder::reader_for`]).
+    pub reader: crate::raw_decoder::Reader,
+    /// The corrections of the photo's camera body that its decode applies ([`crate::media::corrections_term`]): it moves
+    /// when a pixel is confirmed or the body's map takes another place, and not when another body's does, nor when the
+    /// body's map first appears or learns a candidate. 0: no confirmed pixel can touch the photo.
+    pub sensor: u64,
 }
 
 impl Default for MosaicRepair {
-    /// Pixel repair on and no outlier pass: what the denoiser always did, and what a `LoadOptions::default()` loads.
+    /// The repair of a raw nobody has edited, of no particular camera or body: [`LoadOptions::default`]'s.
     fn default() -> Self {
-        MosaicRepair { pixel_fix: true, outliers: false, decoders: crate::raw_decoder::key() }
+        MosaicRepair::from_options(&LoadOptions::default(), crate::raw_decoder::Reader::default(), 0)
     }
 }
 
 impl MosaicRepair {
-    /// What a decode with `options` repairs and is read by.
-    pub fn of(options: &LoadOptions) -> MosaicRepair {
-        MosaicRepair { pixel_fix: options.pixel_fix, outliers: options.outliers, decoders: options.decoders }
+    fn from_options(options: &LoadOptions, reader: crate::raw_decoder::Reader, sensor: u64) -> MosaicRepair {
+        MosaicRepair { pixel_fix: options.pixel_fix, outliers: options.outliers, reader, sensor }
+    }
+
+    /// What a decode of photo `p` with `options` repairs, reads with and corrects by: its camera's decoder and its
+    /// body's corrections as they are now.
+    pub fn of(options: &LoadOptions, p: &lcc_catalog::Photo) -> MosaicRepair {
+        MosaicRepair::from_options(options, crate::raw_decoder::reader_for(&p.meta.camera), crate::media::photo_corrections(p))
     }
 
     /// Mix everything that changes the mosaic into a cache key.
     pub(crate) fn hash_into(&self, h: &mut lcc_preview::Hasher128) {
-        h.str("mosaic").u64(u64::from(self.pixel_fix)).u64(u64::from(self.outliers)).u64(self.decoders);
+        h.str("mosaic").u64(u64::from(self.pixel_fix)).u64(u64::from(self.outliers)).u64(self.reader.key()).u64(self.sensor);
     }
 }
 
@@ -754,7 +773,8 @@ pub(crate) fn window_origin(raw: &lcc_raw::RawImage, bytes: &[u8]) -> Option<[us
 /// (`outliers`, #1345). The plain development, the denoiser's input ([`decode_repaired`]) and the frames of a merge
 /// ([`repair_for_merge`]) all repair through this one function, so a photo's denoised picture and its plain one start
 /// from the same mosaic and a merge never carries a defect into every one of its frames. `bytes` are the file's, for the
-/// place of its frame on the sensor.
+/// place of its frame on the sensor. Readers that deliberately do not repair (the learning commands, DNG export, the
+/// measuring tools) and why: `docs/sensor-defects.md`, "Who repairs, and who deliberately does not".
 pub(crate) fn repair_decoded(raw: &mut lcc_raw::RawImage, bytes: &[u8], opts: &RawOptions, outliers: bool) -> lcc_pipeline::PixelRepair {
     let opts = RawOptions { origin: opts.origin.or_else(|| crate::sensor_maps::PhotoSensor::of_file(raw, bytes).origin), ..opts.clone() };
     let pixels = lcc_pipeline::meter::time("raw defects", || repair_pixels(raw, &opts));
@@ -773,7 +793,7 @@ pub(crate) fn repair_decoded(raw: &mut lcc_raw::RawImage, bytes: &[u8], opts: &R
 /// Decode `bytes` (the file at `path`) with its camera's decoder and repair the mosaic as `repair` says
 /// ([`repair_decoded`]): the denoiser's input, the same mosaic the plain development of that photo starts from.
 pub(crate) fn decode_repaired(bytes: &[u8], path: &str, repair: &MosaicRepair) -> lcc_raw::Result<(lcc_raw::RawImage, lcc_pipeline::PixelRepair)> {
-    let mut raw = crate::raw_decoder::decode(bytes)?;
+    let mut raw = crate::raw_decoder::decode_with(bytes, &repair.reader)?;
     let pixels = repair_decoded(&mut raw, bytes, &RawOptions::for_path(path, repair.pixel_fix), repair.outliers);
     Ok((raw, pixels))
 }

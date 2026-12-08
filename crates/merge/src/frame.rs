@@ -167,6 +167,13 @@ pub fn unclipped_level(img: &Rgb32f) -> f32 {
 /// file's own tags). Called with the decoded raw, its samples still there, and the file's bytes.
 pub type RawColour<'a> = dyn Fn(&mut lcc_raw::RawImage, &[u8]) -> Option<ColorData> + Sync + 'a;
 
+/// How a caller decodes a raw: the app's loaders read each camera's file with the decoder chosen for it (`lcc_engine`'s
+/// per-camera LibRaw / dnglab / lcc-raw choice, which this crate cannot call). Without one, a raw is read with
+/// [`lcc_raw::decode`]. The same file must be read by the same decoder here as in the photo's plain development: another
+/// decoder gives another size, active area and black level, so a body map's pixels and the repair would not be the ones
+/// the photo's own picture has.
+pub type RawDecode<'a> = dyn Fn(&[u8]) -> lcc_raw::Result<RawImage> + Sync + 'a;
+
 /// What a caller does to a decoded raw's mosaic before the frame is developed from it (given the file's bytes too):
 /// the app's loaders repair it with the photo's own settings and its camera body's map (`lcc_engine::files`). Without
 /// one, a raw frame gets [`lcc_raw::RawImage::repair_for_merge`] with its defaults. Either way a frame's defective
@@ -183,23 +190,46 @@ pub fn load_frame(bytes: &[u8], max_edge: Option<usize>, orient: bool) -> Result
 /// [`load_frame`] with a raw's colour tags from `colour`: a raw without colour matrices of its own
 /// (CR2, NEF, ARW…) starts from a colour the app works out (issue #965).
 pub fn load_frame_with(bytes: &[u8], max_edge: Option<usize>, orient: bool, colour: &RawColour) -> Result<Frame> {
-    load_frame_method(bytes, max_edge, orient, colour, lcc_raw::Method::Ahd, None)
+    load_frame_method(bytes, max_edge, orient, colour, lcc_raw::Method::Ahd, RawHooks::default())
 }
 
-/// [`load_frame_with`] with the caller's own repair of a raw's mosaic (`prepare`, see [`RawPrepare`]).
-pub fn load_frame_prepared(bytes: &[u8], max_edge: Option<usize>, orient: bool, colour: &RawColour, prepare: &RawPrepare) -> Result<Frame> {
-    load_frame_method(bytes, max_edge, orient, colour, lcc_raw::Method::Ahd, Some(prepare))
+/// [`load_frame_with`] with the caller's own decode of a raw (`decode`, see [`RawDecode`]) and repair of its mosaic
+/// (`prepare`, see [`RawPrepare`]).
+pub fn load_frame_prepared(
+    bytes: &[u8],
+    max_edge: Option<usize>,
+    orient: bool,
+    colour: &RawColour,
+    decode: &RawDecode,
+    prepare: &RawPrepare,
+) -> Result<Frame> {
+    load_frame_method(bytes, max_edge, orient, colour, lcc_raw::Method::Ahd, RawHooks { decode: Some(decode), prepare: Some(prepare) })
 }
 
 /// [`load_frame_with`] at full size, unturned, with a raw demosaiced by `method` (Enhance ▸ Raw Details uses
 /// [`lcc_raw::Method::Detail`]). Other files load as [`load_frame_with`] loads them.
 pub fn load_frame_full(bytes: &[u8], colour: &RawColour, method: lcc_raw::Method) -> Result<Frame> {
-    load_frame_method(bytes, None, false, colour, method, None)
+    load_frame_method(bytes, None, false, colour, method, RawHooks::default())
 }
 
-/// [`load_frame_full`] with the caller's own repair of a raw's mosaic (`prepare`, see [`RawPrepare`]).
-pub fn load_frame_full_prepared(bytes: &[u8], colour: &RawColour, method: lcc_raw::Method, prepare: &RawPrepare) -> Result<Frame> {
-    load_frame_method(bytes, None, false, colour, method, Some(prepare))
+/// [`load_frame_full`] with the caller's own decode (`decode`, see [`RawDecode`]) and repair (`prepare`, see
+/// [`RawPrepare`]) of a raw.
+pub fn load_frame_full_prepared(
+    bytes: &[u8],
+    colour: &RawColour,
+    method: lcc_raw::Method,
+    decode: &RawDecode,
+    prepare: &RawPrepare,
+) -> Result<Frame> {
+    load_frame_method(bytes, None, false, colour, method, RawHooks { decode: Some(decode), prepare: Some(prepare) })
+}
+
+/// The caller's own decode and repair of a raw; `None`: [`lcc_raw::decode`] and [`lcc_raw::RawImage::repair_for_merge`]
+/// with its defaults.
+#[derive(Clone, Copy, Default)]
+struct RawHooks<'a> {
+    decode: Option<&'a RawDecode<'a>>,
+    prepare: Option<&'a RawPrepare<'a>>,
 }
 
 fn load_frame_method(
@@ -208,14 +238,18 @@ fn load_frame_method(
     orient: bool,
     colour: &RawColour,
     method: lcc_raw::Method,
-    prepare: Option<&RawPrepare>,
+    hooks: RawHooks,
 ) -> Result<Frame> {
     let metadata = lcc_meta::extract(bytes);
     let exposure = exif_exposure(&metadata);
     if lcc_raw::probe(bytes).is_some() {
-        let mut raw = lcc_raw::decode(bytes).map_err(|e| MergeError::Decode(e.to_string()))?;
+        let decoded = match hooks.decode {
+            Some(decode) => decode(bytes),
+            None => lcc_raw::decode(bytes),
+        };
+        let mut raw = decoded.map_err(|e| MergeError::Decode(e.to_string()))?;
         // (before anything reads the samples: the colour tags, the clip level and the development all do)
-        match prepare {
+        match hooks.prepare {
             Some(prepare) => prepare(&mut raw, bytes),
             None => {
                 raw.repair_for_merge(lcc_raw::defects::MergeRepair::default());
@@ -547,14 +581,49 @@ mod tests {
         let (full, small) = (None, Some(32));
         for (what, edge) in [("full size", full), ("binned preview", small)] {
             let method = lcc_raw::Method::Bilinear;
-            let load = |bytes: &[u8]| load_frame_method(bytes, edge, false, none, method, None).unwrap();
+            let load = |bytes: &[u8]| load_frame_method(bytes, edge, false, none, method, RawHooks::default()).unwrap();
             let (reference, repaired) = (load(&clean), load(&planted));
-            let off = load_frame_method(&planted, edge, false, none, method, Some(noop)).unwrap();
+            let off = load_frame_method(&planted, edge, false, none, method, RawHooks { decode: None, prepare: Some(noop) }).unwrap();
             let (cost, spike) = (worst(&reference, &repaired), worst(&reference, &off));
             assert!(spike > 0.1, "{what}: without repair the hot photosites show: {spike}");
             assert!(cost < 0.03, "{what}: repaired, the frame is the clean one within {cost}");
             assert!(cost * 5.0 < spike, "{what}: {cost} against {spike}");
         }
+    }
+
+    /// A raw is read by the caller's decoder when it gives one (the app's per-camera choice), never by `lcc_raw::decode`
+    /// behind its back: the decoder that is handed the file's bytes is the one whose mosaic the frame is made from, in
+    /// every loader. A decoder that refuses the file fails the frame with its reason. Dropping the hook from the loader
+    /// makes the frame the file's own decode (not the stand-in's), and the refusal vanish.
+    #[test]
+    fn a_raw_frame_is_read_by_the_callers_decoder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bytes = dng_mosaic(&[], 0);
+        let none: &RawColour = &|_, _| None;
+        let noop: &RawPrepare = &|_, _| {};
+        // a stand-in decoder: the file's mosaic at half the exposure (a decode no other path produces)
+        let calls = AtomicUsize::new(0);
+        let halved: &RawDecode = &|b| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            let mut raw = lcc_raw::decode(b)?;
+            if let lcc_raw::RawData::U16(d) = &mut raw.data {
+                d.iter_mut().for_each(|v| *v /= 2);
+            }
+            Ok(raw)
+        };
+        let method = lcc_raw::Method::Bilinear;
+        let plain = load_frame_method(&bytes, Some(32), false, none, method, RawHooks { decode: None, prepare: Some(noop) }).unwrap();
+        let hooked = load_frame_prepared(&bytes, Some(32), false, none, halved, noop).unwrap();
+        let full = load_frame_full_prepared(&bytes, none, method, halved, noop).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "the preview loader and the full-size loader both asked the caller's decoder");
+        assert!(worst(&plain, &hooked) > 0.05, "the frame came from the caller's mosaic, not lcc-raw's: {}", worst(&plain, &hooked));
+        assert!(full.image.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+        // a decoder that refuses the file: the frame fails, with the decoder's reason
+        let refuses: &RawDecode = &|_| Err(lcc_raw::RawError::Unsupported("this camera's chosen decoder cannot read it".into()));
+        let err = load_frame_prepared(&bytes, Some(32), false, none, refuses, noop).expect_err("refused");
+        assert!(err.to_string().contains("chosen decoder cannot read it"), "{err}");
+        let err = load_frame_full_prepared(&bytes, none, method, refuses, noop).expect_err("refused");
+        assert!(err.to_string().contains("chosen decoder cannot read it"), "{err}");
     }
 
     /// The clip level a frame's binned development uses is the sensor's ([`lcc_raw::SENSOR_CLIP_LEVEL`]): a sample a hair
