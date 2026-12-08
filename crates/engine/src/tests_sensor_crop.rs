@@ -489,3 +489,47 @@ fn dust_commands_treat_an_unplaced_file_as_no_crop_mode_of_the_map() {
     assert!(r["mapNote"].is_null(), "a photo of the map's own mode is served: {r}");
     sensor_maps::clear(body, true, true).unwrap();
 }
+
+/// The decoder trims trailing masked columns off the active area (the D5100 and D7000 write 8; on a D7100 a dark right edge
+/// is taken for them, 5 of 38 files in one catalog), but the maker note states the stored frame: the photo's place is the
+/// frame's, whatever the trim, so one body's files do not flip between "placed" and `Unplaced` with their right edge.
+/// A window that is neither the active area's nor the stored frame's, and an active area that does not lie inside the
+/// frame, are still `Unplaced`. Dropping the stored-frame read makes the trimmed files unplaced (no map serves them);
+/// dropping the `inside` check places a file whose active area is not in its frame.
+#[test]
+fn a_trimmed_active_area_inside_the_stated_frame_is_still_placed() {
+    use lcc_raw::Rect;
+    let probe = nikon_nef(&mosaic16(1, &[]), 0, Some(A));
+    let place = |active: Rect, bytes: &[u8]| {
+        let mut raw = lcc_raw::decode(bytes).unwrap();
+        raw.active_area = active;
+        crate::files::window_place(&raw, bytes)
+    };
+    // the untrimmed frame, and trims of the right edge, of the bottom edge, and of both (and one off the left edge too)
+    for active in [
+        Rect::new(0, 0, W, H),
+        Rect::new(0, 0, W - 8, H),
+        Rect::new(0, 0, W - 64, H),
+        Rect::new(0, 0, W, H - 4),
+        Rect::new(0, 0, W - 8, H - 4),
+        Rect::new(2, 0, W - 10, H),
+    ] {
+        assert_eq!(place(active, &probe), Place::At(A), "the frame's origin, not the trim's: {active:?}");
+    }
+    // a file that states nothing is still unstated, trimmed or not
+    let silent = nikon_nef(&mosaic16(1, &[]), 0, None);
+    assert_eq!(place(Rect::new(0, 0, W - 8, H), &silent), Place::Unstated);
+    // a window that is neither the (trimmed) active area's nor the stored frame's: the frame may be any crop mode
+    let narrower = nikon_nef_stating(&mosaic16(1, &[]), 0, Some(vec![3, SENSOR[0] as u16, SENSOR[1] as u16, (W - 20) as u16, H as u16, 20, 0]));
+    assert_eq!(place(Rect::new(0, 0, W - 8, H), &narrower), Place::Unplaced, "20 columns narrower than the frame, 8 trimmed");
+    // ... and one equal to the trimmed active area's own size is the active area's window, as before
+    let trimmed = nikon_nef_stating(&mosaic16(1, &[]), 0, Some(vec![3, SENSOR[0] as u16, SENSOR[1] as u16, (W - 8) as u16, H as u16, 20, 0]));
+    assert_eq!(place(Rect::new(0, 0, W - 8, H), &trimmed), Place::At(A));
+    // an active area that is not inside the stored frame says the file is not what the tag describes: no place
+    for active in [Rect::new(0, 0, W + 2, H), Rect::new(0, 0, W, H + 1), Rect::new(4, 0, W - 2, H), Rect::new(0, 4, W, H - 2)] {
+        assert_eq!(place(active, &probe), Place::Unplaced, "{active:?}");
+    }
+    // hostile numbers: sums that overflow are refused, not wrapped
+    assert_eq!(place(Rect::new(usize::MAX, 0, 2, H), &probe), Place::Unplaced);
+    assert_eq!(place(Rect::new(0, usize::MAX - 1, W, 4), &probe), Place::Unplaced);
+}

@@ -290,9 +290,10 @@ pub struct BodyMap {
     /// different places: a file whose frame is somewhere else neither takes this map's corrections nor adds to it
     /// ([`BodyMap::fits_window`]). `None`: unknown. Absent in a file written before this field existed (and for every
     /// camera whose files don't say): such a map is used by size alone, as before, and takes the origin of the first
-    /// file that states one and that the map accepts. It is the active area's window, as `lcc_raw::read_sensor_window` reads
-    /// it (only when the file's window is the active area's size). A file that says nothing is taken by any map of its
-    /// size; one whose window is not the active area's, or whose tag can't be read, is [`Place::Unplaced`]: no map serves
+    /// file that states one and that the map accepts. It is the stored frame's window, as `lcc_raw::read_sensor_window` reads
+    /// it (when the file's window is the size of the active area, or of the stored frame that the decoder trimmed the
+    /// active area inside of: `files::window_place`). A file that says nothing is taken by any map of its
+    /// size; one whose window is neither, or whose tag can't be read, is [`Place::Unplaced`]: no map serves
     /// it and none learns from it. Clearing the pixels forgets the place (the next photos decide it again).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin: Option<[usize; 2]>,
