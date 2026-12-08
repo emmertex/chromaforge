@@ -20,7 +20,7 @@ Chromaforge fixes two things a camera's sensor leaves on photos, and remembers b
 A corrected sample is replaced by the median of its nearest same-colour neighbours on the mosaic (Bayer, X-Trans;
 per channel on linear DNGs; the 8 neighbours on monochrome data), so previews and exports match.
 
-**Turning it off:** Edit ▸ Detail ▸ Sensor ▸ *Fix hot and dead pixels*, or the develop control `sensor.pixelFix`
+**Turning it off:** Edit ▸ Detail ▸ Sensor ▸ *Fix Hot and Dead Pixels*, or the develop control `sensor.pixelFix`
 (0/1). It is kept in the photo's settings (and its XMP sidecar, `lc:settings`), and the photo is decoded again as the
 camera recorded it.
 
@@ -215,7 +215,7 @@ photo alone); with Visualize Spots on they are drawn bolder, to review them agai
 - A sensor without a low-pass filter can record a very faint, very sharp star on one sample; such a star may be
   learnt as a candidate (never confirmed unless it sits in the same place in photos of different scenes).
 - The AI-denoised picture (`crates/engine/src/denoise.rs`) is made from the mosaic the photo's plain development
-  starts from: the photo's own **Fix hot and dead pixels** and **Hot pixel removal** settings apply, and its name
+  starts from: the photo's own **Fix Hot and Dead Pixels** and **Remove Hot Pixels** settings apply, and its name
   changes with them, with the decoder chosen for its camera and with its camera body's confirmed pixels
   (`MosaicRepair`, `sensor_maps::preview_key`), so a picture made before a pixel was confirmed is made again, in the
   background, for that body's photos only.
