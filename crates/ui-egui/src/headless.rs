@@ -427,7 +427,7 @@ impl Headless {
                     }
                 }
                 ViewportCommand::Close => self.quit = true,
-                ViewportCommand::CancelClose => self.window_commands.push(c),
+                ViewportCommand::CancelClose | ViewportCommand::Minimized(_) | ViewportCommand::Focus => self.window_commands.push(c),
                 ViewportCommand::Maximized(on) => {
                     self.window_maximized = on;
                     self.window_commands.push(c);

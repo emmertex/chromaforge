@@ -1585,3 +1585,103 @@ fn print_slideshow_and_web_gallery_exports_stop_from_their_rows() {
     assert_eq!(files(), 0, "no file from any of them");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The window was un-minimized and given focus (both, in that order).
+fn raised(h: &Headless) -> Option<()> {
+    let cmds = &h.window_commands;
+    let un = cmds.iter().position(|c| matches!(c, egui::ViewportCommand::Minimized(false)))?;
+    let focus = cmds.iter().position(|c| matches!(c, egui::ViewportCommand::Focus))?;
+    (un < focus).then_some(())
+}
+
+/// The system's quit request, as the app's frame hands it over.
+fn sq(h: &mut Headless, requested: bool) -> crate::panels::notices::SystemQuit {
+    let ctx = h.view.ctx.clone();
+    crate::panels::notices::system_quit(&mut h.app, &ctx, requested)
+}
+
+/// The system's quit request (Dock ▸ Quit, logout, shutdown) runs the questions Cmd-Q runs. With nothing in the way the
+/// app ends at once.
+#[test]
+fn a_system_quit_with_nothing_running_ends_the_app() {
+    use crate::panels::notices::SystemQuit;
+    let mut h = demo();
+    assert_eq!(sq(&mut h, false), SystemQuit::Wait, "no request, nothing to answer");
+    h.window_commands.clear();
+    assert_eq!(sq(&mut h, true), SystemQuit::Terminate);
+    h.step();
+    assert!(raised(&h).is_none(), "a quit that asks nothing doesn't touch the window: {:?}", h.window_commands);
+    assert!(!h.app.system_quit_owed && h.app.quit_prompt.is_none());
+    assert!(h.app.quit_closing, "it closed as Cmd-Q does (the log names what was still running)");
+}
+
+/// A running task holds the system's request back as it holds Cmd-Q: the prompt shows and the system waits until the
+/// user answers; Quit Anyway ends the app once the task has stopped.
+#[test]
+fn a_system_quit_with_a_running_task_asks_and_waits_for_the_answer() {
+    use crate::panels::notices::SystemQuit;
+    let mut h = demo();
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(&mut h);
+    h.window_commands.clear();
+    assert_eq!(sq(&mut h, true), SystemQuit::Wait);
+    h.step();
+    assert_eq!(raised(&h), Some(()), "the window comes forward for the question: {:?}", h.window_commands);
+    assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))), "{:?}", h.app.quit_prompt);
+    for _ in 0..3 {
+        h.step();
+        assert_eq!(sq(&mut h, false), SystemQuit::Wait, "the app keeps running until the user answers");
+    }
+    assert!(!g.is_cancelled());
+    // a second request while the first waits is the same question, not a new one
+    assert_eq!(sq(&mut h, true), SystemQuit::Wait);
+    click(&mut h, "button:quitAnyway");
+    assert!(g.is_cancelled(), "Quit Anyway asks the task to stop");
+    drop(g);
+    h.step();
+    h.step();
+    assert_eq!(sq(&mut h, false), SystemQuit::Terminate);
+    assert!(!h.app.system_quit_owed);
+}
+
+/// Cancel in the prompt answers the system's request with "don't terminate", and the app goes on as before.
+#[test]
+fn cancelling_the_quit_prompt_tells_the_system_the_app_stays() {
+    use crate::panels::notices::SystemQuit;
+    let mut h = demo();
+    let g = h.app.session.activity.start("export", "Exporting", Cancel::Yes);
+    wait_visible(&mut h);
+    assert_eq!(sq(&mut h, true), SystemQuit::Wait);
+    h.step();
+    click(&mut h, "button:quitCancel");
+    assert_eq!(sq(&mut h, false), SystemQuit::Cancel);
+    assert!(!h.app.system_quit_owed && !g.is_cancelled() && !h.quit_requested(), "the task and the app go on");
+    assert_eq!(sq(&mut h, false), SystemQuit::Wait, "answered once");
+    // the next request asks again
+    assert_eq!(sq(&mut h, true), SystemQuit::Wait);
+    assert!(matches!(h.app.quit_prompt, Some(crate::QuitPrompt::Tasks(_))));
+}
+
+/// A request while Quit Anyway waits for the tasks doesn't restart the wait, and the system isn't left waiting.
+#[test]
+fn a_system_quit_during_the_wait_is_refused_and_leaves_the_wait_alone() {
+    use crate::panels::notices::SystemQuit;
+    let mut h = demo();
+    let g = quit_anyway_with_a_stubborn_task(&mut h);
+    h.step();
+    let started = h.app.quit_drain.as_ref().map(|d| d.started);
+    assert_eq!(sq(&mut h, true), SystemQuit::Cancel);
+    assert!(h.app.quit_drain.is_some() && !h.app.system_quit_owed && !h.quit_requested());
+    assert_eq!(h.app.quit_drain.as_ref().map(|d| d.started), started, "the wait wasn't restarted");
+    drop(g);
+}
+
+/// A request that arrives before the first frame (during launch) is answered without a panic.
+#[test]
+fn a_system_quit_before_the_first_frame_is_handled() {
+    use crate::panels::notices::SystemQuit;
+    let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
+    let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
+    assert_eq!(sq(&mut h, true), SystemQuit::Terminate);
+    h.settle(T);
+}
