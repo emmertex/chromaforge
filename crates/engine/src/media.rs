@@ -2704,7 +2704,9 @@ impl crate::Session {
     /// Where a render of photo `id` with its current settings lies in it, and its look
     /// ([`crate::placement::Placement`]; `apply_crop`: cropped, as the loupe and grid show it).
     pub fn placement_of(&mut self, id: PhotoId, apply_crop: bool) -> Option<crate::placement::Placement> {
-        let p = self.catalog.photo(id)?.clone();
+        // as it renders: a browsed photo's body profile is part of its look, so the settings stored in its record
+        // would refuse every picture made of it, and the loupe stayed empty until the full render
+        let p = self.rendered_photo_of(id)?;
         let settings = p.develop.clone();
         Some(self.placement_with(&p, &settings, apply_crop))
     }

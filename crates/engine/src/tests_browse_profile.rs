@@ -61,6 +61,22 @@ fn a_browsed_raw_renders_with_its_body_profile_without_being_edited() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The loupe shows a picture only while its look matches the one the view asks for. A browsed raw is made with its
+/// body's profile, so that is the look the view asks for too.
+#[test]
+fn a_browsed_raws_pictures_have_the_look_its_view_asks_for() {
+    let mut s = Session::new();
+    s.body_profiles.insert(BODY.into(), "lc".into());
+    let id = browsed(&mut s, "/nonexistent/IMG_0004.CR3", "653499300171");
+    for apply_crop in [true, false] {
+        let want = s.placement_of(id, apply_crop).unwrap().look;
+        let job = s.render_job(id, 64, 64, false, apply_crop).unwrap();
+        assert!(job.placement.unwrap().look.close_to(&want), "the view's render, cropped: {apply_crop}");
+    }
+    let want = s.placement_of(id, true).unwrap().look;
+    assert!(s.thumb_job(id, 256).unwrap().placement.unwrap().look.close_to(&want), "its thumbnail");
+}
+
 #[test]
 fn a_body_default_set_after_browsing_applies_to_photos_already_browsed() {
     let mut s = Session::new();
