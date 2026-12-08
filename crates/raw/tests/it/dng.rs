@@ -705,12 +705,41 @@ fn hostile_numbers_in_opcode_lists_never_reach_the_picture() {
     // accepted, at the limits: many of them multiply, and the result is still finite
     let vignette = Opcode::FixVignetteRadial { k: [1e9; 5], center: [4.0, -4.0] };
     let gain = Opcode::GainMap { area, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.0e6] };
-    raw.opcodes = OpcodeLists { list1: vec![], list2: vec![gain.clone(); 12], list3: vec![vignette; 8] };
+    raw.opcodes = OpcodeLists { list2: vec![gain.clone(); 12], list3: vec![vignette; 8], ..Default::default() };
     let back = decode(&write_dng(&raw, &DngWriteOptions::default()).unwrap()).unwrap();
     assert!(back.opcodes.list2.iter().chain(&back.opcodes.list3).all(|op| op.is_applied()), "the extremes are accepted");
     let rgb = back.develop(Method::Ppg).unwrap();
     assert!(back.normalized().unwrap().data.iter().all(|v| v.is_finite()));
     assert!(rgb.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
+}
+
+/// The opcodes a DNG carries that the picture does not show are reported by the file's opcode summary, by what each is:
+/// before, a `WarpFisheye`, a `TrimBounds`, an opcode of a newer specification that a faithful reading needs, and a
+/// known opcode with refused numbers were all skipped without a trace.
+#[test]
+fn opcodes_in_the_file_but_not_in_the_picture_are_reported() {
+    let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
+    let area = Area { top: 0, left: 0, bottom: 24, right: 32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+    let bad_gain = Opcode::GainMap { area, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![f32::NAN] };
+    raw.opcodes.list2 = vec![Opcode::ScalePerRow { area, scales: vec![1.0; 24] }, bad_gain];
+    raw.opcodes.list3 = vec![
+        Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+        Opcode::TrimBounds { top: 1, left: 1, bottom: 20, right: 20 },
+        Opcode::Unknown { id: 0x4242, flags: 0, params: vec![1, 2, 3] },
+        Opcode::Unknown { id: 0x4243, flags: 1, params: vec![] },
+        Opcode::FixVignetteRadial { k: [0.0; 5], center: [0.5, 0.5] },
+    ];
+    let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
+    let back = decode(&bytes).unwrap();
+    // (the summary is there for the full decode and for the description of a file without its samples alike)
+    let s = back.opcodes.summary();
+    assert_eq!(s, lcc_raw::probe_info(&bytes).unwrap().opcodes.summary());
+    assert_eq!((s.applied, s.not_implemented, s.unrecognised_mandatory, s.unrecognised_optional, s.malformed_mandatory), (2, 2, 1, 1, 1), "{s:?}");
+    assert_eq!((s.malformed_optional, s.skipped_by_rule, s.unread), (0, 0, 0));
+    assert_eq!((s.mandatory_left_out(), s.left_out()), (2, 5));
+    // the opcodes that were not understood come back byte for byte
+    assert_eq!(back.opcodes.list3[2], raw.opcodes.list3[2]);
+    assert_eq!(back.opcodes.list3[3], raw.opcodes.list3[3]);
 }
 
 #[test]

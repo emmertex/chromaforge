@@ -557,9 +557,9 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
         None
     };
 
-    let opcode_list = |tag| raw.bytes(tag).map(opcodes::parse_list).unwrap_or_default();
-    let opcodes =
-        crate::OpcodeLists { list1: opcode_list(t::OPCODE_LIST_1), list2: opcode_list(t::OPCODE_LIST_2), list3: opcode_list(t::OPCODE_LIST_3) };
+    let opcode_list = |tag| raw.bytes(tag).map(opcodes::parse_list_report).unwrap_or_default();
+    let ((list1, u1), (list2, u2), (list3, u3)) = (opcode_list(t::OPCODE_LIST_1), opcode_list(t::OPCODE_LIST_2), opcode_list(t::OPCODE_LIST_3));
+    let opcodes = crate::OpcodeLists { list1, list2, list3, unread: u1 + u2 + u3 };
 
     let mut metadata = lcc_meta::from_tiff(tiff);
     let mut color = color_data(ifd0, raw, tiff.order);

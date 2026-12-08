@@ -306,6 +306,16 @@ impl Opcode {
         }
     }
 
+    /// Opcode flag bit 0: the file allows a reader to ignore this opcode. Only an [`Opcode::Unknown`] (its flags as read) and a
+    /// `WarpRectilinear2` (its `optional`) keep it; the others are written with no flags, so are not optional.
+    pub fn is_optional(&self) -> bool {
+        match self {
+            Opcode::Unknown { flags, .. } => flags & 1 != 0,
+            Opcode::WarpRectilinear2 { optional, .. } => *optional,
+            _ => false,
+        }
+    }
+
     /// Whether [`apply_list`] / [`apply_list3`] implement this opcode ([`Self::disposition`] is `Applied`).
     pub fn is_applied(&self) -> bool {
         self.disposition() == Disposition::Applied
@@ -478,6 +488,95 @@ pub struct OpcodeLists {
     pub list1: Vec<Opcode>,
     pub list2: Vec<Opcode>,
     pub list3: Vec<Opcode>,
+    /// Opcodes the file's three lists declare that were not read into them, all three together: past the 4096 a list
+    /// reads ([`MAX_LIST_OPCODES`]) or past the end of its data (a truncated list). 0 for a list made another way.
+    #[serde(default)]
+    pub unread: usize,
+}
+
+impl OpcodeLists {
+    /// What the three lists hold, by what a reader does with each opcode ([`summarize`]), and how many the file
+    /// declares that are not here ([`Self::unread`]).
+    pub fn summary(&self) -> OpcodeSummary {
+        let mut total = [&self.list1, &self.list2, &self.list3].into_iter().map(|l| summarize(l)).fold(OpcodeSummary::default(), OpcodeSummary::plus);
+        total.unread += self.unread;
+        total
+    }
+}
+
+/// What a list holds, counted by what a reader does with each opcode ([`Opcode::disposition`]): the typed report on
+/// opcodes that were in the file but are not in the picture, which nothing else says. "Optional" is opcode flag bit 0
+/// (the DNG spec, from memory: a reader may ignore an optional opcode it cannot apply, and must not claim a faithful
+/// rendering when it ignores one that is not).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OpcodeSummary {
+    /// Opcodes [`apply_list`] / [`apply_list3`] run.
+    pub applied: usize,
+    /// `WarpRectilinear` / `WarpFisheye` opcodes the DNG 1.6 skip rule leaves out ([`applied_ops`]): by design.
+    pub skipped_by_rule: usize,
+    /// Known opcodes this reader does not implement (`WarpFisheye`, `TrimBounds`); the opcode does not keep its flags.
+    pub not_implemented: usize,
+    /// Opcodes with an id this reader has no variant for, flagged optional.
+    pub unrecognised_optional: usize,
+    /// The same, not flagged optional (a newer specification's opcode a faithful reading needs).
+    pub unrecognised_mandatory: usize,
+    /// Known opcodes whose parameters were refused ([`Disposition::Malformed`]), flagged optional.
+    pub malformed_optional: usize,
+    /// The same, not flagged optional.
+    pub malformed_mandatory: usize,
+    /// Opcodes the file declares that were not read ([`OpcodeLists::unread`]); 0 from [`summarize`] of one list.
+    pub unread: usize,
+}
+
+impl OpcodeSummary {
+    fn plus(self, o: OpcodeSummary) -> OpcodeSummary {
+        OpcodeSummary {
+            applied: self.applied + o.applied,
+            skipped_by_rule: self.skipped_by_rule + o.skipped_by_rule,
+            not_implemented: self.not_implemented + o.not_implemented,
+            unrecognised_optional: self.unrecognised_optional + o.unrecognised_optional,
+            unrecognised_mandatory: self.unrecognised_mandatory + o.unrecognised_mandatory,
+            malformed_optional: self.malformed_optional + o.malformed_optional,
+            malformed_mandatory: self.malformed_mandatory + o.malformed_mandatory,
+            unread: self.unread + o.unread,
+        }
+    }
+
+    /// Opcodes the file marks as needed (not optional) that are not in the picture: unrecognised or refused ones, and
+    /// any not read. Not `not_implemented` (the opcode keeps no flags) or `skipped_by_rule`.
+    pub fn mandatory_left_out(&self) -> usize {
+        self.unrecognised_mandatory + self.malformed_mandatory + self.unread
+    }
+
+    /// Everything the file declares that is not applied, except what the skip rule drops by design.
+    pub fn left_out(&self) -> usize {
+        self.not_implemented
+            + self.unrecognised_optional
+            + self.unrecognised_mandatory
+            + self.malformed_optional
+            + self.malformed_mandatory
+            + self.unread
+    }
+}
+
+/// Count the opcodes of one list by [`Opcode::disposition`], with the DNG 1.6 skip rule's drops apart.
+pub fn summarize(list: &[Opcode]) -> OpcodeSummary {
+    let mut sum = OpcodeSummary::default();
+    let kept = applied_ops(list).count();
+    sum.skipped_by_rule = list.len() - kept;
+    for op in applied_ops(list) {
+        let optional = op.is_optional();
+        let count = match op.disposition() {
+            Disposition::Applied => &mut sum.applied,
+            Disposition::NotImplemented => &mut sum.not_implemented,
+            Disposition::Unrecognised if optional => &mut sum.unrecognised_optional,
+            Disposition::Unrecognised => &mut sum.unrecognised_mandatory,
+            Disposition::Malformed if optional => &mut sum.malformed_optional,
+            Disposition::Malformed => &mut sum.malformed_mandatory,
+        };
+        *count += 1;
+    }
+    sum
 }
 
 struct Rd<'a> {
@@ -732,18 +831,31 @@ pub fn write_list(list: &[Opcode]) -> Vec<u8> {
     out
 }
 
-/// Parse an opcode list blob. Malformed opcodes become [`Opcode::Unknown`]; a truncated list stops early.
-pub fn parse_list(d: &[u8]) -> Vec<Opcode> {
+/// The most opcodes one list is read to hold; a list that declares more is cut there (and the rest counted as unread).
+pub const MAX_LIST_OPCODES: usize = 4096;
+
+/// Parse an opcode list blob into its opcodes, and the number of opcodes the blob declares that are not among them
+/// (cut at [`MAX_LIST_OPCODES`], or the data ends first). Malformed opcodes become [`Opcode::Unknown`] with their id,
+/// flags and parameter bytes as read (so [`write_list`] writes them back unchanged); the reason is
+/// [`Opcode::disposition`]. A blob without a count reads as empty with nothing unread.
+pub fn parse_list_report(d: &[u8]) -> (Vec<Opcode>, usize) {
     let mut r = Rd { d, p: 0 };
-    let Some(count) = r.u32() else { return vec![] };
+    let Some(count) = r.u32() else { return (vec![], 0) };
     let mut out = Vec::new();
-    for _ in 0..count.min(4096) {
+    for _ in 0..(count as usize).min(MAX_LIST_OPCODES) {
         let (Some(id), Some(_ver), Some(flags), Some(size)) = (r.u32(), r.u32(), r.u32(), r.u32()) else { break };
         let Some(params) = d.get(r.p..r.p.saturating_add(size as usize)) else { break };
         r.p += size as usize;
         out.push(parse_one(id, flags, params).unwrap_or(Opcode::Unknown { id, flags, params: params.to_vec() }));
     }
-    out
+    let unread = (count as usize).saturating_sub(out.len());
+    (out, unread)
+}
+
+/// [`parse_list_report`]'s opcodes alone (what tests read; the reader keeps the unread count).
+#[cfg(test)]
+pub fn parse_list(d: &[u8]) -> Vec<Opcode> {
+    parse_list_report(d).0
 }
 
 fn area_iter(a: &Area, w: usize, h: usize, cpp: usize) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
@@ -1277,6 +1389,84 @@ pub(crate) mod tests {
         }
     }
 
+    /// The summary counts each opcode once, by [`Opcode::disposition`] and the flags it was read with.
+    #[test]
+    fn the_summary_counts_every_opcode_by_what_the_reader_does_with_it() {
+        let nan_gain = gain_map_bytes(&[1.0, f32::NAN, 1.0, 1.0]);
+        let mut wr2 = [0.0; WR2_LEN];
+        wr2[18] = 1.0;
+        let wr2 = wr2_params(&[wr2], [0.5, 0.5], 0);
+        let mut one = 1u32.to_be_bytes().to_vec();
+        one.extend(be(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5]));
+        let mut fish = 1u32.to_be_bytes().to_vec();
+        fish.extend(be(&[1.0, 0.0, 0.0, 0.0, 0.5, 0.5]));
+        let mut w = ListWriter::new();
+        // applied; fisheye and trim bounds: known, not implemented; two ids nobody knows (one optional); a gain map with a
+        // NaN, flagged both ways; an optional WarpRectilinear2 and the WarpRectilinear its skip rule drops
+        let nan_delta = per_line_bytes(&[f32::NAN]);
+        let ops: [(u32, u32, &[u8]); 11] = [
+            (id::WARP_RECTILINEAR, 0, &one),
+            (id::WARP_FISHEYE, 0, &fish),
+            (id::TRIM_BOUNDS, 0, &[0; 16]),
+            (500, 0, &[1]),
+            (501, 1, &[]),
+            (502, 0, &[]),
+            (id::DELTA_PER_ROW, 0, &nan_delta),
+            (id::GAIN_MAP, 0, &nan_gain),
+            (id::GAIN_MAP, 1, &nan_gain),
+            (id::WARP_RECTILINEAR2, 1, &wr2),
+            (id::WARP_RECTILINEAR, 0, &one),
+        ];
+        for (op, flags, params) in ops {
+            w.op_flagged(op, flags, params);
+        }
+        let list = parse_list(&w.finish());
+        let s = summarize(&list);
+        assert_eq!(
+            s,
+            OpcodeSummary {
+                applied: 2,
+                skipped_by_rule: 1,
+                not_implemented: 2,
+                unrecognised_optional: 1,
+                unrecognised_mandatory: 2,
+                malformed_optional: 1,
+                malformed_mandatory: 2,
+                unread: 0
+            }
+        );
+        assert_eq!((s.mandatory_left_out(), s.left_out()), (4, 8));
+        // the lists add up, with what the file declared and not read
+        let lists = OpcodeLists { list1: list.clone(), list2: list[..1].to_vec(), list3: vec![], unread: 7 };
+        let all = lists.summary();
+        assert_eq!((all.applied, all.skipped_by_rule, all.unread, all.mandatory_left_out()), (3, 1, 7, 11));
+        assert_eq!(OpcodeLists::default().summary(), OpcodeSummary::default());
+        // an opcode that was not understood, or refused, is written back as it was read: id, flags and parameters
+        for (op, flags, params) in [(500u32, 0u32, &[1u8][..]), (501, 1, &[]), (id::GAIN_MAP, 1, &nan_gain)] {
+            let again = write_list(&parse_list(&ListWriter::new().op_flagged(op, flags, params).finish()));
+            assert_eq!(
+                [again.get(4..8), again.get(12..16), again.get(20..)],
+                [Some(&op.to_be_bytes()[..]), Some(&flags.to_be_bytes()[..]), Some(params)]
+            );
+        }
+    }
+
+    /// Opcodes a blob declares and the list does not hold are counted, not lost without a trace: those past the data (a
+    /// truncated list) and those past the cap.
+    #[test]
+    fn declared_opcodes_that_were_not_read_are_counted() {
+        let mut blob = ListWriter::new().op(99, &[1, 2]).op(98, &[]).finish();
+        blob[..4].copy_from_slice(&5000u32.to_be_bytes());
+        let (list, unread) = parse_list_report(&blob);
+        assert_eq!((list.len(), unread), (2, 4998), "the data ends after two");
+        let (list, unread) = parse_list_report(&blob[..blob.len() - 1]);
+        assert_eq!((list.len(), unread), (1, 4999), "the second is cut");
+        assert_eq!(parse_list_report(&[]), (vec![], 0));
+        assert_eq!(parse_list_report(&[0, 0, 0]), (vec![], 0), "no whole count");
+        let (list, unread) = parse_list_report(&ListWriter::new().finish());
+        assert_eq!((list.len(), unread), (0, 0));
+    }
+
     /// A 4 × 4 gain map (a 2 × 2 grid, one plane) over the whole of a 4 × 4 image, as an opcode's parameter bytes.
     fn gain_map_bytes(gains: &[f32]) -> Vec<u8> {
         let mut p = area([0, 0, 4, 4, 0, 1, 1, 1]);
@@ -1520,7 +1710,10 @@ pub(crate) mod tests {
             ListWriter(Vec::new(), 0)
         }
         pub fn op(&mut self, id: u32, params: &[u8]) -> &mut Self {
-            for v in [id, opcode_version(id), 0, params.len() as u32] {
+            self.op_flagged(id, 0, params)
+        }
+        pub fn op_flagged(&mut self, id: u32, flags: u32, params: &[u8]) -> &mut Self {
+            for v in [id, opcode_version(id), flags, params.len() as u32] {
                 self.0.extend_from_slice(&v.to_be_bytes());
             }
             self.0.extend_from_slice(params);
