@@ -63,7 +63,12 @@ use lcc_raw::{
 /// black level and reads a non-finite sample as 0, as the full-size development does (review pass 20261207-446b): under
 /// per-colour blacks a clipped highlight now reads exactly white, where it read a little off and tinted, so a fit that
 /// samples bright pixels can come out differently for such a file.
-pub const LOOK_VERSION: u32 = 30;
+/// 31: the same DNG corrections pass (review 20261207-99c6 and its follow-up `20261208-21dd`): the fit's sensor proxies
+/// of a file with opcode lists follow the corrected development (`OpcodeList1` before the `LinearizationTable`, binned
+/// lens corrections for an area that is not a multiple of the block, `FixVignetteRadial`'s frame, a Fujifilm RAF's list
+/// order), the DNG tone and colour fits read those pictures, and [`lens_geometry`] refuses a `WarpRectilinear` with
+/// tangential terms, which changes which files get a fitted look at all.
+pub const LOOK_VERSION: u32 = 31;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
@@ -1672,8 +1677,8 @@ pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Optio
 }
 
 /// A raw's lens-correction warp, as its camera applied it to the embedded JPEG: the first `WarpRectilinear` of
-/// `OpcodeList3` (its green plane; the in-file corrections the app reads have no tangential terms). `None` without
-/// one, or for a DNG 1.6 `WarpRectilinear2` chain (phone DNGs, which carry colour matrices and are not fitted).
+/// `OpcodeList3` (its green plane; radial terms only). `None` without
+/// one, for one with tangential terms, or for a DNG 1.6 `WarpRectilinear2` chain (phone DNGs, which carry colour matrices and are not fitted).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LensGeometry {
     /// `kr0..kr3`: source radius = r * (kr0 + kr1 r^2 + kr2 r^4 + kr3 r^6), r over the farthest corner distance.
@@ -1688,15 +1693,16 @@ pub(crate) fn lens_geometry(list3: &[lcc_raw::Opcode]) -> Option<LensGeometry> {
     if ops.iter().any(|op| matches!(op, Opcode::WarpRectilinear2 { .. })) {
         return None;
     }
-    ops.into_iter().find_map(|op| match op {
-        Opcode::WarpRectilinear { planes, center } => {
-            let p = planes.get(1).or(planes.first())?;
-            let k = [p[0], p[1], p[2], p[3]];
-            (k.iter().chain(center).all(|v| v.is_finite()) && (0.0..=1.0).contains(&center[0]) && (0.0..=1.0).contains(&center[1]))
-                .then_some(LensGeometry { k, center: *center })
-        }
-        _ => None,
-    })
+    // the first `WarpRectilinear` decides: one that is refused leaves no geometry, not the next one's
+    let Some(Opcode::WarpRectilinear { planes, center, .. }) = ops.into_iter().find(|op| matches!(op, Opcode::WarpRectilinear { .. })) else {
+        return None;
+    };
+    let p = planes.get(1).or(planes.first())?;
+    let k = [p[0], p[1], p[2], p[3]];
+    // (the tangential terms `kt0`, `kt1` are not part of this geometry: a warp that has them is not the one it models)
+    let radial_only = p[4] == 0.0 && p[5] == 0.0;
+    (radial_only && k.iter().chain(center).all(|v| v.is_finite()) && (0.0..=1.0).contains(&center[0]) && (0.0..=1.0).contains(&center[1]))
+        .then_some(LensGeometry { k, center: *center })
 }
 
 /// How well two same-size proxies line up: the correlation of their high-passed log luminance over the pixels both
@@ -1739,17 +1745,15 @@ fn alignment(a: &Rgb32f, b: &Rgb32f) -> f64 {
 /// smaller than a block, at `1/k`) moved into the camera JPEG's geometry: each pixel samples the proxy where `lens`
 /// maps it, and is NaN where that falls outside the proxy (the pairs leave it out). `None` for a proxy of another
 /// size (the demosaiced fallback of linear raws).
-fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometry) -> Option<Rgb32f> {
+pub(crate) fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometry) -> Option<Rgb32f> {
     let a = raw.active_area;
-    let c = raw.crop.clipped(a.width, a.height);
-    let c = if c.width < k || c.height < k { lcc_raw::Rect::new(0, 0, a.width, a.height) } else { c };
+    let c = raw.crop.default_crop(a.width, a.height, k);
     let (w, h) = (img.width, img.height);
     if k == 0 || w != c.width / k || h != c.height / k || w == 0 || h == 0 || a.width < 2 || a.height < 2 {
         return None;
     }
-    let (aw, ah) = (a.width as f64 - 1.0, a.height as f64 - 1.0);
-    let (cx, cy) = (lens.center[0] * aw, lens.center[1] * ah);
-    let m = [(0.0, 0.0), (aw, 0.0), (0.0, ah), (aw, ah)].iter().map(|&(x, y)| (x - cx).hypot(y - cy)).fold(0.0, f64::max).max(1e-9);
+    // the opcode's own frame (centre and radius), as `lcc_raw` applies and re-frames it
+    let frame = lcc_raw::opcodes::OpticalFrame::new(a.width, a.height, lens.center);
     let [k0, k1, k2, k3] = lens.k;
     let kf = k as f64;
     let (x0, y0) = (c.x as f64, c.y as f64);
@@ -1757,10 +1761,11 @@ fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometr
     for (i, px) in out.data.iter_mut().enumerate() {
         // the proxy pixel's centre in active-area pixel-index coordinates, mapped to the sensor
         let (ox, oy) = (x0 + ((i % w) as f64 + 0.5) * kf - 0.5, y0 + ((i / w) as f64 + 0.5) * kf - 0.5);
-        let (dx, dy) = ((ox - cx) / m, (oy - cy) / m);
+        let (dx, dy) = frame.normalised(ox, oy);
         let r2 = dx * dx + dy * dy;
         let f = k0 + r2 * (k1 + r2 * (k2 + r2 * k3));
-        let (sx, sy) = ((cx + m * dx * f + 0.5 - x0) / kf, (cy + m * dy * f + 0.5 - y0) / kf);
+        let (ix, iy) = frame.to_index(dx * f, dy * f);
+        let (sx, sy) = ((ix + 0.5 - x0) / kf, (iy + 0.5 - y0) / kf);
         *px = if sx >= 0.5 && sy >= 0.5 && sx <= w as f64 - 0.5 && sy <= h as f64 - 0.5 {
             img.sample_bilinear(sx as f32, sy as f32)
         } else {
@@ -3547,17 +3552,29 @@ mod tests {
         let warp = |k0: f64, c: [f64; 2]| Opcode::WarpRectilinear {
             planes: vec![[9.0, 0.0, 0.0, 0.0, 0.0, 0.0], [k0, 0.1, -0.02, 0.003, 0.0, 0.0], [9.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
             center: c,
+            header: Default::default(),
         };
         assert_eq!(lens_geometry(&[warp(0.97, [0.5, 0.4])]), Some(LensGeometry { k: [0.97, 0.1, -0.02, 0.003], center: [0.5, 0.4] }));
-        let single = Opcode::WarpRectilinear { planes: vec![[1.02, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let single = Opcode::WarpRectilinear { planes: vec![[1.02, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
         assert_eq!(lens_geometry(std::slice::from_ref(&single)).map(|g| g.k[0]), Some(1.02));
         assert!(lens_geometry(&[]).is_none());
         assert!(lens_geometry(&[warp(1.0, [1.5, 0.5])]).is_none());
         assert!(lens_geometry(&[warp(f64::NAN, [0.5, 0.5])]).is_none());
+        // tangential terms in the green plane: not this geometry (they were dropped silently), and not the next warp's either
+        let tangential = |kt0: f64, kt1: f64| Opcode::WarpRectilinear {
+            planes: vec![[1.0, 0.1, 0.0, 0.0, kt0, kt1]],
+            center: [0.5, 0.5],
+            header: Default::default(),
+        };
+        assert!(lens_geometry(&[tangential(0.001, 0.0)]).is_none());
+        assert!(lens_geometry(&[tangential(0.0, -0.001)]).is_none());
+        assert!(lens_geometry(&[tangential(f64::MIN_POSITIVE, 0.0)]).is_none());
+        assert!(lens_geometry(&[tangential(0.0, 0.0)]).is_some());
+        assert!(lens_geometry(&[tangential(0.001, 0.0), single.clone()]).is_none());
         let mut p = [0.0; lcc_raw::opcodes::WR2_LEN];
         p[0] = 1.0;
         p[18] = 1e6;
-        let chain = Opcode::WarpRectilinear2 { planes: vec![p], center: [0.5, 0.5], reciprocal: false, optional: false };
+        let chain = Opcode::WarpRectilinear2 { planes: vec![p], center: [0.5, 0.5], reciprocal: false, header: Default::default() };
         assert!(lens_geometry(&[chain, single]).is_none());
     }
 
@@ -5656,7 +5673,7 @@ mod tests {
         let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
         let mut raw = lcc_raw::decode(&bytes).unwrap();
         raw.data = lcc_raw::RawData::U16(vec![4000; raw.width * raw.height]);
-        raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] }];
+        raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }];
         let proxy = sensor_proxy(&raw, 2, 32).expect("a corrected proxy");
         let center = proxy.data[(proxy.height / 2) * proxy.width + proxy.width / 2][1];
         let corner = proxy.data[0][1];

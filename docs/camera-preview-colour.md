@@ -284,8 +284,11 @@ came from (`profilePooled` and `default` for a kept profile colour; `withoutProf
 tone curve of its own, which keeps the tone the photo has without it, with `keptTone` saying where that came from:
 `dngProfileCurve`, `cameraJpeg`, `dngToneFit` and so on). It also reports whether the sensor data or the
 embedded preview is shown, the file's own DNG look tags, Sony's DRO flag and the lens correction that applies by
-itself (`embedded`, or a database profile `found` by the lens name). Every value comes from the same code that opens
-the photo, decoding the file again.
+itself (`embedded`, or a database profile `found` by the lens name). `opcodes` counts the DNG opcodes the app runs
+(`applied`) and those it does not (`leftOut`: unknown or unimplemented ones, `refused` ones whose parameters it
+rejected, and `unread` ones a damaged or oversized list declared past what it holds), with `mandatoryLeftOut` true when
+any of them is one the file does not mark optional, so the picture may differ from what the file intends. Every value
+comes from the same code that opens the photo, decoding the file again.
 
 The spectral matrices only replace the neutral fallback: a photo whose JPEG fit is accepted (with or without a
 profile) renders exactly as before, and a covered model takes its spectral matrices only when that fit fails the

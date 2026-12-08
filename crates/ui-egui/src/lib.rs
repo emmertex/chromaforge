@@ -1920,6 +1920,13 @@ impl LccApp {
             }
             self.ui.mask_overlay = self.ui.mask_overlay_pinned;
         }
+        if r.is_ok()
+            && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate")
+                || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null())))
+        {
+            // a mask picked or made on purpose is no longer one the photo came with
+            self.mask_landing.auto = None;
+        }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A new or picked mask shows its overlay by itself while it has no settings; one with
             // settings is judged by its effect (O, the eye or hovering its row shows the overlay),
@@ -2446,6 +2453,28 @@ impl LccApp {
             if sent > 0 {
                 let _ = self.run("develop.endInteraction", serde_json::json!({}));
             }
+        }
+    }
+
+    /// End a slider or histogram drag whose end the window never saw (the pointer released over the window menu a
+    /// lone Alt opens, or another window took the focus): its interaction would stay open with the control still
+    /// "dragged", and with Alt down (or seen stuck) the black and white threshold view would stay on the photo, in
+    /// any module. A drag has its pointer button down; one without it for a few frames, or a window that lost the
+    /// focus, is over.
+    fn end_lost_drag(&mut self, ctx: &egui::Context) {
+        let open = self.ui.dragging_control.is_some() && self.session.interaction.is_some();
+        let (down, focused) = ctx.input(|i| (i.pointer.any_down(), i.focused));
+        self.ui.drag_saw_pointer = open && (self.ui.drag_saw_pointer || down);
+        let released = open && !down && self.ui.drag_saw_pointer;
+        self.ui.drag_idle_frames = if released { self.ui.drag_idle_frames.saturating_add(1) } else { 0 };
+        if open && (self.ui.drag_idle_frames >= 3 || !focused) {
+            self.ui.drag_idle_frames = 0;
+            self.ui.drag_saw_pointer = false;
+            self.ui.dragging_control = None;
+            if matches!(self.gesture, Some(panels::detail::Gesture::HistogramDrag { .. })) {
+                self.gesture = None;
+            }
+            let _ = self.run("develop.endInteraction", serde_json::json!({}));
         }
     }
 
@@ -2977,6 +3006,7 @@ impl LccApp {
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
+        self.end_lost_drag(ctx);
         // the crop tool's remembered "free" decides whether Constrain Crop's first fit locks the crop
         self.session.crop_default_free = self.ui.crop_default_aspect == Some(serde_json::json!("free"));
         enhance_pump::pump(self, ctx);

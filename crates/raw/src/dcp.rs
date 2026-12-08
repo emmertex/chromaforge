@@ -68,7 +68,7 @@ pub fn parse(bytes: &[u8]) -> Result<Dcp, String> {
     color.as_shot_white_xy = None;
     color.analog_balance = None;
     color.camera_calibration = [None, None];
-    color.profile.gain_table_map = None;
+    color.profile = color.profile.for_picture(crate::profile::PictureFraming::Other);
     if !crate::color::has_matrix(&color) {
         return Err("the profile has no colour matrix".into());
     }
@@ -677,6 +677,66 @@ mod tests {
         assert_eq!(d.name, "Test Look");
         assert_eq!(d.color.illuminant[0], 21);
         assert!(d.color.color_matrix[0].is_some());
+    }
+
+    /// A profile is no picture: a file read as one (a `.dcp`, or a DNG holding profile tags) drops the gain table map it
+    /// carries, which is positioned on a picture's active area, and keeps the rest of its look. Applying such a profile to a
+    /// raw leaves that raw's own map (the raw is the picture it is positioned on).
+    #[test]
+    fn a_profile_read_from_a_file_with_a_gain_table_map_carries_none() {
+        let map = |gain: f32| crate::gaintable::GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+            gamma: 1.0,
+            gains: vec![1.0, gain],
+        };
+        let dng = |gain: f32| {
+            let full = crate::Rect::new(0, 0, 8, 8);
+            let mut color = crate::ColorData { illuminant: [21, 0], ..Default::default() };
+            color.color_matrix = [Some(crate::Mat3([[0.8, -0.2, -0.05], [-0.45, 1.3, 0.15], [-0.08, 0.22, 0.62]])), None];
+            color.profile.gain_table_map = Some(map(gain));
+            color.profile.tone_curve = crate::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.6, 1.0, 1.0]);
+            let raw = crate::RawImage {
+                format: crate::RawFormat::Dng,
+                width: 8,
+                height: 8,
+                cpp: 1,
+                data: crate::RawData::U16(vec![1000; 64]),
+                cfa: None,
+                bits: 12,
+                black: crate::BlackLevel::uniform(0.0),
+                white: vec![4095.0],
+                active_area: full,
+                crop: full,
+                orientation: crate::Orientation::Normal,
+                color,
+                wb_multipliers: None,
+                linearized: false,
+                pixel_aspect: 1.0,
+                opcodes: Default::default(),
+                metadata: Default::default(),
+                lens_metadata: Default::default(),
+            };
+            crate::write_dng(&raw, &Default::default()).unwrap()
+        };
+        let bytes = dng(2.0);
+        assert!(crate::decode(&bytes).unwrap().color.profile.gain_table_map.is_some(), "fixture: the file carries a map");
+        let d = parse(&bytes).unwrap();
+        assert!(d.color.profile.gain_table_map.is_none(), "a profile has no active area to position a map on");
+        assert!(d.color.profile.tone_curve.is_some(), "the rest of its look is kept");
+        assert!(d.color.color_matrix[0].is_some());
+        let mut raw_color = crate::decode(&dng(3.0)).unwrap().color;
+        let own = raw_color.profile.gain_table_map.clone();
+        assert!(own.is_some());
+        d.apply(&mut raw_color);
+        assert_eq!(raw_color.profile.gain_table_map, own, "the raw keeps its own map under a profile's look");
+        assert_eq!(raw_color.profile.tone_curve, d.color.profile.tone_curve);
     }
 
     /// Issue #1485: a profile's raw baseline brightens a raw without colour tags of its own (a CR2) and leaves a file

@@ -137,3 +137,44 @@ fn the_limits_split_pass_borderline_and_fail() {
     assert_eq!(at(&|m| m.fit_rms = f64::NAN), Verdict::Fail);
     assert_eq!(at(&|m| m.level = 0.01), Verdict::Fail);
 }
+
+/// A tilted frame of `w × h` px: 0.8 EV down across the width, 1 EV down across the height.
+fn tilted(w: usize, h: usize) -> Normalized {
+    let data = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f64 / w as f64, (i / w) as f64 / h as f64);
+            (0.5 * (-(0.8 * x + 1.0 * y)).exp2()) as f32
+        })
+        .collect();
+    Normalized { width: w, height: h, cpp: 1, data, cfa: None }
+}
+
+/// A very elongated frame (a 100:1 panorama strip, upright or on its side) has a grid of 96 × 2 (or 2 × 96) cells: on a
+/// 2-point axis the median and the Gaussian reach past the grid many times over. Odd reflection continues a tilt there as
+/// it does anywhere, so a smooth diagonal fall-off leaves no detail, and nothing panics.
+#[test]
+fn a_100_to_1_strip_has_a_two_point_axis_that_smooths_a_tilt_without_detail() {
+    for (w, h, grid) in [(6000usize, 60usize, [96, 2]), (60, 6000, [2, 96])] {
+        assert_eq!(grid_for(w, h, LONG_CELLS), grid);
+        let p = check(&tilted(w, h)).expect("measured");
+        let m = &p.metrics;
+        assert!(m.detail_max.is_finite() && m.detail_max < 0.02, "{w}x{h}: {m:?}");
+        assert!(m.detail_p99.is_finite() && m.level.is_finite() && m.falloff.is_finite(), "{w}x{h}: {m:?}");
+        // (one channel: there are no red or blue samples, so no colour structure to measure)
+        assert_eq!(m.colour, 0.0, "{w}x{h}");
+    }
+}
+
+/// Hot pixels in one cell (a tenth of its samples, bright) are trimmed off before the cell's mean is taken, so they
+/// are not read as detail: the frame is still a flat field.
+#[test]
+fn a_tenth_of_one_cells_samples_hot_does_not_count_as_detail() {
+    let mut n = frame(0.4, lens, even);
+    // the cell at x 400..410, y 300..310 has 50 green samples; five of them (x 400, odd y) read 0.9
+    for y in (301..310).step_by(2) {
+        n.data[y * W + 400] = 0.9;
+    }
+    let p = check(&n).expect("measured");
+    assert_eq!(p.verdict, Verdict::Pass, "{p:?}");
+    assert!(p.metrics.detail_max < DETAIL_MAX.borderline / 2.0, "{:?}", p.metrics);
+}

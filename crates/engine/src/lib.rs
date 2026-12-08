@@ -3166,6 +3166,8 @@ mod tests_crop_same;
 #[cfg(test)]
 mod tests_cull_suggest;
 #[cfg(test)]
+mod tests_default_crop;
+#[cfg(test)]
 mod tests_denoise;
 #[cfg(test)]
 #[cfg(feature = "denoise")]
@@ -3269,6 +3271,8 @@ mod tests_lens_blur;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_lens_db;
+#[cfg(test)]
+mod tests_lens_parity;
 #[cfg(test)]
 mod tests_levels;
 #[cfg(test)]
