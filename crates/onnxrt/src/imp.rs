@@ -259,7 +259,7 @@ fn fixed_dimensions(env: &ort::environment::Environment, bytes: &[u8], shape: &[
 /// Configure TensorRT engine caching. The cache prefix is content-addressed by the model, concrete input shape,
 /// ONNX Runtime version, CUDA-visible device selection and precision. TensorRT also checks whether serialized engines
 /// are compatible with the installed TensorRT/CUDA stack and hardware before reuse.
-fn tensorrt_cache_prefix(
+pub(super) fn tensorrt_cache_prefix(
     model: &[u8],
     ort_version: &str,
     fixed: &[(String, i64)],
