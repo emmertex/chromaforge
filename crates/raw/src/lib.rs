@@ -1148,7 +1148,7 @@ impl RawImage {
     /// The result is camera RGB (not white balanced), white level = 1.0, not oriented.
     pub fn develop(&self, method: Method) -> Result<Rgb32f> {
         if let Some(rgb) = self.develop_three_samples()? {
-            return Ok(self.finish_demosaiced(rgb));
+            return self.finish_demosaiced(rgb);
         }
         let n = self.normalized()?;
         // the demosaiced picture is the biggest buffer: refuse it with an error rather than abort on allocation
@@ -1156,7 +1156,7 @@ impl RawImage {
         // (X-Trans interpolates the white-balanced mosaic; Bayer methods ignore the gains)
         let rgb = demosaic::demosaic_with(&n, method, demosaic::Options { balance: self.wb_multipliers });
         drop(n);
-        Ok(self.finish_demosaiced(rgb))
+        self.finish_demosaiced(rgb)
     }
 
     /// [`Self::develop`] with [`Method::Ahd`], the Bayer demosaic handed to `accel` first (a GPU: issue #1377). It gets
@@ -1165,7 +1165,7 @@ impl RawImage {
     /// three-sample data and a result of the wrong size).
     pub fn develop_ahd_with(&self, accel: impl FnOnce(usize, usize, &[f32], [u8; 4]) -> Option<Rgb32f>) -> Result<Rgb32f> {
         if let Some(rgb) = self.develop_three_samples()? {
-            return Ok(self.finish_demosaiced(rgb));
+            return self.finish_demosaiced(rgb);
         }
         let n = self.normalized()?;
         drop(lcc_raster::Rgb32f::try_new(n.width, n.height).map_err(develop_alloc_error)?);
@@ -1181,7 +1181,7 @@ impl RawImage {
             None => demosaic::demosaic_with(&n, Method::Ahd, demosaic::Options { balance: self.wb_multipliers }),
         };
         drop(n);
-        Ok(self.finish_demosaiced(rgb))
+        self.finish_demosaiced(rgb)
     }
 
     /// [`Self::normalized`] and the pass-through "demosaic" of three-sample data in one step: the camera RGB of the
@@ -1212,17 +1212,18 @@ impl RawImage {
     }
 
     /// The last steps of [`Self::develop`] for camera RGB made some other way (a denoiser that demosaics too) from
-    /// [`Self::normalized`]'s mosaic: apply `OpcodeList3`, then the default crop.
-    pub fn finish_demosaiced(&self, mut rgb: Rgb32f) -> Rgb32f {
-        opcodes::apply_list3(&self.opcodes.list3, &mut rgb);
+    /// [`Self::normalized`]'s mosaic: apply `OpcodeList3`, then the default crop. An error when a warp of that list
+    /// cannot get the second picture-sized buffer it needs ([`opcodes::apply_list3`]).
+    pub fn finish_demosaiced(&self, mut rgb: Rgb32f) -> Result<Rgb32f> {
+        opcodes::apply_list3(&self.opcodes.list3, &mut rgb).map_err(develop_alloc_error)?;
         let c = self.develop_crop(rgb.width, rgb.height);
         let rgb =
             if c.x == 0 && c.y == 0 && c.width == rgb.width && c.height == rgb.height { rgb } else { rgb.into_crop(c.x, c.y, c.width, c.height) };
         let h = stretched_height(rgb.height, self.pixel_aspect);
         if h == rgb.height {
-            return rgb;
+            return Ok(rgb);
         }
-        lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell)
+        Ok(lcc_raster::resample::resize(&rgb, rgb.width, h, lcc_raster::resample::Filter::Mitchell))
     }
 
     /// The part of a `width × height` demosaiced picture (the active area) that [`Self::develop`] keeps: the default
@@ -1452,7 +1453,7 @@ mod tests {
                 RawImage { white: vec![white, white * 0.9, white * 0.8], ..raw.clone() },
             ];
             for raw in variants {
-                let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Ahd));
+                let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Ahd)).unwrap();
                 assert_eq!(raw.develop(Method::Ahd).unwrap(), by_hand);
                 assert_eq!(raw.develop(Method::Bilinear).unwrap(), by_hand, "the method doesn't matter without a mosaic");
             }
@@ -1572,7 +1573,7 @@ mod tests {
             lens_metadata: Default::default(),
         };
         let direct = raw.develop(Method::Bilinear).unwrap();
-        let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Bilinear));
+        let by_hand = raw.finish_demosaiced(demosaic(&raw.normalized().unwrap(), Method::Bilinear)).unwrap();
         assert_eq!((direct.width, direct.height), (5, 4));
         assert_eq!(direct, by_hand);
         // the crop is what develop keeps; no usable crop keeps everything

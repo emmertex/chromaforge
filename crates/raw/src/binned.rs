@@ -202,7 +202,7 @@ impl RawImage {
                 Err(_) => work(&mut BinScratch::new(k * wlen, if same_phase { bw } else { 0 }), item),
             })
         });
-        Ok(Some(finish_binned(out, mask, &list3, crop, k)))
+        finish_binned(out, mask, &list3, crop, k).map(Some)
     }
 
     /// Three samples per pixel and no mosaic, from the merged pixel-shift decoder (a NEFX): binned by plain block
@@ -258,7 +258,7 @@ impl RawImage {
                 }
             }
         });
-        Ok(Some(finish_binned(out, mask, &list3, crop, k)))
+        finish_binned(out, mask, &list3, crop, k).map(Some)
     }
 }
 
@@ -294,7 +294,9 @@ impl RawImage {
         if list3.is_empty() || (rgb.width, rgb.height) != (bw, bh) {
             return None;
         }
-        Some(finish_binned(rgb, vec![0u8; bw * bh], &list3, crop, k).0)
+        // (a list whose warp cannot get its buffer reads as one that is not binned this way: the caller develops the plain way,
+        // which reports the memory error)
+        finish_binned(rgb, vec![0u8; bw * bh], &list3, crop, k).ok().map(|(rgb, _)| rgb)
     }
 
     /// The geometry of binning `k × k` blocks, or `None` when `OpcodeList3` holds an operation that needs every pixel
@@ -368,19 +370,19 @@ impl SiteNorms {
 
 /// The binned image's last steps: `list3` (already re-expressed for the binned scale), then the default crop at that
 /// scale when `list3` made the whole active area be binned.
-fn finish_binned(mut out: Rgb32f, mask: Vec<u8>, list3: &[crate::opcodes::Opcode], crop: crate::Rect, k: usize) -> (Rgb32f, Vec<u8>) {
+fn finish_binned(mut out: Rgb32f, mask: Vec<u8>, list3: &[crate::opcodes::Opcode], crop: crate::Rect, k: usize) -> crate::Result<(Rgb32f, Vec<u8>)> {
     if list3.is_empty() {
-        return (out, mask);
+        return Ok((out, mask));
     }
     let (bw, bh) = (out.width, out.height);
-    crate::opcodes::apply_list3(list3, &mut out);
+    crate::opcodes::apply_list3(list3, &mut out).map_err(crate::develop_alloc_error)?;
     let (x0, y0) = ((crop.x / k).min(bw - 1), (crop.y / k).min(bh - 1));
     let (cw, ch) = ((crop.width / k).clamp(1, bw - x0), (crop.height / k).clamp(1, bh - y0));
     if (x0, y0, cw, ch) == (0, 0, bw, bh) {
-        return (out, mask);
+        return Ok((out, mask));
     }
     let mask = (y0..y0 + ch).flat_map(|y| mask[y * bw + x0..y * bw + x0 + cw].iter().copied()).collect();
-    (out.into_crop(x0, y0, cw, ch), mask)
+    Ok((out.into_crop(x0, y0, cw, ch), mask))
 }
 
 /// What one worker needs to bin a block row: the `k` normalised sample rows, and (when the row's blocks all start at

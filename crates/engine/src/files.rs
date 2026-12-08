@@ -922,7 +922,8 @@ fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usiz
     } else if factor <= 1 {
         // (full size: the opcodes work on the whole demosaiced area, then the default crop)
         let whole = product::read(&spec.product, &spec.key, 1).ok()?;
-        Some(raw.finish_demosaiced(whole))
+        // (no memory for a warp: no twin; the plain development, which reports it, is what the caller falls back on)
+        raw.finish_demosaiced(whole).ok()
     } else {
         // Binned (`OpcodeList3` operations that scale to a block, gain maps and tables, are binned with the mosaic): the
         // plain development bins the whole area, applies the list at the binned scale, then crops there. The same here,

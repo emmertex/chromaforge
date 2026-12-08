@@ -17,6 +17,7 @@
 //! [0, 1]; table/polynomial/delta opcodes are defined on the normalised range and are rescaled accordingly.
 
 use crate::{Cfa, Rgb32f};
+use lcc_raster::AllocError;
 use serde::{Deserialize, Serialize};
 
 /// Rectangular area + plane selection + pitch shared by the "area" opcodes.
@@ -1050,10 +1051,13 @@ fn fix_pixels(buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>
 /// thousands of times. Real DNGs carry at most a couple; passes past the cap are skipped.
 const MAX_LIST3_PASSES: usize = 8;
 
-/// Apply `OpcodeList3` (on the demosaiced RGB image, values normalised to [0, 1]).
-pub fn apply_list3(list: &[Opcode], img: &mut Rgb32f) {
+/// Apply `OpcodeList3` (on the demosaiced RGB image, values normalised to [0, 1]). A warp makes a second picture-sized
+/// buffer next to the image; it is reserved fallibly ([`Rgb32f::try_new`], as [`crate::RawImage::develop`] reserves
+/// its own), and when the machine cannot hold it the error is returned with `img` as the opcodes before it left it.
+/// The other opcodes work on `img` in place.
+pub fn apply_list3(list: &[Opcode], img: &mut Rgb32f) -> Result<(), AllocError> {
     if list.is_empty() {
-        return;
+        return Ok(());
     }
     let (w, h) = (img.width, img.height);
     let mut passes = 0usize;
@@ -1065,13 +1069,13 @@ pub fn apply_list3(list: &[Opcode], img: &mut Rgb32f) {
             Opcode::WarpRectilinear { planes, center } => {
                 if passes < MAX_LIST3_PASSES {
                     passes += 1;
-                    *img = warp_rectilinear(img, planes, *center);
+                    *img = warp_rectilinear(img, planes, *center)?;
                 }
             }
             Opcode::WarpRectilinear2 { planes, center, reciprocal, .. } => {
                 if passes < MAX_LIST3_PASSES {
                     passes += 1;
-                    *img = warp_rectilinear2(img, planes, *center, *reciprocal);
+                    *img = warp_rectilinear2(img, planes, *center, *reciprocal)?;
                 }
             }
             // not applied (the guard above)
@@ -1081,25 +1085,30 @@ pub fn apply_list3(list: &[Opcode], img: &mut Rgb32f) {
                     continue;
                 }
                 passes += 1;
-                let mut flat: Vec<f32> = img.data.iter().flat_map(|p| *p).collect();
-                apply_list(std::slice::from_ref(other), &mut flat, w, h, 3, None, 1.0);
-                for (d, c) in img.data.iter_mut().zip(flat.as_chunks::<3>().0) {
-                    *d = [c[0], c[1], c[2]];
-                }
+                // the image's own samples, as `apply_list` takes them: three per pixel, no copy
+                apply_list(std::slice::from_ref(other), img.data.as_flattened_mut(), w, h, 3, None, 1.0);
             }
         }
     }
+    Ok(())
+}
+
+/// A copy of `img` with its buffer reserved fallibly.
+fn try_copy(img: &Rgb32f) -> Result<Rgb32f, AllocError> {
+    let mut out = Rgb32f::try_new(img.width, img.height)?;
+    out.data.copy_from_slice(&img.data);
+    Ok(out)
 }
 
 /// DNG `WarpRectilinear`: for each output pixel, the source position is the radial + tangential model around the
 /// optical centre, with coordinates normalised by the distance to the farthest corner.
-pub fn warp_rectilinear(img: &Rgb32f, planes: &[[f64; 6]], center: [f64; 2]) -> Rgb32f {
+pub fn warp_rectilinear(img: &Rgb32f, planes: &[[f64; 6]], center: [f64; 2]) -> Result<Rgb32f, AllocError> {
     let (w, h) = (img.width, img.height);
     let (cx, cy) = (center[0] * (w as f64 - 1.0), center[1] * (h as f64 - 1.0));
     let m = max_radius(cx, cy, w as f64 - 1.0, h as f64 - 1.0);
     // `parse_one` refuses a warp without coefficient sets; one built otherwise leaves the image as it is
-    let Some(last) = planes.len().checked_sub(1) else { return img.clone() };
-    let mut out = Rgb32f::new(w, h);
+    let Some(last) = planes.len().checked_sub(1) else { return try_copy(img) };
+    let mut out = Rgb32f::try_new(w, h)?;
     let coef = |p: usize| planes.get(p.min(last)).copied().unwrap_or([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
     lcc_raster::par_rows(&mut out.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -1116,15 +1125,15 @@ pub fn warp_rectilinear(img: &Rgb32f, planes: &[[f64; 6]], center: [f64; 2]) -> 
             }
         }
     });
-    out
+    Ok(out)
 }
 
 /// DNG 1.6 `WarpRectilinear2`: the `WarpRectilinear` geometry (centre and normalisation as there), with the radial
 /// factor of [`wr2_factor`] in place of the even polynomial in `r²`. A pixel whose factor is not finite stays put.
-pub fn warp_rectilinear2(img: &Rgb32f, planes: &[[f64; WR2_LEN]], center: [f64; 2], reciprocal: bool) -> Rgb32f {
+pub fn warp_rectilinear2(img: &Rgb32f, planes: &[[f64; WR2_LEN]], center: [f64; 2], reciprocal: bool) -> Result<Rgb32f, AllocError> {
     let (w, h) = (img.width, img.height);
-    let Some(last) = planes.len().checked_sub(1) else { return img.clone() };
-    let mut out = Rgb32f::new(w, h);
+    let Some(last) = planes.len().checked_sub(1) else { return try_copy(img) };
+    let mut out = Rgb32f::try_new(w, h)?;
     let (cx, cy) = (center[0] * (w as f64 - 1.0), center[1] * (h as f64 - 1.0));
     let m = max_radius(cx, cy, w as f64 - 1.0, h as f64 - 1.0);
     lcc_raster::par_rows(&mut out.data, w, |y, row| {
@@ -1145,7 +1154,7 @@ pub fn warp_rectilinear2(img: &Rgb32f, planes: &[[f64; WR2_LEN]], center: [f64; 
             }
         }
     });
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1162,7 +1171,7 @@ pub(crate) mod tests {
         apply_list(&[Opcode::MapTable { area, table: vec![] }], &mut buf, 4, 4, 1, None, 1.0);
         assert!(buf.iter().all(|&v| v == 0.5));
         let img = Rgb32f::filled(3, 3, [0.25; 3]);
-        assert_eq!(warp_rectilinear(&img, &[], [0.5, 0.5]).data, img.data);
+        assert_eq!(warp_rectilinear(&img, &[], [0.5, 0.5]).unwrap().data, img.data);
         // a million rectangles whose column range is empty, on a tall image: nothing marked, quickly
         let (w, h) = (4, 100_000);
         let mut tall = vec![0.5f32; w * h];
@@ -1184,7 +1193,7 @@ pub(crate) mod tests {
         let mut mosaic = vec![0.5f32; 16];
         apply_list(std::slice::from_ref(op), &mut mosaic, 4, 4, 1, None, 1.0);
         let mut rgb = Rgb32f::filled(4, 4, [0.5; 3]);
-        apply_list3(std::slice::from_ref(op), &mut rgb);
+        apply_list3(std::slice::from_ref(op), &mut rgb).unwrap();
         (mosaic, rgb.data.iter().map(|p| p[0]).collect())
     }
 
@@ -1245,6 +1254,26 @@ pub(crate) mod tests {
             let (a, b) = (run_both(&zero), run_both(&one));
             assert_eq!(a, b, "{what}: a pitch of 0 steps like 1");
             assert!(a.0.iter().any(|&v| v != 0.5), "{what}: the opcode did something");
+        }
+    }
+
+    /// A warp that cannot get its second picture-sized buffer is an error with the image as it was (it was an abort in the
+    /// allocator, or for a size that overflows a silent empty image): sizes no machine can hold, in an image that holds no
+    /// data (hand built).
+    #[test]
+    fn a_warp_that_cannot_get_its_buffer_is_an_error_not_an_abort() {
+        let huge = || Rgb32f { width: 1 << 31, height: 1 << 31, data: Vec::new() };
+        let wr = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let mut set = [0.0; WR2_LEN];
+        (set[0], set[18]) = (1.0, 1.0);
+        let wr2 = Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, optional: false };
+        let scale = Opcode::ScalePerRow { area: whole_4x4(), scales: vec![2.0; 4] };
+        for op in [wr, wr2] {
+            let mut img = huge();
+            let e = apply_list3(&[scale.clone(), op.clone(), scale.clone()], &mut img).unwrap_err();
+            assert!(e.is_size(), "{op:?}: {e}");
+            assert_eq!((img.width, img.height, img.data.len()), (1 << 31, 1 << 31, 0), "{op:?}: the image was replaced");
+            assert!(warp_rectilinear(&img, &[[1.0; 6]], [0.5, 0.5]).is_err() && warp_rectilinear2(&img, &[], [0.5, 0.5], false).is_err());
         }
     }
 
@@ -1351,7 +1380,7 @@ pub(crate) mod tests {
             apply_list(&list, &mut buf, 4, 4, 1, None, 65535.0);
             assert!(finite(&buf), "{op:?}: {buf:?}");
             let mut rgb = Rgb32f::filled(4, 4, [0.5; 3]);
-            apply_list3(&list, &mut rgb);
+            apply_list3(&list, &mut rgb).unwrap();
             assert!(finite(rgb.data.as_flattened()), "{op:?}");
         }
     }
@@ -1466,7 +1495,7 @@ pub(crate) mod tests {
         let img = Rgb32f::filled(5, 5, [0.5; 3]);
         k[18] = f64::NAN;
         assert!(!Opcode::WarpRectilinear2 { planes: vec![k], center: [0.5, 0.5], reciprocal: false, optional: false }.is_well_formed());
-        assert_eq!(warp_rectilinear2(&img, &[k], [0.5, 0.5], false).data.len(), 25);
+        assert_eq!(warp_rectilinear2(&img, &[k], [0.5, 0.5], false).unwrap().data.len(), 25);
     }
 
     /// Opcode counts whose byte size overflows `usize` (32-bit targets) or exceeds the data are refused.
@@ -1524,12 +1553,12 @@ pub(crate) mod tests {
         let orig: Vec<[f32; 3]> = img.data.clone();
         let list: Vec<Opcode> =
             (0..MAX_LIST3_PASSES * 5).map(|_| Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }).collect();
-        apply_list3(&list, &mut img);
+        apply_list3(&list, &mut img).unwrap();
         assert_eq!(img.data, orig, "identity warps change nothing, and the cap skips the repeated rest");
 
         // a real warp below the cap is still applied
         let one = [Opcode::WarpRectilinear { planes: vec![[2.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }];
-        apply_list3(&one, &mut img);
+        apply_list3(&one, &mut img).unwrap();
         assert_ne!(img.data, orig, "a genuine warp record is not skipped");
     }
 
@@ -1636,7 +1665,7 @@ pub(crate) mod tests {
         warp.extend(be(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5]));
         let list = parse_list(&ListWriter::new().op(3, &p).op(1, &warp).finish());
         assert_eq!(list.len(), 2);
-        apply_list3(&list, &mut img);
+        apply_list3(&list, &mut img).unwrap();
         for (a, b) in img.data.iter().zip(&orig.data) {
             for c in 0..3 {
                 assert!((a[c] - b[c]).abs() < 1e-5);
@@ -1647,7 +1676,7 @@ pub(crate) mod tests {
         p.extend(be(&[0.5, 0.5]));
         let list = parse_list(&ListWriter::new().op(3, &p).finish());
         let mut flat = Rgb32f::filled(9, 9, [0.5; 3]);
-        apply_list3(&list, &mut flat);
+        apply_list3(&list, &mut flat).unwrap();
         assert!(flat.get(0, 0)[0] > 0.85 && (flat.get(4, 4)[0] - 0.5).abs() < 0.01, "{:?}", flat.get(0, 0));
     }
 
@@ -1655,7 +1684,7 @@ pub(crate) mod tests {
     fn warp_barrel_moves_pixels_outward() {
         let img = Rgb32f::from_fn(31, 31, |x, y| if x == 24 && y == 15 { [1.0; 3] } else { [0.0; 3] });
         // source radius = r (1 + k r²) with k < 0 → content moves outward
-        let out = warp_rectilinear(&img, &[[1.0, -0.6, 0.0, 0.0, 0.0, 0.0]], [0.5, 0.5]);
+        let out = warp_rectilinear(&img, &[[1.0, -0.6, 0.0, 0.0, 0.0, 0.0]], [0.5, 0.5]).unwrap();
         let (bx, _) = (0..31).map(|x| (x, out.get(x, 15)[0])).fold((0, 0.0), |a, b| if b.1 > a.1 { b } else { a });
         assert!(bx >= 25, "{bx}");
     }
@@ -1798,7 +1827,7 @@ pub(crate) mod tests {
         for reciprocal in [false, true] {
             let mut i = img.clone();
             let p = wr2_params(&[wr2_set(&[(0, 1.0)])], [0.5, 0.5], reciprocal as u32);
-            apply_list3(&parse_list(&ListWriter::new().op(14, &p).finish()), &mut i);
+            apply_list3(&parse_list(&ListWriter::new().op(14, &p).finish()), &mut i).unwrap();
             for (a, b) in i.data.iter().zip(&img.data) {
                 for c in 0..3 {
                     assert!((a[c] - b[c]).abs() < 1e-5, "{a:?} {b:?}");
@@ -1811,11 +1840,11 @@ pub(crate) mod tests {
     fn warp_rectilinear2_matches_warp_rectilinear_on_even_terms() {
         // kr0 + kr2 r^2 + kr4 r^4 is WarpRectilinear's kr0 + kr1 r^2 + kr2 r^4
         let img = Rgb32f::from_fn(31, 31, |x, y| [(x * 7 % 13) as f32 / 13.0, (y * 5 % 11) as f32 / 11.0, ((x + y) % 4) as f32 / 4.0]);
-        let a = warp_rectilinear(&img, &[[1.0, -0.3, 0.1, 0.0, 0.01, -0.02]], [0.5, 0.5]);
+        let a = warp_rectilinear(&img, &[[1.0, -0.3, 0.1, 0.0, 0.01, -0.02]], [0.5, 0.5]).unwrap();
         let mut k = wr2_set(&[(0, 1.0), (2, -0.3), (4, 0.1)]);
         k[15] = 0.01;
         k[16] = -0.02;
-        let b = warp_rectilinear2(&img, &[k], [0.5, 0.5], false);
+        let b = warp_rectilinear2(&img, &[k], [0.5, 0.5], false).unwrap();
         for (p, q) in a.data.iter().zip(&b.data) {
             for c in 0..3 {
                 assert!((p[c] - q[c]).abs() < 1e-5);
@@ -1871,13 +1900,13 @@ pub(crate) mod tests {
         let list = parse_list(&ListWriter::new().op(14, &good[..10]).finish());
         assert!(matches!(list.as_slice(), [Opcode::Unknown { id: 14, .. }]));
         let mut img = Rgb32f::filled(5, 5, [0.5; 3]);
-        apply_list3(&list, &mut img);
+        apply_list3(&list, &mut img).unwrap();
         assert_eq!(img.get(2, 2), [0.5; 3]);
         // a hostile but accepted set (huge radial terms) still gives a finite image
         let k = wr2_set(&[(0, 1.0), (14, 1e9), (13, -1e9)]);
         let img = Rgb32f::from_fn(9, 9, |x, y| [x as f32 / 9.0, y as f32 / 9.0, 0.5]);
         for reciprocal in [false, true] {
-            let out = warp_rectilinear2(&img, &[k], [0.5, 0.5], reciprocal);
+            let out = warp_rectilinear2(&img, &[k], [0.5, 0.5], reciprocal).unwrap();
             assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())));
         }
     }
@@ -2008,10 +2037,10 @@ pub(crate) mod tests {
         ];
         for op in &warps {
             let mut whole = ramp.clone();
-            apply_list3(std::slice::from_ref(op), &mut whole);
+            apply_list3(std::slice::from_ref(op), &mut whole).unwrap();
             let re = op.cropped(w, h, crop).unwrap();
             let mut part = ramp.clone().into_crop(crop.x, crop.y, crop.width, crop.height);
-            apply_list3(std::slice::from_ref(&re), &mut part);
+            apply_list3(std::slice::from_ref(&re), &mut part).unwrap();
             let mut worst = 0f32;
             for y in 6..crop.height - 6 {
                 for x in 6..crop.width - 6 {
