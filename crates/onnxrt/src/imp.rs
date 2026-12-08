@@ -269,7 +269,7 @@ pub(super) fn tensorrt_cache_prefix(
     fp16: bool,
 ) -> String {
     let mut key = Sha256::new();
-    key.update(b"chromaforge-tensorrt-cache-v1\0");
+    key.update(b"tensorrt-engine-cache-v1\0");
     key.update(model);
     key.update(ort_version.as_bytes());
     key.update(visible_devices.as_bytes());
