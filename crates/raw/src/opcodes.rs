@@ -1268,7 +1268,13 @@ fn sanitize_non_finite(buf: &mut [f32]) {
     });
 }
 
-/// Replace listed pixels with the mean of the nearest same-colour neighbours that are not themselves bad.
+/// Replace each listed pixel, plane by plane, with the mean of that plane's samples at the eight offsets `(±step, 0)`,
+/// `(0, ±step)` and `(±step, ±step)` from it, leaving out the offsets that fall outside the image and the pixels that
+/// are themselves listed (a pixel with none left is not changed). `step` comes from the pattern alone: 2 for a 2 × 2
+/// CFA (Bayer or not: the sites two apart repeat the pixel's own colour), the longer side of any other pattern (6 for
+/// X-Trans: a whole period, so the same colour as the pixel but not its nearest site of that colour, which can be
+/// one or two away), 1 with no pattern (every sample is its plane's own). Neither the pixel's colour nor the
+/// opcode's `bayer_phase` is consulted (the phase is parsed and written back, and not used).
 fn fix_pixels(buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>, bad: &[(usize, usize)]) {
     if bad.is_empty() {
         return;
@@ -2053,6 +2059,140 @@ pub(crate) mod tests {
                 assert_eq!(grid.at(rv, rh, 0), gains[0], "spacing {spacing:?} at ({rv}, {rh})");
                 assert_eq!(grid.at(rv, rh, 1), gains[1], "spacing {spacing:?} at ({rv}, {rh})");
             }
+        }
+    }
+
+    /// A `w × h` buffer of `cpp` interleaved planes whose sample is `100 + x² + 3y² + 1000·plane`: no two neighbours
+    /// alike, and (being quadratic) no neighbourhood's mean equals its centre, so the mean of a different set of
+    /// neighbours is a different number.
+    fn bad_pixel_image(w: usize, h: usize, cpp: usize) -> Vec<f32> {
+        (0..w * h * cpp).map(|i| bad_pixel_value(i / cpp % w, i / cpp / w, i % cpp)).collect()
+    }
+
+    fn bad_pixel_value(x: usize, y: usize, plane: usize) -> f32 {
+        (100 + x * x + 3 * y * y + 1000 * plane) as f32
+    }
+
+    /// The mean of the plane's samples at `at` (pixel `(x, y)` pairs): what a repair from exactly those neighbours gives.
+    fn mean_of(at: &[(usize, usize)], plane: usize) -> f32 {
+        at.iter().map(|&(x, y)| bad_pixel_value(x, y, plane)).sum::<f32>() / at.len() as f32
+    }
+
+    /// The pixels of `buf` that differ from the untouched `bad_pixel_image`, as `(x, y, plane)`.
+    fn changed_samples(buf: &[f32], w: usize, h: usize, cpp: usize) -> Vec<(usize, usize, usize)> {
+        let was = bad_pixel_image(w, h, cpp);
+        (0..w * h * cpp).filter(|&i| buf[i] != was[i]).map(|i| (i / cpp % w, i / cpp / w, i % cpp)).collect()
+    }
+
+    fn near(got: f32, want: f32) -> bool {
+        (got - want).abs() <= want.abs() * 1e-6 + 1e-6
+    }
+
+    /// A point of `FixBadPixelsList` is `(row, column)`; on a 2 × 2 CFA its repair reads the same-colour sites two
+    /// away, not the adjacent ones. An image that is not square and a point whose row and column differ, so a swapped
+    /// pair is another pixel (and `(3, 4)` is not `(4, 3)`); neighbours on every side, all inside the image.
+    #[test]
+    fn a_bad_pixel_point_is_row_then_column_and_a_bayer_repair_reads_two_away() {
+        let (w, h) = (10usize, 8usize);
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let mut buf = bad_pixel_image(w, h, 1);
+        let op = Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![] };
+        apply_list(&[op], &mut buf, w, h, 1, Some(&cfa), 1.0);
+        // row 3, column 4: the pixel at x = 4, y = 3, from the eight sites two away
+        let two_away = [(2, 3), (6, 3), (4, 1), (4, 5), (2, 1), (6, 5), (2, 5), (6, 1)];
+        let adjacent = [(3, 3), (5, 3), (4, 2), (4, 4), (3, 2), (5, 4), (3, 4), (5, 2)];
+        assert_ne!(mean_of(&two_away, 0), mean_of(&adjacent, 0), "the two readings are different numbers");
+        assert!(near(buf[3 * w + 4], mean_of(&two_away, 0)), "{} vs {}", buf[3 * w + 4], mean_of(&two_away, 0));
+        assert_eq!(changed_samples(&buf, w, h, 1), vec![(4, 3, 0)], "that pixel and no other (not x = 3, y = 4)");
+    }
+
+    /// A repair reads only what is inside the image and not itself listed: at a corner, three neighbours; with the
+    /// neighbour two columns away also listed, it is left out (and that one is repaired from its own others); a pixel
+    /// whose every neighbour is outside the image or listed is not changed.
+    #[test]
+    fn a_bad_pixel_repair_skips_neighbours_outside_the_image_and_those_listed() {
+        let (w, h) = (10usize, 8usize);
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let list = |points: Vec<(u32, u32)>| Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![] };
+        let run = |points: Vec<(u32, u32)>| {
+            let mut buf = bad_pixel_image(w, h, 1);
+            apply_list(&[list(points)], &mut buf, w, h, 1, Some(&cfa), 1.0);
+            buf
+        };
+        // the top-left and the bottom-right corner (row, column) = (0, 0) and (7, 9)
+        let buf = run(vec![(0, 0), (7, 9)]);
+        assert!(near(buf[0], mean_of(&[(2, 0), (0, 2), (2, 2)], 0)), "top-left corner: {}", buf[0]);
+        assert!(near(buf[7 * w + 9], mean_of(&[(7, 7), (9, 5), (7, 5)], 0)), "bottom-right corner: {}", buf[7 * w + 9]);
+        assert_eq!(changed_samples(&buf, w, h, 1), vec![(0, 0, 0), (9, 7, 0)]);
+        // (row 0, column 0) and (row 0, column 2) both listed: neither reads the other
+        let buf = run(vec![(0, 0), (0, 2)]);
+        assert!(near(buf[0], mean_of(&[(0, 2), (2, 2)], 0)), "(0, 0) without the listed (2, 0): {}", buf[0]);
+        assert!(near(buf[2], mean_of(&[(4, 0), (2, 2), (4, 2), (0, 2)], 0)), "(2, 0) without the listed (0, 0): {}", buf[2]);
+        assert_eq!(changed_samples(&buf, w, h, 1), vec![(0, 0, 0), (2, 0, 0)]);
+        // a 2 × 2 image: every neighbour two away is outside it: nothing to repair from
+        let mut tiny = bad_pixel_image(2, 2, 1);
+        apply_list(&[list(vec![(0, 0)])], &mut tiny, 2, 2, 1, Some(&cfa), 1.0);
+        assert_eq!(tiny, bad_pixel_image(2, 2, 1), "no neighbour in the image: the pixel keeps its value");
+    }
+
+    /// The step is the longer side of a pattern that is not 2 × 2: 6 on X-Trans, and 4 on a 4 × 2 one (not the 2 of its
+    /// shorter side, not the 1 of no pattern). Images that are not square, a point with every neighbour inside.
+    #[test]
+    fn a_bad_pixel_repair_on_other_patterns_steps_by_the_longer_side_of_the_pattern() {
+        let list = |row, col| Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(row, col)], rects: vec![] };
+        let (w, h) = (15usize, 14usize);
+        let mut buf = bad_pixel_image(w, h, 1);
+        apply_list(&[list(7, 6)], &mut buf, w, h, 1, Some(&Cfa::xtrans()), 1.0);
+        let six = [(0, 1), (6, 1), (12, 1), (0, 7), (12, 7), (0, 13), (6, 13), (12, 13)];
+        assert!(near(buf[7 * w + 6], mean_of(&six, 0)), "X-Trans: {} vs {}", buf[7 * w + 6], mean_of(&six, 0));
+        assert_eq!(changed_samples(&buf, w, h, 1), vec![(6, 7, 0)]);
+
+        let wide = Cfa { width: 4, height: 2, pattern: vec![0, 1, 1, 2, 1, 0, 2, 1] };
+        let (w, h) = (14usize, 10usize);
+        let mut buf = bad_pixel_image(w, h, 1);
+        apply_list(&[list(4, 5)], &mut buf, w, h, 1, Some(&wide), 1.0);
+        let four = [(1, 0), (5, 0), (9, 0), (1, 4), (9, 4), (1, 8), (5, 8), (9, 8)];
+        assert!(near(buf[4 * w + 5], mean_of(&four, 0)), "4 x 2 pattern: {} vs {}", buf[4 * w + 5], mean_of(&four, 0));
+        assert_eq!(changed_samples(&buf, w, h, 1), vec![(5, 4, 0)]);
+    }
+
+    /// With no pattern (a three-plane image: list 3) the step is 1 and each plane is repaired from its own samples.
+    #[test]
+    fn a_bad_pixel_repair_without_a_pattern_reads_the_adjacent_samples_of_each_plane() {
+        let (w, h, cpp) = (7usize, 5usize, 3usize);
+        let mut buf = bad_pixel_image(w, h, cpp);
+        let op = Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(2, 3)], rects: vec![] };
+        apply_list(&[op], &mut buf, w, h, cpp, None, 1.0);
+        // row 2, column 3: the pixel at x = 3, y = 2 and its eight neighbours
+        let adjacent = [(2, 1), (3, 1), (4, 1), (2, 2), (4, 2), (2, 3), (3, 3), (4, 3)];
+        let (cx, cy) = (3, 2);
+        for p in 0..cpp {
+            let got = buf[(cy * w + cx) * cpp + p];
+            assert!(near(got, mean_of(&adjacent, p)), "plane {p}: {got} vs {}", mean_of(&adjacent, p));
+        }
+        assert_eq!(changed_samples(&buf, w, h, cpp), (0..cpp).map(|p| (cx, cy, p)).collect::<Vec<_>>());
+    }
+
+    /// `bayer_phase` of the two bad-pixel opcodes is read, kept and written back but not used: the repair is the same
+    /// whatever it says. This pins what the code does today, pending a check against the DNG specification of what the
+    /// phase is meant to select (it is not a finding closed by this test): if the phase starts to matter, this fails.
+    #[test]
+    fn the_bayer_phase_of_a_bad_pixel_opcode_is_not_used_today() {
+        let (w, h) = (10usize, 8usize);
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let run = |op: Opcode| {
+            let mut buf = bad_pixel_image(w, h, 1);
+            // the constant opcode finds its pixel by value: plant it (scale 65535: the constant as given)
+            buf[3 * w + 4] = 6000.0;
+            apply_list(&[op], &mut buf, w, h, 1, Some(&cfa), LIST1_INTEGER_SCALE);
+            buf
+        };
+        let two_away = [(2, 3), (6, 3), (4, 1), (4, 5), (2, 1), (6, 5), (2, 5), (6, 1)];
+        for phase in 0..4 {
+            let by_list = run(Opcode::FixBadPixelsList { bayer_phase: phase, points: vec![(3, 4)], rects: vec![] });
+            assert!(near(by_list[3 * w + 4], mean_of(&two_away, 0)), "list, phase {phase}: {}", by_list[3 * w + 4]);
+            let by_constant = run(Opcode::FixBadPixelsConstant { constant: 6000, bayer_phase: phase });
+            assert!(near(by_constant[3 * w + 4], mean_of(&two_away, 0)), "constant, phase {phase}: {}", by_constant[3 * w + 4]);
         }
     }
 
