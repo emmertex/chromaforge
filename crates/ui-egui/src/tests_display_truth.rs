@@ -277,11 +277,15 @@ fn an_edited_raw_never_rendered_shows_only_its_renders() {
 #[test]
 fn a_loupe_photo_with_no_picture_has_its_thumbnail_made_first() {
     for local in [true, false] {
-        let mut h = raws_where(40, Duration::from_millis(300), local);
-        exec(&mut h, "library.select", json!({"ids": [12]}));
+        // slow decodes: every worker is still busy when the loupe jumps, so the new photo's thumbnail waits in the queue
+        let mut h = raws_where(40, Duration::from_millis(1500), local);
+        exec(&mut h, "library.select", json!({"ids": [2]}));
         let r = h.request("ui.set", json!({"view": "detail"}), T);
         assert_eq!(r["ok"], true, "{r}");
-        let slot = crate::render::Slot::Thumb(PhotoId(12));
+        h.step();
+        exec(&mut h, "library.select", json!({"ids": [36]}));
+        h.step();
+        let slot = crate::render::Slot::Thumb(PhotoId(36));
         assert_eq!(h.app.renderer.pending_priority(slot), Some(crate::panels::detail::LOUPE_THUMB_PRIORITY), "browsed: {local}");
     }
 }
