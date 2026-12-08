@@ -786,6 +786,11 @@ impl Renderer {
         self.thumb_inputs.get(&photo.id).filter(|(old, ..)| old.as_ptr() == Arc::as_ptr(photo)).map(|(_, size, ..)| *size)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_priority(&self, slot: Slot) -> Option<u32> {
+        self.pending.get(&slot).map(|p| p.1)
+    }
+
     pub fn thumb_current(&self, photo: &Arc<lcc_catalog::Photo>, bucket: usize, priority: u32) -> bool {
         let Some(&(ref old, size, key, quick)) = self.thumb_inputs.get(&photo.id) else { return false };
         // a larger thumbnail serves a smaller request: two views of the same photo asking for different sizes (the

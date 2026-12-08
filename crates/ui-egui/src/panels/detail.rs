@@ -1511,6 +1511,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((WARM_FULL_AFTER_S - (now - since)).max(0.05)));
         }
     }
+    // a photo with no picture at all (a folder just opened, every cell's thumbnail still queued, or a jump past the
+    // ones made ahead): its thumbnail, the cheapest picture there is, goes before everything else
+    if app.renderer.thumb(id).is_none() && [Slot::Main, Slot::Preview].iter().all(|s| app.renderer.textures.get(s).is_none_or(|t| t.photo != id)) {
+        super::grid::request_thumb(app, id, AHEAD_THUMB_EDGE, LOUPE_THUMB_PRIORITY);
+    }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
         && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
@@ -2712,6 +2717,9 @@ const MAX_LOUPE_THUMBS: usize = 600;
 const KEEP_AROUND: usize = 64;
 /// The thumbnail size the look-ahead asks for (the filmstrip's at 2x).
 const AHEAD_THUMB_EDGE: usize = 256;
+
+/// The thumbnail of a loupe photo that shows nothing yet: above the loupe's stand-in (110) and render (100).
+pub(crate) const LOUPE_THUMB_PRIORITY: u32 = 111;
 
 /// `ahead` photos in the direction of travel from position `i` of `ids`, nearest first, then
 /// `behind` the other way.
