@@ -4,9 +4,11 @@
 //! A raw's placement comes from its header ([`crate::files::placement_of`]): the active area, the default crop, the
 //! orientation and the sensor window. [`read`] loads only what that needs: the byte ranges the header planner names
 //! ([`lcc_raw::sparse::header_plan`]), or, for formats it hands back whole (a NEF, whose header probe looks at a few
-//! masked columns), the file's first [`PREFIXES`] bytes in a buffer of the file's length, the rest zeros. That
-//! places every raw measured but the High Efficiency NEF, whose header probe decodes its whole wavelet codestream:
-//! such a raw (a file the raw reader recognises but can't place from its start) is read whole, as before. A file
+//! masked columns), the file's first [`PREFIXES`] bytes in a buffer of the file's length, the rest zeros, taken when
+//! the prefix holds every directory and value of the file's TIFF structure ([`lcc_raw::sparse::tiff_structure`]: a tag past
+//! it would read as absent and still give a plausible placement) and otherwise not: the next prefix, then the whole
+//! file. That places every raw measured but the High Efficiency NEF, whose header probe decodes its whole wavelet
+//! codestream: such a raw (a file the raw reader recognises but can't place from its start) is read whole, as before. A file
 //! that isn't a raw is never read past [`PREFIXES`].
 //!
 //! The Optics panel asks for the placement whenever it shows a photo. In the app ([`Placements::run_in_background`])
@@ -74,6 +76,15 @@ fn load(file: &mut std::fs::File, buf: &mut [u8], loaded: &mut lcc_raw::sparse::
     Some(())
 }
 
+/// Whether the TIFF structure of the file in `buf` (its directories, with their values: the tags, the maker notes) lies wholly
+/// in `loaded`, so what a header reader finds there is what the whole file holds. A layout that is not TIFF-structured has
+/// no directories to check, and its prefix is taken as it was before (the planner does not describe such a layout in part
+/// either); a structure the walk refuses (past its caps) or one that reaches past `loaded` is not confirmed.
+fn header_is_loaded(buf: &[u8], loaded: &lcc_raw::sparse::Ranges) -> bool {
+    use lcc_raw::sparse::{Structure, tiff_structure};
+    matches!(tiff_structure(buf, loaded), Structure::Loaded(_) | Structure::NotTiff)
+}
+
 /// The placement of the raw at `path`, from its header only (see the module docs). Blocking: for a worker thread,
 /// or for the synchronous mode.
 pub fn read(path: &str) -> Option<Read> {
@@ -106,7 +117,14 @@ pub fn read(path: &str) -> Option<Read> {
     for prefix in PREFIXES {
         load(&mut file, &mut buf, &mut loaded, total, 0, prefix)?;
         if let Some(p) = crate::files::placement_of(&buf) {
-            return Some(Read { placed: Some(p), read: loaded.total(), total });
+            // A prefix answers for the file only when it holds all the file's header: a tag past it (a Nikon maker note's
+            // sensor window) reads as absent from the zero-padded buffer, and a placement without it is still a plausible
+            // placement. So the answer is taken when the prefix is the whole file or every directory and value of the
+            // TIFF structure lies inside what is loaded; otherwise the next, larger prefix is tried, and past the last
+            // one the whole file is read.
+            if prefix >= total || header_is_loaded(&buf, &loaded) {
+                return Some(Read { placed: Some(p), read: loaded.total(), total });
+            }
         }
         if prefix >= total {
             break;

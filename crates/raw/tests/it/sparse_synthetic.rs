@@ -376,6 +376,8 @@ struct Fixture {
     file: Vec<u8>,
     /// What a complete walk of the directories covers.
     expected: Ranges,
+    /// The same as the pieces it was written in (each table, each out-of-line value), which neighbouring pieces merge in `expected`.
+    pieces: Vec<(u64, u64)>,
     /// The offsets of the directories the reader visits.
     visited: Vec<u64>,
     /// Tags of entries the reader drops (each appears once in the file).
@@ -384,7 +386,14 @@ struct Fixture {
 
 impl Fixture {
     fn of(name: impl Into<String>, t: Tiff, dropped: &[u16]) -> Fixture {
-        Fixture { name: name.into(), expected: t.expected(), visited: t.visited.clone(), file: t.out, dropped: dropped.to_vec() }
+        Fixture {
+            name: name.into(),
+            expected: t.expected(),
+            pieces: t.covered.clone(),
+            visited: t.visited.clone(),
+            file: t.out,
+            dropped: dropped.to_vec(),
+        }
     }
 }
 
@@ -504,6 +513,7 @@ fn truncated_directory(big: bool) -> Fixture {
     let mut f = Fixture::of(format!("truncated directory big={big}"), t, &[]);
     let mut expected = Ranges::new();
     expected.extend([(0, if big { 16 } else { 8 }), (w.at, end)]);
+    f.pieces = expected.spans().to_vec();
     f.expected = expected;
     f
 }
@@ -546,6 +556,29 @@ fn the_walk_covers_what_the_reader_reads_and_drops_what_it_drops() {
         let mut head = Ranges::new();
         head.insert(0, 16);
         assert!(matches!(tiff_structure(&f.file, &head), Structure::Need(r) if !r.overlaps(0, 16)), "{}", f.name);
+    }
+}
+
+/// The structure is loaded only when all of it is: take away any one range the walk covers (a table, or a value no strip or
+/// directory depends on, as a maker note's bytes are) and the answer is that range, wanted, never Loaded.
+#[test]
+fn the_structure_is_loaded_only_when_every_covered_byte_is() {
+    for f in fixtures() {
+        for &(a, b) in &f.pieces {
+            let mut loaded = Ranges::new();
+            loaded.insert(0, f.file.len() as u64);
+            let loaded = loaded.minus(&{
+                let mut gone = Ranges::new();
+                gone.insert(a, b);
+                gone
+            });
+            match tiff_structure(&f.file, &loaded) {
+                Structure::Need(r) => assert!(r.overlaps(a, b), "{}: without {a}..{b} the walk asks for {:?}", f.name, r.spans()),
+                // (the header itself, or what only a directory of the removed part leads to, is not a failure of this rule)
+                Structure::Refused(_) | Structure::NotTiff => {}
+                Structure::Loaded(_) => panic!("{}: the structure is loaded without {a}..{b}", f.name),
+            }
+        }
     }
 }
 

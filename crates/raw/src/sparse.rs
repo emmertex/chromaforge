@@ -262,7 +262,12 @@ pub fn tiff_structure(bytes: &[u8], loaded: &Ranges) -> Structure {
         Err(why) => Structure::Refused(why),
         Ok(meta) => match w.into_plan() {
             Some(HeaderPlan::Need(need)) => Structure::Need(need),
-            _ => Structure::Loaded(meta),
+            // (the walk asks for the tables and the values that locate directories and strips; the other values, a maker
+            // note's among them, are part of the structure too)
+            _ => match meta.minus(loaded) {
+                missing if missing.is_empty() => Structure::Loaded(meta),
+                missing => Structure::Need(missing),
+            },
         },
     }
 }
