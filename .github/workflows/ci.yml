@@ -106,6 +106,22 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-nextest
+      # Linux runners retain their target dir between runs. Drop only generated debug artifacts when
+      # the volume is low, keeping downloaded crates and the cache for healthy runs.
+      - name: Free disk space (Linux)
+        if: env.FULL_CI == '1' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          dir="${CARGO_TARGET_DIR:-target}"
+          free_kb=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+          echo "free: $((free_kb / 1024 / 1024)) GB; target dir: $dir ($(du -sh "$dir" 2>/dev/null | cut -f1))"
+          if [ "${free_kb:-0}" -lt 41943040 ]; then
+            if [ -d "$dir/debug" ] && [ "$dir" != "/" ]; then
+              rm -rf -- "$dir/debug"
+              free_after=$(df -Pk "$HOME" | awk 'NR==2 {print $4}')
+              echo "removed $dir/debug; free now: $((free_after / 1024 / 1024)) GB"
+            fi
+          fi
       # full run (CI=true): the test stage runs cargo-nextest with retries and ci/quarantine.toml (docs/ci.md)
       - name: cargo xtask ci (--fast on PRs to staging; full elsewhere)
         shell: bash
