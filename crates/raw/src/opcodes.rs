@@ -1950,6 +1950,112 @@ pub(crate) mod tests {
         }
     }
 
+    /// The gains of a 2 × 3 grid with two map planes, `G(iy, ix, p) = a + b·iy + c·ix + d·iy·ix` (per plane `p`), as
+    /// `gains[(iy · 3 + ix) · 2 + p]`. Bilinear interpolation reproduces such a function exactly between the points, so
+    /// [`edge_grid_expected`] is the value at any continuous grid position, and the cross term `d` and the different
+    /// slopes of the two planes make every neighbour, every axis and the plane matter.
+    const EDGE_GRID: [[f32; 4]; 2] = [[1.0, 0.5, 0.25, 0.125], [2.0, -0.25, 0.125, -0.0625]];
+
+    fn edge_grid_gains() -> Vec<f32> {
+        (0..2)
+            .flat_map(|iy| (0..3).flat_map(move |ix| (0..2).map(move |p| (iy, ix, p))))
+            .map(|(iy, ix, p)| {
+                let [a, b, c, d] = EDGE_GRID[p];
+                a + b * iy as f32 + c * ix as f32 + d * (iy * ix) as f32
+            })
+            .collect()
+    }
+
+    /// The gain map of [`edge_grid_gains`] over `area`: origin 0.25 and spacing 0.25 on both axes, so its points are at
+    /// relative rows 0.25 and 0.5 and relative columns 0.25, 0.5 and 0.75: none on the edge of the image.
+    fn edge_grid_op(area: Area) -> Opcode {
+        Opcode::GainMap { area, points_v: 2, points_h: 3, spacing: [0.25, 0.25], origin: [0.25, 0.25], map_planes: 2, gains: edge_grid_gains() }
+    }
+
+    /// What the grid gives at relative position (`rv`, `rh`) for map plane `p`, by the rule the DNG gives for the ends of
+    /// a map (edge replication): the position is held to the span of the points, then read off the bilinear function.
+    /// Written without the grid code's own clamps and indices.
+    fn edge_grid_expected(rv: f64, rh: f64, p: usize) -> f64 {
+        let fy = (rv.clamp(0.25, 0.5) - 0.25) / 0.25;
+        let fx = (rh.clamp(0.25, 0.75) - 0.25) / 0.25;
+        let [a, b, c, d] = EDGE_GRID[p].map(f64::from);
+        a + b * fy + c * fx + d * fy * fx
+    }
+
+    /// A gain map's ends: before its origin and past its last point the gain is that of the nearest point (edge
+    /// replication), never an extrapolation and never the 1.0 of a missing neighbour. Positions before the first point,
+    /// exactly on points, between them, on the last point and past it, on both axes and on both map planes.
+    #[test]
+    fn a_gain_map_holds_its_edge_gain_outside_its_points() {
+        let gains = edge_grid_gains();
+        let grid = GainGrid::new(2, 3, [0.25, 0.25], [0.25, 0.25], 2, &gains).unwrap();
+        let positions = [
+            (0.0, 0.0),     // before the origin on both axes
+            (-5.0, -5.0),   // far before it
+            (0.1, 0.9),     // before the first row, past the last column
+            (0.25, 0.25),   // the first point
+            (0.375, 0.375), // between four points
+            (0.3, 0.6),
+            (0.5, 0.5),   // the last row, the middle column
+            (0.5, 0.75),  // the last point
+            (0.75, 0.75), // below the last row, on the last column
+            (0.9, 1.5),   // past the last point on both axes
+            (9.0, 9.0),   // far past it
+            (0.4, 0.75),  // between the rows, on the last column
+            (0.5, 0.3),   // on the last row, between the columns
+            (0.0, 0.5),   // before the first row, on a column
+            (1.0, 0.4),
+        ];
+        for (rv, rh) in positions {
+            for p in 0..2 {
+                let (got, want) = (f64::from(grid.at(rv, rh, p)), edge_grid_expected(rv, rh, p));
+                assert!((got - want).abs() < 1e-5, "({rv}, {rh}) plane {p}: {got} vs {want}");
+            }
+            // a plane past the map's last reads the last (the planes of an image that has more than the map)
+            assert_eq!(grid.at(rv, rh, 5), grid.at(rv, rh, 1), "({rv}, {rh}): plane 5");
+        }
+        // the corners of the grid are its own corner gains, before and past them alike
+        assert_eq!(grid.at(0.25, 0.25, 0), grid.at(-1.0, -1.0, 0));
+        assert_eq!(grid.at(0.5, 0.75, 1), grid.at(2.0, 2.0, 1));
+        assert_ne!(grid.at(0.25, 0.25, 0), grid.at(0.5, 0.75, 0), "the corners differ, so the test above tells replication from extrapolation");
+    }
+
+    /// The same through the applier: `apply_list` multiplies a flat buffer by the gain at each pixel's own `y / h`,
+    /// `x / w`, which on an 8 × 4 image cover the rows 0, 0.25, 0.5, 0.75 and the columns 0, 0.125, … 0.875: before the
+    /// first point, on points and past the last. The map's two planes land on the image's planes 1 and 2 (the area's
+    /// `plane` and `planes`), plane 0 is not touched.
+    #[test]
+    fn a_gain_map_over_an_image_holds_its_edge_gain() {
+        let (w, h, cpp) = (8usize, 4usize, 3usize);
+        let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 1, planes: 2, row_pitch: 1, col_pitch: 1 };
+        let mut buf = vec![1.0f32; w * h * cpp];
+        apply_list(&[edge_grid_op(area)], &mut buf, w, h, cpp, None, 1.0);
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(buf[(y * w + x) * cpp], 1.0, "plane 0 at {x},{y} is outside the area");
+                for p in 0..2 {
+                    let want = edge_grid_expected(y as f64 / h as f64, x as f64 / w as f64, p);
+                    let got = f64::from(buf[(y * w + x) * cpp + 1 + p]);
+                    assert!((got - want).abs() < 1e-5, "{x},{y} map plane {p}: {got} vs {want}");
+                }
+            }
+        }
+    }
+
+    /// A spacing of 0 or less puts every position on the first point (the grid cannot be walked): what the code does
+    /// today, pinned so a change of it is seen.
+    #[test]
+    fn a_gain_map_without_a_spacing_reads_its_first_point() {
+        let gains = edge_grid_gains();
+        for spacing in [[0.0, 0.0], [-0.25, -0.25]] {
+            let grid = GainGrid::new(2, 3, spacing, [0.25, 0.25], 2, &gains).unwrap();
+            for (rv, rh) in [(0.0, 0.0), (0.4, 0.6), (3.0, 3.0)] {
+                assert_eq!(grid.at(rv, rh, 0), gains[0], "spacing {spacing:?} at ({rv}, {rh})");
+                assert_eq!(grid.at(rv, rh, 1), gains[1], "spacing {spacing:?} at ({rv}, {rh})");
+            }
+        }
+    }
+
     /// `scale` is the value of 1.0 in the buffer: an op that works on the normalised range gives, at any scale, the
     /// scale-1 result times the scale, with its input divided by it. Checked at the list 1 integer scale and at others (the
     /// float scale 1 hides a missing `* scale` or `/ scale`, so most of these are non-1).
