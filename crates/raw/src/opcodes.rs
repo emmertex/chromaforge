@@ -1821,31 +1821,238 @@ pub(crate) mod tests {
         assert_eq!(img[2 * 6 + 2], 102.0);
     }
 
+    /// Rows of 2048 pixels in the bad-pixel cap of 4 Mi pixels (1 << 22).
+    const CAP_ROWS: usize = 2048;
+
     /// A mosaic equal to the bad-pixel constant, or one rectangle over the whole image, used to list every pixel as
-    /// bad: w × h entries (plus a set of them), tens of GB at the decoder's size limit. Here the rows between a good
-    /// first row (500) and a good last row (900) are bad: 2052 rows of 2048 pixels, four rows more than the 1 << 22
-    /// cap. Row 1, within the cap, is repaired from the first row; the second-last row, past the cap, must be left
-    /// as it is (uncapped, it was rewritten from the last row).
-    fn assert_bad_pixels_capped(op: Opcode) {
-        let (w, h) = (2048, 2054);
+    /// bad: w × h entries (plus a set of them), tens of GB at the decoder's size limit. The cap is [`MAX_BAD_PIXELS`]
+    /// pixels, `k` whole rows of 2048. The image: row 0 good (500); rows 1 to `k` and 2 more rows past them bad (0), the
+    /// first of them (row `k + 1`) holding 700; the last row good (900). A pixel is repaired from its neighbours that
+    /// are not listed, so what each row becomes says exactly how many pixels were listed:
+    /// - row 1 (listed) takes row 0's 500; rows 2 to `k - 1` (listed, every neighbour listed) are left as they are;
+    /// - row `k`, the last listed row, takes the 700 of row `k + 1`, which is not listed: one pixel too few listed and the
+    ///   row stays 0, one pixel too many (a pixel of row `k + 1`) and its 700 is not there to take, or changes itself;
+    /// - row `k + 1` and the rows past it are not listed and are as they were.
+    ///
+    /// The cap is stated here as the number it is, 4 Mi pixels (2048 rows of 2048), so a change of [`MAX_BAD_PIXELS`] is a
+    /// change of this contract.
+    fn assert_bad_pixels_capped(make: impl Fn(usize, usize) -> Opcode) {
+        let w = 2048;
+        let k = CAP_ROWS;
+        let h = k + 5;
         let mut buf = vec![0.0f32; w * h];
         buf[..w].fill(500.0);
+        buf[(k + 1) * w..(k + 2) * w].fill(700.0);
         buf[(h - 1) * w..].fill(900.0);
-        apply_list(&[op], &mut buf, w, h, 1, None, 65535.0);
-        assert!(buf[w..2 * w].iter().all(|&v| v == 500.0), "row 1 (within the cap) not repaired: {:?}", &buf[w..w + 4]);
-        let past = &buf[(h - 2) * w..(h - 1) * w];
-        assert!(past.iter().all(|&v| v == 0.0), "a row past the cap was rewritten: {:?}", &past[..4]);
+        apply_list(&[make(w, h)], &mut buf, w, h, 1, None, 65535.0);
+        let row = |y: usize| &buf[y * w..(y + 1) * w];
+        assert!(row(0).iter().all(|&v| v == 500.0));
+        assert!(row(1).iter().all(|&v| v == 500.0), "row 1 (within the cap) not repaired: {:?}", &row(1)[..4]);
+        assert!((2..k).all(|y| row(y).iter().all(|&v| v == 0.0)), "a row with only listed neighbours changed");
+        assert!(row(k).iter().all(|&v| v == 700.0), "the last row within the cap ({k}) not repaired from the first row past it: {:?}", &row(k)[..4]);
+        assert!(row(k + 1).iter().all(|&v| v == 700.0), "the first row past the cap was rewritten: {:?}", &row(k + 1)[..4]);
+        assert!((k + 2..h - 1).all(|y| row(y).iter().all(|&v| v == 0.0)), "a row past the cap was rewritten");
+        assert!(row(h - 1).iter().all(|&v| v == 900.0));
     }
 
     #[test]
     fn bad_pixels_constant_is_capped() {
-        assert_bad_pixels_capped(Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 });
+        assert_bad_pixels_capped(|_, _| Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 0 });
     }
 
     #[test]
     fn bad_pixels_list_is_capped_inside_a_rectangle() {
         // top, left, bottom, right: every row but the first and the last
-        assert_bad_pixels_capped(Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects: vec![[1, 0, 2053, 2048]] });
+        assert_bad_pixels_capped(|w, h| Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![], rects: vec![[1, 0, h as u32 - 1, w as u32]] });
+    }
+
+    /// The points of a list are capped too: the first [`MAX_BAD_PIXELS`] of them, in list order; a row of points past them
+    /// (which would be repaired from row `k + 1`) is left as it is.
+    #[test]
+    fn bad_pixels_list_is_capped_in_its_points() {
+        assert_bad_pixels_capped(|w, h| {
+            let k = CAP_ROWS;
+            let mut points: Vec<(u32, u32)> = (1..=k as u32).flat_map(|r| (0..w as u32).map(move |c| (r, c))).collect();
+            points.extend((k as u32 + 2..h as u32 - 1).flat_map(|r| (0..w as u32).map(move |c| (r, c))));
+            Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![] }
+        });
+    }
+
+    /// The cap is shared by the points and the rectangles of one list: the points use it first.
+    #[test]
+    fn bad_pixels_points_and_rectangles_share_the_cap() {
+        assert_bad_pixels_capped(|w, h| {
+            let k = CAP_ROWS;
+            let points: Vec<(u32, u32)> = (1..=k as u32 - 1).flat_map(|r| (0..w as u32).map(move |c| (r, c))).collect();
+            // the rectangle supplies the last row within the cap, and then more than the cap has room for
+            Opcode::FixBadPixelsList { bayer_phase: 0, points, rects: vec![[k as u32, 0, h as u32 - 1, w as u32]] }
+        });
+    }
+
+    /// Whether `parse_list` keeps the opcode `id` made of `params` as that opcode, not as an `Unknown`.
+    fn is_accepted(op_id: u32, params: &[u8]) -> bool {
+        !is_refused(op_id, params)
+    }
+
+    /// The numbers every limit of the readers is tested at, as literals: the contract (1e9 for a coefficient, 4 for an
+    /// optical centre, 1 for the end of the valid radii) is what is pinned, not the constant that holds it.
+    ///
+    /// For each `f64` parameter limit of each opcode: the limit itself and the value just below it are accepted, the
+    /// value just above is refused, and the same on the negative side where the parameter is signed.
+    #[test]
+    fn the_numeric_limits_of_the_opcodes_are_at_exactly_their_values() {
+        let (coef, centre) = (1e9f64, 4.0f64);
+        let within = |limit: f64| [limit, limit.next_down(), -limit, (-limit).next_up(), 0.0];
+        let beyond = |limit: f64| [limit.next_up(), (-limit).next_down()];
+        // WarpRectilinear: six coefficients per plane and the centre
+        let wr = |at: usize, v: f64| {
+            let mut vals = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+            vals[at] = v;
+            let mut p = 1u32.to_be_bytes().to_vec();
+            p.extend(be(&vals));
+            p
+        };
+        for at in 0..6 {
+            assert!(within(coef).iter().all(|&v| is_accepted(id::WARP_RECTILINEAR, &wr(at, v))), "WarpRectilinear value {at}");
+            assert!(beyond(coef).iter().all(|&v| is_refused(id::WARP_RECTILINEAR, &wr(at, v))), "WarpRectilinear value {at}");
+        }
+        for at in [6, 7] {
+            assert!(within(centre).iter().all(|&v| is_accepted(id::WARP_RECTILINEAR, &wr(at, v))), "WarpRectilinear centre {at}");
+            assert!(beyond(centre).iter().all(|&v| is_refused(id::WARP_RECTILINEAR, &wr(at, v))), "WarpRectilinear centre {at}");
+        }
+        // WarpFisheye: four coefficients and the centre
+        let fish = |at: usize, v: f64| {
+            let mut vals = [1.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+            vals[at] = v;
+            let mut p = 1u32.to_be_bytes().to_vec();
+            p.extend(be(&vals));
+            p
+        };
+        for (at, limit) in [(0, coef), (3, coef), (4, centre), (5, centre)] {
+            assert!(within(limit).iter().all(|&v| is_accepted(id::WARP_FISHEYE, &fish(at, v))), "WarpFisheye value {at}");
+            assert!(beyond(limit).iter().all(|&v| is_refused(id::WARP_FISHEYE, &fish(at, v))), "WarpFisheye value {at}");
+        }
+        // FixVignetteRadial: five coefficients and the centre
+        let vignette = |at: usize, v: f64| {
+            let mut vals = [0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+            vals[at] = v;
+            be(&vals)
+        };
+        for (at, limit) in [(0, coef), (4, coef), (5, centre), (6, centre)] {
+            assert!(within(limit).iter().all(|&v| is_accepted(id::FIX_VIGNETTE_RADIAL, &vignette(at, v))), "FixVignetteRadial value {at}");
+            assert!(beyond(limit).iter().all(|&v| is_refused(id::FIX_VIGNETTE_RADIAL, &vignette(at, v))), "FixVignetteRadial value {at}");
+        }
+        // MapPolynomial: a degree-1 polynomial's two coefficients
+        let poly = |at: usize, v: f64| {
+            let mut vals = [0.0, 1.0];
+            vals[at] = v;
+            let mut p = area([0, 0, 4, 4, 0, 1, 1, 1]);
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend(be(&vals));
+            p
+        };
+        for at in 0..2 {
+            assert!(within(coef).iter().all(|&v| is_accepted(id::MAP_POLYNOMIAL, &poly(at, v))), "MapPolynomial coefficient {at}");
+            assert!(beyond(coef).iter().all(|&v| is_refused(id::MAP_POLYNOMIAL, &poly(at, v))), "MapPolynomial coefficient {at}");
+        }
+        // WarpRectilinear2: all nineteen values of a set, the centre, and the valid radii
+        let wr2 = |at: usize, v: f64| {
+            let mut k = wr2_set(&[(0, 1.0)]);
+            k[at] = v;
+            wr2_params(&[k], [0.5, 0.5], 0)
+        };
+        for at in 0..17 {
+            assert!(within(coef).iter().all(|&v| is_accepted(id::WARP_RECTILINEAR2, &wr2(at, v))), "WarpRectilinear2 value {at}");
+            assert!(beyond(coef).iter().all(|&v| is_refused(id::WARP_RECTILINEAR2, &wr2(at, v))), "WarpRectilinear2 value {at}");
+        }
+        let wr2c = |at: usize, v: f64| {
+            let mut c = [0.5, 0.5];
+            c[at] = v;
+            wr2_params(&[wr2_set(&[(0, 1.0)])], c, 0)
+        };
+        for at in 0..2 {
+            assert!(within(centre).iter().all(|&v| is_accepted(id::WARP_RECTILINEAR2, &wr2c(at, v))), "WarpRectilinear2 centre {at}");
+            assert!(beyond(centre).iter().all(|&v| is_refused(id::WARP_RECTILINEAR2, &wr2c(at, v))), "WarpRectilinear2 centre {at}");
+        }
+        // valid radii: 0 <= min < max <= 1
+        let radii = |min: f64, max: f64| {
+            let mut k = wr2_set(&[(0, 1.0)]);
+            (k[17], k[18]) = (min, max);
+            wr2_params(&[k], [0.5, 0.5], 0)
+        };
+        assert!(is_accepted(id::WARP_RECTILINEAR2, &radii(0.0, 1.0)), "the widest range");
+        assert!(is_accepted(id::WARP_RECTILINEAR2, &radii(-0.0, 1.0)), "a negative zero is zero");
+        assert!(is_accepted(id::WARP_RECTILINEAR2, &radii(0.0, 1.0f64.next_down())));
+        assert!(is_accepted(id::WARP_RECTILINEAR2, &radii(1.0f64.next_down(), 1.0)), "min just below max");
+        assert!(is_accepted(id::WARP_RECTILINEAR2, &radii(0.0, f64::MIN_POSITIVE)), "max just above min");
+        assert!(is_refused(id::WARP_RECTILINEAR2, &radii(0.0, 1.0f64.next_up())), "max past 1");
+        assert!(is_refused(id::WARP_RECTILINEAR2, &radii((-0.0f64).next_down(), 1.0)), "min below 0");
+        assert!(is_refused(id::WARP_RECTILINEAR2, &radii(0.5, 0.5)), "min = max");
+        assert!(is_refused(id::WARP_RECTILINEAR2, &radii(0.5, 0.5f64.next_down())), "min above max");
+        assert!(is_refused(id::WARP_RECTILINEAR2, &radii(0.0, 0.0)), "an empty range");
+        // reciprocalRadial is any non-zero LONG
+        for (value, on) in [(0u32, false), (1, true), (2, true), (u32::MAX, true)] {
+            let p = wr2_params(&[wr2_set(&[(0, 1.0)])], [0.5, 0.5], value);
+            assert!(matches!(parsed(id::WARP_RECTILINEAR2, &p), Opcode::WarpRectilinear2 { reciprocal, .. } if reciprocal == on), "{value}");
+        }
+        // the f32 limit of gains, deltas and scales (1e6)
+        for bad in [1.0e6f32.next_up(), (-1.0e6f32).next_down()] {
+            assert!(is_refused(id::GAIN_MAP, &gain_map_bytes(&[1.0, bad, 1.0, 1.0])), "{bad}");
+            assert!(is_refused(id::DELTA_PER_ROW, &per_line_bytes(&[bad])), "{bad}");
+        }
+        for good in [1.0e6f32, 1.0e6f32.next_down(), -1.0e6, (-1.0e6f32).next_up(), 0.0] {
+            assert!(is_accepted(id::GAIN_MAP, &gain_map_bytes(&[1.0, good, 1.0, 1.0])), "{good}");
+            assert!(is_accepted(id::SCALE_PER_COLUMN, &per_line_bytes(&[good])), "{good}");
+        }
+    }
+
+    /// The count limits of the readers: the most planes of a warp (4), table entries (65536), the degree of a
+    /// polynomial (8) and the opcodes of a list (4096), each at the limit (accepted), just under it and just over it
+    /// (refused, with the data that count needs so the count is the only thing wrong).
+    #[test]
+    fn the_count_limits_of_the_opcodes_are_at_exactly_their_values() {
+        // warps: 0 and 5 planes are refused, 1 to 4 accepted, in each of the three warp opcodes
+        for n in 0..=6usize {
+            let want = (1..=4).contains(&n);
+            let mut wr1 = (n as u32).to_be_bytes().to_vec();
+            wr1.extend(be(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0].repeat(n)));
+            wr1.extend(be(&[0.5, 0.5]));
+            let mut fish = (n as u32).to_be_bytes().to_vec();
+            fish.extend(be(&[1.0, 0.0, 0.0, 0.0].repeat(n)));
+            fish.extend(be(&[0.5, 0.5]));
+            let sets = vec![wr2_set(&[(0, 1.0)]); n];
+            for (op_id, p) in [(id::WARP_RECTILINEAR, wr1), (id::WARP_FISHEYE, fish), (id::WARP_RECTILINEAR2, wr2_params(&sets, [0.5, 0.5], 0))] {
+                assert_eq!(is_accepted(op_id, &p), want, "{n} planes of opcode {op_id}");
+            }
+        }
+        // a table: 65535, 65536 entries accepted, 65537 refused, none refused
+        for (n, want) in [(0usize, false), (1, true), (65535, true), (65536, true), (65537, false)] {
+            let mut p = area([0, 0, 4, 4, 0, 1, 1, 1]);
+            p.extend_from_slice(&(n as u32).to_be_bytes());
+            p.extend(std::iter::repeat_n(0u8, 2 * n));
+            assert_eq!(is_accepted(id::MAP_TABLE, &p), want, "{n} table entries");
+        }
+        // a polynomial of degree 0 to 8 is accepted, 9 and past refused (its coefficients are all there)
+        for (deg, want) in [(0usize, true), (1, true), (7, true), (8, true), (9, false), (10, false)] {
+            let mut p = area([0, 0, 4, 4, 0, 1, 1, 1]);
+            p.extend_from_slice(&(deg as u32).to_be_bytes());
+            p.extend(be(&vec![0.5; deg + 1]));
+            assert_eq!(is_accepted(id::MAP_POLYNOMIAL, &p), want, "degree {deg}");
+        }
+        // a list: 4095, 4096 read whole; 4097 read to 4096 with the last one counted as unread
+        for (declared, read, unread) in [(4095usize, 4095usize, 0usize), (4096, 4096, 0), (4097, 4096, 1), (4100, 4096, 4)] {
+            let mut w = ListWriter::new();
+            for i in 0..declared {
+                w.op(1000 + i as u32, &[]);
+            }
+            let (list, left) = parse_list_report(&w.finish());
+            assert_eq!((list.len(), left), (read, unread), "{declared} declared");
+            assert!(declared <= 4096 || list.last().map(Opcode::id) == Some(1000 + 4095), "the first {read} are the ones read");
+        }
+        // a list that declares more than it holds
+        let mut short = ListWriter::new().op(1000, &[]).finish();
+        short[..4].copy_from_slice(&4097u32.to_be_bytes());
+        assert_eq!(parse_list_report(&short).1, 4096);
     }
 
     #[test]
