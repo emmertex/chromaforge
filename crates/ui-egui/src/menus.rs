@@ -2426,7 +2426,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "dialog.smartAlbum" => {
-            // {id?}: edit that smart album's rules; without: a new one starting at Rating ≥ 3
+            // {id?}: edit that smart album's rules; without: a new one starting at Rating ≥ 3 (with `service`, a smart
+            // published collection of that publish service)
             let album = p
                 .get("id")
                 .and_then(Value::as_u64)
@@ -2446,12 +2447,16 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         })
                         .unwrap_or_default(),
                     parent: None,
+                    publish: None,
                 },
                 None => Dialog::SmartRules {
                     id: None,
                     name: p.get("name").and_then(Value::as_str).unwrap_or("").into(),
                     rules: lcc_catalog::RuleSet { rules: vec![crate::panels::rules_editor::new_rule()], ..Default::default() },
                     parent: parent_param(p),
+                    // {service}: a smart published collection of that publish service (Lightroom: Create Smart
+                    // Collection… in a publish service)
+                    publish: p.get("service").and_then(Value::as_str).map(str::to_string),
                 },
             });
             Ok(Value::Null)
@@ -4026,7 +4031,7 @@ pub fn ui_enabled(app: &LccApp, id: &str) -> bool {
         "compare.swap" | "compare.makeSelect" | "compare.set" => app.ui.view == ViewMode::Compare,
         "slideshow.togglePause" | "slideshow.next" | "slideshow.previous" | "slideshow.end" => app.ui.slideshow.is_some(),
         s if s.starts_with("dialog.merge") || (s.starts_with("merge.") && s.ends_with("Last")) => {
-            app.session.selected().len() >= 2 && app.merge.final_task.is_none()
+            app.session.selected_with_stacks().len() >= 2 && app.merge.final_task.is_none()
         }
         _ => true,
     }

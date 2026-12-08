@@ -2282,7 +2282,7 @@ pub fn context_menu(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
     crate::widgets::menu_button(ui, crate::i18n::tr("Photo Merge"), |ui| {
-        let n = app.session.selected().len();
+        let n = app.session.selected_with_stacks().len();
         for (id, label) in [
             ("dialog.mergeHdr", "HDR…"),
             ("dialog.mergePanorama", "Panorama…"),

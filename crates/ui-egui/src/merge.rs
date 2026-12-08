@@ -177,7 +177,7 @@ pub fn last_options(app: &LccApp, command: &str) -> MergeDialog {
 
 /// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LccApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
+    let ids = app.session.selected_with_stacks();
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
     }
@@ -205,7 +205,7 @@ pub enum OfferChoice {
 /// The answer to the pixel-shift question that [`open`] raised for `command`.
 pub fn answer_offer(app: &mut LccApp, command: &str, choice: OfferChoice) -> Result<Value, String> {
     app.ui.dialog = None;
-    let ids = app.session.selected();
+    let ids = app.session.selected_with_stacks();
     match choice {
         OfferChoice::PixelShift => {
             let r = start_last(app, "merge.pixelShift");
@@ -384,7 +384,7 @@ fn iso_hint(app: &mut LccApp, ids: &[PhotoId]) {
 /// Merge the selection without the dialog, with the options last used for `command` (the
 /// defaults the first time).
 pub fn start_last(app: &mut LccApp, command: &str) -> Result<Value, String> {
-    let ids = app.session.selected();
+    let ids = app.session.selected_with_stacks();
     if ids.len() < 2 {
         return Err(if command == "merge.pixelShift" {
             crate::i18n::tr_format!("Pixel Shift: {reason}", reason = crate::i18n::tr("Select the frames of a pixel-shift series"))
@@ -405,7 +405,7 @@ pub fn start_last(app: &mut LccApp, command: &str) -> Result<Value, String> {
 /// Photo ▸ Photo Merge ▸ Pixel Shift, Plain Merge: the series placed on the camera's own pattern (no measurement, no
 /// reconstruction), as the merge was made before registration.
 pub fn start_pixel_shift_plain(app: &mut LccApp) -> Result<Value, String> {
-    let ids = app.session.selected();
+    let ids = app.session.selected_with_stacks();
     if ids.len() < 2 {
         return Err(crate::i18n::tr_format!("Pixel Shift: {reason}", reason = crate::i18n::tr("Select the frames of a pixel-shift series")));
     }
@@ -421,7 +421,7 @@ pub fn start_batch(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
     }
-    let ids = app.session.targets(p).map_err(|e| e.to_string())?;
+    let ids = app.session.mark_targets(p).map_err(|e| e.to_string())?;
     let sets = app.session.catalog.bracket_sets(&ids);
     if sets.is_empty() {
         return Err(lcc_engine::merge::NO_BRACKET_SETS.into());

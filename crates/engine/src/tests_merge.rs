@@ -1769,3 +1769,50 @@ fn a_defective_photosite_in_every_pixel_shift_frame_is_not_a_block_of_outliers_i
     assert!(crate::sensor_maps::get("file:Zn").is_none(), "a merge learns nothing into the camera body's map");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A selected collapsed stack stands for all its photos in a merge, as for ratings and labels; an expanded
+/// stack, a lone photo and explicit `ids` are taken as they are.
+#[test]
+fn a_collapsed_stack_stands_for_its_photos_in_a_merge() {
+    let mut s = Session::new();
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        let id = s.catalog.alloc_photo_id();
+        let path = format!("stacked-{i}.dng");
+        let photo =
+            lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: path.clone() }, &path, "DNG", 65_535, 65_535, "2026-12-06T00:00:00Z");
+        s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+        ids.push(id);
+    }
+    s.media.file_bytes = Some(std::sync::Arc::new(|_| Err("source reader should not be called".into())));
+    let nums = |v: Vec<lcc_catalog::PhotoId>| v.into_iter().map(|p| p.0).collect::<Vec<_>>();
+    let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]];
+    let group = |s: &mut Session, top: lcc_catalog::PhotoId, rest: &[lcc_catalog::PhotoId], collapsed: bool| {
+        let op = s.catalog.group_ops(top, rest, collapsed).unwrap();
+        s.catalog.apply(op).unwrap();
+    };
+    group(&mut s, a, &[b, c], true);
+
+    // the stack alone: its three photos, and the merge runs on them (it is refused for its size, not for the count)
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    assert_eq!(nums(s.mark_targets(&json!({})).unwrap()), nums(vec![a, b, c]));
+    assert_eq!(s.selected_with_stacks().len(), 3);
+    let error = s.execute("merge.hdr", &json!({})).unwrap_err().to_string();
+    assert!(error.to_lowercase().contains("memory budget"), "{error}");
+
+    // with another photo: each photo once
+    s.execute("library.select", &json!({"ids": [d.0, a.0]})).unwrap();
+    assert_eq!(nums(s.mark_targets(&json!({})).unwrap()), nums(vec![d, a, b, c]));
+
+    // explicit ids are used as given
+    assert_eq!(nums(s.mark_targets(&json!({"ids": [a.0]})).unwrap()), vec![a.0]);
+    assert_eq!(nums(s.mark_targets(&json!({"id": a.0})).unwrap()), vec![a.0]);
+
+    // a lone photo that is in no stack is still one photo, and an expanded stack stands for nothing but its selection
+    s.execute("library.select", &json!({"ids": [d.0]})).unwrap();
+    assert_eq!(s.selected_with_stacks().len(), 1);
+    s.execute("library.select", &json!({"ids": [a.0]})).unwrap();
+    s.execute("stack.toggle", &json!({})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0, b.0]})).unwrap();
+    assert_eq!(nums(s.mark_targets(&json!({})).unwrap()), nums(vec![a, b]));
+}
