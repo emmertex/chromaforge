@@ -26,7 +26,7 @@ use lcc_geom::{Homography, Point};
 use lcc_raster::{Plane, Rgb32f};
 use rayon::prelude::*;
 
-use crate::align::{Alignment, Models, choose_model, luma as lum};
+use crate::align::{Alignment, Models, choose_model, luma as lum, model_name};
 use crate::ransac::Model;
 
 /// Side of a matched patch (pixels).
@@ -243,12 +243,15 @@ fn correlation(a: &[f32], b: impl Fn(usize, usize) -> f32) -> Option<f32> {
 }
 
 /// Translation, similarity and homography: what a handheld frame may need.
-pub const ALL_MODELS: [(Model, &str, usize); 3] =
-    [(Model::Translation, "translation", 6), (Model::Similarity, "similarity", 8), (Model::Homography, "homography", 12)];
+pub const ALL_MODELS: [(Model, &str, usize); 3] = [
+    (Model::Translation, model_name::TRANSLATION, 6),
+    (Model::Similarity, model_name::SIMILARITY, 8),
+    (Model::Homography, model_name::HOMOGRAPHY, 12),
+];
 
 /// Similarity only (a focus stack: focusing magnifies, a tripod adds nothing else, and a homography fitted to the
 /// sharp slice of a frame extrapolates badly).
-pub const SIMILARITY: [(Model, &str, usize); 1] = [(Model::Similarity, "similarity", 8)];
+pub const SIMILARITY: [(Model, &str, usize); 1] = [(Model::Similarity, model_name::SIMILARITY, 8)];
 
 /// Search radius (pixels) for a frame with no alignment to start from (the small versions found
 /// none: a bright frame mostly clipped, too little texture left for features).

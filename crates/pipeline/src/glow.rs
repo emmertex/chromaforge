@@ -67,7 +67,8 @@ impl Params {
         }
         let p = Params {
             amount: amount.min(1.0),
-            // a hair under 1, so at 100 the knee still has room and nothing glows
+            // a hair under 1, so at 100 the knee still has room; only what is at 1 or past it (clipped whites, HDR
+            // headroom) still glows there, in full
             threshold: (t * 0.98).clamp(0.0, 0.98),
             knee: ((1.0 - t) * 0.4).clamp(0.02, 0.15),
             // 0.25 % of the long edge at 0 to 10 % at 100 (exponential, like every blur control)
@@ -105,10 +106,7 @@ fn zip3(a: [f32; 3], b: [f32; 3], f: impl Fn(f32, f32) -> f32) -> [f32; 3] {
     [f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2])]
 }
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep;
 
 /// The shine weight of an encoded colour: how far above the threshold its luminance sits.
 #[inline]
@@ -132,16 +130,21 @@ impl Halo {
     fn new(img: &[[f32; 3]], w: usize, h: usize, p: &Params, px_per_long: f64) -> Halo {
         let long = w.max(h) as f32;
         let frame_long = if px_per_long.is_finite() && px_per_long >= 1.0 { px_per_long as f32 } else { long };
-        // a quarter of the window, kept between 384 and 1024 cells (never more cells than the
-        // window has pixels): a halo holds no finer detail, and every size renders the same field
-        // (within the proxy's tolerance)
+        // a quarter of the window, kept between 384 and 1024 cells along its long side (and no more
+        // than its pixels there): a halo holds no finer detail. The cells are anchored at the window's
+        // origin, so a window and the whole frame sample the field on different lattices: the same
+        // field to about a level of 8-bit output (1 measured on zoomed windows, `tests_glow`), not
+        // bit for bit
         let target = (long * 0.25).clamp(384.0, 1024.0).min(long.max(1.0));
         let k = long / target;
         // the H/V ratio lives here: resampling x by k·√ratio and y by k/√ratio, then sampling
-        // back, spreads the halo √ratio times wider horizontally than vertically
+        // back, spreads the halo √ratio times wider horizontally than vertically. A cell may be
+        // narrower than a pixel on one axis (a small window, ratio away from 1): the axes' cells
+        // keep their ratio there, not clamped to the window's pixels on one side, which gave a
+        // thumbnail or a draft preview a halo of another shape than the export's
         let r = p.ratio.sqrt();
-        let pw = ((w as f32 / (k * r)).round() as usize).clamp(1, w.max(1));
-        let ph = ((h as f32 * r / k).round() as usize).clamp(1, h.max(1));
+        let pw = ((w as f32 / (k * r)).round() as usize).max(1);
+        let ph = ((h as f32 * r / k).round() as usize).max(1);
         // the cells as they came out after rounding, so the proxy covers the window exactly
         let (cw, ch) = (w as f32 / pw as f32, h as f32 / ph as f32);
         let mut proxy = Rgb32f { width: pw, height: ph, data: vec![[0.0; 3]; pw * ph] };

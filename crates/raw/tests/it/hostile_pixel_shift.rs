@@ -3,7 +3,7 @@
 //! Every input gives a header or a clean refusal, never a panic, and takes bounded time. The seeded mutation tests use the
 //! repo's `lcc-fuzzkit` (`LCC_FUZZ_ITERS` raises their length for a longer local run).
 
-use lcc_raw::pixel_shift::{FrameHeader, HEADER_PREFIX_BYTES, SeriesError, check_subset, detect, read_header, read_header_with};
+use lcc_raw::pixel_shift::{CaptureTime, FrameHeader, HEADER_PREFIX_BYTES, SeriesError, check_subset, detect, read_header, read_header_with};
 use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t, writer::rational};
 
 /// A header-only synthetic NEF: Exif and a Nikon maker note with the pixel-shift numbers of frame `index` (all values
@@ -51,21 +51,21 @@ fn valid(index: u8) -> Vec<u8> {
 
 fn header(index: u16, counter: u32, time_ms: i64) -> FrameHeader {
     FrameHeader {
-        camera: "NIKON CORPORATION NIKON Z 8".into(),
-        lens: String::new(),
-        raw_size: (8280, 5520),
+        camera: Some("NIKON CORPORATION NIKON Z 8".into()),
+        lens: None,
+        raw_size: Some((8280, 5520)),
         image_area: Some([0, 0, 8256, 5504]),
         sensor_region: None,
-        exposure_time: 0.01,
-        f_number: 5.6,
-        iso: 64,
-        exposure_bias: 0.0,
+        exposure_time: Some(0.01),
+        f_number: Some(5.6),
+        iso: Some(64),
+        exposure_bias: Some(0.0),
         white_balance: None,
         shot_count: Some(16),
         index: Some(index),
         counter: Some(counter),
-        time_ms: Some(time_ms),
-        position: None,
+        time: Some(CaptureTime { ms: time_ms, subsecond: true }),
+        unusable: Vec::new(),
     }
 }
 
@@ -103,7 +103,7 @@ fn tags_of_the_wrong_type_or_count_give_a_header_or_an_error() {
             });
             // (a header or a refusal; the point is that it returns)
             let _ = read_header(&bytes);
-            let _ = read_header_with(&bytes[..bytes.len().min(HEADER_PREFIX_BYTES)], bytes.len() as u64, || Some(bytes.clone()));
+            let _ = read_header_with(&bytes[..bytes.len().min(HEADER_PREFIX_BYTES)], bytes.len() as u64, || Ok(bytes.clone()));
             let _ = (tag, what);
         }
     }
@@ -168,13 +168,18 @@ fn any_shot_count_is_judged_without_a_panic() {
     }
 }
 
-/// Exposure counters that wrap around are still one burst; the numbers at the ends of their range are no overflow.
+/// Exposure counters that would wrap around (u32::MAX to 0) are not a burst: a series never comes near 2^32 exposures, so a
+/// wrap is a damaged value. The numbers at the ends of their range are no overflow, and the end of the range reached
+/// without wrapping is fine.
 #[test]
-fn counters_that_wrap_are_one_burst_and_the_extremes_do_not_overflow() {
+fn counters_that_wrap_are_no_burst_and_the_extremes_do_not_overflow() {
     let wrapping: Vec<FrameHeader> = (1..=16u16).map(|i| header(i, (u32::MAX - 7).wrapping_add(u32::from(i)), i64::from(i) * 120)).collect();
-    assert_eq!(detect(&wrapping).map(|s| s.count), Ok(16));
-    assert_eq!(check_subset(&wrapping, 16), Ok(()));
-    assert_eq!(check_subset(&wrapping[3..9], 16), Ok(()));
+    assert_eq!(detect(&wrapping).map(|s| s.count), Err(SeriesError::CounterGap));
+    assert_eq!(check_subset(&wrapping, 16), Err(SeriesError::CounterGap));
+    assert_eq!(check_subset(&wrapping[3..9], 16), Err(SeriesError::CounterGap));
+    let top: Vec<FrameHeader> = (1..=16u16).map(|i| header(i, u32::MAX - 16 + u32::from(i), i64::from(i) * 120)).collect();
+    assert_eq!(detect(&top).map(|s| s.count), Ok(16));
+    assert_eq!(check_subset(&top[3..9], 16), Ok(()));
     // times at the ends of their range
     for time in [i64::MIN, i64::MIN / 2, -1, 0, i64::MAX / 2, i64::MAX] {
         let hs: Vec<FrameHeader> = (1..=16u16).map(|i| header(i, 100 + u32::from(i), if i % 2 == 0 { time } else { 0 })).collect();
@@ -196,11 +201,11 @@ fn a_subset_of_a_series_is_checked_against_the_frame_numbers() {
     // a frame twice, a frame past the shots, another camera, another exposure, times going backwards
     assert_eq!(check_subset(&[hs[0].clone(), hs[0].clone()], 16), Err(SeriesError::Duplicate(2)));
     assert!(check_subset(&hs, 4).is_err());
-    let other_camera = FrameHeader { camera: "NIKON CORPORATION NIKON Z 9".into(), ..hs[1].clone() };
+    let other_camera = FrameHeader { camera: Some("NIKON CORPORATION NIKON Z 9".into()), ..hs[1].clone() };
     assert_eq!(check_subset(&[hs[0].clone(), other_camera], 16), Err(SeriesError::MixedCamera));
-    let other_exposure = FrameHeader { iso: 800, ..hs[1].clone() };
+    let other_exposure = FrameHeader { iso: Some(800), ..hs[1].clone() };
     assert_eq!(check_subset(&[hs[0].clone(), other_exposure], 16), Err(SeriesError::MixedExposure));
-    let backwards = FrameHeader { time_ms: Some(0), ..hs[2].clone() };
+    let backwards = FrameHeader { time: Some(CaptureTime { ms: 0, subsecond: true }), ..hs[2].clone() };
     assert_eq!(check_subset(&[hs[0].clone(), backwards], 16), Err(SeriesError::TimeGap));
 }
 
@@ -220,8 +225,8 @@ fn looping_overlapping_and_cut_tiffs_end() {
     let bytes = valid(5);
     for n in (0..bytes.len()).step_by(7) {
         let _ = read_header(&bytes[..n]);
-        let _ = read_header_with(&bytes[..n], bytes.len() as u64, || None);
-        let _ = read_header_with(&bytes[..n], bytes.len() as u64, || Some(bytes.clone()));
+        let _ = read_header_with(&bytes[..n], bytes.len() as u64, || Err(std::io::Error::other("no")));
+        let _ = read_header_with(&bytes[..n], bytes.len() as u64, || Ok(bytes.clone()));
     }
     // nothing, a few bytes, text
     for junk in [&b""[..], b"I", b"II*", b"II*\0", b"not a tiff at all"] {
@@ -238,7 +243,7 @@ fn mutated_headers_never_panic() {
             let _ = detect(std::slice::from_ref(&h));
             let _ = check_subset(std::slice::from_ref(&h), 16);
         }
-        let _ = read_header_with(b.get(..b.len().min(300)).unwrap_or_default(), b.len() as u64, || Some(b.to_vec()));
+        let _ = read_header_with(b.get(..b.len().min(300)).unwrap_or_default(), b.len() as u64, || Ok(b.to_vec()));
     });
 }
 
@@ -266,10 +271,23 @@ fn random_header_sets_never_panic() {
                     h.counter = None;
                 }
                 if rng.chance(10) {
-                    h.time_ms = None;
+                    h.time = None;
                 }
                 if rng.chance(10) {
-                    h.camera = "OTHER".into();
+                    h.camera = Some("OTHER".into());
+                }
+                // fields that are absent on some frames, and values that are not numbers
+                if rng.chance(10) {
+                    h.iso = None;
+                }
+                if rng.chance(10) {
+                    h.raw_size = None;
+                }
+                if rng.chance(10) {
+                    h.exposure_time = Some(f64::NAN);
+                }
+                if rng.chance(10) {
+                    h.white_balance = Some([f64::INFINITY, 1.0, 1.0, f64::NAN]);
                 }
                 h
             })

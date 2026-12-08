@@ -100,6 +100,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/cull_scan.rs::show_message_toast::Toast::new::<text>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/dng_update_task.rs::poll::toast::DNG previews were updated in a different catalog",
    "class": "result"
   },
@@ -214,7 +218,8 @@
   },
   {
    "key": "crates/ui-egui/src/export_task.rs::poll::toast::<msg>",
-   "class": "result"
+   "class": "result",
+   "mixed": "the text is a failure when `export_failed` or `photos_failed` is set, and then it is said with `toast_error`; a plain toast is the success path"
   },
   {
    "key": "crates/ui-egui/src/export_task.rs::poll::toast_error::Export stopped unexpectedly",
@@ -371,6 +376,22 @@
   {
    "key": "crates/ui-egui/src/lightroom_import.rs::terminal::toast::<message>",
    "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast::Lightroom import cancelled",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast_error::Lightroom publish import failed: {e}",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast::<message>",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/lightroom_publish.rs::start::toast_error::Lightroom publish import failed: {e}#2",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/machine_test.rs::poll::toast::<crate::i18n::tr(&report.summary).to_string()>",
@@ -1006,6 +1027,18 @@
    "note": "a spot that cannot be read"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Re-evaluated cached scores: {n}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Burst stacks updated: {n}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Applied culling badges: {n}",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Saved watermark preset “{}”",
    "class": "result"
   },
@@ -1030,6 +1063,14 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Trained prototypes from {faces} confirmed faces across {people} people.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::Training prototypes ({photos} photos to embed)…",
+   "class": "progress"
+  },
+  {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#5",
    "class": "failure"
   },
@@ -1048,6 +1089,10 @@
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast_error::<e>#7",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/dialogs.rs::show::toast::<text>#2",
+   "class": "guidance"
   },
   {
    "key": "crates/ui-egui/src/panels/dialogs.rs::show_model_folder::toast_error::<e>",
@@ -1222,6 +1267,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/faces.rs::pump::toast::Trained prototypes from {faces} confirmed faces across {people} people.",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/faces.rs::watch_downloads::toast::<text>",
    "class": "result"
   },
@@ -1377,6 +1426,10 @@
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_error::<e>#4",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_with_action::<text>",
+   "class": "button"
   },
   {
    "key": "crates/ui-egui/src/panels/left.rs::folder_menu::toast_error::<e>#5",
@@ -1600,6 +1653,18 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/person.rs::run_prototype_training::toast::Trained prototypes from {faces} confirmed faces across {people} people.",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/person.rs::run_prototype_training::toast::Training prototypes ({photos} photos to embed)…",
+   "class": "progress"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/person.rs::run_prototype_training::toast_error::<error>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/person.rs::batch_bar::toast_error::<error>",
    "class": "failure"
   },
@@ -1721,11 +1786,19 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/presets_manager.rs::body::toast::Built-in presets restored ({n} changes undone)",
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::body::toast::<msg>",
    "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/presets_manager.rs::body::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::body::toast::Built-in presets restored ({n} changes undone)",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/presets_manager.rs::body::toast_error::<e>#2",
    "class": "failure"
   },
   {
@@ -1765,20 +1838,20 @@
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<msg>",
-   "class": "failure"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast::<msg>",
-   "class": "result"
-  },
-  {
-   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e.to_string()>#2",
-   "class": "failure"
-  },
-  {
    "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e>",
    "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::publish::toast_error::<e>#2",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::show_result::toast_error::<msg>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/publish.rs::show_result::toast::<msg>",
+   "class": "result"
   },
   {
    "key": "crates/ui-egui/src/panels/quick_develop.rs::show::toast_error::<e>",
@@ -2152,6 +2225,10 @@
    "class": "result"
   },
   {
+   "key": "crates/ui-egui/src/render_dng_task.rs::poll::toast_error::<e.to_string()>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/render_dng_task.rs::poll::toast::<msg>",
    "class": "result"
   },
@@ -2195,7 +2272,8 @@
   },
   {
    "key": "crates/ui-egui/src/slideshow_export.rs::poll::toast::<msg>",
-   "class": "result"
+   "class": "result",
+   "mixed": "a failure (`failed`) is said with `toast_error` in the branch above; a plain toast is the success path"
   },
   {
    "key": "crates/ui-egui/src/slideshow_ui.rs::export::toast::<msg.clone()>",

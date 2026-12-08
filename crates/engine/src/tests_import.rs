@@ -1968,6 +1968,49 @@ fn cube_luts_become_profiles() {
     let _ = std::fs::remove_dir_all(&lib);
 }
 
+/// A library's own copy that the reader now refuses (it was imported before a stricter reader) is
+/// reported as unloaded with the reason in the profile menu and `profiles.list`, not only logged;
+/// a copy that loads carries no such field.
+#[test]
+fn an_imported_cube_the_reader_now_refuses_is_reported_unloaded() {
+    let src = temp_dir("cubeunl-src");
+    let lib = temp_dir("cubeunl-lib");
+    let body = "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+    std::fs::write(src.join("good.cube"), format!("LUT_3D_SIZE 2\n{body}")).unwrap();
+    std::fs::write(src.join("later.cube"), format!("LUT_3D_SIZE 2\n{body}")).unwrap();
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, true).unwrap();
+    let r = s.execute("profile.import", &json!({"paths": [src.to_string_lossy()]})).unwrap();
+    assert_eq!(r["imported"].as_array().unwrap().len(), 2, "{r}");
+    let id_of =
+        |r: &Value, name: &str| r["imported"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap()["id"].as_str().unwrap().to_string();
+    let (good, later) = (id_of(&r, "good"), id_of(&r, "later"));
+    // the copy of `later` is one a stricter reader refuses (a range keyword that changes the mapping)
+    let copy = s.lut_profiles.iter().find(|p| p.id == later).map(|p| p.file.clone()).unwrap();
+    std::fs::write(&copy, format!("LUT_3D_SIZE 2\nLUT_IN_VIDEO_RANGE 16 235\n{body}")).unwrap();
+    drop(s);
+    for id in [&good, &later] {
+        lcc_pipeline::lut::unregister(id);
+    }
+    let mut s = Session::new().with_fs();
+    s.open_library(&lib, false).unwrap();
+    assert!(lcc_pipeline::lut::get(&good).is_some() && lcc_pipeline::lut::get(&later).is_none());
+    let listed = s.execute("profiles.list", &json!({})).unwrap();
+    let find = |id: &str| listed.as_array().unwrap().iter().find(|p| p["id"] == id).cloned().unwrap();
+    assert!(find(&later)["unloaded"].as_str().is_some_and(|w| !w.is_empty()), "{}", find(&later));
+    assert!(find(&good).get("unloaded").is_none(), "{}", find(&good));
+    let menu = s.profile_menu();
+    let in_groups =
+        |id: &str| menu["groups"].as_array().unwrap().iter().flat_map(|g| g["profiles"].as_array().unwrap().clone()).find(|p| p["id"] == id).unwrap();
+    assert!(in_groups(&later).get("unloaded").is_some() && in_groups(&good).get("unloaded").is_none());
+    // deleting it clears the record
+    s.execute("profile.deleteImported", &json!({"id": later})).unwrap();
+    assert_eq!(s.lut_unloaded_reason(&later), None);
+    lcc_pipeline::lut::unregister(&good);
+    let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&lib);
+}
+
 /// Without a library on disk an imported LUT lives only in this session: no copy of it is
 /// left in the temp folder (#1952).
 #[test]
@@ -2188,7 +2231,7 @@ fn assisted_culling_groups_bursts_and_scores_focus() {
     }
     let other = by_name(&s, "d_other.png");
     s.commit("t", lcc_catalog::Op::SetCaptured { id: other, captured: Some("2026-05-01T10:00:04".into()) }).unwrap();
-    let r = s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": 0.0, "pickBest": true})).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": 0.0, "pickBest": true, "wait": true})).unwrap();
     assert_eq!(r["groups"], 1, "{r}");
     let a = |s: &Session, n: &str| s.catalog.photo(by_name(s, n)).unwrap().analysis.unwrap();
     let (soft, sharp, softer, odd) = (a(&s, "a_soft.png"), a(&s, "b_sharp.png"), a(&s, "c_softer.png"), a(&s, "d_other.png"));
@@ -2199,7 +2242,7 @@ fn assisted_culling_groups_bursts_and_scores_focus() {
     assert_eq!(s.catalog.photo(by_name(&s, "b_sharp.png")).unwrap().flag, lcc_catalog::Flag::Pick);
     // reject the blurry ones (by score), as a rule too
     let cut = (soft.sharpness + sharp.sharpness) / 2.0;
-    s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": cut})).unwrap();
+    s.execute("photo.analyze", &json!({"ids": ids, "rejectBelow": cut, "wait": true})).unwrap();
     assert_eq!(s.catalog.photo(by_name(&s, "c_softer.png")).unwrap().flag, lcc_catalog::Flag::Reject);
     s.execute("library.filter", &json!({"ruleSet": {"rules": [{"field": "bestOfGroup", "op": "is", "value": true}]}})).unwrap();
     let vis = s.visible_cloned();
@@ -2214,7 +2257,7 @@ fn assisted_culling_scores_a_photo_once_and_persists_aesthetic_and_cull_score() 
     let mut s = Session::with_demo();
     let id = s.visible_cloned()[0];
     // a photo listed twice is analysed once and is not a burst with itself
-    let r = s.execute("photo.analyze", &json!({"ids": [id.0, id.0]})).unwrap();
+    let r = s.execute("photo.analyze", &json!({"ids": [id.0, id.0], "wait": true})).unwrap();
     assert_eq!(r["groups"], 0, "a photo listed twice is not a burst of two: {r}");
     assert_eq!(r["photos"].as_array().map(Vec::len), Some(1), "{r}");
     let row = &r["photos"][0];
@@ -2267,7 +2310,7 @@ fn assisted_culling_groups_bursts_across_month_end_and_within_adjustable_limits(
     ] {
         s.commit("t", lcc_catalog::Op::SetCaptured { id: a, captured: Some(before.into()) }).unwrap();
         s.commit("t", lcc_catalog::Op::SetCaptured { id: b, captured: Some(after.into()) }).unwrap();
-        let r = s.execute("photo.analyze", &json!({"ids": ids})).unwrap();
+        let r = s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap();
         assert_eq!(r["groups"], 1, "shots 1 s apart ({before} / {after}) must form a burst: {r}");
     }
     // `burstGap` and `similarity` move the burst limits (#2275), and values out of range are refused before
@@ -2275,10 +2318,10 @@ fn assisted_culling_groups_bursts_across_month_end_and_within_adjustable_limits(
     s.commit("t", lcc_catalog::Op::SetCaptured { id: a, captured: Some("2026-05-01T10:00:00".into()) }).unwrap();
     s.commit("t", lcc_catalog::Op::SetCaptured { id: b, captured: Some("2026-05-01T10:00:15".into()) }).unwrap();
     // 15 s apart: past the default 10 s, inside a 20 s gap
-    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids})).unwrap()["groups"], 0);
-    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20})).unwrap()["groups"], 1);
+    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids, "wait": true})).unwrap()["groups"], 0);
+    assert_eq!(s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20, "wait": true})).unwrap()["groups"], 1);
     // the look-alike pair is a burst at the default similarity, not when it must be identical
-    let strict = s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20, "similarity": 1.0})).unwrap();
+    let strict = s.execute("photo.analyze", &json!({"ids": ids, "burstGap": 20, "similarity": 1.0, "wait": true})).unwrap();
     assert_eq!(strict["groups"], 0, "{strict}");
     let undo_before = s.commits();
     for bad in

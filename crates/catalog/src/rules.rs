@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Catalog, Photo, Source};
+use crate::{Catalog, Photo, QualityScan, Source};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -278,6 +278,14 @@ pub const FIELDS: &[(&str, &str, Kind)] = &[
     ("aesthetic", "Aesthetic", Kind::Number),
     ("cullScore", "Cull Score", Kind::Number),
     ("suggestedStars", "Suggested Stars (assisted culling)", Kind::Number),
+    ("cullBadge", "Cull Badge", Kind::Choice(&[("select", "Select"), ("review", "Review"), ("reject", "Reject"), ("cleared", "Cleared")])),
+    ("subjectFocus", "Subject Focus", Kind::Number),
+    ("eyeFocus", "Eye Focus", Kind::Number),
+    ("eyesState", "Eyes State", Kind::Choice(&[("open", "Open"), ("closed", "Closed"), ("uncertain", "Can't Tell"), ("none", "No Faces")])),
+    ("misfireScore", "Misfire Score", Kind::Number),
+    ("underexposedScore", "Underexposed Score", Kind::Number),
+    ("overexposedScore", "Overexposed Score", Kind::Number),
+    ("documentScore", "Document Score", Kind::Number),
     // Image Quality Scanner (issue #1313)
     ("qualityScore", "Quality Score", Kind::Number),
     ("qualitySharpness", "Sharpness (quality scan)", Kind::Number),
@@ -370,7 +378,26 @@ pub const FIELD_GROUPS: &[(&str, &[&str])] = &[
             "vignettingReference",
         ],
     ),
-    ("Assisted Culling", &["sharpness", "bestOfGroup", "clipped", "eyesOpen", "aesthetic", "cullScore", "suggestedStars"]),
+    (
+        "Assisted Culling",
+        &[
+            "sharpness",
+            "bestOfGroup",
+            "clipped",
+            "eyesOpen",
+            "aesthetic",
+            "cullScore",
+            "suggestedStars",
+            "cullBadge",
+            "subjectFocus",
+            "eyeFocus",
+            "eyesState",
+            "misfireScore",
+            "underexposedScore",
+            "overexposedScore",
+            "documentScore",
+        ],
+    ),
     ("Image Quality", &["qualityScore", "qualitySharpness", "qualityNoise", "qualityExposure", "qualityCompression", "qualityVerdict"]),
 ];
 
@@ -1075,16 +1102,28 @@ fn kind_name(k: crate::MediaKind) -> &'static str {
 
 fn lower(v: &Value) -> String {
     match v {
-        Value::String(s) => s.trim().to_lowercase(),
+        Value::String(s) => folded(s.trim()),
         Value::Null => String::new(),
-        other => other.to_string().to_lowercase(),
+        other => folded(&other.to_string()),
+    }
+}
+
+/// `s` lower-cased and in Unicode's composed form (NFC), as every text rule compares it: an accented letter can be
+/// stored as one character or as a letter and a combining accent (macOS file names are decomposed, typed text is
+/// composed), and both must match. Text that is composed already (all ASCII text is) is only lower-cased.
+pub(crate) fn folded(s: &str) -> String {
+    use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+    let lower = s.to_lowercase();
+    match is_nfc_quick(lower.chars()) {
+        IsNormalized::Yes => lower,
+        _ => lower.nfc().collect(),
     }
 }
 
 /// The text a Text rule looks through: every searched field of `p`, trimmed and lower-cased.
 pub(crate) fn rule_text_of(p: &Photo) -> String {
     let m = &p.meta;
-    [
+    let text = [
         p.file_name.as_str(),
         &m.title,
         &m.caption,
@@ -1105,9 +1144,8 @@ pub(crate) fn rule_text_of(p: &Photo) -> String {
         p.copy_name.as_deref().unwrap_or(""),
         &p.plugin_fields.values().map(plugin_value_text).collect::<Vec<_>>().join(" "),
     ]
-    .join(" ")
-    .trim()
-    .to_lowercase()
+    .join(" ");
+    folded(text.trim())
 }
 
 /// The IPTC fields of `p` joined, for Any Searchable IPTC.
@@ -1142,7 +1180,7 @@ fn exif_text_of(p: &Photo) -> String {
 }
 
 fn text_op(op: &str, have: &str, want: &str) -> bool {
-    text_op_lowered(op, &have.trim().to_lowercase(), want)
+    text_op_lowered(op, &folded(have.trim()), want)
 }
 
 /// [`text_op`] on text trimmed and lower-cased already.
@@ -1168,7 +1206,7 @@ fn names_op<S: AsRef<str>>(op: &str, names: &[S], want: &str) -> bool {
         "isEmpty" => names.clone().all(|n| n.trim().is_empty()),
         "isNotEmpty" => names.clone().any(|n| !n.trim().is_empty()),
         "notContains" => !names.clone().any(|n| text_op("contains", n, want)),
-        _ => names.clone().any(|n| text_op(op, n, want) || (op == "is" && n.to_lowercase().split('|').any(|part| part.trim() == want))),
+        _ => names.clone().any(|n| text_op(op, n, want) || (op == "is" && folded(n).split('|').any(|part| part.trim() == want))),
     }
 }
 
@@ -1665,7 +1703,7 @@ impl Rule {
             "label" => {
                 let l = p.label.map_or("none", label_colour);
                 // custom label names count too
-                let named = p.label.is_some_and(|l| cat.custom_label_name(l).map_or(label_colour(l) == want, |n| n.to_lowercase() == want));
+                let named = p.label.is_some_and(|l| cat.custom_label_name(l).map_or(label_colour(l) == want, |n| folded(n) == want));
                 (l == want || named) == (op == "is")
             }
             "kind" => (kind_name(p.kind) == want) == (op == "is"),
@@ -1733,8 +1771,8 @@ impl Rule {
                 let want = want.replace('\\', "/");
                 match op {
                     // the whole string, spaces included (not word by word like the other text fields)
-                    "contains" => !want.trim().is_empty() && path.to_lowercase().contains(want.trim()),
-                    "notContains" => want.trim().is_empty() || !path.to_lowercase().contains(want.trim()),
+                    "contains" => !want.trim().is_empty() && folded(&path).contains(want.trim()),
+                    "notContains" => want.trim().is_empty() || !folded(&path).contains(want.trim()),
                     _ => text_op(op, &path, &want),
                 }
             }
@@ -1769,8 +1807,8 @@ impl Rule {
                 };
                 let want = want.replace('\\', "/");
                 match op {
-                    "contains" => !want.trim().is_empty() && folder.to_lowercase().contains(want.trim()),
-                    "notContains" => want.trim().is_empty() || !folder.to_lowercase().contains(want.trim()),
+                    "contains" => !want.trim().is_empty() && folded(&folder).contains(want.trim()),
+                    "notContains" => want.trim().is_empty() || !folded(&folder).contains(want.trim()),
                     _ => text_op(op, &folder, &want),
                 }
             }
@@ -1831,7 +1869,30 @@ impl Rule {
             "aesthetic" => num_op(op, p.analysis.and_then(|a| a.aesthetic).map(|v| v as f64), value),
             "cullScore" => num_op(op, p.analysis.and_then(|a| a.cull_score).map(|v| v as f64), value),
             "suggestedStars" => num_op(op, p.analysis.and_then(|a| a.suggested).map(f64::from), value),
-            "qualityScore" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.score)), value),
+            "cullBadge" => {
+                let have = p.cull_report.as_deref().map(crate::CullReport::badge_key);
+                match op {
+                    "is" => have == Some(want.as_str()),
+                    "isNot" => have != Some(want.as_str()),
+                    _ => false,
+                }
+            }
+            "subjectFocus" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.subject_focus)), value),
+            "eyeFocus" => num_op(op, p.cull_report.as_deref().and_then(|r| r.eye_focus).map(f64::from), value),
+            "eyesState" => {
+                let have = p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| r.eyes.as_str());
+                match op {
+                    "is" => have == Some(want.as_str()),
+                    "isNot" => have != Some(want.as_str()),
+                    _ => false,
+                }
+            }
+            "misfireScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.misfire)), value),
+            "underexposedScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.underexposed)), value),
+            "overexposedScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.overexposed)), value),
+            "documentScore" => num_op(op, p.cull_report.as_deref().filter(|r| r.is_measured()).map(|r| f64::from(r.document)), value),
+            // (a scan nothing was scored for has no score to compare: none, as for a photo never scanned)
+            "qualityScore" => num_op(op, p.analysis.and_then(|a| a.quality).filter(QualityScan::has_score).map(|q| f64::from(q.score)), value),
             "qualitySharpness" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.sharpness)), value),
             "qualityNoise" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.noise)), value),
             "qualityExposure" => num_op(op, p.analysis.and_then(|a| a.quality).map(|q| f64::from(q.exposure)), value),
@@ -2179,6 +2240,30 @@ mod tests {
         assert!(m(&p, "focalLength", "gte", json!("5.6mm")), "≥ 5.6 mm includes 5.6 mm");
         assert!(!m(&p, "focalLength", "lt", json!(5.6)), "< 5.6 mm leaves out 5.6 mm");
         assert!(!m(&p, "aperture", "gte", json!(1e300)), "a number too large for f32 matches nothing");
+    }
+
+    /// An accented letter is one character in typed text (NFC) and a letter plus a combining accent in a macOS file
+    /// name (NFD). A text rule matches either way round.
+    #[test]
+    fn text_rules_match_accented_text_in_either_unicode_form() {
+        let cat = Catalog::new();
+        let composed = "\u{d3}scar Espa\u{f1}a"; // Ó, ñ as one character each
+        let decomposed = "O\u{301}scar Espan\u{303}a"; // O + ◌́, n + ◌̃
+        for (stored, typed) in [(decomposed, composed), (composed, decomposed)] {
+            let mut p = photo(1);
+            p.source = Source::File { path: format!("/Photos/{stored} 2026/IMG_1.CR2") };
+            p.meta.caption = format!("Visit {stored}");
+            p.meta.keywords = vec![format!("Trips|{stored}")];
+            let first = typed.split(' ').next().unwrap();
+            let m = |field: &str, op: &str, value: &str| rs(json!({"rules": [{"field": field, "op": op, "value": value}]})).matches(&p, &cat);
+            assert!(m("folder", "contains", first), "folder {stored:?} contains {first:?}");
+            assert!(!m("folder", "notContains", first), "folder notContains {first:?}");
+            assert!(m("filePath", "contains", &format!("/{typed} 2026/")), "file path");
+            assert!(m("caption", "contains", typed), "caption");
+            assert!(m("text", "contains", first), "any searchable text");
+            assert!(m("keywords", "is", typed), "one level of a keyword");
+            assert!(m("folder", "endsWith", &format!("{typed} 2026")), "folder ends with");
+        }
     }
 
     #[test]

@@ -69,8 +69,8 @@ pub(crate) fn display_label(chip: &FilterChip, filter: &lcc_catalog::Filter, cat
             None => format!("{} {day}", tr("Captured on")),
         };
     }
-    if chip.clear.get("quality").is_some() {
-        // the whole label is a catalog entry ("Quality: to review")
+    if chip.clear.get("quality").is_some() || chip.clear.get("cullBadge").is_some() || chip.clear.get("cullReason").is_some() {
+        // the whole label is a catalog entry ("Quality: to review", "Cull: select", "Cull issue: closed eyes")
         return tr(&chip.label).to_string();
     }
     if chip.clear.get("semantic").is_some()

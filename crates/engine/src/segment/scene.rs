@@ -104,35 +104,19 @@ pub(crate) fn selection(s: &lcc_segment::scene::Scene) -> lcc_pipeline::scene_mo
 /// Install the model in `dir` as the pipeline's scene model (loaded on first use).
 #[cfg(feature = "sam")]
 fn install(dir: &Path, activity: Activity) {
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::Arc;
 
-    use lcc_segment::scene::SceneModel;
-
-    let dir = dir.to_path_buf();
-    let model: Mutex<Option<SceneModel>> = Mutex::new(None);
+    let runner = Arc::new(runner::SceneRunner::new(dir.to_path_buf()));
     let run = move |rgb: &[u8], w: usize, h: usize| -> Option<lcc_pipeline::scene_model::SceneSelection> {
         let _task = activity.start(
             "segment",
             "Finding sky, water, plants and people",
             crate::activity::Cancel::Drop("one model run inside a render; writes nothing"),
         );
-        let mut m = model.lock().unwrap_or_else(PoisonError::into_inner);
-        if m.is_none() {
-            match SceneModel::load(&dir).or_else(|e| {
-                log::warn!("scene model on the GPU: {e}; using the CPU");
-                SceneModel::load_cpu(&dir)
-            }) {
-                Ok(s) => *m = Some(s),
-                Err(e) => {
-                    log::warn!("scene model: {e}");
-                    return None;
-                }
-            }
-        }
         let started = std::time::Instant::now();
-        match m.as_ref()?.segment(rgb, w, h) {
-            Ok(s) => {
-                log::info!("scene model: {w}×{h} in {:?}", started.elapsed());
+        match runner.segment(rgb, w, h) {
+            Ok((s, on)) => {
+                log::info!("scene model: {w}×{h} in {:?} on {on}", started.elapsed());
                 Some(selection(&s))
             }
             Err(e) => {
@@ -142,6 +126,126 @@ fn install(dir: &Path, activity: Activity) {
         }
     };
     lcc_pipeline::scene_model::set_scene_model(Some(Arc::new(run)));
+}
+
+/// Runs the scene model on the graphics cards (one per card, each photo on the card that would finish it first, like the subject model) and on
+/// the processor (candle: Metal on macOS) when no card can.
+#[cfg(feature = "sam")]
+pub mod runner {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use lcc_gpu::birefnet::{self as gpu, Card};
+    use lcc_segment::scene::{self as cpu, Scene, SceneModel};
+
+    use crate::segment::subject::runner::{Cards, Ck, checkpoint};
+
+    pub struct SceneRunner {
+        dir: PathBuf,
+        cards: Cards<gpu::Scene>,
+        checkpoint: Mutex<Option<Arc<Ck>>>,
+        cpu: Mutex<Option<SceneModel>>,
+    }
+
+    impl SceneRunner {
+        pub fn new(dir: PathBuf) -> Self {
+            Self { dir, cards: Cards::new(), checkpoint: Mutex::new(None), cpu: Mutex::new(None) }
+        }
+
+        fn load(&self, card: Card) -> Result<gpu::Scene, String> {
+            let ck = checkpoint(&self.checkpoint, &self.dir.join(lcc_segment::WEIGHTS_FILE))?;
+            let started = std::time::Instant::now();
+            let m = gpu::load_scene(card, &*ck)?;
+            log::info!("scene model: loaded on {} in {:?}, {} MiB of weights", m.device(), started.elapsed(), m.memory().0 >> 20);
+            Ok(m)
+        }
+
+        /// The scene of an RGB image (8-bit, row-major, `w × h`) and where it ran: on a graphics card, else the CPU.
+        pub fn segment(&self, rgb: &[u8], w: usize, h: usize) -> Result<(Scene, String), String> {
+            let (planar, iw, ih) = SceneModel::preprocess(rgb, w, h).map_err(|e| e.to_string())?;
+            let ran = self.cards.run("scene model", |c| self.load(c), |m| Ok((m.run(&planar)?, m.device())));
+            match ran {
+                Some((raw, on)) => {
+                    Ok((cpu::postprocess_values(raw.mask_logits, raw.class_logits, raw.queries, iw, ih).map_err(|e| e.to_string())?, on))
+                }
+                None => Ok((self.on_cpu(rgb, w, h)?, "the CPU".into())),
+            }
+        }
+
+        /// Device memory of the model on `card` (benchmarks), loaded if need be: see `Runner::memory_on`.
+        pub fn memory_on(&self, card: Card) -> Result<(u64, u64), String> {
+            Ok(self.cards.model_on(card, |c| self.load(c))?.memory())
+        }
+
+        /// Only the model on `card` (tests and benchmarks), loaded if need be.
+        pub fn segment_on(&self, card: Card, rgb: &[u8], w: usize, h: usize) -> Result<Scene, String> {
+            let (planar, iw, ih) = SceneModel::preprocess(rgb, w, h).map_err(|e| e.to_string())?;
+            let m = self.cards.model_on(card, |c| self.load(c))?;
+            let raw = m.run(&planar)?;
+            cpu::postprocess_values(raw.mask_logits, raw.class_logits, raw.queries, iw, ih).map_err(|e| e.to_string())
+        }
+
+        /// The candle model: Metal on macOS (when a GPU is there), else the CPU.
+        pub fn on_cpu(&self, rgb: &[u8], w: usize, h: usize) -> Result<Scene, String> {
+            let mut m = self.cpu.lock().unwrap_or_else(PoisonError::into_inner);
+            if m.is_none() {
+                let s = SceneModel::load(&self.dir)
+                    .or_else(|e| {
+                        log::warn!("scene model on the GPU: {e}; using the CPU");
+                        SceneModel::load_cpu(&self.dir)
+                    })
+                    .map_err(|e| e.to_string())?;
+                *m = Some(s);
+            }
+            m.as_ref().ok_or("no model")?.segment(rgb, w, h).map_err(|e| e.to_string())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The scene model on each graphics card gives the CPU's raw outputs (the full EoMT-S layout, random weights).
+        #[test]
+        fn the_scene_model_on_a_graphics_card_matches_the_cpu() {
+            let dir = std::env::temp_dir().join(format!("lcc-scene-gpu-{}", std::process::id()));
+            cpu::write_random_checkpoint(&dir).unwrap();
+            let (w, h) = (120, 90);
+            let rgb: Vec<u8> = (0..w * h * 3).map(|i| ((i * 37 + (i / (w * 3)) * 11) % 251) as u8).collect();
+            let reference = SceneModel::load_cpu(&dir).unwrap();
+            let (want_masks, want_classes) = reference.raw_values(&rgb, w, h).unwrap();
+            let ck = Ck(lcc_segment::birefnet::Checkpoint::open(&dir.join(lcc_segment::WEIGHTS_FILE)).unwrap());
+            let (planar, _, _) = SceneModel::preprocess(&rgb, w, h).unwrap();
+            let rel = |a: &[f32], b: &[f32]| {
+                let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);
+                a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max) / scale
+            };
+            let mut ran = 0;
+            for card in gpu::CARDS {
+                let m = match gpu::load_scene(card, &ck) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("{}: {e}", card.id());
+                        continue;
+                    }
+                };
+                for big in [false, true] {
+                    gpu::big_tiles_always(big);
+                    let raw = m.run(&planar);
+                    gpu::big_tiles_always(false);
+                    let raw = raw.unwrap();
+                    assert_eq!((raw.mask_logits.len(), raw.class_logits.len()), (want_masks.len(), want_classes.len()));
+                    let (em, ec) = (rel(&raw.mask_logits, &want_masks), rel(&raw.class_logits, &want_classes));
+                    assert!(em < 2e-3 && ec < 2e-3, "{} (large tiles {big}): masks differ by {em}, classes by {ec} (relative)", m.device());
+                }
+                ran += 1;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            if ran == 0 {
+                lcc_testkit::skip!(Gpu, "no graphics card for the scene model");
+            }
+        }
+    }
 }
 
 #[cfg(not(feature = "sam"))]

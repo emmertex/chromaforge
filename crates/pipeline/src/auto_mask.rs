@@ -177,7 +177,9 @@ fn bilinear(p: &Plane, fx: f32, fy: f32) -> f32 {
 
 /// The uncropped frame the analysis grid is stored in: no crop and no output flips, because
 /// [`sample`] maps the grid through the render frame's own flips (flipping here would apply them twice).
-fn analysis_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Frame {
+/// Every analysis of the photo takes its pixels through this frame, the Subject and scene models'
+/// input included: a model fed the flipped photo returns a flipped grid.
+pub(crate) fn analysis_frame(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Frame {
     let mut frame = crate::frame_for(src, info, s, false);
     frame.flip_h = false;
     frame.flip_v = false;
@@ -202,14 +204,15 @@ const CACHE_LEN: usize = 16;
 /// Long edge of the frame [`photo_key`] describes a photo's framing with.
 const KEY_EDGE: f64 = 1024.0;
 
-/// Key of a per-photo analysis of `src` under `s` (`flips`: whether the framing's flips count;
-/// `extra`: what else the analysis depends on). With the source's [`SourceInfo::identity`] it is
-/// the same at every size the photo is decoded at: the framing is described on a frame of a fixed
+/// Key of a per-photo analysis of `src` under `s` (`extra`: what else the analysis depends on). The
+/// framing it describes is [`analysis_frame`]'s: output flips never count, since the grids are stored
+/// unflipped, so toggling a flip keeps the analysis and the models' selections. With the source's
+/// [`SourceInfo::identity`] it is the same at every size the photo is decoded at: the framing is described on a frame of a fixed
 /// size with the source's aspect, so the loupe's preview-size source, a 1:1 window's and an
 /// export's full-size one share the analysis (the Subject model took 18–160 s on the processor,
 /// and ran again for each). Without an identity, or when a Source filter changes the pixels the
 /// analysis sees: the size, framing and (strided) pixels.
-pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, flips: bool, what: &str, extra: impl Hash) -> u64 {
+pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, what: &str, extra: impl Hash) -> u64 {
     let mut hs = std::collections::hash_map::DefaultHasher::new();
     (what, extra).hash(&mut hs);
     let filtered = s.active_plugin_filters(lcc_develop::FilterStage::Source).next().is_some();
@@ -226,18 +229,17 @@ pub(crate) fn photo_key(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, fl
             let k = KEY_EDGE / w.max(h);
             let (kw, kh) = (((w * k).round() as usize).max(1), ((h * k).round() as usize).max(1));
             let mut frame = Frame::with_lens(kw, kh, s, false, info.lens.as_ref());
-            if !flips {
-                frame.flip_h = false;
-                frame.flip_v = false;
-            }
-            (id.key, format!("{frame:?}")).hash(&mut hs);
+            frame.flip_h = false;
+            frame.flip_v = false;
+            // what else `analysis_frame` (`frame_for`) puts in the frame the models sample: the vignetting calibration's
+            // gain, and the lateral CA estimate, which is read from the pixels (not here, where the sizes differ), so
+            // its switch stands for it
+            frame.add_vignetting_calibration(crate::vignetting_calibration::field_for(info, s, frame.orient));
+            let remove_ca = s.optics.remove_ca && s.section_enabled("optics");
+            (id.key, format!("{frame:?}"), remove_ca).hash(&mut hs);
         }
         None => {
-            let mut frame = crate::frame_for(src, info, s, false);
-            if !flips {
-                frame.flip_h = false;
-                frame.flip_v = false;
-            }
+            let frame = analysis_frame(src, info, s);
             (src.width, src.height, format!("{frame:?}")).hash(&mut hs);
             // the pixels themselves (strided: ~4096 samples)
             let step = (src.data.len() / 4096).max(1);
@@ -260,10 +262,12 @@ pub fn for_source(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Arc<A
 /// model remembers its own failures for a while, [`crate::depth_model`]) so a Depth Range mask picks it up once the
 /// model works, as Lens Blur does; it is not a verdict on the photo for as long as the analysis stays cached.
 fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: impl Fn() -> Option<Plane>) -> Arc<AutoMasks> {
+    // (before any model is read: see `keep`)
+    let stamp = model_generation();
     let (t, tint) = crate::local::effective_wb(info, s);
     let want_depth = crate::depth_model::wanted(s);
     let want_subject = subject_needed(s) && has_subject_model();
-    let key = photo_key(src, info, s, false, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject));
+    let key = photo_key(src, info, s, "auto", (t.to_bits(), tint.to_bits(), want_depth, want_subject));
     let hit = CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, a)| a.clone());
     if let Some(a) = hit {
         if !want_depth || a.depth.is_some() {
@@ -291,17 +295,33 @@ fn for_source_with(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings, depth: 
     }
     let a = Arc::new(analysed);
     let mut c = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if c.len() >= CACHE_LEN {
-        c.remove(0);
-    }
-    c.push((key, a.clone()));
+    keep(&mut c, CACHE_LEN, stamp, key, a.clone());
     a
 }
 
-/// Forget the cached analyses (a model was installed or removed) and move [`model_generation`] on.
+/// Forget the cached analyses (a model was installed or removed) and move [`model_generation`] on. Every
+/// installer (`set_subject_model`, `set_scene_model`, `set_depth_model`) writes its model, calls this, and only then
+/// empties its own cache: the generation moves before any cache is emptied, which is what [`keep`] relies on.
 pub(crate) fn clear_cache() {
+    MODEL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
-    MODEL_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Put `value` under `key` in a model cache `list` of at most `cap` entries (oldest out first), unless a model was
+/// installed or removed since `stamp` ([`model_generation`], read BEFORE the model was read): the result then is the
+/// replaced model's, which the caller still uses for its own render but must not leave behind as the new model's
+/// answer. The one place the Subject, scene and depth caches and the analysis cache decide this; call it with the
+/// cache's lock held. Installers move the generation before they empty a cache, so a stamp that still matches under
+/// the lock means the emptying (if any) is still to come. Returns whether the value was kept.
+pub(crate) fn keep<T>(list: &mut Vec<(u64, T)>, cap: usize, stamp: u64, key: u64, value: T) -> bool {
+    if model_generation() != stamp {
+        return false;
+    }
+    if list.len() >= cap {
+        list.remove(0);
+    }
+    list.push((key, value));
+    true
 }
 
 static MODEL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -310,7 +330,7 @@ static MODEL_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// caches mix it into their keys for photos whose masks use an automatic selection, so those
 /// re-render at once with the new model.
 pub fn model_generation() -> u64 {
-    MODEL_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+    MODEL_GENERATION.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// A segmentation model for the Subject (and, inverted, Background) selection: given the whole
@@ -323,17 +343,75 @@ static SUBJECT_MODEL: std::sync::RwLock<Option<Arc<SubjectModel>>> = std::sync::
 /// Model selections by photo (pixels and framing; white balance left out, so a WB drag never
 /// re-runs the model).
 static SUBJECT_CACHE: Mutex<Vec<(u64, Plane)>> = Mutex::new(Vec::new());
-/// Held while the model runs: a second render of the same photo waits and takes the cached result.
-static SUBJECT_BUSY: Mutex<()> = Mutex::new(());
+/// The photos (keys) the model runs for now: a second render of the same photo waits and takes the cached result;
+/// other photos run beside it (one lock for all made six export workers queue for the model;
+/// a model that can't run twice at once keeps its own lock).
+static SUBJECT_RUNNING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+static SUBJECT_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Holds a photo in [`SUBJECT_RUNNING`] while the model runs for it.
+struct SubjectRun(u64);
+
+impl SubjectRun {
+    /// Wait while the model runs for `key` elsewhere, then hold it.
+    fn claim(key: u64) -> SubjectRun {
+        let mut running = SUBJECT_RUNNING.lock().unwrap_or_else(PoisonError::into_inner);
+        while running.contains(&key) {
+            running = SUBJECT_DONE.wait(running).unwrap_or_else(PoisonError::into_inner);
+        }
+        running.push(key);
+        SubjectRun(key)
+    }
+}
+
+impl Drop for SubjectRun {
+    fn drop(&mut self) {
+        SUBJECT_RUNNING.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| *k != self.0);
+        SUBJECT_DONE.notify_all();
+    }
+}
 
 /// Long edge of the image the subject model is given.
 pub const MODEL_EDGE: usize = 1024;
 
+/// Where the model's selections are kept beyond this process's memory ([`set_subject_store`]): the engine keeps them
+/// with the library, so an export (and the next session) reuses the selection a preview build or the loupe found
+/// instead of running the model again for every photo (six export workers each
+/// waited 10–38 s for the model per photo, of photos whose previews had found their subject already).
+pub trait SubjectStore: Send + Sync {
+    /// The selection kept under `key` ([`photo_key`] of the photo), if there is one. `photo` is the photo's
+    /// [`crate::SourceIdentity::key`] (`None`: a source without one), so a store with a size cap can keep the
+    /// selections of the photos that are open.
+    fn get(&self, key: u64, photo: Option<u64>) -> Option<Plane>;
+    /// Keep `plane` under `key`. Failures are the store's to log: the selection is in memory either way.
+    fn put(&self, key: u64, photo: Option<u64>, plane: &Plane);
+}
+
+static SUBJECT_STORE: std::sync::RwLock<Option<Arc<dyn SubjectStore>>> = std::sync::RwLock::new(None);
+
+/// Keep the model's selections in `store` as well as in memory (`None`: in memory only).
+pub fn set_subject_store(store: Option<Arc<dyn SubjectStore>>) {
+    *SUBJECT_STORE.write().unwrap_or_else(PoisonError::into_inner) = store;
+}
+
+/// A selection the store keeps under `key` that fits: the same shape rules as the model's own output.
+fn stored_subject(key: u64, photo: Option<u64>) -> Option<Plane> {
+    let store = SUBJECT_STORE.read().unwrap_or_else(PoisonError::into_inner).clone()?;
+    store.get(key, photo).filter(|p| p.width > 0 && p.height > 0 && p.data.len() == p.width.saturating_mul(p.height))
+}
+
+/// Remember `p` under `key` in memory, unless a model was installed or removed since `stamp` ([`keep`]). Returns
+/// whether it was kept.
+fn remember_subject(stamp: u64, key: u64, p: &Plane) -> bool {
+    let mut c = SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    keep(&mut c, CACHE_LEN, stamp, key, p.clone())
+}
+
 /// Install (or with `None` remove) the subject model; cached model selections are dropped.
 pub fn set_subject_model(m: Option<Arc<SubjectModel>>) {
     *SUBJECT_MODEL.write().unwrap_or_else(PoisonError::into_inner) = m;
-    SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     clear_cache();
+    SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).clear();
 }
 
 /// Whether a subject model is installed.
@@ -367,14 +445,26 @@ pub fn model_input(img: &Rgb32f) -> Vec<u8> {
 
 /// The installed model's Subject selection of `src` under `s` (cached), if there is a model.
 fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
+    let stamp = model_generation();
     let model = SUBJECT_MODEL.read().unwrap_or_else(PoisonError::into_inner).clone()?;
-    let frame = crate::frame_for(src, info, s, false);
-    let key = photo_key(src, info, s, true, "subject", ());
+    model_subject_with(&*model, stamp, src, info, s)
+}
+
+/// [`model_subject`] with `model`, read after `stamp` ([`model_generation`]).
+fn model_subject_with(model: &SubjectModel, stamp: u64, src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option<Plane> {
+    let frame = analysis_frame(src, info, s);
+    let key = photo_key(src, info, s, "subject", ());
     let cached = || SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
     if let Some(p) = cached() {
         return Some(p);
     }
-    let _busy = SUBJECT_BUSY.lock().unwrap_or_else(PoisonError::into_inner);
+    // (looked up before waiting for a run of the same photo: a kept selection never waits)
+    let photo = info.identity.map(|id| id.key);
+    if let Some(p) = stored_subject(key, photo) {
+        remember_subject(stamp, key, &p);
+        return Some(p);
+    }
+    let _running = SubjectRun::claim(key);
     if let Some(p) = cached() {
         return Some(p);
     }
@@ -386,18 +476,15 @@ fn model_subject(src: &Rgb32f, info: &SourceInfo, s: &DevelopSettings) -> Option
     if p.width == 0 || p.height == 0 || p.data.len() != p.width * p.height {
         return None;
     }
-    let mut c = SUBJECT_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if c.len() >= CACHE_LEN {
-        c.remove(0);
+    if remember_subject(stamp, key, &p)
+        && let Some(store) = SUBJECT_STORE.read().unwrap_or_else(PoisonError::into_inner).clone()
+    {
+        store.put(key, photo, &p);
     }
-    c.push((key, p.clone()));
     Some(p)
 }
 
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 fn d2(a: [f32; 3], b: [f32; 3]) -> f32 {
     // lightness at half weight: a sky's gradient changes it more than its hue
@@ -770,6 +857,86 @@ mod tests {
         assert_eq!(asked.get(), 3);
     }
 
+    /// A selection the store keeps is used instead of running the model again: an export of a photo whose preview
+    /// found its subject (the in-memory cache holds only the last 16 photos) reads it back, at any decode size.
+    #[test]
+    fn a_kept_subject_selection_is_not_found_again() {
+        #[derive(Default)]
+        struct Kept(Mutex<std::collections::HashMap<u64, Plane>>);
+        impl SubjectStore for Kept {
+            fn get(&self, key: u64, _: Option<u64>) -> Option<Plane> {
+                self.0.lock().unwrap().get(&key).cloned()
+            }
+            fn put(&self, key: u64, _: Option<u64>, plane: &Plane) {
+                self.0.lock().unwrap().insert(key, plane.clone());
+            }
+        }
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = runs.clone();
+        let model = move |_: &[u8], _: usize, _: usize| -> Option<Plane> {
+            counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut p = Plane::new(4, 4);
+            p.data[5] = 1.0;
+            Some(p)
+        };
+        // the model generation and the store are the process's: no other test installs a model meanwhile
+        let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        struct Installed;
+        impl Drop for Installed {
+            fn drop(&mut self) {
+                set_subject_store(None);
+            }
+        }
+        let kept = Arc::new(Kept::default());
+        set_subject_store(Some(kept.clone()));
+        let _installed = Installed;
+        let s = DevelopSettings::default();
+        let photo = SourceInfo { identity: Some(crate::SourceIdentity { key: 0x57_0be5_7a11, size: [6000, 4000] }), ..Default::default() };
+        let small = Rgb32f::from_fn(300, 200, |x, _| [x as f32 / 300.0, 0.3, 0.2]);
+        let first = model_subject_with(&model, model_generation(), &small, &photo, &s).expect("a selection");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(kept.0.lock().unwrap().len(), 1, "kept in the store");
+        // the in-memory cache has moved on (more than 16 photos since)
+        let key = photo_key(&small, &photo, &s, "subject", ());
+        SUBJECT_CACHE.lock().unwrap().retain(|(k, _)| *k != key);
+        let large = Rgb32f::from_fn(900, 600, |x, _| [x as f32 / 900.0, 0.3, 0.2]);
+        let again = model_subject_with(&model, model_generation(), &large, &photo, &s).expect("the kept selection");
+        assert_eq!(runs.load(std::sync::atomic::Ordering::Relaxed), 1, "the model did not run again");
+        assert_eq!(again.data, first.data);
+    }
+
+    /// Two photos' selections are found at once (a model on each graphics card); the same photo twice runs the model
+    /// once, the second render taking the first one's result.
+    #[test]
+    fn photos_find_their_subjects_side_by_side() {
+        let _caches = crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner);
+        let inside = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (i, m, r) = (inside.clone(), most.clone(), runs.clone());
+        let model = move |_: &[u8], _: usize, _: usize| -> Option<Plane> {
+            use std::sync::atomic::Ordering::SeqCst;
+            r.fetch_add(1, SeqCst);
+            let now = i.fetch_add(1, SeqCst) + 1;
+            m.fetch_max(now, SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            i.fetch_sub(1, SeqCst);
+            Some(Plane::new(4, 4))
+        };
+        let s = DevelopSettings::default();
+        let src = Rgb32f::from_fn(60, 40, |x, _| [x as f32 / 60.0, 0.3, 0.2]);
+        let info = |key| SourceInfo { identity: Some(crate::SourceIdentity { key, size: [6000, 4000] }), ..Default::default() };
+        std::thread::scope(|sc| {
+            for key in [0x5e1d_0001, 0x5e1d_0002, 0x5e1d_0002] {
+                let (model, src, s) = (&model, &src, &s);
+                sc.spawn(move || model_subject_with(model, model_generation(), src, &info(key), s).expect("a selection"));
+            }
+        });
+        use std::sync::atomic::Ordering::SeqCst;
+        assert_eq!(most.load(SeqCst), 2, "the two photos ran at once");
+        assert_eq!(runs.load(SeqCst), 2, "the same photo ran once");
+    }
+
     /// The stored grid is in unflipped image coordinates: a crop flip is applied once, by the
     /// render frame in [`sample`], not also to the analysis proxy.
     #[test]
@@ -849,5 +1016,169 @@ mod tests {
         let grid = Plane::new(0, 0);
         let f = Frame::new(10, 10, &DevelopSettings::default(), true);
         assert!(sample(&grid, &f, 10, 10).data.iter().all(|v| *v == 0.0));
+    }
+
+    /// Removes the Subject model a test installed, also when the test fails.
+    struct SubjectModelGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Drop for SubjectModelGuard {
+        fn drop(&mut self) {
+            set_subject_model(None);
+        }
+    }
+
+    /// The Subject model is given the photo as it is, not as the crop's flips show it: with Flip H
+    /// on, the Subject grid shown is the mirror of the unflipped one, and a flip is not another
+    /// photo (the model runs once). Before, the model was fed the flipped photo and the mask came
+    /// out mirrored.
+    #[test]
+    fn a_flipped_photo_gets_the_mirror_of_the_subject() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // a photo no other test uses, brightening from left to right, and what the model is given of it
+        const W: usize = 48;
+        const H: usize = 18;
+        let input = (MODEL_EDGE, MODEL_EDGE * H / W);
+        let src = Rgb32f::from_fn(W, H, |x, _| [0.1 + 0.8 * x as f32 / W as f32, 0.3, 0.3]);
+        let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        let model: Arc<SubjectModel> = Arc::new(move |rgb: &[u8], w: usize, h: usize| {
+            if (w, h) != input {
+                return None;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(Plane { width: w, height: h, data: (0..w * h).map(|i| f32::from(rgb[i * 3]) / 255.0).collect() })
+        });
+        set_subject_model(Some(model.clone()));
+        let with_subject = |h: bool, v: bool| {
+            let mut s = DevelopSettings::default();
+            s.crop.flip_h = h;
+            s.crop.flip_v = v;
+            s.masks = vec![lcc_develop::Mask {
+                id: 1,
+                components: vec![lcc_develop::MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: Default::default(),
+                    invert: false,
+                    shape: MaskShape::Subject,
+                }],
+                ..Default::default()
+            }];
+            s
+        };
+        // (`fresh`: the same model installed again, which empties the caches, so what is checked is
+        // what the model was given, not what an earlier run left)
+        let shown = |s: &DevelopSettings, fresh: bool| {
+            if fresh {
+                set_subject_model(Some(model.clone()));
+            }
+            let a = for_source(&src, &SourceInfo::default(), s);
+            sample(&a.subject, &Frame::new(W, H, s, true), W, H)
+        };
+        let plain = shown(&with_subject(false, false), true);
+        assert!(plain.get(W - 3, 4) > plain.get(2, 4) + 0.1, "the model's subject brightens to the right");
+        let mirrored = shown(&with_subject(true, false), true);
+        let upside_down = shown(&with_subject(false, true), true);
+        assert_eq!(runs.load(Ordering::SeqCst), 3);
+        // a flip is not another photo: no further run
+        shown(&with_subject(true, true), false);
+        assert_eq!(runs.load(Ordering::SeqCst), 3, "a flip ran the model again");
+        for (x, y) in [(2, 4), (10, 9), (W - 3, 4), (W - 1, 17)] {
+            assert!((mirrored.get(x, y) - plain.get(W - 1 - x, y)).abs() < 1e-4, "({x}, {y}) Flip H");
+            assert!((upside_down.get(x, y) - plain.get(x, H - 1 - y)).abs() < 1e-4, "({x}, {y}) Flip V");
+        }
+    }
+    /// A Subject model replaced while it ran: its result serves the render it was started for, but is not kept as the
+    /// new model's answer for the photo (D69: only the scene model had this guard), neither in the model's own cache
+    /// nor in the analysis cache.
+    #[test]
+    fn a_subject_result_of_a_model_replaced_while_it_ran_is_not_kept() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        const W: usize = 40;
+        const H: usize = 15;
+        let input = (MODEL_EDGE, MODEL_EDGE * H / W);
+        let src = Rgb32f::from_fn(W, H, |x, _| [0.15 + 0.7 * x as f32 / W as f32, 0.35, 0.3]);
+        let _guard = SubjectModelGuard { _lock: crate::depth_model::GLOBAL_CACHES.lock().unwrap_or_else(PoisonError::into_inner) };
+        let (info, s) = (SourceInfo::default(), DevelopSettings::default());
+        let newer_runs = Arc::new(AtomicUsize::new(0));
+        let counted = newer_runs.clone();
+        let newer: Arc<SubjectModel> = Arc::new(move |_: &[u8], w: usize, h: usize| {
+            if (w, h) != input {
+                return None;
+            }
+            counted.fetch_add(1, Ordering::SeqCst);
+            Some(Plane { width: w, height: h, data: vec![0.25; w * h] })
+        });
+        let make_older = || -> Arc<SubjectModel> {
+            let swap = newer.clone();
+            Arc::new(move |_: &[u8], w: usize, h: usize| {
+                if (w, h) != input {
+                    return None;
+                }
+                // a settings change in the middle of the run installs another model
+                set_subject_model(Some(swap.clone()));
+                Some(Plane { width: w, height: h, data: vec![0.75; w * h] })
+            })
+        };
+        set_subject_model(Some(make_older()));
+        let first = model_subject(&src, &info, &s).expect("the run still answers its own render");
+        assert!(first.data.iter().all(|v| *v == 0.75));
+        assert_eq!(newer_runs.load(Ordering::SeqCst), 0);
+        let second = model_subject(&src, &info, &s).expect("the new model answers");
+        assert_eq!(newer_runs.load(Ordering::SeqCst), 1, "the old model's result was kept for the new one");
+        assert!(second.data.iter().all(|v| *v == 0.25));
+        // the analysis cache too: an analysis made with the replaced model is not kept under the new one
+        let with_subject = DevelopSettings {
+            masks: vec![lcc_develop::Mask {
+                id: 1,
+                components: vec![lcc_develop::MaskComponent {
+                    anchor: None,
+                    name: None,
+                    op: Default::default(),
+                    invert: false,
+                    shape: MaskShape::Subject,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        set_subject_model(Some(make_older()));
+        let a = for_source(&src, &info, &with_subject);
+        assert!(a.subject.data.iter().all(|v| *v == 0.75), "the render the run was started for used the old model");
+        let b = for_source(&src, &info, &with_subject);
+        assert!(!Arc::ptr_eq(&a, &b), "the analysis of the replaced model stayed cached");
+        assert!(b.subject.data.iter().all(|v| *v == 0.25), "the new model's subject");
+    }
+    /// A photo keyed by its identity is keyed by the frame the models sample, which carries the vignetting calibration's
+    /// gain and the estimated lateral CA (I-A03): turning either on is another frame, so a cached Sky, Subject or scene
+    /// analysis made on the other one is not reused. White balance and the flips are not part of it, and one photo at
+    /// two decode sizes is one key.
+    #[test]
+    fn an_identity_key_follows_the_calibration_and_remove_ca_and_nothing_the_models_do_not_see() {
+        use crate::vignetting_calibration::tests::{raw_scene, settings};
+        let (img, map, raw_info) = raw_scene();
+        let info = SourceInfo { identity: Some(crate::SourceIdentity { key: 99, size: [240, 160] }), ..raw_info };
+        let key = |s: &DevelopSettings| photo_key(&img, &info, s, "scene", ());
+        let base = DevelopSettings::default();
+        let k = key(&base);
+        let cal = settings(Some(map.clone()), 100.0);
+        assert_ne!(key(&cal), k, "the calibration");
+        assert_ne!(key(&cal), key(&settings(Some(map), 40.0)), "its amount");
+        let mut ca = base.clone();
+        ca.optics.remove_ca = true;
+        assert_ne!(key(&ca), k, "Remove CA");
+        let mut ca_off = ca.clone();
+        ca_off.disabled_sections.push("optics".into());
+        assert_eq!(key(&ca_off), k, "Remove CA with the Optics eye off applies nothing");
+        let mut other = base.clone();
+        other.light.exposure = 1.0;
+        other.wb.temp = 9000.0;
+        other.crop.flip_h = true;
+        assert_eq!(key(&other), k, "exposure, white balance and a flip");
+        let small = Rgb32f::from_fn(120, 80, |x, y| [x as f32 / 120.0, y as f32 / 80.0, 0.3]);
+        assert_eq!(photo_key(&small, &info, &cal, "scene", ()), key(&cal), "another decode size of the photo");
     }
 }

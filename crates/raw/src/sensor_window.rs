@@ -40,14 +40,60 @@ impl SensorWindow {
     }
 }
 
+/// What a raw file says about where its active area sits on its camera's full sensor ([`read_sensor_window`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowRead {
+    /// The file states a window, it lies inside its sensor, and its size is the active area's.
+    Window(SensorWindow),
+    /// The file says nothing about it: a camera that doesn't record one (every maker but Nikon so far), an older body, a
+    /// file that is not a TIFF with a maker note. What a window-less photo is matched against is the caller's rule: by size
+    /// alone, as before windows were read.
+    NotStated,
+    /// The file states a window inside its sensor, but of another size than the active area's: the stored frame and the
+    /// active area differ (a decoder that crops, a reduced copy), so the window cannot say where the active area is. The
+    /// window it did state is given for the message.
+    DoesNotMatchTheActiveArea(SensorWindow),
+    /// The file has the tag, but it does not describe a window inside the sensor: not seven numbers, a size of 0, a frame past the
+    /// sensor's edge. Where the frame sits is then unknown for a reason that is not "the camera doesn't say".
+    Unparsed,
+}
+
+impl WindowRead {
+    /// The window, when the file states one that is the active area's.
+    pub fn window(self) -> Option<SensorWindow> {
+        match self {
+            WindowRead::Window(w) => Some(w),
+            WindowRead::NotStated | WindowRead::DoesNotMatchTheActiveArea(_) | WindowRead::Unparsed => None,
+        }
+    }
+}
+
 /// Where a raw file's active area sits on its camera's full sensor, read from the file (Nikon's maker note, the only
-/// source so far). `active` is the active area's size as [`crate::RawImage::normalized`] returns it (the raw's
-/// `active_area`): a window of another size is not returned, so a camera whose stored frame and active area differ
-/// never gets a wrong offset.
+/// source so far), and what the file did say if it gives none ([`WindowRead`]). `active` is the active area's size as
+/// [`crate::RawImage::normalized`] returns it (the raw's `active_area`): a window of another size is not returned as
+/// the window ([`WindowRead::DoesNotMatchTheActiveArea`]), so a camera whose stored frame and active area differ never
+/// gets a wrong offset.
+pub fn read_sensor_window(bytes: &[u8], active: [usize; 2]) -> WindowRead {
+    match crate::vendor::nef::stated_window(bytes) {
+        crate::vendor::nef::Stated::Nothing => WindowRead::NotStated,
+        crate::vendor::nef::Stated::Unreadable => WindowRead::Unparsed,
+        crate::vendor::nef::Stated::Window(sensor, origin, size) => {
+            let w = SensorWindow { sensor, origin, size };
+            // (`stated_window` gives windows inside the sensor, but the check is this type's own rule, made once)
+            if !w.is_valid() {
+                WindowRead::Unparsed
+            } else if w.size == active {
+                WindowRead::Window(w)
+            } else {
+                WindowRead::DoesNotMatchTheActiveArea(w)
+            }
+        }
+    }
+}
+
+/// [`read_sensor_window`] without the reason: the window when the file states the active area's, else `None`.
 pub fn sensor_window(bytes: &[u8], active: [usize; 2]) -> Option<SensorWindow> {
-    let (sensor, origin, size) = crate::vendor::nef::sensor_window(bytes)?;
-    let w = SensorWindow { sensor, origin, size };
-    (w.size == active && w.is_valid()).then_some(w)
+    read_sensor_window(bytes, active).window()
 }
 
 #[cfg(test)]
@@ -70,5 +116,6 @@ mod tests {
             assert!(!bad.is_valid(), "{bad:?}");
         }
         assert_eq!(sensor_window(b"", [1, 1]), None);
+        assert_eq!(read_sensor_window(b"", [1, 1]), WindowRead::NotStated);
     }
 }

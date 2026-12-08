@@ -195,10 +195,7 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         .map(|v| (v[4] as usize, v[5] as usize, v[6] as usize, v[7] as usize))
         .filter(|&(l, tp, r, b)| l < r && tp < b && r <= w && b <= h)
         .map_or(Rect::new(0, 0, w, h), |(l, tp, r, b)| Rect::new(l, tp, r - l, b - tp));
-    let cfa = match (raw.u64s(t::CFA_REPEAT_PATTERN_DIM).as_deref(), raw.bytes(t::CFA_PATTERN_EP)) {
-        (Some([2, 2]), Some(p)) if p.len() == 4 && p.iter().all(|&c| c <= 2) => Cfa { width: 2, height: 2, pattern: p.to_vec() },
-        _ => return Err(RawError::Unsupported("Samsung raw without a 2x2 CFAPattern".into())),
-    };
+    let cfa = super::cfa_2x2(raw).ok_or_else(|| RawError::Unsupported("Samsung raw without a 2x2 CFAPattern".into()))?;
     // the compressed codings' CFAPattern is not reliable: the camera JPEG decides when it can
     let cfa = match (&data, coding) {
         (RawData::U16(d), Coding::RowBlocks(_) | Coding::Huffman | Coding::Blocks16) if !d.is_empty() => crate::preview::embedded_preview(bytes)

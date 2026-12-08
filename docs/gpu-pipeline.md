@@ -512,6 +512,15 @@ always its own. A headless `ui.screenshot` reads a GPU-drawn view back (`lcc_gpu
 - Not offered on an HDR window for now: with the renderer on the window's device, turning an
   edit's HDR on stopped the Wayland window drawing (Radeon 8060S / RADV, 2026-11-03; no error
   logged; fine with a device of its own). `CHROMAFORGE_GPU_WINDOW=1` offers it anyway.
+- Not offered on Windows by default (2026-11-29): there the shared device failed under the
+  renderer's work. A `Surface::configure` while renders submitted made wgpu-core drop their
+  readbacks' map callbacks unanswered and broke egui's next frame (both now handled: the mapping is
+  read, the window's own errors don't stop the renderer). A real loss of the device (the driver's
+  "Device is lost", RTX 5070 under load) took the window with it: egui dropped every frame from
+  then on and the screen froze while the renderer had already recovered on a device of its own.
+  With a device of its own the window keeps drawing through a render device's loss, and slider
+  moves were as quick (Fit 386 against 410 ms, the sharp 1:2 view 1.0 against 2.7 s on a 45 MP
+  raw with masks). `CHROMAFORGE_GPU_WINDOW=1` shares it anyway.
 - `CHROMAFORGE_GPU_WINDOW=0`: never offer the window's device (a device of its own, renders read
   back): to compare, or for a driver that misbehaves with compute and drawing on one device.
   `CHROMAFORGE_GPU_LIMITS` caps the adopted device as it caps one of its own.

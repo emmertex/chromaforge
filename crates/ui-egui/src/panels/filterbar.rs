@@ -207,6 +207,21 @@ fn quality_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
     yes
 }
 
+/// Whether any photo in the catalog carries an Assisted Culling report (issue #1996), cached per
+/// catalog revision so the cull pickers appear only once culling data exists.
+fn cull_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
+    let revision = app.session.catalog.revision;
+    let id = egui::Id::new("filter-cull-scanned");
+    if let Some((r, yes)) = ctx.data(|d| d.get_temp::<(u64, bool)>(id))
+        && r == revision
+    {
+        return yes;
+    }
+    let yes = app.session.catalog.any_cull_scanned();
+    ctx.data_mut(|d| d.insert_temp(id, (revision, yes)));
+    yes
+}
+
 /// A live count after a flag or label toggle, small and dim.
 fn count(ui: &mut egui::Ui, id: &str, n: usize) {
     let t = Tokens::get(ui.ctx());
@@ -437,6 +452,42 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
                 filter(app, json!({"qualityMin": 50.0}));
             }
         }
+    }
+
+    // Assisted Culling badge and criteria/reject-category pickers (issue #1996).
+    if f.cull_badge.is_some() || f.cull_reason.is_some() || cull_scanned(app, ui.ctx()) {
+        let badge_options = [
+            ("Cull: any photo", Value::Null),
+            ("Cull: select", json!("select")),
+            ("Cull: review", json!("review")),
+            ("Cull: reject", json!("reject")),
+            ("Cull: cleared", json!("cleared")),
+            ("Cull: not scanned", json!("unscanned")),
+        ];
+        let want_b = f.cull_badge.as_deref();
+        let cur_b = badge_options.iter().find(|(_, v)| v.as_str() == want_b).map_or("Cull: any photo", |(l, _)| *l);
+        picker(app, ui, "cullBadge", cur_b, want_b.is_some(), |_| {
+            badge_options.iter().map(|(l, v)| (l.to_string(), json!({"cullBadge": v.clone()}), want_b == v.as_str())).collect()
+        });
+
+        let reason_options = [
+            ("Cull issue: any", Value::Null),
+            ("Cull issue: soft subject", json!("softSubject")),
+            ("Cull issue: soft eyes", json!("softEyes")),
+            ("Cull issue: closed eyes", json!("closedEyes")),
+            ("Cull issue: eyes uncertain", json!("eyesUncertain")),
+            ("Cull issue: misfire", json!("misfire")),
+            ("Cull issue: exposure issue", json!("exposure")),
+            ("Cull issue: underexposed", json!("underexposed")),
+            ("Cull issue: overexposed", json!("overexposed")),
+            ("Cull issue: document or receipt", json!("document")),
+            ("Cull issue: burst duplicate", json!("burstDuplicate")),
+        ];
+        let want_r = f.cull_reason.as_deref();
+        let cur_r = reason_options.iter().find(|(_, v)| v.as_str() == want_r).map_or("Cull issue: any", |(l, _)| *l);
+        picker(app, ui, "cullReason", cur_r, want_r.is_some(), |_| {
+            reason_options.iter().map(|(l, v)| (l.to_string(), json!({"cullReason": v.clone()}), want_r == v.as_str())).collect()
+        });
     }
 
     // metadata pickers

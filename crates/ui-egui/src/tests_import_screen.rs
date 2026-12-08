@@ -335,3 +335,27 @@ fn back_clears_the_traffic_lights() {
     assert!((left(&h) - 10.0).abs() < 0.5);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The header's Source line names what is being imported but not where it is (two folders called "2026 Q4" on
+/// different drives read the same): hovering it lists each source's full path.
+#[test]
+fn hovering_the_source_line_shows_where_the_photos_are() {
+    let tmp = lcc_testkit::TempDir::new("lcc-import-source-tip");
+    let mut h = review(&tmp.join("Shoot 2026 Q4"), 2);
+    let paths = opts(&h).sources.clone();
+    assert_eq!(paths.len(), 2, "the review has both of its sources, so the tooltip has to list more than one path");
+    let shows = |h: &Headless| {
+        let text = h.painted_text().join("\n");
+        paths.iter().all(|p| text.contains(p.as_str()))
+    };
+    assert!(!shows(&h), "the paths are not on the header until it is hovered");
+    // the Source line is at the header's right end; a tooltip waits for the pointer to rest (~2 s of frames)
+    let line = h.app.widgets.iter().find(|(w, _)| w == "label:importSource").map(|(_, r)| *r).expect("the Source line");
+    let r = h.request("ui.move", json!({"x": line.right() - 24.0, "y": line.center().y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    for _ in 0..120 {
+        h.step();
+    }
+    assert!(shows(&h), "hovering the Source line lists every source's path: {:?}", h.painted_text());
+    let _ = std::fs::remove_dir_all(&tmp);
+}

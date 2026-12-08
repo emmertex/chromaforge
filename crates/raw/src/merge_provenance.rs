@@ -54,7 +54,7 @@ pub const MAX_SENSOR_SIDE: usize = 65_535;
 /// The gate verdicts a merge writes (`GateVerdict`); any other value reads as no verdict.
 pub const VERDICTS: [&str; 3] = ["better", "equal", "worse"];
 /// The reasons a merge was plain that this version knows (`Reason`); any other value (a newer version's) reads as none.
-pub const REASONS: [&str; 5] = ["noTexture", "tooFewTiles", "noMatch", "measuredWorse", "memory"];
+pub const REASONS: [&str; 6] = ["noTexture", "tooFewTiles", "noMatch", "deadFrame", "measuredWorse", "memory"];
 /// The most tiles a block may claim (a series has at most 96); a larger number reads as 0.
 pub const MAX_TILES: u32 = 100_000;
 /// The longest `MergedAt` text read (an ISO 8601 time with milliseconds is 24 characters).

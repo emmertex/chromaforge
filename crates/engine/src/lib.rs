@@ -109,6 +109,8 @@ pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_print;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
 pub mod link;
@@ -156,6 +158,7 @@ pub mod rename;
 pub mod render_dng;
 pub mod run_presets;
 pub mod scene_disk;
+pub mod sched;
 pub mod segment;
 pub mod sensor_maps;
 pub mod sidecar;
@@ -173,6 +176,7 @@ mod source_colour;
 #[cfg(not(target_arch = "wasm32"))]
 mod source_colour_scan;
 pub mod source_report;
+pub mod subject_store;
 pub mod sync;
 mod sync_same;
 pub mod template_folders;
@@ -264,6 +268,31 @@ pub(crate) fn diag_outcome(e: &EngineError) -> lcc_diag::Outcome {
 }
 
 pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// Why [`Session::analysis_frame`] / [`Session::attach_masks`] have no frame to convert positions through: a closed
+/// list, so callers branch on the reason instead of on a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameRefusal {
+    /// The photo is not in the catalog.
+    NoPhoto,
+    /// The catalog holds no size for the photo, so no frame can be drawn.
+    NoSize,
+    /// The photo's automatic Upright (Auto, Level, Vertical, Full) has no stored analysis: the render solves it per
+    /// photo, and a frame built here would carry none of it.
+    UprightPending,
+}
+
+impl std::fmt::Display for FrameRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            FrameRefusal::NoPhoto => "no such photo",
+            FrameRefusal::NoSize => "the library holds no size for this photo (reload its file first)",
+            FrameRefusal::UprightPending => {
+                "this photo's automatic Upright has not been analysed yet, so positions on it cannot be placed; let the Upright analysis finish (or set Upright to Off) and run this again"
+            }
+        })
+    }
+}
 
 /// One undo step: the inverse op and a label.
 #[derive(Clone, Debug)]
@@ -713,6 +742,9 @@ pub struct Session {
     /// Reset Settings on New Mask: once a new mask took [`mask_next`](Self::mask_next), it goes back
     /// to zero, so the next one starts at zero unless something is dialed in again.
     pub mask_reset_new: bool,
+    /// The crop tool's remembered choice is free (no lock): the app mirrors it here so that a
+    /// Constrain Crop fit of an untouched crop ([`Self::fit_constrained_crop`]) does not lock it.
+    pub crop_default_free: bool,
     /// Saved colour-label name sets.
     pub label_sets: Vec<cmd::manage::LabelSet>,
     /// File-name templates saved by name (Rename Photos, Export), kept with the library's preferences.
@@ -731,6 +763,9 @@ pub struct Session {
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
     /// Imported `.cube` LUT profiles.
     pub lut_profiles: Vec<cmd::lut_profiles::LutProfile>,
+    /// The imported profiles whose table is not registered (so they do nothing when applied), with
+    /// why; set when a library or the app store is opened. Not saved: it is recomputed on open.
+    pub lut_profiles_unloaded: Vec<cmd::lut_profiles::UnloadedLut>,
     /// The target album B adds to (`None` = the Quick Collection).
     pub target_album: Option<lcc_catalog::AlbumId>,
     /// Auto import: files seen in the watched folder and their size then (a file is imported once
@@ -768,6 +803,10 @@ pub struct Session {
     /// written as one undo step when it ends, and the frame it ends on answers with its summary
     /// (`photo.qualityScanPump`).
     pub quality_scan: Option<quality_scan::QualityScanRun>,
+    /// Assisted Culling's background scan (`photo.analyze` / `photo.analyzePump`), when one runs.
+    pub cull_analyze: Option<cmd::cull::CullAnalyzeRun>,
+    /// Assisted Culling's background burst-stacking run (`cull.stackBursts` / `cull.stackBurstsPump`), when one runs.
+    pub cull_stack: Option<cmd::cull::CullStackRun>,
     /// Video playback, trim and poster (M14.4/M14.6): the decoder backend and the player.
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
@@ -1067,6 +1106,7 @@ impl Session {
             mask_next: Default::default(),
             mask_next_set: false,
             mask_reset_new: false,
+            crop_default_free: false,
             label_sets: Vec::new(),
             naming_presets: Vec::new(),
             eye_cull: None,
@@ -1077,6 +1117,7 @@ impl Session {
             face_thumbs: None,
             signatures: Default::default(),
             lut_profiles: Vec::new(),
+            lut_profiles_unloaded: Vec::new(),
             target_album: None,
             auto_import_seen: Default::default(),
             auto_import_tried: Default::default(),
@@ -1091,6 +1132,8 @@ impl Session {
             folder_new: Default::default(),
             activity: Default::default(),
             quality_scan: None,
+            cull_analyze: None,
+            cull_stack: None,
             video: Default::default(),
             genfill: Default::default(),
             edge_fill: Default::default(),
@@ -1396,6 +1439,8 @@ impl Session {
         // photos whose file was replaced: the faces and ML embeddings made from the old pixels go too (issue #1524)
         let mut replaced = Vec::new();
         let mut added_photo = false;
+        // photos whose file moved: a preview build's jobs for them are made again with the new path
+        let mut moved = Vec::new();
         let mut pending = vec![&op];
         while let Some(op) = pending.pop() {
             match op {
@@ -1403,7 +1448,11 @@ impl Session {
                     invalidated.push(*id);
                     replaced.push(*id);
                 }
-                Op::SetFile { id, .. } | Op::Relink { id, .. } | Op::RemovePhoto { id } => invalidated.push(*id),
+                Op::SetFile { id, .. } | Op::Relink { id, .. } => {
+                    invalidated.push(*id);
+                    moved.push(*id);
+                }
+                Op::RemovePhoto { id } => invalidated.push(*id),
                 // a video's decoded source is its poster frame: a new poster time (or new stream facts) needs a new one
                 Op::SetVideoPoster { id, .. } | Op::SetVideoMeta { id, .. } => invalidated.push(*id),
                 Op::AddPhoto { photo } => {
@@ -1418,8 +1467,13 @@ impl Session {
         for id in invalidated {
             self.media.forget(id);
         }
+        if !moved.is_empty() {
+            crate::cmd::previews::refresh_jobs_of(self, &moved);
+        }
         if added_photo {
             self.ml.photo_added();
+            // the cap of `subject-masks/` grows with the library: an import's export keeps what its previews found
+            crate::subject_store::library_grew(self.catalog.len());
         }
         for id in &replaced {
             self.ml.content_replaced(*id);
@@ -1513,13 +1567,14 @@ impl Session {
     /// Saved with the library but not an undo step.
     pub fn auto_version(&mut self, id: PhotoId) {
         let Some(p) = self.catalog.photo(id) else { return };
-        if !p.is_edited() || p.versions.last().is_some_and(|v| *v.settings == *p.develop) || self.interaction.is_some() {
+        if !p.is_edited() || p.versions.last().is_some_and(|v| v.settings.same_ignoring_analyses(&p.develop)) || self.interaction.is_some() {
             return;
         }
         let mut versions = p.versions.clone();
         let created = (self.clock)();
         let name = lcc_catalog::dates::display_time(&created);
-        versions.push(lcc_catalog::Version { name, created, settings: p.develop.clone(), auto: true });
+        // (a version keeps no analyses either: every automatic version is written again with each change of the list)
+        versions.push(lcc_catalog::Version { name, created, settings: DevelopSettings::lean(&p.develop), auto: true });
         let autos = versions.iter().filter(|v| v.auto).count();
         if autos > AUTO_VERSIONS
             && let Some(i) = versions.iter().position(|v| v.auto)
@@ -1937,9 +1992,21 @@ impl Session {
             photo.height.max(1) as usize,
             &d,
             true,
-            photo.embedded_lens.as_deref(),
+            crate::media::render_lens(photo),
         );
         d.crop.geometry.rect = frame.crop.rect;
+        // The crop tool shows an untouched photo's crop locked to the photo's shape (until the lock
+        // is turned off). This fit is the first edit of that crop, so it keeps the lock: the box
+        // the tool shows after an Upright, a Transform slider or a lens correction stays locked, at
+        // the ratio it has now.
+        if before.crop == lcc_develop::Crop::default() && d.crop.aspect.is_none() && !self.crop_default_free {
+            let (pw, ph) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
+            let (w, h) = if d.orientation.swaps_axes() { (ph, pw) } else { (pw, ph) };
+            let r = d.crop.geometry.rect_px(w, h);
+            if r.width() > 0.0 && r.height() > 0.0 && d.crop.geometry.rect != before.crop.geometry.rect {
+                d.crop.aspect = Some(((r.width() * 100.0).round().max(1.0) as u32, (r.height() * 100.0).round().max(1.0) as u32));
+            }
+        }
         d
     }
 
@@ -2036,7 +2103,12 @@ impl Session {
         let wb_changed = delta.get("wb").is_some();
         // a crop goes on each photo fitted to its own frame (its tightness and place, in its own
         // orientation), never the active photo's rectangle on a frame of another shape
-        let crop_changed = old.crop != new.crop;
+        // (the lock a Constrain Crop fit puts on an untouched crop with a warp edit is the active photo's own
+        // view of its crop, not something to hand to the others: each photo gets its own, as a fit of its own)
+        let warp_edit = old.geometry != new.geometry || old.optics != new.optics || old.orientation != new.orientation;
+        let fit_lock = warp_edit && new.geometry.constrain_crop && old.crop.aspect.is_none();
+        let new_crop = if fit_lock { lcc_develop::Crop { aspect: None, ..new.crop } } else { new.crop };
+        let crop_changed = old.crop != new_crop;
         let adims = cmd::develop::crop_dims(self, id);
         let ainfo = self.source_info(id);
         let mut compute = Vec::new();
@@ -2054,7 +2126,7 @@ impl Session {
                     sync_same::synced_wb(&ainfo, old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 if crop_changed {
-                    synced.crop = sync_same::synced_crop(&new.crop, adims, cmd::develop::crop_dims(self, x));
+                    synced.crop = sync_same::synced_crop(&new_crop, adims, cmd::develop::crop_dims(self, x));
                 }
                 if masks_changed {
                     let (masks, needs) = lcc_develop::recipe::sync_masks(&old.masks, &new.masks, &d.masks, self.photo_aspect(x));
@@ -2127,10 +2199,12 @@ impl Session {
             Some(i) if i.photo == id => Some(i.original.clone()),
             _ => self.develop_of(id),
         };
-        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation));
+        // (a clip never takes an orientation, its frames are shown as they were shot: nothing of it turns with a paste or
+        // sync that carries one, as Rotate refuses it)
+        let turn = before.as_ref().and_then(|b| orientation_change(b.orientation, settings.orientation)).filter(|_| !self.is_clip(id));
         if settings.masks.iter().any(|m| !m.on_photo) || turn.is_some() {
-            let kept_frame = before.as_ref().and_then(|b| self.mask_frame(id, b));
-            let new_frame = self.mask_frame(id, &settings);
+            let kept_frame = before.as_ref().and_then(|b| self.attach_frame(id, b).ok());
+            let new_frame = self.attach_frame(id, &settings).ok();
             for m in &mut settings.masks {
                 let kept = before.as_ref().is_some_and(|b| b.masks.contains(m));
                 if let Some(f) = if kept { kept_frame.as_ref() } else { new_frame.as_ref() } {
@@ -2141,8 +2215,13 @@ impl Session {
                 }
             }
         }
+        // the other stores of the oriented photo the edit kept (spots, red eye, Lens Blur, guides, Upright, the
+        // Transform sliders) follow the change of orientation too
+        if let (Some(b), Some(t)) = (&before, turn) {
+            lcc_pipeline::settings_turn::follow_kept(b, &mut settings, t);
+        }
         // a clip takes only the global grading controls and the crop: presets, paste and sync drop the rest
-        let settings = Arc::new(if p.kind == lcc_catalog::MediaKind::Video { lcc_pipeline::grade::video_develop(&settings) } else { settings });
+        let settings = Arc::new(if self.is_clip(id) { lcc_pipeline::grade::video_develop(&settings) } else { settings });
         // An edit made at a past History step (not a move between steps) rewrites the history:
         // the later groups are kept and replayed on top (see `history_groups::rewrite`).
         if let Some(c) = p.history_cursor.filter(|c| c.saturating_add(1) < p.history.len())
@@ -2151,12 +2230,16 @@ impl Session {
         {
             return Some(op);
         }
-        let step = lcc_catalog::HistoryStep { label: label.into(), settings: settings.clone(), batch: None };
+        // (a step keeps no analyses: [`DevelopSettings::lean`])
+        let step = lcc_catalog::HistoryStep { label: label.into(), settings: DevelopSettings::lean(&settings), batch: None };
         let first = p.history.is_empty();
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to
         if let Some(start) = before.filter(|_| first) {
-            ops.push(Op::PushHistory { id, step: lcc_catalog::HistoryStep { label: "Import".into(), settings: start, batch: None } });
+            ops.push(Op::PushHistory {
+                id,
+                step: lcc_catalog::HistoryStep { label: "Import".into(), settings: DevelopSettings::lean(&start), batch: None },
+            });
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
@@ -2167,7 +2250,10 @@ impl Session {
     /// step). The cursor stays on the new step unless it is the latest.
     pub fn history_rewrite_op(&self, id: PhotoId, at: usize, settings: &Arc<DevelopSettings>, label: &str) -> Option<Op> {
         let p = self.catalog.photo(id)?;
-        let r = history_groups::rewrite(&p.history, at, (**settings).clone(), label)?;
+        let mut new = (**settings).clone();
+        new.skin_analysis = None;
+        new.retouch_analysis = None;
+        let r = history_groups::rewrite(&p.history, at, new, label)?;
         let (mut history, mut at) = (r.history, r.at);
         let over = history.len().saturating_sub(lcc_catalog::HISTORY_LIMIT);
         history.drain(..over);
@@ -2180,19 +2266,52 @@ impl Session {
     /// Put the old masks of `d` (on the corrected frame, `Mask::on_photo` false) on photo `id`
     /// before the warp, from the frame of `drawn` (the settings they were drawn under): they render
     /// where they did, and from then on stay on their content when lens corrections, Upright or
-    /// Transform change.
-    pub fn attach_masks(&self, id: PhotoId, drawn: &DevelopSettings, d: &mut DevelopSettings) {
+    /// Transform change. `Err` when there are old masks and no frame to attach them through
+    /// ([`FrameRefusal::UprightPending`]: an automatic Upright not analysed yet): they stay on the corrected frame, and a
+    /// caller about to store photo coordinates on one of them must refuse instead.
+    pub fn attach_masks(&self, id: PhotoId, drawn: &DevelopSettings, d: &mut DevelopSettings) -> std::result::Result<(), FrameRefusal> {
         if d.masks.iter().all(|m| m.on_photo) {
-            return;
+            return Ok(());
         }
-        let Some(frame) = self.mask_frame(id, drawn) else { return };
+        let frame = self.attach_frame(id, drawn)?;
         for m in &mut d.masks {
             lcc_pipeline::mask_space::attach(m, &frame);
         }
+        Ok(())
+    }
+
+    /// Whether photo `id` is a video clip.
+    pub(crate) fn is_clip(&self, id: PhotoId) -> bool {
+        crate::video::adapter::is_video(self, id)
+    }
+
+    /// [`Session::mask_frame`] to attach old masks through (`Err`: they stay on the corrected frame for now). Not
+    /// while `d` names an automatic Upright mode whose analysis is not stored yet ([`lcc_pipeline::upright::pending`]):
+    /// the render solves it per photo, a frame built here carries no Upright, and a mask attached through it would
+    /// then be rendered through the whole correction (moving by all of it). The mask is attached by the first edit
+    /// made once the analysis is stored.
+    fn attach_frame(&self, id: PhotoId, d: &DevelopSettings) -> std::result::Result<lcc_pipeline::geometry::Frame, FrameRefusal> {
+        if lcc_pipeline::upright::pending(&d.effective()) {
+            return Err(FrameRefusal::UprightPending);
+        }
+        self.mask_frame(id, d).ok_or(FrameRefusal::NoPhoto)
+    }
+
+    /// The frame of the render of photo `id` under `d`, for converting a position found on that render (dust, blemishes)
+    /// to or from the photo: [`Session::mask_frame`], but only where it is the render's own frame. It is not while an
+    /// automatic Upright has no stored analysis ([`FrameRefusal::UprightPending`]: the render solves it per photo and
+    /// this frame has none, so every position read off the render would be displaced by the whole correction), nor for
+    /// a photo the catalog holds no size for.
+    pub(crate) fn analysis_frame(&self, id: PhotoId, d: &DevelopSettings) -> std::result::Result<lcc_pipeline::geometry::Frame, FrameRefusal> {
+        if self.catalog.photo(id).is_some_and(|p| p.width == 0 || p.height == 0) {
+            return Err(FrameRefusal::NoSize);
+        }
+        self.attach_frame(id, d)
     }
 
     /// The uncropped frame of photo `id` under settings `d`, with its lens: where mask
-    /// coordinates go through its warp ([`lcc_pipeline::geometry::Frame::for_mask`]).
+    /// coordinates go through its warp ([`lcc_pipeline::geometry::Frame::for_mask`]). Carries no Upright an analysis has
+    /// not stored: use [`Session::analysis_frame`] where positions of a render are converted.
     pub(crate) fn mask_frame(&self, id: PhotoId, d: &DevelopSettings) -> Option<lcc_pipeline::geometry::Frame> {
         let p = self.catalog.photo(id)?;
         Some(lcc_pipeline::geometry::Frame::with_lens(
@@ -2200,7 +2319,7 @@ impl Session {
             p.height.max(1) as usize,
             &d.effective(),
             false,
-            p.embedded_lens.as_deref(),
+            crate::media::render_lens(p),
         ))
     }
 
@@ -2219,8 +2338,11 @@ impl Session {
         // their content while it does, not only once it ends)
         if let Some(d) = self.develop_of(id).filter(|d| d.masks.iter().any(|m| !m.on_photo)) {
             let mut on = (*d).clone();
-            self.attach_masks(id, &d, &mut on);
-            self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: None })?;
+            // (no frame to attach through while an automatic Upright is pending: the masks stay as they are, and the drag
+            // moves them with the corrected frame as it always did)
+            if self.attach_masks(id, &d, &mut on).is_ok() {
+                self.apply_silent(Op::SetDevelop { id, settings: Arc::new(on), label: label.into(), edited: None })?;
+            }
         }
         let original = self.develop_of(id).unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
@@ -2898,6 +3020,33 @@ impl Session {
             self.selection.ids.iter().copied().filter(there).collect()
         }
     }
+
+    /// [`Self::selected`], where a selected photo of a collapsed stack stands for all the stack's photos, each
+    /// photo once (as ratings, flags, labels and Photo Merge take their selection).
+    pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
+        self.expand_collapsed_stacks(self.selected())
+    }
+
+    /// Targets of the commands where a collapsed stack stands for its photos: [`Self::targets`], with that expansion
+    /// for the selection. Explicit `ids` / `id` are kept as given.
+    pub fn mark_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
+        let targets = self.targets(p)?;
+        let explicit = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+        if explicit("ids") || explicit("id") {
+            return Ok(targets);
+        }
+        Ok(self.expand_collapsed_stacks(targets))
+    }
+
+    fn expand_collapsed_stacks(&self, ids: Vec<PhotoId>) -> Vec<PhotoId> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<PhotoId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let members = self.catalog.stack_of(id).filter(|st| st.collapsed).map_or_else(|| vec![id], |st| st.photos.clone());
+            out.extend(members.into_iter().filter(|m| seen.insert(*m)));
+        }
+        out
+    }
 }
 
 /// The first entry of an `ids` array that is not a photo id, described for an error message
@@ -2964,6 +3113,8 @@ mod tests_album_order;
 mod tests_album_remove;
 #[cfg(test)]
 mod tests_albums_local;
+#[cfg(test)]
+mod tests_analysis_size;
 #[cfg(test)]
 mod tests_app_store;
 #[cfg(test)]
@@ -3129,6 +3280,8 @@ mod tests_lightroom_folder;
 #[cfg(test)]
 mod tests_lightroom_history;
 #[cfg(test)]
+mod tests_lightroom_publish;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_marketplace;
 #[cfg(test)]
@@ -3201,13 +3354,21 @@ mod tests_recheck;
 #[cfg(test)]
 mod tests_reload_sha1;
 #[cfg(test)]
+mod tests_render_lens;
+#[cfg(test)]
+mod tests_repair_defaults;
+#[cfg(test)]
 mod tests_retouch;
+#[cfg(test)]
+mod tests_sched;
 #[cfg(test)]
 mod tests_segment;
 #[cfg(test)]
 mod tests_select_menu;
 #[cfg(test)]
 mod tests_sensor;
+#[cfg(test)]
+mod tests_sensor_crop;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]
@@ -3230,6 +3391,8 @@ mod tests_target_params;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_timelapse;
+#[cfg(test)]
+mod tests_turn_stores;
 #[cfg(test)]
 mod tests_upright_jobs;
 #[cfg(test)]

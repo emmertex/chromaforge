@@ -84,8 +84,7 @@ impl ColourMapK {
     pub fn apply(&self, d: [f32; 3]) -> [f32; 3] {
         let lab = oklab_from_2020(d);
         let c = lab[1].hypot(lab[2]);
-        let t = ((c - FADE_FROM) / (FADE_TO - FADE_FROM)).clamp(0.0, 1.0);
-        let fade = t * t * (3.0 - 2.0 * t);
+        let fade = lcc_raster::smoothstep(FADE_FROM, FADE_TO, c);
         if !fade.is_finite() || fade <= 0.0 || !lab[0].is_finite() {
             return d;
         }

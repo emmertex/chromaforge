@@ -144,7 +144,7 @@ fn export_param(p: &Value) -> Value {
     p.get("export").cloned().unwrap_or_else(|| json!({"format": "jpeg", "quality": 90, "longEdge": 2048}))
 }
 
-fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn create_service(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.createService";
     let (dir, mut cfg) = load(s, C)?;
     let kind = str_param(p, "kind").unwrap_or(lcc_publish::KIND_HARD_DRIVE).to_string();
@@ -203,7 +203,7 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null))
 }
 
-fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.deleteService";
     let (dir, mut cfg) = load(s, C)?;
     let id = service_id(&cfg, p, C)?;
@@ -214,6 +214,8 @@ fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut ops: Vec<Op> = svc.collections.iter().filter(|c| s.catalog.album(c.album).is_some()).map(|c| Op::RemoveAlbum { id: c.album }).collect();
     if let Some(set) = svc.set.filter(|a| s.catalog.album(*a).is_some()) {
+        // the collection sets inside it (a Lightroom import makes them), each emptied before it goes
+        ops.extend(nested_sets(&s.catalog, set).into_iter().map(|id| Op::RemoveAlbum { id }));
         ops.push(Op::RemoveAlbum { id: set });
     }
     if !ops.is_empty() {
@@ -222,6 +224,23 @@ fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
     cfg.services.retain(|x| x.id != id);
     save(s, &dir, &cfg, C)?;
     services(s)
+}
+
+/// The collection sets inside `set` at any depth (bounded), the deepest first.
+fn nested_sets(catalog: &lcc_catalog::Catalog, set: AlbumId) -> Vec<AlbumId> {
+    let mut out: Vec<AlbumId> = Vec::new();
+    let mut level = vec![set];
+    for _ in 0..32 {
+        let next: Vec<AlbumId> =
+            catalog.albums().filter(|a| a.folder && a.parent.is_some_and(|p| level.contains(&p)) && !out.contains(&a.id)).map(|a| a.id).collect();
+        if next.is_empty() {
+            break;
+        }
+        out.extend(&next);
+        level = next;
+    }
+    out.reverse();
+    out
 }
 
 fn unlink_collection(s: &mut Session, service: &str, album: AlbumId) -> Result<()> {
@@ -234,7 +253,7 @@ fn unlink_collection(s: &mut Session, service: &str, album: AlbumId) -> Result<(
     Ok(())
 }
 
-fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "publish.createCollection";
     let (dir, mut cfg) = load(s, C)?;
     let id = service_id(&cfg, p, C)?;
@@ -257,6 +276,15 @@ fn create_collection(s: &mut Session, p: &Value) -> Result<Value> {
     let album = s.catalog.alloc_album_id();
     let mut al = Album::new(album, name);
     al.parent = parent;
+    // a smart published collection publishes the photos its rules match (Lightroom: Create Smart Collection…)
+    let smart = match p.get("rules").filter(|r| !r.is_null()) {
+        Some(_) if super::bool_or(p, "addSelected", false) => {
+            return Err(bad(C, "a smart collection's photos come from its rules, not `addSelected`"));
+        }
+        Some(r) => Some(super::library::merge_rules(&lcc_catalog::Filter::default(), r, C, &s.catalog, Some(album))?),
+        None => None,
+    };
+    al.smart = smart.map(Box::new);
     let mut ops = vec![Op::AddAlbum { album: al }];
     let photos = if super::bool_or(p, "addSelected", false) { s.targets(&Value::Null)? } else { Vec::new() };
     if !photos.is_empty() {
@@ -461,10 +489,32 @@ impl Plan {
         lcc_publish::RunInfo { new: self.jobs.len().saturating_sub(update), update, remove: self.removals.len() }
     }
 
+    /// [`Plan::execute`] for a run with an activity row: the row shows `done` of `total`, and its being
+    /// stopped (the ✕, `activity.cancel`, Quit Anyway) ends the run between photos, `finish` still following.
+    pub fn execute_tracked(self, task: &crate::activity::TaskHandle) -> Outcome {
+        self.send_tracked(task).finish()
+    }
+
+    /// [`Plan::send_photos`] with the row's progress and stop, as [`Plan::execute_tracked`].
+    pub fn send_tracked(self, task: &crate::activity::TaskHandle) -> Sent {
+        task.detail(&self.collection.folder);
+        self.send_photos(&mut |done, total| {
+            task.progress(done as u64, total as u64);
+            !task.is_cancelled()
+        })
+    }
+
     /// Render and send (no session needed: run it on a worker thread). `progress(done, total)`
     /// returns false to stop. The opened service is told `begin` first (its failure fails every
     /// photo) and `finish` last, after a cancel too.
     pub fn execute(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> Outcome {
+        self.send_photos(progress).finish()
+    }
+
+    /// The first half of [`Plan::execute`]: open the service, `begin` it and send the photos. The app records
+    /// what was sent ([`record`]) before the second half ([`Sent::finish`]), so a `finish` that is cut off
+    /// (Quit Anyway's timer) loses no link.
+    pub fn send_photos(self, progress: &mut dyn FnMut(usize, usize) -> bool) -> Sent {
         let total = self.len();
         let info = self.run_info();
         let mut out = Outcome {
@@ -485,7 +535,7 @@ impl Plan {
             Ok(x) => x,
             Err(e) => {
                 out.failed.extend(self.jobs.iter().map(|j| (j.photo, e.to_string())));
-                return out;
+                return Sent { out, svc: None };
             }
         };
         if let Err(e) = svc.begin(&info) {
@@ -493,13 +543,31 @@ impl Plan {
             out.failed.extend(self.jobs.iter().map(|j| (j.photo, why.clone())));
             // a removal that didn't happen stays to remove next time
             out.failed.extend(self.removals.iter().map(|(p, _)| (*p, why.clone())));
-            return out;
+            return Sent { out, svc: None };
         }
         out.cancelled = !send(svc.as_mut(), self.removals, self.jobs, progress, &mut out, total);
-        let summary = lcc_publish::RunSummary { results: run_results(&out), cancelled: out.cancelled };
-        match svc.finish(&summary) {
-            Ok(url) => out.url = url,
-            Err(e) => out.warnings.push(format!("the service couldn't finish the run: {e}")),
+        Sent { out, svc: Some(svc) }
+    }
+}
+
+/// A run whose photos are sent and whose service has not yet been told it is over. Call [`Sent::finish`]:
+/// dropping it leaves a service that began without its `finish` (a plug-in never sees `publish.end`).
+pub struct Sent {
+    pub out: Outcome,
+    /// `None` when the service never began: it hears no `finish`.
+    svc: Option<Box<dyn lcc_publish::PublishService>>,
+}
+
+impl Sent {
+    /// Tell the service the run is over (`finish`, after a cancel too) and take its answer into the outcome.
+    pub fn finish(self) -> Outcome {
+        let Sent { mut out, svc } = self;
+        if let Some(mut svc) = svc {
+            let summary = lcc_publish::RunSummary { results: run_results(&out), cancelled: out.cancelled };
+            match svc.finish(&summary) {
+                Ok(url) => out.url = url,
+                Err(e) => out.warnings.push(format!("the service couldn't finish the run: {e}")),
+            }
         }
         out
     }
@@ -585,10 +653,17 @@ fn render_batch(batch: Vec<crate::export::PreparedExport>) -> Vec<std::result::R
 
 /// Record a run's links (app bookkeeping, not an undo step).
 pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
+    let warnings = record(s, &out)?;
+    Ok(report(&out, warnings))
+}
+
+/// Save what a run sent and removed (the links, the sidecar records): [`apply`] without the report. Returns the
+/// warnings of the records that couldn't be saved. The app calls it as soon as the photos are sent, before the
+/// service's `finish`, and [`report`] once that has answered.
+pub fn record(s: &mut Session, out: &Outcome) -> Result<Vec<String>> {
     let acct = lcc_publish::account_id(&out.service, out.album);
     let now = lcc_catalog::rules::now();
-    let mut warnings = record_sidecars(s, &out, &acct);
-    warnings.extend(out.warnings.iter().cloned());
+    let warnings = record_sidecars(s, out, &acct);
     let mut ops = Vec::new();
     for (photo, remote_id, fp, _) in &out.published {
         if s.catalog.photo(*photo).is_none() {
@@ -618,6 +693,12 @@ pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
     if !ops.is_empty() {
         s.apply_system(Op::Batch { ops })?;
     }
+    Ok(warnings)
+}
+
+/// A run's result: what [`record`] saved, plus the run's own warnings (the service couldn't finish it).
+pub fn report(out: &Outcome, mut warnings: Vec<String>) -> Value {
+    warnings.extend(out.warnings.iter().cloned());
     let mut r = json!({
         "collection": out.album.0,
         "published": out.published.iter().map(|(p, r, _, _)| json!({"id": p.0, "remoteId": r})).collect::<Vec<_>>(),
@@ -631,7 +712,7 @@ pub fn apply(s: &mut Session, out: Outcome) -> Result<Value> {
     if !warnings.is_empty() {
         r["warnings"] = json!(warnings);
     }
-    Ok(r)
+    r
 }
 
 /// Keep the collection's record of the sidecars written with each published file (Hard Drive:
@@ -687,8 +768,15 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut runs = Vec::new();
     for a in albums {
         let plan = plan(s, a)?;
-        let out = plan.execute(&mut |_, _| true);
+        // a row of its own, so the run can be stopped; a stopped run ends the ones after it too
+        let row = s.activity.start("publish", "Publish", crate::activity::Cancel::Flag(Default::default()));
+        let out = plan.execute_tracked(&row.handle());
+        let stopped = out.cancelled;
+        drop(row);
         runs.push(apply(s, out)?);
+        if stopped {
+            break;
+        }
     }
     Ok(json!({"runs": runs}))
 }
@@ -875,7 +963,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Published Collection…",
             [],
             None,
-            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool}: a published collection (an album in the service's set) → publish.status",
+            "{service: id | name, name, parent?: a collection set (folder album id) inside the service's set, addSelected?: bool, rules?: smart-collection rules as album.createSmart takes them (a smart published collection publishes what they match; not with addSelected)}: a published collection (an album in the service's set) → publish.status",
             always,
             create_collection
         ),

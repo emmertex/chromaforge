@@ -446,6 +446,103 @@ impl SceneModel {
     }
 }
 
+/// [`postprocess`] of raw outputs computed elsewhere (the GPU runner, `lcc_gpu::birefnet::Scene`): mask logits
+/// `[queries, MASK_SIDE²]` and class logits `[queries, CLASSES + 1]`, for an image part of `iw × ih` input pixels.
+pub fn postprocess_values(mask_logits: Vec<f32>, class_logits: Vec<f32>, queries: usize, iw: usize, ih: usize) -> Result<Scene> {
+    if queries != QUERIES || mask_logits.len() != QUERIES * MASK_SIDE * MASK_SIDE || class_logits.len() != QUERIES * (CLASSES + 1) {
+        return Err(Error::Message(format!("{WHAT} model: raw outputs of the wrong size")));
+    }
+    let raw = Raw {
+        mask_logits: Tensor::from_vec(mask_logits, (1, QUERIES, MASK_SIDE, MASK_SIDE), &Device::Cpu)?,
+        class_logits: Tensor::from_vec(class_logits, (1, QUERIES, CLASSES + 1), &Device::Cpu)?,
+        stages: Vec::new(),
+    };
+    let (cw, ch) = mask_crop(iw, ih);
+    postprocess(&raw, cw, ch)
+}
+
+impl SceneModel {
+    /// The raw outputs of an RGB image as plain values: mask logits `[QUERIES, MASK_SIDE²]` and class logits
+    /// `[QUERIES, CLASSES + 1]` (tests of the GPU runner against this model).
+    #[doc(hidden)]
+    pub fn raw_values(&self, rgb: &[u8], w: usize, h: usize) -> Result<(Vec<f32>, Vec<f32>)> {
+        let (pixels, _, _) = Self::preprocess(rgb, w, h)?;
+        let pixels = Tensor::from_vec(pixels, (1, 3, INPUT, INPUT), &self.device)?;
+        let raw = self.raw(&pixels)?;
+        Ok((to_vec(&raw.mask_logits)?, to_vec(&raw.class_logits)?))
+    }
+}
+
+/// An EoMT-S checkpoint with random weights (`model.safetensors` and `config.json`) in `dir`: tests of the plumbing
+/// elsewhere (the GPU runner).
+#[doc(hidden)]
+pub fn write_random_checkpoint(dir: &Path) -> Result<()> {
+    let h = HIDDEN;
+    let mut specs: Vec<(String, Vec<usize>)> = vec![
+        ("embeddings.patch_embeddings.projection.weight".into(), vec![h, 3, PATCH, PATCH]),
+        ("embeddings.patch_embeddings.projection.bias".into(), vec![h]),
+        ("embeddings.position_embeddings.weight".into(), vec![GRID * GRID, h]),
+        ("embeddings.cls_token".into(), vec![1, 1, h]),
+        ("embeddings.register_tokens".into(), vec![1, REGISTERS, h]),
+        ("query.weight".into(), vec![QUERIES, h]),
+        ("layernorm.weight".into(), vec![h]),
+        ("layernorm.bias".into(), vec![h]),
+        ("class_predictor.weight".into(), vec![CLASSES + 1, h]),
+        ("class_predictor.bias".into(), vec![CLASSES + 1]),
+    ];
+    for i in 0..LAYERS {
+        let p = format!("layers.{i}");
+        for n in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+            specs.push((format!("{p}.attention.{n}.weight"), vec![h, h]));
+            specs.push((format!("{p}.attention.{n}.bias"), vec![h]));
+        }
+        for n in ["norm1", "norm2"] {
+            specs.push((format!("{p}.{n}.weight"), vec![h]));
+            specs.push((format!("{p}.{n}.bias"), vec![h]));
+        }
+        specs.push((format!("{p}.layer_scale1.lambda1"), vec![h]));
+        specs.push((format!("{p}.layer_scale2.lambda1"), vec![h]));
+        specs.push((format!("{p}.mlp.fc1.weight"), vec![4 * h, h]));
+        specs.push((format!("{p}.mlp.fc1.bias"), vec![4 * h]));
+        specs.push((format!("{p}.mlp.fc2.weight"), vec![h, 4 * h]));
+        specs.push((format!("{p}.mlp.fc2.bias"), vec![h]));
+    }
+    for i in 1..=3 {
+        specs.push((format!("mask_head.fc{i}.weight"), vec![h, h]));
+        specs.push((format!("mask_head.fc{i}.bias"), vec![h]));
+    }
+    for i in 0..2 {
+        let p = format!("upscale_block.block.{i}");
+        specs.push((format!("{p}.conv1.weight"), vec![h, h, 2, 2]));
+        specs.push((format!("{p}.conv1.bias"), vec![h]));
+        specs.push((format!("{p}.conv2.weight"), vec![h, 1, 3, 3]));
+        specs.push((format!("{p}.layernorm2d.weight"), vec![h]));
+        specs.push((format!("{p}.layernorm2d.bias"), vec![h]));
+    }
+    let mut t = std::collections::HashMap::new();
+    for (name, shape) in specs {
+        let r = (Tensor::randn(0f32, 1.0, shape.as_slice(), &Device::Cpu)? * 0.05)?;
+        // layer norms near 1, as trained ones are
+        let r = if name.ends_with("norm1.weight")
+            || name.ends_with("norm2.weight")
+            || name.ends_with("layernorm.weight")
+            || name.ends_with("layernorm2d.weight")
+        {
+            (r + 1.0)?
+        } else {
+            r
+        };
+        t.insert(name, r);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| Error::Message(e.to_string()))?;
+    candle_core::safetensors::save(&t, dir.join(crate::WEIGHTS_FILE))?;
+    let config = format!(
+        r#"{{"model_type": "{MODEL_TYPE}", "hidden_size": {HIDDEN}, "num_hidden_layers": {LAYERS}, "num_attention_heads": {HEADS}, "patch_size": {PATCH}, "image_size": {INPUT}, "num_queries": {QUERIES}, "num_register_tokens": {REGISTERS}, "num_blocks": {QUERY_BLOCKS}}}"#
+    );
+    std::fs::write(dir.join("config.json"), config).map_err(|e| Error::Message(e.to_string()))?;
+    Ok(())
+}
+
 /// The mask cells (`cw × ch`, top-left) covering an `iw × ih` image part of the input.
 pub fn mask_crop(iw: usize, ih: usize) -> (usize, usize) {
     let f = MASK_SIDE as f64 / INPUT as f64;
