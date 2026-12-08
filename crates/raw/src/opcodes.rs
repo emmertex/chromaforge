@@ -1823,6 +1823,111 @@ pub(crate) mod tests {
         }
     }
 
+    /// `scale` is the value of 1.0 in the buffer: an op that works on the normalised range gives, at any scale, the
+    /// scale-1 result times the scale, with its input divided by it. Checked at the list 1 integer scale and at others (the
+    /// float scale 1 hides a missing `* scale` or `/ scale`, so most of these are non-1).
+    const SCALES: [f32; 4] = [1.0, 2.0, 255.0, LIST1_INTEGER_SCALE];
+
+    #[test]
+    fn map_table_follows_the_scale_of_the_buffer() {
+        // a table whose entry i is 3 i / 2 (rounded down): every index in the buffer's range is a different entry
+        let table: Vec<u16> = (0..=65535u32).map(|i| (i * 3 / 2).min(65535) as u16).collect();
+        let op = Opcode::MapTable { area: whole_4x4(), table: table.clone() };
+        for scale in SCALES {
+            // samples at table indices 0, 1, 2, 100, 20000 and 43690 (3 i / 2 = 65535)
+            let indices = [0usize, 1, 2, 100, 20000, 43690, 50000];
+            let mut buf = vec![0.0f32; 16];
+            for (b, &i) in buf.iter_mut().zip(&indices) {
+                *b = i as f32 / 65535.0 * scale;
+            }
+            apply_list(std::slice::from_ref(&op), &mut buf, 4, 4, 1, None, scale);
+            for (b, &i) in buf.iter().zip(&indices) {
+                let want = f32::from(table[i]) / 65535.0 * scale;
+                assert!((b - want).abs() <= want.abs() * 1e-5 + 1e-7, "scale {scale}, index {i}: {b} vs {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn map_polynomial_follows_the_scale_of_the_buffer() {
+        // y = 0.1 + 0.5 x + x^2 on the normalised range
+        let op = Opcode::MapPolynomial { area: whole_4x4(), coefficients: vec![0.1, 0.5, 1.0] };
+        for scale in SCALES {
+            let inputs = [0.0f32, 0.1, 0.25, 0.5];
+            let mut buf = vec![0.0f32; 16];
+            for (b, &x) in buf.iter_mut().zip(&inputs) {
+                *b = x * scale;
+            }
+            apply_list(std::slice::from_ref(&op), &mut buf, 4, 4, 1, None, scale);
+            for (b, &x) in buf.iter().zip(&inputs) {
+                let want = (0.1 + 0.5 * x as f64 + (x as f64).powi(2)) as f32 * scale;
+                assert!((b - want).abs() <= want.abs() * 1e-5 + 1e-6, "scale {scale}, x {x}: {b} vs {want}");
+            }
+        }
+    }
+
+    /// A delta is in normalised units: `d` adds `d * scale` to the buffer. The multipliers (scales, gains) do not depend
+    /// on the scale at all.
+    #[test]
+    fn deltas_follow_the_scale_of_the_buffer_and_multipliers_do_not() {
+        let a = whole_4x4();
+        let deltas = vec![0.0, 0.01, -0.02, 0.5];
+        let scales = vec![1.0, 2.0, 0.5, 0.25];
+        for scale in SCALES {
+            let start = 0.25 * scale;
+            for (op, per_row) in
+                [(Opcode::DeltaPerRow { area: a, deltas: deltas.clone() }, true), (Opcode::DeltaPerColumn { area: a, deltas: deltas.clone() }, false)]
+            {
+                let mut buf = vec![start; 16];
+                apply_list(&[op], &mut buf, 4, 4, 1, None, scale);
+                for (i, v) in buf.iter().enumerate() {
+                    let (x, y) = (i % 4, i / 4);
+                    let want = start + deltas[if per_row { y } else { x }] * scale;
+                    assert!((v - want).abs() <= want.abs() * 1e-5 + 1e-6, "scale {scale} at {x},{y}: {v} vs {want}");
+                }
+            }
+            for (op, per_row) in
+                [(Opcode::ScalePerRow { area: a, scales: scales.clone() }, true), (Opcode::ScalePerColumn { area: a, scales: scales.clone() }, false)]
+            {
+                let mut buf = vec![start; 16];
+                apply_list(&[op], &mut buf, 4, 4, 1, None, scale);
+                for (i, v) in buf.iter().enumerate() {
+                    let (x, y) = (i % 4, i / 4);
+                    let want = start * scales[if per_row { y } else { x }];
+                    assert!((v - want).abs() <= want.abs() * 1e-5 + 1e-6, "scale {scale} at {x},{y}: {v} vs {want}");
+                }
+            }
+            let gain =
+                Opcode::GainMap { area: a, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.5] };
+            let mut buf = vec![start; 16];
+            apply_list(&[gain], &mut buf, 4, 4, 1, None, scale);
+            assert!(buf.iter().all(|v| (v - start * 1.5).abs() <= start * 1e-5), "scale {scale}: {buf:?}");
+        }
+    }
+
+    /// The bad-pixel constant is in 16-bit counts whatever the scale: a sample equal to `constant / 65535 * scale` is
+    /// the bad one (at scale 1, 65535 is a clipped 1.0; at 65535 it is the count itself).
+    #[test]
+    fn the_bad_pixel_constant_is_in_counts_of_65535_at_every_scale() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let op = Opcode::FixBadPixelsConstant { constant: 6000, bayer_phase: 0 };
+        for scale in SCALES {
+            let good = 0.5 * scale;
+            let bad = 6000.0 / 65535.0 * scale;
+            let mut buf = vec![good; 36];
+            buf[2 * 6 + 2] = bad;
+            apply_list(std::slice::from_ref(&op), &mut buf, 6, 6, 1, Some(&cfa), scale);
+            assert!((buf[2 * 6 + 2] - good).abs() <= good * 1e-5, "scale {scale}: the pixel at the constant is repaired: {}", buf[2 * 6 + 2]);
+            // a sample at the constant read as a count of 65535 itself is not the constant, unless the scale is 65535
+            if scale != LIST1_INTEGER_SCALE {
+                let mut buf = vec![good; 36];
+                buf[2 * 6 + 2] = 6000.0;
+                apply_list(std::slice::from_ref(&op), &mut buf, 6, 6, 1, Some(&cfa), scale);
+                assert_eq!(buf[2 * 6 + 2], 6000.0, "scale {scale}: not the constant");
+            }
+        }
+    }
+
     #[test]
     fn map_table_raw_scale_and_bad_pixels() {
         let mut t = area([0, 0, 2, 2, 0, 1, 1, 1]);

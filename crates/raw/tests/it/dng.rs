@@ -759,6 +759,57 @@ fn opcode_list_1_on_integer_samples_below_16_bits_is_at_the_65535_scale_pending_
     assert!(matches!(&mapped.data, RawData::U16(v) if v.iter().all(|&s| s == 2 * 755)), "{:?}", mapped.data);
 }
 
+/// Real OpcodeList1 operations through `decode` and `normalized()` on integer samples (list 1 at the 65535 scale): each
+/// one gives the result in stored counts, with no table in the way.
+#[test]
+fn opcode_list_1_operations_give_their_result_in_stored_counts() {
+    let (w, h) = (16usize, 8usize);
+    let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+    // the sample counts of the picture: stored 100, white 8190, black 0
+    let counts = |list: Vec<Opcode>, stored: u16| -> Vec<f32> {
+        let img = decode(&list1_dng(stored, false, &list)).unwrap();
+        assert_eq!(img.opcodes.pending_list1(), &list[..], "read back as written");
+        img.normalized().unwrap().data.iter().map(|v| v * 8190.0).collect()
+    };
+    let close = |got: f32, want: f32, what: &str| assert!((got - want).abs() <= 0.02 + want.abs() * 1e-4, "{what}: {got} vs {want}");
+
+    // MapTable: the stored count indexes the table (entry i is 2 i), the entry is the new count
+    let table: Vec<u16> = (0..4096u16).map(|i| 2 * i).collect();
+    for (x, v) in counts(vec![Opcode::MapTable { area, table }], 100).into_iter().enumerate() {
+        close(v, 200.0, &format!("MapTable at {x}"));
+    }
+    // MapPolynomial: evaluated at count / 65535, the result times 65535 (y = x^2 on a stored 4000)
+    let t = 4000.0f64 / 65535.0;
+    let want = (t * t * 65535.0) as f32;
+    for v in counts(vec![Opcode::MapPolynomial { area, coefficients: vec![0.0, 0.0, 1.0] }], 4000) {
+        close(v, want, "MapPolynomial");
+    }
+    // DeltaPerRow and DeltaPerColumn: d adds d * 65535 counts (row y adds y counts, column x adds 2 x)
+    let rows: Vec<f32> = (0..h).map(|y| y as f32 / 65535.0).collect();
+    let cols: Vec<f32> = (0..w).map(|x| 2.0 * x as f32 / 65535.0).collect();
+    let by_row = counts(vec![Opcode::DeltaPerRow { area, deltas: rows }], 100);
+    let by_col = counts(vec![Opcode::DeltaPerColumn { area, deltas: cols }], 100);
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w);
+        close(by_row[i], 100.0 + y as f32, &format!("DeltaPerRow at {x},{y}"));
+        close(by_col[i], 100.0 + 2.0 * x as f32, &format!("DeltaPerColumn at {x},{y}"));
+    }
+    // ScalePerRow, ScalePerColumn and GainMap multiply: no scale in them
+    let row_scales: Vec<f32> = (0..h).map(|y| 1.0 + 0.5 * y as f32).collect();
+    let col_scales: Vec<f32> = (0..w).map(|x| 1.0 + 0.25 * x as f32).collect();
+    let by_row = counts(vec![Opcode::ScalePerRow { area, scales: row_scales }], 100);
+    let by_col = counts(vec![Opcode::ScalePerColumn { area, scales: col_scales }], 100);
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w);
+        close(by_row[i], 100.0 * (1.0 + 0.5 * y as f32), &format!("ScalePerRow at {x},{y}"));
+        close(by_col[i], 100.0 * (1.0 + 0.25 * x as f32), &format!("ScalePerColumn at {x},{y}"));
+    }
+    let gain = Opcode::GainMap { area, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.5] };
+    for v in counts(vec![gain], 100) {
+        close(v, 150.0, "GainMap");
+    }
+}
+
 #[test]
 fn opcodes_are_parsed_and_applied() {
     let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
