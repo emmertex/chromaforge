@@ -1021,8 +1021,19 @@ fn max_radius(cx: f64, cy: f64, w: f64, h: f64) -> f64 {
 
 /// The frame the optical-centre opcodes (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`) work in, for one
 /// image: the one definition of where their centre is and what their radius is measured in, which this crate's
-/// appliers, [`Opcode::cropped`], the raw readers that write these opcodes and the develop pipeline's lens (through
-/// [`Self::in_edge_units`]) all read, so they cannot disagree.
+/// appliers, [`Opcode::cropped`] / [`Opcode::binned`], the raw readers that write these opcodes (the Sony, Nikon,
+/// Panasonic and Fujifilm lens modules: the farthest active-area corner they normalise their coefficients by, and the
+/// relative centre they write) and the develop pipeline's embedded lens (through [`Self::in_edge_units`]) all read, so
+/// they cannot disagree. Two kinds of number stay outside it on purpose, and are named where they occur:
+///
+/// - a reader's *table scale*, the unit a camera's own table is written in (a crop's or the recorded image's half
+///   diagonal: `nef_lens`'s stored radius, the Sony tables' knot spacing, `raf_lens`'s `half`, which is `hypot(w, h) / 2`
+///   of the pixel-edge box, not this frame's `(w - 1) × (h - 1)` one), which converts the camera's numbers to a
+///   polynomial and is not a property of the opcode;
+/// - the lens database's own convention in `lcc_pipeline::optics::reframe_lens`: it re-expresses a profile for another
+///   sensor area in pixel-edge units (a centre as a fraction of the size) with the database's half-diagonal radius.
+///   Any radius gives the same corrections once the coefficients are rescaled, which is all it takes from here (the
+///   shared `rescale_*` helpers), so it keeps its own radius rather than this farthest-corner one.
 ///
 /// Positions are pixel indices (the first pixel is 0, the last `width - 1`; a pixel's centre is its index). The
 /// relative centre `c` of an opcode is a fraction of that span, `c · (width - 1)`, and radius 1 is the distance from
@@ -3628,5 +3639,35 @@ pub(crate) mod tests {
         let shading =
             Opcode::GainMap { area, points_v: 1, points_h: 2, spacing: [1.0, 0.5], origin: [0.0, 0.1], map_planes: 1, gains: vec![1.0, 1.2] };
         assert_eq!(shading.binned(1, 48, 36).as_ref(), Some(&shading));
+    }
+
+    /// What the readers that write these opcodes take from the frame: the radius is the distance to the farthest corner of
+    /// the `(w - 1) × (h - 1)` box from the centre, wherever the centre is (off the image too); a frame centred in the
+    /// middle has half the box's diagonal; the relative centre written is the centre over the span, and 0.5 when
+    /// there is no span (a 1-pixel axis, where the relative centre means nothing).
+    #[test]
+    fn the_frame_radius_is_the_farthest_corner_and_the_relative_centre_is_the_centre_over_the_span() {
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+        for (w, h) in [(2usize, 2usize), (4, 5), (6, 3), (6000, 4000), (9728, 6656)] {
+            let (ax, ay) = (w as f64 - 1.0, h as f64 - 1.0);
+            for centre in [[0.5, 0.5], [0.2, 0.8], [0.0, 0.0], [1.0, 1.0], [1.3, -0.2], [-0.5, 2.0]] {
+                let frame = OpticalFrame::new(w, h, centre);
+                let (cx, cy) = (centre[0] * ax, centre[1] * ay);
+                let farthest =
+                    [(0.0, 0.0), (ax, 0.0), (0.0, ay), (ax, ay)].iter().map(|&(x, y): &(f64, f64)| (x - cx).hypot(y - cy)).fold(0.0, f64::max);
+                assert!(near(frame.radius(), farthest), "{w}x{h} {centre:?}: {} vs {farthest}", frame.radius());
+                assert!(near(frame.relative_centre()[0], centre[0]) && near(frame.relative_centre()[1], centre[1]), "{w}x{h} {centre:?}");
+                // a reader that knows its centre in pixels gets the same frame
+                let by_index = OpticalFrame::from_index_centre([ax, ay], [cx, cy]);
+                assert_eq!((by_index.radius(), by_index.relative_centre()), (frame.radius(), frame.relative_centre()));
+            }
+            let middle = OpticalFrame::new(w, h, [0.5, 0.5]);
+            assert!(near(middle.radius(), ax.hypot(ay) / 2.0), "{w}x{h}");
+            assert_eq!(middle.relative_centre(), [0.5, 0.5]);
+        }
+        // no span on an axis: the relative centre is the middle of it, the radius is still a divisor
+        let one = OpticalFrame::new(1, 1, [0.3, 0.9]);
+        assert_eq!(one.relative_centre(), [0.5, 0.5]);
+        assert!(one.radius() > 0.0 && one.radius().is_finite());
     }
 }

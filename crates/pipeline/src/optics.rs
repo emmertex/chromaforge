@@ -1618,4 +1618,40 @@ mod tests {
         // the new radius is the frame's standard one
         assert!((rv.radius - to[0].hypot(to[1]) / 2.0 / to[0]).abs() < 1e-15);
     }
+
+    /// `reframe_lens` keeps the lens database's half-diagonal radius where the DNG readers' frame (`lcc_raw`'s
+    /// `OpticalFrame`) uses the farthest corner, and that is only a convention: the same lens written with any other
+    /// radius and the coefficients rescaled for it (the shared `rescale_*` helpers) takes every position to the same source.
+    #[test]
+    fn a_reframed_lens_is_the_same_lens_in_any_radius_convention() {
+        use lcc_raw::opcodes::{rescale_rectilinear, rescale_rectilinear2, rescale_vignette};
+        let (from, to, origin) = ([8256.0, 5504.0], [6880.0, 5504.0], [688.0, 0.0]);
+        let warp = EmbeddedWarp { planes: [[1.0, 0.02, -0.01, 0.003, 0.0004, -0.0002]; 3], center: Point::new(0.49, 0.52), radius: 0.6 };
+        let mut k = [0.0; 19];
+        (k[0], k[1], k[2], k[15], k[16], k[18]) = (1.0, 0.03, -0.01, 0.0003, -0.0001, 0.9);
+        let stage = EmbeddedWarpStage { planes: [k; 3], center: Point::new(0.5, 0.5), radius: 0.6, reciprocal: false };
+        let vignette = EmbeddedVignette { k: [-0.6, 0.2, -0.05, 0.01, 0.0], center: Point::new(0.51, 0.49), radius: 0.6 };
+        let re = reframe_lens(&EmbeddedLens { warp: Some(warp), vignette: Some(vignette), stages: [Some(stage), None, None] }, from, to, origin);
+        let (rw, rst, rv) = (re.warp.unwrap(), re.stages[0].unwrap(), re.vignette.unwrap());
+        // another radius, `s` times the one reframe_lens chose
+        let s = 1.37;
+        let (mut w2, mut st2, mut v2) = (rw, rst, rv);
+        w2.planes.iter_mut().for_each(|k| rescale_rectilinear(k, s));
+        st2.planes.iter_mut().for_each(|k| rescale_rectilinear2(k, s));
+        rescale_vignette(&mut v2.k, s);
+        (w2.radius, st2.radius, v2.radius) = (rw.radius * s, rst.radius * s, rv.radius * s);
+        for j in 0..=6 {
+            for i in 0..=6 {
+                let p = Point::new(to[0] * i as f64 / 6.0, to[1] * j as f64 / 6.0);
+                let g = embedded_vignette_gain(&v2, p, to[0], to[1]) / embedded_vignette_gain(&rv, p, to[0], to[1]);
+                assert!((g - 1.0).abs() < 1e-12, "vignette at {p:?}: {g}");
+                for ch in 0..3 {
+                    let (a, b) = (embedded_warp(&w2, p, ch, to[0], to[1]), embedded_warp(&rw, p, ch, to[0], to[1]));
+                    assert!(a.dist(b) < 1e-7, "warp {ch} at {p:?}: {a:?} vs {b:?}");
+                    let (a, b) = (embedded_stage(&st2, p, ch, to[0], to[1]), embedded_stage(&rst, p, ch, to[0], to[1]));
+                    assert!(a.dist(b) < 1e-7, "stage {ch} at {p:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
+    }
 }
