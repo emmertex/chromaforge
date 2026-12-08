@@ -3520,7 +3520,8 @@ fn the_brush_key_on_a_photo_with_a_gradient_arms_a_new_mask_and_leaves_the_gradi
         h.step();
         assert_eq!(h.app.session.active_mask, None, "{what}: no old mask is selected, so no handles or guide lines");
         assert!(h.app.ui.mask_new.is_some() && h.app.ui.tool == "brush", "{what}: a new brush mask is armed");
-        brush_at(&mut h, 0.5, 0.5);
+        // (clear of both gradients' pins: a click on another mask's pin selects that mask)
+        brush_at(&mut h, 0.2, 0.8);
         let after = develop(&h).masks;
         assert_eq!(after.len(), 2, "{what}: the stroke made a mask of its own");
         assert_eq!(after[0], before[0], "{what}: the gradient is as it was");
