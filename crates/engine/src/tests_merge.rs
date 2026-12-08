@@ -234,6 +234,47 @@ fn hdr_merge_keeps_the_reference_frames_lens_corrections() {
     }
 }
 
+/// The same for a `WarpRectilinear2` (DNG 1.6, opcode 14) reference frame, whose valid radii end at 1: re-expressed for
+/// the default crop (which loses the image's farthest corner, so the crop's radii are 1 / s past that) the merged DNG
+/// used to carry an opcode its own reader refuses, and the correction was gone with no sign of it.
+#[test]
+fn hdr_merge_keeps_a_warp_rectilinear2_reference_frames_lens_correction() {
+    use lcc_geom::Point;
+    use lcc_pipeline::optics::embedded_stage;
+    use lcc_raw::Opcode;
+    let dir = temp_dir("hdr-lens-wr2");
+    let mut set = [0.0; lcc_raw::opcodes::WR2_LEN];
+    set[..4].copy_from_slice(&[0.97, 0.03, -0.02, 0.004]);
+    (set[15], set[16], set[17], set[18]) = (0.001, -0.0005, 0.0, 1.0);
+    let mut paths = Vec::new();
+    for (i, b) in lcc_merge::synth::bracket_dngs(480, 320, &[-2.0, 0.0, 2.0]).unwrap().into_iter().enumerate() {
+        let mut raw = lcc_raw::decode(&b).unwrap();
+        raw.crop = lcc_raw::Rect::new(10, 6, 452, 304);
+        raw.opcodes.list3 = vec![Opcode::WarpRectilinear2 { planes: vec![set; 3], center: [0.48, 0.53], reciprocal: false, optional: false }];
+        let p = dir.join(format!("IMG_{i}.dng"));
+        std::fs::write(&p, lcc_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
+        paths.push(p.to_string_lossy().to_string());
+    }
+    let mut s = Session::new().with_fs();
+    let ids = import(&mut s, paths);
+    let r = s.execute("merge.hdr", &json!({"ids": ids})).unwrap();
+    let merged = s.catalog.photo(lcc_catalog::PhotoId(r["id"].as_u64().unwrap())).unwrap().clone();
+    let reference = s.catalog.photo(lcc_catalog::PhotoId(ids[1])).unwrap().clone();
+    let a = reference.embedded_lens.clone().expect("the source's correction");
+    let b = merged.embedded_lens.clone().expect("the merged DNG carries the reference frame's WarpRectilinear2 correction");
+    let (sa, sb) = (a.stages[0].as_ref().expect("the source's stage"), b.stages[0].as_ref().expect("the merged DNG's stage"));
+    let (w, h) = (452.0, 304.0);
+    // (at pixel centres: the radii of every pixel are at most 1, which is all the clamp to 1 may rely on)
+    for (x, y) in [(0.5, 0.5), (w - 0.5, h - 0.5), (w - 0.5, 0.5), (0.5, h - 0.5), (w * 0.3, h * 0.7), (w * 0.5, h * 0.5)] {
+        let p = Point::new(x, y);
+        for ch in 0..3 {
+            let (pa, pb) = (embedded_stage(sa, p, ch, w, h), embedded_stage(sb, p, ch, w, h));
+            assert!((pa.x - pb.x).abs() < 1e-6 && (pa.y - pb.y).abs() < 1e-6, "{p:?}: {pa:?} vs {pb:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Raws without colour matrices of their own (CR2, NEF, ARW…) merge into a DNG with the colour they open with,
 /// not with no colour at all (issue #965: an HDR merge of CR2s rendered green and dark).
 #[test]
@@ -651,6 +692,12 @@ fn pixel_shift_header(index: u8, shots: u16, shutter: f64) -> Vec<u8> {
 
 /// [`pixel_shift_header`] with the exposure counter of frame `n` being `counter_base + n`.
 fn pixel_shift_header_with(index: u8, shots: u16, shutter: f64, counter_base: u32) -> Vec<u8> {
+    pixel_shift_header_at(index, shots, shutter, counter_base, 9, Some(format!("{:02}", u32::from(index) * 6)))
+}
+
+/// [`pixel_shift_header_with`] with the capture time 07:08:`second` and the sub-second time as given (`None`: the file has
+/// no `SubSecTimeOriginal`).
+fn pixel_shift_header_at(index: u8, shots: u16, shutter: f64, counter_base: u32, second: u32, sub: Option<String>) -> Vec<u8> {
     use lcc_tiff::{ByteOrder, IfdBuilder, TiffWriter, Value, tags as t, writer::rational};
     let mode = match shots {
         4 => 1,
@@ -675,8 +722,10 @@ fn pixel_shift_header_with(index: u8, shots: u16, shutter: f64, counter_base: u3
     let mut exif = IfdBuilder::new();
     exif.set(t::MAKER_NOTE, Value::Undefined(maker));
     exif.set(t::EXPOSURE_TIME, Value::Rational(vec![rational(shutter)]));
-    exif.set(t::DATE_TIME_ORIGINAL, Value::Ascii("2030:05:06 07:08:09".into()));
-    exif.set(0x9291, Value::Ascii(format!("{:02}", u32::from(index) * 6)));
+    exif.set(t::DATE_TIME_ORIGINAL, Value::Ascii(format!("2030:05:06 07:08:{second:02}")));
+    if let Some(sub) = sub {
+        exif.set(0x9291, Value::Ascii(sub));
+    }
     let mut ifd0 = IfdBuilder::new();
     ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
     ifd0.set(t::MODEL, Value::Ascii("NIKON Z 8".into()));
@@ -739,6 +788,40 @@ fn pixel_shift_plans_a_series_in_order_and_refuses_the_rest() {
     // through the command, the plan runs before anything is read for merging; the same refusal comes back
     let err = s.execute("merge.pixelShift", &json!({"ids": ids[1..].iter().map(|i| i.0).collect::<Vec<_>>()})).unwrap_err().to_string();
     assert!(err.contains("frame 16"), "{err}");
+}
+
+/// A series whose files have no sub-second time (the whole seconds of its frames read 0 or 1 s apart although the burst is
+/// 0.12 s) is planned, not refused for its timing; one whose sub-second times are broken text is read as one without; a
+/// real jump of 20 s inside it is still refused.
+#[test]
+fn pixel_shift_plans_a_series_without_sub_second_times_and_still_refuses_a_real_gap() {
+    // frame i is taken 0.12 s * i after 07:08:09.000, and a jump is 20 s more for the frames after frame `jump_after`
+    let plan = |sub: &dyn Fn(u32) -> Option<String>, jump_after: Option<u8>| {
+        let mut s = Session::new();
+        let mut files = std::collections::HashMap::new();
+        let mut sources = Vec::new();
+        for i in 1..=16u8 {
+            let id = s.catalog.alloc_photo_id();
+            let path = format!("synthetic-whole-{i}.nef");
+            let photo =
+                lcc_catalog::Photo::new(id, lcc_catalog::Source::File { path: path.clone() }, &path, "NEF", 8256, 5504, "2030-05-06T07:08:09");
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(photo) }).unwrap();
+            let ms = u32::from(i) * 120;
+            let jump = if jump_after.is_some_and(|j| i > j) { 20 } else { 0 };
+            files.insert(path.clone(), pixel_shift_header_at(i, 16, 0.01, 5000, 9 + ms / 1000 + jump, sub(ms % 1000)));
+            sources.push((id, path));
+        }
+        let files = std::sync::Arc::new(files);
+        s.media.file_bytes = Some(std::sync::Arc::new(move |p: &str| files.get(p).cloned().ok_or_else(|| format!("no {p}"))));
+        s.plan_pixel_shift_checked(&sources).map(|(_, plan)| plan.count)
+    };
+    let timing =
+        |e: &crate::merge::PixelShiftRefusal| matches!(e, crate::merge::PixelShiftRefusal::Series(lcc_raw::pixel_shift::SeriesError::TimeGap));
+    assert_eq!(plan(&|ms| Some(format!("{ms:03}")), None), Ok(16), "with sub-seconds");
+    assert_eq!(plan(&|_| None, None), Ok(16), "without any sub-second time: whole seconds, 0 or 1 s apart");
+    assert_eq!(plan(&|_| Some("1.5".into()), None), Ok(16), "sub-seconds that are not digits are no sub-seconds");
+    assert!(timing(&plan(&|_| None, Some(8)).unwrap_err()), "a 20 s jump is refused without sub-seconds");
+    assert!(timing(&plan(&|ms| Some(format!("{ms:03}")), Some(8)).unwrap_err()), "and with them");
 }
 
 /// What a pixel-shift merge takes from the catalog: the keywords of every frame (hierarchy kept, each once whatever its
@@ -1637,6 +1720,95 @@ fn a_crafted_second_merge_listing_the_same_frames_with_wrong_data_finds_none_and
         assert!(bad.iter().chain([&real]).all(|p| !s.catalog.photo(*p).unwrap().deleted), "{tag}: the merges stay");
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the frames of a merge are repaired before anything reads them (review finding F03)
+
+/// The scene a pixel-shift series samples: a smooth gradient with a little deterministic noise, at output node `(x, y)`
+/// of colour `c`, in the synthetic DNG's counts (black 256, white 16000).
+fn series_scene(x: usize, y: usize, c: usize) -> u16 {
+    let h =
+        (x as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (y as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ (c as u64 + 1).wrapping_mul(0x1656_67B1);
+    (3000 + 3 * x + 2 * y + 150 * c + (h >> 33) as usize % 21) as u16
+}
+
+/// Writes the 16 frames of a pixel-shift series of a `w × h` RGGB sensor into `dir` (named `<prefix>-NN.dng`); every
+/// frame holds a hot photosite at site `hot` when it is given, +11000 counts, the same site in every frame (a sensor
+/// defect). Returns their paths.
+fn write_series(dir: &std::path::Path, prefix: &str, (w, h): (usize, usize), hot: Option<(usize, usize)>) -> Vec<String> {
+    let cfa = lcc_raw::Cfa::bayer("RGGB").unwrap();
+    lcc_merge::pixelshift::SHOT_16
+        .shifts
+        .iter()
+        .enumerate()
+        .map(|(k, &(dx, dy))| {
+            let mut data: Vec<u16> =
+                (0..w * h).map(|i| series_scene(2 * (i % w) + dx, 2 * (i / w) + dy, cfa.color_at(i % w, i / w) as usize)).collect();
+            if let Some((x, y)) = hot {
+                data[y * w + x] += 11_000;
+            }
+            let path = dir.join(format!("{prefix}-{:02}.dng", k + 1));
+            std::fs::write(&path, crate::tests_xmp::synthetic_dng_of(w, h, "RGGB", data, None, Default::default())).unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
+/// The plain pixel-shift merge of the 16 files at `paths` (a job of its own: the frames need no catalog), decoded.
+fn merge_series_files(paths: &[String]) -> lcc_raw::RawImage {
+    use crate::merge::{MergeJob, PixelShiftFrame, PixelShiftPlan};
+    let (kind, finish) = crate::merge::parse("merge.pixelShift", &json!({"method": "plain"})).unwrap();
+    let job = MergeJob {
+        kind,
+        finish,
+        sources: paths.iter().enumerate().map(|(i, p)| (lcc_catalog::PhotoId(i as u64 + 1), p.clone())).collect(),
+        pixel_shift: Some(PixelShiftPlan {
+            count: 16,
+            frames: (1..=16)
+                .map(|i| PixelShiftFrame {
+                    index: i,
+                    file_name: format!("f{i}.dng"),
+                    captured: "2030-05-06T07:08:09".into(),
+                    counter: 5000 + u32::from(i),
+                })
+                .collect(),
+            metadata: Default::default(),
+            memory_limited: false,
+        }),
+        preview: None,
+        album: None,
+        read: std::sync::Arc::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string())),
+        frames: None,
+        repair: Default::default(),
+    };
+    let out = job.run(&|_, _| true).unwrap();
+    lcc_raw::decode(&out.dng).unwrap()
+}
+
+/// A sensor defect is in the same place in every frame of a Pixel Shift series, and a merge puts each frame's sample on its
+/// own node of a 4 × 4 block: unrepaired, the one hot photosite is a 4 × 4 block of identical outliers in the merged DNG
+/// that nothing can tell from the scene afterwards. Repaired as each frame is read, the merge is the merge of the clean
+/// series (within what replacing one photosite by its neighbours' median costs), and nothing is learnt into the camera
+/// body's map.
+#[test]
+fn a_defective_photosite_in_every_pixel_shift_frame_is_not_a_block_of_outliers_in_the_merge() {
+    let _maps = crate::sensor_maps::change_generation();
+    let dir = temp_dir("ps-defect");
+    let size = (48usize, 40usize);
+    let clean = merge_series_files(&write_series(&dir, "_Zm-clean", size, None));
+    // (the body of `_Zn…` files is `file:Zn`: nothing has a map for it)
+    let hot = merge_series_files(&write_series(&dir, "_Zn", size, Some((20, 16))));
+    let (lcc_raw::RawData::U16(a), lcc_raw::RawData::U16(b)) = (&clean.data, &hot.data) else { panic!("merged samples are 16-bit") };
+    assert_eq!((clean.width, clean.height, a.len()), (hot.width, hot.height, b.len()));
+    assert_eq!(clean.cpp, 3);
+    // the node block of the defective site: (40..44, 32..36), in the red channel (site (20, 16) of an RGGB sensor)
+    let worst = a.iter().zip(b).map(|(x, y)| i32::from(*x).abs_diff(i32::from(*y))).max().unwrap();
+    let blocks = a.iter().zip(b).filter(|(x, y)| i32::from(**x).abs_diff(i32::from(**y)) > 1000).count();
+    assert_eq!(blocks, 0, "{blocks} samples of the merge sit more than 1000 counts off the clean merge");
+    assert!(worst < 400, "the repaired photosite costs {worst} counts against 11000 for the defect");
+    assert!(crate::sensor_maps::get("file:Zn").is_none(), "a merge learns nothing into the camera body's map");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A selected collapsed stack stands for all its photos in a merge, as for ratings and labels; an expanded

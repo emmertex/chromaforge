@@ -562,6 +562,37 @@ fn plugin_batch_service_hears_the_run_and_its_context_travels() {
     );
 }
 
+/// A run stopped partway (its row's ✕, Quit Anyway) still reaches a plug-in's `publish.end`, which says
+/// `cancelled` and lists only the photos reached.
+#[test]
+fn a_stopped_run_still_sends_the_plugin_publish_end_with_cancelled_and_the_reached_photos() {
+    let _turn = crate::cmd::plugins::tests::turn();
+    let manifest = r#"{"id":"test.stopper","name":"Stop Site","version":"1.0.0","requires":["publishBatch"],"publish":{"id":"site","name":"Stop Site","batch":true}}"#;
+    s_install(&logging_plugin(manifest, r#"{"ok":{"remoteId":"remote-1","context":{"run":"r-9"}}}"#));
+    let (root, mut s) = library("plugin-stop");
+    let ids = import(&mut s, &root, 3);
+    s.execute("publish.createService", &json!({"kind": "plugin:test.stopper", "name": "Stop", "export": {"format": "jpeg", "longEdge": 20}}))
+        .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Stop", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let plan = super::plan(&mut s, lcc_catalog::AlbumId(coll)).unwrap();
+    // stopped once the first photo is sent
+    let out = plan.execute(&mut |done, _| done < 1);
+    assert!(out.cancelled);
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["cancelled"], true, "{r}");
+    assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+
+    let log = s.execute("plugin.log", &json!({"id": "test.stopper"})).unwrap();
+    let lines: Vec<&str> = log.as_array().unwrap().iter().filter_map(|l| l["text"].as_str()).collect();
+    assert_eq!(lines.iter().filter(|l| l.contains("\"hook\":\"publish.upload\"")).count(), 1, "{lines:?}");
+    let end = lines.iter().find(|l| l.contains("\"hook\":\"publish.end\"")).unwrap_or_else(|| panic!("no publish.end in {lines:?}"));
+    assert!(end.contains("\"cancelled\":true") && end.contains("\"remoteId\":\"remote-1\"") && end.contains("r-9"), "{end}");
+    assert_eq!(end.matches("\"photo\"").count(), 1, "only the photo reached is listed: {end}");
+}
+
 /// A plug-in publish service whose `publish.upload` copies the render it is lent into `dest`
 /// with `fs.copy` (the `"path"` of its request, copied as it stands into the call), the way the
 /// publish-folder example does. `dest` is in its `gallery` folder setting.
@@ -679,6 +710,8 @@ struct RunRecorder {
     log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     fail_begin: bool,
     fail_finish: bool,
+    /// Set once the first photo is sent: the run's row being stopped mid-run.
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl lcc_publish::PublishService for RunRecorder {
@@ -687,6 +720,9 @@ impl lcc_publish::PublishService for RunRecorder {
     }
     fn publish(&mut self, up: &lcc_publish::Upload<'_>) -> Result<lcc_publish::Published, lcc_publish::PublishError> {
         self.log.lock().unwrap().push(format!("publish {}", up.photo.0));
+        if let Some(stop) = &self.stop {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Ok(lcc_publish::Published::new(format!("r{}", up.photo.0)))
     }
     fn remove(&mut self, remote_id: &str) -> Result<(), lcc_publish::PublishError> {
@@ -727,7 +763,8 @@ fn recorded_plan(
     let mut plan = super::plan(&mut s, coll).unwrap();
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let l = log.clone();
-    plan.open = Some(Box::new(move || Ok(Box::new(RunRecorder { log: l, fail_begin, fail_finish }) as Box<dyn lcc_publish::PublishService>)));
+    plan.open =
+        Some(Box::new(move || Ok(Box::new(RunRecorder { log: l, fail_begin, fail_finish, stop: None }) as Box<dyn lcc_publish::PublishService>)));
     (root, s, plan, log)
 }
 
@@ -761,6 +798,85 @@ fn a_cancelled_run_still_finishes() {
     let r = super::apply(&mut s, out).unwrap();
     assert_eq!(r["cancelled"], true);
     assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+}
+
+/// A run with an activity row stops when the row is stopped, still tells its service, and keeps what it sent.
+#[test]
+fn stopping_a_runs_row_ends_it_between_photos_and_finishes() {
+    let (_root, mut s, mut plan, log) = recorded_plan("run-row-stop", 3, false, false);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let row = s.activity.start("publish", "Web", crate::activity::Cancel::Flag(flag.clone()));
+    let handle = row.handle();
+    // the service stops the row as it sends the first photo, so exactly one is reached
+    let (l, f) = (log.clone(), flag.clone());
+    plan.open = Some(Box::new(move || {
+        Ok(Box::new(RunRecorder { log: l, fail_begin: false, fail_finish: false, stop: Some(f) }) as Box<dyn lcc_publish::PublishService>)
+    }));
+    let out = plan.execute_tracked(&handle);
+    assert!(out.cancelled);
+    let log = log.lock().unwrap().clone();
+    assert!(log.last().unwrap().ends_with("cancelled=true"), "{log:?}");
+    assert_eq!(log.iter().filter(|l| l.starts_with("publish ")).count(), 1, "{log:?}");
+    let r = super::apply(&mut s, out).unwrap();
+    assert_eq!(r["cancelled"], true);
+    assert_eq!(r["published"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(s.execute("publish.status", &json!({"collection": r["collection"]})).unwrap()["pending"], 2, "the rest is sent next run");
+    assert!(handle.is_cancelled(), "the row was the one stopped");
+}
+
+/// A run's row names the collection and counts up to every photo of the run, whether it is the panel's or the
+/// `publish.run` command's; `publish.run` leaves no row behind.
+#[test]
+fn a_runs_row_counts_its_photos_and_publish_run_leaves_none() {
+    let (_root, s, plan, _log) = recorded_plan("run-row-counts", 3, false, false);
+    let row = s.activity.start("publish", "Publish", crate::activity::Cancel::Flag(Default::default()));
+    let out = plan.execute_tracked(&row.handle());
+    assert!(!out.cancelled);
+    let t = s.activity.list().into_iter().find(|t| t.id == row.id()).unwrap();
+    assert_eq!((t.done, t.total), (3, 3), "{t:?}");
+    assert_eq!(t.detail, "Web", "the row says which collection");
+    drop(row);
+
+    let (_root, mut s) = library("run-row-gone");
+    let ids = import(&mut s, &_root, 2);
+    s.execute(
+        "publish.createService",
+        &json!({"name": "Disk", "dir": _root.join("p").to_string_lossy(), "export": {"format": "original", "naming": "{name}"}}),
+    )
+    .unwrap();
+    s.execute("library.select", &json!({"ids": ids})).unwrap();
+    let coll = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap()["collection"]
+        .as_u64()
+        .unwrap();
+    let r = s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(r["runs"][0]["published"].as_array().unwrap().len(), 2, "{r}");
+    assert!(s.activity.list().is_empty(), "the command's row ended with the run");
+}
+
+/// What a run sent can be recorded before its service is told the run is over, so a `finish` that is cut off
+/// (Quit Anyway's timer) loses no link.
+#[test]
+fn a_run_can_be_recorded_before_its_service_finishes() {
+    let (_root, mut s, plan, log) = recorded_plan("run-record-first", 2, false, false);
+    let sent = plan.send_photos(&mut |_, _| true);
+    assert!(!log.lock().unwrap().iter().any(|l| l.starts_with("finish")), "not told yet");
+    let warnings = super::record(&mut s, &sent.out).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let coll = sent.out.album.0;
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0, "recorded while finish is still to come");
+    let out = sent.finish();
+    assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("finish sent=2 removed=0 cancelled=false"));
+    let r = super::report(&out, warnings);
+    assert_eq!(r["url"], "https://gallery.test/web", "{r}");
+    assert_eq!(r["published"].as_array().unwrap().len(), 2, "{r}");
+
+    // a service that never began is told nothing, as in `execute`
+    let (_root, mut s, plan, log) = recorded_plan("run-record-nobegin", 2, true, false);
+    let sent = plan.send_photos(&mut |_, _| true);
+    super::record(&mut s, &sent.out).unwrap();
+    let out = sent.finish();
+    assert_eq!(log.lock().unwrap().clone(), ["begin 2 0 0"]);
+    assert_eq!(out.failed.len(), 2);
 }
 
 /// A service that can't begin fails every photo of the run, and isn't asked to finish one that

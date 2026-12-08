@@ -1059,6 +1059,9 @@ pub struct LccApp {
     /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
     /// through without asking again (a task that can't be stopped is still running) or logging twice.
     pub quit_closing: bool,
+    /// The system asked the app to quit (Dock ▸ Quit, logout, shutdown) and is waiting for the answer: owed until
+    /// the app ends or the user cancels ([`panels::notices::system_quit`]).
+    pub system_quit_owed: bool,
     /// The app itself asked the window to close (Quit, the Update window's relaunch): that close request is a quit.
     /// One the host starts (⌘W, the close button) opens Open Catalog instead, on macOS.
     pub app_closing: bool,
@@ -1485,23 +1488,6 @@ impl LccApp {
         self.ui.settings.compact_layout && !self.ui.modern.enabled
     }
 
-    /// The right panel's default width follows the layout (Compact: [`state::COMPACT_RIGHT_WIDTH`],
-    /// LAYOUT-DENSE, ported from OneSlips) while it is at the other layout's default; a width the
-    /// user dragged to stays.
-    fn follow_compact_width(&mut self, ctx: &egui::Context) {
-        let key = egui::Id::new("compact-right-width");
-        let now = self.compact();
-        let was = ctx.data(|d| d.get_temp::<bool>(key));
-        if was == Some(now) {
-            return;
-        }
-        ctx.data_mut(|d| d.insert_temp(key, now));
-        // (at launch only Compact moves it: Classic's default needs no change)
-        if was.is_some() || now {
-            self.ui.right_width = state::follow_compact_width(self.ui.right_width, now);
-        }
-    }
-
     pub fn new(mut session: Session, services: Services) -> Self {
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
@@ -1547,6 +1533,7 @@ impl LccApp {
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
+            system_quit_owed: false,
             app_closing: false,
             exit_backup: None,
             control_rx: None,
@@ -1920,6 +1907,13 @@ impl LccApp {
                 self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
             }
             self.ui.mask_overlay = self.ui.mask_overlay_pinned;
+        }
+        if r.is_ok()
+            && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate")
+                || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null())))
+        {
+            // a mask picked or made on purpose is no longer one the photo came with
+            self.mask_landing.auto = None;
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A new or picked mask shows its overlay by itself while it has no settings; one with
@@ -2450,6 +2444,28 @@ impl LccApp {
         }
     }
 
+    /// End a slider or histogram drag whose end the window never saw (the pointer released over the window menu a
+    /// lone Alt opens, or another window took the focus): its interaction would stay open with the control still
+    /// "dragged", and with Alt down (or seen stuck) the black and white threshold view would stay on the photo, in
+    /// any module. A drag has its pointer button down; one without it for a few frames, or a window that lost the
+    /// focus, is over.
+    fn end_lost_drag(&mut self, ctx: &egui::Context) {
+        let open = self.ui.dragging_control.is_some() && self.session.interaction.is_some();
+        let (down, focused) = ctx.input(|i| (i.pointer.any_down(), i.focused));
+        self.ui.drag_saw_pointer = open && (self.ui.drag_saw_pointer || down);
+        let released = open && !down && self.ui.drag_saw_pointer;
+        self.ui.drag_idle_frames = if released { self.ui.drag_idle_frames.saturating_add(1) } else { 0 };
+        if open && (self.ui.drag_idle_frames >= 3 || !focused) {
+            self.ui.drag_idle_frames = 0;
+            self.ui.drag_saw_pointer = false;
+            self.ui.dragging_control = None;
+            if matches!(self.gesture, Some(panels::detail::Gesture::HistogramDrag { .. })) {
+                self.gesture = None;
+            }
+            let _ = self.run("develop.endInteraction", serde_json::json!({}));
+        }
+    }
+
     /// Close the open MIDI interaction, if any.
     pub(crate) fn end_midi_interaction(&mut self) {
         if self.midi_active.take().is_some() {
@@ -2732,7 +2748,6 @@ impl LccApp {
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
-        self.follow_compact_width(ctx);
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         if !self.styled {
@@ -2979,6 +2994,9 @@ impl LccApp {
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
+        self.end_lost_drag(ctx);
+        // the crop tool's remembered "free" decides whether Constrain Crop's first fit locks the crop
+        self.session.crop_default_free = self.ui.crop_default_aspect == Some(serde_json::json!("free"));
         enhance_pump::pump(self, ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);

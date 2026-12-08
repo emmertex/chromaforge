@@ -1,0 +1,4 @@
+### Pixel Shift says why a series is refused
+- A Pixel Shift series whose files have no sub-second capture times is now accepted. A 0.12 s burst read as gaps of 0 and 1 seconds, and the series was refused as "not shot one right after the other".
+- When a selection is refused, the message now says which photo is the problem and what it lacks: no capture time, no exposure counter, or camera or exposure information that the other photos have. A file that is damaged or cut short is told apart from one that is simply not a Pixel Shift frame.
+- A file whose start does not show whether it is a Pixel Shift frame is read in full before it is judged, and a file that cannot be read says so instead of being called "not a frame". An ordinary Nikon photo is judged from its start without reading the whole file.

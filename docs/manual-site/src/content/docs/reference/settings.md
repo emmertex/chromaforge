@@ -79,7 +79,9 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   them: there those choices are greyed out, and a camera set to one of them on another computer is read by the
   built-in decoder.
 - Changing a camera's decoder redraws its photos straight away. The choice is saved with the library. Exporting a
-  photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see.
+  photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see; so do AI Denoise, Enhance
+  and the frames of Photo Merge (HDR, Panorama, Focus Stack and Pixel Shift). A camera's choice changes only that
+  camera's AI Denoise pictures, which are made again in the background.
 
 ### Metadata
 - Metadata added to imported photos that don't already have it, and a **metadata preset** applied on import.

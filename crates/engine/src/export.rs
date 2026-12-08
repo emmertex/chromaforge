@@ -3662,6 +3662,8 @@ impl PreparedExport {
                     DngCompression::Uncompressed => lcc_raw::DngCompression::Uncompressed,
                     DngCompression::Lossy => lcc_raw::DngCompression::LossyJpeg { tile: 256, quality: quality.clamp(1, 100), long_edge: lossy_edge },
                 };
+                // the raw's own geometry is written as it is, so the look (a gain table map included) goes with it whole:
+                // `write_dng` takes it through `for_picture(ActiveArea)`; the lossy compression frames its own picture
                 let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: Some(packet), compression, ..Default::default() })
                     .map_err(|e| e.to_string())?;
                 Ok(Exported {
@@ -4532,7 +4534,12 @@ fn run_batch_placing(
     for k in 0..threads {
         let q = queue.clone();
         // a lane that can't start leaves its photos to the others (and to this thread)
-        if std::thread::Builder::new().name(format!("export-{}", k + 1)).spawn(move || crate::memory::holding_freed_memory(|| q.work())).is_err() {
+        // (below normal priority, as the render workers run: the window and the photo being edited come first)
+        let lane = move || {
+            lcc_sysmem::lower_thread_priority();
+            crate::memory::holding_freed_memory(|| q.work())
+        };
+        if std::thread::Builder::new().name(format!("export-{}", k + 1)).spawn(lane).is_err() {
             break;
         }
         queue.lanes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

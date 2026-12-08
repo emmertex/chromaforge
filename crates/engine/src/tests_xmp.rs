@@ -922,6 +922,27 @@ pub(crate) fn synthetic_dng_with(xmp: Option<&str>, metadata: lcc_meta::Metadata
     synthetic_dng_of(w, h, "RGGB", data, xmp, metadata)
 }
 
+/// [`synthetic_dng_with`] carrying a gain table map (Apple ProRAW's local tone mapping, a DNG 1.6 file's) on its whole active area;
+/// returns the file and the map as the reader reads it back.
+pub(crate) fn synthetic_dng_with_gain_table_map() -> (Vec<u8>, lcc_raw::gaintable::GainTableMap) {
+    let mut raw = lcc_raw::decode(&synthetic_dng_with(None, Default::default())).unwrap();
+    raw.color.profile.gain_table_map = Some(lcc_raw::gaintable::GainTableMap {
+        points_v: 1,
+        points_h: 1,
+        points_n: 2,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+        gamma: 1.0,
+        gains: vec![1.0, 2.0],
+    });
+    let bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    let map = lcc_raw::decode(&bytes).unwrap().color.profile.gain_table_map.expect("the fixture's map is written");
+    (bytes, map)
+}
+
 /// A synthetic Bayer DNG for denoise and cache tests.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
     synthetic_dng_cfa(w, h, lcc_raw::Cfa::bayer(cfa).unwrap(), data, xmp, metadata)
