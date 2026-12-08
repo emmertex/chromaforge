@@ -803,6 +803,81 @@ fn a_directory_past_the_entry_cap_has_no_next_pointer() {
     }
 }
 
+/// A DNG-like file whose first directory has a pointer of 0 under `tag` (one of `CHILD_IFD_TAGS`) and a 600 KiB raw strip at
+/// `strip_at` (held back from 64 KiB into it). The reader follows the 0 as it follows any pointer: it parses a directory at
+/// the start of the file, its entry count the header's first two bytes ("II": 18,761, so the 8,192 the reader keeps) and its
+/// entries the next 98 KiB of the file. From 2 KiB on the file is laid out as a table of such entries, each with a tag of its
+/// own, so that what the pseudo-directory holds depends on every byte of it.
+fn zero_pointer_file(tag: u16, strip_at: u64) -> Vec<u8> {
+    let mut t = Tiff::new(false, false);
+    let mut entries = dng_ifd_entries(false, CFA, &[(strip_at, 600 * KIB)]);
+    entries.push(E::pointer(false, tag, &[0]));
+    entries.sort_by_key(|e| e.tag);
+    let w = t.write_ifd(&entries, 0);
+    t.set_first(w.at);
+    assert!(t.len() < 2048, "the real directories end before the table of entries");
+    t.zero_to(strip_at);
+    let mut file = std::mem::take(&mut t.out);
+    file.resize((strip_at + 600 * KIB) as usize, 0);
+    for i in 0..lcc_tiff::DEFAULT_MAX_ENTRIES {
+        let pos = 2 + 12 * i;
+        if pos < 2048 || pos + 12 > file.len() {
+            continue;
+        }
+        // (SHORT, count 1, a value of its own)
+        let e =
+            [(0xb000 + i as u16).to_le_bytes().to_vec(), 3u16.to_le_bytes().to_vec(), 1u32.to_le_bytes().to_vec(), (i as u32).to_le_bytes().to_vec()]
+                .concat();
+        file[pos..pos + 12].copy_from_slice(&e);
+    }
+    file
+}
+
+/// A child pointer of 0 is a directory the reader reads, at the start of the file (its table as long as 98 KiB, its entries'
+/// values wherever they point): the walk follows it too (it used to skip it), so what the plan calls Ready was all read where
+/// the reader reads it. With the raw image's strip after that table the plan loads it and a buffer parses as the file does; with
+/// the held-back strip inside it the plan is the whole file; the chain's next pointer of 0 and a first-directory offset of 0
+/// end the chain, as they do for the reader.
+#[test]
+fn a_zero_child_pointer_is_a_directory_at_the_header_for_the_reader_and_for_the_plan() {
+    let debug_of = |bytes: &[u8]| format!("{:?}", lcc_tiff::Tiff::parse(bytes).expect("the reader reads it").all_ifds());
+    for tag in lcc_tiff::CHILD_IFD_TAGS {
+        let name = format!("a pointer of 0 under tag {tag}");
+        // the table of the pseudo-directory ends before the held-back strip
+        let file = zero_pointer_file(tag, 200 * KIB);
+        let tiff = lcc_tiff::Tiff::parse(&file).expect("the reader reads it");
+        assert!(tiff.all_ifds().iter().any(|i| i.offset == 0 && i.entries.len() > 5000), "{name}: the premise: the reader parses a directory at 0");
+        let whole = debug_of(&file);
+        for fill in [0u8, 0xFF] {
+            let r = run(&file, 64 * KIB, fill);
+            assert_eq!(r.plan, HeaderPlan::Ready, "{name}, fill {fill:#x}");
+            assert!(r.loaded.contains(0, 2 + 12 * lcc_tiff::DEFAULT_MAX_ENTRIES as u64), "{name}: the pseudo-directory's table is loaded");
+            assert!(r.loaded.total() < file.len() as u64, "{name}: the strip is still held back");
+            assert_eq!(debug_of(&r.buf), whole, "{name}, fill {fill:#x}: the buffer parses as the file does");
+        }
+        assert!(
+            matches!(tiff_structure(&file, &all_loaded(&file)), Structure::Loaded(c) if c.contains(0, 2 + 12 * lcc_tiff::DEFAULT_MAX_ENTRIES as u64))
+        );
+        // the strip inside the table: the plan can't leave out bytes the reader reads
+        let cut = zero_pointer_file(tag, 4096);
+        assert!(lcc_tiff::Tiff::parse(&cut).expect("the reader reads it").all_ifds().iter().any(|i| i.offset == 0), "{name}");
+        assert_eq!(run(&cut, 64 * KIB, 0).plan, HeaderPlan::Whole("metadata inside sample data"), "{name}, the strip inside the table");
+        // the same file with the pointer at a real directory has no such table to read: held back as before
+        let (leaf, _) = tiny_dng_with(false, |leaf| E::pointer(false, tag, &[leaf]));
+        assert_eq!(run(&leaf, leaf.len() as u64, 0).plan, HeaderPlan::Ready, "{name}: a pointer to a directory is read as before");
+    }
+    // the chain ends at a next pointer of 0 and a first pointer of 0 starts no chain: the reader reads one directory and none
+    let (mut file, _) = tiny_dng_with(false, |_| E::raw(60_000, 99, 1, 0));
+    assert_eq!(lcc_tiff::Tiff::parse(&file).expect("reads").all_ifds().len(), 1, "the premise");
+    assert_eq!(run(&file, file.len() as u64, 0).plan, HeaderPlan::Ready);
+    file[4..8].fill(0);
+    assert!(lcc_tiff::Tiff::parse(&file).is_err(), "a first directory at 0 is none to the reader");
+    assert!(
+        matches!(tiff_structure(&file, &all_loaded(&file)), Structure::Loaded(c) if !c.overlaps(8, file.len() as u64)),
+        "nor is it one to the walk"
+    );
+}
+
 /// A chain of directories longer than the reader's cap: the reader keeps the first 1024, and the walk, which cannot know which
 /// directories the reader read past its cap, refuses (it is the whole file).
 #[test]

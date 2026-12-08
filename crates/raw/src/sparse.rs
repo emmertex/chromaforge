@@ -530,6 +530,12 @@ fn previews_cut_by(tiff: &Tiff, bytes: &[u8], loaded: &Ranges, holes: &Ranges, f
 /// Asks for every IFD table and for the values that locate IFDs and image chunks. Returns the IFD tables and out-of-line
 /// values found (absolute ranges); incomplete while `w` needs more.
 ///
+/// A child pointer of 0 is followed: the reader parses a directory at offset 0 for it (the file header read as an entry count and
+/// a table of entries, up to 98 KiB), so the walk covers that table and the values of its entries like any other directory. (A
+/// first-directory offset or a next pointer of 0 ends the chain, for the reader and here.) Whether real files carry zero child
+/// pointers is not known: if one does, its plan covers a table the reader reads and finds nothing useful in; the nightly corpus
+/// run is where that would show as a whole-file read.
+///
 /// A directory the reader cannot read because it ends inside its entry table, and a pointer to a child directory that the
 /// reader drops as unreadable, are refused (the plan is the whole file): over-reading is safe, a walk that carries on past
 /// what the reader stopped at is not a description of what the reader reads.
@@ -548,7 +554,9 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
         let pos = usize::try_from(pos).ok()?;
         if big { order.read_u64(data, pos) } else { order.read_u32(data, pos).map(u64::from) }
     };
-    let mut stack = vec![first];
+    // (a first-directory offset of 0 is no directory to the reader: the chain starts at a non-zero offset and ends at 0. A
+    // child pointer of 0 is one, below)
+    let mut stack = if first == 0 { Vec::new() } else { vec![first] };
     let mut seen = HashSet::new();
     // Every offset ever queued: the pending cap counts distinct IFDs, so a thousand references to
     // one child cost one visit, not a thousand.
@@ -559,7 +567,7 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
     let mut spans: Vec<(u64, u64)> = Vec::new();
     let (mut entries_read, mut child_values) = (0u64, 0u64);
     while let Some(off) = stack.pop() {
-        if off == 0 || off >= len || seen.contains(&off) {
+        if off >= len || seen.contains(&off) {
             continue;
         }
         // the reader stops at its "IFD count" cap, in its own visiting order (children before the chain's next
@@ -633,7 +641,9 @@ fn walk_tiff(w: &mut Want, origin: u64, data: &[u8], extra: &[u16]) -> Result<Ra
             let value = decode_value(order, span.field_type, bytes);
             let pointers = if tag == t::SUB_IFDS { value.to_u64_vec() } else { value.get_u64(0).into_iter().collect() };
             for v in pointers {
-                if v == 0 || v >= len || !queued.insert(v) {
+                // (a pointer of 0 is followed: the reader parses a directory at the start of the file for it, its count the
+                // header's first two bytes, as it does for any other value. Only the chain's next pointer ends at 0.)
+                if v >= len || !queued.insert(v) {
                     continue;
                 }
                 if stack.len() >= MAX_PENDING {
