@@ -126,7 +126,13 @@ jobs:
             }
             trap cleanup_linux_target EXIT
           fi
-          if [ -n "$FULL_CI" ]; then cargo xtask ci; else cargo xtask ci --fast; fi
+          mkdir -p target/ci
+          : > target/ci/cargo-ci-tail.log
+          if [ -n "$FULL_CI" ]; then
+            python3 .github/scripts/capture-ci-output.py --tail-file target/ci/cargo-ci-tail.log -- cargo xtask ci
+          else
+            python3 .github/scripts/capture-ci-output.py --tail-file target/ci/cargo-ci-tail.log -- cargo xtask ci --fast
+          fi
       # Keep the structured CI summary even when a test command fails (raw runner logs are very large).
       - name: Upload Linux CI report
         if: ${{ always() && env.FULL_CI == '1' && runner.os == 'Linux' }}
@@ -136,8 +142,23 @@ jobs:
           path: |
             target/ci/report.json
             target/ci/summary.md
+            target/ci/cargo-ci-tail.log
           if-no-files-found: ignore
           retention-days: 7
+      - name: Publish Linux CI diagnostics
+        if: ${{ always() && env.FULL_CI == '1' && runner.os == 'Linux' }}
+        shell: bash
+        run: |
+          if [ -f target/ci/summary.md ]; then
+            cat target/ci/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ -f target/ci/cargo-ci-tail.log ]; then
+            {
+              echo "### Final cargo xtask ci output"
+              echo
+              sed 's/^/    /' target/ci/cargo-ci-tail.log
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
       # Software-in-the-loop suite (docs/testing-sil.md), in full runs; skipped until `cargo xtask sil` exists.
       - name: SIL suite
         if: env.FULL_CI == '1'
