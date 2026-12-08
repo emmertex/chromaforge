@@ -526,22 +526,50 @@ pub struct OpcodeLists {
     pub list3: Vec<Opcode>,
     /// Opcodes the file's three lists declare that were not read into them, all three together: past the 4096 a list
     /// reads ([`MAX_LIST_OPCODES`]) or past the end of its data (a truncated list). 0 for a list made another way.
+    /// Their bytes are not kept, so a DNG written from these lists ([`crate::write_dng`]) does not carry them: it declares
+    /// only the opcodes held, and `unread` of the image read back is 0 (the file it came from is the only place they are).
     #[serde(default)]
     pub unread: usize,
-    /// Whether `list1` has already acted on the samples in [`crate::RawImage::data`]: the DNG reader runs list 1 on the
-    /// stored samples before the file's `LinearizationTable` maps them, so a file with both has its list 1 applied while
-    /// it is read (the samples are then past the table, and the list stays here for the summary only). Nothing else
-    /// applies it again or writes it back; ask [`Self::pending_list1`], not `list1`, for the list that is still to run.
+    /// The part of `list1` still to run on [`crate::RawImage::data`] once the DNG reader has run the rest on the stored
+    /// samples before the file's `LinearizationTable` ([`Self::mark_list1_run`]), in the file's order: the opcodes
+    /// [`list_runs`] does not run (unrecognised or refused ones, `TrimBounds`, `WarpFisheye`, the warps, those past the
+    /// cost budget). `None`: the reader ran none of it, all of `list1` is still to run. Read it through
+    /// [`Self::pending_list1`] and [`Self::list1_applied`]. `list1` itself stays as the file has it, for the summary.
     #[serde(default)]
-    pub list1_applied: bool,
+    pub list1_left: Option<Vec<Opcode>>,
 }
 
 impl OpcodeLists {
-    /// The part of list 1 that is still to be applied to [`crate::RawImage::data`]: all of it, or nothing once the DNG
-    /// reader has applied it before the linearization table ([`Self::list1_applied`]). The one place that decides:
-    /// `normalized`, the binned path's "is there a list" test and the DNG writer all read list 1 through here.
+    /// The part of list 1 that is still to be applied to [`crate::RawImage::data`]: all of it, or what the DNG reader
+    /// left after running the rest before the linearization table ([`Self::list1_left`]) — never an opcode already run,
+    /// so nothing is applied twice, and never one dropped unrun, so a rewritten file keeps it. The one place that
+    /// decides: `normalized`, the binned path's "is there a list" test and the DNG writer all read list 1 through here.
     pub fn pending_list1(&self) -> &[Opcode] {
-        if self.list1_applied { &[] } else { &self.list1 }
+        self.list1_left.as_deref().unwrap_or(&self.list1)
+    }
+
+    /// Whether the DNG reader has run part of `list1` on the stored samples already ([`Self::mark_list1_run`]).
+    pub fn list1_applied(&self) -> bool {
+        self.list1_left.is_some()
+    }
+
+    /// Record that the reader ran the opcodes of `list1` that `runs` marks ([`list_runs`], the same list and image size
+    /// the list was applied with) on the stored samples: the rest stays pending. With none marked, nothing was run and all
+    /// of `list1` stays pending. The one place that records it.
+    pub(crate) fn mark_list1_run(&mut self, runs: &[bool]) {
+        let any = runs.iter().any(|&r| r);
+        self.list1_left = any.then(|| {
+            self.list1.iter().zip(runs.iter().chain(std::iter::repeat(&false))).filter(|(_, run)| !**run).map(|(op, _)| op.clone()).collect()
+        });
+    }
+
+    /// These lists as a file declares them, with nothing recorded about a read: what [`crate::RawInfo`] holds, so that a
+    /// decoded image's description is its header probe's ([`crate::RawImage::info`], [`crate::probe_info`]) and a
+    /// consumer that attaches a file's opcodes to samples from another decoder (which never ran list 1) has all of list 1
+    /// still to run.
+    pub fn declared(mut self) -> OpcodeLists {
+        self.list1_left = None;
+        self
     }
 
     /// What the three lists hold, by what a reader does with each opcode ([`summarize`]), and how many the file
@@ -1174,22 +1202,18 @@ fn op_cost(op: &Opcode, w: usize, h: usize, cpp: usize) -> usize {
 /// (which runs list 1 before a linearization table).
 pub const LIST1_INTEGER_SCALE: f32 = 65535.0;
 
-/// Apply a list to an interleaved `w × h × cpp` buffer. `cfa` (when the data is a mosaic) is used by the
-/// bad-pixel opcodes. `scale` is the value of 1.0 in the buffer: for list 1 that of the samples
-/// ([`crate::RawData::opcode_scale`]: 65535 for integers at their stored counts, 1 for floats), 1 for lists 2 and 3
-/// (normalised values). An opcode that is not [`Opcode::is_well_formed`] (a list built or deserialised
-/// other than by [`parse_list`]) is left out, and so is the whole list when `buf` is shorter than `w × h × cpp`
-/// (or that overflows): nothing here indexes outside the buffer or divides by a zero pitch.
-pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>, scale: f32) {
-    let Some(samples) = w.checked_mul(h).and_then(|n| n.checked_mul(cpp)) else { return };
-    if samples == 0 || buf.len() < samples {
-        return;
-    }
+/// Which opcodes of `list` [`apply_list`] runs on a `w × h × cpp` buffer, one flag per opcode: the one decision of what a
+/// list does to samples, read by [`apply_list`] / [`apply_list_planned`] and by the DNG reader (which records what it
+/// ran before a linearization table, [`OpcodeLists::mark_list1_run`]). An opcode is run when [`Opcode::is_applied`], not a
+/// warp (those are `apply_list3`'s, on the demosaiced image) and within the list's cost budget ([`MAX_LIST_PASSES`]
+/// passes over the buffer, spent in order: an opcode that does not fit is left out and the later, cheaper ones still
+/// run). All `false` for an empty buffer or a size that overflows.
+pub fn list_runs(list: &[Opcode], w: usize, h: usize, cpp: usize) -> Vec<bool> {
+    let mut runs = vec![false; list.len()];
+    let Some(samples) = w.checked_mul(h).and_then(|n| n.checked_mul(cpp)).filter(|&n| n > 0) else { return runs };
     let mut budget = samples.saturating_mul(MAX_LIST_PASSES);
-    // whether an opcode that multiplies or adds ran: the one case a sample can leave finite
-    let mut arithmetic = false;
-    for op in list {
-        if !op.is_applied() {
+    for (op, run) in list.iter().zip(&mut runs) {
+        if !op.is_applied() || matches!(op, Opcode::WarpRectilinear { .. } | Opcode::WarpRectilinear2 { .. }) {
             continue;
         }
         let cost = op_cost(op, w, h, cpp);
@@ -1197,6 +1221,32 @@ pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usi
             continue;
         }
         budget -= cost;
+        *run = true;
+    }
+    runs
+}
+
+/// Apply a list to an interleaved `w × h × cpp` buffer. `cfa` (when the data is a mosaic) is used by the
+/// bad-pixel opcodes. `scale` is the value of 1.0 in the buffer: for list 1 that of the samples
+/// ([`crate::RawData::opcode_scale`]: 65535 for integers at their stored counts, 1 for floats), 1 for lists 2 and 3
+/// (normalised values). An opcode that is not [`Opcode::is_well_formed`] (a list built or deserialised
+/// other than by [`parse_list`]) is left out, and so is the whole list when `buf` is shorter than `w × h × cpp`
+/// (or that overflows): nothing here indexes outside the buffer or divides by a zero pitch.
+pub fn apply_list(list: &[Opcode], buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>, scale: f32) {
+    apply_list_planned(list, &list_runs(list, w, h, cpp), buf, w, h, cpp, cfa, scale);
+}
+
+/// [`apply_list`] with the decision of which opcodes run already made (`runs`, [`list_runs`] of the same list and size): the
+/// reader that has to record what ran takes the decision once and passes it here. An opcode past the end of `runs` is not run.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_list_planned(list: &[Opcode], runs: &[bool], buf: &mut [f32], w: usize, h: usize, cpp: usize, cfa: Option<&Cfa>, scale: f32) {
+    let Some(samples) = w.checked_mul(h).and_then(|n| n.checked_mul(cpp)) else { return };
+    if samples == 0 || buf.len() < samples {
+        return;
+    }
+    // whether an opcode that multiplies or adds ran: the one case a sample can leave finite
+    let mut arithmetic = false;
+    for (op, _) in list.iter().zip(runs).filter(|(_, run)| **run) {
         arithmetic |= matches!(
             op,
             Opcode::MapPolynomial { .. }
@@ -2015,6 +2065,66 @@ pub(crate) mod tests {
             assert!(buf.iter().all(|&v| near(v, want)), "{n} ops: {} vs {want} ({ran} passes)", buf[0]);
             assert!(!near(times(0.5, 1.01, ran), times(0.5, 1.01, ran + 1)), "{n} ops: one pass more is another number");
         }
+    }
+
+    /// `list_runs` is the decision `apply_list` acts on and the DNG reader records: the opcodes it names are the ones that
+    /// change the buffer, in a list that also holds an opcode nobody knows, a warp (`apply_list3`'s) and more passes than
+    /// the budget; with no samples, or a size that overflows, none run.
+    #[test]
+    fn list_runs_names_the_opcodes_apply_list_runs() {
+        let (w, h) = (8usize, 4usize);
+        let pass = whole_pass(w, h, 1.01);
+        let unknown = Opcode::Unknown { id: 0x7f01, flags: 0, params: vec![] };
+        let warp = Opcode::WarpRectilinear { planes: vec![[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let mut list = repeated(&pass, 33);
+        list.insert(1, unknown);
+        list.insert(2, warp);
+        let runs = list_runs(&list, w, h, 1);
+        assert_eq!(runs.len(), list.len());
+        assert_eq!(runs.iter().filter(|r| **r).count(), 32, "the budget's 32 passes");
+        assert!(runs[0] && runs[33], "the first pass and the 32nd run");
+        assert!(!runs[1] && !runs[2], "an unknown opcode and a warp do not");
+        assert!(!runs[34], "the 33rd pass is past the budget");
+        // what `apply_list` does is what the decision says, with the decision made once or again
+        let (mut again, mut planned) = (vec![0.5f32; w * h], vec![0.5f32; w * h]);
+        apply_list(&list, &mut again, w, h, 1, None, 1.0);
+        apply_list_planned(&list, &runs, &mut planned, w, h, 1, None, 1.0);
+        assert_eq!(again, planned);
+        assert!(again.iter().all(|&v| near(v, times(0.5, 1.01, 32))));
+        // an opcode past the end of the decision is not run
+        let mut short = vec![0.5f32; w * h];
+        apply_list_planned(&list, &runs[..1], &mut short, w, h, 1, None, 1.0);
+        assert!(short.iter().all(|&v| near(v, times(0.5, 1.01, 1))));
+        for (w, h, cpp) in [(0, 4, 1), (8, 0, 1), (8, 4, 0), (usize::MAX, 2, 1), (usize::MAX, usize::MAX, usize::MAX)] {
+            assert_eq!(list_runs(&list, w, h, cpp), vec![false; list.len()], "{w} x {h} x {cpp}");
+        }
+        assert!(list_runs(&[], w, h, 1).is_empty());
+    }
+
+    /// What the reader records of a list 1 it ran part of: the opcodes not run stay pending in order, none run records
+    /// nothing, and everything run leaves an empty (but recorded) remainder.
+    #[test]
+    fn marking_what_ran_leaves_the_rest_pending_in_order() {
+        let ops: Vec<Opcode> = (0..4).map(|i| Opcode::Unknown { id: 0x7f00 + i, flags: 0, params: vec![] }).collect();
+        let mut lists = OpcodeLists { list1: ops.clone(), ..Default::default() };
+        assert!(!lists.list1_applied() && lists.pending_list1() == &ops[..]);
+        lists.mark_list1_run(&[false; 4]);
+        assert!(!lists.list1_applied() && lists.pending_list1() == &ops[..], "none run: nothing recorded");
+        lists.mark_list1_run(&[true, false, true, false]);
+        assert!(lists.list1_applied());
+        assert_eq!(lists.pending_list1(), &[ops[1].clone(), ops[3].clone()]);
+        assert_eq!(lists.list1, ops, "the list stays as the file has it");
+        lists.mark_list1_run(&[true; 4]);
+        assert!(lists.list1_applied() && lists.pending_list1().is_empty());
+        lists.mark_list1_run(&[false, true]);
+        assert_eq!(
+            lists.pending_list1(),
+            &[ops[0].clone(), ops[2].clone(), ops[3].clone()],
+            "a decision shorter than the list: the rest was not run"
+        );
+        // described as a file declares it: nothing recorded
+        let declared = lists.clone().declared();
+        assert!(!declared.list1_applied() && declared.pending_list1() == &ops[..] && declared.list1 == lists.list1);
     }
 
     /// The budget is the visits of the buffer's samples, not a count of ops: ops over one plane of three cost a third
@@ -3190,6 +3300,44 @@ pub(crate) mod tests {
         }
         // unsupported opcodes still have none
         assert_eq!(Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] }.cropped(w, h, kept[0].0), None);
+    }
+
+    /// A `WarpRectilinear2` whose lower valid radius is, once rescaled for the crop, just below, exactly at and just above 1
+    /// (the crop's own farthest radius): every pixel of the crop is then inside the valid range (below), or at or inside its
+    /// lower end so the radius clamps to it (at, above) and the factor is one constant. The crop is not dropped at 1
+    /// exactly — a centred half-size crop of a lens whose range starts at that radius ratio — and what it makes is the
+    /// original's correction on each pixel, writes and reads back unchanged.
+    #[test]
+    fn a_warp_rectilinear2_crop_whose_lower_radius_reaches_the_crops_edge_keeps_the_correction() {
+        let (w, h) = (200usize, 100usize);
+        let crop = crate::Rect::new(50, 25, 100, 50);
+        let centre = [0.5, 0.5];
+        let (_, s) = OpticalFrame::new(w, h, centre).within(crop).unwrap();
+        assert!((0.4..0.6).contains(&s), "a centred half-size crop is about half the radius: {s}");
+        for (what, lo, constant) in
+            [("just below", s * (1.0 - 1e-9), false), ("at", s, true), ("just above", s * (1.0 + 1e-9), true), ("well above", 0.9, true)]
+        {
+            let mut k = wr2_set(&[(0, 1.0), (1, 0.05), (2, -0.03), (3, 0.002)]);
+            (k[15], k[16], k[17], k[18]) = (0.001, -0.0005, lo, 1.0);
+            let op = Opcode::WarpRectilinear2 { planes: vec![k], center: centre, reciprocal: false, optional: false };
+            assert!(op.is_well_formed(), "{what}");
+            let cropped = op.cropped(w, h, crop).unwrap_or_else(|| panic!("{what}: the correction is dropped"));
+            assert!(cropped.is_well_formed());
+            let Opcode::WarpRectilinear2 { planes, .. } = &cropped else { panic!("{cropped:?}") };
+            let c = &planes[0];
+            if constant {
+                assert_eq!((c[17], c[18]), (0.0, 1.0), "{what}");
+                assert!(c[1..15].iter().all(|&v| v == 0.0), "{what}: one constant radial factor");
+            } else {
+                assert!(c[17] < 1.0 && c[18] == 1.0 && c[1] != 0.0, "{what}: the valid range is kept: {c:?}");
+            }
+            // the corrected crop is the crop of the corrected whole: the cropped radius r is the original's r·s
+            for r in [0.0, 0.2, 0.5, 0.9, 1.0] {
+                let (a, b) = (wr2_factor(c, false, r).unwrap(), wr2_factor(&k, false, r * s).unwrap());
+                assert!((a - b).abs() < 1e-9, "{what}: r {r}: {a} vs {b}");
+            }
+            assert_eq!(parse_list(&write_list(std::slice::from_ref(&cropped))), vec![cropped.clone()], "{what}: written and read back");
+        }
     }
 
     /// `cropped` re-expresses a lens correction for a crop: the corrected crop is the crop of the corrected whole. A

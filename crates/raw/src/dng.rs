@@ -550,16 +550,19 @@ fn decode_ifd(bytes: &[u8], tiff: &Tiff, pixels: &Ifd, main: &Ifd, mode: Mode, f
 
     let opcode_list = |tag| raw.bytes(tag).map(opcodes::parse_list_report).unwrap_or_default();
     let ((list1, u1), (list2, u2), (list3, u3)) = (opcode_list(t::OPCODE_LIST_1), opcode_list(t::OPCODE_LIST_2), opcode_list(t::OPCODE_LIST_3));
-    let mut opcodes = crate::OpcodeLists { list1, list2, list3, unread: u1 + u2 + u3, list1_applied: false };
+    let mut opcodes = crate::OpcodeLists { list1, list2, list3, unread: u1 + u2 + u3, list1_left: None };
 
     // the linearization table (integer data only), after OpcodeList1: the DNG order is the stored samples, list 1, then the
     // table (the module doc of `crate::opcodes` states the same). Only here does a file's samples pass through both.
     let mut linearized = false;
     if let (RawData::U16(v), Some(table)) = (&mut data, pixels.u64s(t::LINEARIZATION_TABLE).filter(|t| !t.is_empty())) {
         let table: Vec<u16> = table.iter().map(|&x| x.min(65535) as u16).collect();
-        if mode == Mode::Full && opcodes.list1.iter().any(opcodes::Opcode::is_applied) {
-            apply_list1_to_stored(v, (w, h, cpp), cfa.as_ref(), &opcodes.list1)?;
-            opcodes.list1_applied = true;
+        // (what ran is decided once, by `list_runs`, and recorded: the rest of the list stays pending for the picture and for
+        // a rewrite. A header probe runs nothing and records nothing: the description of a file is the same read either way)
+        let runs = opcodes::list_runs(&opcodes.list1, w, h, cpp);
+        if mode == Mode::Full && runs.contains(&true) {
+            apply_list1_to_stored(v, (w, h, cpp), cfa.as_ref(), &opcodes.list1, &runs)?;
+            opcodes.mark_list1_run(&runs);
         }
         linearize(v, &table);
         linearized = true;
@@ -628,14 +631,22 @@ fn linearize(samples: &mut [u16], table: &[u16]) {
     samples.iter_mut().for_each(|s| *s = table.get((*s as usize).min(last)).copied().unwrap_or(*s));
 }
 
-/// Run `OpcodeList1` on the stored samples of a `w × h × cpp` image (`size`), in place: the samples are held as
-/// floats at the list's scale ([`opcodes::LIST1_INTEGER_SCALE`]), and come back
-/// rounded and held to the 16 bits a table is indexed by. Nothing but the table follows, so no value leaves that range.
-fn apply_list1_to_stored(samples: &mut [u16], size: (usize, usize, usize), cfa: Option<&Cfa>, list1: &[opcodes::Opcode]) -> Result<()> {
+/// Run the opcodes of `OpcodeList1` that `runs` marks ([`opcodes::list_runs`]) on the stored samples of a `w × h × cpp`
+/// image (`size`), in place: the samples are held as floats at the list's scale ([`opcodes::LIST1_INTEGER_SCALE`]), and
+/// come back rounded to whole counts and held to the 16 bits a table is indexed by. Nothing but the table follows, so no
+/// value leaves that range. (The rounding is the one difference from a file with no table, whose list 1 runs in
+/// `normalized` and stays float: a count the list leaves at 100.6 is 101 here, before the table, and 100.6 there.)
+fn apply_list1_to_stored(
+    samples: &mut [u16],
+    size: (usize, usize, usize),
+    cfa: Option<&Cfa>,
+    list1: &[opcodes::Opcode],
+    runs: &[bool],
+) -> Result<()> {
     let (w, h, cpp) = size;
     let mut buf = crate::normalized_buffer(samples.len(), w, h)?;
     buf.iter_mut().zip(samples.iter()).for_each(|(o, &s)| *o = f32::from(s));
-    opcodes::apply_list(list1, &mut buf, w, h, cpp, cfa, opcodes::LIST1_INTEGER_SCALE);
+    opcodes::apply_list_planned(list1, runs, &mut buf, w, h, cpp, cfa, opcodes::LIST1_INTEGER_SCALE);
     // (`as` saturates and reads NaN as 0; the list leaves every sample finite)
     samples.iter_mut().zip(&buf).for_each(|(s, &v)| *s = v.round().clamp(0.0, 65535.0) as u16);
     Ok(())

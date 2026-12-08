@@ -5,7 +5,7 @@ use lcc_color::{D65, Mat3, Xy};
 use lcc_raw::opcodes::{Area, Opcode};
 use lcc_raw::{
     BlackLevel, Cfa, ColorData, DngCompression, DngWriteOptions, Method, OpcodeLists, Orientation, RawData, RawFormat, RawImage, Rect, decode,
-    embedded_preview, probe, write_dng,
+    embedded_preview, probe, probe_info, write_dng,
 };
 use lcc_tiff::tags::{self as t, compression, photometric};
 use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value};
@@ -614,6 +614,12 @@ fn lj92_strips_and_levels_and_linearization() {
 /// A 12-bit single-sample CFA DNG of `w × h` samples all stored as `stored`, black 0, white 8190, with the optional
 /// `LinearizationTable` `i -> 2 i` and the given `OpcodeList1`: the DNG order is stored sample, list 1, table.
 fn list1_dng(stored: u16, table: bool, list1: &[Opcode]) -> Vec<u8> {
+    let table = table.then(|| (0..4096u16).map(|i| 2 * i).collect());
+    list1_dng_with(stored, table, (!list1.is_empty()).then(|| lcc_raw::opcodes::write_list(list1)))
+}
+
+/// [`list1_dng`] with the table given (`None`: no table) and the `OpcodeList1` bytes as they are in the file.
+fn list1_dng_with(stored: u16, table: Option<Vec<u16>>, list1: Option<Vec<u8>>) -> Vec<u8> {
     let (w, h) = (16usize, 8usize);
     let px = vec![stored; w * h];
     let mut raw = base_ifd(w, h, 12, 1, true);
@@ -622,11 +628,11 @@ fn list1_dng(stored: u16, table: bool, list1: &[Opcode]) -> Vec<u8> {
     raw.set_image(ImageData::Strips { rows_per_strip: 4, strips });
     raw.set(t::BLACK_LEVEL, Value::Rational(vec![(0, 1)]));
     raw.set(t::WHITE_LEVEL, Value::Short(vec![8190]));
-    if table {
-        raw.set(t::LINEARIZATION_TABLE, Value::Short((0..4096u16).map(|i| 2 * i).collect()));
+    if let Some(table) = table {
+        raw.set(t::LINEARIZATION_TABLE, Value::Short(table));
     }
-    if !list1.is_empty() {
-        raw.set(t::OPCODE_LIST_1, Value::Undefined(lcc_raw::opcodes::write_list(list1)));
+    if let Some(list1) = list1 {
+        raw.set(t::OPCODE_LIST_1, Value::Undefined(list1));
     }
     dng(raw, ByteOrder::Little)
 }
@@ -658,17 +664,17 @@ fn opcode_list_1_runs_on_the_stored_samples_before_the_linearization_table() {
     // the table and the list: stored value, list 1, table
     let both = decode(&list1_dng(100, true, &add50)).unwrap();
     assert!(values(&both).iter().all(|&v| v == 300), "(100 + 50) * 2");
-    assert!(both.opcodes.list1_applied && both.opcodes.list1 == add50, "applied while reading, and still listed for the summary");
+    assert!(both.opcodes.list1_applied() && both.opcodes.list1 == add50, "applied while reading, and still listed for the summary");
     assert!(both.opcodes.pending_list1().is_empty());
     assert!((level(&both) - 300.0).abs() < 0.05, "normalized() does not run the list a second time: {}", level(&both));
 
     // the table alone, the list alone, neither
     let table_only = decode(&list1_dng(100, true, &[])).unwrap();
-    assert!(values(&table_only).iter().all(|&v| v == 200) && !table_only.opcodes.list1_applied);
+    assert!(values(&table_only).iter().all(|&v| v == 200) && !table_only.opcodes.list1_applied());
     assert!((level(&table_only) - 200.0).abs() < 0.05);
     let list_only = decode(&list1_dng(100, false, &add50)).unwrap();
     assert!(values(&list_only).iter().all(|&v| v == 100), "no table: the samples stay as stored and normalized() applies the list");
-    assert!(!list_only.opcodes.list1_applied && list_only.opcodes.pending_list1() == add50);
+    assert!(!list_only.opcodes.list1_applied() && list_only.opcodes.pending_list1() == add50);
     assert!((level(&list_only) - 150.0).abs() < 0.05, "{}", level(&list_only));
     let neither = decode(&list1_dng(100, false, &[])).unwrap();
     assert!(values(&neither).iter().all(|&v| v == 100) && (level(&neither) - 100.0).abs() < 0.05);
@@ -676,11 +682,34 @@ fn opcode_list_1_runs_on_the_stored_samples_before_the_linearization_table() {
     // a list with nothing to apply (an opcode the reader does not know) is not "applied": it is left as it was read
     let unknown = [Opcode::Unknown { id: 99, flags: 1, params: vec![] }];
     let ignored = decode(&list1_dng(100, true, &unknown)).unwrap();
-    assert!(values(&ignored).iter().all(|&v| v == 200) && !ignored.opcodes.list1_applied && ignored.opcodes.list1 == unknown);
+    assert!(values(&ignored).iter().all(|&v| v == 200) && !ignored.opcodes.list1_applied() && ignored.opcodes.list1 == unknown);
 
     // a header-only read has no samples to run the list on: it reports the list as the file has it
     let info = lcc_raw::probe_info(&list1_dng(100, true, &add50)).unwrap();
-    assert!(!info.opcodes.list1_applied && info.opcodes.list1 == add50);
+    assert!(!info.opcodes.list1_applied() && info.opcodes.list1 == add50);
+}
+
+/// A decoded image's description is its header probe's, whatever the full decode did to its samples on the way: a table
+/// with an applicable list 1 is the file where the decode runs the list while reading and the probe cannot, and the
+/// description (which is what another decoder's samples get their opcodes from) must not carry that.
+#[test]
+fn the_description_of_a_decoded_dng_is_its_header_probe_with_a_table_and_a_list_1() {
+    let add50 = [add_counts(50.0)];
+    let unknown = Opcode::Unknown { id: 99, flags: 1, params: vec![] };
+    for (what, bytes) in [
+        ("table and an applicable list 1", list1_dng(100, true, &add50)),
+        ("table and a list with an unapplicable opcode beside it", list1_dng(100, true, &[unknown.clone(), add50[0].clone()])),
+        ("table and an unapplicable list 1", list1_dng(100, true, std::slice::from_ref(&unknown))),
+        ("list 1 only", list1_dng(100, false, &add50)),
+        ("table only", list1_dng(100, true, &[])),
+    ] {
+        let img = decode(&bytes).unwrap();
+        let probed = probe_info(&bytes).unwrap();
+        assert_eq!(img.info(), probed, "{what}: info()");
+        assert_eq!(img.into_info(), probed, "{what}: into_info()");
+    }
+    // (and the decode itself did run the list while reading in the first of them, so the equality is not a vacuous one)
+    assert!(decode(&list1_dng(100, true, &add50)).unwrap().opcodes.list1_applied());
 }
 
 /// Stored samples that a list 1 pushes outside the 16 bits a table is indexed by read as the table's ends: no panic, no
@@ -707,7 +736,7 @@ fn a_dng_with_a_table_and_a_list_1_round_trips_through_the_writer() {
     let bytes = write_dng(&first, &DngWriteOptions::default()).unwrap();
     let back = decode(&bytes).unwrap();
     assert_eq!(back.data, first.data);
-    assert!(back.opcodes.list1.is_empty() && !back.opcodes.list1_applied, "the applied list is not written");
+    assert!(back.opcodes.list1.is_empty() && !back.opcodes.list1_applied(), "the applied list is not written");
     let (a, b) = (first.normalized().unwrap(), back.normalized().unwrap());
     assert_eq!(a.data, b.data);
     // a list 1 that is still to run is written, as before
@@ -715,6 +744,89 @@ fn a_dng_with_a_table_and_a_list_1_round_trips_through_the_writer() {
     let back = decode(&write_dng(&pending, &DngWriteOptions::default()).unwrap()).unwrap();
     assert_eq!(back.opcodes.list1, pending.opcodes.list1);
     assert_eq!(pending.normalized().unwrap().data, back.normalized().unwrap().data);
+}
+
+/// What a rewrite does with a list 1 the reader only partly ran before the table: the opcodes it ran are in the samples
+/// and are not written again, every other one (unrecognised, `TrimBounds`, one past the cost budget) is still to run and
+/// is written, in the file's order.
+#[test]
+fn a_rewrite_keeps_the_list_1_opcodes_the_reader_did_not_run_and_not_the_ones_it_did() {
+    let mandatory = Opcode::Unknown { id: 0x7f01, flags: 0, params: vec![1, 2, 3] };
+    let optional = Opcode::Unknown { id: 0x7f02, flags: 1, params: vec![] };
+    let trim = Opcode::TrimBounds { top: 1, left: 2, bottom: 6, right: 14 };
+    let list = vec![mandatory.clone(), add_counts(50.0), trim.clone(), optional.clone()];
+    let left = vec![mandatory, trim, optional];
+    let first = decode(&list1_dng(100, true, &list)).unwrap();
+    assert!(matches!(&first.data, RawData::U16(v) if v.iter().all(|&s| s == 300)), "(100 + 50) * 2: the one applicable opcode ran");
+    assert_eq!(first.opcodes.list1, list, "the list as the file has it, for the summary");
+    assert_eq!(first.opcodes.pending_list1(), &left[..], "what is still to run: the opcodes that were not run, in order");
+
+    let back = decode(&write_dng(&first, &DngWriteOptions::default()).unwrap()).unwrap();
+    assert_eq!(back.data, first.data, "the samples already carry the opcode that ran");
+    assert_eq!(back.opcodes.list1, left, "written: the opcodes that did not run, and not the one that did");
+    assert!(!back.opcodes.list1_applied(), "there is no table left in the written file");
+    assert_eq!(back.normalized().unwrap().data, first.normalized().unwrap().data);
+
+    // a table with nothing to run: every opcode is still to run, as written
+    let none_run = [left[0].clone(), left[2].clone()];
+    let first = decode(&list1_dng(100, true, &none_run)).unwrap();
+    assert!(!first.opcodes.list1_applied() && first.opcodes.pending_list1() == none_run);
+    let back = decode(&write_dng(&first, &DngWriteOptions::default()).unwrap()).unwrap();
+    assert_eq!(back.opcodes.list1, none_run);
+}
+
+/// The reader runs a list within its cost budget (32 passes over the picture); an opcode past it is not run, so it is
+/// still to run and a rewrite keeps it. 32 full-image deltas fit, the 33rd does not: at, below and above the budget.
+#[test]
+fn a_list_1_opcode_past_the_cost_budget_is_kept_by_a_rewrite() {
+    let one = add_counts(1.0);
+    for (count, ran) in [(31usize, 31usize), (32, 32), (33, 32)] {
+        let list = vec![one.clone(); count];
+        let first = decode(&list1_dng(100, true, &list)).unwrap();
+        let want = (100 + ran as u16) * 2;
+        assert!(matches!(&first.data, RawData::U16(v) if v.iter().all(|&s| s == want)), "{count} deltas: {:?}", first.data);
+        assert_eq!(first.opcodes.pending_list1().len(), count - ran, "{count} deltas");
+        let back = decode(&write_dng(&first, &DngWriteOptions::default()).unwrap()).unwrap();
+        assert_eq!(back.opcodes.list1.len(), count - ran, "{count} deltas: written what was not run");
+    }
+}
+
+/// PINS WHAT A REWRITE DOES with opcodes the file declared but the reader did not read (a list cut at the reader's cap, or
+/// a truncated one): their bytes are not kept, so the written file declares only the opcodes that were held and reads
+/// back with nothing unread. The count of what was lost is the reading's `unread`, and only that reading has it.
+#[test]
+fn a_rewrite_cannot_carry_the_opcodes_the_reader_did_not_read() {
+    let kept = Opcode::Unknown { id: 0x7f01, flags: 1, params: vec![9] };
+    let mut blob = lcc_raw::opcodes::write_list(std::slice::from_ref(&kept));
+    blob[..4].copy_from_slice(&5u32.to_be_bytes()); // declares five, holds one
+    let first = decode(&list1_dng_with(100, None, Some(blob))).unwrap();
+    assert_eq!((first.opcodes.list1.clone(), first.opcodes.unread), (vec![kept.clone()], 4));
+    assert_eq!(first.opcodes.summary().unread, 4);
+    let back = decode(&write_dng(&first, &DngWriteOptions::default()).unwrap()).unwrap();
+    assert_eq!((back.opcodes.list1, back.opcodes.unread), (vec![kept], 0), "the four are gone, and the file no longer says so");
+}
+
+/// With a table the list's result is rounded to a whole count before the table indexes it; without one it stays a float
+/// into `normalized`. So a list leaving 100.6 counts reads as the count 101 through an identity table and as 100.6
+/// without a table: the one place the table changes what a list does, and a count rounds to nearest (not down).
+#[test]
+fn a_list_1_result_is_rounded_to_a_count_before_a_table_and_stays_a_float_without_one() {
+    let level = |img: &RawImage| img.normalized().unwrap().data[0] * 8190.0;
+    let table = |f: fn(u16) -> u16| Some((0..4096u16).map(f).collect::<Vec<_>>());
+    let list = |counts: f32| Some(lcc_raw::opcodes::write_list(&[add_counts(counts)]));
+    let stored = |img: &RawImage| match &img.data {
+        RawData::U16(v) => v[0],
+        RawData::F32(_) => panic!("integer data expected"),
+    };
+    // 100.6 rounds up to 101 (doubled by the table), 100.4 rounds down to 100 (a floor would give 100 for both)
+    assert_eq!(stored(&decode(&list1_dng_with(100, table(|i| 2 * i), list(0.6))).unwrap()), 202);
+    assert_eq!(stored(&decode(&list1_dng_with(100, table(|i| 2 * i), list(0.4))).unwrap()), 200);
+    // the same list in front of an identity table and in front of none
+    let identity = decode(&list1_dng_with(100, table(|i| i), list(0.6))).unwrap();
+    let plain = decode(&list1_dng_with(100, None, list(0.6))).unwrap();
+    assert_eq!(stored(&identity), 101);
+    assert!((level(&identity) - 101.0).abs() < 0.05, "{}", level(&identity));
+    assert!((level(&plain) - 100.6).abs() < 0.05, "{}", level(&plain));
 }
 
 /// A float DNG's list 1 runs at the float scale, 1.0 = white: a delta of 0.1 adds 0.1 to a sample of 0.5, a polynomial
@@ -734,7 +846,7 @@ fn opcode_list_1_on_float_samples_is_at_the_float_scale() {
             raw.opcodes.list1 = list.clone();
             let back = decode(&write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).unwrap()).unwrap();
             assert_eq!(back.opcodes.list1, list, "the list is read back");
-            assert!(matches!(back.data, RawData::F32(_)) && !back.opcodes.list1_applied);
+            assert!(matches!(back.data, RawData::F32(_)) && !back.opcodes.list1_applied());
             let n = back.normalized().unwrap();
             assert!(n.data.iter().all(|v| (v - want).abs() < 1e-5), "{list:?}: {} vs {want}", n.data[0]);
         }
