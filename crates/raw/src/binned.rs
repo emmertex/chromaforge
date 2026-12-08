@@ -986,6 +986,7 @@ mod tests {
             origin: [0.0, 0.0],
             map_planes: 1,
             gains: vec![1.5; 4],
+            header: Default::default(),
         };
         raw.opcodes.list2.push(gain);
         assert_matches_normalized(&raw, 2, 1.0, "gain map in OpcodeList2");
@@ -998,7 +999,7 @@ mod tests {
         }
         // OpcodeList1 alone (an operation the list skips) takes the same route and gives the same pixels as no list at all
         raw.opcodes.list2.clear();
-        raw.opcodes.list1.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        raw.opcodes.list1.push(Opcode::Unknown { id: 99, params: vec![], header: Default::default() });
         let via_normalized = raw.develop_binned(2, 1.0).unwrap().unwrap();
         assert_eq!(via_normalized.data.len(), plain.data.len());
         for (a, b) in plain.data.iter().zip(&via_normalized.data) {
@@ -1141,8 +1142,16 @@ mod list3_tests {
     /// image gets it at its own scale, and the default crop after it.
     #[test]
     fn a_gain_map_applies_to_the_binned_image() {
-        let gain =
-            Opcode::GainMap { area: area(), points_v: 2, points_h: 2, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![2.0; 4] };
+        let gain = Opcode::GainMap {
+            area: area(),
+            points_v: 2,
+            points_h: 2,
+            spacing: [1.0, 1.0],
+            origin: [0.0, 0.0],
+            map_planes: 1,
+            gains: vec![2.0; 4],
+            header: Default::default(),
+        };
         let plain = raw(Vec::new()).develop_binned(2, 0.99).unwrap().unwrap();
         let shaded = raw(vec![gain]).develop_binned(2, 0.99).unwrap().expect("binned despite OpcodeList3");
         assert_eq!((shaded.width, shaded.height), (plain.width, plain.height));
@@ -1157,7 +1166,7 @@ mod list3_tests {
     /// An operation that needs every pixel (per-row deltas) still refuses binning: the caller demosaics.
     #[test]
     fn a_per_row_opcode_refuses_binning() {
-        let rows = Opcode::DeltaPerRow { area: area(), deltas: vec![0.01; 24] };
+        let rows = Opcode::DeltaPerRow { area: area(), deltas: vec![0.01; 24], header: Default::default() };
         assert!(raw(vec![rows]).develop_binned(2, 0.99).unwrap().is_none());
         assert!(
             Opcode::GainMap {
@@ -1167,7 +1176,8 @@ mod list3_tests {
                 spacing: [1.0, 1.0],
                 origin: [0.0, 0.0],
                 map_planes: 1,
-                gains: vec![1.0]
+                gains: vec![1.0],
+                header: Default::default()
             }
             .binned(2, 32, 24)
             .is_none()
@@ -1328,7 +1338,7 @@ mod list3_tests {
         assert!(nef.merged_rgb());
         // opcode lists on the raw values still decline it, as for the NEFX
         let mut with_list = merged.clone();
-        with_list.opcodes.list2.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        with_list.opcodes.list2.push(Opcode::Unknown { id: 99, params: vec![], header: Default::default() });
         assert!(!with_list.can_bin(2));
     }
 
@@ -1340,10 +1350,11 @@ mod list3_tests {
         raw.opcodes.list3.push(Opcode::DeltaPerRow {
             area: Area { top: 0, left: 0, bottom: 18, right: 24, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 },
             deltas: vec![0.0; 18],
+            header: Default::default(),
         });
         assert!(raw.develop_binned(2, 0.99).unwrap().is_none());
         let mut raw = rgb_raw(RawFormat::Nef, 24, 18, smooth);
-        raw.opcodes.list2.push(Opcode::Unknown { id: 99, flags: 0, params: vec![] });
+        raw.opcodes.list2.push(Opcode::Unknown { id: 99, params: vec![], header: Default::default() });
         assert!(!raw.can_bin(2));
         let mut raw = rgb_raw(RawFormat::Nef, 24, 18, smooth);
         raw.black.delta_v = vec![0.0; 18];
@@ -1444,24 +1455,33 @@ mod list3_tests {
             .flat_map(|iy| (0..4).map(move |ix| 0.8 + 1.0 * (0.1 + 0.3 * ix as f64) + 0.6 * (0.05 + 0.45 * iy as f64)))
             .map(|g| g as f32)
             .collect();
-        Opcode::GainMap { area: all_of(w, h), points_v: 3, points_h: 4, spacing: [0.45, 0.3], origin: [0.05, 0.1], map_planes: 1, gains }
+        Opcode::GainMap {
+            area: all_of(w, h),
+            points_v: 3,
+            points_h: 4,
+            spacing: [0.45, 0.3],
+            origin: [0.05, 0.1],
+            map_planes: 1,
+            gains,
+            header: Default::default(),
+        }
     }
 
     fn falloff() -> Opcode {
-        Opcode::FixVignetteRadial { k: [-0.35, 0.1, 0.0, 0.0, 0.0], center: [0.48, 0.55] }
+        Opcode::FixVignetteRadial { k: [-0.35, 0.1, 0.0, 0.0, 0.0], center: [0.48, 0.55], header: Default::default() }
     }
 
     /// Pulls the picture in towards its centre by 20 % (30 % at the far corner): every source position is
     /// inside the picture, so the two ways of developing are not compared on the clamped edge (see
     /// [`an_outward_warp_agrees_away_from_the_edge`]).
     fn pull_in() -> Opcode {
-        Opcode::WarpRectilinear { planes: vec![[0.8, -0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52] }
+        Opcode::WarpRectilinear { planes: vec![[0.8, -0.1, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52], header: Default::default() }
     }
 
     fn pull_in2() -> Opcode {
         let mut set = [0.0; crate::opcodes::WR2_LEN];
         (set[0], set[2], set[18]) = (0.8, -0.12, 1.0);
-        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.52, 0.46], reciprocal: false, optional: false }
+        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.52, 0.46], reciprocal: false, header: Default::default() }
     }
 
     /// The mean of each `k × k` block of `img` from its corner, `width / k` by `height / k` of them.
@@ -1515,13 +1535,17 @@ mod list3_tests {
     fn disagreement_one_pixel_off(w: usize, h: usize, k: usize, list: &[Opcode]) -> f32 {
         let bw = (w / k) as f64;
         let off = |op: Opcode| match op {
-            Opcode::WarpRectilinear { planes, center } => Opcode::WarpRectilinear { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]] },
-            Opcode::WarpRectilinear2 { planes, center, reciprocal, optional } => {
-                Opcode::WarpRectilinear2 { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]], reciprocal, optional }
+            Opcode::WarpRectilinear { planes, center, header } => {
+                Opcode::WarpRectilinear { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]], header }
             }
-            Opcode::FixVignetteRadial { k, center } => Opcode::FixVignetteRadial { k, center: [center[0] + 1.0 / (bw - 1.0), center[1]] },
-            Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains } => {
-                Opcode::GainMap { area, points_v, points_h, spacing, origin: [origin[0], origin[1] + 1.0 / bw], map_planes, gains }
+            Opcode::WarpRectilinear2 { planes, center, reciprocal, header } => {
+                Opcode::WarpRectilinear2 { planes, center: [center[0] + 1.0 / (bw - 1.0), center[1]], reciprocal, header }
+            }
+            Opcode::FixVignetteRadial { k, center, header } => {
+                Opcode::FixVignetteRadial { k, center: [center[0] + 1.0 / (bw - 1.0), center[1]], header }
+            }
+            Opcode::GainMap { area, points_v, points_h, spacing, origin, map_planes, gains, header } => {
+                Opcode::GainMap { area, points_v, points_h, spacing, origin: [origin[0], origin[1] + 1.0 / bw], map_planes, gains, header }
             }
             other => other,
         };
@@ -1574,7 +1598,7 @@ mod list3_tests {
     /// edge (3 binned pixels) the same limit holds.
     #[test]
     fn an_outward_warp_agrees_away_from_the_edge() {
-        let push_out = Opcode::WarpRectilinear { planes: vec![[1.0, 0.12, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52] };
+        let push_out = Opcode::WarpRectilinear { planes: vec![[1.0, 0.12, 0.0, 0.0, 0.0, 0.0]], center: [0.47, 0.52], header: Default::default() };
         for (w, h) in SIZES {
             for k in BLOCKS {
                 let (binned, reference) = both_ways(rgb_raw(RawFormat::Nef, w, h, ramp(w, h)), k, std::slice::from_ref(&push_out));

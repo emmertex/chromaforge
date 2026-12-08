@@ -99,6 +99,8 @@ pub struct HdrResult {
     pub baseline_exposure: f64,
     /// The reference frame's lens corrections, for `radiance` ([`Frame::lens`]).
     pub lens: Vec<lcc_raw::Opcode>,
+    /// The reference frame's unread opcodes ([`Frame::unread_opcodes`]): the DNG written from `radiance` refuses them.
+    pub unread_opcodes: usize,
     /// The inputs' as-shot white-balance multipliers they agree on ([`crate::frame::consensus_multipliers`]), already in
     /// `color`; kept so merged brackets stitched into a panorama can vote as frames of their own.
     pub wb_multipliers: Option<[f32; 3]>,
@@ -476,6 +478,7 @@ fn merge_hdr_impl(mut frames: Vec<HdrFrame>, opts: &HdrOptions, progress: &Progr
         metadata: rf.metadata.clone(),
         baseline_exposure: rf.baseline_exposure,
         lens: rf.lens.clone(),
+        unread_opcodes: rf.unread_opcodes,
         wb_multipliers,
     };
     if !keep {
@@ -791,6 +794,33 @@ mod tests {
     fn assert_all_finite(r: &HdrResult) {
         assert!(r.radiance.data.iter().flatten().all(|v| v.is_finite()), "NaN or infinite radiance");
         assert!(r.ev.iter().all(|v| v.is_finite()), "{:?}", r.ev);
+    }
+
+    /// The unread opcodes of the reference frame's file go to the result, for the DNG written from it to refuse.
+    #[test]
+    fn the_reference_frames_unread_opcodes_reach_the_result() {
+        let frames = |unread: [usize; 3]| -> Vec<Frame> {
+            [(0.2f32, 0.0), (0.4, 1.0), (0.8, 2.0)]
+                .into_iter()
+                .zip(unread)
+                .map(|((v, ev), unread_opcodes)| {
+                    let mut f = Frame::from_linear_rec2020(Rgb32f::from_fn(24, 16, |x, y| [v + 0.001 * x as f32, v + 0.001 * y as f32, v]), Some(ev));
+                    f.unread_opcodes = unread_opcodes;
+                    f
+                })
+                .collect()
+        };
+        let r = merge(frames([0, 0, 0])).unwrap();
+        assert_eq!(r.unread_opcodes, 0);
+        let r = merge(frames([5, 5, 5])).unwrap();
+        assert_eq!(r.unread_opcodes, 5);
+        // only the reference frame's own count is the result's
+        let mut distinct = frames([0, 0, 0]);
+        for (i, f) in distinct.iter_mut().enumerate() {
+            f.unread_opcodes = 100 + i;
+        }
+        let r = merge(distinct).unwrap();
+        assert_eq!(r.unread_opcodes, 100 + r.reference);
     }
 
     #[test]

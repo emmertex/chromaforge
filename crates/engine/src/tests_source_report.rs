@@ -65,10 +65,10 @@ fn reports_the_opcodes_it_left_out() {
     let plain = lcc_merge::synth::bracket_dngs(96, 64, &[0.0]).unwrap().remove(0);
     let mut raw = lcc_raw::decode(&plain).unwrap();
     let area = lcc_raw::opcodes::Area { top: 0, left: 0, bottom: 64, right: 96, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-    let delta = Opcode::DeltaPerRow { area, deltas: vec![0.0; 64] };
-    let optional = Opcode::Unknown { id: 0x7f02, flags: 1, params: vec![] };
-    let refused = Opcode::Unknown { id: lcc_raw::opcodes::id::DELTA_PER_ROW, flags: 0, params: vec![1, 2, 3] };
-    let mandatory = Opcode::Unknown { id: 0x7f01, flags: 0, params: vec![] };
+    let delta = Opcode::DeltaPerRow { area, deltas: vec![0.0; 64], header: Default::default() };
+    let optional = Opcode::Unknown { id: 0x7f02, params: vec![], header: lcc_raw::OpcodeHeader::OPTIONAL };
+    let refused = Opcode::Unknown { id: lcc_raw::opcodes::id::DELTA_PER_ROW, params: vec![1, 2, 3], header: Default::default() };
+    let mandatory = Opcode::Unknown { id: 0x7f01, params: vec![], header: Default::default() };
     let (optional_only, all) = (vec![delta.clone(), optional.clone()], vec![delta, optional, refused, mandatory]);
     let mut paths = Vec::new();
     for (name, list) in [("plain", Vec::new()), ("optional", optional_only), ("all", all)] {

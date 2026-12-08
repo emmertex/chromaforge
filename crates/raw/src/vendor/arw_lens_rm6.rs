@@ -250,7 +250,7 @@ fn gated_warp_opcode(t: &LensTables, knot_spacing: f64, unit: f64, active: Rect,
     let plausible = |c: &[f64]| c.iter().all(|v| v.abs() <= CA_MAX_RELATIVE * CA_UNIT);
     let rgb = t.ca.as_ref().filter(|(red, blue)| lateral_ca && plausible(red) && plausible(blue));
     let rgb = rgb.and_then(|(red, blue)| Some(vec![colour(red)?, g, colour(blue)?]));
-    Some(Opcode::WarpRectilinear { planes: rgb.unwrap_or_else(|| vec![g]), center: frame.relative_centre() })
+    Some(Opcode::WarpRectilinear { planes: rgb.unwrap_or_else(|| vec![g]), center: frame.relative_centre(), header: Default::default() })
 }
 
 /// The `OpcodeList3` lens corrections of a Sony raw IFD for the body `model` (Exif `Model`); empty for a body whose
@@ -352,7 +352,7 @@ mod tests {
 
     /// The warp's planes and centre against the recipe's numbers (docs/sony-ilce7rm6-lens-corrections.md); returns the planes.
     fn assert_warp(op: Option<Opcode>, center: [f64; 2], k: &[[f64; 4]]) -> Vec<[f64; 6]> {
-        let Some(Opcode::WarpRectilinear { planes, center: c }) = op else { panic!("no warp: {op:?}") };
+        let Some(Opcode::WarpRectilinear { planes, center: c, .. }) = op else { panic!("no warp: {op:?}") };
         assert_eq!(planes.len(), k.len());
         assert!((c[0] - center[0]).abs() < 1e-9 && (c[1] - center[1]).abs() < 1e-9, "centre {c:?}, want {center:?}");
         for (p, k) in planes.iter().zip(k) {

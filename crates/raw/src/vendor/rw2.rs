@@ -719,7 +719,7 @@ fn distortion(ifd: &Ifd, active: Rect) -> Option<Opcode> {
     // work in DNG-normalised units (corner distance = 1), where the output corners sit at radius `zoom`
     let scale = radius / half_diag;
     let k = super::warp_from_forward_map(&|s| corrected(s / scale) * scale, zoom, DISTORTION_MAX_FIT_ERROR)?;
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre() })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
 }
 
 #[cfg(test)]
@@ -1043,7 +1043,7 @@ mod tests {
             distortion_block(&w)
         };
         let ops = distorted(Some(on(&[])));
-        let [Opcode::WarpRectilinear { planes, center }] = ops.as_slice() else { panic!("{ops:?}") };
+        let [Opcode::WarpRectilinear { planes, center, .. }] = ops.as_slice() else { panic!("{ops:?}") };
         assert_eq!((planes.len(), *center), (1, [0.5, 0.5]));
         let k = planes[0];
         assert_eq!((k[4], k[5]), (0.0, 0.0), "radial only");

@@ -62,8 +62,10 @@ pub(crate) fn write_dng_to(
         drop(bytes);
         // the raw's own geometry is written as it is, so its look (a gain table map included) goes with it whole: `write_dng`
         // takes it through `for_picture(ActiveArea)`
+        // (a raw whose opcode lists were damaged or too long to be read whole is refused here, `RawError::OpcodesUnread`: the
+        // copy would silently lose the opcodes that were not read; nothing is written and the original is untouched)
         let dng = lcc_raw::write_dng(&raw, &lcc_raw::DngWriteOptions { xmp: (!packet.is_empty()).then_some(packet), ..Default::default() })
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("{path}: {e}"))?;
         check_written(&raw, &dng, path)?;
         dng
     };
@@ -726,7 +728,7 @@ fn flat_field(s: &mut Session, p: &Value) -> Result<Value> {
             crate::camera_preview::with_starting_colour(&mut raw, &bytes);
             drop(bytes);
             lcc_raw::flatfield::apply(&ff, &mut raw).map_err(|e| format!("{path}: {e}"))?;
-            let dng = lcc_raw::write_dng(&raw, &Default::default()).map_err(|e| e.to_string())?;
+            let dng = lcc_raw::write_dng(&raw, &Default::default()).map_err(|e| format!("{path}: {e}"))?;
             lcc_raw::decode(&dng).map_err(|e| format!("{path}: the corrected DNG doesn't decode ({e})"))?;
             let pp = Path::new(&path);
             let dir = pp.parent().unwrap_or(Path::new("")).to_path_buf();
@@ -1253,6 +1255,45 @@ mod tests {
         std::fs::write(&plain, crate::tests_xmp::synthetic_dng_with(None, Default::default())).unwrap();
         let out = write_dng_with(None, &plain.to_string_lossy(), String::new()).unwrap();
         assert!(lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap().color.profile.gain_table_map.is_none(), "no map in, none out");
+    }
+
+    /// Convert / Copy as DNG / the import's conversion / a plug-in's `convert.toDng` all write through [`write_dng_with`]: a raw
+    /// whose opcode list was cut by the reader (past its cap of 4096 opcodes, or truncated) is refused with the message that
+    /// says what is wrong and that the original is untouched, and nothing is written; the boundary is the first opcode not read
+    /// (4095 and 4096 are converted, 4097 is not). The source is byte for byte what it was and the folder holds no other file.
+    #[test]
+    fn a_raw_whose_opcode_list_was_not_read_whole_is_not_converted() {
+        let dir = crate::tests_xmp::temp_dir("convert-unread");
+        let base = crate::tests_xmp::synthetic_dng_with(None, Default::default());
+        for (what, ops, declared, unread) in [
+            ("one below the cap", 4095, None, 0usize),
+            ("exactly the cap", 4096, None, 0),
+            ("one past the cap", 4097, None, 1),
+            ("truncated", 3, Some(10u32), 7),
+        ] {
+            let sub = dir.join(what.replace(' ', "-"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let source = sub.join("a.nef");
+            let bytes = crate::tests_xmp::with_opcode_list3(&base, ops, declared);
+            std::fs::write(&source, &bytes).unwrap();
+            let path = source.to_string_lossy().to_string();
+            let got = write_dng_with(None, &path, String::new());
+            let mut names: Vec<String> = std::fs::read_dir(&sub).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+            names.sort();
+            if unread == 0 {
+                let out = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(names, ["a.dng", "a.nef"], "{what}");
+                let back = lcc_raw::decode(&std::fs::read(&out).unwrap()).unwrap();
+                assert_eq!((back.opcodes.list3.len(), back.opcodes.unread), (ops, 0), "{what}");
+            } else {
+                let e = got.expect_err(what);
+                assert!(e.starts_with(&format!("{path}: ")), "{what}: names the file: {e}");
+                assert!(e.contains(&format!("{unread} of its opcodes could not be read")), "{what}: {e}");
+                assert!(e.contains("damaged or longer than") && e.contains("original file is untouched"), "{what}: {e}");
+                assert_eq!(names, ["a.nef"], "{what}: nothing is left behind");
+                assert_eq!(std::fs::read(&source).unwrap(), bytes, "{what}: the raw is untouched");
+            }
+        }
     }
 
     /// A 64 x 64 RGGB mosaic (12-bit, black 528) whose samples stop at `clip`: a sensor that saturates before its stated white.

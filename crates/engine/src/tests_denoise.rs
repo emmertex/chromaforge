@@ -1613,6 +1613,7 @@ fn a_photo_with_a_gain_map_shows_its_denoised_picture_binned_and_at_full_size() 
         origin: [0.0, 0.0],
         map_planes: 1,
         gains: vec![1.0, 1.1, 1.05, 1.2],
+        header: Default::default(),
     }];
     let bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
     assert!(!lcc_raw::decode(&bytes).unwrap().opcodes.list3.is_empty(), "the gain map survives the DNG");

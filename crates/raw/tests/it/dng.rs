@@ -2,6 +2,7 @@
 //! encoder) and must decode bit-exactly.
 
 use lcc_color::{D65, Mat3, Xy};
+use lcc_raw::OpcodeHeader;
 use lcc_raw::opcodes::{Area, Opcode};
 use lcc_raw::{
     BlackLevel, Cfa, ColorData, DngCompression, DngWriteOptions, Method, OpcodeLists, Orientation, RawData, RawFormat, RawImage, Rect, decode,
@@ -640,7 +641,7 @@ fn list1_dng_with(stored: u16, table: Option<Vec<u16>>, list1: Option<Vec<u8>>) 
 /// `DeltaPerRow` over the whole 16 x 8 image adding `counts` raw counts (list 1 values are on the 65535 scale).
 fn add_counts(counts: f32) -> Opcode {
     let area = Area { top: 0, left: 0, bottom: 8, right: 16, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-    Opcode::DeltaPerRow { area, deltas: vec![counts / 65535.0; 8] }
+    Opcode::DeltaPerRow { area, deltas: vec![counts / 65535.0; 8], header: Default::default() }
 }
 
 /// OpcodeList1 acts on the stored samples, before the LinearizationTable maps them (the order `lcc_raw::opcodes` documents
@@ -680,7 +681,7 @@ fn opcode_list_1_runs_on_the_stored_samples_before_the_linearization_table() {
     assert!(values(&neither).iter().all(|&v| v == 100) && (level(&neither) - 100.0).abs() < 0.05);
 
     // a list with nothing to apply (an opcode the reader does not know) is not "applied": it is left as it was read
-    let unknown = [Opcode::Unknown { id: 99, flags: 1, params: vec![] }];
+    let unknown = [Opcode::Unknown { id: 99, params: vec![], header: OpcodeHeader::OPTIONAL }];
     let ignored = decode(&list1_dng(100, true, &unknown)).unwrap();
     assert!(values(&ignored).iter().all(|&v| v == 200) && !ignored.opcodes.list1_applied() && ignored.opcodes.list1 == unknown);
 
@@ -695,7 +696,7 @@ fn opcode_list_1_runs_on_the_stored_samples_before_the_linearization_table() {
 #[test]
 fn the_description_of_a_decoded_dng_is_its_header_probe_with_a_table_and_a_list_1() {
     let add50 = [add_counts(50.0)];
-    let unknown = Opcode::Unknown { id: 99, flags: 1, params: vec![] };
+    let unknown = Opcode::Unknown { id: 99, params: vec![], header: OpcodeHeader::OPTIONAL };
     for (what, bytes) in [
         ("table and an applicable list 1", list1_dng(100, true, &add50)),
         ("table and a list with an unapplicable opcode beside it", list1_dng(100, true, &[unknown.clone(), add50[0].clone()])),
@@ -751,9 +752,9 @@ fn a_dng_with_a_table_and_a_list_1_round_trips_through_the_writer() {
 /// is written, in the file's order.
 #[test]
 fn a_rewrite_keeps_the_list_1_opcodes_the_reader_did_not_run_and_not_the_ones_it_did() {
-    let mandatory = Opcode::Unknown { id: 0x7f01, flags: 0, params: vec![1, 2, 3] };
-    let optional = Opcode::Unknown { id: 0x7f02, flags: 1, params: vec![] };
-    let trim = Opcode::TrimBounds { top: 1, left: 2, bottom: 6, right: 14 };
+    let mandatory = Opcode::Unknown { id: 0x7f01, params: vec![1, 2, 3], header: Default::default() };
+    let optional = Opcode::Unknown { id: 0x7f02, params: vec![], header: OpcodeHeader::OPTIONAL };
+    let trim = Opcode::TrimBounds { top: 1, left: 2, bottom: 6, right: 14, header: Default::default() };
     let list = vec![mandatory.clone(), add_counts(50.0), trim.clone(), optional.clone()];
     let left = vec![mandatory, trim, optional];
     let first = decode(&list1_dng(100, true, &list)).unwrap();
@@ -791,19 +792,30 @@ fn a_list_1_opcode_past_the_cost_budget_is_kept_by_a_rewrite() {
     }
 }
 
-/// PINS WHAT A REWRITE DOES with opcodes the file declared but the reader did not read (a list cut at the reader's cap, or
-/// a truncated one): their bytes are not kept, so the written file declares only the opcodes that were held and reads
-/// back with nothing unread. The count of what was lost is the reading's `unread`, and only that reading has it.
+/// A rewrite of a file whose opcode lists were not read whole is refused: the opcodes the file declared and the reader did
+/// not read (a list cut at the reader's cap, or a truncated one) have no bytes to write, so a copy would silently lose them.
+/// The refusal is the typed `RawError::OpcodesUnread` with the count, from every compression that carries the lists; the
+/// lossy one writes none (its picture has the opcodes that were read baked in) and is not refused. The file read back from a
+/// rewrite of a whole list has nothing unread.
 #[test]
-fn a_rewrite_cannot_carry_the_opcodes_the_reader_did_not_read() {
-    let kept = Opcode::Unknown { id: 0x7f01, flags: 1, params: vec![9] };
+fn a_rewrite_is_refused_when_the_reader_did_not_read_every_opcode() {
+    let kept = Opcode::Unknown { id: 0x7f01, params: vec![9], header: OpcodeHeader::OPTIONAL };
     let mut blob = lcc_raw::opcodes::write_list(std::slice::from_ref(&kept));
     blob[..4].copy_from_slice(&5u32.to_be_bytes()); // declares five, holds one
     let first = decode(&list1_dng_with(100, None, Some(blob))).unwrap();
     assert_eq!((first.opcodes.list1.clone(), first.opcodes.unread), (vec![kept.clone()], 4));
     assert_eq!(first.opcodes.summary().unread, 4);
-    let back = decode(&write_dng(&first, &DngWriteOptions::default()).unwrap()).unwrap();
-    assert_eq!((back.opcodes.list1, back.opcodes.unread), (vec![kept], 0), "the four are gone, and the file no longer says so");
+    for compression in [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 16 }, DngCompression::Deflate { tile: 16, half: false }] {
+        let e = write_dng(&first, &DngWriteOptions { compression, ..Default::default() }).unwrap_err();
+        assert!(matches!(e, lcc_raw::RawError::OpcodesUnread { unread: 4 }), "{compression:?}: {e:?}");
+        let said = e.to_string();
+        assert!(said.contains("4 of its opcodes could not be read") && said.contains("original file is untouched"), "{said}");
+    }
+    // the list as the file has it, whole: written, and read back with nothing unread
+    let mut whole = first.clone();
+    whole.opcodes.unread = 0;
+    let back = decode(&write_dng(&whole, &DngWriteOptions::default()).unwrap()).unwrap();
+    assert_eq!((back.opcodes.list1, back.opcodes.unread), (vec![kept], 0));
 }
 
 /// With a table the list's result is rounded to a whole count before the table indexes it; without one it stays a float
@@ -835,8 +847,8 @@ fn a_list_1_result_is_rounded_to_a_count_before_a_table_and_stays_a_float_withou
 fn opcode_list_1_on_float_samples_is_at_the_float_scale() {
     let (w, h) = (32usize, 24usize);
     let area = Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-    let delta = Opcode::DeltaPerRow { area, deltas: vec![0.1; h] };
-    let square = Opcode::MapPolynomial { area, coefficients: vec![0.0, 0.0, 1.0] };
+    let delta = Opcode::DeltaPerRow { area, deltas: vec![0.1; h], header: Default::default() };
+    let square = Opcode::MapPolynomial { area, coefficients: vec![0.0, 0.0, 1.0], header: Default::default() };
     for compression in [DngCompression::Uncompressed, DngCompression::Deflate { tile: 16, half: false }] {
         for (list, want) in [(vec![delta.clone()], 0.6f32), (vec![square.clone()], 0.25), (vec![delta.clone(), square.clone()], 0.36)] {
             let mut raw = synthetic(w, h, Some(Cfa::bayer("RGGB").unwrap()), 1);
@@ -860,7 +872,7 @@ fn opcode_list_1_on_float_samples_is_at_the_float_scale() {
 #[test]
 fn opcode_list_1_on_integer_samples_below_16_bits_is_at_the_65535_scale() {
     let area = Area { top: 0, left: 0, bottom: 8, right: 16, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-    let delta = [Opcode::DeltaPerRow { area, deltas: vec![0.01; 8] }];
+    let delta = [Opcode::DeltaPerRow { area, deltas: vec![0.01; 8], header: Default::default() }];
     let img = decode(&list1_dng(100, false, &delta)).unwrap();
     assert_eq!(img.data.opcode_scale(), 65535.0);
     let n = img.normalized().unwrap();
@@ -887,20 +899,20 @@ fn opcode_list_1_operations_give_their_result_in_stored_counts() {
 
     // MapTable: the stored count indexes the table (entry i is 2 i), the entry is the new count
     let table: Vec<u16> = (0..4096u16).map(|i| 2 * i).collect();
-    for (x, v) in counts(vec![Opcode::MapTable { area, table }], 100).into_iter().enumerate() {
+    for (x, v) in counts(vec![Opcode::MapTable { area, table, header: Default::default() }], 100).into_iter().enumerate() {
         close(v, 200.0, &format!("MapTable at {x}"));
     }
     // MapPolynomial: evaluated at count / 65535, the result times 65535 (y = x^2 on a stored 4000)
     let t = 4000.0f64 / 65535.0;
     let want = (t * t * 65535.0) as f32;
-    for v in counts(vec![Opcode::MapPolynomial { area, coefficients: vec![0.0, 0.0, 1.0] }], 4000) {
+    for v in counts(vec![Opcode::MapPolynomial { area, coefficients: vec![0.0, 0.0, 1.0], header: Default::default() }], 4000) {
         close(v, want, "MapPolynomial");
     }
     // DeltaPerRow and DeltaPerColumn: d adds d * 65535 counts (row y adds y counts, column x adds 2 x)
     let rows: Vec<f32> = (0..h).map(|y| y as f32 / 65535.0).collect();
     let cols: Vec<f32> = (0..w).map(|x| 2.0 * x as f32 / 65535.0).collect();
-    let by_row = counts(vec![Opcode::DeltaPerRow { area, deltas: rows }], 100);
-    let by_col = counts(vec![Opcode::DeltaPerColumn { area, deltas: cols }], 100);
+    let by_row = counts(vec![Opcode::DeltaPerRow { area, deltas: rows, header: Default::default() }], 100);
+    let by_col = counts(vec![Opcode::DeltaPerColumn { area, deltas: cols, header: Default::default() }], 100);
     for i in 0..w * h {
         let (x, y) = (i % w, i / w);
         close(by_row[i], 100.0 + y as f32, &format!("DeltaPerRow at {x},{y}"));
@@ -909,14 +921,23 @@ fn opcode_list_1_operations_give_their_result_in_stored_counts() {
     // ScalePerRow, ScalePerColumn and GainMap multiply: no scale in them
     let row_scales: Vec<f32> = (0..h).map(|y| 1.0 + 0.5 * y as f32).collect();
     let col_scales: Vec<f32> = (0..w).map(|x| 1.0 + 0.25 * x as f32).collect();
-    let by_row = counts(vec![Opcode::ScalePerRow { area, scales: row_scales }], 100);
-    let by_col = counts(vec![Opcode::ScalePerColumn { area, scales: col_scales }], 100);
+    let by_row = counts(vec![Opcode::ScalePerRow { area, scales: row_scales, header: Default::default() }], 100);
+    let by_col = counts(vec![Opcode::ScalePerColumn { area, scales: col_scales, header: Default::default() }], 100);
     for i in 0..w * h {
         let (x, y) = (i % w, i / w);
         close(by_row[i], 100.0 * (1.0 + 0.5 * y as f32), &format!("ScalePerRow at {x},{y}"));
         close(by_col[i], 100.0 * (1.0 + 0.25 * x as f32), &format!("ScalePerColumn at {x},{y}"));
     }
-    let gain = Opcode::GainMap { area, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.5] };
+    let gain = Opcode::GainMap {
+        area,
+        points_v: 1,
+        points_h: 1,
+        spacing: [1.0, 1.0],
+        origin: [0.0, 0.0],
+        map_planes: 1,
+        gains: vec![1.5],
+        header: Default::default(),
+    };
     for v in counts(vec![gain], 100) {
         close(v, 150.0, "GainMap");
     }
@@ -926,8 +947,11 @@ fn opcode_list_1_operations_give_their_result_in_stored_counts() {
 fn opcodes_are_parsed_and_applied() {
     let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
     let area = Area { top: 0, left: 0, bottom: 24, right: 32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-    raw.opcodes.list2 = vec![Opcode::ScalePerRow { area, scales: vec![2.0; 24] }];
-    raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [0.0; 5], center: [0.5, 0.5] }, Opcode::Unknown { id: 99, flags: 1, params: vec![] }];
+    raw.opcodes.list2 = vec![Opcode::ScalePerRow { area, scales: vec![2.0; 24], header: Default::default() }];
+    raw.opcodes.list3 = vec![
+        Opcode::FixVignetteRadial { k: [0.0; 5], center: [0.5, 0.5], header: Default::default() },
+        Opcode::Unknown { id: 99, params: vec![], header: OpcodeHeader::OPTIONAL },
+    ];
     let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
     let back = decode(&bytes).unwrap();
     assert_eq!(back.opcodes, raw.opcodes);
@@ -942,6 +966,81 @@ fn opcodes_are_parsed_and_applied() {
     }
 }
 
+/// One well-formed opcode of every id (and one this reader has no variant for), each with the header words of `header(id)`.
+fn one_of_every_kind(header: impl Fn(u32) -> OpcodeHeader) -> Vec<Opcode> {
+    use lcc_raw::opcodes::{WR2_LEN, id};
+    let area = Area { top: 0, left: 0, bottom: 24, right: 32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+    let mut set = [0.0; WR2_LEN];
+    set[..3].copy_from_slice(&[1.0, 0.05, -0.2]);
+    (set[17], set[18]) = (0.0, 1.0);
+    let ops = vec![
+        Opcode::WarpRectilinear { planes: vec![[1.0, 0.01, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
+        Opcode::WarpFisheye { planes: vec![[1.0, 0.1, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
+        Opcode::FixVignetteRadial { k: [0.1, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
+        Opcode::FixBadPixelsConstant { constant: 0, bayer_phase: 1, header: Default::default() },
+        Opcode::FixBadPixelsList { bayer_phase: 0, points: vec![(3, 4)], rects: vec![[1, 1, 2, 2]], header: Default::default() },
+        Opcode::TrimBounds { top: 1, left: 1, bottom: 9, right: 9, header: Default::default() },
+        Opcode::MapTable { area, table: vec![0, 100, 65535], header: Default::default() },
+        Opcode::MapPolynomial { area, coefficients: vec![0.0, 1.0], header: Default::default() },
+        Opcode::GainMap {
+            area,
+            points_v: 1,
+            points_h: 1,
+            spacing: [1.0, 1.0],
+            origin: [0.0, 0.0],
+            map_planes: 1,
+            gains: vec![1.5],
+            header: Default::default(),
+        },
+        Opcode::DeltaPerRow { area, deltas: vec![0.1; 24], header: Default::default() },
+        Opcode::DeltaPerColumn { area, deltas: vec![0.1; 32], header: Default::default() },
+        Opcode::ScalePerRow { area, scales: vec![1.1; 24], header: Default::default() },
+        Opcode::ScalePerColumn { area, scales: vec![1.1; 32], header: Default::default() },
+        Opcode::WarpRectilinear2 { planes: vec![set], center: [0.5, 0.5], reciprocal: false, header: Default::default() },
+        Opcode::Unknown { id: 0x7001, params: vec![1, 2, 3], header: Default::default() },
+    ];
+    assert_eq!(ops.iter().map(Opcode::id).filter(|&i| id::is_known(i)).count(), 14, "every known id once");
+    ops.into_iter().map(|op| op.clone().with_header(header(op.id()))).collect()
+}
+
+/// What a rewrite carries of an opcode's header, end to end (`write_dng` then `decode`, every storage the writer has): every
+/// kind of opcode in each of the three lists keeps its flag bits (the optional bit, the preview bit, bits this reader knows
+/// nothing of) and its version word (the version of its id, an earlier or a later one than 1.7 included), so an optional
+/// opcode is not rewritten as a required one nor a newer specification's opcode as a 1.3 one. A required opcode of a version
+/// the reader cannot open (past 1.7) still leaves a file the app opens.
+#[test]
+fn a_rewritten_dng_keeps_the_header_of_every_opcode() {
+    const FLAGS: [u32; 6] = [0, 1, 2, 3, 0x8000_0000, 0xffff_fffd];
+    const VERSIONS: [u32; 6] = [0x0103_0000, 0x0106_0000, 0x0107_0000, 0x0108_0000, 0x0200_0000, 0x0103_0001];
+    let compressions = [DngCompression::Uncompressed, DngCompression::Lj92 { tile: 16 }, DngCompression::Deflate { tile: 16, half: false }];
+    for compression in compressions {
+        // (every flag/version pair meets every kind: the pairs are dealt out by position, and the lists are rotated)
+        let header = |k: usize| move |op_id: u32| OpcodeHeader::read(op_id, VERSIONS[(op_id as usize + k) % 6], FLAGS[(op_id as usize / 2 + k) % 6]);
+        let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
+        raw.opcodes.list1 = one_of_every_kind(header(0));
+        raw.opcodes.list2 = one_of_every_kind(header(1));
+        raw.opcodes.list3 = one_of_every_kind(header(2));
+        assert!(raw.opcodes.list3.iter().any(|op| !op.is_optional()) && raw.opcodes.list3.iter().any(Opcode::is_optional));
+        let bytes = write_dng(&raw, &DngWriteOptions { compression, ..Default::default() }).unwrap_or_else(|e| panic!("{compression:?}: {e}"));
+        let back = decode(&bytes).unwrap_or_else(|e| panic!("{compression:?}: the app opens what it wrote: {e}"));
+        assert_eq!(back.opcodes.unread, 0, "{compression:?}");
+        for (n, (written, read)) in
+            [(&raw.opcodes.list1, &back.opcodes.list1), (&raw.opcodes.list2, &back.opcodes.list2), (&raw.opcodes.list3, &back.opcodes.list3)]
+                .into_iter()
+                .enumerate()
+        {
+            assert_eq!(written.len(), read.len(), "{compression:?}: list {}", n + 1);
+            for (w, r) in written.iter().zip(read) {
+                assert_eq!(w, r, "{compression:?}: list {}, opcode {}", n + 1, w.id());
+                assert_eq!((w.version_word(), w.header().flags()), (r.version_word(), r.header().flags()));
+            }
+        }
+        // and writing what was read gives the same lists again (a rewrite of a rewrite)
+        let again = decode(&write_dng(&back, &DngWriteOptions { compression, ..Default::default() }).unwrap()).unwrap();
+        assert_eq!(again.opcodes.list3, raw.opcodes.list3, "{compression:?}: second rewrite");
+    }
+}
+
 /// A lens correction re-expressed for a crop (as a merge does for the default crop it keeps) is what a reader gets back
 /// from the written DNG, and is applied: a `WarpRectilinear2` whose valid radii end at 1 came back as an unknown opcode
 /// when the crop did not keep the image's farthest corner, and the merged DNG lost its correction without a word.
@@ -953,12 +1052,12 @@ fn a_cropped_lens_correction_comes_back_from_the_dng_and_is_applied() {
     let mut set = [0.0; lcc_raw::opcodes::WR2_LEN];
     set[..3].copy_from_slice(&[1.0, 0.05, -0.2]);
     (set[17], set[18]) = (0.0, 1.0);
-    let wr2 = |reciprocal| Opcode::WarpRectilinear2 { planes: vec![set; 3], center: [0.5, 0.5], reciprocal, optional: false };
+    let wr2 = |reciprocal| Opcode::WarpRectilinear2 { planes: vec![set; 3], center: [0.5, 0.5], reciprocal, header: Default::default() };
     let sources = [
-        Opcode::WarpRectilinear { planes: vec![[1.0, -0.3, 0.1, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+        Opcode::WarpRectilinear { planes: vec![[1.0, -0.3, 0.1, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
         wr2(false),
         wr2(true),
-        Opcode::FixVignetteRadial { k: [0.4, -0.1, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
+        Opcode::FixVignetteRadial { k: [0.4, -0.1, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
     ];
     let plain = {
         let mut r = raw.clone();
@@ -991,18 +1090,19 @@ fn hostile_numbers_in_opcode_lists_never_reach_the_picture() {
         origin: [0.0, 0.0],
         map_planes: 1,
         gains: vec![1.0, f32::NAN, 1.0, 1.0],
+        header: Default::default(),
     };
     let plain = {
         let mut r = raw.clone();
         r.opcodes = OpcodeLists::default();
         (r.normalized().unwrap(), r.develop(Method::Ppg).unwrap())
     };
-    raw.opcodes.list1 = vec![Opcode::DeltaPerRow { area, deltas: vec![f32::NAN; 24] }];
-    raw.opcodes.list2 = vec![nan_gain.clone(), Opcode::ScalePerColumn { area, scales: vec![f32::INFINITY; 32] }];
+    raw.opcodes.list1 = vec![Opcode::DeltaPerRow { area, deltas: vec![f32::NAN; 24], header: Default::default() }];
+    raw.opcodes.list2 = vec![nan_gain.clone(), Opcode::ScalePerColumn { area, scales: vec![f32::INFINITY; 32], header: Default::default() }];
     raw.opcodes.list3 = vec![
         nan_gain,
-        Opcode::FixVignetteRadial { k: [1.0; 5], center: [1e308, 0.5] },
-        Opcode::WarpRectilinear { planes: vec![[1.7e308, 1.7e308, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+        Opcode::FixVignetteRadial { k: [1.0; 5], center: [1e308, 0.5], header: Default::default() },
+        Opcode::WarpRectilinear { planes: vec![[1.7e308, 1.7e308, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
     ];
     let back = decode(&write_dng(&raw, &DngWriteOptions::default()).unwrap()).unwrap();
     for list in [&back.opcodes.list1, &back.opcodes.list2, &back.opcodes.list3] {
@@ -1014,8 +1114,17 @@ fn hostile_numbers_in_opcode_lists_never_reach_the_picture() {
     assert_eq!(rgb.data, plain.1.data);
 
     // accepted, at the limits: many of them multiply, and the result is still finite
-    let vignette = Opcode::FixVignetteRadial { k: [1e9; 5], center: [4.0, -4.0] };
-    let gain = Opcode::GainMap { area, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![1.0e6] };
+    let vignette = Opcode::FixVignetteRadial { k: [1e9; 5], center: [4.0, -4.0], header: Default::default() };
+    let gain = Opcode::GainMap {
+        area,
+        points_v: 1,
+        points_h: 1,
+        spacing: [1.0, 1.0],
+        origin: [0.0, 0.0],
+        map_planes: 1,
+        gains: vec![1.0e6],
+        header: Default::default(),
+    };
     raw.opcodes = OpcodeLists { list2: vec![gain.clone(); 12], list3: vec![vignette; 8], ..Default::default() };
     let back = decode(&write_dng(&raw, &DngWriteOptions::default()).unwrap()).unwrap();
     assert!(back.opcodes.list2.iter().chain(&back.opcodes.list3).all(|op| op.is_applied()), "the extremes are accepted");
@@ -1031,14 +1140,23 @@ fn hostile_numbers_in_opcode_lists_never_reach_the_picture() {
 fn opcodes_in_the_file_but_not_in_the_picture_are_reported() {
     let mut raw = synthetic(32, 24, Some(Cfa::bayer("RGGB").unwrap()), 1);
     let area = Area { top: 0, left: 0, bottom: 24, right: 32, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
-    let bad_gain = Opcode::GainMap { area, points_v: 1, points_h: 1, spacing: [1.0, 1.0], origin: [0.0, 0.0], map_planes: 1, gains: vec![f32::NAN] };
-    raw.opcodes.list2 = vec![Opcode::ScalePerRow { area, scales: vec![1.0; 24] }, bad_gain];
+    let bad_gain = Opcode::GainMap {
+        area,
+        points_v: 1,
+        points_h: 1,
+        spacing: [1.0, 1.0],
+        origin: [0.0, 0.0],
+        map_planes: 1,
+        gains: vec![f32::NAN],
+        header: Default::default(),
+    };
+    raw.opcodes.list2 = vec![Opcode::ScalePerRow { area, scales: vec![1.0; 24], header: Default::default() }, bad_gain];
     raw.opcodes.list3 = vec![
-        Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
-        Opcode::TrimBounds { top: 1, left: 1, bottom: 20, right: 20 },
-        Opcode::Unknown { id: 0x4242, flags: 0, params: vec![1, 2, 3] },
-        Opcode::Unknown { id: 0x4243, flags: 1, params: vec![] },
-        Opcode::FixVignetteRadial { k: [0.0; 5], center: [0.5, 0.5] },
+        Opcode::WarpFisheye { planes: vec![[1.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
+        Opcode::TrimBounds { top: 1, left: 1, bottom: 20, right: 20, header: Default::default() },
+        Opcode::Unknown { id: 0x4242, params: vec![1, 2, 3], header: Default::default() },
+        Opcode::Unknown { id: 0x4243, params: vec![], header: OpcodeHeader::OPTIONAL },
+        Opcode::FixVignetteRadial { k: [0.0; 5], center: [0.5, 0.5], header: Default::default() },
     ];
     let bytes = write_dng(&raw, &DngWriteOptions::default()).unwrap();
     let back = decode(&bytes).unwrap();

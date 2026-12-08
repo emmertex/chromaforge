@@ -943,6 +943,21 @@ pub(crate) fn synthetic_dng_with_gain_table_map() -> (Vec<u8>, lcc_raw::gaintabl
     (bytes, map)
 }
 
+/// `dng` with `OpcodeList3` holding `ops` optional opcodes of an id nobody knows (they change no pixel), whose list header
+/// declares `declared` of them when it is given (more than `ops`: a truncated list), else exactly `ops`. A list of more than
+/// `lcc_raw::opcodes::MAX_LIST_OPCODES` is written whole, and read back cut at that cap.
+pub(crate) fn with_opcode_list3(dng: &[u8], ops: usize, declared: Option<u32>) -> Vec<u8> {
+    let mut raw = lcc_raw::decode(dng).unwrap();
+    raw.opcodes.list3 = (0..ops).map(|_| lcc_raw::Opcode::Unknown { id: 0x7f00, params: vec![], header: lcc_raw::OpcodeHeader::OPTIONAL }).collect();
+    let mut bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    if let Some(declared) = declared {
+        let blob = lcc_raw::opcodes::write_list(&raw.opcodes.list3);
+        let at = bytes.windows(blob.len()).position(|w| w == blob.as_slice()).expect("the writer stores the list whole");
+        bytes[at..at + 4].copy_from_slice(&declared.to_be_bytes());
+    }
+    bytes
+}
+
 /// A synthetic Bayer DNG for denoise and cache tests.
 pub(crate) fn synthetic_dng_of(w: usize, h: usize, cfa: &str, data: Vec<u16>, xmp: Option<&str>, metadata: lcc_meta::Metadata) -> Vec<u8> {
     synthetic_dng_cfa(w, h, lcc_raw::Cfa::bayer(cfa).unwrap(), data, xmp, metadata)
@@ -1266,6 +1281,36 @@ fn all_metadata_lists_exif_and_xmp() {
     assert!(exif.iter().any(|e| e["name"] == "Make" && e["value"] == "Maker"), "{r}");
     assert!(exif.iter().any(|e| e["name"] == "ISO Speed" && e["value"] == "800"));
     assert!(r["xmp"].as_array().unwrap().iter().any(|x| x["name"] == "dc:title" && x["value"] == "A title"), "the sidecar's fields: {r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Convert to DNG of a raw whose opcode list the reader could not read whole (past its cap, or truncated): the command skips
+/// the photo with the reason (the message that says the list is damaged or too long, how many opcodes were not read, and that
+/// the original is untouched), writes no file, leaves the photo linked to its original, and still converts the others of the
+/// same selection.
+#[test]
+fn convert_to_dng_skips_a_raw_whose_opcode_list_was_not_read_whole() {
+    let mut s = Session::new().with_fs();
+    let dir = temp_dir("todng-unread");
+    let base = synthetic_dng_with(None, Default::default());
+    let (damaged, whole) = (dir.join("damaged.nef"), dir.join("whole.nef"));
+    std::fs::write(&damaged, crate::tests_xmp::with_opcode_list3(&base, 5000, None)).unwrap();
+    std::fs::write(&whole, crate::tests_xmp::with_opcode_list3(&base, 4096, None)).unwrap();
+    s.execute("library.import", &json!({"paths": [damaged.to_string_lossy(), whole.to_string_lossy()]})).unwrap();
+    let id_of = |s: &Session, name: &str| s.catalog.photos().find(|p| p.file_name == name).map(|p| p.id.0).unwrap();
+    let ids = [id_of(&s, "damaged.nef"), id_of(&s, "whole.nef")];
+    let r = s.execute("photo.convertToDng", &json!({"ids": ids})).unwrap();
+    let converted: Vec<&str> = r["converted"].as_array().unwrap().iter().filter_map(|c| c["original"].as_str()).collect();
+    assert_eq!(converted, [whole.to_string_lossy().as_ref()], "the list read whole converts: {r}");
+    let [skip] = r["skipped"].as_array().unwrap().as_slice() else { panic!("one photo skipped: {r}") };
+    assert_eq!(skip[0], ids[0], "{r}");
+    let why = skip[1].as_str().unwrap();
+    assert!(why.starts_with(&format!("{}: ", damaged.display())), "names the file: {why}");
+    assert!(why.contains("904 of its opcodes could not be read, so a copy would silently lose them"), "{why}");
+    assert!(why.contains("The original file is untouched"), "{why}");
+    assert!(!dir.join("damaged.dng").exists() && dir.join("whole.dng").exists(), "no copy of the damaged one, one of the other");
+    let kept = s.catalog.photo(lcc_catalog::PhotoId(ids[0])).unwrap();
+    assert_eq!(kept.file_name, "damaged.nef", "the photo stays linked to its original");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

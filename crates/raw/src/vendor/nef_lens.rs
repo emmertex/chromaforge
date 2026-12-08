@@ -119,7 +119,7 @@ pub(super) fn distortion(model: &str, raw: &Ifd, active: Rect, crop: Rect) -> Op
     let s = 1.0 / (1.0 + d.zoom);
     let a2 = a * a;
     let planes = vec![[s, d.k[2] * a2 * s, d.k[1] * a2 * a2 * s, d.k[0] * a2 * a2 * a2 * s, 0.0, 0.0]];
-    Some(Opcode::WarpRectilinear { planes, center: frame.relative_centre() })
+    Some(Opcode::WarpRectilinear { planes, center: frame.relative_centre(), header: Default::default() })
 }
 
 #[cfg(test)]
@@ -186,7 +186,7 @@ pub(in crate::vendor) mod tests {
 
     fn warp(model: &str, raw: &Ifd) -> Option<([f64; 6], [f64; 2])> {
         match distortion(model, raw, AREA, CROP)? {
-            Opcode::WarpRectilinear { planes, center } => Some((planes[0], center)),
+            Opcode::WarpRectilinear { planes, center, .. } => Some((planes[0], center)),
             _ => None,
         }
     }
