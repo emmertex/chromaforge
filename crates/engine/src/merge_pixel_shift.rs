@@ -87,6 +87,8 @@ impl MergeJob {
         first.opcodes.list3.retain(|op| !op.is_lens_correction());
         let tags = crate::camera_preview::starting_colour_tags(&mut first, &bytes);
         first.opcodes.list3.clone_from(&lens);
+        // (a pixel-shift merge is the whole active area at the merged scale: `lcc_merge::pixelshift::write_dng` keeps this
+        // look's gain table map through `for_picture(ActiveArea)`)
         let mut color = tags.unwrap_or_else(|| first.color.clone());
         if color.as_shot_neutral.is_none()
             && color.as_shot_white_xy.is_none()

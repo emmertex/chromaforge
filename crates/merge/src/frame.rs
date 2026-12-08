@@ -320,6 +320,8 @@ fn raw_frame(
     // Lens corrections stay with the develop settings ("profile corrections"): frames are merged uncorrected, and
     // the output DNG carries the reference frame's corrections, re-expressed for the default crop `develop` keeps.
     // The DNG 1.6 skip rule is applied here, so no `WarpRectilinear2` is left optional.
+    // A correction `cropped` cannot express (a crop of under about an eighth of the image, far from the optical centre:
+    // never a default crop) is left out, as `Frame::orient` leaves them all out; there is no report channel in the merge for it.
     let (aw, ah) = (raw.active_area.width, raw.active_area.height);
     let crop = raw.develop_crop(aw, ah);
     let lens = lcc_raw::opcodes::applied_ops(&raw.opcodes.list3)

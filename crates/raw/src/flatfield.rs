@@ -12,7 +12,7 @@
 //! samples on one side of the point; the plane carries the slope out to it, where a mean would stop short of the
 //! fall-off. Points without usable samples are filled from their neighbours; then a 3 × 3 median and a Gaussian of
 //! [`SMOOTHING`] points, both padded by odd reflection (`2·edge − inner`, which continues a slope, so the corners
-//! keep theirs). Each gain is `centre / level`, clamped to [`MIN_GAIN`, `MAX_GAIN`]. The lattice lies on the
+//! keep theirs; [`crate::grid_stats`], shared with the vignetting calibration). Each gain is `centre / level`, clamped to [`MIN_GAIN`, `MAX_GAIN`]. The lattice lies on the
 //! frame's edges (origin 0, spacing `1/(n − 1)`), so the decoder's bilinear interpolation never extrapolates. The
 //! opcode layout follows the DNG specification (1.3+, chapter 6); filmcraft's `crates/dng/src/opcode.rs` was not
 //! needed. Sources: own design (the window plane fit, odd-reflection padding; the cell statistics and smoothing as
@@ -20,6 +20,7 @@
 
 use rayon::prelude::*;
 
+use crate::grid_stats::{smooth_levels, trimmed_mean};
 use crate::opcodes::{Area, Opcode};
 use crate::{Cfa, RawImage};
 
@@ -107,7 +108,7 @@ pub fn fit(reference: &RawImage) -> Result<FlatField, FlatFieldError> {
         let mut levels = site.levels([ph, pv]);
         fill_holes(&mut levels, ph, pv)
             .ok_or_else(|| FlatFieldError::Reference("the flat-field reference has too few usable samples (black or clipped)".into()))?;
-        let smooth = gaussian(&median3(&levels, ph, pv), ph, pv, SMOOTHING);
+        let smooth = smooth_levels(&levels, ph, pv, SMOOTHING);
         // the frame centre's level (between lattice points when their count is even)
         let centre = bilinear(&smooth, ph, pv, 0.5, 0.5);
         if !(centre.is_finite() && centre > 1e-4f64.log2()) {
@@ -226,7 +227,10 @@ fn fit_point(s: &[(f64, f64, f64)]) -> Option<f64> {
     if s.is_empty() {
         return None;
     }
-    let Some(first) = plane(s.iter()) else { return Some(trimmed_mean(s)) };
+    let Some(first) = plane(s.iter()) else {
+        let mut z: Vec<f64> = s.iter().map(|p| p.2).collect();
+        return Some(trimmed_mean(&mut z, OUTLIER_SHARE / 2.0, f64::NAN));
+    };
     let mut res: Vec<(f64, usize)> = s.iter().enumerate().map(|(k, &(x, y, z))| ((z - first.at(x, y)).abs(), k)).collect();
     let keep = s.len() - ((s.len() as f64 * OUTLIER_SHARE) as usize).min(s.len().saturating_sub(3));
     if keep < res.len() {
@@ -290,15 +294,6 @@ fn plane<'a>(pts: impl Iterator<Item = &'a (f64, f64, f64)>) -> Option<Plane> {
     (p.a.is_finite() && p.b.is_finite() && p.c.is_finite()).then_some(p)
 }
 
-/// Mean of the `z`s without the lowest and highest [`OUTLIER_SHARE`] / 2 each.
-fn trimmed_mean(s: &[(f64, f64, f64)]) -> f64 {
-    let mut z: Vec<f64> = s.iter().map(|p| p.2).collect();
-    z.sort_unstable_by(f64::total_cmp);
-    let k = ((z.len() as f64 * OUTLIER_SHARE / 2.0) as usize).min(z.len().saturating_sub(1) / 2);
-    let kept = z.get(k..z.len() - k).unwrap_or(&z);
-    kept.iter().sum::<f64>() / kept.len().max(1) as f64
-}
-
 /// Fill the NaN points of a `cols × rows` lattice from their valid neighbours, a ring at a time; `None` when no point
 /// is valid.
 fn fill_holes(v: &mut [f64], cols: usize, rows: usize) -> Option<()> {
@@ -337,81 +332,6 @@ fn fill_holes(v: &mut [f64], cols: usize, rows: usize) -> Option<()> {
     Some(())
 }
 
-/// Value of a `cols × rows` lattice at `(c, r)`, extended past its edges by odd reflection (`2·edge − mirror`), which
-/// continues a linear ramp exactly. Each axis is reflected in turn, so corners continue a plane too.
-fn padded(v: &[f64], cols: usize, rows: usize, c: isize, r: isize) -> f64 {
-    let (ci, ri) = (cols as isize, rows as isize);
-    // (edge index, mirrored index) for an index outside 0..n; a mirrored index still outside (a kernel wider than the
-    // lattice) is reflected again by the recursion, each bounce n − 1 ≥ 1 nearer, so any depth stays linear
-    let mirror = |i: isize, n: isize| -> (isize, isize) { if i < 0 { (0, -i) } else { (n - 1, 2 * (n - 1) - i) } };
-    // (an axis of one point has no slope to continue: it stays as it is)
-    if (c < 0 || c >= ci) && cols < 2 {
-        return padded(v, cols, rows, 0, r);
-    }
-    if (r < 0 || r >= ri) && rows < 2 {
-        return padded(v, cols, rows, c, 0);
-    }
-    if c < 0 || c >= ci {
-        let (e, m) = mirror(c, ci);
-        return 2.0 * padded(v, cols, rows, e, r) - padded(v, cols, rows, m, r);
-    }
-    if r < 0 || r >= ri {
-        let (e, m) = mirror(r, ri);
-        return 2.0 * padded(v, cols, rows, c, e) - padded(v, cols, rows, c, m);
-    }
-    v.get(r as usize * cols + c as usize).copied().unwrap_or(0.0)
-}
-
-/// 3 × 3 median, odd-reflection padded.
-fn median3(v: &[f64], cols: usize, rows: usize) -> Vec<f64> {
-    let mut out = Vec::with_capacity(v.len());
-    for r in 0..rows as isize {
-        for c in 0..cols as isize {
-            let mut k = [0.0f64; 9];
-            let mut i = 0;
-            for dr in -1..=1 {
-                for dc in -1..=1 {
-                    if let Some(slot) = k.get_mut(i) {
-                        *slot = padded(v, cols, rows, c + dc, r + dr);
-                    }
-                    i += 1;
-                }
-            }
-            k.sort_unstable_by(f64::total_cmp);
-            let [_, _, _, _, median, ..] = k;
-            out.push(median);
-        }
-    }
-    out
-}
-
-/// Separable Gaussian of σ `sigma` points, odd-reflection padded.
-fn gaussian(v: &[f64], cols: usize, rows: usize, sigma: f64) -> Vec<f64> {
-    if sigma.is_nan() || sigma <= 0.0 {
-        return v.to_vec();
-    }
-    let radius = (3.0 * sigma).ceil() as isize;
-    let kernel: Vec<f64> = (-radius..=radius).map(|i| (-(i * i) as f64 / (2.0 * sigma * sigma)).exp()).collect();
-    let sum: f64 = kernel.iter().sum();
-    let kernel: Vec<f64> = kernel.iter().map(|k| k / sum).collect();
-    let pass = |src: &[f64], horizontal: bool| -> Vec<f64> {
-        let mut out = Vec::with_capacity(src.len());
-        for r in 0..rows as isize {
-            for c in 0..cols as isize {
-                let mut acc = 0.0;
-                for (k, i) in kernel.iter().zip(-radius..=radius) {
-                    let (cc, rr) = if horizontal { (c + i, r) } else { (c, r + i) };
-                    acc += k * padded(src, cols, rows, cc, rr);
-                }
-                out.push(acc);
-            }
-        }
-        out
-    };
-    let horizontal = pass(v, true);
-    pass(&horizontal, false)
-}
-
 /// A `cols × rows` lattice (points at `i / (n − 1)`) at relative position `(u, v)`, bilinear.
 fn bilinear(g: &[f64], cols: usize, rows: usize, u: f64, v: f64) -> f64 {
     let fx = u.clamp(0.0, 1.0) * (cols - 1) as f64;
@@ -444,26 +364,22 @@ pub fn apply(ff: &FlatField, target: &mut RawImage) -> Result<(), FlatFieldError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grid_stats::{gaussian, median3};
     use crate::{BlackLevel, OpcodeLists, RawData, RawFormat, Rect};
 
-    /// A synthetic RGGB mosaic: `level(x, y, colour)` in [0, 1] over a 12-bit range with black 256.
-    fn mosaic(w: usize, h: usize, level: impl Fn(usize, usize, u8) -> f64) -> RawImage {
-        let cfa = Cfa::bayer("RGGB").unwrap();
-        let data = (0..h)
-            .flat_map(|y| (0..w).map(move |x| (x, y)))
-            .map(|(x, y)| (256.0 + level(x, y, cfa.color_at(x, y)) * 3839.0).round() as u16)
-            .collect();
+    /// A raw image of `w × h` with an RGGB mosaic over `data`.
+    fn raw_of(w: usize, h: usize, data: RawData, bits: u32, black: f32, white: f32) -> RawImage {
         let full = Rect::new(0, 0, w, h);
         RawImage {
             format: RawFormat::Dng,
             width: w,
             height: h,
             cpp: 1,
-            data: RawData::U16(data),
-            cfa: Some(cfa.clone()),
-            bits: 12,
-            black: BlackLevel::uniform(256.0),
-            white: vec![4095.0],
+            data,
+            cfa: Some(Cfa::bayer("RGGB").unwrap()),
+            bits,
+            black: BlackLevel::uniform(black),
+            white: vec![white],
             active_area: full,
             crop: full,
             orientation: lcc_geom::Orientation::Normal,
@@ -475,6 +391,23 @@ mod tests {
             metadata: Default::default(),
             lens_metadata: Default::default(),
         }
+    }
+
+    /// A synthetic RGGB mosaic: `level(x, y, colour)` in [0, 1] over a 12-bit range with black 256.
+    fn mosaic(w: usize, h: usize, level: impl Fn(usize, usize, u8) -> f64) -> RawImage {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let data = (0..h)
+            .flat_map(|y| (0..w).map(move |x| (x, y)))
+            .map(|(x, y)| (256.0 + level(x, y, cfa.color_at(x, y)) * 3839.0).round() as u16)
+            .collect();
+        raw_of(w, h, RawData::U16(data), 12, 256.0, 4095.0)
+    }
+
+    /// An RGGB mosaic of floating-point samples, black 0 and white 1: `level(x, y)` reaches the fit as exactly that
+    /// `f32` (the 12-bit mosaic above can't land on a threshold such as 0.98).
+    fn mosaic_f32(w: usize, h: usize, level: impl Fn(usize, usize) -> f32) -> RawImage {
+        let data = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).map(|(x, y)| level(x, y)).collect();
+        raw_of(w, h, RawData::F32(data), 32, 0.0, 1.0)
     }
 
     /// Vignetting falling off to ~45 % in the corners, stronger in blue (a colour cast), with a little noise.
@@ -535,6 +468,59 @@ mod tests {
             .map(|(x, y)| f64::from(n.data[y * n.width + x]))
             .collect();
         v.iter().sum::<f64>() / v.len() as f64
+    }
+
+    /// The lattice's size rules, at / just below / just above each threshold (spacing 86 px, so the long side's point count
+    /// is `round(long / 86) + 1` before the clamp, `.5` rounding up; the short side's is `round(short / long * (n − 1)) + 1`
+    /// before its floor of 3). Orientation: the long side's count goes to the long axis, and a square frame is the wide case.
+    #[test]
+    fn the_lattice_is_clamped_to_17_to_97_points_along_the_long_side_and_never_below_3_across() {
+        // the cap: 97 points are reached at 8213 px (95.5 spacings, rounds to 96, plus one) and the count holds from there
+        // (8299 px is 96.5 spacings: 98 before the clamp)
+        for (long, want) in [(8212, 96), (8213, 97), (8214, 97), (8298, 97), (8299, 97), (12000, 97), (40000, 97)] {
+            assert_eq!(lattice(long, long)[0], want, "{long} px square");
+        }
+        assert_eq!(lattice(12000, 8000), [97, 65], "a 96 MP frame: the cap on the long side, the short side keeps the spacing square");
+        assert_eq!(lattice(8000, 12000), [65, 97], "and the other way up");
+        // the long side's floor: 17 points up to 1418 px (16.5 spacings is 18), 18 from 1419; below it everything is 17
+        for (long, want) in [(68, 17), (1247, 17), (1332, 17), (1333, 17), (1334, 17), (1418, 17), (1419, 18)] {
+            assert_eq!(lattice(long, long)[0], want, "{long} px square");
+        }
+        // the short side keeps the spacing square from 3 points: 2.5 lattice steps of the 48-point 4000 px side are at 212.8 px,
+        // 1.5 at 127.7 px; a narrower strip is floored to 3
+        for (short, want) in [(68, 3), (127, 3), (128, 3), (212, 3), (213, 4)] {
+            assert_eq!(lattice(short, 4000), [want, 48], "{short} × 4000");
+            assert_eq!(lattice(4000, short), [48, want], "4000 × {short}");
+        }
+        // a strip whose short side would round to a single point (or none) still has 3: a lattice of one point has no spacing
+        assert_eq!(lattice(68, 20000), [3, 97]);
+        assert_eq!(lattice(20000, 68), [97, 3]);
+    }
+
+    /// A narrow reference (68 px, the smallest side measured, by 4000 or 20000): the short axis keeps its 3 lattice points, so
+    /// the map's spacing (`1 / (points − 1)`) is finite, the gains are finite and in range, and the fit still flattens the
+    /// strip's long axis. (With fewer points the spacing is `1/0`, and the gains NaN.)
+    #[test]
+    fn a_narrow_reference_gets_a_finite_fit() {
+        for (w, h) in [(68, 4000), (4000, 68), (68, 20000)] {
+            let reference = mosaic(w, h, |x, y, c| 0.6 * vignette(w, h, x, y, c));
+            let ff = fit(&reference).unwrap();
+            assert_eq!(ff.ops.len(), 4, "{w} × {h}: one map per Bayer site");
+            let [ph, pv] = lattice(w, h);
+            for op in &ff.ops {
+                let Opcode::GainMap { points_v, points_h, spacing, gains, .. } = op else { panic!("{w} × {h}: a gain map expected") };
+                assert_eq!((*points_h as usize, *points_v as usize), (ph, pv), "{w} × {h}");
+                assert!(*points_h >= 3 && *points_v >= 3, "{w} × {h}: three points on each axis at least");
+                assert!(spacing.iter().all(|s| s.is_finite() && *s > 0.0 && *s <= 0.5), "{w} × {h}: spacing {spacing:?}");
+                assert_eq!(gains.len(), ph * pv);
+                assert!(gains.iter().all(|g| g.is_finite() && (MIN_GAIN..=MAX_GAIN).contains(g)), "{w} × {h}: gains finite and in range");
+            }
+            // applying it to a target of the same layout works and leaves finite samples
+            let mut target = mosaic(w, h, |x, y, c| 0.3 * vignette(w, h, x, y, c));
+            apply(&ff, &mut target).unwrap();
+            let n = crate::decode(&crate::write_dng(&target, &Default::default()).unwrap()).unwrap().normalized().unwrap();
+            assert!(n.data.iter().all(|v| v.is_finite()), "{w} × {h}");
+        }
     }
 
     /// A steep fall-off is followed to the corners and edges: corrected, every colour is within 0.03 EV of the middle
@@ -602,6 +588,157 @@ mod tests {
         assert!(other_cfa.opcodes.list2.is_empty(), "nothing added on refusal");
     }
 
+    /// Each fitted map's `(gains, points across, points down)`.
+    fn maps(ff: &FlatField) -> Vec<(&[f32], usize, usize)> {
+        ff.ops
+            .iter()
+            .map(|op| {
+                let Opcode::GainMap { gains, points_h, points_v, .. } = op else { panic!("a flat field holds GainMaps only") };
+                (gains.as_slice(), *points_h as usize, *points_v as usize)
+            })
+            .collect()
+    }
+
+    /// The gain of every map at lattice column `i`, row `j`.
+    fn gains_at(ff: &FlatField, i: usize, j: usize) -> Vec<f32> {
+        maps(ff).iter().map(|&(g, across, _)| g[j * across + i]).collect()
+    }
+
+    /// 1024 × 192: 17 lattice points across (64 px apart), 4 down. The columns of points 0–4 (x < 288) are `left`, those
+    /// of points 12–16 (x ≥ 736) are `right`, the middle (the centre) is `mid`; a point at least three points from a
+    /// step sees its own level only, so its gain is exactly `mid / its level`.
+    fn three_bands(left: f32, mid: f32, right: f32) -> RawImage {
+        mosaic_f32(1024, 192, |x, _| {
+            if x < 288 {
+                left
+            } else if x >= 736 {
+                right
+            } else {
+                mid
+            }
+        })
+    }
+
+    #[test]
+    fn a_reference_of_68_pixels_a_side_is_measured_and_67_is_too_small() {
+        let flat = |w, h| fit(&mosaic(w, h, |_, _, _| 0.5));
+        for (w, h) in [(67, 96), (96, 67), (67, 67), (67, 400), (1, 1)] {
+            let Err(FlatFieldError::Reference(why)) = flat(w, h) else { panic!("{w}x{h} was measured") };
+            assert!(why.contains("too small"), "{w}x{h}: {why}");
+        }
+        for (w, h) in [(68, 96), (96, 68), (68, 68), (69, 96), (96, 69), (69, 69), (68, 400)] {
+            let ff = flat(w, h).unwrap_or_else(|e| panic!("{w}x{h}: {e}"));
+            // a flat reference needs no correction
+            assert!(ff.ops.len() == 4 && maps(&ff).iter().all(|(g, _, _)| g.iter().all(|g| (g - 1.0).abs() < 0.01)), "{w}x{h}");
+        }
+    }
+
+    /// A sample at the clip level (0.98 of white) is clipped, and clipped samples are left out; one a bit below counts.
+    /// The right-hand fifth of the frame sits at that level over a frame at 0.5: when it counts, the frame's edge is
+    /// 0.98 / 0.5 brighter than the centre (gain 0.51), when it is left out the edge is filled from its neighbours (gain 1).
+    #[test]
+    fn a_sample_at_the_clip_level_is_clipped_and_one_a_step_below_it_is_not() {
+        let clip = 0.98f32;
+        let (below, above) = (f32::from_bits(clip.to_bits() - 1), f32::from_bits(clip.to_bits() + 1));
+        assert!(below < clip && clip < above);
+        for (right, left_out, why) in
+            [(below, false, "just below 0.98"), (clip, true, "at 0.98"), (above, true, "just above 0.98"), (0.99, true, "0.99")]
+        {
+            let ff = fit(&three_bands(0.5, 0.5, right)).unwrap();
+            for g in gains_at(&ff, 16, 1) {
+                let want = if left_out { 1.0 } else { 0.5 / 0.98 };
+                assert!((g - want).abs() < 0.01, "{why}: edge gain {g}, want {want}");
+            }
+        }
+        // well below it, a bright region is measured
+        let ff = fit(&three_bands(0.5, 0.5, 0.9)).unwrap();
+        assert!(gains_at(&ff, 16, 1).iter().all(|g| (g - 0.5 / 0.9).abs() < 0.01));
+    }
+
+    /// Gains are limited to 0.25..=16. The reference's middle is 0.1; its left end is darker by `k` and its right end
+    /// brighter by `1 / g` (all below the clip level), so the gain at the left edge is `k` and at the right edge `g`
+    /// unless the limit binds. At the limit, just inside it and past it.
+    #[test]
+    fn gains_beyond_sixteen_and_below_a_quarter_are_clamped_and_those_just_inside_are_not() {
+        for (k, want) in [(15.0f32, 15.0f32), (16.0, 16.0), (17.0, 16.0), (25.0, 16.0), (400.0, 16.0)] {
+            let ff = fit(&three_bands(0.1 / k, 0.1, 0.1)).unwrap();
+            for g in gains_at(&ff, 0, 1) {
+                assert!((g - want).abs() < want * 1e-3, "a left end {k} times darker: gain {g}, want {want}");
+            }
+        }
+        for (g_want, want) in [(0.26f32, 0.26f32), (0.25, 0.25), (0.24, 0.25), (0.15, 0.25)] {
+            let ff = fit(&three_bands(0.1, 0.1, 0.1 / g_want)).unwrap();
+            for g in gains_at(&ff, 16, 1) {
+                assert!((g - want).abs() < want * 1e-3, "a right end needing {g_want}: gain {g}, want {want}");
+            }
+        }
+        // the middle, in all of them, is left alone
+        let ff = fit(&three_bands(0.1 / 25.0, 0.1, 0.1 / 0.15)).unwrap();
+        assert!(gains_at(&ff, 8, 1).iter().all(|g| (g - 1.0).abs() < 1e-3));
+    }
+
+    /// The centre of the (smoothed) reference must be above 1e-4 of white, or the frame is black there.
+    #[test]
+    fn a_reference_whose_centre_is_below_one_ten_thousandth_is_black() {
+        let flat = |level: f32| fit(&mosaic_f32(128, 96, |_, _| level));
+        for level in [0.9999e-4f32, 0.99e-4, 0.5e-4, 1e-6] {
+            let Err(FlatFieldError::Reference(why)) = flat(level) else { panic!("level {level} was measured") };
+            assert!(why.contains("centre is black"), "level {level}: {why}");
+        }
+        for level in [1.0001e-4f32, 1.01e-4, 2e-4, 0.05, 0.3] {
+            let ff = flat(level).unwrap_or_else(|e| panic!("level {level}: {e}"));
+            assert!(maps(&ff).iter().all(|(g, _, _)| g.iter().all(|g| (g - 1.0).abs() < 1e-3)), "level {level}");
+        }
+        // nothing at all is a different refusal
+        let Err(FlatFieldError::Reference(why)) = flat(0.0) else { panic!("black was measured") };
+        assert!(why.contains("too few usable"), "{why}");
+    }
+
+    /// A point's window holds the samples within half a spacing of it; when that is fewer than 12 (a point on the edge of
+    /// a small frame) it takes those within a whole spacing too.
+    #[test]
+    fn a_window_with_fewer_than_twelve_samples_reaches_a_spacing_in() {
+        let window = |near: usize, reach: usize| -> Vec<(f64, f64, f64, bool)> {
+            (0..near).map(|k| (0.1 * k as f64, 0.0, 1.0, false)).chain((0..reach).map(|k| (0.6 + 0.1 * k as f64, 0.0, 2.0, true))).collect()
+        };
+        for (near, reach, kept) in [(0, 5, 5), (11, 5, 16), (12, 5, 12), (13, 5, 13), (30, 5, 30), (11, 0, 11), (12, 0, 12)] {
+            let got = in_window(&window(near, reach));
+            assert_eq!(got.len(), kept, "{near} near and {reach} in reach");
+            assert_eq!(got.iter().filter(|s| s.2 == 2.0).count(), if near < 12 { reach } else { 0 }, "{near} near and {reach} in reach");
+        }
+        assert!(in_window(&[]).is_empty());
+    }
+
+    /// On the smallest reference the edge points have only a few samples of their own colour within half a spacing;
+    /// they reach a spacing inward and fit a plane, which carries a steep fall-off out to the edge.
+    /// On a small reference (128 px a side: 8 px between lattice points) an edge point has too few samples of its own
+    /// colour within half a spacing for a plane's slope; it reaches a spacing inward, and the plane carries a steep
+    /// fall-off out to the edge. Within 0.2 EV everywhere (0.12 EV at worst, in the corner the plane extrapolates to a
+    /// pixel past the last sample); limited to half a spacing, the edges are 0.4 EV off.
+    #[test]
+    fn the_edges_of_a_small_reference_follow_a_steep_fall_off() {
+        let (w, h) = (128usize, 128usize);
+        let ev = |x: f64, y: f64| {
+            let d2 = ((x - w as f64 / 2.0).powi(2) + (y - h as f64 / 2.0).powi(2)) / ((w as f64 / 2.0).powi(2) * 2.0);
+            2.5 * d2 + 1.0 * d2 * d2
+        };
+        let ff = fit(&mosaic_f32(w, h, |x, y| (0.5 * (-ev(x as f64, y as f64)).exp2()) as f32)).unwrap();
+        let mut worst = (0.0f64, 0, 0);
+        for &(g, across, down) in &maps(&ff) {
+            for j in 0..down {
+                for i in 0..across {
+                    let (x, y) = (i as f64 / (across - 1) as f64 * w as f64, j as f64 / (down - 1) as f64 * h as f64);
+                    let want = ev(x, y) - ev(w as f64 / 2.0, h as f64 / 2.0);
+                    let err = (f64::from(g[j * across + i]).log2() - want).abs();
+                    if err > worst.0 {
+                        worst = (err, i, j);
+                    }
+                }
+            }
+        }
+        assert!(worst.0 < 0.2, "{:.3} EV off at lattice point ({}, {})", worst.0, worst.1, worst.2);
+    }
+
     #[test]
     fn hostile_references_are_errors_not_panics() {
         assert!(fit(&mosaic(128, 96, |_, _, _| 0.0)).is_err(), "black");
@@ -610,11 +747,29 @@ mod tests {
         let mut xt = mosaic(128, 96, |_, _, _| 0.5);
         xt.cfa = Some(Cfa::xtrans());
         assert!(fit(&xt).is_err(), "X-Trans");
-        // holes (a clipped half) are filled, gains stay finite and clamped
-        let half = fit(&mosaic(128, 96, |x, _, _| if x < 64 { 1.0 } else { 0.5 })).unwrap();
-        for op in &half.ops {
-            let Opcode::GainMap { gains, .. } = op else { panic!() };
-            assert!(gains.iter().all(|g| g.is_finite() && (MIN_GAIN..=MAX_GAIN).contains(g)));
+    }
+
+    /// Holes (a clipped half) are filled, and a rim of the frame 1/50 as bright as the middle needs a gain of 50: the
+    /// limit is what keeps it at 16. (Without the limit, the gains reach 50 and this fails.)
+    #[test]
+    fn holes_are_filled_and_gains_stay_finite_and_clamped() {
+        let ff = fit(&mosaic_f32(128, 96, |x, _| {
+            if x < 64 {
+                1.0
+            } else if x >= 116 {
+                0.01
+            } else {
+                0.5
+            }
+        }))
+        .unwrap();
+        let mut all = Vec::new();
+        for &(gains, _, _) in &maps(&ff) {
+            assert!(gains.iter().all(|g| g.is_finite()));
+            all.extend_from_slice(gains);
         }
+        let (lo, hi) = all.iter().fold((f32::MAX, f32::MIN), |(a, b), &g| (a.min(g), b.max(g)));
+        assert_eq!(hi, 16.0, "the rim is held at the limit");
+        assert!(lo >= 0.25, "{lo}");
     }
 }

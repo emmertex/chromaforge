@@ -24,6 +24,7 @@ use crate::lens_metadata::{
     SonyComponent, SonyCopy, SonyField, SonyFieldError, SonyLensCorrections, SonyLensGeometry, SonyLensStatus, SonySetting, SonySettingMeaning,
     SonySource,
 };
+use crate::opcodes::OpticalFrame;
 use crate::{Opcode, Rect};
 use lcc_tiff::{ByteOrder, FieldType, Ifd, Value};
 
@@ -425,14 +426,16 @@ fn a7cr_distortion(table: &[i16; 16], active: Rect, crop: Rect) -> Option<Opcode
             return None;
         }
     }
+    // (`radius` above is the crop's own half diagonal, the table's scale: not the frame's radius, which is the active
+    // area's farthest corner from the crop's centre)
     let (ax, ay) = (active.width as f64 - 1.0, active.height as f64 - 1.0);
     let (cx, cy) = (crop.x as f64 + (cw - 1.0) / 2.0, crop.y as f64 + (ch - 1.0) / 2.0);
-    let farthest = cx.max(ax - cx).hypot(cy.max(ay - cy));
-    let ratio2 = (farthest / radius).powi(2);
+    let frame = OpticalFrame::from_index_centre([ax, ay], [cx, cy]);
+    let ratio2 = (frame.radius() / radius).powi(2);
     for (i, coefficient) in k.iter_mut().enumerate() {
         *coefficient *= ratio2.powi(i as i32);
     }
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: [cx / ax, cy / ay] })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre() })
 }
 
 /// The validated conversion of a raw-IFD distortion table into a `WarpRectilinear`. Only independently validated
@@ -508,12 +511,12 @@ fn distortion(model: &str, table: &[i16; 16], active: Rect, crop: Rect) -> Optio
     // after the engine translates the opcode into default-cropped and EXIF-oriented coordinates.
     let (ax, ay) = (active.width as f64 - 1.0, active.height as f64 - 1.0);
     let (cx, cy) = (crop.x as f64 + cw / 2.0, crop.y as f64 + ch / 2.0);
-    let farthest = cx.max(ax - cx).hypot(cy.max(ay - cy));
-    let ratio2 = (2.0 * farthest / diagonal).powi(2);
+    let frame = OpticalFrame::from_index_centre([ax, ay], [cx, cy]);
+    let ratio2 = (2.0 * frame.radius() / diagonal).powi(2);
     for (i, coefficient) in k.iter_mut().enumerate() {
         *coefficient *= ratio2.powi(i as i32);
     }
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: [cx / ax, cy / ay] })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre() })
 }
 
 /// Small fixed-size least-squares system; partial pivoting, no input-sized allocations.

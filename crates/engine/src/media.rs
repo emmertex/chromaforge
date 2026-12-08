@@ -69,7 +69,16 @@ impl SettingsHashes {
 /// Inpaint Opposed and Guided Laplacian treat a marked channel as a lower bound there; the defect detector's noise
 /// stride and the quick test's black slack choose other photosites to correct; and a body's map is used by the crop mode
 /// it was learnt in. (`camera_preview::LOOK_VERSION` 30 covers the fitted looks, which sample the binned proxy.)
-pub const RENDER_CACHE_VERSION: u64 = 95;
+///
+/// 96: the DNG corrections fix pass of review 20261207-99c6 and its follow-up (`20261208-21dd`) changed what a DNG with
+/// opcode lists renders as, with no setting changed: `OpcodeList1` runs on the stored samples before the
+/// `LinearizationTable` (full-size and binned), at a scale of 1 on a float DNG; an opcode whose parameters are out of
+/// bounds is refused (the picture is drawn without it); the binned development of gain-map, warp and vignette opcodes
+/// agrees with a full-size development then binned, for an area that is not a multiple of the block (up to a few
+/// per cent of gain at the edge); `FixVignetteRadial` follows the optical frame the pipeline's lens uses (a sub-pixel move of
+/// every DNG and Fujifilm vignette); a Fujifilm RAF's list applies the vignette gain before the warp; and a crop one pixel
+/// across is no crop in any reader (`lcc_raw::Rect::default_crop`). (`LOOK_VERSION` 31 covers the fitted looks.)
+pub const RENDER_CACHE_VERSION: u64 = 96;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];

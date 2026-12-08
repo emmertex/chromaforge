@@ -53,3 +53,40 @@ fn reports_what_it_cannot_read_per_photo() {
     assert!(s.execute("photo.sourceReport", &json!({"ids": many})).is_err(), "a bounded batch");
     assert!(s.execute("photo.sourceReport", &json!({"ids": "x"})).is_err());
 }
+
+/// The report says what the file's opcode lists hold: the opcodes the app runs, the ones it leaves out and whether a
+/// mandatory one is among them. A DNG with a gain map it applies, an unknown optional opcode, a known opcode with
+/// refused parameters and an unknown mandatory one reads as one applied, three left out (one of them refused) and a
+/// mandatory one missing; a plain DNG has nothing left out.
+#[test]
+fn reports_the_opcodes_it_left_out() {
+    use lcc_raw::Opcode;
+    let dir = temp_dir("opcodes");
+    let plain = lcc_merge::synth::bracket_dngs(96, 64, &[0.0]).unwrap().remove(0);
+    let mut raw = lcc_raw::decode(&plain).unwrap();
+    let area = lcc_raw::opcodes::Area { top: 0, left: 0, bottom: 64, right: 96, plane: 0, planes: 1, row_pitch: 1, col_pitch: 1 };
+    let delta = Opcode::DeltaPerRow { area, deltas: vec![0.0; 64] };
+    let optional = Opcode::Unknown { id: 0x7f02, flags: 1, params: vec![] };
+    let refused = Opcode::Unknown { id: lcc_raw::opcodes::id::DELTA_PER_ROW, flags: 0, params: vec![1, 2, 3] };
+    let mandatory = Opcode::Unknown { id: 0x7f01, flags: 0, params: vec![] };
+    let (optional_only, all) = (vec![delta.clone(), optional.clone()], vec![delta, optional, refused, mandatory]);
+    let mut paths = Vec::new();
+    for (name, list) in [("plain", Vec::new()), ("optional", optional_only), ("all", all)] {
+        raw.opcodes.list2 = list;
+        let path = dir.join(format!("{name}.dng"));
+        std::fs::write(&path, lcc_raw::write_dng(&raw, &Default::default()).unwrap()).unwrap();
+        paths.push(path);
+    }
+    let mut s = Session::new().with_fs();
+    let r = s.execute("library.import", &json!({"paths": paths})).unwrap();
+    let ids: Vec<u64> = r["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), 3);
+    let out = s.execute("photo.sourceReport", &json!({"ids": ids})).unwrap();
+    let report = |i: usize| out["photos"][i]["report"]["opcodes"].clone();
+    // (the photos come back in the order asked for)
+    let fields = |v: &serde_json::Value| ["applied", "leftOut", "refused", "unread", "mandatoryLeftOut"].map(|k| v[k].clone());
+    assert_eq!(fields(&report(0)), [json!(0), json!(0), json!(0), json!(0), json!(false)], "{out}");
+    assert_eq!(fields(&report(1)), [json!(1), json!(1), json!(0), json!(0), json!(false)], "an optional opcode left out is not a mandatory one");
+    assert_eq!(fields(&report(2)), [json!(1), json!(3), json!(1), json!(0), json!(true)], "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
