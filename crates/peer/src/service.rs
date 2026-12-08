@@ -277,6 +277,14 @@ impl Inner {
             lost,
         }
     }
+
+    /// A send or a read failed: have the beacon thread join the multicast group again soon. Loopback
+    /// has no group to join.
+    fn join_again_soon(&self) {
+        if self.reach == Reach::Lan {
+            self.rejoin.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Holds one of the [`MAX_CONNECTIONS`] slots; gives it back when dropped.
@@ -998,7 +1006,7 @@ fn announce_loop(inner: &Arc<Inner>, udp: &UdpSocket, port: u16) {
     let mut last_join: Option<Instant> = None;
     let say = |msg: &Message| {
         if !send(udp, inner.reach, port, msg) {
-            inner.rejoin.store(true, Ordering::Relaxed);
+            inner.join_again_soon();
         }
     };
     while !inner.stop.load(Ordering::Relaxed) {
@@ -1048,7 +1056,7 @@ fn listen_loop(inner: &Inner, udp: &UdpSocket) {
             Err(e) => {
                 // the interface went away under the socket: join again, and don't spin meanwhile
                 log::debug!("peer: mDNS read: {e}");
-                inner.rejoin.store(true, Ordering::Relaxed);
+                inner.join_again_soon();
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }

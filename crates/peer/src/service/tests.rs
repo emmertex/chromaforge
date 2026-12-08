@@ -786,6 +786,18 @@ fn bare_inner(tag: &str) -> Arc<Inner> {
     Arc::new(Inner::new(Reach::Loopback, store, path, 0, None))
 }
 
+#[test]
+fn only_a_lan_service_asks_to_join_the_group_again() {
+    let loopback = bare_inner("rejoin");
+    loopback.join_again_soon();
+    assert!(!loopback.rejoin.load(Ordering::Relaxed), "loopback has no group, and nothing would clear the flag");
+    // the state alone: no socket is opened
+    let store = lock(&loopback.store).clone();
+    let lan = Inner::new(Reach::Lan, store, loopback.store_path.clone(), 0, None);
+    lan.join_again_soon();
+    assert!(lan.rejoin.load(Ordering::Relaxed));
+}
+
 /// Past the cap, a new connection is closed at once instead of getting a thread.
 #[test]
 fn connections_past_the_cap_are_closed() {
