@@ -669,6 +669,140 @@ fn a_directory_that_ends_inside_its_entry_table_is_refused() {
     }
 }
 
+/// Where a pointer into the end of the file lands, at, below and above the file's length: the reader drops a directory that
+/// is not wholly there (`parse` of a pointer at the end fails to read a count; one byte before it reads half of one), and the
+/// plan is Ready for the first and past it, the whole file for the last byte (a count it cannot read is not a structure it
+/// knows). A child pointer (each tag of `CHILD_IFD_TAGS`), the chain's next pointer and the header's own first pointer.
+#[test]
+fn a_pointer_at_the_end_of_the_file_is_no_directory_a_pointer_before_it_is_refused() {
+    for big in [false, true] {
+        let head = if big { 8u64 } else { 2 };
+        let entry = if big { 20u64 } else { 12 };
+        // child pointers and the next pointer: the file is IFD0 and then one more byte, and the pointer names that byte (the
+        // file's last), the end of the file, or past it
+        let build = |what: &str, tag: Option<u16>, target: &dyn Fn(u64) -> u64| -> Vec<u8> {
+            let mut t = Tiff::new(big, false);
+            t.append(&[0x3C; 64]);
+            let mut entries = dng_ifd_entries(big, CFA, &[(8, 64)]);
+            if let Some(tag) = tag {
+                entries.push(E::pointer(big, tag, &[0]));
+            }
+            entries.sort_by_key(|e| e.tag);
+            let w = t.write_ifd(&entries, 0);
+            t.set_first(w.at);
+            t.out.push(0);
+            let end = t.len();
+            let at = match tag {
+                Some(tag) => w.value_at(tag),
+                None => w.at + head + entry * entries.len() as u64,
+            };
+            let pointer = t.offset_bytes(target(end));
+            t.patch(at, &pointer);
+            let file = t.out;
+            lcc_tiff::Tiff::parse(&file).unwrap_or_else(|e| panic!("big={big} {what}: the reader reads the first directory: {e}"));
+            file
+        };
+        let pointers: Vec<(String, Option<u16>)> = lcc_tiff::CHILD_IFD_TAGS
+            .iter()
+            .map(|&t| (format!("the child pointer {t}"), Some(t)))
+            .chain([("the chain's next pointer".to_string(), None)])
+            .collect();
+        for (what, tag) in pointers {
+            let what = format!("big={big}, {what}");
+            for (name, target, ready) in [
+                ("the file's last byte", (|end| end - 1) as fn(u64) -> u64, false),
+                ("the end of the file", |end| end, true),
+                ("past the end of the file", |end| end + 1, true),
+            ] {
+                let file = build(&what, tag, &target);
+                let plan = run(&file, file.len() as u64, 0).plan;
+                if ready {
+                    assert_eq!(plan, HeaderPlan::Ready, "{what} at {name}");
+                } else {
+                    assert!(matches!(plan, HeaderPlan::Whole(_)), "{what} at {name}: {plan:?}");
+                }
+            }
+        }
+        // the header's first pointer is the one that reaches the walk unchecked: at the end of the file the reader finds no
+        // directory (the file is no TIFF to it) and the walk has none to read, one byte before it half of one
+        let (mut file, _) = tiny_dng_with(big, |_| E::raw(60_000, 99, 1, 0));
+        file.push(0);
+        let end = file.len() as u64;
+        for (name, first, structure_ok) in [("the last byte", end - 1, false), ("the end", end, true), ("past the end", end + 1, true)] {
+            let mut f = file.clone();
+            let at = if big { 8 } else { 4 };
+            let b = if big { end_bytes(first, true) } else { end_bytes(first, false) };
+            f[at..at + b.len()].copy_from_slice(&b);
+            assert!(lcc_tiff::Tiff::parse(&f).is_err(), "big={big}, first pointer at {name}: the premise: no first directory, no TIFF");
+            let found = tiff_structure(&f, &all_loaded(&f));
+            if structure_ok {
+                assert!(matches!(found, Structure::Loaded(_)), "big={big}, first pointer at {name}: {found:?}");
+            } else {
+                assert!(matches!(found, Structure::Refused(_)), "big={big}, first pointer at {name}: {found:?}");
+            }
+            assert!(
+                matches!(run(&f, f.len() as u64, 0).plan, HeaderPlan::Whole(_)),
+                "big={big}, first pointer at {name}: a file with no first directory is read whole"
+            );
+        }
+    }
+}
+
+/// `v` as an offset field of a classic (4 bytes) or BigTIFF (8) file, little-endian.
+fn end_bytes(v: u64, big: bool) -> Vec<u8> {
+    if big { v.to_le_bytes().to_vec() } else { (v as u32).to_le_bytes().to_vec() }
+}
+
+/// A directory that declares more entries than the reader reads (its cap) is read for those, and no next-directory pointer: the
+/// reader takes that pointer only after every declared entry, so a pointer found where the 8193rd entry's bytes lie names no
+/// directory. The plan agrees at the cap and on both sides of it: with 8191 and 8192 entries the next pointer is followed (the
+/// directory it names lies in the raw image's strip, a hole: the file is read whole), with 8193 or 8210 it is not (Ready, the
+/// reader visiting IFD0 only).
+#[test]
+fn a_directory_past_the_entry_cap_has_no_next_pointer() {
+    let cap = lcc_tiff::DEFAULT_MAX_ENTRIES;
+    let strip = 600 * KIB;
+    let pointed = DATA_AT + 100 * KIB;
+    for declared in [cap - 1, cap, cap + 1, cap + 18] {
+        let mut entries = dng_ifd_entries(false, CFA, &[(DATA_AT, strip)]);
+        let mut filler = 0xd000u16;
+        while entries.len() < declared.min(cap) {
+            entries.push(E::short(filler, &[1]));
+            filler += 1;
+        }
+        // past the cap: the first four bytes of the entry after the last one read (a tag and a type) are the pointer's value
+        let next = if declared > cap {
+            entries.push(E::raw((pointed & 0xffff) as u16, (pointed >> 16) as u16, 1, 0));
+            while entries.len() < declared {
+                entries.push(E::short(filler, &[1]));
+                filler += 1;
+            }
+            0
+        } else {
+            pointed
+        };
+        let mut t = Tiff::new(false, false);
+        let w = t.write_ifd(&entries, next);
+        t.set_first(w.at);
+        assert!(t.len() < pointed, "{declared}: the directories end before the one the pointer names");
+        t.zero_to(pointed);
+        t.write_ifd(&[E::ascii(t::MAKE, "a directory in the raw image's strip")], 0);
+        let mut file = std::mem::take(&mut t.out);
+        file.resize((DATA_AT + strip) as usize, 0x5A);
+        let reader = lcc_tiff::Tiff::parse(&file).expect("the reader reads it");
+        let visited: Vec<u64> = reader.all_ifds().iter().map(|i| i.offset).collect();
+        let plan = run(&file, 64 * KIB, 0).plan;
+        if declared > cap {
+            assert_eq!(visited, vec![w.at], "{declared} entries: the reader takes no next pointer");
+            assert_eq!(plan, HeaderPlan::Ready, "{declared} entries: nor does the plan");
+            assert!(matches!(tiff_structure(&file, &all_loaded(&file)), Structure::Loaded(_)), "{declared}");
+        } else {
+            assert_eq!(visited, vec![w.at, pointed], "{declared} entries: the reader follows the next pointer");
+            assert_eq!(plan, HeaderPlan::Whole("metadata inside sample data"), "{declared} entries: as does the plan");
+        }
+    }
+}
+
 /// A chain of directories longer than the reader's cap: the reader keeps the first 1024, and the walk, which cannot know which
 /// directories the reader read past its cap, refuses (it is the whole file).
 #[test]
