@@ -144,7 +144,7 @@ impl Module for WebModule {
             st.loaded = true;
         }
         let mut preview_rect = area;
-        let col_rect = crate::panels::split_side(ui, &mut preview_rect, false, "web:settings", &mut app.ui.right_width, crate::state::RIGHT_WIDTH);
+        let (col_rect, col_max) = crate::panels::side_rect(&mut preview_rect, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
         ui.painter().rect_filled(col_rect, 0.0, t.chrome);
         ui.painter().vline(col_rect.left(), col_rect.y_range(), egui::Stroke::new(1.0, t.divider));
         preview(ui, app, &st.settings, preview_rect);
@@ -152,6 +152,9 @@ impl Module for WebModule {
         egui::ScrollArea::vertical().id_salt("web-settings-scroll").auto_shrink([false, false]).show(&mut col, |ui| {
             settings_column(ui, app, &mut st);
         });
+        if let Some(d) = crate::panels::side_handle(ui, col_rect, false, "web:settings", crate::state::RIGHT_WIDTH, col_max) {
+            app.ui.set_side_width(false, d);
+        }
         ui.allocate_rect(area, Sense::hover());
         store(ui.ctx(), st);
     }

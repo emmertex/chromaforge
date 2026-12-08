@@ -1,0 +1,2 @@
+### Raw previews are drawn again once
+- After this update the thumbnails and views of your raw photos are drawn again the first time they are needed, because several fixes change how a raw looks in a reduced-size picture (colour tints and specks in clipped highlights, hot and dead photosites, and a camera's pixel map in another crop mode). The smart previews of raws, whose colour look is fitted from those pictures, are made again from their originals when those are online.

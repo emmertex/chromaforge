@@ -318,3 +318,26 @@ fn the_remove_panel_remembers_its_tool() {
         assert!(tip.split_whitespace().count() >= 10, "{tool}: {tip}");
     }
 }
+
+/// Auto shows the spots only while the pointer is over the photo: on the Remove panel (changing a setting, to see
+/// its result) they are hidden too, and the Size slider being dragged keeps the outlines to size by.
+#[test]
+fn auto_hides_the_spots_while_the_pointer_is_on_the_remove_panel() {
+    let mut h = three_spots();
+    h.step();
+    hover(&mut h, true);
+    assert_eq!(spot_pins(&h), all_three(), "Auto: shown over the photo");
+    let panel = h.app.right_panel_rect.expect("the Remove panel is open").center();
+    let r = h.request("ui.move", json!({"x": panel.x, "y": panel.y}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!(spot_pins(&h), Vec::<String>::new(), "Auto: hidden with the pointer on the Remove panel");
+    // the Size slider at work keeps the outlines, which it shapes
+    h.app.ui.dragging_control = Some("ui.removeSize".into());
+    h.step();
+    assert_eq!(spot_pins(&h), all_three(), "the outlines show while Size is dragged");
+    h.app.ui.dragging_control = None;
+    h.step();
+    assert_eq!(spot_pins(&h), Vec::<String>::new());
+}

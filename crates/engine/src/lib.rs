@@ -109,6 +109,8 @@ pub mod lightroom_catalog;
 pub mod lightroom_folder;
 pub mod lightroom_job;
 mod lightroom_print;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lightroom_publish;
 mod lightroom_smart;
 mod lightroom_sqlite;
 pub mod link;
@@ -740,6 +742,9 @@ pub struct Session {
     /// Reset Settings on New Mask: once a new mask took [`mask_next`](Self::mask_next), it goes back
     /// to zero, so the next one starts at zero unless something is dialed in again.
     pub mask_reset_new: bool,
+    /// The crop tool's remembered choice is free (no lock): the app mirrors it here so that a
+    /// Constrain Crop fit of an untouched crop ([`Self::fit_constrained_crop`]) does not lock it.
+    pub crop_default_free: bool,
     /// Saved colour-label name sets.
     pub label_sets: Vec<cmd::manage::LabelSet>,
     /// File-name templates saved by name (Rename Photos, Export), kept with the library's preferences.
@@ -798,6 +803,10 @@ pub struct Session {
     /// written as one undo step when it ends, and the frame it ends on answers with its summary
     /// (`photo.qualityScanPump`).
     pub quality_scan: Option<quality_scan::QualityScanRun>,
+    /// Assisted Culling's background scan (`photo.analyze` / `photo.analyzePump`), when one runs.
+    pub cull_analyze: Option<cmd::cull::CullAnalyzeRun>,
+    /// Assisted Culling's background burst-stacking run (`cull.stackBursts` / `cull.stackBurstsPump`), when one runs.
+    pub cull_stack: Option<cmd::cull::CullStackRun>,
     /// Video playback, trim and poster (M14.4/M14.6): the decoder backend and the player.
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
@@ -1097,6 +1106,7 @@ impl Session {
             mask_next: Default::default(),
             mask_next_set: false,
             mask_reset_new: false,
+            crop_default_free: false,
             label_sets: Vec::new(),
             naming_presets: Vec::new(),
             eye_cull: None,
@@ -1122,6 +1132,8 @@ impl Session {
             folder_new: Default::default(),
             activity: Default::default(),
             quality_scan: None,
+            cull_analyze: None,
+            cull_stack: None,
             video: Default::default(),
             genfill: Default::default(),
             edge_fill: Default::default(),
@@ -1555,13 +1567,14 @@ impl Session {
     /// Saved with the library but not an undo step.
     pub fn auto_version(&mut self, id: PhotoId) {
         let Some(p) = self.catalog.photo(id) else { return };
-        if !p.is_edited() || p.versions.last().is_some_and(|v| *v.settings == *p.develop) || self.interaction.is_some() {
+        if !p.is_edited() || p.versions.last().is_some_and(|v| v.settings.same_ignoring_analyses(&p.develop)) || self.interaction.is_some() {
             return;
         }
         let mut versions = p.versions.clone();
         let created = (self.clock)();
         let name = lcc_catalog::dates::display_time(&created);
-        versions.push(lcc_catalog::Version { name, created, settings: p.develop.clone(), auto: true });
+        // (a version keeps no analyses either: every automatic version is written again with each change of the list)
+        versions.push(lcc_catalog::Version { name, created, settings: DevelopSettings::lean(&p.develop), auto: true });
         let autos = versions.iter().filter(|v| v.auto).count();
         if autos > AUTO_VERSIONS
             && let Some(i) = versions.iter().position(|v| v.auto)
@@ -1982,6 +1995,18 @@ impl Session {
             crate::media::render_lens(photo),
         );
         d.crop.geometry.rect = frame.crop.rect;
+        // The crop tool shows an untouched photo's crop locked to the photo's shape (until the lock
+        // is turned off). This fit is the first edit of that crop, so it keeps the lock: the box
+        // the tool shows after an Upright, a Transform slider or a lens correction stays locked, at
+        // the ratio it has now.
+        if before.crop == lcc_develop::Crop::default() && d.crop.aspect.is_none() && !self.crop_default_free {
+            let (pw, ph) = (f64::from(photo.width.max(1)), f64::from(photo.height.max(1)));
+            let (w, h) = if d.orientation.swaps_axes() { (ph, pw) } else { (pw, ph) };
+            let r = d.crop.geometry.rect_px(w, h);
+            if r.width() > 0.0 && r.height() > 0.0 && d.crop.geometry.rect != before.crop.geometry.rect {
+                d.crop.aspect = Some(((r.width() * 100.0).round().max(1.0) as u32, (r.height() * 100.0).round().max(1.0) as u32));
+            }
+        }
         d
     }
 
@@ -2078,7 +2103,12 @@ impl Session {
         let wb_changed = delta.get("wb").is_some();
         // a crop goes on each photo fitted to its own frame (its tightness and place, in its own
         // orientation), never the active photo's rectangle on a frame of another shape
-        let crop_changed = old.crop != new.crop;
+        // (the lock a Constrain Crop fit puts on an untouched crop with a warp edit is the active photo's own
+        // view of its crop, not something to hand to the others: each photo gets its own, as a fit of its own)
+        let warp_edit = old.geometry != new.geometry || old.optics != new.optics || old.orientation != new.orientation;
+        let fit_lock = warp_edit && new.geometry.constrain_crop && old.crop.aspect.is_none();
+        let new_crop = if fit_lock { lcc_develop::Crop { aspect: None, ..new.crop } } else { new.crop };
+        let crop_changed = old.crop != new_crop;
         let adims = cmd::develop::crop_dims(self, id);
         let ainfo = self.source_info(id);
         let mut compute = Vec::new();
@@ -2096,7 +2126,7 @@ impl Session {
                     sync_same::synced_wb(&ainfo, old, new, &self.source_info(x), &d, own_auto.get(&x).copied(), &mut synced);
                 }
                 if crop_changed {
-                    synced.crop = sync_same::synced_crop(&new.crop, adims, cmd::develop::crop_dims(self, x));
+                    synced.crop = sync_same::synced_crop(&new_crop, adims, cmd::develop::crop_dims(self, x));
                 }
                 if masks_changed {
                     let (masks, needs) = lcc_develop::recipe::sync_masks(&old.masks, &new.masks, &d.masks, self.photo_aspect(x));
@@ -2200,12 +2230,16 @@ impl Session {
         {
             return Some(op);
         }
-        let step = lcc_catalog::HistoryStep { label: label.into(), settings: settings.clone(), batch: None };
+        // (a step keeps no analyses: [`DevelopSettings::lean`])
+        let step = lcc_catalog::HistoryStep { label: label.into(), settings: DevelopSettings::lean(&settings), batch: None };
         let first = p.history.is_empty();
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to
         if let Some(start) = before.filter(|_| first) {
-            ops.push(Op::PushHistory { id, step: lcc_catalog::HistoryStep { label: "Import".into(), settings: start, batch: None } });
+            ops.push(Op::PushHistory {
+                id,
+                step: lcc_catalog::HistoryStep { label: "Import".into(), settings: DevelopSettings::lean(&start), batch: None },
+            });
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
@@ -2216,7 +2250,10 @@ impl Session {
     /// step). The cursor stays on the new step unless it is the latest.
     pub fn history_rewrite_op(&self, id: PhotoId, at: usize, settings: &Arc<DevelopSettings>, label: &str) -> Option<Op> {
         let p = self.catalog.photo(id)?;
-        let r = history_groups::rewrite(&p.history, at, (**settings).clone(), label)?;
+        let mut new = (**settings).clone();
+        new.skin_analysis = None;
+        new.retouch_analysis = None;
+        let r = history_groups::rewrite(&p.history, at, new, label)?;
         let (mut history, mut at) = (r.history, r.at);
         let over = history.len().saturating_sub(lcc_catalog::HISTORY_LIMIT);
         history.drain(..over);
@@ -2983,6 +3020,33 @@ impl Session {
             self.selection.ids.iter().copied().filter(there).collect()
         }
     }
+
+    /// [`Self::selected`], where a selected photo of a collapsed stack stands for all the stack's photos, each
+    /// photo once (as ratings, flags, labels and Photo Merge take their selection).
+    pub fn selected_with_stacks(&self) -> Vec<PhotoId> {
+        self.expand_collapsed_stacks(self.selected())
+    }
+
+    /// Targets of the commands where a collapsed stack stands for its photos: [`Self::targets`], with that expansion
+    /// for the selection. Explicit `ids` / `id` are kept as given.
+    pub fn mark_targets(&self, p: &Value) -> Result<Vec<PhotoId>> {
+        let targets = self.targets(p)?;
+        let explicit = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+        if explicit("ids") || explicit("id") {
+            return Ok(targets);
+        }
+        Ok(self.expand_collapsed_stacks(targets))
+    }
+
+    fn expand_collapsed_stacks(&self, ids: Vec<PhotoId>) -> Vec<PhotoId> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out: Vec<PhotoId> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let members = self.catalog.stack_of(id).filter(|st| st.collapsed).map_or_else(|| vec![id], |st| st.photos.clone());
+            out.extend(members.into_iter().filter(|m| seen.insert(*m)));
+        }
+        out
+    }
 }
 
 /// The first entry of an `ids` array that is not a photo id, described for an error message
@@ -3049,6 +3113,8 @@ mod tests_album_order;
 mod tests_album_remove;
 #[cfg(test)]
 mod tests_albums_local;
+#[cfg(test)]
+mod tests_analysis_size;
 #[cfg(test)]
 mod tests_app_store;
 #[cfg(test)]
@@ -3214,6 +3280,8 @@ mod tests_lightroom_folder;
 #[cfg(test)]
 mod tests_lightroom_history;
 #[cfg(test)]
+mod tests_lightroom_publish;
+#[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_marketplace;
 #[cfg(test)]
@@ -3288,6 +3356,8 @@ mod tests_reload_sha1;
 #[cfg(test)]
 mod tests_render_lens;
 #[cfg(test)]
+mod tests_repair_defaults;
+#[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]
 mod tests_sched;
@@ -3297,6 +3367,8 @@ mod tests_segment;
 mod tests_select_menu;
 #[cfg(test)]
 mod tests_sensor;
+#[cfg(test)]
+mod tests_sensor_crop;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]

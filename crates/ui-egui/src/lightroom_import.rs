@@ -183,7 +183,7 @@ pub fn is_running(app: &LccApp) -> bool {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn busy(app: &LccApp) -> Result<(), String> {
-    if app.lightroom.is_some() {
+    if app.lightroom.is_some() || app.tasks.is_running(crate::lightroom_publish::LABEL) {
         return Err("a Lightroom catalog task is already running".into());
     }
     if app.import.is_some() || app.scan.is_some() {

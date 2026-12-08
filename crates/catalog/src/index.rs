@@ -106,6 +106,7 @@ impl Indexes {
                 | Op::Relink { .. }
                 | Op::SetSha1 { .. }
                 | Op::SetAnalysis { .. }
+                | Op::SetCullReport { .. }
                 | Op::Batch { .. }
         );
         if !keeps_keywords {
@@ -131,6 +132,7 @@ impl Indexes {
                 | Op::SetCaptured { .. }
                 | Op::SetMeta { .. }
                 | Op::SetAnalysis { .. }
+                | Op::SetCullReport { .. }
                 | Op::Batch { .. }
         );
         if !keeps_references {

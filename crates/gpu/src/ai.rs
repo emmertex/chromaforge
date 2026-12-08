@@ -38,8 +38,8 @@ impl Card {
     }
 }
 
-/// The cards in the order background AI work takes them: the second graphics card first, so the card for editing stays
-/// with the photo being edited.
+/// The two cards, in the order background AI work takes them when they would finish a photo at the same time: the
+/// second graphics card first, so the card for editing stays with the photo being edited.
 pub const CARDS: [Card; 2] = [Card::Second, Card::Editing];
 
 /// Why there is no AI device on [`Card::Second`].
