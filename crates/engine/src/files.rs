@@ -81,16 +81,11 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
     let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
     let (cx0, cy0, cw, ch) =
         if c.width == 0 || c.height == 0 { (0.0, 0.0, aw, ah) } else { (c.x as f64, c.y as f64, c.width as f64, c.height as f64) };
-    let long = cw.max(ch);
-    // opcode centres are relative to the (uncropped) active area, in pixel-index units
+    // opcode centres are relative to the (uncropped) active area; the lens keeps them in the cropped image's pixel-edge units
     let centre = |rel: [f64; 2]| -> (Point, f64) {
-        let (px, py) = (rel[0] * (aw - 1.0), rel[1] * (ah - 1.0));
-        let m = [(0.0, 0.0), (aw - 1.0, 0.0), (0.0, ah - 1.0), (aw - 1.0, ah - 1.0)]
-            .iter()
-            .map(|&(x, y)| (x - px).hypot(y - py))
-            .fold(0.0, f64::max)
-            .max(1e-9);
-        (Point::new((px + 0.5 - cx0) / cw, (py + 0.5 - cy0) / ch), m / long)
+        let frame = lcc_raw::opcodes::OpticalFrame::new(raw.active_area.width, raw.active_area.height, rel);
+        let (c, radius) = frame.in_edge_units([cx0, cy0], [cw, ch]);
+        (Point::new(c[0], c[1]), radius)
     };
     let mut lens = EmbeddedLens::default();
     // opcodes in list order, minus the ones the DNG 1.6 skip rule drops (a WarpRectilinear that follows an optional

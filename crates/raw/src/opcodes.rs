@@ -392,14 +392,10 @@ impl Opcode {
         if width < 2 || height < 2 || crop.width < 2 || crop.height < 2 || !fits {
             return None;
         }
-        let (aw, ah) = (width as f64 - 1.0, height as f64 - 1.0);
-        let (cw, ch) = (crop.width as f64 - 1.0, crop.height as f64 - 1.0);
-        // the centre in the crop, and the ratio of the crop's normalising radius to the image's
+        // the optical centre in the crop, and the ratio of the crop's radius to the image's
         let reframe = |c: [f64; 2]| -> Option<([f64; 2], f64)> {
-            let (px, py) = (c[0] * aw, c[1] * ah);
-            let (qx, qy) = (px - crop.x as f64, py - crop.y as f64);
-            let s = max_radius(qx, qy, cw, ch) / max_radius(px, py, aw, ah);
-            (s.is_finite() && s > 0.0 && qx.is_finite() && qy.is_finite()).then_some(([qx / cw, qy / ch], s))
+            let (frame, s) = OpticalFrame::new(width, height, c).within(crop)?;
+            Some((frame.relative_centre(), s))
         };
         match self {
             // source radius r·(kr0 + kr1 r² + kr2 r⁴ + kr3 r⁶) and tangential terms quadratic in r: with r = r'·s,
@@ -410,11 +406,7 @@ impl Opcode {
                     .iter()
                     .map(|k| {
                         let mut k = *k;
-                        for (i, v) in k[..4].iter_mut().enumerate() {
-                            *v *= s.powi(2 * i as i32);
-                        }
-                        k[4] *= s;
-                        k[5] *= s;
+                        rescale_rectilinear(&mut k, s);
                         k
                     })
                     .collect();
@@ -431,12 +423,8 @@ impl Opcode {
                     .iter()
                     .map(|k| {
                         let mut k = *k;
-                        for (i, v) in k[..15].iter_mut().enumerate() {
-                            *v *= s.powi(i as i32);
-                        }
-                        k[15] *= s;
-                        k[16] *= s;
-                        let (lo, hi) = (k[17] / s, k[18] / s);
+                        rescale_rectilinear2(&mut k, s);
+                        let (lo, hi) = (k[17], k[18]);
                         if lo >= 1.0 {
                             let constant = k[..15].iter().rev().fold(0.0, |acc, &c| acc * lo + c);
                             k[..15].fill(0.0);
@@ -453,9 +441,7 @@ impl Opcode {
             Opcode::FixVignetteRadial { k, center } => {
                 let (center, s) = reframe(*center)?;
                 let mut k = *k;
-                for (i, v) in k.iter_mut().enumerate() {
-                    *v *= s.powi(2 * i as i32 + 2);
-                }
+                rescale_vignette(&mut k, s);
                 Some(Opcode::FixVignetteRadial { k, center })
             }
             _ => None,
@@ -933,9 +919,126 @@ impl<'a> GainGrid<'a> {
     }
 }
 
-/// Radius normaliser: distance from the centre to the farthest image corner.
-pub(crate) fn max_radius(cx: f64, cy: f64, w: f64, h: f64) -> f64 {
+/// Distance from the point `(cx, cy)` to the farthest corner of the `w × h` box at the origin (at least `1e-9`, so it can divide).
+fn max_radius(cx: f64, cy: f64, w: f64, h: f64) -> f64 {
     [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().map(|&(x, y)| (x - cx).hypot(y - cy)).fold(0.0, f64::max).max(1e-9)
+}
+
+/// The frame the optical-centre opcodes (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`) work in, for one
+/// image: the one definition of where their centre is and what their radius is measured in, which this crate's
+/// appliers, [`Opcode::cropped`], the raw readers that write these opcodes and the develop pipeline's lens (through
+/// [`Self::in_edge_units`]) all read, so they cannot disagree.
+///
+/// Positions are pixel indices (the first pixel is 0, the last `width - 1`; a pixel's centre is its index). The
+/// relative centre `c` of an opcode is a fraction of that span, `c · (width - 1)`, and radius 1 is the distance from
+/// the centre to the farthest corner of the `(width - 1) × (height - 1)` box. (The span convention is the one the
+/// warps and the pipeline always had; the DNG specification's own wording is from memory, not checked against a copy.)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpticalFrame {
+    /// The optical centre, pixel indices.
+    centre: [f64; 2],
+    /// `[width - 1, height - 1]`.
+    span: [f64; 2],
+    /// Radius 1, in pixels (never 0).
+    radius: f64,
+}
+
+impl OpticalFrame {
+    /// The frame of a `width × height` image for an opcode's relative `centre`.
+    pub fn new(width: usize, height: usize, centre: [f64; 2]) -> Self {
+        let span = [width.saturating_sub(1) as f64, height.saturating_sub(1) as f64];
+        Self::from_index_centre(span, [centre[0] * span[0], centre[1] * span[1]])
+    }
+
+    /// The frame for a centre given in pixel indices (a reader that knows where its lens is in pixels), `span` being
+    /// `[width - 1, height - 1]` of the image the opcode is written for.
+    pub fn from_index_centre(span: [f64; 2], centre: [f64; 2]) -> Self {
+        Self { centre, span, radius: max_radius(centre[0], centre[1], span[0], span[1]) }
+    }
+
+    /// The optical centre, pixel indices.
+    pub fn centre(&self) -> [f64; 2] {
+        self.centre
+    }
+
+    /// Radius 1, in pixels.
+    pub fn radius(&self) -> f64 {
+        self.radius
+    }
+
+    /// The centre as an opcode carries it: a fraction of the span (0.5 on a zero span).
+    pub fn relative_centre(&self) -> [f64; 2] {
+        let rel = |c: f64, span: f64| if span > 0.0 { c / span } else { 0.5 };
+        [rel(self.centre[0], self.span[0]), rel(self.centre[1], self.span[1])]
+    }
+
+    /// Pixel index `(x, y)` as offsets from the centre in units of the radius.
+    pub fn normalised(&self, x: f64, y: f64) -> (f64, f64) {
+        ((x - self.centre[0]) / self.radius, (y - self.centre[1]) / self.radius)
+    }
+
+    /// The inverse of [`Self::normalised`]: offsets in units of the radius back to a pixel index.
+    pub fn to_index(&self, dx: f64, dy: f64) -> (f64, f64) {
+        (self.centre[0] + self.radius * dx, self.centre[1] + self.radius * dy)
+    }
+
+    /// The same optical centre in the image `crop` (a part of this one, at least 2 × 2): its frame, and the ratio `s`
+    /// of the crop's radius to this one's (what the coefficients are rescaled by, [`rescale_rectilinear`] and its
+    /// siblings). `None` when the crop is smaller than 2 × 2, or the centre or the ratio is not finite and positive.
+    pub fn within(&self, crop: crate::Rect) -> Option<(OpticalFrame, f64)> {
+        if crop.width < 2 || crop.height < 2 {
+            return None;
+        }
+        let span = [crop.width as f64 - 1.0, crop.height as f64 - 1.0];
+        let centre = [self.centre[0] - crop.x as f64, self.centre[1] - crop.y as f64];
+        let frame = Self::from_index_centre(span, centre);
+        let s = frame.radius / self.radius;
+        (s.is_finite() && s > 0.0 && centre.iter().all(|c| c.is_finite())).then_some((frame, s))
+    }
+
+    /// This centre and radius in the pixel-edge units of an image part of `size` pixels whose first pixel is at
+    /// `origin` in this frame's image (a pixel's centre is its index plus 0.5 there): the centre as a fraction of
+    /// `size`, and the radius as a fraction of the long edge. How the develop pipeline's lens stores them.
+    pub fn in_edge_units(&self, origin: [f64; 2], size: [f64; 2]) -> ([f64; 2], f64) {
+        let centre = [(self.centre[0] + 0.5 - origin[0]) / size[0], (self.centre[1] + 0.5 - origin[1]) / size[1]];
+        (centre, self.radius / size[0].max(size[1]))
+    }
+}
+
+/// `FixVignetteRadial`'s gain at squared normalised radius `r2`: `1 + k0 r2 + k1 r2² + … + k4 r2⁵`.
+pub fn vignette_gain(k: &[f64; 5], r2: f64) -> f64 {
+    1.0 + r2 * (k[0] + r2 * (k[1] + r2 * (k[2] + r2 * (k[3] + r2 * k[4]))))
+}
+
+/// `WarpRectilinear` coefficients (`kr0..kr3`, `kt0`, `kt1`) for an image whose radius is `s` times the one they were
+/// written for: the source radius `r · Σ kr_i r^(2i)` and the tangential terms (quadratic in r) keep their meaning
+/// with `r = r' · s`, so `kr_i` scales by `s^(2i)` and `kt` by `s`. The one rescale [`Opcode::cropped`] and the
+/// pipeline's lens re-framing share.
+pub fn rescale_rectilinear(k: &mut [f64; 6], s: f64) {
+    for (i, v) in k[..4].iter_mut().enumerate() {
+        *v *= s.powi(2 * i as i32);
+    }
+    k[4] *= s;
+    k[5] *= s;
+}
+
+/// [`rescale_rectilinear`] for a `WarpRectilinear2` set: `kr_i` by `s^i`, `kt` by `s` and both valid radii divided
+/// by `s` (not limited to 1: [`Opcode::cropped`] does that, the pipeline's lens has no such limit).
+pub fn rescale_rectilinear2(k: &mut [f64; WR2_LEN], s: f64) {
+    for (i, v) in k[..15].iter_mut().enumerate() {
+        *v *= s.powi(i as i32);
+    }
+    k[15] *= s;
+    k[16] *= s;
+    k[17] /= s;
+    k[18] /= s;
+}
+
+/// [`rescale_rectilinear`] for `FixVignetteRadial`: gain `1 + Σ k_i r^(2i+2)`, so `k_i` scales by `s^(2i+2)`.
+pub fn rescale_vignette(k: &mut [f64; 5], s: f64) {
+    for (i, v) in k.iter_mut().enumerate() {
+        *v *= s.powi(2 * i as i32 + 2);
+    }
 }
 
 /// Most pixels one bad-pixel opcode repairs (the list is 64 MB, `fix_pixels`' set about twice that). Uncapped, a
@@ -1240,12 +1343,36 @@ fn try_copy(img: &Rgb32f) -> Result<Rgb32f, AllocError> {
     Ok(out)
 }
 
+/// DNG `WarpRectilinear` source position, in pixel indices, of output pixel `(x, y)` for one coefficient set `k`
+/// (`kr0..kr3`, `kt0`, `kt1`) in `frame`: the radial + tangential model around the optical centre, offsets normalised
+/// by the frame's radius.
+pub fn rectilinear_source(frame: &OpticalFrame, k: &[f64; 6], x: f64, y: f64) -> (f64, f64) {
+    let [kr0, kr1, kr2, kr3, kt0, kt1] = *k;
+    let (dx, dy) = frame.normalised(x, y);
+    let r2 = dx * dx + dy * dy;
+    let f = kr0 + r2 * (kr1 + r2 * (kr2 + r2 * kr3));
+    frame.to_index(dx * f + kt0 * 2.0 * dx * dy + kt1 * (r2 + 2.0 * dx * dx), dy * f + kt1 * 2.0 * dx * dy + kt0 * (r2 + 2.0 * dy * dy))
+}
+
+/// DNG 1.6 `WarpRectilinear2` source position, in pixel indices, of output pixel `(x, y)` for one coefficient set `k`
+/// in `frame`: [`rectilinear_source`]'s geometry with the radial factor of [`wr2_factor`] in place of the even
+/// polynomial in `r²`. A pixel whose factor is not finite (`f = 0` with `reciprocalRadial`, or a degenerate set)
+/// stays where it is: the pixel's own position, with the tangential terms left out.
+pub fn rectilinear2_source(frame: &OpticalFrame, k: &[f64; WR2_LEN], reciprocal: bool, x: f64, y: f64) -> (f64, f64) {
+    let (dx, dy) = frame.normalised(x, y);
+    let r2 = dx * dx + dy * dy;
+    let (sx, sy) = match wr2_factor(k, reciprocal, r2.sqrt()) {
+        Some(f) => (dx * f + k[15] * 2.0 * dx * dy + k[16] * (r2 + 2.0 * dx * dx), dy * f + k[16] * 2.0 * dx * dy + k[15] * (r2 + 2.0 * dy * dy)),
+        None => (dx, dy),
+    };
+    frame.to_index(sx, sy)
+}
+
 /// DNG `WarpRectilinear`: for each output pixel, the source position is the radial + tangential model around the
-/// optical centre, with coordinates normalised by the distance to the farthest corner.
+/// optical centre ([`rectilinear_source`]), with coordinates normalised by the distance to the farthest corner.
 pub fn warp_rectilinear(img: &Rgb32f, planes: &[[f64; 6]], center: [f64; 2]) -> Result<Rgb32f, AllocError> {
     let (w, h) = (img.width, img.height);
-    let (cx, cy) = (center[0] * (w as f64 - 1.0), center[1] * (h as f64 - 1.0));
-    let m = max_radius(cx, cy, w as f64 - 1.0, h as f64 - 1.0);
+    let frame = OpticalFrame::new(w, h, center);
     // `parse_one` refuses a warp without coefficient sets; one built otherwise leaves the image as it is
     let Some(last) = planes.len().checked_sub(1) else { return try_copy(img) };
     let mut out = Rgb32f::try_new(w, h)?;
@@ -1253,14 +1380,7 @@ pub fn warp_rectilinear(img: &Rgb32f, planes: &[[f64; 6]], center: [f64; 2]) -> 
     lcc_raster::par_rows(&mut out.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             for (c, v) in px.iter_mut().enumerate() {
-                let [kr0, kr1, kr2, kr3, kt0, kt1] = coef(c);
-                let dx = (x as f64 - cx) / m;
-                let dy = (y as f64 - cy) / m;
-                let r2 = dx * dx + dy * dy;
-                let f = kr0 + r2 * (kr1 + r2 * (kr2 + r2 * kr3));
-                let sx = dx * f + kt0 * 2.0 * dx * dy + kt1 * (r2 + 2.0 * dx * dx);
-                let sy = dy * f + kt1 * 2.0 * dx * dy + kt0 * (r2 + 2.0 * dy * dy);
-                let (fx, fy) = (cx + m * sx, cy + m * sy);
+                let (fx, fy) = rectilinear_source(&frame, &coef(c), x as f64, y as f64);
                 *v = img.sample_bilinear(fx as f32 + 0.5, fy as f32 + 0.5)[c];
             }
         }
@@ -1268,28 +1388,18 @@ pub fn warp_rectilinear(img: &Rgb32f, planes: &[[f64; 6]], center: [f64; 2]) -> 
     Ok(out)
 }
 
-/// DNG 1.6 `WarpRectilinear2`: the `WarpRectilinear` geometry (centre and normalisation as there), with the radial
-/// factor of [`wr2_factor`] in place of the even polynomial in `r²`. A pixel whose factor is not finite stays put.
+/// DNG 1.6 `WarpRectilinear2` ([`rectilinear2_source`]): the `WarpRectilinear` geometry (centre and normalisation as
+/// there), with the radial factor of [`wr2_factor`]. A pixel whose factor is not finite stays put.
 pub fn warp_rectilinear2(img: &Rgb32f, planes: &[[f64; WR2_LEN]], center: [f64; 2], reciprocal: bool) -> Result<Rgb32f, AllocError> {
     let (w, h) = (img.width, img.height);
     let Some(last) = planes.len().checked_sub(1) else { return try_copy(img) };
     let mut out = Rgb32f::try_new(w, h)?;
-    let (cx, cy) = (center[0] * (w as f64 - 1.0), center[1] * (h as f64 - 1.0));
-    let m = max_radius(cx, cy, w as f64 - 1.0, h as f64 - 1.0);
+    let frame = OpticalFrame::new(w, h, center);
     lcc_raster::par_rows(&mut out.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             for (c, v) in px.iter_mut().enumerate() {
                 let Some(k) = planes.get(c.min(last)) else { continue };
-                let dx = (x as f64 - cx) / m;
-                let dy = (y as f64 - cy) / m;
-                let r2 = dx * dx + dy * dy;
-                let (sx, sy) = match wr2_factor(k, reciprocal, r2.sqrt()) {
-                    Some(f) => {
-                        (dx * f + k[15] * 2.0 * dx * dy + k[16] * (r2 + 2.0 * dx * dx), dy * f + k[16] * 2.0 * dx * dy + k[15] * (r2 + 2.0 * dy * dy))
-                    }
-                    None => (dx, dy),
-                };
-                let (fx, fy) = (cx + m * sx, cy + m * sy);
+                let (fx, fy) = rectilinear2_source(&frame, k, reciprocal, x as f64, y as f64);
                 *v = img.sample_bilinear(fx as f32 + 0.5, fy as f32 + 0.5)[c];
             }
         }

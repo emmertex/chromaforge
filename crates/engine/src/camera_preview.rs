@@ -1747,9 +1747,8 @@ fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometr
     if k == 0 || w != c.width / k || h != c.height / k || w == 0 || h == 0 || a.width < 2 || a.height < 2 {
         return None;
     }
-    let (aw, ah) = (a.width as f64 - 1.0, a.height as f64 - 1.0);
-    let (cx, cy) = (lens.center[0] * aw, lens.center[1] * ah);
-    let m = [(0.0, 0.0), (aw, 0.0), (0.0, ah), (aw, ah)].iter().map(|&(x, y)| (x - cx).hypot(y - cy)).fold(0.0, f64::max).max(1e-9);
+    // the opcode's own frame (centre and radius), as `lcc_raw` applies and re-frames it
+    let frame = lcc_raw::opcodes::OpticalFrame::new(a.width, a.height, lens.center);
     let [k0, k1, k2, k3] = lens.k;
     let kf = k as f64;
     let (x0, y0) = (c.x as f64, c.y as f64);
@@ -1757,10 +1756,11 @@ fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometr
     for (i, px) in out.data.iter_mut().enumerate() {
         // the proxy pixel's centre in active-area pixel-index coordinates, mapped to the sensor
         let (ox, oy) = (x0 + ((i % w) as f64 + 0.5) * kf - 0.5, y0 + ((i / w) as f64 + 0.5) * kf - 0.5);
-        let (dx, dy) = ((ox - cx) / m, (oy - cy) / m);
+        let (dx, dy) = frame.normalised(ox, oy);
         let r2 = dx * dx + dy * dy;
         let f = k0 + r2 * (k1 + r2 * (k2 + r2 * k3));
-        let (sx, sy) = ((cx + m * dx * f + 0.5 - x0) / kf, (cy + m * dy * f + 0.5 - y0) / kf);
+        let (ix, iy) = frame.to_index(dx * f, dy * f);
+        let (sx, sy) = ((ix + 0.5 - x0) / kf, (iy + 0.5 - y0) / kf);
         *px = if sx >= 0.5 && sy >= 0.5 && sx <= w as f64 - 0.5 && sy <= h as f64 - 0.5 {
             img.sample_bilinear(sx as f32, sy as f32)
         } else {

@@ -431,13 +431,7 @@ pub fn embedded_vignette_gain(v: &EmbeddedVignette, p: Point, w: f64, h: f64) ->
     let (cx, cy) = (v.center.x * w, v.center.y * h);
     let m = (v.radius * w.max(h)).max(1e-9);
     let r2 = ((p.x - cx).powi(2) + (p.y - cy).powi(2)) / (m * m);
-    let mut g = 1.0;
-    let mut rp = r2;
-    for k in v.k {
-        g += k * rp;
-        rp *= r2;
-    }
-    g
+    lcc_raw::opcodes::vignette_gain(&v.k, r2)
 }
 
 /// Re-express embedded lens data (relative to a `w × h` image) for the image after orientation `o`.
@@ -496,33 +490,26 @@ pub fn reframe_lens(lens: &EmbeddedLens, from: [f64; 2], to: [f64; 2], origin: [
     // a centre (relative to `from`) relative to `to`, and the scale from a radius (relative to `from`) to `to`'s
     let centre = |c: Point| Point::new((c.x * fw - origin[0]) / tw.max(1e-9), (c.y * fh - origin[1]) / th.max(1e-9));
     let scale = |radius: f64| (to_radius * tw.max(th)) / (radius * fw.max(fh)).max(1e-9);
+    // the rescales are `lcc_raw`'s, the same ones `Opcode::cropped` writes a merged DNG's lens with
     let warp = lens.warp.map(|wp| {
         let s = scale(wp.radius);
-        let (s2, s4, s6) = (s * s, s.powi(4), s.powi(6));
-        let planes = wp.planes.map(|[a, b, c, d, kt0, kt1]| [a, b * s2, c * s4, d * s6, kt0 * s, kt1 * s]);
+        let planes = wp.planes.map(|mut k| {
+            lcc_raw::opcodes::rescale_rectilinear(&mut k, s);
+            k
+        });
         EmbeddedWarp { planes, center: centre(wp.center), radius: to_radius }
     });
     let vignette = lens.vignette.map(|v| {
         let s = scale(v.radius);
         let mut k = v.k;
-        let mut p = s * s;
-        for ki in &mut k {
-            *ki *= p;
-            p *= s * s;
-        }
+        lcc_raw::opcodes::rescale_vignette(&mut k, s);
         EmbeddedVignette { k, center: centre(v.center), radius: to_radius }
     });
     let stages = lens.stages.map(|st| {
         st.map(|st| {
             let s = scale(st.radius);
             let planes = st.planes.map(|mut k| {
-                let mut p = 1.0;
-                for kr in k.iter_mut().take(15) {
-                    *kr *= p;
-                    p *= s;
-                }
-                let [.., kt0, kt1, lo, hi] = &mut k;
-                (*kt0, *kt1, *lo, *hi) = (*kt0 * s, *kt1 * s, *lo / s, *hi / s);
+                lcc_raw::opcodes::rescale_rectilinear2(&mut k, s);
                 k
             });
             EmbeddedWarpStage { planes, center: centre(st.center), radius: to_radius, reciprocal: st.reciprocal }
