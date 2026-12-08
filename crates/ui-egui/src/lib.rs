@@ -403,6 +403,8 @@ mod tests_midi;
 #[cfg(test)]
 mod tests_module_help;
 #[cfg(test)]
+mod tests_module_panels;
+#[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
