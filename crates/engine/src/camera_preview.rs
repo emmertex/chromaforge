@@ -59,7 +59,11 @@ use lcc_raw::{
 /// 28: the fit's sensor proxy gets only the share of a lens's vignetting correction its camera JPEG shows
 /// ([`vignetting_shown`]; Canon EOS 6D frames had rendered 5-11 L* under their camera JPEGs).
 /// 29: the bundled Panasonic DMC-GM5 profile (upstream #4064).
-pub const LOOK_VERSION: u32 = 29;
+/// 30: the fit's binned sensor proxy ([`sensor_proxy`], `lcc_raw`'s binned development) normalises each site by its own
+/// black level and reads a non-finite sample as 0, as the full-size development does (review pass 20261207-446b): under
+/// per-colour blacks a clipped highlight now reads exactly white, where it read a little off and tinted, so a fit that
+/// samples bright pixels can come out differently for such a file.
+pub const LOOK_VERSION: u32 = 30;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
@@ -753,14 +757,19 @@ fn with_profile_colour_from(
 }
 
 /// Sensor level (normalised, white = 1) at or above which a raw channel counts as clipped, as in
-/// the render's highlight reconstruction.
-const SENSOR_CLIP: f32 = 0.99;
+/// the render's highlight reconstruction: [`lcc_raw::SENSOR_CLIP_LEVEL`], the app's one clip level.
+const SENSOR_CLIP: f32 = lcc_raw::SENSOR_CLIP_LEVEL;
 
 /// [`SENSOR_CLIP`] relative to the white level the file states, for `raw`'s normalised samples. A CR3 whose white
 /// level the decoder raised to the sensor's saturation point (`white_extension_ev`) still fits its look without the
 /// samples the file calls clipped, so the fit, and every render below the old white level, stays as it was.
 fn sensor_clip(raw: &RawImage) -> f32 {
-    let ev = raw.color.white_extension_ev;
+    scaled_clip(raw.color.white_extension_ev)
+}
+
+/// [`SENSOR_CLIP`] scaled by a white extension of `ev` stops (no extension, or one that is not a finite positive
+/// number: the level itself).
+fn scaled_clip(ev: f64) -> f32 {
     if ev.is_finite() && ev > 0.0 { SENSOR_CLIP * (-ev).exp2() as f32 } else { SENSOR_CLIP }
 }
 
@@ -6076,6 +6085,54 @@ mod tests {
         if let Some(look) = fit_tone_only(&sensor, &reference, None) {
             let sky = luma(displayed(look.matrix.apply([0.9; 3]), &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0)));
             assert!(sky > 0.8, "an accepted curve must not darken what the camera renders at 0.93: {sky}");
+        }
+    }
+}
+
+/// The app has one clip level for sensor samples ([`lcc_raw::SENSOR_CLIP_LEVEL`]): the preview's look fit, the loupe and
+/// export development, the denoiser and the merge frames each used to carry their own copy of the number.
+#[cfg(test)]
+mod one_clip_level_tests {
+    use lcc_raw::SENSOR_CLIP_LEVEL as LEVEL;
+
+    /// A 16 × 16 RGGB raw at half the range with one green sample (3, 2) at `v` of it.
+    fn with_sample(v: f32) -> lcc_raw::RawImage {
+        let at = |v: f32| (256.0 + v * (16000.0 - 256.0)).round() as u16;
+        let mut raw = lcc_raw::decode(&crate::tests_xmp::synthetic_dng_of(16, 16, "RGGB", vec![at(0.5); 256], None, Default::default())).unwrap();
+        // (the samples and levels set here, whatever the decoder made of the file's)
+        let mut data = vec![at(0.5); 16 * 16];
+        data[2 * 16 + 3] = at(v);
+        raw.data = lcc_raw::RawData::U16(data);
+        raw.black = lcc_raw::BlackLevel::uniform(256.0);
+        raw.white = vec![16000.0];
+        raw.color.white_extension_ev = 0.0;
+        raw
+    }
+
+    #[test]
+    fn every_copy_of_the_clip_level_is_the_sensors() {
+        assert_eq!(super::SENSOR_CLIP.to_bits(), LEVEL.to_bits());
+        assert_eq!(crate::files::HIGHLIGHT_CLIP.to_bits(), LEVEL.to_bits());
+        assert_eq!(crate::denoise::CLIP.to_bits(), LEVEL.to_bits());
+        // the preview scales it by a CR3's white extension, and by nothing without one
+        for none in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(super::scaled_clip(none).to_bits(), LEVEL.to_bits(), "{none}");
+        }
+        assert!((super::scaled_clip(1.0) - LEVEL / 2.0).abs() < 1e-6);
+    }
+
+    /// A sample a hair above the level is clipped, one a hair below it is not, whichever path reads it: the loupe and
+    /// export's binned development (mask and block maximum) and the preview's (the fit's clip mask).
+    #[test]
+    fn a_sample_at_the_level_is_clipped_by_the_preview_and_the_export_paths() {
+        for (v, clipped) in [(LEVEL + 0.004, true), (LEVEL - 0.004, false)] {
+            let raw = with_sample(v);
+            let (_, mask) = raw.develop_binned_masked(2, crate::files::HIGHLIGHT_CLIP).unwrap().unwrap();
+            assert_eq!(mask.iter().any(|m| *m != 0), clipped, "export path, sample {v}");
+            let preview = raw.develop_binned(2, super::sensor_clip(&raw)).unwrap().unwrap();
+            assert_eq!(preview.data.iter().any(|p| p[1] > LEVEL), clipped, "preview path, sample {v}");
+            let frame = super::clip_mask(&preview, super::sensor_clip(&raw));
+            assert_eq!(frame.data.iter().any(|p| p[0] == 1.0), clipped, "preview clip mask, sample {v}");
         }
     }
 }

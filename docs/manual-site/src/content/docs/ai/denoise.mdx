@@ -13,6 +13,7 @@ import { Aside } from '@astrojs/starlight/components';
 
 - **Where**: Edit ▸ **Detail** ▸ under **AI Denoise**, the **Enable** switch and **Amount** (0 to 100). Turning it on starts at 50.
 - **Works out of the box**: a built-in denoiser (block matching and collaborative filtering after measuring the photo's noise). No download and no weights. It is a classical filter, not a trained network.
+- **Same mosaic as the photo**: the model reads the raw as the plain photo is developed from it, with its raw decoder, **Fix Hot and Dead Pixels** and **Remove Hot Pixels** (under Noise Reduction) applied the same way. Changing one of those, the decoder chosen for the camera, or the camera body's confirmed hot pixels makes the picture again, for that camera and body only.
 - **Raw only by default**: raw files with a colour filter array. Bayer raws go to the model as they are; X-Trans (and other red/green/blue patterns) are first rebuilt as a Bayer mosaic, an approximation the model was not trained on. A JPEG, PNG or TIFF is denoised only with a model for finished pictures. Foveon, monochrome and demosaiced DNG are not supported. The panel says so on photos it cannot handle.
 - **Non-destructive**: the cleaned picture is cached data, made in the background and shown in previews and exports. Your file is never changed. Exports make it if it is missing.
 - **Manual noise reduction** (Luminance, Color) stays separate and works on every photo.

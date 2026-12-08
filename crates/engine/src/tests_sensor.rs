@@ -8,7 +8,7 @@ use crate::tests_xmp::{synthetic_dng_of, temp_dir};
 
 /// A smooth `w × h` RGGB mosaic (values in the DNG's range: black 256, white 16000; about 0.16 of white) with noise
 /// `seed`, and `hot` samples raised by `add` (0..1 of the range).
-fn mosaic(w: usize, h: usize, seed: u64, hot: &[(usize, usize, f32)]) -> Vec<u16> {
+pub(crate) fn mosaic(w: usize, h: usize, seed: u64, hot: &[(usize, usize, f32)]) -> Vec<u16> {
     let mut n = seed.wrapping_mul(2654435761).wrapping_add(1);
     let mut data: Vec<u16> = (0..w * h)
         .map(|i| {
@@ -24,7 +24,7 @@ fn mosaic(w: usize, h: usize, seed: u64, hot: &[(usize, usize, f32)]) -> Vec<u16
     data
 }
 
-fn meta(minute: u32, serial: Option<&str>) -> lcc_meta::Metadata {
+pub(crate) fn meta(minute: u32, serial: Option<&str>) -> lcc_meta::Metadata {
     lcc_meta::Metadata {
         make: Some("Testmaker".into()),
         model: Some("Sensor Test 1".into()),
@@ -47,7 +47,8 @@ fn decode_corrects_a_hot_pixel_unless_switched_off() {
     let _maps = crate::sensor_maps::change_generation();
     let (w, h) = (96usize, 64usize);
     let dng = synthetic_dng_of(w, h, "RGGB", mosaic(w, h, 1, &[(41, 30, 0.7)]), None, meta(0, None));
-    let on = crate::media::LoadOptions { path: Some("_P1_0001.dng".into()), ..Default::default() };
+    // (the outlier pass is off here: it would take a hot photosite out of the plain decode too, and what is tested is the switch)
+    let on = crate::media::LoadOptions { path: Some("_P1_0001.dng".into()), outliers: false, ..Default::default() };
     let off = crate::media::LoadOptions { pixel_fix: false, ..on.clone() };
     let (fixed, info) = crate::files::load_bytes_with(&dng, 4096, on.clone()).unwrap();
     let (plain, info_off) = crate::files::load_bytes_with(&dng, 4096, off).unwrap();
@@ -614,7 +615,7 @@ fn a_dust_map_of_the_old_convention_is_reported_and_relearnt_by_a_rebuild() {
     assert_eq!((r["map"].as_str(), r["fromMap"].as_u64()), (Some("used"), Some(1)), "a current map is used: {r}");
     // the map as an older version of the app wrote it
     let m = crate::sensor_maps::get("file:U8").unwrap();
-    crate::sensor_maps::update("file:U8", "", &m.model, m.sensor, |m| m.dust_frame = 0).unwrap();
+    crate::sensor_maps::update("file:U8", "", &m.model, m.sensor, crate::sensor_maps::Half::Dust, None, |m| m.dust_frame = 0).unwrap();
     assert_eq!(status(&mut s)["dust"]["stale"], true);
     let r = s.execute("spot.findDust", &json!({"add": false})).unwrap();
     assert_eq!((r["map"].as_str(), r["fromMap"].as_u64(), r["learnt"].as_bool()), (Some("stale"), Some(0), Some(false)), "{r}");
@@ -755,12 +756,13 @@ fn remove_dust_on_import_runs_on_new_raws() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Confirm a pixel on `body`'s map: the same sample found in photos of three capture periods.
-fn confirm_pixel(body: &str, x: u32) {
+/// Show `body`'s map the same sample (`x`, 7) in photos of the first `shots` capture periods: true when the map changed
+/// (it confirms the pixel at the third; fewer only leave a candidate, which changes no photo's corrections).
+pub(crate) fn learn_pixel(body: &str, x: u32, shots: u32) -> bool {
     use lcc_raw::defects::{Defect, DefectKind};
     let found = [Defect { x, y: 7, s: 1, kind: DefectKind::Hot, level: 0.2 }];
     let mut changed = false;
-    for k in 0..3u32 {
+    for k in 0..shots {
         let shot = crate::sensor_maps::Shot {
             fingerprint: 0x5e7_0000 + u64::from(x) * 16 + u64::from(k),
             captured: Some(format!("2026-09-27T1{k}:00:00")),
@@ -768,9 +770,22 @@ fn confirm_pixel(body: &str, x: u32) {
             iso: Some(400),
             f_number: Some(8.0),
         };
-        changed |= crate::sensor_maps::record_pixels(body, "Testmaker", "Sensor Test 1", [96, 64], &shot, &found) == Some(true);
+        let photo = crate::sensor_maps::PhotoSensor {
+            make: "Testmaker".into(),
+            model: "Sensor Test 1".into(),
+            sensor: [96, 64],
+            place: crate::sensor_maps::Place::Unstated,
+            cpp: 1,
+        };
+        changed |= crate::sensor_maps::learn_pixels_from(body, &photo, || shot, &found, false)
+            == crate::sensor_maps::PixelOutcome::Counted { changed: true };
     }
-    assert!(changed, "{body}: the pixel is confirmed");
+    changed
+}
+
+/// Confirm a pixel on `body`'s map: the same sample found in photos of three capture periods.
+pub(crate) fn confirm_pixel(body: &str, x: u32) {
+    assert!(learn_pixel(body, x, 3), "{body}: the map took the pixel");
 }
 
 /// Confirming a hot pixel on one camera body changes the preview keys of that body's photos and of no other body's:
@@ -795,7 +810,7 @@ fn a_body_map_changes_only_that_bodys_preview_keys() {
     let named_b = photo("_K2_0001.dng", None);
     // (each file-named body has a map, as it does once one of its raws has been decoded)
     for b in ["file:K1", "file:K2"] {
-        crate::sensor_maps::update(b, "Testmaker", "Sensor Test 1", [96, 64], |_| ()).unwrap();
+        crate::sensor_maps::update(b, "Testmaker", "Sensor Test 1", [96, 64], crate::sensor_maps::Half::Pixels, None, |_| ()).unwrap();
     }
     let keys = |s: &mut Session, id| {
         let p = s.catalog.photo(id).unwrap().clone();
@@ -1060,4 +1075,68 @@ fn highlight_method_is_a_control_and_each_decodes_a_clipped_raw() {
     for img in &decoded[1..] {
         assert_eq!(img.get(5, 5), decoded[0].get(5, 5), "far from the clipped patch nothing changes");
     }
+}
+
+/// A body's map is of its sensor's mosaic. A file of three samples a pixel (the app's own pixel-shift merge, a LinearRaw
+/// DNG) can name any body by its serial number or its file name: it is neither learnt into that body's map (a merge of
+/// 2× the size would lock real raws out of the body) nor corrected by it.
+#[test]
+fn a_file_of_three_samples_a_pixel_never_creates_or_uses_a_body_map() {
+    use lcc_raw::{BlackLevel, ColorData, OpcodeLists, Orientation, RawData, RawFormat, RawImage, Rect};
+    let _maps = crate::sensor_maps::change_generation();
+    let (w, h) = (96usize, 64usize);
+    let body = "SN-MERGED-BODY";
+    let mut data: Vec<u16> = mosaic(w, h, 5, &[]).into_iter().flat_map(|v| [v, v, v]).collect();
+    // a hot sample, and three more files of other scenes would confirm it, were this a mosaic
+    data[(30 * w + 41) * 3 + 1] = 15_000;
+    let merged = |minute: u32| RawImage {
+        format: RawFormat::Dng,
+        width: w,
+        height: h,
+        cpp: 3,
+        data: RawData::U16(data.clone()),
+        cfa: None,
+        bits: 14,
+        black: BlackLevel::uniform(256.0),
+        white: vec![16000.0],
+        active_area: Rect::new(0, 0, w, h),
+        crop: Rect::new(0, 0, w, h),
+        orientation: Orientation::Normal,
+        color: ColorData::default(),
+        wb_multipliers: None,
+        linearized: false,
+        opcodes: OpcodeLists::default(),
+        metadata: meta(minute, Some(body)),
+        lens_metadata: Default::default(),
+        pixel_aspect: 1.0,
+    };
+    let opts = crate::files::RawOptions::default();
+    for minute in [0, 25, 50, 75] {
+        let mut raw = merged(minute);
+        let report = crate::files::repair_pixels(&mut raw, &opts);
+        assert_eq!(report.body.as_deref(), Some(body), "the photo is of that body");
+        assert_eq!(report.from_map, 0);
+    }
+    assert!(crate::sensor_maps::get(body).is_none(), "a three-sample file creates no map");
+    // a real map of the same body (three photos of other scenes confirmed the pixel) is not used on it either
+    let t0 = lcc_catalog::dates::iso_seconds("2026-09-27T10:00:00").unwrap_or(0);
+    let hot = lcc_raw::defects::Defect { x: 41, y: 30, s: 1, kind: lcc_raw::defects::DefectKind::Hot, level: 0.9 };
+    crate::sensor_maps::update(body, "Testmaker", "Sensor Test 1", [w, h], crate::sensor_maps::Half::Pixels, None, |m| {
+        for k in 0..3u64 {
+            let shot = crate::sensor_maps::Shot {
+                fingerprint: 100 + k,
+                captured: Some(lcc_catalog::dates::civil(t0 + k as i64 * 20 * 60)),
+                ..Default::default()
+            };
+            m.record_pixels(&shot, &[hot]);
+        }
+    })
+    .unwrap();
+    assert_eq!(crate::sensor_maps::get(body).map(|m| m.fixes().len()), Some(1));
+    let photos = crate::sensor_maps::get(body).map(|m| m.photos);
+    let mut raw = merged(90);
+    let report = crate::files::repair_pixels(&mut raw, &opts);
+    assert_eq!(report.from_map, 0, "the body's confirmed pixels are a mosaic's, not a merge's");
+    assert_eq!(crate::sensor_maps::get(body).map(|m| m.photos), photos, "and nothing is added to the map");
+    let _ = crate::sensor_maps::clear(body, true, true);
 }

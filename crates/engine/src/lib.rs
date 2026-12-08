@@ -3346,6 +3346,8 @@ mod tests_reload_sha1;
 #[cfg(test)]
 mod tests_render_lens;
 #[cfg(test)]
+mod tests_repair_defaults;
+#[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]
 mod tests_sched;
@@ -3355,6 +3357,8 @@ mod tests_segment;
 mod tests_select_menu;
 #[cfg(test)]
 mod tests_sensor;
+#[cfg(test)]
+mod tests_sensor_crop;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]

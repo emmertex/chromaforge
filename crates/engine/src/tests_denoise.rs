@@ -138,10 +138,14 @@ struct Setup {
     s: Session,
     dir: lcc_testkit::TempDir,
     runs: Arc<AtomicUsize>,
+    /// A denoised product is named by its camera body's corrections, so no test of them may change the body maps while a
+    /// session here looks its products up ([`crate::sensor_maps::keep_generation`]).
+    _keys: std::sync::RwLockReadGuard<'static, ()>,
 }
 
 /// A session with a library on disk holding one raw photo, and the stand-in model installed and chosen.
 fn setup(tag: &str, with_model: bool) -> Setup {
+    let keys = crate::sensor_maps::keep_generation();
     let dir = temp_dir(tag);
     let originals = dir.join("originals");
     std::fs::create_dir_all(&originals).unwrap();
@@ -158,7 +162,7 @@ fn setup(tag: &str, with_model: bool) -> Setup {
         let onnx = model_files(&dir, "stand-in");
         s.execute("denoise.models.install", &json!({"path": onnx.to_string_lossy(), "acknowledged": true})).unwrap();
     }
-    Setup { dir, s, runs }
+    Setup { dir, s, runs, _keys: keys }
 }
 
 fn photo(s: &Session) -> lcc_catalog::PhotoId {
@@ -526,6 +530,7 @@ fn files_that_cannot_be_denoised_fail_with_a_reason_and_never_a_panic() {
         loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
         parallel: 2,
         run_on: RunOn::Auto,
+        repair: Default::default(),
     };
     use crate::denoise::{MakeError, make_product};
     // not a file
@@ -634,6 +639,7 @@ fn a_non_bayer_sensor_is_denoised_through_the_rggb_remosaic() {
         loader: dim_loader(&runs),
         parallel: 2,
         run_on: RunOn::Auto,
+        repair: Default::default(),
     };
     assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
     let header = lcc_denoise::product::read_header_at(&spec.product).unwrap();
@@ -673,6 +679,7 @@ fn an_x_trans_photo_shows_its_denoised_picture_binned_and_at_full_size() {
         loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
         parallel: 2,
         run_on: RunOn::Auto,
+        repair: Default::default(),
     };
     assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
     let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), make: None };
@@ -705,6 +712,7 @@ fn two_threads_making_the_same_picture_make_it_once() {
         loader: dim_loader(&runs),
         parallel: 2,
         run_on: RunOn::Auto,
+        repair: Default::default(),
     };
     let made: Vec<bool> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..4).map(|_| sc.spawn(|| crate::denoise::make_product(&spec, None).unwrap())).collect();
@@ -1501,4 +1509,137 @@ fn choosing_the_model_for_finished_pictures_leaves_the_raw_photos_queue_alone() 
     x.s.denoise_pump(crate::denoise::Pace::Pause);
     assert!(!matches!(x.s.denoise_photo_state(raw), PhotoState::Queued { .. }), "{:?}", x.s.denoise_photo_state(raw));
     let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the mosaic the model reads is the plain development's (review finding F02)
+
+/// A 128 × 96 RGGB mosaic with a hot photosite at (41, 30), of a body that goes by its file name (`file:Q7`).
+fn hot_pixel_dng() -> (Vec<u8>, &'static str) {
+    let (w, h) = (128usize, 96usize);
+    let data = crate::tests_sensor::mosaic(w, h, 3, &[(41, 30, 0.7)]);
+    (synthetic_dng_of(w, h, "RGGB", data, None, crate::tests_sensor::meta(0, None)), "/nowhere/_Q7_0001.dng")
+}
+
+/// The denoiser's input and the photo's plain development must be the same mosaic under every combination of the photo's
+/// `sensor.pixelFix` and `detail.nrOutliers`: before, the denoiser always repaired pixels and never replaced outliers,
+/// so a photo with the first off and the second on (or the reverse, the default for a raw) showed its denoised twin
+/// with different photosites from its plain picture. Each side is checked against the other and against what the
+/// planted photosite must look like (repaired when either pass is on, left alone when both are off).
+#[test]
+fn the_denoise_input_is_the_plain_developments_mosaic_under_each_repair_setting() {
+    use crate::denoise::input_mosaic;
+    use crate::files::{MosaicRepair, RawOptions, repair_pixels};
+    use crate::media::LoadOptions;
+    let _maps = crate::sensor_maps::change_generation();
+    let (dng, path) = hot_pixel_dng();
+    let (w, hot) = (128usize, (41usize, 30usize));
+    for pixel_fix in [false, true] {
+        for outliers in [false, true] {
+            let what = format!("pixel_fix {pixel_fix}, outliers {outliers}");
+            let repair = MosaicRepair { pixel_fix, outliers, ..MosaicRepair::default() };
+            let mosaic = input_mosaic(dng.clone(), path, &repair).unwrap();
+            // the plain development's own definition of the mosaic: decode, correct pixels if the photo asks, replace outliers
+            // if it asks
+            let mut raw = lcc_raw::decode(&dng).unwrap();
+            if pixel_fix {
+                repair_pixels(&mut raw, &RawOptions::for_path(path, true));
+            }
+            if outliers {
+                raw.suppress_hot_pixels();
+            }
+            assert_eq!(mosaic.data, raw.normalized().unwrap().data, "{what}");
+            // the planted photosite, in the mosaic and in the picture the real plain loader develops from it
+            let sample = mosaic.data[hot.1 * w + hot.0];
+            let options = LoadOptions { path: Some(path.into()), pixel_fix, outliers, ..Default::default() };
+            let (plain, _) = crate::files::load_bytes_with(&dng, 4096, options).unwrap();
+            let (lit, around) = (plain.get(hot.0, hot.1)[1], plain.get(hot.0 + 4, hot.1)[1]);
+            let spike_in_mosaic = sample > 0.5;
+            let spike_in_plain = lit > 3.0 * around;
+            assert_eq!(spike_in_mosaic, spike_in_plain, "{what}: mosaic {sample}, plain {lit} against {around}");
+            assert_eq!(spike_in_mosaic, !(pixel_fix || outliers), "{what}: the photosite is repaired when either pass is on: {sample}");
+        }
+    }
+    let _ = crate::sensor_maps::clear("file:Q7", true, true);
+}
+
+/// A product is named by everything that changes the mosaic the model read: toggling the photo's pixel repair, its
+/// outlier pass, the decoder that reads its camera (`raw_decoder`'s tests) or its body's corrections names another
+/// product, so a cached denoised picture is never taken for one made under the old setting. The same settings give the
+/// same name.
+#[test]
+fn a_denoised_products_name_changes_with_the_settings_that_change_its_mosaic() {
+    use crate::denoise::{mosaic_of, product_key};
+    use crate::files::MosaicRepair;
+    let x = setup("mosaic-key", false);
+    let id = photo(&x.s);
+    let p = x.s.catalog.photo(id).unwrap().clone();
+    let base = MosaicRepair { pixel_fix: true, outliers: true, ..MosaicRepair::default() };
+    let key = |m: &MosaicRepair| product_key("fingerprint", &p, m);
+    assert_eq!(key(&base), key(&base), "the same settings name the same product");
+    for (what, other) in [
+        ("pixel repair", MosaicRepair { pixel_fix: false, ..base }),
+        ("outlier pass", MosaicRepair { outliers: false, ..base }),
+        ("body corrections", MosaicRepair { sensor: base.sensor.wrapping_add(1), ..base }),
+    ] {
+        assert_ne!(key(&base), key(&other), "{what}");
+    }
+    // the photo's own settings are what name it: switching the control changes the key
+    let mut s = x.s;
+    let before = product_key("fingerprint", s.catalog.photo(id).unwrap(), &mosaic_of(s.catalog.photo(id).unwrap()));
+    s.execute("develop.set", &json!({"control": "sensor.pixelFix", "value": 0})).unwrap();
+    let p = s.catalog.photo(id).unwrap();
+    assert!(!mosaic_of(p).pixel_fix, "the control reached the mosaic settings");
+    assert_ne!(before, product_key("fingerprint", p, &mosaic_of(p)));
+    let _ = std::fs::remove_dir_all(&x.dir);
+}
+
+/// A DNG with a gain map in its `OpcodeList3` (lens shading, not a lens correction) is binned by the plain
+/// development with the map re-expressed for the block, and its denoised twin must be the same size or it is silently
+/// dropped and the Amount slider does nothing in the loupe: before, the twin was always read at full size for such a file.
+#[test]
+fn a_photo_with_a_gain_map_shows_its_denoised_picture_binned_and_at_full_size() {
+    use crate::media::DenoiseSpec;
+    let dir = temp_dir("gain-map-twin");
+    let (w, h) = (384usize, 288usize);
+    let data: Vec<u16> = (0..w * h).map(|i| 900 + ((i % w) * 23 + (i / w) * 31 + (i * 7919) % 401) as u16).collect();
+    let mut raw = lcc_raw::decode(&synthetic_dng_of(w, h, "RGGB", data, None, Default::default())).unwrap();
+    raw.crop = lcc_raw::Rect::new(6, 8, 370, 270);
+    raw.opcodes.list3 = vec![lcc_raw::Opcode::GainMap {
+        area: lcc_raw::opcodes::Area { top: 0, left: 0, bottom: h as u32, right: w as u32, plane: 0, planes: 3, row_pitch: 1, col_pitch: 1 },
+        points_v: 2,
+        points_h: 2,
+        spacing: [1.0, 1.0],
+        origin: [0.0, 0.0],
+        map_planes: 1,
+        gains: vec![1.0, 1.1, 1.05, 1.2],
+    }];
+    let bytes = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
+    assert!(!lcc_raw::decode(&bytes).unwrap().opcodes.list3.is_empty(), "the gain map survives the DNG");
+    let f = dir.join("gain.dng");
+    std::fs::write(&f, &bytes).unwrap();
+    let spec = crate::denoise::JobSpec {
+        path: f.to_string_lossy().into_owned(),
+        read: None,
+        product: dir.join("gain.lcdn"),
+        key: "k".into(),
+        manifest: manifest("stand-in"),
+        onnx: dir.join("model.onnx"),
+        model: Default::default(),
+        loader: dim_loader(&Arc::new(AtomicUsize::new(0))),
+        parallel: 2,
+        run_on: RunOn::Auto,
+        repair: Default::default(),
+    };
+    assert_eq!(crate::denoise::make_product(&spec, None), Ok(true));
+    let twin = DenoiseSpec { product: spec.product.clone(), key: "k".into(), make: None };
+    for (max_edge, binned) in [(128, true), (100_000, false)] {
+        let (plain, denoised, _) = crate::files::load_vec_pair(bytes.clone(), max_edge, &twin, crate::media::LoadOptions::default()).unwrap();
+        assert_eq!(plain.width < 370, binned, "max_edge {max_edge}: {}×{}", plain.width, plain.height);
+        let denoised = denoised.unwrap_or_else(|| panic!("max_edge {max_edge}: the denoised picture was dropped"));
+        assert_eq!((denoised.width, denoised.height), (plain.width, plain.height), "max_edge {max_edge}");
+        let mean = |img: &lcc_raster::Rgb32f| img.data.iter().map(|p| f64::from(p[1])).sum::<f64>() / img.data.len() as f64;
+        assert!(mean(&denoised) < 0.75 * mean(&plain), "max_edge {max_edge}: {} vs {}", mean(&denoised), mean(&plain));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }

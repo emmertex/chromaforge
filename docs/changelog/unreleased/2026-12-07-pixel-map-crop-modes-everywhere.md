@@ -1,0 +1,3 @@
+## Fixes
+
+- **One rule for what a photo gives a body's pixel map:** the decode, the rebuild / learn commands, `camera.pixelMap.calibrate` and `photo.pixelDefects` all go through one helper that checks three-sample files, model and size, and the crop mode's place on the sensor; dark frames are no longer added across crop modes or from linear files, and the refusals are typed and counted in the job output (`counted`, `alreadyCounted`, `refused`). Rebuild Hot Pixel Map forgets the map's place on the sensor and decides it from the first photo in capture order. The dust map has its own place and the same rule. A map that takes its place from a file rebuilds the body's previews.
