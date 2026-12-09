@@ -41,6 +41,95 @@ fn concept_commands_and_masks_refuse_bad_input_and_a_concept_mask_is_a_recipe() 
     assert!(shape.is_ai() && shape.stores_seg());
 }
 
+/// What a refused call said, `Err` or not.
+fn refused(s: &mut Session, cmd: &str, p: serde_json::Value) -> String {
+    match s.execute(cmd, &p) {
+        Ok(v) => panic!("{cmd} {p} was accepted: {v}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A mistyped `id` or `mask` is an error, never the active photo or mask (the guard, not a later failure, says no).
+#[test]
+fn teach_and_find_refuse_a_mistyped_photo_or_mask_instead_of_using_the_active_one() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mask = s.active_mask.unwrap();
+    let other = s.visible_cloned().iter().map(|p| p.0).find(|id| Some(*id) != s.active().map(|a| a.0)).unwrap();
+    for cmd in ["concepts.teach", "concepts.find"] {
+        for id in [json!("12"), json!(-1), json!(1.5), json!(true), json!([1])] {
+            let e = refused(&mut s, cmd, json!({"name": "Dress", "id": id.clone(), "mask": mask}));
+            assert!(e.contains("not a photo id"), "{cmd} id {id}: {e}");
+        }
+        for m in [json!("1"), json!(-1), json!(4_294_967_296_u64), json!(1.5), json!(false)] {
+            let e = refused(&mut s, cmd, json!({"name": "Dress", "mask": m.clone()}));
+            assert!(e.contains("`mask` must be a mask id"), "{cmd} mask {m}: {e}");
+        }
+        // the largest mask id there is passes the guard (what follows is another failure)
+        let e = refused(&mut s, cmd, json!({"name": "Dress", "mask": u32::MAX}));
+        assert!(!e.contains("must be a mask id"), "{cmd}: {e}");
+        // a name that is not text
+        for n in [json!(5), json!(["Dress"]), json!(true)] {
+            let e = refused(&mut s, cmd, json!({"name": n.clone()}));
+            assert!(e.contains("must be text"), "{cmd} name {n}: {e}");
+        }
+    }
+    // find checks everything before it moves the selection: a bad op / mask / unknown photo leaves it alone
+    let selected = s.selection.clone();
+    refused(&mut s, "concepts.find", json!({"name": "Dress", "id": other, "op": "explode"}));
+    refused(&mut s, "concepts.find", json!({"name": "Dress", "id": other, "mask": "x"}));
+    let e = refused(&mut s, "concepts.find", json!({"name": "Dress", "id": 987_654_321_u64}));
+    assert!(e.contains("no such photo"), "{e}");
+    assert_eq!(s.selection, selected, "nothing moved");
+}
+
+/// Name and op guards, each by its own message: 120 characters pass, 121 do not (characters, not bytes); `op`
+/// is one of three words and a non-string is not "add".
+#[test]
+fn the_name_limit_and_the_op_list_are_pinned() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mask = s.active_mask.unwrap();
+    for cmd in ["concepts.teach", "concepts.find"] {
+        let e = refused(&mut s, cmd, json!({"name": "é".repeat(121), "mask": mask}));
+        assert!(e.contains("too long"), "{cmd}: {e}");
+        let e = refused(&mut s, cmd, json!({"name": "é".repeat(120), "mask": mask}));
+        assert!(!e.contains("too long") && !e.contains("missing"), "{cmd}: {e}");
+        let e = refused(&mut s, cmd, json!({"name": "   "}));
+        assert!(e.contains("missing"), "{cmd}: {e}");
+    }
+    let e = refused(&mut s, "concepts.rename", json!({"from": "a", "to": "x".repeat(121)}));
+    assert!(e.contains("too long"), "{e}");
+    s.with_concepts(|st| st.teach("Dress", 1, json!(null))).unwrap().unwrap();
+    for op in [json!("explode"), json!(5), json!(true), json!(["add"]), json!("ADD")] {
+        let e = refused(&mut s, "concepts.find", json!({"name": "Dress", "op": op.clone()}));
+        assert!(e.contains("unknown op"), "op {op}: {e}");
+    }
+    for op in [json!("add"), json!("subtract"), json!("intersect"), json!(null)] {
+        let e = refused(&mut s, "concepts.find", json!({"name": "Dress", "op": op.clone()}));
+        assert!(!e.contains("unknown op"), "op {op}: {e}");
+    }
+}
+
+/// A file that can't be read (damaged, or a newer version's) is an error on every path, never an empty list
+/// or "no object called X", and it is never overwritten.
+#[test]
+fn an_unreadable_concepts_file_is_reported_and_left_alone() {
+    for (file, said) in [(&b"{ nope"[..], "damaged"), (&br#"{"version": 9, "concepts": []}"#[..], "newer")] {
+        let dir = lcc_testkit::TempDir::new("lc-engine-concepts-blocked");
+        let mut s = Session::new();
+        s.open_library(&dir, true).unwrap();
+        s.library.as_mut().unwrap().write_file(crate::concepts_store::FILE, file).unwrap();
+        let e = refused(&mut s, "concepts.list", json!({}));
+        assert!(e.contains(said), "{said}: {e}");
+        let e = refused(&mut s, "concepts.find", json!({"name": "Dress"}));
+        assert!(!e.contains("no remembered object"), "the file is the problem, not the name: {e}");
+        let e = refused(&mut s, "concepts.forget", json!({"name": "Dress"}));
+        assert!(e.contains("isn't overwritten"), "{e}");
+        assert_eq!(s.library.as_mut().unwrap().read_file(crate::concepts_store::FILE).unwrap().as_deref(), Some(file));
+    }
+}
+
 #[cfg(feature = "sam")]
 #[test]
 fn a_taught_object_and_its_concept_recipe_are_found_again_with_sam2() {
