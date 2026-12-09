@@ -92,6 +92,9 @@ pub enum Gesture {
     SpotMove {
         spot: usize,
         source: bool,
+        /// How far the drag has taken it (photo-normalized). The spot is drawn there and moved once, on release, so the
+        /// fill is worked out once and the drag is one undo step.
+        delta: [f64; 2],
     },
     /// Crop tool: resizing by handle `handle` (0..7), or moving the photo under the box (8).
     CropHandle {
@@ -2042,7 +2045,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::speed_edit::interact(app, ui, canvas);
     // Compact (OneSlips 0c58de7ad): the overlay switched on to stay (O) overrides showing it only when useful, so the
     // photo says so; it steps aside while a slider or dial adjusts (the overlay does too)
-    if right == RightPanel::Masking && crate::theme::compact(ui.ctx()) && app.ui.mask_overlay && !adjusting(app) && !fullscreen {
+    if right == RightPanel::Masking && crate::theme::compact(ui.ctx()) && app.overlay_on() && !adjusting(app) && !fullscreen {
         overlay_on_hint(ui, canvas, app.ui.mask_overlay_color);
     }
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
@@ -3421,7 +3424,7 @@ pub(crate) fn outlined_in_all_masks_view(app: &LccApp, m: &lcc_develop::Mask) ->
 }
 
 pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) -> lcc_pipeline::Overlay {
-    use lcc_pipeline::{MaskView, Overlay, SharpenView};
+    use lcc_pipeline::{Overlay, SharpenView};
     if app.ui.fullscreen {
         return Overlay::None;
     }
@@ -3444,45 +3447,9 @@ pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) ->
     // While a slider or a dial is at work no mask overlay or spot view covers the photo, in any panel: its effect is
     // what is being judged (the ⌥ threshold view of a tone slider still shows: it is what that drag asks for).
     let shown = !adjusting(app);
-    // Show every visible mask's region at once (Ctrl+Shift+O / Cmd+Shift+O), ahead of the selected-mask overlay
-    // so the shortcut is not shadowed by the always-on single-mask overlay.
-    if shown && app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && d.masks.iter().any(lcc_pipeline::masks::live) {
-        return Overlay::AllMasks {
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
-    }
-    // the pointer on a mask's row in the list shows what that mask selects
-    if shown
-        && app.ui.right == RightPanel::Masking
-        && !gesture
-        && let Some(m) = app.ui.mask_hover.or(app.ui.mask_pin_hover).and_then(|id| d.masks.iter().find(|m| m.id == id))
-        && !m.components.is_empty()
-    {
-        return Overlay::Mask {
-            id: m.id.min(u16::MAX as u32) as u16,
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
-    }
-    // a picked mask with settings peeks its overlay for a moment (issue #1109), so the user sees
-    // which mask is on; the Show Overlay checkbox stays as the auto rule left it (not latched on)
-    let peeking = app.ui.mask_peek_until.is_some_and(|t| std::time::Instant::now() < t);
-    if shown
-        && app.ui.right == RightPanel::Masking
-        && (app.ui.mask_overlay || peeking)
-        && let Some(m) = app.session.active_mask.and_then(|id| d.masks.iter().find(|m| m.id == id))
-        && !m.components.is_empty()
-        && ai_computing(app, m).is_none()
-    {
-        return Overlay::Mask {
-            id: m.id.min(u16::MAX as u32) as u16,
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
+    // the mask overlay: decided in one place (`overlay_rule`)
+    if let Some(overlay) = crate::overlay_rule::mask_overlay_draw(app, d) {
+        return overlay;
     }
     if shown && app.ui.right == RightPanel::Remove && app.ui.module == crate::module::ModuleId::Develop && app.ui.visualize_spots {
         return Overlay::Spots(app.ui.spots_threshold.clamp(0.0, 100.0).round() as u8);
@@ -4473,6 +4440,25 @@ fn hit_pin(grips: &[(u32, usize, u8, Pos2)], active: Option<u32>, q: Pos2) -> Op
         .map(|g| (g.0, g.1))
 }
 
+/// The (mask, component) whose pin a press began on (within the 10 px the pin grips grab at; the nearest), on the
+/// frame the press is a click or the start of a drag.
+fn pin_pressed(ui: &egui::Ui, resp: &egui::Response, grips: &[(u32, usize, u8, Pos2)]) -> Option<(u32, usize)> {
+    if !(resp.drag_started() || resp.clicked()) {
+        return None;
+    }
+    let q = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())?;
+    grips.iter().filter(|g| g.2 == 0 && g.3.distance(q) < 10.0).min_by(|a, b| a.3.distance(q).total_cmp(&b.3.distance(q))).map(|g| (g.0, g.1))
+}
+
+/// Whether the press now held (or just released as a click or the end of a drag) began on a mask's pin: the 10 px the
+/// pin grips grab at.
+fn press_began_on_pin(ui: &egui::Ui, resp: &egui::Response, grips: &[(u32, usize, u8, Pos2)]) -> bool {
+    if !(resp.is_pointer_button_down_on() || resp.clicked() || resp.drag_stopped()) {
+        return false;
+    }
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| grips.iter().any(|g| g.2 == 0 && g.3.distance(q) < 10.0))
+}
+
 /// Whether `q` is on one of the `active` mask's own pins (within the same 10 px).
 fn own_pin_at(grips: &[(u32, usize, u8, Pos2)], active: Option<u32>, q: Pos2) -> bool {
     active.is_some_and(|a| grips.iter().any(|g| g.0 == a && g.2 == 0 && g.3.distance(q) < 10.0))
@@ -4710,7 +4696,7 @@ const LINE_END: u8 = 12;
 
 /// The selected mask `m`'s gradient part under `q` when no handle is: (component, handle). A
 /// linear gradient's lines first, then a radial gradient's body or the band round it, then the
-/// first linear gradient as a whole (anywhere on the photo moves it).
+/// first linear gradient as a whole (anywhere on the photo moves it; the grey around the photo does not).
 fn gradient_grab(m: &lcc_develop::Mask, q: Pos2, map: &CanvasMap, active: Option<usize>) -> Option<(usize, u8)> {
     let linear = |c: &&lcc_develop::MaskComponent| matches!(c.shape, MaskShape::Linear { .. });
     for (ci, c) in m.components.iter().enumerate().filter(|(_, c)| linear(c)) {
@@ -4723,7 +4709,11 @@ fn gradient_grab(m: &lcc_develop::Mask, q: Pos2, map: &CanvasMap, active: Option
             return Some((ci, h));
         }
     }
-    // anywhere else drags the selected linear gradient (the active component, else the first)
+    // anywhere else on the photo drags the selected linear gradient (the active component, else the first); a press in
+    // the grey beside the photo grabs nothing (a handle or line still can, past the edge)
+    if !map.rect.contains(q) {
+        return None;
+    }
     active.filter(|&ci| m.components.get(ci).is_some_and(|c| linear(&c))).or_else(|| m.components.iter().position(|c| linear(&c))).map(|ci| (ci, 0))
 }
 
@@ -4792,59 +4782,6 @@ fn color_range_pick(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map:
 /// component (click selects its mask, drag moves the component), and brush painting. The mask
 /// itself shows as a rendered overlay ([`view_overlay`]).
 fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
-    // the mask's Color Mixer targeted adjustment: a vertical drag moves the bands under the point
-    if let Some(group) = app.ui.tool.strip_prefix("maskMixer:").map(str::to_string) {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        if resp.dragged()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let dy = -resp.drag_delta().y;
-            if dy != 0.0 {
-                let n = map.norm(q - resp.drag_delta());
-                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
-            }
-        }
-        return;
-    }
-    // the mask's Point Color eyedropper: one click samples into the active mask
-    if app.ui.tool == "maskPointColor" {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
-                app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
-            }
-            app.ui.tool.clear();
-        }
-        return;
-    }
-    // the mask's Recolor eyedroppers: one click samples into the active mask's colour ("to") or
-    // its Color to Replace ("from")
-    if let Some(target) = match app.ui.tool.as_str() {
-        "maskRecolor" => Some("to"),
-        "maskRecolorFrom" => Some("from"),
-        _ => None,
-    } {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast_error(ui.ctx(), e);
-            }
-            app.ui.tool.clear();
-        }
-        return;
-    }
     // sizes are in units of the uncropped photo's long edge, as the render reads them
     let long = f64::from(map.per_long());
     let active = app.session.active_mask;
@@ -4872,7 +4809,10 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // Ctrl+Shift+O (`mask_overlay_all`) shows every live mask's region; outline each one
         // too, not just the selected mask. Handles and the rotation grip stay on the selected
         // mask so nothing else becomes draggable.
-        let show_outline = sel || outlined_in_all_masks_view(app, m);
+        // The selected mask's outline, handles and guides are tools: they follow Show Pins and Tool Overlay as its pins do
+        // (hidden is not drawn, and not grabbable).
+        let tools = sel && app.ui.mask_pins && mode.shows(true, live);
+        let show_outline = tools || outlined_in_all_masks_view(app, m);
         let stroke_a: u8 = if sel { 230 } else { 170 };
         for (ci, c) in m.components.iter().enumerate() {
             match &c.shape {
@@ -4888,7 +4828,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         .collect();
                     p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
 
-                    if sel {
+                    if tools {
                         // inside the edge, the feather ring (where the effect is full), with a
                         // handle that sets the feather
                         let inner = radial_inner(*feather);
@@ -4934,7 +4874,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
                         }
                     }
-                    if sel {
+                    if tools {
                         for (i, q) in [a, b].iter().enumerate() {
                             p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));
@@ -4994,17 +4934,102 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             }
         }
     }
-    // Color Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
+    // A press that starts on a mask's pin belongs to that mask, whatever tool is armed: it selects the mask and a
+    // drag moves it. It never makes a mask, a stroke or a pick of its own (every create path below waits for a press
+    // that is not on a pin). A pin of another mask puts a tool waiting for a new mask, or a gradient / range
+    // picker, away: one masking mode at a time.
+    let pin_press = pin_pressed(ui, resp, &grips);
+    if let Some((mid, ci)) = pin_press
+        && Some(mid) != active
+        && app.ui.tool != "brush"
+        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "colorRange" | "lumRange"))
+    {
+        let _ = app.run("mask.select", json!({"id": mid}));
+        app.ui.active_mask_component = Some(ci);
+        crate::panels::masking::disarm(app);
+    }
+    // the Brush armed on one mask, a press on the pin of another mask that holds no brush: the pick leaves the Brush
+    if let Some((mid, ci)) = pin_press
+        && Some(mid) != active
+        && app.ui.mask_new.is_none()
+        && app.ui.tool == "brush"
+        && !d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).is_some_and(|c| matches!(c.shape, MaskShape::Brush { .. }))
+    {
+        app.ui.tool.clear();
+    }
+    let pin_press = pin_press.is_some();
+    // the mask's Color Mixer targeted adjustment: a vertical drag moves the bands under the point
+    if let Some(group) = app.ui.tool.strip_prefix("maskMixer:").map(str::to_string).filter(|_| !press_began_on_pin(ui, resp, &grips)) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        // (a press beside the photo samples nothing)
+        if resp.dragged()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let dy = -resp.drag_delta().y;
+            if dy != 0.0 {
+                let n = map.norm(q - resp.drag_delta());
+                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
+            }
+        }
+        return;
+    }
+    // the mask's Point Color eyedropper: one click samples into the active mask
+    if app.ui.tool == "maskPointColor" && !press_began_on_pin(ui, resp, &grips) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let n = map.norm(q);
+            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
+                app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
+            }
+            app.ui.tool.clear();
+        }
+        return;
+    }
+    // the mask's Recolor eyedroppers: one click samples into the active mask's colour ("to") or
+    // its Color to Replace ("from")
+    if let Some(target) = match app.ui.tool.as_str() {
+        "maskRecolor" => Some("to"),
+        "maskRecolorFrom" => Some("from"),
+        _ => None,
+    }
+    .filter(|_| !press_began_on_pin(ui, resp, &grips))
+    {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let n = map.norm(q);
+            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            app.ui.tool.clear();
+        }
+        return;
+    }
+    // Colour Range, Luminance Range, Depth Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
     // and the tool then picks or selects there as usual
-    if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| (k == "colorRange" || k == "object") && app.ui.tool == *k)
-        && (resp.clicked() || resp.drag_started())
-        && resp.interact_pointer_pos().is_none_or(|q| hit_pin(&grips, app.session.active_mask, q).is_none())
+    if let Some((_, kind)) =
+        app.ui.mask_new.clone().filter(|(_, k)| matches!(k.as_str(), "colorRange" | "object" | "luminanceRange" | "depthRange") && app.ui.tool == *k)
+        && (resp.clicked() || (resp.drag_started() && kind != "object"))
+        && !pin_press
         && press_on_photo(ui, resp, map)
     {
         match app.run_typed("mask.add", json!({"kind": kind})) {
             Ok(_) => {
                 app.ui.mask_new = None;
-                app.ui.tool = kind;
+                // (a Luminance Range's picker is `lumRange`: the click that made the mask goes on to pick the range)
+                app.ui.tool = if kind == "luminanceRange" { "lumRange".into() } else { kind };
                 app.ui.active_mask_component = Some(0);
             }
             Err(e) => {
@@ -5015,7 +5040,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
     // Colour Range "Pick": the Masking panel owns the loupe's clicks (general_interaction
     // never runs while it is open), so the eyedropper is handled here too.
-    if app.ui.tool == "colorRange" {
+    if app.ui.tool == "colorRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -5023,7 +5048,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // the Luminance Range picker
-    if app.ui.tool == "lumRange" {
+    if app.ui.tool == "lumRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -5225,14 +5250,14 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // the stroke is drawn in the overlay's colour only while the overlay is on: with it off the stroke shows
         // nothing of its own (a mask with settings shows its effect, sent live)
         if !live
-            && app.ui.mask_overlay
+            && app.overlay_on()
             && let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture
         {
             let screen: Vec<Pos2> = {
                 let mmap = map.for_mask_id(d, active);
                 points.iter().map(|q| mmap.screen(*q)).collect()
             };
-            let opacity = if app.ui.mask_overlay && app.ui.mask_overlay_opacity > 0.0 { app.ui.mask_overlay_opacity / 100.0 } else { 110.0 / 255.0 };
+            let opacity = if app.ui.mask_overlay_opacity > 0.0 { app.ui.mask_overlay_opacity / 100.0 } else { 110.0 / 255.0 };
             let params = crate::brush_live::LiveParams {
                 clip,
                 scale: ui.ctx().pixels_per_point(),
@@ -5260,7 +5285,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // a gradient tool armed for a new mask: a drag draws it (one undo step), a click places one
-    if matches!(app.ui.tool.as_str(), "linear" | "radial") && (app.ui.mask_new.is_some() || app.ui.mask_drawing.is_some()) {
+    if matches!(app.ui.tool.as_str(), "linear" | "radial") && !pin_press && (app.ui.mask_new.is_some() || app.ui.mask_drawing.is_some()) {
         draw_new_gradient(app, ui, resp, map, d);
         return;
     }
@@ -5416,9 +5441,9 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
     }
     let kind = app.ui.tool.clone();
     let mmap = map.for_mask_id(d, None);
-    // a click or a Radial's drag beside the photo makes no mask (a Linear may be dragged in from
-    // beside the photo, its start off the edge)
-    if (resp.clicked() || (resp.drag_started() && kind != "linear")) && !press_on_photo(ui, resp, map) {
+    // a press beside the photo makes no mask, whatever the tool (a dead zone: existing pins and handles may be moved
+    // past the edge, nothing is created there)
+    if (resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map) {
         return;
     }
     if resp.clicked()
@@ -6183,7 +6208,16 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         let (sum_x, sum_y) = s.points.iter().fold((0.0, 0.0), |acc, pt| (acc.0 + pt.x, acc.1 + pt.y));
         let n_pts = s.points.len() as f64;
         let target_centroid = Point::new(sum_x / n_pts, sum_y / n_pts);
-        let tq = map.screen(target_centroid);
+        let tq0 = map.screen(target_centroid);
+        // a drag in hand: this spot's target (the source goes with it) or its source is drawn where it will land
+        let shift = match &app.gesture {
+            Some(Gesture::SpotMove { spot, source, delta }) if *spot == i => {
+                let v = map.screen(Point::new(delta[0], delta[1])) - map.screen(Point::new(0.0, 0.0));
+                if *source { (egui::Vec2::ZERO, v) } else { (v, v) }
+            }
+            _ => (egui::Vec2::ZERO, egui::Vec2::ZERO),
+        };
+        let tq = tq0 + shift.0;
 
         let screen_pts: Vec<Pos2> = s.points.iter().map(|q| map.screen(*q)).collect();
 
@@ -6216,13 +6250,13 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             let alpha = if sel || app.ui.visualize_spots { 255 } else { 190 };
             if a.confirmed { Color32::from_rgba_unmultiplied(255, 166, 0, alpha) } else { Color32::from_rgba_unmultiplied(255, 228, 92, alpha) }
         });
-        draw_tinted_outline(p, &loops, egui::Vec2::ZERO, sel, tint);
+        draw_tinted_outline(p, &loops, shift.0, sel, tint);
 
         if s.mode != lcc_develop::SpotMode::Fill
             && let Some(o) = s.source_offset.filter(|_| sel || hot)
         {
-            let sq = map.screen(Point::new(target_centroid.x + o.x, target_centroid.y + o.y));
-            let offset = sq - tq;
+            let sq = map.screen(Point::new(target_centroid.x + o.x, target_centroid.y + o.y)) + shift.1;
+            let offset = sq - tq0;
             draw_unified_outline(p, &loops, offset, true);
 
             let diff = tq - sq;
@@ -6267,15 +6301,29 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     let r = (app.ui.remove_size as f64 * long) as f32;
     // a target or source under `q`: the selected spot's first, then the nearest pin or stroke
     let hit = |q: Pos2| {
-        let pin_hit = grips
+        let nearest = |reach: &dyn Fn(&(usize, bool, Pos2, f32)) -> f32| {
+            grips
+                .iter()
+                .filter(|g| g.2.distance(q) < reach(g))
+                .min_by(|a, b| {
+                    (Some(a.0) != active, a.2.distance(q)).partial_cmp(&(Some(b.0) != active, b.2.distance(q))).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied()
+        };
+        // a press on a pin is that spot's, whichever spot is selected and however wide the others' areas are; then the
+        // area around a pin (the selected spot's first)
+        if let Some(pin) = grips
             .iter()
-            .filter(|g| g.2.distance(q) < g.3.max(12.0))
+            .filter(|g| g.2.distance(q) < 12.0)
             .min_by(|a, b| {
-                (Some(a.0) != active, a.2.distance(q)).partial_cmp(&(Some(b.0) != active, b.2.distance(q))).unwrap_or(std::cmp::Ordering::Equal)
+                (a.2.distance(q), Some(a.0) != active).partial_cmp(&(b.2.distance(q), Some(b.0) != active)).unwrap_or(std::cmp::Ordering::Equal)
             })
-            .copied();
-        if pin_hit.is_some() {
-            return pin_hit;
+            .copied()
+        {
+            return Some(pin);
+        }
+        if let Some(near) = nearest(&|g| g.3.max(12.0)) {
+            return Some(near);
         }
         for (i, s) in d.spots.iter().enumerate() {
             let sel = Some(i) == active;
@@ -6330,27 +6378,33 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
-        // a spot that shows a generated fill stays where the fill was made (a nudge hid it, test note 5)
-        if d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some()) {
-            app.toast(ui.ctx(), crate::i18n::tr("A generated fill stays where it was made. Paint a new area to fill somewhere else."));
-            return;
-        }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source });
+        // the drag is drawn as it goes and applied once on release: one undo step, the fill worked out once
+        app.gesture = Some(Gesture::SpotMove { spot, source, delta: [0.0, 0.0] });
     }
-    if let Some(Gesture::SpotMove { spot, source }) = app.gesture.clone() {
+    if let Some(Gesture::SpotMove { spot, source, delta }) = app.gesture.clone() {
+        let mut delta = delta;
         if resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
         {
             let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
-            let dn = [n.x - n0.x, n.y - n0.y];
-            if dn != [0.0, 0.0] {
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
+            delta = [delta[0] + n.x - n0.x, delta[1] + n.y - n0.y];
+            if delta.iter().all(|v| v.is_finite()) {
+                app.gesture = Some(Gesture::SpotMove { spot, source, delta });
             }
         }
         if resp.drag_stopped() {
             app.gesture = None;
-            let _ = app.run("develop.endInteraction", json!({}));
+            if delta != [0.0, 0.0] {
+                // (a spot showing a generated fill goes stale where it is put: Put Back or Generate again, never paid for on its own)
+                let had_fill = d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some());
+                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta}));
+                if had_fill && !source {
+                    app.toast(
+                        ui.ctx(),
+                        crate::i18n::tr("The generated fill was made for the old place. Put Back shows it there again, or generate it again here."),
+                    );
+                }
+            }
         }
         return;
     }

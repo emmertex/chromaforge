@@ -147,7 +147,9 @@ fn background_requests_never_wait_and_failures_come_back_as_messages() {
         let e = s.execute(cmd, &p).unwrap_err().to_string();
         assert!(t.elapsed() < Duration::from_millis(500), "{cmd}");
         if Segmenter::AVAILABLE {
-            assert!(e.starts_with(NOT_INSTALLED), "{cmd}: {e}");
+            // Object clicks and the prepare step use the open SAM 2.1 under Automatic
+            let want = if p["kind"] == "prompt" { NOT_INSTALLED } else { "The SAM 2.1 model is not installed" };
+            assert!(e.starts_with(want), "{cmd}: {e}");
         } else {
             assert!(e.contains("not available"), "{cmd}: {e}");
         }
@@ -381,8 +383,13 @@ fn a_missing_model_is_model_missing_by_kind() {
         {
             let e = s.execute(cmd, &p).unwrap_err();
             if Segmenter::AVAILABLE {
-                assert_eq!(e.kind(), ErrorKind::ModelMissing(AiModel::Sam3), "{cmd} (background {background}): {e}");
-                assert!(e.to_string().starts_with(NOT_INSTALLED), "the message is unchanged: {e}");
+                // Object clicks and the prepare step use the open SAM 2.1 under Automatic; Describe without a models folder is SAM 3's
+                let open = p["kind"] != "prompt";
+                let want = if open { AiModel::Sam2 } else { AiModel::Sam3 };
+                assert_eq!(e.kind(), ErrorKind::ModelMissing(want), "{cmd} (background {background}): {e}");
+                if !open {
+                    assert!(e.to_string().starts_with(NOT_INSTALLED), "the message is unchanged: {e}");
+                }
             } else {
                 assert_eq!(e.kind(), ErrorKind::Other, "{cmd}: {e}");
             }
@@ -530,7 +537,7 @@ fn object_clicks_follow_the_chosen_model() {
     s.segmenter.dir = Some(root.join("sam3"));
     s.segmenter.models_root = Some(root.clone());
     let st = s.execute("ai.models.status", &json!({})).unwrap();
-    assert_eq!(st["objectModelInUse"], "sam3");
+    assert_eq!(st["objectModelInUse"], "sam2", "Automatic is the open model while SAM 3 is not installed");
     assert!(st["models"].as_array().unwrap().iter().any(|m| m["id"] == "sam2"));
     assert!(s.execute("ai.models.setObjectModel", &json!({"model": "sam5"})).is_err());
     let r = s.execute("ai.models.setObjectModel", &json!({"model": "sam2"})).unwrap();
