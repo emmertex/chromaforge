@@ -173,26 +173,29 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
         (hd, Some(a)) => {
             let (mx0, _, my0, _) = sides(hd);
             let (min_w, min_h) = (min_side.max(min_side * a), min_side.max(min_side / a));
+            // a frame already smaller than the minimum keeps the size it has as its floor (as in the unlocked
+            // branch): a shrinking drag may not enlarge it to the minimum
+            let (floor_w, floor_h) = (min_w.min(sr.width()), min_h.min(sr.height()));
             let c = sr.center();
             // Anchor: the opposite corner / edge midpoint. `build(n, o)` is the frame of width `n` that
             // keeps it, shifted by `o` along the anchored edge (edge handles only).
-            let (target_w, build): (f64, Box<dyn Fn(f64, f64) -> Rect>) = match hd {
+            let (target_w, lowest_w, build): (f64, f64, Box<dyn Fn(f64, f64) -> Rect>) = match hd {
                 CropHandle::Top | CropHandle::Bottom => {
                     let (ay, sy, edge) = if my0 { (sr.y1, -1.0, sr.y0) } else { (sr.y0, 1.0, sr.y1) };
-                    let nh = (sy * (edge + dy - ay)).max(min_h);
-                    (nh * a, Box::new(move |nw, o| vband(c.x + o, ay, sy, nw, a)))
+                    let nh = (sy * (edge + dy - ay)).max(floor_h);
+                    (nh * a, floor_h * a, Box::new(move |nw, o| vband(c.x + o, ay, sy, nw, a)))
                 }
                 CropHandle::Left | CropHandle::Right => {
                     let (ax, sx, edge) = if mx0 { (sr.x1, -1.0, sr.x0) } else { (sr.x0, 1.0, sr.x1) };
-                    let nw = (sx * (edge + dx - ax)).max(min_w);
-                    (nw, Box::new(move |nw, o| hband(ax, sx, c.y + o, nw, a)))
+                    let nw = (sx * (edge + dx - ax)).max(floor_w);
+                    (nw, floor_w, Box::new(move |nw, o| hband(ax, sx, c.y + o, nw, a)))
                 }
                 _ => {
                     let (ax, sx, ex) = if mx0 { (sr.x1, -1.0, sr.x0) } else { (sr.x0, 1.0, sr.x1) };
                     let (ay, sy, ey) = if my0 { (sr.y1, -1.0, sr.y0) } else { (sr.y0, 1.0, sr.y1) };
                     let (wx, wy) = (sx * (ex + dx - ax), sy * (ey + dy - ay));
-                    let nw = ((wx + wy * a) / 2.0).max(min_w);
-                    (nw, Box::new(move |nw, _| corner_rect(ax, sx, ay, sy, nw, a)))
+                    let nw = ((wx + wy * a) / 2.0).max(floor_w);
+                    (nw, floor_w, Box::new(move |nw, _| corner_rect(ax, sx, ay, sy, nw, a)))
                 }
             };
             let target_w = target_w.min(2.0 * w.max(h * a));
@@ -240,8 +243,8 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
                 }
                 None
             };
-            if place(min_w).is_some() {
-                let n = bisect_range(min_w, target_w.max(min_w), |n| place(n).is_some());
+            if place(lowest_w).is_some() {
+                let n = bisect_range(lowest_w, target_w.max(lowest_w), |n| place(n).is_some());
                 place(n).unwrap_or(sr)
             } else {
                 sr
@@ -889,6 +892,15 @@ mod tests {
         let shrink_v = drag(tiny, Top, p(0.5, 0.5), p(0.5, 0.5 + 1.0 / H), None);
         assert!(near(shrink_v.rect.y0, tiny.rect.y0) && near(shrink_v.rect.y1, tiny.rect.y1), "{:?}", shrink_v.rect);
         let grow = drag(tiny, Left, p(0.5, 0.5), p(0.5 - 20.0 / W, 0.5), None);
+        assert!(near(grow.rect.x0, 0.5 - 20.0 / W) && near(grow.rect.x1, tiny.rect.x1), "{:?}", grow.rect);
+        // the same with the aspect locked (1:1: the 3 px frame already has it): edges and a corner
+        let locked = Some(1.0);
+        for (handle, to) in [(Left, p(0.5 + 1.0 / W, 0.5)), (Top, p(0.5, 0.5 + 1.0 / H)), (TopLeft, p(0.5 + 1.0 / W, 0.5 + 1.0 / H))] {
+            let shrink = drag(tiny, handle, p(0.5, 0.5), to, locked);
+            let (w_px, h_px) = ((shrink.rect.x1 - shrink.rect.x0) * W, (shrink.rect.y1 - shrink.rect.y0) * H);
+            assert!(w_px <= 3.0 + 1e-6 && h_px <= 3.0 + 1e-6, "{handle:?}: a locked shrinking drag enlarged the frame to {w_px} x {h_px} px");
+        }
+        let grow = drag(tiny, Left, p(0.5, 0.5), p(0.5 - 20.0 / W, 0.5), locked);
         assert!(near(grow.rect.x0, 0.5 - 20.0 / W) && near(grow.rect.x1, tiny.rect.x1), "{:?}", grow.rect);
     }
 
