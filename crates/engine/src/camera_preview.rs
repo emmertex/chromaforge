@@ -4608,7 +4608,13 @@ mod tests {
                 assert_eq!((look.matrix, &look.hue_sat, look.tone), (fitted.matrix, &fitted.hue_sat, fitted.tone), "{name}");
             }
             let (_, info) = crate::files::load_bytes(&bytes, 400).unwrap();
-            assert_eq!(info.camera_tone, Some(look.tone), "{name}");
+            // the same fit by another path: equal up to float rounding (the nightly saw one-ulp
+            // differences on Linux), not bit for bit
+            let loaded = info.camera_tone.unwrap_or_else(|| panic!("{name}: no camera tone on load"));
+            let near = |a: f32, b: f32| (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1e-3);
+            let knots_near = loaded.knots().iter().zip(look.tone.knots()).all(|(a, b)| near(a[0], b[0]) && near(a[1], b[1]));
+            let chroma_near = loaded.chroma().iter().zip(look.tone.chroma()).all(|(a, b)| near(*a, *b));
+            assert!(knots_near && chroma_near, "{name}: {loaded:?} vs {:?}", look.tone);
         }
     }
 
