@@ -1195,6 +1195,47 @@ impl BlockContext<'_> {
                             Some(crate::ScalarKind::Float) => spirv::Op::FDiv,
                             _ => unimplemented!(),
                         },
+                        // Patch (no contraction): `OpFRem` is `a - b * trunc(a / b)` to the
+                        // driver, a multiply-add it may fuse, so it is written out.
+                        crate::BinaryOperator::Modulo
+                            if self.writer.no_contraction
+                                && left_ty_inner.scalar_kind()
+                                    == Some(crate::ScalarKind::Float) =>
+                        {
+                            let (quotient_id, whole_id, product_id) =
+                                (self.gen_id(), self.gen_id(), self.gen_id());
+                            block.body.push(Instruction::binary(
+                                spirv::Op::FDiv,
+                                result_type_id,
+                                quotient_id,
+                                left_id,
+                                right_id,
+                            ));
+                            block.body.push(Instruction::ext_inst_gl_op(
+                                self.writer.gl450_ext_inst_id,
+                                spirv::GlslStd450Op::Trunc,
+                                result_type_id,
+                                whole_id,
+                                &[quotient_id],
+                            ));
+                            block.body.push(Instruction::binary(
+                                spirv::Op::FMul,
+                                result_type_id,
+                                product_id,
+                                right_id,
+                                whole_id,
+                            ));
+                            block.body.push(Instruction::binary(
+                                spirv::Op::FSub,
+                                result_type_id,
+                                id,
+                                left_id,
+                                product_id,
+                            ));
+
+                            self.cached[expr_handle] = id;
+                            return Ok(());
+                        }
                         crate::BinaryOperator::Modulo => match left_ty_inner.scalar_kind() {
                             Some(crate::ScalarKind::Float) => spirv::Op::FRem,
                             Some(crate::ScalarKind::Sint) => {

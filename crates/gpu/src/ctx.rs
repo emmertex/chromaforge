@@ -1982,9 +1982,10 @@ mod tests {
     #[test]
     fn develop_kernels_ask_for_unfused_math() {
         use naga::back::spv;
-        // SPIR-V opcodes: the float arithmetic, and the instructions that sum products themselves
+        // SPIR-V opcodes: the float arithmetic, and the instructions the driver turns into sums
+        // of products itself (the matrix products, the dot product and the float remainder)
         const ARITHMETIC: [u32; 7] = [127, 129, 131, 133, 136, 142, 143];
-        const SUMS: [u32; 4] = [144, 145, 146, 148];
+        const SUMS: [u32; 5] = [140, 144, 145, 146, 148];
         const DECORATE: u32 = 71;
         const NO_CONTRACTION: u32 = 42;
         let consts = super::constants();
@@ -1992,6 +1993,7 @@ mod tests {
             var m = mat3x3<f32>(); var v = vec3<f32>(f32(P[0]));
             v = m * v + v * m + vec3<f32>(dot(v, v) + length(v) + distance(v, v));
             m = m * m;
+            v = v % vec3<f32>(3.0);
         }";
         let mut sources: Vec<String> = super::MODULES.iter().map(|m| super::module_source(m, &consts)).collect();
         sources.push(format!(
