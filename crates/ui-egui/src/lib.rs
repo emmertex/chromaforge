@@ -2715,6 +2715,7 @@ impl LccApp {
 
     /// Per-frame logic before layout (control channel, renders, shortcuts, drops).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        popup_typeahead::navigate(ctx);
         i18n::set_language(self.ui.language);
         self.frame_log.clear();
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
@@ -3539,6 +3540,11 @@ impl LccApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.layout(ui);
+        popup_typeahead::settle(ui.ctx());
+    }
+
+    fn layout(&mut self, ui: &mut egui::Ui) {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
         widgets::sync_section_folds(&ctx, &mut self.ui.section_open);

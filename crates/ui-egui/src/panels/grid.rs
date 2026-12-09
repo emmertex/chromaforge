@@ -2165,6 +2165,9 @@ pub fn label_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The spaces ahead of a colour label's name, where its dot is drawn.
+const LABEL_ROOM: &str = "\u{2003}\u{2002}";
+
 /// The colour label items of a menu (coloured dot + the label's name, then None and Edit Label
 /// Names…), `current` checked; each colour is widget `<widget>:<colour>` (`<widget>:none`) for
 /// the control channel. Returns the choice (`Some(None)`: None).
@@ -2172,13 +2175,15 @@ pub fn label_items(app: &mut LccApp, ui: &mut egui::Ui, current: Option<ColorLab
     let mut chosen = None;
     for l in ColorLabel::ALL {
         let name = crate::i18n::color_label(&app.session.catalog, l);
-        let resp = ui.horizontal(|ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::hover());
-            ui.painter().circle_filled(r.center(), 5.0, label_color(l));
-            ui.pick_label(current == Some(l), name)
-        });
-        register(ui.ctx(), format!("{widget}:{}", label_param(Some(l))), resp.inner.rect);
-        if resp.inner.clicked() {
+        // (one row like every other item, so its highlight covers the whole row; the dot is drawn in
+        // the room the leading spaces leave)
+        let resp = ui.pick_label(current == Some(l), format!("{LABEL_ROOM}{name}"));
+        // (the dot is centred in the width of the leading spaces, whatever the font makes of them)
+        let room = ui.painter().layout_no_wrap(LABEL_ROOM.to_string(), egui::TextStyle::Button.resolve(ui.style()), Color32::WHITE).size().x;
+        let dot = pos2(resp.rect.left() + ui.spacing().button_padding.x + room / 2.0, resp.rect.center().y);
+        ui.painter().circle_filled(dot, 5.0, label_color(l));
+        register(ui.ctx(), format!("{widget}:{}", label_param(Some(l))), resp.rect);
+        if resp.clicked() {
             chosen = Some(Some(l));
         }
     }
