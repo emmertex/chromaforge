@@ -895,8 +895,17 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         divider(ui);
         padded(ui, |ui| super::genfill::remove_section(app, ui, sel.clone().filter(|_| generative)));
     }
-    // (No buttons here act on a mask: masks are shown and managed in the Masking panel, so Remove never
-    // fills or generates into one the user cannot see from this panel.)
+    // Remove's own selection (never a mask: masks are shown and managed in the Masking panel)
+    // Heal and Clone keep their own tools: the selection is for Remove, Content-Aware and Generate
+    use lcc_develop::SpotMode;
+    let selectable = match sel.as_ref() {
+        Some((_, sp)) => matches!(sp.mode, SpotMode::Remove | SpotMode::Fill | SpotMode::Generate),
+        None => matches!(app.ui.remove_tool.as_str(), "remove" | "fill" | "generate"),
+    };
+    if selectable {
+        divider(ui);
+        padded(ui, |ui| remove_selection_section(app, ui, sel.as_ref().map(|(i, sp)| (*i, sp))));
+    }
 
     // --- Dedicated Selected Spot Section ---
     if let Some((i, sp)) = sel {
@@ -1830,5 +1839,60 @@ mod tests {
     fn short_times() {
         assert_eq!(super::short_time("2026-09-30T12:00:05"), "Sep 30, 2026, 12:00 PM");
         assert_eq!(super::short_time("2026-01-02"), "Jan 2, 2026");
+    }
+}
+
+/// The selection tools of the Remove panel. They write into the selected spot's own selection (a new spot when none is
+/// selected) and never touch the mask list.
+fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(usize, &lcc_develop::Spot)>) {
+    ui.label(egui::RichText::new(crate::i18n::tr("Selection")).strong());
+    let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
+    ui.horizontal_wrapped(|ui| {
+        if text_button(ui, "removeSelAdd", crate::i18n::tr("Add"), !app.ui.remove_sel_subtract).clicked() {
+            app.ui.remove_sel_subtract = false;
+        }
+        if text_button(ui, "removeSelSubtract", crate::i18n::tr("Subtract"), app.ui.remove_sel_subtract).clicked() {
+            app.ui.remove_sel_subtract = true;
+        }
+    });
+    // tools that wait for a stroke or a click on the photo
+    ui.horizontal_wrapped(|ui| {
+        for (key, id, label) in [("brush", "removeSelBrush", "Brush"), ("object", "removeSelObject", "Object"), ("colour", "removeSelColour", "Colour key")] {
+            let on = app.ui.remove_sel_tool.as_deref() == Some(key);
+            if text_button(ui, id, crate::i18n::tr(label), on).clicked() {
+                app.ui.remove_sel_tool = if on { None } else { Some(key.to_string()) };
+            }
+        }
+    });
+    if app.ui.remove_sel_tool.as_deref() == Some("colour") {
+        ui.add(egui::Slider::new(&mut app.ui.remove_sel_tolerance, 0.0..=100.0).text(crate::i18n::tr("Tolerance")));
+    }
+    // one-click selections
+    ui.horizontal_wrapped(|ui| {
+        for (kind, id, label) in [
+            ("subject", "removeSelSubject", "Subject"),
+            ("sky", "removeSelSky", "Sky"),
+            ("clothing", "removeSelClothing", "Clothing"),
+            ("people", "removeSelPeople", "People"),
+            ("background", "removeSelBackground", "Background"),
+        ] {
+            if text_button(ui, id, crate::i18n::tr(label), false).clicked()
+                && let Err(e) = app.run_typed("spot.selection", json!({"kind": kind, "op": op}))
+            {
+                app.ai_error(ui.ctx(), e, None);
+            }
+        }
+    });
+    if let Some((i, sp)) = sel
+        && sp.selection.as_ref().is_some_and(|s| !s.is_empty())
+    {
+        ui.horizontal_wrapped(|ui| {
+            if text_button(ui, "removeSelUndo", crate::i18n::tr("Undo Step"), false).clicked() {
+                let _ = app.run("spot.selection.undo", json!({"index": i}));
+            }
+            if text_button(ui, "removeSelClear", crate::i18n::tr("Clear Selection"), false).clicked() {
+                let _ = app.run("spot.selection.clear", json!({"index": i}));
+            }
+        });
     }
 }

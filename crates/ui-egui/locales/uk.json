@@ -2874,5 +2874,10 @@
   "Add to My Photos…": "Додати до моїх фото…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Показує фото цієї теки для перевірки, потім додає їх до каталогу на місці; жоден файл не змінюється",
   "Base curve": "Базова крива",
-  "Leave empty to remove what's painted. Text describes what to paint in.": "Залиште порожнім, щоб прибрати зафарбоване. Текст описує, що намалювати на цьому місці."
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Залиште порожнім, щоб прибрати зафарбоване. Текст описує, що намалювати на цьому місці.",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Залиште порожнім, щоб прибрати зафарбоване. Текст описує, що намалювати на цьому місці.",
+  "Add to the Remove Selection": "Додати до виділення для видалення",
+  "Clear the Remove Selection": "Очистити виділення для видалення",
+  "Undo Remove Selection Step": "Скасувати крок виділення для видалення",
+  "Describe what to paint, or use Remove to erase.": "Опишіть, що намалювати, або зітріть за допомогою «Видалити»."
 }

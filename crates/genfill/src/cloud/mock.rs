@@ -6,7 +6,7 @@
 //! |---|---|
 //! | OpenAI | `POST /v1/images/edits` (multipart) → `{data: [{b64_json}]}` |
 //! | Stability | `POST /v2beta/stable-image/edit/{inpaint,erase}` (multipart, `Accept: application/json`) → `{image, finish_reason, seed}` |
-//! | BFL | `POST /v1/flux-pro-1.0-fill`, `/v1/flux-tools/erase-v1` (JSON) → `{id, polling_url}`; `GET /v1/get_result?id=` → `{status: "Ready", result: {sample}}`; `GET /mock/sample/<id>.png` |
+//! | BFL | `POST /v1/flux-pro-1.0-fill`, `/v1/flux-tools/erase-v1`, `/v1/flux-kontext-pro` (JSON) → `{id, polling_url}`; `GET /v1/get_result?id=` → `{status: "Ready", result: {sample}}`; `GET /mock/sample/<id>.png` |
 //! | fal | `POST /fal-ai/flux-pro/v1/fill`, `/fal-ai/object-removal/mask` (JSON, data URIs) → `{request_id, status_url, response_url}`; `GET …/requests/<id>/status`, `GET …/requests/<id>` → `{images: [{url}]}` |
 //!
 //! Each request must carry the provider's auth header with the expected key (when one is set),
@@ -300,6 +300,23 @@ fn handle(mut s: TcpStream, st: &State) {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .insert(id.clone(), vec![fill(w, h, &rgb, &m, v.get("seed").and_then(Value::as_u64).map_or(0, |s| (s % 3) as u32))]);
+            reply_json(&mut s, 200, &json!({"id": id, "polling_url": format!("{}/v1/get_result?id={id}", st.base)}))
+        }
+        ("POST", "/v1/flux-kontext-pro") => {
+            // an instruction edit: the whole picture comes back edited (no mask is taken)
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            seen.fields = v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
+            let Some((w, h, rgb)) = v.get("input_image").and_then(Value::as_str).and_then(b64_decode).and_then(|i| png_decode_rgb(&i).ok()) else {
+                record(seen);
+                return reply_json(&mut s, 422, &json!({"detail": [{"loc": ["body", "input_image"], "msg": "invalid image", "type": "value_error"}]}));
+            };
+            seen.image = Some((w, h));
+            record(seen);
+            let all = vec![255u8; w * h];
+            st.results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), vec![fill(w, h, &rgb, &all, v.get("seed").and_then(Value::as_u64).map_or(0, |s| (s % 3) as u32))]);
             reply_json(&mut s, 200, &json!({"id": id, "polling_url": format!("{}/v1/get_result?id={id}", st.base)}))
         }
         ("GET", "/v1/get_result") => {

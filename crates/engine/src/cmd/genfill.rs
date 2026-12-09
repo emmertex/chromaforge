@@ -194,6 +194,15 @@ pub fn specs() -> Vec<CommandSpec> {
                 let i = spot_index(s, p, c)?;
                 let pr = provider(p, c)?;
                 let prompt = str_param(p, "prompt").unwrap_or_default().to_string();
+                // Remove with a written instruction edits what the selection covers; Generate paints what the text describes
+                let prompt = if bool_or(p, "instruction", false) {
+                    if prompt.trim().is_empty() {
+                        return Err(bad(c, "write what to change"));
+                    }
+                    format!("{}{}", lcc_genfill::cloud::EDIT_MARK, prompt.trim())
+                } else {
+                    prompt
+                };
                 let n = f64_or(p, "variations", 1.0).clamp(1.0, f64::from(crate::genfill::MAX_VARIATIONS)) as u32;
                 // more than one paid request is confirmed first (the panel shows the estimate and sends `confirm`)
                 // Generate on every area of the photo still without a fill, not only the selected one
@@ -485,5 +494,5 @@ fn spot_from_mask(s: &mut Session, id: crate::PhotoId, mid: u32, mode: SpotMode)
     }
     let size = (r / w.max(h) as f64).clamp(super::masks::SPOT_SIZE.0, super::masks::SPOT_SIZE.1);
     let share = area as f64 / (w * h).max(1) as f64;
-    Ok((Spot { mode, points, size, feather: 30.0, opacity: 100.0, source_offset: None, auto: None, generated: None }, share))
+    Ok((Spot { mode, points, size, feather: 30.0, opacity: 100.0, source_offset: None, auto: None, generated: None, selection: None }, share))
 }

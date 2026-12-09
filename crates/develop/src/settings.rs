@@ -2814,6 +2814,11 @@ pub struct Spot {
     /// Added by an automatic finder (Remove Dust), not drawn by hand; `None` once the user moves or resizes it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auto: Option<AutoSpot>,
+    /// The area Remove works on, chosen with Remove's own selection tools (brush, Subject, Sky, …, colour key). It is
+    /// never a mask: it is not in the mask list and mask sync, copy and paste never see it. `points` hold its fill
+    /// strokes (compiled from it), so the pipeline reads one thing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::remove_selection::RemoveSelection>,
 }
 
 impl Default for Spot {
@@ -2827,6 +2832,7 @@ impl Default for Spot {
             source_offset: None,
             generated: None,
             auto: None,
+            selection: None,
         }
     }
 }

@@ -219,19 +219,14 @@ pub struct PendingRemoval {
     pub question: String,
 }
 
-/// The prompt as it is sent. The fill services paint what the prompt *describes* in the area, so "remove the red patch"
-/// makes them paint a red patch (a dark red blob). A prompt that is an instruction to take something away is sent as no
-/// prompt at all: the service's Remove (erase) runs instead.
+/// Marks a prompt as an edit instruction (the same text as `lcc_genfill::cloud::EDIT_MARK`, which the services read).
+pub const EDIT_MARK: &str = "\u{1}edit\u{1}";
+
+/// The prompt as it is sent: trimmed, nothing more. The button decides what it means: Generate paints what it describes,
+/// Remove with text edits by instruction (the prompt then carries [`lcc_genfill::cloud::EDIT_MARK`]).
 pub fn effective_prompt(prompt: &str) -> String {
-    let t = prompt.trim();
-    let lower = t.to_lowercase();
-    let first: String = lower.split(|c: char| !c.is_alphabetic()).next().unwrap_or_default().to_string();
-    const REMOVE_WORDS: [&str; 8] = ["remove", "erase", "delete", "clean", "retouch", "fix", "heal", "hide"];
-    if REMOVE_WORDS.contains(&first.as_str()) || lower.starts_with("get rid of") || lower.starts_with("take out") || lower.starts_with("take away") {
-        String::new()
-    } else {
-        t.to_string()
-    }
+    // the button decides (Remove edits by instruction, Generate paints the description): the words are never guessed at
+    prompt.trim().to_string()
 }
 
 /// A Generate spot waiting for its turn: one job runs at a time, so a photo's other areas follow the first.
@@ -743,7 +738,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
     let info = source.info_or(w.header.clone());
     let lim = Limits::for_provider(w.provider);
     let p = plan(&w.spot, &w.settings, info.lens.as_ref(), src.width, src.height, lim)?;
-    let remove = w.prompt.trim().is_empty();
+    let remove = lcc_genfill::cloud::split_instruction(&w.prompt).1.is_empty();
     let n = w.variations.clamp(1, MAX_VARIATIONS);
     let total = p.requests(w.provider, n, remove);
     if total > MAX_REQUESTS {
@@ -782,7 +777,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
         variants,
         variant: 0,
         provider: w.provider.info().id.to_string(),
-        prompt: w.prompt.trim().to_string(),
+        prompt: lcc_genfill::cloud::split_instruction(&w.prompt).1.to_string(),
         stroke: w.spot.stroke_key(),
         scale: p.scale,
         made_for: Some(GenStroke { points: w.spot.points.clone(), size: w.spot.size }),

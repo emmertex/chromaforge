@@ -23,7 +23,7 @@ fn cap_color_range_samples(shape: &mut MaskShape) {
     }
 }
 
-fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
+pub(crate) fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     Ok(match kind {
         "brush" => MaskShape::Brush { strokes: vec![] },
         "linear" => {
@@ -161,7 +161,7 @@ fn seg_param(p: &Value) -> Option<lcc_develop::SegMask> {
 }
 
 /// What a new AI shape still needs once it is added.
-enum Later {
+pub(crate) enum Later {
     Nothing,
     /// Background mode: these Object clicks are segmented on the worker.
     Clicks(Vec<Point>, Vec<Point>),
@@ -176,7 +176,7 @@ enum Later {
 /// mode, say what to queue. An Object without clicks stays empty until the photo is clicked
 /// (the photo is analyzed meanwhile); a Prompt that matches nothing is an error. Shapes given
 /// with their `seg` need no model.
-fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
+pub(crate) fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let background = s.segmenter.background;
     match shape {
@@ -1721,6 +1721,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     source_offset: point(p, "source"),
                     generated: None,
                     auto: None,
+                    selection: None,
                 };
                 let id = s.active().ok_or_else(|| bad("spot.add", "no active photo"))?;
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();

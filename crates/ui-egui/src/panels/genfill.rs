@@ -345,9 +345,14 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         } else {
+            // Remove erases what the selection covers; with a written instruction it edits exactly that. Generate paints
+            // whatever the text describes.
+            if refused.is_none() && text_button(ui, "genfillRemove", crate::i18n::tr("Remove"), false).clicked() {
+                generate(app, ui.ctx(), index, &current, true);
+            }
             let label = if sp.generated.is_some() { "Generate Again" } else { "Generate" };
             if refused.is_none() && text_button(ui, "genfillGenerate", crate::i18n::tr(label), false).clicked() {
-                generate(app, ui.ctx(), index, &current);
+                generate(app, ui.ctx(), index, &current, false);
             }
         }
     });
@@ -424,7 +429,7 @@ fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: Option<(usi
             if let Some((index, provider)) = retry
                 && text_button(ui, "genfillRetry", crate::i18n::tr("Retry"), false).clicked()
             {
-                generate(app, ui.ctx(), index, provider);
+                generate(app, ui.ctx(), index, provider, false);
             }
             if text_button(ui, "genfillDismiss", crate::i18n::tr("Dismiss"), false).clicked() {
                 app.session.genfill.last = None;
@@ -435,7 +440,7 @@ fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: Option<(usi
 
 /// Generate: straight away when the provider is set up and agreed to; else the consent dialog
 /// (which shows what is sent) or a pointer to Settings for the key.
-fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Value) {
+fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Value, remove: bool) {
     let pid = provider["id"].as_str().unwrap_or("openai").to_string();
     if provider["configured"] != true {
         app.toast(
@@ -447,6 +452,13 @@ fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Valu
     }
     app.ui.genfill_provider = pid.clone();
     let (prompt, variations) = (app.ui.genfill.prompt.clone(), app.ui.genfill_variations.clamp(1, 4));
+    // Remove always uses the chosen service: text is an instruction edit, an empty box a plain generative erase (the local
+    // fill is the Content-Aware tool). Generate paints what the text describes, so it needs text.
+    if !remove && prompt.trim().is_empty() {
+        app.toast(ctx, crate::i18n::tr("Describe what to paint, or use Remove to erase."));
+        return;
+    }
+    let prompt = if remove && !prompt.trim().is_empty() { format!("{}{}", lcc_engine::genfill::EDIT_MARK, prompt.trim()) } else { prompt };
     if provider["consented"] != true {
         app.ui.genfill.preview = None;
         app.ui.dialog = Some(crate::state::Dialog::GenfillConsent { provider: pid, index, prompt, variations });

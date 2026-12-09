@@ -2273,5 +2273,9 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Sao chép ảnh từ một thư mục bạn chọn vào thư mục này; bạn có thể đổi điều đó ở bước xem lại",
   "Add to My Photos…": "Thêm vào Ảnh của tôi…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Cho xem lại ảnh trong thư mục này, rồi thêm vào catalog tại chỗ; không tệp nào bị đụng đến",
-  "Leave empty to remove what's painted. Text describes what to paint in.": "Để trống để xóa phần đã tô. Văn bản mô tả nội dung cần vẽ vào đó."
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Để trống để xóa phần đã tô. Văn bản mô tả nội dung cần vẽ vào đó.",
+  "Add to the Remove Selection": "Thêm vào vùng chọn cần xóa",
+  "Clear the Remove Selection": "Bỏ vùng chọn cần xóa",
+  "Undo Remove Selection Step": "Hoàn tác bước chọn vùng cần xóa",
+  "Describe what to paint, or use Remove to erase.": "Mô tả nội dung cần vẽ, hoặc dùng Xóa để tẩy bỏ."
 }

@@ -2878,5 +2878,10 @@
   "Add to My Photos…": "Añadir a Mis fotos…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Revisa las fotos de esta carpeta y luego las añade al catálogo donde están; no se toca ningún archivo",
   "Base curve": "Curva base",
-  "Leave empty to remove what's painted. Text describes what to paint in.": "Déjalo vacío para quitar lo pintado. El texto describe qué pintar en su lugar."
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Déjalo vacío para quitar lo pintado. El texto describe qué pintar en su lugar.",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Déjalo vacío para quitar lo pintado. El texto describe qué pintar en su lugar.",
+  "Add to the Remove Selection": "Añadir a la selección para quitar",
+  "Clear the Remove Selection": "Borrar la selección para quitar",
+  "Undo Remove Selection Step": "Deshacer paso de la selección para quitar",
+  "Describe what to paint, or use Remove to erase.": "Describe qué pintar o usa Quitar para borrar."
 }

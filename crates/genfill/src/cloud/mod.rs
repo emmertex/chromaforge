@@ -516,6 +516,18 @@ fn openai_size(w: usize, h: usize) -> &'static str {
 }
 
 /// Run one generation (see the module docs); results come back in the provider's sizes.
+/// Marks a prompt as an instruction to edit what the selection covers ("Remove red patch from skin. Leave the necklace as
+/// it is"), not a description of what to paint in. The services that edit by instruction get it as one.
+pub const EDIT_MARK: &str = "\u{1}edit\u{1}";
+
+/// Whether `prompt` is an edit instruction, and its text.
+pub fn split_instruction(prompt: &str) -> (bool, &str) {
+    match prompt.strip_prefix(EDIT_MARK) {
+        Some(t) => (true, t.trim()),
+        None => (false, prompt.trim()),
+    }
+}
+
 pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
     let key = key.trim();
     if key.is_empty() {
@@ -526,6 +538,13 @@ pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Contro
     }
     let n = r.variations.clamp(1, 8);
     let started = Instant::now();
+    let (instruction, text) = split_instruction(&r.prompt);
+    if instruction && text.is_empty() {
+        return Err(GenError::Provider("write what to change".into()));
+    }
+    if instruction && !matches!(p, Provider::OpenAi | Provider::Bfl) {
+        return Err(GenError::Provider(format!("{} cannot follow an edit instruction: use OpenAI or Black Forest Labs, or Generate", p.info().name)));
+    }
     let out = match p {
         Provider::OpenAi => openai(key, at, r, n, ctl),
         Provider::Stability => (0..n).map(|i| stability(key, at, r, i, ctl)).collect(),
@@ -590,7 +609,14 @@ fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Resul
 
 fn openai_with(model: &str, key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Result<Vec<Image>, GenError> {
     let (image, mask) = pngs(Provider::OpenAi, r)?;
-    let prompt = if r.prompt.trim().is_empty() { REMOVE_PROMPT.to_string() } else { r.prompt.trim().to_string() };
+    let (instruction, text) = split_instruction(&r.prompt);
+    let prompt = if text.is_empty() {
+        REMOVE_PROMPT.to_string()
+    } else if instruction {
+        format!("Edit only the masked area, following this instruction, and leave everything else exactly as it is: {text}")
+    } else {
+        text.to_string()
+    };
     let mut m = Multipart::new(r.seed);
     m.text("model", model)
         .text("prompt", &prompt)
@@ -708,9 +734,16 @@ fn fetch_image(p: Provider, at: &Endpoint, url: &str, ctl: &Control) -> Result<I
 
 fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: Instant) -> Result<Image, GenError> {
     let (image, mask) = pngs(Provider::Bfl, r)?;
-    let erase = r.prompt.trim().is_empty();
+    let (instruction, text) = split_instruction(&r.prompt);
+    let erase = text.is_empty();
     let seed = r.seed.wrapping_add(u64::from(i)) % 4_294_967_294;
-    let (path, body) = if erase {
+    let (path, body) = if instruction {
+        // FLUX Kontext edits the picture by instruction and takes no mask: only the selection is taken from the result
+        (
+            "/v1/flux-kontext-pro",
+            json!({"input_image": b64_encode(&image), "prompt": format!("{text}. Change nothing else."), "seed": seed, "output_format": "png", "safety_tolerance": 2, "prompt_upsampling": false}),
+        )
+    } else if erase {
         (
             "/v1/flux-tools/erase-v1",
             json!({"image": b64_encode(&image), "mask": b64_encode(&mask), "dilate_pixels": 4, "seed": seed, "output_format": "png", "safety_tolerance": 2}),
@@ -718,7 +751,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
     } else {
         (
             "/v1/flux-pro-1.0-fill",
-            json!({"image": b64_encode(&image), "mask": b64_encode(&mask), "prompt": r.prompt.trim(), "steps": 50, "guidance": 60, "seed": seed, "output_format": "png", "safety_tolerance": 2, "prompt_upsampling": false}),
+            json!({"image": b64_encode(&image), "mask": b64_encode(&mask), "prompt": text, "steps": 50, "guidance": 60, "seed": seed, "output_format": "png", "safety_tolerance": 2, "prompt_upsampling": false}),
         )
     };
     let headers = [("x-key", key.to_string()), ("Content-Type", "application/json".to_string()), ("Accept", "application/json".to_string())];

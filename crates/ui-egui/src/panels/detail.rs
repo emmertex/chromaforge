@@ -6355,6 +6355,20 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             _ => "remove",
         };
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
+        // an armed selection tool takes the stroke or click: it adds to (or subtracts from) the spot's own selection
+        if let Some(tool) = app.ui.remove_sel_tool.clone() {
+            let op = if app.ui.remove_sel_subtract { "subtract" } else { "add" };
+            let first = pts.first().copied().unwrap_or([0.5, 0.5]);
+            let params = match tool.as_str() {
+                "brush" => json!({"kind": "brush", "op": op, "points": pts, "size": app.ui.remove_size}),
+                "object" => json!({"kind": "object", "op": op, "at": first}),
+                _ => json!({"kind": "colour", "op": op, "at": first, "tolerance": app.ui.remove_sel_tolerance}),
+            };
+            if let Err(e) = app.run_typed("spot.selection", params) {
+                app.ai_error(ui.ctx(), e, None);
+            }
+            return;
+        }
         // Remove Options ▸ Detect Objects: the stroke picks the object under it instead of being the area
         if app.ui.remove_detect_objects && matches!(mode, "remove" | "generate") {
             let mode = if mode == "generate" { "generate" } else { "fill" };

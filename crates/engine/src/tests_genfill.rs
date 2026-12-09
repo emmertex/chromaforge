@@ -421,22 +421,54 @@ fn every_selected_area_is_generated_not_only_the_first() {
 }
 
 #[test]
-fn a_remove_instruction_is_sent_as_a_remove_not_painted_as_a_description() {
-    use crate::genfill::effective_prompt;
-    assert_eq!(effective_prompt("remove red patch from skin. Leave the necklace as it is"), "");
-    assert_eq!(effective_prompt("  Erase the sign"), "");
-    assert_eq!(effective_prompt("get rid of the cable"), "");
-    assert_eq!(effective_prompt("a lawn"), "a lawn");
-    assert_eq!(effective_prompt("removed paint on a wall"), "removed paint on a wall");
-    let dir = temp("remove-words");
+fn remove_with_an_instruction_edits_by_instruction_and_generate_paints_inpaint() {
+    let dir = temp("instruction");
     let (mut s, mock) = session(&dir, blue());
     s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
     s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
     s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
-    s.execute("spot.generate", &json!({"provider": "bfl", "prompt": "remove red patch from skin. Leave the necklace as it is"})).unwrap();
+    let words = "Remove red patch from skin. Leave the necklace as it is";
+    // Remove with the instruction: the instruction-edit endpoint, never the inpaint one
+    s.execute("spot.generate", &json!({"provider": "bfl", "prompt": words, "instruction": true})).unwrap();
     let paths: Vec<String> = mock.seen().into_iter().map(|x| x.path).collect();
-    assert!(paths.iter().any(|p| p.contains("erase")), "the erase service should run: {paths:?}");
-    assert!(!paths.iter().any(|p| p.contains("fill")), "the fill service would paint the words: {paths:?}");
+    assert!(paths.iter().any(|p| p.contains("kontext")), "the instruction edit should run: {paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("fill") || p.contains("erase")), "no inpaint for an instruction: {paths:?}");
+    // Generate with the same words: the inpaint request, the words describe what to paint
+    let (mut s2, mock2) = session(&dir, blue());
+    s2.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s2.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    s2.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    s2.execute("spot.generate", &json!({"provider": "bfl", "prompt": words})).unwrap();
+    let paths: Vec<String> = mock2.seen().into_iter().map(|x| x.path).collect();
+    assert!(paths.iter().any(|p| p.contains("fill")), "Generate is the inpaint request: {paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("kontext")), "{paths:?}");
+    // Remove with an empty box is the service's own erase, never the local fill
+    let (mut s3, mock3) = session(&dir, blue());
+    s3.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s3.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    s3.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    s3.execute("spot.generate", &json!({"provider": "bfl", "prompt": ""})).unwrap();
+    let paths: Vec<String> = mock3.seen().into_iter().map(|x| x.path).collect();
+    assert!(paths.iter().any(|p| p.contains("erase")), "an empty Remove is the service's erase: {paths:?}");
+    // a service with no instruction edit says so before anything is sent
+    let e = s.execute("spot.generate", &json!({"provider": "stability", "prompt": words, "instruction": true}));
+    assert!(e.is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_instruction_edit_changes_the_photo_only_inside_the_spot() {
+    let dir = temp("instruction-inside");
+    let (mut s, _mock) = session(&dir, blue());
+    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    let far = pixel(&mut s, 0.1, 0.1);
+    let near_before = pixel(&mut s, 0.5, 0.5);
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    // (the service returns the whole picture blue: only the spot may show it)
+    s.execute("spot.generate", &json!({"provider": "bfl", "prompt": "make it blue", "instruction": true})).unwrap();
+    assert_eq!(pixel(&mut s, 0.1, 0.1), far, "far from the spot nothing changes");
+    assert_ne!(pixel(&mut s, 0.5, 0.5), near_before, "inside the spot the edit shows");
     let _ = std::fs::remove_dir_all(dir);
 }
 

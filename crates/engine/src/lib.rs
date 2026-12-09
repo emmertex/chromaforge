@@ -3240,6 +3240,7 @@ mod tests_fuzz_lightroom;
 mod tests_genfill;
 #[cfg(test)]
 mod tests_gpu_text;
+mod tests_remove_sel;
 #[cfg(test)]
 mod tests_history_cursor;
 #[cfg(test)]

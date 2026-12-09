@@ -1889,6 +1889,15 @@ pub struct UiState {
     pub remove_tool: String,
     /// Tools ▸ Remove Options ▸ Detect Objects: a Remove stroke picks the object under it (`spot.detectObject`).
     pub remove_detect_objects: bool,
+    /// Remove's own selection: the tool armed for the next stroke or click ("brush", "object" or "colour"), and whether it
+    /// adds or subtracts ("add" / "subtract"). Never a mask tool.
+    #[serde(skip)]
+    pub remove_sel_tool: Option<String>,
+    #[serde(skip)]
+    pub remove_sel_subtract: bool,
+    /// The colour key's tolerance, 0..100.
+    #[serde(skip)]
+    pub remove_sel_tolerance: f32,
     /// The brush's Size (Lightroom's 1..100, a size on the screen: the core is [`brush_core_points`] at
     /// every zoom; a stroke stores it in photo units as painted), Feather, Flow and Density.
     pub brush_size: f32,
@@ -3177,6 +3186,9 @@ impl Default for UiState {
             wb_sample: 5,
             remove_tool: "remove".into(),
             remove_detect_objects: false,
+            remove_sel_tool: None,
+            remove_sel_subtract: false,
+            remove_sel_tolerance: 30.0,
             brush_size: BRUSH_SIZE_DEFAULT,
             brush_feather: 50.0,
             brush_flow: 60.0,

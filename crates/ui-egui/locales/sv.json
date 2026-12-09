@@ -2467,5 +2467,9 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Kopierar fotona i en mapp du väljer till den här mappen; i granskningen kan du ändra det",
   "Add to My Photos…": "Lägg till i Mina foton…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Granskar fotona i den här mappen och lägger sedan till dem i katalogen där de ligger; ingen fil rörs",
-  "Leave empty to remove what's painted. Text describes what to paint in.": "Lämna tomt för att ta bort det målade. Texten beskriver vad som ska målas in."
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Lämna tomt för att ta bort det målade. Texten beskriver vad som ska målas in.",
+  "Add to the Remove Selection": "Lägg till i borttagningsmarkeringen",
+  "Clear the Remove Selection": "Rensa borttagningsmarkeringen",
+  "Undo Remove Selection Step": "Ångra steg i borttagningsmarkeringen",
+  "Describe what to paint, or use Remove to erase.": "Beskriv vad som ska målas, eller använd Ta bort för att radera."
 }

@@ -282,3 +282,21 @@ loopback addresses are accepted there, so a key can't be sent elsewhere by mista
 | `genfill.results` | `{}` | every generation in the library for the photo: id, service, prompt, when, the spot that keeps it |
 | `spot.restoreGenerated` | `{id}` | shows that generation again (its spot, or a new spot where it was made) |
 | `genfill.status`, `genfill.cancel` | `{}` | the running generation |
+
+## Remove's own selection
+
+Remove has its own selection, stored on the spot (`Spot.selection`). It is never a mask: it is not in the mask list and
+mask sync, copy and paste never see it. It is a list of parts, each adding or subtracting an area (one undo step each):
+
+| Command | Params | What it does |
+|---|---|---|
+| `spot.selection` | `{index?, op: add\|subtract, kind: brush\|subject\|sky\|background\|clothing\|people\|object\|colour, points?, size?, at?, box?, rgb?, tolerance?}` | adds a part; makes a spot when none is selected. Subject, Sky, Clothing, People, Object and Background run Masking's models into the selection; `colour` keys a green, blue or grey screen (`at` or `rgb`, `tolerance` 0..100) |
+| `spot.selection.undo` | `{index?}` | takes the last part back |
+| `spot.selection.clear` | `{index?, keepSpot?}` | drops the selection |
+
+The selection is compiled into the spot's fill strokes (at most 900 dabs), so Content-Aware, Heal and Clone read one thing.
+
+With a selection, **Remove** erases what it covers. With text in the prompt box it edits by instruction (`spot.generate`
+with `instruction: true`): OpenAI's image edit, or FLUX Kontext for Black Forest Labs, which takes no mask, so the result is
+taken only inside the spot. **Generate** paints what the text describes (an inpaint). Stability and fal have no instruction
+edit here and say so.
