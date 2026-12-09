@@ -528,6 +528,22 @@ fn a_cancel_during_the_read_stops_an_original_or_dng_export_before_its_next_stag
     }
 }
 
+/// The DNG export of a raw writes its own geometry as it is, so a gain table map (positioned on the active area) goes into
+/// the DNG with the rest of the look, for the lossless, Deflate and uncompressed packings (the lossy one frames its own
+/// picture, see `lossy_dng.rs`).
+#[test]
+fn a_dng_export_keeps_the_gain_table_map() {
+    use crate::export::DngCompression;
+    let (bytes, map) = crate::tests_xmp::synthetic_dng_with_gain_table_map();
+    let (mut s, id, _dir) = library_of_one_file("Shot.dng", &bytes, "export-dng-gain-map");
+    for dng_compression in [DngCompression::Lossless, DngCompression::Deflate, DngCompression::Uncompressed] {
+        let o = ExportOptions { format: ExportFormat::Dng, dng_compression, ..Default::default() };
+        let e = export_photo(&mut s, id, &o, 1).unwrap();
+        let back = lcc_raw::decode(&e.bytes).expect("our DNG decodes");
+        assert_eq!(back.color.profile.gain_table_map.as_ref(), Some(&map), "{dng_compression:?}: the map is kept");
+    }
+}
+
 /// A DNG export polls the cancel between its stages (read, probe, decode, colour, write), and a cancel at any of those
 /// polls ends the photo as cancelled rather than as a result (FX-219).
 #[test]

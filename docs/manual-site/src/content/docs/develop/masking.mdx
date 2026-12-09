@@ -27,7 +27,7 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
    <Shot name="mask-4-radial" alt="A radial mask around the sun" />
 
-5. **Leave the tool** to see the result without the overlay. After a brush stroke the overlay stays on until a mask slider moves.
+5. **Leave the tool** to see the result without the overlay. On a new mask the overlay stays on after a brush stroke until you move one of the mask's sliders; from then on you see the effect, and **O** brings the overlay back.
 
    <Shot name="mask-5-result" alt="The finished photo with both masks applied" />
 
@@ -39,9 +39,12 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 - **Delete**, **X** and the tool keys act only on a tool that is on screen, not on a saved panel in the grid, Compare, Survey or full-screen preview.
 
+- **New or existing**: a tool key starts a new mask, and the mask begins where you press on the photo. To work on a mask you already have, click it, then use its **Add** or **Subtract**. A press on a mask's pin selects that mask (drag to move it), whichever tool is ready. After you open Masks or move to another photo, pick the mask you want to work on.
+- **Overlay**: the mask tint, outlines and handles follow **Tool Overlay** and **Show Pins**; an overlay you switch off stays off.
+
 - **Create from the photo**: Object, Describe (text prompt), Subject, Sky, Background, People, Remembered (reuse a saved selection). AI selections need their model installed.
 - **Draw**: Brush, Linear, Radial.
-  - Resize the brush with `[` / `]`, the mouse wheel, or two-finger trackpad scrolling (scrolling up enlarges the brush, matching Lightroom Classic). To turn the scroll gesture the other way, enable **Invert brush resize direction** under **Settings ▸ Interface**.
+  - Resize the brush (with Masks open) with `[` / `]`, the mouse wheel, or two-finger trackpad scrolling (scrolling up enlarges the brush, matching Lightroom Classic). To turn the scroll gesture the other way, enable **Invert brush resize direction** under **Settings ▸ Interface**.
   - By keyboard: Tab to the brush handle on the photo, **Return** puts the brush down and the arrow keys paint ([Accessibility](../../platforms/accessibility/)).
 - **Style Brush** (from Capture One): under the Create New Mask tiles, once you have saved an effect preset. Pick an effect and a new Brush mask starts with its sliders (and its brush settings) already set; paint, and the effect goes where you paint. One undo removes the empty mask again. Command: `mask.styleBrush`.
 

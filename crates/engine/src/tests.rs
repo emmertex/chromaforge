@@ -1690,10 +1690,12 @@ fn ai_masks_without_the_model_explain_themselves() {
     assert!(e.contains("SAM 3") || e.contains("not available"), "{e}");
     let e = s.execute("mask.add", &json!({"kind": "prompt", "text": "sky"})).unwrap_err().to_string();
     assert!(e.contains("SAM 3") || e.contains("not available"), "{e}");
-    let empty = std::env::temp_dir().join(format!("lc-no-sam3-{}", std::process::id()));
-    s.segmenter.dir = Some(empty.clone());
+    let root = std::env::temp_dir().join(format!("lc-no-sam-{}", std::process::id()));
+    s.segmenter.dir = Some(root.join("sam3"));
     let e = s.execute("mask.objectPoint", &json!({"x": 0.5, "y": 0.5})).unwrap_err().to_string();
-    assert!(e.contains(&empty.display().to_string()) || e.contains("not available"), "names the folder: {e}");
+    // Automatic is SAM 2.1, the open model, whose folder sits beside SAM 3's
+    let named = e.contains("SAM 2.1") && e.contains(&root.display().to_string());
+    assert!(named || e.contains("not available"), "names the folder: {e}");
     assert_eq!(s.develop_of(id).unwrap().masks.len(), 1);
     // bad input is an error, not a crash
     assert!(s.execute("mask.objectPoint", &json!({"x": 1.5, "y": 0.5})).is_err());

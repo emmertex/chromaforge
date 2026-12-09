@@ -346,20 +346,49 @@ impl<T: Copy + Default> Image<T> {
     }
     /// Apply an EXIF orientation (stored → displayed).
     /// [`Self::oriented`] without a copy when `o` is the identity.
-    pub fn into_oriented(self, o: lcc_geom::Orientation) -> Self {
+    pub fn into_oriented(self, o: lcc_geom::Orientation) -> Self
+    where
+        T: Send + Sync,
+    {
         if o == lcc_geom::Orientation::Normal { self } else { self.oriented(o) }
     }
 
-    pub fn oriented(&self, o: lcc_geom::Orientation) -> Self {
-        let (flip, turns) = o.to_parts();
-        let mut img = if flip { self.flip_h() } else { self.clone() };
-        match turns {
-            1 => img = img.rotate_cw(),
-            2 => img = img.rotate_180(),
-            3 => img = img.rotate_180().rotate_cw(),
-            _ => {}
+    /// Apply an EXIF orientation (stored → displayed) in one pass: each displayed pixel is read from where it is
+    /// stored and written once, rows in parallel. (A flip followed by up to two turns made as many as three full
+    /// copies, which for a large photo was most of the time spent on orientation; idea from upstream #5277.) A buffer shorter than its size reads as `T::default()` where pixels are missing.
+    pub fn oriented(&self, o: lcc_geom::Orientation) -> Self
+    where
+        T: Send + Sync,
+    {
+        use lcc_geom::Orientation as O;
+        let (w, h) = (self.width, self.height);
+        if o == O::Normal || w == 0 || h == 0 {
+            return self.clone();
         }
-        img
+        let turned = matches!(o, O::Transpose | O::Rotate90 | O::Transverse | O::Rotate270);
+        let (ow, oh) = if turned { (h, w) } else { (w, h) };
+        // the stored pixel shown at (x, y) of the oriented image
+        let source = |x: usize, y: usize| -> (usize, usize) {
+            let (rx, ry) = (ow - 1 - x, oh - 1 - y);
+            match o {
+                O::Normal => (x, y),
+                O::FlipH => (rx, y),
+                O::Rotate180 => (rx, ry),
+                O::FlipV => (x, ry),
+                O::Transpose => (y, x),
+                O::Rotate90 => (y, rx),
+                O::Transverse => (ry, rx),
+                O::Rotate270 => (ry, x),
+            }
+        };
+        let mut out = Self::new(ow, oh);
+        par_rows(&mut out.data, ow, |y, row| {
+            for (x, px) in row.iter_mut().enumerate() {
+                let (sx, sy) = source(x, y);
+                *px = self.data.get(sy * w + sx).copied().unwrap_or_default();
+            }
+        });
+        out
     }
 }
 
@@ -582,13 +611,19 @@ mod tests {
 
     #[test]
     fn orientation_matches_geom_mapping() {
-        let img = Image::<u32>::from_fn(5, 3, |x, y| (y * 10 + x) as u32);
-        for v in 1..=8 {
-            let o = Orientation::from_exif(v);
-            let out = img.oriented(o);
-            for (sx, sy) in [(0usize, 0usize), (4, 0), (2, 1), (0, 2)] {
-                let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, 5.0, 3.0);
-                assert_eq!(out.get(dx as usize, dy as usize), img.get(sx, sy), "orientation {v}");
+        // every pixel, on sizes that are odd, even, wider and taller, and a single row and column
+        for (w, h) in [(5usize, 3usize), (4, 6), (65, 37), (1, 7), (7, 1), (1, 1)] {
+            let img = Image::<u32>::from_fn(w, h, |x, y| (y * w + x) as u32);
+            for v in 1..=8 {
+                let o = Orientation::from_exif(v);
+                let out = img.oriented(o);
+                let turned = matches!(v, 5..=8);
+                assert_eq!((out.width, out.height), if turned { (h, w) } else { (w, h) }, "orientation {v}");
+                for (sx, sy) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                    let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, w as f64, h as f64);
+                    assert_eq!(out.get(dx as usize, dy as usize), img.get(sx, sy), "orientation {v} at {w}×{h}");
+                }
+                assert_eq!(img.clone().into_oriented(o).data, out.data);
             }
         }
     }

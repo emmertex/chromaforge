@@ -19,6 +19,13 @@ use crate::types::Asset;
 /// The service name links are written under.
 pub const SERVICE: &str = "immich";
 
+/// The asset's content SHA-1 as the link remembers it (`remote_checksum`). Only an asset Immich
+/// hashed: an external-library asset's `checksum` is the hash of its path (see the module doc), and
+/// device sync reads `remote_checksum` as the content hash of a link-only photo's original.
+pub fn content_checksum(a: &Asset) -> Option<String> {
+    (!a.checksum.is_empty() && a.library_id.is_none()).then(|| a.checksum.clone())
+}
+
 /// How an asset was matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatchKind {
@@ -39,7 +46,8 @@ pub struct Match {
 pub struct Index {
     by_sha1: HashMap<String, PhotoId>,
     by_name: HashMap<(String, String, u64), Vec<PhotoId>>,
-    by_path: HashMap<String, PhotoId>,
+    /// Local path → (photo, its file size).
+    by_path: HashMap<String, (PhotoId, u64)>,
     maps: Vec<crate::extlib::PathMap>,
 }
 
@@ -59,7 +67,7 @@ impl Index {
 
     /// An index that also links external-library assets by path through `maps`.
     pub fn with_path_maps(cat: &Catalog, maps: &[crate::extlib::PathMap]) -> Index {
-        let mut by_path: HashMap<String, PhotoId> = HashMap::new();
+        let mut by_path: HashMap<String, (PhotoId, u64)> = HashMap::new();
         let mut by_sha1: HashMap<String, PhotoId> = HashMap::new();
         let mut by_name: HashMap<(String, String, u64), Vec<PhotoId>> = HashMap::new();
         for p in cat.photos().filter(|p| eligible(p)) {
@@ -72,9 +80,9 @@ impl Index {
             if !maps.is_empty()
                 && let lcc_catalog::Source::File { path } = &p.source
             {
-                let e = by_path.entry(path_key(path)).or_insert(p.id);
-                if p.id < *e {
-                    *e = p.id;
+                let e = by_path.entry(path_key(path)).or_insert((p.id, p.file_size));
+                if p.id < e.0 {
+                    *e = (p.id, p.file_size);
                 }
             }
             if let Some(t) = &p.captured
@@ -97,9 +105,19 @@ impl Index {
         }
         if a.library_id.is_some()
             && let Some(local) = crate::extlib::to_local(&self.maps, &a.original_path)
-            && let Some(id) = self.by_path.get(&path_key(&local))
+            && let Some((id, size)) = self.by_path.get(&path_key(&local))
         {
-            return Some(Match { photo: *id, asset_id: a.id.clone(), kind: MatchKind::Path });
+            // A mapped path alone is a guess (a mapping row that is wrong, two rows that resolve the
+            // same way): the file size says whether it is the same file. Both sizes known and equal:
+            // the link. One of them unknown: a probable link, for the user to confirm. Different: not
+            // this photo (the file changed since Immich's scan, or the mapping is wrong).
+            match (a.file_size(), *size) {
+                (Some(want), have) if have > 0 && want == have => {
+                    return Some(Match { photo: *id, asset_id: a.id.clone(), kind: MatchKind::Path });
+                }
+                (Some(_), have) if have > 0 => {}
+                _ => return Some(Match { photo: *id, asset_id: a.id.clone(), kind: MatchKind::Probable }),
+            }
         }
         let key = (a.original_file_name.to_lowercase(), a.local_capture()?, a.file_size()?);
         match self.by_name.get(&key).map(Vec::as_slice) {
@@ -156,7 +174,7 @@ pub fn link_ops(cat: &Catalog, index: &Index, account: &str, assets: &[Asset], n
             service: SERVICE.to_string(),
             account_id: account.to_string(),
             remote_id: a.id.clone(),
-            remote_checksum: (!a.checksum.is_empty()).then(|| a.checksum.clone()),
+            remote_checksum: content_checksum(a),
             remote_updated_at: a.updated_at.clone(),
             last_synced_at: Some(now.to_string()),
             sync_state: keep_state.unwrap_or(state),

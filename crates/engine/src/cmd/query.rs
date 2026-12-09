@@ -10,8 +10,14 @@ use super::{CommandSpec, always, bad, cmd, has_active};
 use crate::{LibrarySource, Session};
 
 pub fn photo_summary(p: &Photo) -> Value {
+    // where the original is, so a script can act on the file a result names (null for a demo photo)
+    let path = match &p.source {
+        lcc_catalog::Source::File { path } => Some(path.as_str()),
+        lcc_catalog::Source::Demo { .. } => None,
+    };
     json!({
         "id": p.id.0,
+        "path": path,
         "fileName": p.file_name,
         "format": p.format,
         "kind": p.kind,

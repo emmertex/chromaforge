@@ -148,6 +148,8 @@
   "Last checked {n} hours ago": "Senast kontrollerat för {n} timmar sedan",
   "Last checked {n} minutes ago": "Senast kontrollerat för {n} minuter sedan",
   "Last checked {n} seconds ago": "Senast kontrollerat för {n} sekunder sedan",
+  "Last opened {date}": "Senast öppnad {date}",
+  "Last opened {n} days ago": "Senast öppnad för {n} dagar sedan",
   "Last synced on {date}": "Senast synkad {date}",
   "Last synced {n} h ago": "Senast synkad för {n} h sedan",
   "Last synced {n} min ago": "Senast synkad för {n} min sedan",
