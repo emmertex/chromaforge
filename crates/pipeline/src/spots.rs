@@ -1150,7 +1150,7 @@ mod tests {
         let kept: Vec<u128> = std::fs::read_dir(&dir)
             .map(|r| r.flatten().filter_map(|e| u128::from_str_radix(e.path().file_stem()?.to_str()?, 16).ok()).collect())
             .unwrap_or_default();
-        let solved_again: Vec<u128> = FILLS_SOLVED.lock().unwrap()[mid..].iter().copied().filter(|k| kept.contains(k)).collect();
+        let solved_again: Vec<u128> = FILLS_SOLVED.lock().unwrap()[mid..].iter().map(|(k, _)| *k).filter(|k| kept.contains(k)).collect();
         set_fill_cache_dir(None);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(solved_again.is_empty(), "the fill was solved again instead of read from disk");
