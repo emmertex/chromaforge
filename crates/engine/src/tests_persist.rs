@@ -637,3 +637,57 @@ fn closing_the_library_makes_the_saver_forget_what_it_cached() {
     s.close_library().unwrap();
     assert_eq!(cached(&s), 0, "the closed library's file is not trusted by the next one");
 }
+
+/// A library whose own presets.json (`presets`, or none) is read by a session that had another library open.
+fn switch_to(s: &mut Session, name: &str, presets: Option<serde_json::Value>) -> MemStore {
+    s.close_library().unwrap();
+    let files = MemStore::new();
+    if let Some(p) = presets {
+        files.set("presets.json", serde_json::to_vec(&p).unwrap());
+    }
+    let stores = LibraryStores { dir: name.into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    files
+}
+
+fn user_names(s: &Session) -> Vec<String> {
+    s.presets.iter().filter(|p| !p.builtin).map(|p| format!("{}={}", p.id, p.name)).collect()
+}
+
+/// In a library's own store (the session has no app store), switching libraries in one session shows the new library's
+/// user presets only: the old library's are not carried over, and the next save of the new presets.json does not write
+/// them into it. (The settings panel switches libraries on the same session.)
+#[test]
+fn a_library_switch_shows_only_the_new_librarys_own_presets() {
+    let preset = |id: &str, name: &str| json!({"id": id, "name": name, "group": "G", "settings": {}});
+    let mut s = Session::new();
+    let a = MemStore::new();
+    a.set("presets.json", serde_json::to_vec(&json!({"user": [preset("a-only", "From A"), preset("same", "A's same")]})).unwrap());
+    let stores = LibraryStores { dir: "a".into(), catalog: Box::new(MemStore::new()), files: Box::new(a), on_disk: false };
+    s.open_library_in(stores, false).unwrap();
+    assert!(!s.uses_app_store());
+    assert_eq!(user_names(&s), ["a-only=From A", "same=A's same"]);
+
+    // a library with no presets.json of its own (a new one): no user presets at all
+    let b = switch_to(&mut s, "b", None);
+    assert_eq!(user_names(&s), Vec::<String>::new(), "library B has none of its own");
+    s.presets.iter_mut().for_each(|_| {});
+    s.persist().unwrap();
+    s.flush_presets();
+    let written = String::from_utf8_lossy(&b.get("presets.json").unwrap_or_default()).into_owned();
+    assert!(!written.contains("From A") && !written.contains("a-only"), "A's presets were written into B's presets.json: {written}");
+
+    // a library whose own preset has the id of one A had: B's is the one shown, without a warning about a built-in id
+    let a = switch_to(&mut s, "a-again", Some(json!({"user": [preset("a-only", "From A"), preset("same", "A's same")]})));
+    drop(a);
+    let b = switch_to(&mut s, "b2", Some(json!({"user": [preset("same", "From B")]})));
+    assert_eq!(user_names(&s), ["same=From B"]);
+    let warnings = s.take_library_warnings();
+    assert!(!warnings.iter().any(|w| w.contains("presets.json")), "{warnings:?}");
+    s.presets.iter_mut().for_each(|_| {});
+    s.persist().unwrap();
+    s.flush_presets();
+    let written = String::from_utf8_lossy(&b.get("presets.json").unwrap_or_default()).into_owned();
+    assert!(written.contains("From B"), "{written}");
+    assert!(!written.contains("From A") && !written.contains("A's same") && !written.contains("a-only"), "{written}");
+}
