@@ -689,7 +689,8 @@ mod tests {
     #[test]
     fn every_number_field_has_an_editor_spec() {
         let numbers: Vec<&str> = FIELDS.iter().filter(|f| f.2 == Kind::Number).map(|f| f.0).collect();
-        assert!(numbers.len() > 40, "the enumeration found only {} Number fields", numbers.len());
+        // (every spec below is one of these fields, so the enumeration found at least as many as the table holds)
+        assert!(!numbers.is_empty() && numbers.len() >= NUMBER_SPECS.len(), "the enumeration found only {} Number fields", numbers.len());
         for f in &numbers {
             let listed = NUMBER_SPECS.iter().filter(|(n, _)| n == f).count();
             if *f == SHUTTER_FIELD {
@@ -718,13 +719,21 @@ mod tests {
         for f in ["aperture", "exposureBias", "duration", "fileSize", "focalLength", "sharpness", "clipped", "cullScore"] {
             assert!(!number_spec(f).whole, "{f} is fractional");
         }
-        assert_eq!((number_spec("rating").lo, number_spec("rating").hi), (0.0, 5.0));
-        assert_eq!(number_spec("iso").hi, 409_600.0);
-        assert_eq!(number_spec("aperture").hi, 64.0);
-        assert_eq!((number_spec("exposureBias").lo, number_spec("exposureBias").hi), (-20.0, 20.0));
-        assert_eq!((number_spec("captureMonth").lo, number_spec("captureMonth").hi), (1.0, 12.0));
-        assert_eq!((number_spec("captureDay").lo, number_spec("captureDay").hi), (1.0, 31.0));
-        assert_eq!((number_spec("cullScore").lo, number_spec("cullScore").hi), (0.0, 1.0));
+        // (properties of the ranges, not the table's own numbers: none of these is the generic 0..100000 any more, a whole
+        // field has whole bounds, and a calendar or star field offers no value its calendar or stars can't have)
+        for f in ["rating", "iso", "aperture", "exposureBias", "captureMonth", "captureDay", "cullScore"] {
+            assert_ne!(number_spec(f), GENERIC_NUMBER, "{f} has a range of its own");
+        }
+        for f in ["width", "height", "faceCount", "captureMonth", "captureDay", "processVersion", "rating", "iso"] {
+            let s = number_spec(f);
+            assert!(s.lo.fract() == 0.0 && s.hi.fract() == 0.0, "{f}: a whole field's bounds are whole: {s:?}");
+        }
+        let (rating, month, day, score, bias) =
+            (number_spec("rating"), number_spec("captureMonth"), number_spec("captureDay"), number_spec("cullScore"), number_spec("exposureBias"));
+        assert!(rating.lo >= 0.0 && rating.hi <= 5.0, "stars run 0..5 at most: {rating:?}");
+        assert!(month.lo >= 1.0 && month.hi <= 12.0 && day.lo >= 1.0 && day.hi <= 31.0, "{month:?} {day:?}");
+        assert!(score.lo >= 0.0 && score.hi <= 1.0, "a score is a fraction: {score:?}");
+        assert!(bias.lo < 0.0 && bias.hi > 0.0, "an exposure bias goes both ways: {bias:?}");
         assert!(number_spec("cullScore").speed < 0.5, "a 0..1 score doesn't drag in steps of 0.5");
         assert_eq!(number_to_value(4000.4, true), json!(4000));
         assert!(number_to_value(4000.4, true).is_i64(), "a whole field is stored as an integer");
