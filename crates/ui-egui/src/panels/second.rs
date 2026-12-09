@@ -350,14 +350,14 @@ struct Shown {
 /// hovered shows only while it is [`super::compare::live`] (in the catalog and not in Recently Deleted).
 /// `now` (s) picks the Slideshow's photo.
 fn shown(app: &mut LccApp, ctx: &egui::Context, now: f64) -> Shown {
-    use super::compare::{compare_pair, live, survey_photos};
+    use super::compare::{live, survey_photos};
     let active = app.session.active();
     let one = |p: Option<PhotoId>| Shown { total: usize::from(p.is_some()), photos: p.into_iter().collect() };
     match app.ui.second_mode {
         SecondMode::Loupe => one(active),
         SecondMode::Live => one(app.ui.hovered_photo.map(PhotoId).filter(|p| live(app, *p)).or(active)),
         SecondMode::Locked => one(app.ui.second_locked.map(PhotoId).filter(|p| live(app, *p)).or(active)),
-        SecondMode::Compare => match compare_pair(app) {
+        SecondMode::Compare => match pair_without_pinning(app) {
             Some((a, b)) => Shown { photos: vec![a, b], total: 2 },
             None => one(active),
         },
@@ -378,6 +378,17 @@ fn shown(app: &mut LccApp, ctx: &egui::Context, now: f64) -> Shown {
             one(all.get(i).copied())
         }
     }
+}
+
+/// [`super::compare::compare_pair`] as a question: the main window's pair when it holds one that is still alive, else
+/// the pair the selection makes, without writing that pair into the main window's `compare` (which is the main
+/// window's own pin: writing it here, every frame, would stop this window following the selection and decide what the
+/// main window's Compare opens with).
+fn pair_without_pinning(app: &mut LccApp) -> Option<(PhotoId, PhotoId)> {
+    let pinned = app.ui.compare;
+    let pair = super::compare::compare_pair(app);
+    app.ui.compare = pinned;
+    pair
 }
 
 fn view(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
@@ -633,11 +644,12 @@ mod tests {
         }
     }
 
-    /// What a grid draws: the first `MAX_TILES` photos, all of them below that; 199, 200, 201.
+    /// What a grid draws: the first `MAX_TILES` photos, all of them below that; one below the cap, at it, one over.
     #[test]
-    fn the_grid_draws_at_most_200_tiles_and_all_below_that() {
-        assert_eq!(MAX_TILES, 200);
-        for (n, shown) in [(0, 0), (1, 1), (199, 199), (200, 200), (201, 200), (1000, 200)] {
+    fn the_grid_draws_at_most_its_cap_of_tiles_and_all_below_that() {
+        for (n, shown) in
+            [(0, 0), (1, 1), (MAX_TILES - 1, MAX_TILES - 1), (MAX_TILES, MAX_TILES), (MAX_TILES + 1, MAX_TILES), (MAX_TILES * 5, MAX_TILES)]
+        {
             let all = ids(n);
             assert_eq!(first_of(&all, MAX_TILES).len(), shown, "{n} photos");
             assert_eq!(first_of(&all, MAX_TILES), &all[..shown], "the first ones");
@@ -765,6 +777,62 @@ mod tests {
         }
         set(&mut app, json!({"text": "no photo has this word"}));
         assert!(shown(&mut app, &ctx, 12.0).photos.is_empty());
+    }
+
+    /// A browsed photo (Folder view: `local`, never in the library) passes the filter by its own folder, as it does in
+    /// the grid; the same photo is refused when it does not meet the filter, and a Windows path is cut at its `\\`.
+    #[test]
+    fn a_browsed_photo_passes_the_filter_by_its_own_folder() {
+        use lcc_catalog::{Op, Photo};
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let browse = |app: &mut LccApp, path: &str, rating: u8| {
+            let id = app.session.catalog.alloc_photo_id();
+            let name = path.rsplit(['/', '\\']).next().unwrap_or(path).to_string();
+            let mut p = Photo::new(id, Source::File { path: path.into() }, &name, "JPEG", 60, 40, "2026-01-01T10:00:00");
+            p.local = true;
+            p.rating = rating;
+            app.session.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap_or_else(|e| panic!("{path}: {e}"));
+            id
+        };
+        let (good, poor, elsewhere) =
+            (browse(&mut app, "/pics/trip/a.jpg", 4), browse(&mut app, "/pics/trip/b.jpg", 1), browse(&mut app, "/pics/other/c.jpg", 5));
+        let (win_good, win_poor) = (browse(&mut app, "C:\\pics\\win\\w1.jpg", 5), browse(&mut app, "C:\\pics\\win\\w2.jpg", 0));
+        for (folder, all, passes) in [("/pics/trip", vec![good, poor], vec![good]), ("C:\\pics\\win", vec![win_good, win_poor], vec![win_good])] {
+            exec(&mut app, "library.clearFilter", json!({}));
+            exec(&mut app, "library.filter", json!({"folder": folder}));
+            let mut view = app.session.visible_cloned();
+            view.sort();
+            assert_eq!(view, all, "{folder}: the folder view holds the browsed photos (and not {elsewhere:?})");
+            set(&mut app, json!({"clear": true}));
+            assert_eq!(passing(&mut app, &ctx).len(), all.len(), "{folder}: no filter, all of them");
+            set(&mut app, json!({"rating": 3}));
+            assert_eq!(passing(&mut app, &ctx).to_vec(), passes, "{folder}: a browsed photo is tested by its own folder, not refused as out of view");
+            // and what the grid shows for the same query in that folder is the same
+            exec(&mut app, "library.filter", json!({"folder": folder, "rating": 3}));
+            assert_eq!(app.session.visible_cloned(), passes, "{folder}: the grid");
+        }
+    }
+
+    /// The second window's Compare follows the selection until the main window pins a pair itself: showing it writes
+    /// nothing into the main window's `compare`.
+    #[test]
+    fn the_second_windows_compare_does_not_pin_the_main_windows_pair() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let all = app.session.visible_cloned();
+        let (a, b, c) = (all[0], all[1], all[2]);
+        app.ui.second_mode = SecondMode::Compare;
+        app.ui.compare = None;
+        exec(&mut app, "library.select", json!({"ids": [a.0, b.0], "active": a.0}));
+        assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![a, b]);
+        assert_eq!(app.ui.compare, None, "drawing the second window leaves the main window's pair alone");
+        exec(&mut app, "library.select", json!({"ids": [a.0, c.0], "active": c.0}));
+        assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![c, a], "and it follows the selection");
+        // a pair the main window did pin is shown, and stays as it was
+        app.ui.compare = Some((b.0, c.0));
+        assert_eq!(shown(&mut app, &ctx, 0.0).photos, vec![b, c]);
+        assert_eq!(app.ui.compare, Some((b.0, c.0)));
     }
 
     /// A render that stayed on the GPU holds a 1 x 1 stand-in texture and carries its real size apart: it is
