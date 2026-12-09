@@ -638,9 +638,11 @@ pub struct AppSettings {
     pub onnx_runtime_library: String,
     /// Windows DirectComposition to prevent VRR flicker; opt-in, applies at next launch.
     pub compose_window: bool,
-    /// macOS: a click in a background window also acts on what is under the pointer (the default),
-    /// or only brings the window forward, as Lightroom Classic does there (Settings ▸ Interface;
-    /// `app.backgroundClicks`). Applies at once, through the host's `background_clicks`.
+    /// macOS: a click in a background window also acts on what is under the pointer, or only
+    /// brings the window forward (the default there), as Lightroom Classic does (Settings ▸
+    /// Interface; `app.backgroundClicks`). Applies at once, through the host's `background_clicks`.
+    /// Settings saved before the choice existed, and settings of earlier versions that stored the
+    /// old default, are left as they are.
     pub accept_background_clicks: bool,
     /// An HDR (extended-range) window where the display offers one; off: always an SDR window.
     /// Applies at next launch. Off helps where the compositor resamples HDR windows on an SDR
@@ -898,6 +900,12 @@ impl GpuBackend {
     }
 }
 
+/// The default of `accept_background_clicks`: Only bring to front on macOS; elsewhere the click
+/// always passes on and the choice has no effect.
+pub(crate) fn default_accept_background_clicks() -> bool {
+    !cfg!(target_os = "macos")
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
@@ -925,7 +933,7 @@ impl Default for AppSettings {
             ml_onnx_backend: String::new(),
             onnx_runtime_library: String::new(),
             compose_window: false,
-            accept_background_clicks: true,
+            accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
             high_quality_adjustment_previews: false,
@@ -1180,6 +1188,17 @@ pub fn zoom_step(cur: f32, up: bool) -> Option<f32> {
 pub const THUMB_SIZE_MIN: f32 = 90.0;
 pub const THUMB_SIZE_MAX: f32 = 480.0;
 pub const THUMB_SIZE_STEP: f32 = 30.0;
+/// The smallest thumbnail size the Modern (phone) layout takes, by pinching the grid: about eight
+/// columns on a 390 pt screen. The desktop's range starts at [`THUMB_SIZE_MIN`]; a size between
+/// the two is kept when settings load and raised to the desktop's minimum where the grid draws.
+pub const THUMB_SIZE_MIN_PHONE: f32 = 45.0;
+
+/// A thumbnail size in the range any layout takes: [`THUMB_SIZE_MIN_PHONE`] to [`THUMB_SIZE_MAX`].
+/// Nonsense (below the phone's minimum, or not a number) falls back to [`THUMB_SIZE_MIN`], as it
+/// always did.
+pub fn clamp_thumb_size(size: f32) -> f32 {
+    if size >= THUMB_SIZE_MIN_PHONE { size.min(THUMB_SIZE_MAX) } else { THUMB_SIZE_MIN }
+}
 
 /// Width limits of a side panel the user resizes (points).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1352,6 +1371,21 @@ pub enum KeywordChips {
 }
 
 pub use crate::toast::{Toast, ToastKind};
+
+/// A command's refusal as a person reads it: the engine's prefix ("invalid parameters for `spot.update`: ",
+/// "command `x` is not available right now: ") names a command, which means nothing to the user, so only the reason is shown.
+pub fn plain_toast_text(text: String) -> String {
+    for (head, tail) in [("invalid parameters for `", "`: "), ("command `", "` is not available right now: ")] {
+        if let Some(rest) = text.strip_prefix(head)
+            && let Some((_, reason)) = rest.split_once(tail)
+            && !reason.trim().is_empty()
+        {
+            let mut chars = reason.trim().chars();
+            return chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default();
+        }
+    }
+    text
+}
 
 /// A toast with a button (Undo…): its text, the button's label, the command the button runs and
 /// its parameters, and when it goes (app time, s). One at a time; a newer one replaces it.
@@ -1552,6 +1586,9 @@ pub struct UiState {
     /// Automatically toggle mask overlay while adjusting or editing.
     #[serde(default = "yes")]
     pub mask_overlay_auto: bool,
+    /// O turned the overlay off while the automatic rule was on: it stays off (no stroke or new mask brings it
+    /// back) until O, the checkbox or the automatic rule is turned on again.
+    pub mask_overlay_hidden: bool,
     /// When the Remove tool's spot pins and the mask pins show (Shift+H cycles). Mask pins also
     /// need [`mask_pins`](Self::mask_pins).
     pub tool_overlay: ToolOverlay,
@@ -1560,9 +1597,9 @@ pub struct UiState {
     /// between sessions, so the overlay never comes back by itself.
     #[serde(skip)]
     pub mask_overlay_all: bool,
-    /// The overlay (on, mode) to go back to when Show Luminance Map is turned off.
+    /// The overlay's choice (pinned, hidden) and look to go back to when Show Luminance Map is turned off.
     #[serde(skip)]
-    pub luminance_map_restore: Option<(bool, String)>,
+    pub luminance_map_restore: Option<(bool, bool, String)>,
     /// The mask overlay was switched on with O or the eye by the Masks title: it stays on through
     /// edits (it only hides while a slider is at work). Off, the overlay shows by itself only for a
     /// mask without settings ([`crate::panels::detail::mask_has_settings`]).
@@ -1576,6 +1613,9 @@ pub struct UiState {
     /// judging by its effect takes over again (the overlay auto rule, upstream PR 2920).
     #[serde(skip)]
     pub mask_peek_until: Option<std::time::Instant>,
+    /// The (photo, mask) the peek is for: another photo or mask ends it.
+    #[serde(skip)]
+    pub mask_peek_for: Option<(u64, u32)>,
     /// The mask whose row in the Masks list is under the pointer: its overlay shows while nothing is
     /// being adjusted.
     #[serde(skip)]
@@ -1766,6 +1806,11 @@ pub struct UiState {
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
+    /// Frames a dragged control's interaction has stayed open with no pointer button down (a drag whose end the
+    /// window never saw: see [`LccApp::end_lost_drag`]).
+    pub drag_idle_frames: u8,
+    /// The open drag has had a pointer button down (a drag that never had one is not a pointer's to end).
+    pub drag_saw_pointer: bool,
     pub search: String,
     /// Search box uses natural-language (semantic) search (`library.filter {"semantic": …}`) instead of text match.
     #[serde(skip)]
@@ -1793,6 +1838,9 @@ pub struct UiState {
     /// each click or description, so the pass runs once the clicking stops.
     #[serde(skip)]
     pub detail_due: Option<(f64, u32)>,
+    /// The photo a waiting detail pass was asked on (`put_tools_away` drops the pass when another photo is up).
+    #[serde(skip)]
+    pub detail_due_photo: Option<u64>,
     /// A mask component being renamed inline: (mask id, component index, name).
     pub renaming_component: Option<(u32, usize, String)>,
     /// The Set Role row under a People component, while open: (role, person).
@@ -1801,6 +1849,9 @@ pub struct UiState {
     /// The People picker under Create New Mask, while open: (person, 0 = everyone; parts).
     #[serde(skip)]
     pub people_pick: Option<(u32, Vec<String>)>,
+    /// The photo whose faces `people_pick` counts them on: the person picked is back to Everyone on another photo.
+    #[serde(skip)]
+    pub people_pick_photo: Option<lcc_catalog::PhotoId>,
     /// The photo whose faces the People picker asked the AI worker for (asked once), and when.
     #[serde(skip)]
     pub people_asked: Option<(lcc_catalog::PhotoId, web_time::Instant)>,
@@ -2996,8 +3047,10 @@ impl Default for UiState {
             frame_rate: lcc_brand::env("FPS").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes")),
             luminance_map_restore: None,
             mask_overlay_pinned: false,
+            mask_overlay_hidden: false,
             mask_adjusting_until: None,
             mask_peek_until: None,
+            mask_peek_for: None,
             mask_pin_hover: None,
             mask_menu_for: None,
             mask_hover: None,
@@ -3108,6 +3161,8 @@ impl Default for UiState {
             people_confirmed_anchor: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
+            drag_idle_frames: 0,
+            drag_saw_pointer: false,
             external_edits: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
@@ -3123,12 +3178,14 @@ impl Default for UiState {
             mask_recolor_hex: String::new(),
             mask_recolor_hex_edit: false,
             detail_due: None,
+            detail_due_photo: None,
             sam_downloading: false,
             renaming_component: None,
             roles_window: false,
             show_people_who: false,
             role_draft: None,
             people_pick: None,
+            people_pick_photo: None,
             people_asked: None,
             concept_pick: false,
             quit: false,
@@ -3302,6 +3359,7 @@ impl UiState {
     /// (same text) is not shown twice: it moves to the newest place and stays until the later of its times.
     /// Past [`MAX_TOASTS`] the oldest goes.
     pub fn show_toast(&mut self, mut toast: Toast) {
+        toast.text = plain_toast_text(std::mem::take(&mut toast.text));
         // how long it stays is the policy's, with the Information time the person chose
         if toast.key.is_none() {
             toast.until = toast.at + crate::toast::stay_seconds(toast.kind, &toast.text, self.settings.messages.info_seconds());
@@ -3662,7 +3720,7 @@ impl UiState {
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
-        self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+        self.thumb_size = clamp_thumb_size(self.thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
         self.import_settings_width = RIGHT_WIDTH.clamp(self.import_settings_width);
@@ -3771,7 +3829,19 @@ mod loupe_info_tests {
 
 #[cfg(test)]
 mod toast_tests {
-    use super::{MAX_TOASTS, Toast, ToastKind, UiState};
+    use super::{MAX_TOASTS, Toast, ToastKind, UiState, plain_toast_text};
+
+    /// A refused command reaches the user as its reason, never as the command's name and parameters.
+    #[test]
+    fn a_toast_never_shows_the_command_that_refused() {
+        assert_eq!(
+            plain_toast_text("invalid parameters for `spot.update`: a generated fill stays where it was made".into()),
+            "A generated fill stays where it was made"
+        );
+        assert_eq!(plain_toast_text("command `edit.undo` is not available right now: nothing to undo".into()), "Nothing to undo");
+        assert_eq!(plain_toast_text("Nothing to undo".into()), "Nothing to undo");
+        assert_eq!(plain_toast_text("invalid parameters for `x`: ".into()), "invalid parameters for `x`: ", "no reason: left alone");
+    }
 
     /// Two messages close together both stay on screen; the same one again is not shown twice; past the limit the
     /// oldest goes; each expires at its own time.

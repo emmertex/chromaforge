@@ -196,11 +196,43 @@ fn update_service(s: &mut Session, p: &Value) -> Result<Value> {
     {
         s.commit("Rename Publish Service", Op::RenameAlbum { id: set, name: format!("{} (Published)", next.name) })?;
     }
+    // A collection's links are names relative to the destination (a file name, a remote path), so
+    // they mean nothing at another one: the photos would read as published there when nothing is,
+    // and a re-publish or removal would act on same-named files that are not this collection's.
+    // Moving a service forgets its links (what was published stays where it is);
+    // `keepLinks: true` keeps them, for a destination that is the same place under another name.
+    let moved = destination(&svc.kind, &svc.settings) != destination(&next.kind, &next.settings);
+    let cleared = moved && !super::bool_or(p, "keepLinks", false);
+    if cleared {
+        for c in &svc.collections {
+            unlink_collection(s, &svc.id, c.album)?;
+        }
+        for c in next.collections.iter_mut() {
+            c.sidecars.clear();
+        }
+    }
     if let Some(x) = cfg.service_mut(&id) {
         *x = next;
     }
     save(s, &dir, &cfg, C)?;
-    Ok(cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null))
+    let mut out = cfg.service(&id).map(|x| service_json(&s.catalog, x)).unwrap_or(Value::Null);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("linksCleared".into(), json!(cleared));
+    }
+    Ok(out)
+}
+
+/// The part of a service's settings that says where it publishes to: a Hard Drive's folder, an SFTP
+/// service's server, an Immich service's account. Other settings (Immich's send mode, an SFTP
+/// service's site options) change nothing about where the files are.
+fn destination(kind: &str, settings: &Value) -> Value {
+    let key = match kind {
+        lcc_publish::KIND_HARD_DRIVE => "dir",
+        lcc_publish::KIND_SFTP => "server",
+        lcc_publish::KIND_IMMICH => "account",
+        _ => return settings.clone(),
+    };
+    settings.get(key).cloned().unwrap_or(Value::Null)
 }
 
 pub(crate) fn delete_service(s: &mut Session, p: &Value) -> Result<Value> {
@@ -464,9 +496,12 @@ fn hard_drive_opener(
         return None;
     }
     let (svc, coll, guard, trash) = (svc.clone(), coll.clone(), guard.clone(), s.trash.clone());
+    // the names this collection's photos are published under now
+    let published: Vec<String> = lcc_publish::state::links(&s.catalog, &svc.id, coll.album).map(|r| r.remote_id.clone()).collect();
     Some(Box::new(move || {
-        let mut hd =
-            lcc_publish::hard_drive::HardDrive::open(&svc, &coll)?.with_guard(std::sync::Arc::new(move |p: &std::path::Path| guard.check(p)));
+        let mut hd = lcc_publish::hard_drive::HardDrive::open(&svc, &coll)?
+            .with_published_names(published)
+            .with_guard(std::sync::Arc::new(move |p: &std::path::Path| guard.check(p)));
         if let Some(trash) = trash {
             hd = hd.with_trash(trash);
         }
@@ -945,7 +980,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Publish Service",
             [],
             None,
-            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?} → the service",
+            "{service: id | name, name?, dir?, settings?: the kind's settings object (replaces them), export?, keepLinks?: true} → the service, linksCleared. Changing where the service publishes to (the Hard Drive folder, the SFTP server, the Immich account) forgets its collections' links, because they are names relative to the old place: the photos read as new, and the old files stay where they are; keepLinks keeps them",
             always,
             update_service
         ),

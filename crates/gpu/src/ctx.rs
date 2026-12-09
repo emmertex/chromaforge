@@ -749,6 +749,19 @@ pub(crate) fn pool_limit(limit: u64, vram: Option<u64>, share: u64) -> u64 {
     }
 }
 
+/// Whether the GPU's memory is the system's own RAM: its buffers are taken from the same memory as
+/// the app's caches, the system and every other app, so the pool never grows past the app's limit
+/// for the card's size ([`crate::set_unified_memory`]; off by default). A phone sets it (Adreno, Mali
+/// and the rest map system memory; Vulkan reports its "device-local" heap as about the whole RAM:
+/// 7 GB on the 7 GB S23, which with the card share let the pool keep 2.3 GB, 820 MB of it idle). A
+/// computer leaves it off, an integrated GPU included, and keeps the share of its card's memory.
+pub(crate) static UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// The memory a device's pool may take a share of: the card's own (`vram`), none on unified memory.
+pub(crate) fn own_memory(vram: Option<u64>, unified: bool) -> Option<u64> {
+    if unified { None } else { vram }
+}
+
 /// Device buffers held by the renderer (bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuMemory {
@@ -1250,8 +1263,15 @@ impl Gpu {
             }
         }
         if added {
-            self.trim(pool_limit(POOL_LIMIT.load(Ordering::Relaxed), self.vram, POOL_VRAM_SHARE.load(Ordering::Relaxed)));
+            self.trim(self.pool_limit());
         }
+    }
+
+    /// The most bytes this device keeps pooled while it works ([`pool_limit`]): the app's limit,
+    /// and on a card with memory of its own a share of that too (never on unified memory: [`UNIFIED_MEMORY`]).
+    pub fn pool_limit(&self) -> u64 {
+        let own = own_memory(self.vram, UNIFIED_MEMORY.load(Ordering::Relaxed));
+        pool_limit(POOL_LIMIT.load(Ordering::Relaxed), own, POOL_VRAM_SHARE.load(Ordering::Relaxed))
     }
 
     /// Free pooled buffers (oldest first) until at most `keep` bytes stay pooled; emptying the pool
@@ -1705,8 +1725,19 @@ fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&lcc_brand::env("GPU_LIMITS")?)
 }
 
-/// `limits` lowered to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
+/// The most bytes one buffer or storage binding may hold here: just under 4 GiB, on every backend.
+///
+/// wgpu's Metal backend passes each binding's length to the shader bounds checks as a 32-bit number, so the part
+/// of a larger buffer past 4 GiB reads as out of bounds (zeros: a very large photo came out half blue). Keeping
+/// every buffer under this size sends such a photo down the existing "too big for the GPU" path, which renders it
+/// on the CPU. Idea from upstream #5090 (issue #5086); written here independently.
+const MAX_INDEXABLE_BUFFER: u64 = u32::MAX as u64 + 1 - wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// `limits` lowered to [`MAX_INDEXABLE_BUFFER`] and to `cap` ([`limits_override`]: storage binding bytes, buffer
+/// bytes).
 fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
+    limits.max_buffer_size = limits.max_buffer_size.min(MAX_INDEXABLE_BUFFER);
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(MAX_INDEXABLE_BUFFER);
     if let Some((binding, buffer)) = cap {
         limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(binding);
         limits.max_buffer_size = limits.max_buffer_size.min(buffer);
@@ -2614,6 +2645,19 @@ mod tests {
         assert_eq!(super::pool_limit(0, Some(u64::MAX), 3), u64::MAX / 3, "no overflow");
     }
 
+    /// Only a phone, which says so ([`crate::set_unified_memory`]), sizes its pool from the app's limit
+    /// alone. A computer, an integrated GPU included, keeps the share of its card's memory: on a Ryzen
+    /// Vega with 13.6 GiB of RAM the limit is 434 MiB and the Vulkan heap 5.86 GiB, so the pool may
+    /// hold 2 GiB, as before the phone's rule.
+    #[test]
+    fn only_a_phone_sizes_its_pool_without_the_cards_memory() {
+        let mib = 1u64 << 20;
+        let (limit, heap) = (434 * mib, 6000 * mib);
+        assert!(!super::UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Relaxed), "off unless an app sets it");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), false), 3), 2000 * mib, "a computer's iGPU");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), true), 3), limit, "a phone");
+    }
+
     /// The staging pools take the smallest buffer that fits with at most 25 % to spare, and hold
     /// at most [`super::STAGING_KEEP`] bytes.
     #[test]
@@ -2813,6 +2857,24 @@ mod tests {
         assert!(matches!(e, super::PollFailure::Lost(_)) && e.to_string().contains("lost"), "{e}");
         drop(held);
         println!("CHILD: survived");
+    }
+
+    /// A device that reports buffers past 4 GiB is held under what a shader can index, so a photo whose float
+    /// buffer would cross 4 GiB takes the CPU path instead of rendering with its far part read as zeros.
+    #[test]
+    fn buffers_stay_where_a_shader_can_index_them() {
+        let huge = wgpu::Limits { max_storage_buffer_binding_size: 64 << 30, max_buffer_size: 64 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(huge, None);
+        assert!(c.max_storage_buffer_binding_size <= u64::from(u32::MAX));
+        assert!(c.max_buffer_size <= u64::from(u32::MAX));
+        assert_eq!(c.max_buffer_size % wgpu::COPY_BUFFER_ALIGNMENT, 0, "a capped size is still a legal buffer size");
+        // A 400 MP RGB float image (about 4.8 GB) no longer fits, so it goes to the CPU.
+        let rgb_f32_400mp = 400_000_000u64 * 3 * 4;
+        assert!(rgb_f32_400mp > c.max_storage_buffer_binding_size);
+        // An adapter already under the cap keeps its own limits.
+        let small = wgpu::Limits { max_storage_buffer_binding_size: 1 << 29, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(small, None);
+        assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 29, 1 << 30));
     }
 
     /// ``<PREFIX>_GPU_LIMITS`` caps the window's device as it caps a device of its own (review of

@@ -146,6 +146,8 @@
   "Last checked {n} hours ago": "Viimeksi tarkistettu {n} tuntia sitten",
   "Last checked {n} minutes ago": "Viimeksi tarkistettu {n} minuuttia sitten",
   "Last checked {n} seconds ago": "Viimeksi tarkistettu {n} sekuntia sitten",
+  "Last opened {date}": "Viimeksi avattu {date}",
+  "Last opened {n} days ago": "Viimeksi avattu {n} päivää sitten",
   "Last synced on {date}": "Viimeksi synkronoitu {date}",
   "Last synced {n} h ago": "Viimeksi synkronoitu {n} h sitten",
   "Last synced {n} min ago": "Viimeksi synkronoitu {n} min sitten",

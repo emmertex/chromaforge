@@ -70,8 +70,9 @@ never a panic. Never ship a panic path; fix crashes before building on them. Thi
   Linux/BSD Wayland), `crates/gpumem` (wgpu-hal GPU memory budget for the HDR zoom cache), `crates/android-host`
   (JNI VM/activity adoption), `crates/winspool` (Win32 print spooler), `crates/winmsi` (`MsiEnumClientsW` +
   `MsiGetComponentPathW` for the updater), `crates/winjob` (a kill-on-close job object, so the Windows CLI
-  launcher's app ends with it), `crates/firstclick` (macOS: replaces `acceptsFirstMouse:` on winit's window view,
-  for the background-click setting), `crates/opendocs` (macOS: adds `application:openURLs:` to winit's application
+  launcher's app ends with it), `crates/firstclick` (macOS: replaces `acceptsFirstMouse:` and wraps `rightMouseDown:` / `rightMouseDragged:` /
+  `rightMouseUp:` on winit's window view, with `window`, `isKeyWindow`, `canBecomeKeyWindow`, `makeKeyAndOrderFront:`
+  and `activateIgnoringOtherApps:` sent to raise a background window, for the background-click setting), `crates/opendocs` (macOS: adds `application:openURLs:` to winit's application
   delegate, so photos opened from Finder, the Dock or Open With reach the app), `crates/quitrequest` (macOS: adds
   `applicationShouldTerminate:` to that delegate, so Dock ▸ Quit, logout and shutdown run the quit questions),
   `crates/libraw` (FFI into its C shim over LibRaw, opt-in, see Non-negotiables), and `apps/android`'s `#[unsafe(no_mangle)] android_main`. Every other

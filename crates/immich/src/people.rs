@@ -151,17 +151,9 @@ pub fn names_to_push<'a>(photos: impl Iterator<Item = &'a Photo>, people: &[Pers
         by_name.entry(name.to_lowercase()).or_default().push(pid.clone());
     }
     if merge {
-        // other people already called that on the server join too
-        for p in people {
-            let n = p.name.trim().to_lowercase();
-            if let Some(v) = by_name.get_mut(&n)
-                && !n.is_empty()
-                && !v.contains(&p.id)
-                && !seen.contains_key(&p.id)
-            {
-                v.push(p.id.clone());
-            }
-        }
+        // (only people the catalog has regions for: another person on the server who happens to
+        // have the same name is a different person until the user says otherwise, and a merge
+        // cannot be undone from here)
         for ids in by_name.into_values().filter(|v| v.len() > 1) {
             let mut ids = ids;
             ids.sort();

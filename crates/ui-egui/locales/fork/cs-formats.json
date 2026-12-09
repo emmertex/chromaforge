@@ -143,6 +143,8 @@
   "Last checked {n} hours ago": "Naposledy zkontrolováno před {n} h",
   "Last checked {n} minutes ago": "Naposledy zkontrolováno před {n} min",
   "Last checked {n} seconds ago": "Naposledy zkontrolováno před {n} s",
+  "Last opened {date}": "Naposledy otevřeno {date}",
+  "Last opened {n} days ago": "Naposledy otevřeno před {n} dny",
   "Last synced on {date}": "Naposledy synchronizováno {date}",
   "Last synced {n} h ago": "Naposledy synchronizováno před {n} h",
   "Last synced {n} min ago": "Naposledy synchronizováno před {n} min",

@@ -1613,6 +1613,30 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#3",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to pick the tones · drag over an area for its range",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#4",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast::Click the photo to make a Depth Range mask",
+   "class": "guidance"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#5",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/masking.rs::start_new::toast_error::<e>#6",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/metadata.rs::toolbar::toast_error::<e>",
    "class": "failure"
   },

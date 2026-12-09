@@ -654,7 +654,7 @@ mod tests {
         h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let widgets = |h: &mut Headless| h.request("ui.widgets", json!({}), t).to_string();
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
-        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
         h.app.ui.open_sections = vec!["detail".to_string()];
         h.settle(SETTLE);
         h.step();
@@ -710,7 +710,7 @@ mod tests {
         let he = add(&mut h, 1, "DSC_0001.NEF", "NEF", MediaKind::Raw, Some("Nikon High Efficiency NEF (JPEG XS) is not decoded yet"));
         let jpeg = add(&mut h, 2, "IMG_0002.jpg", "JPEG", MediaKind::Image, None);
         let raw = add(&mut h, 3, "DSC_0003.NEF", "NEF", MediaKind::Raw, None);
-        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
         h.app.ui.open_sections = vec!["detail".to_string()];
         let shown = |h: &mut Headless, id: PhotoId| {
             h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);

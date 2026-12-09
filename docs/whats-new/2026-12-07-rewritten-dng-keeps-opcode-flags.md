@@ -1,0 +1,3 @@
+### Rewritten DNGs keep their opcodes' optional flags and versions
+- A DNG the app writes from another DNG (converting, Enhance, merging) now carries every correction opcode (lens, vignette, gain map, tables, bad pixels) with the "optional" and "preview" flags and the DNG version the original file gave it. Before, every kind but one came out marked as required and an opcode from a newer DNG specification was labelled as a 1.3 one.
+- The oldest DNG version a reader needs (DNGBackwardVersion) now follows the opcodes the file marks as required, as the DNG specification asks: an optional lens warp no longer makes the file need a 1.6 reader.

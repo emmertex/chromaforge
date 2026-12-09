@@ -196,6 +196,27 @@ fn classic_keys_parse_and_do_not_conflict() {
     }
 }
 
+/// In either set no two commands share a key on any platform: `Cmd` and `Ctrl` are the same key on Windows and Linux, so
+/// `Cmd+Shift+H` (Histogram) and `Ctrl+Shift+H` (HDR with Last Settings) collided there until the Alternative Histogram key moved.
+#[test]
+fn no_two_commands_share_a_key_in_either_set() {
+    use crate::shortcuts::{CONTEXTUAL, KeymapSet, bindable, default_in, parse, same_key};
+    for set in [KeymapSet::Classic, KeymapSet::Alternative] {
+        let keys: Vec<(&str, (egui::Modifiers, egui::Key))> =
+            bindable().iter().filter_map(|b| default_in(set, b).and_then(parse).map(|k| (b.id, same_key(k)))).collect();
+        let mut clashes = Vec::new();
+        for (i, (a, k)) in keys.iter().enumerate() {
+            for (b, k2) in &keys[i + 1..] {
+                let partners = CONTEXTUAL.iter().any(|(x, y)| (x == a && y == b) || (x == b && y == a));
+                if k == k2 && !partners {
+                    clashes.push(format!("{a} and {b}"));
+                }
+            }
+        }
+        assert!(clashes.is_empty(), "{set:?} set: shared keys: {clashes:?}");
+    }
+}
+
 #[test]
 fn classic_keys_switch_modules_views_and_panels() {
     let mut h = demo();
@@ -342,11 +363,15 @@ fn module_keys_are_scoped_by_module_and_view() {
     assert_eq!(h.app.session.develop_of(id).unwrap().wb.mode, lcc_develop::WbMode::Auto);
     press(&mut h, "U", true, false);
     assert!(h.app.session.undo.len() >= undo + 2, "both keys made an edit");
-    // ⇧Q starts a Luminance Range mask; ⌥⇧Q (spot mode cycling) without a spot is a no-op, not a crash
+    // ⇧Q arms a Luminance Range mask (the first click on the photo makes it, twice makes none); ⌥⇧Q (spot mode
+    // cycling) without a spot is a no-op, not a crash
     let masks = h.app.session.develop_of(id).map(|d| d.masks.len()).unwrap_or(0);
     press(&mut h, "Q", false, true);
+    press(&mut h, "Q", false, true);
     let after = h.app.session.develop_of(id).map(|d| d.masks.len()).unwrap_or(0);
-    assert_eq!(after, masks + 1, "Shift+Q adds a Luminance Range mask");
+    assert_eq!(after, masks, "Shift+Q makes no mask by itself");
+    assert!(matches!(&h.app.ui.mask_new, Some((_, k)) if k == "luminanceRange"), "Shift+Q arms a Luminance Range mask");
+    assert_eq!(h.app.session.active_mask, None);
     let r = h.request("ui.key", json!({"key": "Q", "alt": true, "shift": true}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();

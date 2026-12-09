@@ -120,6 +120,242 @@ fn without_a_worker_the_answer_is_read_at_once() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A NEF-like TIFF (Nikon make, a CFA raw sub-image of 8 x 4 samples, an Exif directory with a maker note that states a
+/// sensor window of the frame's size on a 100 x 80 sensor), its directories at the start of the file and the maker note's
+/// bytes moved to offset `note_at` (the Exif entry's pointer is pointed there; `None`: left where the writer put it), and
+/// `tail` bytes of zeros after everything (sample data).
+fn nef_with_window(note_at: Option<usize>, tail: usize) -> Vec<u8> {
+    use lcc_tiff::{ByteOrder, IfdBuilder, ImageData, TiffWriter, Value, tags as t};
+    let mut raw = IfdBuilder::new();
+    raw.set(t::NEW_SUBFILE_TYPE, Value::Long(vec![0]));
+    raw.set(t::IMAGE_WIDTH, Value::Long(vec![8]));
+    raw.set(t::IMAGE_LENGTH, Value::Long(vec![4]));
+    raw.set(t::BITS_PER_SAMPLE, Value::Short(vec![16]));
+    raw.set(t::COMPRESSION, Value::Short(vec![t::compression::NONE]));
+    raw.set(t::PHOTOMETRIC, Value::Short(vec![t::photometric::CFA]));
+    raw.set(t::CFA_REPEAT_PATTERN_DIM, Value::Short(vec![2, 2]));
+    raw.set(t::CFA_PATTERN_EP, Value::Byte(vec![2, 1, 1, 0]));
+    raw.set_image(ImageData::Strips { rows_per_strip: 4, strips: vec![vec![0u8; 8 * 4 * 2]] });
+    // the maker note's sensor window (`CropHiSpeed`, 0x001b): the 8 x 4 frame at (36, 0) of a 100 x 80 sensor
+    let mut note = IfdBuilder::new();
+    note.set(0x001b, Value::Short(vec![3, 100, 80, 8, 4, 36, 0]));
+    let mut maker_note = b"Nikon\0\x02\x10\0\0".to_vec();
+    maker_note.extend(TiffWriter::new(ByteOrder::Big, false).write(&[note]).expect("the note writes"));
+    let mut exif = IfdBuilder::new();
+    exif.set(t::MAKER_NOTE, Value::Undefined(maker_note));
+    let mut ifd0 = IfdBuilder::new();
+    ifd0.set(t::MAKE, Value::Ascii("NIKON CORPORATION".into()));
+    ifd0.set(t::MODEL, Value::Ascii("NIKON TEST".into()));
+    ifd0.set_child(t::EXIF_IFD, exif);
+    ifd0.add_sub_ifd(raw);
+    let mut bytes = TiffWriter::new(ByteOrder::Big, false).write(&[ifd0]).expect("the file writes");
+    if let Some(at) = note_at {
+        let tiff = lcc_tiff::Tiff::parse(&bytes).expect("a TIFF");
+        let exif = tiff.exif().expect("an Exif directory");
+        let note = exif.get(t::MAKER_NOTE).expect("a maker note");
+        let (from, len) = (note.offset as usize, note.count());
+        let copy = bytes[from..from + len].to_vec();
+        // the entry of the maker note in the Exif directory: its value pointer is the 4 bytes at +8
+        let table = exif.offset as usize + 2;
+        let entry = (0..exif.entries.len())
+            .map(|i| table + 12 * i)
+            .find(|&p| u16::from_be_bytes([bytes[p], bytes[p + 1]]) == t::MAKER_NOTE)
+            .expect("the entry");
+        bytes[entry + 8..entry + 12].copy_from_slice(&(at as u32).to_be_bytes());
+        bytes.resize(at, 0);
+        bytes.extend_from_slice(&copy);
+    }
+    bytes.resize(bytes.len() + tail, 0);
+    bytes
+}
+
+/// What a header reader sees of a file's first `prefix` bytes in a buffer of its length (the rest zeros).
+fn placed_from_prefix(bytes: &[u8], prefix: usize) -> Option<lcc_raw::gaintable::SourcePlacement> {
+    let mut buf = vec![0u8; bytes.len()];
+    let n = prefix.min(bytes.len());
+    buf[..n].copy_from_slice(&bytes[..n]);
+    crate::files::placement_of(&buf)
+}
+
+/// A NEF's header probe reads samples, so the planner hands it back whole and `read` tries zero-padded prefixes. A prefix
+/// answer used to be taken whenever it placed the photo at all: a maker note past the prefix reads as absent, the sensor
+/// window with it, and the placement without a window is a plausible one that is not the file's. A prefix answers now only
+/// when it holds the file's whole TIFF structure: the maker note at 1.5 MiB (past the first prefix, inside the second) and
+/// at 9 MiB (past both: the whole file is read) both place the photo as the whole file does, window included.
+#[test]
+fn a_prefix_answers_only_when_it_holds_the_whole_header() {
+    let d = temp_dir("nef-window");
+    for (what, at) in [("a maker note past the first prefix", 3 << 19), ("a maker note past both prefixes", 9 << 20)] {
+        let bytes = nef_with_window(Some(at), 0);
+        let note_at = {
+            let tiff = lcc_tiff::Tiff::parse(&bytes).expect("a TIFF");
+            tiff.exif().and_then(|e| e.get(lcc_tiff::tags::MAKER_NOTE)).map(|e| e.offset).expect("a maker note")
+        };
+        assert!(note_at >= super::PREFIXES[0], "{what}: the premise: the note is at {note_at}");
+        let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+        assert!(whole.window.is_some(), "{what}: the premise: the file states a window");
+        let first = placed_from_prefix(&bytes, super::PREFIXES[0] as usize);
+        assert!(
+            first.is_some() && first != Some(whole),
+            "{what}: the premise: a zero-padded first prefix still places it, without the window: {first:?}"
+        );
+        let path = d.join("window.nef");
+        std::fs::write(&path, &bytes).unwrap();
+        let r = read(path.to_str().unwrap()).expect("the file reads");
+        assert_eq!(r.placed, Some(whole), "{what}: the placement is the whole file's");
+        assert_eq!(r.total, bytes.len() as u64);
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The other side: a NEF whose whole structure is inside the first prefix is placed from it, without reading the sample data
+/// that follows (the file is 3 MiB; the answer is what the whole file gives).
+#[test]
+fn a_prefix_that_holds_the_whole_header_is_taken_without_reading_further() {
+    let d = temp_dir("nef-window-near");
+    let bytes = nef_with_window(None, 3 << 20);
+    let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+    assert!(whole.window.is_some(), "the premise: the file states a window");
+    let path = d.join("near.nef");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = read(path.to_str().unwrap()).expect("the file reads");
+    assert_eq!(r.placed, Some(whole));
+    assert!(r.read <= super::PREFIXES[0] && r.read * 2 < r.total, "read {} of {} bytes: the first prefix was enough", r.read, r.total);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A monochrome 16-bit FITS image of `w` x `h` samples: a raw this build places (its header probe says the size) whose layout
+/// is not a TIFF, so the planner hands it back whole and `header_is_loaded` has no directories to check.
+fn fits(w: usize, h: usize) -> Vec<u8> {
+    let card = |text: String| format!("{text:<80}");
+    let kw = |name: &str, value: usize| card(format!("{name:<8}= {value:>20}"));
+    let cards =
+        [card("SIMPLE  =                    T".to_string()), kw("BITPIX", 16), kw("NAXIS", 2), kw("NAXIS1", w), kw("NAXIS2", h), card("END".into())];
+    let mut out: Vec<u8> = cards.concat().into_bytes();
+    out.resize(out.len().div_ceil(2880) * 2880, b' ');
+    out.resize(out.len() + w * h * 2, 0);
+    out.resize(out.len().div_ceil(2880) * 2880, 0);
+    out
+}
+
+/// A raw that is not TIFF-structured has no directories whose tags a prefix could cut off, so the first prefix answers for it as
+/// it did before the structure check (T05: without the arm that accepts it the check fails for it, and the file is read whole).
+#[test]
+fn a_raw_that_is_not_a_tiff_is_placed_from_the_first_prefix() {
+    let d = temp_dir("fits");
+    let bytes = fits(800, 800);
+    assert!(bytes.len() as u64 > super::PREFIXES[0], "the premise: the file is {} bytes, over the first prefix", bytes.len());
+    assert_eq!(lcc_raw::probe(&bytes), Some(RawFormat::Fits), "the premise: a raw that is not a TIFF");
+    let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+    let path = d.join("image.fits");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = read(path.to_str().unwrap()).expect("the file reads");
+    assert_eq!(r.placed, Some(whole), "the placement is the whole file's");
+    assert!(r.read <= super::PREFIXES[0], "read {} of {} bytes: the first prefix was enough", r.read, r.total);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// [`nef_with_window`]'s file with its maker note rewritten to state the same window through an entry whose values lie 1.5 MiB
+/// into the file, outside the note's own bytes, and `tail` bytes of zeros after them.
+fn nef_with_distant_window(tail: usize) -> Vec<u8> {
+    let mut bytes = nef_with_window(None, 0);
+    let note = {
+        let tiff = lcc_tiff::Tiff::parse(&bytes).expect("a TIFF");
+        let e = tiff.exif().and_then(|e| e.get(lcc_tiff::tags::MAKER_NOTE)).expect("a maker note");
+        (e.offset as usize, e.count())
+    };
+    let value_at = 3usize << 19;
+    // the note's TIFF header is 10 bytes in: `Nikon\0`, a version, then `II*\0`, the directory's offset (8), one entry
+    let mut blob = b"Nikon\0\x02\x10\0\0II*\0".to_vec();
+    blob.extend(8u32.to_le_bytes());
+    blob.extend(1u16.to_le_bytes());
+    for field in [
+        0x001bu16.to_le_bytes().to_vec(),
+        3u16.to_le_bytes().to_vec(),
+        7u32.to_le_bytes().to_vec(),
+        ((value_at - (note.0 + 10)) as u32).to_le_bytes().to_vec(),
+    ] {
+        blob.extend(field);
+    }
+    blob.extend(0u32.to_le_bytes());
+    assert!(blob.len() <= note.1, "the premise: the new note fits the old one's bytes");
+    blob.resize(note.1, 0);
+    bytes[note.0..note.0 + note.1].copy_from_slice(&blob);
+    bytes.resize(value_at, 0);
+    bytes.extend([3u16, 100, 80, 8, 4, 36, 0].iter().flat_map(|v| v.to_le_bytes()));
+    bytes.resize(bytes.len() + tail, 0);
+    bytes
+}
+
+/// A maker note whose directory points at values past the note's own bytes (and past the first prefix) is not whole in that
+/// prefix: its sensor window would read as absent from the zeros, and the placement without it is a plausible one (F15: the
+/// walk covered the note as one value, not what its parse reads). The second prefix holds the value and answers with the window.
+#[test]
+fn a_note_whose_values_lie_past_the_first_prefix_is_placed_from_the_second() {
+    let d = temp_dir("nef-distant");
+    let bytes = nef_with_distant_window(8 << 20);
+    let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+    assert!(whole.window.is_some(), "the premise: the file states a window");
+    let first = placed_from_prefix(&bytes, super::PREFIXES[0] as usize);
+    assert!(first.is_some() && first != Some(whole), "the premise: the first prefix places it, without the window: {first:?}");
+    let path = d.join("distant.nef");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = read(path.to_str().unwrap()).expect("the file reads");
+    assert_eq!(r.placed, Some(whole), "the placement is the whole file's, window included");
+    assert_eq!(r.read, super::PREFIXES[1], "the second prefix answered: read {} of {} bytes", r.read, r.total);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A NEF over 8 MiB whose maker note is at 2 MiB (past the first prefix, inside the second) is placed from the second prefix, its
+/// window included, without reading the 7 MiB of sample data after it (T05).
+#[test]
+fn a_nef_with_its_note_inside_the_second_prefix_is_not_read_whole() {
+    let d = temp_dir("nef-second");
+    let bytes = nef_with_window(Some(2 << 20), 7 << 20);
+    let note_at = {
+        let tiff = lcc_tiff::Tiff::parse(&bytes).expect("a TIFF");
+        tiff.exif().and_then(|e| e.get(lcc_tiff::tags::MAKER_NOTE)).map(|e| e.offset).expect("a maker note")
+    };
+    assert!(note_at >= super::PREFIXES[0] && note_at + 4096 < super::PREFIXES[1], "the premise: the note is at {note_at}");
+    assert!(bytes.len() as u64 > super::PREFIXES[1], "the premise: the file is {} bytes, over the second prefix", bytes.len());
+    let whole = crate::files::placement_of(&bytes).expect("the whole file places");
+    assert!(whole.window.is_some(), "the premise: the file states a window");
+    let path = d.join("second.nef");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = read(path.to_str().unwrap()).expect("the file reads");
+    assert_eq!(r.placed, Some(whole), "the placement is the whole file's, window included");
+    assert_eq!(r.read, super::PREFIXES[1], "the second prefix answered: read {} of {} bytes", r.read, r.total);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A read that fails (the file can't be opened for the moment) is not the file's answer: it is not kept for the file's size and
+/// modification time, so the next ask reads it again instead of holding "not a raw" until the file changes.
+#[cfg(unix)]
+#[test]
+fn a_failed_read_is_not_kept_until_the_file_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = temp_dir("transient");
+    let path = d.join("flaky.dng");
+    std::fs::write(&path, dng(64, 48)).unwrap();
+    let whole = crate::files::placement_of(&std::fs::read(&path).unwrap()).expect("the file places");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&path).is_ok() {
+        lcc_testkit::skip!(System, "this user reads files whatever their permissions");
+        let _ = std::fs::remove_dir_all(&d);
+        return;
+    }
+    let p = Placements::default();
+    let id = PhotoId(7);
+    assert_eq!(p.get(id, path.to_str().unwrap()), Lookup::Known(None), "unreadable: no placement");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(p.get(id, path.to_str().unwrap()), Lookup::Known(Some(whole)), "readable again, the same size and time: read again");
+    // and an answer that was read is kept: the file is not opened again (it is made unreadable, and the answer stays)
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(p.get(id, path.to_str().unwrap()), Lookup::Known(Some(whole)), "a read answer is kept for the file's stamp");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A measurement over real raws (not in CI): `LCC_PLACEMENT_DIRS="dir;dir" cargo test -p lcc-engine --lib
 /// placement_of_real_raws -- --ignored --nocapture`. Every raw the whole file places must be placed the same from
 /// its header, and the bytes read are printed.

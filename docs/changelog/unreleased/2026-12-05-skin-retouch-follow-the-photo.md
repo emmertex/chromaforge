@@ -1,3 +1,0 @@
-## Fixes
-
-- **Smooth Skin, Retouch ▸ Teeth and Find Blemishes are placed once on flipped and corrected photos:** the skin, faces and teeth the models found were stored on the developed picture (with its flips, lens correction, Upright and Transform) and then mapped through those corrections again when drawn, so they were mirrored by a flip and moved by a correction. They are now found on the photo as the AI masks are (no flips, lens correction, Upright or Transform) and mapped through the frame once, so a later flip or correction never needs a new search. Analyses stored before this change are found again on the next edit of the photo, or with Find Skin / Find Again, and change nothing until then; their sliders are kept.

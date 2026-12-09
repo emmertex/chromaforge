@@ -113,6 +113,10 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-nextest
+      # the peer tests over real multicast (opt-in elsewhere: they make a developer's firewall ask)
+      - name: Turn on the network tests
+        shell: bash
+        run: echo "$(sed -n 's/^env_prefix *= *"\([^"]*\)".*/\1/p' brand.toml)_LAN_TESTS=1" >> "$GITHUB_ENV"
       # full run (CI=true): the test stage runs cargo-nextest with retries and ci/quarantine.toml (docs/ci.md)
       - name: cargo xtask ci (--fast on PRs to staging; full elsewhere)
         shell: bash
@@ -239,6 +243,10 @@ jobs:
       # this job only runs in full runs (job if), so clippy is always the workspace
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # the peer tests over real multicast (opt-in elsewhere: they make a developer's firewall ask)
+      - name: Turn on the network tests
+        shell: bash
+        run: echo "$(sed -n 's/^env_prefix *= *"\([^"]*\)".*/\1/p' brand.toml)_LAN_TESTS=1" >> "$GITHUB_ENV"
       # nextest with retries; quarantined tests (ci/quarantine.toml) run apart and only warn (docs/ci.md)
       - name: test
         if: env.FULL_CI == '1'

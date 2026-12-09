@@ -536,14 +536,15 @@ pub(crate) fn decode_compressed(src: &[u8], w: usize, h: usize) -> Result<Vec<u1
     Ok(out)
 }
 
-/// The large preview JPEG referenced by CameraSettings `PreviewImageStart/Length` (relative to the note base).
-pub(crate) fn preview(bytes: &[u8]) -> Option<&[u8]> {
-    let tiff = Tiff::parse(bytes).ok()?;
-    let mn = maker_note(bytes, &tiff)?;
+/// The large preview JPEG referenced by CameraSettings `PreviewImageStart/Length` (relative to the note base): its byte
+/// range `[start, end)` in `bytes` (cut to the file; `start` is not past the end), with the CameraSettings directory it was
+/// read from.
+pub(crate) fn preview_range(bytes: &[u8], tiff: &Tiff) -> Option<(u64, u64, Ifd)> {
+    let mn = maker_note(bytes, tiff)?;
     let cs = sub_ifd(bytes, &mn, CAMERA_SETTINGS)?;
-    let start = usize::try_from(mn.base.checked_add(cs.u64(PREVIEW_START)?)?).ok()?;
-    let len = usize::try_from(cs.u64(PREVIEW_LENGTH)?).ok()?;
-    bytes.get(start..start.checked_add(len)?.min(bytes.len()))
+    let start = mn.base.checked_add(cs.u64(PREVIEW_START)?)?;
+    let end = start.saturating_add(cs.u64(PREVIEW_LENGTH)?).min(bytes.len() as u64);
+    (start <= end).then_some((start, end, cs))
 }
 
 #[cfg(test)]

@@ -244,26 +244,27 @@ pub fn probe(what: &str) -> bool {
     on
 }
 
-/// Whether a test that starts the device-sync service (a TCP listener on every interface and the mDNS
-/// multicast group) should run: false, with a `System` skip, when `<PREFIX>_SKIP_LAN_TESTS` is set to a
-/// non-empty value other than `0` (macOS asks "accept incoming network connections?" for each rebuilt test
-/// binary, and the run waits for the answer). `discovery` is for a test that needs devices to find each
-/// other over mDNS: that also skips on the macOS CI runner, where discovery times out (checked in person on
-/// real Macs, see "Checked in person, not on CI" in `docs/ci.md`). Put it first in every such test.
+/// Whether a test that opens real LAN sockets (the mDNS multicast group, on every interface) should run:
+/// only when `<PREFIX>_LAN_TESTS` is set to a non-empty value other than `0`, else false with a `System`
+/// skip. Off by default because Windows and macOS ask "accept incoming network connections?" for each
+/// rebuilt test binary; the CI workflows set it. Every other device-sync test uses `Reach::Loopback`,
+/// which stays on 127.0.0.1. `discovery` is for a test that needs devices to find each other over mDNS:
+/// that also skips on the macOS CI runner, where discovery times out (checked in person on real Macs,
+/// see "Checked in person, not on CI" in `docs/ci.md`). Put it first in every such test.
 #[track_caller]
 pub fn lan_tests(discovery: bool) -> bool {
-    let var = lcc_brand::env("SKIP_LAN_TESTS");
+    let var = lcc_brand::env("LAN_TESTS");
     let mac_ci = cfg!(target_os = "macos") && std::env::var_os("CI").is_some();
-    let Some(why) = lan_skip_reason(var.as_deref(), discovery, mac_ci, &lcc_brand::env_var("SKIP_LAN_TESTS")) else { return true };
+    let Some(why) = lan_skip_reason(var.as_deref(), discovery, mac_ci, &lcc_brand::env_var("LAN_TESTS")) else { return true };
     let at = std::panic::Location::caller();
     record(Need::System, &why, at.file(), at.line());
     false
 }
 
-/// Why [`lan_tests`] skips, if it does: `var` is the opt-out variable's value, `name` its full name.
+/// Why [`lan_tests`] skips, if it does: `var` is the opt-in variable's value, `name` its full name.
 fn lan_skip_reason(var: Option<&str>, discovery: bool, mac_ci: bool, name: &str) -> Option<String> {
-    if var.is_some_and(|v| !v.is_empty() && v != "0") {
-        Some(format!("opens sockets on every interface, unset {name} to run it"))
+    if !var.is_some_and(|v| !v.is_empty() && v != "0") {
+        Some(format!("opens sockets on every interface, set {name}=1 to run it"))
     } else if discovery && mac_ci {
         Some("LAN discovery on the macOS CI runner (tested in person)".to_owned())
     } else {
@@ -390,23 +391,22 @@ pub fn tiff16(w: u32, h: u32, spp: u16, software: &str, extra_samples: Option<u1
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_lan_opt_out_skips_for_a_value_that_is_neither_empty_nor_zero() {
-        let name = "X_SKIP_LAN_TESTS";
+    fn lan_tests_run_only_for_a_value_that_is_neither_empty_nor_zero() {
+        let name = "X_LAN_TESTS";
         for on in ["1", "yes", "true"] {
-            let why = lan_skip_reason(Some(on), false, false, name).expect("a set variable skips");
-            assert!(why.contains(name), "the skip names the variable: {why}");
+            assert_eq!(lan_skip_reason(Some(on), false, false, name), None, "{on} turns them on");
         }
         for off in [None, Some(""), Some("0")] {
-            assert_eq!(lan_skip_reason(off, false, false, name), None, "{off:?} leaves the tests on");
+            let why = lan_skip_reason(off, false, false, name).expect("skipped unless asked for");
+            assert!(why.contains(name), "the skip names the variable: {why}");
         }
-        assert!(lan_skip_reason(Some("1"), true, true, name).is_some_and(|w| w.contains(name)), "the variable's reason wins over the CI one");
     }
 
     #[test]
     fn the_macos_ci_runner_skips_only_the_tests_that_need_discovery() {
-        assert!(lan_skip_reason(None, true, true, "X").is_some());
-        assert_eq!(lan_skip_reason(None, false, true, "X"), None, "a test that doesn't need discovery still runs there");
-        assert_eq!(lan_skip_reason(None, true, false, "X"), None, "and discovery runs anywhere that isn't the macOS CI runner");
+        assert!(lan_skip_reason(Some("1"), true, true, "X").is_some());
+        assert_eq!(lan_skip_reason(Some("1"), false, true, "X"), None, "a test that doesn't need discovery still runs there");
+        assert_eq!(lan_skip_reason(Some("1"), true, false, "X"), None, "and discovery runs anywhere that isn't the macOS CI runner");
     }
 
     use super::*;

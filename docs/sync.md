@@ -116,7 +116,8 @@ travel (`↑` this device is ahead, `↓` another is, none in step). The arrow p
 ## Exchange in brief
 
 1. The service starts on demand (`sync.find`, or at launch when devices are paired); a session that never asks
-   opens no sockets.
+   opens no sockets. Only the app asks for the local network (`Reach::Lan`, set by `with_default_peers`); any other
+   session listens on 127.0.0.1 only (`Reach::Loopback`), so tests never trigger a firewall prompt.
 2. Each exchange with one device runs on its own thread: both sides say hello (app version, clock, the group,
    any invitation), then trade record batches until nothing moves, then each asks for the files it lacks
    (smart previews or originals) in 1 MiB frames into a `.part` file that a later exchange resumes.
