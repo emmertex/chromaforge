@@ -3655,6 +3655,7 @@ pub(crate) mod tests {
         // agents see it
         let q = s.execute("catalog.query", &json!({"filter": {}})).unwrap();
         assert_eq!(q["photos"][0]["previewOnly"], json!(why), "{q}");
+        assert_eq!(q["photos"][0]["path"], json!(path.to_string_lossy()), "the result names the file: {q}");
         let i = s.execute("photo.inspect", &json!({"id": id.0})).unwrap();
         assert_eq!(i["preview_only"], json!(why), "{i}");
         // a library reopen keeps it

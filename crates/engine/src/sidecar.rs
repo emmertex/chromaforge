@@ -1351,9 +1351,40 @@ impl GpsOnSave {
     }
 }
 
-/// Key of the stem sidecar a file maps to (case-insensitive).
+/// Key of the stem sidecar a file maps to: case-insensitive, and with a Windows path's separators made one
+/// ([`one_separator`]), so files of one stem share a key however their folder is spelled.
 fn stem_key(original: &str) -> String {
-    sidecar_path(original, SidecarNaming::Stem).to_string_lossy().to_lowercase()
+    sidecar_path(&one_separator(original), SidecarNaming::Stem).to_string_lossy().to_lowercase()
+}
+
+/// Whether `path` is spelled as a Windows path: it starts with a drive (`C:\`, `C:/`), or with two separators and
+/// has a `\` somewhere (a UNC share, `\\server\share`, which a sync tool may also write as `//server\share`).
+/// Only in such a path is `\` a separator; on Linux and macOS it is a character of a file name.
+fn windows_spelled(path: &str) -> bool {
+    let is_sep = |c: &u8| matches!(c, b'\\' | b'/');
+    let b = path.as_bytes();
+    let drive = matches!(b, [d, b':', s, ..] if d.is_ascii_alphabetic() && is_sep(s));
+    let share = matches!(b, [a, b2, ..] if is_sep(a) && is_sep(b2)) && path.contains('\\');
+    drive || share
+}
+
+/// `path` with `\` written `/` when it is a Windows path ([`windows_spelled`]), else as it is. One library can hold
+/// a folder under both spellings (imported on Windows, then reached through a sync tool or a share), and its files
+/// must still agree on whose stem sidecar is whose. Idea from upstream #5125 (issue #4466).
+fn one_separator(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains('\\') && windows_spelled(path) { path.replace('\\', "/").into() } else { path.into() }
+}
+
+/// A file's identity when an import tells an arriving file from the library's record of it: [`one_separator`], and in
+/// a Windows path the drive letter in lower case (`C:` and `c:` are the same drive).
+fn file_identity(path: &str) -> String {
+    let mut id = one_separator(path).into_owned();
+    if windows_spelled(&id)
+        && let Some(drive) = id.get_mut(..1)
+    {
+        drive.make_ascii_lowercase();
+    }
+    id
 }
 
 /// Where a plain path is cut to make its [`stem_key`]: at the dot of its extension, which is
@@ -1373,9 +1404,10 @@ fn plain_cut(original: &str) -> Option<usize> {
 /// ([`plain_cut`]). Any other shape goes the long way.
 fn stem_key_into(key: &mut String, original: &str) {
     key.clear();
-    match plain_cut(original) {
+    let folded = one_separator(original);
+    match plain_cut(&folded) {
         Some(cut) => {
-            key.push_str(original.get(..cut).unwrap_or_default());
+            key.push_str(folded.get(..cut).unwrap_or_default());
             key.make_ascii_lowercase();
             key.push_str(".xmp");
         }
@@ -1525,7 +1557,8 @@ type Rank = (bool, String, u64);
 
 /// The rank of the file at `path`, of kind `kind`, catalogued as `id`.
 fn rank_of(path: &str, kind: MediaKind, id: u64) -> Rank {
-    (kind != MediaKind::Raw, path.to_lowercase(), id)
+    // spelled as the stem key is, so a file ranks the same whichever separators its path was written with
+    (kind != MediaKind::Raw, one_separator(path).to_lowercase(), id)
 }
 
 /// Which photo owns each stem sidecar that several catalogued files map to (see
@@ -1614,9 +1647,10 @@ impl ImportStems {
     pub(crate) fn for_import<'a>(cat: Option<&lcc_catalog::Catalog>, incoming: impl Iterator<Item = (&'a str, MediaKind)>) -> ImportStems {
         // per stem: the best of the library's files, and the best arriving file with its path
         let mut best: HashMap<String, (Option<Rank>, Option<(Rank, &'a str)>)> = HashMap::new();
-        let mut arriving_paths = HashSet::new();
+        // (by [`file_identity`]: the library's record of an arriving file may spell its path otherwise)
+        let mut arriving_paths: HashSet<String> = HashSet::new();
         for (arriving, (path, kind)) in incoming.enumerate() {
-            arriving_paths.insert(path);
+            arriving_paths.insert(file_identity(path));
             let e = best.entry(stem_key(path)).or_default();
             let rank = rank_of(path, kind, arriving as u64);
             if e.1.as_ref().is_none_or(|(b, _)| rank < *b) {
@@ -1626,10 +1660,14 @@ impl ImportStems {
         if let Some(cat) = cat {
             let mut key = String::new();
             for p in cat.photos().filter(|p| p.copy_of.is_none()) {
-                // the arriving file's own record (a trashed photo imported again) is not a rival
-                let Some(path) = file_path(p).filter(|path| !arriving_paths.contains(*path)) else { continue };
+                let Some(path) = file_path(p) else { continue };
                 stem_key_into(&mut key, path);
                 let Some(e) = best.get_mut(key.as_str()) else { continue };
+                // the arriving file's own record (a trashed photo imported again) is not a rival, whatever
+                // separators or drive-letter case either is spelled with (looked up only for a shared stem)
+                if arriving_paths.contains(&file_identity(path)) {
+                    continue;
+                }
                 let rank = rank_of(path, p.kind, p.id.0);
                 if e.0.as_ref().is_none_or(|b| rank < *b) {
                     e.0 = Some(rank);
