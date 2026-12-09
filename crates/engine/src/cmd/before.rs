@@ -76,6 +76,14 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
 /// Copy the before settings to the photo (an edit, undoable); `swap` also makes the old
 /// current settings the new before. Either is one undo step.
 fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
+    before_to_after_with(s, swap, Session::commit)
+}
+
+/// What commits the second half of a swap (the new before side): [`Session::commit`], or in a test a commit that fails,
+/// which no real edit of an existing photo does.
+type CommitSecond = fn(&mut Session, &str, lcc_catalog::Op) -> Result<()>;
+
+fn before_to_after_with(s: &mut Session, swap: bool, commit_second: CommitSecond) -> Result<Value> {
     let c = if swap { "beforeAfter.swap" } else { "beforeAfter.copyBeforeToAfter" };
     let id = active(s, c)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
@@ -85,7 +93,7 @@ fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     let mark = s.undo_mark();
     s.set_develop(id, before, label)?;
     if swap {
-        if let Err(e) = s.commit(label, lcc_catalog::Op::SetBefore { id, before: Some(after) }) {
+        if let Err(e) = commit_second(s, label, lcc_catalog::Op::SetBefore { id, before: Some(after) }) {
             // half a swap is not left behind
             let done = super::steps_since(s, mark);
             return Err(match super::take_back(s, done) {
@@ -141,7 +149,7 @@ pub fn specs() -> Vec<CommandSpec> {
 mod tests {
     use serde_json::json;
 
-    use crate::Session;
+    use crate::{EngineError, Session};
 
     fn demo() -> (Session, lcc_catalog::PhotoId) {
         let s = Session::with_demo();
@@ -167,32 +175,66 @@ mod tests {
         assert_eq!((b.crop, b.orientation), (now.crop, now.orientation));
     }
 
-    /// PINNED CURRENT BEHAVIOUR (an open question, see the review): Copy Before to After and Swap put the
-    /// before side's WHOLE settings on the photo, so the photo's own crop and orientation are replaced by the
-    /// import ones (the module doc says the before side "uses the current crop"; that holds only for what
-    /// is shown). If that is changed on purpose, this test is what to update.
+    /// Copy Before to After and Swap are one edit each, and one Undo takes all of it back, the photo's crop and
+    /// orientation included. (Whether the photo's own crop and orientation survive the copy is an open question the
+    /// module doc and the command disagree on; nothing here pins either answer.)
     #[test]
-    fn copy_before_to_after_and_swap_currently_replace_crop_and_orientation() {
+    fn copy_before_to_after_and_swap_are_one_undoable_edit() {
         for swap in [false, true] {
             let (mut s, id) = demo();
             let import = s.catalog.photo(id).unwrap().import_defaults();
+            s.execute("develop.set", &json!({"values": {"light.exposure": 1.5}})).unwrap();
             s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9]})).unwrap();
             s.execute("photo.rotateRight", &json!({})).unwrap();
             let mine = photo(&s).develop.clone();
+            let mark = s.undo_mark();
             s.execute(if swap { "beforeAfter.swap" } else { "beforeAfter.copyBeforeToAfter" }, &json!({})).unwrap();
-            let now = &photo(&s).develop;
-            assert_eq!((now.crop, now.orientation), (import.crop, import.orientation), "swap: {swap}");
+            assert_eq!(s.undo_mark() - mark, 1, "swap: {swap}");
+            assert_eq!(photo(&s).develop.light.exposure, import.light.exposure, "the tone settings are the before side's, swap: {swap}");
             if swap {
-                // the old settings are kept as the before side (shown with the new crop and orientation)
-                assert_eq!(photo(&s).before.as_deref().map(|b| (b.crop, b.orientation)), Some((mine.crop, mine.orientation)));
+                assert_eq!(photo(&s).before.as_deref().map(|b| b.light.exposure), Some(1.5), "the old settings are the before side");
             }
-            // one Undo puts the crop and orientation back, whichever the command
             s.undo_step().unwrap();
-            assert_eq!((photo(&s).develop.crop, photo(&s).develop.orientation), (mine.crop, mine.orientation), "swap: {swap}");
+            assert_eq!(photo(&s).develop, mine, "one Undo puts everything back, swap: {swap}");
             if swap {
                 assert!(photo(&s).before.is_none(), "and the before side is as it was");
             }
         }
+    }
+
+    /// A swap whose second half cannot be committed leaves nothing of the first: the photo, its before side, the
+    /// undo history and the redo stack are as they were, and the error is the commit's own.
+    #[test]
+    fn a_swap_whose_second_half_fails_is_taken_back_whole() {
+        let (mut s, _) = demo();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 1.5}})).unwrap();
+        let (develop, before, mark, undo) = (photo(&s).develop.clone(), photo(&s).before.clone(), s.undo_mark(), s.undo.len());
+        let e = super::before_to_after_with(&mut s, true, |_, _, _| Err(EngineError::Other("second commit refused".into()))).unwrap_err().to_string();
+        assert!(e.contains("second commit refused") && !e.contains("could not be taken back"), "{e}");
+        assert_eq!(photo(&s).develop, develop, "the first half is undone");
+        assert_eq!(photo(&s).before, before);
+        assert_eq!((s.undo_mark(), s.undo.len()), (mark, undo), "no step of the swap is left");
+        assert!(s.redo.is_empty(), "and nothing to redo");
+        // the command still works afterwards
+        s.execute("beforeAfter.swap", &json!({})).unwrap();
+        assert_ne!(photo(&s).develop.light.exposure, 1.5);
+    }
+
+    /// When the first half cannot be taken back either, the error says both, and says the first half is still there.
+    #[test]
+    fn a_swap_that_cannot_be_taken_back_says_so() {
+        let (mut s, _) = demo();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 1.5}})).unwrap();
+        let e = super::before_to_after_with(&mut s, true, |s, _, _| {
+            // the photo goes (by a path the swap does not know), so its first half has nothing to be undone on
+            if let Some(id) = s.active() {
+                let _ = s.catalog.apply(lcc_catalog::Op::RemovePhoto { id });
+            }
+            Err(EngineError::Other("second commit refused".into()))
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("second commit refused") && e.contains("could not be taken back"), "{e}");
     }
 
     /// Swap is ONE undo step, also when the history is full, and one Redo does it again.
