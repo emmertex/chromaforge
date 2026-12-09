@@ -59,7 +59,7 @@ fn for_each(s: &mut Session, ids: &[PhotoId], command: &str, params: &Value, lab
         }
     }
     s.selection = pruned(s, saved);
-    let steps = super::plugin_library::steps_since(s, mark);
+    let steps = super::steps_since(s, mark);
     s.merge_undo(steps, label);
     drop(hold);
     s.trim_undo();

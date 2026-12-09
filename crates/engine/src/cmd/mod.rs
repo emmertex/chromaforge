@@ -482,6 +482,21 @@ pub(crate) fn photo_id(p: &Value, cmd: &str) -> Result<Option<lcc_catalog::Photo
     }
 }
 
+/// How many undo steps were added since [`Session::undo_mark`] was `mark` (as many as the undo
+/// history still holds).
+pub(crate) fn steps_since(s: &Session, mark: u64) -> usize {
+    usize::try_from(s.undo_mark().wrapping_sub(mark)).unwrap_or(usize::MAX).min(s.undo.len())
+}
+
+/// Undo the last `steps` undo steps, leaving no redo behind.
+pub(crate) fn take_back(s: &mut Session, steps: usize) -> std::result::Result<(), String> {
+    for _ in 0..steps {
+        s.undo_step().map_err(|e| e.to_string())?;
+        s.redo.pop();
+    }
+    Ok(())
+}
+
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }

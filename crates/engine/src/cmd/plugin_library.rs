@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use crate::{LibrarySource, Session};
 
 use super::library::mark_deleted;
+use super::{steps_since, take_back};
 
 /// The kinds of `source` a plug-in can be given.
 const KINDS: &[&str] = &["album", "smartAlbum", "folder", "allPhotos", "other"];
@@ -229,21 +230,6 @@ pub(super) fn import(s: &mut Session, p: &Value) -> std::result::Result<Value, S
         .map(|f| json!({"path": f.get(0).cloned().unwrap_or(Value::Null), "error": f.get(1).cloned().unwrap_or(Value::Null)}))
         .collect();
     Ok(json!({"imported": ids("imported"), "restored": ids("restored"), "duplicates": duplicates, "failed": failed}))
-}
-
-/// How many undo steps were added since [`Session::undo_mark`] was `mark` (as many as the undo
-/// history still holds).
-pub(super) fn steps_since(s: &Session, mark: u64) -> usize {
-    usize::try_from(s.undo_mark().wrapping_sub(mark)).unwrap_or(usize::MAX).min(s.undo.len())
-}
-
-/// Undo the last `steps` undo steps, leaving no redo behind.
-pub(crate) fn take_back(s: &mut Session, steps: usize) -> std::result::Result<(), String> {
-    for _ in 0..steps {
-        s.undo_step().map_err(|e| e.to_string())?;
-        s.redo.pop();
-    }
-    Ok(())
 }
 
 fn add_checked(s: &mut Session, path: &str, from: PhotoId, stack: bool, album: Option<AlbumId>) -> std::result::Result<Value, String> {
