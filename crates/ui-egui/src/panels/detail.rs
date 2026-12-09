@@ -1709,14 +1709,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             if lcc_engine::placement::is_identity(&uv, 1e-3) {
                 return Some(None);
             }
-            // the Crop tool asks for the whole photo, laid out turned as the tool holds it: a picture
-            // of the cropped photo (the loupe's render from before the tool opened) goes where it
-            // lies inside that, never stretched over all of it
-            let on = match &crop_view {
-                Some(v) if r == img_rect => v.photo,
-                _ => [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
-            };
-            placed_quad(on, &uv).map(Some)
+            stand_in_quad(crop_view.as_ref().filter(|_| r == img_rect), r, &uv).map(Some)
         };
         // the first picture that fills the view (as it is, or cut to the crop); else the first that
         // fills part of it, where it lies
@@ -3079,6 +3072,18 @@ pub struct LoupeDrawn {
     pub placed: bool,
     /// The picture said where it lies and has the photo's look ([`lcc_engine::placement`]).
     pub known: bool,
+}
+
+/// Where a stand-in picture's corners go on screen for the view `r`, `uv` being where the view lies on the
+/// picture ([`lcc_engine::placement::stand_in_uv`]). The Crop tool (`crop_view`) asks for the whole photo,
+/// laid out turned as the tool holds it: a picture of the cropped photo (the loupe's render from before the
+/// tool opened) goes where it lies inside that, never stretched over all of it.
+pub(crate) fn stand_in_quad(crop_view: Option<&CropView>, r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
+    let on = match crop_view {
+        Some(v) => v.photo,
+        None => [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
+    };
+    placed_quad(on, uv)
 }
 
 /// Where a picture's corners go on screen when the view whose corners (top-left, top-right,
