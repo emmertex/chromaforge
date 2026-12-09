@@ -822,7 +822,12 @@ fn vec4_const(name: &str, v: [f32; 4]) -> String {
 fn constants() -> String {
     use lcc_pipeline::finish::{GRAIN_HASH, MASK_SUMS, MASK_TERMS, MASK_TONE, SRGB_LUT_N};
     use lcc_pipeline::tone::{CHROMA_N, LUT_MAX_EV, LUT_MIN_EV, LUT_N, RGB_CONTRAST_N};
-    let mut s = String::new();
+    // Every graphics card gives the same bits (#1938). Shader compilers choose which products to
+    // fuse into multiply-adds, and two cards choose differently (a Blackwell and an Ada card of
+    // one maker already do), so the same photo exported on the other card had different pixels.
+    // This constant asks the shader translator (`vendor/naga`) to leave float arithmetic unfused
+    // and to write dot products in a fixed order.
+    let mut s = String::from("const NO_CONTRACTION: bool = true;\n");
     let [to_lms, from_lms, to_lab, from_lab] = lcc_color::perceptual::oklab_matrices();
     for (name, m) in [("OK_TO_LMS", to_lms), ("OK_FROM_LMS", from_lms), ("OK_TO_LAB", to_lab), ("OK_FROM_LAB", from_lab)] {
         s += &mat3_const(name, &m);
@@ -1971,6 +1976,53 @@ fn window_frame_error(error: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Issue #1938: the develop kernels reach the driver with each float operation marked
+    /// `NoContraction` and no built-in sum of products, so a naga upgrade that loses the patch in
+    /// `vendor/naga` fails here, on a machine with one graphics card or none.
+    #[test]
+    fn develop_kernels_ask_for_unfused_math() {
+        use naga::back::spv;
+        // SPIR-V opcodes: the float arithmetic, and the instructions that sum products themselves
+        const ARITHMETIC: [u32; 7] = [127, 129, 131, 133, 136, 142, 143];
+        const SUMS: [u32; 4] = [144, 145, 146, 148];
+        const DECORATE: u32 = 71;
+        const NO_CONTRACTION: u32 = 42;
+        let consts = super::constants();
+        let probe = "@compute @workgroup_size(1) fn probe() {
+            var m = mat3x3<f32>(); var v = vec3<f32>(f32(P[0]));
+            v = m * v + v * m + vec3<f32>(dot(v, v) + length(v) + distance(v, v));
+            m = m * m;
+        }";
+        let mut sources: Vec<String> = super::MODULES.iter().map(|m| super::module_source(m, &consts)).collect();
+        sources.push(format!(
+            "{consts}@group(0) @binding(0) var<storage, read> P: array<u32>;
+{probe}"
+        ));
+        let mut seen = 0usize;
+        for (i, source) in sources.iter().enumerate() {
+            let module = naga::front::wgsl::parse_str(source).unwrap();
+            let info = naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all()).validate(&module).unwrap();
+            let words = spv::write_vec(&module, &info, &spv::Options::default(), None).unwrap();
+            let (mut marked, mut results) = (std::collections::HashSet::new(), Vec::new());
+            let mut at = 5; // past the header
+            while at < words.len() {
+                let (op, len) = (words[at] & 0xffff, (words[at] >> 16) as usize);
+                assert!(len > 0, "kernel module {i}: malformed SPIR-V");
+                assert!(!SUMS.contains(&op), "kernel module {i}: the driver orders the sum in instruction {op}");
+                if op == DECORATE && words[at + 2] == NO_CONTRACTION {
+                    marked.insert(words[at + 1]);
+                } else if ARITHMETIC.contains(&op) {
+                    results.push(words[at + 2]);
+                }
+                at += len;
+            }
+            seen += results.len();
+            let loose = results.iter().filter(|id| !marked.contains(id)).count();
+            assert_eq!(loose, 0, "kernel module {i}: float operations the driver may fuse");
+        }
+        assert!(seen > 100, "only {seen} float operations found");
+    }
+
     /// On the window's device, the window's surface failing to configure is logged, not a reason to stop the GPU
     /// renderer; any other uncaptured error still stops it, and on a device of the renderer's own every one does.
     #[test]

@@ -1371,6 +1371,72 @@ fn gpu_matches_cpu() {
     eprintln!("worst: mean {:.4} LSB, max {} LSB", worst.0, worst.1);
 }
 
+/// Issue #1938: every graphics card renders the same bits, so a photo exported on the second card
+/// is the file the editing card writes, and the preview matches both. Each card's shader compiler
+/// chooses which products to fuse into multiply-adds, so the kernels ask for unfused math
+/// (`NO_CONTRACTION`). Every case of [`gpu_matches_cpu`] is compared, in 8 bits and in float, on
+/// each other card of the editing card's maker (another maker's `exp` and `pow` round its own way).
+#[test]
+fn every_card_renders_the_same_bits() {
+    if !gpu() {
+        return;
+    }
+    let editing = lcc_gpu::adapter_name().unwrap_or_default();
+    let cards = lcc_gpu::refresh_adapters();
+    let Some(mine) = cards.iter().find(|c| c.backend == "vulkan" && editing == format!("{} (Vulkan)", c.name)) else {
+        lcc_testkit::skip!(Gpu, "the same bits are promised on Vulkan; the editing device is {editing}");
+        return;
+    };
+    let others: Vec<_> = cards.iter().filter(|c| c.usable && c.key.vendor == mine.key.vendor && c.key != mine.key).collect();
+    if others.is_empty() {
+        lcc_testkit::skip!(Gpu, "one graphics card of this maker");
+        return;
+    }
+    let src = scene(0, 960, 640);
+    let raw = SourceInfo { raw: true, ..Default::default() };
+    let sdr = RenderRequest::fit(720, 720);
+    let float = RenderRequest { depth: lcc_pipeline::OutputDepth::F32Hdr, ..sdr };
+    for other in others {
+        lcc_gpu::set_helper(&other.key.to_string());
+        let waited = std::time::Instant::now();
+        // (the card is picked on a thread of its own, so it reads "off" for a moment first)
+        while lcc_gpu::helper_status() != ("ready", Some(other.name.clone())) {
+            if lcc_gpu::helper_status().0 == "failed" || waited.elapsed() > std::time::Duration::from_secs(60) {
+                lcc_testkit::skip!(Gpu, "the second card {} did not start: {:?}", other.name, lcc_gpu::helper_status());
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut differ = Vec::new();
+        for (name, edit) in cases() {
+            let mut s = DevelopSettings::default();
+            edit(&mut s);
+            for req in [&sdr, &float] {
+                let here = lcc_gpu::try_render(&src, &raw, &s, req, None);
+                let there = lcc_gpu::as_batch(|| {
+                    let _turn = loop {
+                        if let Some(turn) = lcc_gpu::try_batch_turn_on(true, 960 * 640, 720 * 720) {
+                            break turn;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    };
+                    let before = lcc_gpu::thread_render_counts().helper_batch;
+                    let r = lcc_gpu::try_render(&src, &raw, &s, req, None);
+                    assert!(r.is_err() || lcc_gpu::thread_render_counts().helper_batch > before, "{name}: not on the second card");
+                    r
+                });
+                match (here, there) {
+                    (Ok(a), Ok(b)) if a.image.data == b.image.data && a.deep == b.deep => {}
+                    (Err(a), Err(b)) if a == b => {}
+                    _ => differ.push(format!("{name} ({:?})", req.depth)),
+                }
+            }
+        }
+        lcc_gpu::set_helper("off");
+        assert!(differ.is_empty(), "{} and {} render differently: {differ:?}", mine.name, other.name);
+    }
+}
+
 /// Issue #523: a raw's clipped highlights rebuilt as the raw decode does it (fully clipped ones to the neutral of
 /// the colour model applied after them, here a look whose rows don't sum to one) stay neutral when darkened, on
 /// the GPU as on the CPU, and the two renders agree.
