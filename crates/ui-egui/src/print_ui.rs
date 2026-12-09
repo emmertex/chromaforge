@@ -1251,19 +1251,27 @@ fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     ui.allocate_rect(area, Sense::hover());
     register(&ctx, "view:module:print", area);
     let p = ui.painter().clone();
+    // the left column leaves the right one its minimum
+    let right_min = if crate::module::module_edge(app, Edge::Right) { crate::state::RIGHT_WIDTH.min } else { 0.0 };
     if crate::module::module_edge(app, Edge::Left) {
-        let left = crate::panels::split_side(ui, &mut area, true, "print:left", &mut app.ui.left_width, crate::state::LEFT_WIDTH);
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, right_min);
         p.rect_filled(left, 0.0, t.chrome);
         p.line_segment([left.right_top(), left.right_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(left.shrink(10.0)));
         template_browser(&mut child, app);
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "print:left", crate::state::LEFT_WIDTH, max) {
+            app.ui.set_side_width(true, d);
+        }
     }
     if crate::module::module_edge(app, Edge::Right) {
-        let right = crate::panels::split_side(ui, &mut area, false, "print:right", &mut app.ui.right_width, crate::state::RIGHT_WIDTH);
+        let (right, max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
         p.rect_filled(right, 0.0, t.chrome);
         p.line_segment([right.left_top(), right.left_bottom()], Stroke::new(1.0, t.divider));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(right.shrink(10.0)));
         settings_panels(&mut child, app);
+        if let Some(d) = crate::panels::side_handle(ui, right, false, "print:right", crate::state::RIGHT_WIDTH, max) {
+            app.ui.set_side_width(false, d);
+        }
     }
     app.canvas_rect = Some(area);
     canvas(ui, app, area);

@@ -63,7 +63,7 @@ pub fn prepare_library(dir: &Path) -> Result<bool> {
     if needs_migration(dir) {
         return migrate_library(dir);
     }
-    let _lock = LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    let _lock = lock_library(dir)?;
     Ok(lcc_catalog::library::prepare_upgrade(dir)?)
 }
 
@@ -104,13 +104,23 @@ pub fn load_catalog(dir: &Path) -> Result<LoadedCatalog> {
         return Err(EngineError::LightroomCatalog { path: dir.to_path_buf(), catalog: place.catalog });
     }
     let dir = resolve_dir(dir)?;
-    let lock = LibraryLock::acquire(&dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?;
+    let lock = lock_library(&dir)?;
     let store = FsStore::open(&dir).map_err(|e| EngineError::Other(format!("can't open catalog {}: {e}", dir.display())))?;
     let (journal, catalog, report) = Journal::open(Box::new(store))?;
     // the first view of a large library builds the catalog's indexes and the order of its photos
     // (kept in the catalog, valid until the photos change): built here, not in the open's frame
     let _ = catalog.query(&lcc_catalog::Filter::default(), &lcc_catalog::Sort::default());
     Ok(LoadedCatalog { dir, journal, catalog, report, lock })
+}
+
+/// Lock the library in `dir` for this process, creating the folder (and its parents) first: a library
+/// folder that doesn't exist yet is a new library, opened as a first run is (issue #1941). Locking a
+/// folder that isn't there would fail to create `catalog.lock` and open the library unprotected, with a
+/// warning. A folder that can't be created is an error naming it and why; another program holding
+/// the lock is [`EngineError::LibraryInUse`].
+fn lock_library(dir: &Path) -> Result<LibraryLock> {
+    std::fs::create_dir_all(dir).map_err(|e| EngineError::Other(format!("can't create the library folder {}: {e}", dir.display())))?;
+    LibraryLock::acquire(dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))
 }
 
 /// The library folder `path` names. A library is a folder; naming one of its own files
@@ -686,6 +696,20 @@ impl OpenStages {
 }
 
 impl Session {
+    /// A library was opened: it is a new identity for the jobs that remember which library they
+    /// started in, and what the previous library's Immich downloads were doing is forgotten (their
+    /// photo ids mean other photos now).
+    pub(crate) fn renew_library_identity(&mut self) {
+        self.library_identity = std::sync::Arc::new(());
+        // The Immich download state lives in `remote`, which the web build does not have.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.remote.fetching.clear();
+            self.remote.fetch_errors.clear();
+            self.remote.versions.clear();
+        }
+    }
+
     /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which
     /// photo galleries took for the person's photos: issues #610, #1066), once for a cache
     /// folder that was not made or tidied by this build yet. On a thread of its own, with a row
@@ -774,7 +798,7 @@ impl Session {
         let (mut lock, loaded) = match (reused, staged) {
             (Some(l), _) => (Some(l), None),
             (None, Some(s)) => (Some(s.lock), Some((s.journal, s.catalog, s.report))),
-            (None, None) => (Some(LibraryLock::acquire(&dir, &program_name()).map_err(|e| EngineError::LibraryInUse(e.to_string()))?), None),
+            (None, None) => (Some(lock_library(&dir)?), None),
         };
         if let Err(e) = self.open_stores(stores, seed_demo, &mut lock, loaded) {
             if reusing && let Some(lib) = self.library.as_mut() {
@@ -922,7 +946,7 @@ impl Session {
         self.naming_presets =
             prefs.naming_presets.into_iter().filter(|p| !p.name.trim().is_empty()).take(crate::cmd::manage::MAX_NAMING_PRESETS).collect();
         self.lut_profiles = prefs.lut_profiles;
-        crate::cmd::lut_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
+        self.lut_profiles_unloaded = crate::cmd::lut_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
         self.keyword_sets = prefs.keyword_sets;
         self.keyword_set = prefs.keyword_set;
         self.recent_keywords = prefs.recent_keywords;
@@ -950,6 +974,8 @@ impl Session {
                 self.preview_prefs = v;
             }
         }
+        // the Subject model's selections are kept with the library: an export reuses what the previews found
+        crate::subject_store::install(on_disk.then_some(dir.as_path()), self.catalog.len());
         self.slideshow = prefs.slideshow.sanitized();
         self.slide_layout = prefs.slide_layout.sanitized();
         self.slide_overlays = prefs.slide_overlays.sanitized();
@@ -983,12 +1009,7 @@ impl Session {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
-            let mut ids: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            for u in f.user {
-                if ids.insert(u.id.clone()) {
-                    self.presets.push(u);
-                }
-            }
+            crate::presets::add_user_presets(&mut self.presets, f.user);
             self.apply_builtin_edits();
             let known = |id: &String| crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id);
             self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
@@ -1125,7 +1146,7 @@ impl Session {
         // an import still being finished when the app closed picks up where it stopped
         self.load_finishing();
         stages.mark("unfinished import");
-        self.library_identity = std::sync::Arc::new(());
+        self.renew_library_identity();
         stages.report();
         Ok(())
     }
@@ -1383,7 +1404,7 @@ impl Session {
             (_, Err(s)) => Err(s.into()),
         };
         if result.is_ok() {
-            self.library_identity = std::sync::Arc::new(());
+            self.renew_library_identity();
         }
         result
     }
@@ -2024,6 +2045,41 @@ mod resolve_tests {
         // a library in use is refused by the worker as by the open
         assert!(matches!(load_catalog(&b), Err(EngineError::LibraryInUse(_))));
         drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #1941: the app's open of a library folder that doesn't exist yet (`--library` naming a new folder) runs
+    /// [`prepare_library`] and [`load_catalog`] on a worker. Both took the lock before anything created the folder,
+    /// so `catalog.lock` couldn't be made and the library opened unprotected behind the "Settings file problem"
+    /// warning. The folder is now created first: a new empty library, locked, with nothing to tell the user. A
+    /// folder that can't be created is an error naming it; a library another program holds is still refused.
+    #[test]
+    fn a_library_folder_not_made_yet_opens_locked_with_no_warning() {
+        let dir = std::env::temp_dir().join(format!("lc-new-lib-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let lib = dir.join("not").join("made").join("yet");
+        let worker = lib.clone();
+        let loaded = std::thread::spawn(move || {
+            prepare_library(&worker)?;
+            load_catalog(&worker)
+        })
+        .join()
+        .unwrap()
+        .unwrap();
+        assert!(loaded.is_empty());
+        assert!(lib.is_dir(), "the folder and its parents are made");
+        assert!(matches!(LibraryLock::acquire(&lib, "other"), Err(lcc_catalog::lock::LockError::InUse(_))), "it holds the lock");
+        let mut s = Session::new().with_fs();
+        s.stage_catalog(loaded);
+        s.open_library(&lib, false).unwrap();
+        assert!(s.take_library_warnings().is_empty(), "a new library is a normal first run");
+        assert!(matches!(load_catalog(&lib), Err(EngineError::LibraryInUse(_))), "a second opener is still refused");
+        drop(s);
+        // a folder that can't be made (its parent is a file) says which and why
+        std::fs::write(dir.join("a-file"), b"x").unwrap();
+        let bad = dir.join("a-file").join("lib");
+        let e = load_catalog(&bad).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("can't create the library folder") && e.contains("a-file"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

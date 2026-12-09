@@ -355,7 +355,15 @@ fn a_merged_file_imported_on_its_own_finds_its_frames_again() {
     };
     let dng = write_dng(
         merger.finish().unwrap(),
-        DngSource { metadata, color: ColorData::default(), orientation: Orientation::Normal, lens: vec![], provenance, preview: None },
+        DngSource {
+            metadata,
+            color: ColorData::default(),
+            orientation: Orientation::Normal,
+            lens: vec![],
+            unread_opcodes: 0,
+            provenance,
+            preview: None,
+        },
         DngPacking::Deflate,
     )
     .unwrap();
@@ -498,6 +506,7 @@ fn the_message_after_a_pixel_shift_merge_says_why_it_was_not_registered() {
         ("noMatch", "the frames could not be matched to each other"),
         ("measuredWorse", "the measured positions were less reliable than the camera's own pattern"),
         ("memory", "there was not enough memory for the registered merge"),
+        ("deadFrame", "a frame is black or far darker or brighter than the others"),
     ] {
         let info =
             json!({"kind": "pixelShift", "method": "plain", "fallback": {"reason": code, "message": lcc_engine::merge::fallback_message(code)}});
@@ -513,4 +522,33 @@ fn the_message_after_a_pixel_shift_merge_says_why_it_was_not_registered() {
     let text = crate::merge::finished_message("Pixel shift", &info);
     crate::i18n::set_language(crate::i18n::Locale::En);
     assert!(text.contains("nicht registriert") && text.contains("zuverlässig"), "{text}");
+}
+
+/// A selected collapsed stack stands for its photos: the Photo Merge items are on and a merge takes the whole stack
+/// and HDR for Each Bracket Set finds the stack's set.
+#[test]
+fn photo_merge_works_on_a_collapsed_stack() {
+    let (dir, mut h, ids) = series("stacked");
+    select(&mut h, &ids);
+    h.app.run("stack.group", json!({})).unwrap();
+    assert_eq!(h.app.session.selected().len(), 1, "the collapsed stack is one selected cell");
+    let merge_items = ["dialog.mergeHdr", "dialog.mergePanorama", "dialog.mergeHdrPanorama", "dialog.mergeFocusStack", "merge.hdrLast"].into_iter();
+    for id in merge_items {
+        assert!(crate::menus::ui_enabled(&h.app, id), "{id} is enabled on a collapsed stack");
+    }
+    // all 16 frames are merged: a series with one frame is refused
+    h.app.run("merge.pixelShiftNow", json!({})).unwrap();
+    assert_eq!(running_kind(&h), lcc_engine::merge::MergeKind::PixelShift { registered: true });
+    assert_eq!(h.app.merge.ids.len(), 16);
+    assert!(h.step_until(T, |h| h.app.merge.final_task.is_none()));
+    // HDR for Each Bracket Set takes the stack as one set
+    let r = crate::menus::run_ui_command(&mut h.app, "merge.hdrBatch", &json!({})).unwrap().unwrap();
+    assert_eq!(r["sets"], 1, "{r}");
+    assert!(h.step_until(T, |h| h.app.merge.final_task.is_none()));
+    // one photo that is in no stack still leaves them off
+    select(&mut h, &ids[..1]);
+    h.app.run("stack.ungroup", json!({})).unwrap();
+    select(&mut h, &ids[..1]);
+    assert!(!crate::menus::ui_enabled(&h.app, "dialog.mergeHdr"));
+    let _ = std::fs::remove_dir_all(&dir);
 }

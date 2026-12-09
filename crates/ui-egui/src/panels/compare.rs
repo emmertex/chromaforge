@@ -228,7 +228,7 @@ fn photo_tile(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId, slot: Slot, area
         photo.height.max(1) as usize,
         &photo.develop,
         true,
-        photo.embedded_lens.as_deref(),
+        lcc_engine::media::render_lens(&photo),
     );
     let aspect = frame.aspect() as f32;
     let native = super::detail::output_px(&frame);
@@ -567,6 +567,7 @@ fn zoomed_tiles(
         texture_side,
         draft: None,
         windows: true,
+        fit_long: None,
     };
     let frame_edge = crate::region::plan(&app.ui.settings, sizes)
         .window_edge

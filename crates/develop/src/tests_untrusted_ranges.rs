@@ -3,7 +3,7 @@
 
 use lcc_geom::Point;
 
-use crate::{BrushStroke, DevelopSettings, HslCurves, LocalAdjustments, Mask, MaskComponent, MaskShape, PointColor};
+use crate::{BrushStroke, DevelopSettings, HslCurves, LocalAdjustments, Mask, MaskComponent, MaskShape, PointColor, ProcessVersion};
 
 fn extreme_mask() -> Mask {
     let mut m = Mask {
@@ -629,7 +629,36 @@ fn an_unreadable_key_is_the_only_one_that_keeps_the_photos_own_value() {
     let merged = fresh.merged_readable(&serde_json::json!({}), &["light".to_string(), "glow".to_string()]).unwrap();
     assert_eq!((merged.glow.amount, merged.light), (25.0, DevelopSettings::default().light));
     let merged = fresh.merged_readable(&serde_json::json!({}), &[]).unwrap();
-    assert_eq!(merged, DevelopSettings::default(), "no key read and none dropped: everything is the document's (default)");
+    assert_eq!(
+        merged,
+        DevelopSettings::from_untrusted_json(&serde_json::json!({})).unwrap(),
+        "no key read and none dropped: everything is the document's, as a whole read of it gives (V1 without a process)"
+    );
+}
+
+/// `process` is the one field a document reads differently from the defaults: settings saved on V1 leave it out, so a
+/// whole read of such a document is V1, and the merge over the defaults (the latest process) must not move the photo.
+/// A photo on V1 with an unreadable key stays on V1 and a photo on a later process keeps it (a `process` that is not a
+/// number reads as V1 and is never itself unreadable).
+#[test]
+fn a_partly_readable_document_keeps_the_process_a_whole_read_gives() {
+    let on = |process: ProcessVersion| DevelopSettings { process, ..DevelopSettings::default() };
+    let latest = ProcessVersion::LATEST;
+    assert_ne!(latest, ProcessVersion::V1, "the fixture needs a latest process that is not V1");
+    for photo_process in [ProcessVersion::V1, latest] {
+        for doc_process in [ProcessVersion::V1, latest] {
+            let mut written = on(doc_process);
+            written.effects.clarity = 30.0;
+            let mut doc = written.to_json();
+            assert_eq!(doc.get("process").is_some(), doc_process != ProcessVersion::V1, "V1 is left out of a document");
+            doc["light"] = serde_json::json!("bright");
+            let read = DevelopSettings::from_untrusted_json_keeping_readable(&doc).unwrap();
+            let dropped: Vec<String> = read.dropped.iter().map(|(k, _)| k.clone()).collect();
+            let merged = on(photo_process).merged_readable(&read.kept, &dropped).unwrap();
+            assert_eq!(merged.process, doc_process, "the document's process is the photo's: photo on {photo_process:?}");
+            assert_eq!(merged.effects.clarity, 30.0);
+        }
+    }
 }
 
 /// A curve point is held to the unit square, and a coordinate that is not a number is 0 (not the nearest bound: +infinity is 0,

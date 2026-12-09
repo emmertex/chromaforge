@@ -11,7 +11,7 @@ pub enum Commercial {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Licence {
     /// SPDX id or a short name ("MIT", "Apache-2.0", "InsightFace non-commercial research").
     pub name: String,

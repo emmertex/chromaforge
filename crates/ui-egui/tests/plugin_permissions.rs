@@ -73,7 +73,12 @@ fn module_file(dir: &Path, id: &str, request: &str) -> String {
     let manifest = json!({"id": id, "name": "Asker", "version": "1.0.0", "permissions": {"catalog": true, "metadataWrite": true},
         "commands": [{"id": "go", "label": "Go"}]})
     .to_string();
-    let esc = |s: &str| s.replace('"', "\\\"");
+    write_module(dir, id, &manifest, request)
+}
+
+/// A plug-in `id` with `manifest`, whose command `go` sends `request` (as [`module_file`]).
+fn write_module(dir: &Path, id: &str, manifest: &str, request: &str) -> String {
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let src = format!(
         r#"(module
   (import "host" "call" (func $call (param i32 i32) (result i32)))
@@ -87,7 +92,7 @@ fn module_file(dir: &Path, id: &str, request: &str) -> String {
     (local.set $n (call $call (i32.const 8192) (i32.const {rl})))
     (call $response (i32.const 16384))
     (i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 16384))))"#,
-        m = esc(&manifest),
+        m = esc(manifest),
         r = esc(request),
         ml = manifest.len(),
         rl = request.len()
@@ -104,7 +109,7 @@ fn prepare_module_file(dir: &Path, id: &str) -> String {
     let manifest = json!({"id": id, "name": "Preparer", "version": "1.0.0", "permissions": {"catalog": true},
         "commands": [{"id": "go", "label": "Go", "prepare": true}]})
     .to_string();
-    let esc = |s: &str| s.replace('"', "\\\"");
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let request = r#"{"method":"catalog.stats","params":{}}"#;
     let src = format!(
         r#"(module
@@ -167,7 +172,7 @@ fn the_install_dialog_only_lists_the_permissions() {
 }
 
 /// AC-3: on the Permissions tab an agent's click on Allow changes nothing and says why; the
-/// user's allows; an agent's Revoke works.
+/// user's allows; an agent's Forbidden takes it back.
 #[test]
 fn only_the_users_click_allows_on_the_permissions_tab() {
     let _turn = turn();
@@ -177,7 +182,8 @@ fn only_the_users_click_allows_on_the_permissions_tab() {
     let mut h = app();
     exec(&mut h, "plugin.install", json!({"path": path}));
     exec(&mut h, "plugins.page", json!({"id": id, "tab": "permissions"}));
-    assert!(painted(&h, "not asked yet"), "{:?}", h.painted_text());
+    assert!(painted(&h, "Allowed") && painted(&h, "Forbidden"), "the row leads with the pair: {:?}", h.painted_text());
+    assert!(!painted(&h, "not asked yet"), "a row with nothing decided shows no state text: {:?}", h.painted_text());
     let allow = format!("pluginAllow:{id}:0");
     agent_click(&mut h, &allow);
     assert_eq!(state(&mut h, id, "catalog")["state"], "never", "an agent's click allows nothing");
@@ -191,7 +197,91 @@ fn only_the_users_click_allows_on_the_permissions_tab() {
     assert!(h.click_as_user(&allow));
     assert_eq!(state(&mut h, id, "catalog")["state"], "allowed", "the user's click allows");
     agent_click(&mut h, &format!("pluginRevoke:{id}:0"));
-    assert_eq!(state(&mut h, id, "catalog")["state"], "never", "revoking works from the control channel");
+    assert_eq!(state(&mut h, id, "catalog")["state"], "denied", "an agent's Forbidden takes the allow back and records the no");
+    exec(&mut h, "plugins.manager", json!({"open": false}));
+    exec(&mut h, "plugin.uninstall", json!({"id": id}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AC-2, AC-3, AC-5: the pair is a toggle. Forbidden records the user's no (`plugin.list` says denied,
+/// with the date), on an undecided permission or on an allowed one (which is taken back first); the
+/// user's Allowed then allows it. An agent's Forbidden can say no but never yes.
+#[test]
+fn forbidden_records_a_no_and_allowed_takes_it_back() {
+    let _turn = turn();
+    let dir = folder("toggle");
+    let id = "test.perm.toggle";
+    let path = module_file(&dir, id, r#"{"method":"catalog.stats","params":{}}"#);
+    let mut h = app();
+    exec(&mut h, "plugin.install", json!({"path": path}));
+    exec(&mut h, "plugins.page", json!({"id": id, "tab": "permissions"}));
+    let forbid = format!("pluginRevoke:{id}:0");
+    agent_click(&mut h, &forbid);
+    let s = state(&mut h, id, "catalog");
+    assert_eq!(s["state"], "denied", "Forbidden on an undecided permission records the no: {s}");
+    assert!(painted(&h, "denied on"), "the row shows the date: {:?}", h.painted_text());
+    assert!(h.click_as_user(&format!("pluginAllow:{id}:0")), "Allowed on screen");
+    assert_eq!(state(&mut h, id, "catalog")["state"], "allowed", "the user's Allowed allows");
+    agent_click(&mut h, &forbid);
+    assert_eq!(state(&mut h, id, "catalog")["state"], "denied", "Forbidden on an allowed permission takes it back and records the no");
+    exec(&mut h, "plugins.manager", json!({"open": false}));
+    exec(&mut h, "plugin.uninstall", json!({"id": id}));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// AC-4: a permission that can't be granted (a folder holding the app's settings) shows both sides
+/// off, with the reason after its name, and neither a click of the user's nor an agent's grants it.
+#[test]
+fn a_refused_permission_shows_both_sides_off() {
+    let _turn = turn();
+    let dir = folder("refused");
+    let id = "test.perm.refused";
+    let settings = dir.join("settings");
+    std::fs::create_dir_all(&settings).unwrap();
+    // restores the protected folders even if an assert below fails
+    struct Unprotect;
+    impl Drop for Unprotect {
+        fn drop(&mut self) {
+            lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_protected(Vec::new());
+        }
+    }
+    let manifest = json!({"id": id, "name": "Refused", "version": "1.0.0",
+        "permissions": {"fs": [{"path": settings.display().to_string(), "write": false}]}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let path = write_module(&dir, id, &manifest, r#"{"method":"catalog.stats","params":{}}"#);
+    // (after app(), which makes the in-memory manager this test uses)
+    let mut h = app();
+    lcc_engine::cmd::plugins::manager().as_mut().unwrap().set_protected(vec![settings.clone()]);
+    let _unprotect = Unprotect;
+    h.view.ctx.enable_accesskit();
+    exec(&mut h, "plugin.install", json!({"path": path}));
+    exec(&mut h, "plugins.page", json!({"id": id, "tab": "permissions"}));
+    let reason = state(&mut h, id, "fs")["reason"].as_str().unwrap_or("").to_string();
+    assert!(!reason.is_empty(), "the refusal says why");
+    assert!(painted(&h, &reason), "the reason is shown after the label: {:?}", h.painted_text());
+    // both sides are off: a screen reader sees them disabled
+    let tree = h.view.access.as_ref().expect("the access tree is on");
+    let sides: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
+        .filter_map(|(_, n)| n.label().map(|l| (l.to_string(), n.is_disabled())))
+        .filter(|(l, _)| l == "Allowed" || l == "Forbidden")
+        .collect();
+    assert_eq!(sides.len(), 2, "both sides are shown: {sides:?}");
+    assert!(sides.iter().all(|(_, off)| *off), "both sides are off: {sides:?}");
+    assert_eq!(state(&mut h, id, "fs")["state"], "refused");
+    agent_click(&mut h, &format!("pluginAllow:{id}:0"));
+    assert!(h.click_as_user(&format!("pluginAllow:{id}:0")), "the disabled Allowed is on screen");
+    assert_eq!(state(&mut h, id, "fs")["state"], "refused", "a refused permission can't be allowed");
+    // the engine refuses the grant itself too, whatever the button does
+    let r = h.request(
+        "engine.execute",
+        json!({"command": "plugin.grant", "params": {"id": id, "grant": {"fs": [{"path": settings.display().to_string(), "write": false}]}}}),
+        T,
+    );
+    assert_ne!(r["ok"], true, "a grant of a refused folder is refused: {r}");
+    assert_eq!(state(&mut h, id, "fs")["state"], "refused");
     exec(&mut h, "plugins.manager", json!({"open": false}));
     exec(&mut h, "plugin.uninstall", json!({"id": id}));
     let _ = std::fs::remove_dir_all(&dir);

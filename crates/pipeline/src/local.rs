@@ -600,7 +600,7 @@ fn denoise_parts(
     draft: bool,
     colour_noise: Option<&crate::nrc_joint::JointNoise>,
 ) {
-    if col.is_some() && joint_colour_nr(s) {
+    if joint_colour_nr_runs(s, scale) {
         apply_nr(img, lum, None, draft);
         if let Some(p) = nrc_params(s, scale) {
             let _t = crate::profiling().then(std::time::Instant::now);
@@ -619,6 +619,14 @@ fn denoise_parts(
 /// keep the blurred chromaticity with its speckle median ([`SPECKLE_LO`]).
 pub fn joint_colour_nr(s: &DevelopSettings) -> bool {
     s.process.process() >= lcc_develop::Process::V8
+}
+
+/// Whether the joint colour NR does anything at `scale` output pixels per pixel of the original ([`nr_params`]): it is
+/// the process's filter ([`joint_colour_nr`]) and its blur is not faded out ([`NR_MIN_BLEND`]: the render's preview of a
+/// photo far smaller than the original changes no pixel). The one rule [`denoise_with`], the noise model
+/// ([`crate::colour_noise`]) and the window's reach ([`crate::plan`]) all ask.
+pub fn joint_colour_nr_runs(s: &DevelopSettings, scale: f32) -> bool {
+    joint_colour_nr(s) && nr_params(s, scale).1.is_some()
 }
 
 /// Color Detail and Color as fractions (0..=1) for the joint colour NR; a value that is not a
@@ -684,7 +692,7 @@ impl NrcNoise {
     #[inline]
     pub fn var(&self, i: usize, y: f32) -> f32 {
         let (a, b) = (self.alpha.get(i).copied().unwrap_or(0.0), self.beta.get(i).copied().unwrap_or(0.0));
-        (a * y.max(0.0) + b).max(1e-14)
+        (a * y.max(0.0) + b).max(crate::nrc_joint::NOISE_FLOOR as f32)
     }
 }
 
@@ -754,12 +762,7 @@ fn apply_lum(img: &mut Rgb32f, nr: NrLum, filter: impl FnOnce(&Plane) -> Plane) 
 pub const SPECKLE_LO: f32 = 0.16;
 pub const SPECKLE_HI: f32 = 0.26;
 
-/// `smooth(e0, e1, x)`: 0 below `e0`, 1 above `e1`, a smooth step between (the same easing the
-/// sharpening mask uses, [`crate::finish`]).
-fn smooth(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+use lcc_raster::smoothstep as smooth;
 
 /// The chromaticity (rgb / Y) of every pixel.
 fn chroma_plane(img: &Rgb32f) -> Rgb32f {
@@ -1015,8 +1018,7 @@ pub fn sharpen_sigma(raw: f32) -> f32 {
 /// How much of the sharpening survives at a raw sigma: none at or below 0.3 px, all from 0.5 px
 /// (a blur that small cannot tell detail from the pixel grid, so it fades instead of aliasing).
 pub fn sharpen_fade(raw: f32) -> f32 {
-    let t = ((raw - SHARPEN_SIGMA_MIN) / (0.5 - SHARPEN_SIGMA_MIN)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+    smooth(SHARPEN_SIGMA_MIN, 0.5, raw)
 }
 
 /// Texture band radius as a fraction of the long edge.
@@ -1551,6 +1553,24 @@ mod nrc_tests {
         for (a, b) in img.data.iter().zip(&v8.data) {
             assert!((luminance_2020(*a) - luminance_2020(*b)).abs() < 1e-6);
         }
+    }
+
+    /// The one rule `joint_colour_nr_runs` says is the rule the denoise itself follows: at each scale (full size down to one
+    /// where the colour NR's blur is faded out) colour NR at V8 changes the pixels exactly when the rule says it runs.
+    #[test]
+    fn the_joint_colour_nr_runs_exactly_when_the_rule_says_so() {
+        let img = noisy_halves(96, 64);
+        let mut s = DevelopSettings { process: Process::V8.version(), ..Default::default() };
+        s.detail.nr_color = 50.0;
+        let mut ran = Vec::new();
+        for scale in [1.0f32, 0.5, 0.2, 0.1, 0.02, 0.005] {
+            let mut o = img.clone();
+            denoise(&mut o, &s, scale);
+            let changed = o.data != img.data;
+            assert_eq!(changed, joint_colour_nr_runs(&s, scale), "scale {scale}");
+            ran.push(changed);
+        }
+        assert!(ran.first() == Some(&true) && ran.last() == Some(&false), "the scales span both sides of the rule: {ran:?}");
     }
 
     /// Hostile sizes, slider values and pixels: the joint colour NR returns without a panic, keeps the

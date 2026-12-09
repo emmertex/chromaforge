@@ -41,7 +41,7 @@ use lcc_raster::{Plane, Rgb32f};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::align::{self, Alignment};
+use crate::align::{self, Alignment, model_name};
 use crate::features::Features;
 use crate::frame::{Frame, FrameColor};
 use crate::pano::blend::{Buf, down_into, sub_up, up};
@@ -104,6 +104,8 @@ pub struct FocusResult {
     pub baseline_exposure: f64,
     /// The reference frame's lens corrections ([`Frame::lens`]).
     pub lens: Vec<lcc_raw::Opcode>,
+    /// The reference frame's unread opcodes ([`Frame::unread_opcodes`]): the DNG written from `image` refuses them.
+    pub unread_opcodes: usize,
 }
 
 /// What [`stack_focus`] asks its loader for. Frames are never turned to their orientation.
@@ -187,7 +189,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             // a similarity only: a homography fitted to features crowded into the sharp slice of
             // the scene extrapolates badly to the corners
             let a = align::align_pair_with(&refine::SIMILARITY, &small[j].features, &small[i].features, 1.0, sw, sh, (j * n + i) as u64);
-            (a.model != "identity").then_some((j, a))
+            (!a.is_identity()).then_some((j, a))
         };
         let steps: Vec<Option<(usize, Alignment)>> = (1..n).into_par_iter().map(|i| pair(i - 1, i)).collect();
         for (i, s) in (1..n).zip(steps) {
@@ -203,7 +205,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         }
     } else {
         for (i, l) in link.iter_mut().enumerate().skip(1) {
-            *l = Some((i - 1, Alignment { model: "none", ..Alignment::identity() }));
+            *l = Some((i - 1, Alignment { model: model_name::NONE, ..Alignment::identity() }));
         }
     }
     check(progress, 0.27, "Aligning")?;
@@ -260,7 +262,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
     // 3. fuse at full size, one frame at a time, outwards from the reference: each frame's chained alignment is
     //    refined at full size against its neighbour, already aligned (neighbours share the most sharp detail)
     let mut fuser: Option<Fuser> = None;
-    let mut alignments = vec![Alignment { model: "failed", ..Alignment::identity() }; n];
+    let mut alignments = vec![Alignment { model: model_name::FAILED, ..Alignment::identity() }; n];
     let mut reference_frame: Option<Frame> = None;
     let below: Vec<usize> = used.iter().rev().copied().filter(|&i| i < reference).collect();
     let above: Vec<usize> = used.iter().copied().filter(|&i| i > reference).collect();
@@ -288,10 +290,10 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         let scale = sw as f64 / w as f64;
         let mut hfull = align::scale_homography(&chain[i].mul(&to_ref), scale);
         let (model, inliers, rms) = match (i == reference, &link[i]) {
-            (true, _) => ("reference", 0, 0.0),
+            (true, _) => (model_name::REFERENCE, 0, 0.0),
             (false, Some((_, a))) => (a.model, a.inliers, a.rms / scale),
             // the group's first frame: aligned through the frames chained to it
-            (false, None) => (if opts.align { "similarity" } else { "none" }, 0, 0.0),
+            (false, None) => (if opts.align { model_name::SIMILARITY } else { model_name::NONE }, 0, 0.0),
         };
         alignments[i] = Alignment { h: hfull, model, inliers, rms };
         let gain = (-ev[i] * std::f64::consts::LN_2).exp().clamp(1.0 / 16.0, 16.0) as f32;
@@ -352,6 +354,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         metadata: r.metadata,
         baseline_exposure: r.baseline_exposure,
         lens: r.lens,
+        unread_opcodes: r.unread_opcodes,
     })
 }
 
@@ -603,6 +606,20 @@ mod tests {
             *v += sigma * ((0..4).map(|_| unit()).sum::<f32>() - 2.0) * 1.7;
         }
         out
+    }
+
+    /// The reference frame's unread opcodes reach the result (only that frame's: it is the one whose lens corrections the
+    /// stack's DNG carries), for the DNG written from it to refuse.
+    #[test]
+    fn the_reference_frames_unread_opcodes_reach_the_stack() {
+        let t = texture(64, 48);
+        let load = |_: usize, what: Load| {
+            let mut f = Frame::from_linear_rec2020(t.clone(), None);
+            f.unread_opcodes = if what == Load::Reference { 3 } else { 100 };
+            Ok(f)
+        };
+        let r = stack_focus(3, &load, &FocusOptions { align: false }, &crate::no_progress).unwrap();
+        assert_eq!(r.unread_opcodes, 3);
     }
 
     #[test]

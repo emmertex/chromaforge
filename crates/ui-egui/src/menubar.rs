@@ -1452,6 +1452,7 @@ pub fn show_in_window(app: &mut LccApp, ui: &mut egui::Ui, max_width: f32) -> f3
                 (r, g)
             })
             .unzip();
+        crate::popup_typeahead::bar_titles(ui.ctx(), &titles.iter().map(|r| r.id).collect::<Vec<_>>());
         let confirmed = switch_open_title(ui.ctx(), &titles);
         for (r, g) in titles.iter().zip(galleys) {
             paint_title(ui, r, g, egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(r)));
@@ -1505,6 +1506,9 @@ fn switch_open_title(ctx: &egui::Context, titles: &[egui::Response]) -> Option<e
     let popup = egui::Popup::default_response_id;
     let key = egui::Id::new("lc-menubar-hover-opened");
     let open = titles.iter().position(|r| egui::Popup::is_id_open(ctx, popup(r)));
+    // (a pointer resting on a title doesn't undo ← and → moving to another menu: hovering
+    // another title switches menus only once the mouse moves)
+    let pointer_moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
     // the menu a hover opened, until it closes or is clicked
     let mut confirmed = None;
     let mut hover_opened: Option<egui::Id> =
@@ -1518,7 +1522,7 @@ fn switch_open_title(ctx: &egui::Context, titles: &[egui::Response]) -> Option<e
                 egui::Popup::toggle_id(ctx, popup(r));
             }
             hover_opened = None;
-        } else if r.hovered() && open.is_some_and(|o| o != i) {
+        } else if r.hovered() && pointer_moved && open.is_some_and(|o| o != i) {
             egui::Popup::open_id(ctx, popup(r));
             hover_opened = Some(popup(r));
             // a pointer move alone doesn't schedule the frame that draws the new menu

@@ -581,14 +581,17 @@ fn untagged_16bit_tiff_and_raw_propagate_source_provenance_to_filter_and_analyze
 #[test]
 fn a_display_filter_measures_the_developed_photo() {
     let mut s = Session::with_demo();
-    install_bytes(&mut s, "test.engine.echo", &echo_analyze_module("test.engine.echo"));
-    let shown = s.execute("develop.pluginFilter.add", &json!({"plugin": "test.engine.echo", "stage": "display"})).unwrap()["uid"].as_u64().unwrap();
+    // (an id of its own: plug-ins are process-wide, and another test installs and uninstalls test.engine.echo)
+    install_bytes(&mut s, "test.engine.echostages", &echo_analyze_module("test.engine.echostages"));
+    let shown =
+        s.execute("develop.pluginFilter.add", &json!({"plugin": "test.engine.echostages", "stage": "display"})).unwrap()["uid"].as_u64().unwrap();
     let r = s.execute("develop.pluginFilter.analyze", &json!({"uid": shown, "wait": true})).unwrap();
     assert_eq!(r["analysis"]["encoding"], "srgb");
     let w = r["analysis"]["_image"]["width"].as_u64().unwrap();
     assert!(w > 0 && w <= 1024, "{w}");
-    let source = s.execute("develop.pluginFilter.add", &json!({"plugin": "test.engine.echo", "stage": "source"})).unwrap()["uid"].as_u64().unwrap();
+    let source =
+        s.execute("develop.pluginFilter.add", &json!({"plugin": "test.engine.echostages", "stage": "source"})).unwrap()["uid"].as_u64().unwrap();
     let r = s.execute("develop.pluginFilter.analyze", &json!({"uid": source, "wait": true})).unwrap();
     assert_eq!(r["analysis"]["encoding"], "linear");
-    s.execute("plugin.uninstall", &json!({"id": "test.engine.echo"})).unwrap();
+    s.execute("plugin.uninstall", &json!({"id": "test.engine.echostages"})).unwrap();
 }

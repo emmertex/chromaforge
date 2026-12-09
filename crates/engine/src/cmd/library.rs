@@ -495,26 +495,10 @@ fn for_targets(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> O
     apply_each(s, &targets, label, f)
 }
 
-/// Targets of rating, flag and label commands: [`Session::targets`], where a selected photo of a
-/// collapsed stack stands for the whole stack (issue #2232). Explicit `ids` / `id` are kept as given.
-fn mark_targets(s: &Session, p: &Value) -> Result<Vec<PhotoId>> {
-    let targets = s.targets(p)?;
-    let explicit = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    if explicit("ids") || explicit("id") {
-        return Ok(targets);
-    }
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<PhotoId> = Vec::with_capacity(targets.len());
-    for id in targets {
-        let members = s.catalog.stack_of(id).filter(|st| st.collapsed).map_or_else(|| vec![id], |st| st.photos.clone());
-        out.extend(members.into_iter().filter(|m| seen.insert(*m)));
-    }
-    Ok(out)
-}
-
-/// [`for_targets`] on [`mark_targets`].
+/// [`for_targets`] on [`Session::mark_targets`]: a selected photo of a collapsed stack stands for the whole stack
+/// (issue #2232).
 fn for_marks(s: &mut Session, p: &Value, label: &str, f: impl Fn(PhotoId) -> Option<Op>) -> Result<Value> {
-    let targets = mark_targets(s, p)?;
+    let targets = s.mark_targets(p)?;
     apply_each(s, &targets, label, f)
 }
 
@@ -530,7 +514,7 @@ fn apply_each(s: &mut Session, targets: &[PhotoId], label: &str, f: impl Fn(Phot
 /// Adjust each target's own rating; unchanged bounds do not create an undo step.
 fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in mark_targets(s, p)? {
+    for id in s.mark_targets(p)? {
         let old = s.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?.rating;
         let rating = (i16::from(old) + i16::from(delta)).clamp(0, 5) as u8;
         if rating != old {
@@ -548,7 +532,7 @@ fn change_rating(s: &mut Session, p: &Value, delta: i8, label: &str) -> Result<V
 /// raising/lowering clamps on reject < unflagged < pick. Unchanged photos make no history step.
 fn change_flag(s: &mut Session, p: &Value, label: &str, step: impl Fn(Flag) -> Flag) -> Result<Value> {
     let mut ops = Vec::new();
-    for id in mark_targets(s, p)? {
+    for id in s.mark_targets(p)? {
         let old = s.catalog.photo(id).ok_or(lcc_catalog::CatalogError::NoPhoto(id))?.flag;
         let flag = step(old);
         if flag != old {
@@ -706,30 +690,34 @@ fn row_step(p: &Value) -> isize {
     p.get("rows").and_then(Value::as_u64).unwrap_or(1).clamp(1, 1 << 20) as isize
 }
 
-/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with its crop and masks.
+/// `before` (photo `id`'s settings) turned `quarter_turns` × 90° (clockwise when `cw`), with every store of
+/// coordinates of the oriented photo ([`lcc_pipeline::settings_turn::turn_stores`]: crop, masks, spots, red eye,
+/// Lens Blur, Guided Upright, the stored Upright and the Transform sliders).
 pub(crate) fn turned(s: &Session, id: PhotoId, before: &DevelopSettings, cw: bool, quarter_turns: u8) -> DevelopSettings {
     let mut d = before.clone();
     for i in 0..quarter_turns % 4 {
         d.orientation = d.orientation.rotated(cw);
-        // the crop lives in the oriented frame, so it turns with the image (else it keeps the old width and height and cuts the photo)
-        let turn = lcc_geom::Orientation::Normal.rotated(cw);
-        d.crop.geometry.rect = turn.map_norm_rect(d.crop.geometry.rect);
-        // and so do the masks: on the photo first (an old one), then turned with it
+        // old masks go on the photo first (from the frame they were drawn on), then turn with it
+        // (with an automatic Upright pending there is no frame to attach them through: they turn with the corrected frame they are on)
         if i == 0 {
-            s.attach_masks(id, before, &mut d);
+            let _ = s.attach_masks(id, before, &mut d);
         }
-        for m in &mut d.masks {
-            lcc_pipeline::mask_space::turn(m, turn);
-        }
-        d.crop.aspect = d.crop.aspect.map(|(w, h)| (h, w));
+        lcc_pipeline::settings_turn::turn_stores(&mut d, lcc_geom::Orientation::Normal.rotated(cw));
     }
     d
 }
 
 fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
+    let cmd = if cw { "photo.rotateRight" } else { "photo.rotateLeft" };
     let targets = s.targets(p)?;
+    // a clip's frames are drawn as they were shot ([`lcc_pipeline::grade::video_develop`] keeps no orientation), so
+    // a turn stored for one would turn its crop and Transform under a picture that did not turn: clips are left out
+    let (clips, photos): (Vec<PhotoId>, Vec<PhotoId>) = targets.into_iter().partition(|id| s.is_clip(*id));
+    if photos.is_empty() && !clips.is_empty() {
+        return Err(bad(cmd, "a video clip can't be rotated (its frames are shown as they were shot); Flip and Crop do apply to a clip"));
+    }
     let mut ops = Vec::new();
-    for id in targets {
+    for id in photos {
         if let Some(before) = s.develop_of(id) {
             let d = turned(s, id, &before, cw, 1);
             ops.extend(s.develop_op(id, d, "Rotate"));
@@ -737,7 +725,11 @@ fn rotate(s: &mut Session, p: &Value, cw: bool) -> Result<Value> {
     }
     let n = ops.len();
     s.commit(if cw { "Rotate Right" } else { "Rotate Left" }, Op::Batch { ops })?;
-    Ok(json!({"changed": n}))
+    let mut out = json!({"changed": n});
+    if !clips.is_empty() {
+        out["skippedClips"] = json!(clips.len());
+    }
+    Ok(out)
 }
 
 fn flip(s: &mut Session, p: &Value, horizontal: bool) -> Result<Value> {
@@ -919,12 +911,15 @@ fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
             && label.is_none_or(|l| ph.label == l)
     };
     let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.clone() } else { Vec::new() };
-    for id in s.visible_cloned() {
-        if !ids.contains(&id) && s.catalog.photo(id).is_some_and(|ph| matches(ph)) {
+    // (a set, not `Vec::contains` per photo: that was quadratic in the view's size; idea from upstream #5259)
+    let mut chosen: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
+    let (_, view) = s.visible_shared();
+    for &id in view.iter() {
+        if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && chosen.insert(id) {
             ids.push(id);
         }
     }
-    let active = s.selection.active.filter(|a| ids.contains(a)).or(ids.first().copied());
+    let active = s.selection.active.filter(|a| chosen.contains(a)).or(ids.first().copied());
     let n = ids.len();
     s.selection = Selection { ids, active };
     Ok(json!({"selected": n}))
@@ -1240,6 +1235,26 @@ pub fn specs() -> Vec<CommandSpec> {
                     && a > b
                 {
                     return Err(bad("library.filter", "`qualityMin` is above `qualityMax`"));
+                }
+                if let Some(b) = f.cull_badge.as_deref().filter(|b| !matches!(*b, "select" | "review" | "reject" | "cleared" | "unscanned")) {
+                    return Err(bad("library.filter", format!("`cullBadge` is select, review, reject, cleared or unscanned, not {b:?}")));
+                }
+                if let Some(r) = f.cull_reason.as_deref().filter(|r| {
+                    !matches!(
+                        *r,
+                        "softSubject"
+                            | "softEyes"
+                            | "closedEyes"
+                            | "eyesUncertain"
+                            | "misfire"
+                            | "underexposed"
+                            | "overexposed"
+                            | "exposure"
+                            | "document"
+                            | "burstDuplicate"
+                    )
+                }) {
+                    return Err(bad("library.filter", format!("unknown `cullReason` {r:?}")));
                 }
                 let sets_semantic = p.get("semantic").is_some();
                 let sets_only = p.get("only").is_some();
@@ -1942,7 +1957,7 @@ pub fn specs() -> Vec<CommandSpec> {
                     Some(_) => return Err(bad("photo.label", "label must be red|yellow|green|blue|purple|none")),
                 };
                 cull(s, p, |s| {
-                    let targets = mark_targets(s, p)?;
+                    let targets = s.mark_targets(p)?;
                     if bool_or(p, "toggle", false) && l.is_some() {
                         let all_have = !targets.is_empty() && targets.iter().all(|id| s.catalog.photo(*id).and_then(|ph| ph.label) == l);
                         if all_have {
@@ -1973,14 +1988,30 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| { cull(s, p, |s| for_targets(s, p, "Set Color Label", |id| Some(Op::SetLabel { id, label: None }))) }
         ),
         // ---- orientation
-        cmd!("photo.rotateLeft", "Rotate Left", ["Photo", "Rotate & Flip"], Some("Cmd+["), "{ids?}", has_selection, |s, p| rotate(s, p, false)),
-        cmd!("photo.rotateRight", "Rotate Right", ["Photo", "Rotate & Flip"], Some("Cmd+]"), "{ids?}", has_selection, |s, p| rotate(s, p, true)),
+        cmd!(
+            "photo.rotateLeft",
+            "Rotate Left",
+            ["Photo", "Rotate & Flip"],
+            Some("Cmd+["),
+            "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn left in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+            has_selection,
+            |s, p| rotate(s, p, false)
+        ),
+        cmd!(
+            "photo.rotateRight",
+            "Rotate Right",
+            ["Photo", "Rotate & Flip"],
+            Some("Cmd+]"),
+            "{ids?} → {changed, skippedClips?}: turn the selected photos (or `ids`) a quarter turn right in one undoable step (the file is never touched); everything placed on the photo turns with it: the crop and its flips, masks, spots, red eye, Lens Blur, Upright and Transform. A video clip is never turned: `skippedClips` counts the clips left out of a mixed selection, and a selection of clips only is refused",
+            has_selection,
+            |s, p| rotate(s, p, true)
+        ),
         cmd!(
             "photo.autoOrient",
             "Auto Orient (AI)",
             ["Photo", "Rotate & Flip"],
             None,
-            "{ids?, minConfidence?: 0..1 (default: the classifier's own), apply?: true, wait?: false, budgetMs?: 60000} → {done, checked, total, turnedCount, uncertain, minConfidence, photos: [{id, turn: 0 | 90 | 180 | 270, confidence, applied}], failed, skipped} (or {done: false, queued} while it runs): find the selected photos (or `ids`) that are shown the wrong way up with the active CLIP model and an orientation classifier, and turn those it is sure about, in one undoable step (as Rotate Left/Right: the file is never touched). Runs in the background with a `mlOrient` row in the activity stack (its ✕ stops it, nothing turned); `wait: true` waits for the answer; `apply: false` only reports. Needs the CLIP model (Settings ▸ AI Models)",
+            "{ids?, minConfidence?: 0..1 (default: the classifier's own), apply?: true, wait?: false, budgetMs?: 60000} → {done, checked, total, turnedCount, uncertain, minConfidence, photos: [{id, turn: 0 | 90 | 180 | 270, confidence, applied, notApplied: null | noTurnNeeded | notSure | applyOff | turnedMeanwhile | videoClip | notSaved}], failed, skipped} (or {done: false, queued} while it runs): find the selected photos (or `ids`) that are shown the wrong way up with the active CLIP model and an orientation classifier, and turn those it is sure about, in one undoable step (as Rotate Left/Right: the file is never touched; a video clip is never turned and says `videoClip`; a photo not turned says why in `notApplied`). Runs in the background with a `mlOrient` row in the activity stack (its ✕ stops it, nothing turned); `wait: true` waits for the answer; `apply: false` only reports. Needs the CLIP model (Settings ▸ AI Models)",
             has_selection,
             |s, p| s.photo_auto_orient(p)
         ),
@@ -3139,7 +3170,7 @@ fn merge_filter(base: &lcc_catalog::Filter, patch: &Value, c: &str) -> Result<lc
 /// `patch` merged onto `base`, refused when the rule set it sets has problems (`RuleSet::check_for`;
 /// `owner` is the smart album the rules are for, so testing an album that leads back to it is a
 /// problem too).
-fn merge_rules(
+pub(crate) fn merge_rules(
     base: &lcc_catalog::Filter,
     patch: &Value,
     c: &str,

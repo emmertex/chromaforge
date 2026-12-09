@@ -14,7 +14,7 @@ use lcc_raster::Rgb32f;
 
 use crate::ctx::{self, FailKind, Gpu};
 
-/// Rows of the padding on each side of a strip: as deep as AHD reads (`ahd::MARGIN`).
+/// Rows of the padding on each side of a strip: as deep as AHD reads (`lcc_raw::demosaic::AHD_MARGIN`; a test checks).
 const MARGIN: usize = 6;
 /// The most rows of output a strip has: about 100 MB of device buffers at 8256 columns (45 MP).
 const MAX_ROWS: usize = 512;
@@ -199,6 +199,86 @@ mod tests {
             assert!((off as f64) < px * 0.005, "{pattern} {w}x{h}: {off} of {px} pixels differ");
             assert!(sum / px < 1e-4, "{pattern}: mean difference {}", sum / px);
         }
+    }
+
+    /// The numeric literals of `fn name(` in the WGSL source, in order, as written (`6u`, `1.0e30`): identifiers and
+    /// type names with digits in them (`vec3`, `f32`, `y3`) are not literals.
+    fn literals(src: &str, name: &str) -> Vec<String> {
+        // (a Windows checkout may carry CRLF line ends in the WGSL files)
+        let src = src.replace("\r\n", "\n");
+        let start = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no fn {name} in the kernels"));
+        let body = &src[start..];
+        let body = &body[..body.find("\n}\n").unwrap_or_else(|| panic!("fn {name} does not end"))];
+        let bytes: Vec<char> = body.chars().collect();
+        let (mut out, mut i) = (Vec::new(), 0);
+        while i < bytes.len() {
+            let c = bytes[i];
+            let prev_is_word = i > 0 && (bytes[i - 1].is_alphanumeric() || bytes[i - 1] == '_' || bytes[i - 1] == '.');
+            if c.is_ascii_digit() && !prev_is_word {
+                let mut j = i;
+                while j < bytes.len() {
+                    let d = bytes[j];
+                    let exp_sign = (d == '-' || d == '+') && j > i && (bytes[j - 1] == 'e' || bytes[j - 1] == 'E');
+                    if d.is_ascii_digit() || d == '.' || d == 'e' || d == 'E' || d == 'u' || d == 'f' || exp_sign {
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                out.push(bytes[i..j].iter().collect());
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// `literals` as floats; a `u`-suffixed integer is its value.
+    fn values(src: &str, name: &str) -> Vec<f32> {
+        literals(src, name)
+            .iter()
+            .map(|t| t.trim_end_matches('u').parse::<f32>().unwrap_or_else(|_| panic!("{name}: `{t}` is not a number")))
+            .collect()
+    }
+
+    /// The kernels are a port of the CPU's AHD and carry their own copies of its constants: the margin of the strips
+    /// and the Lab conversion of the homogeneity metric. Nothing but the GPU-gated test above ties them, and a device
+    /// is not always there, so this reads the WGSL source and the CPU's published constants and compares every
+    /// literal bit for bit. A constant changed on one side only fails here, on any machine.
+    #[test]
+    fn the_kernels_carry_the_cpu_constants() {
+        use lcc_raw::demosaic as cpu;
+        let src = include_str!("wgsl/demosaic.wgsl");
+        assert_eq!(super::MARGIN, cpu::AHD_MARGIN, "the strips pad by the margin the CPU reads");
+        let line = src.lines().find(|l| l.starts_with("const AHD_MARGIN")).expect("the kernels' margin");
+        assert_eq!(line.trim(), format!("const AHD_MARGIN: u32 = {}u;", cpu::AHD_MARGIN));
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        // x, y, z from the matrix rows and the white point, then L, a, b from f(X), f(Y), f(Z)
+        let [mx, my, mz] = cpu::AHD_LAB_MATRIX;
+        let lab = [
+            mx.to_vec(),
+            vec![cpu::AHD_LAB_WHITE_X],
+            my.to_vec(),
+            mz.to_vec(),
+            vec![cpu::AHD_LAB_WHITE_Z, cpu::AHD_LAB_OFFSET_DEN, cpu::AHD_LAB_OFFSET_NUM, cpu::AHD_LAB_A_SCALE, cpu::AHD_LAB_B_SCALE],
+        ]
+        .concat();
+        assert_eq!(bits(&values(src, "ahd_lab")), bits(&lab), "ahd_lab: {:?}", literals(src, "ahd_lab"));
+        // the cube-root branch's threshold and ceiling, the linear branch's slope and offset, the threshold again
+        let f = [
+            cpu::AHD_LAB_EPSILON,
+            cpu::AHD_LAB_CLAMP_MAX,
+            cpu::AHD_LAB_KAPPA,
+            cpu::AHD_LAB_OFFSET_NUM,
+            cpu::AHD_LAB_OFFSET_DEN,
+            cpu::AHD_LAB_EPSILON,
+        ];
+        assert_eq!(bits(&values(src, "ahd_f")), bits(&f), "ahd_f: {:?}", literals(src, "ahd_f"));
+        // `bitcast<u32>(t) / 3u + BIAS`, two Halley steps (`for k in 0..2`, each with a 2.0 twice)
+        let root = literals(src, "ahd_cube_root");
+        assert_eq!(&root[..2], ["3u".to_string(), format!("{}u", cpu::AHD_CUBE_ROOT_BIAS)], "ahd_cube_root: {root:?}");
+        assert_eq!(&root[2..], ["0", "2", "2.0", "2.0"], "ahd_cube_root: {root:?}");
     }
 
     /// What it does not do is `None`, not a panic or a wrong picture: too small, a short buffer, a colour that is not

@@ -256,8 +256,8 @@ fn add_to_library(s: &mut Session, p: &Value) -> Result<Value> {
     for id in ids {
         ops.push(Op::SetLocal { id, local: false });
         let Some(ph) = s.catalog.photo(id) else { continue };
-        // the camera profile it was shown with (`Session::browse_profile`) and the serial its file
-        // states, as an import keeps them
+        // the Import panel's camera profile (else its body's) and the serial its file states, as an
+        // import gives them
         if let Some(serial) = s.missing_serial(ph, true) {
             let mut meta = ph.meta.clone();
             meta.camera_serial = serial;

@@ -300,14 +300,6 @@ impl Mask {
         strip(self) == strip(other)
     }
 
-    /// The same selection as `other`: the same components (by [`component_key`]) and inversion,
-    /// whatever the adjustments, names and computed parts.
-    fn same_selection(&self, other: &Mask) -> bool {
-        self.invert == other.invert
-            && self.components.len() == other.components.len()
-            && self.components.iter().zip(&other.components).all(|(a, b)| component_key(a) == component_key(b))
-    }
-
     /// The mask as it travels to another photo: its AI components as recipes (computed there) and
     /// an Object's clicks dropped (they point at this photo's pixels: the object is picked again
     /// on each photo).
@@ -348,17 +340,11 @@ fn linked(m: &Mask, masks: &[Mask]) -> Option<usize> {
     (!m.link.is_empty()).then(|| masks.iter().position(|t| t.link == m.link)).flatten()
 }
 
-/// The other photo's counterpart of mask `m` among `masks`: the mask linked with it, else the same
-/// id with the same selection or name, else one with the same selection and name (a mask Auto Sync
-/// carried over earlier; Auto Sync then links it too).
+/// The other photo's counterpart of mask `m` among `masks`: the mask linked with it, and no other. A mask the photo made
+/// for itself is never one, however alike its id, name or selection: only copies Auto Sync, a paste, a sync or a preset
+/// carried over share a link, and an edit or a delete reaches those alone.
 fn counterpart(m: &Mask, masks: &[Mask]) -> Option<usize> {
-    if let Some(i) = linked(m, masks) {
-        return Some(i);
-    }
-    masks
-        .iter()
-        .position(|t| t.id == m.id && (t.same_selection(m) || t.name == m.name))
-        .or_else(|| masks.iter().position(|t| t.same_selection(m) && t.name == m.name))
+    linked(m, masks)
 }
 
 /// The fields of `new` that differ from `old`, set on `target` (each a whole value: an
@@ -462,7 +448,31 @@ pub fn sync_masks(old: &[Mask], new: &[Mask], target: &[Mask], aspect: f64) -> (
         }
         *t = m;
     }
+    reorder_copies(old, new, &mut out);
     (out, compute)
+}
+
+/// A reorder of the masks list on one photo (`old` → `new`) puts the linked copies on the other photo in the same
+/// relative order, in the places they already hold in its list; its own masks stay where they are.
+fn reorder_copies(old: &[Mask], new: &[Mask], out: &mut [Mask]) {
+    let kept = |a: &[Mask], b: &[Mask]| a.iter().filter(|m| b.iter().any(|o| o.id == m.id)).map(|m| m.id).collect::<Vec<u32>>();
+    if kept(old, new) == kept(new, old) {
+        return;
+    }
+    // where each copy is now, in the order the masks have now
+    let copies: Vec<usize> = new.iter().filter(|n| old.iter().any(|o| o.id == n.id)).filter_map(|n| linked(n, out)).collect();
+    let mut slots = copies.clone();
+    slots.sort_unstable();
+    slots.dedup();
+    if slots.len() != copies.len() {
+        return;
+    }
+    let ordered: Vec<Mask> = copies.iter().filter_map(|&i| out.get(i).cloned()).collect();
+    for (slot, m) in slots.into_iter().zip(ordered) {
+        if let Some(t) = out.get_mut(slot) {
+            *t = m;
+        }
+    }
 }
 
 /// What a component selects, without the settings that don't change its shape (its op, inversion,

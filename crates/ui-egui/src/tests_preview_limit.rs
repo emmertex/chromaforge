@@ -188,13 +188,13 @@ mod in_the_loupe {
         }
         h.request("engine.execute", json!({"command": "view.zoom100"}), T);
         h.app.ui.pan = (0.3, 0.4);
-        h.app.ui.mask_overlay = false;
+        h.request("engine.execute", json!({"command": "view.maskOverlay", "params": {"show": false}}), T);
         h.settle(SETTLE);
         let (zoom, pan) = (h.app.ui.zoom, h.app.ui.pan);
         assert_eq!(zoom, crate::state::Zoom::Percent(100.0));
         let plain = h.app.region_view.expect("a window render without the overlay");
 
-        h.app.ui.mask_overlay = true;
+        h.request("engine.execute", json!({"command": "view.maskOverlay", "params": {"show": true}}), T);
         h.settle(SETTLE);
         let id = h.app.session.active().expect("a photo");
         let d = h.app.session.develop_of(id).expect("settings");
@@ -207,7 +207,7 @@ mod in_the_loupe {
         assert_eq!(shown.window, plain.window, "the same part of the photo");
         assert_ne!(shown.settings, plain.settings, "the overlay is part of the window's look");
 
-        h.app.ui.mask_overlay = false;
+        h.request("engine.execute", json!({"command": "view.maskOverlay", "params": {"show": false}}), T);
         h.settle(SETTLE);
         assert_eq!((h.app.ui.zoom, h.app.ui.pan), (zoom, pan), "hiding it keeps them too");
         assert_eq!(h.app.region_view.map(|r| r.settings), Some(plain.settings), "back to the plain window");
@@ -512,7 +512,14 @@ mod in_the_loupe {
         assert_eq!(a, b, "the same window of each");
         let main = h.app.renderer.textures.get(&Slot::Main).unwrap();
         let before_main = h.app.renderer.textures.get(&Slot::Before).unwrap();
-        assert_eq!(main.size, before_main.size, "and the same whole-frame size under them");
+        // (to a pixel: each side is fitted to the same box from its own render, and one may come from a larger cached
+        // render, so a size that falls on a half pixel rounds differently: 725 × 1087 beside 725 × 1088)
+        assert!(
+            main.size[0].abs_diff(before_main.size[0]) <= 1 && main.size[1].abs_diff(before_main.size[1]) <= 1,
+            "and the same whole-frame size under them: {:?} {:?}",
+            main.size,
+            before_main.size
+        );
         // (an unedited photo: the Before and the After have the same look, and still a tile each)
         assert!(!side_tiles(&h, false).is_empty() && !side_tiles(&h, true).is_empty(), "{:?}", h.app.renderer.tiles.keys().collect::<Vec<_>>());
         // the Before view turned off: its window is freed

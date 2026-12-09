@@ -61,8 +61,29 @@ impl SettingsHashes {
     }
 }
 
+/// Whether a grid thumbnail job hands back a source it decoded from a smart preview or a synced thumbnail for the
+/// session's cache ([`RenderJob::run`]): not on a phone, where its memory is worth more than the few ms the proxy's
+/// decode at thumbnail size takes again.
+const DROP_PROXY_THUMB_SOURCES: bool = cfg!(target_os = "android");
+
 /// Bump when the pipeline's output changes, to invalidate cached thumbnails.
-pub const RENDER_CACHE_VERSION: u64 = 94;
+///
+/// 95: the raw fix pass of review 20261207-446b and the one after it (`20261207-5c4c`) changed what raws render as, with
+/// no setting changed: binned previews (thumbnails, fit-to-screen views, reduced-size exports) normalise each site by
+/// its own black level and read a non-finite sample as 0, so a clipped highlight reads white under per-colour blacks;
+/// Inpaint Opposed and Guided Laplacian treat a marked channel as a lower bound there; the defect detector's noise
+/// stride and the quick test's black slack choose other photosites to correct; and a body's map is used by the crop mode
+/// it was learnt in. (`camera_preview::LOOK_VERSION` 30 covers the fitted looks, which sample the binned proxy.)
+///
+/// 96: the DNG corrections fix pass of review 20261207-99c6 and its follow-up (`20261208-21dd`) changed what a DNG with
+/// opcode lists renders as, with no setting changed: `OpcodeList1` runs on the stored samples before the
+/// `LinearizationTable` (full-size and binned), at a scale of 1 on a float DNG; an opcode whose parameters are out of
+/// bounds is refused (the picture is drawn without it); the binned development of gain-map, warp and vignette opcodes
+/// agrees with a full-size development then binned, for an area that is not a multiple of the block (up to a few
+/// per cent of gain at the edge); `FixVignetteRadial` follows the optical frame the pipeline's lens uses (a sub-pixel move of
+/// every DNG and Fujifilm vignette); a Fujifilm RAF's list applies the vignette gain before the warp; and a crop one pixel
+/// across is no crop in any reader (`lcc_raw::Rect::default_crop`). (`LOOK_VERSION` 31 covers the fitted looks.)
+pub const RENDER_CACHE_VERSION: u64 = 96;
 
 /// Thumbnails render at one of these long edges (so window/cell size changes reuse the cache).
 pub const THUMB_SIZES: [usize; 4] = [128, 256, 384, 512];
@@ -233,18 +254,12 @@ pub struct LoadOptions {
 }
 
 impl Default for LoadOptions {
+    /// What a raw nobody has edited loads with: the options of the settings a fresh raw starts from
+    /// ([`LoadOptions::fresh_raw`]), so pixel repair and the outlier pass are on. This is the one definition of the
+    /// default repair: [`crate::files::MosaicRepair::default`] and [`crate::merge::MergeJob::default_repair`] are made
+    /// from it, and a test pins that all three agree with the develop defaults.
     fn default() -> Self {
-        LoadOptions {
-            colour: Default::default(),
-            outliers: false,
-            camera: String::new(),
-            camera_look: true,
-            pixel_fix: true,
-            highlight: Default::default(),
-            decoders: crate::raw_decoder::key(),
-            path: None,
-            keep_binned: false,
-        }
+        LoadOptions::fresh_raw()
     }
 }
 
@@ -261,6 +276,13 @@ impl LoadOptions {
             path: None,
             keep_binned: false,
         }
+    }
+
+    /// The options of a raw that has never been edited: [`Self::of`] the settings a new raw starts from
+    /// ([`DevelopSettings::for_raw`]: Fix Hot and Dead Pixels on, Hot pixel removal on). The white balance given does
+    /// not change a decode.
+    pub fn fresh_raw() -> LoadOptions {
+        LoadOptions::of(&DevelopSettings::for_raw(6500.0, 0.0))
     }
 
     /// [`Self::of`] photo `p`'s settings, `camera_look` true when its camera profile has no look of its own (then the
@@ -441,6 +463,9 @@ impl DecodedSource {
     }
 }
 
+// `File` carries a whole job description (loaders, options, fallback) and is the common case for a file-backed photo;
+// boxing it would add an allocation per job and touch every construction site, for a value that lives as long as one render.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum SourceRef {
     Loaded(Box<DecodedSource>),
@@ -462,6 +487,8 @@ pub enum SourceRef {
         /// The photo's smart preview, used when the original can't be read (offline drive). The
         /// UI thread never checks whether the original is there; the render worker finds out.
         fallback: Option<std::path::PathBuf>,
+        /// The `fallback` is decoded at `max_edge` (a phone's grid thumbnail: [`MediaCache::phone_thumbs`]), not whole.
+        fallback_fit: bool,
         /// The photo has a cached denoised picture: load it with the plain one (see [`PairLoader`]).
         denoise: Option<(DenoiseSpec, PairLoader)>,
         /// The photo's settings the decode depends on.
@@ -469,9 +496,12 @@ pub enum SourceRef {
         /// A thumbnail's loader, used instead of `loader` (see [`ReducedLoader`]); `None` for every other job.
         reduced: Option<ReducedLoader>,
     },
-    /// A smart preview standing in for a missing original.
+    /// A smart preview standing in for a missing original, decoded whole, or on a phone at most `max_edge` long
+    /// (the level's: a grid thumbnail's 512 px, never the proxy's whole 2560 px, [`crate::smart::load_fit`];
+    /// [`MediaCache::phone_thumbs`]).
     Smart {
         path: std::path::PathBuf,
+        max_edge: Option<usize>,
     },
     /// A video clip: its poster frame at `time` (`None`: [`lcc_video::default_poster_time`]),
     /// at most `max_edge` long (M14.3). A clip that can't be decoded gives [`video_placeholder`].
@@ -525,10 +555,11 @@ impl SourceRef {
                 return Ok(DecodedSource { image: Arc::new(image), denoised: None, info, ..(**from).clone() });
             }
             SourceRef::Demo { scene, max_edge } => crate::demo::scene_pixels(scene, *max_edge)?,
-            SourceRef::File { path, max_edge, loader, fallback, denoise, options, reduced } => {
+            SourceRef::File { path, max_edge, loader, fallback, fallback_fit, denoise, options, reduced } => {
                 // (a job that comes while another decodes the same pixels waits for that decode)
-                let decode = || Self::decode_file(path, *max_edge, loader.as_ref(), fallback.as_deref(), denoise.as_ref(), options, reduced.as_ref());
-                return match share_key(path, content, *max_edge, loader.as_ref(), fallback.as_deref(), denoise.as_ref(), options, reduced.as_ref()) {
+                let fallback = fallback.as_deref().map(|sp| (sp, *fallback_fit));
+                let decode = || Self::decode_file(path, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref());
+                return match share_key(path, content, *max_edge, loader.as_ref(), fallback, denoise.as_ref(), options, reduced.as_ref()) {
                     Some(key) => {
                         let mut anchors: crate::decode_share::Anchors = Vec::new();
                         if let Some(l) = loader {
@@ -547,19 +578,19 @@ impl SourceRef {
             }
             SourceRef::Video { path, time, max_edge } => Arc::new(video_poster(path, *time, *max_edge)?),
             #[cfg(not(target_arch = "wasm32"))]
-            SourceRef::Smart { path } => return crate::smart::load(path),
+            SourceRef::Smart { path, max_edge } => return crate::smart::load_fit(path, *max_edge),
             #[cfg(target_arch = "wasm32")]
             SourceRef::Smart { .. } => return Err("smart previews are not available here".into()),
         };
         Ok(DecodedSource::new(image, None))
     }
 
-    /// Decode a [`SourceRef::File`] (its fields).
+    /// Decode a [`SourceRef::File`] (its fields; `fallback` with its `fallback_fit`).
     fn decode_file(
         path: &str,
         max_edge: usize,
         loader: Option<&FileLoader>,
-        fallback: Option<&std::path::Path>,
+        fallback: Option<(&std::path::Path, bool)>,
         denoise: Option<&(DenoiseSpec, PairLoader)>,
         options: &LoadOptions,
         reduced: Option<&ReducedLoader>,
@@ -608,8 +639,9 @@ impl SourceRef {
         // An offline original renders from its smart preview (no decoder facts: header ones).
         match (r, fallback) {
             #[cfg(not(target_arch = "wasm32"))]
-            (Err(e), Some(sp)) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) && crate::smart::is_valid(sp) => {
-                crate::smart::load(sp).map_err(|e2| format!("{e}; smart preview: {e2}"))
+            (Err(e), Some((sp, fit))) if denoise.is_none_or(|(spec, _)| spec.make.is_none()) && crate::smart::is_valid(sp) => {
+                // (on a phone at the size the original was to be decoded at: a grid thumbnail's, not the proxy's own)
+                crate::smart::load_fit(sp, fit.then_some(max_edge)).map_err(|e2| format!("{e}; smart preview: {e2}"))
             }
             (r, _) => r,
         }
@@ -624,7 +656,7 @@ fn share_key(
     content: Option<Hash128>,
     max_edge: usize,
     loader: Option<&FileLoader>,
-    fallback: Option<&std::path::Path>,
+    fallback: Option<(&std::path::Path, bool)>,
     denoise: Option<&(DenoiseSpec, PairLoader)>,
     options: &LoadOptions,
     reduced: Option<&ReducedLoader>,
@@ -731,12 +763,20 @@ pub struct MediaCache {
     pub file_loader: Option<FileLoader>,
     /// What grid thumbnails load files with (see [`ReducedLoader`]); `None`: [`Self::file_loader`].
     pub reduced_loader: Option<ReducedLoader>,
+    /// What the loupe's quick picture of an imported raw loads files with ([`crate::Session::better_job`]): a
+    /// reduced decode or nothing (`Err`), never a second full decode; `None`: no such picture.
+    pub draft_loader: Option<ReducedLoader>,
     pub file_probe: Option<FileProbe>,
     pub preview_loader: Option<PreviewLoader>,
     /// Reads a photo file's bytes (Photo Merge); `None` = the local file system.
     pub file_bytes: Option<crate::merge::ByteReader>,
     /// The library's smart previews folder (originals offline: render from the proxy).
     pub smart_dir: Option<std::path::PathBuf>,
+    /// A phone's grid thumbnails ([`crate::memory::COMPACT`]; tests of the phone's turn it on): a smart preview
+    /// standing in for an original is decoded at the thumbnail's size ([`SourceRef::Smart`]'s `max_edge`, a
+    /// [`SourceRef::File`]'s `fallback_fit`), and a cell is served from a thumbnail of the same look stored at a
+    /// larger size ([`KeptThumb`]'s `serve_larger`). A computer decodes the proxy whole and renders each size.
+    pub phone_thumbs: bool,
     /// Whether originals (and smart previews) are on disk: cached and checked off the UI thread
     /// in the app (see [`crate::availability`]).
     pub availability: crate::availability::Availability,
@@ -834,10 +874,12 @@ impl Default for MediaCache {
             budget,
             file_loader: None,
             reduced_loader: None,
+            draft_loader: None,
             file_probe: None,
             preview_loader: None,
             file_bytes: None,
             smart_dir: None,
+            phone_thumbs: crate::memory::COMPACT,
             availability: Default::default(),
             scenes: Vec::new(),
             rendered: Arc::new(PreviewCache::memory(rendered_budget(budget))),
@@ -1180,11 +1222,12 @@ impl MediaCache {
             // (a proxy cut short fails to load, like the offline original; the worker's fallback
             // in `SourceRef::load` only uses a proxy that passes `smart::is_valid`)
             if self.availability.is_offline(path) && self.availability.exists(&sp.to_string_lossy()) == Some(true) {
-                return SourceRef::Smart { path: sp };
+                return SourceRef::Smart { path: sp, max_edge: self.phone_thumbs.then_some(max_edge) };
             }
             let mut r = self.origin_ref(&p.source, max_edge);
-            if let SourceRef::File { fallback, .. } = &mut r {
+            if let SourceRef::File { fallback, fallback_fit, .. } = &mut r {
                 *fallback = Some(sp);
+                *fallback_fit = self.phone_thumbs;
             }
             return r;
         }
@@ -1207,6 +1250,7 @@ impl MediaCache {
                         max_edge,
                         loader: None,
                         fallback: None,
+                        fallback_fit: false,
                         denoise: None,
                         options: LoadOptions::default(),
                         reduced: None,
@@ -1218,6 +1262,7 @@ impl MediaCache {
                 max_edge,
                 loader: self.file_loader.clone(),
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: LoadOptions::default(),
                 reduced: None,
@@ -1626,13 +1671,21 @@ impl RenderJob {
                 frame: None,
             };
         }
-        if let Some((cache, key)) = &self.cache
-            && let Some(img) = cache.get_at(self.cache_generation, *key)
-        {
-            if let Some(kept) = &self.kept {
-                kept.keep(*key, img.clone());
+        // (a thumbnail of these settings stored at a larger size serves a cell that needs less: fitted down)
+        let stored = self.cache.as_ref().and_then(|(cache, key)| {
+            if let Some(img) = cache.get_at(self.cache_generation, *key) {
+                return Some((*key, img, false));
             }
-            let image = Arc::unwrap_or_clone(img);
+            let kept = self.kept.as_ref().filter(|k| k.serve_larger)?;
+            let (real, img) = kept.larger_keys().find_map(|k| cache.get_at(self.cache_generation, k).map(|img| (k, img)))?;
+            Some((real, img, true))
+        });
+        if let Some((real, img, larger)) = stored {
+            if let Some(kept) = &self.kept {
+                kept.keep(real, img.clone());
+            }
+            let bucket = self.kept.as_ref().map_or(usize::MAX, |k| k.bucket);
+            let image = if larger && img.width.max(img.height) > bucket { fit_for_display(&img, bucket, bucket) } else { Arc::unwrap_or_clone(img) };
             let histogram = Histogram::of_srgb8(&image);
             return RenderResult {
                 request_id: self.request_id,
@@ -1683,6 +1736,9 @@ impl RenderJob {
             Some(e) => Err(e),
             None => self.source.load_source_of(self.source_key).and_then(|s| closing().map_or(Ok(s), Err)),
         };
+        // (on a phone, a grid thumbnail's source decoded from a proxy is not kept either: the proxy decodes again at
+        // thumbnail size in a few ms, and a grid's worth of them filled the thumbnail sources' share of the budget)
+        let keep_source = keep_source && !(DROP_PROXY_THUMB_SOURCES && self.cache.is_some() && source.as_ref().is_ok_and(|s| s.from_proxy));
         match source {
             Ok(source) if self.superseded.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) => {
                 RenderResult { loaded: keep_source.then_some(source), ..self.failed(SUPERSEDED.into()) }
@@ -1813,8 +1869,9 @@ impl RenderJob {
                     (Some(d), Some(_)) => {
                         let keep = self.view_cache.is_some() && self.request.quality == Quality::Full;
                         let (s, h) = crate::display::finish_render(&mut rendered.image, d, keep, rendered.coverage.as_deref());
-                        // (an HDR edit's HDR histogram stays)
-                        if let Some(h) = h.filter(|_| rendered.histogram.hdr.is_none()) {
+                        // (an HDR edit's HDR histogram stays, and so does the photo's under a diagnostic overlay: the
+                        // render's own histogram was taken before the overlay was drawn, this one would be the overlay's)
+                        if let Some(h) = h.filter(|_| rendered.histogram.hdr.is_none() && self.request.overlay == lcc_pipeline::Overlay::None) {
                             rendered.histogram = h;
                         }
                         srgb = s;
@@ -2244,6 +2301,10 @@ const STAND_IN_SLACK: f64 = 0.004;
 /// The longest edge a draft from the camera JPEG is developed at ([`QuickSource::Draft`]).
 pub const DRAFT_EDGE: usize = 1600;
 
+/// The long edge of the loupe's second picture of an imported raw ([`crate::Session::better_job`]): a C-RAW CR3
+/// decodes it from its three coarsest wavelet levels (a 1/2-size mosaic, 4096 px on a 45 MP sensor).
+pub const BETTER_EDGE: usize = 1600;
+
 /// Develop `job` (an edited raw's render job) from its camera JPEG (`loader` at `path`, at most
 /// `edge` px) instead of its sensor data: a draft with its settings, white balance as shot (the
 /// JPEG's colours are the camera's, on no Kelvin scale). `None`: the JPEG can't be read, or the
@@ -2311,6 +2372,30 @@ pub(crate) fn sensor_key(p: &Photo) -> u64 {
     crate::sensor_maps::preview_key(p.develops_raw(), &p.meta.camera_serial, &p.file_name)
 }
 
+/// What the decode of a raw with this catalogued `serial` and `file_name` applies from its camera body's map, as one
+/// number: the body's confirmed pixels (and the crop mode they are for), summed over the bodies the photo may be of, and
+/// 0 for a photo no confirmed pixel can touch. It moves when those corrections do and at no other time: a body's map
+/// first appearing, or learning candidates that are not confirmed, leaves it where it was (which [`sensor_key`], made for
+/// previews, does not: it takes another value when a map first exists). That is what a name that is kept for a long
+/// time needs: a denoised product is ~100 MB and is made again whenever its name changes. A photo the catalog has no
+/// serial for and whose file-name body has nothing confirmed may be of a body its file names by serial, so any body's
+/// confirmed pixels count for it.
+pub(crate) fn corrections_term(serial: &str, file_name: &str) -> u64 {
+    let terms = crate::sensor_maps::body_corrections();
+    let by_serial = crate::sensor_maps::body_key(Some(serial), None);
+    let by_name = crate::sensor_maps::body_key(None, Some(file_name));
+    let of = |b: &Option<String>| b.as_ref().and_then(|b| terms.get(b)).copied().unwrap_or(0);
+    if by_serial.is_none() && of(&by_name) == 0 {
+        return terms.values().fold(0u64, |sum, t| sum.wrapping_add(*t));
+    }
+    of(&by_serial).wrapping_add(of(&by_name))
+}
+
+/// [`corrections_term`] of photo `p`: 0 for one that is not developed from a raw mosaic.
+pub(crate) fn photo_corrections(p: &Photo) -> u64 {
+    if p.develops_raw() { corrections_term(&p.meta.camera_serial, &p.file_name) } else { 0 }
+}
+
 /// A grid thumbnail's cache key: the photo's pixels (`content_key`), its settings, the bucket, the renderer
 /// `version`, the camera profiles, the `sensor` maps ([`sensor_key`]), and (a render from a denoised picture) its
 /// `salt`.
@@ -2345,9 +2430,22 @@ pub struct KeptThumb {
     /// [`sensor_key`].
     sensor: u64,
     salt: u64,
+    /// A thumbnail of this look stored at a larger size serves this job, fitted down ([`Self::larger_keys`]): a
+    /// phone's ([`MediaCache::phone_thumbs`]). A computer renders each size.
+    serve_larger: bool,
 }
 
 impl KeptThumb {
+    /// The cache keys of this thumbnail (the same settings, version, camera profiles, sensor maps and source level)
+    /// at the larger sizes, smallest first: each is this picture rendered larger, so one stored serves this job
+    /// fitted down (a phone's cell that needs 384 px where a 512 px thumbnail was rendered before).
+    fn larger_keys(&self) -> impl Iterator<Item = Hash128> + '_ {
+        THUMB_SIZES
+            .into_iter()
+            .filter(|b| *b > self.bucket)
+            .map(|b| thumb_key(&self.content_key, self.settings_hash, b, self.version, self.sensor, self.salt))
+    }
+
     /// `img`, this job's thumbnail kept under `real` (just rendered, or shown from the cache), is also the photo's
     /// kept thumbnail, unless the kept one has this look already at this size or larger. So a cell shown from the
     /// cache keeps what it shows (a thumbnail cached before photos kept one; a look an undo or a reset went back to),
@@ -2429,7 +2527,7 @@ pub fn source_info(p: &Photo) -> SourceInfo {
 
 /// [`SourceInfo::identity`] of `p`: its pixels' key ([`pixels_key`]), the same at every decoded
 /// size (`None` for the procedural demo scenes, drawn afresh at each size).
-fn source_identity(p: &Photo) -> Option<lcc_pipeline::SourceIdentity> {
+pub(crate) fn source_identity(p: &Photo) -> Option<lcc_pipeline::SourceIdentity> {
     if matches!(p.source, Source::Demo { .. }) {
         return None;
     }
@@ -2448,6 +2546,15 @@ fn source_info_plain(p: &Photo) -> SourceInfo {
     SourceInfo { native_long, ..header_info(p) }
 }
 
+/// The lens corrections photo `p`'s render applies ([`SourceInfo::lens`]): the file's own, for a raw developed from its
+/// sensor data. A raw shown from its embedded preview is a rendered JPEG and carries none; nor does any other file. The one
+/// rule: everything that has to draw the render's frame without rendering (the size queries of an export, the
+/// frame masks, dust and blemishes convert positions through, Constrain Crop, the generative-fill plan) asks here, and
+/// [`header_info`] fills the render's source from it, so they can't disagree on whether the render has a lens warp.
+pub fn render_lens(p: &Photo) -> Option<&lcc_develop::EmbeddedLens> {
+    if p.develops_raw() { p.embedded_lens.as_deref() } else { None }
+}
+
 fn header_info(p: &Photo) -> SourceInfo {
     // A raw shown from its embedded preview is a rendered (display-referred) JPEG: relative white
     // balance and the display tone curve, like any other rendered file.
@@ -2458,7 +2565,7 @@ fn header_info(p: &Photo) -> SourceInfo {
             raw: true,
             as_shot_temp: temp,
             as_shot_tint: tint,
-            lens: p.embedded_lens.as_deref().copied(),
+            lens: render_lens(p).copied(),
             relative_wb: relative,
             // (a fitted-look raw edited in Kelvin: its camera's matrices give the scale, see `files::WbScaleOf`)
             legacy_relative_wb: p.fitted_look() && !relative,
@@ -2487,6 +2594,37 @@ impl crate::Session {
     /// Build a render job for `id` fitting `max_w × max_h`. `before` renders the unedited look.
     pub fn render_job(&mut self, id: PhotoId, max_w: usize, max_h: usize, before: bool, apply_crop: bool) -> Option<RenderJob> {
         self.build_job(id, max_w, max_h, before, apply_crop, None)
+    }
+
+    /// The loupe's second picture of a raw (browsed or imported), between its thumbnail and its sharp render: the
+    /// same development at [`BETTER_EDGE`] px from a reduced decode (a C-RAW CR3's coarsest wavelet levels, a quarter
+    /// of its entropy data), or from the photo's decoded source when it has one. `None` for a file that has no
+    /// reduced decode (it would cost a second full decode beside the sharp render) and where the host installed no
+    /// such loader. Its decode is never kept as the photo's source ([`Self::accept`]).
+    pub fn better_job(&mut self, id: PhotoId, apply_crop: bool) -> Option<RenderJob> {
+        let p = self.rendered_photo_of(id)?;
+        // (only a CR3 can decode at a reduced size: any other raw keeps its thumbnail as the quick picture)
+        if p.kind != MediaKind::Raw || !p.format.eq_ignore_ascii_case("cr3") {
+            return None;
+        }
+        let draft = self.media.draft_loader.clone()?;
+        let mut job = self.build_job(id, BETTER_EDGE, BETTER_EDGE, false, apply_crop, None)?;
+        match &mut job.source {
+            // (a denoised photo's picture comes from its denoised twin, which a reduced decode does not have)
+            SourceRef::File { denoise: Some(_), .. } => return None,
+            SourceRef::File { max_edge, reduced, fallback, .. } => {
+                *max_edge = BETTER_EDGE;
+                *reduced = Some(draft);
+                *fallback = None;
+            }
+            SourceRef::Loaded(_) | SourceRef::Fit { .. } => {}
+            _ => return None,
+        }
+        job.cache = None;
+        job.view_cache = None;
+        job.latest = None;
+        job.kept = None;
+        Some(job)
     }
 
     /// A grid/filmstrip thumbnail job: the long edge is rounded up to one of [`THUMB_SIZES`]
@@ -2538,7 +2676,11 @@ impl crate::Session {
             *max_edge = cap.min(*max_edge);
         }
         let discard_source = thumb_bucket.is_some() && level == SourceLevel::Preview;
-        if discard_source && let SourceRef::File { max_edge, .. } | SourceRef::Demo { max_edge, .. } | SourceRef::Video { max_edge, .. } = &mut source
+        if discard_source
+            && let SourceRef::File { max_edge, .. }
+            | SourceRef::Demo { max_edge, .. }
+            | SourceRef::Video { max_edge, .. }
+            | SourceRef::Smart { max_edge: Some(max_edge), .. } = &mut source
         {
             *max_edge = needed.min(*max_edge);
         }
@@ -2588,6 +2730,7 @@ impl crate::Session {
             version,
             sensor,
             salt: thumb_salt,
+            serve_larger: self.media.phone_thumbs,
         });
         let placement = (!before).then(|| self.placement_with(&p, &settings, apply_crop));
         Some(RenderJob {
@@ -2623,7 +2766,9 @@ impl crate::Session {
     /// Where a render of photo `id` with its current settings lies in it, and its look
     /// ([`crate::placement::Placement`]; `apply_crop`: cropped, as the loupe and grid show it).
     pub fn placement_of(&mut self, id: PhotoId, apply_crop: bool) -> Option<crate::placement::Placement> {
-        let p = self.catalog.photo(id)?.clone();
+        // as it renders: a browsed photo's body profile is part of its look, so the settings stored in its record
+        // would refuse every picture made of it, and the loupe stayed empty until the full render
+        let p = self.rendered_photo_of(id)?;
         let settings = p.develop.clone();
         Some(self.placement_with(&p, &settings, apply_crop))
     }
@@ -2784,7 +2929,8 @@ impl crate::Session {
     /// imported, with a preview loader installed. `rect` is the square around the face, `edge` the
     /// tile, `needed` the source's long edge the develop render would ask for.
     fn face_preview_cut(&self, p: &Photo, rect: lcc_geom::Rect, edge: usize, needed: usize) -> Option<crate::face_tiles::PreviewCut> {
-        let (path, loader) = self.embedded_of(p)?;
+        // (a face tile is no view of the photo: an imported one's may come from its camera JPEG too)
+        let (path, loader) = self.camera_jpeg_of(p).filter(|_| crate::import::has_import_look(p))?;
         if p.develop.orientation != lcc_geom::Orientation::Normal || self.media.availability.is_offline(&path) || p.width == 0 || p.height == 0 {
             return None;
         }
@@ -2862,18 +3008,26 @@ impl crate::Session {
         before: bool,
     ) -> Option<RenderJob> {
         let mut job = self.render_job(id, full_w, full_h, before, apply_crop)?;
-        // what the window's spots and Auto Mask strokes read must fit in one render: else the
-        // caller keeps the whole-frame render (a window alone would come out wrong)
+        // The window a render reads is the one the pipeline's `render_window` says (what its spots, Auto Mask strokes, patches and
+        // stages that read a ring of pixels hold): when that cannot be held in one render, the caller keeps the whole-frame
+        // render (a window alone would come out wrong). The window is asked as the render clamps it, so two windows that
+        // clamp to one render are one job.
+        let window = window.clamped(full_w, full_h);
         let p = self.catalog.photo(id)?;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(
-            p.width.max(1) as usize,
-            p.height.max(1) as usize,
-            &job.settings,
-            apply_crop,
-            p.embedded_lens.as_deref(),
-        );
+        let (src_w, src_h) = (p.width.max(1) as usize, p.height.max(1) as usize);
+        let frame = lcc_pipeline::geometry::Frame::with_lens(src_w, src_h, &job.settings, apply_crop, render_lens(p));
         let ppl = frame.px_per_long(full_w);
-        lcc_pipeline::spots::window_for_reads_checked(&job.settings, &frame, full_w, full_h, ppl, window.clamped(full_w, full_h))?;
+        let native_long = job.info.native_long.unwrap_or(0).max(src_w.max(src_h)).max(1);
+        let reads = lcc_pipeline::WindowReads {
+            s: &job.settings,
+            info: &job.info,
+            frame: &frame,
+            full: (full_w, full_h),
+            px_per_long: ppl,
+            detail_scale: lcc_pipeline::local::detail_scale(ppl, native_long),
+            overlay: job.request.overlay,
+        };
+        lcc_pipeline::render_window(&reads, window)?;
         job.request.window = Some(window);
         job.key = Hasher128::new()
             .u64(job.key)
@@ -2887,39 +3041,34 @@ impl crate::Session {
         Some(job)
     }
 
-    /// The embedded preview of an unedited raw (path, loader), when the app installed a loader.
-    fn embedded_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
-        self.embedded_stand_in_of(p).filter(|_| crate::import::has_import_look(p))
+    /// The camera JPEG a view of `p` (grid cell, filmstrip cell, loupe, 1:1) may show before the app's render of it:
+    /// none, for every photo, browsed in the Import tab or imported. A photo is shown the way Lightroom Classic shows
+    /// it: only the app's own renders, a small one first (a C-RAW CR3's thumbnail decodes only its coarsest wavelet
+    /// levels), then sharper ones of the same look. The camera's JPEG differs from them in colour, tone and framing
+    /// (in-camera lens correction: about 4.5 % tighter on an RF 24-105 mm at 77 mm), so swapping it for the render
+    /// made the picture jump under the user while culling, imported or not. Face tiles, the face scan and the eye
+    /// finder still read it ([`Self::camera_jpeg_of`], [`Self::scan_preview_of`]): no view swaps them.
+    fn embedded_stand_in_of(&self, _p: &Photo) -> Option<(String, PreviewLoader)> {
+        None
     }
 
-    /// The embedded preview of any raw (path, loader), when the app installed a loader: the
-    /// cheapest full picture of the photo, shown until the app's render of it arrives. A photo
-    /// with any setting changed (a body's default camera profile picked for a whole folder is
-    /// enough) otherwise had no picture in the grid, the filmstrip or the loupe until a full raw
-    /// render, seconds a photo for a 45 MP CR3. Only an unedited raw's is its final picture
-    /// ([`Self::embedded_thumb_is_final`]); for the others a render replaces it.
-    fn embedded_stand_in_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
+    /// The embedded preview of any raw (path, loader), when the app installed a loader, imported or not.
+    fn camera_jpeg_of(&self, p: &Photo) -> Option<(String, PreviewLoader)> {
         match (&p.source, &self.media.preview_loader) {
             (Source::File { path }, Some(l)) if p.kind == MediaKind::Raw => Some((path.clone(), l.clone())),
             _ => None,
         }
     }
 
-    /// Whether `p`'s thumbnail can be the camera's own JPEG, so a frontend can skip the sensor
-    /// decode behind it.
+    /// Whether `p`'s thumbnail can be the camera's own JPEG, so a frontend can skip the sensor decode behind it.
+    /// No photo's can: a view never shows the camera JPEG ([`Self::embedded_stand_in_of`]), so every raw's thumbnail
+    /// is rendered from the raw.
     ///
-    /// The grid shows this JPEG first in any case ([`QuickJob`]: "grid thumbnails of unedited raws
-    /// likewise start from the embedded preview"), and then paid for a render of the raw to replace
-    /// it. That render decodes the whole sensor — 50 of a 56 MB Fuji RAF's bytes — for a 512 px
-    /// thumbnail the 4 416 × 2 944 embedded JPEG already covers, and on a share at 1.2 MB/s it is
-    /// 45 s a photo: a 149-photo folder spent 8.3 GB of traffic on thumbnails, and the queue behind
-    /// it delayed the render the user was waiting for.
-    ///
-    /// Only unedited raws answer `true`: any edit must be rendered, and `has_import_look` is what
-    /// says the photo still looks the way it did at import. A photo the user edits re-renders
-    /// through the ordinary path, because its thumbnail key (settings hash) changes.
+    /// What that costs depends on the format. A C-RAW CR3 decodes only its coarsest wavelet levels
+    /// ([`lcc_raw::reduces_for`]). Every other raw (RAF, ARW, NEF, ORF, CR2, uncompressed CR3, ...) is read and
+    /// decoded whole for its thumbnail, so on a slow volume a folder of them fills the grid at the volume's speed.
     pub fn embedded_thumb_is_final(&self, p: &Photo) -> bool {
-        self.embedded_of(p).is_some()
+        self.embedded_stand_in_of(p).is_some() && crate::import::has_import_look(p)
     }
 
     /// The camera's embedded preview of a raw file, for the face scan. Faces are read from the unedited picture, so the
@@ -2973,13 +3122,9 @@ impl crate::Session {
         let key = h.0 as u64;
         let as_shot = crate::import::looks_as_shot(&p);
         let want = self.placement_with(&p, &p.develop, apply_crop);
-        // an edited photo: its last view, else its last grid thumbnail (its edit, if older); a photo
-        // as shot has its camera JPEG, sharper than a thumbnail
-        let latest = if as_shot {
-            Vec::new()
-        } else {
-            vec![(self.media.rendered.clone(), latest_view_key(&p, apply_crop)), (self.media.rendered.clone(), latest_thumb_key(&p))]
-        };
+        // its last view, else its last grid thumbnail (an edited photo's: its edit, if older); browsed or imported,
+        // a photo shows only renders
+        let latest = vec![(self.media.rendered.clone(), latest_view_key(&p, apply_crop)), (self.media.rendered.clone(), latest_thumb_key(&p))];
         let camera_jpeg = self.embedded_stand_in_of(&p);
         // an edited raw never rendered: a fast draft with its settings from the camera JPEG
         let draft = match (&camera_jpeg, as_shot) {
@@ -2993,6 +3138,12 @@ impl crate::Session {
         let embedded_cache = embedded
             .as_ref()
             .map(|(_, _, edge)| (self.media.rendered.clone(), Hasher128::new().str(&pixels_key(&p)).str("embedded").u64(*edge as u64).finish()));
+        // an imported raw's quick picture is its own render, sharper than its thumbnail (which the loupe shows from
+        // the filmstrip meanwhile): the same look, only the detail changes when the sharp render replaces it
+        let small = match self.better_job(id, apply_crop) {
+            Some(better) => Some(Box::new(better)),
+            None => apply_crop.then(|| Box::new(small)),
+        };
         Some(QuickJob {
             request_id: 0,
             photo: id,
@@ -3001,7 +3152,7 @@ impl crate::Session {
             embedded,
             embedded_cache,
             embedded_on_disk: false,
-            small: apply_crop.then(|| Box::new(small)),
+            small,
             latest,
             fit: None,
             draft,
@@ -3117,6 +3268,9 @@ impl crate::Session {
     /// has wrong is corrected too ([`Self::learn_as_shot_wb`], [`Self::learn_file_lens`]).
     pub fn accept(&mut self, r: &RenderResult) {
         if let Some(src) = &r.loaded
+            // (a reduced decode above the thumbnail level is a stand-in's: the photo's renders at that level need the
+            // whole image)
+            && (!src.reduced || r.level == SourceLevel::Thumb)
             && r.source_key.is_none_or(|key| self.catalog.photo(r.photo).is_some_and(|p| Hasher128::new().str(&pixels_key(p)).finish() == key))
             // (not a source decoded with settings the photo no longer has: one decoded for them replaces it)
             && self.rendered_photo_of(r.photo).is_none_or(|p| src.serves(&LoadOptions::for_photo(&p)))
@@ -3162,6 +3316,12 @@ impl crate::Session {
     fn learn_as_shot_wb(&mut self, id: PhotoId, info: &SourceInfo) {
         let Some(p) = self.catalog.photo(id) else { return };
         if !info.raw || info.relative_wb || !p.develops_raw() || p.relative_wb() {
+            return;
+        }
+        // a browsed raw's profile is applied at render time and never stored, so neither is the white read through
+        // its matrices: recorded, the photo stopped counting as as shot and the loupe refused the pictures it had
+        // already made (renders use the decode's own white either way)
+        if self.browse_profile(p).is_some() {
             return;
         }
         let read = (info.as_shot_temp, info.as_shot_tint);
@@ -3361,6 +3521,21 @@ impl crate::Session {
         true
     }
 
+    /// The system wants memory back (Android's `onTrimMemory`): decoded sources go, the GPU's recycled
+    /// buffers are freed and the allocator hands freed pages back, all of it made again when it is
+    /// asked for. `hidden`: the app went to the background, where its biggest cached process is the
+    /// first the low-memory killer takes: every decoded source goes (the photo on screen is decoded
+    /// again when the app comes back) and the background preview build, which is owed, stops. While
+    /// the app is in front only the photos that are not the active one go.
+    pub fn trim_memory(&mut self, hidden: bool) {
+        if hidden && let Some(b) = self.preview_build.as_ref().filter(|b| b.running() && b.background) {
+            b.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let keep = if hidden { None } else { self.active() };
+        self.media.keep_sources_of(keep);
+        crate::memory::trim_now();
+    }
+
     /// Whether the original of `id` is too big to decode whole within the memory budget, so the window decodes it
     /// smaller ([`crate::memory::interactive_edge_cap`]): the loupe does not decode such a one ahead of a zoom.
     pub fn full_source_capped(&self, id: PhotoId) -> bool {
@@ -3486,40 +3661,71 @@ mod thumbnail_hash_tests {
         s.catalog.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
         s
     }
-    /// A raw with its body's camera profile picked (every photo of a folder browsed before import,
-    /// for a body with a default profile) still shows its camera JPEG first, in the grid and the
-    /// loupe, until its render replaces it; only an unedited raw's is final.
+
+    /// A raw, imported or browsed in the Import tab (#1907: Lightroom Classic's tiers), never
+    /// stands in with its camera JPEG, edited or not, in the loupe, the grid or the 1:1 view, nor with a draft made from
+    /// it: its own renders only. Its face tiles may still cut from it.
     #[test]
-    fn a_raw_with_a_camera_profile_still_shows_its_camera_preview_first() {
+    fn a_raw_never_stands_in_with_its_camera_jpeg_imported_or_browsed() {
+        let mut s = crate::Session::new();
+        s.media.preview_loader =
+            Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(8), height: 2, data: vec![[9, 8, 7, 255]; edge.min(8) * 2] })));
+        for (id, exposure, local) in [(1, 0.0, false), (2, 0.3, false), (3, 0.0, true), (4, 0.3, true)] {
+            let mut raw = Photo::new(PhotoId(id), Source::File { path: format!("i{id}.cr3") }, "i.cr3", "CR3", 6000, 4000, "2026-01-01");
+            raw.kind = MediaKind::Raw;
+            raw.local = local;
+            let mut d = raw.camera_defaults();
+            d.light.exposure = exposure;
+            raw.develop = Arc::new(d);
+            s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+            let p = s.catalog.photo(PhotoId(id)).unwrap().clone();
+            assert!(!s.embedded_thumb_is_final(&p), "photo {id}: its thumbnail is rendered");
+            let q = s.quick_view_job(PhotoId(id), 64, true).unwrap();
+            assert!(q.embedded.is_none() && q.draft.is_none(), "photo {id}: the loupe's stand-in is a render");
+            let thumb = s.thumb_job(PhotoId(id), 256).unwrap();
+            assert!(s.quick_thumb_job(&thumb).is_none_or(|q| q.embedded.is_none() && q.draft.is_none()), "photo {id}: the grid's");
+            assert!(s.embedded_full_job(PhotoId(id), 8192).is_none(), "photo {id}: the 1:1 view's");
+        }
+    }
+
+    /// A raw with its body's camera profile picked (every photo of a folder browsed before import, for a body with a
+    /// default profile): its first picture in the loupe and the grid is a render with that profile (the look the sharp
+    /// render has), never the camera JPEG, and the 1:1 view waits for the render too.
+    #[test]
+    fn a_raw_with_a_camera_profile_shows_renders_with_that_profile_first() {
         let mut s = crate::Session::new();
         s.media.preview_loader =
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(8), height: 2, data: vec![[9, 8, 7, 255]; edge.min(8) * 2] })));
         let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
         raw.kind = MediaKind::Raw;
+        raw.local = true;
         let mut d = raw.camera_defaults();
         d.profile.camera = "dcp:body-71".into();
         raw.develop = Arc::new(d);
         s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let p = s.catalog.photo(PhotoId(1)).unwrap().clone();
-        assert!(!s.embedded_thumb_is_final(&p), "its render replaces the camera JPEG");
+        assert!(!s.embedded_thumb_is_final(&p), "its thumbnail is rendered");
         let q = s.quick_view_job(PhotoId(1), 64, true).unwrap();
-        assert!(q.embedded.is_some(), "the loupe's stand-in is the camera JPEG");
-        assert_eq!(q.run().quick, Some(QuickSource::Embedded));
+        assert!(q.embedded.is_none() && q.draft.is_none(), "the loupe's stand-in is a render");
+        let small = q.small.expect("a render of its own to show before the sharp one (no empty frame)");
+        assert_eq!(small.settings.profile.camera, "dcp:body-71", "with the photo's profile: the same look");
         let thumb = s.thumb_job(PhotoId(1), 256).unwrap();
-        let q = s.quick_thumb_job(&thumb).expect("the grid's stand-in");
-        assert_eq!(q.run().quick, Some(QuickSource::Embedded));
-        assert!(s.embedded_full_job(PhotoId(1), 8192).is_some(), "framed and exposed as shot: a fair focus check");
+        assert_eq!(thumb.settings.profile.camera, "dcp:body-71");
+        assert!(s.quick_thumb_job(&thumb).is_none(), "the grid's first picture is the thumbnail render itself");
+        assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "the 1:1 view shows the render");
     }
 
-    /// An edited raw (here: exposure) never stands in with its camera JPEG, which is unedited and
-    /// uncropped: its first picture is a fast draft of the edit made from that JPEG.
+    /// An edited raw (here: exposure) that was never rendered: its first picture is a render of its edit (the loupe's
+    /// thumbnail-level render, the grid's thumbnail), never its camera JPEG (unedited, uncropped) nor a draft developed
+    /// from that JPEG, whose colour and framing the render would then change.
     #[test]
-    fn an_edited_raw_shows_a_draft_of_its_edit_not_its_camera_preview() {
+    fn an_edited_raw_never_rendered_shows_a_render_of_its_edit_first() {
         let mut s = crate::Session::new();
         s.media.preview_loader =
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(8), height: 2, data: vec![[9, 8, 7, 255]; edge.min(8) * 2] })));
         let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
         raw.kind = MediaKind::Raw;
+        raw.local = true;
         let mut d = raw.camera_defaults();
         d.light.exposure = 0.3;
         raw.develop = Arc::new(d);
@@ -3527,21 +3733,58 @@ mod thumbnail_hash_tests {
         let p = s.catalog.photo(PhotoId(1)).unwrap().clone();
         assert!(!s.embedded_thumb_is_final(&p));
         let q = s.quick_view_job(PhotoId(1), 64, true).unwrap();
-        assert!(q.embedded.is_none() && q.draft.is_some(), "the loupe's stand-in is a draft of the edit");
-        assert_eq!(q.run().quick, Some(QuickSource::Draft));
+        assert!(q.embedded.is_none() && q.draft.is_none(), "no camera JPEG, no draft from it");
+        assert_eq!(q.small.expect("a render of the edit").settings.light.exposure, 0.3);
         let thumb = s.thumb_job(PhotoId(1), 256).unwrap();
-        let q = s.quick_thumb_job(&thumb).expect("the grid's stand-in");
-        assert_eq!(q.run().quick, Some(QuickSource::Draft));
+        assert!(s.quick_thumb_job(&thumb).is_none(), "nothing rendered yet: the grid's first picture is the render of the edit");
+        assert_eq!(thumb.settings.light.exposure, 0.3);
         assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
     }
 
-    /// An unedited raw's camera JPEG is read once for the loupe and kept in memory for a step
-    /// back; the full-size one (zoomed in) is made at the size asked for and kept nowhere; an
-    /// edited raw or another file has none.
-    /// Upstream #4389 (issue #4255): a raw imported before Remove Hot Pixels existed has the box off, one
-    /// imported since has it on: either way its camera JPEG is the picture as imported.
+    /// Culling goes back and forth: a raw's rendered view is kept, so stepping back to it shows that render at once
+    /// (from memory, no new render), and its camera JPEG is never read for a view, at the loupe's size or the 1:1
+    /// view's; a file that is not a raw has no camera JPEG either.
     #[test]
-    fn remove_hot_pixels_on_or_off_keeps_the_camera_thumbnail() {
+    fn rendered_views_are_kept_for_a_revisit_and_the_camera_jpeg_is_never_read() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut s = crate::Session::new();
+        let r = reads.clone();
+        s.media.preview_loader = Some(Arc::new(move |_: &str, edge: usize| {
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })
+        }));
+        let n = decodes.clone();
+        s.media.file_loader = Some(Arc::new(move |_: &str, _, _| {
+            n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((lcc_raster::Rgb32f::new(48, 32), SourceInfo::default()))
+        }));
+        let mut raw = Photo::new(PhotoId(1), Source::File { path: "revisit-a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
+        raw.kind = MediaKind::Raw;
+        raw.local = true;
+        raw.develop = Arc::new(raw.camera_defaults());
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
+        let jpeg = Photo::new(PhotoId(2), Source::File { path: "revisit-b.jpg".into() }, "b.jpg", "JPEG", 600, 400, "2026-01-01");
+        s.catalog.apply(Op::AddPhoto { photo: Box::new(jpeg) }).unwrap();
+        let shown = s.loupe_job(PhotoId(1), 48, 32, true).unwrap().run();
+        assert!(shown.rendered.is_ok(), "{:?}", shown.rendered.err());
+        s.accept(&shown);
+        let after_render = decodes.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..3 {
+            let q = s.quick_view_job(PhotoId(1), 48, true).unwrap().run();
+            assert_eq!(q.quick, Some(QuickSource::Cached), "stepping back: the kept render");
+        }
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::SeqCst), after_render, "no new decode on a revisit");
+        assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "the 1:1 view renders, no full-size camera JPEG");
+        assert!(s.embedded_full_job(PhotoId(2), 8192).is_none(), "not a raw");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "the camera JPEG is never read for a view");
+    }
+
+    /// Upstream #4389 (issue #4255): a raw imported before Remove Hot Pixels existed has the box off, one
+    /// imported since has it on: either way it has the look it was imported with (what its face tiles may cut from
+    /// the camera JPEG for), and an edit has not.
+    #[test]
+    fn remove_hot_pixels_on_or_off_keeps_the_import_look() {
         let mut s = crate::Session::new();
         s.media.preview_loader =
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })));
@@ -3556,46 +3799,12 @@ mod thumbnail_hash_tests {
             s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(settings.clone()), label: "set".into(), edited: None }).unwrap();
             let p = s.catalog.photo(PhotoId(1)).unwrap();
             assert!(crate::import::has_import_look(p), "{what}");
-            assert!(s.embedded_thumb_is_final(p), "{what}");
-            assert!(s.embedded_full_job(PhotoId(1), 8192).is_some(), "{what}: the loupe's camera JPEG");
+            assert!(!s.embedded_thumb_is_final(p), "{what}: its thumbnail is rendered");
             let mut edited = settings;
             edited.light.exposure = 1.0;
             s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
-            assert!(!s.embedded_thumb_is_final(s.catalog.photo(PhotoId(1)).unwrap()), "{what}: an edit is still rendered");
+            assert!(!crate::import::has_import_look(s.catalog.photo(PhotoId(1)).unwrap()), "{what}: an edit");
         }
-    }
-
-    #[test]
-    fn camera_previews_are_kept_for_a_revisit_and_full_size_ones_are_not() {
-        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut s = crate::Session::new();
-        let r = reads.clone();
-        s.media.preview_loader = Some(Arc::new(move |_: &str, edge: usize| {
-            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })
-        }));
-        let mut raw = Photo::new(PhotoId(1), Source::File { path: "a.cr3".into() }, "a.cr3", "CR3", 6000, 4000, "2026-01-01");
-        raw.kind = MediaKind::Raw;
-        raw.develop = Arc::new(raw.camera_defaults());
-        s.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
-        let jpeg = Photo::new(PhotoId(2), Source::File { path: "b.jpg".into() }, "b.jpg", "JPEG", 600, 400, "2026-01-01");
-        s.catalog.apply(Op::AddPhoto { photo: Box::new(jpeg) }).unwrap();
-        for _ in 0..3 {
-            let q = s.quick_view_job(PhotoId(1), 48, true).unwrap();
-            let r = q.run();
-            assert_eq!(r.quick, Some(QuickSource::Embedded));
-        }
-        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1, "read once, then from memory");
-        let full = s.embedded_full_job(PhotoId(1), 8192).unwrap();
-        assert!(full.embedded_cache.is_none() && full.cached.is_empty() && full.small.is_none());
-        assert_eq!(full.embedded.as_ref().map(|e| e.2), Some(8192));
-        assert_ne!(full.key, s.quick_view_job(PhotoId(1), 48, true).unwrap().key);
-        assert_eq!(full.run().quick, Some(QuickSource::Embedded));
-        assert!(s.embedded_full_job(PhotoId(2), 8192).is_none(), "not a raw");
-        let mut edited = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
-        edited.light.exposure = 1.0;
-        s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(edited), label: "edit".into(), edited: None }).unwrap();
-        assert!(s.embedded_full_job(PhotoId(1), 8192).is_none(), "an edit is shown rendered");
     }
 
     #[test]
@@ -3927,9 +4136,9 @@ mod thumbnail_hash_tests {
 
     /// A raw imported on the relative white balance scale (6500 / 0 meaning as shot) before its camera was edited in
     /// Kelvin still looks as the camera rendered it, whether or not its as-shot white has been read since: the numbers
-    /// As Shot stores don't change how it renders. Its thumbnail is the camera's JPEG, not a decode of the whole raw.
+    /// As Shot stores don't change how it renders. (Its thumbnail is rendered, as every raw's is.)
     #[test]
-    fn as_shot_on_the_old_relative_scale_keeps_the_camera_thumbnail() {
+    fn as_shot_on_the_old_relative_scale_keeps_the_import_look() {
         let mut s = crate::Session::new();
         s.media.preview_loader =
             Some(Arc::new(|_: &str, edge: usize| Some(Rgba8 { width: edge.min(64), height: 2, data: vec![[9, 8, 7, 255]; edge.min(64) * 2] })));
@@ -3944,12 +4153,12 @@ mod thumbnail_hash_tests {
             s.catalog.apply(Op::SetAsShotWb { id: PhotoId(1), wb: as_shot }).unwrap();
             let p = s.catalog.photo(PhotoId(1)).unwrap();
             assert!(crate::import::has_import_look(p), "as-shot white {as_shot:?}");
-            assert!(s.embedded_thumb_is_final(p), "as-shot white {as_shot:?}");
+            assert!(!s.embedded_thumb_is_final(p), "as-shot white {as_shot:?}: its thumbnail is rendered");
         }
         let mut custom = (*s.catalog.photo(PhotoId(1)).unwrap().develop).clone();
         custom.wb.mode = lcc_develop::WbMode::Custom;
         s.catalog.apply(Op::SetDevelop { id: PhotoId(1), settings: Arc::new(custom), label: "wb".into(), edited: None }).unwrap();
-        assert!(!s.embedded_thumb_is_final(s.catalog.photo(PhotoId(1)).unwrap()), "a white balance of one's own is rendered");
+        assert!(!crate::import::has_import_look(s.catalog.photo(PhotoId(1)).unwrap()), "a white balance of one's own");
     }
 }
 
@@ -3971,6 +4180,134 @@ mod tests {
         };
         s.media.insert(p.id, SourceLevel::Full, Arc::new(Rgb32f::from_fn(w, h, px)));
         (s, p.id, w, h)
+    }
+
+    /// A grid thumbnail of a photo whose original is not here renders from its 2560 px smart preview decoded at the
+    /// thumbnail level's size (DCT-scaled), never whole: the phone's grid decoded the whole preview as 3 x f32 a pixel
+    /// (56 MB) for every 384 or 512 px thumbnail. Both ways the preview is found: known to be the source, and the
+    /// render worker's fallback for an original not known to be missing. (A phone's: [`MediaCache::phone_thumbs`].)
+    #[test]
+    fn a_grid_thumbnail_decodes_a_smart_preview_at_thumbnail_size() {
+        let dir = std::env::temp_dir().join(format!("lcc-thumb-smart-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("Synced/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let smart = crate::smart::sharded_file_path(&crate::smart::dir(&dir), &p);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(2560, 1920), None).unwrap()).unwrap();
+        // (and where the render worker's fallback looks while the sharded one is not known to be there)
+        std::fs::copy(&smart, crate::smart::dir(&dir).join(crate::smart::file_name(&p))).unwrap();
+        assert_eq!(crate::smart::load(&smart).unwrap().image.width, 2560, "the preview itself is 2560 px");
+        let session = || {
+            let mut s = crate::Session::new();
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+            s.media.smart_dir = Some(crate::smart::dir(&dir));
+            s.media.phone_thumbs = true;
+            s
+        };
+        for bucket in [256, 384, 512] {
+            // known: the original is missing and the smart preview is the source
+            let mut s = session();
+            let job = s.thumb_job(p.id, bucket).unwrap();
+            assert!(matches!(job.source, SourceRef::Smart { .. }), "the smart preview is the source");
+            let r = job.run();
+            assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+            let src = r.loaded.expect("the decoded source comes back (off a phone)");
+            assert!(src.from_proxy);
+            let long = src.image.width.max(src.image.height);
+            assert!(long <= 2 * bucket && long <= SourceLevel::Thumb.max_edge(), "{bucket} px thumbnail decoded the preview at {long} px");
+            assert_eq!(r.rendered.unwrap().image.width, bucket);
+            // not known yet: the worker's fallback for the original finds the preview, at the same size
+            let mut s = session();
+            s.media.availability.set_probe(Arc::new(|_| {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                false
+            }));
+            s.media.availability.run_in_background(Arc::new(|| {}));
+            let job = s.thumb_job(p.id, bucket).unwrap();
+            assert!(matches!(job.source, SourceRef::File { .. }), "the original is tried first");
+            let r = job.run();
+            assert!(r.rendered.is_ok(), "{:?}", r.rendered.err());
+            let long = r.loaded.map(|s| s.image.width.max(s.image.height)).unwrap();
+            assert!(long <= 2 * bucket && long <= SourceLevel::Thumb.max_edge(), "fallback: {bucket} px thumbnail decoded {long} px");
+        }
+        // a preview asked for whole (the loupe) is still the whole preview
+        let mut s = session();
+        assert_eq!(s.media.source_ref(&p, SourceLevel::Preview).load_source().unwrap().image.width, 2560);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A cell that needs a smaller thumbnail than the one stored for these settings is served from that one, fitted
+    /// down, without decoding or rendering anything (the phone's grid rendered every photo again for want of the
+    /// exact size). Another look stored larger does not serve it: the settings are in the key.
+    #[test]
+    fn a_stored_larger_thumbnail_of_the_same_look_serves_a_smaller_cell() {
+        let mut s = crate::Session::with_demo();
+        s.media.phone_thumbs = true;
+        let id = s.active().unwrap();
+        let r = s.thumb_job(id, 384).unwrap().run();
+        assert!(r.loaded.is_some(), "the first thumbnail renders");
+        let first = r.rendered.unwrap().image;
+        assert_eq!(first.width.max(first.height), 384);
+        let r = s.thumb_job(id, 256).unwrap().run();
+        assert!(r.loaded.is_none(), "served from the stored 384 px thumbnail: nothing decoded");
+        let img = r.rendered.unwrap().image;
+        assert_eq!(img.width.max(img.height), 256, "fitted down to the cell's size");
+        // a larger cell than what is stored renders
+        assert!(s.thumb_job(id, 512).unwrap().run().loaded.is_some());
+        // an edit: the stored 384 and 512 px thumbnails are another look and are not used
+        s.execute("develop.set", &serde_json::json!({"values": {"light.exposure": 0.8}})).unwrap();
+        assert!(s.thumb_job(id, 256).unwrap().run().loaded.is_some(), "an edited photo renders its own look");
+    }
+
+    /// A computer keeps its thumbnails as they were before the phone's rules ([`MediaCache::phone_thumbs`] off, its
+    /// default off Android): a smart preview standing in for an offline original is decoded whole, both when it is
+    /// known to be the source and as the render worker's fallback, and a cell renders its own size even when a larger
+    /// thumbnail of the same look is stored.
+    #[test]
+    fn a_computers_grid_thumbnails_keep_the_desktop_rules() {
+        assert_eq!(crate::Session::new().media.phone_thumbs, cfg!(target_os = "android"), "a phone's rules only on a phone");
+        let dir = std::env::temp_dir().join(format!("lcc-thumb-smart-desktop-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p =
+            Photo::new(PhotoId(1), Source::File { path: dir.join("Synced/a.jpg").to_string_lossy().to_string() }, "a.jpg", "JPEG", 4000, 3000, "");
+        let smart = crate::smart::sharded_file_path(&crate::smart::dir(&dir), &p);
+        std::fs::create_dir_all(smart.parent().unwrap()).unwrap();
+        std::fs::write(&smart, crate::smart::encode(&lcc_scenes::demo_library()[0].render(1600, 1200), None).unwrap()).unwrap();
+        // (and where the render worker's fallback looks while the sharded one is not known to be there)
+        std::fs::copy(&smart, crate::smart::dir(&dir).join(crate::smart::file_name(&p))).unwrap();
+        let session = || {
+            let mut s = crate::Session::new();
+            s.catalog.apply(lcc_catalog::Op::AddPhoto { photo: Box::new(p.clone()) }).unwrap();
+            s.media.smart_dir = Some(crate::smart::dir(&dir));
+            s.media.phone_thumbs = false;
+            s
+        };
+        let mut s = session();
+        let job = s.thumb_job(p.id, 256).unwrap();
+        assert!(matches!(job.source, SourceRef::Smart { max_edge: None, .. }), "the smart preview is the source, whole");
+        let r = job.run();
+        assert_eq!(r.loaded.expect("the decoded source").image.width, 1600, "decoded whole");
+        let mut s = session();
+        s.media.availability.set_probe(Arc::new(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            false
+        }));
+        s.media.availability.run_in_background(Arc::new(|| {}));
+        let job = s.thumb_job(p.id, 256).unwrap();
+        assert!(matches!(job.source, SourceRef::File { fallback_fit: false, .. }), "the original is tried first");
+        let r = job.run();
+        assert_eq!(r.loaded.expect("the decoded source").image.width, 1600, "the fallback decoded whole");
+        let _ = std::fs::remove_dir_all(&dir);
+        // a stored 384 px thumbnail does not serve a 256 px cell: it renders
+        let mut s = crate::Session::with_demo();
+        s.media.phone_thumbs = false;
+        let id = s.active().unwrap();
+        assert!(s.thumb_job(id, 384).unwrap().run().loaded.is_some());
+        let r = s.thumb_job(id, 256).unwrap().run();
+        assert!(r.loaded.is_some(), "a computer renders the 256 px thumbnail afresh");
+        let img = r.rendered.unwrap().image;
+        assert_eq!(img.width.max(img.height), 256);
     }
 
     /// A photo edited since its last view (an Auto Sync edit, its thumbnail built with the edit)
@@ -4000,6 +4337,31 @@ mod tests {
         let r = s.quick_view_job(id, 800, true).unwrap().run();
         assert!(matches!(r.quick, Some(QuickSource::Cached | QuickSource::Last)), "{:?}", r.quick);
         assert_eq!(r.placement.map(|p| p.look), Some(want.look));
+    }
+
+    /// With a display profile the loupe's histogram is the photo's, also while a diagnostic overlay (here the
+    /// shadow-clipping view: almost all white) is drawn over it: the histogram is not taken from the overlaid image.
+    #[test]
+    fn a_diagnostic_overlay_leaves_the_photo_s_histogram_with_a_display_profile() {
+        let display =
+            Arc::new(crate::display::Display::from_bytes("p3.icc", &lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::DisplayP3)).unwrap());
+        let mean_luma = |h: &Histogram| h.luma.iter().enumerate().map(|(i, n)| i as f64 * *n as f64).sum::<f64>() / h.total.max(1) as f64;
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let photo = s.loupe_job(id, 1024, 1024, true).unwrap().with_display(Some(display.clone())).run().rendered.unwrap();
+        let shown = s
+            .loupe_job(id, 1024, 1024, true)
+            .unwrap()
+            .with_display(Some(display))
+            .with_overlay(lcc_pipeline::Overlay::Clipping(Some(true)))
+            .run()
+            .rendered
+            .unwrap();
+        let overlay_alone = mean_luma(&Histogram::of_srgb8(&shown.image));
+        let (p, o) = (mean_luma(&photo.histogram), mean_luma(&shown.histogram));
+        assert!(overlay_alone > p + 40.0, "the overlay is much brighter than the photo ({overlay_alone} vs {p}): the test can tell them apart");
+        // (the pre-overlay histogram reads the display's pixels as sRGB while the plain one converts them: close, not equal)
+        assert!((o - p).abs() < 8.0, "the histogram under the overlay is the photo's: mean luma {o} vs {p}, the overlay's would be {overlay_alone}");
     }
 
     /// A loupe job with a display fit returns its image shrunk to the drawn size, aspect kept;
@@ -4151,8 +4513,10 @@ mod tests {
                 Ok((image, loaded_info.clone()))
             })),
             fallback: None,
+            fallback_fit: false,
             denoise: None,
-            options: Default::default(),
+            // (the photo's own options, as `source_ref` makes them: a source decoded with other options is not served again)
+            options: LoadOptions::for_photo(s.catalog.photo(id).unwrap()),
             reduced: None,
         };
         job.info = SourceInfo::default(); // Header facts cannot override decoder facts.
@@ -4182,6 +4546,7 @@ mod tests {
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: Default::default(),
             reduced: None,
@@ -4217,6 +4582,7 @@ mod tests {
             max_edge: 64,
             loader: Some(Arc::new(|_, _, _| Ok((Rgb32f::new(64, 64), SourceInfo::default())))),
             fallback: None,
+            fallback_fit: false,
             denoise: Some((spec("old"), pair)),
             options: Default::default(),
             reduced: None,
@@ -4255,6 +4621,7 @@ mod tests {
                 max_edge: 64,
                 loader: Some(loader.clone()),
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
@@ -4312,6 +4679,7 @@ mod tests {
             max_edge: 64,
             loader: Some(Arc::new(move |_, _, _| Ok((loaded_pixels.clone(), loaded_info.clone())))),
             fallback: None,
+            fallback_fit: false,
             denoise: None,
             options: LoadOptions::of(&d),
             reduced: None,
@@ -4685,6 +5053,50 @@ mod tests {
         assert!(s.region_job(id, w, h, win, true).is_none());
         // a window elsewhere is fine
         assert!(s.region_job(id, w, h, PixelWindow { x: 5000, y: 5000, w: 400, h: 300 }, true).is_some());
+    }
+
+    // the gate asks the window the render works on (the stages' rings grown, then the spots held), not the bare window the
+    // request names: a window that fits bare and not with the ring the Glow stage reads around it is refused, as the render
+    // would not hold it either (the gate said yes where the render could not grow)
+    #[test]
+    fn a_region_job_is_refused_when_the_rings_the_stages_read_take_it_past_what_fits() {
+        use lcc_pipeline::PixelWindow;
+        let mut s = crate::Session::with_demo();
+        let id = s.active().unwrap();
+        let p = s.catalog.photo(id).unwrap().clone();
+        let (w, h) = (p.width as usize * 8, p.height as usize * 8);
+        let mut d = (*s.develop_of(id).unwrap()).clone();
+        // a small spot inside the window, reading from beside itself
+        let cx = 6000.0 / w as f64;
+        d.spots.push(lcc_develop::Spot {
+            points: vec![lcc_geom::Point::new(cx, 0.5)],
+            size: 0.0005,
+            source_offset: Some(lcc_geom::Point::new(0.0006, 0.0)),
+            auto: None,
+            ..Default::default()
+        });
+        s.set_develop(id, d.clone(), "Spot").unwrap();
+        // (8000 px wide: under the 8192 a window may hold, on every target but wasm32's 4096)
+        let win = PixelWindow { x: 2000, y: h / 2 - 150, w: 8000, h: 300 };
+        assert!(s.region_job(id, w, h, win, true).is_some(), "the window and its spot fit");
+        d.glow.amount = 100.0;
+        let ring = lcc_pipeline::glow::reach(&d, lcc_pipeline::geometry::Frame::new(w, h, &d, true).px_per_long(w));
+        assert!(ring > 200.0, "Glow reads a ring of {ring} px");
+        s.set_develop(id, d, "Glow").unwrap();
+        assert!(s.region_job(id, w, h, win, true).is_none(), "with Glow's ring around it the window is past what fits");
+    }
+
+    // Two windows that clamp to the same render are one job: the window is asked, and keyed, as the render clamps it
+    #[test]
+    fn windows_that_clamp_to_one_render_share_a_job() {
+        use lcc_pipeline::PixelWindow;
+        let (mut s, id, w, h) = camera_sized();
+        let inside = PixelWindow { x: w - 100, y: h - 80, w: 100, h: 80 };
+        let hanging = PixelWindow { w: 400, h: 300, ..inside };
+        let (a, b) = (s.region_job(id, w, h, inside, true).unwrap(), s.region_job(id, w, h, hanging, true).unwrap());
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.request.window, b.request.window);
+        assert_eq!(a.request.window, Some(inside));
     }
 
     // Issue #323: the Before side of a Before/After view at 1:1 is a window too, of the photo

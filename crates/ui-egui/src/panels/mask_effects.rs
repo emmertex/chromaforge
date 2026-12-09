@@ -182,6 +182,7 @@ pub fn effect_row(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, enabled: boo
 }
 
 fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>) {
+    crate::popup_typeahead::stays_open(ui);
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(260.0);
     ui.set_max_width(320.0);
@@ -200,6 +201,7 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     }
     let rows = menu_rows(&app.session.mask_effects, &st.search);
     // ↑ ↓ move through the list, Return applies
+    crate::popup_typeahead::own_arrows(ui);
     let (down, up, enter) = ui.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
@@ -228,7 +230,11 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     } else if rows.is_empty() {
         ui.label(egui::RichText::new(crate::i18n::tr("No effect matches")).color(t.text_dim));
     }
-    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+    // (the grip under the list makes it taller or shorter, up to most of the window)
+    let screen_h = ui.ctx().content_rect().height();
+    let list_max = (screen_h - 160.0).max(200.0);
+    let list_h = crate::panels::pane_size::height(app, "maskEffectList", 420.0_f32.min(list_max), 120.0, list_max);
+    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
         let mut section: Option<&str> = None;
         for (i, (group, name, widget)) in rows.iter().enumerate() {
             if section != Some(group.as_str()) {
@@ -277,6 +283,7 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
             crate::widgets::context_menu(&resp, |ui| row_menu(app, ui, mask, name, fav));
         }
     });
+    crate::panels::pane_size::grip(app, ui, "maskEffectList", list_h, 120.0, list_max);
     // resting on an effect previews it on the photo (no history entry)
     if let Some(name) = hovered.or_else(|| st.highlight.and_then(|h| rows.get(h)).map(|(_, n, _)| n.clone())) {
         preview(app, mask, &name);
@@ -523,7 +530,10 @@ pub fn manage_body(
     let effects = app.session.mask_effects.clone();
     let mut toggle_star: Option<(String, bool)> = None;
     let mut commit_rename: Option<(String, String)> = None;
-    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
+    let screen_h = ui.ctx().content_rect().height();
+    let list_max = (screen_h - 200.0).max(200.0);
+    let list_h = crate::panels::pane_size::height(app, "manageEffects", 380.0_f32.min(list_max), 120.0, list_max);
+    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
         for (group, ix) in fx::menu_order(&effects) {
             let list: Vec<&MaskEffect> = ix
                 .iter()
@@ -600,6 +610,8 @@ pub fn manage_body(
             }
         }
     });
+    crate::panels::pane_size::grip(app, ui, "manageEffects", list_h, 120.0, list_max);
+
     if let Some((name, on)) = toggle_star {
         let _ = app.run("mask.favoriteEffect", json!({"name": name, "favorite": on}));
     }
@@ -672,6 +684,7 @@ pub fn manage_body(
         let g = ui.add_enabled(n > 0, egui::Button::new(crate::i18n::tr("Move to Group…")));
         register(ui.ctx(), "button:effectGroup", g.rect);
         egui::Popup::menu(&g).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            crate::popup_typeahead::stays_open(ui);
             let names = selected.clone();
             for (grp, _) in fx::menu_order(&app.session.mask_effects) {
                 let label = if grp.is_empty() { crate::i18n::tr("None").to_string() } else { grp.clone() };
@@ -732,7 +745,8 @@ pub fn start_style_brush(app: &mut LccApp, ctx: &egui::Context, name: &str) {
     match app.run("mask.styleBrush", json!({"name": name})) {
         Ok(v) => {
             take_brush(app, v.get("brush").unwrap_or(&Value::Null));
-            if let Err(e) = app.run("tool.brush", json!({})) {
+            // (the brush paints into the mask just made, not into a new one)
+            if let Err(e) = app.run("tool.brush", json!({"selected": true})) {
                 app.toast_error(ctx, e);
                 return;
             }

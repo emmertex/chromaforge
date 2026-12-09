@@ -74,6 +74,11 @@ repositories  = ["https://github.com/emmertex/lightcraft-classic"]
 # release that has it, once installs have updated through it. Empty since 26.46.x: the LightCraft
 # Classic transition completed with v26.43.5+ → v26.46.0.
 app_ids       = ["org.example.NoNameYet", "org.example.LightCraftClassic", "com.emmertex.LightCraftClassic"]
+# The `Software` tag values (a bare app name) that this app's DNG writer stamped before it anchored the CFAPattern at the
+# ActiveArea: the DNGs with that tag keep the old reading of their pattern (the sensor origin). A frozen historical fact, not
+# a list of identities: it holds every display name the app had up to that fix, the current one included, and it is not
+# touched by a rename (the new name is stamped as "<name> DNG 2", which is not in it) nor by `settings_dirs` growing.
+bare_software_names = ["NoNameYet", "LightCraft", "LightCraft Classic", "Chromaforge"]
 
 # The project this one is forked from, for docs that compare the two ({{upstream_name}}, … in `*.md.in`).
 [upstream]

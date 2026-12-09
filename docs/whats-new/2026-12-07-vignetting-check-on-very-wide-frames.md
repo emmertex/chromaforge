@@ -1,0 +1,2 @@
+### Vignetting Calibration judges very wide frames by the same smoothing as the rest
+- When Vignetting Calibration checks whether a raw looks like a flat-field reference, a frame more than about 27:1 (a panorama strip, where the check's grid is only 2 or 3 cells across the short side) now has its edge cells smoothed as a ramp stays a ramp, as in every other frame. The verdict on such a strip can change; for every other frame the check gives the same answer as before.

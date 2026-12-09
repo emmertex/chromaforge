@@ -749,6 +749,19 @@ pub(crate) fn pool_limit(limit: u64, vram: Option<u64>, share: u64) -> u64 {
     }
 }
 
+/// Whether the GPU's memory is the system's own RAM: its buffers are taken from the same memory as
+/// the app's caches, the system and every other app, so the pool never grows past the app's limit
+/// for the card's size ([`crate::set_unified_memory`]; off by default). A phone sets it (Adreno, Mali
+/// and the rest map system memory; Vulkan reports its "device-local" heap as about the whole RAM:
+/// 7 GB on the 7 GB S23, which with the card share let the pool keep 2.3 GB, 820 MB of it idle). A
+/// computer leaves it off, an integrated GPU included, and keeps the share of its card's memory.
+pub(crate) static UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// The memory a device's pool may take a share of: the card's own (`vram`), none on unified memory.
+pub(crate) fn own_memory(vram: Option<u64>, unified: bool) -> Option<u64> {
+    if unified { None } else { vram }
+}
+
 /// Device buffers held by the renderer (bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuMemory {
@@ -802,6 +815,22 @@ pub struct Gpu {
     pub window: bool,
 }
 
+/// `const NAME = array<vec3<f32>, 3>(row, row, row);` for a 3 x 3 matrix.
+fn mat3_const(name: &str, m: &[[f32; 3]; 3]) -> String {
+    let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
+    format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "))
+}
+
+/// `const NAME = vec2<f32>(a, b);`: a pair of the CPU's numbers (the two edges of a smoothstep, as a rule).
+fn vec2_const(name: &str, v: [f32; 2]) -> String {
+    format!("const {name} = vec2<f32>({:?}, {:?});\n", v[0], v[1])
+}
+
+/// `const NAME = vec4<f32>(a, b, c, d);`
+fn vec4_const(name: &str, v: [f32; 4]) -> String {
+    format!("const {name} = vec4<f32>({:?}, {:?}, {:?}, {:?});\n", v[0], v[1], v[2], v[3])
+}
+
 /// WGSL constants shared by every module (generated from the CPU pipeline's values).
 fn constants() -> String {
     use lcc_pipeline::finish::{GRAIN_HASH, MASK_SUMS, MASK_TERMS, MASK_TONE, SRGB_LUT_N};
@@ -809,9 +838,23 @@ fn constants() -> String {
     let mut s = String::new();
     let [to_lms, from_lms, to_lab, from_lab] = lcc_color::perceptual::oklab_matrices();
     for (name, m) in [("OK_TO_LMS", to_lms), ("OK_FROM_LMS", from_lms), ("OK_TO_LAB", to_lab), ("OK_FROM_LAB", from_lab)] {
-        let rows: Vec<String> = m.iter().map(|r| format!("vec3<f32>({:?}, {:?}, {:?})", r[0], r[1], r[2])).collect();
-        s += &format!("const {name} = array<vec3<f32>, 3>({});\n", rows.join(", "));
+        s += &mat3_const(name, &m);
     }
+    // the base curve's per-channel share (`ToneMap::colour`) runs in linear Rec.709: BT.2087 matrices and the process-V10
+    // wide curve space's gamma (`finish::CURVE_SPACE_GAMMA`), one source with the CPU's
+    for (name, m) in [("TO_709", lcc_pipeline::tone::TO_709), ("FROM_709", lcc_pipeline::tone::FROM_709)] {
+        s += &mat3_const(name, &m);
+    }
+    s += &format!("const CURVE_SPACE_GAMMA: f32 = {:?};\n", lcc_pipeline::finish::CURVE_SPACE_GAMMA);
+    // mid grey (`tone::GREY`), the hue clip's fade (`finish::hue_fade`) and the colour map's chroma fade (`colour_map`): the
+    // CPU's numbers, read by `common.wgsl` and the finish kernel by name
+    s += &format!(
+        "const GREY: f32 = {:?};\nconst HUE_FADE_FROM: f32 = {:?};\nconst HUE_FADE_EV: f32 = {:?};\n",
+        lcc_pipeline::tone::GREY,
+        lcc_pipeline::finish::HUE_FADE_FROM,
+        lcc_pipeline::finish::HUE_FADE_EV
+    );
+    s += &vec2_const("COLOUR_MAP_FADE", [lcc_pipeline::colour_map::FADE_FROM, lcc_pipeline::colour_map::FADE_TO]);
     s += &format!(
         "const TONE_MIN_EV: f32 = {LUT_MIN_EV:?};\nconst TONE_MAX_EV: f32 = {LUT_MAX_EV:?};\nconst TONE_N: u32 = {LUT_N}u;\nconst CHROMA_N: u32 = {CHROMA_N}u;\nconst RGB_CONTRAST_N: u32 = {RGB_CONTRAST_N}u;\n"
     );
@@ -825,32 +868,77 @@ fn constants() -> String {
     );
     // Recolor's constants (`lcc_pipeline::recolor`), shared with the kernel's `recolor_one`
     use lcc_pipeline::recolor::{DARK_FADE, GREY_CHROMA, HUE_ONLY_CHROMA, LIGHT_FADE, MAX_CHROMA_RATIO, MAX_HUE_OFFSET, MIN_CHROMA, MIN_REF_L};
+    s += &vec2_const("GREY_CHROMA", GREY_CHROMA);
+    s += &vec2_const("MIN_CHROMA", MIN_CHROMA);
+    s += &vec4_const("HUE_ONLY", HUE_ONLY_CHROMA);
+    s += &vec2_const("DARK_FADE", DARK_FADE);
+    s += &vec2_const("LIGHT_FADE", LIGHT_FADE);
     s += &format!(
-        "const GREY_CHROMA = vec2<f32>({:?}, {:?});\nconst MIN_CHROMA = vec2<f32>({:?}, {:?});\nconst HUE_ONLY = vec4<f32>({:?}, {:?}, {:?}, {:?});\nconst DARK_FADE = vec2<f32>({:?}, {:?});\nconst LIGHT_FADE = vec2<f32>({:?}, {:?});\nconst MAX_CHROMA_RATIO: f32 = {MAX_CHROMA_RATIO:?};\nconst MAX_HUE_OFFSET: f32 = {MAX_HUE_OFFSET:?};\nconst MIN_REF_L: f32 = {MIN_REF_L:?};\n",
-        GREY_CHROMA[0],
-        GREY_CHROMA[1],
-        MIN_CHROMA[0],
-        MIN_CHROMA[1],
-        HUE_ONLY_CHROMA[0],
-        HUE_ONLY_CHROMA[1],
-        HUE_ONLY_CHROMA[2],
-        HUE_ONLY_CHROMA[3],
-        DARK_FADE[0],
-        DARK_FADE[1],
-        LIGHT_FADE[0],
-        LIGHT_FADE[1]
+        "const MAX_CHROMA_RATIO: f32 = {MAX_CHROMA_RATIO:?};\nconst MAX_HUE_OFFSET: f32 = {MAX_HUE_OFFSET:?};\nconst MIN_REF_L: f32 = {MIN_REF_L:?};\n"
     );
     s += &format!("const POINT_WORDS: u32 = {}u;\n", lcc_pipeline::colorops::POINT_WORDS);
     // the HSL curves' table length and Smooth Skin's face limit: one source with the CPU's (`HslK`, the settings' limit)
     s += &format!("const HSL_N: u32 = {}u;\nconst SKIN_FACES: u32 = {}u;\n", lcc_pipeline::colorops::HSL_LUT_N, lcc_develop::MAX_SKIN_FACES);
+    // Smooth Skin's combine numbers (`skin::SHINE_RAMP` and the others), shared with the kernel's `skin_combine`
+    {
+        use lcc_pipeline::skin::{AMOUNT_COLOUR, MIN_BAND_WEIGHT, SHINE_COLOUR, SHINE_RAMP};
+        s += &format!(
+            "const SKIN_SHINE_RAMP: f32 = {SHINE_RAMP:?};\nconst SKIN_SHINE_COLOUR: f32 = {SHINE_COLOUR:?};\nconst SKIN_AMOUNT_COLOUR: f32 = {AMOUNT_COLOUR:?};\nconst SKIN_MIN_BAND_WEIGHT: f32 = {MIN_BAND_WEIGHT:?};\n"
+        );
+    }
     // the narrowest input domain a LUT has, as `Lut3d::apply` clamps it (the kernel's `lut_apply` does the same)
     s += &format!("const LUT_MIN_SPAN: f32 = {:?};\n", lcc_pipeline::lut::MIN_DOMAIN_SPAN);
     s += &format!("const LOCAL_POINT_WORDS: u32 = {}u;\n", crate::params::LOCAL_POINT_WORDS);
     s += &format!("const LOCAL_POINT_SAMPLES: u32 = {}u;\n", crate::params::LOCAL_POINT_SAMPLES);
     s += &format!("const EYE_WORDS: u32 = {}u;\n", lcc_pipeline::redeye::EYE_WORDS);
+    // the fitted numbers of the red / pet eye, shared with `redeye::eye_pixel`
+    {
+        use lcc_pipeline::redeye::{CATCH_EDGE, CATCH_LEVEL, PET_BLACK, PET_DARKEN, PET_DISC, RED_DARKEN, RED_DISC, RED_GATE};
+        s += &vec2_const("EYE_RED_DISC", RED_DISC);
+        s += &vec2_const("EYE_PET_DISC", PET_DISC);
+        s += &vec2_const("EYE_RED_GATE", RED_GATE);
+        s += &vec2_const("EYE_CATCH_EDGE", CATCH_EDGE);
+        s += &format!(
+            "const EYE_PET_BLACK: f32 = {PET_BLACK:?};\nconst EYE_PET_DARKEN: f32 = {PET_DARKEN:?};\nconst EYE_RED_DARKEN: f32 = {RED_DARKEN:?};\nconst EYE_CATCH_LEVEL: f32 = {CATCH_LEVEL:?};\n"
+        );
+    }
+    // defringe's decision numbers (`optics::defringe`), shared with the kernel's `fringe_apply`
+    {
+        use lcc_pipeline::optics::{DEFRINGE_CHROMA, DEFRINGE_EDGE, DEFRINGE_HUE_FEATHER};
+        s += &vec2_const("DEFRINGE_EDGE", DEFRINGE_EDGE);
+        s += &vec2_const("DEFRINGE_CHROMA", DEFRINGE_CHROMA);
+        s += &format!("const DEFRINGE_FEATHER: f32 = {DEFRINGE_HUE_FEATHER:?};\n");
+    }
     use lcc_pipeline::masks::{AUTO_LRC_CHROMA, AUTO_LRC_EV, AUTO_TOL_CHROMA, AUTO_TOL_EV};
     s += &format!("const AUTO_TOL_EV: f32 = {AUTO_TOL_EV:?};\nconst AUTO_TOL_CHROMA: f32 = {AUTO_TOL_CHROMA:?};\n");
     s += &format!("const NCAND: u32 = {}u;\n", lcc_pipeline::spots::candidates(1.0).len());
+    // the spot score's rings (`spots::ring_stats`, `spots::score`): spokes x radii samples, and the inside's weight
+    {
+        use lcc_pipeline::spots::{RING_RADII, RING_SPOKES, SCORE_INSIDE_WEIGHT};
+        s += &format!(
+            "const RING_RADII: u32 = {RING_RADII}u;\nconst RING_N: u32 = {}u;\nconst SCORE_INSIDE_WEIGHT: f32 = {SCORE_INSIDE_WEIGHT:?};\n",
+            RING_SPOKES * RING_RADII
+        );
+    }
+    // the joint colour NR's own numbers (`nrc_joint`), read by the `nrcj` kernels by name
+    {
+        use lcc_pipeline::nrc_joint::{ALONE_REACH, BRAKE_REACH, COMPACT_FROM, COMPACT_SPAN, DISTANCE_ALLOWANCE, NOISE_FLOOR, PILOT_FADE};
+        s += &format!("const NRCJ_NOISE_FLOOR: f32 = {:?};\nconst NRCJ_ALLOWANCE: f32 = {DISTANCE_ALLOWANCE:?};\n", NOISE_FLOOR as f32);
+        s += &vec2_const("NRCJ_PILOT_FADE", [PILOT_FADE.0, PILOT_FADE.1]);
+        s += &format!(
+            "const NRCJ_ALONE_REACH: f32 = {ALONE_REACH:?};\nconst NRCJ_COMPACT_FROM: f32 = {COMPACT_FROM:?};\nconst NRCJ_COMPACT_SPAN: f32 = {COMPACT_SPAN:?};\nconst NRCJ_BRAKE_REACH: f32 = {BRAKE_REACH:?};\n"
+        );
+    }
+    {
+        use lcc_pipeline::spots::{GAIN_OWN_FLOOR, GAIN_RANGE, OUTSIDE_ALPHA, WEIGHT_FLOOR};
+        s += &format!(
+            "const SPOT_OUTSIDE_ALPHA: f32 = {OUTSIDE_ALPHA:?};\nconst SPOT_WEIGHT_FLOOR: f32 = {WEIGHT_FLOOR:?};\nconst SPOT_GAIN_FLOOR: f32 = {GAIN_OWN_FLOOR:?};\n"
+        );
+        s += &vec2_const("SPOT_GAIN_RANGE", GAIN_RANGE);
+    }
+    // where each word of the warp, spot, spot-score and skin-combine blocks lives (`layout`: the host's writers fill the
+    // blocks by the same table)
+    s += &crate::layout::wgsl();
     s += &format!(
         "const AUTO_LRC_EV0: f32 = {:?};\nconst AUTO_LRC_EV1: f32 = {:?};\nconst AUTO_LRC_CH0: f32 = {:?};\nconst AUTO_LRC_CH1: f32 = {:?};\n",
         AUTO_LRC_EV.0, AUTO_LRC_EV.1, AUTO_LRC_CHROMA.0, AUTO_LRC_CHROMA.1
@@ -884,6 +972,26 @@ fn constants() -> String {
     for (name, idx) in crate::params::finish_fields() {
         s += &format!("const F_{name}: u32 = {idx}u;\n");
     }
+    s += &median8_wgsl();
+    s
+}
+
+/// `med8`: the joint colour NR's median of 8, generated from the CPU's sorting network
+/// (`nrc_joint::MEDIAN8_NETWORK`, `MEDIAN8_MIDDLE`) on plain variables a to h (elements 0 to 7): a private array indexed in
+/// a loop ends up in slow local memory on some GPUs, so the network is unrolled here rather than written by hand a
+/// second time. Each comparator reads `let tN = min(X, Y); Y = max(X, Y); X = tN;`.
+fn median8_wgsl() -> String {
+    use lcc_pipeline::nrc_joint::{MEDIAN8_MIDDLE, MEDIAN8_NETWORK};
+    let letter = |i: usize| ["a", "b", "c", "d", "e", "f", "g", "h"].get(i).copied().unwrap_or("a");
+    let mut s = String::from("fn med8(v0: f32, v1: f32, v2: f32, v3: f32, v4: f32, v5: f32, v6: f32, v7: f32) -> f32 {\n");
+    for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+        s += &format!("    var {name} = v{i};\n");
+    }
+    for (k, &(i, j)) in MEDIAN8_NETWORK.iter().enumerate() {
+        let (x, y) = (letter(i), letter(j));
+        s += &format!("    let t{k} = min({x}, {y});\n    {y} = max({x}, {y});\n    {x} = t{k};\n");
+    }
+    s += &format!("    return 0.5 * ({} + {});\n}}\n", letter(MEDIAN8_MIDDLE.0), letter(MEDIAN8_MIDDLE.1));
     s
 }
 
@@ -1155,8 +1263,15 @@ impl Gpu {
             }
         }
         if added {
-            self.trim(pool_limit(POOL_LIMIT.load(Ordering::Relaxed), self.vram, POOL_VRAM_SHARE.load(Ordering::Relaxed)));
+            self.trim(self.pool_limit());
         }
+    }
+
+    /// The most bytes this device keeps pooled while it works ([`pool_limit`]): the app's limit,
+    /// and on a card with memory of its own a share of that too (never on unified memory: [`UNIFIED_MEMORY`]).
+    pub fn pool_limit(&self) -> u64 {
+        let own = own_memory(self.vram, UNIFIED_MEMORY.load(Ordering::Relaxed));
+        pool_limit(POOL_LIMIT.load(Ordering::Relaxed), own, POOL_VRAM_SHARE.load(Ordering::Relaxed))
     }
 
     /// Free pooled buffers (oldest first) until at most `keep` bytes stay pooled; emptying the pool
@@ -1277,8 +1392,11 @@ impl Gpu {
                     return false;
                 }
                 let (tx, rx) = std::sync::mpsc::channel();
+                let answer = answers_maps();
                 b.slice(..size).map_async(wgpu::MapMode::Write, move |r| {
-                    let _ = tx.send(r);
+                    if answer {
+                        let _ = tx.send(r);
+                    }
                 });
                 let started = std::time::Instant::now();
                 loop {
@@ -1288,6 +1406,8 @@ impl Gpu {
                     match rx.recv_timeout(std::time::Duration::from_millis(1)) {
                         Ok(Ok(())) => break,
                         Ok(Err(_)) => return false,
+                        // dropped unanswered (see `mapped`): the mapping is there, or the view below fails
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(_) if started.elapsed() < MAP_WAIT => {}
                         Err(_) => return false,
                     }
@@ -1487,8 +1607,11 @@ impl Gpu {
         let index = self.submit([enc.finish()]);
         let slice = staging.slice(..size);
         let (tx, rx) = std::sync::mpsc::channel();
+        let answer = answers_maps();
         slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
+            if answer {
+                let _ = tx.send(r);
+            }
         });
         let failed = |why: String| {
             fail(FailKind::Fatal, format!("readback failed: {why}"));
@@ -1509,13 +1632,19 @@ impl Gpu {
             Err(e) => return failed(e.to_string()),
         }
         // another thread's poll may be the one that runs the callback: allow it a moment
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return failed(format!("{e}")),
-            Err(e) => return failed(format!("map callback: {e}")),
-        }
+        let dropped = match mapped(rx.recv_timeout(std::time::Duration::from_secs(10))) {
+            Mapped::Yes => false,
+            Mapped::Dropped => true,
+            Mapped::Failed(e) => return failed(e),
+        };
         let data = match slice.get_mapped_range() {
             Ok(d) => d,
+            // the answer was dropped and the buffer isn't mapped after all: this render only (the
+            // device answered the wait, so it is not lost)
+            Err(e) if dropped && !self.lost.load(Ordering::Relaxed) => {
+                fail(FailKind::Busy, format!("the GPU's readback was dropped ({e:?}); this render only"));
+                return zeros();
+            }
             Err(e) => return failed(format!("{e:?}")),
         };
         let mut at = 0usize;
@@ -1546,6 +1675,49 @@ const READBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60)
 /// Longest wait for a recycled upload buffer to be mapped again once the GPU is done with it.
 const MAP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How the wait for a `map_async` callback ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Mapped {
+    Yes,
+    /// The callback was dropped without being called. wgpu-core 30 does this when the window's
+    /// surface is configured on the device while another thread submits work: `configure` waits for
+    /// the GPU, collects every mapping that finished meanwhile, and when the queue is not empty
+    /// after the wait it returns `GpuWaitTimeout` ("Failed to wait for GPU to come idle before
+    /// reconfiguring the Surface") without calling them. The mappings themselves are done, so the
+    /// buffer is read as usual. Taken for a lost device, it replaced the window's healthy device in
+    /// the middle of a slider drag, and two devices then held the card's memory (2026-11-28).
+    Dropped,
+    Failed(String),
+}
+
+fn mapped(r: Result<Result<(), wgpu::BufferAsyncError>, std::sync::mpsc::RecvTimeoutError>) -> Mapped {
+    match r {
+        Ok(Ok(())) => Mapped::Yes,
+        Ok(Err(e)) => Mapped::Failed(e.to_string()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Mapped::Dropped,
+        Err(e) => Mapped::Failed(format!("map callback: {e}")),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Map callbacks on this thread drop their answer, as wgpu-core's surface configure does (see
+    /// [`Mapped::Dropped`]).
+    static DROPPED_MAP_ANSWERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether map callbacks made on this thread send their answer (tests drop it).
+fn answers_maps() -> bool {
+    #[cfg(test)]
+    {
+        !DROPPED_MAP_ANSWERS.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        true
+    }
+}
+
 /// `{ENV_PREFIX}_GPU_LIMITS`: lower the device limits, e.g. to reproduce a smaller adapter.
 /// `webgpu` / `downlevel` = 128 MiB storage bindings and 256 MiB buffers (the WebGPU defaults),
 /// `<n>` = n MiB storage bindings and 2n MiB buffers. Returns (binding bytes, buffer bytes).
@@ -1553,8 +1725,19 @@ fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&lcc_brand::env("GPU_LIMITS")?)
 }
 
-/// `limits` lowered to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
+/// The most bytes one buffer or storage binding may hold here: just under 4 GiB, on every backend.
+///
+/// wgpu's Metal backend passes each binding's length to the shader bounds checks as a 32-bit number, so the part
+/// of a larger buffer past 4 GiB reads as out of bounds (zeros: a very large photo came out half blue). Keeping
+/// every buffer under this size sends such a photo down the existing "too big for the GPU" path, which renders it
+/// on the CPU. Idea from upstream #5090 (issue #5086); written here independently.
+const MAX_INDEXABLE_BUFFER: u64 = u32::MAX as u64 + 1 - wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// `limits` lowered to [`MAX_INDEXABLE_BUFFER`] and to `cap` ([`limits_override`]: storage binding bytes, buffer
+/// bytes).
 fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
+    limits.max_buffer_size = limits.max_buffer_size.min(MAX_INDEXABLE_BUFFER);
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(MAX_INDEXABLE_BUFFER);
     if let Some((binding, buffer)) = cap {
         limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(binding);
         limits.max_buffer_size = limits.max_buffer_size.min(buffer);
@@ -1604,18 +1787,19 @@ pub(crate) fn read_texture(
     }
     let slice = staging.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
+    let answer = answers_maps();
     slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
+        if answer {
+            let _ = tx.send(r);
+        }
     });
     // (the render path's wait: queued work ahead of the copy can take that long too)
     let wait = READBACK_TIMEOUT;
     // (for this copy's own submission, not the whole queue: exports sharing the device queue work ahead of it that this
     // wait would sit through; and never a panic on a lost device, as `Gpu::poll`)
     poll_device(device, wgpu::PollType::Wait { submission_index: Some(submitted), timeout: Some(wait) }).map_err(|e| e.to_string())?;
-    match rx.recv_timeout(wait) {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(format!("{e}")),
-        Err(e) => return Err(format!("map callback: {e}")),
+    if let Mapped::Failed(e) = mapped(rx.recv_timeout(wait)) {
+        return Err(e);
     }
     let bytes = slice.get_mapped_range().map_err(|e| format!("{e:?}"))?;
     let mut data = Vec::with_capacity(width * height);
@@ -1800,8 +1984,20 @@ pub fn groups1(n: usize) -> [u32; 3] {
 /// naming a `Surface` is the window's swapchain: one failed `Surface::configure` (a resize or desktop
 /// switch) leaves the device fine, and eframe configures it again. A device that is really gone is
 /// reported by the device-lost callback.
+///
+/// The frame eframe draws right after such a failure is the window's too: egui-wgpu still draws at
+/// the size it asked for, and wgpu rejects its scissor rectangle against the smaller surface it
+/// kept ("Scissor Rect { … } is not contained in the render target", in egui-wgpu's encoder
+/// labelled `encoder` and its `egui_*` resources). Taken for the renderer's failure, it replaced the
+/// window's healthy device during a slider drag (reproduced with resizes while renders ran,
+/// 2026-11-29).
 pub(crate) fn stops_renderer(window: bool, error: &str) -> bool {
-    !(window && error.contains("Surface::"))
+    !(window && window_frame_error(error))
+}
+
+/// Whether an uncaptured error is the window's own drawing: its surface, or egui-wgpu's frame.
+fn window_frame_error(error: &str) -> bool {
+    error.contains("Surface::") || error.contains("label = 'encoder'") || error.contains("set_scissor_rect") || error.contains("'egui")
 }
 
 #[cfg(test)]
@@ -1815,6 +2011,17 @@ mod tests {
         assert!(!super::stops_renderer(true, surface));
         assert!(super::stops_renderer(false, surface));
         assert!(super::stops_renderer(true, "Validation Error\n  In Queue::submit\n    Buffer is destroyed"));
+    }
+
+    /// The frame egui draws right after a failed `Surface::configure` (at the old size) is the
+    /// window's error too, on the window's device only (seen 2026-11-29: it replaced the device).
+    #[test]
+    fn the_window_frame_after_a_failed_configure_leaves_the_renderer_on_the_gpu() {
+        let scissor = "Validation Error\n\nCaused by:\n  In a CommandEncoder, label = 'encoder'\n    In a set_scissor_rect command\n      Scissor Rect { x: 0, y: 0, w: 1600, h: 42 } is not contained in the render target (1500, 950, 1)";
+        let submit = "Validation Error\n\nCaused by:\n  In Queue::submit\n    In a set_scissor_rect command\n      Scissor Rect { x: 0, y: 0, w: 1600, h: 42 } is not contained in the render target (1500, 950, 1)";
+        assert!(!super::stops_renderer(true, scissor));
+        assert!(!super::stops_renderer(true, submit));
+        assert!(super::stops_renderer(false, scissor), "a device of the renderer's own has no window frames");
     }
 
     #[test]
@@ -1838,6 +2045,34 @@ mod tests {
         }
     }
 
+    /// The red / pet eye's fitted numbers, the spot score's rings and the warp block's length are the pipeline's own,
+    /// written into the prelude, and the kernels use them by name: a literal typed back into a kernel (which would agree
+    /// by luck until the CPU's number moved, with no GPU runner to see it) leaves a name unused and fails here. The
+    /// values are the CPU's because they are read from it (`constants()`); that is also what a drift test needs.
+    #[test]
+    fn the_eye_the_spot_score_and_the_warp_block_numbers_are_injected_and_used_by_name() {
+        let consts = super::constants();
+        let kernel = |entry: &str| code_only(super::MODULES.iter().find(|m| m.entries.contains(&entry)).map(|m| m.src).unwrap_or_default());
+        let eye = kernel("redeye_k");
+        for name in
+            ["EYE_RED_DISC", "EYE_PET_DISC", "EYE_RED_GATE", "EYE_CATCH_EDGE", "EYE_PET_BLACK", "EYE_PET_DARKEN", "EYE_RED_DARKEN", "EYE_CATCH_LEVEL"]
+        {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(tokens(&eye).contains(name), "redeye_k does not use {name} in its code");
+        }
+        let spot = kernel("spot_score");
+        for name in ["RING_RADII", "RING_N", "SCORE_INSIDE_WEIGHT", "SPOT_OUTSIDE_ALPHA", "SPOT_WEIGHT_FLOOR", "SPOT_GAIN_FLOOR", "SPOT_GAIN_RANGE"] {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(tokens(&spot).contains(name), "spot.wgsl does not use {name} in its code (a comment naming it does not count)");
+        }
+        // (a sample count typed into the score kernel: 24 spokes of 3 radii)
+        assert!(!tokens(&spot).contains("72u") && !tokens(&spot).contains("72"), "a ring sample count is typed in spot.wgsl");
+        assert!(consts.contains(&format!("const RING_N: u32 = {}u;", lcc_pipeline::spots::ring_dirs().len() * 3)));
+        assert!(consts.contains(&format!("const WP_N: u32 = {}u;", crate::layout::WARP.words())));
+        // the numbers the CPU draws with are the ones written
+        assert!(consts.contains(&format!("const EYE_PET_BLACK: f32 = {:?};", lcc_pipeline::redeye::PET_BLACK)));
+    }
+
     /// The narrowest LUT domain the kernel resolves is the CPU's constant, injected with the others (a literal of its own
     /// in `finish.wgsl` agreed with it by luck). That the kernel USES it is not read off its source: a domain narrower than
     /// the floor is rendered on both and compared (`lut_profiles_with_a_domain_at_the_floor_match`, in
@@ -1847,6 +2082,509 @@ mod tests {
         let consts = super::constants();
         let floor = lcc_pipeline::lut::MIN_DOMAIN_SPAN;
         assert!(consts.contains(&format!("const LUT_MIN_SPAN: f32 = {floor:?};")), "{consts}");
+    }
+
+    /// Defringe's decision numbers (the edge and chroma gates, the hue shoulder) are the CPU's constants, injected with
+    /// the others, and the kernel uses them by name: a literal typed back into `fringe_apply` (which agrees by luck until
+    /// the CPU's number moves, with no GPU runner to see it) leaves a name unused or a number in the source and fails here.
+    #[test]
+    fn defringes_decision_numbers_are_injected_and_used_by_name() {
+        use lcc_pipeline::optics::{DEFRINGE_CHROMA, DEFRINGE_EDGE, DEFRINGE_HUE_FEATHER};
+        let consts = super::constants();
+        let src = code_only(super::MODULES.iter().find(|m| m.entries.contains(&"fringe_apply")).map(|m| m.src).unwrap_or_default());
+        // (the defringe kernels are the tail of their module, from the hue weight on)
+        let fringe = src.split("fn fringe_hue_weight").nth(1).unwrap_or_default();
+        assert!(!fringe.is_empty(), "the defringe kernels moved");
+        for name in ["DEFRINGE_EDGE", "DEFRINGE_CHROMA", "DEFRINGE_FEATHER"] {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(tokens(fringe).contains(name), "the defringe kernel does not use {name} in its code");
+        }
+        for typed in [DEFRINGE_EDGE[0], DEFRINGE_EDGE[1], DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1], DEFRINGE_HUE_FEATHER] {
+            assert!(!fringe.contains(&format!("{typed:?}")), "the number {typed:?} is typed into the defringe kernel");
+        }
+        assert!(consts.contains(&format!("const DEFRINGE_FEATHER: f32 = {DEFRINGE_HUE_FEATHER:?};")));
+        assert!(consts.contains(&format!("const DEFRINGE_EDGE = vec2<f32>({:?}, {:?});", DEFRINGE_EDGE[0], DEFRINGE_EDGE[1])));
+    }
+
+    /// The BT.2087 matrices of a base curve's channel share and the wide curve space's gamma are the pipeline's constants,
+    /// injected with the others, and the kernel uses them by name: a matrix row or `1.8` typed back into `finish.wgsl`
+    /// (which agrees by luck until the CPU's number moves, with no GPU runner to see it) fails here.
+    #[test]
+    fn the_709_matrices_and_the_curve_space_gamma_are_injected_and_used_by_name() {
+        let consts = super::constants();
+        let src = code_only(include_str!("wgsl/finish.wgsl"));
+        for name in ["TO_709", "FROM_709", "CURVE_SPACE_GAMMA"] {
+            assert!(consts.contains(&format!("const {name}")), "{name} is not injected");
+            assert!(tokens(&src).contains(name), "finish.wgsl does not use {name} in its code");
+        }
+        let gamma = lcc_pipeline::finish::CURVE_SPACE_GAMMA;
+        assert!(consts.contains(&format!("const CURVE_SPACE_GAMMA: f32 = {gamma:?};")));
+        for row in lcc_pipeline::tone::TO_709.iter().chain(&lcc_pipeline::tone::FROM_709) {
+            let typed = format!("{:?}, {:?}, {:?}", row[0], row[1], row[2]);
+            assert!(consts.contains(&typed), "the row {typed} is not injected");
+            for v in row {
+                assert!(!src.contains(&format!("{:?}", v.abs())), "the number {v:?} is typed into finish.wgsl");
+            }
+        }
+        assert!(!src.contains("1.8"), "the curve space's gamma is typed into finish.wgsl");
+    }
+
+    /// Smooth Skin's combine numbers (the shine ramp and colour pull, Amount's colour term, the band weight floor) are the
+    /// pipeline's own, written into the prelude, and `skin.wgsl` uses them by name: a literal typed back into the kernel
+    /// (which agrees by luck until the CPU's number moves, with no GPU runner to see it) leaves a name unused or a number
+    /// in the source and fails here. The dl / da / db formula itself is the same text on both sides, held by the GPU tests
+    /// (`tests/skin_gpu.rs`) where there is an adapter.
+    #[test]
+    fn smooth_skins_combine_numbers_are_injected_and_used_by_name() {
+        use lcc_pipeline::skin::{AMOUNT_COLOUR, MIN_BAND_WEIGHT, SHINE_COLOUR, SHINE_RAMP};
+        let consts = super::constants();
+        let src = code_only(include_str!("wgsl/skin.wgsl"));
+        for (name, value) in [
+            ("SKIN_SHINE_RAMP", SHINE_RAMP),
+            ("SKIN_SHINE_COLOUR", SHINE_COLOUR),
+            ("SKIN_AMOUNT_COLOUR", AMOUNT_COLOUR),
+            ("SKIN_MIN_BAND_WEIGHT", MIN_BAND_WEIGHT),
+        ] {
+            assert!(consts.contains(&format!("const {name}: f32 = {value:?};")), "{name} is not injected");
+            assert!(tokens(&src).contains(name), "skin.wgsl does not use {name} in its code");
+            // (a literal of the number in a line that holds the combine step's other terms)
+            let typed = format!("{value:?}");
+            assert!(
+                !src.lines().any(|l| !l.trim_start().starts_with("//")
+                    && l.contains(&typed)
+                    && (l.contains("shine") || l.contains("amount") || l.contains("v.w"))),
+                "{typed} is typed into skin.wgsl"
+            );
+        }
+        assert!(!src.contains("1e-3"), "the band weight floor is typed into skin.wgsl");
+    }
+
+    /// Mid grey, the hue clip's fade and the colour map's chroma fade are the pipeline's constants (`tone::GREY`,
+    /// `finish::HUE_FADE_*`, `colour_map::FADE_*`), injected, and the kernels use them by name: the typed copies
+    /// (`const GREY = 0.18` in `common.wgsl`, `HUE_FADE_FROM` in `finish.wgsl`, 0.18 and 0.008 / 0.035 in the code) are gone.
+    /// Read from the code, comments removed.
+    #[test]
+    fn grey_the_hue_fade_and_the_colour_map_fade_are_injected_and_used_by_name() {
+        use lcc_pipeline::{colour_map, finish, tone};
+        let consts = super::constants();
+        let finish_code = code_only(include_str!("wgsl/finish.wgsl"));
+        let common_code = code_only(include_str!("wgsl/common.wgsl"));
+        assert!(consts.contains(&format!("const GREY: f32 = {:?};", tone::GREY)));
+        assert!(consts.contains(&format!("const HUE_FADE_FROM: f32 = {:?};", finish::HUE_FADE_FROM)));
+        assert!(consts.contains(&format!("const HUE_FADE_EV: f32 = {:?};", finish::HUE_FADE_EV)));
+        assert!(consts.contains(&format!("const COLOUR_MAP_FADE = vec2<f32>({:?}, {:?});", colour_map::FADE_FROM, colour_map::FADE_TO)));
+        for (name, code) in [
+            ("GREY", &finish_code),
+            ("GREY", &common_code),
+            ("HUE_FADE_FROM", &finish_code),
+            ("HUE_FADE_EV", &finish_code),
+            ("COLOUR_MAP_FADE", &finish_code),
+        ] {
+            assert!(tokens(code).contains(name), "the kernel code does not use {name}");
+        }
+        // no definition of their own, and the numbers are not typed beside the names
+        for (name, code) in [("finish.wgsl", &finish_code), ("common.wgsl", &common_code)] {
+            for def in ["const GREY", "const HUE_FADE_FROM", "const HUE_FADE_EV", "const COLOUR_MAP_FADE"] {
+                assert!(!code.contains(def), "{name} defines {def} itself");
+            }
+            for typed in [format!("{:?}", tone::GREY), format!("{:?}", colour_map::FADE_FROM), format!("{:?}", colour_map::FADE_TO)] {
+                assert!(!code.contains(&typed), "{name} types {typed}");
+            }
+        }
+    }
+
+    /// The joint colour NR's pilot fade, distance allowance, speck brake and noise floor are `nrc_joint`'s constants, injected
+    /// (`NRCJ_*`), and `nrcj.wgsl` uses them by name; none of the numbers is typed in its code. Comments removed.
+    #[test]
+    fn the_joint_colour_nrs_numbers_are_injected_and_used_by_name() {
+        use lcc_pipeline::nrc_joint::{ALONE_REACH, BRAKE_REACH, COMPACT_FROM, COMPACT_SPAN, DISTANCE_ALLOWANCE, NOISE_FLOOR, PILOT_FADE};
+        let consts = super::constants();
+        let code = code_only(include_str!("wgsl/nrcj.wgsl"));
+        let toks = tokens(&code);
+        for (name, value) in [
+            ("NRCJ_NOISE_FLOOR", format!("{:?}", NOISE_FLOOR as f32)),
+            ("NRCJ_ALLOWANCE", format!("{DISTANCE_ALLOWANCE:?}")),
+            ("NRCJ_ALONE_REACH", format!("{ALONE_REACH:?}")),
+            ("NRCJ_COMPACT_FROM", format!("{COMPACT_FROM:?}")),
+            ("NRCJ_COMPACT_SPAN", format!("{COMPACT_SPAN:?}")),
+            ("NRCJ_BRAKE_REACH", format!("{BRAKE_REACH:?}")),
+        ] {
+            assert!(consts.contains(&format!("const {name}: f32 = {value};")), "{name} is not injected as {value}");
+            assert!(toks.contains(name), "nrcj.wgsl does not use {name} in its code");
+        }
+        assert!(consts.contains(&format!("const NRCJ_PILOT_FADE = vec2<f32>({:?}, {:?});", PILOT_FADE.0, PILOT_FADE.1)));
+        assert!(toks.contains("NRCJ_PILOT_FADE"), "nrcj.wgsl does not use NRCJ_PILOT_FADE");
+        // none of the numbers typed in the code (each is a literal the old kernel carried)
+        for typed in ["1e-14", "0.025", "1.25", "0.3,", "2.0 * threshold", "1.5 * excess", "0.8 - "] {
+            assert!(!code.contains(typed), "nrcj.wgsl types `{typed}`");
+        }
+    }
+
+    /// 300 deterministic 8-tuples of the kinds a median meets: spread, tied, all equal, negative and already sorted.
+    fn median_inputs() -> Vec<[f32; 8]> {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((state >> 33) as u32 % 2001) as f32 / 1000.0 - 1.0
+        };
+        let mut v: Vec<[f32; 8]> = (0..280).map(|_| std::array::from_fn(|_| next())).collect();
+        v.push([0.5; 8]);
+        v.push([0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+        v.push([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);
+        v.push([8.0, 7.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.0]);
+        v.push([-1.0, -1.0, -1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        v.push([0.0, f32::INFINITY, -1.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+        v
+    }
+
+    /// The joint colour NR's median of 8 is written into the prelude from the CPU's comparator table
+    /// (`nrc_joint::MEDIAN8_NETWORK`), and the kernel defines none of its own. Without an adapter the generated text is
+    /// run line by line (`var`, `let tN = min`, `Y = max`, `X = tN`, `return`) and gives the CPU's `median8` bit for bit on
+    /// every input; the adapter test below runs the compiled function.
+    #[test]
+    fn the_median_of_8_is_generated_from_the_cpus_network() {
+        let code = code_only(include_str!("wgsl/nrcj.wgsl"));
+        assert!(!code.contains("fn med8"), "nrcj.wgsl defines its own med8");
+        assert!(code.contains("med8("), "nrcj.wgsl no longer calls med8");
+        let text = super::median8_wgsl();
+        assert!(super::constants().contains(&text), "med8 is not in the prelude");
+        for input in median_inputs() {
+            let mut vars = std::collections::HashMap::new();
+            let mut temps = std::collections::HashMap::new();
+            let mut result = None;
+            for line in text.lines().map(str::trim) {
+                let get = |vars: &std::collections::HashMap<String, f32>, n: &str| vars.get(n).copied().expect("variable");
+                if let Some(rest) = line.strip_prefix("var ") {
+                    let (name, src) = rest.trim_end_matches(';').split_once(" = v").expect("var line");
+                    vars.insert(name.to_string(), input[src.parse::<usize>().expect("index")]);
+                } else if let Some(rest) = line.strip_prefix("let t") {
+                    let (k, call) = rest.trim_end_matches(';').split_once(" = min(").expect("min line");
+                    let (x, y) = call.trim_end_matches(')').split_once(", ").expect("args");
+                    temps.insert(k.to_string(), get(&vars, x).min(get(&vars, y)));
+                } else if let Some((y, call)) = line.split_once(" = max(") {
+                    let (x, y2) = call.trim_end_matches(");").split_once(", ").expect("args");
+                    assert_eq!(y, y2, "a comparator puts the larger into its second element");
+                    let m = get(&vars, x).max(get(&vars, y));
+                    vars.insert(y.to_string(), m);
+                } else if let Some((x, t)) = line.split_once(" = t") {
+                    vars.insert(x.to_string(), temps[t.trim_end_matches(';')]);
+                } else if let Some(rest) = line.strip_prefix("return 0.5 * (") {
+                    let (m, n) = rest.trim_end_matches(");").split_once(" + ").expect("mean");
+                    result = Some(0.5 * (get(&vars, m) + get(&vars, n)));
+                }
+            }
+            let want = lcc_pipeline::nrc_joint::median8(input);
+            assert_eq!(result.map(f32::to_bits), Some(want.to_bits()), "median of {input:?}");
+        }
+    }
+
+    /// On the adapter: the compiled `med8` answers as the CPU's `median8` on every input.
+    #[test]
+    fn the_kernels_med8_is_the_cpus_median8() {
+        let inputs = median_inputs();
+        let params: Vec<u32> = inputs.iter().flatten().map(|v| v.to_bits()).collect();
+        let body = "let o = 8u * g.x; if (g.x < arrayLength(&out)) { out[g.x] = med8(pf(o), pf(o + 1u), pf(o + 2u), pf(o + 3u), pf(o + 4u), pf(o + 5u), pf(o + 6u), pf(o + 7u)); }";
+        let Some(got) = run_snippet(body, &params, inputs.len()) else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        for (input, g) in inputs.iter().zip(&got) {
+            let want = lcc_pipeline::nrc_joint::median8(*input);
+            assert_eq!(g.to_bits(), want.to_bits(), "median of {input:?}: kernel {g}, CPU {want}");
+        }
+    }
+
+    /// The WGSL of `src` without its comments (`//` to the end of the line, `/* */` blocks): what the compiler sees. A
+    /// name or a number that appears only in a comment is not used by the kernel, so a test of what the kernels "use" reads
+    /// this, never the raw text.
+    pub(super) fn code_only(src: &str) -> String {
+        let mut out = String::with_capacity(src.len());
+        let mut chars = src.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (c, chars.peek()) {
+                ('/', Some('/')) => {
+                    for d in chars.by_ref() {
+                        if d == '\n' {
+                            out.push('\n');
+                            break;
+                        }
+                    }
+                }
+                ('/', Some('*')) => {
+                    chars.next();
+                    let mut prev = ' ';
+                    for d in chars.by_ref() {
+                        if prev == '*' && d == '/' {
+                            break;
+                        }
+                        if d == '\n' {
+                            out.push('\n');
+                        }
+                        prev = d;
+                    }
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// Every kernel module's source (the module, without the prelude) and the shared `common.wgsl`, comments removed.
+    pub(super) fn all_code() -> Vec<(&'static str, String)> {
+        let mut v: Vec<(&'static str, String)> =
+            super::MODULES.iter().map(|m| (m.entries.first().copied().unwrap_or("?"), code_only(m.src))).collect();
+        v.push(("common", code_only(include_str!("wgsl/common.wgsl"))));
+        v
+    }
+
+    #[test]
+    fn comments_are_not_code() {
+        let src = "a // SPOT_GAIN_FLOOR\nb /* SPOT_GAIN_FLOOR\n 1.8 */ c // 72 /* x\nd";
+        let code = code_only(src);
+        assert!(!code.contains("SPOT") && !code.contains("1.8") && !code.contains("72") && !code.contains('x'), "{code:?}");
+        assert!(code.contains('a') && code.contains('b') && code.contains('c') && code.contains('d'));
+        assert_eq!(code.lines().count(), src.lines().count(), "lines are kept, so a position still names its line");
+        // (a division is not a comment)
+        assert_eq!(code_only("x / y /z"), "x / y /z");
+    }
+
+    /// Run the one-thread-per-output kernel `body` (the text of `fn t(@builtin(global_invocation_id) g: vec3<u32>)`'s
+    /// body, writing `out[g.x]`, with `P` the words of `params`) over `n` outputs on the render device, in the module
+    /// prelude every real kernel has (the constants, `P`, `common.wgsl`). `None` without an adapter.
+    pub(super) fn run_snippet(body: &str, params: &[u32], n: usize) -> Option<Vec<f32>> {
+        let g = crate::device()?;
+        let module = super::Module {
+            src: Box::leak(
+                format!("@compute @workgroup_size(64)\nfn t(@builtin(global_invocation_id) g: vec3<u32>) {{\n{body}\n}}\n").into_boxed_str(),
+            ),
+            bindings: &[("out", true, "f32")],
+            entries: &["t"],
+        };
+        let src = super::module_source(&module, &super::constants());
+        let shader = g.device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(src.into()) });
+        let layout = g.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[super::storage_entry(0, true), super::storage_entry(1, false)],
+        });
+        let pipeline_layout =
+            g.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let pipeline = g.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("t"),
+            layout: Some(&pipeline_layout),
+            module: &shader,
+            entry_point: Some("t"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let p = g.upload(if params.is_empty() { &[0u32] } else { params });
+        let out = g.buffer(n);
+        let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: p.raw().as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: out.raw().as_entire_binding() },
+            ],
+        });
+        let mut enc = g.encoder();
+        {
+            let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("t"), timestamp_writes: None });
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(n.div_ceil(64) as u32, 1, 1);
+        }
+        Some(g.finish_and_read(enc, &out, n))
+    }
+
+    /// `(e0, e1, x)` at the cases `lcc_raster::smoothstep` documents: distinct, meeting (on, below, above, zero, at the
+    /// edge's own neighbours), descending, a NaN edge, a NaN `x`, infinities. The one table both sides are held to.
+    fn smoothstep_cases() -> Vec<[f32; 3]> {
+        let n = f32::NAN;
+        let mut v = Vec::new();
+        for (e0, e1) in [(0.0f32, 1.0f32), (0.2, 0.2001), (-4.8, 0.3), (0.5, 0.0), (3.0, -2.0)] {
+            for k in -3..=13 {
+                v.push([e0, e1, e0 + (e1 - e0) * k as f32 / 10.0]);
+            }
+        }
+        for e in [0.0f32, 0.3, -2.0, 1e30] {
+            for x in [e - 1.0, f32::from_bits(e.to_bits().wrapping_add(1)), e, e + 1.0, f32::INFINITY, f32::NEG_INFINITY, n] {
+                v.push([e, e, x]);
+            }
+        }
+        for x in [-5.0f32, 0.5, 1.5, f32::INFINITY, f32::NEG_INFINITY, n] {
+            v.push([n, 1.0, x]);
+            v.push([0.0, n, x]);
+            v.push([n, n, x]);
+            v.push([0.0, 1.0, x]);
+        }
+        v
+    }
+
+    /// The kernels' `sstep` (`common.wgsl`, the one every kernel calls) answers as `lcc_raster::smoothstep` at every case
+    /// the CPU documents, including the ones the old unguarded kernel got wrong (edges that meet: 0/0; a NaN: unspecified
+    /// `clamp`). Run on the adapter; the text-level check below holds without one.
+    #[test]
+    fn the_kernels_sstep_is_the_cpus_smoothstep_at_meeting_descending_and_nan_edges() {
+        let cases = smoothstep_cases();
+        let params: Vec<u32> = cases.iter().flatten().map(|v| v.to_bits()).collect();
+        let Some(got) = run_snippet(
+            "if (g.x < arrayLength(&out)) { out[g.x] = sstep(pf(3u * g.x), pf(3u * g.x + 1u), pf(3u * g.x + 2u)); }",
+            &params,
+            cases.len(),
+        ) else {
+            lcc_testkit::skip!(Gpu, "no GPU adapter");
+            return;
+        };
+        assert_eq!(got.len(), cases.len());
+        let mut wrong = Vec::new();
+        for (c, g) in cases.iter().zip(&got) {
+            let want = lcc_raster::smoothstep(c[0], c[1], c[2]);
+            let same = (want.is_nan() && g.is_nan()) || (!want.is_nan() && (want - g).abs() <= 2e-6);
+            if !same {
+                wrong.push(format!("smoothstep({}, {}, {}) = {want} on the CPU, {g} in the kernel", c[0], c[1], c[2]));
+            }
+        }
+        assert!(wrong.is_empty(), "{} of {} differ:\n{}", wrong.len(), cases.len(), wrong.join("\n"));
+    }
+
+    /// Without an adapter: no kernel has a smoothstep of its own. `sstep` (guarded as the CPU's, NaN by bits) is the
+    /// only cubic in any module's code, and the WGSL builtin `smoothstep` (undefined for edges that meet) is called
+    /// nowhere; the spot kernel's own `spot_smooth` is gone. Read from the code with comments removed.
+    #[test]
+    fn no_kernel_has_a_smoothstep_of_its_own() {
+        for (name, code) in all_code() {
+            assert!(!code.contains("smoothstep("), "{name}: calls the builtin smoothstep, undefined for edges that meet: use sstep");
+            assert!(!code.contains("spot_smooth"), "{name}: its own smoothstep");
+            let cubics = code.matches("(3.0 - 2.0 *").count();
+            // (`common`: `sstep` itself; `main` (finish.wgsl): the grain's value-noise interpolant in x and y, which has no edges)
+            let allowed = match name {
+                "common" => 1,
+                "main" => 2,
+                _ => 0,
+            };
+            assert_eq!(cubics, allowed, "{name}: a cubic smoothstep typed outside `sstep`");
+        }
+        let common = code_only(include_str!("wgsl/common.wgsl"));
+        let sstep = common.split("fn sstep(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap_or_default();
+        assert!(!sstep.is_empty(), "sstep moved");
+        for part in ["width == 0.0", "is_nan(width)", "x < e1", "is_nan(x)"] {
+            assert!(sstep.contains(part), "sstep lost its guard `{part}`");
+        }
+    }
+
+    /// The identifiers and numbers of WGSL `code` (split at everything that is not a letter, digit or underscore).
+    fn tokens(code: &str) -> std::collections::HashSet<&str> {
+        code.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|t| !t.is_empty()).collect()
+    }
+
+    /// Word indices typed into `code`: `pu(<digits>u...` / `pf(<digits>u...` and `P[<digits>`. A block read goes by an
+    /// injected `<PREFIX>_<FIELD>` (`layout`), never by a number.
+    fn literal_indices(code: &str) -> Vec<String> {
+        let mut found = Vec::new();
+        for key in ["pu(", "pf(", "P["] {
+            for (at, _) in code.match_indices(key) {
+                let rest = &code[at + key.len()..];
+                if rest.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
+                    found.push(code[at..].lines().next().unwrap_or_default().trim().to_string());
+                }
+            }
+        }
+        found
+    }
+
+    /// The arguments (split at top-level commas) of every call of function `name` in `code`, definitions excluded.
+    fn call_args(code: &str, name: &str) -> Vec<Vec<String>> {
+        let mut calls = Vec::new();
+        for (at, _) in code.match_indices(&format!("{name}(")) {
+            let before = code[..at].trim_end();
+            if before.ends_with("fn") || code[..at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+                continue;
+            }
+            let (mut depth, mut args, mut cur) = (0usize, Vec::new(), String::new());
+            for c in code[at + name.len() + 1..].chars() {
+                match c {
+                    '(' => {
+                        depth += 1;
+                        cur.push(c);
+                    }
+                    ')' if depth == 0 => break,
+                    ')' => {
+                        depth -= 1;
+                        cur.push(c);
+                    }
+                    ',' if depth == 0 => args.push(std::mem::take(&mut cur).trim().to_string()),
+                    _ => cur.push(c),
+                }
+            }
+            args.push(cur.trim().to_string());
+            calls.push(args);
+        }
+        calls
+    }
+
+    /// The warp, spot, spot-score and Smooth Skin kernels read their parameter blocks by the offsets `layout` injects
+    /// (`WP_*`, `SP_*`, `SC_*`, `SKL_*`, `SKR_*`, `SK_*`), the host's writers fill the same tables by name, and the
+    /// constants add up to the block the writer makes. Read from the code with comments removed: a name that only a
+    /// comment mentions is not used, and a word index typed back in (which agrees by luck until a field moves) is caught.
+    /// (`sample_affine` and `orient`, in the first half of `geom.wgsl`, read their ten-word block by number.)
+    #[test]
+    fn the_kernels_read_their_parameter_blocks_by_the_injected_offsets() {
+        let consts = super::constants();
+        let code = |first_entry: &str| {
+            let m = super::MODULES.iter().find(|m| m.entries.contains(&first_entry)).map(|m| m.src).unwrap_or_default();
+            code_only(m)
+        };
+        let geom = code("sample_warp");
+        let warp_part = geom.split("fn field_ev(").nth(1).unwrap_or_default().to_string();
+        assert!(!warp_part.is_empty(), "the warp kernel moved");
+        let uses: [(&crate::layout::Layout, String); 5] = [
+            (&crate::layout::WARP, warp_part),
+            (&crate::layout::SPOT, code("spot_prep")),
+            (&crate::layout::SCORE, code("spot_score")),
+            (&crate::layout::SKIN_LAB, code("skin_lab")),
+            (&crate::layout::SKIN_COMBINE, code("skin_combine")),
+        ];
+        for (layout, kernel) in &uses {
+            let toks = tokens(kernel);
+            for (name, at, len) in layout.spans() {
+                assert!(consts.contains(&format!("const {}_{name}: u32 = {at}u;", layout.prefix)), "{}_{name} is not injected", layout.prefix);
+                // (the score kernel reads the image's size through the helpers it shares with `spot_prep`, as `SP_W` / `SP_H`:
+                // `layout`'s test holds the two blocks' W and H together)
+                if layout.prefix == "SC" && (name == "W" || name == "H") {
+                    continue;
+                }
+                assert!(
+                    toks.contains(format!("{}_{name}", layout.prefix).as_str()),
+                    "the {} kernel does not read {}_{name} ({len} words)",
+                    layout.prefix,
+                    layout.prefix
+                );
+            }
+            assert_eq!(literal_indices(kernel), Vec::<String>::new(), "a word index is typed into a {} kernel", layout.prefix);
+        }
+        // (a block offset passed to a helper is a name too: `ring_fits(src, 7u)` reads a literal that no `pu(7u)` shows)
+        for (kernel, call, last, prefix) in
+            [(&uses[2].1, "ring_fits", true, "SC_"), (&uses[2].1, "ring_sample", true, "SC_"), (&uses[4].1, "owner", true, "SK_")]
+        {
+            let calls = call_args(kernel, call);
+            assert!(!calls.is_empty(), "{call} is not called any more");
+            for args in calls {
+                let arg = if last { args.last() } else { args.first() }.cloned().unwrap_or_default();
+                assert!(arg.starts_with(prefix) || arg == "radii", "{call}(..) is given `{arg}`, not a {prefix}* offset");
+            }
+        }
+        // skin_reduce shares skin.wgsl with the two above
+        let reduce = code("skin_reduce");
+        let toks = tokens(&reduce);
+        for (name, _, _) in crate::layout::SKIN_REDUCE.spans() {
+            assert!(toks.contains(format!("SKR_{name}").as_str()), "skin_reduce does not read SKR_{name}");
+        }
+        assert_eq!(literal_indices(&reduce), Vec::<String>::new(), "a word index is typed into skin.wgsl");
+        // the constants carry the blocks' lengths: the writers' blocks are exactly that long (`layout`'s tests fill each
+        // writer completely; `warp_params`' test checks the real one)
+        for l in crate::layout::ALL {
+            assert!(consts.contains(&format!("const {}_N: u32 = {}u;", l.prefix, l.words())), "{}_N", l.prefix);
+        }
     }
 
     /// Issue #2936: the kernels are built on several threads; every entry point of every module has one.
@@ -1907,6 +2645,19 @@ mod tests {
         assert_eq!(super::pool_limit(0, Some(u64::MAX), 3), u64::MAX / 3, "no overflow");
     }
 
+    /// Only a phone, which says so ([`crate::set_unified_memory`]), sizes its pool from the app's limit
+    /// alone. A computer, an integrated GPU included, keeps the share of its card's memory: on a Ryzen
+    /// Vega with 13.6 GiB of RAM the limit is 434 MiB and the Vulkan heap 5.86 GiB, so the pool may
+    /// hold 2 GiB, as before the phone's rule.
+    #[test]
+    fn only_a_phone_sizes_its_pool_without_the_cards_memory() {
+        let mib = 1u64 << 20;
+        let (limit, heap) = (434 * mib, 6000 * mib);
+        assert!(!super::UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Relaxed), "off unless an app sets it");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), false), 3), 2000 * mib, "a computer's iGPU");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), true), 3), limit, "a phone");
+    }
+
     /// The staging pools take the smallest buffer that fits with at most 25 % to spare, and hold
     /// at most [`super::STAGING_KEEP`] bytes.
     #[test]
@@ -1923,6 +2674,34 @@ mod tests {
         super::keep_staging(&pool, half, |b| *b);
         super::keep_staging(&pool, 1, |b| *b);
         assert_eq!(pool.lock().unwrap().len(), 2, "the third would pass the limit");
+    }
+
+    /// A map callback that wgpu drops unanswered (the window's surface configured while renders
+    /// submit, see [`super::Mapped::Dropped`]) leaves the mapping done: uploads and readbacks still
+    /// come back intact, and the render does not fail (it used to fail as `Fatal` and replace the
+    /// device).
+    #[test]
+    fn a_dropped_map_answer_is_read_not_taken_for_a_lost_device() {
+        let Some(g) = crate::device() else {
+            lcc_testkit::skip!(Gpu, "no GPU device");
+            return;
+        };
+        let words = 777_001; // a size no other test uses
+        let data: Vec<u32> = (0..words as u32).map(|i| i.wrapping_mul(2_246_822_519)).collect();
+        // once to fill the staging pools, then with the answers dropped (a recycled upload buffer
+        // is mapped for writing again)
+        let b = g.upload(&data);
+        let _: Vec<u32> = g.finish_and_read(g.encoder(), &b, words);
+        let _ = super::take_failure();
+        super::DROPPED_MAP_ANSWERS.with(|d| d.set(true));
+        let b = g.upload(&data);
+        let back: Vec<u32> = g.finish_and_read(g.encoder(), &b, words);
+        super::DROPPED_MAP_ANSWERS.with(|d| d.set(false));
+        let failure = super::take_failure();
+        assert!(failure.is_none(), "no failure: {failure:?}");
+        assert!(back == data, "the data comes back intact");
+        assert_eq!(super::mapped(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)), super::Mapped::Dropped);
+        assert!(matches!(super::mapped(Err(std::sync::mpsc::RecvTimeoutError::Timeout)), super::Mapped::Failed(_)));
     }
 
     #[test]
@@ -2078,6 +2857,24 @@ mod tests {
         assert!(matches!(e, super::PollFailure::Lost(_)) && e.to_string().contains("lost"), "{e}");
         drop(held);
         println!("CHILD: survived");
+    }
+
+    /// A device that reports buffers past 4 GiB is held under what a shader can index, so a photo whose float
+    /// buffer would cross 4 GiB takes the CPU path instead of rendering with its far part read as zeros.
+    #[test]
+    fn buffers_stay_where_a_shader_can_index_them() {
+        let huge = wgpu::Limits { max_storage_buffer_binding_size: 64 << 30, max_buffer_size: 64 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(huge, None);
+        assert!(c.max_storage_buffer_binding_size <= u64::from(u32::MAX));
+        assert!(c.max_buffer_size <= u64::from(u32::MAX));
+        assert_eq!(c.max_buffer_size % wgpu::COPY_BUFFER_ALIGNMENT, 0, "a capped size is still a legal buffer size");
+        // A 400 MP RGB float image (about 4.8 GB) no longer fits, so it goes to the CPU.
+        let rgb_f32_400mp = 400_000_000u64 * 3 * 4;
+        assert!(rgb_f32_400mp > c.max_storage_buffer_binding_size);
+        // An adapter already under the cap keeps its own limits.
+        let small = wgpu::Limits { max_storage_buffer_binding_size: 1 << 29, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(small, None);
+        assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 29, 1 << 30));
     }
 
     /// ``<PREFIX>_GPU_LIMITS`` caps the window's device as it caps a device of its own (review of

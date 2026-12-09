@@ -96,7 +96,7 @@ pub fn bindable() -> &'static [Bindable] {
 /// Control key, so `Ctrl+Alt+N` and `Cmd+Alt+N` are the same press there (on macOS they differ).
 /// Conflicts between shortcuts are judged on this, so giving one command `Ctrl+Alt+N` there takes
 /// `Cmd+Alt+N` from another.
-fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
+pub(crate) fn same_key((m, k): (Modifiers, Key)) -> (Modifiers, Key) {
     if cfg!(target_os = "macos") || !m.ctrl {
         return (m, k);
     }
@@ -942,6 +942,16 @@ pub fn handle(app: &mut LccApp, ctx: &egui::Context) {
                     continue;
                 }
             }
+            // The mask tool keys (Classic: M, K, Shift+M; Default: L, B, R) open Masking with their
+            // tool armed; pressed again while that tool is the armed one, they close Masking.
+            if let Some(tool) = f.strip_prefix("tool.").filter(|t| matches!(*t, "brush" | "linear" | "radial"))
+                && tool_panel(app) == crate::state::RightPanel::Masking
+                && app.ui.tool == tool
+            {
+                crate::panels::masking::disarm(app);
+                let _ = app.run("panel.masking", json!({}));
+                continue;
+            }
             // B: the brush while editing; in the grids, add to the target album (Quick Collection)
             if f == "album.toggleTarget"
                 || (f == "tool.brush" && matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid))
@@ -1069,17 +1079,16 @@ fn tool_panel(app: &LccApp) -> crate::state::RightPanel {
 }
 
 /// Arrow keys reach the canvas tools from the keyboard (accessibility; the tools are otherwise
-/// pointer-only): while cropping they move the crop frame and with ⌥ move its right / bottom edge;
-/// in Remove they move the selected spot. 1 % of the image per press, ⇧ ×10; one undo step each.
-/// Outside these tools ← / → keep stepping through photos.
+/// pointer-only): while cropping they move the crop frame and with ⌥ move its right / bottom edge.
+/// 1 % of the image per press, ⇧ ×10; one undo step each. Spots, masks and their pins are never moved by
+/// the arrows (only by a handle the user Tabbed onto): ← / → step through photos in every other tool.
 fn canvas_nudge(app: &mut LccApp, ctx: &egui::Context) {
     use crate::state::RightPanel as R;
     if app.ui.view != crate::state::ViewMode::Detail {
         return;
     }
     let crop = app.ui.right == R::Crop;
-    let spot = app.ui.right == R::Remove && app.session.active_spot.is_some();
-    if !crop && !spot {
+    if !crop {
         return;
     }
     let arrows = [(Key::ArrowLeft, -1.0, 0.0), (Key::ArrowRight, 1.0, 0.0), (Key::ArrowUp, 0.0, -1.0), (Key::ArrowDown, 0.0, 1.0)];
@@ -1093,24 +1102,19 @@ fn canvas_nudge(app: &mut LccApp, ctx: &egui::Context) {
                 (Modifiers::SHIFT, 0.1, false),
                 (Modifiers::NONE, 0.01, false),
             ] {
-                if (crop || !edge) && i.consume_key(m, key) {
+                if i.consume_key(m, key) {
                     moves.push((dx * step, dy * step, edge));
                 }
             }
         }
     });
     for (dx, dy, edge) in moves {
-        let r = if crop {
-            let handle = match (edge, dx != 0.0) {
-                (false, _) => "move",
-                (true, true) => "right",
-                (true, false) => "bottom",
-            };
-            app.run("crop.drag", json!({"handle": handle, "from": [0.5, 0.5], "to": [0.5 + dx, 0.5 + dy]}))
-        } else {
-            app.run("spot.update", json!({"move": [dx, dy]}))
+        let handle = match (edge, dx != 0.0) {
+            (false, _) => "move",
+            (true, true) => "right",
+            (true, false) => "bottom",
         };
-        if let Err(e) = r {
+        if let Err(e) = app.run("crop.drag", json!({"handle": handle, "from": [0.5, 0.5], "to": [0.5 + dx, 0.5 + dy]})) {
             app.toast_error(ctx, e);
         }
     }

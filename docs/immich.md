@@ -126,8 +126,13 @@ disk), and serves it through `GET /asset-files` (v3.2.0). The app uses that as a
   `assetFile.read` permission and a server ≥ 3.2.0 (older servers say so and pushing still works).
 - **Push** (`immich.pushSidecars {account?, ids?, externalOnly?, full?, refresh?, dryRun?, background?}`) writes
   the whole XMP sidecar for photos in mapped external-library folders (then asks Immich to read it back) and sends
-  the fields Immich keeps in its own sidecar for managed assets: rating, description, capture time, location and
-  tags (it only adds tags, never removes one). Immich merges those into the sidecar it holds. `full` replaces a
+  the fields Immich keeps in its own sidecar for managed assets: rating, favourite, description, capture time,
+  location and tags. A field is sent only when the account's rule for it sends to Immich (not From Immich, not Off)
+  and only when the photo has a value for it: the push never clears anything on Immich (a photo that is not a Pick
+  leaves a favourite set on the phone alone; 0 stars and an empty caption leave Immich's as they are; clearing is
+  what `immich.sync` does, with its base), and it only adds tags, never removes one. The capture time keeps the
+  zone of the asset's own capture time. `ids` / `id` that are not photo ids are an error. Immich merges those into the
+  sidecar it holds. `full` replaces a
   managed asset's whole sidecar instead: Immich's current sidecar is read, the app's packet merged into it (our
   properties replace, everything else — another app's `crs:` settings, unknown namespaces — stays), the merged XMP
   uploaded on a tiny temporary asset, copied onto the real asset (`PUT /assets/copy`), and the temporary asset
@@ -171,7 +176,8 @@ sidecar, `lc:settings` included, is served back).
 
 `immich.sync {dryRun?, full?, background?}` syncs the metadata of linked photos both ways: stars ↔ rating, pick (or
 5★) ↔ favourite, reject ↔ archived (off by default), caption (or title) ↔ description, keywords ↔ tags (merged as
-sets; export-excluded keywords are never sent), GPS ↔ location and capture time ↔ date (these two ask). Each field
+sets; a one-way rule passes on only the keywords the source added or removed since the last sync, never its whole
+set, so the other side's own keywords stay; export-excluded keywords are neither sent nor read from Immich), GPS ↔ location and capture time ↔ date (these two ask). Each field
 is compared against the value both sides had at the last sync: a one-sided change flows to the other side; when both
 changed, the field's policy decides (`catalog`, `immich`, `newest` — the default —, or `ask`). Settings:
 `immich.setSync {config}` (per-field `direction` and `policy`, `favorite`, `description`, `intervalMinutes`).
@@ -246,6 +252,12 @@ upload is checked by SHA-1 first, so Immich never stores a duplicate; an origina
 of the original. Re-publishing
 uploads the new render, moves album membership and sends the old render to Immich's trash; removing a photo from the
 collection takes it out of the album (its render goes to the trash only with `deleteRemoved`).
+
+A library imported from Lightroom Classic can take over what Lightroom's Immich Publisher plug-in published:
+`library.importLightroomPublish` ([lightroom-catalog-import.md](lightroom-catalog-import.md), *Publish services*)
+makes the service and its collections and records each published asset as the photo's render, so a run sends only
+new and modified photos. Re-publishing such a photo leaves the plug-in's asset in Immich (taken out of the album, not
+trashed: only assets the app uploaded are).
 
 The album is remembered by id (`<library>/Immich/publish/<service>-<collection>.album`): renaming the collection, or
 moving it into another collection set, renames the same Immich album on the next publish run. Collection sets inside

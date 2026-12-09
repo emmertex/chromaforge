@@ -7,7 +7,9 @@
 //! transformed px → (inverse perspective) → lens-corrected px → (manual distortion, embedded DNG warp,
 //! per-channel lateral CA scale) → source px
 //!
-//! plus a radial vignetting gain evaluated at the source position. Every parameter is relative (normalized radii,
+//! plus a radial vignetting gain evaluated at the source position (an embedded `FixVignetteRadial` too, whatever its
+//! place in the file's opcode list: `lcc_raw::opcodes::apply_list3` follows the list order, so a list that warps first
+//! differs from this render; `engine/src/tests_lens_parity.rs` pins both). Every parameter is relative (normalized radii,
 //! dimensionless scales), so a 400 px preview and a full-size export are warped identically.
 //!
 //! Also here: automatic lateral chromatic aberration estimation ([`estimate_lateral_ca`]) and [`defringe`].
@@ -103,31 +105,49 @@ impl Warp {
         Point::new(self.w / 2.0, self.h / 2.0)
     }
 
+    // The embedded lens's parts that are in effect. A part acts only when its strength is not 0 AND the lens
+    // carries it; every predicate below and the map itself ask these, so a new lens part is added in one place.
+
+    /// The embedded `WarpRectilinear` distortion, when the profile's distortion strength is not 0.
+    fn lens_warp(&self) -> Option<EmbeddedWarp> {
+        if self.lens_dist != 0.0 { self.lens.and_then(|l| l.warp) } else { None }
+    }
+
+    /// The embedded `WarpRectilinear2` chain, when the profile's distortion strength is not 0.
+    fn lens_stages(&self) -> Option<EmbeddedLens> {
+        if self.lens_dist != 0.0 { self.lens.filter(|l| l.has_stages()) } else { None }
+    }
+
+    /// The embedded `FixVignetteRadial`, when the profile's vignetting strength is not 0.
+    fn lens_vignette(&self) -> Option<EmbeddedVignette> {
+        if self.lens_vig != 0.0 { self.lens.and_then(|l| l.vignette) } else { None }
+    }
+
     /// Whether pixels move at all.
     pub fn moves_pixels(&self) -> bool {
         self.persp != Homography::IDENTITY
             || self.k1 != 0.0
             || self.ca.iter().any(|c| *c != 0.0)
-            || (self.lens_dist != 0.0 && self.lens.is_some_and(|l| l.warp.is_some() || l.has_stages()))
+            || self.lens_warp().is_some()
+            || self.lens_stages().is_some()
     }
 
     /// Whether the embedded lens warp is a `WarpRectilinear2` chain, whose degree-14 polynomials are ill-conditioned
     /// in `f32` (terms of 1e5 cancelling to 1): a renderer that works in `f32` must sample on the CPU.
     pub fn needs_f64(&self) -> bool {
-        self.lens_dist != 0.0 && self.lens.is_some_and(|l| l.has_stages())
+        self.lens_stages().is_some()
     }
 
     /// Whether the colour planes are sampled at different positions.
     pub fn per_channel(&self) -> bool {
         self.ca[0] != self.ca[1]
             || self.ca[1] != self.ca[2]
-            || (self.lens_dist != 0.0 && self.lens.and_then(|l| l.warp).is_some_and(|w| w.planes[0] != w.planes[1] || w.planes[1] != w.planes[2]))
-            || (self.lens_dist != 0.0
-                && self.lens.is_some_and(|l| l.stages.iter().flatten().any(|s| s.planes[0] != s.planes[1] || s.planes[1] != s.planes[2])))
+            || self.lens_warp().is_some_and(|w| w.planes[0] != w.planes[1] || w.planes[1] != w.planes[2])
+            || self.lens_stages().is_some_and(|l| l.stages.iter().flatten().any(|s| s.planes[0] != s.planes[1] || s.planes[1] != s.planes[2]))
     }
 
     pub fn has_gain(&self) -> bool {
-        self.vig_stops != 0.0 || (self.lens_vig != 0.0 && self.lens.is_some_and(|l| l.vignette.is_some())) || self.field_amount() != 0.0
+        self.vig_stops != 0.0 || self.lens_vignette().is_some() || self.field_amount() != 0.0
     }
 
     /// The flat-field map's amount (0 without one).
@@ -182,15 +202,11 @@ impl Warp {
             let f = r2 * self.k1 + 1.0;
             (qx, qy) = (dx * f + c.x, dy * f + c.y);
         }
-        if self.lens_dist != 0.0
-            && let Some(wp) = self.lens.and_then(|l| l.warp)
-        {
+        if let Some(wp) = self.lens_warp() {
             let (sx, sy) = embedded_warp_real(&wp, qx, qy, ch, self.w, self.h);
             (qx, qy) = (qx + (sx - qx) * self.lens_dist, qy + (sy - qy) * self.lens_dist);
         }
-        if self.lens_dist != 0.0
-            && let Some(l) = self.lens.filter(|l| l.has_stages())
-        {
+        if let Some(l) = self.lens_stages() {
             // each opcode warps the image the one before it made, so the last one maps the output position first
             let (mut sx, mut sy) = (qx, qy);
             for st in l.stages.iter().rev().flatten() {
@@ -251,9 +267,7 @@ impl Warp {
             let r = (src.dist(self.centre()) / hd).min(1.5);
             g *= (self.vig_stops * r.powf(self.vig_power)).exp2();
         }
-        if self.lens_vig != 0.0
-            && let Some(v) = self.lens.and_then(|l| l.vignette)
-        {
+        if let Some(v) = self.lens_vignette() {
             g *= 1.0 + (embedded_vignette_gain(&v, src, self.w, self.h) - 1.0) * self.lens_vig;
         }
         if let Some(f) = self.field.as_deref()
@@ -373,17 +387,12 @@ pub fn embedded_warp(wp: &EmbeddedWarp, p: Point, ch: usize, w: f64, h: f64) -> 
     Point::new(x, y)
 }
 
-/// [`embedded_warp`] for any [`Real`].
+/// [`embedded_warp`] for any [`Real`]: the frame (centre, radius) of the lens in the image's edge units around
+/// `lcc_raw`'s one definition of the model ([`lcc_raw::opcodes::rectilinear_offsets`]).
 fn embedded_warp_real<T: Real>(wp: &EmbeddedWarp, x: T, y: T, ch: usize, w: f64, h: f64) -> (T, T) {
     let (cx, cy) = (wp.center.x * w, wp.center.y * h);
     let m = (wp.radius * w.max(h)).max(1e-9);
-    let [kr0, kr1, kr2, kr3, kt0, kt1] = wp.planes[ch.min(2)];
-    let dx = (x - cx) / m;
-    let dy = (y - cy) / m;
-    let r2 = dx * dx + dy * dy;
-    let f = (((r2 * kr3 + kr2) * r2 + kr1) * r2) + kr0;
-    let sx = dx * f + dx * (kt0 * 2.0) * dy + (r2 + dx * 2.0 * dx) * kt1;
-    let sy = dy * f + dx * (kt1 * 2.0) * dy + (r2 + dy * 2.0 * dy) * kt0;
+    let (sx, sy) = lcc_raw::opcodes::rectilinear_offsets(&wp.planes[ch.min(2)], (x - cx) / m, (y - cy) / m);
     (sx * m + cx, sy * m + cy)
 }
 
@@ -393,24 +402,14 @@ pub fn embedded_stage(st: &EmbeddedWarpStage, p: Point, ch: usize, w: f64, h: f6
     Point::new(x, y)
 }
 
-/// [`embedded_stage`] for any [`Real`]: DNG specification 1.6.0.0, "WarpRectilinear2" — the radial term is
-/// `f(clamp(r, min_valid_radius, max_valid_radius))` with `f(r) = Σ krₚ rᵖ` (p = 0..14), used as `d·f` or, with
-/// `reciprocalRadial`, `d/f`; the tangential terms are those of `WarpRectilinear` (with the unclamped `r`).
+/// [`embedded_stage`] for any [`Real`]: the frame (centre, radius) of the stage in the image's edge units around
+/// `lcc_raw`'s one definition of the model ([`lcc_raw::opcodes::rectilinear2_offsets`], DNG specification 1.6.0.0,
+/// "WarpRectilinear2"), so a degenerate set (a factor that is not finite, NaN valid radii) leaves a pixel alone here
+/// exactly as it does in the raw appliers.
 fn embedded_stage_real<T: Real>(st: &EmbeddedWarpStage, x: T, y: T, ch: usize, w: f64, h: f64) -> (T, T) {
     let (cx, cy) = (st.center.x * w, st.center.y * h);
     let m = (st.radius * w.max(h)).max(1e-9);
-    let k = &st.planes[ch.min(2)];
-    let dx = (x - cx) / m;
-    let dy = (y - cy) / m;
-    let r2 = dx * dx + dy * dy;
-    let r = r2.sqrt_nonneg().clamp_range(k[17], k[18]);
-    let mut f = r * k[14] + k[13];
-    for &c in k[..13].iter().rev() {
-        f = f * r + c;
-    }
-    let (rx, ry) = if st.reciprocal { (dx / f, dy / f) } else { (dx * f, dy * f) };
-    let sx = rx + dx * (k[15] * 2.0) * dy + (r2 + dx * 2.0 * dx) * k[16];
-    let sy = ry + dx * (k[16] * 2.0) * dy + (r2 + dy * 2.0 * dy) * k[15];
+    let (sx, sy) = lcc_raw::opcodes::rectilinear2_offsets(&st.planes[ch.min(2)], st.reciprocal, (x - cx) / m, (y - cy) / m);
     (sx * m + cx, sy * m + cy)
 }
 
@@ -419,13 +418,7 @@ pub fn embedded_vignette_gain(v: &EmbeddedVignette, p: Point, w: f64, h: f64) ->
     let (cx, cy) = (v.center.x * w, v.center.y * h);
     let m = (v.radius * w.max(h)).max(1e-9);
     let r2 = ((p.x - cx).powi(2) + (p.y - cy).powi(2)) / (m * m);
-    let mut g = 1.0;
-    let mut rp = r2;
-    for k in v.k {
-        g += k * rp;
-        rp *= r2;
-    }
-    g
+    lcc_raw::opcodes::vignette_gain(&v.k, r2)
 }
 
 /// Re-express embedded lens data (relative to a `w × h` image) for the image after orientation `o`.
@@ -484,33 +477,26 @@ pub fn reframe_lens(lens: &EmbeddedLens, from: [f64; 2], to: [f64; 2], origin: [
     // a centre (relative to `from`) relative to `to`, and the scale from a radius (relative to `from`) to `to`'s
     let centre = |c: Point| Point::new((c.x * fw - origin[0]) / tw.max(1e-9), (c.y * fh - origin[1]) / th.max(1e-9));
     let scale = |radius: f64| (to_radius * tw.max(th)) / (radius * fw.max(fh)).max(1e-9);
+    // the rescales are `lcc_raw`'s, the same ones `Opcode::cropped` writes a merged DNG's lens with
     let warp = lens.warp.map(|wp| {
         let s = scale(wp.radius);
-        let (s2, s4, s6) = (s * s, s.powi(4), s.powi(6));
-        let planes = wp.planes.map(|[a, b, c, d, kt0, kt1]| [a, b * s2, c * s4, d * s6, kt0 * s, kt1 * s]);
+        let planes = wp.planes.map(|mut k| {
+            lcc_raw::opcodes::rescale_rectilinear(&mut k, s);
+            k
+        });
         EmbeddedWarp { planes, center: centre(wp.center), radius: to_radius }
     });
     let vignette = lens.vignette.map(|v| {
         let s = scale(v.radius);
         let mut k = v.k;
-        let mut p = s * s;
-        for ki in &mut k {
-            *ki *= p;
-            p *= s * s;
-        }
+        lcc_raw::opcodes::rescale_vignette(&mut k, s);
         EmbeddedVignette { k, center: centre(v.center), radius: to_radius }
     });
     let stages = lens.stages.map(|st| {
         st.map(|st| {
             let s = scale(st.radius);
             let planes = st.planes.map(|mut k| {
-                let mut p = 1.0;
-                for kr in k.iter_mut().take(15) {
-                    *kr *= p;
-                    p *= s;
-                }
-                let [.., kt0, kt1, lo, hi] = &mut k;
-                (*kt0, *kt1, *lo, *hi) = (*kt0 * s, *kt1 * s, *lo / s, *hi / s);
+                lcc_raw::opcodes::rescale_rectilinear2(&mut k, s);
                 k
             });
             EmbeddedWarpStage { planes, center: centre(st.center), radius: to_radius, reciprocal: st.reciprocal }
@@ -558,9 +544,104 @@ pub(crate) fn fingerprint(img: &Rgb32f) -> u64 {
     h
 }
 
+/// Long edge (px) the lateral CA is estimated at. A bigger picture is shrunk to it first (box filter), so the
+/// estimate is the same whatever the size the render holds: the displacement the estimator can measure is bounded
+/// in pixels ([`CA_MAX_SHIFT`]), and the shift a given CA makes grows with the picture (`α · r`), so on the full-size
+/// frame a corner fringe of 3 px or more was beyond it and read as none, while the 2560 px preview of the same photo
+/// measured it: a preview that corrected what the export left. A picture smaller than this is analysed as it is.
+pub const CA_ANALYSIS_LONG: usize = 1024;
+/// The smallest side (px) the estimator works on; a smaller picture has no estimate. (It also keeps the borders below
+/// off each other: the scan runs from [`CA_BORDER`] px in.)
+const CA_MIN_SIDE: usize = 32;
+/// Margin (px, at the analysis size) the edge scan stays off the frame by.
+const CA_BORDER: usize = 6;
+/// Profile half length (px), samples per px of the displacement search, and the largest displacement (px) it accepts.
+const CA_HALF: i32 = 4;
+const CA_SUB: i32 = 20;
+const CA_MAX_SHIFT: i32 = 3;
+/// A match is accepted when the normalized sum of squared differences of the two profiles is below this share of
+/// its sample count (`2n (1 − corr)`: a correlation of 0.85).
+const CA_MATCH_SSD: f32 = 0.3;
+/// The fewest accepted observations a fit is made from.
+const CA_MIN_OBSERVATIONS: usize = 12;
+
 fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
+    if img.width.max(img.height) > CA_ANALYSIS_LONG {
+        return estimate_lateral_ca_at(&lcc_raster::resample::fit(img, CA_ANALYSIS_LONG, CA_ANALYSIS_LONG, lcc_raster::resample::Filter::Box));
+    }
+    estimate_lateral_ca_at(img)
+}
+
+/// Zero-mean, unit-variance copy of a profile in place; `false` (profile left as it was) when it has no contrast.
+fn znorm(v: &mut [f32]) -> bool {
+    let n = v.len() as f32;
+    let m = v.iter().sum::<f32>() / n;
+    let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt();
+    if sd.is_nan() || sd < 1e-5 {
+        return false;
+    }
+    v.iter_mut().for_each(|x| *x = (*x - m) / sd);
+    true
+}
+
+/// How far (px, along the profile) a plane's edge profile `fine` sits from the green one `reference`.
+///
+/// `reference` is the green profile at `2 · CA_HALF + 1` integer positions about the edge point, normalized
+/// ([`znorm`]); `fine` the other plane's samples every `1 / CA_SUB` px over `±(CA_HALF + CA_MAX_SHIFT)` px about it.
+/// The displacement `d / CA_SUB` whose window of `fine` best matches `reference`, when the match is good
+/// ([`CA_MATCH_SSD`]) and the displacement is inside the search (a best match on its edge, [`CA_MAX_SHIFT`] px, may
+/// be a better one outside it: rejected, not clipped).
+fn best_displacement(reference: &[f32], fine: &[f32]) -> Option<f64> {
+    let reach = CA_HALF + CA_MAX_SHIFT;
+    if reference.len() != (2 * CA_HALF + 1) as usize || fine.len() != (2 * reach * CA_SUB + 1) as usize {
+        return None;
+    }
+    let mut best = (f32::MAX, 0i32);
+    for d in -CA_MAX_SHIFT * CA_SUB..=CA_MAX_SHIFT * CA_SUB {
+        let mut prof: Vec<f32> = (-CA_HALF..=CA_HALF).filter_map(|t| fine.get(((t + reach) * CA_SUB + d) as usize).copied()).collect();
+        if prof.len() != reference.len() || !znorm(&mut prof) {
+            continue;
+        }
+        let ssd: f32 = prof.iter().zip(reference).map(|(a, b)| (a - b) * (a - b)).sum();
+        if ssd < best.0 {
+            best = (ssd, d);
+        }
+    }
+    let n = (2 * CA_HALF + 1) as f32;
+    (best.0 < CA_MATCH_SSD * n && best.1.abs() < CA_MAX_SHIFT * CA_SUB).then(|| best.1 as f64 / CA_SUB as f64)
+}
+
+/// The radial scale `α` of displacement = α · r from observations `(r, displacement, weight)`: a weighted least
+/// squares through the origin, refit twice without the residuals beyond 2.5 median deviations. `0` (no correction)
+/// from fewer than [`CA_MIN_OBSERVATIONS`] observations, and when the trimming would leave under 8.
+fn fit_scale(o: &[(f64, f64, f64)]) -> f64 {
+    if o.len() < CA_MIN_OBSERVATIONS {
+        return 0.0;
+    }
+    let solve = |o: &[&(f64, f64, f64)]| {
+        let (num, den) = o.iter().fold((0.0, 0.0), |(n, d), (r, dd, wt)| (n + wt * dd * r, d + wt * r * r));
+        if den > 0.0 { num / den } else { 0.0 }
+    };
+    let all: Vec<&(f64, f64, f64)> = o.iter().collect();
+    let mut a = solve(&all);
+    for _ in 0..2 {
+        let mut res: Vec<f64> = o.iter().map(|(r, d, _)| (d - a * r).abs()).collect();
+        res.sort_by(f64::total_cmp);
+        let mad = res.get(res.len() / 2).copied().unwrap_or(0.0).max(0.05);
+        let keep: Vec<&(f64, f64, f64)> = o.iter().filter(|(r, d, _)| (d - a * r).abs() <= 2.5 * mad).collect();
+        if keep.len() < 8 {
+            break;
+        }
+        a = solve(&keep);
+    }
+    a
+}
+
+/// [`estimate_lateral_ca`] on `img` as it is (at most [`CA_ANALYSIS_LONG`] on its long edge, for the numbers in px).
+fn estimate_lateral_ca_at(img: &Rgb32f) -> [f64; 2] {
     let (w, h) = (img.width, img.height);
-    if w < 32 || h < 32 {
+    // (a smaller picture has no estimate; the scan below needs a border's worth of rows and columns either side)
+    if w < CA_MIN_SIDE || h < CA_MIN_SIDE {
         return [0.0; 2];
     }
     let plane = |c: usize| -> Plane { img.map(|p| p[c]) };
@@ -572,9 +653,9 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     const CELLS: usize = 24;
     const PER_CELL: usize = 12;
     let mut cells: Vec<Vec<(f32, usize, usize)>> = vec![Vec::new(); CELLS * CELLS];
-    let at = |x: usize, y: usize| g.data[y * w + x];
-    for y in (6..h - 6).step_by(2) {
-        for x in (6..w - 6).step_by(2) {
+    let at = |x: usize, y: usize| g.data.get(y * w + x).copied().unwrap_or(0.0);
+    for y in (CA_BORDER..h - CA_BORDER).step_by(2) {
+        for x in (CA_BORDER..w - CA_BORDER).step_by(2) {
             let gx = at(x + 1, y) - at(x - 1, y);
             let gy = at(x, y + 1) - at(x, y - 1);
             let mag = gx.hypot(gy);
@@ -583,7 +664,8 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
             if rel < 0.2 {
                 continue;
             }
-            let (vx, vy) = (x as f64 - cx, y as f64 - cy);
+            // (the pixel's centre, in the same coordinates as the frame's centre)
+            let (vx, vy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
             let rr = vx.hypot(vy);
             if rr < 0.2 * hd {
                 continue;
@@ -605,84 +687,30 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
     }
     let pts: Vec<(f32, usize, usize)> = cells.into_iter().flatten().collect();
     // sub-pixel displacement of R and B against G along the radial direction
-    const HALF: i32 = 4; // profile half length (px)
-    const SUB: i32 = 20; // samples per px
-    const MAXD: i32 = 3; // max displacement (px)
-    let sample = |p: &Plane, x: f64, y: f64| -> f32 {
-        let fx = x.clamp(0.0, (w - 1) as f64);
-        let fy = y.clamp(0.0, (h - 1) as f64);
-        let (x0, y0) = (fx.floor() as usize, fy.floor() as usize);
-        let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
-        let (tx, ty) = ((fx - x0 as f64) as f32, (fy - y0 as f64) as f32);
-        let a = p.data[y0 * w + x0] + (p.data[y0 * w + x1] - p.data[y0 * w + x0]) * tx;
-        let b = p.data[y1 * w + x0] + (p.data[y1 * w + x1] - p.data[y1 * w + x0]) * tx;
-        a + (b - a) * ty
-    };
-    let znorm = |v: &mut [f32]| -> bool {
-        let n = v.len() as f32;
-        let m = v.iter().sum::<f32>() / n;
-        let sd = (v.iter().map(|x| (x - m) * (x - m)).sum::<f32>() / n).sqrt();
-        if sd < 1e-5 {
-            return false;
-        }
-        v.iter_mut().for_each(|x| *x = (*x - m) / sd);
-        true
-    };
     let mut obs: [Vec<(f64, f64, f64)>; 2] = [Vec::new(), Vec::new()];
     for &(wt, x, y) in &pts {
-        let (vx, vy) = (x as f64 - cx, y as f64 - cy);
+        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+        let (vx, vy) = (px - cx, py - cy);
         let rr = vx.hypot(vy);
         let (ux, uy) = (vx / rr, vy / rr);
-        let (px, py) = (x as f64, y as f64);
-        let mut gp: Vec<f32> = (-HALF..=HALF).map(|t| sample(g, px + ux * t as f64, py + uy * t as f64)).collect();
+        let mut gp: Vec<f32> = (-CA_HALF..=CA_HALF).map(|t| crate::geometry::bilinear_plane(g, px + ux * t as f64, py + uy * t as f64)).collect();
         if !znorm(&mut gp) {
             continue;
         }
         for (k, ch) in [0usize, 2].into_iter().enumerate() {
-            let reach = HALF + MAXD;
-            let fine: Vec<f32> =
-                (-reach * SUB..=reach * SUB).map(|i| sample(&planes[ch], px + ux * i as f64 / SUB as f64, py + uy * i as f64 / SUB as f64)).collect();
-            let mut best = (f32::MAX, 0i32);
-            for d in -MAXD * SUB..=MAXD * SUB {
-                let mut prof: Vec<f32> = (-HALF..=HALF).map(|t| fine[((t + reach) * SUB + d) as usize]).collect();
-                if !znorm(&mut prof) {
-                    continue;
-                }
-                let ssd: f32 = prof.iter().zip(&gp).map(|(a, b)| (a - b) * (a - b)).sum();
-                if ssd < best.0 {
-                    best = (ssd, d);
-                }
-            }
-            // normalized SSD = 2n(1 − corr): require a good match
-            let n = (2 * HALF + 1) as f32;
-            if best.0 < 0.3 * n && best.1.abs() < MAXD * SUB {
-                obs[k].push((rr, best.1 as f64 / SUB as f64, wt as f64));
+            let reach = CA_HALF + CA_MAX_SHIFT;
+            let fine: Vec<f32> = (-reach * CA_SUB..=reach * CA_SUB)
+                .map(|i| {
+                    let t = i as f64 / CA_SUB as f64;
+                    crate::geometry::bilinear_plane(&planes[ch], px + ux * t, py + uy * t)
+                })
+                .collect();
+            if let Some(d) = best_displacement(&gp, &fine) {
+                obs[k].push((rr, d, wt as f64));
             }
         }
     }
-    let fit = |o: &[(f64, f64, f64)]| -> f64 {
-        if o.len() < 12 {
-            return 0.0;
-        }
-        let solve = |o: &[&(f64, f64, f64)]| {
-            let (num, den) = o.iter().fold((0.0, 0.0), |(n, d), (r, dd, wt)| (n + wt * dd * r, d + wt * r * r));
-            if den > 0.0 { num / den } else { 0.0 }
-        };
-        let all: Vec<&(f64, f64, f64)> = o.iter().collect();
-        let mut a = solve(&all);
-        for _ in 0..2 {
-            let mut res: Vec<f64> = o.iter().map(|(r, d, _)| (d - a * r).abs()).collect();
-            res.sort_by(f64::total_cmp);
-            let mad = res[res.len() / 2].max(0.05);
-            let keep: Vec<&(f64, f64, f64)> = o.iter().filter(|(r, d, _)| (d - a * r).abs() <= 2.5 * mad).collect();
-            if keep.len() < 8 {
-                break;
-            }
-            a = solve(&keep);
-        }
-        a
-    };
-    [fit(&obs[0]), fit(&obs[1])]
+    [fit_scale(&obs[0]), fit_scale(&obs[1])]
 }
 
 // ------------------------------------------------------------------------------------------ defringe
@@ -691,14 +719,20 @@ fn estimate_lateral_ca_uncached(img: &Rgb32f) -> [f64; 2] {
 const PURPLE_HUES: (f32, f32) = (240.0, 360.0);
 const GREEN_HUES: (f32, f32) = (90.0, 210.0);
 
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
-}
+/// Defringe acts where the lightness range around a pixel (OkLab L, max − min over the filter's window) rises through this
+/// smoothstep: from no edge to a full one. The GPU kernel reads these numbers from the prelude
+/// (`lcc_gpu`'s `constants()`), so the two cannot differ.
+pub const DEFRINGE_EDGE: [f32; 2] = [0.08, 0.25];
+/// ... and where the pixel's OkLab chroma rises through this one: a near-grey pixel has no fringe colour to take out.
+pub const DEFRINGE_CHROMA: [f32; 2] = [0.015, 0.05];
+/// The soft shoulder (degrees of OkLab hue) outside a hue range in which its weight falls from 1 to 0.
+pub const DEFRINGE_HUE_FEATHER: f32 = 8.0;
+
+use lcc_raster::smoothstep;
 
 /// Membership of hue `h` (deg) in `[lo, hi]` (deg) with soft shoulders.
 fn hue_weight(h: f32, lo: f32, hi: f32) -> f32 {
-    let feather = 8.0;
+    let feather = DEFRINGE_HUE_FEATHER;
     let mid = (lo + hi) / 2.0;
     let half = (hi - lo) / 2.0;
     let mut d = (h - mid).abs() % 360.0;
@@ -751,6 +785,14 @@ pub fn defringe_params(s: &DevelopSettings, scale: f64, w: usize, h: usize) -> O
     })
 }
 
+/// How far (output pixels) Defringe reads around a pixel it changes: the radius of the min / max filter that gives the
+/// edge contrast. A windowed render holds this much more around itself to match the whole render ([`crate::plan`]); 0
+/// when it does nothing. `scale`: output pixels per reference pixel, as [`defringe`] takes it.
+pub fn defringe_reach(s: &DevelopSettings, scale: f64) -> f64 {
+    // (the radius is only held to the picture's size, which no window or frame is asked to be larger than here)
+    defringe_params(s, scale, usize::MAX, usize::MAX).map_or(0.0, |p| p.radius as f64)
+}
+
 /// Defringe: desaturate purple / green colour fringes that sit next to high-contrast edges. `scale` is output
 /// pixels per reference pixel (output long edge / [`DEFRINGE_REF_LONG`]) so the fringe width is the same
 /// fraction of the image at any size.
@@ -760,19 +802,20 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
         return;
     };
     // perceptual lightness and its local range (dilated contrast)
-    let lab: Vec<[f32; 3]> = img.data.iter().map(|p| oklab_from_2020([p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)])).collect();
-    let l = Plane { width: w, height: h, data: lab.iter().map(|p| p[0]).collect() };
-    let (lo, hi) = (min_filter(&l, radius, false), min_filter(&l, radius, true));
+    // (rows in parallel, as the filters and the blend are; idea from upstream #5274)
+    let lab = img.map(|p| oklab_from_2020(p.map(|c| c.max(0.0))));
+    let l = lab.map(|p| p[0]);
+    let (lo, hi) = (lcc_raster::morph::min_filter(&l, radius), lcc_raster::morph::max_filter(&l, radius));
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
             let i = y * w + x;
-            let edge = smoothstep(0.08, 0.25, hi.data[i] - lo.data[i]);
+            let edge = smoothstep(DEFRINGE_EDGE[0], DEFRINGE_EDGE[1], hi.data[i] - lo.data[i]);
             if edge <= 0.0 {
                 continue;
             }
-            let [ll, a, b] = lab[i];
+            let [ll, a, b] = lab.data[i];
             let c = a.hypot(b);
-            let chroma_w = smoothstep(0.015, 0.05, c);
+            let chroma_w = smoothstep(DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1], c);
             if chroma_w <= 0.0 {
                 continue;
             }
@@ -787,90 +830,23 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
     });
 }
 
-/// Separable square min (or max) filter of radius `r`, linear in the pixels whatever `r` is (a
-/// crop can make the radius as wide as the output, and a scan of every neighbourhood was then
-/// cubic in the side). Adapted from upstream #3681.
-fn min_filter(p: &Plane, r: usize, max: bool) -> Plane {
-    let (w, h) = (p.width, p.height);
-    let mut tmp = Plane::new(w, h);
-    for_rows(&mut tmp.data, w, |y, row| extreme_1d(&p.data[y * w..(y + 1) * w], r, max, row));
-    // the vertical pass runs along the rows of the transposed plane
-    let mut t = vec![0f32; w * h];
-    for (i, v) in tmp.data.iter().enumerate() {
-        t[(i % w) * h + i / w] = *v;
-    }
-    // each buffer goes once the next is built, so no more than three planes are alive at once
-    drop(tmp);
-    let mut tt = vec![0f32; w * h];
-    for_rows(&mut tt, h, |x, col| extreme_1d(&t[x * h..(x + 1) * h], r, max, col));
-    drop(t);
-    let mut out = Plane::new(w, h);
-    for (i, v) in tt.iter().enumerate() {
-        out.data[(i % h) * w + i / h] = *v;
-    }
-    out
-}
-
-/// `out[x]` = the min (or max) of `src[x - r ..= x + r]` clipped to the slice, by the van Herk /
-/// Gil–Werman blocks: three passes over the line however wide the window.
-fn extreme_1d(src: &[f32], r: usize, max: bool, out: &mut [f32]) {
-    let n = src.len();
-    if n == 0 {
-        return;
-    }
-    // past the line's length a wider window takes in nothing more
-    let r = r.min(n);
-    let id = if max { f32::NEG_INFINITY } else { f32::INFINITY };
-    let pick = |a: f32, b: f32| if max { a.max(b) } else { a.min(b) };
-    let (k, m) = (2 * r + 1, n + 2 * r);
-    let pad = |i: usize| if i < r || i >= r + n { id } else { src.get(i - r).copied().unwrap_or(id) };
-    let mut g = vec![id; m];
-    let mut hh = vec![id; m];
-    for i in 0..m {
-        g[i] = if i % k == 0 { pad(i) } else { pick(g[i - 1], pad(i)) };
-    }
-    for i in (0..m).rev() {
-        hh[i] = if i % k == k - 1 || i == m - 1 { pad(i) } else { pick(hh[i + 1], pad(i)) };
-    }
-    for (x, o) in out.iter_mut().enumerate().take(n) {
-        *o = pick(hh[x], g[x + k - 1]);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The linear min/max filter gives what a scan of every neighbourhood gives, for every radius (also past the plane).
+    /// An empty image (no pixel to sample) has a fingerprint, its dimensions' (indexing its first pixel panicked); two images
+    /// differ in it by size and by what a sample of their pixels holds, and the same one gives the same.
     #[test]
-    fn the_linear_min_max_filter_matches_a_scan_of_every_neighbourhood() {
-        let (w, h) = (13usize, 9usize);
-        let mut p = Plane::new(w, h);
-        let mut seed = 12345u32;
-        for v in p.data.iter_mut() {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            *v = (seed >> 8) as f32 / 16_777_216.0;
-        }
-        for max in [false, true] {
-            for r in [0usize, 1, 2, 5, 8, 20] {
-                let got = min_filter(&p, r, max);
-                for y in 0..h {
-                    for x in 0..w {
-                        let mut m = p.data[y * w + x];
-                        for yy in y.saturating_sub(r)..=(y + r).min(h - 1) {
-                            for xx in x.saturating_sub(r)..=(x + r).min(w - 1) {
-                                let v = p.data[yy * w + xx];
-                                m = if max { m.max(v) } else { m.min(v) };
-                            }
-                        }
-                        assert_eq!(got.data[y * w + x], m, "r {r} max {max} at {x},{y}");
-                    }
-                }
-            }
-        }
+    fn an_empty_image_has_a_fingerprint() {
+        let (a, b, c) = (Rgb32f::new(0, 0), Rgb32f::new(0, 7), Rgb32f::new(7, 0));
+        assert_eq!(fingerprint(&a), fingerprint(&Rgb32f::new(0, 0)));
+        assert!(fingerprint(&a) != fingerprint(&b) && fingerprint(&b) != fingerprint(&c), "the dimensions are the fingerprint");
+        let (x, y) = (Rgb32f::filled(16, 16, [0.2; 3]), Rgb32f::filled(16, 16, [0.3; 3]));
+        assert_eq!(fingerprint(&x), fingerprint(&x.clone()));
+        assert!(fingerprint(&x) != fingerprint(&y), "the pixels are");
+        assert!(fingerprint(&x) != fingerprint(&Rgb32f::filled(8, 32, [0.2; 3])), "and so is the shape of the same count");
     }
 
-    // An empty image (no pixel to sample) has a fingerprint, its dimensions' (indexing its first pixel panicked)
     /// splitmix64: deterministic pseudo-random numbers for the warp tests.
     struct Rng(u64);
 
@@ -1038,6 +1014,51 @@ mod tests {
         }
     }
 
+    /// A stage whose radial factor is degenerate (exactly 0 or a denormal with `reciprocalRadial`, a NaN coefficient: the
+    /// pixel stays where it is, as in `lcc_raw`) is evaluated block-wise as it is pixel-wise: a block is decided only when
+    /// every pixel in it agrees, and a block whose factor cannot be told finite is left to the pixels.
+    #[test]
+    fn block_coverage_with_degenerate_stages_agrees_with_every_pixel() {
+        let c = Point::new(0.52, 0.48);
+        let tangential = [(15, 0.002), (16, -0.001)];
+        let mk = |kr: &[(usize, f64)], reciprocal| stage(&[kr, &tangential].concat(), c, 0.6, reciprocal);
+        let ordinary = mk(&[(0, 1.0), (1, -0.04), (2, 0.02)], false);
+        let degenerate = [
+            ("zero factor", mk(&[], true)),
+            ("denormal factor", mk(&[(0, f64::MIN_POSITIVE / 4.0)], true)),
+            ("NaN coefficient", mk(&[(0, 1.0), (1, f64::NAN)], false)),
+        ];
+        let mut s = DevelopSettings::default();
+        s.optics.lens_profile = true;
+        s.geometry.horizontal = -10.0;
+        for (name, bad) in degenerate {
+            for stages in [[bad, ordinary], [ordinary, bad]] {
+                let mut lens = EmbeddedLens::default();
+                for (slot, st) in lens.stages.iter_mut().zip(stages) {
+                    *slot = Some(st);
+                }
+                let f = crate::geometry::Frame::with_lens(900, 600, &s, true, Some(&lens));
+                let wp = f.warp.as_ref().expect("warp");
+                let (w, h) = f.fit(400, 400);
+                let o2t = f.out_to_oriented(w, h);
+                // (a block whose factor cannot be told finite is undecided, so there may be little or nothing to compare)
+                for (tw, th) in [(32, 8), (7, 5)] {
+                    for y0 in (0..h).step_by(th) {
+                        for x0 in (0..w).step_by(tw) {
+                            let (x1, y1) = ((x0 + tw).min(w), (y0 + th).min(h));
+                            let Some(all) = wp.block_coverage(&o2t, x0, x1, y0, y1) else { continue };
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    assert_eq!(wp.covers(&o2t, x, y), all, "{name}: pixel {x},{y} in block {x0}..{x1} × {y0}..{y1}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn warp_identity_and_distortion_direction() {
         let s = DevelopSettings::default();
@@ -1050,6 +1071,29 @@ mod tests {
         assert!(q.x > 0.0 && q.y > 0.0);
         let c = wp.to_source(Point::new(150.0, 100.0), 1);
         assert!(c.dist(Point::new(150.0, 100.0)) < 1e-9);
+    }
+
+    /// The manual vignetting slider (the test the cleanup of 48a277e97 deleted): the centre is untouched, the corners are
+    /// brightened (+100 is 1.5 stops at the corners, 2.8×) more than the middle of the way out, and a negative amount darkens
+    /// them; the midpoint moves where the lift starts.
+    #[test]
+    fn manual_vignette_brightens_corners() {
+        let gain_at = |amount: f64, midpoint: f64, at: Point| {
+            let mut s = DevelopSettings::default();
+            s.optics.vignetting = amount;
+            s.optics.vignetting_midpoint = midpoint;
+            Warp::from_settings(300.0, 200.0, &s, None).gain(at)
+        };
+        let (centre, halfway, corner) = (Point::new(150.0, 100.0), Point::new(75.0, 50.0), Point::new(0.0, 0.0));
+        assert!((gain_at(100.0, 50.0, centre) - 1.0).abs() < 1e-6, "the centre is not lifted");
+        let (h, c) = (gain_at(100.0, 50.0, halfway), gain_at(100.0, 50.0, corner));
+        assert!(c > 2.5 && c < 3.2, "+100 lifts the corners about 1.5 stops: {c}");
+        assert!(h > 1.0 && h < c, "half-way out is lifted less than the corner: {h} vs {c}");
+        let dark = gain_at(-100.0, 50.0, corner);
+        assert!(dark < 0.5 && dark > 0.2, "-100 darkens the corners: {dark}");
+        // a higher midpoint keeps the lift to the edge: less at half-way out
+        assert!(gain_at(100.0, 90.0, halfway) < h, "midpoint 90 vs 50 at half-way out");
+        assert!(gain_at(0.0, 50.0, corner) == 1.0, "no amount, no gain");
     }
 
     #[test]
@@ -1132,6 +1176,65 @@ mod tests {
         assert!(chain(&[st]).per_channel());
     }
 
+    /// `moves_pixels`, `needs_f64`, `per_channel` and `has_gain` say what the map really does, for every combination
+    /// of embedded lens parts (warp, `WarpRectilinear2` chain with equal or different planes, vignette) and strengths
+    /// (a part acts only when its strength is not 0 and the lens carries it). They are one rule written once
+    /// (`lens_warp`, `lens_stages`, `lens_vignette`); this ties each predicate to behaviour so a new lens part cannot
+    /// reach the map without them (or the other way round).
+    #[test]
+    fn the_lens_predicates_match_what_the_map_does() {
+        let c = Point::new(0.5, 0.5);
+        let probes = [Point::new(30.0, 20.0), Point::new(260.0, 40.0), Point::new(150.0, 100.0), Point::new(10.0, 190.0)];
+        let warp_of = |different_planes: bool| {
+            let mut planes = [[1.0, -0.05, 0.0, 0.0, 0.0, 0.0]; 3];
+            if different_planes {
+                planes[2][1] = -0.04;
+            }
+            EmbeddedWarp { planes, center: c, radius: 0.6 }
+        };
+        let stage_of = |different_planes: bool| {
+            let mut st = stage(&[(0, 1.0), (1, 0.1)], c, 0.6, false);
+            if different_planes {
+                st.planes[0][0] = 1.01;
+            }
+            st
+        };
+        let vignette = EmbeddedVignette { k: [0.3, 0.0, 0.0, 0.0, 0.0], center: c, radius: 0.6 };
+        let (mut seen, mut cases) = ([0usize; 4], 0usize);
+        for warp in [None, Some(false), Some(true)] {
+            for stages in [None, Some(false), Some(true)] {
+                for with_vignette in [false, true] {
+                    for (dist, vig) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                        let mut lens = EmbeddedLens { warp: warp.map(warp_of), vignette: with_vignette.then_some(vignette), ..Default::default() };
+                        if let Some(d) = stages {
+                            lens.stages[0] = Some(stage_of(d));
+                        }
+                        let mut wp = Warp::identity(300.0, 200.0);
+                        wp.lens = Some(lens);
+                        (wp.lens_dist, wp.lens_vig) = (dist, vig);
+                        cases += 1;
+                        let what = format!("warp {warp:?}, stages {stages:?}, vignette {with_vignette}, strengths {dist}/{vig}");
+                        let moves = probes.iter().any(|&p| wp.corrected_to_source(p, 1).dist(p) > 1e-9);
+                        let differs = probes.iter().any(|&p| wp.corrected_to_source(p, 0).dist(wp.corrected_to_source(p, 2)) > 1e-9);
+                        let gains = probes.iter().any(|&p| (wp.gain(p) - 1.0).abs() > 1e-6);
+                        assert_eq!(wp.moves_pixels(), moves, "moves_pixels: {what}");
+                        assert_eq!(wp.per_channel(), differs, "per_channel: {what}");
+                        assert_eq!(wp.has_gain(), gains, "has_gain: {what}");
+                        assert_eq!(wp.needs_f64(), dist != 0.0 && stages.is_some(), "needs_f64: {what}");
+                        for (n, b) in seen.iter_mut().zip([moves, differs, gains, wp.needs_f64()]) {
+                            *n += usize::from(b);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 0 && n < cases), "every predicate is both true and false somewhere: {seen:?}");
+        // a lens that carries nothing, at full strength, does nothing
+        let mut empty = Warp::identity(300.0, 200.0);
+        (empty.lens, empty.lens_dist, empty.lens_vig) = (Some(EmbeddedLens::default()), 1.0, 1.0);
+        assert!(empty.is_identity() && !empty.needs_f64());
+    }
+
     #[test]
     fn warp_rectilinear2_valid_radius_clamps_the_polynomial() {
         let c = Point::new(0.5, 0.5);
@@ -1208,6 +1311,253 @@ mod tests {
         assert_eq!(reorient_lens(&lens, Orientation::Normal, 300.0, 200.0), lens);
     }
 
+    // ---- lateral CA estimation
+
+    /// The green profile `reference` (normalized, `2 · CA_HALF + 1` samples) of a soft edge and the other plane's `fine`
+    /// samples (every `1 / CA_SUB` px over `±(CA_HALF + CA_MAX_SHIFT)` px) of `shape(position)`.
+    fn profiles(shape: impl Fn(f64) -> f64, reference_shape: impl Fn(f64) -> f64) -> (Vec<f32>, Vec<f32>) {
+        let mut reference: Vec<f32> = (-CA_HALF..=CA_HALF).map(|t| reference_shape(t as f64) as f32).collect();
+        assert!(znorm(&mut reference));
+        let reach = CA_HALF + CA_MAX_SHIFT;
+        let fine = (-reach * CA_SUB..=reach * CA_SUB).map(|i| shape(i as f64 / CA_SUB as f64) as f32).collect();
+        (reference, fine)
+    }
+
+    fn soft_step(t: f64) -> f64 {
+        1.0 / (1.0 + (-t / 0.8).exp())
+    }
+
+    /// The displacement search finds an edge shifted by `s` px, in sign and size (a positive shift: the plane's edge sits
+    /// further out along the profile), exactly at the search's resolution.
+    #[test]
+    fn the_displacement_search_recovers_a_shifted_edge() {
+        for s in [0.0, 0.05, 1.0, -1.7, 2.45, -2.45] {
+            let (reference, fine) = profiles(|t| soft_step(t - s), soft_step);
+            let got = best_displacement(&reference, &fine).expect("a clean match");
+            assert!((got - s).abs() < 1e-9, "shift {s}: found {got}");
+        }
+    }
+
+    /// The search's reach: a displacement of `CA_MAX_SHIFT` px is rejected (the best match is on the edge of the search,
+    /// where a better one may lie outside it), one step inside it is accepted. Both signs.
+    #[test]
+    fn the_displacement_search_rejects_a_shift_at_its_limit() {
+        let step = 1.0 / CA_SUB as f64;
+        for sign in [1.0, -1.0] {
+            let limit = sign * f64::from(CA_MAX_SHIFT);
+            let (reference, fine) = profiles(|t| soft_step(t - limit), soft_step);
+            assert_eq!(best_displacement(&reference, &fine), None, "a shift of {limit} px");
+            let (reference, fine) = profiles(|t| soft_step(t - (limit - sign * step)), soft_step);
+            let got = best_displacement(&reference, &fine).expect("one step inside the limit");
+            assert!((got - (limit - sign * step)).abs() < 1e-9, "{got}");
+        }
+    }
+
+    /// The match gate: a plane whose profile is not the green one's (here a thin line where green has an edge: the colour
+    /// is not the same structure) is not measured, however it is shifted, instead of being taken as the nearest shift.
+    #[test]
+    fn the_displacement_search_gives_no_displacement_for_a_profile_that_does_not_match() {
+        for s in [0.0, 0.7, -1.3] {
+            let (reference, fine) = profiles(|t| (-(t - s) * (t - s) / (2.0 * 0.5 * 0.5)).exp(), soft_step);
+            assert_eq!(best_displacement(&reference, &fine), None, "thin line at {s}");
+        }
+        // an edge with the same shape but the other way round is not a match either (anti-correlated)
+        let (reference, fine) = profiles(|t| 1.0 - soft_step(t), soft_step);
+        assert_eq!(best_displacement(&reference, &fine), None);
+        // a flat plane has no profile to measure
+        let (reference, fine) = profiles(|_| 0.4, soft_step);
+        assert_eq!(best_displacement(&reference, &fine), None);
+        // and wrong-sized inputs are none, not a panic
+        assert_eq!(best_displacement(&reference[..3], &fine), None);
+        assert_eq!(best_displacement(&reference, &fine[..10]), None);
+    }
+
+    /// The fit takes `n` observations of displacement = `a · r` (with a little spread in r) and gives `a` back from
+    /// [`CA_MIN_OBSERVATIONS`] of them, nothing from one fewer.
+    #[test]
+    fn the_fit_needs_a_dozen_observations() {
+        let a = 0.0017;
+        let obs = |n: usize| -> Vec<(f64, f64, f64)> { (0..n).map(|i| (150.0 + 20.0 * i as f64, a * (150.0 + 20.0 * i as f64), 1.0)).collect() };
+        assert_eq!(fit_scale(&obs(CA_MIN_OBSERVATIONS - 1)), 0.0, "one fewer than the minimum");
+        assert_eq!(fit_scale(&[]), 0.0);
+        assert_eq!(fit_scale(&obs(1)), 0.0, "a single point is not a fit");
+        let got = fit_scale(&obs(CA_MIN_OBSERVATIONS));
+        assert!((got - a).abs() < 1e-12, "{got}");
+        assert!((fit_scale(&obs(CA_MIN_OBSERVATIONS + 1)) - a).abs() < 1e-12);
+    }
+
+    /// Outliers (a wrongly matched edge, a moving object) do not pull the fit: 24 observations on `a · r` with 5 wild ones
+    /// give `a` back to a hair; the same observations with no trimming would not. Opposite signs of `a` too.
+    #[test]
+    fn the_fit_trims_outliers() {
+        for a in [0.0017, -0.0021] {
+            let mut obs: Vec<(f64, f64, f64)> = (0..24).map(|i| (150.0 + 15.0 * i as f64, a * (150.0 + 15.0 * i as f64), 1.0)).collect();
+            for (i, d) in [(3, 2.9), (9, -2.9), (14, 2.5), (18, -2.7), (21, 2.8)] {
+                obs[i].1 += d;
+            }
+            let got = fit_scale(&obs);
+            assert!((got - a).abs() < 0.00005, "a {a}: fit {got}");
+        }
+    }
+
+    /// Trimming never leaves fewer than 8 observations: with 12 of which 5 are wild (7 agree), dropping them would leave 7,
+    /// so the fit stays the plain least squares of all twelve rather than a fit of seven.
+    #[test]
+    fn the_fit_does_not_trim_down_to_fewer_than_eight() {
+        let a = 0.002;
+        let mut obs: Vec<(f64, f64, f64)> = (0..12).map(|i| (200.0 + 25.0 * i as f64, a * (200.0 + 25.0 * i as f64), 1.0)).collect();
+        for (i, off) in [(1, 6.0), (3, -6.0), (5, 6.0), (8, -6.0), (10, 6.0)] {
+            obs[i].1 += off;
+        }
+        let plain = obs.iter().map(|(r, d, _)| d * r).sum::<f64>() / obs.iter().map(|(r, _, _)| r * r).sum::<f64>();
+        assert!((plain - a).abs() > 0.0005, "the outliers do pull the plain fit ({plain})");
+        let got = fit_scale(&obs);
+        assert!((got - plain).abs() < 1e-12, "fit {got}, plain {plain}");
+        // eight agreeing among 12 can be trimmed to: 4 wild ones (balanced, so the first fit is not off) go
+        let mut obs8: Vec<(f64, f64, f64)> = (0..12).map(|i| (200.0 + 25.0 * i as f64, a * (200.0 + 25.0 * i as f64), 1.0)).collect();
+        for (i, off) in [(1, 6.0), (3, -6.0), (5, 6.0), (8, -6.0)] {
+            obs8[i].1 += off;
+        }
+        assert!((fit_scale(&obs8) - a).abs() < 1e-9, "{}", fit_scale(&obs8));
+    }
+
+    /// The estimator recovers the CA of a disc grid whose red plane is magnified by 0.004 and blue by −0.003 (red edges
+    /// at `r (1 + α_R)`), and finds none in a grid without any (the test the cleanup of 48a277e97 deleted).
+    #[test]
+    fn ca_estimate_recovers_scale() {
+        let img = crate::tests_geometry::ca_grid(600, 400, 0.004, -0.003);
+        let [r, b] = estimate_lateral_ca_uncached(&img);
+        assert!((r - 0.004).abs() < 0.0008, "red {r}");
+        assert!((b + 0.003).abs() < 0.0008, "blue {b}");
+        let clean = crate::tests_geometry::ca_grid(600, 400, 0.0, 0.0);
+        let [r, b] = estimate_lateral_ca_uncached(&clean);
+        assert!(r.abs() < 0.0005 && b.abs() < 0.0005, "{r} {b}");
+    }
+
+    /// The estimate does not depend on the size the render holds the photo at: the same scene drawn at 1200, 2400 and
+    /// 4800 px on its long edge (a preview, the photo's full size, and above) gives the same CA. The estimator's
+    /// numbers are in pixels, and a fringe of `α · r` px grows with the picture: at 2400 px a corner fringe of 0.004 is
+    /// 5.8 px, beyond what it can measure, so the full-size render left uncorrected what the preview corrected.
+    #[test]
+    fn the_ca_estimate_is_the_same_at_every_size_of_the_photo() {
+        let truth = [0.004, -0.003];
+        let mut estimates = Vec::new();
+        for w in [1200usize, 2400, 4800] {
+            let img = crate::tests_geometry::ca_grid(w, w * 2 / 3, truth[0], truth[1]);
+            let est = estimate_lateral_ca_uncached(&img);
+            assert!((est[0] - truth[0]).abs() < 0.0008 && (est[1] - truth[1]).abs() < 0.0008, "{w} px: {est:?}");
+            estimates.push(est);
+        }
+        for e in &estimates {
+            assert!((e[0] - estimates[0][0]).abs() < 0.0004 && (e[1] - estimates[0][1]).abs() < 0.0004, "{estimates:?}");
+        }
+        // a fringe the manual slider can reach (±0.003) at the full size of a big sensor is measured too
+        let big = crate::tests_geometry::ca_grid(6000, 4000, 0.003, -0.003);
+        let est = estimate_lateral_ca_uncached(&big);
+        assert!((est[0] - 0.003).abs() < 0.0008 && (est[1] + 0.003).abs() < 0.0008, "6000 px: {est:?}");
+    }
+
+    /// Hostile sizes: a picture under [`CA_MIN_SIDE`] on a side (down to nothing at all) has no estimate and no panic (the
+    /// scan from the border would run `(6..h − 6)` past its end), at the boundary and a thousand pixels the other way.
+    #[test]
+    fn the_ca_estimate_of_a_tiny_picture_is_none() {
+        for (w, h) in [(0, 0), (1, 1), (5, 5), (6, 6), (12, 12), (31, 31), (31, 1000), (1000, 31), (3, 4000), (4000, 5)] {
+            let img = Rgb32f::from_fn(w, h, |x, y| [(x % 7) as f32 / 7.0, (y % 5) as f32 / 5.0, ((x + y) % 3) as f32 / 3.0]);
+            assert_eq!(estimate_lateral_ca_uncached(&img), [0.0; 2], "{w}×{h}");
+            assert_eq!(estimate_lateral_ca(&img), [0.0; 2], "{w}×{h} (cached path)");
+        }
+        // the boundary itself: 32 px on each side is analysed (no panic; a flat picture has nothing to measure)
+        let flat = Rgb32f::filled(CA_MIN_SIDE, CA_MIN_SIDE, [0.4; 3]);
+        assert_eq!(estimate_lateral_ca_uncached(&flat), [0.0; 2]);
+        let busy = Rgb32f::from_fn(CA_MIN_SIDE, CA_MIN_SIDE, |x, y| [((x * 7 + y * 3) % 11) as f32 / 11.0; 3]);
+        assert!(estimate_lateral_ca_uncached(&busy).iter().all(|v| v.is_finite()));
+    }
+
+    /// A bright | dark edge in OkLab lightness (`l_hi` left of x = 20, `l_lo` right of it) with one fringe pixel on it
+    /// of OkLab chroma `chroma` and hue `hue` degrees, defringed at purple / green amounts of `purple` / `green`
+    /// (strength 1 from 8 on) and 1:1 scale (a 4 px radius at amount 10). The fringe pixel's chroma after, over its
+    /// chroma before.
+    fn fringe_kept(l_hi: f32, l_lo: f32, chroma: f32, hue: f32, purple: f64, green: f64) -> f32 {
+        let grey = |l: f32| oklab_to_2020([l, 0.0, 0.0]);
+        let (a, b) = (chroma * hue.to_radians().cos(), chroma * hue.to_radians().sin());
+        let fringe = oklab_to_2020([(l_hi + l_lo) / 2.0, a, b]);
+        let mut img = Rgb32f::from_fn(40, 20, |x, _| if x < 20 { grey(l_hi) } else { grey(l_lo) });
+        for y in 0..20 {
+            img.set(20, y, fringe);
+        }
+        let chroma_of = |p: [f32; 3]| {
+            let l = oklab_from_2020(p);
+            l[1].hypot(l[2])
+        };
+        let before = chroma_of(fringe);
+        let mut s = DevelopSettings::default();
+        (s.optics.defringe_purple_amount, s.optics.defringe_green_amount) = (purple, green);
+        defringe(&mut img, &s, 1.0);
+        chroma_of(img.get(20, 10)) / before
+    }
+
+    /// Defringe takes the colour out of a purple fringe at a high-contrast edge, and only there: the same pixel on a
+    /// flat area is left alone (the test the cleanup of 48a277e97 deleted, with its numbers as ranges).
+    #[test]
+    fn defringe_removes_purple_at_edges_only() {
+        let at_edge = fringe_kept(0.9, 0.2, 0.08, 300.0, 10.0, 0.0);
+        assert!(at_edge < 0.3, "a purple fringe on a bright | dark edge keeps {at_edge} of its chroma");
+        let flat = fringe_kept(0.5, 0.5, 0.08, 300.0, 10.0, 0.0);
+        assert!((flat - 1.0).abs() < 1e-3, "the same purple on a flat area keeps {flat}");
+        // nothing at all when no amount is set
+        assert!((fringe_kept(0.9, 0.2, 0.08, 300.0, 0.0, 0.0) - 1.0).abs() < 1e-3);
+    }
+
+    /// The edge gate: the lightness range around the pixel (here 2 × 0.08 .. 0.25 of OkLab L) takes the effect from
+    /// nothing at 0.08 to all of it at 0.25, by a smoothstep, so the half-way contrast takes half of the chroma.
+    /// At, below and above each end; a gate moved or widened shows at one of them.
+    #[test]
+    fn defringes_edge_gate_runs_from_008_to_025() {
+        let kept = |contrast: f32| fringe_kept(0.5 + contrast / 2.0, 0.5 - contrast / 2.0, 0.08, 300.0, 10.0, 0.0);
+        assert!((kept(0.05) - 1.0).abs() < 1e-3, "below the gate: {}", kept(0.05));
+        assert!((kept(0.08) - 1.0).abs() < 2e-3, "at its low end: {}", kept(0.08));
+        assert!((kept(0.165) - 0.5).abs() < 0.03, "half-way: {}", kept(0.165));
+        assert!(kept(0.25) < 0.02, "at its high end: {}", kept(0.25));
+        assert!(kept(0.4) < 0.02, "above it: {}", kept(0.4));
+        // and it only grows with the contrast
+        let steps: Vec<f32> = [0.1f32, 0.13, 0.17, 0.21, 0.24].iter().map(|c| kept(*c)).collect();
+        assert!(steps.windows(2).all(|w| w[1] < w[0]), "{steps:?}");
+    }
+
+    /// The chroma gate: a pixel with less than 0.015 of OkLab chroma has no fringe colour to take out and is left alone,
+    /// one with 0.05 or more is taken out whole, half-way between by a smoothstep.
+    #[test]
+    fn defringes_chroma_gate_runs_from_0015_to_005() {
+        let kept = |chroma: f32| fringe_kept(0.9, 0.2, chroma, 300.0, 10.0, 0.0);
+        assert!((kept(0.008) - 1.0).abs() < 1e-3, "below the gate: {}", kept(0.008));
+        assert!((kept(0.015) - 1.0).abs() < 2e-3, "at its low end: {}", kept(0.015));
+        assert!((kept(0.0325) - 0.5).abs() < 0.03, "half-way: {}", kept(0.0325));
+        assert!(kept(0.05) < 0.02, "at its high end: {}", kept(0.05));
+        assert!(kept(0.12) < 0.02, "above it: {}", kept(0.12));
+    }
+
+    /// The hue range has 8° shoulders: the default purple range (sliders 30..70 = OkLab 276°..324°) takes its whole
+    /// effect inside, half of it 4° past its edge, none 8° past it. The green range acts on greens only, each family
+    /// by its own amount.
+    #[test]
+    fn defringes_hue_range_has_eight_degree_shoulders() {
+        let purple = |hue: f32| fringe_kept(0.9, 0.2, 0.08, hue, 10.0, 0.0);
+        assert!(purple(300.0) < 0.02 && purple(324.0) < 0.02 && purple(276.0) < 0.02, "inside the range");
+        assert!((purple(328.0) - 0.5).abs() < 0.03, "4° past the high end: {}", purple(328.0));
+        assert!((purple(272.0) - 0.5).abs() < 0.03, "4° before the low end: {}", purple(272.0));
+        assert!((purple(332.0) - 1.0).abs() < 1e-3, "8° past it: {}", purple(332.0));
+        assert!((purple(340.0) - 1.0).abs() < 1e-3, "16° past it: {}", purple(340.0));
+        assert!((purple(150.0) - 1.0).abs() < 1e-3, "a green is not a purple fringe: {}", purple(150.0));
+        // green (sliders 40..60 = 138°..162°) with only a green amount
+        let green = |hue: f32| fringe_kept(0.9, 0.2, 0.08, hue, 0.0, 10.0);
+        assert!(green(150.0) < 0.02, "a green fringe: {}", green(150.0));
+        assert!((green(166.0) - 0.5).abs() < 0.03, "4° past the green range: {}", green(166.0));
+        assert!((green(300.0) - 1.0).abs() < 1e-3, "a purple is not a green fringe: {}", green(300.0));
+        // the amount scales the effect: strength is amount / 8 up to 1
+        let half = fringe_kept(0.9, 0.2, 0.08, 300.0, 4.0, 0.0);
+        assert!((half - 0.5).abs() < 0.03, "amount 4 takes half of it: {half}");
+    }
+
     /// Found by fuzzing catalog snapshots: a defringe amount far past the sliders' 20 (from a
     /// damaged catalog or sidecar) made the filter's radius overflow (`x + r`), which panics.
     /// It acts as the sliders' end.
@@ -1268,5 +1618,41 @@ mod tests {
         }
         // the new radius is the frame's standard one
         assert!((rv.radius - to[0].hypot(to[1]) / 2.0 / to[0]).abs() < 1e-15);
+    }
+
+    /// `reframe_lens` keeps the lens database's half-diagonal radius where the DNG readers' frame (`lcc_raw`'s
+    /// `OpticalFrame`) uses the farthest corner, and that is only a convention: the same lens written with any other
+    /// radius and the coefficients rescaled for it (the shared `rescale_*` helpers) takes every position to the same source.
+    #[test]
+    fn a_reframed_lens_is_the_same_lens_in_any_radius_convention() {
+        use lcc_raw::opcodes::{rescale_rectilinear, rescale_rectilinear2, rescale_vignette};
+        let (from, to, origin) = ([8256.0, 5504.0], [6880.0, 5504.0], [688.0, 0.0]);
+        let warp = EmbeddedWarp { planes: [[1.0, 0.02, -0.01, 0.003, 0.0004, -0.0002]; 3], center: Point::new(0.49, 0.52), radius: 0.6 };
+        let mut k = [0.0; 19];
+        (k[0], k[1], k[2], k[15], k[16], k[18]) = (1.0, 0.03, -0.01, 0.0003, -0.0001, 0.9);
+        let stage = EmbeddedWarpStage { planes: [k; 3], center: Point::new(0.5, 0.5), radius: 0.6, reciprocal: false };
+        let vignette = EmbeddedVignette { k: [-0.6, 0.2, -0.05, 0.01, 0.0], center: Point::new(0.51, 0.49), radius: 0.6 };
+        let re = reframe_lens(&EmbeddedLens { warp: Some(warp), vignette: Some(vignette), stages: [Some(stage), None, None] }, from, to, origin);
+        let (rw, rst, rv) = (re.warp.unwrap(), re.stages[0].unwrap(), re.vignette.unwrap());
+        // another radius, `s` times the one reframe_lens chose
+        let s = 1.37;
+        let (mut w2, mut st2, mut v2) = (rw, rst, rv);
+        w2.planes.iter_mut().for_each(|k| rescale_rectilinear(k, s));
+        st2.planes.iter_mut().for_each(|k| rescale_rectilinear2(k, s));
+        rescale_vignette(&mut v2.k, s);
+        (w2.radius, st2.radius, v2.radius) = (rw.radius * s, rst.radius * s, rv.radius * s);
+        for j in 0..=6 {
+            for i in 0..=6 {
+                let p = Point::new(to[0] * i as f64 / 6.0, to[1] * j as f64 / 6.0);
+                let g = embedded_vignette_gain(&v2, p, to[0], to[1]) / embedded_vignette_gain(&rv, p, to[0], to[1]);
+                assert!((g - 1.0).abs() < 1e-12, "vignette at {p:?}: {g}");
+                for ch in 0..3 {
+                    let (a, b) = (embedded_warp(&w2, p, ch, to[0], to[1]), embedded_warp(&rw, p, ch, to[0], to[1]));
+                    assert!(a.dist(b) < 1e-7, "warp {ch} at {p:?}: {a:?} vs {b:?}");
+                    let (a, b) = (embedded_stage(&st2, p, ch, to[0], to[1]), embedded_stage(&rst, p, ch, to[0], to[1]));
+                    assert!(a.dist(b) < 1e-7, "stage {ch} at {p:?}: {a:?} vs {b:?}");
+                }
+            }
+        }
     }
 }

@@ -29,6 +29,10 @@ pub struct Report {
     pub open: bool,
     /// photos the import added or restored
     pub imported: usize,
+    /// `imported` is the whole count of photos added, as a synchronize run's is: its warnings may
+    /// be about photos that were already there (a sidecar read), so the report must not raise the
+    /// count to the number of photos with warnings, as it does for an import's.
+    pub imported_is_exact: bool,
     pub groups: Vec<Group>,
 }
 
@@ -107,7 +111,38 @@ impl Report {
             })
             .collect();
         groups.sort_by_key(|g| std::cmp::Reverse(g.photos.len()));
-        Report { open: false, imported, groups }
+        Report { open: false, imported, imported_is_exact: false, groups }
+    }
+
+    /// A synchronize run's report: `imported` is exactly the photos it added.
+    pub fn for_sync(imported: usize, warnings: &[ImportWarning]) -> Self {
+        Report { imported_is_exact: true, ..Report::new(imported, warnings) }
+    }
+
+    /// The photos this report says were imported.
+    fn imported_shown(&self) -> usize {
+        if self.imported_is_exact { self.imported } else { self.imported.max(self.photos()) }
+    }
+
+    /// Fold a synchronize run's `other` into this report (an import's, kept until the next import
+    /// that has warnings): the imported counts add, groups with the same title and kind gain
+    /// the photos they lack (this report's note stays), and the others are appended.
+    fn absorb(&mut self, other: Report) {
+        self.imported = self.imported_shown().saturating_add(other.imported);
+        self.imported_is_exact = true;
+        for g in other.groups {
+            match self.groups.iter_mut().find(|m| m.kind == g.kind && m.title == g.title) {
+                Some(m) => {
+                    for ph in g.photos {
+                        if !m.photos.iter().any(|(p, _)| *p == ph.0) {
+                            m.photos.push(ph);
+                        }
+                    }
+                }
+                None => self.groups.push(g),
+            }
+        }
+        self.groups.sort_by_key(|g| std::cmp::Reverse(g.photos.len()));
     }
 
     /// Photos with at least one warning.
@@ -153,10 +188,9 @@ impl Report {
     }
 
     fn intro(&self) -> String {
-        let n = self.photos();
         let (xmp, dng, replaced, saved) =
             (self.photos_of(Kind::Xmp), self.photos_of(Kind::Dng), self.photos_of(Kind::Replacement), self.photos_of(Kind::Settings));
-        let mut out = format!("{}: {}", tr("Photos imported"), self.imported.max(n));
+        let mut out = format!("{}: {}", tr("Photos imported"), self.imported_shown());
         if xmp > 0 || dng == 0 && replaced == 0 && saved == 0 {
             out.push_str(&format!(
                 "\n{}: {xmp}\n{}",
@@ -249,6 +283,21 @@ pub fn record(app: &mut LccApp, imported: usize, warnings: &[ImportWarning], sho
     report.open = show;
     let line = report.summary();
     app.import_report = Some(report);
+    line
+}
+
+/// A synchronize run finished with `warnings` (what a new file's import, or a sidecar read of a photo already in the
+/// catalog, could not carry over whole). `imported` is the photos the run added. The warnings join the last report
+/// if there is one (an earlier import's is not replaced) and otherwise start one. Returns the toast's line.
+pub fn record_sync(app: &mut LccApp, imported: usize, warnings: &[ImportWarning]) -> String {
+    let report = Report::for_sync(imported, warnings);
+    log::warn!("synchronize: {}", report.summary());
+    log::info!("synchronize warnings:\n{}", report.text());
+    let line = report.summary();
+    match app.import_report.as_mut() {
+        Some(last) => last.absorb(report),
+        None => app.import_report = Some(report),
+    }
     line
 }
 
@@ -422,6 +471,33 @@ mod tests {
         let only = super::Report::new(1, &[warning("/a/5.nef", ImportWarningCode::DngFailed)]);
         assert_eq!(only.summary(), format!("{}: 1", super::tr("Raws imported without their DNG")));
         assert!(!only.intro().contains(super::tr("With settings that didn't carry over")));
+    }
+
+    /// A synchronize run that added nothing but read sidecars with unreadable settings says no photo was imported (an import's
+    /// report counts at least the photos with warnings; a sync's warnings can be about photos that were already there), and
+    /// its warnings join an earlier import's report instead of replacing it.
+    #[test]
+    fn a_sync_report_counts_what_it_imported_and_keeps_the_last_imports_report() {
+        let unreadable = |p: &str| warning(p, ImportWarningCode::SettingsUnreadable);
+        let sync = super::Report::for_sync(0, &[unreadable("/a/1.nef"), unreadable("/a/2.nef"), unreadable("/a/3.nef")]);
+        assert_eq!(sync.photos(), 3);
+        assert!(sync.intro().starts_with(&format!("{}: 0", super::tr("Photos imported"))), "{}", sync.intro());
+        // the same warnings from an import are for photos it added, so the count is at least 3
+        let import = super::Report::new(0, &[unreadable("/a/1.nef"), unreadable("/a/2.nef"), unreadable("/a/3.nef")]);
+        assert!(import.intro().starts_with(&format!("{}: 3", super::tr("Photos imported"))), "{}", import.intro());
+
+        // an import's report with 5 photos, 2 with unmapped XMP; then a sync that added 1 and read sidecars of 2 others
+        // (one of them already listed) with unreadable settings
+        let mut last =
+            super::Report::new(5, &[warning("/a/x.nef", ImportWarningCode::UnmappedXmp), warning("/a/y.nef", ImportWarningCode::UnmappedXmp)]);
+        last.absorb(super::Report::for_sync(1, &[unreadable("/a/y.nef"), unreadable("/a/z.nef")]));
+        assert!(last.intro().starts_with(&format!("{}: 6", super::tr("Photos imported"))), "{}", last.intro());
+        assert_eq!(last.photos(), 3, "x, y, z: the import's warnings are still there");
+        assert!(last.groups.iter().any(|g| g.kind == super::Kind::Xmp && g.photos.len() == 2));
+        assert!(last.groups.iter().any(|g| g.kind == super::Kind::Settings && g.photos.len() == 2));
+        // the same sync read again adds no photo to a group and no import
+        last.absorb(super::Report::for_sync(0, &[unreadable("/a/y.nef"), unreadable("/a/z.nef")]));
+        assert_eq!((last.imported, last.photos()), (6, 3));
     }
 
     /// A file imported in place of a plug-in's replacement that failed has its own group, and the

@@ -73,7 +73,7 @@ fn failure_of(s: &Service) -> Option<String> {
 }
 
 fn start(dir: &std::path::Path, name: &str, k: u16) -> Service {
-    let s = Service::start(dir.join(format!("{}.json", name.to_lowercase())), name, test_port(k)).unwrap();
+    let s = Service::start(dir.join(format!("{}.json", name.to_lowercase())), name, test_port(k), Reach::Loopback).unwrap();
     s.set_finding(true);
     s
 }
@@ -109,21 +109,11 @@ fn paired_entry(s: &Service, device_id: &str) -> Option<PairedDevice> {
     s.status().paired.into_iter().find(|p| p.device_id == device_id)
 }
 
-/// Two services on this machine find each other over mDNS and pair; then each knows the
-/// other as paired, and a third party's attempt is refused while they aren't looking.
-#[test]
-fn two_devices_find_each_other_and_pair() {
-    if !lcc_testkit::lan_tests(true) {
-        return;
-    }
-    let dir = temp_dir("svc");
-    let port = test_port(0);
-    if !multicast_loops_back(port) {
-        lcc_testkit::skip!(System, "multicast doesn't loop back here");
-        return;
-    }
-    let a = Service::start(dir.join("a.json"), "Desk", port).unwrap();
-    let b = Service::start(dir.join("b.json"), "Tablet", port).unwrap();
+/// Two services find each other by their adverts and pair; then each knows the other as paired.
+fn find_and_pair(reach: Reach, tag: &str, port: u16) {
+    let dir = temp_dir(tag);
+    let a = Service::start(dir.join("a.json"), "Desk", port, reach).unwrap();
+    let b = Service::start(dir.join("b.json"), "Tablet", port, reach).unwrap();
     a.set_finding(true);
     b.set_finding(true);
     let b_id = b.status().device_id;
@@ -146,10 +136,43 @@ fn two_devices_find_each_other_and_pair() {
 }
 
 #[test]
-fn a_refused_code_pairs_nobody() {
-    if !lcc_testkit::lan_tests(false) {
+fn two_devices_find_each_other_and_pair() {
+    find_and_pair(Reach::Loopback, "svc", test_port(0));
+}
+
+/// The same over the real multicast group (opt-in: it opens sockets on every interface).
+#[test]
+fn two_devices_find_each_other_over_the_network() {
+    if !lcc_testkit::lan_tests(true) {
         return;
     }
+    let port = test_port(15);
+    if !multicast_loops_back(port) {
+        lcc_testkit::skip!(System, "multicast doesn't loop back here");
+        return;
+    }
+    find_and_pair(Reach::Lan, "svc-lan", port);
+}
+
+/// What tests start is reachable from this machine only: a listener on any other address makes the
+/// system's firewall ask about every rebuilt test binary.
+#[test]
+fn a_loopback_service_listens_on_127_0_0_1_only() {
+    let dir = temp_dir("loop");
+    let s = start(&dir, "Desk", 16);
+    let bound = s.listening_on();
+    assert!(bound.iter().all(|a| a.ip() == LOCALHOST && a.port() != 0), "{bound:?}");
+    assert_eq!(s.inner.reach.advert_ip(), Some(Ipv4Addr::LOCALHOST));
+    assert_eq!(Reach::default(), Reach::Loopback, "the network is only ever asked for");
+    let seats = || lock(&LOOPBACK_GROUP).iter().filter(|(port, _)| *port == test_port(16)).count();
+    assert_eq!(seats(), 1);
+    drop(s);
+    assert_eq!(seats(), 0, "a stopped service leaves the group");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_refused_code_pairs_nobody() {
     let dir = temp_dir("no");
     let a = start(&dir, "Desk", 1);
     let b = start(&dir, "Tablet", 1);
@@ -167,9 +190,6 @@ fn a_refused_code_pairs_nobody() {
 /// the stored name is the one the device gave over the authenticated channel, not the advert's.
 #[test]
 fn a_pairing_stores_the_authenticated_name_on_both_sides() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = temp_dir("names");
     let a = start(&dir, "Desk", 2);
     let b = start(&dir, "Tablet", 2);
@@ -198,9 +218,6 @@ fn a_pairing_stores_the_authenticated_name_on_both_sides() {
 /// a known device answers with another key, the pairing fails before any code is shown.
 #[test]
 fn pairing_checks_who_answered() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = temp_dir("who");
     let a = start(&dir, "Desk", 3);
     let b = start(&dir, "Tablet", 3);
@@ -240,9 +257,6 @@ fn pairing_checks_who_answered() {
 /// side is still looking at the code: not when it answers, and not after the two-minute wait.
 #[test]
 fn a_declined_or_cancelled_pairing_is_seen_at_once() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = temp_dir("abort");
     let a = start(&dir, "Desk", 4);
     let b = start(&dir, "Tablet", 4);
@@ -293,9 +307,6 @@ fn a_declined_or_cancelled_pairing_is_seen_at_once() {
 /// turn, isn't replaced by a request.
 #[test]
 fn the_persons_choice_replaces_an_unanswered_request() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = temp_dir("slot");
     let a = start(&dir, "Desk", 5);
     let b = start(&dir, "Tablet", 5);
@@ -331,9 +342,6 @@ fn the_persons_choice_replaces_an_unanswered_request() {
 /// found devices again, so either side can pair anew.
 #[test]
 fn an_unpair_on_one_side_is_noticed_and_can_be_repaired() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let (a, b, dir) = paired("unpair", 6);
     let (a_id, b_id) = (a.device_id(), b.device_id());
     assert!(b.connect(&a_id).is_ok());
@@ -376,9 +384,6 @@ fn an_unpair_on_one_side_is_noticed_and_can_be_repaired() {
 /// on the other side shows up without anyone starting a sync.
 #[test]
 fn an_unpair_on_the_other_side_shows_up_by_itself() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let (a, b, dir) = paired("selfcheck", 7);
     let (a_id, b_id) = (a.device_id(), b.device_id());
     assert!(a.unpair(&b_id).unwrap());
@@ -392,9 +397,6 @@ fn an_unpair_on_the_other_side_shows_up_by_itself() {
 /// both directions, and is saved; a name in an advert changes nothing by itself.
 #[test]
 fn a_paired_devices_new_name_is_stored_once_authenticated() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let (a, b, dir) = paired("rename", 8);
     let (a_id, b_id) = (a.device_id(), b.device_id());
     assert_eq!(a.rename("Studio").unwrap(), "Studio");
@@ -414,7 +416,15 @@ fn a_paired_devices_new_name_is_stored_once_authenticated() {
     {
         let paired: HashSet<String> = [a_id.clone()].into();
         let mut st = lock(&b.inner.state);
-        take_answers(&mut st.found, &advert(&spoof, &beacon::service_type(), 10), LOCALHOST, &beacon::service_type(), &b_id, &paired, Instant::now());
+        take_answers(
+            &mut st.found,
+            &advert(&spoof, &beacon::service_type(), 10, None),
+            LOCALHOST,
+            &beacon::service_type(),
+            &b_id,
+            &paired,
+            Instant::now(),
+        );
         assert_eq!(st.found.get(&a_id).unwrap().beacon.name, "Evil");
     }
     assert_eq!(paired_entry(&b, &a_id).unwrap().name, "Studio");
@@ -432,9 +442,6 @@ fn a_paired_devices_new_name_is_stored_once_authenticated() {
 /// that says what to do.
 #[test]
 fn a_device_on_another_protocol_version_is_refused_up_front() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let (a, b, dir) = paired("version", 9);
     let b_id = b.device_id();
     let mut old = my_beacon(&b.inner).unwrap();
@@ -453,9 +460,6 @@ fn a_device_on_another_protocol_version_is_refused_up_front() {
 
 #[test]
 fn a_shared_device_name_is_reported() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = temp_dir("collide");
     let a = start(&dir, "Desk", 10);
     let b = start(&dir, "Tablet", 10);
@@ -472,19 +476,16 @@ fn a_shared_device_name_is_reported() {
 /// A damaged store doesn't keep the service from starting: it is set aside and reported.
 #[test]
 fn a_damaged_store_is_set_aside_at_start() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = temp_dir("lost");
     let path = dir.join("peers.json");
     std::fs::write(&path, b"{\"identity\": 7").unwrap();
-    let s = Service::start(path.clone(), "Desk", test_port(11)).unwrap();
+    let s = Service::start(path.clone(), "Desk", test_port(11), Reach::Loopback).unwrap();
     assert_eq!(s.pairings_lost(), Some(dir.join("peers.json.corrupt")));
     assert!(s.status().pairings_lost);
     assert!(dir.join("peers.json.corrupt").is_file());
     let id = s.device_id();
     drop(s);
-    let s = Service::start(path, "Desk", test_port(11)).unwrap();
+    let s = Service::start(path, "Desk", test_port(11), Reach::Loopback).unwrap();
     assert!(s.pairings_lost().is_none() && !s.status().pairings_lost);
     assert_eq!(s.device_id(), id);
     let _ = std::fs::remove_dir_all(&dir);
@@ -494,9 +495,6 @@ fn a_damaged_store_is_set_aside_at_start() {
 /// service, takes the pairing slot for longer than it stays, or is answered as if it were paired.
 #[test]
 fn hostile_openings_are_refused() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = temp_dir("openings");
     let s = start(&dir, "Desk", 12);
     let connect = || {
@@ -574,9 +572,6 @@ fn hostile_openings_are_refused() {
 /// like from the device being guessed at) gets pairing requests refused for a while.
 #[test]
 fn many_unfinished_handshakes_get_pairing_requests_refused() {
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     use std::io::Write as _;
     let dir = temp_dir("abandoned");
     let a = start(&dir, "Desk", 13);
@@ -626,7 +621,7 @@ fn advert_of(id: &str, pairing: bool, ttl: u32) -> Message {
         pairing,
         proto: beacon::PROTO,
     };
-    advert(&b, &beacon::service_type(), ttl)
+    advert(&b, &beacon::service_type(), ttl, None)
 }
 
 /// A sender address of its own for each `i`.
@@ -788,7 +783,19 @@ fn bare_inner(tag: &str) -> Arc<Inner> {
     let path = std::env::temp_dir().join(format!("lcc-peer-{tag}-{}.json", std::process::id()));
     let _ = std::fs::remove_file(&path);
     let store = Store::load_or_create(&path, "Test").unwrap();
-    Arc::new(Inner::new(store, path, 0, None))
+    Arc::new(Inner::new(Reach::Loopback, store, path, 0, None))
+}
+
+#[test]
+fn only_a_lan_service_asks_to_join_the_group_again() {
+    let loopback = bare_inner("rejoin");
+    loopback.join_again_soon();
+    assert!(!loopback.rejoin.load(Ordering::Relaxed), "loopback has no group, and nothing would clear the flag");
+    // the state alone: no socket is opened
+    let store = lock(&loopback.store).clone();
+    let lan = Inner::new(Reach::Lan, store, loopback.store_path.clone(), 0, None);
+    lan.join_again_soon();
+    assert!(lan.rejoin.load(Ordering::Relaxed));
 }
 
 /// Past the cap, a new connection is closed at once instead of getting a thread.
@@ -885,13 +892,13 @@ fn idle_strangers_cant_hold_every_connection_slot() {
     let _ = std::fs::remove_file(&inner.store_path);
 }
 
-/// A test that starts the service opens sockets on every interface, which macOS asks about for each
-/// rebuilt test binary: it must open with `lcc_testkit::lan_tests`, so one setting skips all of them.
+/// A test that opens LAN sockets makes the system's firewall ask about each rebuilt test binary: it
+/// must open with `lcc_testkit::lan_tests`, so it runs only where someone asked for it.
 #[test]
-fn every_test_that_starts_the_service_checks_the_lan_opt_out() {
-    // a test and the helpers it calls: a helper that starts the service is itself listed, so a test that only
-    // calls it needs the check too
-    const STARTS: [&str; 4] = ["start(", "paired(", "multicast_loops_back(", "mdns_socket("];
+fn every_test_that_opens_the_network_asks_first() {
+    // `find_and_pair(Reach::Lan` is how a test starts a service on the network; the others open the
+    // multicast socket themselves
+    const OPENS: [&str; 5] = ["find_and_pair(Reach::Lan", "\"Desk\", port, Reach::Lan", "multicast_loops_back(", "mdns_socket(", "hears_the_group("];
     let source = include_str!("tests.rs");
     // each test: from its attribute to the closing brace at the start of a line, whatever sits between (doc
     // comments, more attributes, `pub`/`async`)
@@ -899,9 +906,9 @@ fn every_test_that_starts_the_service_checks_the_lan_opt_out() {
         .split(concat!("#[", "test]"))
         .skip(1)
         .map(|t| t.split("\n}\n").next().unwrap_or(t))
-        .filter(|t| !t.contains("fn every_test_that_starts_the_service_checks_the_lan_opt_out"))
-        .filter(|t| STARTS.iter().any(|s| t.contains(s)) && !t.contains("lan_tests("))
+        .filter(|t| !t.contains("fn every_test_that_opens_the_network_asks_first"))
+        .filter(|t| OPENS.iter().any(|s| t.contains(s)) && !t.contains("lan_tests("))
         .filter_map(|t| t.split("fn ").nth(1)?.split('(').next())
         .collect();
-    assert!(unchecked.is_empty(), "these tests start the service without `if !lcc_testkit::lan_tests(..) {{ return; }}`: {unchecked:?}");
+    assert!(unchecked.is_empty(), "these tests open the network without `if !lcc_testkit::lan_tests(..) {{ return; }}`: {unchecked:?}");
 }

@@ -12,8 +12,8 @@ import { Aside } from '@astrojs/starlight/components';
 <Shot name="crop-tool" alt="The Crop tool with a 16 by 9 frame and thirds overlay" />
 
 - **Open** the Crop tool from the tool strip under the histogram (`C`). **Close** or `Return` applies; double-click inside the box also applies.
-- **Crop box**: drag the edges and corners; drag inside to move. On a straightened photo a moved box slides along the tilt.
-- **Aspect**: menu in the panel. Original, Free, 1×1, 4×5, 5×7, 2×3, 4×3, 16×9, 16×10, 8.5×11. The lock keeps the shape.
+- **Crop box**: drag the edges and corners. Drag inside the box to move the photo under it: the box and its guides keep the middle of the view, and the photo stays where you leave it. On a straightened photo the photo slides along the tilt.
+- **Aspect**: menu in the panel. Original, Free, 1×1, 4×5, 5×7, 2×3, 4×3, 16×9, 16×10, 8.5×11. The lock keeps the shape: dragging an edge outwards slides the box sideways where it has to, so it can grow until it meets the photo's edges.
 - **Your own ratios**: save, delete, reorder and hide aspect ratios in the menu. `X` swaps landscape and portrait.
 - **Constrain to Image** keeps the box inside the photo while you straighten.
 - **Extend Past the Edge** lets the box reach past the photo, up to half its size on each side. The area past the photo shows as plain grey canvas until you fill it. Turning it off fits the box to the photo again.
@@ -26,7 +26,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **Angle** slider, or type an exact value in the field under it. The crop refits inside the photo.
 - **Straighten tool**: drag a line along the horizon or a vertical.
 - **Auto**: levels from detected horizon and plumb lines. Partial: it needs at least three agreeing lines, turns by at most 10° and says so when it finds nothing.
-- **Rotate 90°** left and right, **Flip** horizontal and vertical: **Photo ▸ Rotate & Flip** and the buttons in the panel.
+- **Rotate 90°** left and right, **Flip** horizontal and vertical: **Photo ▸ Rotate & Flip** and the buttons in the panel. Rotating turns everything placed on the photo with it: the crop, masks, spot removal, red eye, the Lens Blur focus point and brush, and the Upright and Transform corrections (Vertical and Horizontal trade places; with both set the turned sliders match the picture closely but not to the pixel). Smooth Skin and Retouch find the faces again after a turn; their sliders stay. A Flip you have set turns with the photo too, so the picture you were looking at is simply turned. A video clip can be flipped but not rotated.
 - **Overlays** (`O` cycles): thirds, grid, golden ratio, diagonal, triangle, golden spiral; `⇧O` mirrors the spiral and triangle. **View ▸ Tool Overlay**.
 - **Reset** restores the uncropped photo. Zoom works while cropping.
 

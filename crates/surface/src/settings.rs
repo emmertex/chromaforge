@@ -362,6 +362,9 @@ pub struct SurfaceSettings {
     pub look: DeviceLook,
     pub profiles: Vec<Profile>,
     pub paired: Vec<PairedClient>,
+    /// MIDI controllers: which ports to use and how each control sends (their bindings live in
+    /// the profiles, like every surface's).
+    pub midi: crate::midi::MidiSettings,
     /// What loading an older file merged (the Masks pages, format 4), for the app to say once. Not saved.
     #[serde(skip)]
     pub merged_mask_pages: Vec<crate::defaults::MaskPagesMerged>,
@@ -391,6 +394,7 @@ impl Default for SurfaceSettings {
             look: DeviceLook::default(),
             profiles: crate::defaults::profiles(),
             paired: Vec::new(),
+            midi: crate::midi::MidiSettings::default(),
             merged_mask_pages: Vec::new(),
         }
     }
@@ -466,6 +470,7 @@ impl SurfaceSettings {
         for t in self.tuning.values_mut() {
             *t = t.sanitized();
         }
+        self.midi.sanitize();
         let tr = &mut self.transport;
         tr.flush_ms = tr.flush_ms.clamp(8, 100);
         tr.echo_suppression_ms = tr.echo_suppression_ms.min(1000);

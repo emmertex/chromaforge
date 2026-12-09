@@ -584,21 +584,28 @@ fn a_render_with_lightrooms_matrix_shows_lightrooms_frame() {
     let pattern = |p: Point| grid_value(p, 24.0);
     let src = synth(w, h, |p| p, |p| [pattern(p); 3]);
     let s = lrc_auto_settings();
-    let out = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).image;
+    let rendered = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h));
+    let out = &rendered.image;
     // what Lightroom shows at each output pixel: the grid at the measured source point
     let (ow, oh) = (out.width, out.height);
-    let (mut got, mut want, mut blank) = (Vec::new(), Vec::new(), 0usize);
+    let (mut got, mut want) = (Vec::new(), Vec::new());
     for y in (0..oh).step_by(2) {
         for x in (0..ow).step_by(2) {
             let q = measured_source_of((x as f64 + 0.5) / ow as f64, (y as f64 + 0.5) / oh as f64);
             want.push(f64::from(pattern(Point::new(q.x * w as f64, q.y * h as f64))));
             let px = out.get(x, y);
             got.push(f64::from(px[1]));
-            if px[3] < 255 || px[0..3].iter().all(|&c| c == 0) {
-                blank += 1;
-            }
         }
     }
+    // the share of the frame the render shows as blank canvas: what the render reports as not the photo. (The blank canvas is an
+    // opaque light grey, so it is neither an alpha under 255 nor a black pixel, and a pixel of the grid can have its value:
+    // a count by colour read 0.5 % of this render as blank when none of it is.)
+    let blank_share = |r: &crate::Rendered| {
+        r.coverage.as_deref().map_or(0.0, |c| {
+            let (w, h) = (r.image.width, r.image.height);
+            (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).filter(|&(x, y)| !c.covers(x, y)).count() as f64 / (w * h) as f64
+        })
+    };
     let ncc = {
         let (mg, mw) = (got.iter().sum::<f64>() / got.len() as f64, want.iter().sum::<f64>() / want.len() as f64);
         let (mut sgw, mut sgg, mut sww) = (0.0, 0.0, 0.0);
@@ -610,7 +617,16 @@ fn a_render_with_lightrooms_matrix_shows_lightrooms_frame() {
         sgw / (sgg * sww).sqrt().max(1e-12)
     };
     assert!(ncc > 0.8, "the render follows Lightroom's stored correction: NCC {ncc:.3}");
-    assert_eq!(blank, 0, "Lightroom's crop shows no blank corner");
+    assert_eq!(blank_share(&rendered), 0.0, "Lightroom's crop shows no blank corner");
+    // the count is live: a strong keystone leaves blank corners, and it counts the same share as the pixels' own colour does on
+    // a source without that grey in it (a smooth gradient)
+    let mut keystoned = DevelopSettings::default();
+    keystoned.geometry.vertical = -60.0;
+    keystoned.geometry.rotate = 4.0;
+    let gradient = Rgb32f::from_fn(w, h, |x, y| [0.05 + 0.0005 * x as f32, 0.1 + 0.0005 * y as f32, 0.3]);
+    let bent = render(&gradient, &SourceInfo::default(), &keystoned, &RenderRequest::fit(w, h));
+    let (share, by_colour) = (blank_share(&bent), blank_fraction(&bent.image));
+    assert!(share > 0.03 && (share - by_colour).abs() < 0.005, "a keystone leaves blank corners: {share} by coverage, {by_colour} by colour");
 }
 
 /// Decoding keeps negative channels (upstream #2278); Upright's line finding still sees the source clipped at zero.
@@ -675,4 +691,235 @@ fn an_extended_crop_shows_blank_canvas_and_its_fill() {
     assert!(f[2] > f[0] + 60 && f != b, "the fill shows past the photo: {f:?} (blank {b:?})");
     // on the photo the fill's weight is 0: the photo as it was
     assert_eq!(blank.image.data[50 * 250 + 200], filled.image.data[50 * 250 + 200]);
+}
+
+/// The size queries (`output_size`, `native_output_size`: what an export's width and height, its size limit
+/// and its memory check are worked out from) draw the frame the render draws, embedded lens included. Without the
+/// lens they gave the unshrunk crop's size, and the render, which shrinks the crop inside the corrected photo,
+/// did not fill the size the export asked for.
+#[test]
+fn the_size_queries_see_the_embedded_lens_the_render_uses() {
+    let (w, h) = (300usize, 200usize);
+    let src = Rgb32f::from_fn(w, h, |x, y| [0.05 + 0.002 * x as f32, 0.1 + 0.002 * y as f32, 0.3]);
+    let lens_with = |k: f64| EmbeddedLens {
+        warp: Some(EmbeddedWarp { planes: [[1.0, k, 0.0, 0.0, 0.0, 0.0]; 3], center: Point::new(0.5, 0.5), radius: 0.6 }),
+        ..Default::default()
+    };
+    let mut s = DevelopSettings::default();
+    s.optics.lens_profile = true;
+    let mut shrunk_cases = 0;
+    for k in [-0.08, 0.08] {
+        let info = SourceInfo { lens: Some(lens_with(k)), ..SourceInfo::default() };
+        let render_frame = crate::frame_for(&src, &info, &s, true);
+        let native = crate::native_output_size(w, h, &s, info.lens.as_ref());
+        assert_eq!(native, render_frame.native_size(), "k {k}: the size query is the render's frame");
+        let unlensed = crate::native_output_size(w, h, &s, None);
+        assert_eq!(unlensed, (w as f64, h as f64));
+        if native.0 < unlensed.0 - 1.0 {
+            shrunk_cases += 1;
+            // the crop is pulled in about its centre: same aspect, fewer source pixels
+            assert!(((native.0 / native.1) - (w as f64 / h as f64)).abs() < 0.01, "k {k}: {native:?}");
+            // a full-size export asks for the native size: the query and the render agree on it, and the render needs no
+            // enlargement of the corrected area to fill it
+            let exact = (native.0.round() as usize, native.1.round() as usize);
+            let req = RenderRequest { exact_size: true, ..RenderRequest::fit(exact.0, exact.1) };
+            assert_eq!(crate::output_size(w, h, &s, info.lens.as_ref(), &req), exact, "k {k}");
+            let full = render(&src, &info, &s, &req).image;
+            assert_eq!((full.width, full.height), exact, "k {k}");
+            let crop = render_frame.crop.rect_px(render_frame.ow, render_frame.oh);
+            assert!((crop.width() - exact.0 as f64).abs() < 1.0, "k {k}: the render's crop is {} px wide, the export {}", crop.width(), exact.0);
+        }
+    }
+    assert!(shrunk_cases >= 1, "one sign of the correction pulls the crop in");
+}
+
+/// A grid of discs with lateral CA: the red plane magnified by `ar`, the blue by `ab` (about the centre).
+/// `cell` is the grid's pitch as a fraction of the width.
+pub(crate) fn ca_grid(w: usize, h: usize, ar: f64, ab: f64) -> Rgb32f {
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    // smooth-edged discs on a grid (edges in every direction); the edge is about a pixel and a quarter wide
+    // at every size, so a bigger picture is the same scene drawn finer, not the same scene sharper
+    let cell = w as f64 / 10.0;
+    let soft = 1.2 * w as f64 / 600.0;
+    let val = move |x: f64, y: f64| -> f32 {
+        let (fx, fy) = ((x / cell).fract() - 0.5, (y / cell).fract() - 0.5);
+        let d = fx.hypot(fy) * cell - cell * 0.28;
+        (0.05 + 0.85 * (d / soft).clamp(-0.5, 0.5) + 0.425) as f32
+    };
+    Rgb32f::from_fn(w, h, |x, y| {
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        let at = |a: f64| val(cx + (x - cx) / (1.0 + a), cy + (y - cy) / (1.0 + a));
+        [at(ar), at(0.0), at(ab)]
+    })
+}
+
+/// Issue #861 with Remove CA: Extend Past the Edge keeps its crop past the photo when the lateral CA is estimated
+/// from the pixels, as it does when the CA is set by hand. (`frame_for` pulled the crop back inside every colour
+/// plane after the estimate, undoing the extension and its fill.)
+#[test]
+fn an_extended_crop_keeps_its_extent_when_remove_ca_estimates_a_shift() {
+    let src = ca_grid(600, 400, 0.004, -0.003);
+    let mut s = DevelopSettings::default();
+    s.optics.remove_ca = true;
+    s.crop.extend = true;
+    s.crop.geometry.rect = lcc_geom::Rect::new(-0.25, 0.0, 1.0, 1.0);
+    let info = SourceInfo::default();
+    let frame = crate::frame_for(&src, &info, &s, true);
+    let est = frame.warp.as_ref().expect("a warp").ca;
+    assert!(est[0] > 0.002 && est[2] < -0.001, "the test needs a CA estimate for the crop to react to: {est:?}");
+    let by_hand = crate::geometry::Frame::with_lens(600, 400, &s, true, None);
+    assert_eq!(frame.crop, by_hand.crop, "the extension survives the estimated CA");
+    assert!(frame.crop.rect.x0 < -0.2);
+    // and the render still shows blank canvas past the photo where the crop reaches beyond it
+    let out = render(&src, &info, &s, &RenderRequest::fit(750, 400));
+    assert!(out.coverage.is_some(), "the extension past the photo is still reported as not the photo");
+    // without Extend the same estimate does pull the crop inside the photo's colour planes
+    s.crop.extend = false;
+    s.crop.geometry.rect = lcc_geom::Rect::UNIT;
+    let shrunk = crate::frame_for(&src, &info, &s, true);
+    assert!(shrunk.crop.rect.width() < 1.0 - 1e-4, "a cut crop is constrained: {:?}", shrunk.crop.rect);
+}
+
+/// The alpha plane is prefiltered like the pixels where that filter does not ring (Mitchell), and with
+/// [`crate::geometry::ALPHA_PREFILTER`] where it does (Lanczos3, the Sharp / full-quality-shrink filter): the
+/// matte's edge stays where the pixels' edge is, and a coverage plane gets no halo. Checked on a frame that shrinks
+/// its source 3x, so the prefilter really runs.
+#[test]
+fn alpha_is_prefiltered_like_the_pixels_without_ringing() {
+    use crate::geometry::{ALPHA_PREFILTER, Frame};
+    use lcc_raster::Plane;
+    let (w, h) = (300usize, 60usize);
+    // a soft matte: 1 left of x = 150.3, 0 right of it, a one-pixel ramp between
+    let edge = 150.3;
+    let plane = Plane::from_fn(w, h, |x, _| (edge + 0.5 - (x as f64 + 0.5)).clamp(0.0, 1.0) as f32);
+    let grey = Rgb32f::from_fn(w, h, |x, y| [plane.get(x, y); 3]);
+    let (ow, oh) = (100usize, 20usize);
+    // where the matte crosses one half along the middle row, sub-pixel, by linear interpolation
+    let crossing = |row: &[f32]| {
+        let i = row.windows(2).position(|p| p[0] >= 0.5 && p[1] < 0.5).expect("a crossing");
+        i as f64 + 0.5 + f64::from((row[i] - 0.5) / (row[i] - row[i + 1]))
+    };
+    let mid = |p: &[f32]| p[(oh / 2) * ow..(oh / 2 + 1) * ow].to_vec();
+    let mut by_filter = Vec::new();
+    for filter in [Filter::Mitchell, Filter::Lanczos3] {
+        let mut f = Frame::new(w, h, &DevelopSettings::default(), true);
+        f.downscale = filter;
+        assert!(f.sample_plan(w, h, ow, oh).prefilter.is_some(), "the frame shrinks its source");
+        let alpha = f.sample_alpha(&plane, ow, oh);
+        assert!(alpha.data.iter().all(|a| (0.0..=1.0).contains(a)));
+        // the edge is where the pixels' edge is, to a fraction of an output pixel
+        let pixels = f.sample(&grey, ow, oh);
+        let pixel_row: Vec<f32> = (0..ow).map(|x| pixels.get(x, oh / 2)[1]).collect();
+        let (ca, cp) = (crossing(&mid(&alpha.data)), crossing(&pixel_row));
+        assert!((ca - cp).abs() < 0.1, "{filter:?}: alpha edge at {ca:.3}, pixels' at {cp:.3}");
+        assert!((ca - edge / 3.0).abs() < 0.1, "{filter:?}: the edge is at {} not {ca:.3}", edge / 3.0);
+        if filter == Filter::Mitchell {
+            // Mitchell is the pixels' filter: the same numbers
+            for (a, p) in mid(&alpha.data).iter().zip(&pixel_row) {
+                assert!((a - p.clamp(0.0, 1.0)).abs() < 1e-5);
+            }
+        }
+        by_filter.push(alpha.data);
+    }
+    // a Lanczos3 frame's alpha is the non-ringing filter's, exactly
+    assert_eq!(by_filter[0], by_filter[1], "alpha takes {ALPHA_PREFILTER:?} when the pixels would ring");
+}
+
+/// `sample`, `try_sample` and the windows of `sample_windows` are one resample: the same pixels through an
+/// orientation, a crop, a prefilter and a warp. (The orient / plan / prefilter prologue is written once; a change
+/// to it must move all of them together.)
+#[test]
+fn the_sampling_entry_points_give_the_same_pixels() {
+    use crate::PixelWindow;
+    use crate::geometry::Frame;
+    use lcc_geom::{Orientation, Rect};
+    let (w, h) = (240usize, 160usize);
+    let src =
+        Rgb32f::from_fn(w, h, |x, y| [grid_value(Point::new(x as f64 + 0.5, y as f64 + 0.5), 24.0), 0.2 + 0.003 * x as f32, 0.1 + 0.004 * y as f32]);
+    let mut turned = DevelopSettings { orientation: Orientation::Rotate90, ..Default::default() };
+    turned.crop.geometry.rect = Rect::new(0.1, 0.2, 0.9, 0.7);
+    turned.crop.flip_h = true;
+    let mut lens = DevelopSettings::default();
+    lens.optics.distortion = 30.0;
+    for (name, s) in [("plain", DevelopSettings::default()), ("turned and cropped", turned), ("lens", lens)] {
+        for filter in [Filter::Mitchell, Filter::Lanczos3] {
+            let mut f = Frame::new(w, h, &s, true);
+            f.downscale = filter;
+            for (ow, oh) in [(80usize, 56usize), (200, 130)] {
+                let a = f.sample(&src, ow, oh);
+                let b = f.try_sample(&src, ow, oh).expect("a small resample allocates");
+                assert_eq!(a.data, b.data, "{name} {filter:?} {ow}×{oh}: try_sample");
+                // the whole output as two windows (a split in x) gives the same pixels
+                let half = ow / 2;
+                let wins = [PixelWindow { x: 0, y: 0, w: half, h: oh }, PixelWindow { x: half, y: 0, w: ow - half, h: oh }];
+                let parts = f.sample_windows(&src, ow, oh, &wins);
+                for (win, part) in wins.iter().zip(&parts) {
+                    for y in 0..oh {
+                        for x in 0..win.w {
+                            let (got, want) = (part.get(x, y), a.get(win.x + x, y));
+                            assert!(
+                                (0..3).all(|c| (got[c] - want[c]).abs() < 1e-3),
+                                "{name} {filter:?} {ow}×{oh}: window pixel {x},{y}: {got:?} vs {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The mean colour fringe of an image: how far the red and blue channels are from the green one.
+fn fringe(img: &Rgba8) -> f64 {
+    img.data.iter().map(|p| (f64::from(p[0]) - f64::from(p[1])).abs() + (f64::from(p[2]) - f64::from(p[1])).abs()).sum::<f64>() / img.len() as f64
+}
+
+/// Remove CA takes the colour fringes of a grid with lateral CA out, in the right direction (the test the cleanup of
+/// 48a277e97 deleted): a render with it has under a third of the fringe the render without it has, and the manual
+/// sliders at the same amounts do the same. A correction of the wrong sign would double the fringe instead.
+#[test]
+fn remove_ca_aligns_colour_planes() {
+    let (w, h) = (640usize, 420usize);
+    let (ar, ab) = (0.005, -0.004);
+    let src = ca_grid(w, h, ar, ab);
+    let before = render(&src, &SourceInfo::default(), &DevelopSettings::default(), &RenderRequest::fit(w, h)).image;
+    let mut s = DevelopSettings::default();
+    s.optics.remove_ca = true;
+    let after = render(&src, &SourceInfo::default(), &s, &RenderRequest::fit(w, h)).image;
+    let (fb, fa) = (fringe(&before), fringe(&after));
+    assert!(fb > 4.0, "the grid has a fringe to take out: {fb:.2}");
+    assert!(fa < fb * 0.35, "fringing {fb:.2} → {fa:.2}");
+    // the manual sliders (±100 = ±0.003 of radial scale) at the same amounts do the same
+    let mut m = DevelopSettings::default();
+    m.optics.ca_red = ar / 0.003 * 100.0;
+    m.optics.ca_blue = ab / 0.003 * 100.0;
+    let manual = render(&src, &SourceInfo::default(), &m, &RenderRequest::fit(w, h)).image;
+    assert!(fringe(&manual) < fb * 0.35, "manual {:.2}", fringe(&manual));
+    // the estimate lands on the warp the sliders would make: red and blue scales, with the signs of the grid's
+    let est = crate::frame_for(&src, &SourceInfo::default(), &s, true).warp.expect("a warp").ca;
+    assert!(est[0] > 0.0 && est[2] < 0.0 && est[1] == 0.0, "{est:?}");
+    assert!((est[0] - ar).abs() < 0.0008 && (est[2] - ab).abs() < 0.0008, "{est:?}");
+}
+
+/// An estimated CA adds to the manual one (red and blue each), it does not replace or subtract from it.
+#[test]
+fn the_estimated_ca_adds_to_the_manual_one() {
+    let mut s = DevelopSettings::default();
+    s.optics.ca_red = 30.0; // 0.0009
+    s.optics.ca_blue = -10.0; // −0.0003
+    let mut f = crate::geometry::Frame::new(300, 200, &s, true);
+    let manual = f.warp.as_ref().expect("a manual CA warps").ca;
+    f.add_lateral_ca([0.002, -0.001]);
+    let ca = f.warp.as_ref().expect("a warp").ca;
+    assert!((ca[0] - (manual[0] + 0.002)).abs() < 1e-12 && (ca[2] - (manual[2] - 0.001)).abs() < 1e-12, "{ca:?} on {manual:?}");
+    assert_eq!(ca[1], 0.0, "green is the reference");
+    // nothing estimated: the frame is as it was
+    let before = f.clone();
+    f.add_lateral_ca([0.0; 2]);
+    assert_eq!(f, before);
+    // an estimate on a frame with no warp makes one
+    let mut plain = crate::geometry::Frame::new(300, 200, &DevelopSettings::default(), true);
+    assert!(plain.warp.is_none());
+    plain.add_lateral_ca([0.001, 0.0]);
+    assert_eq!(plain.warp.as_ref().map(|w| w.ca), Some([0.001, 0.0, 0.0]));
 }

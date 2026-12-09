@@ -189,6 +189,11 @@ fn listing_the_libraries_leaves_every_folder_byte_identical() {
 
 /// The app as the desktop host starts it with *Ask me*: no library open, the list showing.
 fn asking(recent: Vec<String>, last: &str, picked: Option<String>) -> Headless {
+    asking_sized(recent, last, picked, [1300.0, 900.0], |_| {})
+}
+
+/// [`asking`] in a window of `size`, with `setup` changing the settings before the list is read.
+fn asking_sized(recent: Vec<String>, last: &str, picked: Option<String>, size: [f32; 2], setup: impl FnOnce(&mut AppSettings)) -> Headless {
     let session = lcc_engine::Session::new().with_fs();
     // (an encoder for the screenshots <PREFIX>_TEST_SHOTS asks for)
     let png = |img: &lcc_raster::Rgba8| {
@@ -206,8 +211,9 @@ fn asking(recent: Vec<String>, last: &str, picked: Option<String>) -> Headless {
     if let Some(p) = picked {
         app.services.pick_folder = Some(Box::new(move || Some(p.clone())));
     }
+    setup(&mut app.ui.settings);
     app.library_problem = Some(LibraryProblem::choose(&app.ui.settings));
-    let mut h = Headless::new(app, [1300.0, 900.0], 1.0);
+    let mut h = Headless::new(app, size, 1.0);
     settle(&mut h);
     h
 }
@@ -223,7 +229,8 @@ fn the_window_lists_the_libraries_and_opens_the_chosen_one() {
     for id in ["libraryRecent:0", "libraryRecent:1", "libraryRecent:2", "button:libraryOpen", "button:libraryOpenAnother", "button:libraryNew"] {
         assert!(has(&h, id), "{id}");
     }
-    assert!(has(&h, "button:libraryQuit") && has(&h, "button:libraryForget"));
+    assert!(has(&h, "button:libraryQuit"));
+    assert!(!has(&h, "button:libraryForget"), "no Remove from List button: each row has an X");
     assert!(!has(&h, "button:libraryRetry"), "not the failed-library window");
     if let Some(p) = lcc_brand::env_os("TEST_SHOTS") {
         let r = h.request("ui.screenshot", json!({"path": Path::new(&p).join("launch-list.png").to_string_lossy(), "headless": true}), T);
@@ -357,9 +364,9 @@ fn new_library_from_the_window_asks_for_a_name_and_the_list_returns_if_cancelled
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Remove from List in the window forgets the selected entry and deletes nothing.
+/// The X on a row forgets that entry and deletes nothing.
 #[test]
-fn remove_from_list_forgets_one_library_and_deletes_nothing() {
+fn the_x_on_a_row_forgets_one_library_and_deletes_nothing() {
     let dir = temp("forget");
     let (a, b) = (make_library(&dir.join("Alpha")), make_library(&dir.join("Beta")));
     let gone = dir.join("Gone").to_string_lossy().into_owned();
@@ -369,7 +376,7 @@ fn remove_from_list_forgets_one_library_and_deletes_nothing() {
     h.request("ui.clickWidget", json!({"id": "libraryRecent:1"}), T);
     settle(&mut h);
     assert_eq!(h.app.library_problem.as_ref().unwrap().chooser.as_ref().unwrap().selected, Some(1));
-    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryForget"}), T)["ok"], true);
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryRemove:1"}), T)["ok"], true);
     settle(&mut h);
     assert_eq!(h.app.ui.settings.recent_libraries, [a.clone(), b.clone()]);
     assert!(!h.app.ui.settings.recent_opened.contains_key(&gone), "its time goes too");
@@ -377,14 +384,47 @@ fn remove_from_list_forgets_one_library_and_deletes_nothing() {
     assert_eq!(c.libraries.len(), 2);
     assert_eq!(c.selected, Some(1));
     // removing an existing library leaves its folder and catalog alone
-    h.request("ui.clickWidget", json!({"id": "button:libraryForget"}), T);
+    h.request("ui.clickWidget", json!({"id": "button:libraryRemove:1"}), T);
     settle(&mut h);
     assert_eq!(h.app.ui.settings.recent_libraries, vec![a.clone()]);
+    assert!(h.app.session.library.is_none(), "the X forgets the row, it doesn't open it");
     assert!(lcc_engine::library::is_library(Path::new(&b)), "nothing is deleted on disk");
     settle(&mut h);
     assert!(!has(&h, "libraryRecent:1"));
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// One click on a catalog in the window opens it, as Return does for the highlighted one; a missing catalog is
+/// only highlighted.
+#[test]
+fn one_click_on_a_catalog_in_the_window_opens_it() {
+    let dir = temp("click-opens");
+    let (a, b) = (make_library(&dir.join("Alpha")), make_library(&dir.join("Beta")));
+    let gone = dir.join("Gone").to_string_lossy().into_owned();
+    let mut h = asking(vec![a.clone(), gone.clone(), b.clone()], &a, None);
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:1"}), T);
+    settle(&mut h);
+    assert!(h.app.session.library.is_none() && h.app.library_problem.is_some(), "a missing catalog doesn't open");
+    assert_eq!(h.app.library_problem.as_ref().unwrap().chooser.as_ref().unwrap().selected, Some(1), "it is highlighted");
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:2"}), T);
+    settle(&mut h);
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(b.clone()), "one click opens Beta");
+    assert!(h.app.library_problem.is_none(), "and the window goes away");
+    drop(h);
+
+    // over the catalog on show, a click on that one goes back to it
+    let dir2 = temp("click-keeps");
+    let (mut h, first, _) = opened_last(&dir2);
+    h.app.run("catalog.chooser", json!({})).unwrap();
+    settle(&mut h);
+    h.request("ui.clickWidget", json!({"id": "libraryRecent:0"}), T);
+    settle(&mut h);
+    assert!(h.app.library_problem.is_none());
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(first));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
 }
 
 /// File ▸ Libraries' items (the recent libraries; upstream's Open Recent Library).
@@ -549,6 +589,103 @@ fn alt_held_as_the_window_appears_asks_once_over_the_last_library() {
     settle(&mut h);
     assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(second2));
     assert!(h.app.library_problem.is_none());
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+/// The close request the host sends for ⌘W and the close button.
+fn close_from_host(h: &mut Headless) {
+    h.host_close = true;
+    settle(h);
+}
+
+fn kept_open(h: &Headless) -> bool {
+    h.window_commands.iter().any(|c| matches!(c, egui::ViewportCommand::CancelClose))
+}
+
+/// Outside macOS the window's × stays a quit: no list, and the close is let through.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn closing_the_window_still_quits_outside_macos() {
+    let dir = temp("close-quits");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    // (a fresh catalog is due its exit backup, which the quit questions ask about first: answered, so the
+    // close that follows is the plain one under test)
+    h.app.exit_backup = Some(false);
+    close_from_host(&mut h);
+    assert!(!kept_open(&h), "the close isn't cancelled");
+    assert!(h.app.library_problem.is_none(), "and no list opens");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// ⌘W (and the close button, the same request) leaves the app running and shows Open Catalog over the
+/// catalog on show; Esc goes back to it, and a second ⌘W shows the list again.
+#[cfg(target_os = "macos")]
+#[test]
+fn closing_the_window_opens_the_catalog_list_instead_of_quitting() {
+    let dir = temp("close-opens");
+    let (mut h, first, _) = opened_last(&dir);
+    settle(&mut h);
+    close_from_host(&mut h);
+    assert!(kept_open(&h), "the close is cancelled");
+    assert!(!h.quit_requested(), "the app keeps running");
+    let c = h.app.library_problem.as_ref().and_then(|p| p.chooser.clone()).expect("Open Catalog shows");
+    assert!(c.over.is_some(), "over the catalog on show");
+    // ⌘W again with the list up: nothing more happens
+    close_from_host(&mut h);
+    assert!(!h.quit_requested() && h.app.library_problem.is_some());
+    // Esc returns to the catalog
+    h.request("ui.key", json!({"key": "Escape"}), T);
+    settle(&mut h);
+    assert!(h.app.library_problem.is_none() && !h.quit_requested());
+    assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.to_string_lossy().into_owned()), Some(first));
+    h.window_commands.clear();
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.as_ref().is_some_and(|p| p.chooser.is_some()), "the next ⌘W shows it again");
+    // its Quit button quits
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:libraryQuit"}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit quits");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Quit (⌘Q) is not taken over: it quits with or without Open Catalog up, and the close request the host
+/// sends back for the app's own close doesn't bring the list up.
+#[test]
+fn quit_still_quits_with_and_without_the_catalog_list() {
+    let dir = temp("close-quit");
+    let (mut h, _, _) = opened_last(&dir);
+    settle(&mut h);
+    assert_eq!(h.request("app.quit", json!({}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit quits");
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.is_none(), "the app's own close brings no list");
+    drop(h);
+
+    // the quit the app's own windows and menus start (`ui.quit`) is answered the same way
+    let dir3 = temp("close-quit-ui");
+    let (mut h, _, _) = opened_last(&dir3);
+    settle(&mut h);
+    h.app.ui.quit = true;
+    settle(&mut h);
+    assert!(h.quit_requested());
+    close_from_host(&mut h);
+    assert!(h.app.library_problem.is_none(), "its close brings no list either");
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir3);
+
+    let dir2 = temp("close-quit-over");
+    let (mut h, _, _) = opened_last(&dir2);
+    h.app.run("catalog.chooser", json!({})).unwrap();
+    settle(&mut h);
+    assert_eq!(h.request("app.quit", json!({}), T)["ok"], true);
+    settle(&mut h);
+    assert!(h.quit_requested(), "Quit reaches its handler over the list");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
@@ -1000,6 +1137,78 @@ fn a_library_found_again_comes_back_to_the_launch_list() {
         "found again: it can be opened, {:?}",
         row(&h)
     );
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a row says about when it was last opened: today, yesterday, N days ago up to a week, then the date
+/// without a weekday; a clock that went back reads as today.
+#[test]
+fn a_row_says_when_it_was_last_opened_in_few_words() {
+    use crate::panels::library_problem::last_opened_text as text;
+    let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+    assert_eq!(text("2026-12-08", today).as_deref(), Some("Last opened today"));
+    assert_eq!(text("2026-12-09", today).as_deref(), Some("Last opened today"), "a day ahead of the clock");
+    assert_eq!(text("2026-12-07", today).as_deref(), Some("Last opened yesterday"));
+    assert_eq!(text("2026-12-05", today).as_deref(), Some("Last opened 3 days ago"));
+    assert_eq!(text("2026-12-01", today).as_deref(), Some("Last opened 7 days ago"), "the 7th day back is still days ago");
+    assert_eq!(text("2026-11-30", today).as_deref(), Some("Last opened 30 Nov 2026"), "no weekday");
+    assert_eq!(text("2018-03-12", today).as_deref(), Some("Last opened 12 Mar 2018"));
+    assert_eq!(text("not a date", today), None);
+}
+
+/// The X shows on the highlighted row and the row under the pointer, not on the others; a click on it
+/// removes the row and doesn't open the catalog.
+#[test]
+fn the_x_shows_on_the_highlighted_row_and_the_hovered_one_only() {
+    let dir = temp("x-shows");
+    let (a, b, c) = (make_library(&dir.join("Alpha")), make_library(&dir.join("Beta")), make_library(&dir.join("Gamma")));
+    let mut h = asking(vec![a.clone(), b.clone(), c.clone()], &a, None);
+    assert!(has(&h, "button:libraryRemove:0"), "the highlighted row");
+    assert!(!has(&h, "button:libraryRemove:1") && !has(&h, "button:libraryRemove:2"), "the others");
+    h.request("ui.hoverWidget", json!({"id": "libraryRecent:2"}), T);
+    settle(&mut h);
+    assert!(has(&h, "button:libraryRemove:2"), "the row under the pointer");
+    assert!(!has(&h, "button:libraryRemove:1"));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A finger has no hover: on the phone every row has its X.
+#[test]
+fn on_a_phone_every_row_has_its_x() {
+    let dir = temp("x-phone");
+    let (a, b) = (make_library(&dir.join("Alpha")), make_library(&dir.join("Beta")));
+    let mut h = asking(vec![a.clone(), b.clone()], &a, None);
+    h.app.ui.modern.phone = true;
+    settle(&mut h);
+    assert!(has(&h, "button:libraryRemove:0") && has(&h, "button:libraryRemove:1"));
+    drop(h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The name and the time never overlap and the name is never cut: side by side when both fit, the
+/// time under the name when they don't.
+#[test]
+fn a_long_name_with_an_old_date_keeps_its_name_whole_and_the_date_goes_below() {
+    let dir = temp("row-layout");
+    let long = "lrc_macos_16.0-partial-capture-dates-and-more-words-to-be-long";
+    let (a, b) = (make_library(&dir.join(long)), make_library(&dir.join("B")));
+    let mut h = asking_sized(vec![a.clone(), b.clone()], &a, None, [300.0, 700.0], |s| {
+        s.recent_opened.insert(a.clone(), "2026-01-18T10:00:00".into());
+        s.recent_opened.insert(b.clone(), "2026-01-18T10:00:00".into());
+    });
+    settle(&mut h);
+    let rect = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} not drawn"));
+    let (name, when) = (rect("libraryRecentName:0"), rect("libraryRecentWhen:0"));
+    assert!(!name.intersects(when), "{name:?} {when:?}");
+    assert!(when.top() >= name.bottom() - 0.5, "the date is on its own line below the name: {name:?} {when:?}");
+    let row = rect("libraryRecent:0");
+    assert!(name.right() <= row.right() && name.height() > 16.0, "the name wraps inside the row and is whole: {name:?} in {row:?}");
+    // a short name leaves the date at the right of it, on its line
+    let (name, when) = (rect("libraryRecentName:1"), rect("libraryRecentWhen:1"));
+    assert!(!name.intersects(when) && when.left() >= name.right(), "{name:?} {when:?}");
+    assert!((when.center().y - name.center().y).abs() < 4.0, "same line: {name:?} {when:?}");
     drop(h);
     let _ = std::fs::remove_dir_all(&dir);
 }

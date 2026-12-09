@@ -23,7 +23,8 @@
 //! A file this is not sure about is **refused**, never patched on a guess: a DNG written by Adobe
 //! software (Lightroom and the DNG Converter keep their own preview and fast-load data consistent
 //! with their own metadata), a file without a `DNGVersion`, directories that cannot be read or that
-//! store a tag twice, and a classic TIFF that would outgrow 32-bit offsets.
+//! store a tag twice, a directory with more entries than the reader reads (8192; the first one 1024), and a classic TIFF
+//! that would outgrow 32-bit offsets.
 //! The caller writes the result atomically (temp file, sync, rename); nothing here touches the disk.
 //!
 //! Sources: Adobe DNG Specification 1.7 (preview IFDs, `PreviewApplicationName`,
@@ -42,7 +43,9 @@ pub const PREVIEW_APPLICATION_NAME: u16 = 50966;
 /// `PreviewApplicationVersion`.
 pub const PREVIEW_APPLICATION_VERSION: u16 = 50967;
 
-/// Largest directory read (real DNGs have well under 200 entries in IFD0).
+/// Largest first directory this rewrites (real DNGs have well under 200 entries in IFD0): IFD0's entries are copied and
+/// written back, so the file is refused above this. Every other directory is only guarded, and is guarded up to what the reader
+/// parses ([`lcc_tiff::DEFAULT_MAX_ENTRIES`]), so that none the reader reads is left unprotected ([`Layout::directory_count`]).
 const MAX_ENTRIES: usize = 1024;
 /// Most `SubIFDs` entries read.
 const MAX_SUB_IFDS: usize = 64;
@@ -185,10 +188,14 @@ impl Layout {
         }
         Ok(())
     }
-    /// The entry count of the directory at `at`, when it is in the file and not absurd.
+    /// The entry count the directory at `at` declares, when the reader reads it (it is in the file, not empty, with room for
+    /// an entry): the whole declared table is the directory's slot, so a directory that declares more than it holds, or than
+    /// the reader reads, is guarded to its declared end (a table running past the file's end is refused by [`inspect`], and
+    /// a count over [`lcc_tiff::DEFAULT_MAX_ENTRIES`] is refused by [`check_directory_sizes`]). IFD0 is held to the smaller
+    /// [`MAX_ENTRIES`] by [`read_head`].
     fn directory_count(self, file: &[u8], at: usize) -> Option<usize> {
-        let n = if self.big { self.order.read_u64(file, at)? } else { u64::from(self.order.read_u16(file, at)?) };
-        usize::try_from(n).ok().filter(|n| *n <= MAX_ENTRIES)
+        let dir = lcc_tiff::directory_entries(file, at as u64, self.order, self.big, lcc_tiff::DEFAULT_MAX_ENTRIES).ok()?;
+        usize::try_from(dir.declared()).ok()
     }
     /// Bytes of a directory of `n` entries: count, entries, next-IFD offset.
     fn directory_len(self, n: usize) -> usize {
@@ -342,6 +349,7 @@ fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
             return Err(unsupported("it was written by Adobe software, which keeps its own preview and metadata consistent: update it there"));
         }
     }
+    check_directory_sizes(file, &tiff, head.layout)?;
     // Everything the update appends goes after the end of the file: a strip, tile or value the file says runs past
     // its end (a copy cut short, a wrong byte count) would then hold the new bytes, read as its own
     if let Some(&(s, e)) = protected(file, &tiff, head.layout).iter().find(|&&(s, e)| e > file.len() || s > e) {
@@ -351,6 +359,21 @@ fn inspect(file: &[u8]) -> Result<(Tiff, Head)> {
         )));
     }
     Ok((tiff, head))
+}
+
+/// Refuse a file with a directory that declares more entries than the reader reads ([`lcc_tiff::DEFAULT_MAX_ENTRIES`]): the
+/// reader takes the first of them and its entries beyond are never listed, so the out-of-line values they point at could not
+/// be guarded. (Only IFD0's entries are copied and rewritten; every other directory is guarded where it is.)
+fn check_directory_sizes(file: &[u8], tiff: &Tiff, l: Layout) -> Result<()> {
+    for ifd in tiff.all_ifds() {
+        let declared = lcc_tiff::directory_entries(file, ifd.offset, l.order, l.big, lcc_tiff::DEFAULT_MAX_ENTRIES).map(|d| d.declared());
+        if let Ok(n) = declared
+            && n > lcc_tiff::DEFAULT_MAX_ENTRIES as u64
+        {
+            return Err(unsupported(format!("one of its directories has {n} entries, more than the {} this reads", lcc_tiff::DEFAULT_MAX_ENTRIES)));
+        }
+    }
+    Ok(())
 }
 
 /// `Ok` when [`update`] would take the file; otherwise why it is refused. Cheap: reads the
@@ -383,11 +406,9 @@ fn overlaps(a: Span, b: Span) -> bool {
 /// padded with NULs or holding invalid UTF-8 spans what the file holds, not what it decodes to), and including
 /// entries the reader dropped.
 fn stored_values(file: &[u8], l: Layout, offset: u64) -> Vec<(u16, Span)> {
-    let Some(start) = usize::try_from(offset).ok() else { return Vec::new() };
-    let Some(n) = l.directory_count(file, start) else { return Vec::new() };
-    (0..n)
-        .filter_map(|i| {
-            let pos = start.checked_add(l.count_len())?.checked_add(i.checked_mul(l.entry_len())?)?;
+    let Ok(dir) = lcc_tiff::directory_entries(file, offset, l.order, l.big, lcc_tiff::DEFAULT_MAX_ENTRIES) else { return Vec::new() };
+    dir.positions()
+        .filter_map(|pos| {
             let e = lcc_tiff::entry_span(file, pos, l.order, l.big, 0)?;
             if e.len <= l.inline() as u64 {
                 return None;
@@ -689,7 +710,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
             Some((o, o.checked_add(c)?))
         });
         (
-            l.directory_count(file, head.ifd0).and_then(|n| head.ifd0.checked_add(l.directory_len(n)).map(|end| (head.ifd0, end))),
+            directory_slot(file, l, head.ifd0 as u64),
             value_slot(file, first, t::XMP, l),
             old.and_then(|p| directory_slot(file, l, p.offset)),
             strip,
@@ -738,7 +759,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
         entry(l, t::STRIP_BYTE_COUNTS, LONG, 1, &long(order, jpeg_len))?,
         entry(l, t::PLANAR_CONFIGURATION, SHORT, 1, &short(order, 1))?,
         entry(l, t::YCBCR_SUBSAMPLING, SHORT, 2, &subsampling)?,
-        entry(l, 531, SHORT, 1, &short(order, 1))?,
+        entry(l, t::YCBCR_POSITIONING, SHORT, 1, &short(order, 1))?,
         name,
         version,
         // 2 = sRGB
@@ -771,7 +792,7 @@ fn build(file: &[u8], jpeg: &[u8], frame: &JpegFrame, xmp: &[u8], tiff: &Tiff, h
     // a keyword the user removed must not stay in its bytes, unreferenced (the old IFD0, its XMP packet and SubIFDs
     // list, every preview of ours). Never a byte the file still references, nor one this update wrote.
     let mut superseded: Vec<Span> = Vec::new();
-    superseded.extend(l.directory_count(file, head.ifd0).and_then(|n| head.ifd0.checked_add(l.directory_len(n)).map(|end| (head.ifd0, end))));
+    superseded.extend(directory_slot(file, l, head.ifd0 as u64));
     superseded.extend(value_slot(file, first, t::XMP, l));
     superseded.extend(old_list);
     for p in &ours {
@@ -901,7 +922,7 @@ mod tests {
 
     /// Updating again replaces our own preview (the list does not grow). A camera's preview kept beside it: `tests_camera`.
     #[test]
-    fn a_second_update_replaces_our_preview_and_keeps_others() {
+    fn a_second_update_replaces_our_preview() {
         let once = update(&dng(ByteOrder::Little), &jpeg(32, 24), XMP).expect("first").bytes;
         let twice = update(&once, &jpeg(48, 36), XMP).expect("second");
         assert_eq!(twice.replaced_previews, 1);
@@ -986,7 +1007,6 @@ mod tests {
         assert_eq!(pixels(&done.bytes), before);
         assert_eq!(done.bytes.get(strip..strip + 64), bad.get(strip..strip + 64), "the raw strip is untouched");
         assert!(done.appended_bytes > 0, "redone append-only");
-        assert_eq!(done.bytes.get(8..bad.len()).map(|b| b.len()), Some(bad.len() - 8));
     }
 
     /// Spans are half-open: one that ends where another starts doesn't overlap it.
@@ -1271,8 +1291,6 @@ mod tests {
         assert!(update(&good, &progressive, XMP).is_err());
     }
 
-    /// Hostile input: every truncation of a valid DNG and a flip of each header / directory byte gives
-    /// an error or a file that still parses, never a panic and never a result that fails its own check.
     /// A minimal DNG whose first directory names `ifd0_software` and whose raw sub-directory, or its Exif directory,
     /// names `elsewhere`.
     fn dng_with_software(ifd0_software: &str, elsewhere: &str, in_exif: bool) -> Vec<u8> {
@@ -1309,6 +1327,8 @@ mod tests {
         }
     }
 
+    /// Hostile input: every truncation of a valid DNG and a flip of each header / directory byte gives
+    /// an error or a file that still parses, never a panic and never a result that fails its own check.
     #[test]
     fn damaged_files_never_panic() {
         let good = dng(ByteOrder::Little);

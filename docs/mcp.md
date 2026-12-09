@@ -265,7 +265,7 @@ import can't skip duplicates by content before reading them.
 | URI | Content |
 |---|---|
 | `chromaforge://library` | Source, filter, sort, selection, undo/redo labels (`library.state`) |
-| `chromaforge://photos` | Photos in the current view (`catalog.query`) |
+| `chromaforge://photos` | Photos in the current view (`catalog.query`; each result carries its original's `path`, `null` for a demo photo) |
 | `chromaforge://photo/active` | Everything about the active photo (`photo.inspect`), including the camera's focus point as `meta.focus` when the file records one ([focus-points.md](focus-points.md); `run_command photo.readFocusPoints {wait: true}` reads it for photos imported before it was read, a few KB per file; `photo.readSourceColour {wait: true}` fills the bit depth, colour model and profile the Smart Album colour fields test) |
 | `chromaforge://develop/active` | The active photo's develop settings (`develop.get`) |
 | `chromaforge://controls` | Every develop control with its current value (`develop.controls`) |

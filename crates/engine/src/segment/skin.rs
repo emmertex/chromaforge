@@ -12,7 +12,7 @@
 //! session, so undoing and redoing never runs the models again.
 
 use lcc_catalog::{Op, PhotoId};
-use lcc_develop::{DevelopSettings, SegMask, SkinAnalysis, SkinArea, SkinFace, SkinSmoothing};
+use lcc_develop::{AnalysisFrame, DevelopSettings, SegMask, SkinAnalysis, SkinArea, SkinFace, SkinSmoothing};
 use lcc_geom::Orientation;
 
 use crate::Session;
@@ -28,8 +28,8 @@ pub(super) const INPUT_EDGE: usize = 1024;
 #[cfg_attr(not(feature = "sam"), allow(dead_code))]
 const CACHE: usize = 16;
 
-/// A face the MediaPipe models found, in normalized coordinates (0..1, y down) of the uncropped,
-/// upright photo as developed.
+/// A face the MediaPipe models found, in normalized coordinates (0..1, y down) of the oriented, uncropped photo before
+/// any flip, lens or perspective correction (the coordinates of the stored masks, [`super::on_photo`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoundFace {
     /// `[x0, y0, x1, y1]`.
@@ -152,11 +152,20 @@ pub(crate) struct SkinDone {
     result: Result<SkinFound, String>,
 }
 
+/// A test's stand-in for the models: given the 8-bit RGB picture they would be (`w × h`) and the area and person asked
+/// for, what they found. Everything else runs as it does with the models: the render the picture comes from, the
+/// stored analysis, the renderer that reads it.
+#[cfg(test)]
+pub(crate) type SkinStub = fn(&[u8], usize, usize, SkinArea, u32) -> SkinFound;
+
 /// The session's skin requests: queued, failed (asked again only on request), kept results.
 #[derive(Default)]
 pub(crate) struct SkinJobs {
     pub pending: Vec<SkinKey>,
     pub failed: Vec<SkinKey>,
+    /// Stands in for the models (tests).
+    #[cfg(test)]
+    pub(crate) stub: Option<SkinStub>,
     cache: Vec<(SkinKey, u64, SkinFound)>,
     #[cfg_attr(not(feature = "sam"), allow(dead_code))]
     results: Option<(std::sync::mpsc::Sender<SkinDone>, std::sync::mpsc::Receiver<SkinDone>)>,
@@ -179,7 +188,14 @@ pub(crate) fn analysis_of(area: SkinArea, person: u32, orientation: Orientation,
         .filter(|f| f.eyes > 0.0 && f.x.is_finite() && f.y.is_finite())
         .take(lcc_develop::MAX_SKIN_FACES)
         .collect();
-    SkinAnalysis { area, person, orientation, seg: found.seg.clone().unwrap_or_else(|| SegMask::from_logits(1, &[-16.0])), faces }
+    SkinAnalysis {
+        area,
+        person,
+        orientation,
+        frame: AnalysisFrame::Photo,
+        seg: found.seg.clone().unwrap_or_else(|| SegMask::from_logits(1, &[-16.0])),
+        faces,
+    }
 }
 
 /// Photo ids whose settings `op` sets (batches nested at most 16 deep).
@@ -191,9 +207,12 @@ pub(super) fn developed(op: &Op, out: &mut Vec<PhotoId>, depth: usize) {
     }
 }
 
-/// Settings `d` as the models see the photo: its look without masks or Smooth Skin.
+/// Settings `d` as the models see the photo: its look without masks or Smooth Skin, and on the photo (no flips, lens
+/// or perspective correction: [`super::on_photo`]), so the skin, faces and parts they find are in the coordinates the
+/// stored masks are in ([`lcc_develop::AnalysisFrame::Photo`]) and the renderer maps them through the frame once.
 pub(super) fn model_look(d: &DevelopSettings) -> DevelopSettings {
     let mut d = d.clone();
+    super::on_photo(&mut d);
     d.masks.clear();
     d.skin = SkinSmoothing::default();
     d.skin_analysis = None;
@@ -312,6 +331,10 @@ impl Session {
     /// Find the skin of `area` (everyone's, or the `person`-th person's from the left) and every
     /// face on photo `id`, waiting for the models.
     pub fn segment_skin(&mut self, id: PhotoId, area: SkinArea, person: u32) -> crate::Result<SkinFound> {
+        #[cfg(test)]
+        if let Some(stub) = self.segmenter.skin.stub {
+            return self.segment_skin_stubbed(id, area, person, stub);
+        }
         let (people, face) = self.skin_models()?;
         let orientation = self.develop_of(id).map(|d| d.orientation).unwrap_or_default();
         let key = SkinKey { photo: id, area, person, orientation };
@@ -332,6 +355,32 @@ impl Session {
             let _ = (job, people, face);
             Err(crate::EngineError::Other("AI masks are not available in this build".into()))
         }
+    }
+
+    /// [`Session::segment_skin`] with a test's stand-in for the models: the same render, in the same cache.
+    #[cfg(test)]
+    fn segment_skin_stubbed(&mut self, id: PhotoId, area: SkinArea, person: u32, stub: SkinStub) -> crate::Result<SkinFound> {
+        let orientation = self.develop_of(id).map(|d| d.orientation).unwrap_or_default();
+        let key = SkinKey { photo: id, area, person, orientation };
+        let (job, look) = self.skin_render(id).map_err(crate::EngineError::Other)?;
+        if let Some(f) = self.skin_cached(&key, look) {
+            return Ok(f);
+        }
+        let img = job.run().rendered.map_err(crate::EngineError::Other)?.image;
+        let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let found = stub(&rgb, img.width, img.height, area, person);
+        self.skin_keep(key, look, &found);
+        Ok(found)
+    }
+
+    /// Whether the models (or a test's stand-in for them) can run in this build.
+    pub(crate) fn can_analyse(&self) -> bool {
+        #[cfg(test)]
+        if self.segmenter.skin.stub.is_some() || self.segmenter.parts.stub.is_some() {
+            return true;
+        }
+        // (with no folder for the models there is nothing to analyse with, and nothing to say about it either)
+        super::Segmenter::AVAILABLE && self.segmenter.open_model_dir("face").is_some()
     }
 
     /// Queue skin request `key` for `purpose` on a background thread (one activity row);
@@ -372,8 +421,9 @@ impl Session {
     }
 
     /// Give photo `id` Smooth Skin's analysis `a` wherever its settings want it (an edit made meanwhile wins): its
-    /// settings, every undo and redo step, an interaction's starting points and the History steps
-    /// ([`Session::merge_background`]). Saved like any change, without an undo step: the app found it, not the user.
+    /// settings, every undo and redo step and an interaction's starting points ([`Session::merge_derived`]; the History
+    /// keeps no analyses, see [`lcc_develop::DevelopSettings::lean`]). Saved like any change, without an undo step: the app
+    /// found it, not the user.
     pub(crate) fn store_skin_analysis(&mut self, id: PhotoId, a: &SkinAnalysis) -> crate::Result<()> {
         let give = |d: &mut DevelopSettings| {
             if !a.is_for(&d.skin, d.orientation) || d.skin_analysis.as_ref() == Some(a) {
@@ -382,7 +432,7 @@ impl Session {
             d.skin_analysis = Some(a.clone());
             true
         };
-        self.merge_background(id, "Find Skin", false, &give).map(|_| ())
+        self.merge_derived(id, "Find Skin", &give).map(|_| ())
     }
 
     /// Whether photo `id`'s Smooth Skin wants an analysis it doesn't have (`Some(key)`).
@@ -443,7 +493,7 @@ impl Session {
     /// After `op` was committed: every photo whose settings it set, and whose Smooth Skin wants an
     /// analysis, gets one. Failures are reported once, as messages of the next poll.
     pub(crate) fn skin_after(&mut self, op: &Op) {
-        if !super::Segmenter::AVAILABLE {
+        if !self.can_analyse() {
             return;
         }
         // (and the Retouch parts: Teeth)

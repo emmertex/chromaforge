@@ -18,6 +18,52 @@ pub mod resample;
 pub mod sample;
 
 pub use coverage::Coverage;
+
+/// The largest finite half float, 65504: the brightest a half-float file or an EXR can say, and what the rules below bound
+/// a sample to. (`half::f16::MAX`, pinned equal to it in the tests of the crates that depend on `half`.)
+pub const HALF_MAX: f32 = 65504.0;
+
+/// A float sample the working space can hold: NaN and negative infinity are 0 (as the 8-bit path reads them), positive
+/// infinity is the largest finite half float, [`HALF_MAX`] (as bright as an EXR can say). The one "finite, else bound" rule
+/// for float samples of a picture: `lcc_codecs` (re-exported there, with the table of what each stage does to NaN and
+/// infinity), the merges and the DNG writers all take it from here, so none keeps a copy that could disagree.
+pub fn finite_sample(v: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else if v == f32::INFINITY {
+        HALF_MAX
+    } else {
+        0.0
+    }
+}
+
+/// A float sample as a half-float file stores it: [`finite_sample`], then held to [`HALF_MAX`] either side (a value past
+/// it would round to infinity, which no reader treats as a number). Negative values within the range stay (black-subtracted
+/// raw data); callers whose data has none hold it to 0 as well. NaN and -infinity are 0, not -[`HALF_MAX`]: the one rule.
+pub fn half_range_sample(v: f32) -> f32 {
+    finite_sample(v).clamp(-HALF_MAX, HALF_MAX)
+}
+
+/// Smoothstep: 0 at and below `e0`, 1 at and above `e1`, the cubic `3t² − 2t³` of the position between them. The one
+/// definition the pipeline's masks, weights and tone curves share; the kernels' `sstep` (`common.wgsl`) is its twin and
+/// `lcc-gpu`'s parity test holds the two together at every case below.
+///
+/// - Distinct edges: the plain formula. Descending edges (`e0 > e1`) give the falling curve (`1 − smoothstep(e1, e0, x)`).
+///   A NaN `x` stays NaN, as in the plain formula; an infinite `x` is 0 or 1.
+/// - Edges that meet (`e0 == e1`), or a NaN edge (so a NaN width): a hard step at `e1`, never 0/0. A pixel on the edge is
+///   1, and the answer is always a number, including for a NaN `x` (1, a comparison with NaN being false) and a NaN `e1`
+///   (1 for every `x`).
+/// - Outside the contract: edges so far apart that `e1 − e0` overflows (about 1e38 wide); no slider produces them.
+#[inline]
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let width = e1 - e0;
+    if width == 0.0 || width.is_nan() {
+        return if x < e1 { 0.0 } else { 1.0 };
+    }
+    let t = ((x - e0) / width).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 pub use histogram::{Channel, Clipped, Clipping, HdrBins, Histogram, HistogramMode, HistogramScale, robust_peak, scope_cell, scope_rgb, scope_uv};
 
 /// Run `f` over row chunks, in parallel when the `parallel` feature is on.
@@ -300,20 +346,49 @@ impl<T: Copy + Default> Image<T> {
     }
     /// Apply an EXIF orientation (stored → displayed).
     /// [`Self::oriented`] without a copy when `o` is the identity.
-    pub fn into_oriented(self, o: lcc_geom::Orientation) -> Self {
+    pub fn into_oriented(self, o: lcc_geom::Orientation) -> Self
+    where
+        T: Send + Sync,
+    {
         if o == lcc_geom::Orientation::Normal { self } else { self.oriented(o) }
     }
 
-    pub fn oriented(&self, o: lcc_geom::Orientation) -> Self {
-        let (flip, turns) = o.to_parts();
-        let mut img = if flip { self.flip_h() } else { self.clone() };
-        match turns {
-            1 => img = img.rotate_cw(),
-            2 => img = img.rotate_180(),
-            3 => img = img.rotate_180().rotate_cw(),
-            _ => {}
+    /// Apply an EXIF orientation (stored → displayed) in one pass: each displayed pixel is read from where it is
+    /// stored and written once, rows in parallel. (A flip followed by up to two turns made as many as three full
+    /// copies, which for a large photo was most of the time spent on orientation; idea from upstream #5277.) A buffer shorter than its size reads as `T::default()` where pixels are missing.
+    pub fn oriented(&self, o: lcc_geom::Orientation) -> Self
+    where
+        T: Send + Sync,
+    {
+        use lcc_geom::Orientation as O;
+        let (w, h) = (self.width, self.height);
+        if o == O::Normal || w == 0 || h == 0 {
+            return self.clone();
         }
-        img
+        let turned = matches!(o, O::Transpose | O::Rotate90 | O::Transverse | O::Rotate270);
+        let (ow, oh) = if turned { (h, w) } else { (w, h) };
+        // the stored pixel shown at (x, y) of the oriented image
+        let source = |x: usize, y: usize| -> (usize, usize) {
+            let (rx, ry) = (ow - 1 - x, oh - 1 - y);
+            match o {
+                O::Normal => (x, y),
+                O::FlipH => (rx, y),
+                O::Rotate180 => (rx, ry),
+                O::FlipV => (x, ry),
+                O::Transpose => (y, x),
+                O::Rotate90 => (y, rx),
+                O::Transverse => (ry, rx),
+                O::Rotate270 => (ry, x),
+            }
+        };
+        let mut out = Self::new(ow, oh);
+        par_rows(&mut out.data, ow, |y, row| {
+            for (x, px) in row.iter_mut().enumerate() {
+                let (sx, sy) = source(x, y);
+                *px = self.data.get(sy * w + sx).copied().unwrap_or_default();
+            }
+        });
+        out
     }
 }
 
@@ -373,6 +448,22 @@ impl Rgba8 {
 
 #[cfg(test)]
 mod tests {
+    /// The one finite rule: a finite sample is untouched (the extremes and negative zero included), +infinity is the largest
+    /// half float, NaN (any payload) and -infinity are 0.
+    #[test]
+    fn finite_sample_keeps_finite_values_and_bounds_the_rest() {
+        use super::finite_sample;
+        for v in [0.0, 0.5, 1.0, -3.0, 65504.0, 65505.0, 1e30, f32::MAX, f32::MIN, f32::MIN_POSITIVE, f32::from_bits(1)] {
+            assert_eq!(finite_sample(v).to_bits(), v.to_bits(), "{v:e}");
+        }
+        assert_eq!(finite_sample(-0.0).to_bits(), (-0.0f32).to_bits());
+        assert_eq!(finite_sample(f32::INFINITY), 65504.0);
+        assert_eq!(finite_sample(f32::NEG_INFINITY), 0.0);
+        for bits in [0x7fc0_0000u32, 0xffc0_0000, 0x7f80_0001] {
+            assert_eq!(finite_sample(f32::from_bits(bits)), 0.0, "{bits:#x}");
+        }
+    }
+
     #[test]
     fn try_vec_fills_without_calling_clone() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -520,13 +611,19 @@ mod tests {
 
     #[test]
     fn orientation_matches_geom_mapping() {
-        let img = Image::<u32>::from_fn(5, 3, |x, y| (y * 10 + x) as u32);
-        for v in 1..=8 {
-            let o = Orientation::from_exif(v);
-            let out = img.oriented(o);
-            for (sx, sy) in [(0usize, 0usize), (4, 0), (2, 1), (0, 2)] {
-                let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, 5.0, 3.0);
-                assert_eq!(out.get(dx as usize, dy as usize), img.get(sx, sy), "orientation {v}");
+        // every pixel, on sizes that are odd, even, wider and taller, and a single row and column
+        for (w, h) in [(5usize, 3usize), (4, 6), (65, 37), (1, 7), (7, 1), (1, 1)] {
+            let img = Image::<u32>::from_fn(w, h, |x, y| (y * w + x) as u32);
+            for v in 1..=8 {
+                let o = Orientation::from_exif(v);
+                let out = img.oriented(o);
+                let turned = matches!(v, 5..=8);
+                assert_eq!((out.width, out.height), if turned { (h, w) } else { (w, h) }, "orientation {v}");
+                for (sx, sy) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
+                    let (dx, dy) = o.map(sx as f64 + 0.5, sy as f64 + 0.5, w as f64, h as f64);
+                    assert_eq!(out.get(dx as usize, dy as usize), img.get(sx, sy), "orientation {v} at {w}×{h}");
+                }
+                assert_eq!(img.clone().into_oriented(o).data, out.data);
             }
         }
     }
@@ -544,5 +641,51 @@ mod tests {
         let img = Rgba8::from_fn(16, 16, |x, y| [(x * 16) as u8, (y * 16) as u8, 7, 255]);
         assert_eq!(img.to_linear().to_srgb8(), img);
         assert_eq!(Rgba8::from_bytes(16, 16, &img.as_bytes()).unwrap(), img);
+    }
+
+    /// The plain formula the pipeline's private copies each wrote.
+    fn plain(e0: f32, e1: f32, x: f32) -> f32 {
+        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Where the old copies were safe (distinct edges) the shared one is the same number, bit for bit; meeting edges are a
+    /// hard step at `e1` (the old unguarded ones gave 0/0 = NaN on the edge), and a NaN `x` is still NaN.
+    #[test]
+    fn smoothstep_is_the_plain_formula_with_distinct_edges_and_a_hard_step_when_they_meet() {
+        use super::smoothstep;
+        let edges = [(0.0f32, 1.0f32), (0.2, 0.2001), (-4.8, 0.3), (1e-3, 1e-3 + f32::EPSILON), (0.5, 0.0), (3.0, -2.0), (-1e9, 1e9)];
+        for (e0, e1) in edges {
+            for i in -20..=120 {
+                let x = i as f32 / 100.0 * (e1 - e0).abs().max(1.0) + e0.min(e1);
+                assert_eq!(smoothstep(e0, e1, x).to_bits(), plain(e0, e1, x).to_bits(), "({e0}, {e1}) at {x}");
+            }
+            // exactly on and just either side of the edges
+            for x in [e0, e1, f32::from_bits(e1.to_bits().wrapping_add(1)), f32::MAX, f32::MIN] {
+                assert_eq!(smoothstep(e0, e1, x).to_bits(), plain(e0, e1, x).to_bits(), "({e0}, {e1}) at {x}");
+            }
+        }
+        // ends and midpoint
+        assert_eq!((smoothstep(0.0, 1.0, 0.0), smoothstep(0.0, 1.0, 0.5), smoothstep(0.0, 1.0, 1.0)), (0.0, 0.5, 1.0));
+        // meeting edges: below is 0, on and above are 1, at any value of the edge (zero included), and finite
+        for e in [0.0f32, 0.3, -2.0, 1e30, f32::MIN_POSITIVE] {
+            let below = f32::from_bits(e.to_bits() - u32::from(e > 0.0) + u32::from(e < 0.0));
+            assert_eq!(smoothstep(e, e, e), 1.0, "on the edge {e}");
+            assert_eq!(smoothstep(e, e, e + e.abs().max(1.0)), 1.0);
+            assert_eq!(smoothstep(e, e, e - e.abs().max(1.0)), 0.0);
+            assert!(smoothstep(e, e, below).is_finite());
+        }
+        // a NaN edge is a step too (at most a number), a NaN `x` is NaN with real edges and a step's answer with meeting ones
+        assert_eq!(smoothstep(f32::NAN, 1.0, 2.0), 1.0);
+        assert_eq!(smoothstep(0.0, f32::NAN, 2.0), 1.0);
+        assert!(smoothstep(0.0, 1.0, f32::NAN).is_nan());
+        assert_eq!(smoothstep(0.5, 0.5, f32::NAN), 1.0);
+        // (a NaN `e0` steps at `e1`; a NaN `e1` is 1 for every `x`: the documented answers, which the kernels' twin gives too)
+        assert_eq!((smoothstep(f32::NAN, 1.0, 0.5), smoothstep(f32::NAN, 1.0, 1.5)), (0.0, 1.0));
+        assert_eq!((smoothstep(0.0, f32::NAN, -5.0), smoothstep(0.0, f32::NAN, 5.0)), (1.0, 1.0));
+        // infinities
+        assert_eq!(smoothstep(0.0, 1.0, f32::INFINITY), 1.0);
+        assert_eq!(smoothstep(0.0, 1.0, f32::NEG_INFINITY), 0.0);
+        assert!(smoothstep(0.0, f32::INFINITY, 5.0).is_finite());
     }
 }

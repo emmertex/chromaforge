@@ -196,7 +196,8 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
 /// [`SlideSettings::is_plain`]: lcc_engine::slide::SlideSettings::is_plain
 fn slide_job(app: &mut LccApp, id: PhotoId, area: Rect, ppp: f32, texture_side: usize) -> Option<lcc_engine::RenderJob> {
     let photo = app.session.catalog.photo(id)?.clone();
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &photo.develop, true, photo.embedded_lens.as_deref());
+    let frame =
+        Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &photo.develop, true, lcc_engine::media::render_lens(&photo));
     let native = super::detail::output_px(&frame);
     if !app.session.slides_plain() {
         let (w, h) = slide_px(area, ppp, texture_side);

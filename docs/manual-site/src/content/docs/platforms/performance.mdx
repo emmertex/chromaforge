@@ -17,8 +17,10 @@ import Shot from '../../../components/Shot.astro';
 - With photos at once on Automatic (and no test run), an export watches how busy the GPU is: while it is saturated, fewer photos run at once, so they don't sit holding memory while they wait for it; while it waits for the processor, more run again, up to the automatic number.
 - **Thumbnail cache**: size limit and **Clear Cache**.
 - **Prepare photos in the background**: next photos are rendered ahead; it shows in the activity stack. Whenever the photo on screen loads, background work waits for it (a few seconds at most), so a photo opened in Develop is not slowed by a batch.
+- **Who goes first**: the photo on screen, then your own batch work (an export, an import, the previews an import or Build Previews asked for), then everything else. The face scan, photo indexing for search, the focus-point reader, the source-colour reader, Auto Orient and the Image Quality Scan wait while an export or import runs, or while the photo on screen is being made, and pick up again when it is done. Every batch of an import gets its previews, starting from the photo you are on.
 - **Large libraries** open much faster from network shares and hard disks.
-- **Culling stays responsive** while photos are prepared in the background; the first picture of a raw is its camera JPEG, replaced by the full render.
+- **Canon C-RAW thumbnails** decode only the coarsest levels of the file's picture data, a sixteenth of it, with the colour and levels of the full decode. A camera set to LibRaw or dnglab (**Settings ▸ Import ▸ Raw decoder**) decodes its thumbnails whole.
+- **Culling stays responsive** while photos are prepared in the background. A raw shows only the app's own renders, in the Import tab and once imported: a small one first, then a sharper one (a C-RAW CR3's comes from half of its picture data), then the sharp one, all of the same colour, brightness and framing.
 - **Heavily masked exports** stay on the GPU instead of falling back to the CPU.
 - **GPU memory** is freed after batch work (exports, Build Previews).
 - **Zoom at 100 %** no longer stalls on Vulkan; returning to 100 % keeps rendered tiles.
@@ -39,7 +41,7 @@ import Shot from '../../../components/Shot.astro';
 - **Modern**: a floating card under the Library / Develop switch, three rows and "+N more".
 - **Full-screen preview** (F): a quiet card top right with the running task's name and a thin bar, several as "N operations in progress…" over a bar each.
 - Preview builds asked for while one runs wait for their turn and start by themselves when it ends; **Stop Building Previews** stops the running one and drops the waiting ones.
-- **Quitting** asks first while a task is running that quitting would stop or cut off. The prompt names the tasks that can't be stopped (moving files, writing metadata to files, renaming the catalog): **Quit Anyway** waits a few seconds for them and for the tasks it stops, then quits. Tasks that lose nothing when cut off (a face scan, an export preview, counting the cache) don't make Quit ask; the log names every task still running at exit.
+- **Quitting** asks first while a task is running that quitting would stop or cut off. The prompt names the tasks that can't be stopped (moving files, writing metadata to files, renaming the catalog): **Quit Anyway** waits a few seconds for them and for the tasks it stops, then quits. Tasks that lose nothing when cut off (a face scan, an export preview, counting the cache) don't make Quit ask; the log names every task still running at exit. On a Mac the same questions come up when you quit from the Dock, and at logout or shutdown, which wait for your answer; **Cancel** tells the system the app is staying.
 
 <Aside type="note" title="Modern layout">
   Settings: **Edit ▸ Settings… ▸ Performance**.

@@ -1,0 +1,2 @@
+### Find Blemishes finds the same spots however the photo is edited
+- Find Blemishes now looks at the photo without its tone curve, contrast, exposure, black and white, noise reduction and grain, as Remove Dust already does, so a strong edit no longer hides the blemishes a flat one shows (or the reverse). Its white balance, orientation, flips and lens corrections still count, and so do the spots already on the photo. Run it again on an edited photo to get the spots it would have found on the plain one.

@@ -359,6 +359,8 @@ const ASPECT_EDITING: &str = "crop-aspect-edit";
 /// and Edit List, which turns the list into one to reorder, delete and hide in (the menu stays
 /// open for it).
 fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+    // (Edit List, Done, the checkboxes and Save work in place: a key choosing one leaves the menu open, as a click does)
+    crate::popup_typeahead::stays_open(ui);
     let editing_id = egui::Id::new(ASPECT_EDITING);
     let editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
     if editing {
@@ -1562,7 +1564,7 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
             crate::widgets::announce(&resp, format!("{} {}", crate::i18n::tr("Version"), i + 1));
             register(ui.ctx(), format!("version:{i}"), r);
-            let current = *v.settings == *p.develop;
+            let current = v.settings.same_ignoring_analyses(&p.develop);
             if resp.hovered() {
                 ui.painter().rect_filled(r, 4.0, t.hover.gamma_multiply(0.7));
             }

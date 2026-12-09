@@ -25,6 +25,16 @@ pub type Opener = Box<dyn FnOnce() -> std::result::Result<Box<dyn PublishService
 const DEVICE: &str = "desktop-publish";
 
 /// `Some` for an Immich service: its opener, with what it needs per photo of `photos`.
+/// The Immich asset `photo`'s original is already linked to on `account`. A probable link (same
+/// name, time and size) is not that: it is for the user to confirm, and treating it as the original
+/// would mean the real one is never uploaded.
+pub(crate) fn linked_original(s: &Session, photo: PhotoId, account: &str) -> Option<String> {
+    s.catalog
+        .remote_of(photo)
+        .find(|r| r.service == SERVICE && r.account_id == account && r.sync_state != lcc_catalog::SyncState::Probable)
+        .map(|r| r.remote_id.clone())
+}
+
 pub fn opener(s: &mut Session, svc: &ServiceConfig, coll: &CollectionConfig, photos: &[PhotoId]) -> std::result::Result<Option<Opener>, String> {
     if svc.kind != lcc_immich::publish::KIND {
         return Ok(None);
@@ -38,7 +48,7 @@ pub fn opener(s: &mut Session, svc: &ServiceConfig, coll: &CollectionConfig, pho
         // a year or a month alone (`1983-04`) is sent as the start of its period, a time the server reads
         let created = lcc_catalog::dates::capture_start(&created).into_owned();
         let created = if created.len() == 19 { format!("{created}.000Z") } else { created };
-        let linked = s.catalog.remote_of(*id).find(|r| r.service == SERVICE && r.account_id == settings.account).map(|r| r.remote_id.clone());
+        let linked = linked_original(s, *id, &settings.account);
         let original = match &p.source {
             Source::File { path } if settings.send != SendMode::Rendered => Some(std::path::PathBuf::from(path)),
             _ => None,
@@ -64,7 +74,7 @@ pub fn opener(s: &mut Session, svc: &ServiceConfig, coll: &CollectionConfig, pho
 }
 
 /// The file that remembers a collection's Immich album id.
-fn state_name(service: &str, coll: &CollectionConfig) -> String {
+pub(crate) fn state_name(service: &str, coll: &CollectionConfig) -> String {
     let svc: String = service.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(64).collect();
     format!("{svc}-{}.album", coll.album.0)
 }
