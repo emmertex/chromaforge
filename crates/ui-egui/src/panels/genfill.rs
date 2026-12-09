@@ -240,7 +240,7 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         ui.label(RichText::new(crate::i18n::tr_format!("Service: {name}", name = name)).size(11.0).color(t.text_label));
     }
     let r = crate::text_field::TextField::singleline("genfillPrompt", &mut app.ui.genfill.prompt)
-        .hint(crate::i18n::tr("What should be there (empty: remove)"))
+        .hint(crate::i18n::tr("Remove: what to take out (empty: erase). Generate: what to add"))
         .label(crate::i18n::tr("Prompt"))
         .width(ui.available_width())
         .show(ui);
@@ -262,7 +262,7 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
     let Some((index, sp)) = spot else {
         ui.label(
             RichText::new(crate::i18n::tr_format!(
-                "Paint over what to replace, then click Generate. About ${usd} per variation.",
+                "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.",
                 usd = format!("{usd_each:.2}")
             ))
             .size(11.0)
@@ -342,10 +342,20 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
             }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         } else {
-            let label = if sp.generated.is_some() { "Generate Again" } else { "Generate" };
-            if refused.is_none() && text_button(ui, "genfillGenerate", crate::i18n::tr(label), false).clicked() {
-                generate(app, ui.ctx(), index, &current);
+            // the button decides what is asked, never the words in the box: Remove erases (no text) or follows
+            // the text as an instruction; Generate invents what the text says (it needs text)
+            let again = sp.generated.is_some();
+            if refused.is_none() && text_button(ui, "genfillRemove", crate::i18n::tr(if again { "Remove Again" } else { "Remove" }), false).clicked()
+            {
+                generate(app, ui.ctx(), index, &current, false);
             }
+            let has_text = !app.ui.genfill.prompt.trim().is_empty();
+            ui.add_enabled_ui(has_text, |ui| {
+                let r = text_button(ui, "genfillGenerate", crate::i18n::tr(if again { "Generate Again" } else { "Generate" }), false);
+                if refused.is_none() && r.clicked() {
+                    generate(app, ui.ctx(), index, &current, true);
+                }
+            });
         }
     });
     if !running {
@@ -353,7 +363,7 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
     }
     if sp.generated.is_none() && !running && last_error(app).is_none() && refused.is_none() {
         ui.label(
-            RichText::new(crate::i18n::tr("Not generated yet: the area is only marked. Nothing is sent until you click Generate."))
+            RichText::new(crate::i18n::tr("Not generated yet: the area is only marked. Click Remove or Generate to send it."))
                 .size(11.0)
                 .color(t.text_dim),
         );
@@ -421,7 +431,7 @@ fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: Option<(usi
             if let Some((index, provider)) = retry
                 && text_button(ui, "genfillRetry", crate::i18n::tr("Retry"), false).clicked()
             {
-                generate(app, ui.ctx(), index, provider);
+                generate(app, ui.ctx(), index, provider, app.ui.genfill_last_fill);
             }
             if text_button(ui, "genfillDismiss", crate::i18n::tr("Dismiss"), false).clicked() {
                 app.session.genfill.last = None;
@@ -432,7 +442,7 @@ fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: Option<(usi
 
 /// Generate: straight away when the provider is set up and agreed to; else the consent dialog
 /// (which shows what is sent) or a pointer to Settings for the key.
-fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Value) {
+fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Value, fill: bool) {
     let pid = provider["id"].as_str().unwrap_or("openai").to_string();
     if provider["configured"] != true {
         app.toast(
@@ -443,28 +453,30 @@ fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Valu
         return;
     }
     app.ui.genfill_provider = pid.clone();
+    app.ui.genfill_last_fill = fill;
     let (prompt, variations) = (app.ui.genfill.prompt.clone(), app.ui.genfill_variations.clamp(1, 4));
     if provider["consented"] != true {
         app.ui.genfill.preview = None;
-        app.ui.dialog = Some(crate::state::Dialog::GenfillConsent { provider: pid, index, prompt, variations });
+        app.ui.dialog = Some(crate::state::Dialog::GenfillConsent { provider: pid, index, prompt, fill, variations });
         return;
     }
-    start(app, ctx, &pid, index, &prompt, variations);
+    start(app, ctx, &pid, index, &prompt, fill, variations);
 }
 
 /// Send the generation (consent and key are in place). A refusal before anything is sent (no
 /// key, one already running) shows like a failed generation, with Retry.
-pub fn start(app: &mut LccApp, ctx: &egui::Context, provider: &str, index: usize, prompt: &str, variations: u32) {
-    if let Err(e) = send(app, provider, index, prompt, variations) {
+pub fn start(app: &mut LccApp, ctx: &egui::Context, provider: &str, index: usize, prompt: &str, fill: bool, variations: u32) {
+    if let Err(e) = send(app, provider, index, prompt, fill, variations) {
         app.toast_error(ctx, crate::i18n::tr_format!("Generative Fill failed: {e}", e = e));
     }
 }
 
 /// [`start`] without the toast (the consent dialog's Generate): the error is also kept for the
 /// Remove panel's Retry.
-pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, variations: u32) -> Result<Value, String> {
+pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, fill: bool, variations: u32) -> Result<Value, String> {
     app.session.genfill.last = None;
-    app.run("spot.generate", json!({"index": index, "provider": provider, "prompt": prompt, "variations": variations})).map_err(|e| {
+    let mode = if fill { "fill" } else { "remove" };
+    app.run("spot.generate", json!({"index": index, "provider": provider, "prompt": prompt, "mode": mode, "variations": variations})).map_err(|e| {
         let e = e.to_string();
         app.session.genfill.last = Some(Err(e.clone()));
         e
@@ -473,14 +485,17 @@ pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, variat
 
 /// The consent dialog's body, short and calm: the crop that is sent, its size and the cost. The
 /// service's data policy and provenance marks are behind Details.
-pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: usize, prompt: &str, variations: u32) {
+pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: usize, prompt: &str, fill: bool, variations: u32) {
     let t = Tokens::get(ui.ctx());
     let list = providers(app);
     let Some(p) = list.iter().find(|p| p["id"] == provider).cloned() else { return };
     let name = short_name(&p);
     let plan = app
         .session
-        .execute("genfill.plan", &json!({"index": index, "provider": provider, "variations": variations, "prompt": prompt}))
+        .execute(
+            "genfill.plan",
+            &json!({"index": index, "provider": provider, "variations": variations, "prompt": prompt, "mode": if fill { "fill" } else { "remove" }}),
+        )
         .unwrap_or_else(|e| json!({"error": e.to_string()}));
     // the crop as it will be sent (from the preview-size picture: the real one has full resolution)
     let key = (index as u64) << 32 ^ provider.len() as u64 ^ app.session.active().map_or(0, |i| i.0.rotate_left(7));

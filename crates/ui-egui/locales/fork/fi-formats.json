@@ -226,6 +226,7 @@
   "Saved creations not copied: {n}": "Tallennettuja luomuksia ei kopioitu: {n}",
   "Search online for “{q}”…": "Hae verkosta ”{q}”…",
   "Second graphics card not used: {why}": "Toista näytönohjainta ei käytetä: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "Valitse alue ja napsauta Poista (pyyhi tai noudata tekstiäsi) tai Luo (lisää se, mitä tekstisi kertoo). Noin ${usd} per vaihtoehto.",
   "Select {n} look-alikes": "Valitse {n} samannäköistä",
   "Selected cell {n}": "Valittu solu {n}",
   "Sends this area to {name}, in {} pieces.": "Lähettää tämän alueen palveluun {name} {} osana.",

@@ -221,6 +221,7 @@
   "Saved creations not copied: {n}": "Creazioni salvate non copiate: {n}",
   "Search online for “{q}”…": "Cerca «{q}» online…",
   "Second graphics card not used: {why}": "Seconda scheda grafica non usata: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "Seleziona l'area, poi fai clic su Rimuovi (cancella o segui il testo) o su Genera (aggiungi ciò che dice il testo). Circa ${usd} per variante.",
   "Select {n} look-alikes": "Seleziona {n} volti simili",
   "Selected cell {n}": "Cella selezionata {n}",
   "Sent {n} page(s) to the printer (job {j})": "{n} pagine inviate alla stampante (lavoro {j})",

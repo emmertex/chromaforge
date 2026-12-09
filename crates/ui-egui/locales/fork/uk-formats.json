@@ -208,6 +208,7 @@
   "Saved creations not copied: {n}": "Збережені проєкти не скопійовано: {n}",
   "Search online for “{q}”…": "Шукати «{q}» онлайн…",
   "Second graphics card not used: {why}": "Друга відеокарта не використовується: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "Виберіть область і натисніть «Видалити» (стерти або за текстом) чи «Створити» (додати те, що каже текст). Близько ${usd} за варіант.",
   "Select {n} look-alikes": "Вибрати схожі ({n})",
   "Selected cell {n}": "Вибрана комірка {n}",
   "Sent {n} page(s) to the printer (job {j})": "Надіслано сторінок на принтер: {n} (завдання {j})",

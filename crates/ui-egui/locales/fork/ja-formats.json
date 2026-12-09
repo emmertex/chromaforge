@@ -214,6 +214,7 @@
   "Saved creations not copied: {n}": "保存済みの作品はコピーされません: {n}",
   "Search online for “{q}”…": "「{q}」をオンラインで検索…",
   "Second graphics card not used: {why}": "2枚目のグラフィックカードは使われていません: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "範囲を選び、除去（消去、またはテキストに従う）か生成（テキストの内容を追加）をクリックします。1バリエーションあたり約${usd}。",
   "Select {n} look-alikes": "似た顔を{n}件選択",
   "Selected cell {n}": "選択中のセル {n}",
   "Sent {n} page(s) to the printer (job {j})": "{n} ページをプリンターに送信しました（ジョブ {j}）",

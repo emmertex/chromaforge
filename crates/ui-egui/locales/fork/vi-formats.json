@@ -248,6 +248,7 @@
   "Saved template {name}": "Đã lưu mẫu {name}",
   "Search online for “{q}”…": "Tìm “{q}” trực tuyến…",
   "Second graphics card not used: {why}": "Không dùng card đồ họa thứ hai: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "Chọn vùng, rồi bấm Xóa (xóa sạch, hoặc theo văn bản của bạn) hay Tạo (thêm điều văn bản mô tả). Khoảng ${usd} mỗi biến thể.",
   "Select {n} look-alikes": "Chọn {n} khuôn mặt giống nhau",
   "Selected cell {n}": "Ô đã chọn {n}",
   "Sends this area to {name}, in {} pieces.": "Gửi vùng này tới {name} thành {} phần.",

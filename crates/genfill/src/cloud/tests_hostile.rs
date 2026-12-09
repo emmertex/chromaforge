@@ -91,7 +91,7 @@ fn request() -> Request {
     let (w, h) = (32, 32);
     let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 251) as u8).collect();
     let mask: Vec<u8> = (0..w * h).map(|i| if i % w > w / 2 { 255 } else { 0 }).collect();
-    Request { width: w, height: h, rgb, mask, prompt: String::new(), variations: 1, seed: 1 }
+    Request { width: w, height: h, rgb, mask, prompt: String::new(), intent: Intent::Erase, variations: 1, seed: 1 }
 }
 
 fn run(p: Provider, base: &str) -> Result<Vec<Image>, GenError> {
