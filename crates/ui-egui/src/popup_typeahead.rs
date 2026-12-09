@@ -14,6 +14,9 @@
 
 use egui::{Context, Event, FocusDirection, Id, Key, LayerId, Modifiers, Order, Response, Ui, WidgetText};
 
+/// The most painted texts of a popup kept for typing to match (a very long list matches what it shows first).
+const MAX_LABELS: usize = 500;
+
 /// A pause this long (seconds) between two letters ends the search.
 const RESET_AFTER: f64 = 1.0;
 
@@ -120,6 +123,9 @@ struct Nav {
     /// The submenu row to open, and the one to close, when it is drawn.
     open: Option<Id>,
     close: Option<Id>,
+    /// The text the frontmost popup painted on its last pass, with where: what typing is matched
+    /// against for a popup whose items don't hand in their names (a context menu's buttons).
+    labels: Vec<(egui::Rect, String)>,
 }
 
 fn nav_id() -> Id {
@@ -147,7 +153,18 @@ pub fn register(ui: &Ui, response: &Response, selected: bool, submenu: bool) {
         nav.scroll == Some(row.id) && nav.scroll.take().is_some()
     });
     if scroll {
+        scroll_into_view(ui, response);
+    }
+}
+
+/// Bring `response` into view in the popup's own scroll area. A row that is already in view is left
+/// alone: a menu has no scroll area, so the request would go to the one it was opened from (the
+/// photo grid) and scroll that.
+fn scroll_into_view(ui: &Ui, response: &Response) {
+    if !ui.clip_rect().contains_rect(response.rect) {
         response.scroll_to_me(None);
+        // (the scroll area applies it on the next pass)
+        ui.ctx().request_repaint();
     }
 }
 
@@ -255,7 +272,7 @@ pub fn navigate(ctx: &Context) {
         with_nav(ctx, |nav| *nav = Nav { bar: std::mem::take(&mut nav.bar), ..Nav::default() });
         return;
     }
-    let (known, was_front, bar, own, registered) = with_nav(ctx, |nav| {
+    let (known, was_front, bar, own, registered, labels) = with_nav(ctx, |nav| {
         nav.last = std::mem::take(&mut nav.now);
         nav.own_last = std::mem::take(&mut nav.own);
         nav.popups_last = std::mem::take(&mut nav.popups);
@@ -263,7 +280,7 @@ pub fn navigate(ctx: &Context) {
         nav.open = None;
         nav.close = None;
         nav.scroll = None;
-        (nav.last.clone(), nav.front, nav.bar.clone(), nav.own_last.clone(), nav.popups_last.clone())
+        (nav.last.clone(), nav.front, nav.bar.clone(), nav.own_last.clone(), nav.popups_last.clone(), nav.labels.clone())
     });
     ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
     // the frontmost popup: a layer that is an open popup's (a toast or a panel drawn above it is
@@ -279,12 +296,36 @@ pub fn navigate(ctx: &Context) {
         return;
     };
     let list = rows_of(ctx, front, &known);
-    let focused = ctx.memory(|m| m.focused());
-    let text = ctx.text_edit_focused();
+    let mut focused = ctx.memory(|m| m.focused());
+    // a text field behind the popup (the name of the dialog it opened from) gives up the focus: the
+    // popup holds the keyboard, and what is typed jumps to a matching item. Its own search field keeps it.
+    if let Some(f) =
+        focused.filter(|f| ctx.text_edit_focused() && ctx.viewport(|v| v.prev_pass.widgets.order(*f)).is_none_or(|(layer, _)| layer != front))
+    {
+        ctx.memory_mut(|m| m.surrender_focus(f));
+        focused = None;
+    }
+    let text = ctx.text_edit_focused() && focused.is_some();
     if list.is_empty() {
         // nothing in it to take the keys: the widget that has the focus mustn't act on Enter or Space
-        if let Some(f) = focused.filter(|_| !text) {
+        // (a submenu's own row keeps it: it is where ← and Esc take the highlight back to)
+        let owner = known.iter().find(|r| r.submenu && submenu_layer(r.id) == front.id).copied();
+        if let Some(f) = focused.filter(|f| !text && owner.is_none_or(|o| o.id != *f)) {
             ctx.memory_mut(|m| m.surrender_focus(f));
+        }
+        // a submenu whose items are all disabled still takes ← and Esc, back to its row: the arrows
+        // are not left for the menu behind it, and Esc closes only the submenu
+        if let Some(row) = owner {
+            let take = |key: Key| ctx.input_mut(|i| i.key_pressed(key) && i.modifiers.is_none() && i.consume_key(Modifiers::NONE, key));
+            let back = take(Key::Escape) | take(Key::ArrowLeft);
+            for key in [Key::ArrowUp, Key::ArrowDown, Key::ArrowRight] {
+                take(key);
+            }
+            if back {
+                ctx.memory_mut(|m| m.request_focus(row.id));
+                with_nav(ctx, |nav| nav.close = Some(row.id));
+                ctx.request_repaint();
+            }
         }
         return;
     }
@@ -356,10 +397,71 @@ pub fn navigate(ctx: &Context) {
             }
         }
     }
+    // typed letters: the first row whose painted name starts with them
+    // (the names painted on the pass before are those of the layer in front then)
+    if target.is_none() && !text && !fresh && !labels.is_empty() {
+        let search = update(ctx);
+        if search.fresh {
+            let name = |row: &Row| {
+                labels.iter().filter(|(r, _)| row.rect.contains(r.center())).min_by(|a, b| a.0.min.x.total_cmp(&b.0.min.x)).map(|(_, t)| t)
+            };
+            let mut rows: Vec<&Row> = list.iter().collect();
+            rows.sort_by(|a, b| a.rect.min.y.total_cmp(&b.rect.min.y).then(a.rect.min.x.total_cmp(&b.rect.min.x)));
+            if let Some(row) = rows.into_iter().find(|r| name(r).is_some_and(|t| t.trim_start().to_lowercase().starts_with(&search.text))) {
+                target = Some(*row);
+                // (used up: the items that hand in their names themselves don't take it again)
+                ctx.data_mut(|d| d.get_temp_mut_or_default::<Search>(Id::new("popup-typeahead")).fresh = false);
+            }
+        }
+    }
     if let Some(row) = target {
         ctx.memory_mut(|m| m.request_focus(row.id));
         with_nav(ctx, |nav| nav.scroll = Some(row.id));
         ctx.request_repaint();
+    }
+}
+
+/// Called at the end of each pass: a focused widget nothing drew on this pass loses the focus. egui
+/// lets a requested focus wait a frame for its widget (a menu that closed as an arrow moved the
+/// highlight, a window that lost the focus and took its popups with it), but the accessibility tree
+/// has no node for it, and the renderer panics.
+pub fn settle(ctx: &Context) {
+    if let Some(front) = with_nav(ctx, |nav| nav.front).filter(|_| egui::Popup::is_any_open(ctx)) {
+        let labels: Vec<(egui::Rect, String)> = ctx.graphics(|g| {
+            g.get(front)
+                .map(|list| {
+                    list.all_entries()
+                        .filter_map(|c| match &c.shape {
+                            egui::Shape::Text(t) => Some((t.visual_bounding_rect(), t.galley.text().to_string())),
+                            _ => None,
+                        })
+                        .take(MAX_LABELS)
+                        .collect()
+                })
+                .unwrap_or_default()
+        });
+        with_nav(ctx, |nav| nav.labels = labels);
+    }
+    close_after_keyboard_choice(ctx);
+    let Some(focused) = ctx.memory(|m| m.focused()) else { return };
+    if !ctx.viewport(|v| v.this_pass.widgets.contains(focused)) {
+        ctx.memory_mut(|m| m.surrender_focus(focused));
+    }
+}
+
+/// Enter or Space on an item of an open menu closes the menu, as a click does (egui closes a menu on a
+/// pointer click only): the dialog an item opens is not left under it. Called at the end of each pass.
+/// A submenu's row opens its list instead, and a popup whose items work in place (a preset picker's
+/// folds and stars, a calendar) calls [`stays_open`] and stays.
+pub fn close_after_keyboard_choice(ctx: &Context) {
+    let keyed = ctx.input(|i| (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) && i.modifiers.is_none() && !i.pointer.any_click());
+    if !keyed || ctx.text_edit_focused() || stays_open_now(ctx) || !egui::Popup::is_any_open(ctx) {
+        return;
+    }
+    let Some(focused) = ctx.memory(|m| m.focused()) else { return };
+    let submenu = with_nav(ctx, |nav| nav.now.iter().any(|r| r.id == focused && r.submenu));
+    if !submenu && ctx.read_response(focused).is_some_and(|r| r.clicked()) {
+        egui::Popup::close_all(ctx);
     }
 }
 
@@ -391,7 +493,9 @@ pub fn feed(ui: &Ui, response: &Response, label: &str) {
     }
     if hit(ctx, label) {
         response.request_focus();
-        response.scroll_to_me(None);
+        // (the highlight is drawn on the next pass: nothing else asks for one when the row needs no scroll)
+        ui.ctx().request_repaint();
+        scroll_into_view(ui, response);
     }
 }
 

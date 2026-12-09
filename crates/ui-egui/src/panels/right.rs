@@ -359,6 +359,8 @@ const ASPECT_EDITING: &str = "crop-aspect-edit";
 /// and Edit List, which turns the list into one to reorder, delete and hide in (the menu stays
 /// open for it).
 fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
+    // (Edit List, Done, the checkboxes and Save work in place: a key choosing one leaves the menu open, as a click does)
+    crate::popup_typeahead::stays_open(ui);
     let editing_id = egui::Id::new(ASPECT_EDITING);
     let editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
     if editing {

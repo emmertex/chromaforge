@@ -69,8 +69,34 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents
 /// that by the menu's id: a right-click elsewhere on the same widget while its menu is open
 /// reopened the menu at the pointer and closed it again on the same frame, a one-frame flash.
 /// The click that opens (or moves) the menu is not the one that closes it.
+///
+/// A menu taller than the window scrolls, so the arrow keys can bring its rows into view; without
+/// its own scroll area the request would go to the grid the menu hangs from, and scrolling that
+/// closes the menu. (Other menus are left as they are: egui shifts one that fits the window.)
 pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
-    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(add_contents)
+    let limit = (response.ctx.content_rect().height() - 24.0).max(120.0);
+    // (judged from the pass before: the first pass of a tall menu is drawn whole)
+    let tall_id = response.id.with("context-menu-tall");
+    let tall = response.ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
+    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(|ui| {
+        // (the items get new ids when the menu turns tall, which happens on its second pass, before any
+        // key can have put the highlight on one; a scroll area around every menu changes how they size)
+        let height = if tall {
+            egui::ScrollArea::vertical()
+                .max_height(limit)
+                .auto_shrink([true, true])
+                .show(ui, |ui| {
+                    add_contents(ui);
+                    follow_focus(ui);
+                })
+                .content_size
+                .y
+        } else {
+            add_contents(ui);
+            ui.min_rect().height()
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(tall_id, height > limit));
+    })
 }
 
 /// How a context menu on `response` closes this frame: `default`, except on the frame of the
