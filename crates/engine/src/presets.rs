@@ -111,23 +111,29 @@ impl<'a> IntoIterator for &'a mut PresetList {
 }
 
 /// Add the user presets `user`, read from a settings file, to `list` (the built-ins, or what is listed already). One
-/// with the id of a preset already in `list` is left out, as before. Two of `user` under one id (an older build
-/// could hand a new preset an id in use once another was deleted) are both kept: the later gets an id that nothing
-/// in `list` or `user` has. Idea from upstream #4924.
-pub(crate) fn add_user_presets(list: &mut Vec<Preset>, user: Vec<Preset>) {
+/// with the id of a preset already in `list` is left out, as before (how many were: the return value, for the caller
+/// to say, since the next save no longer writes them). Two of `user` under one id (an older build could hand a new
+/// preset an id in use once another was deleted) are both kept: the later gets an id that nothing in `list` or `user`
+/// has. A user entry marked built-in (a hand edit) is a user preset: the writer leaves built-in ones out, so it
+/// would be lost at the next save. Idea from upstream #4924.
+pub(crate) fn add_user_presets(list: &mut Vec<Preset>, user: Vec<Preset>) -> usize {
+    let mut left_out = 0;
     let listed: std::collections::HashSet<String> = list.iter().map(|p| p.id.clone()).collect();
     let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(user.iter().map(|u| u.id.clone())).collect();
     let mut seen = std::collections::HashSet::new();
     for mut u in user {
         if listed.contains(&u.id) {
+            left_out += 1;
             continue;
         }
         if !seen.insert(u.id.clone()) {
             u.id = crate::app_store::free_id(&u.id, |id| taken.contains(id));
             taken.insert(u.id.clone());
         }
+        u.builtin = false;
         list.push(u);
     }
+    left_out
 }
 
 /// Lower-case ASCII slug for ids (`"Warm & Soft"` → `warm-soft`).
