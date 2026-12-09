@@ -116,8 +116,9 @@ fn fills(d: &crate::panels::detail::LoupeDrawn, view: egui::Rect) -> bool {
 }
 
 /// A photo imported with a preset that crops (its browse preview made as shot, before the
-/// preset) shows its crop and look in its first picture: the draft with its settings, never the
-/// as-shot preview.
+/// preset) shows its crop and look in its first picture and every one after it while its raw is
+/// decoded: its own renders with its settings (the thumbnail, or the latest picture with its look),
+/// never the as-shot preview, the camera JPEG or a draft made from it.
 #[test]
 fn a_preset_that_crops_shows_cropped_and_toned_in_the_first_picture() {
     let delay = Arc::new(AtomicU64::new(0));
@@ -146,12 +147,13 @@ fn a_preset_that_crops_shows_cropped_and_toned_in_the_first_picture() {
                 aspects.push(h.app.image_rect.map(|r| r.width() / r.height()));
             }
         },
-        |h| h.app.loupe_shown == Some((PhotoId(2), "draft")),
+        |h| h.app.loupe_shown.is_some_and(|(p, s)| p == PhotoId(2) && matches!(s, "last" | "small")),
     );
     assert!(!seen.is_empty(), "something showed");
-    // (the draft, or the filmstrip's thumbnail made with the preset when that comes first)
-    assert!(matches!(seen[0].0, "draft" | "thumb") && seen.iter().all(|s| s.1), "the first picture has the preset: {seen:?}");
-    assert!(!seen.iter().any(|s| s.0 == "last"), "the as-shot preview never stands in: {seen:?}");
+    // (an imported raw: the filmstrip's thumbnail made with the preset, or its latest picture with that look)
+    assert!(matches!(seen[0].0, "thumb" | "last" | "small"), "the first picture is a render: {seen:?}");
+    assert!(seen.iter().all(|s| s.1), "every picture has the preset's look, never the as-shot preview: {seen:?}");
+    assert!(!seen.iter().any(|s| matches!(s.0, "embedded" | "draft")), "the camera JPEG never stands in: {seen:?}");
     // the crop's shape: 0.6 of a 3:2 frame across, all of it down = 0.9
     for a in aspects.iter().flatten() {
         assert!((a - 0.9).abs() < 0.03, "cropped: {aspects:?}");

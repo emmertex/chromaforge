@@ -80,6 +80,10 @@ jobs:
       - name: Raw corpus (pinned, sha256-checked)
         timeout-minutes: 120 # a first fill of the runner cache is slow; a stalled mirror once held the whole 300-minute job
         run: cargo xtask corpus --download
+      # the peer tests over real multicast (opt-in elsewhere: they make a developer's firewall ask)
+      - name: Turn on the network tests
+        shell: bash
+        run: echo "$(sed -n 's/^env_prefix *= *"\([^"]*\)".*/\1/p' brand.toml)_LAN_TESTS=1" >> "$GITHUB_ENV"
       - name: cargo xtask ci
         run: cargo xtask ci
       # also after a red test run: a failure and a skip regression are both worth knowing
@@ -191,6 +195,10 @@ jobs:
           dir="${CARGO_TARGET_DIR:-target}"
           free_gb=$(df -g "$HOME" | awk 'NR==2 {print $4}')
           if [ "${free_gb:-0}" -lt 40 ]; then rm -rf "$dir/debug"; fi
+      # the peer tests over real multicast (opt-in elsewhere: they make a developer's firewall ask)
+      - name: Turn on the network tests
+        shell: bash
+        run: echo "$(sed -n 's/^env_prefix *= *"\([^"]*\)".*/\1/p' brand.toml)_LAN_TESTS=1" >> "$GITHUB_ENV"
       - name: build
         run: cargo build --workspace --locked
       - name: test

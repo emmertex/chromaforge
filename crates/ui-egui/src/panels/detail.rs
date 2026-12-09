@@ -1532,10 +1532,21 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((WARM_FULL_AFTER_S - (now - since)).max(0.05)));
         }
     }
+    // a photo with no picture at all (a folder just opened, every cell's thumbnail still queued, or a jump past the
+    // ones made ahead): its thumbnail, the cheapest picture there is, goes before everything else
+    if app.renderer.thumb(id).is_none() && [Slot::Main, Slot::Preview].iter().all(|s| app.renderer.textures.get(s).is_none_or(|t| t.photo != id)) {
+        super::grid::request_thumb(app, id, AHEAD_THUMB_EDGE, LOUPE_THUMB_PRIORITY);
+    }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
-        && let Some(q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
+        && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
+        // stepping fast through photos (browsed or imported): their thumbnails show (the filmstrip's, made ahead), and
+        // their second picture (a reduced raw decode) waits until the photo stays, as the render does
+        if settling && q.small.is_some() {
+            q.small = None;
+            q.key ^= SETTLING_SALT;
+        }
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
@@ -1692,7 +1703,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // each picture's corners on the view, when it says where it lies (`Some(None)`: drawn as it
         // is; `None`: it can't be drawn for this view)
         let quad_of = |t: &crate::render::Tex, own: bool| -> Option<Option<[Pos2; 4]>> {
-            let (Some(have), Some(want)) = (t.placement.filter(|_| placed(t) && crop_view.is_none()), view_place) else {
+            let (Some(have), Some(want)) = (t.placement.filter(|_| placed(t)), view_place) else {
                 return Some(None);
             };
             // a picture with another look (the as-shot preview of a photo with a preset since)
@@ -1709,7 +1720,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             if lcc_engine::placement::is_identity(&uv, 1e-3) {
                 return Some(None);
             }
-            placed_quad(r, &uv).map(Some)
+            stand_in_quad(crop_view.as_ref().filter(|_| r == img_rect), r, &uv).map(Some)
         };
         // the first picture that fills the view (as it is, or cut to the crop); else the first that
         // fills part of it, where it lies
@@ -2730,6 +2741,9 @@ const KEEP_AROUND: usize = 64;
 /// The thumbnail size the look-ahead asks for (the filmstrip's at 2x).
 const AHEAD_THUMB_EDGE: usize = 256;
 
+/// The thumbnail of a loupe photo that shows nothing yet: above the loupe's stand-in (110) and render (100).
+pub(crate) const LOUPE_THUMB_PRIORITY: u32 = 111;
+
 /// `ahead` photos in the direction of travel from position `i` of `ids`, nearest first, then
 /// `behind` the other way.
 pub(crate) fn ahead_and_behind(ids: &[PhotoId], i: usize, backward: bool, ahead: usize, behind: usize) -> Vec<PhotoId> {
@@ -2749,6 +2763,10 @@ pub(crate) const FIRST_PICTURE_EDGE: usize = 1600;
 
 /// Told apart from the photo's full-size stand-in (whose key doesn't depend on the size).
 const FIRST_PICTURE_SALT: u64 = 0x5f1e_57ad_c0de_0001;
+
+/// Told apart from the same stand-in with its second picture ([`lcc_engine::media::QuickJob::small`]), which a
+/// fast step leaves out: once the photo stays, the stand-in with it is asked for afresh.
+const SETTLING_SALT: u64 = 0x5e77_1e5a_17ed_0002;
 
 /// The photo's quick stand-in at [`FIRST_PICTURE_EDGE`] (`None`: none of that kind), keyed apart.
 fn first_picture_job(app: &mut LccApp, id: PhotoId, crop: bool) -> Option<lcc_engine::media::QuickJob> {
@@ -3074,11 +3092,24 @@ pub struct LoupeDrawn {
     pub known: bool,
 }
 
-/// Where a picture's corners go on screen when the view `r` shows the part of it whose corners
-/// (top-left, top-right, bottom-right, bottom-left of `r`) are `uv` on it
+/// Where a stand-in picture's corners go on screen for the view `r`, `uv` being where the view lies on the
+/// picture ([`lcc_engine::placement::stand_in_uv`]). The Crop tool (`crop_view`) asks for the whole photo,
+/// laid out turned as the tool holds it: a picture of the cropped photo (the loupe's render from before the
+/// tool opened) goes where it lies inside that, never stretched over all of it.
+pub(crate) fn stand_in_quad(crop_view: Option<&CropView>, r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
+    let on = match crop_view {
+        Some(v) => v.photo,
+        None => [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
+    };
+    placed_quad(on, uv)
+}
+
+/// Where a picture's corners go on screen when the view whose corners (top-left, top-right,
+/// bottom-right, bottom-left) are `on` shows the part of it whose corners are `uv` on it
 /// ([`lcc_engine::placement::stand_in_uv`]). `None` for a degenerate mapping.
-fn placed_quad(r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
-    // uv = u0 + sx (u1 - u0) + sy (u3 - u0), with (sx, sy) across `r` from 0 to 1
+fn placed_quad(on: [Pos2; 4], uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
+    // uv = u0 + sx (u1 - u0) + sy (u3 - u0), with (sx, sy) across the view from 0 to 1
+    let [p0, p1, _, p3] = on;
     let [u0, u1, _, u3] = *uv;
     let (ax, ay) = (u1[0] - u0[0], u1[1] - u0[1]);
     let (bx, by) = (u3[0] - u0[0], u3[1] - u0[1]);
@@ -3090,7 +3121,7 @@ fn placed_quad(r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
         let (dx, dy) = (c[0] - u0[0], c[1] - u0[1]);
         let sx = (dx * by - bx * dy) / det;
         let sy = (ax * dy - dx * ay) / det;
-        pos2(r.left() + (sx as f32) * r.width(), r.top() + (sy as f32) * r.height())
+        p0 + (p1 - p0) * (sx as f32) + (p3 - p0) * (sy as f32)
     };
     let q = [at([0.0, 0.0]), at([1.0, 0.0]), at([1.0, 1.0]), at([0.0, 1.0])];
     q.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some(q)
