@@ -1041,6 +1041,13 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 Err(e) => app.toast_error(ui.ctx(), e),
             }
         }
+        let on = app.ui.tool == "cable";
+        if text_button(ui, "cableBrush", crate::i18n::tr("Cable Brush"), on)
+            .on_hover_text(crate::i18n::tr("Brush along a cable: the stroke snaps onto the line and rebuilds it"))
+            .clicked()
+        {
+            app.ui.tool = if on { String::new() } else { "cable".into() };
+        }
     });
     // Visualize Spots (A): a black/white high-pass view that makes dust and specks stand out
     padded(ui, |ui| {

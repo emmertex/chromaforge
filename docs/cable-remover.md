@@ -23,6 +23,9 @@ editable selection, and rebuilds the line from the photo's own surroundings with
 
 No model and no weights are involved, so there is nothing to license or download.
 
+In the Remove panel, **Special ▸ Cable Remover** runs the detection; **Special ▸ Cable Brush** makes the brush snap: a stroke along a
+cable calls `spot.cableSnap` and becomes a Cable spot.
+
 ## Commands
 
 | id | what |

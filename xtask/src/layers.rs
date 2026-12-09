@@ -154,6 +154,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
     &["tiff", "raster"],
     &["denoise-core", "denoise"],
+    // the cable remover rebuilds a line with the content-aware fill's membrane and dilation helpers
+    &["inpaint", "cable"],
     // the MediaPipe models run on the face models' device program and accelerator (the GPU)
     &["faces", "tflite"],
     &["meta", "raw"],

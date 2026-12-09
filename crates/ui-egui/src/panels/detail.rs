@@ -6440,6 +6440,13 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             _ => "remove",
         };
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
+        // Special ▸ Cable Brush: the stroke snaps onto the cable it follows and becomes a Cable spot
+        if app.ui.tool == "cable" {
+            if pts.len() >= 2 {
+                let _ = app.run("spot.cableSnap", json!({"points": pts}));
+            }
+            return;
+        }
         // Remove Options ▸ Detect Objects: the stroke picks the object under it instead of being the area
         if app.ui.remove_detect_objects && matches!(mode, "remove" | "generate") {
             let mode = if mode == "generate" { "generate" } else { "fill" };
