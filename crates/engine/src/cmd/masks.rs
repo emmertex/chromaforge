@@ -219,7 +219,7 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
         MaskShape::People { seg: None, .. } if background => return Ok(Later::Recompute),
         MaskShape::Concept { name, seg: None } if background => {
             s.segmenter.require_sam2()?;
-            if !s.concept_store().get(name).is_some_and(|c| !c.examples.is_empty()) {
+            if !s.concept_store_checked().map_err(ai_err)?.get(name).is_some_and(|c| !c.examples.is_empty()) {
                 return Err(ai_err(format!("no remembered object called “{name}” with examples")));
             }
             return Ok(Later::Recompute);

@@ -11,7 +11,7 @@ use lcc_catalog::Photo;
 use lcc_develop::DevelopSettings;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, cmd, has_active};
+use super::{CommandSpec, bad, cmd, has_active, index_opt, index_req};
 use crate::{Result, Session};
 
 impl Session {
@@ -36,16 +36,33 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "beforeAfter.setBefore";
     let id = active(s, C)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(C, "no photo"))?;
-    let settings: Option<Arc<DevelopSettings>> = match p.get("source").and_then(Value::as_str).unwrap_or("current") {
+    let source = match p.get("source") {
+        None | Some(Value::Null) => "current",
+        Some(Value::String(t)) => t.as_str(),
+        Some(v) => return Err(bad(C, format!("`source` must be a string (import, current, history, version), got {v}"))),
+    };
+    let settings: Option<Arc<DevelopSettings>> = match source {
         "import" | "original" => None,
         "current" => Some(photo.develop.clone()),
         "history" => {
-            let i = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(C, "history needs `index`"))? as usize;
+            let i = index_req(p, "index", C)?;
             Some(photo.history.get(i).ok_or_else(|| bad(C, format!("no history step {i}")))?.settings.clone())
         }
+        // by `index` like every version command; a `name` only when it names one version (names are not unique)
         "version" => {
-            let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "version needs `name`"))?;
-            Some(photo.versions.iter().find(|v| v.name == name).ok_or_else(|| bad(C, format!("no version `{name}`")))?.settings.clone())
+            let v = match index_opt(p, "index", C)? {
+                Some(i) => photo.versions.get(i).ok_or_else(|| bad(C, format!("no version {i}")))?,
+                None => {
+                    let name = p.get("name").and_then(Value::as_str).ok_or_else(|| bad(C, "version needs `index` (or `name`)"))?;
+                    let mut named = photo.versions.iter().filter(|v| v.name == name);
+                    match (named.next(), named.next()) {
+                        (Some(v), None) => v,
+                        (None, _) => return Err(bad(C, format!("no version `{name}`"))),
+                        (Some(_), Some(_)) => return Err(bad(C, format!("more than one version is called `{name}`: give its `index`"))),
+                    }
+                }
+            };
+            Some(v.settings.clone())
         }
         other => return Err(bad(C, format!("unknown source `{other}` (import, current, history, version)"))),
     };
@@ -57,16 +74,27 @@ fn set_before(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Copy the before settings to the photo (an edit, undoable); `swap` also makes the old
-/// current settings the new before.
+/// current settings the new before. Either is one undo step.
 fn before_to_after(s: &mut Session, swap: bool) -> Result<Value> {
     let c = if swap { "beforeAfter.swap" } else { "beforeAfter.copyBeforeToAfter" };
     let id = active(s, c)?;
     let photo = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let after = photo.develop.clone();
     let before = photo.before_base();
-    s.set_develop(id, before, if swap { "Swap Before and After" } else { "Copy Before to After" })?;
+    let label = if swap { "Swap Before and After" } else { "Copy Before to After" };
+    let mark = s.undo_mark();
+    s.set_develop(id, before, label)?;
     if swap {
-        s.commit("Swap Before and After", lcc_catalog::Op::SetBefore { id, before: Some(after) })?;
+        if let Err(e) = s.commit(label, lcc_catalog::Op::SetBefore { id, before: Some(after) }) {
+            // half a swap is not left behind
+            let done = super::plugin_library::steps_since(s, mark);
+            return Err(match super::plugin_library::take_back(s, done) {
+                Ok(()) => e,
+                Err(u) => bad(c, format!("{e} (and the first half could not be taken back: {u})")),
+            });
+        }
+        let steps = super::plugin_library::steps_since(s, mark);
+        s.merge_undo(steps, label);
     }
     state(s)
 }
@@ -78,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Before",
             [],
             None,
-            "{source: import|current|history|version, index? (history step), name? (version)}: what the before side shows (kept with the photo in the library; an undo step)",
+            "{source: import|current|history|version, index? (history step or version), name? (a version, when only one has it)}: what the before side shows (kept with the photo in the library; an undo step)",
             has_active,
             set_before
         ),
@@ -107,4 +135,163 @@ pub fn specs() -> Vec<CommandSpec> {
             set_before(s, &json!({"source": "import"}))
         }),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::Session;
+
+    fn demo() -> (Session, lcc_catalog::PhotoId) {
+        let s = Session::with_demo();
+        let id = s.active().unwrap();
+        (s, id)
+    }
+
+    fn photo(s: &Session) -> &lcc_catalog::Photo {
+        s.catalog.photo(s.active().unwrap()).unwrap()
+    }
+
+    /// The before side follows the photo's crop and orientation (a rotated photo's Before pane is not unrotated).
+    #[test]
+    fn the_before_side_uses_the_current_crop_and_orientation() {
+        let (mut s, id) = demo();
+        let import = s.catalog.photo(id).unwrap().import_defaults();
+        s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9]})).unwrap();
+        s.execute("photo.rotateRight", &json!({})).unwrap();
+        let now = photo(&s).develop.clone();
+        assert_ne!(now.orientation, import.orientation, "the photo is rotated");
+        assert_ne!(now.crop, import.crop, "and cropped");
+        let b = s.before_settings(photo(&s));
+        assert_eq!((b.crop, b.orientation), (now.crop, now.orientation));
+    }
+
+    /// PINNED CURRENT BEHAVIOUR (an open question, see the review): Copy Before to After and Swap put the
+    /// before side's WHOLE settings on the photo, so the photo's own crop and orientation are replaced by the
+    /// import ones (the module doc says the before side "uses the current crop"; that holds only for what
+    /// is shown). If that is changed on purpose, this test is what to update.
+    #[test]
+    fn copy_before_to_after_and_swap_currently_replace_crop_and_orientation() {
+        for swap in [false, true] {
+            let (mut s, id) = demo();
+            let import = s.catalog.photo(id).unwrap().import_defaults();
+            s.execute("crop.set", &json!({"rect": [0.1, 0.1, 0.9, 0.9]})).unwrap();
+            s.execute("photo.rotateRight", &json!({})).unwrap();
+            let mine = photo(&s).develop.clone();
+            s.execute(if swap { "beforeAfter.swap" } else { "beforeAfter.copyBeforeToAfter" }, &json!({})).unwrap();
+            let now = &photo(&s).develop;
+            assert_eq!((now.crop, now.orientation), (import.crop, import.orientation), "swap: {swap}");
+            if swap {
+                // the old settings are kept as the before side (shown with the new crop and orientation)
+                assert_eq!(photo(&s).before.as_deref().map(|b| (b.crop, b.orientation)), Some((mine.crop, mine.orientation)));
+            }
+            // one Undo puts the crop and orientation back, whichever the command
+            s.undo_step().unwrap();
+            assert_eq!((photo(&s).develop.crop, photo(&s).develop.orientation), (mine.crop, mine.orientation), "swap: {swap}");
+            if swap {
+                assert!(photo(&s).before.is_none(), "and the before side is as it was");
+            }
+        }
+    }
+
+    /// Swap is ONE undo step, also when the history is full, and one Redo does it again.
+    #[test]
+    fn swap_is_one_undo_step_with_a_full_history_too() {
+        for full in [false, true] {
+            let (mut s, _) = demo();
+            s.execute("develop.set", &json!({"values": {"light.exposure": 1.5}})).unwrap();
+            if full {
+                for i in 0..crate::UNDO_STEPS + 2 {
+                    s.execute("photo.rate", &json!({"rating": i % 5 + 1})).unwrap();
+                }
+                assert_eq!(s.undo.len(), crate::UNDO_STEPS);
+            }
+            let exposure = |s: &Session| photo(s).develop.light.exposure;
+            let before = photo(&s).before.clone();
+            let mark = s.undo_mark();
+            s.execute("beforeAfter.swap", &json!({})).unwrap();
+            assert_eq!(s.undo_mark() - mark, 1, "full: {full}");
+            assert_ne!(exposure(&s), 1.5);
+            assert_eq!(photo(&s).before.as_deref().map(|b| b.light.exposure), Some(1.5));
+            s.undo_step().unwrap();
+            assert_eq!(exposure(&s), 1.5, "one Undo: the settings are back");
+            assert_eq!(photo(&s).before, before, "and the before side");
+            s.redo_step().unwrap();
+            assert_eq!(photo(&s).before.as_deref().map(|b| b.light.exposure), Some(1.5), "Redo swaps again");
+        }
+    }
+
+    /// `setBefore` is an undo step; setting what is there already adds none.
+    #[test]
+    fn set_before_is_an_undo_step_and_the_same_again_adds_none() {
+        let (mut s, _) = demo();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
+        let mark = s.undo_mark();
+        s.execute("beforeAfter.setBefore", &json!({"source": "current"})).unwrap();
+        assert_eq!(s.undo_mark() - mark, 1);
+        assert!(photo(&s).before.is_some());
+        s.undo_step().unwrap();
+        assert!(photo(&s).before.is_none(), "Undo puts the import state back");
+        // import twice (and the alias): the second changes nothing, so no step
+        let mark = s.undo_mark();
+        assert_eq!(s.execute("beforeAfter.setBefore", &json!({"source": "import"})).unwrap()["before"], "import");
+        s.execute("beforeAfter.setBefore", &json!({"source": "original"})).unwrap();
+        assert_eq!(s.undo_mark(), mark);
+        // current twice: one step
+        s.execute("beforeAfter.setBefore", &json!({})).unwrap();
+        s.execute("beforeAfter.setBefore", &json!({})).unwrap();
+        assert_eq!(s.undo_mark() - mark, 1);
+    }
+
+    /// Sources and indexes: what is refused, and the edges of the history.
+    #[test]
+    fn set_before_refuses_bad_sources_and_indexes() {
+        let (mut s, _) = demo();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 0.5}})).unwrap();
+        let steps = photo(&s).history.len();
+        assert!(steps > 0);
+        let run = |s: &mut Session, p: serde_json::Value| s.execute("beforeAfter.setBefore", &p);
+        for bad in [
+            json!({"source": 5}),
+            json!({"source": true}),
+            json!({"source": "nowhere"}),
+            json!({"source": "history"}),
+            json!({"source": "history", "index": steps}),
+            json!({"source": "history", "index": 1.5}),
+            json!({"source": "history", "index": -1}),
+            json!({"source": "history", "index": "0"}),
+            json!({"source": "history", "index": 4_294_967_297_u64}),
+            json!({"source": "version"}),
+            json!({"source": "version", "name": "nothing"}),
+            json!({"source": "version", "index": 0}),
+            json!({"source": "version", "index": 0.5}),
+        ] {
+            assert!(run(&mut s, bad.clone()).is_err(), "{bad}");
+        }
+        assert!(photo(&s).before.is_none(), "nothing was set");
+        // the last step is there, one more is not
+        run(&mut s, json!({"source": "history", "index": steps - 1})).unwrap();
+        run(&mut s, json!({"source": "history", "index": steps as f64 - 1.0})).unwrap();
+    }
+
+    /// A version is addressed by index; a name only when it is one version's: names are not unique.
+    #[test]
+    fn a_version_is_set_by_index_and_a_repeated_name_is_refused() {
+        let (mut s, _) = demo();
+        s.execute("develop.set", &json!({"values": {"light.exposure": 1.0}})).unwrap();
+        s.execute("version.create", &json!({"name": "Snap"})).unwrap();
+        s.execute("develop.set", &json!({"values": {"light.exposure": -1.0}})).unwrap();
+        s.execute("version.create", &json!({"name": "Snap"})).unwrap();
+        s.execute("version.create", &json!({"name": "Other"})).unwrap();
+        let exposure = |s: &Session| s.before_settings(photo(s)).light.exposure;
+        s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": 1})).unwrap();
+        assert_eq!(exposure(&s), -1.0, "the second Snap, not the first");
+        s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": 0})).unwrap();
+        assert_eq!(exposure(&s), 1.0);
+        let e = s.execute("beforeAfter.setBefore", &json!({"source": "version", "name": "Snap"})).unwrap_err().to_string();
+        assert!(e.contains("more than one"), "{e}");
+        s.execute("beforeAfter.setBefore", &json!({"source": "version", "name": "Other"})).unwrap();
+        assert!(s.execute("beforeAfter.setBefore", &json!({"source": "version", "index": 3})).is_err(), "index == len");
+    }
 }
