@@ -88,7 +88,7 @@ fn v10_moves_the_render_and_older_processes_keep_theirs() {
     let flat = |p: Process| DevelopSettings { process: p.version(), ..DevelopSettings::default() };
     let d0 = median_de(&oklab(&flat(Process::V9), OutputSpace::Srgb), &oklab(&flat(Process::V10), OutputSpace::Srgb));
     assert!(d0 < 0.05, "{d0}");
-    assert_eq!(ProcessVersion::LATEST, Process::V10.version());
+    assert!(ProcessVersion::LATEST >= Process::V10.version());
 }
 
 #[test]

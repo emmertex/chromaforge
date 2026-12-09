@@ -925,6 +925,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let nr_key = hash_of((
         pre_nr_key,
         [d.nr_luminance, d.nr_detail, d.nr_color, d.nr_color_detail, d.nr_color_smoothness].map(f64::to_bits),
+        // (what Contrast does under this process: nothing before V11)
+        local::nr_contrast_weight(s).to_bits(),
         detail_scale.to_bits(),
         draft_nr,
         draft_lum,
@@ -942,6 +944,8 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     let frame_lin_key = hash_of((
         frame_lin_key,
         [d.nr_luminance, d.nr_detail, d.nr_color, d.nr_color_detail, d.nr_color_smoothness].map(f64::to_bits),
+        // (what Contrast does under this process: nothing before V11)
+        local::nr_contrast_weight(s).to_bits(),
         detail_scale.to_bits(),
         draft_nr,
         draft_lum,

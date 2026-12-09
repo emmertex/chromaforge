@@ -399,7 +399,7 @@ pub const DEHAZE_PATCH_MAX: usize = 64;
 pub fn dehaze_patch_radius(s: &DevelopSettings, px_per_long: f64) -> usize {
     match s.process.process() {
         Process::V1 | Process::V2 => 0,
-        Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 => {
+        Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 | Process::V11 => {
             ((DEHAZE_PATCH * px_per_long).round().max(1.0) as usize).min(DEHAZE_PATCH_MAX)
         }
     }
@@ -458,9 +458,16 @@ pub fn base_detail_radius(px_per_long: f64) -> usize {
 pub fn tone_base_detail(s: &DevelopSettings, px_per_long: f64) -> usize {
     match s.process.process() {
         Process::V1 => 0,
-        Process::V2 | Process::V3 | Process::V4 | Process::V5 | Process::V6 | Process::V7 | Process::V8 | Process::V9 | Process::V10 => {
-            base_detail_radius(px_per_long)
-        }
+        Process::V2
+        | Process::V3
+        | Process::V4
+        | Process::V5
+        | Process::V6
+        | Process::V7
+        | Process::V8
+        | Process::V9
+        | Process::V10
+        | Process::V11 => base_detail_radius(px_per_long),
     }
 }
 
@@ -484,6 +491,41 @@ pub struct NrLum {
     pub sigma: f32,
     pub eps: f32,
     pub k: f32,
+    /// Noise Reduction's Contrast as a 0–1 weight ([`nr_contrast_weight`]): 0 smooths every change the filter
+    /// asks for, as V1–V10 do; above 0 a change larger than noise is left alone ([`nr_contrast_keep`]).
+    pub contrast: f32,
+}
+
+/// Log₂-luminance change (stops) where Contrast at 100 starts to hold back luminance noise reduction; at 2× it is
+/// held back entirely. Lower Contrast moves both out in proportion (`knee / contrast`), so the step from 0 is smooth:
+/// a slider near 0 holds back only changes of several stops, which noise reduction never makes. Sources: own design
+/// (a soft threshold on the filter's residual); the behaviour, keeping detail's contrast, follows Lightroom's slider
+/// and the idea of thresholding the residual comes from upstream #1259. Not yet fitted to Lightroom.
+pub const NR_CONTRAST_KNEE: f32 = 0.1;
+
+/// The Contrast slider as a 0–1 weight for luminance noise reduction: from process V11 on; 0 before it (the slider
+/// was stored and imported but read by no stage), and 0 for a value that isn't a number.
+pub fn nr_contrast_weight(s: &DevelopSettings) -> f32 {
+    if s.process.process() < Process::V11 {
+        return 0.0;
+    }
+    let c = (s.detail.nr_contrast / 100.0) as f32;
+    if c.is_finite() { c.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Where Contrast `contrast` (0–1) starts holding back luminance noise reduction ([`NR_CONTRAST_KNEE`]); 0 for none.
+pub fn nr_contrast_knee(contrast: f32) -> f32 {
+    if contrast > 0.0 && contrast.is_finite() { NR_CONTRAST_KNEE / contrast.min(1.0) } else { 0.0 }
+}
+
+/// How much of a log-luminance change `delta` (the filter's result less the pixel's own, in stops) luminance noise
+/// reduction still applies, for the knee `knee` ([`nr_contrast_knee`]): all of it up to the knee, none past twice
+/// the knee, a smooth step between. A knee of 0 applies everything.
+pub fn nr_contrast_keep(delta: f32, knee: f32) -> f32 {
+    if knee <= 0.0 {
+        return 1.0;
+    }
+    1.0 - lcc_raster::smoothstep(knee, 2.0 * knee, delta.abs())
 }
 
 /// Colour noise reduction: chromaticity blurred by `sigma` px, mixed in by `t`.
@@ -538,7 +580,7 @@ pub fn nr_params(s: &DevelopSettings, scale: f32) -> (Option<NrLum>, Option<NrCo
     let l = (lum > 0.0).then(|| nr_radius((1.0 + 2.5 * lum) * scale)).filter(|&(_, w)| w >= NR_MIN_BLEND).map(|(sigma, w)| {
         let detail = (s.detail.nr_detail / 100.0) as f32;
         let eps = ((0.002 + lum * lum * 0.25 * (1.0 - 0.7 * detail)) * scale * scale).max(1e-7);
-        NrLum { sigma, eps, k: lum.sqrt() * w }
+        NrLum { sigma, eps, k: lum.sqrt() * w, contrast: nr_contrast_weight(s) }
     });
     let smooth = 1.0 + (s.detail.nr_color_smoothness / 100.0) as f32;
     let c = (col > 0.0).then(|| nr_radius((1.5 + 6.0 * col) * scale * smooth)).filter(|&(_, w)| w >= NR_MIN_BLEND).map(|(sigma, w)| {
@@ -734,6 +776,7 @@ pub fn apply_nr(img: &mut Rgb32f, lum: Option<NrLum>, col: Option<NrColor>, draf
 /// Luminance NR with the log-luminance filter `filter`, blended by `nr.k`.
 fn apply_lum(img: &mut Rgb32f, nr: NrLum, filter: impl FnOnce(&Plane) -> Plane) {
     let w = img.width;
+    let knee = nr_contrast_knee(nr.contrast);
     {
         let _t = crate::profiling().then(std::time::Instant::now);
         let l = img.map(log_lum);
@@ -741,7 +784,8 @@ fn apply_lum(img: &mut Rgb32f, nr: NrLum, filter: impl FnOnce(&Plane) -> Plane) 
         for_rows(&mut img.data, w, |y, row| {
             for (x, p) in row.iter_mut().enumerate() {
                 let i = y * w + x;
-                let d = (f.data[i] - l.data[i]) * nr.k;
+                let delta = f.data[i] - l.data[i];
+                let d = delta * nr.k * nr_contrast_keep(delta, knee);
                 let g = d.exp2();
                 *p = p.map(|v| v * g);
             }

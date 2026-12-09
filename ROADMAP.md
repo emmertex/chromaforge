@@ -13,7 +13,7 @@ continuous agent-driven development with 4–6 parallel agents and are revised a
 **switch** from Lightroom. Update it when a gap below closes. The full measured assessment is
 [`docs/target-app-parity.md`](docs/target-app-parity.md); the ranked work list is [`docs/gaps.md`](docs/gaps.md).*
 
-**In one line:** the checklist says **91.8%** of 638 rows (P0 97.8%, P1 95.6%, P2 84.0%; Classic extras 91% of P1,
+**In one line:** the checklist says **91.8%** of 638 rows (P0 98.0%, P1 95.6%, P2 84.0%; Classic extras 91% of P1,
 Immich 11/11), but measured by whether a working photographer could replace Lightroom without noticing, we are at
 roughly **60–65%** and at **alpha**. Every Classic module now exists; the remaining gap is mostly **quality of
 results and camera coverage** (colour calibration, CR3 variants, render fidelity, lens profiles, AI masks), not
@@ -243,6 +243,8 @@ database is read-only; the app owns subsequent edits. See `docs/lightroom-catalo
   grid/loupe/Info inspection badges & manual overrides (`cull.setBadge`), Filter Bar & smart-collection rules,
   batch apply (`cull.apply`), and `chromaforge-cli cull`. Learned aesthetic and expression models remain open
   (gap 39); headline checklist numbers unchanged.
+- 2026-12-09: Noise Reduction Contrast works from process V11 (gap 44 closed, idea from upstream #1259):
+  LR-EDIT-DETAIL-NR 🟡 → ✅; P0 97.8% → 98.0%, P1, P2 and the headline 91.8% unchanged.
 - 2026-12-04: the Noise Reduction Contrast slider has no reader in the pipeline (found by review; a new test lists
   any such control): LR-EDIT-DETAIL-NR ✅ → 🟡, gap 44 (implement or remove), manual corrected; P0 98.0% → 97.8%,
   P1, P2 and the headline 91.8% unchanged.
