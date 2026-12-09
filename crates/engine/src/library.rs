@@ -431,19 +431,6 @@ pub(crate) fn library_id(dir: &Path) -> String {
 /// The folder stamps of the last poll ([`crate::folder_watch`]).
 const FOLDER_STAMPS: &str = "folder-stamps.json";
 
-/// The crop aspects as read from prefs.json: a value that isn't an object of the right shape (a hand-edited or
-/// newer file) is the default list, said in the log, never a failure of the whole file (which would set the file
-/// aside and drop every preference with it).
-fn lenient_crop_aspects<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<crate::cmd::crop_aspects::CropAspects, D::Error> {
-    let v = serde_json::Value::deserialize(d)?;
-    if v.is_null() {
-        return Ok(Default::default());
-    }
-    Ok(serde_json::from_value(v)
-        .map_err(|e| log::warn!("library: prefs.json: cropAspects can't be read ({e}); the default aspect list is used"))
-        .unwrap_or_default())
-}
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct PrefsFile {
@@ -467,8 +454,8 @@ struct PrefsFile {
     filter_presets: Vec<crate::cmd::filters::FilterPreset>,
     /// Point-curve presets.
     curve_presets: Vec<crate::cmd::curves::CurvePreset>,
-    /// The crop tool's saved and hidden aspect ratios.
-    #[serde(deserialize_with = "lenient_crop_aspects")]
+    /// The crop tool's saved and hidden aspect ratios (`CropAspects` reads a value of the wrong shape as an empty
+    /// list and reports it, so a damaged `cropAspects` never fails the whole file).
     crop_aspects: crate::cmd::crop_aspects::CropAspects,
     /// Mask effect presets.
     mask_effects: Vec<crate::cmd::mask_effects::MaskEffect>,
@@ -958,8 +945,27 @@ impl Session {
         self.metadata_presets = prefs.metadata_presets;
         self.import_presets = prefs.import_presets;
         self.filter_presets = prefs.filter_presets;
-        self.curve_presets = prefs.curve_presets;
-        self.crop_aspects = prefs.crop_aspects.sanitized();
+        // The saved lists as the commands could have made them: what a hand-edited or newer file holds beyond that
+        // is left out, and said here (the next save of prefs.json writes the lists without it).
+        let curves = crate::cmd::curves::sanitize_presets(prefs.curve_presets);
+        if !curves.dropped.is_empty() || curves.adjusted > 0 {
+            log::warn!(
+                "library: prefs.json: {} curve preset(s) left out, {} adjusted: {}",
+                curves.dropped.len(),
+                curves.adjusted,
+                curves.dropped.iter().take(5).map(|d| format!("#{} {:?}: {}", d.index, d.name, d.reason)).collect::<Vec<_>>().join("; ")
+            );
+        }
+        self.curve_presets = curves.presets;
+        let (aspects, dropped) = prefs.crop_aspects.sanitize();
+        if !dropped.is_empty() {
+            log::warn!(
+                "library: prefs.json: {} crop aspect entr(ies) left out: {}",
+                dropped.len(),
+                dropped.iter().take(5).map(|d| format!("{} {:?}: {}", d.list, d.what, d.reason.describe())).collect::<Vec<_>>().join("; ")
+            );
+        }
+        self.crop_aspects = aspects;
         self.mask_effects = prefs.mask_effects;
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;

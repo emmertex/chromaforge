@@ -156,8 +156,14 @@ pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     let tr = crate::i18n::tr;
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tr("Remembered")).font(t.semibold(12.5)).color(t.text_label));
-    let names: Vec<String> = app.session.concept_store().concepts.iter().map(|c| c.name.clone()).collect();
-    if names.is_empty() {
+    // An unreadable concepts file is said here, not shown as "nothing remembered yet" (and then overwritten).
+    let (names, problem): (Vec<String>, Option<String>) = match app.session.concept_store_checked() {
+        Ok(s) => (s.concepts.iter().map(|c| c.name.clone()).collect(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    if let Some(e) = problem {
+        ui.add(egui::Label::new(egui::RichText::new(e).color(t.text_dim)).wrap());
+    } else if names.is_empty() {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(tr("Nothing remembered yet. Select a thing with any mask, then choose Remember as… in the mask's menu."))

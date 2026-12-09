@@ -1617,7 +1617,7 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     crate::panels::dialogs::prompt(app, "Rename Version", "Version name", &v.name, "version.rename", json!({"index": i}), "name");
                 }
                 if ui.button(crate::i18n::tr("Set as Before")).clicked() {
-                    let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "name": v.name}));
+                    let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "index": i}));
                 }
                 ui.separator();
                 if ui.button(crate::i18n::tr("Delete")).clicked() {
