@@ -132,6 +132,13 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 d.grain.amount = 0.0;
             })?;
             let channel = p.get("channel").and_then(Value::as_str).unwrap_or("parametric");
+            // one channel vocabulary with `develop.curve` and `curve.reset`: a misspelling is refused, not read as the master curve
+            let point_channel = match channel {
+                "parametric" => None,
+                other => Some(lcc_develop::PointChannel::parse(other).ok_or_else(|| {
+                    bad(c, format!("channel must be parametric or one of: {}", lcc_develop::PointChannel::names().collect::<Vec<_>>().join(", ")))
+                })?),
+            };
             label = "Tone Curve";
             if channel == "parametric" {
                 let v = (0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]) as f64 * 100.0;
@@ -148,11 +155,11 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                 nudge(&mut changed, &mut d, region, delta);
             } else {
                 // point curve: move the point at the sampled input up/down (or add one there)
-                let (pts, v) = match channel {
-                    "red" => (&mut d.curve.red, e[0]),
-                    "green" => (&mut d.curve.green, e[1]),
-                    "blue" => (&mut d.curve.blue, e[2]),
-                    _ => (&mut d.curve.master, 0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2]),
+                let (pts, v, name) = match point_channel {
+                    Some(lcc_develop::PointChannel::Red) => (&mut d.curve.red, e[0], "red"),
+                    Some(lcc_develop::PointChannel::Green) => (&mut d.curve.green, e[1], "green"),
+                    Some(lcc_develop::PointChannel::Blue) => (&mut d.curve.blue, e[2], "blue"),
+                    _ => (&mut d.curve.master, 0.2126 * e[0] + 0.7152 * e[1] + 0.0722 * e[2], "master"),
                 };
                 let v = v as f64;
                 if pts.is_empty() {
@@ -167,7 +174,7 @@ fn targeted(s: &mut Session, p: &Value) -> Result<Value> {
                         pts.insert(i, Point::new(v, (curve.eval(v) + dy).clamp(0.0, 1.0)));
                     }
                 }
-                changed.insert(format!("curve.{channel}"), json!(pts.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>()));
+                changed.insert(format!("curve.{name}"), json!(pts.iter().map(|q| [q.x, q.y]).collect::<Vec<_>>()));
             }
         }
         "hue" | "sat" | "lum" => {
