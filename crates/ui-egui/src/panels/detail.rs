@@ -1532,10 +1532,21 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((WARM_FULL_AFTER_S - (now - since)).max(0.05)));
         }
     }
+    // a photo with no picture at all (a folder just opened, every cell's thumbnail still queued, or a jump past the
+    // ones made ahead): its thumbnail, the cheapest picture there is, goes before everything else
+    if app.renderer.thumb(id).is_none() && [Slot::Main, Slot::Preview].iter().all(|s| app.renderer.textures.get(s).is_none_or(|t| t.photo != id)) {
+        super::grid::request_thumb(app, id, AHEAD_THUMB_EDGE, LOUPE_THUMB_PRIORITY);
+    }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
-        && let Some(q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
+        && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
+        // stepping fast through photos (browsed or imported): their thumbnails show (the filmstrip's, made ahead), and
+        // their second picture (a reduced raw decode) waits until the photo stays, as the render does
+        if settling && q.small.is_some() {
+            q.small = None;
+            q.key ^= SETTLING_SALT;
+        }
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
@@ -2730,6 +2741,9 @@ const KEEP_AROUND: usize = 64;
 /// The thumbnail size the look-ahead asks for (the filmstrip's at 2x).
 const AHEAD_THUMB_EDGE: usize = 256;
 
+/// The thumbnail of a loupe photo that shows nothing yet: above the loupe's stand-in (110) and render (100).
+pub(crate) const LOUPE_THUMB_PRIORITY: u32 = 111;
+
 /// `ahead` photos in the direction of travel from position `i` of `ids`, nearest first, then
 /// `behind` the other way.
 pub(crate) fn ahead_and_behind(ids: &[PhotoId], i: usize, backward: bool, ahead: usize, behind: usize) -> Vec<PhotoId> {
@@ -2749,6 +2763,10 @@ pub(crate) const FIRST_PICTURE_EDGE: usize = 1600;
 
 /// Told apart from the photo's full-size stand-in (whose key doesn't depend on the size).
 const FIRST_PICTURE_SALT: u64 = 0x5f1e_57ad_c0de_0001;
+
+/// Told apart from the same stand-in with its second picture ([`lcc_engine::media::QuickJob::small`]), which a
+/// fast step leaves out: once the photo stays, the stand-in with it is asked for afresh.
+const SETTLING_SALT: u64 = 0x5e77_1e5a_17ed_0002;
 
 /// The photo's quick stand-in at [`FIRST_PICTURE_EDGE`] (`None`: none of that kind), keyed apart.
 fn first_picture_job(app: &mut LccApp, id: PhotoId, crop: bool) -> Option<lcc_engine::media::QuickJob> {
