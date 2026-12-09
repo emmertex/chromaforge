@@ -1,6 +1,7 @@
 # Content-aware and generative fill
 
-> **Last updated:** 2026-10-23 · **Change:** a paid fill is never lost (test note 5): a generated spot keeps its
+> **Last updated:** 2026-12-10 · **Change:** Content-Aware runs on a local AI network (MI-GAN by default, LaMa
+> optional) in place of the PatchMatch completion, which Remove no longer uses. Before (2026-10-23): a paid fill is never lost (test note 5): a generated spot keeps its
 > stroke, Generate Again keeps earlier results, every generation can be restored, Retry fetches what the service
 > already made; the HTTPS client no longer corrupts slow uploads ("BadRecordMac"). Before (2026-10-17): a fill is
 > never sent in pieces: one request or none
@@ -14,7 +15,7 @@
 | Tool | What it does | Source |
 |---|---|---|
 | **Remove** | Chromaforge decides: a click copies the best-matching area nearby and blends it in (as Heal), and chooses again when the spot is moved; a painted stroke is rebuilt from its surroundings (as Content-Aware) | its own |
-| **Content-Aware** | rebuilds the area from small pieces of its surroundings, continuing lines and edges (below) | none |
+| **Content-Aware** | a local AI network paints the area from its surroundings (below) | none |
 | **Generative** | an online image model with your own account (below) | none |
 | **Heal** | the texture of a source, the colour and tone of the destination's surroundings: a gradient-domain (Poisson) blend, the membrane of the edge's difference, at any size of area | yours (a pin, starting at the best match) |
 | **Clone** | the source exactly as it is, with a soft edge | yours |
@@ -23,7 +24,7 @@ Each button's tooltip says the same in a sentence. The panel opens on the tool u
 
 The Remove panel has two ways to replace an area with something new instead of copying one source:
 
-- **Content-Aware** (Fill): Chromaforge's own patch synthesis, on this computer, no model.
+- **Content-Aware** (Fill): an AI network on this computer (MI-GAN, or LaMa when you choose it); no account.
 - **Generative**: a cloud image model you choose and pay for (your own API key). Off until you set
   it up; nothing is sent until you click **Generate**.
 
@@ -34,32 +35,42 @@ that cover it; the mask itself is removed (undo brings it back).
 
 ## Content-Aware (Fill)
 
-`crates/inpaint` (PatchMatch completion, ported from PhotoCraft) rebuilds the hole from patches of
-its surroundings, coarse to fine:
+`crates/inpaint` runs an inpainting network on this computer. There is no ONNX Runtime or other C++ library: a
+small pure-Rust interpreter (`crates/inpaint/src/nn`) reads the model's ONNX file and runs it on the CPU's threads
+(matrix products through candle's `gemm`). It checks every size in the file, and a damaged file is an error, never a
+crash. Both networks reproduce ONNX Runtime's pixels on the test picture (`cargo test -p lcc-inpaint`, with
+`LCC_TEST_MIGAN_ONNX` and `LCC_TEST_LAMA_ONNX` naming the files).
 
-- **Structure first.** Straight edges and thin lines that cross the hole (a horizon, a door frame, a
-  power line, a fence rail) are found on a ring around it (Hough votes on edge pixels, kept only when
-  both sides match), refit to sub-pixel accuracy and continued through the hole: each line adds a
-  guide channel (signed distance to the line) to the patch distance, and PatchMatch also tries
-  copying the band along the line from beyond the hole. Texture without such lines fills as before.
-- **No seams.** The completion also fills a 2-px ring of known pixels around the hole; the mismatch
-  there (smoothed along the ring) is spread over the fill as a smooth correction (a membrane, as in
-  Poisson image editing), so a band copied from one side of a long hole meets the other side without
-  a hard, straight edge. A fill that already matches is unchanged.
-- **Multi-scale.** The structure is decided at a scale set by the spot's size, so a preview and a
-  full-size export agree.
-- **Never copies from the wrong place.** Other spots' areas and faces (face regions of the photo)
-  are excluded as sources at every pyramid level.
-- **A little more than painted.** Fill and Generate grow the painted radius by 12 % + 1 px to take in
-  an object's soft edge and the start of its shadow; the completion also covers one extra pixel.
-- **Perceptual matching.** Patches are compared on the square root of the linear values, so
-  highlights don't dominate every match.
+| Network | Licence | Size | Speed (a 512 window, CPU) | Use |
+|---|---|---|---|---|
+| **MI-GAN** (Picsart AI Research) | MIT (code and weights) | 28 MB | 2-3 s | the default; fetched the first time Content-Aware is used |
+| **LaMa** (big-lama) | Apache-2.0 | 208 MB | 30 s or more | optional: Settings > AI Models > "Content-Aware fill uses"; downloaded there like the other models |
 
-Measured on synthetic cases (hole error, 200 × 200 box, radius 32; before → after): diagonal edge
-0.030 → 0.0007, power line 0.100 → 0.015, horizon 0.064 → 0.037, stripes 0 → 0, noisy texture
-unchanged, an excluded red block copied 1,749 → 0 pixels. Time (release): 400 px box with a 60 px
-hole 60–150 ms, 1200 px box with a 200 px hole 0.26–0.45 s. The spot size limit (radius up to 25 %
-of the long edge) is unchanged.
+Until MI-GAN has arrived (an activity row shows the download) a spot is filled smoothly from its surroundings, so
+nothing waits. If LaMa is chosen but not downloaded, MI-GAN is used. Both networks were trained on Places2, a research
+dataset: check its terms before a release.
+
+- **Native size.** The network sees a square window of the photo around the spot: at least 512 photo pixels (the
+  texture stays native) and at least three times the hole's longer side (a hole takes at most a third of what the
+  network sees; MI-GAN returns black for the middle of a hole that fills more than half of its window), shrunk to the
+  network's 512 x 512. The result is scaled back and only the hole's pixels are replaced, at the photo's full
+  resolution, so a 24 MP photo works and the rest of the photo is never touched.
+- **Light.** The window is encoded to display values for the network and decoded back, with brightness above white
+  scaled into range and restored.
+- **Grain.** A network's picture is cleaner than a photograph, so the photo's own noise, measured on the ring of
+  pixels around the spot, is added to the fill.
+- **One solve per fill.** The result is cached by the box's pixels, the model in use and the window it saw, so
+  dragging Opacity or Feather, a second view or an export of the same edit does not run the network again.
+- **A little more than painted.** Fill and Generate grow the painted radius by 12 % + 1 px to take in an object's soft
+  edge and the start of its shadow; the network also fills one extra pixel.
+- **Commands.** `ai.models.setFillModel {model: migan|lama}`, `ai.models.status` (`fillModel`, `fillModelInUse`),
+  `ai.models.download {id: migan|lama}`.
+
+On three test photos (a spot on skin, grass, an object against bokeh) the old PatchMatch fill left a pale smear on grass
+and a ghost on the bokeh object. LaMa is clean on all three. MI-GAN is clean on skin and grass and leaves a dark
+smudge on the bokeh object, so choose LaMa for large or busy areas.
+
+The PatchMatch code stays in `crates/inpaint` for Expand's Content-Aware edge fill (`crop.fillEdges`).
 
 ## Generative fill
 
