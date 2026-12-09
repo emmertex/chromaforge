@@ -12,7 +12,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **Window ▸ Second Window** (⌘F11) opens the active photo, fitted, in its own native window with its own render.
 - Drag it to the second monitor. Where there are no native windows (web), it is a floating panel.
 - A mode switcher along its top: Grid, Normal (the active photo), Live (the photo under the pointer), Locked (a fixed photo), Compare, Survey and Slideshow (**Window ▸ Secondary Display** or the shortcuts in the [reference](../../reference/shortcuts/)). A photo pinned in Compare or Locked that has been deleted does not show; Compare and Survey follow the main window's own rules, so Survey shows the selection in view order, up to 48 photos.
-- The Grid has a filter bar: a search text that works as the Search Photos box does (file name, title, caption, keywords, camera, lens, location and the `rating:3`-style fields), a minimum rating and **Picks only**. The same filter narrows the filmstrip under the Loupe and the Slideshow. The Grid draws the first 200 matches and says "Showing 200 of N" when there are more.
+- The Grid has a filter bar: a search text that works as the Search Photos box does (file name, title, caption, keywords, camera, lens, location and the `rating:3`-style fields), a minimum rating and **Picks only**. The filter also narrows the Slideshow and the filmstrip shown under the other views, and keeps doing so when the Grid is not showing. The Grid draws the first 200 matches and says "Showing 200 of N" when there are more.
 - The filmstrip keeps the active photo in view, wherever it is in the library.
 
 <NeedsImage what="The second window on a second monitor next to the main window" />
