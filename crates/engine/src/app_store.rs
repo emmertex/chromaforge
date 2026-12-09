@@ -189,7 +189,7 @@ impl DialogMemory {
 }
 
 /// The `prefs.json` keys the store holds while a library uses it (kept there as read).
-pub(crate) const SHARED_PREFS_KEYS: [&str; 21] = [
+pub(crate) const SHARED_PREFS_KEYS: [&str; 22] = [
     "gridSort",
     "dialogs",
     "lutProfiles",
@@ -200,6 +200,7 @@ pub(crate) const SHARED_PREFS_KEYS: [&str; 21] = [
     "lastExport",
     "lastMerge",
     "printTemplates",
+    "printTemplateFolders",
     "metadataPresets",
     "filterPresets",
     "curvePresets",
@@ -1545,4 +1546,41 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn content_copies() -> usize {
     CONTENT_COPIES.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys shared.json holds that are not `prefs.json` keys the store freezes (the merge record, the marks that
+    /// live in presets.json too, the format version, the prep settings kept per app): the one list to extend when
+    /// shared.json grows a key that must NOT be frozen. Every other key is in [`SHARED_PREFS_KEYS`].
+    const NOT_FROZEN: [&str; 5] = ["version", "presetMarks", "merged", "gathered", "prep"];
+
+    /// `SHARED_PREFS_KEYS` decides which `prefs.json` keys a library keeps as read while the store holds them. It is
+    /// checked against what shared.json really serializes (every `Habits` field and the other shared sections, the
+    /// optional ones switched on), so a field added to `Habits` or `SharedFile` and left out of the list fails here
+    /// unless it is named in [`NOT_FROZEN`] on purpose.
+    #[test]
+    fn every_key_the_store_holds_is_frozen_in_a_libraries_prefs_or_named_as_excluded() {
+        let habits = Habits {
+            grid_sort: Some(lcc_catalog::Sort::default()),
+            dialogs: DialogMemory { preset_group: "x".into(), ..DialogMemory::default() },
+            ..Habits::default()
+        };
+        let f = SharedFile { habits, ..SharedFile::default() };
+        let Value::Object(map) = serde_json::to_value(&f).unwrap() else { panic!("shared.json is not an object") };
+        let held: std::collections::BTreeSet<&str> = map.keys().map(String::as_str).filter(|k| !NOT_FROZEN.contains(k)).collect();
+        let frozen: std::collections::BTreeSet<&str> = SHARED_PREFS_KEYS.iter().copied().collect();
+        assert_eq!(frozen.len(), SHARED_PREFS_KEYS.len(), "a key listed twice");
+        assert_eq!(
+            held.difference(&frozen).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "held by the store but not frozen in a library's prefs.json: add to SHARED_PREFS_KEYS, or to NOT_FROZEN if deliberate"
+        );
+        assert_eq!(frozen.difference(&held).collect::<Vec<_>>(), Vec::<&&str>::new(), "frozen but no longer held by the store");
+        for k in NOT_FROZEN {
+            assert!(map.contains_key(k), "{k} is named as excluded but shared.json has no such key");
+        }
+    }
 }
