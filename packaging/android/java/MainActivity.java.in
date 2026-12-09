@@ -1560,6 +1560,37 @@ public class MainActivity extends NativeActivity {
     /** The window's insets in pixels (registered by crates/android-host). */
     private native void nativeInsets(int left, int top, int right, int bottom);
 
+    /** The system wants memory back; `level` is a ComponentCallbacks2.TRIM_MEMORY_* (registered by crates/android-host). */
+    private native void nativeTrim(int level);
+
+    /**
+     * Memory: the system asks every app to let go of what it can as it runs short (RUNNING_LOW,
+     * RUNNING_CRITICAL) and when the app's UI is hidden (UI_HIDDEN, the app went to the background,
+     * where the biggest cached process is the first to be killed). The native side drops its caches
+     * and gives free pages back; no frames run in the background, so part of it happens here.
+     */
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        trimNative(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        trimNative(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL);
+    }
+
+    private void trimNative(int level) {
+        Log.i(TAG, "lifecycle: trim memory " + level);
+        try {
+            nativeTrim(level);
+        } catch (Throwable t) {
+            // (before the native side registered it, or after it went)
+            Log.w(TAG, "nativeTrim: " + t);
+        }
+    }
+
     private final Object edgesLock = new Object();
     /** nativeBack and nativeInsets are registered (hostReady). */
     private boolean edgesUp;

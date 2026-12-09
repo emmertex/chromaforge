@@ -40,16 +40,25 @@ const fn clamp_to_usize(bytes: u64) -> usize {
     if bytes > usize::MAX as u64 { usize::MAX } else { bytes as usize }
 }
 
+/// The share of the RAM the automatic budget takes (1/n). A phone shares its RAM with the GPU, the
+/// system and the apps kept in the background, and Android's low-memory killer closes the biggest
+/// app when it runs short: a quarter of an 8 GB phone (2 GB of caches, with the GPU's work on top)
+/// got the app killed while browsing. An eighth there.
+#[cfg(target_os = "android")]
+const AUTO_SHARE: usize = 8;
+#[cfg(not(target_os = "android"))]
+const AUTO_SHARE: usize = 4;
+
 /// The budget when it is unknown how much memory the computer has.
 const UNKNOWN_RAM_BUDGET: usize = 3 << 29; // 1.5 GiB
 
-/// The automatic budget for a computer with `ram` bytes: a quarter of it, at most [`AUTO_MAX`] (8 GB → 2 GB,
-/// 32 GB → 8 GB, 64 GB and more → 16 GB). No floor: under a small cgroup limit (128 MiB) a floor above the quarter
+/// The automatic budget for a computer with `ram` bytes: a quarter of it (an eighth on Android, [`AUTO_SHARE`]), at
+/// most [`AUTO_MAX`] (8 GB → 2 GB, 32 GB → 8 GB, 64 GB and more → 16 GB). No floor: under a small cgroup limit (128 MiB) a floor above the quarter
 /// would let the caches alone outgrow the limit, and the kernel kills the process (upstream #3072); at least a byte,
 /// since 0 means "not computed yet" to [`budget`].
 pub fn auto_budget(ram: Option<usize>) -> usize {
     match ram {
-        Some(ram) => (ram / 4).clamp(1, AUTO_MAX),
+        Some(ram) => (ram / AUTO_SHARE).clamp(1, AUTO_MAX),
         None => UNKNOWN_RAM_BUDGET,
     }
 }
@@ -86,7 +95,9 @@ pub(crate) fn total_ram() -> Option<usize> {
 }
 
 fn read_total_ram() -> Option<usize> {
-    #[cfg(target_os = "linux")]
+    // (Android is not `target_os = "linux"`: its memory was "unknown" and the automatic budget the
+    // 1.5 GiB of an unknown computer, 1,536 MB on a 7 GB phone)
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         lcc_sysmem::effective_total().map(|b| usize::try_from(b).unwrap_or(usize::MAX))
     }
@@ -112,7 +123,7 @@ fn read_total_ram() -> Option<usize> {
             .ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "freebsd", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "freebsd", windows)))]
     {
         None
     }
@@ -149,10 +160,95 @@ fn apply(b: usize) {
     if let Some(g) = EXPORT_GATE.get() {
         g.set_limit(export_share(b));
     }
-    lcc_gpu::set_pool_limit((b / 8) as u64);
+    lcc_gpu::set_pool_limit(shares(b, COMPACT).gpu_pool);
+    // (a phone's viewer renders its screen's pixels from a preview several times as big: see `PHONE_VIEW_SOURCE_SHARE`)
+    lcc_gpu::set_view_source_share(if COMPACT { PHONE_VIEW_SOURCE_SHARE } else { 0 });
+    // (and the colour noise reduction's bands are held to the GPU pool's share of the budget)
+    lcc_gpu::set_nr_band_cap(COMPACT.then(|| nr_band_cap(b)));
     // (a 45 MP photo's 1:1 renders need more pooled than that: freeing their buffers stalled the
     // window on NVIDIA's Vulkan driver)
     lcc_gpu::set_pool_vram_share(GPU_POOL_VRAM_SHARE);
+    // (but a phone's "card memory" is its RAM: its pool keeps the limit alone)
+    lcc_gpu::set_unified_memory(COMPACT);
+}
+
+/// On a phone a view keeps its source uploaded on the GPU only when it renders at least half the source's pixels
+/// ([`lcc_gpu::set_view_source_share`]): the viewer renders the screen's ~0.8 MP from a 2560 px preview (4.4 MP, a
+/// 50 MB float upload), and kept that upload for nothing but the next change of crop or zoom.
+pub const PHONE_VIEW_SOURCE_SHARE: usize = 2;
+
+/// The most a phone's joint colour noise reduction bands take besides their output ([`lcc_gpu::set_nr_band_cap`]):
+/// the GPU pool's share of the budget (110 MB on a 7 GB phone).
+pub fn nr_band_cap(budget: usize) -> usize {
+    shares(budget, true).gpu_pool as usize
+}
+
+/// A phone: Android, whose GPU takes its memory from the same RAM as the caches, the system and the
+/// apps kept in the background, and whose low-memory killer closes the biggest app when it runs short.
+/// Its limits are shares of the budget ([`shares`]); a computer's keep their desktop values.
+pub const COMPACT: bool = cfg!(target_os = "android");
+
+/// What the frontend's and the GPU's own holdings may be, from one budget (see [`default_budget`]:
+/// a share of the RAM). On a phone the GPU's buffers, the stage caches, the zoomed view's tiles and
+/// the grid's textures are RAM too, which the caches' half and the decodes' quarter of the budget
+/// leave out; together they are an eighth each, so the app's total peak (everything it maps,
+/// the GPU driver's memory included) stays near a fifth of the RAM. A computer's values are the
+/// ones its caps always had, whatever its RAM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shares {
+    /// Recycled GPU buffers kept in the pool while it works (an idle app empties it).
+    pub gpu_pool: u64,
+    /// What the per-view stage caches (CPU planes and GPU buffers) of what is not on screen may hold.
+    pub stage_cache: usize,
+    /// How many times [`Shares::stage_cache`] the open photo's own views may hold before they are cut.
+    pub stage_hard_factor: usize,
+    /// Bytes of tile textures of the zoomed views.
+    pub tiles: usize,
+    /// The most tiles one zoomed view asks for (all of which fit [`Shares::tiles`]).
+    pub max_tiles: usize,
+    /// Render workers at most (each holds the float planes of the window it renders).
+    pub workers: usize,
+    /// Grid thumbnail textures kept.
+    pub kept_thumbs: usize,
+}
+
+/// An RGBA tile of the zoomed view (1024 × 1024 px), for [`Shares::max_tiles`].
+pub const TILE_BYTES: usize = 4 << 20;
+/// One grid thumbnail's texture, about (what a 512 px cell holds, a little less).
+const THUMB_BYTES: usize = 700 << 10;
+/// What a render worker may count on of the budget on a phone (a window's float planes and its stages).
+const WORKER_BYTES: usize = 256 << 20;
+
+/// The limits for `budget` bytes: a phone's (`compact`) are shares of it with floors that keep the
+/// app working on a 3 GB phone and ceilings that stop a 16 GB one from growing past what a phone needs.
+pub fn shares(budget: usize, compact: bool) -> Shares {
+    if !compact {
+        return Shares {
+            gpu_pool: (budget / 8) as u64,
+            stage_cache: budget / 4,
+            stage_hard_factor: 4,
+            tiles: 384 << 20,
+            max_tiles: 64,
+            workers: 6,
+            kept_thumbs: 600,
+        };
+    }
+    let eighth = budget / 8;
+    let tiles = eighth.clamp(48 << 20, 384 << 20);
+    Shares {
+        gpu_pool: eighth.clamp(64 << 20, 256 << 20) as u64,
+        stage_cache: eighth.clamp(64 << 20, 1 << 30),
+        stage_hard_factor: 2,
+        tiles,
+        max_tiles: (tiles / TILE_BYTES).clamp(6, 64),
+        workers: (budget / WORKER_BYTES).clamp(2, 6),
+        kept_thumbs: (eighth / THUMB_BYTES).clamp(96, 600),
+    }
+}
+
+/// [`shares`] of the current budget on this build's kind of device.
+pub fn limits() -> Shares {
+    shares(budget(), COMPACT)
 }
 
 /// Each card's GPU buffer pool may hold up to 1/n of the card's memory while it works. A third
@@ -782,6 +878,15 @@ pub fn release() {
     }
 }
 
+/// Give back what is only being held: the GPU renderer's recycled buffers (and the staging and shared
+/// source buffers behind them) and the allocator's free pages. Safe on any thread, and cheap when there
+/// is nothing: the system asked the app for memory (Android's `onTrimMemory`), possibly from a thread
+/// that is no frame's.
+pub fn trim_now() {
+    crate::gpu::trim_pool(0);
+    release();
+}
+
 thread_local! {
     /// This thread keeps freed memory for its next photo ([`holding_freed_memory`]).
     static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -855,6 +960,67 @@ impl crate::Session {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    /// A phone's limits scale with its RAM (3 to 16 GB), and what they add up to stays near a fifth of it; a
+    /// computer's are the old caps. Prints the table (`cargo test -p lcc-engine the_limits_follow -- --nocapture`).
+    #[test]
+    fn the_limits_follow_the_devices_ram() {
+        let mb = |b: u64| b >> 20;
+        println!("RAM GB | budget | caches | gate | gpu pool | stages (x hard) | tiles (n) | workers | thumbs | sum | RAM/5");
+        let mut last: Option<Shares> = None;
+        for gb in [3usize, 4, 6, 8, 12, 16] {
+            let ram = gb << 30;
+            // (a phone's automatic budget: an eighth of its RAM, `AUTO_SHARE` on Android)
+            let b = ram / 8;
+            if cfg!(target_os = "android") {
+                assert_eq!(auto_budget(Some(ram)), b, "{gb} GB: an eighth on a phone");
+            }
+            let s = shares(b, true);
+            // what the app may hold at its peak: caches, decodes in flight, then the shares above (thumbnails as textures)
+            let sum = cache_share(b) + b / 4 + s.gpu_pool as usize + s.stage_cache + s.tiles + s.kept_thumbs * THUMB_BYTES;
+            println!(
+                "{gb:>6} | {:>6} | {:>6} | {:>4} | {:>8} | {:>6} (x{}) | {:>4} ({}) | {:>7} | {:>6} | {:>4} | {:>5}",
+                mb(b as u64),
+                mb(cache_share(b) as u64),
+                mb(b as u64 / 4),
+                mb(s.gpu_pool),
+                mb(s.stage_cache as u64),
+                s.stage_hard_factor,
+                mb(s.tiles as u64),
+                s.max_tiles,
+                s.workers,
+                s.kept_thumbs,
+                mb(sum as u64),
+                mb(ram as u64 / 5)
+            );
+            assert!(sum <= ram / 5, "{gb} GB: {} MB of {} MB", mb(sum as u64), mb(ram as u64 / 5));
+            assert!(s.max_tiles * TILE_BYTES <= s.tiles, "a view's own tiles fit its budget");
+            assert!(s.workers >= 2, "the stand-in workers are on top of these");
+            if let Some(p) = last {
+                assert!(
+                    s.gpu_pool >= p.gpu_pool && s.tiles >= p.tiles && s.stage_cache >= p.stage_cache && s.workers >= p.workers,
+                    "never less on a bigger phone"
+                );
+            }
+            last = Some(s);
+        }
+        // a computer keeps the caps it had, whatever its RAM
+        for gb in [8usize, 16, 64] {
+            let b = auto_budget(Some(gb << 30));
+            let s = shares(b, false);
+            assert_eq!(
+                (s.gpu_pool, s.stage_cache, s.stage_hard_factor, s.tiles, s.max_tiles, s.workers, s.kept_thumbs),
+                ((b / 8) as u64, b / 4, 4, 384 << 20, 64, 6, 600)
+            );
+            println!(
+                "desktop {gb:>2} GB | budget {} | pool {} | stages {} (x4) | tiles {} (64) | workers 6",
+                mb(b as u64),
+                mb(s.gpu_pool),
+                mb(s.stage_cache as u64),
+                mb(s.tiles as u64)
+            );
+        }
+    }
 
     thread_local! {
         static RELEASED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };

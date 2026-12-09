@@ -37,9 +37,23 @@ use crate::state::ViewMode;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Thumbnail render size (pixels, long edge) for a cell of `pts` points.
+/// How many grid thumbnail textures stay in memory once they scroll away (the ones on screen always do): a
+/// phone's grid is three cells wide, so a screen holds about thirty, and each is up to 512 × 340 px of
+/// RGBA (0.7 MB): 600 of them were 400 MB of a phone's memory.
+fn kept_thumbs() -> usize {
+    lcc_engine::memory::limits().kept_thumbs
+}
+
+/// Thumbnail render size (pixels, long edge) for a cell of `pts` points at `ppp` pixels to the point: the
+/// smallest of 256, 384 and 512 px that covers the cell's pixels, on a desktop. A phone stretches a thumbnail
+/// up to [`PHONE_STRETCH`] times and never asks below 384 px ([`phone_thumb_px`]).
 fn thumb_px(pts: f32, ppp: f32) -> usize {
-    let px = (pts * ppp).ceil() as usize;
+    if cfg!(target_os = "android") { phone_thumb_px(pts, ppp) } else { cell_bucket(pts * ppp) }
+}
+
+/// The smallest grid bucket (256, 384 or 512 px) that covers `px` pixels; 512 for anything larger.
+fn cell_bucket(px: f32) -> usize {
+    let px = if px.is_finite() { px.max(0.0).ceil() as usize } else { 0 };
     if px <= 256 {
         256
     } else if px <= 384 {
@@ -47,6 +61,20 @@ fn thumb_px(pts: f32, ppp: f32) -> usize {
     } else {
         512
     }
+}
+
+/// How far a phone's grid stretches a thumbnail over its cell. At a phone's 400-500 dpi a picture 1.5x its
+/// pixels in a cell an inch or two wide reads as sharp; the 512 px thumbnail it saves is twice the pixels, the
+/// texture memory and the render.
+const PHONE_STRETCH: f32 = 1.5;
+
+/// A phone's grid bucket for a cell of `pts` points: the smallest that covers the cell's pixels shrunk by
+/// [`PHONE_STRETCH`], never less than 384 px. One size for every zoom up to a cell of 576 px (two columns of a
+/// 1080 px screen are 520 px each, three are 350), so a pinch does not render the grid again, and a 384 px
+/// thumbnail stored by an earlier zoom is what each of them asks for; only a cell larger than that (a tablet's,
+/// a single column) asks for 512 px.
+fn phone_thumb_px(pts: f32, ppp: f32) -> usize {
+    cell_bucket(pts * ppp / PHONE_STRETCH).max(384)
 }
 
 /// Counters of the grid's work, cumulative over frames (benchmarks and tests: an unchanged frame
@@ -844,7 +872,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
         });
     }
     app.caches.grid_stats.cells_visited += visited;
-    app.renderer.evict_thumbs(&visible_ids, 600);
+    app.renderer.evict_thumbs(&visible_ids, kept_thumbs());
     let _ = (Color32::BLACK, StrokeKind::Inside, Stroke::NONE);
 }
 
@@ -2557,6 +2585,36 @@ fn quick_collection_item(app: &mut LccApp, ui: &mut egui::Ui) {
 
 #[cfg(test)]
 mod tests {
+    /// A cell draws from a render of its own size (the nearest of 256, 384 and 512 px above what it
+    /// covers on the screen), never from the 1024 px a thumbnail used to be sent at: a phone's cell
+    /// (about 128 points at 2.8 pixels to the point) is a 384 px picture.
+    #[test]
+    #[cfg(not(target_os = "android"))]
+    fn a_cell_asks_for_a_picture_of_about_its_own_size() {
+        assert_eq!(super::thumb_px(128.0, 2.8125), 384);
+        assert_eq!(super::thumb_px(90.0, 2.8125), 256);
+        assert_eq!(super::thumb_px(190.0, 2.8125), 512, "two columns");
+        assert_eq!(super::thumb_px(2000.0, 3.0), 512, "never more than 512");
+        assert!(super::thumb_px(128.0, 2.8125) <= 512);
+    }
+
+    /// A phone's cell asks for 384 px at the zooms a phone's grid shows: the Photo Grid's default (two 4:3
+    /// photos a row: 185 points, 520 px at 2.81 pixels to the point, which asked for 512 px and rendered every
+    /// thumbnail again from the smart preview while a 384 px one was stored), three columns, and the smallest
+    /// cells; only a cell more than 1.5x 384 px (a single column, a tablet's) asks for 512 px.
+    #[test]
+    fn a_phone_cell_asks_for_384_px_unless_it_is_much_larger() {
+        let ppp = 2.8125;
+        assert_eq!(super::cell_bucket(185.0 * ppp), 512, "the desktop rule: the default phone cell's pixels are over 384");
+        assert_eq!(super::phone_thumb_px(185.0, ppp), 384, "two 4:3 photos a row");
+        assert_eq!(super::phone_thumb_px(128.0, ppp), 384, "three columns");
+        assert_eq!(super::phone_thumb_px(45.0, ppp), 384, "the smallest cells: one size for every zoom");
+        assert_eq!(super::phone_thumb_px(204.0, ppp), 384, "576 px: 1.5x 384");
+        assert_eq!(super::phone_thumb_px(376.0, ppp), 512, "a single column of a 1080 px screen");
+        assert_eq!(super::phone_thumb_px(2000.0, 3.0), 512, "never more than 512");
+        assert_eq!(super::phone_thumb_px(f32::NAN, ppp), 384);
+    }
+
     #[test]
     fn the_exposure_line_names_the_parts_a_file_has() {
         let mut m = lcc_catalog::Meta { shutter: "1/250".into(), aperture: Some(2.8), iso: Some(400), focal_mm: Some(85.0), ..Default::default() };

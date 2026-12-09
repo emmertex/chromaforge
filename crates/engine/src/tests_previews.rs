@@ -194,6 +194,7 @@ fn preview_build_makes_the_thumbnail_from_the_views_source() {
         max_edge: 512,
         loader: None,
         fallback: None,
+        fallback_fit: false,
         denoise: None,
         options: Default::default(),
         reduced: None,
