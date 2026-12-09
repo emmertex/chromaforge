@@ -55,12 +55,13 @@ corrected or learnt from that photo.
   `_` (`_71_1377.CR3` → `file:71`). A map also records the camera model, the raw size and, when the file says it
   (Nikon's maker note, `lcc_raw::sensor_window`), the origin of the stored frame on the full sensor (`origin`; the
   coordinates are in that frame), and is used and learnt from only for files that match: a Nikon crop mode stores a
-  different part of the sensor, and two modes can store the same size at different places. The origin is the active
-  area's window, and only a window of the active area's size is read: a file whose window can't be read, or that has
+  different part of the sensor, and two modes can store the same size at different places. The origin is the stored
+  frame's window, and only a window of the active area's size, or of the stored frame's size when the decoder trimmed
+  the active area inside it (trailing masked columns), is read: a file whose window can't be read, or that has
   none, has an unknown origin. **An unknown origin matches by size alone**, on either side: a camera that doesn't say
   (`lcc_raw::WindowRead::NotStated`) and a map written before the field existed (no `origin` in its file, `version`
   still 1) work as they always did. **A frame that is known to be unplaceable matches no map** (`Place::Unplaced`): a
-  file whose window is not its active area's (`DoesNotMatchTheActiveArea`) or whose tag cannot be read (`Unparsed`) may be any
+  file whose window is neither its active area's nor its stored frame's (`DoesNotMatchTheActiveArea`) or whose tag cannot be read (`Unparsed`) may be any
   crop mode, so no map is used for it, none learns from it, and it gives an unplaced map no place; the refusal is
   `unplacedFrame`, for pixels, dark frames and dust alike (`BodyMap::refusal` is the one rule). An unplaced map takes the origin of the first photo it counts (a photo
   already counted, or refused, gives it none), and from then on photos at another origin are refused with the reason
