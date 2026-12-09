@@ -240,11 +240,22 @@ impl Client {
     }
 
     /// Every asset matching `q`, page by page (`size` per page), calling `each` per page; stops
-    /// at the end, after `max_pages`, or when `each` returns `false`.
-    pub fn search_all(&self, q: &MetadataSearch, max_pages: u32, mut each: impl FnMut(&[Asset]) -> bool) -> Result<u64, ImmichError> {
+    /// at the end, after `max_pages`, or when `each` returns `false`. → how many it saw. It cannot
+    /// tell a listing that ended from one that was cut short: a caller that takes "not listed" to
+    /// mean "not there" uses [`Client::search_all_checked`].
+    pub fn search_all(&self, q: &MetadataSearch, max_pages: u32, each: impl FnMut(&[Asset]) -> bool) -> Result<u64, ImmichError> {
+        self.search_all_checked(q, max_pages, each).map(|(seen, _)| seen)
+    }
+
+    /// [`Client::search_all`] → (how many assets it saw, whether the listing reached its end). Not
+    /// complete: `each` stopped it, `max_pages` ran out with a next page still announced, or the
+    /// server's `nextPage` was missing-but-expected (not a number, not past the current page, or an
+    /// empty page that still announces one). A last page that says `nextPage: null` is complete.
+    pub fn search_all_checked(&self, q: &MetadataSearch, max_pages: u32, mut each: impl FnMut(&[Asset]) -> bool) -> Result<(u64, bool), ImmichError> {
         let mut q = q.clone();
         let mut page = q.page.unwrap_or(1).max(1);
         let mut seen = 0u64;
+        let mut complete = false;
         for _ in 0..max_pages.max(1) {
             q.page = Some(page);
             let p = self.search(&q)?;
@@ -252,12 +263,18 @@ impl Client {
             if !each(&p.items) {
                 break;
             }
-            match p.next_page.as_deref().and_then(|n| n.parse::<u32>().ok()) {
-                Some(n) if n > page && !p.items.is_empty() => page = n,
-                _ => break,
+            match p.next_page.as_deref() {
+                None => {
+                    complete = true;
+                    break;
+                }
+                Some(n) => match n.parse::<u32>() {
+                    Ok(n) if n > page && !p.items.is_empty() => page = n,
+                    _ => break,
+                },
             }
         }
-        Ok(seen)
+        Ok((seen, complete))
     }
 
     pub fn asset(&self, id: &str) -> Result<Asset, ImmichError> {
@@ -433,20 +450,21 @@ impl Client {
         Ok(out)
     }
 
-    /// `PUT /tags/{id}/assets`: tag the assets. Needs `tag.asset`.
+    /// `PUT /tags/{id}/assets`: tag the assets. Needs `tag.asset`. The answer is one
+    /// `{id, success, error?}` per asset with status 200 either way: an asset the server refused
+    /// (`no_permission`, `not_found`, …) is an error, not "tagged". One already tagged is fine.
     pub fn tag_assets(&self, tag: &str, ids: &[String]) -> Result<(), ImmichError> {
-        for chunk in ids.chunks(500) {
-            self.send(Method::Put, &format!("/tags/{}/assets", path_id(tag)?), Some(&serde_json::json!({ "ids": chunk })), true)?;
-        }
-        Ok(())
+        let path = format!("/tags/{}/assets", path_id(tag)?);
+        let refused = self.bulk_ids(Method::Put, &path, ids, "duplicate")?;
+        refused_in(&path, ids.len(), refused)
     }
 
-    /// `DELETE /tags/{id}/assets`: untag the assets. Needs `tag.asset`.
+    /// `DELETE /tags/{id}/assets`: untag the assets. Needs `tag.asset`. As for [`Client::tag_assets`];
+    /// an asset that did not have the tag is fine.
     pub fn untag_assets(&self, tag: &str, ids: &[String]) -> Result<(), ImmichError> {
-        for chunk in ids.chunks(500) {
-            self.send(Method::Delete, &format!("/tags/{}/assets", path_id(tag)?), Some(&serde_json::json!({ "ids": chunk })), true)?;
-        }
-        Ok(())
+        let path = format!("/tags/{}/assets", path_id(tag)?);
+        let refused = self.bulk_ids(Method::Delete, &path, ids, "not_found")?;
+        refused_in(&path, ids.len(), refused)
     }
 
     /// `GET /tags`: every tag of the user.
@@ -604,6 +622,13 @@ impl Client {
     /// album already is as asked. An asset the answer does not mention is taken as done (some
     /// servers answer with the album instead of the list).
     fn album_bulk(&self, method: Method, album: &str, ids: &[String], fine: &str) -> Result<Vec<(String, String)>, ImmichError> {
+        let path = format!("/albums/{}/assets", path_id(album)?);
+        self.bulk_ids(method, &path, ids, fine)
+    }
+
+    /// A bulk change of assets (`{ids}` in chunks of 500) → the assets the answer says were not done,
+    /// each with the reason (`fine`: the per-asset error that means it already is as asked).
+    fn bulk_ids(&self, method: Method, path: &str, ids: &[String], fine: &str) -> Result<Vec<(String, String)>, ImmichError> {
         #[derive(serde::Deserialize)]
         struct Item {
             #[serde(default)]
@@ -613,10 +638,9 @@ impl Client {
             #[serde(default)]
             error: Option<String>,
         }
-        let path = format!("/albums/{}/assets", path_id(album)?);
         let mut refused = Vec::new();
         for chunk in ids.chunks(500) {
-            let r = self.send(method, &path, Some(&serde_json::json!({ "ids": chunk })), true)?;
+            let r = self.send(method, path, Some(&serde_json::json!({ "ids": chunk })), true)?;
             let Ok(items) = r.json::<Vec<Item>>() else { continue };
             for i in items {
                 let why = i.error.unwrap_or_default();
@@ -754,6 +778,14 @@ pub struct NewAsset<'a> {
     pub created: &'a str,
     pub favorite: bool,
     pub sidecar: Option<&'a [u8]>,
+}
+
+/// A bulk tag change with refused assets, as one error naming how many and the first reason.
+fn refused_in(path: &str, asked: usize, refused: Vec<(String, String)>) -> Result<(), ImmichError> {
+    match refused.first() {
+        None => Ok(()),
+        Some((_, why)) => Err(ImmichError::Status(200, format!("{path}: {} of {asked} assets were refused ({why})", refused.len()))),
+    }
 }
 
 /// A bulk album change with refused assets, as one error naming how many and the first reason.

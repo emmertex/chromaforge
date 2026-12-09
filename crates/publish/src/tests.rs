@@ -252,7 +252,8 @@ fn hard_drive_adopts_a_file_an_interrupted_run_left() {
     let mut hd = open_service(&s, &coll).unwrap();
     let side = [("xmp", b"<x/>".to_vec())];
     hd.publish(&Upload { photo: PhotoId(1), file_name: "a.jpg", bytes: b"one", sidecars: &side, previous: None }).unwrap();
-    // the link was never recorded: the next run sends it again with no previous name
+    // the link was never recorded: the next run (a new service object) sends it again with no previous name
+    let mut hd = open_service(&s, &coll).unwrap();
     let again = hd.publish(&Upload { photo: PhotoId(1), file_name: "a.jpg", bytes: b"one", sidecars: &side, previous: None }).unwrap();
     assert_eq!(again.remote_id, "a.jpg");
     assert!(!d.join("Web/a-2.jpg").exists(), "no duplicate");
@@ -260,6 +261,30 @@ fn hard_drive_adopts_a_file_an_interrupted_run_left() {
     let other = hd.publish(&Upload { photo: PhotoId(2), file_name: "a.jpg", bytes: b"onf", sidecars: &side, previous: None }).unwrap();
     assert_eq!(other.remote_id, "a-2.jpg");
     assert_eq!(std::fs::read(d.join("Web/a.jpg")).unwrap(), b"one");
+}
+
+/// A file of the wanted name with the same bytes is "this photo's" only when no other photo of the
+/// collection publishes under that name: two photos with one export name and identical renders (a
+/// duplicate import, a virtual copy of an unchanged master) must not share a file, or removing one
+/// would take the other's (review 9f4f G12).
+#[test]
+fn hard_drive_does_not_adopt_a_file_another_photo_publishes() {
+    let d = tmp("hd-adopt-other");
+    let (s, coll) = svc(&d);
+    let side = [("xmp", b"<x/>".to_vec())];
+    // in one run: the second photo does not take the first's file, whatever the bytes
+    let mut hd = open_service(&s, &coll).unwrap();
+    let first = hd.publish(&Upload { photo: PhotoId(1), file_name: "a.jpg", bytes: b"same", sidecars: &side, previous: None }).unwrap();
+    let second = hd.publish(&Upload { photo: PhotoId(2), file_name: "a.jpg", bytes: b"same", sidecars: &side, previous: None }).unwrap();
+    assert_eq!((first.remote_id.as_str(), second.remote_id.as_str()), ("a.jpg", "a-2.jpg"));
+    // in a later run: the names the collection's links already use are not adopted either
+    let mut hd = HardDrive::open(&s, &coll).unwrap().with_published_names(["a.jpg".to_string()]);
+    let third = hd.publish(&Upload { photo: PhotoId(3), file_name: "a.jpg", bytes: b"same", sidecars: &side, previous: None }).unwrap();
+    assert_eq!(third.remote_id, "a-3.jpg", "a.jpg and a-2.jpg both exist; a.jpg is another photo's link");
+    // without that knowledge, the identical file is adopted (an interrupted run's, #1376)
+    let mut hd = open_service(&s, &coll).unwrap();
+    let again = hd.publish(&Upload { photo: PhotoId(4), file_name: "a.jpg", bytes: b"same", sidecars: &side, previous: None }).unwrap();
+    assert_eq!(again.remote_id, "a.jpg");
 }
 
 #[test]
@@ -288,4 +313,45 @@ fn hard_drive_free_name_steps_over_taken_numbers_and_fails_when_none_is_left() {
     taken("a-5.jpg");
     assert!(hd.free_name_below("a.jpg", &up, 6).unwrap_err().to_string().contains("no free file name"), "at the bound");
     assert!(hd.free_name_below("a.jpg", &up, 2).is_err(), "no number to try");
+}
+
+/// The service cap: 256 load, 257 are refused, not cut to 256 (the app saves what it loaded, so a cut copy
+/// would lose where the later services' photos were published). The file is untouched.
+#[test]
+fn a_config_past_the_service_cap_is_refused_not_truncated() {
+    use crate::config::{MAX_SERVICES, PublishConfig};
+    let d = tmp("cfg-cap");
+    let service = |i: usize| json!({"id": format!("svc-{i}"), "kind": "hardDrive", "name": format!("S{i}"), "settings": {"dir": "/x"}, "export": {}, "collections": []});
+    let write = |n: usize| {
+        let body = json!({"services": (0..n).map(service).collect::<Vec<_>>(), "nextId": n});
+        std::fs::write(d.join(crate::FILE), serde_json::to_vec(&body).unwrap()).unwrap();
+    };
+    write(MAX_SERVICES);
+    assert_eq!(PublishConfig::load(&d).unwrap().services.len(), MAX_SERVICES, "at the cap");
+    write(MAX_SERVICES - 1);
+    assert_eq!(PublishConfig::load(&d).unwrap().services.len(), MAX_SERVICES - 1, "below it");
+    write(MAX_SERVICES + 1);
+    let before = std::fs::read(d.join(crate::FILE)).unwrap();
+    let err = PublishConfig::load(&d).unwrap_err().to_string();
+    assert!(err.contains("257") && err.contains("256"), "{err}");
+    assert_eq!(std::fs::read(d.join(crate::FILE)).unwrap(), before, "the file is left as it is");
+}
+
+/// A sidecar-named file of the same stem that the previous publication did not record is not that
+/// publication's own, when it did record its sidecars: the record decides (review 9f4f M29).
+#[test]
+fn hard_drive_trusts_a_recorded_sidecar_list_over_a_stem_guess() {
+    let d = tmp("hd-own-record");
+    let (s, mut coll) = svc(&d);
+    let web = d.join("Web");
+    std::fs::create_dir_all(&web).unwrap();
+    std::fs::write(web.join("a.jpg"), b"old render").unwrap();
+    std::fs::write(web.join("a.xmp"), b"the user's own sidecar").unwrap();
+    // the previous publication recorded a sidecar with another extension: a.xmp is not among them
+    coll.sidecars.insert("a.jpg".into(), vec!["a.json".into()]);
+    let mut hd = HardDrive::open(&s, &coll).unwrap();
+    let side = [("xmp", b"<x/>".to_vec())];
+    let r = hd.publish(&Upload { photo: PhotoId(1), file_name: "a.jpg", bytes: b"new render", sidecars: &side, previous: Some("a.jpg") }).unwrap();
+    assert_eq!(r.remote_id, "a-2.jpg", "a.xmp is not this photo's: another name");
+    assert_eq!(std::fs::read(web.join("a.xmp")).unwrap(), b"the user's own sidecar");
 }
