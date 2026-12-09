@@ -567,6 +567,7 @@ fn zoomed_tiles(
         texture_side,
         draft: None,
         windows: true,
+        fit_long: None,
     };
     let frame_edge = crate::region::plan(&app.ui.settings, sizes)
         .window_edge

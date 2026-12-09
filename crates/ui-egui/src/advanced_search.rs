@@ -546,6 +546,7 @@ fn pick_row(ui: &mut egui::Ui, id: &str, label: &str, chosen: &mut Vec<String>, 
             .selected_text(shown)
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
+                crate::popup_typeahead::stays_open(ui);
                 let key = egui::Id::new((id, "narrow"));
                 let mut narrow: String = ui.data(|d| d.get_temp(key)).unwrap_or_default();
                 ui.horizontal(|ui| {

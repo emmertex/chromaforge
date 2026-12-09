@@ -14,6 +14,14 @@
 //!   receiving moves outside it), so it is released where it left.
 //! - **Press while down:** a press of a button egui still believes is down gets its missing
 //!   release first.
+//!
+//! A touch the system takes away is different: Android cancels it (`ACTION_CANCEL`, e.g. when
+//! gesture navigation recognises its Back swipe from a screen edge, or the notification shade is
+//! pulled), and egui-winit turns that into `Touch { phase: Cancel }` and `PointerGone`, with no
+//! release. That is not a pointer leaving the window: [`PointerRepair::repair`] forgets the press
+//! (a release made up at the next touch would be a click there: it would land on whatever is under
+//! the edge then, such as a photo in the grid Back went to, and open it), and [`TouchCancel`],
+//! run on the events egui is about to get, ends it at once with a release that is no click.
 
 /// The pointer buttons egui knows (`egui::PointerButton` as an index).
 const BUTTONS: usize = egui::NUM_POINTER_BUTTONS;
@@ -97,6 +105,13 @@ impl PointerRepair {
                     self.last = Some(pos);
                     out.push(e);
                 }
+                // the system took the touch away (see the module docs): its press ends there, by
+                // `TouchCancel`'s release, not later where the next touch comes
+                e @ egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
+                    self.down = [false; BUTTONS];
+                    self.left_at = None;
+                    out.push(e);
+                }
                 other => out.push(other),
             }
         }
@@ -112,6 +127,62 @@ impl PointerRepair {
                 out.push(egui::Event::PointerButton { pos: at, button: b, pressed: false, modifiers });
             }
         }
+    }
+}
+
+/// Ends a press whose touch the system cancelled (see the module docs), on the events egui is
+/// about to get (after the Modern layout's touch scroller, which holds presses back: only a press
+/// egui got needs ending).
+///
+/// egui 0.36 has no release that is not a click: a release is a click unless the pointer moved
+/// more than `max_click_dist` from the press, or the press was held longer than
+/// `max_click_duration`. So the release follows a move far off and back again, in the same frame:
+/// egui reads it as a press that moved too far to be a click, while every widget sees the pointer
+/// where it was (egui takes a frame's last position; a drag ends where it was, without a jump).
+#[derive(Debug, Default)]
+pub struct TouchCancel {
+    /// The primary button is down as far as egui knows.
+    down: bool,
+    /// Where egui last saw the pointer.
+    last: Option<egui::Pos2>,
+}
+
+/// How far off the release's detour goes (points): beyond any click distance.
+const DETOUR: f32 = 10_000.0;
+
+impl TouchCancel {
+    /// Puts the release of a cancelled touch's press into `raw` (see the type's docs).
+    pub fn end(&mut self, raw: &mut egui::RawInput) {
+        if !raw.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::Touch { .. })) {
+            return;
+        }
+        let mut out = Vec::with_capacity(raw.events.len());
+        for e in std::mem::take(&mut raw.events) {
+            match &e {
+                egui::Event::PointerMoved(p) if p.is_finite() => self.last = Some(*p),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
+                    self.down = *pressed;
+                    if pos.is_finite() {
+                        self.last = Some(*pos);
+                    }
+                }
+                egui::Event::Touch { phase: egui::TouchPhase::Cancel, pos, .. } if self.down => {
+                    self.down = false;
+                    let at = self.last.filter(|p| p.is_finite()).unwrap_or(*pos);
+                    out.push(egui::Event::PointerMoved(at + egui::vec2(DETOUR, DETOUR)));
+                    out.push(egui::Event::PointerMoved(at));
+                    out.push(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                _ => {}
+            }
+            out.push(e);
+        }
+        raw.events = out;
     }
 }
 
@@ -163,6 +234,50 @@ mod tests {
         assert_eq!(releases(&outside), 0, "{outside:?}");
         let up = frame(&mut r, vec![press(pos2(500.0, 580.0), false)]);
         assert_eq!(releases(&up), 1);
+    }
+
+    fn cancel(p: Pos2) -> Event {
+        Event::Touch { device_id: egui::TouchDeviceId(0), id: egui::TouchId(1), phase: egui::TouchPhase::Cancel, pos: p, force: None }
+    }
+
+    /// A touch the system cancelled is no pointer that left the window: the next touch gets no
+    /// made-up release (it would be a click where that touch lands).
+    #[test]
+    fn a_cancelled_touch_is_not_released_at_the_next_touch() {
+        let mut r = PointerRepair::default();
+        frame(&mut r, vec![Event::PointerMoved(pos2(795.0, 300.0)), press(pos2(795.0, 300.0), true)]);
+        frame(&mut r, vec![Event::PointerMoved(pos2(790.0, 300.0))]);
+        frame(&mut r, vec![cancel(pos2(790.0, 300.0)), Event::PointerGone]);
+        let next = frame(&mut r, vec![Event::PointerMoved(pos2(200.0, 400.0)), press(pos2(200.0, 400.0), true)]);
+        assert_eq!(releases(&next), 0, "{next:?}");
+    }
+
+    /// egui's view of a release after the detour [`TouchCancel`] makes: no click, and the pointer
+    /// where it was.
+    #[test]
+    fn a_cancelled_touch_is_released_where_it_was_without_a_click() {
+        let ctx = egui::Context::default();
+        let mut tc = TouchCancel::default();
+        let at = pos2(300.0, 300.0);
+        let mut run = |events: Vec<Event>| {
+            let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0))), events, ..Default::default() };
+            tc.end(&mut raw);
+            let mut seen = (false, false, None, false);
+            let mut out = ctx.run_ui(raw, |ui| {
+                seen = ui.input(|i| (i.pointer.primary_down(), i.pointer.any_click(), i.pointer.interact_pos(), i.pointer.primary_released()));
+            });
+            out.textures_delta.clear();
+            seen
+        };
+        run(vec![Event::PointerMoved(at), press(at, true)]);
+        run(vec![Event::PointerMoved(at + egui::vec2(-2.0, 0.0))]);
+        let (down, click, pos, released) = run(vec![cancel(at), Event::PointerGone]);
+        assert!(!down && released, "released");
+        assert!(!click, "no click");
+        assert_eq!(pos, Some(at + egui::vec2(-2.0, 0.0)), "where the pointer last was");
+        // nothing pressed: a cancel changes nothing
+        let (down, click, ..) = run(vec![cancel(at), Event::PointerGone]);
+        assert!(!down && !click);
     }
 
     /// Whatever went missing, a new press first ends the stale one.

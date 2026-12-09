@@ -2228,7 +2228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad("version.create", "no photo"))?;
             let mut versions = ph.versions.clone();
             let name = str_param(p, "name").map(str::to_string).unwrap_or_else(|| format!("Version {}", versions.len() + 1));
-            versions.push(Version { name, created: (s.clock)(), settings: ph.develop.clone(), auto: false });
+            versions.push(Version { name, created: (s.clock)(), settings: DevelopSettings::lean(&ph.develop), auto: false });
             s.commit("Create Version", Op::SetVersions { id, versions })?;
             ok()
         }),
@@ -2414,12 +2414,18 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     let ph = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let st = ph.history.get(i).cloned().ok_or_else(|| bad(c, "no such step"))?;
     let cursor = (i.saturating_add(1) < ph.history.len()).then_some(i);
+    // (a step keeps no analyses: the photo's own skin stays while it still fits the step's Smooth Skin, else it is found again)
+    let mut settings = st.settings;
+    if settings.skin_analysis.is_none()
+        && let Some(a) = ph.develop.skin_analysis.as_ref().filter(|a| a.is_for(&settings.skin, settings.orientation))
+    {
+        let mut d = (*settings).clone();
+        d.skin_analysis = Some(a.clone());
+        settings = std::sync::Arc::new(d);
+    }
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit(
-        &label,
-        Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
-    )?;
+    s.commit(&label, Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] })?;
     ok()
 }
 

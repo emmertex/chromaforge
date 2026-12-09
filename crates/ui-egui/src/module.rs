@@ -484,9 +484,10 @@ pub const LIBRARY_RIGHT: &[PanelId] = &[PanelId::QuickDevelop, PanelId::Keywordi
 pub const DEVELOP_LEFT: &[PanelId] =
     &[PanelId::Navigator, PanelId::Presets, PanelId::Versions, PanelId::History, PanelId::Collections, PanelId::Sources];
 /// Develop's right group: the panels its tool strip opens. They are Develop's own editing tools;
-/// the Library panels (Versions, Activity, Keywords, Info) are not among them — they have their own
-/// tab strip in Library, sit in Develop's left column where Classic puts them, and open from the
-/// Window menu and their shortcuts (#45, #108).
+/// the Library panels (Versions, Activity, Keywords, Info) are not among them: they show in
+/// Library's right column only: calling one up from Develop (I, Shift+V, the Window menu) switches
+/// to Library ([`sync`]); they never show in Develop's column. Versions stays in Develop's left
+/// column, where Classic puts it.
 const DEVELOP_RIGHT: &[PanelId] = &[PanelId::Edit, PanelId::Crop, PanelId::Remove, PanelId::RedEye, PanelId::Masking];
 
 /// Library: (`[` / `]` rate in the grids, see `shortcuts::grid_bracket_command`); `\` the filter bar (in a loupe
@@ -634,6 +635,63 @@ fn views(ui: &mut egui::Ui, app: &mut LccApp) {
     })
 }
 
+/// The module that owns a right-column panel: Develop's editing panels and Library's Versions,
+/// Activity, Keywords and Info. `None` (nothing open) belongs to no module.
+pub fn owner(p: RightPanel) -> Option<ModuleId> {
+    match p {
+        RightPanel::None => None,
+        RightPanel::Versions | RightPanel::Activity | RightPanel::Keywords | RightPanel::Info => Some(ModuleId::Library),
+        RightPanel::Edit | RightPanel::Crop | RightPanel::Remove | RightPanel::Masking | RightPanel::RedEye | RightPanel::Profiles => {
+            Some(ModuleId::Develop)
+        }
+    }
+}
+
+/// Whether `p` may show in `module`'s right column: a panel shows only in the module that owns it,
+/// in either layout. Other modules (Slideshow, the placeholders) keep what they do.
+///
+/// Every path that opens a right panel asks this, or sets the view that makes [`sync`] switch module.
+/// What a "no" means depends on the path: a bare key or menu item for another module's tool or
+/// panel (Q, M, I, Shift+V) switches to that module and opens it there; an accelerator with a
+/// modifier acts in the current module only (⌘4 for a section, ⌘K), so for another module's panel
+/// it does nothing.
+pub fn can_show(module: ModuleId, p: RightPanel) -> bool {
+    match (module, owner(p)) {
+        (ModuleId::Library | ModuleId::Develop, Some(owner)) => owner == module,
+        _ => true,
+    }
+}
+
+/// The right panel a `panel.*` command opens, where the module that doesn't own it doesn't run the
+/// command at all (a menu item for it is off there). Not Info, Versions, Activity or the Develop
+/// tools: calling those up from another module switches to the module that owns them.
+fn panel_of_command(id: &str) -> Option<RightPanel> {
+    Some(match id {
+        "panel.edit" => RightPanel::Edit,
+        "panel.profiles" => RightPanel::Profiles,
+        "panel.crop" => RightPanel::Crop,
+        "panel.remove" => RightPanel::Remove,
+        "panel.masking" => RightPanel::Masking,
+        "panel.redeye" => RightPanel::RedEye,
+        "panel.keywords" | "panel.editKeywords" => RightPanel::Keywords,
+        _ => return None,
+    })
+}
+
+/// A key or command for a section of the Edit panel: opens the panel for it, bringing back the
+/// right column F8 or Tab hid, as opening a panel does. `false`, with nothing changed, where the
+/// module doesn't show the Edit panel (Library).
+pub fn show_edit_for_section(app: &mut LccApp) -> bool {
+    if !can_show(app.ui.module, RightPanel::Edit) {
+        return false;
+    }
+    app.ui.right = RightPanel::Edit;
+    app.ui.right_collapsed = false;
+    app.ui.right_edge = true;
+    app.ui.hidden_panels.retain(|h| h.right_panel() != Some(RightPanel::Edit));
+    true
+}
+
 /// The module the view, the right panel and the module in use imply (Library or Develop).
 fn implied(module: ModuleId, view: ViewMode, right: RightPanel) -> ModuleId {
     // Closing Develop's editing panel (its shortcut toggling the tool off, its strip menu hiding
@@ -730,6 +788,14 @@ pub fn sync(app: &mut LccApp) {
     let want = implied(app.ui.module, now.0, now.1);
     if want != app.ui.module {
         swap(app, want, false);
+    } else if app.ui.module == ModuleId::Library && app.ui.right.is_edit_tool() {
+        // a path that set an editing panel without the view that enters Develop: Library never
+        // shows one
+        app.ui.right = RightPanel::None;
+    } else if app.ui.module == ModuleId::Develop && owner(app.ui.right) == Some(ModuleId::Library) {
+        // the same the other way: Develop's Reference view holds the module, so a Library panel set
+        // by a path that doesn't leave the view would show in Develop
+        app.ui.right = RightPanel::None;
     } else if app.ui.module == ModuleId::Library && app.ui.view != ViewMode::Detail && app.ui.view != ViewMode::Reference {
         if let Some(l) = app.ui.layouts.get_mut(&ModuleId::Library) {
             l.view = Some(app.ui.view);
@@ -1001,6 +1067,13 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
 
 /// Is `id` a shell command, and is it enabled?
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
+    // a panel's menu item is off where the module doesn't show the panel (the key for a Develop
+    // tool still enters Develop: that is the command, not the menu item)
+    if let Some(p) = panel_of_command(id)
+        && !can_show(app.ui.module, p)
+    {
+        return Some(false);
+    }
     if let Some(e) = crate::print_ui::enabled(app, id).or_else(|| crate::creations_ui::enabled(app, id)) {
         return Some(e);
     }
