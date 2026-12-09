@@ -466,7 +466,7 @@ pub fn stitch_with_output_pixel_limit(
         let mut mask = Buf::new(t.w, t.h, 1);
         if t.w > 0 {
             vals.data.par_chunks_mut(t.w * 3).zip(mask.data.par_chunks_mut(t.w)).enumerate().for_each(|(ty, (vals, mask))| {
-                for (tx, (v3, m)) in vals.chunks_exact_mut(3).zip(mask.iter_mut()).enumerate() {
+                for (tx, (v3, m)) in vals.as_chunks_mut::<3>().0.iter_mut().zip(mask.iter_mut()).enumerate() {
                     let k = ty * t.w + tx;
                     if t.wgt.get(k).is_some_and(|&w| w > 0.0)
                         && let Some(&rgb) = t.rgb.get(k)
