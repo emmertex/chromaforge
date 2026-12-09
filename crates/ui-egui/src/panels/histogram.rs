@@ -855,6 +855,64 @@ mod tests {
         assert_eq!(errors(&app), 2, "nothing more was reported");
     }
 
+    /// One frame of `interact` over `plot` with the given pointer events (a real egui pass, so the press, the
+    /// drag threshold and the release are egui's own).
+    fn frame(app: &mut LccApp, ctx: &egui::Context, time: f64, events: Vec<egui::Event>, id: PhotoId, plot: Rect) {
+        let input =
+            egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))), time: Some(time), events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            let resp = ui.interact(plot, egui::Id::new("histogram-test"), egui::Sense::click_and_drag());
+            interact(app, ui, &resp, plot, id);
+        });
+        out.textures_delta.clear();
+    }
+
+    /// A drag step the engine refuses (the photo stopped being the active one under the drag) ends the drag on
+    /// that frame, through `interact`: the error is shown, the drag's state is cleared and the engine's
+    /// interaction closed, instead of the same step being refused (and reported) on every later frame under an
+    /// interaction left open. Drives `interact` itself, so deleting its `finish` after a refused step fails it.
+    #[test]
+    fn a_refused_step_ends_the_drag_through_interact_instead_of_every_frame() {
+        let mut app = crate::LccApp::new(lcc_engine::Session::with_demo(), crate::Services { png: None, ..Default::default() });
+        let id = app.session.visible_cloned()[0];
+        app.run("library.select", json!({"ids": [id.0]})).unwrap_or_else(|e| panic!("{e}"));
+        let ctx = egui::Context::default();
+        let errors = |app: &LccApp| app.ui.toasts.iter().filter(|t| t.kind == crate::toast::ToastKind::Error).count();
+        let plot = Rect::from_min_max(pos2(20.0, 20.0), pos2(320.0, 120.0));
+        let at = |x: f32| pos2(x, 70.0);
+        let (mut t, mut x) = (0.0, 170.0);
+        let mut step = |app: &mut LccApp, events: Vec<egui::Event>| {
+            t += 0.05;
+            frame(app, &ctx, t, events, id, plot);
+        };
+        // a press in the Exposure zone and a move past egui's drag threshold: the drag opens and sets a value
+        step(&mut app, vec![egui::Event::PointerMoved(at(x))]);
+        step(
+            &mut app,
+            vec![egui::Event::PointerButton { pos: at(x), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() }],
+        );
+        for _ in 0..3 {
+            x += 12.0;
+            step(&mut app, vec![egui::Event::PointerMoved(at(x))]);
+        }
+        assert!(matches!(app.gesture, Some(Gesture::HistogramDrag { .. })), "the drag is going");
+        assert!(app.session.interaction.is_some());
+        assert_eq!(errors(&app), 0);
+        // the engine now refuses every step (no active photo); the pointer keeps moving with the button down
+        app.session.selection = Default::default();
+        assert!(app.session.active().is_none());
+        x += 12.0;
+        step(&mut app, vec![egui::Event::PointerMoved(at(x))]);
+        assert!(app.gesture.is_none() && app.ui.dragging_control.is_none(), "the refused step ended the drag at once");
+        let shown = errors(&app);
+        assert!(shown >= 1, "and the refusal was shown");
+        for _ in 0..4 {
+            x += 12.0;
+            step(&mut app, vec![egui::Event::PointerMoved(at(x))]);
+        }
+        assert_eq!(errors(&app), shown, "the next frames of the same drag refuse nothing more");
+    }
+
     /// The zones' bands are their share of the plot's width, in order.
     #[test]
     fn a_zones_band_is_its_share_of_the_plot() {
@@ -900,23 +958,17 @@ mod tests {
         assert!(dragged(blacks, f64::NAN, 20.0, 200.0, false).is_nan(), "a base that isn't a number stays as it is");
     }
 
-    /// Dispatched values land on the control's steps (as the sliders dispatch them) and inside its
-    /// range; a value that isn't a number gives the default rather than a NaN.
+    /// What a drag dispatches stays inside the control's range for any travel, and is never a NaN (the
+    /// drag consumes `ControlSpec::snap`, whose rounding and clamping boundaries are pinned in the
+    /// develop crate; this checks only that the zones' controls are the ones it is defined for).
     #[test]
-    fn a_dispatched_value_lands_on_the_controls_steps() {
-        let blacks = spec_of("light.blacks");
-        let exposure = spec_of("light.exposure");
-        // (the drag dispatches `ControlSpec::snap`, whose own tests pin the boundaries)
-        assert_eq!(blacks.snap(20.4), 20.0);
-        assert_eq!(blacks.snap(20.5), 21.0, "a tie rounds away from zero");
-        assert_eq!(blacks.snap(20.6), 21.0);
-        assert_eq!(blacks.snap(1e9), 100.0);
-        assert_eq!(blacks.snap(-1e9), -100.0);
-        assert_eq!(blacks.snap(f64::NAN), 0.0);
-        assert!((exposure.snap(0.454) - 0.45).abs() < 1e-9, "{}", exposure.snap(0.454));
-        for v in [-1e9, -3.7, 0.0, 2.2, 1e9] {
-            let q = exposure.snap(v);
-            assert!((exposure.min..=exposure.max).contains(&q), "{v} → {q}");
+    fn a_dispatched_value_stays_inside_the_controls_range() {
+        for zone in ZONES {
+            let spec = spec_of(zone.control);
+            for v in [-1e9, -3.7, 0.0, 2.2, 1e9, f64::NAN, f64::INFINITY] {
+                let q = spec.snap(v);
+                assert!((spec.min..=spec.max).contains(&q), "{} {v} → {q}", spec.id);
+            }
         }
     }
 
