@@ -27,6 +27,7 @@ mod command_error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod comments_ui;
 mod json_ext;
+pub(crate) mod overlay_rule;
 /// Review Comments needs the publish services, which the browser build doesn't have.
 #[cfg(target_arch = "wasm32")]
 pub mod comments_ui {
@@ -236,9 +237,13 @@ mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
 #[cfg(test)]
+mod tests_crop_open_picture;
+#[cfg(test)]
 mod tests_crop_rotate;
 #[cfg(test)]
 mod tests_crop_tool;
+#[cfg(test)]
+mod tests_cull_stand_ins;
 #[cfg(test)]
 mod tests_culling_cells;
 #[cfg(test)]
@@ -383,6 +388,10 @@ mod tests_mask_effects;
 mod tests_mask_landing;
 #[cfg(test)]
 mod tests_mask_menus;
+#[cfg(test)]
+mod tests_mask_overlay_rule;
+#[cfg(test)]
+mod tests_mask_pins;
 #[cfg(test)]
 mod tests_mask_range_pick;
 #[cfg(test)]
@@ -1474,18 +1483,6 @@ impl LccApp {
             .is_some_and(|d| d.masks.iter().any(|m| m.id == id && panels::detail::mask_has_settings(m)))
     }
 
-    /// A mask was just picked (created, duplicated, selected, an AI click): with the overlay on
-    /// automatic it shows by itself while the mask has nothing to judge yet; one with settings
-    /// arms a short peek of its overlay instead ([`MASK_SELECT_PEEK_MS`], issue #1109), so the
-    /// user still sees which mask the program has selected before judging by its effect takes
-    /// over again. Never latches the overlay on: `mask_overlay` keeps the rule it had.
-    fn mask_pick_overlay(&mut self) {
-        let has_settings = self.active_mask_has_settings();
-        self.ui.mask_peek_until = (self.ui.mask_overlay_auto && !self.ui.mask_overlay_pinned && has_settings)
-            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(MASK_SELECT_PEEK_MS));
-        self.ui.mask_overlay = self.ui.mask_overlay_pinned || (self.ui.mask_overlay_auto && !has_settings);
-    }
-
     /// How panel sliders are laid out: always pills in the Modern layout, else as Settings say.
     pub(crate) fn slider_layout(&self) -> theme::SliderLayout {
         if self.ui.modern.enabled {
@@ -1784,6 +1781,11 @@ impl LccApp {
         if matches!(id, "mask.select" | "library.select") {
             self.cancel_brush_gesture();
         }
+        if id == "library.select" {
+            panels::masking::cancel_mask_gestures(self);
+            // a detail pass waiting for a mask belongs to the photo it was asked on
+            self.ui.detail_due = None;
+        }
         // a MIDI turn still open when anyone else starts an interaction is closed first: its idle
         // timeout would otherwise end the new interaction instead (the turn's own begin finds none open)
         if id == "develop.beginInteraction" {
@@ -1910,33 +1912,17 @@ impl LccApp {
                 self.ui.tool.clear();
             }
         }
-        if r.is_ok() && id == "mask.brushStroke" && self.ui.mask_overlay_auto {
-            // a released stroke leaves what the mask now covers on show, so the painted area can be judged
-            // (#1042); the next mask slider hides it again (`mask.adjust` below)
-            self.ui.mask_overlay = true;
-        }
-        if r.is_ok() && id == "mask.adjust" {
+        if r.is_ok() && id == "mask.adjust" && self.ui.mask_overlay_auto {
             // Judge local adjustments on the photo: while a slider is at work nothing covers it, not even
-            // an overlay switched on with O (it comes back when the slider rests); one that showed by
-            // itself goes, as the mask now has settings (upstream PR 2920's overlay rule).
-            if self.ui.mask_overlay_auto {
-                self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
-            }
-            self.ui.mask_overlay = self.ui.mask_overlay_pinned;
-        }
-        if r.is_ok()
-            && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate")
-                || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null())))
-        {
-            // a mask picked or made on purpose is no longer one the photo came with
-            self.mask_landing.auto = None;
+            // an overlay switched on with O (it comes back when the slider rests)
+            self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
-            // A new or picked mask shows its overlay by itself while it has no settings; one with
-            // settings is judged by its effect (O, the eye or hovering its row shows the overlay),
-            // but still peeks it for a moment so the user sees which mask is on (issue #1109).
+            // A picked mask with settings peeks its overlay for a moment so the user sees which mask is on (#1109)
             self.mask_pick_overlay();
         }
+        // whatever the command changed, the overlay is settled in one place (`overlay_rule`)
+        self.sync_overlay();
         if r.is_ok() {
             // These commands finish synchronously, so their completion would otherwise
             // be invisible once the activity stack is gone. Never show success on error.
@@ -2336,7 +2322,8 @@ impl LccApp {
     pub fn ai_error(&mut self, ctx: &egui::Context, e: impl Into<CommandError>, then: Option<(&str, &str)>) {
         let e = e.into();
         if lcc_engine::segment::Segmenter::AVAILABLE && e.kind == ErrorKind::ModelMissing(AiModel::Sam3) {
-            self.offer_sam_download(then);
+            let _ = then;
+            self.show_ai_models(ctx, e.message);
         } else if lcc_engine::segment::Segmenter::AVAILABLE
             && matches!(
                 e.kind,
@@ -2347,11 +2334,19 @@ impl LccApp {
         {
             // SAM 2.1 was chosen for Object masks, Describe needs the open models, or Retouch needs the MediaPipe models: their downloads are in the
             // AI Models dialog
-            if self.ui.dialog.is_none() {
-                self.ui.dialog = Some(state::Dialog::Settings { tab: "ai".into() });
-            }
+            self.show_ai_models(ctx, e.message);
         } else {
             self.toast_error(ctx, e.message);
+        }
+    }
+
+    /// Take the user to Settings ▸ AI Models, where the missing model is downloaded. Another dialog stays as it is
+    /// (it may hold the user's work): the error is a toast then, so it never goes unsaid.
+    fn show_ai_models(&mut self, ctx: &egui::Context, message: String) {
+        match &mut self.ui.dialog {
+            None => self.ui.dialog = Some(state::Dialog::Settings { tab: "ai".into() }),
+            Some(state::Dialog::Settings { tab }) => *tab = "ai".into(),
+            Some(_) => self.toast_error(ctx, message),
         }
     }
 
@@ -3012,6 +3007,7 @@ impl LccApp {
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
         self.end_lost_drag(ctx);
+        self.sync_overlay();
         // the crop tool's remembered "free" decides whether Constrain Crop's first fit locks the crop
         self.session.crop_default_free = self.ui.crop_default_aspect == Some(serde_json::json!("free"));
         enhance_pump::pump(self, ctx);

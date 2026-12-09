@@ -194,7 +194,7 @@ impl Snapshot {
     }
 
     /// The field holds nothing (a side that never had a value didn't "change" it).
-    fn blank(&self, f: Field) -> bool {
+    pub fn blank(&self, f: Field) -> bool {
         match f {
             Field::Rating => self.rating == 0,
             Field::Favorite => !self.favorite,
@@ -242,7 +242,7 @@ pub fn keyword_to_tag(k: &str) -> String {
     k.split('|').map(|l| l.trim().replace('/', "-")).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("/")
 }
 
-fn norm_keyword(k: &str) -> String {
+pub fn norm_keyword(k: &str) -> String {
     tag_to_keyword(&keyword_to_tag(k))
 }
 
@@ -349,6 +349,11 @@ pub struct Outcome {
     /// one-sided catalog change instead of an Immich change to pull back.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub held: BTreeSet<Field>,
+    /// Fields that end the run holding different values on the two sides, and that no write of
+    /// this run settles: a field whose rule is Off, a conflict, a value a one-way rule does not
+    /// carry across. [`next_base`] does not record the catalog's value for them as "what both had".
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub unsettled: BTreeSet<Field>,
 }
 
 /// Fields whose "no value" can't be sent to Immich.
@@ -366,8 +371,18 @@ fn unclearable(f: Field) -> bool {
 ///
 /// "What it was" is the old base, or with no old base the side that did not change: the
 /// catalog's value at the start of the run for an unapplied pull, Immich's for a held field.
+///
+/// `o.unsettled` fields keep the old base too, and with no old base nothing (a blank value, as a
+/// first sync reads it): the catalog's value there is not something Immich ever had, and recording
+/// it would make the next run read Immich's different value as an Immich change and pull it over
+/// the catalog (a field switched from Off to on, a one-way field the catalog edited, a conflict
+/// set to Off).
 pub fn next_base(o: &Outcome, old: Option<&Snapshot>, local_used: &Snapshot, remote: &Snapshot, unapplied: &BTreeSet<Field>) -> Snapshot {
     let mut base = o.target.clone();
+    let blank = Snapshot::default();
+    for f in &o.unsettled {
+        base.copy_field(old.unwrap_or(&blank), *f);
+    }
     for f in unapplied {
         base.copy_field(old.unwrap_or(local_used), *f);
     }
@@ -434,6 +449,9 @@ pub fn reconcile(sides: Sides<'_>, cfg: &SyncConfig) -> Outcome {
     for f in Field::ALL {
         let rule = cfg.rule(f);
         if rule.direction == Direction::Off {
+            if !l.same(r, f) {
+                out.unsettled.insert(f);
+            }
             continue;
         }
         if f == Field::Keywords && !forced.contains_key(&f) {
@@ -492,9 +510,13 @@ pub fn reconcile(sides: Sides<'_>, cfg: &SyncConfig) -> Outcome {
                 out.target.copy_field(r, f);
                 out.to_local.insert(f);
             }
-            Some(_) => {}
+            Some(_) => {
+                // (a value the rule does not carry across: the sides keep differing)
+                out.unsettled.insert(f);
+            }
             None => {
                 out.conflicts.insert(f);
+                out.unsettled.insert(f);
             }
         }
     }
@@ -510,8 +532,10 @@ pub fn reconcile(sides: Sides<'_>, cfg: &SyncConfig) -> Outcome {
 /// the last sync; removed when one side removed it. Never a conflict.
 fn merge_keywords(base: Option<&Snapshot>, l: &Snapshot, r: &Snapshot, dir: Direction, out: &mut Outcome) {
     let set: BTreeSet<String> = match (dir, base) {
-        (Direction::ToImmich, _) => l.keywords.clone(),
-        (Direction::FromImmich, _) => r.keywords.clone(),
+        // a one-way rule carries the source's changes, not its whole set: what the other side has
+        // on its own (a tag added in the Immich app, a keyword only the catalog has) stays
+        (Direction::ToImmich, b) => carry_changes(&l.keywords, &r.keywords, b.map(|b| &b.keywords)),
+        (Direction::FromImmich, b) => carry_changes(&r.keywords, &l.keywords, b.map(|b| &b.keywords)),
         (_, None) => l.keywords.union(&r.keywords).cloned().collect(),
         (_, Some(b)) => l
             .keywords
@@ -527,6 +551,24 @@ fn merge_keywords(base: Option<&Snapshot>, l: &Snapshot, r: &Snapshot, dir: Dire
     apply_keyword_set(set, l, r, dir, out);
 }
 
+/// `other` with `source`'s changes since `base` applied: what `source` added is added, what it
+/// removed is removed, everything else of `other` stays. With no base everything `source` has is
+/// an addition.
+fn carry_changes(source: &BTreeSet<String>, other: &BTreeSet<String>, base: Option<&BTreeSet<String>>) -> BTreeSet<String> {
+    let mut out = other.clone();
+    for k in source {
+        if base.is_none_or(|b| !b.contains(k)) {
+            out.insert(k.clone());
+        }
+    }
+    if let Some(b) = base {
+        for k in b.difference(source) {
+            out.remove(k);
+        }
+    }
+    out
+}
+
 fn apply_keyword_set(set: BTreeSet<String>, l: &Snapshot, r: &Snapshot, dir: Direction, out: &mut Outcome) {
     if set != l.keywords && dir != Direction::ToImmich {
         out.to_local.insert(Field::Keywords);
@@ -540,6 +582,18 @@ fn apply_keyword_set(set: BTreeSet<String>, l: &Snapshot, r: &Snapshot, dir: Dir
     if dir == Direction::ToImmich {
         out.target.keywords = l.keywords.clone();
     }
+}
+
+/// The fields a sidecar push may write for the catalog side `snap`: those whose rule sends to Immich
+/// (not From Immich, not Off), and only one that holds something. The push has no base to tell "the
+/// catalog cleared it" from "never set", so it never clears a value on Immich: a photo that is not a
+/// Pick does not unfavourite what the phone favourited, 0 stars does not remove a rating, an empty
+/// caption does not empty a description. Clearing is the sync's job, which has the base.
+pub fn push_fields(snap: &Snapshot, cfg: &SyncConfig) -> BTreeSet<Field> {
+    [Field::Rating, Field::Favorite, Field::Description, Field::Keywords, Field::Location, Field::Captured]
+        .into_iter()
+        .filter(|f| matches!(cfg.rule(*f).direction, Direction::TwoWay | Direction::ToImmich) && !snap.blank(*f))
+        .collect()
 }
 
 /// The ops that write `fields` of `t` into photo `p`. Export-excluded keywords stay.

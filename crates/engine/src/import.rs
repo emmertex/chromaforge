@@ -3623,8 +3623,7 @@ fn promote_ops(s: &Session, id: PhotoId, opts: &ImportOptions, now: &str, ops: &
         p.meta.camera_serial = serial;
     }
     // browsed before its body had the profile it has now (set in the Import panel, say), or with a
-    // choice made for this import: the profile as it is at import (OneSlips, LR-IMP-PROFILE), the
-    // one the Import tab showed it with ([`Session::browse_profile`])
+    // choice made for this import: the profile as it is at import (OneSlips, LR-IMP-PROFILE)
     if let Some(id) = s.import_profile_for(&p, &opts.camera_profile, true) {
         let mut d = (*p.develop).clone();
         d.profile.camera = id;

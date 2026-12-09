@@ -142,6 +142,133 @@ fn directions_and_off() {
     assert!(run(Some(&base), &l, &r, &cfg).is_noop());
 }
 
+/// A field that was Off, or one-way and not carried, is not "what both sides had" after a run:
+/// turning it on later (or the next run) must not read Immich's different value as an Immich
+/// change and pull it over the catalog.
+#[test]
+fn a_field_that_was_off_does_not_pull_over_the_catalog_when_turned_on() {
+    let off = {
+        let mut cfg = SyncConfig::default();
+        cfg.rules.insert(Field::Rating, FieldRule { direction: Direction::Off, policy: Policy::Ask });
+        cfg
+    };
+    let (l, r) = (snap(4, "", &[]), snap(2, "", &[]));
+    // never synced, rating Off: the run leaves the rating alone and records no rating as shared
+    let o = run(None, &l, &r, &off);
+    assert!(o.is_noop() && o.unsettled.contains(&Field::Rating), "{o:?}");
+    let base = sync::next_base(&o, None, &l, &r, &BTreeSet::new());
+    assert_eq!(base.rating, 0, "not the catalog's 4");
+    // turned on: both have a value and nothing says which is newer: a conflict, not a pull
+    let on = SyncConfig::default();
+    let o = run(Some(&base), &l, &r, &on);
+    assert!(o.to_local.is_empty(), "the catalog's rating is not overwritten: {o:?}");
+    assert_eq!(o.conflicts, [Field::Rating].into());
+    // with an old base the old value stays
+    let old = snap(3, "", &[]);
+    let o = run(Some(&old), &l, &r, &off);
+    assert_eq!(sync::next_base(&o, Some(&old), &l, &r, &BTreeSet::new()).rating, 3);
+}
+
+/// Rating is From Immich; the user edits the catalog. That edit is not sent, and it is not undone
+/// by a later run either (the base used to take the catalog's value, so Immich's looked changed).
+#[test]
+fn a_catalog_edit_on_a_pull_only_field_is_not_reverted_by_the_next_run() {
+    let mut cfg = SyncConfig::default();
+    cfg.rules.insert(Field::Rating, FieldRule { direction: Direction::FromImmich, policy: Policy::Ask });
+    let base = snap(3, "", &[]);
+    let (l, r) = (snap(4, "", &[]), snap(3, "", &[]));
+    let o = run(Some(&base), &l, &r, &cfg);
+    assert!(o.is_noop(), "{o:?}");
+    let next = sync::next_base(&o, Some(&base), &l, &r, &BTreeSet::new());
+    assert_eq!(next.rating, 3, "Immich still has 3: that is what both sides last had");
+    let o = run(Some(&next), &l, &r, &cfg);
+    assert!(o.to_local.is_empty(), "the catalog's 4 stays: {o:?}");
+}
+
+/// One-way keyword rules carry the source's changes, not its whole set: the other side's own
+/// keywords are not deleted.
+#[test]
+fn one_way_keyword_rules_leave_the_other_sides_own_keywords_alone() {
+    let rule = |d| {
+        let mut cfg = SyncConfig::default();
+        cfg.rules.insert(Field::Keywords, FieldRule { direction: d, policy: Policy::Ask });
+        cfg
+    };
+    let base = snap(0, "", &["a"]);
+    // To Immich: the catalog added b; Immich has x of its own (the phone app tagged it)
+    let o = run(Some(&base), &snap(0, "", &["a", "b"]), &snap(0, "", &["a", "x"]), &rule(Direction::ToImmich));
+    assert_eq!(o.add_tags, ["b".to_string()].into());
+    assert!(o.remove_tags.is_empty(), "x is not removed: {o:?}");
+    // …and a keyword the catalog removed does go
+    let o = run(Some(&base), &snap(0, "", &[]), &snap(0, "", &["a", "x"]), &rule(Direction::ToImmich));
+    assert_eq!(o.remove_tags, ["a".to_string()].into());
+    // first run, To Immich: the catalog's keywords are added, nothing of Immich's removed
+    let o = run(None, &snap(0, "", &["a"]), &snap(0, "", &["x"]), &rule(Direction::ToImmich));
+    assert_eq!((o.add_tags, o.remove_tags), (["a".to_string()].into(), BTreeSet::new()));
+    // From Immich: Immich added x; the catalog's own c stays
+    let o = run(Some(&base), &snap(0, "", &["a", "c"]), &snap(0, "", &["a", "x"]), &rule(Direction::FromImmich));
+    assert_eq!(o.to_local, [Field::Keywords].into());
+    assert_eq!(o.target.keywords, ["a", "c", "x"].iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
+    assert!(o.to_remote.is_empty());
+}
+
+/// The merge guards (review 9f4f G39): an unresolved conflict stays held, equal change times are a
+/// conflict under newest-wins, and a forced keyword decision applies that side's whole set.
+#[test]
+fn merge_guards_hold_for_stuck_conflicts_equal_times_and_forced_keywords() {
+    let cfg = SyncConfig::default();
+    let none = BTreeMap::new();
+    let no_stuck = BTreeSet::new();
+    let reconcile = |base: Option<&Snapshot>,
+                     l: &Snapshot,
+                     r: &Snapshot,
+                     stuck: &BTreeSet<Field>,
+                     forced: &BTreeMap<Field, Side>,
+                     lt: Option<&str>,
+                     rt: Option<&str>| {
+        sync::reconcile(Sides { base, local: l, remote: r, stuck, forced, local_changed_at: lt, remote_updated_at: rt }, &cfg)
+    };
+    // a field an earlier run left in conflict stays one, though only one side differs from the base now
+    let base = snap(2, "", &[]);
+    let (l, r) = (snap(3, "", &[]), snap(2, "", &[]));
+    let alone = reconcile(Some(&base), &l, &r, &no_stuck, &none, None, None);
+    assert_eq!(alone.to_remote, [Field::Rating].into(), "without a held conflict the catalog's change is sent");
+    let stuck: BTreeSet<Field> = [Field::Rating].into();
+    let held = reconcile(Some(&base), &l, &r, &stuck, &none, None, None);
+    assert_eq!(held.conflicts, [Field::Rating].into(), "a held conflict stays one while no policy decides it: {held:?}");
+    assert!(held.to_remote.is_empty() && held.to_local.is_empty());
+    let equal = reconcile(
+        Some(&base),
+        &snap(3, "", &[]),
+        &snap(5, "", &[]),
+        &no_stuck,
+        &none,
+        Some("2026-01-01T10:00:00Z"),
+        Some("2026-01-01T10:00:00.000Z"),
+    );
+    assert_eq!(equal.conflicts, [Field::Rating].into(), "the same instant on both sides: no winner");
+    assert!(equal.to_remote.is_empty() && equal.to_local.is_empty());
+    // a forced keyword decision replaces the set with that side's
+    let base = snap(0, "", &["a"]);
+    let (l, r) = (snap(0, "", &["a", "b"]), snap(0, "", &["a", "x"]));
+    let forced_catalog: BTreeMap<Field, Side> = [(Field::Keywords, Side::Catalog)].into();
+    let o = reconcile(Some(&base), &l, &r, &no_stuck, &forced_catalog, None, None);
+    assert_eq!(
+        (o.add_tags.clone(), o.remove_tags.clone()),
+        (["b".to_string()].into(), ["x".to_string()].into()),
+        "Catalog's set goes to Immich: {o:?}"
+    );
+    assert!(o.to_local.is_empty());
+    let forced_immich: BTreeMap<Field, Side> = [(Field::Keywords, Side::Immich)].into();
+    let o = reconcile(Some(&base), &l, &r, &no_stuck, &forced_immich, None, None);
+    assert_eq!(
+        o.target.keywords,
+        ["a".to_string(), "x".to_string()].into_iter().collect::<BTreeSet<_>>(),
+        "Immich's set comes to the catalog: {o:?}"
+    );
+    assert!(o.to_local.contains(&Field::Keywords) && o.to_remote.is_empty());
+}
+
 fn photo_with(rating: u8, flag: Flag, caption: &str, kw: &[&str]) -> Photo {
     let mut p = Photo::new(PhotoId(7), Source::File { path: "/p/a.jpg".into() }, "a.jpg", "JPEG", 10, 10, "2026-01-01T00:00:00");
     p.rating = rating;
@@ -331,6 +458,28 @@ fn names_given_in_the_app_go_back_as_renames_and_merges() {
     assert_eq!(push.renames, vec![("p1".to_string(), "Alice".to_string())], "p4 has two names: ambiguous, left alone");
     assert_eq!(push.merges, vec![("p1".to_string(), vec!["p2".to_string()])]);
     assert!(people::names_to_push(std::iter::once(&a), &people, false).merges.is_empty());
+}
+
+/// Pushing names never merges in a person the catalog has no regions for, however the name
+/// matches: two different people with one name are two people until the user says otherwise.
+#[test]
+fn names_given_in_the_app_never_merge_in_an_unseen_namesake() {
+    let mut a = photo_with(0, Flag::None, "", &[]);
+    let r = |pid: &str, name: &str| Region {
+        rect: lcc_geom::Rect::UNIT,
+        kind: RegionKind::Face,
+        name: Some(name.into()),
+        description: Some(format!("immich:{pid}")),
+    };
+    a.meta.regions = vec![r("p1", "Alice"), r("p2", "alice")];
+    let people = vec![
+        Person { id: "p1".into(), name: "".into(), ..Default::default() },
+        Person { id: "p2".into(), name: "Alice".into(), ..Default::default() },
+        // a different Alice, in no photo here
+        Person { id: "p9".into(), name: "ALICE".into(), ..Default::default() },
+    ];
+    let push = people::names_to_push(std::iter::once(&a), &people, true);
+    assert_eq!(push.merges, vec![("p1".to_string(), vec!["p2".to_string()])], "p9 stays out: {push:?}");
 }
 
 // ---- client calls against an in-process server

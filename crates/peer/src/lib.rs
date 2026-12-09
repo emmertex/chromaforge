@@ -51,7 +51,7 @@ pub use identity::{Identity, Peer, Store};
 #[cfg(not(target_arch = "wasm32"))]
 pub use secure::{Channel, Frame};
 #[cfg(not(target_arch = "wasm32"))]
-pub use service::{HelloHandler, Service, Stage, Status};
+pub use service::{HelloHandler, Reach, Service, Stage, Status};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {

@@ -1,3 +1,0 @@
-## Fixes
-
-- **One rule for the default crop:** `Rect::default_crop` is the one rule for "the default crop, or the whole active area when there is none"; a crop one pixel wide or high is no crop (it was a sliver in `develop` and the whole area in the size and bin-factor readers). Routed through it: `RawImage::develop_crop`, the developed size, the sensor and lens frames, the placement, the image area, both merges, the binned develop and the bin factors (the factor now follows the long side of the picture a k-binned develop gets: `bin_factor(300)` of a 3 × 960 crop on 1280 × 960 was 2 and is 4). Only a crop one pixel across is affected, which no camera writes.
