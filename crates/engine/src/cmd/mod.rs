@@ -489,7 +489,7 @@ pub(crate) fn steps_since(s: &Session, mark: u64) -> usize {
 }
 
 /// Undo the last `steps` undo steps, leaving no redo behind.
-pub(crate) fn take_back(s: &mut Session, steps: usize) -> std::result::Result<(), String> {
+pub(crate) fn take_back_steps(s: &mut Session, steps: usize) -> std::result::Result<(), String> {
     for _ in 0..steps {
         s.undo_step().map_err(|e| e.to_string())?;
         s.redo.pop();

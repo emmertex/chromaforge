@@ -96,7 +96,7 @@ fn before_to_after_with(s: &mut Session, swap: bool, commit_second: CommitSecond
         if let Err(e) = commit_second(s, label, lcc_catalog::Op::SetBefore { id, before: Some(after) }) {
             // half a swap is not left behind
             let done = super::steps_since(s, mark);
-            return Err(match super::take_back(s, done) {
+            return Err(match super::take_back_steps(s, done) {
                 Ok(()) => e,
                 Err(u) => bad(c, format!("{e} (and the first half could not be taken back: {u})")),
             });

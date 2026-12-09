@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::{LibrarySource, Session};
 
 use super::library::mark_deleted;
-use super::{steps_since, take_back};
+use super::{steps_since, take_back_steps};
 
 /// The kinds of `source` a plug-in can be given.
 const KINDS: &[&str] = &["album", "smartAlbum", "folder", "allPhotos", "other"];
@@ -153,7 +153,7 @@ pub(super) fn add(s: &mut Session, p: &Value) -> std::result::Result<Value, Stri
             Ok(v)
         }
         // what a call that failed half-way did is taken back, so a failure adds nothing
-        Err(e) => Err(match take_back(s, steps_since(s, mark)) {
+        Err(e) => Err(match take_back_steps(s, steps_since(s, mark)) {
             Ok(()) => e,
             Err(u) => format!("{e} (and what was done so far could not be taken back: {u})"),
         }),
