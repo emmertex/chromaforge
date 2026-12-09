@@ -26,6 +26,8 @@ pub const MEMORY_LIMIT: usize = 64;
 #[derive(Debug, Default)]
 pub struct ViewState {
     last: Option<PhotoId>,
+    /// Whether the viewer (the loupe) was showing last frame: a phone opens each photo at Fit ([`track_with`]).
+    in_viewer: bool,
     memory: VecDeque<(PhotoId, Zoom, (f32, f32))>,
     /// The rects painted mirrored since the last input, those the pointer is mirrored by, and
     /// whether a press that began in one of them is still held.
@@ -57,6 +59,25 @@ impl ViewState {
 /// Once per frame: when the active photo changed and zoom positions are unlocked, store the one
 /// left and restore the one arrived at.
 pub fn track(app: &mut LccApp) {
+    track_with(app, crate::modern::phone(app));
+}
+
+/// [`track`], for a phone (`phone`) or not. A phone has no zoom memory: each time the viewer is entered (a photo
+/// opened from the grid or the filmstrip, or the app started on the viewer with a zoom restored from its saved
+/// state) the photo opens at Fit, centred, whatever zoom and pan the last one was left at. Swiping between photos
+/// inside the viewer is not entering it, so it is as it was.
+pub fn track_with(app: &mut LccApp, phone: bool) {
+    let in_viewer = app.ui.view == crate::state::ViewMode::Detail;
+    let entered = in_viewer && !app.view_state.in_viewer;
+    app.view_state.in_viewer = in_viewer;
+    track_photo(app);
+    if phone && entered {
+        app.ui.zoom = Zoom::Fit;
+        app.ui.pan = (0.5, 0.5);
+    }
+}
+
+fn track_photo(app: &mut LccApp) {
     let now = app.session.active();
     if now == app.view_state.last {
         return;

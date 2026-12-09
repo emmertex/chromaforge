@@ -1146,6 +1146,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
+    // the Modern layout's swipe to the next or previous photo: the photo follows the finger
+    let mut swipe = 0.0;
+    if crate::modern::on(app) {
+        // (the finger's place of this frame: the swipe runs before the photo is placed)
+        crate::modern_swipe::update(app, ui, canvas);
+        swipe = crate::modern_swipe::offset(ui.ctx());
+        if swipe != 0.0 {
+            img_rect = img_rect.translate(vec2(swipe, 0.0));
+        }
+    }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
     for &view_area in &areas {
@@ -1774,6 +1784,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         p.add(video_frame_mesh(tex, img_rect, &frame));
         shown = if playing { "video" } else { "video-still" };
     } else {
+        // the swipe's neighbours, beside the photo they slide with
+        crate::modern_swipe::draw_neighbours(app, &p, canvas, swipe);
         shown = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
             match app.renderer.failure_of(Slot::Main, id) {
