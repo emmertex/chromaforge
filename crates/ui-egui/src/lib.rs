@@ -102,11 +102,13 @@ pub mod menus;
 pub mod merge;
 pub mod modern;
 mod modern_dock;
+mod modern_fling;
 mod modern_input;
 mod modern_library;
 mod modern_menu;
 pub mod modern_sheets;
 mod modern_sources;
+mod modern_swipe;
 pub mod module;
 pub mod motion;
 mod notes_view;
@@ -148,6 +150,7 @@ pub mod stack;
 pub mod state;
 pub mod surface;
 pub mod surface_icons;
+pub mod surface_midi;
 pub mod surface_plugin;
 pub mod sync;
 pub mod tasks;
@@ -405,6 +408,8 @@ mod tests_midi;
 #[cfg(test)]
 mod tests_module_help;
 #[cfg(test)]
+mod tests_module_panels;
+#[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
@@ -424,6 +429,8 @@ mod tests_overlay_on;
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_phone_viewer_memory;
 #[cfg(test)]
 mod tests_pickers;
 #[cfg(test)]
@@ -536,6 +543,10 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_touch_feel;
+#[cfg(test)]
+mod tests_trim_memory;
 #[cfg(test)]
 mod tests_unsaved;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1131,6 +1142,8 @@ pub struct LccApp {
     pub(crate) nav_buttons: Vec<egui::PointerButton>,
     /// Puts back mouse-button releases the window integration dropped (see `pointer_repair`).
     pointer_repair: pointer_repair::PointerRepair,
+    /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
+    touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
     /// The language the installed fonts were built for: the CJK fallback order follows the UI
     /// language's script, so switching language reinstalls them.
@@ -1565,6 +1578,7 @@ impl LccApp {
             synthetic_mods_release: false,
             nav_buttons: vec![],
             pointer_repair: pointer_repair::PointerRepair::default(),
+            touch_cancel: pointer_repair::TouchCancel::default(),
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -1908,6 +1922,13 @@ impl LccApp {
                 self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
             }
             self.ui.mask_overlay = self.ui.mask_overlay_pinned;
+        }
+        if r.is_ok()
+            && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate")
+                || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null())))
+        {
+            // a mask picked or made on purpose is no longer one the photo came with
+            self.mask_landing.auto = None;
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A new or picked mask shows its overlay by itself while it has no settings; one with
@@ -2435,6 +2456,28 @@ impl LccApp {
             if sent > 0 {
                 let _ = self.run("develop.endInteraction", serde_json::json!({}));
             }
+        }
+    }
+
+    /// End a slider or histogram drag whose end the window never saw (the pointer released over the window menu a
+    /// lone Alt opens, or another window took the focus): its interaction would stay open with the control still
+    /// "dragged", and with Alt down (or seen stuck) the black and white threshold view would stay on the photo, in
+    /// any module. A drag has its pointer button down; one without it for a few frames, or a window that lost the
+    /// focus, is over.
+    fn end_lost_drag(&mut self, ctx: &egui::Context) {
+        let open = self.ui.dragging_control.is_some() && self.session.interaction.is_some();
+        let (down, focused) = ctx.input(|i| (i.pointer.any_down(), i.focused));
+        self.ui.drag_saw_pointer = open && (self.ui.drag_saw_pointer || down);
+        let released = open && !down && self.ui.drag_saw_pointer;
+        self.ui.drag_idle_frames = if released { self.ui.drag_idle_frames.saturating_add(1) } else { 0 };
+        if open && (self.ui.drag_idle_frames >= 3 || !focused) {
+            self.ui.drag_idle_frames = 0;
+            self.ui.drag_saw_pointer = false;
+            self.ui.dragging_control = None;
+            if matches!(self.gesture, Some(panels::detail::Gesture::HistogramDrag { .. })) {
+                self.gesture = None;
+            }
+            let _ = self.run("develop.endInteraction", serde_json::json!({}));
         }
     }
 
@@ -2966,6 +3009,7 @@ impl LccApp {
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
+        self.end_lost_drag(ctx);
         // the crop tool's remembered "free" decides whether Constrain Crop's first fit locks the crop
         self.session.crop_default_free = self.ui.crop_default_aspect == Some(serde_json::json!("free"));
         enhance_pump::pump(self, ctx);
@@ -3230,6 +3274,14 @@ impl LccApp {
         self.screen_profile = icc;
     }
 
+    /// The system wants memory back (Android's `onTrimMemory`, `onLowMemory`): the caches that are made
+    /// again when asked for go ([`render::Renderer::trim_memory`], [`lcc_engine::Session::trim_memory`]).
+    /// `hidden`: the app went to the background, so the photo on screen and the grid's textures go too.
+    pub fn trim_memory(&mut self, hidden: bool) {
+        self.renderer.trim_memory(hidden);
+        self.session.trim_memory(hidden);
+    }
+
     /// Inject synthetic events (pointer events one per frame; key sequences up to the release),
     /// and (Modern layout) turn Back into `modern.back` and swipes into scrolling.
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
@@ -3240,6 +3292,8 @@ impl LccApp {
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
         modern::after_input(self, raw);
+        // (on what egui gets: the Modern layout's scroller holds presses back)
+        self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
     }
 

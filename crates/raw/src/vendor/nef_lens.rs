@@ -8,6 +8,7 @@
 //! independently by matching the raw against the camera's own corrected JPEG; see docs/nikon-lens-corrections.md.
 //! No lens database or external decoder code.
 
+use crate::opcodes::OpticalFrame;
 use crate::{Opcode, Rect};
 use lcc_tiff::{ByteOrder, Ifd, ParseOptions, parse_ifd_at};
 
@@ -99,11 +100,12 @@ pub(super) fn distortion(model: &str, raw: &Ifd, active: Rect, crop: Rect) -> Op
         let x = rho * rho;
         1.0 + x * (d.k[2] + x * (d.k[1] + x * d.k[0]))
     };
-    // DNG normalises by the farthest active-area corner from the centre; the image area reaches at most there
+    // DNG normalises by the farthest active-area corner from the centre (the frame's radius); the image area reaches at most
+    // there. `half_diagonal` above is another quantity: the stored radius's scale, the crop's own half diagonal
     let (ax, ay) = (active.width as f64 - 1.0, active.height as f64 - 1.0);
     let (cx, cy) = (crop.x as f64 + cw / 2.0 + ox, crop.y as f64 + ch / 2.0 + oy);
-    let farthest = cx.max(ax - cx).hypot(cy.max(ay - cy));
-    let a = farthest / half_diagonal;
+    let frame = OpticalFrame::from_index_centre([ax, ay], [cx, cy]);
+    let a = frame.radius() / half_diagonal;
     // the source radius must grow with the output radius out to the farthest corner, or the map folds
     let mut previous = -1.0;
     for j in 0..=SAMPLES {
@@ -117,7 +119,7 @@ pub(super) fn distortion(model: &str, raw: &Ifd, active: Rect, crop: Rect) -> Op
     let s = 1.0 / (1.0 + d.zoom);
     let a2 = a * a;
     let planes = vec![[s, d.k[2] * a2 * s, d.k[1] * a2 * a2 * s, d.k[0] * a2 * a2 * a2 * s, 0.0, 0.0]];
-    Some(Opcode::WarpRectilinear { planes, center: [cx / ax, cy / ay] })
+    Some(Opcode::WarpRectilinear { planes, center: frame.relative_centre(), header: Default::default() })
 }
 
 #[cfg(test)]
@@ -184,7 +186,7 @@ pub(in crate::vendor) mod tests {
 
     fn warp(model: &str, raw: &Ifd) -> Option<([f64; 6], [f64; 2])> {
         match distortion(model, raw, AREA, CROP)? {
-            Opcode::WarpRectilinear { planes, center } => Some((planes[0], center)),
+            Opcode::WarpRectilinear { planes, center, .. } => Some((planes[0], center)),
             _ => None,
         }
     }

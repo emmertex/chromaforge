@@ -5315,6 +5315,7 @@ dependencies = [
  "lcc-raster",
  "lcc-raw",
  "lcc-scenes",
+ "lcc-tiff",
  "rayon",
  "rustfft",
  "serde",

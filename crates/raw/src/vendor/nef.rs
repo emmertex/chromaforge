@@ -1227,7 +1227,7 @@ pub(crate) mod tests {
         let full = decode(&bytes, Mode::Full).unwrap();
         assert_eq!(header.info(), full.info());
         assert_eq!(header.opcodes.list3, full.opcodes.list3);
-        let [crate::Opcode::WarpRectilinear { planes, center }] = full.opcodes.list3.as_slice() else { panic!("{:?}", full.opcodes.list3) };
+        let [crate::Opcode::WarpRectilinear { planes, center, .. }] = full.opcodes.list3.as_slice() else { panic!("{:?}", full.opcodes.list3) };
         assert!((planes[0][0] - 1.0 / (1.0 - 0.025043)).abs() < 1e-5, "{planes:?}");
         assert!((center[0] * 47.0 - (23.5 + 1.5)).abs() < 0.01 && (center[1] * 31.0 - (15.5 - 0.75)).abs() < 0.01, "{center:?}");
         let dng = crate::write_dng(&full, &Default::default()).unwrap();

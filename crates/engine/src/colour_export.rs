@@ -45,19 +45,25 @@ pub fn photo_dcp(bytes: &[u8], choice: &str, name: &str, unique: Option<&str>) -
     if unique.is_empty() {
         return Err("the raw names no camera model: pass the camera's name".into());
     }
-    // a profile carries colour, not a photo's white balance
-    let c = &raw.color;
-    let color = lcc_raw::ColorData {
+    let color = profile_colour(&raw.color);
+    let name = if name.trim().is_empty() { format!("{} {unique}", lcc_brand::DISPLAY_NAME) } else { name.trim().to_string() };
+    lcc_raw::dcp::write(&lcc_raw::dcp::Dcp { model: unique, name, copyright: String::new(), color })
+}
+
+/// The colour a camera profile carries of a raw's `c`: the matrices, illuminants and look, not a photo's white balance or
+/// calibration. A profile is not a picture, so it has no active area for a gain table map to be positioned on: the map is
+/// dropped ([`lcc_raw::profile::PictureFraming::Other`]), as a read `.dcp` drops it. (`lcc_raw::dcp::write` writes no map
+/// either, so this is where the rule is observable.)
+fn profile_colour(c: &lcc_raw::ColorData) -> lcc_raw::ColorData {
+    lcc_raw::ColorData {
         illuminant: c.illuminant,
         color_matrix: c.color_matrix,
         forward_matrix: c.forward_matrix,
         camera_calibration: [None, None],
         baseline_exposure: if c.baseline_exposure.is_finite() { c.baseline_exposure } else { 0.0 },
-        profile: lcc_raw::profile::ProfileLook { gain_table_map: None, ..c.profile.clone() },
+        profile: c.profile.for_picture(lcc_raw::profile::PictureFraming::Other),
         ..Default::default()
-    };
-    let name = if name.trim().is_empty() { format!("{} {unique}", lcc_brand::DISPLAY_NAME) } else { name.trim().to_string() };
-    lcc_raw::dcp::write(&lcc_raw::dcp::Dcp { model: unique, name, copyright: String::new(), color })
+    }
 }
 
 /// Lattice points per axis of an exported look LUT.
@@ -141,6 +147,42 @@ mod tests {
         assert!(d.color.as_shot_neutral.is_none(), "a profile carries no white balance");
         let named = lcc_raw::dcp::parse(&photo_dcp(&bytes, "", "My Look", Some("Nikon D3 test")).unwrap()).unwrap();
         assert_eq!((named.name.as_str(), named.model.as_str()), ("My Look", "Nikon D3 test"));
+    }
+
+    /// `dng("NIKON D3")` carrying a gain table map and a tone curve (the map of an Apple ProRAW or a DNG 1.6 file).
+    fn dng_with_gain_table_map(model: &str) -> Vec<u8> {
+        let mut raw = lcc_raw::decode(&dng(model)).unwrap();
+        raw.color.profile.gain_table_map = Some(lcc_raw::gaintable::GainTableMap {
+            points_v: 1,
+            points_h: 1,
+            points_n: 2,
+            spacing_v: 1.0,
+            spacing_h: 1.0,
+            origin_v: 0.0,
+            origin_h: 0.0,
+            weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+            gamma: 1.0,
+            gains: vec![1.0, 2.0],
+        });
+        raw.color.profile.tone_curve = lcc_raw::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.5, 0.6, 1.0, 1.0]);
+        lcc_raw::write_dng(&raw, &Default::default()).unwrap()
+    }
+
+    /// A camera profile is no picture: the gain table map of the raw it is made from does not go with it, the rest of the
+    /// look does. The colour the profile is made of is observed directly (`dcp::write` writes no map, so the `.dcp` bytes
+    /// could not show a map that was kept), and the `.dcp` is read back as a reader would (which drops a map as well).
+    #[test]
+    fn a_camera_profile_made_from_a_raw_with_a_gain_table_map_carries_none() {
+        let bytes = dng_with_gain_table_map("NIKON D3");
+        let source = lcc_raw::decode(&bytes).unwrap();
+        assert!(source.color.profile.gain_table_map.is_some(), "fixture: the raw carries a map");
+        let colour = profile_colour(&source.color);
+        assert!(colour.profile.gain_table_map.is_none(), "the profile's colour has no map");
+        assert_eq!(colour.profile.tone_curve, source.color.profile.tone_curve, "the rest of the look is kept");
+        assert_eq!(colour.color_matrix, source.color.color_matrix, "and the calibration");
+        let back = lcc_raw::dcp::parse(&photo_dcp(&bytes, "", "", None).unwrap()).unwrap();
+        assert!(back.color.profile.gain_table_map.is_none());
+        assert!(back.color.profile.tone_curve.is_some());
     }
 
     /// A photo whose camera-profile choice names an imported `.dcp` gets that profile's colour (what DNG export
