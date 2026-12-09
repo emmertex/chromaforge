@@ -463,6 +463,9 @@ impl DecodedSource {
     }
 }
 
+// `File` carries a whole job description (loaders, options, fallback) and is the common case for a file-backed photo;
+// boxing it would add an allocation per job and touch every construction site, for a value that lives as long as one render.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 pub enum SourceRef {
     Loaded(Box<DecodedSource>),
