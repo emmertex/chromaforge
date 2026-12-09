@@ -282,8 +282,8 @@ impl Session {
     }
 
     /// Give photo `id` the parts found (`a`) when its settings are for the same orientation: in its settings, every
-    /// undo and redo step, an interaction's starting points and the History steps ([`Session::merge_background`]:
-    /// edits made while it ran are kept). Saved like any change, without an undo step: the app found them, not the
+    /// undo and redo step and an interaction's starting points ([`Session::merge_derived`]: edits made while it ran are
+    /// kept; the History keeps no analyses). Saved like any change, without an undo step: the app found them, not the
     /// user.
     pub(crate) fn store_retouch_analysis(&mut self, id: PhotoId, a: &RetouchAnalysis) -> crate::Result<()> {
         let give = |d: &mut DevelopSettings| match with(d, a) {
@@ -293,7 +293,7 @@ impl Session {
             }
             None => false,
         };
-        self.merge_background(id, "Find Teeth", false, &give).map(|_| ())
+        self.merge_derived(id, "Find Teeth", &give).map(|_| ())
     }
 
     /// The parts photo `id`'s retouch sections want and its settings don't hold (`None`: none).

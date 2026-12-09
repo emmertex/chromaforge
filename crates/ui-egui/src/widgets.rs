@@ -48,6 +48,17 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents
     }
     let button = egui::Button::new(atoms.into_atoms()).right_text("    ");
     let (response, inner) = egui::containers::menu::SubMenuButton::from_button(button).ui(ui, contents);
+    crate::popup_typeahead::register(ui, &response, false, true);
+    // → and ← from the keyboard open and close the submenu (egui opens it for a click or hover only)
+    if let Some(open) = crate::popup_typeahead::submenu_request(ui.ctx(), response.id) {
+        let sub = egui::containers::menu::SubMenu::id_from_widget_id(response.id);
+        if open {
+            // (egui forgets an open submenu it hasn't seen shown: it is shown on the next pass)
+            egui::containers::menu::MenuState::mark_shown(ui.ctx(), sub);
+        }
+        egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item = open.then_some(sub));
+        ui.ctx().request_repaint();
+    }
     let center = pos2(response.rect.right() - ui.spacing().button_padding.x - 8.0, response.rect.center().y);
     paint(ui.painter(), Rect::from_center_size(center, vec2(16.0, 16.0)), Icon::ChevronRight, ui.style().interact(&response).fg_stroke.color);
     egui::InnerResponse::new(inner.map(|r| r.inner), response)
@@ -58,8 +69,34 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents
 /// that by the menu's id: a right-click elsewhere on the same widget while its menu is open
 /// reopened the menu at the pointer and closed it again on the same frame, a one-frame flash.
 /// The click that opens (or moves) the menu is not the one that closes it.
+///
+/// A menu taller than the window scrolls, so the arrow keys can bring its rows into view; without
+/// its own scroll area the request would go to the grid the menu hangs from, and scrolling that
+/// closes the menu. (Other menus are left as they are: egui shifts one that fits the window.)
 pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
-    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(add_contents)
+    let limit = (response.ctx.content_rect().height() - 24.0).max(120.0);
+    // (judged from the pass before: the first pass of a tall menu is drawn whole)
+    let tall_id = response.id.with("context-menu-tall");
+    let tall = response.ctx.data(|d| d.get_temp::<bool>(tall_id)).unwrap_or(false);
+    egui::Popup::context_menu(response).close_behavior(context_menu_close(response, egui::PopupCloseBehavior::CloseOnClick)).show(|ui| {
+        // (the items get new ids when the menu turns tall, which happens on its second pass, before any
+        // key can have put the highlight on one; a scroll area around every menu changes how they size)
+        let height = if tall {
+            egui::ScrollArea::vertical()
+                .max_height(limit)
+                .auto_shrink([true, true])
+                .show(ui, |ui| {
+                    add_contents(ui);
+                    follow_focus(ui);
+                })
+                .content_size
+                .y
+        } else {
+            add_contents(ui);
+            ui.min_rect().height()
+        };
+        ui.ctx().data_mut(|d| d.insert_temp(tall_id, height > limit));
+    })
 }
 
 /// How a context menu on `response` closes this frame: `default`, except on the frame of the
@@ -697,6 +734,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         });
         // Arrow keys work with either a hovered or a focused slider.
         if enabled && out.value.is_none() && typing.is_none() && (pointer_in_row || resp.has_focus() || inc || dec) {
+            crate::popup_typeahead::own_arrows(ui);
             let (up, down, shift) = ui.input_mut(|i| {
                 let shift = i.modifiers.shift;
                 let m = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
@@ -993,6 +1031,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
         });
         let pointer_in = ui.rect_contains_pointer(pill);
         if enabled && out.value.is_none() && (pointer_in || resp.has_focus() || inc || dec) {
+            crate::popup_typeahead::own_arrows(ui);
             let (up, down, shift) = ui.input_mut(|i| {
                 let shift = i.modifiers.shift;
                 let m = if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };

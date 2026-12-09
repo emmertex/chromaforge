@@ -412,3 +412,203 @@ fn reduced_decodes_are_only_for_cameras_that_read_with_lcc_raw() {
     assert_eq!(each, vec![(Decoder::Auto, true), (Decoder::Lcc, true), (Decoder::Libraw, false), (Decoder::Dnglab, false)]);
     assert!(other, "a choice for another camera");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// the camera's chosen decoder reads every raw consumer's file, and its key is the camera's alone (review findings F05, F27)
+
+/// A raw of the F05 test camera: `seed` makes the files differ (an identical file is skipped as a duplicate).
+fn camera_dng(seed: u64) -> Vec<u8> {
+    camera_dng_of("F05 Maker", "F05 Model", seed)
+}
+
+fn camera_dng_of(make: &str, model: &str, seed: u64) -> Vec<u8> {
+    let metadata = lcc_meta::Metadata { make: Some(make.into()), model: Some(model.into()), ..Default::default() };
+    crate::tests_xmp::synthetic_dng_of(96, 64, "RGGB", crate::tests_sensor::mosaic(96, 64, seed, &[]), None, metadata)
+}
+
+fn camera_label_of(bytes: &[u8]) -> String {
+    let m = lcc_meta::extract(bytes);
+    lcc_catalog::camera_label(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default())
+}
+
+/// The frames of an HDR preview and of Enhance's Raw Details are read by the decoder chosen for the photo's camera, as the
+/// plain development and the denoiser read it (before, `lcc_merge` read them with `lcc_raw::decode` whatever the choice
+/// was, so a camera set to LibRaw was merged from another mosaic than the one it shows, and the decoder in the frame
+/// cache's key decided nothing). A camera on Auto never reaches the stand-in LibRaw. Changing the camera's choice is
+/// another key for its cached frames, so the next preview reads them again with the new decoder, and another camera's
+/// choice does not. The stand-in counts its calls: dropping the decode hook from the merge loaders, or the reader from the
+/// frame cache's key, leaves the counts at zero.
+#[test]
+fn the_frames_of_a_merge_and_enhance_are_read_by_the_cameras_chosen_decoder() {
+    let _turn = CHOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _keep = crate::sensor_maps::keep_generation();
+    let dir = crate::tests_xmp::temp_dir("raw-decoder-merge");
+    let paths: Vec<String> = (1..=3u64)
+        .map(|k| {
+            let p = dir.join(format!("IMG_{k}.dng"));
+            std::fs::write(&p, camera_dng(k)).unwrap();
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let camera = camera_label_of(&camera_dng(1));
+    assert!(!camera.is_empty());
+    // (the decoder choices are one per process, and a test that opens a library elsewhere replaces them: a run that was
+    // interrupted that way is made again with a session of its own; a real fault fails every run)
+    let mut verdict = Err(String::new());
+    for _ in 0..4 {
+        verdict = merge_frames_run(&paths, &camera);
+        if verdict.is_ok() {
+            break;
+        }
+    }
+    install_libraw(None);
+    install_choices(&BTreeMap::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    verdict.unwrap();
+}
+
+/// One run of [`the_frames_of_a_merge_and_enhance_are_read_by_the_cameras_chosen_decoder`]: what the stand-in LibRaw was
+/// asked in each step, and whether that is what the steps need.
+fn merge_frames_run(paths: &[String], camera: &str) -> Result<(), String> {
+    let mut s = crate::Session::new().with_fs();
+    let ids: Vec<u64> =
+        s.execute("library.import", &json!({"paths": paths})).unwrap()["imported"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+    assert_eq!(ids.len(), 3);
+    let fake = Arc::new(Fake::new(Ok(frame())));
+    install_libraw(Some(fake.clone() as Arc<dyn Backend>));
+    let step = |s: &mut crate::Session, choices: &[(&str, Decoder)], what: &str| {
+        let map: BTreeMap<String, Decoder> = choices.iter().map(|(c, d)| (c.to_string(), *d)).collect();
+        install_choices(&map);
+        let before = fake.calls();
+        if what == "enhance" {
+            let _ = s.execute("enhance.rawDetails", &json!({"ids": [ids[0]], "wait": true}));
+        } else {
+            // (the stand-in's 34 × 24 frames may not merge: what is checked is who read the files)
+            let _ = s.execute("merge.hdr", &json!({"ids": ids, "preview": true}));
+        }
+        fake.calls() - before
+    };
+    // Auto: lcc-raw reads every frame, the stand-in is never asked
+    let auto = step(&mut s, &[], "preview");
+    // LibRaw chosen for this camera: every frame is read by it (the cached frames were made under another reader)
+    let chosen = step(&mut s, &[(camera, Decoder::Libraw)], "preview");
+    // the same choice again: the frames are cached under it
+    let cached = step(&mut s, &[(camera, Decoder::Libraw)], "preview");
+    // another camera's choice leaves this camera's cached frames alone
+    let other = step(&mut s, &[(camera, Decoder::Libraw), ("Some Other Camera", Decoder::Dnglab)], "preview");
+    // this camera back to the built-in decoder: another key, read again, and not by LibRaw
+    let builtin = step(&mut s, &[(camera, Decoder::Lcc)], "preview");
+    // Enhance's Raw Details reads the photo with the chosen decoder too
+    let enhance = step(&mut s, &[(camera, Decoder::Libraw)], "enhance");
+    // (a merge that succeeds reads its result back through the plain loader, which the stand-in reads too: the same extra
+    // call in every preview, so what is counted is the difference against the preview whose frames were cached)
+    let seen = format!("auto {auto}, libraw chosen {chosen}, again {cached}, another camera's choice {other}, built-in {builtin}, enhance {enhance}");
+    let ok = auto == 0 && chosen >= cached + 3 && chosen - cached == 3 && other == cached && builtin == 0 && enhance >= 1;
+    ok.then_some(()).ok_or_else(|| {
+        format!("the frames of a merge are read by the camera's chosen decoder, cached under it, and not renamed by another camera's choice: {seen}")
+    })
+}
+
+/// A camera's reader is its own choice and nothing else's: its key moves when that camera's choice does and not when
+/// another camera's does, a camera on Auto with no other decoder to hand a file to has the key the caches had before
+/// decoders could be chosen (0), and a photo whose camera is not known decides from the file, as `decode` does.
+#[test]
+fn a_cameras_reader_key_moves_only_with_its_own_choice() {
+    let _turn = CHOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    install_choices(&BTreeMap::new());
+    install_libraw(None);
+    install_dnglab(None);
+    let (a, b) = ("Reader Camera A", "Reader Camera B");
+    let keys = |m: &[(&str, Decoder)]| {
+        let map: BTreeMap<String, Decoder> = m.iter().map(|(c, d)| (c.to_string(), *d)).collect();
+        install_choices(&map);
+        (reader_for(a).key(), reader_for(b).key(), key())
+    };
+    let none = keys(&[]);
+    let a_libraw = keys(&[(a, Decoder::Libraw)]);
+    let a_lcc = keys(&[(a, Decoder::Lcc)]);
+    let b_libraw = keys(&[(b, Decoder::Libraw)]);
+    let a_libraw_b_dnglab = keys(&[(a, Decoder::Libraw), (b, Decoder::Dnglab)]);
+    let a_libraw_again = keys(&[(a, Decoder::Libraw)]);
+    let unknown = (reader_for("").key(), key(), reader_for("  ").choice());
+    install_choices(&BTreeMap::new());
+    assert_eq!((none.0, none.1), (0, 0), "no choice and no other decoder: the key the caches had before");
+    assert_ne!(a_libraw.0, none.0, "A's choice is a new key for A");
+    assert_eq!(a_libraw.1, none.1, "and not for B");
+    assert_ne!(a_lcc.0, a_libraw.0, "another choice is another key");
+    assert_ne!(a_lcc.0, none.0, "built-in chosen is not Auto");
+    assert_eq!(b_libraw.0, none.0, "B's choice leaves A's key");
+    assert_ne!(b_libraw.1, none.1);
+    assert_eq!(a_libraw_b_dnglab.0, a_libraw.0, "a second camera's choice leaves A's key where it was");
+    assert_eq!(a_libraw.0, a_libraw_again.0, "the same choice gives the same key");
+    // (the global key is every camera's: it moves with each of those changes)
+    assert_ne!(a_libraw.2, a_libraw_b_dnglab.2);
+    assert_eq!(unknown.0, unknown.1, "a photo with no known camera decides from the file: the global key");
+    assert_eq!(unknown.2, None);
+}
+
+/// A reader keeps the choice it was made with: a photo whose denoised product was named for LibRaw is decoded by LibRaw
+/// when the product is made, whatever the camera's choice has become since (the key and the decode read one snapshot),
+/// and one named after the change is read by what was chosen then.
+#[test]
+fn a_denoise_input_is_read_by_the_decoder_its_name_was_made_for() {
+    use crate::files::{MosaicRepair, decode_repaired};
+    let _turn = CHOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _keep = crate::sensor_maps::keep_generation();
+    let bytes = camera_dng(9);
+    let camera = camera_label_of(&bytes);
+    let fake = Arc::new(Fake::new(Ok(frame())));
+    install_libraw(Some(fake.clone() as Arc<dyn Backend>));
+    install_choices(&BTreeMap::from([(camera.clone(), Decoder::Libraw)]));
+    let named_for_libraw = MosaicRepair { reader: reader_for(&camera), ..MosaicRepair::default() };
+    // the camera is switched to the built-in decoder before the product is made
+    install_choices(&BTreeMap::from([(camera.clone(), Decoder::Lcc)]));
+    let named_for_lcc = MosaicRepair { reader: reader_for(&camera), ..MosaicRepair::default() };
+    let old = decode_repaired(&bytes, "/photos/F05_0001.dng", &named_for_libraw);
+    let calls_after_old = fake.calls();
+    let new = decode_repaired(&bytes, "/photos/F05_0001.dng", &named_for_lcc);
+    let calls_after_new = fake.calls();
+    install_libraw(None);
+    install_choices(&BTreeMap::new());
+    let (old, new) = (old.unwrap().0, new.unwrap().0);
+    assert_eq!(calls_after_old, 1, "the snapshot taken under LibRaw reads with LibRaw");
+    assert_eq!(calls_after_new, 1, "the snapshot taken under the built-in decoder never asks LibRaw");
+    assert_eq!((old.width, old.height), (34, 24), "LibRaw's mosaic");
+    assert_eq!((new.width, new.height), (96, 64), "the file's own");
+    assert_ne!(named_for_libraw, named_for_lcc, "and they are named differently");
+}
+
+/// A camera's decoder choice renames that camera's denoised products and no other camera's: before, the name carried every
+/// camera's choice at once (`raw_decoder::key`), so choosing LibRaw for one body made every raw in the library's
+/// ~100 MB product again. The same choice again is the same name.
+#[test]
+fn a_cameras_choice_renames_only_its_denoised_products() {
+    use crate::denoise::{mosaic_of, product_key};
+    let _turn = CHOICES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _keep = crate::sensor_maps::keep_generation();
+    let dir = crate::tests_xmp::temp_dir("raw-decoder-products");
+    let mut s = crate::Session::new().with_fs();
+    let mut import = |make: &str, model: &str, seed: u64| {
+        let path = dir.join(format!("{model}_{seed}.dng").replace(' ', "_"));
+        std::fs::write(&path, camera_dng_of(make, model, seed)).unwrap();
+        s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        s.catalog.photos().find(|p| p.file_name == name).unwrap().as_ref().clone()
+    };
+    let (a, b) = (import("Product Maker", "Camera A", 1), import("Product Maker", "Camera B", 2));
+    let (label_a, label_b) = (a.meta.camera.clone(), b.meta.camera.clone());
+    assert!(!label_a.is_empty() && label_a != label_b, "the catalog names each camera: {label_a:?} {label_b:?}");
+    let name = |p: &lcc_catalog::Photo| product_key("fingerprint", p, &mosaic_of(p));
+    install_choices(&BTreeMap::new());
+    let none = (name(&a), name(&b));
+    install_choices(&BTreeMap::from([(label_a.clone(), Decoder::Libraw)]));
+    let a_libraw = (name(&a), name(&b));
+    install_choices(&BTreeMap::from([(label_a.clone(), Decoder::Libraw), (label_b.clone(), Decoder::Dnglab)]));
+    let both = (name(&a), name(&b));
+    install_choices(&BTreeMap::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(a_libraw.0, none.0, "A's choice renames A's product");
+    assert_eq!(a_libraw.1, none.1, "and not B's");
+    assert_eq!(both.0, a_libraw.0, "B's choice leaves A's product's name");
+    assert_ne!(both.1, a_libraw.1, "B's choice renames B's");
+}

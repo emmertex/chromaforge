@@ -1,0 +1,3 @@
+## Fixes
+
+- **Binned previews of DNGs with list-3 corrections:** a gain map, `WarpRectilinear`, `WarpRectilinear2` or `FixVignetteRadial` in OpcodeList3 is now re-expressed in the binned picture's own frame (the middle of each block, the binned picture's radius, its own fractions), so a binned develop agrees with a full-size develop then binning for image sizes that are not a multiple of the factor. Measured on ramp pictures the difference from full size was up to 0.006 to 0.09 of the range with the old placement and is at most about 0.0045 now. A crop and a binned copy share one re-expression (`Opcode::reframed`).

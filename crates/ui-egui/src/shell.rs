@@ -8,6 +8,10 @@ use crate::{LccApp, module, panels, state};
 /// centre.
 pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) -> &'static dyn module::Module {
     module::sync(app);
+    // Visualize Spots is a view of the Remove tool in Develop: it goes with the tool or the module
+    if app.ui.visualize_spots && !(app.ui.right == state::RightPanel::Remove && app.ui.module == module::ModuleId::Develop) {
+        app.ui.visualize_spots = false;
+    }
     module::auto_show(app, ctx);
     let m = module::get(app.ui.module);
     if app.ui.screen_mode != module::ScreenMode::FullScreen && app.ui.screen_mode != module::ScreenMode::FullScreenHidePanels {
@@ -45,18 +49,18 @@ fn right(app: &mut LccApp, ui: &mut egui::Ui) {
     // the left sidebar is laid out after this panel: leave it its room
     let reserve = if app.ui.left_panel { state::LEFT_WIDTH.min } else { 0.0 };
     let width = app.ui.right_width;
-    let resized =
-        panels::resizable_side(ui, false, "right_panel", egui::Frame::NONE, width, state::RIGHT_WIDTH, reserve, |ui| panels::right::show(app, ui));
-    if let Some(w) = resized {
-        app.ui.right_width = w;
+    let drag =
+        panels::side_column(ui, false, "right_panel", egui::Frame::NONE, width, state::RIGHT_WIDTH, reserve, |ui| panels::right::show(app, ui));
+    if let Some(d) = drag {
+        app.ui.set_side_width(false, d);
     }
 }
 
 fn left(app: &mut LccApp, ui: &mut egui::Ui) {
     let width = app.ui.left_width;
-    let resized = panels::resizable_side(ui, true, "left_panel", egui::Frame::NONE, width, state::LEFT_WIDTH, 0.0, |ui| panels::left::show(app, ui));
-    if let Some(w) = resized {
-        app.ui.left_width = w;
+    let drag = panels::side_column(ui, true, "left_panel", egui::Frame::NONE, width, state::LEFT_WIDTH, 0.0, |ui| panels::left::show(app, ui));
+    if let Some(d) = drag {
+        app.ui.set_side_width(true, d);
     }
 }
 

@@ -199,7 +199,7 @@ fn publish_visibility(app: &mut crate::LccApp, workspace: &Workspace) {
     app.ui.left_panel = workspace.layout.contains(&Panel::Library);
     if !workspace.layout.contains(&Panel::Tools) {
         app.ui.right = crate::state::RightPanel::None;
-    } else if app.ui.right == crate::state::RightPanel::None {
+    } else if app.ui.right == crate::state::RightPanel::None && crate::module::can_show(app.ui.module, crate::state::RightPanel::Edit) {
         app.ui.right = crate::state::RightPanel::Edit;
     }
     for (panel, width, limits) in

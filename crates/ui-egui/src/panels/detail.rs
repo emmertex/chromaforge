@@ -770,7 +770,13 @@ const TILE_PRIORITY: u32 = 99;
 /// source is copied 1:1 (no resample in the pipeline, whose prefilter and bilinear pass soften
 /// detail near the output's limit) and shrunk once, by the Lanczos display fit. A user's explicit
 /// Preview size below the preview level still caps it.
+///
+/// A screen-sized viewer (a phone's, [`crate::region::screen_sized`]) renders at the drawn size itself: the pipeline's
+/// buffers then hold the screen's pixels, not the preview's five times as many.
 fn rest_edge(settings: &crate::state::AppSettings, main_edge: usize, native_long: usize, texture_side: usize) -> usize {
+    if crate::region::screen_sized() {
+        return main_edge.min(texture_side.max(crate::state::MIN_TEXTURE_SIDE));
+    }
     let limit = if settings.preview_limit == 0 { usize::MAX } else { settings.preview_limit as usize };
     let floor = lcc_engine::SourceLevel::Preview.max_edge().min(limit).min(native_long);
     main_edge.max(floor).min(texture_side.max(crate::state::MIN_TEXTURE_SIDE))
@@ -1146,6 +1152,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
+    // the Modern layout's swipe to the next or previous photo: the photo follows the finger
+    let mut swipe = 0.0;
+    if crate::modern::on(app) {
+        // (the finger's place of this frame: the swipe runs before the photo is placed)
+        crate::modern_swipe::update(app, ui, canvas);
+        swipe = crate::modern_swipe::offset(ui.ctx());
+        if swipe != 0.0 {
+            img_rect = img_rect.translate(vec2(swipe, 0.0));
+        }
+    }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
     for &view_area in &areas {
@@ -1247,6 +1263,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         draft,
         // (the crop tool shows the whole photo, turned: no zoomed windows)
         windows: !crop_tool,
+        fit_long: Some({
+            let fit = fit_rect(main_area, aspect, Zoom::Fit, native, ppp, (0.0, 0.0));
+            fit.width().max(fit.height()) * ppp
+        }),
     };
     let mut plan = crate::region::plan(&app.ui.settings, sizes);
     if plan.window_edge.is_some_and(|edge| app.window_refused == Some((id, look, edge))) {
@@ -1414,7 +1434,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 targets.retain(|t| lcc_engine::prep::marked(&app.session, *t));
             }
             // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
-            let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
+            let at_once = prefetch_at_once(crate::region::screen_sized(), lcc_engine::memory::limits().gpu_pool, render_box(want, aspect));
+            let mut room = at_once.saturating_sub(app.renderer.prefetches_pending());
             let mut nearest = [false; 2];
             for nid in targets {
                 if room == 0 {
@@ -1774,6 +1795,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         p.add(video_frame_mesh(tex, img_rect, &frame));
         shown = if playing { "video" } else { "video-still" };
     } else {
+        // the swipe's neighbours, beside the photo they slide with
+        crate::modern_swipe::draw_neighbours(app, &p, canvas, swipe);
         shown = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
             match app.renderer.failure_of(Slot::Main, id) {
@@ -2830,6 +2853,25 @@ const DECODED_AHEAD: usize = 2;
 /// twice), and a jump to another part of the shoot replaces what was waiting.
 const FAR_PREFETCH_SLOTS: usize = 2 * lcc_engine::prep::MAX_AHEAD as usize + 2;
 
+/// Device bytes a screen-sized viewer's render takes per pixel it renders, about: its stages' float planes and the
+/// joint colour noise reduction's bands (measured on the phone-sized viewer: 76 MB at the peak of a 945 x 630 render
+/// from a 2560 px preview, of which 50 MB were the preview's upload).
+const SCREEN_RENDER_BYTES_PER_PX: usize = 48;
+
+/// The preview's upload, which every render of a photo samples from ([`lcc_engine::SourceLevel::Preview`], 4:3).
+const PREVIEW_UPLOAD_BYTES: usize = 2560 * 1920 * 12;
+
+/// The neighbours prepared at once ([`PREFETCH_AT_ONCE`]): on a screen-sized viewer (a phone's), only as many as the
+/// GPU pool's share of the memory budget (`pool` bytes) holds renders of `size` (at least one, so the neighbours are
+/// still ready, one after the other). The swipe on a 7 GB phone had the photo's render and two neighbours' in flight.
+fn prefetch_at_once(screen_sized: bool, pool: u64, size: (usize, usize)) -> usize {
+    if !screen_sized {
+        return PREFETCH_AT_ONCE;
+    }
+    let per_render = size.0.saturating_mul(size.1).saturating_mul(SCREEN_RENDER_BYTES_PER_PX).saturating_add(PREVIEW_UPLOAD_BYTES);
+    (usize::try_from(pool).unwrap_or(usize::MAX) / per_render.max(1)).clamp(1, PREFETCH_AT_ONCE)
+}
+
 fn far_prefetch_slot(at: usize) -> Slot {
     Slot::Prefetch((FIRST_FAR_PREFETCH + at % FAR_PREFETCH_SLOTS) as u8)
 }
@@ -3411,7 +3453,7 @@ pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) ->
             opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
         };
     }
-    if shown && app.ui.right == RightPanel::Remove && app.ui.visualize_spots {
+    if shown && app.ui.right == RightPanel::Remove && app.ui.module == crate::module::ModuleId::Develop && app.ui.visualize_spots {
         return Overlay::Spots(app.ui.spots_threshold.clamp(0.0, 100.0).round() as u8);
     }
     let edit = app.ui.right == RightPanel::Edit;
@@ -4926,6 +4968,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| (k == "colorRange" || k == "object") && app.ui.tool == *k)
         && (resp.clicked() || resp.drag_started())
         && resp.interact_pointer_pos().is_none_or(|q| hit_pin(&grips, app.session.active_mask, q).is_none())
+        && press_on_photo(ui, resp, map)
     {
         match app.run_typed("mask.add", json!({"kind": kind})) {
             Ok(_) => {
@@ -4974,6 +5017,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         }
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
+            // (a click beside the photo adds no point, though a pin out there still answers)
+            && (map.rect.contains(q) || other_pin_at(&grips, app.session.active_mask, q).is_some() || own_pin_at(&grips, app.session.active_mask, q))
         {
             if let Some(mid) = other_pin_at(&grips, app.session.active_mask, q) {
                 app.ui.mask_new = None;
@@ -5102,6 +5147,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 // another mask or photo (`LccApp::cancel_brush_gesture`) paints nothing more until
                 // the button is let go
                 _ if !(resp.drag_started() || resp.clicked()) => {}
+                // a press beside the photo (the grey around it) starts no stroke; one that starts on
+                // the photo may run off its edge
+                _ if !press_on_photo(ui, resp, map) => {}
                 _ => {
                     app.brush_live = None;
                     let mut pressure = Vec::new();
@@ -5306,6 +5354,12 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
 }
 
+/// Whether the press of `resp`'s click or drag was on the photo, not on the grey around it: a mask
+/// tool starts nothing there.
+fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| map.rect.contains(q))
+}
+
 /// The erasing brush's centre: a minus (dark under light, so it reads on any photo).
 fn brush_minus(p: &egui::Painter, c: Pos2) {
     for (w, col) in [(3.5, Color32::from_black_alpha(140)), (1.5, Color32::WHITE)] {
@@ -5331,6 +5385,11 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
     }
     let kind = app.ui.tool.clone();
     let mmap = map.for_mask_id(d, None);
+    // a click or a Radial's drag beside the photo makes no mask (a Linear may be dragged in from
+    // beside the photo, its start off the edge)
+    if (resp.clicked() || (resp.drag_started() && kind != "linear")) && !press_on_photo(ui, resp, map) {
+        return;
+    }
     if resp.clicked()
         && app.ui.mask_drawing.is_none()
         && let Some(q) = resp.interact_pointer_pos()
@@ -7227,6 +7286,21 @@ mod tests {
         assert_eq!(flat.for_mask(true).norm(q), flat.norm(q));
     }
 
+    // Given a phone's screen-sized viewer, the neighbours prepared at once follow the memory budget's GPU share:
+    // one on a 7 GB phone, two (as on a computer) where the share holds both, never none
+    #[test]
+    fn a_phone_prepares_as_many_neighbours_at_once_as_its_budget_holds() {
+        let s23 = lcc_engine::memory::shares((7 << 30) / 8, true).gpu_pool;
+        let big = lcc_engine::memory::shares((16usize << 30) / 8, true).gpu_pool;
+        use super::{PREFETCH_AT_ONCE, prefetch_at_once};
+        let screen = (1088, 725);
+        assert_eq!(prefetch_at_once(false, s23, screen), PREFETCH_AT_ONCE, "a computer as before");
+        assert_eq!(prefetch_at_once(true, s23, screen), 1);
+        assert_eq!(prefetch_at_once(true, big, screen), 2);
+        assert_eq!(prefetch_at_once(true, 0, screen), 1, "at least one: the swipe stays instant");
+        assert_eq!(prefetch_at_once(true, u64::MAX, (usize::MAX, usize::MAX)), 1);
+    }
+
     #[test]
     fn contour_extraction_single_point_stroke_and_degenerate_inputs() {
         use egui::Pos2;
@@ -7522,6 +7596,7 @@ mod tests {
                 max_edge: 100,
                 loader: None,
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: Default::default(),
                 reduced: None,

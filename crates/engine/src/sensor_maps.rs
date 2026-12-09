@@ -9,7 +9,19 @@
 //!
 //! **Body:** [`body_key`] — the body's serial number when the file has one, else `file:XX` from the first two
 //! characters of the file name (as `feat/camera-profiling` names bodies, so the two agree). A map also records its
-//! camera model and the raw data size, and is only used for files of that model and size.
+//! camera model, the raw data size and, where the file says it, where the stored frame sits on the camera's sensor
+//! ([`BodyMap::origin`]: Nikon's crop modes), and is only used for files of that model, size and place. One map per
+//! body: a file of another size or place neither takes its corrections nor adds to it. Where a file's place is
+//! unknown (a camera that does not say) it matches by size alone; where it is known to be unknowable (a Nikon file whose
+//! window is not the active area, or whose tag cannot be read: [`Place::Unplaced`]) no map serves it and none learns
+//! from it. The pixels and the dust each decide their own place from the first file they take (`origin`,
+//! `dust_origin`), and clearing one forgets its place.
+//!
+//! **What a photo gives to a map and takes from it** is decided in one place, [`PhotoSensor`]: every reader and writer
+//! of a body's pixels (decode-time repair, the learning commands, `photo.pixelDefects`, dark frames) goes through
+//! [`fixes_for_photo`], [`learn_pixels_from`] or [`learn_dark_frame`], which carry the three-sample guard, the model and
+//! size check and the place check, and answer with a typed [`Refusal`] instead of a bare `None`. The dust half goes
+//! through [`update`], which takes the place as an argument.
 //!
 //! **Pixels:** every raw decode looks for defects at the learning threshold (`lcc_raw::defects`) and the
 //! candidates are recorded here once per shot (a fingerprint of capture time, exposure and samples). A pixel seen
@@ -272,6 +284,19 @@ pub struct BodyMap {
     pub model: String,
     /// Full raw data size the pixel coordinates are in.
     pub sensor: [usize; 2],
+    /// Where the stored frame sits on the camera's full sensor (`lcc_raw::SensorWindow::origin`, Nikon's maker note
+    /// records it) for the files this map was learnt from; the pixel coordinates are in that frame. Nikon's crop modes
+    /// (FX, DX, 1:1, 16:9) store different parts of the sensor, and two of them can store the same number of pixels at
+    /// different places: a file whose frame is somewhere else neither takes this map's corrections nor adds to it
+    /// ([`BodyMap::fits_window`]). `None`: unknown. Absent in a file written before this field existed (and for every
+    /// camera whose files don't say): such a map is used by size alone, as before, and takes the origin of the first
+    /// file that states one and that the map accepts. It is the stored frame's window, as `lcc_raw::read_sensor_window` reads
+    /// it (when the file's window is the size of the active area, or of the stored frame that the decoder trimmed the
+    /// active area inside of: `files::window_place`). A file that says nothing is taken by any map of its
+    /// size; one whose window is neither, or whose tag can't be read, is [`Place::Unplaced`]: no map serves
+    /// it and none learns from it. Clearing the pixels forgets the place (the next photos decide it again).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<[usize; 2]>,
     /// Photos analysed for pixels.
     pub photos: u32,
     pub seen: Vec<u64>,
@@ -284,6 +309,11 @@ pub struct BodyMap {
     pub dust_photos: u32,
     pub dust_seen: Vec<u64>,
     pub dust: Vec<DustEntry>,
+    /// [`Self::origin`] for the dust: dust positions are fractions of the developed frame, so a photo of another crop
+    /// mode of the same stored size puts the same speck elsewhere. Decided by the first photo the dust takes, forgotten
+    /// when the dust is cleared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dust_origin: Option<[usize; 2]>,
 }
 
 /// One analysed photo, as far as the maps care.
@@ -327,6 +357,176 @@ pub struct DustCheck {
     pub testable: bool,
 }
 
+/// Where a photo's frame sits on its camera's sensor, as far as its file says ([`lcc_raw::WindowRead`]): the one thing a
+/// body's map is placed against, for pixels and for dust.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Place {
+    /// The file states it: the frame's origin on the sensor.
+    At([usize; 2]),
+    /// The file says nothing (a camera that doesn't record where its frame is): a map of its model and size serves it, as
+    /// before places were read, and takes no place from it.
+    #[default]
+    Unstated,
+    /// The file states a window that is not its active area's, or one that cannot be read: it may be any crop mode, so no
+    /// map's corrections are applied to it and nothing is taught to any map from it (the place is not "unknown and
+    /// matching": it is known to be unknown).
+    Unplaced,
+}
+
+impl Place {
+    /// A place from what a decode carries of it: the stated origin (if any) and whether the file's window was
+    /// [`Place::Unplaced`] (`unplaced` wins: the origin is then not a place).
+    pub fn from_parts(origin: Option<[usize; 2]>, unplaced: bool) -> Place {
+        if unplaced { Place::Unplaced } else { origin.into() }
+    }
+
+    /// The stated origin, if there is one (what a map takes as its own place).
+    pub fn origin(self) -> Option<[usize; 2]> {
+        match self {
+            Place::At(o) => Some(o),
+            Place::Unstated | Place::Unplaced => None,
+        }
+    }
+}
+
+/// An origin that may be unknown, as the callers that only ever know that much have it: `None` is [`Place::Unstated`].
+impl From<Option<[usize; 2]>> for Place {
+    fn from(origin: Option<[usize; 2]>) -> Place {
+        origin.map_or(Place::Unstated, Place::At)
+    }
+}
+
+/// Whether the place of a map's half (`mine`) and a file's place agree: the same origin when both are known, on both
+/// axes; an unstated one matches (the one rule for pixels and dust). A file that is [`Place::Unplaced`] agrees with no
+/// map, even one that has no place of its own.
+fn same_place(mine: Option<[usize; 2]>, theirs: Place) -> bool {
+    match theirs {
+        Place::Unplaced => false,
+        Place::Unstated => true,
+        Place::At(b) => mine.is_none_or(|a| a == b),
+    }
+}
+
+/// The two halves of a body's map, each with its own place on the sensor ([`BodyMap::origin`], [`BodyMap::dust_origin`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Half {
+    Pixels,
+    Dust,
+}
+
+/// Why a photo or a dark frame gives a body's map nothing and takes nothing from it: a closed list, so a job says what
+/// it left out and why instead of reporting the same as "nothing to learn".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Refusal {
+    /// Three samples a photosite (a merged or demosaiced file): the map is of the sensor's mosaic.
+    ThreeSamples,
+    /// The map is of another camera model or raw data size (sRAW / mRAW, a reused serial number).
+    OtherSize,
+    /// The map is of the same size at another place on the sensor (another crop mode: the coordinates are other
+    /// photosites).
+    OtherPlace,
+    /// The file does not say where on the sensor its frame is, and what it does state is not its active area's window
+    /// (or cannot be read): the frame may be any crop mode, so no map is applied to it or taught from it.
+    UnplacedFrame,
+    /// So many candidates that the detector was reading the scene: nothing is learnt from the photo.
+    TooManyCandidates,
+}
+
+impl Refusal {
+    /// The name in job output.
+    pub fn key(self) -> &'static str {
+        match self {
+            Refusal::ThreeSamples => "threeSamples",
+            Refusal::OtherSize => "otherSize",
+            Refusal::OtherPlace => "otherPlace",
+            Refusal::UnplacedFrame => "unplacedFrame",
+            Refusal::TooManyCandidates => "tooManyCandidates",
+        }
+    }
+
+    /// What it means, for a person.
+    pub fn note(self) -> &'static str {
+        match self {
+            Refusal::ThreeSamples => "three samples a pixel (merged or demosaiced): a hot pixel map is of the sensor's mosaic",
+            Refusal::OtherSize => "another camera model or raw size than the body's map",
+            Refusal::OtherPlace => "another place on the sensor than the body's map (another crop mode)",
+            Refusal::UnplacedFrame => {
+                "a frame whose place on the sensor is not known (its file states a window that is not the frame's, or one that cannot be read)"
+            }
+            Refusal::TooManyCandidates => "too many defect candidates to be a sensor's (the detector was reading the scene)",
+        }
+    }
+}
+
+/// What offering one photo's pixel candidates to its body's map did ([`learn_pixels_from`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PixelOutcome {
+    /// The photo was counted; `changed`: the body's corrections moved (a pixel confirmed, expired, or the map took its place).
+    Counted {
+        changed: bool,
+    },
+    /// This shot was counted already (a photo decoded again).
+    AlreadyCounted,
+    Refused(Refusal),
+}
+
+impl PixelOutcome {
+    /// The name in job output.
+    pub fn key(self) -> &'static str {
+        match self {
+            PixelOutcome::Counted { .. } => "counted",
+            PixelOutcome::AlreadyCounted => "alreadyCounted",
+            PixelOutcome::Refused(r) => r.key(),
+        }
+    }
+
+    /// Whether the map has this photo (counted now or before).
+    pub fn is_taken(self) -> bool {
+        !matches!(self, PixelOutcome::Refused(_))
+    }
+}
+
+/// A photo as a body's map meets it: the one place that says what the map takes from the photo and gives to it. Every
+/// reader and writer of a body's pixels builds one and goes through [`fixes_for_photo`], [`learn_pixels_from`] and
+/// [`learn_dark_frame`], so a rule about which photos a map serves (three-sample files, the model and size, the place on
+/// the sensor) is written once and a new caller cannot leave it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhotoSensor {
+    pub make: String,
+    pub model: String,
+    /// Full raw data size.
+    pub sensor: [usize; 2],
+    /// Where the stored frame sits on the camera's sensor ([`Place`]).
+    pub place: Place,
+    /// Samples a photosite: 1 for a mosaic.
+    pub cpp: usize,
+}
+
+impl PhotoSensor {
+    /// A decoded raw whose frame is at `place` (see [`Self::of_file`]); an origin that may be unknown is accepted as one.
+    pub fn of(raw: &lcc_raw::RawImage, place: impl Into<Place>) -> PhotoSensor {
+        let m = &raw.metadata;
+        PhotoSensor {
+            make: m.make.clone().unwrap_or_default(),
+            model: m.model.clone().unwrap_or_default(),
+            sensor: [raw.width, raw.height],
+            place: place.into(),
+            cpp: raw.cpp,
+        }
+    }
+
+    /// A decoded raw and its file's `bytes`, which say where its frame sits ([`crate::files::window_origin`]).
+    pub fn of_file(raw: &lcc_raw::RawImage, bytes: &[u8]) -> PhotoSensor {
+        PhotoSensor::of(raw, crate::files::window_place(raw, bytes))
+    }
+
+    /// Whether the data is the sensor's mosaic (a body's map is of that, not of a merged or demosaiced file).
+    pub fn is_mosaic(&self) -> bool {
+        self.cpp == 1
+    }
+}
+
 fn round_f(f: f32) -> f32 {
     if !(f.is_finite() && f > 0.0) {
         return 0.0;
@@ -355,18 +555,53 @@ impl BodyMap {
         (self.model.is_empty() || self.model == model) && (self.sensor == [0, 0] || self.sensor == sensor)
     }
 
+    /// [`Self::fits`], and the file's frame sits where this map's pixels were learnt: the origins must be the same when
+    /// both are known, on both axes (an unknown one on either side matches, so cameras that never state theirs, and maps
+    /// older than the field, work as before).
+    pub fn fits_window(&self, model: &str, sensor: [usize; 2], place: impl Into<Place>) -> bool {
+        self.refusal(Half::Pixels, model, sensor, place).is_none()
+    }
+
+    /// Why the map's `half` takes nothing from, and gives nothing to, a file of `model`, `sensor` size whose frame is at
+    /// `place` (`None`: it fits). The one rule of every reader and writer of a body's pixels and dust.
+    pub fn refusal(&self, half: Half, model: &str, sensor: [usize; 2], place: impl Into<Place>) -> Option<Refusal> {
+        let place = place.into();
+        if !self.fits(model, sensor) {
+            return Some(Refusal::OtherSize);
+        }
+        let mine = match half {
+            Half::Pixels => self.origin,
+            Half::Dust => self.dust_origin,
+        };
+        match (place, same_place(mine, place)) {
+            (_, true) => None,
+            (Place::Unplaced, false) => Some(Refusal::UnplacedFrame),
+            (_, false) => Some(Refusal::OtherPlace),
+        }
+    }
+
     /// The samples every photo of the body has corrected.
     pub fn fixes(&self) -> Vec<Fix> {
         self.pixels.iter().filter(|p| p.confirmed).map(|p| Fix { x: p.x, y: p.y, s: p.s }).collect()
     }
 
-    fn confirmed_set(&self) -> u64 {
+    /// A number made from what every photo that fits has corrected: the confirmed pixels and, when there are any, the
+    /// place they are for (a map that takes its place from a file stops correcting the photos of other places, so the
+    /// previews cached under the old corrections are out of date). An unknown place adds nothing, so the number of a map
+    /// without one is what it was before the field existed.
+    fn corrections_key(&self) -> u64 {
         let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut n = 0u64;
         for p in self.pixels.iter().filter(|p| p.confirmed) {
             h = h.rotate_left(5) ^ (u64::from(p.x) << 24 | u64::from(p.y) << 2 | u64::from(p.s));
             h = h.wrapping_mul(0x0100_0000_01b3);
+            n += 1;
         }
-        h ^ self.pixels.iter().filter(|p| p.confirmed).count() as u64
+        if let (Some([x, y]), true) = (self.origin, n > 0) {
+            h = h.rotate_left(11) ^ (((x as u64) << 32) | (y as u64 & 0xffff_ffff));
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^ n
     }
 
     fn remember(seen: &mut Vec<u64>, fingerprint: u64) -> bool {
@@ -678,6 +913,9 @@ impl BodyMap {
             "make": self.make,
             "model": self.model,
             "sensor": self.sensor,
+            // where on the camera's sensor the pixels' and the dust's frames sit (null: not known)
+            "origin": self.origin,
+            "dustOrigin": self.dust_origin,
             "photos": self.photos,
             "pixels": {
                 "confirmed": self.pixels.iter().filter(|p| p.confirmed).count(),
@@ -908,7 +1146,7 @@ fn body_term(body: &str, m: &BodyMap) -> u64 {
     for c in body.bytes() {
         h = (h ^ u64::from(c)).wrapping_mul(0x0100_0000_01b3);
     }
-    h ^ m.confirmed_set()
+    h ^ m.corrections_key()
 }
 
 fn read_file(body: &str) -> Option<BodyMap> {
@@ -1003,7 +1241,7 @@ impl Registry {
 
     fn refresh_fixes(&mut self, body: &str, before: Option<u64>) {
         let Some(m) = self.maps.get(body) else { return };
-        let changed = before != Some(m.confirmed_set());
+        let changed = before != Some(m.corrections_key());
         if changed {
             self.fixes.insert(body.to_string(), Arc::new(m.fixes()));
         }
@@ -1041,37 +1279,61 @@ impl Registry {
     }
 }
 
-/// The corrections for a photo of `body` (`model`, raw data size `sensor`): its confirmed pixels, when the map fits.
-pub fn fixes_for(body: &str, model: &str, sensor: [usize; 2]) -> Arc<Vec<Fix>> {
-    with(|r| {
-        let fits = r.map(body).is_some_and(|m| m.fits(model, sensor));
-        if fits { r.fixes.get(body).cloned().unwrap_or_default() } else { Arc::default() }
+/// The corrections for a photo of `body`: its confirmed pixels, when the map is of this photo's model, size and place and
+/// the photo is a mosaic; `Err` says why not (a body without a map has no corrections: `Ok` of none).
+pub fn fixes_for_photo_checked(body: &str, photo: &PhotoSensor) -> Result<Arc<Vec<Fix>>, Refusal> {
+    if !photo.is_mosaic() {
+        return Err(Refusal::ThreeSamples);
+    }
+    with(|r| match r.map(body) {
+        Some(m) => match m.refusal(Half::Pixels, &photo.model, photo.sensor, photo.place) {
+            Some(why) => Err(why),
+            None => Ok(r.fixes.get(body).cloned().unwrap_or_default()),
+        },
+        None => Ok(Arc::default()),
     })
 }
 
-/// Record a photo's pixel candidates for `body` (creating its map). `Some(true)` when the body's corrections
-/// changed (a pixel was confirmed or expired), `None` when the map doesn't fit this file (another model or size
-/// under the same key) or the shot was counted already.
-pub fn record_pixels(body: &str, make: &str, model: &str, sensor: [usize; 2], shot: &Shot, found: &[Defect]) -> Option<bool> {
+/// [`fixes_for_photo_checked`] without the reason: no corrections for a photo the map does not serve.
+pub fn fixes_for_photo(body: &str, photo: &PhotoSensor) -> Arc<Vec<Fix>> {
+    fixes_for_photo_checked(body, photo).unwrap_or_default()
+}
+
+/// Offer one photo's pixel candidates (`found`; `overflow`: the detector gave up reading the scene; `shot` says what the
+/// photo is, made only when the map may take it) to `body`'s map,
+/// creating it. The map takes a mosaic of its model, size and place, once per shot; the first photo it takes gives an
+/// unplaced map its place. Whatever else happens is a [`PixelOutcome`], never a silent `None`.
+pub fn learn_pixels_from(body: &str, photo: &PhotoSensor, shot: impl FnOnce() -> Shot, found: &[Defect], overflow: bool) -> PixelOutcome {
+    if !photo.is_mosaic() {
+        return PixelOutcome::Refused(Refusal::ThreeSamples);
+    }
+    if overflow {
+        return PixelOutcome::Refused(Refusal::TooManyCandidates);
+    }
+    // (before any map is made for the body: a photo that is not placed gives nothing, not even an empty map)
+    if photo.place == Place::Unplaced {
+        return PixelOutcome::Refused(Refusal::UnplacedFrame);
+    }
     with(|r| {
-        let m = match r.map(body) {
-            Some(m) => m,
-            None => {
-                r.maps.insert(body.to_string(), BodyMap::new(body, make, model, sensor));
-                r.maps.get_mut(body)?
-            }
-        };
-        if !m.fits(model, sensor) {
-            return None;
+        if r.map(body).is_none() {
+            r.maps.insert(body.to_string(), BodyMap::new(body, &photo.make, &photo.model, photo.sensor));
+        }
+        let Some(m) = r.maps.get_mut(body) else { return PixelOutcome::Refused(Refusal::OtherSize) };
+        if let Some(why) = m.refusal(Half::Pixels, &photo.model, photo.sensor, photo.place) {
+            return PixelOutcome::Refused(why);
         }
         if m.sensor == [0, 0] {
-            (m.sensor, m.model, m.make) = (sensor, model.to_string(), make.to_string());
+            (m.sensor, m.model, m.make) = (photo.sensor, photo.model.clone(), photo.make.clone());
         }
-        let before = m.confirmed_set();
-        if !m.record_pixels(shot, found) {
-            return None;
+        let before = m.corrections_key();
+        if !m.record_pixels(&shot(), found) {
+            return PixelOutcome::AlreadyCounted;
         }
-        let changed = before != m.confirmed_set();
+        // (the place is taken once the photo is counted, so a refused or repeated one leaves no unsaved stamp behind)
+        if m.origin.is_none() {
+            m.origin = photo.place.origin();
+        }
+        let changed = before != m.corrections_key();
         r.refresh_fixes(body, Some(before));
         let n = r.unsaved.entry(body.to_string()).or_default();
         *n += 1;
@@ -1080,28 +1342,116 @@ pub fn record_pixels(body: &str, make: &str, model: &str, sensor: [usize; 2], sh
         {
             log::warn!("sensor map {body}: {e}");
         }
-        Some(changed)
+        PixelOutcome::Counted { changed }
     })
 }
 
-/// Run `f` on `body`'s map (created for `make` / `model` / `sensor` when there is none), save it and refresh the
-/// corrections. `Err` when the map is for another sensor.
-pub fn update<R>(body: &str, make: &str, model: &str, sensor: [usize; 2], f: impl FnOnce(&mut BodyMap) -> R) -> Result<R, String> {
+/// Add a dark frame's hot pixels to `body`'s map as confirmed (creating it); the number of pixels recorded. A dark frame
+/// goes through the same checks as a photo: a three-sample file, another model or size and another place on the sensor
+/// are refused (`Err`), and the first frame an unplaced map takes gives it its place.
+pub fn learn_dark_frame(body: &str, photo: &PhotoSensor, df: &lcc_raw::darkframe::DarkFrame) -> Result<usize, UpdateError> {
+    if !photo.is_mosaic() {
+        return Err(UpdateError::refused(Refusal::ThreeSamples, body, None, photo));
+    }
+    update(body, &photo.make, &photo.model, photo.sensor, Half::Pixels, photo.place, |m| m.record_dark_frame(df))
+}
+
+/// Why [`update`] did not run its closure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateError {
+    /// The map does not serve this file; `detail` says how a person would put it.
+    Refused { why: Refusal, detail: String },
+    /// The map could not be written (the closure ran and its change is kept in memory for this run).
+    NotSaved(String),
+}
+
+impl UpdateError {
+    fn refused(why: Refusal, body: &str, map: Option<(&BodyMap, Half)>, photo: &PhotoSensor) -> UpdateError {
+        let label = body_label(body);
+        let detail = match (why, map) {
+            (Refusal::OtherSize, Some((m, _))) => {
+                format!(
+                    "the map of body {label} is for a {} ({}×{}), not this {} ({}×{})",
+                    m.model, m.sensor[0], m.sensor[1], photo.model, photo.sensor[0], photo.sensor[1]
+                )
+            }
+            (Refusal::OtherPlace, Some((m, half))) => {
+                let at = |o: Option<[usize; 2]>| o.map_or("an unknown place".to_string(), |[x, y]| format!("({x}, {y})"));
+                let mine = match half {
+                    Half::Pixels => m.origin,
+                    Half::Dust => m.dust_origin,
+                };
+                format!(
+                    "the map of body {label} is for frames at {} on the sensor, this file's frame is at {} (another crop mode)",
+                    at(mine),
+                    at(photo.place.origin())
+                )
+            }
+            _ => format!("body {label}: the file is not taken, it has {}", why.note()),
+        };
+        UpdateError::Refused { why, detail }
+    }
+
+    /// The refusal, when the map did not serve the file.
+    pub fn refusal(&self) -> Option<Refusal> {
+        match self {
+            UpdateError::Refused { why, .. } => Some(*why),
+            UpdateError::NotSaved(_) => None,
+        }
+    }
+}
+
+impl std::fmt::Display for UpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpdateError::Refused { detail, .. } => f.write_str(detail),
+            UpdateError::NotSaved(e) => f.write_str(e),
+        }
+    }
+}
+
+/// Run `f` on `half` of `body`'s map (created for `make` / `model` / `sensor` when there is none), save it and refresh
+/// the corrections. The file's frame is at `place` on the camera's sensor ([`Place`]; an origin that may be unknown
+/// is accepted as one, `None` meaning [`Place::Unstated`]); there is no way to leave it out, so a caller always decides what
+/// it knows. `Err` when the map is for another model, size or place or the place is [`Place::Unplaced`]; a map that has no
+/// place for this half takes the file's origin.
+pub fn update<R>(
+    body: &str,
+    make: &str,
+    model: &str,
+    sensor: [usize; 2],
+    half: Half,
+    place: impl Into<Place>,
+    f: impl FnOnce(&mut BodyMap) -> R,
+) -> Result<R, UpdateError> {
+    let place = place.into();
+    if place == Place::Unplaced {
+        let photo = PhotoSensor { make: make.into(), model: model.into(), sensor, place, cpp: 1 };
+        return Err(UpdateError::refused(Refusal::UnplacedFrame, body, None, &photo));
+    }
     with(|r| {
         if r.map(body).is_none() {
             r.maps.insert(body.to_string(), BodyMap::new(body, make, model, sensor));
         }
-        let m = r.maps.get_mut(body).ok_or("no map")?;
-        if !m.fits(model, sensor) {
-            return Err(format!("the map of body {} is for a {} ({}×{}), not this {model}", body_label(body), m.model, m.sensor[0], m.sensor[1]));
+        let m = r.maps.get_mut(body).ok_or_else(|| UpdateError::NotSaved("no map".into()))?;
+        if let Some(why) = m.refusal(half, model, sensor, place) {
+            let photo = PhotoSensor { make: make.into(), model: model.into(), sensor, place, cpp: 1 };
+            return Err(UpdateError::refused(why, body, Some((m, half)), &photo));
         }
         if m.sensor == [0, 0] {
             (m.sensor, m.model, m.make) = (sensor, model.to_string(), make.to_string());
         }
-        let before = m.confirmed_set();
+        let before = m.corrections_key();
         let out = f(m);
+        let mine = match half {
+            Half::Pixels => &mut m.origin,
+            Half::Dust => &mut m.dust_origin,
+        };
+        if mine.is_none() {
+            *mine = place.origin();
+        }
         r.refresh_fixes(body, Some(before));
-        r.save(body)?;
+        r.save(body).map_err(UpdateError::NotSaved)?;
         Ok(out)
     })
 }
@@ -1146,16 +1496,19 @@ fn body_names_on_disk() -> Vec<String> {
     out
 }
 
-/// Forget `body`'s pixels (`dust: false`), dust (`pixels: false`) or both, on disk too.
+/// Forget `body`'s pixels (`dust: false`), dust (`pixels: false`) or both, on disk too, with the place on the sensor each
+/// was learnt at.
 pub fn clear(body: &str, pixels: bool, dust: bool) -> Result<(), String> {
     with(|r| {
         let Some(m) = r.map(body) else { return Ok(()) };
-        let before = m.confirmed_set();
+        let before = m.corrections_key();
+        // (a cleared half forgets its place too: what is learnt next decides it again, so a body can be mapped anew in
+        // another crop mode)
         if pixels {
-            (m.pixels, m.seen, m.photos) = (Vec::new(), Vec::new(), 0);
+            (m.pixels, m.seen, m.photos, m.origin) = (Vec::new(), Vec::new(), 0, None);
         }
         if dust {
-            (m.dust, m.dust_seen, m.dust_photos) = (Vec::new(), Vec::new(), 0);
+            (m.dust, m.dust_seen, m.dust_photos, m.dust_origin) = (Vec::new(), Vec::new(), 0, None);
             m.dust_frame = DUST_FRAME;
         }
         r.refresh_fixes(body, Some(before));

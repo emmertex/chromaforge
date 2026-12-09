@@ -102,11 +102,13 @@ pub mod menus;
 pub mod merge;
 pub mod modern;
 mod modern_dock;
+mod modern_fling;
 mod modern_input;
 mod modern_library;
 mod modern_menu;
 pub mod modern_sheets;
 mod modern_sources;
+mod modern_swipe;
 pub mod module;
 pub mod motion;
 mod notes_view;
@@ -148,6 +150,7 @@ pub mod stack;
 pub mod state;
 pub mod surface;
 pub mod surface_icons;
+pub mod surface_midi;
 pub mod surface_plugin;
 pub mod sync;
 pub mod tasks;
@@ -403,6 +406,8 @@ mod tests_midi;
 #[cfg(test)]
 mod tests_module_help;
 #[cfg(test)]
+mod tests_module_panels;
+#[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
@@ -422,6 +427,8 @@ mod tests_overlay_on;
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_phone_viewer_memory;
 #[cfg(test)]
 mod tests_pickers;
 #[cfg(test)]
@@ -534,6 +541,10 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_touch_feel;
+#[cfg(test)]
+mod tests_trim_memory;
 #[cfg(test)]
 mod tests_unsaved;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1129,6 +1140,8 @@ pub struct LccApp {
     pub(crate) nav_buttons: Vec<egui::PointerButton>,
     /// Puts back mouse-button releases the window integration dropped (see `pointer_repair`).
     pointer_repair: pointer_repair::PointerRepair,
+    /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
+    touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
     /// The language the installed fonts were built for: the CJK fallback order follows the UI
     /// language's script, so switching language reinstalls them.
@@ -1339,6 +1352,8 @@ pub struct LccApp {
     pub(crate) screen_profile_read: Option<f64>,
     /// The background-click choice last passed to `services.background_clicks`.
     pub(crate) background_clicks_applied: Option<bool>,
+    /// The choice that failed to reach the host, and when (egui time, s) it first failed and last did (see `apply_background_clicks`).
+    pub(crate) background_clicks_failed: Option<(bool, f64, f64)>,
     /// The library failed to open at launch: the blocking window, then the temporary-session
     /// banner (issue #100). Cleared once a library opens.
     pub library_problem: Option<panels::library_problem::LibraryProblem>,
@@ -1487,23 +1502,6 @@ impl LccApp {
         self.ui.settings.compact_layout && !self.ui.modern.enabled
     }
 
-    /// The right panel's default width follows the layout (Compact: [`state::COMPACT_RIGHT_WIDTH`],
-    /// LAYOUT-DENSE, ported from OneSlips) while it is at the other layout's default; a width the
-    /// user dragged to stays.
-    fn follow_compact_width(&mut self, ctx: &egui::Context) {
-        let key = egui::Id::new("compact-right-width");
-        let now = self.compact();
-        let was = ctx.data(|d| d.get_temp::<bool>(key));
-        if was == Some(now) {
-            return;
-        }
-        ctx.data_mut(|d| d.insert_temp(key, now));
-        // (at launch only Compact moves it: Classic's default needs no change)
-        if was.is_some() || now {
-            self.ui.right_width = state::follow_compact_width(self.ui.right_width, now);
-        }
-    }
-
     pub fn new(mut session: Session, services: Services) -> Self {
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
@@ -1580,6 +1578,7 @@ impl LccApp {
             synthetic_mods_release: false,
             nav_buttons: vec![],
             pointer_repair: pointer_repair::PointerRepair::default(),
+            touch_cancel: pointer_repair::TouchCancel::default(),
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -1677,6 +1676,7 @@ impl LccApp {
             screen_profile: None,
             screen_profile_read: None,
             background_clicks_applied: None,
+            background_clicks_failed: None,
             library_problem: None,
             waiting_import: Vec::new(),
             alt_asks_for_library: false,
@@ -1923,6 +1923,13 @@ impl LccApp {
                 self.ui.mask_adjusting_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(MASK_ADJUST_HIDE_MS));
             }
             self.ui.mask_overlay = self.ui.mask_overlay_pinned;
+        }
+        if r.is_ok()
+            && (matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate")
+                || (id == "mask.select" && params.get("id").is_some_and(|v| !v.is_null())))
+        {
+            // a mask picked or made on purpose is no longer one the photo came with
+            self.mask_landing.auto = None;
         }
         if r.is_ok() && matches!(id, "mask.add" | "mask.addComponent" | "mask.duplicate" | "mask.select") {
             // A new or picked mask shows its overlay by itself while it has no settings; one with
@@ -2453,6 +2460,28 @@ impl LccApp {
         }
     }
 
+    /// End a slider or histogram drag whose end the window never saw (the pointer released over the window menu a
+    /// lone Alt opens, or another window took the focus): its interaction would stay open with the control still
+    /// "dragged", and with Alt down (or seen stuck) the black and white threshold view would stay on the photo, in
+    /// any module. A drag has its pointer button down; one without it for a few frames, or a window that lost the
+    /// focus, is over.
+    fn end_lost_drag(&mut self, ctx: &egui::Context) {
+        let open = self.ui.dragging_control.is_some() && self.session.interaction.is_some();
+        let (down, focused) = ctx.input(|i| (i.pointer.any_down(), i.focused));
+        self.ui.drag_saw_pointer = open && (self.ui.drag_saw_pointer || down);
+        let released = open && !down && self.ui.drag_saw_pointer;
+        self.ui.drag_idle_frames = if released { self.ui.drag_idle_frames.saturating_add(1) } else { 0 };
+        if open && (self.ui.drag_idle_frames >= 3 || !focused) {
+            self.ui.drag_idle_frames = 0;
+            self.ui.drag_saw_pointer = false;
+            self.ui.dragging_control = None;
+            if matches!(self.gesture, Some(panels::detail::Gesture::HistogramDrag { .. })) {
+                self.gesture = None;
+            }
+            let _ = self.run("develop.endInteraction", serde_json::json!({}));
+        }
+    }
+
     /// Close the open MIDI interaction, if any.
     pub(crate) fn end_midi_interaction(&mut self) {
         if self.midi_active.take().is_some() {
@@ -2689,6 +2718,7 @@ impl LccApp {
 
     /// Per-frame logic before layout (control channel, renders, shortcuts, drops).
     pub fn logic(&mut self, ctx: &egui::Context) {
+        popup_typeahead::navigate(ctx);
         i18n::set_language(self.ui.language);
         self.frame_log.clear();
         // (a frame that focuses, unfocuses, hides or shows the window says so in its log, and is timed)
@@ -2735,7 +2765,6 @@ impl LccApp {
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
-        self.follow_compact_width(ctx);
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         if !self.styled {
@@ -2982,6 +3011,7 @@ impl LccApp {
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
+        self.end_lost_drag(ctx);
         // the crop tool's remembered "free" decides whether Constrain Crop's first fit locks the crop
         self.session.crop_default_free = self.ui.crop_default_aspect == Some(serde_json::json!("free"));
         enhance_pump::pump(self, ctx);
@@ -3172,7 +3202,7 @@ impl LccApp {
         if self.ui.settings.display_profile.is_empty() {
             self.follow_screen_profile(ctx);
         }
-        self.apply_background_clicks();
+        self.apply_background_clicks(ctx);
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
@@ -3213,17 +3243,43 @@ impl LccApp {
     }
 
     /// Passes Settings ▸ Interface ▸ Click through to the host when it changes
-    /// (macOS). A failure is logged and clicks keep working as before; it is tried again only
-    /// once the choice changes.
-    fn apply_background_clicks(&mut self) {
+    /// (macOS). The host can fail because the window isn't made yet at the first frame, so a failure
+    /// is tried again every `RETRY` seconds for `GIVE_UP` seconds, then logged and given up on;
+    /// clicks keep working as before. Other repaints don't make the tries come sooner. A change of
+    /// the choice starts afresh.
+    fn apply_background_clicks(&mut self, ctx: &egui::Context) {
+        const RETRY: f64 = 0.25;
+        const GIVE_UP: f64 = 5.0;
         let accept = self.ui.settings.accept_background_clicks;
         if self.background_clicks_applied == Some(accept) {
             return;
         }
+        let now = ctx.input(|i| i.time);
+        let first = match self.background_clicks_failed {
+            Some((failed, _, last)) if failed == accept && now - last < RETRY => {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(RETRY - (now - last)));
+                return;
+            }
+            Some((failed, first, _)) if failed == accept => Some(first),
+            _ => None,
+        };
         let Some(set) = self.services.background_clicks.as_mut() else { return };
-        self.background_clicks_applied = Some(accept);
-        if let Err(msg) = set(accept) {
-            log::warn!("background clicks: {msg}");
+        match set(accept) {
+            Ok(()) => {
+                self.background_clicks_applied = Some(accept);
+                self.background_clicks_failed = None;
+            }
+            Err(msg) => {
+                let first = first.unwrap_or(now);
+                if now - first < GIVE_UP {
+                    self.background_clicks_failed = Some((accept, first, now));
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(RETRY));
+                } else {
+                    log::warn!("background clicks: {msg}");
+                    self.background_clicks_applied = Some(accept);
+                    self.background_clicks_failed = None;
+                }
+            }
         }
     }
 
@@ -3246,6 +3302,14 @@ impl LccApp {
         self.screen_profile = icc;
     }
 
+    /// The system wants memory back (Android's `onTrimMemory`, `onLowMemory`): the caches that are made
+    /// again when asked for go ([`render::Renderer::trim_memory`], [`lcc_engine::Session::trim_memory`]).
+    /// `hidden`: the app went to the background, so the photo on screen and the grid's textures go too.
+    pub fn trim_memory(&mut self, hidden: bool) {
+        self.renderer.trim_memory(hidden);
+        self.session.trim_memory(hidden);
+    }
+
     /// Inject synthetic events (pointer events one per frame; key sequences up to the release),
     /// and (Modern layout) turn Back into `modern.back` and swipes into scrolling.
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
@@ -3256,6 +3320,8 @@ impl LccApp {
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
         modern::after_input(self, raw);
+        // (on what egui gets: the Modern layout's scroller holds presses back)
+        self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
     }
 
@@ -3503,6 +3569,11 @@ impl LccApp {
 
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        self.layout(ui);
+        popup_typeahead::settle(ui.ctx());
+    }
+
+    fn layout(&mut self, ui: &mut egui::Ui) {
         i18n::set_language(self.ui.language);
         let ctx = ui.ctx().clone();
         widgets::sync_section_folds(&ctx, &mut self.ui.section_open);
@@ -4616,6 +4687,8 @@ mod tests_display_truth;
 mod tests_docking_acceptance;
 #[cfg(test)]
 mod tests_grid_empty_click;
+#[cfg(test)]
+mod tests_grid_scroll_bar;
 #[cfg(test)]
 mod tests_modern;
 #[cfg(test)]

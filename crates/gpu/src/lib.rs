@@ -1477,6 +1477,39 @@ pub fn set_pool_vram_share(share: u64) {
     let _ = share;
 }
 
+/// A view's stages keep its uploaded source between renders only when the view renders at least `1/share` of the
+/// source's pixels (0, the default: whatever size it renders at). A phone's viewer renders the screen's pixels from a
+/// 2560 px preview, five times as many: the 50 MB upload its stages kept was more than everything else they held, and
+/// only a change of geometry (a crop, a zoom) samples the source again; a slider reuses what was sampled.
+pub fn set_view_source_share(share: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::VIEW_SOURCE_SHARE.store(share, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = share;
+}
+
+/// Hold the joint colour noise reduction's bands to at most `bytes` besides its output (`None`, the default: as many
+/// rows as the device's memory allows, see `render::band_budget_from`), but never narrower than one band with its halo:
+/// the cap never sends the step to the CPU. A phone's device reports about all of its RAM as its own memory, so the
+/// plan filtered a zoomed window's whole 4-5 MP at once: a dozen float values a pixel, 300 MB.
+pub fn set_nr_band_cap(bytes: Option<usize>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::NR_BAND_CAP.store(bytes.unwrap_or(0), Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = bytes;
+}
+
+/// Whether the GPU's memory is the system's RAM (a phone's): its pool then keeps at most the limit
+/// [`set_pool_limit`] sets, never a share of what the driver reports as the card's own memory
+/// ([`set_pool_vram_share`]), which on a phone is about the whole RAM. Off by default: a computer's
+/// pool, an integrated GPU's included, may hold that share.
+pub fn set_unified_memory(on: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx::UNIFIED_MEMORY.store(on, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = on;
+}
+
 /// Keep at most `bytes` of recycled buffers in the free pool from now on (trimming it now), or
 /// more while a card works when [`set_pool_vram_share`] allows it.
 pub fn set_pool_limit(bytes: u64) {
@@ -1619,15 +1652,23 @@ const STAGE_VRAM_SHARE: u64 = 5;
 /// it, 4.3 GB with 64 GB of RAM, and the open photo's views up to four times that): on a 12 GB card
 /// with the pool, the renders in flight and the window's own textures beside them, a 1:1 view of a
 /// 45 MP raw with masks took the card to 9.9 GB and renders ran out of memory (2026-11-28).
+/// On unified memory ([`set_unified_memory`]: a phone, whose "card memory" is about all of its RAM)
+/// there is no card share: `None`, and the stage caches keep to the RAM budget's share alone.
 pub fn stage_vram_budget() -> Option<usize> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        slot::existing().and_then(|g| g.vram).map(|v| usize::try_from(v / STAGE_VRAM_SHARE).unwrap_or(usize::MAX))
+        slot::existing().and_then(|g| stage_share(g.vram, ctx::UNIFIED_MEMORY.load(Ordering::Relaxed)))
     }
     #[cfg(target_arch = "wasm32")]
     {
         None
     }
+}
+
+/// [`stage_vram_budget`] for a card of `vram` bytes, or none on `unified` memory.
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_share(vram: Option<u64>, unified: bool) -> Option<usize> {
+    ctx::own_memory(vram, unified).map(|v| usize::try_from(v / STAGE_VRAM_SHARE).unwrap_or(usize::MAX))
 }
 
 /// The editing card ran out of memory, or its device was replaced (see [`take_memory_pressure`]).
@@ -2000,6 +2041,17 @@ pub(crate) fn validate_wgsl(name: &str, src: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use lcc_pipeline::{OutputDepth, Overlay};
+
+    /// The views' device stages take a fifth of a card's own memory, and none of a phone's: its
+    /// driver reports about all of its RAM as the card's (7 GB on a 7 GB phone, 1.4 GB of stages).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_buffers_take_no_share_of_a_phones_card_memory() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::stage_share(Some(10 * gib), false), Some(2 << 30), "a card with memory of its own");
+        assert_eq!(super::stage_share(Some(7 * gib), true), None, "unified memory: the RAM budget alone");
+        assert_eq!(super::stage_share(None, false), None);
+    }
 
     /// Every kind of "unavailable" says something, and what it says is the one text the rest of the program uses for it
     /// (the kind is a value; the words are only its `Display`): a kind that carries a reason shows that reason, the kinds

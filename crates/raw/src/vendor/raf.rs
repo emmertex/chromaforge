@@ -46,12 +46,27 @@ fn be32(b: &[u8], at: usize) -> Option<usize> {
     b.get(at..at + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize)
 }
 
-fn slice(b: &[u8], off: Option<usize>, len: Option<usize>) -> Option<&[u8]> {
+/// The range of `b` an (offset, length) pair of the header names, cut to the buffer; `None` for a zero offset or length, or a
+/// range with nothing in it.
+fn span(b: &[u8], off: Option<usize>, len: Option<usize>) -> Option<std::ops::Range<usize>> {
     let (o, l) = (off?, len?);
     if o == 0 || l == 0 {
         return None;
     }
-    b.get(o..o.checked_add(l)?.min(b.len())).filter(|s| !s.is_empty())
+    let range = o..o.checked_add(l)?.min(b.len());
+    b.get(range.clone()).filter(|s| !s.is_empty()).map(|_| range)
+}
+
+fn slice(b: &[u8], off: Option<usize>, len: Option<usize>) -> Option<&[u8]> {
+    span(b, off, len).and_then(|r| b.get(r))
+}
+
+/// Where the header's embedded JPEG (the one [`header`] gives as `jpeg`) is in `b`, cut to it: the range a preview is taken from.
+pub(crate) fn jpeg_range(b: &[u8]) -> Option<std::ops::Range<usize>> {
+    if !b.starts_with(b"FUJIFILMCCD-RAW") || b.len() < 108 {
+        return None;
+    }
+    span(b, be32(b, 84), be32(b, 88))
 }
 
 pub(crate) fn header(b: &[u8]) -> Result<Header<'_>> {
@@ -461,9 +476,15 @@ pub(super) mod tests {
             let full = crate::decode(&bytes).unwrap();
             assert_eq!(header.info(), full.info(), "{model}");
             assert_eq!(full.opcodes.list3.len(), expected, "{model}");
-            let Some(crate::Opcode::WarpRectilinear { planes, center }) = full.opcodes.list3.first() else { continue };
+            // (the vignette gain first, then the warp: see `raf_lens::corrections`)
+            if expected == 0 {
+                continue;
+            }
+            let [crate::Opcode::FixVignetteRadial { .. }, crate::Opcode::WarpRectilinear { planes, center, .. }] = full.opcodes.list3.as_slice()
+            else {
+                panic!("{model}: {:?}", full.opcodes.list3)
+            };
             assert_eq!((planes.len(), *center), (1, [0.5, 0.5]), "{model}");
-            assert!(matches!(full.opcodes.list3[1], crate::Opcode::FixVignetteRadial { .. }));
             let dng = crate::write_dng(&full, &Default::default()).unwrap();
             assert_eq!(crate::decode(&dng).unwrap().opcodes.list3, full.opcodes.list3, "{model}");
         }

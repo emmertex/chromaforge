@@ -355,7 +355,15 @@ fn a_merged_file_imported_on_its_own_finds_its_frames_again() {
     };
     let dng = write_dng(
         merger.finish().unwrap(),
-        DngSource { metadata, color: ColorData::default(), orientation: Orientation::Normal, lens: vec![], provenance, preview: None },
+        DngSource {
+            metadata,
+            color: ColorData::default(),
+            orientation: Orientation::Normal,
+            lens: vec![],
+            unread_opcodes: 0,
+            provenance,
+            preview: None,
+        },
         DngPacking::Deflate,
     )
     .unwrap();
