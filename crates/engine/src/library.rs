@@ -696,6 +696,16 @@ impl OpenStages {
 }
 
 impl Session {
+    /// A library was opened: it is a new identity for the jobs that remember which library they
+    /// started in, and what the previous library's Immich downloads were doing is forgotten (their
+    /// photo ids mean other photos now).
+    pub(crate) fn renew_library_identity(&mut self) {
+        self.library_identity = std::sync::Arc::new(());
+        self.remote.fetching.clear();
+        self.remote.fetch_errors.clear();
+        self.remote.versions.clear();
+    }
+
     /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which
     /// photo galleries took for the person's photos: issues #610, #1066), once for a cache
     /// folder that was not made or tidied by this build yet. On a thread of its own, with a row
@@ -1137,7 +1147,7 @@ impl Session {
         // an import still being finished when the app closed picks up where it stopped
         self.load_finishing();
         stages.mark("unfinished import");
-        self.library_identity = std::sync::Arc::new(());
+        self.renew_library_identity();
         stages.report();
         Ok(())
     }
@@ -1395,7 +1405,7 @@ impl Session {
             (_, Err(s)) => Err(s.into()),
         };
         if result.is_ok() {
-            self.library_identity = std::sync::Arc::new(());
+            self.renew_library_identity();
         }
         result
     }

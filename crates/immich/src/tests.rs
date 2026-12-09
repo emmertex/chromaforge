@@ -455,6 +455,51 @@ fn all_assets(url: &str) -> Vec<Asset> {
     all
 }
 
+/// A server whose search answers come from `page_body(page)`.
+fn paging_server(page_body: impl Fn(u64) -> String + Send + Sync + 'static) -> String {
+    serve(move |req| {
+        let q: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+        response("200 OK", page_body(q["page"].as_u64().unwrap_or(1)).as_bytes())
+    })
+    .0
+}
+
+fn page_json(ids: &[&str], next: Option<&str>) -> String {
+    let items: Vec<String> = ids.iter().map(|i| format!(r#"{{"id":"{i}","type":"IMAGE"}}"#)).collect();
+    let next = next.map_or("null".to_string(), |n| format!("\"{n}\""));
+    format!(r#"{{"assets":{{"total":{0},"count":{0},"items":[{1}],"nextPage":{next}}}}}"#, ids.len(), items.join(","))
+}
+
+/// Whether a listing reached its end is told apart from a cut one: callers that remove what is
+/// "not listed" (the collections) must not act on a cut listing.
+#[test]
+fn a_listing_says_whether_it_reached_its_end() {
+    let q = MetadataSearch::default();
+    // the last page says `nextPage: null`: complete
+    let url = paging_server(|p| match p {
+        1 => page_json(&["a", "b"], Some("2")),
+        _ => page_json(&["c"], None),
+    });
+    assert_eq!(client(&url, KEY).search_all_checked(&q, 10, |_| true).unwrap(), (3, true));
+    // `max_pages` ran out with a next page still announced: cut
+    assert_eq!(client(&url, KEY).search_all_checked(&q, 1, |_| true).unwrap(), (2, false));
+    // the caller stopped it, even on the last page
+    assert_eq!(client(&url, KEY).search_all_checked(&q, 10, |p| p.len() != 1).unwrap(), (3, false));
+    // an empty first page with nothing next is an empty, complete listing
+    let url = paging_server(|_| page_json(&[], None));
+    assert_eq!(client(&url, KEY).search_all_checked(&q, 10, |_| true).unwrap(), (0, true));
+    // a server that announces a next page it does not move to (the same page, a word, an empty
+    // page that still announces one) is cut, not looped over
+    for next in ["1", "soon"] {
+        let url = paging_server(move |_| page_json(&["a"], Some(next)));
+        assert_eq!(client(&url, KEY).search_all_checked(&q, 50, |_| true).unwrap(), (1, false), "next page {next:?}");
+    }
+    let url = paging_server(|_| page_json(&[], Some("2")));
+    assert_eq!(client(&url, KEY).search_all_checked(&q, 50, |_| true).unwrap(), (0, false));
+    // `search_all` itself still returns just the count
+    assert_eq!(client(&url, KEY).search_all(&q, 50, |_| true).unwrap(), 0);
+}
+
 #[test]
 fn listing_pages_until_the_end() {
     let (url, seen) = serve(recorded);
@@ -670,6 +715,7 @@ fn external_library_assets_link_by_mapped_path() {
         original_path: "/mnt/photos/shared.png".into(),
         original_file_name: "shared.png".into(),
         checksum: "W+lhGqxqiJGkv2Suuu2b+NqwfVY=".into(),
+        exif_info: Some(ExifInfo { file_size_in_byte: Some(10), ..Default::default() }),
         ..Default::default()
     };
     let maps = [crate::extlib::PathMap { container: "/mnt/photos".into(), local: "/pics/".into() }];
@@ -686,8 +732,166 @@ fn external_library_assets_link_by_mapped_path() {
     assert!(index.find(&up).is_none());
 }
 
+/// A mapped path alone does not confirm a link: the file size has to agree too. Unknown size on
+/// either side: a probable link for the user to confirm; a different size: no link. And an
+/// external-library asset's `checksum` (the hash of its path) is not remembered as a content hash.
+#[test]
+fn a_mapped_path_needs_the_size_to_agree_before_it_confirms_a_link() {
+    let mut cat = Catalog::default();
+    let shared = photo(&mut cat, "shared.png", Some("ab".repeat(20)), "2024-01-01T00:00:00", 10);
+    let maps = [crate::extlib::PathMap { container: "/mnt/photos".into(), local: "/pics/".into() }];
+    let asset = |size: Option<u64>| crate::types::Asset {
+        id: "ext-1".into(),
+        library_id: Some("lib".into()),
+        original_path: "/mnt/photos/shared.png".into(),
+        original_file_name: "shared.png".into(),
+        checksum: "W+lhGqxqiJGkv2Suuu2b+NqwfVY=".into(),
+        exif_info: size.map(|s| ExifInfo { file_size_in_byte: Some(s), ..Default::default() }),
+        ..Default::default()
+    };
+    let index = Index::with_path_maps(&cat, &maps);
+    assert_eq!(index.find(&asset(Some(10))).map(|m| (m.photo, m.kind)), Some((shared, MatchKind::Path)), "same size: the link");
+    assert_eq!(index.find(&asset(None)).map(|m| m.kind), Some(MatchKind::Probable), "no size to compare: to be confirmed");
+    assert!(index.find(&asset(Some(11))).is_none(), "another size: another file");
+    let (ops, _) = link::link_ops(&cat, &index, "acc", &[asset(Some(10))], "now");
+    for op in ops {
+        cat.apply(op).unwrap();
+    }
+    let link = cat.remote_of(shared).next().unwrap();
+    assert_eq!(link.sync_state, SyncState::Synced);
+    assert_eq!(link.remote_checksum, None, "the path hash is not the content hash");
+}
+
+/// The link guards (review 9f4f G40): duplicates go to the lowest photo id, virtual copies never
+/// take a link, one photo is claimed once per batch, a confirmed link is not moved, and equal-length
+/// mapping rows resolve to the first.
+#[test]
+fn link_guards_hold_for_duplicates_virtual_copies_claims_and_moves() {
+    let sha = "ab".repeat(20);
+    let asset = |id: &str, checksum: &str| crate::types::Asset {
+        id: id.into(),
+        checksum: checksum.into(),
+        original_file_name: format!("{id}.png"),
+        ..Default::default()
+    };
+    // duplicates: the lowest photo id is the master that gets the link
+    let mut cat = Catalog::default();
+    let low = photo(&mut cat, "a.png", Some(sha.clone()), "2024-01-01T00:00:00", 10);
+    let high = photo(&mut cat, "b.png", Some(sha.clone()), "2024-01-01T00:00:00", 10);
+    assert!(low < high);
+    let index = Index::new(&cat);
+    assert_eq!(index.find(&asset("x", &sha)).map(|m| m.photo), Some(low), "duplicate bytes: the lowest id");
+    // a virtual copy never takes a link, even when it is the only one with the bytes
+    let mut cat2 = Catalog::default();
+    let master = photo(&mut cat2, "m.png", Some("cd".repeat(20)), "2024-01-01T00:00:00", 10);
+    let copy_id = cat2.alloc_photo_id();
+    let mut copy = Photo::new(copy_id, Source::File { path: "/pics/m.png".into() }, "m.png", "PNG", 64, 48, "2026-01-01T00:00:00");
+    copy.sha1 = Some(sha.clone());
+    copy.copy_of = Some(master);
+    cat2.apply(Op::AddPhoto { photo: Box::new(copy) }).unwrap();
+    assert!(Index::new(&cat2).find(&asset("x", &sha)).is_none(), "a virtual copy is not linked");
+    // two assets with the same bytes in one batch: the first claims the photo, the second does not
+    let (ops, found) = link::link_ops(&cat, &index, "acc", &[asset("first", &sha), asset("second", &sha)], "now");
+    assert_eq!(found.len(), 1, "one photo, one claim per batch");
+    assert_eq!(ops.len(), 1);
+    for op in ops {
+        cat.apply(op).unwrap();
+    }
+    assert_eq!(cat.photo_of_remote(link::SERVICE, "acc", "first"), Some(low));
+    // a later pass that only lists the second asset does not move the confirmed link to it
+    let (ops, _) = link::link_ops(&cat, &Index::new(&cat), "acc", &[asset("second", &sha)], "later");
+    assert!(ops.is_empty(), "a confirmed link stays: {ops:?}");
+    assert_eq!(cat.remote_of(low).next().unwrap().remote_id, "first");
+    // equal-length mapping rows: the first one wins
+    let maps = [
+        crate::extlib::PathMap { container: "/mnt/x".into(), local: "/one".into() },
+        crate::extlib::PathMap { container: "/mnt/x".into(), local: "/two".into() },
+    ];
+    assert_eq!(crate::extlib::to_local(&maps, "/mnt/x/a.jpg").as_deref(), Some("/one/a.jpg"));
+    let maps = [
+        crate::extlib::PathMap { container: "/one".into(), local: "/pics".into() },
+        crate::extlib::PathMap { container: "/two".into(), local: "/pics".into() },
+    ];
+    assert_eq!(crate::extlib::to_container(&maps, "/pics/a.jpg").as_deref(), Some("/one/a.jpg"));
+}
+
+/// `PUT /tags/{id}/assets` answers 200 with one result per asset: a refused asset is an error, an
+/// asset that already has the tag is fine.
+#[test]
+fn tagging_reports_assets_the_server_refused() {
+    let (url, _) = serve(|req| {
+        if req.target.contains("/tags/refused/") {
+            response("200 OK", br#"[{"id":"a","success":false,"error":"no_permission"},{"id":"b","success":true}]"#)
+        } else if req.target.contains("/tags/dup/") {
+            response("200 OK", br#"[{"id":"a","success":false,"error":"duplicate"}]"#)
+        } else {
+            response("200 OK", br#"[{"id":"a","success":true}]"#)
+        }
+    });
+    let c = client(&url, KEY);
+    let ids = vec!["a".to_string(), "b".to_string()];
+    let e = c.tag_assets("refused", &ids).unwrap_err().to_string();
+    assert!(e.contains("1 of 2") && e.contains("no_permission"), "{e}");
+    assert!(c.untag_assets("refused", &ids).is_err());
+    assert!(c.tag_assets("dup", &ids[..1]).is_ok(), "already tagged is fine");
+    assert!(c.tag_assets("fine", &ids[..1]).is_ok());
+}
+
+/// What a sidecar push may write (review 9f4f G1): only fields that go to Immich under the account's
+/// rules, and only ones that hold something.
+#[test]
+fn a_sidecar_push_writes_only_fields_the_rules_send_and_never_a_blank() {
+    use crate::sync::{Direction, Field, FieldRule, Policy, SyncConfig, push_fields};
+    let full = crate::sync::Snapshot {
+        rating: 3,
+        favorite: true,
+        description: "d".into(),
+        keywords: ["k".to_string()].into_iter().collect(),
+        location: Some((1.0, 2.0)),
+        captured: Some("2024-01-01T00:00:00".into()),
+        ..Default::default()
+    };
+    let mut cfg = SyncConfig::default();
+    assert_eq!(push_fields(&full, &cfg).len(), 6, "all six with the default rules");
+    assert!(push_fields(&crate::sync::Snapshot::default(), &cfg).is_empty(), "nothing blank is sent");
+    cfg.rules.insert(Field::Favorite, FieldRule { direction: Direction::FromImmich, policy: Policy::Ask });
+    cfg.rules.insert(Field::Rating, FieldRule { direction: Direction::Off, policy: Policy::Ask });
+    cfg.rules.insert(Field::Keywords, FieldRule { direction: Direction::ToImmich, policy: Policy::Ask });
+    let f = push_fields(&full, &cfg);
+    assert!(!f.contains(&Field::Favorite) && !f.contains(&Field::Rating), "{f:?}");
+    assert!(f.contains(&Field::Keywords) && f.contains(&Field::Description), "{f:?}");
+}
+
+/// A sidecar download is read up to the cap and not a byte more: the cap itself is fine, one past it
+/// is refused, whether the server said how long the file is (checked first) or not (checked as it is
+/// read).
+#[test]
+fn a_sidecar_download_is_capped_exactly() {
+    use crate::sidecars::MAX_SIDECAR_BYTES;
+    let n = MAX_SIDECAR_BYTES as usize;
+    for (len, ok) in [(n - 1, true), (n, true), (n + 1, false)] {
+        for with_length in [true, false] {
+            let (url, _) = serve(move |_| {
+                if with_length {
+                    response("200 OK", &vec![b'x'; len])
+                } else {
+                    // no Content-Length: the body ends when the connection does
+                    let mut out = b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n".to_vec();
+                    out.extend(std::iter::repeat_n(b'x', len));
+                    out
+                }
+            });
+            let r = client(&url, KEY).download_asset_file("0f0f0f0f-0f0f-0f0f-0f0f-0f0f0f0f0f0f");
+            assert_eq!(r.is_ok(), ok, "{len} bytes (cap {n}), length announced: {with_length}: {:?}", r.map(|b| b.len()));
+        }
+    }
+}
+
 #[path = "tests_sync.rs"]
 mod sync_tests;
+
+#[path = "tests_publish.rs"]
+mod publish_tests;
 
 #[test]
 fn share_uploads_makes_an_album_and_a_password_link() {

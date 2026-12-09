@@ -227,6 +227,21 @@ impl ImmichPublish {
         Ok(found)
     }
 
+    /// Whether `id` is in an album other than `own`: another collection (this catalog's, another
+    /// service's, another machine's) publishes it too, or the user filed it somewhere. Trashing it
+    /// would take it from there as well, so it is not trashed. Two collections whose renders are
+    /// the same bytes share one asset (the server keeps one per checksum). A failed look-up counts
+    /// as "yes": nothing is trashed on a guess.
+    fn in_other_albums(&self, id: &str, own: &str) -> bool {
+        match self.client.albums_of(id) {
+            Ok(albums) => albums.iter().any(|a| a.id != own),
+            Err(e) => {
+                log::info!("Immich: could not look up the albums of {id}: {e}");
+                true
+            }
+        }
+    }
+
     /// Whether the app uploaded `id` (as its own device): only those renders may be trashed; a
     /// render that matched a pre-existing asset by checksum is the user's and is left alone.
     fn is_ours(&self, id: &str) -> bool {
@@ -342,6 +357,8 @@ impl PublishService for ImmichPublish {
                 out_of_album.push(pr.to_string());
                 if !self.is_ours(pr) {
                     log::info!("Immich: the old render {pr} was not uploaded by the app; not trashed");
+                } else if self.in_other_albums(pr, &album) {
+                    log::info!("Immich: the old render {pr} is in another album; not trashed");
                 } else if let Err(e) = self.client.trash_assets(&[pr.to_string()]) {
                     log::info!("Immich: trashing the old render: {e}");
                 }
@@ -393,6 +410,7 @@ impl PublishService for ImmichPublish {
         if self.settings.delete_removed
             && let Some(r) = r
             && self.is_ours(r)
+            && !self.in_other_albums(r, &album)
         {
             // only renders: an original may be the one in the user's own library
             let mine = vec![r.to_string()];
