@@ -25,7 +25,6 @@
 //! are made of those), and a sweep adds to what is kept only the files it finds gone.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -373,8 +372,8 @@ impl Availability {
                 };
                 // A probe that panics (only an injected one can) finds nothing out: the question is dropped, so
                 // it is asked again, and the worker goes on.
-                let Ok(ok) = catch_unwind(AssertUnwindSafe(|| probe(&path))) else {
-                    log::error!("availability: the check of a file panicked");
+                // (`guard::catch` logs what the panic said)
+                let Ok(ok) = crate::guard::catch("availability: the check of a file", || probe(&path)) else {
                     if asked {
                         lock(&state).queued.remove(&path);
                     }
@@ -394,8 +393,9 @@ impl Availability {
                     let changed = (asked || !ok || st.known.contains_key(&path)) && st.remember(path, ok);
                     (asked && changed) || gone_changed
                 };
-                if wakes && catch_unwind(AssertUnwindSafe(|| wake())).is_err() {
-                    log::error!("availability: the wake-up panicked");
+                if wakes {
+                    // (a panic is logged, with its message, by `guard::catch`; the worker goes on)
+                    let _ = crate::guard::catch("availability: the wake-up", || wake());
                 }
             }
         });
@@ -1047,5 +1047,54 @@ mod tests {
         wait_until("the answer", || a.exists("boom") == Some(true));
         assert_eq!(a.exists("other"), None);
         wait_until("another path", || a.exists("other") == Some(true));
+    }
+
+    /// A wake-up that panics (the frontend's repaint request) is caught like a probe's panic: the answer it announced is
+    /// kept, and the worker goes on to answer the next question.
+    #[test]
+    fn a_wake_up_that_panics_does_not_stop_the_worker() {
+        let mut a = Availability::default();
+        let woke = Arc::new(AtomicUsize::new(0));
+        let w = woke.clone();
+        a.set_probe(Arc::new(|_| true));
+        a.run_in_background(Arc::new(move || {
+            if w.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("the wake-up broke");
+            }
+        }));
+        assert_eq!(a.exists("first"), None);
+        wait_until("the first wake-up", || woke.load(Ordering::SeqCst) >= 1);
+        wait_until("the first answer", || a.exists("first") == Some(true));
+        assert_eq!(a.exists("second"), None);
+        wait_until("the second answer", || a.exists("second") == Some(true));
+    }
+
+    /// A thread that unwinds with the worker's guard alive (outside the probe and the wake-up, which are caught) frees
+    /// the worker's place and drops what it was to check; a thread that ends normally leaves both alone.
+    #[test]
+    fn a_worker_that_unwinds_frees_its_place_but_one_that_returns_does_not() {
+        let state: Arc<Mutex<State>> = Arc::default();
+        {
+            let mut st = lock(&state);
+            st.worker = true;
+            st.queued.insert("p".into());
+            st.queue.push_back("p".into());
+        }
+        let s = state.clone();
+        std::thread::spawn(move || {
+            let _guard = WorkerGuard(s);
+        })
+        .join()
+        .expect("a normal end");
+        assert!(lock(&state).worker && !lock(&state).queue.is_empty(), "a normal end leaves the worker's state to its own code");
+        let s = state.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = WorkerGuard(s);
+            panic!("outside the guards");
+        })
+        .join();
+        assert!(joined.is_err());
+        let st = lock(&state);
+        assert!(!st.worker && st.queue.is_empty() && st.queued.is_empty(), "the next question can start another worker");
     }
 }

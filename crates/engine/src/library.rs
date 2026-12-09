@@ -28,6 +28,8 @@ use lcc_develop::Preset;
 use serde::{Deserialize, Serialize};
 
 use crate::presets_save::Outcome;
+// (the limit `profileEdits` has, for presets.json's hidden-profile list and camera-body map too)
+use crate::profile_edits::MAX_ENTRIES as PROFILE_LIST_CAP;
 use crate::{EngineError, LibrarySource, Result, Selection, Session};
 
 /// The catalog migration (v3 → v4) running in this process, if any: what frontends show while
@@ -383,6 +385,13 @@ struct ViewFile {
 }
 
 impl Library {
+    /// A presets.json save failed (`why`): the presets count as unsaved, and the frame loop retries after a backoff.
+    /// The one place that arms both, for every writer of the file (the saver's thread, the inline write).
+    fn presets_failed(&mut self, why: impl std::fmt::Display) {
+        self.presets_error = Some(format!("presets: {why}"));
+        self.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+    }
+
     /// A small file of the library's own (`people.json`): `None` when missing.
     pub(crate) fn read_file(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
         self.files.read(name)
@@ -550,9 +559,6 @@ fn poll_compaction(lib: &mut Library) {
         lib.last_error = Some(format!("compaction: {e}"));
     }
 }
-
-/// Most entries read of presets.json's hidden-profile list and camera-body map (a hand-edited file can't grow them without bound).
-const PROFILE_LIST_CAP: usize = 10_000;
 
 /// How long the frame loop waits before retrying a failed append (commands retry at once).
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
@@ -949,28 +955,39 @@ impl Session {
         // is left out, and said here (the next save of prefs.json writes the lists without it).
         let curves = crate::cmd::curves::sanitize_presets(prefs.curve_presets);
         if !curves.dropped.is_empty() || curves.adjusted > 0 {
-            log::warn!(
-                "library: prefs.json: {} curve preset(s) left out, {} adjusted: {}",
+            let said = curves.dropped.iter().take(5).map(|d| format!("#{} {:?}: {}", d.index, d.name, d.reason)).collect::<Vec<_>>().join("; ");
+            log::warn!("library: prefs.json: {} curve preset(s) left out, {} adjusted: {said}", curves.dropped.len(), curves.adjusted);
+            settings.warnings.push(format!(
+                "prefs.json: {} curve preset(s) were left out and {} adjusted ({said}); the next save writes the list without them.",
                 curves.dropped.len(),
-                curves.adjusted,
-                curves.dropped.iter().take(5).map(|d| format!("#{} {:?}: {}", d.index, d.name, d.reason)).collect::<Vec<_>>().join("; ")
-            );
+                curves.adjusted
+            ));
         }
         self.curve_presets = curves.presets;
         let (aspects, dropped) = prefs.crop_aspects.sanitize();
         if !dropped.is_empty() {
-            log::warn!(
-                "library: prefs.json: {} crop aspect entr(ies) left out: {}",
-                dropped.len(),
-                dropped.iter().take(5).map(|d| format!("{} {:?}: {}", d.list, d.what, d.reason.describe())).collect::<Vec<_>>().join("; ")
-            );
+            let said = dropped.iter().take(5).map(|d| format!("{} {:?}: {}", d.list, d.what, d.reason.describe())).collect::<Vec<_>>().join("; ");
+            log::warn!("library: prefs.json: {} crop aspect entr(ies) left out: {said}", dropped.len());
+            settings.warnings.push(format!(
+                "prefs.json: {} crop aspect entr(ies) were left out ({said}); the next save writes the lists without them.",
+                dropped.len()
+            ));
         }
         self.crop_aspects = aspects;
         self.mask_effects = prefs.mask_effects;
         self.mask_tool_effects = prefs.mask_tool_effects;
         self.label_sets = prefs.label_sets;
+        let naming_read = prefs.naming_presets.len();
         self.naming_presets =
             prefs.naming_presets.into_iter().filter(|p| !p.name.trim().is_empty()).take(crate::cmd::manage::MAX_NAMING_PRESETS).collect();
+        if self.naming_presets.len() < naming_read {
+            let cut = naming_read - self.naming_presets.len();
+            log::warn!("library: prefs.json: {cut} file-name template(s) without a name or past the limit were left out");
+            settings.warnings.push(format!(
+                "prefs.json: {cut} file-name template(s) were left out (no name, or more than {}); the next save writes the list without them.",
+                crate::cmd::manage::MAX_NAMING_PRESETS
+            ));
+        }
         self.lut_profiles = prefs.lut_profiles;
         self.lut_profiles_unloaded = crate::cmd::lut_profiles::register_all(self, on_disk.then(|| dir.join("Profiles")).as_deref());
         self.keyword_sets = prefs.keyword_sets;
@@ -996,8 +1013,15 @@ impl Session {
             // the catalog's own settings hold them (catalog-settings.json); prefs.json only for
             // libraries written before they moved, migrated on the next save
             let cs = lcc_catalog::library::CatalogSettings::load(&dir);
-            if let Some(v) = cs.previews.and_then(|v| serde_json::from_value(v).ok()) {
-                self.preview_prefs = v;
+            match cs.previews.map(serde_json::from_value) {
+                Some(Ok(v)) => self.preview_prefs = v,
+                Some(Err(e)) => {
+                    log::warn!("library: catalog-settings.json: previews: {e}");
+                    settings.warnings.push(format!(
+                        "catalog-settings.json: the preview settings couldn't be read ({e}); the ones in prefs.json, or the defaults, are used, and the next save replaces them."
+                    ));
+                }
+                None => {}
             }
         }
         // the Subject model's selections are kept with the library: an export reuses what the previews found
@@ -1035,13 +1059,20 @@ impl Session {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
-            crate::presets::add_user_presets(&mut self.presets, f.user);
+            let left_out = crate::presets::add_user_presets(&mut self.presets, f.user);
+            if left_out > 0 {
+                log::warn!("library: presets.json: {left_out} user preset(s) share the id of a built-in preset and are left out");
+                settings.warnings.push(format!(
+                    "presets.json: {left_out} of your presets have the id of a built-in preset and were left out; the next save writes the list without them."
+                ));
+            }
             self.apply_builtin_edits();
             let known = |id: &String| crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id);
             self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
             // (a hidden id this build doesn't know is kept: a LUT folder may come back)
             let (hidden, body_profiles) = (f.profile_hidden.len(), f.body_profiles.len());
+            // (the limit `profileEdits` has: a hand-edited file can't grow these lists without bound either)
             self.profile_hidden = f.profile_hidden.into_iter().take(PROFILE_LIST_CAP).collect();
             let edits_read = f.profile_edits.clone();
             let edits = f.profile_edits.bounded();
@@ -1057,6 +1088,10 @@ impl Session {
             }
             if edits != edits_read {
                 log::warn!("library: presets.json: profileEdits held entries past its limits or without a name; they were dropped");
+                settings.warnings.push(
+                    "presets.json: profileEdits held entries without a name, past its limit or out of order; they were left out, and the next save writes the list without them."
+                        .to_string(),
+                );
             }
             self.profile_edits = edits;
         }
@@ -1309,9 +1344,8 @@ impl Session {
             Some(Outcome::Failed(e)) => {
                 if let Some(lib) = self.library.as_mut() {
                     log::error!("library: presets: {e}");
-                    lib.presets_error = Some(format!("presets: {e}"));
+                    lib.presets_failed(e);
                     lib.presets_saved = PresetsSaved::default();
-                    lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
                 }
             }
             Some(Outcome::Saved) => {
@@ -1349,8 +1383,7 @@ impl Session {
                 // never an empty file over the one on disk: unsaved, retried like a failed write
                 log::error!("library: presets: {e}");
                 if let Some(lib) = self.library.as_mut() {
-                    lib.presets_error = Some(format!("presets: {e}"));
-                    lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+                    lib.presets_failed(e);
                 }
                 return Ok(());
             }
@@ -1365,8 +1398,7 @@ impl Session {
             // the state stays stale: retried by the next command and the frame loop (backing off);
             // meanwhile the presets count as unsaved, so the UI warns and a backup refuses
             log::error!("library: presets: {e}");
-            lib.presets_error = Some(format!("presets: {e}"));
-            lib.retry_at = Some(web_time::Instant::now() + RETRY_BACKOFF);
+            lib.presets_failed(e);
         } else {
             if lib.presets_error.take().is_some() {
                 log::info!("library: presets written to disk");
@@ -1424,7 +1456,10 @@ impl Session {
     ///
     /// The snapshot is written even when appending the queued ops fails: it is a fresh file
     /// holding everything in memory, so it saves those ops too (the log handle may be the only
-    /// thing that's broken). Fails only if nothing could be saved; the ops then stay queued.
+    /// thing that's broken). Fails only if nothing could be saved; the ops then stay queued. It also
+    /// fails, without closing anything (the library stays open and usable, its log made durable), when a
+    /// background presets.json save is still running after the wait: the presets may not be on disk, and a
+    /// second write of the file from here could publish a half-written one. Closing again once it ends works.
     pub fn close_library(&mut self) -> Result<()> {
         if self.library.is_none() {
             return Ok(());
@@ -1440,7 +1475,6 @@ impl Session {
         // a presets.json save on its way finishes first (it is this library's), and a failed one
         // is made here, in the close
         let flushed = self.flush_presets();
-        let mut presets_unsettled = None;
         if self.presets_saver.is_some() && flushed {
             let saves = std::mem::replace(&mut self.background_saves, false);
             let _ = self.persist();
@@ -1448,11 +1482,22 @@ impl Session {
         } else if self.presets_saver.is_some() {
             // Still writing after the wait: a second write of the same file from here could publish a
             // half-written one, so none is made. The newest presets may not be on disk: unsaved, and said.
+            // The library is NOT closed then (no closing snapshot, the identity stays, the saver's cached hashes and
+            // outcome stay with it): callers read an error as "still open" (switching libraries, renaming the
+            // catalog), and the save's outcome reaches this library's next persist instead of the next library's.
+            // The log is only made durable, as for an error at quit.
             let why = "presets: the background save was still running when the library closed; the newest presets may not be on disk";
+            let mut text = why.to_string();
+            if let Err(EngineError::NotSaved(e)) = &persisted {
+                text = format!("{e}; {why}");
+            }
             if let Some(lib) = self.library.as_mut() {
                 lib.presets_error = Some(why.to_string());
+                if let Err(e) = lib.journal.flush() {
+                    log::error!("library: closing: the catalog log could not be flushed: {e}");
+                }
             }
-            presets_unsettled = Some(why.to_string());
+            return Err(EngineError::NotSaved(text));
         }
         if let Some(saver) = self.presets_saver.as_ref() {
             // the saver outlives this library: a library opened next must not trust what it cached
@@ -1488,10 +1533,7 @@ impl Session {
         if result.is_ok() {
             self.library_identity = std::sync::Arc::new(());
         }
-        match (result, presets_unsettled) {
-            (Ok(()), Some(why)) => Err(EngineError::NotSaved(why)),
-            (result, _) => result,
-        }
+        result
     }
 
     /// Wait until every change handed to the catalog log is durable (natively the log is written
@@ -1567,10 +1609,23 @@ impl Session {
         lib.files.write_atomic(FOLDER_STAMPS, &v).map_err(|e| EngineError::Other(format!("{FOLDER_STAMPS}: {e}")))
     }
 
-    /// Save the library preferences (no-op for in-memory sessions).
+    /// Save the library preferences (no-op for in-memory sessions). Both writes are made, whatever the first came to;
+    /// when both fail the error returned is the library's own file's and the app store's is logged.
     pub fn save_prefs(&mut self) -> Result<()> {
         let store = self.save_app_store();
-        let v = serde_json::to_value(PrefsFile {
+        match (self.write_prefs_file(), store) {
+            (Err(e), Err(s)) => {
+                log::error!("store: {s}");
+                Err(e)
+            }
+            (Err(e), Ok(())) => Err(e),
+            (Ok(()), store) => store,
+        }
+    }
+
+    /// prefs.json (and the previews in the catalog's settings) of the open library.
+    fn write_prefs_file(&mut self) -> Result<()> {
+        let prefs = PrefsFile {
             xmp: self.xmp,
             last_export: self.last_export.clone(),
             last_merge: self.last_merge.clone(),
@@ -1610,10 +1665,12 @@ impl Session {
             folder_watch: self.folder_watch,
             store_with_library: self.library.as_ref().is_some_and(|l| l.store_with_library),
             dialogs: self.dialogs.clone(),
-        });
+        };
+        let serialize = |e: serde_json::Error| EngineError::Other(format!("prefs: couldn't be serialized: {e}"));
+        let v = serde_json::to_value(prefs).map_err(serialize)?;
         // while the app store holds them, the library's own copies are written back as read
         let v = match (v, self.library.as_ref()) {
-            (Ok(serde_json::Value::Object(mut map)), Some(lib)) if !lib.own_store => {
+            (serde_json::Value::Object(mut map), Some(lib)) if !lib.own_store => {
                 for k in crate::app_store::SHARED_PREFS_KEYS {
                     match lib.frozen.get(k) {
                         Some(old) => map.insert(k.to_string(), old.clone()),
@@ -1623,26 +1680,22 @@ impl Session {
                 // auto import stays with the library
                 let mut import = lib.frozen.get("import").cloned().unwrap_or_else(|| serde_json::json!({}));
                 if let serde_json::Value::Object(im) = &mut import {
-                    im.insert("autoFolder".into(), serde_json::to_value(&self.import_defaults.auto_folder).unwrap_or_default());
+                    im.insert("autoFolder".into(), serde_json::to_value(&self.import_defaults.auto_folder).map_err(serialize)?);
                     im.insert("autoCopy".into(), serde_json::Value::Bool(self.import_defaults.auto_copy));
                     im.insert("autoPaused".into(), serde_json::Value::Bool(self.import_defaults.auto_paused));
-                    im.insert("autoOptions".into(), serde_json::to_value(&self.import_defaults.auto_options).unwrap_or_default());
-                    im.insert("autoAlbum".into(), serde_json::to_value(&self.import_defaults.auto_album).unwrap_or_default());
+                    im.insert("autoOptions".into(), serde_json::to_value(&self.import_defaults.auto_options).map_err(serialize)?);
+                    im.insert("autoAlbum".into(), serde_json::to_value(&self.import_defaults.auto_album).map_err(serialize)?);
                 }
                 map.insert("import".into(), import);
-                serde_json::to_vec_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
+                serde_json::to_vec_pretty(&serde_json::Value::Object(map)).map_err(serialize)?
             }
-            (Ok(v), _) => serde_json::to_vec_pretty(&v).unwrap_or_default(),
-            (Err(_), _) => Vec::new(),
+            (v, _) => serde_json::to_vec_pretty(&v).map_err(serialize)?,
         };
-        let Some(lib) = self.library.as_mut() else { return store };
-        if v.is_empty() {
-            return Err(EngineError::Other("prefs: couldn't be serialized".into()));
-        }
+        let Some(lib) = self.library.as_mut() else { return Ok(()) };
         #[cfg(not(target_arch = "wasm32"))]
         if lib.on_disk {
             let mut cs = lcc_catalog::library::CatalogSettings::load(&lib.dir);
-            let v = serde_json::to_value(self.preview_prefs).ok();
+            let v = Some(serde_json::to_value(self.preview_prefs).map_err(serialize)?);
             if cs.previews != v {
                 cs.previews = v;
                 cs.save(&lib.dir).map_err(|e| EngineError::Other(format!("catalog settings: {e}")))?;
@@ -1653,8 +1706,7 @@ impl Session {
                 "prefs: prefs.json couldn't be read when the library opened, so it isn't overwritten; reopen the library to save preferences".into(),
             ));
         }
-        lib.files.write_atomic("prefs.json", &v).map_err(|e| EngineError::Other(format!("prefs: {e}")))?;
-        store
+        lib.files.write_atomic("prefs.json", &v).map_err(|e| EngineError::Other(format!("prefs: {e}")))
     }
 
     /// Warnings about the open library not handed out yet: its settings files, and a lock that
