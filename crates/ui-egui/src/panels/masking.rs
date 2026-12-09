@@ -1937,13 +1937,9 @@ fn range_controls(app: &mut LccApp, ui: &mut egui::Ui, comp: usize, shape: &Mask
             if r.changed() {
                 // the luminance map: the photo in black & white with the selected range tinted
                 if map {
-                    app.ui.luminance_map_restore = Some((app.ui.mask_overlay, app.ui.mask_overlay_mode.clone()));
-                    app.ui.mask_overlay = true;
-                    app.ui.mask_overlay_mode = "colorOnBw".into();
+                    app.start_luminance_map();
                 } else {
-                    let (on, mode) = app.ui.luminance_map_restore.take().unwrap_or((false, "color".into()));
-                    app.ui.mask_overlay = on;
-                    app.ui.mask_overlay_mode = if mode == "colorOnBw" { "color".into() } else { mode };
+                    app.end_luminance_map();
                 }
             }
         }
@@ -2551,16 +2547,24 @@ pub(crate) fn start_new(app: &mut LccApp, ctx: &egui::Context, kind: &str) {
             app.ui.concept_pick = true;
         }
         "brush" | "linear" | "radial" => {
-            let _ = app.run(&format!("tool.{kind}"), json!({"new": true}));
-        }
-        // no depth model: the AI Models settings offer its download
-        "depthRange" => {
-            if let Err(e) = app.run_typed("mask.add", json!({"kind": "depthRange"})) {
-                app.ai_error(ctx, e, None);
+            if let Err(e) = app.run(&format!("tool.{kind}"), json!({"new": true})) {
+                app.toast_error(ctx, e);
             }
         }
+        // armed: the first click on the photo makes the mask and, for a Luminance Range, picks the tones there
+        "luminanceRange" => match arm_new(app, "luminanceRange") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to pick the tones · drag over an area for its range")),
+            Err(e) => app.toast_error(ctx, e),
+        },
+        // armed: the first click makes the mask (no depth model: the AI Models settings offer its download)
+        "depthRange" => match arm_new(app, "depthRange") {
+            Ok(_) => app.toast(ctx, crate::i18n::tr("Click the photo to make a Depth Range mask")),
+            Err(e) => app.toast_error(ctx, e),
+        },
         k => {
-            let _ = app.run("mask.add", json!({"kind": k}));
+            if let Err(e) = app.run("mask.add", json!({"kind": k})) {
+                app.toast_error(ctx, e);
+            }
         }
     }
 }
@@ -2577,7 +2581,7 @@ pub(crate) fn is_mask_tool(tool: &str) -> bool {
 /// and a tool waiting for a new one are never at once).
 pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value, String> {
     let photo = app.session.active().ok_or_else(|| format!("tool.{kind}: no photo"))?;
-    app.cancel_brush_gesture();
+    cancel_mask_gestures(app);
     app.run("mask.select", json!({"id": null}))?;
     app.ui.active_mask_component = None;
     app.ui.mask_new = Some((photo.0, kind.into()));
@@ -2589,8 +2593,24 @@ pub(crate) fn arm_new(app: &mut LccApp, kind: &str) -> Result<serde_json::Value,
     Ok(json!({"armed": kind}))
 }
 
+/// End what a mask tool has in hand: a brush stroke, a handle or pin drag, a gradient being drawn (its undo step
+/// closed) and a range pick's area. A tool key, Esc, another panel or another photo leaves none of it behind.
+pub(crate) fn cancel_mask_gestures(app: &mut LccApp) {
+    use crate::panels::detail::Gesture;
+    app.cancel_brush_gesture();
+    let handle = matches!(app.gesture, Some(Gesture::MaskHandle { .. }));
+    if handle || matches!(app.gesture, Some(Gesture::RangeArea { .. } | Gesture::ColorPin { .. })) {
+        app.gesture = None;
+    }
+    let drawing = app.ui.mask_drawing.take().is_some();
+    if (handle || drawing) && app.session.interaction.is_some() {
+        let _ = app.run("develop.endInteraction", json!({}));
+    }
+}
+
 /// Put every mask tool away: the tool on the photo and a tool waiting for a new mask.
 pub(crate) fn disarm(app: &mut LccApp) {
+    cancel_mask_gestures(app);
     if is_mask_tool(&app.ui.tool) {
         app.ui.tool.clear();
     }
@@ -2657,6 +2677,14 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     let carried = carry_component(app, photo);
     let other_photo = app.ui.tool_photo.is_some() && app.ui.tool_photo != photo && !carried;
     let picked = app.ui.mask_new.is_some() && app.session.active_mask.is_some() && app.ui.mask_drawing.is_none();
+    // a drag in hand does not outlive the Masking panel; nor does a half-typed Describe (its field keeps the keyboard).
+    // The Lens Blur brush paints from the Edit panel, so its stroke stays.
+    if left && !crate::menus::lens_blur_brush_in_hand(app) {
+        cancel_mask_gestures(app);
+    }
+    if left || other_photo {
+        app.ui.describe = None;
+    }
     if armed && (left || other_photo || picked) {
         app.cancel_brush_gesture();
         disarm(app);
@@ -2669,10 +2697,21 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
         app.ui.tool_photo = None;
     }
     app.ui.mask_held = photo.zip(app.session.active_mask).map(|(p, m)| (p, m, app.ui.active_mask_component));
+    // a detail pass waiting for a mask belongs to the photo it was asked on, whichever path changed the photo
+    match (app.ui.detail_due.is_some(), app.ui.detail_due_photo) {
+        (false, _) => app.ui.detail_due_photo = None,
+        (true, None) => app.ui.detail_due_photo = photo,
+        (true, Some(p)) if Some(p) != photo => {
+            app.ui.detail_due = None;
+            app.ui.detail_due_photo = None;
+        }
+        (true, Some(_)) => {}
+    }
     keep_selection(app);
 }
 
-/// What Masks remembers to land on a mask (OneSlips 0d9d4fb7d, test notes 2026-10-25 notes 8 and 9).
+/// What Masks remembers of the masks picked in this visit (OneSlips 0d9d4fb7d, test notes 2026-10-25 notes 8 and 9;
+/// entering Masks no longer lands on a mask: nothing is selected until the user picks one on the photo).
 #[derive(Default)]
 pub(crate) struct Landing {
     /// The mask selected last on each photo, this session.
@@ -2681,17 +2720,13 @@ pub(crate) struct Landing {
     seen: Option<(Option<u64>, bool)>,
     /// The mask selected when a tool was armed for a new one (photo, mask).
     before_arm: Option<(u64, Option<u32>)>,
-    /// The mask that came selected with the photo (photo, mask): landed on by Masks, or carried by the engine from
-    /// the photo before, not picked or made on this one. The Brush key arms a new mask there instead of painting
-    /// into it; picking or making a mask on purpose ends this.
-    pub(crate) auto: Option<(u64, u32)>,
 }
 
 /// Which mask Masks has selected, worked out every frame:
 ///
-/// - entering Masks, or another photo while in Masks, lands on a mask when the photo has any and none is selected
-///   (another photo's linked copy is selected by the engine): the only one; else the one selected last on this
-///   photo; else the first;
+/// - entering Masks, or another photo while in Masks, selects nothing: a mask the engine carried over from the photo
+///   before is put away (the Brush painting on across photos keeps its mask). A mask the user picked on this photo
+///   earlier in the same visit (until Masks is left) is selected again;
 /// - a tool armed for a new mask deselects the selected one ([`arm_new`]); put away without making a mask (Esc, the
 ///   tile again) the one selected before is selected again.
 pub(crate) fn keep_selection(app: &mut LccApp) {
@@ -2710,34 +2745,35 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         && photo == Some(p)
         && let Some(id) = before.filter(|id| has(*id))
     {
-        // put away without making a mask: the one selected before (still the one that came with the photo, if it was)
-        let was_auto = app.mask_landing.auto;
+        // put away without making a mask: the one selected before
         let _ = app.run("mask.select", json!({"id": id}));
-        if was_auto == Some((p, id)) {
-            app.mask_landing.auto = was_auto;
-        }
     }
     let seen = (photo, in_masks);
     let entered = in_masks && app.mask_landing.seen != Some(seen);
-    let arrived = app.mask_landing.seen.map(|s| s.0) != Some(photo);
     app.mask_landing.seen = Some(seen);
-    if arrived
-        && !armed
-        && let Some((p, id)) = photo.zip(app.session.active_mask.filter(|id| has(*id)))
-    {
-        // (the engine carried the linked copy of the mask selected on the photo before)
-        app.mask_landing.auto = Some((p, id));
+    // a visit to Masks ends when it is left: what was picked in it is forgotten
+    if !in_masks {
+        app.mask_landing.memory.clear();
     }
     let Some(p) = photo.filter(|_| in_masks) else { return };
-    if entered && !armed && !app.session.active_mask.is_some_and(has) {
-        let memory = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
-        let landing = match d.masks.as_slice() {
-            [only] => Some(only.id),
-            masks => memory.or_else(|| masks.first().map(|m| m.id)),
-        };
-        if let Some(id) = landing {
-            let _ = app.run("mask.select", json!({"id": id}));
-            app.mask_landing.auto = Some((p, id));
+    if entered && !armed {
+        // Nothing is selected on entering Masks or on another photo, unless the user picked a mask on this photo in this
+        // visit. A mask that came selected (the engine carries the linked copy of the one selected on the photo before;
+        // a mask left selected) is put away, unless the Brush is painting on across photos.
+        let picked = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
+        let brush_carried = app.ui.tool == "brush" && app.ui.mask_new.is_none();
+        match (app.session.active_mask.filter(|id| has(*id)), picked) {
+            // (the Brush painting on across photos keeps the linked copy it was carried to)
+            (Some(_), _) if brush_carried => {}
+            (current, Some(id)) => {
+                if current != Some(id) {
+                    let _ = app.run("mask.select", json!({"id": id}));
+                }
+            }
+            (Some(_), None) => {
+                let _ = app.run("mask.select", json!({"id": null}));
+            }
+            _ => {}
         }
     }
     if let Some(id) = app.session.active_mask.filter(|id| has(*id)) {

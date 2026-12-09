@@ -802,8 +802,9 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
         return;
     };
     // perceptual lightness and its local range (dilated contrast)
-    let lab: Vec<[f32; 3]> = img.data.iter().map(|p| oklab_from_2020([p[0].max(0.0), p[1].max(0.0), p[2].max(0.0)])).collect();
-    let l = Plane { width: w, height: h, data: lab.iter().map(|p| p[0]).collect() };
+    // (rows in parallel, as the filters and the blend are; idea from upstream #5274)
+    let lab = img.map(|p| oklab_from_2020(p.map(|c| c.max(0.0))));
+    let l = lab.map(|p| p[0]);
     let (lo, hi) = (lcc_raster::morph::min_filter(&l, radius), lcc_raster::morph::max_filter(&l, radius));
     for_rows(&mut img.data, w, |y, row| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -812,7 +813,7 @@ pub fn defringe(img: &mut Rgb32f, s: &DevelopSettings, scale: f64) {
             if edge <= 0.0 {
                 continue;
             }
-            let [ll, a, b] = lab[i];
+            let [ll, a, b] = lab.data[i];
             let c = a.hypot(b);
             let chroma_w = smoothstep(DEFRINGE_CHROMA[0], DEFRINGE_CHROMA[1], c);
             if chroma_w <= 0.0 {

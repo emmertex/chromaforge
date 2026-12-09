@@ -97,3 +97,38 @@ fn mask_shape_numbers_from_a_command_are_held_to_the_renderers_ranges() {
     s.execute("mask.update", &json!({"id": 2, "component": 0, "shape": wide})).unwrap();
     assert_eq!(shape_of(&s, 1, 0), MaskShape::LuminanceRange { lo: 1.0, hi: 0.5, lo_feather: 0.1, hi_feather: 1.0 });
 }
+
+/// Audit ENG-10: the commands refuse the mask or part past the limits, in plain words, instead of the catalog silently
+/// cutting the newest one later.
+#[test]
+fn masks_and_parts_past_the_limits_are_refused_not_cut() {
+    let mut s = Session::with_demo();
+    for _ in 0..lcc_develop::MAX_MASKS {
+        s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    }
+    let before = state(&s);
+    let e = s.execute("mask.add", &json!({"kind": "radial"})).unwrap_err().to_string();
+    assert!(e.contains("at most"), "{e}");
+    assert_eq!(state(&s), before, "nothing changed");
+    s.execute("mask.deleteAll", &json!({})).unwrap();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    for _ in 1..lcc_develop::MAX_MASK_COMPONENTS {
+        s.execute("mask.addComponent", &json!({"op": "add", "kind": "radial"})).unwrap();
+    }
+    let before = state(&s);
+    let e = s.execute("mask.addComponent", &json!({"op": "add", "kind": "radial"})).unwrap_err().to_string();
+    assert!(e.contains("at most"), "{e}");
+    assert_eq!(state(&s), before);
+}
+
+/// Audit ENG-12: a malformed `id` to mask.adjust is refused, not taken for "no mask named" (which would have set the
+/// next mask's settings instead).
+#[test]
+fn mask_adjust_with_a_malformed_id_is_refused_and_sets_nothing() {
+    let mut s = Session::with_demo();
+    for id in [json!("x"), json!(-1), json!(1.5), json!(1u64 << 33)] {
+        let e = s.execute("mask.adjust", &json!({"id": id, "values": {"exposure": 1.0}}));
+        assert!(e.is_err(), "{id}: {e:?}");
+        assert!(!s.mask_next_set && s.mask_next.exposure == 0.0, "{id}: the next mask's settings changed");
+    }
+}

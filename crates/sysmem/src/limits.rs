@@ -50,14 +50,14 @@ pub struct CgroupMemory {
 }
 
 /// Memory this process may use at most (bytes): physical RAM, or its cgroup limit when that is
-/// smaller. Linux only; `None` elsewhere or when nothing can be read.
+/// smaller. Linux and Android; `None` elsewhere or when nothing can be read.
 pub fn effective_total() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let meminfo = read(Path::new("/proc/meminfo")).unwrap_or_default();
         smaller(meminfo_bytes(&meminfo, "MemTotal"), cgroup_limit())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }
@@ -65,14 +65,14 @@ pub fn effective_total() -> Option<u64> {
 
 /// Memory this process could get now (bytes): what the system has available (`MemAvailable`,
 /// free plus reclaimable cache), or the room left under its cgroup limit when that is smaller.
-/// Linux only; `None` elsewhere or when nothing can be read.
+/// Linux and Android; `None` elsewhere or when nothing can be read.
 pub fn available() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         let meminfo = read(Path::new("/proc/meminfo")).unwrap_or_default();
         smaller(meminfo_bytes(&meminfo, "MemAvailable"), cgroup_memory().headroom)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }
@@ -80,11 +80,11 @@ pub fn available() -> Option<u64> {
 
 /// This process's cgroup memory limit and headroom (Linux; nothing elsewhere).
 pub fn cgroup_memory() -> CgroupMemory {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         memory_of(own_dirs(), true)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         CgroupMemory::default()
     }
@@ -94,11 +94,11 @@ pub fn cgroup_memory() -> CgroupMemory {
 /// without reading usage, for callers that ask often (a settings page showing the budget). It
 /// reads one small file per cgroup level.
 pub fn cgroup_limit() -> Option<u64> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         memory_of(own_dirs(), false).limit
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     {
         None
     }
@@ -106,7 +106,7 @@ pub fn cgroup_limit() -> Option<u64> {
 
 /// This process's cgroup directories, resolved once: cgroup membership and mounts are set when
 /// a process starts (a container, a scope, a CI job) and don't change under it in practice.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn own_dirs() -> &'static [CgroupDir] {
     static DIRS: std::sync::OnceLock<Vec<CgroupDir>> = std::sync::OnceLock::new();
     DIRS.get_or_init(|| {

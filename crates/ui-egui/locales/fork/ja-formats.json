@@ -137,6 +137,8 @@
   "Last checked {n} hours ago": "最後の確認: {n}時間前",
   "Last checked {n} minutes ago": "最後の確認: {n}分前",
   "Last checked {n} seconds ago": "最後の確認: {n}秒前",
+  "Last opened {date}": "最後に開いた日: {date}",
+  "Last opened {n} days ago": "最後に開いた日: {n}日前",
   "Last synced on {date}": "最終同期：{date}",
   "Last synced {n} h ago": "最終同期：{n} 時間前",
   "Last synced {n} min ago": "最終同期：{n} 分前",

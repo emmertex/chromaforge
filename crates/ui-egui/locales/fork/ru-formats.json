@@ -137,6 +137,8 @@
   "Last checked {n} hours ago": "Последняя проверка: {n} ч назад",
   "Last checked {n} minutes ago": "Последняя проверка: {n} мин. назад",
   "Last checked {n} seconds ago": "Последняя проверка: {n} с назад",
+  "Last opened {date}": "Последнее открытие: {date}",
+  "Last opened {n} days ago": "Последнее открытие: {n} дн. назад",
   "Last synced on {date}": "Последняя синхронизация {date}",
   "Last synced {n} h ago": "Последняя синхронизация {n} ч назад",
   "Last synced {n} min ago": "Последняя синхронизация {n} мин назад",

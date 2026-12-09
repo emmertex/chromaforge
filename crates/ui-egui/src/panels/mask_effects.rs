@@ -182,6 +182,7 @@ pub fn effect_row(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, enabled: boo
 }
 
 fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>) {
+    crate::popup_typeahead::stays_open(ui);
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(260.0);
     ui.set_max_width(320.0);
@@ -200,6 +201,7 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     }
     let rows = menu_rows(&app.session.mask_effects, &st.search);
     // ↑ ↓ move through the list, Return applies
+    crate::popup_typeahead::own_arrows(ui);
     let (down, up, enter) = ui.input_mut(|i| {
         (
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
@@ -682,6 +684,7 @@ pub fn manage_body(
         let g = ui.add_enabled(n > 0, egui::Button::new(crate::i18n::tr("Move to Group…")));
         register(ui.ctx(), "button:effectGroup", g.rect);
         egui::Popup::menu(&g).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            crate::popup_typeahead::stays_open(ui);
             let names = selected.clone();
             for (grp, _) in fx::menu_order(&app.session.mask_effects) {
                 let label = if grp.is_empty() { crate::i18n::tr("None").to_string() } else { grp.clone() };
@@ -742,6 +745,7 @@ pub fn start_style_brush(app: &mut LccApp, ctx: &egui::Context, name: &str) {
     match app.run("mask.styleBrush", json!({"name": name})) {
         Ok(v) => {
             take_brush(app, v.get("brush").unwrap_or(&Value::Null));
+            // (the brush paints into the mask just made, not into a new one)
             if let Err(e) = app.run("tool.brush", json!({"selected": true})) {
                 app.toast_error(ctx, e);
                 return;

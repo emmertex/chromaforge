@@ -160,7 +160,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("view.colorReadoutLab", "Show Lab Color Values", None, "View>Loupe Info"),
     // in grids S expands/collapses stacks (the engine command it shadows)
     ("view.softProof", "Soft Proofing", Some("S"), "View"),
-    ("view.histogram", "Histogram", Some("Cmd+Shift+H"), "Window>Panels"),
+    ("view.histogram", "Histogram", Some("Cmd+Alt+Shift+H"), "Window>Panels"),
     // histograms & scopes (issue #206): which distribution the panel draws, and how tall its bins
     // are. Both take the value to select, or step to the next one with no parameter, so the menu,
     // a shortcut, the control channel and MCP all reach them by id.
@@ -610,6 +610,12 @@ pub(crate) fn switch_brush_preset(app: &mut LccApp, slot: u8) -> Value {
     json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density})
 }
 
+/// Whether Lens Blur's Focus or Blur brush is on the photo: an Edit panel brush that paints with the
+/// Masking brush's Size and Feather.
+pub(crate) fn lens_blur_brush_in_hand(app: &LccApp) -> bool {
+    app.ui.right == RightPanel::Edit && app.ui.view == crate::state::ViewMode::Detail && crate::panels::lens_blur::is_brush(&app.ui.tool)
+}
+
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
 /// (and its selected spot's) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
@@ -634,6 +640,10 @@ pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
         app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
         app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
+    } else if app.ui.right != RightPanel::Masking && !lens_blur_brush_in_hand(app) {
+        // the masking brush is resized from the Masking panel, or while Lens Blur's brush (which shares
+        // its Size) is on the photo: the keys do nothing to it from another panel
+        json!({"ignored": "the brush is resized in the Masking panel"})
     } else {
         // the set in use: the eraser's while erasing; Size is a size on the screen (1..100)
         let erase = app.ui.brush_erasing();
@@ -1848,18 +1858,20 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.mask_overlay_auto = auto;
                 if !auto {
                     app.ui.mask_peek_until = None;
+                } else {
+                    app.ui.mask_overlay_hidden = false;
                 }
             }
             // O always turns off whatever overlay shows, All Mask Overlays included: one key to know
             let toggle = p.get("auto").is_none().then_some(!(app.ui.mask_overlay || app.ui.mask_overlay_all));
             if let Some(show) = p.get("show").and_then(Value::as_bool).or(toggle) {
-                app.ui.mask_overlay = show;
-                app.ui.mask_overlay_pinned = show;
-                // an explicit O / checkbox overrides a picked mask's peek (issue #1109)
-                app.ui.mask_peek_until = None;
-                if !show {
-                    app.ui.mask_overlay_all = false;
+                // an explicit O / checkbox is the user's choice: kept until they change it, and over a picked mask's peek
+                if show {
+                    app.choose_overlay_on();
+                } else {
+                    app.choose_overlay_off();
                 }
+                app.sync_overlay();
             }
             Ok(json!({"maskOverlay": app.ui.mask_overlay, "auto": app.ui.mask_overlay_auto, "maskOverlayAll": app.ui.mask_overlay_all}))
         }
@@ -1885,7 +1897,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             // ⇧O shows the overlay in its new look; the overlay menu's choice of look (`show: false`) leaves it as it
             // was, so picking a look never latches the overlay on (OneSlips 0c58de7ad: how it got stuck on)
             if p.get("show").and_then(Value::as_bool) != Some(false) {
-                app.ui.mask_overlay = true;
+                app.choose_overlay_on();
             }
             app.toast(&ctx, next.label());
             Ok(json!({"mode": next.name()}))
@@ -1953,6 +1965,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         }
         "view.maskOverlayAuto" => {
             app.ui.mask_overlay_auto = p.get("auto").and_then(Value::as_bool).unwrap_or(!app.ui.mask_overlay_auto);
+            app.ui.mask_overlay_hidden = false;
             Ok(json!({"auto": app.ui.mask_overlay_auto}))
         }
         "view.maskUnselectedPins" => {
@@ -2277,24 +2290,17 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "brush"})));
                     }
-                    // A mask that only came selected with the photo (landed on, or carried from the photo before) is
-                    // not one the brush was asked to paint into: the key arms a new mask, as a tile does. `selected`
-                    // ({selected: true}) keeps the selection, for what picks the brush up on purpose (Erase).
-                    let came_with_photo = p.get("selected").and_then(Value::as_bool) != Some(true)
-                        && p.get("op").is_none()
-                        && app.ui.tool != "brush"
-                        && app
-                            .mask_landing
-                            .auto
-                            .is_some_and(|(photo, m)| app.session.active().map(|id| id.0) == Some(photo) && app.session.active_mask == Some(m));
+                    // The key (and the tile) always arms a NEW mask, whichever mask is picked: a tool paints into an existing
+                    // mask only after that mask's Add or Subtract was chosen (`op`, a new component). `selected`
+                    // ({selected: true}) keeps what is selected, for what picks the brush up on purpose (Erase).
+                    let keep = p.get("selected").and_then(Value::as_bool) == Some(true) || p.get("op").is_some();
                     // A new mask is armed: the first stroke makes it. Add/Subtract are selection
                     // operations, not the brush's Erase mode: paint positively into a new component.
-                    if p.get("new").and_then(Value::as_bool) == Some(true) || came_with_photo {
+                    if !keep {
                         if let Err(e) = crate::panels::masking::arm_new(app, "brush") {
                             return Some(Err(e));
                         }
                         app.ui.brush_erase = false;
-                        app.ui.mask_overlay = true;
                         return Some(Ok(json!({"armed": "brush"})));
                     }
                     if let Some(op) = p.get("op") {
@@ -2302,7 +2308,6 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                             return Some(Err(e));
                         }
                         app.ui.brush_erase = false;
-                        app.ui.mask_overlay = true;
                         if let Some(d) = app.session.active().and_then(|id| app.session.develop_of(id))
                             && let Some(m) = d.masks.iter().find(|m| Some(m.id) == app.session.active_mask)
                         {
@@ -2326,15 +2331,12 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                         crate::panels::masking::disarm(app);
                         return Some(Ok(json!({"disarmed": "object"})));
                     }
-                    let r = if p.get("new").and_then(Value::as_bool) == Some(true) || app.session.active_mask.is_none() || app.ui.mask_new.is_some() {
-                        crate::panels::masking::arm_new(app, "object")
-                    } else if let Some(op) = p.get("op").and_then(Value::as_str) {
-                        app.run("mask.addComponent", json!({"kind": "object", "op": op}))
-                    } else {
-                        app.ui.right = RightPanel::Masking;
-                        app.ui.view = ViewMode::Detail;
-                        app.ui.tool = "object".into();
-                        Ok(json!({"armed": "object"}))
+                    // the key arms a NEW mask whichever mask is picked; Add / Subtract (`op`) add a component to the picked one
+                    let r = match p.get("op").and_then(Value::as_str) {
+                        Some(op) if app.session.active_mask.is_some() && app.ui.mask_new.is_none() => {
+                            app.run("mask.addComponent", json!({"kind": "object", "op": op}))
+                        }
+                        _ => crate::panels::masking::arm_new(app, "object"),
                     };
                     return Some(r);
                 }

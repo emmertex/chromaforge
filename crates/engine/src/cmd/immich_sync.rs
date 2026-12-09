@@ -16,7 +16,7 @@
 //! it was; a background schedule retries with backoff.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use lcc_catalog::{Catalog, Op, PhotoId, SyncState as LinkState};
@@ -38,6 +38,22 @@ const DRY_CAP: usize = 1000;
 /// Most photos one `immich.importPeople` call reads faces for.
 const PEOPLE_CAP: usize = 5000;
 
+/// How far past this machine's clock an asset's `updatedAt` may be and still move the sync cursor
+/// (a server clock that runs ahead by minutes is normal).
+const CURSOR_SLACK_MS: i64 = 3_600_000;
+
+/// Whether an asset's `updatedAt` may move the cursor to it: not when it lies beyond `horizon`
+/// (run start plus the slack, in the milliseconds [`merge::instant`] counts in). One asset dated far in the future would otherwise pin the cursor
+/// there, and every later incremental run would list nothing. An asset left out of the cursor is
+/// listed again next run, which is harmless. A time that cannot be read is not trusted either way:
+/// it moves the cursor as before.
+pub(crate) fn cursor_may_reach(updated_at: &str, horizon: Option<i64>) -> bool {
+    match (horizon, merge::instant(updated_at)) {
+        (Some(h), Some(t)) => t <= h,
+        _ => true,
+    }
+}
+
 /// One account's sync: its state between runs and the background schedule.
 #[derive(Default)]
 pub(crate) struct AccountSync {
@@ -51,6 +67,12 @@ pub(crate) struct AccountSync {
     preview: Option<Value>,
     next_due: Option<Instant>,
     failures: u32,
+    /// The state file could not be read (permission, I/O): the state in memory is a blank one and
+    /// must not be saved over the file; the text says why. Cleared when the file reads again.
+    unreadable: Option<String>,
+    /// A damaged state file was moved aside and the account started over: said in the next run's
+    /// errors and its log entry.
+    notice: Option<String>,
 }
 
 /// One linked pair as the worker gets it.
@@ -123,8 +145,14 @@ fn state_path(s: &Session, account: &str) -> Option<PathBuf> {
     s.immich_dir().map(|d| d.join("sync").join(format!("{name}.json")))
 }
 
-/// The account's sync state (loaded from its file on first use; a corrupt file starts over and
-/// says so in the log rather than failing every run).
+/// The account's sync state (loaded from its file on first use).
+///
+/// A missing file is a first sync. A file that does not parse (damaged, or written by a newer
+/// build) is moved aside as `<name>.json.damaged` and the account starts over, with a notice in the
+/// next run's errors: a reset is never silent, and the old file is kept for support or a newer
+/// build. A file that cannot be read at all (permission, I/O error) is not replaced: the blank state
+/// in memory is flagged ([`AccountSync::unreadable`]), [`save_state`] refuses to write it, and a
+/// run refuses to start ([`state_blocked`]).
 ///
 /// The state is cached in the session per account, but it is one library's: the bases of catalog
 /// A say nothing about catalog B's photos. So the cache remembers which file it came from and is
@@ -132,23 +160,73 @@ fn state_path(s: &Session, account: &str) -> Option<PathBuf> {
 fn state_of<'a>(s: &'a mut Session, account: &str) -> &'a mut SyncState {
     let path = state_path(s, account);
     let entry = s.remote.sync.entry(account.to_string()).or_default();
-    if entry.state_file != path {
+    if entry.state_file != path || entry.unreadable.is_some() {
+        // (an unreadable file is tried again each time: it may have been fixed)
         entry.state = None;
         entry.last = None;
         entry.preview = None;
+        entry.unreadable = None;
         entry.state_file = path.clone();
     }
-    entry.state.get_or_insert_with(|| match path.as_ref().map(std::fs::read) {
-        Some(Ok(b)) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-            log::warn!("Immich sync state {}: {e}; starting over", path.as_ref().map(|p| p.display().to_string()).unwrap_or_default());
-            SyncState::default()
-        }),
-        _ => SyncState::default(),
-    })
+    if entry.state.is_none() {
+        let mut state = SyncState::default();
+        if let Some(path) = &path {
+            match std::fs::read(path) {
+                Ok(b) => match serde_json::from_slice(&b) {
+                    Ok(st) => state = st,
+                    Err(e) => {
+                        let aside = damaged_name(path);
+                        let msg = match std::fs::rename(path, &aside) {
+                            Ok(()) => format!(
+                                "the sync state file could not be read ({e}); it was kept as {} and this account starts over",
+                                aside.display()
+                            ),
+                            Err(r) => {
+                                // (not moved: it is overwritten by the next save, so say that)
+                                format!("the sync state file could not be read ({e}) and could not be moved aside ({r}); this account starts over")
+                            }
+                        };
+                        log::warn!("Immich sync state {}: {msg}", path.display());
+                        entry.notice = Some(msg);
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    let msg = format!("the sync state file {} cannot be read ({e}); nothing is synced until it can", path.display());
+                    log::warn!("Immich sync state: {msg}");
+                    entry.unreadable = Some(msg);
+                }
+            }
+        }
+        entry.state = Some(state);
+    }
+    entry.state.get_or_insert_with(SyncState::default)
+}
+
+/// `<name>.json.damaged`, or `<name>.json.damaged-2`, … when an earlier one is there.
+fn damaged_name(path: &Path) -> PathBuf {
+    let base = format!("{}.damaged", path.display());
+    let mut out = PathBuf::from(&base);
+    for n in 2..1000 {
+        if !out.exists() {
+            break;
+        }
+        out = PathBuf::from(format!("{base}-{n}"));
+    }
+    out
+}
+
+/// Why the account's state cannot be used right now (its file is unreadable), if so.
+fn state_blocked(s: &mut Session, account: &str) -> Option<String> {
+    let _ = state_of(s, account);
+    s.remote.sync.get(account).and_then(|a| a.unreadable.clone())
 }
 
 fn save_state(s: &mut Session, account: &str) -> std::result::Result<(), String> {
     let Some(path) = state_path(s, account) else { return Ok(()) };
+    if let Some(why) = s.remote.sync.get(account).and_then(|a| a.unreadable.clone()) {
+        return Err(why);
+    }
     // (never write one library's state into another's file)
     let Some(st) = s.remote.sync.get(account).filter(|a| a.state_file.as_ref() == Some(&path)).and_then(|a| a.state.as_ref()) else {
         return Ok(());
@@ -204,6 +282,9 @@ fn start(s: &mut Session, account: &str, dry_run: bool, full: bool, background: 
         Ok(x) => x,
         Err(e) => return Ok(failure(&e)),
     };
+    if let Some(why) = state_blocked(s, account) {
+        return Ok(json!({"started": false, "ok": false, "error": {"kind": "stateFile", "message": why, "retryable": true}}));
+    }
     let cfg = config_of(s, account);
     let now = (s.clock)();
     let links = linked(s, account);
@@ -236,6 +317,11 @@ fn start(s: &mut Session, account: &str, dry_run: bool, full: bool, background: 
     let st = state_of(s, account);
     for (photo, asset, local, deleted, file_name) in snaps {
         let item = st.items.entry(asset.clone()).or_default();
+        if item.photo != 0 && item.photo != photo.0 {
+            // the asset is linked to another photo now: the old photo's base, decisions and
+            // conflicts say nothing about this one (its blank fields would read as "cleared")
+            *item = ItemState::default();
+        }
         item.photo = photo.0;
         let changed = item.base.as_ref().is_some_and(|b| *b != local);
         if !changed {
@@ -256,7 +342,12 @@ fn start(s: &mut Session, account: &str, dry_run: bool, full: bool, background: 
     let entry = s.remote.sync.entry(account.to_string()).or_default();
     entry.running = true;
     let home = state_path(s, account);
-    let job = Job { account: account.to_string(), dry_run, since, cfg, pairs, kept, queued, started: now, local_stacks, base_stacks, home };
+    let excluded_tags: BTreeSet<String> = {
+        let ex = excluded(&s.catalog);
+        s.catalog.keywords().into_iter().map(|(k, _)| k).filter(|k| ex(k)).map(|k| merge::norm_keyword(&k)).collect()
+    };
+    let job =
+        Job { account: account.to_string(), dry_run, since, cfg, pairs, kept, queued, started: now, local_stacks, base_stacks, home, excluded_tags };
     // stops between photos; what it didn't reach waits for the next run
     let task =
         s.activity.start("immich", if dry_run { "Previewing the Immich sync" } else { "Syncing metadata with Immich" }, crate::activity::Cancel::Yes);
@@ -291,11 +382,14 @@ struct Job {
     /// The catalog's stacks over this account's linked assets, and the last sync's.
     local_stacks: Vec<lcc_immich::stacks::Group>,
     base_stacks: Vec<lcc_immich::stacks::Group>,
+    /// The catalog's export-excluded keywords (as the sync compares them): the sync leaves them out
+    /// of the Immich side as it does the catalog side.
+    excluded_tags: BTreeSet<String>,
 }
 
 /// The server side of a run (a worker thread, or inline), until `halt()` says to stop.
 fn work(c: &lcc_immich::Client, job: Job, halt: &dyn Fn() -> bool) -> SyncDone {
-    let Job { account, dry_run, since, cfg, pairs, kept, queued, started, local_stacks, base_stacks, home } = job;
+    let Job { account, dry_run, since, cfg, pairs, kept, queued, started, local_stacks, base_stacks, home, excluded_tags } = job;
     let linked_assets: BTreeSet<String> = pairs.iter().map(|p| p.asset.clone()).collect();
     let mut done = SyncDone {
         account,
@@ -317,9 +411,10 @@ fn work(c: &lcc_immich::Client, job: Job, halt: &dyn Fn() -> bool) -> SyncDone {
     let wanted: BTreeSet<&str> = pairs.iter().map(|p| p.asset.as_str()).collect();
     let mut changed: BTreeSet<String> = BTreeSet::new();
     let q = MetadataSearch { size: Some(1000), updated_after: since.clone(), with_deleted: Some(true), ..Default::default() };
+    let horizon = merge::instant(&done.started).map(|t| t.saturating_add(CURSOR_SLACK_MS));
     let listed = c.search_all(&q, LIST_PAGES, |page| {
         for a in page {
-            if a.updated_at.as_ref().is_some_and(|u| done.newest.as_ref().is_none_or(|n| u > n)) {
+            if a.updated_at.as_ref().is_some_and(|u| cursor_may_reach(u, horizon) && done.newest.as_ref().is_none_or(|n| u > n)) {
                 done.newest = a.updated_at.clone();
             }
             if wanted.contains(a.id.as_str()) {
@@ -370,17 +465,20 @@ fn work(c: &lcc_immich::Client, job: Job, halt: &dyn Fn() -> bool) -> SyncDone {
         if merge::untouchable(&a) {
             continue;
         }
-        if waiting && (a.is_trashed == p.deleted) {
+        // An offline asset (its file is missing from an external library: an unmounted share) may be
+        // in Immich's trash because of that, not because the user deleted it: it is no deletion.
+        let trashed = a.is_trashed && !a.is_offline;
+        if waiting && (trashed == p.deleted) {
             // restored on the side that had deleted it (or gone on both): nothing left to confirm
             done.restored.push(p.asset.clone());
         }
-        if a.is_trashed || p.deleted {
-            let both = a.is_trashed && p.deleted;
+        if trashed || p.deleted {
+            let both = trashed && p.deleted;
             if !kept.contains(&p.asset) && !both {
                 done.deletions.push(Deletion {
                     asset: p.asset.clone(),
                     photo: p.photo.0,
-                    side: if a.is_trashed { "immich" } else { "catalog" }.into(),
+                    side: if trashed { "immich" } else { "catalog" }.into(),
                     file_name: p.file_name.clone(),
                     detected: done.started.clone(),
                 });
@@ -392,7 +490,10 @@ fn work(c: &lcc_immich::Client, job: Job, halt: &dyn Fn() -> bool) -> SyncDone {
     // 3. the merge
     let mut results: Vec<(PairDone, Asset)> = Vec::new();
     for (p, a) in fetched {
-        let remote = merge::remote(&a);
+        let mut remote = merge::remote(&a);
+        // (an export-excluded keyword is not in the catalog side either: the sync does not see it, so
+        // it is neither pulled nor read as removed in the catalog)
+        remote.keywords.retain(|k| !excluded_tags.contains(k));
         let stuck: BTreeSet<Field> = p.item.conflicts.keys().copied().collect();
         let outcome = merge::reconcile(
             Sides {
@@ -457,13 +558,26 @@ fn sync_stacks(
             return None;
         }
     };
-    let remote = stacks::remote_groups(&remote_all, linked);
-    let plan = stacks::reconcile(local, &remote, base);
+    let remote = stacks::remote_groups(&remote_all, linked, local);
+    let mut plan = stacks::reconcile(local, &remote, base);
+    // An Immich stack holding photos that are not linked here (a phone's JPEG beside a linked raw, a
+    // publish render, another device's upload) is not ours to delete and re-create from the linked
+    // members: the rest would lose their stack. Changes that would touch one are left out, and the
+    // base is made from what is applied, so the next run sees them again.
+    let index = stacks::stack_index(&remote_all);
+    let protected: BTreeSet<&str> = remote_all.iter().filter(|s| s.assets.iter().any(|a| !linked.contains(&a.id))).map(|s| s.id.as_str()).collect();
+    let touches_protected = |g: &stacks::Group| g.members.iter().any(|m| index.get(m).is_some_and(|id| protected.contains(id.as_str())));
+    let before = plan.to_remote.len() + plan.remove_remote.len();
+    plan.to_remote.retain(|g| !touches_protected(g));
+    plan.remove_remote.retain(|g| !touches_protected(g));
+    let left = before - plan.to_remote.len() - plan.remove_remote.len();
+    if left > 0 && !dry_run {
+        errors.push(format!("{left} stack change(s) left alone: the Immich stack holds photos that are not linked to this catalog"));
+    }
     let base = stacks::next_base(local, &remote, &plan);
     if dry_run || plan.to_remote.is_empty() && plan.remove_remote.is_empty() {
         return Some(StackSync { plan, base });
     }
-    let index = stacks::stack_index(&remote_all);
     let stack_of = |a: &str| index.get(a).cloned();
     let mut gone: BTreeSet<String> = BTreeSet::new();
     let mut delete: Vec<String> = Vec::new();
@@ -646,6 +760,9 @@ pub(crate) fn finish(s: &mut Session, d: SyncDone) -> Value {
     let cfg = config_of(s, &account);
     let (mut pulled, mut pushed, mut conflicts) = (0u64, 0u64, 0u64);
     let mut errors = d.errors.clone();
+    if let Some(n) = s.remote.sync.get_mut(&account).and_then(|a| a.notice.take()) {
+        errors.insert(0, n);
+    }
     let mut changes = Vec::new();
     let mut ops: Vec<Op> = Vec::new();
     let mut link_ops: Vec<Op> = Vec::new();
@@ -760,6 +877,8 @@ pub(crate) fn finish(s: &mut Session, d: SyncDone) -> Value {
         }
     }
     let mut stacks_changed = 0u64;
+    // every planned catalog stack change was written (the stack base moves only then)
+    let mut stacks_applied = true;
     if !d.dry_run
         && let Some(ss) = &d.stacks
     {
@@ -773,10 +892,15 @@ pub(crate) fn finish(s: &mut Session, d: SyncDone) -> Value {
             stacks_changed += ss.plan.remove_local.len() as u64;
             if let Err(e) = s.apply_system(Op::Batch { ops: std::mem::take(&mut sops) }) {
                 errors.push(format!("catalog stacks: {e}"));
+                stacks_applied = false;
             }
         }
         for g in &ss.plan.to_local {
-            let Some(top) = photo_of(s, &g.primary) else { continue };
+            let Some(top) = photo_of(s, &g.primary) else {
+                // (unlinked while the run was out) not applied, so not recorded as done
+                stacks_applied = false;
+                continue;
+            };
             let photos: Vec<PhotoId> = g.members.iter().filter_map(|a| photo_of(s, a)).collect();
             let same = s.catalog.stack_of(top).is_some_and(|st| photos.iter().all(|p| st.photos.contains(p)));
             let op = if same { s.catalog.set_top_ops(top) } else { s.catalog.group_ops(top, &photos, false) };
@@ -784,6 +908,7 @@ pub(crate) fn finish(s: &mut Session, d: SyncDone) -> Value {
                 stacks_changed += 1;
                 if let Err(e) = s.apply_system(op) {
                     errors.push(format!("catalog stacks: {e}"));
+                    stacks_applied = false;
                 }
             }
         }
@@ -791,8 +916,11 @@ pub(crate) fn finish(s: &mut Session, d: SyncDone) -> Value {
     let fatal = d.fatal.as_ref().map(failure);
     let st = state_of(s, &account);
     if !d.dry_run
+        && stacks_applied
         && let Some(ss) = &d.stacks
     {
+        // a base that claims changes the catalog never got would turn the missing ones into
+        // Immich-side deletions next run; the old base makes the next run plan them again
         st.stacks = ss.base.clone();
     }
     if !d.dry_run {
@@ -1055,6 +1183,20 @@ fn resolve_deletion(s: &mut Session, p: &Value) -> Result<Value> {
         let client = if picked.is_empty() { None } else { Some(s.immich_client(&id).map(|(_, c)| c)) };
         let mut go: Vec<&Deletion> = Vec::new();
         for d in &picked {
+            // the pair must still be what was queued: after an unlink or a relink the photo and the
+            // asset no longer stand for each other, and deleting either would hit the wrong one. (A
+            // photo that is gone for good has no link left, which is what a catalog-side
+            // deletion waits for.)
+            let linked_to = s.catalog.photo_of_remote(SERVICE, &id, &d.asset);
+            let photo_gone = s.catalog.photo(PhotoId(d.photo)).is_none();
+            let same_pair = match linked_to {
+                Some(p) => p == PhotoId(d.photo),
+                None => d.side == "catalog" && photo_gone,
+            };
+            if !same_pair || !matches!(d.side.as_str(), "immich" | "catalog") {
+                restored.push(d.asset.clone());
+                continue;
+            }
             let photo_deleted = s.catalog.photo(PhotoId(d.photo)).is_some_and(|p| p.deleted);
             if d.side == "catalog" {
                 if photo_deleted || s.catalog.photo(PhotoId(d.photo)).is_none() {
@@ -1220,10 +1362,11 @@ fn import_people(s: &mut Session, p: &Value) -> Result<Value> {
         s.remote.answers.remove(&key);
         let task = s.activity.start("immich", "Importing people from Immich", crate::activity::Cancel::Yes);
         let tx = s.remote.sender();
+        let library = std::sync::Arc::clone(&s.library_identity);
         std::thread::spawn(move || {
             let d = people_work(&client, id, targets, hidden, more, Some(&task));
             drop(task);
-            let _ = tx.send(Msg::People(Box::new(d)));
+            let _ = tx.send(crate::remote::State::tag(&library, Msg::People(Box::new(d))));
         });
         return Ok(json!({"started": true, "key": key}));
     }

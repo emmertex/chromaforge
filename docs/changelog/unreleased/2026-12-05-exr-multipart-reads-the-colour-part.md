@@ -1,3 +1,0 @@
-## Codecs
-
-- **EXR decode sizes everything from the part it reads:** the size, the alpha, the budget check and the probe came from the first header while the pixels came from `first_valid_layer` (the first part with exact R, G and B channels and no deep data). A file with a depth or AOV part first was decoded into the wrong geometry with its alpha dropped. The first valid part is now chosen by asking the `exr` reader itself, and every property comes from it; a lower-case `a` channel (which the reader does not read) no longer counts as alpha, and the sample depth is that of the colour and alpha channels.

@@ -164,6 +164,8 @@
   "Last checked {n} hours ago": "Kiểm tra lần cuối: {n} giờ trước",
   "Last checked {n} minutes ago": "Kiểm tra lần cuối: {n} phút trước",
   "Last checked {n} seconds ago": "Kiểm tra lần cuối: {n} giây trước",
+  "Last opened {date}": "Mở gần nhất {date}",
+  "Last opened {n} days ago": "Mở gần nhất {n} ngày trước",
   "Last synced on {date}": "Đồng bộ lần cuối vào {date}",
   "Last synced {n} h ago": "Đồng bộ lần cuối {n} giờ trước",
   "Last synced {n} min ago": "Đồng bộ lần cuối {n} phút trước",
