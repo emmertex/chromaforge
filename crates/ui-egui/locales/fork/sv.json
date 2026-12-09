@@ -2889,6 +2889,7 @@
   "Quality: not scanned": "Kvalitet: ej skannad",
   "Quality: rejected": "Kvalitet: avvisad",
   "Quality: to review": "Kvalitet: att granska",
+  "Queued work that hasn't started yet is lost.": "Köat arbete som inte har börjat än går förlorat.",
   "Queued: it starts when the running preview build finishes": "I kö: den börjar när det pågående förhandsvisningsbygget är klart",
   "Quick Develop Settings": "Inställningar för snabbframkallning",
   "Quick Settings": "Snabbinställningar",

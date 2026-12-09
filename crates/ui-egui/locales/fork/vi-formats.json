@@ -330,6 +330,7 @@
   "its manifest has no {link} link": "manifest của nó không có liên kết {link}",
   "new, inside {parent}": "mới, trong {parent}",
   "on {calibration}": "trên {calibration}",
+  "queued work of {plugin}": "công việc trong hàng đợi của {plugin}",
   "up to {} px at full resolution, about ${usd} per fill": "tối đa {} px ở độ phân giải đầy đủ, khoảng ${usd} mỗi lần tô",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app} chưa giải mã được biến thể raw này ({}). Bạn đang chỉnh sửa bản xem trước JPEG nhúng của máy ảnh, vốn đã bao gồm kiểu ảnh của máy (ví dụ Đơn sắc) và cân bằng trắng.",
   "{app} could not open its window: {e}": "{app} không thể mở cửa sổ: {e}",

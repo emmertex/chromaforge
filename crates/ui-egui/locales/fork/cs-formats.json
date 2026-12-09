@@ -290,6 +290,7 @@
   "denied on {date}": "zamítnuto {date}",
   "its manifest has no {link} link": "jeho manifest nemá odkaz {link}",
   "on {calibration}": "pro {calibration}",
+  "queued work of {plugin}": "práce ve frontě modulu {plugin}",
   "{app} stopped unexpectedly: {e}": "Aplikace {app} se neočekávaně ukončila: {e}",
   "{app} stopped unexpectedly: {e}\n\nThe log file has the details: {path}": "Aplikace {app} se neočekávaně ukončila: {e}\n\nPodrobnosti najdete v souboru protokolu: {path}",
   "{app} will upload a crop of this photo to {name}, using your API key. This is the first time you use {name}.": "{app} odešle výřez této fotky do {name} s vaším klíčem API. {name} používáte poprvé.",

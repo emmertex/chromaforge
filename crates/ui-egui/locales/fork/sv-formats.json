@@ -305,6 +305,7 @@
   "denied on {date}": "nekad {date}",
   "its manifest has no {link} link": "dess manifest har ingen länk {link}",
   "on {calibration}": "på {calibration}",
+  "queued work of {plugin}": "köat arbete för {plugin}",
   "up to {} px at full resolution, about ${usd} per fill": "upp till {} px i full upplösning, cirka ${usd} per fyllning",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app} kan inte avkoda den här råformatsvarianten än ({}). Du redigerar kamerans inbäddade JPEG-förhandsgranskning, som redan innehåller kamerans bildstil (t.ex. Monokrom) och vitbalans.",
   "{app} could not open its window: {e}": "Det gick inte att öppna fönstret för {app}: {e}",

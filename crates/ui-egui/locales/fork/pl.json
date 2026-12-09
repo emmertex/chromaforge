@@ -2883,6 +2883,7 @@
   "Quality: not scanned": "Jakość: nieskanowane",
   "Quality: rejected": "Jakość: odrzucone",
   "Quality: to review": "Jakość: do przejrzenia",
+  "Queued work that hasn't started yet is lost.": "Praca w kolejce, która jeszcze się nie zaczęła, zostanie utracona.",
   "Queued: it starts when the running preview build finishes": "W kolejce: rozpocznie się, gdy zakończy się bieżące tworzenie podglądów",
   "Quick Develop Settings": "Ustawienia szybkiej obróbki",
   "Quick Settings": "Szybkie ustawienia",

@@ -2709,6 +2709,7 @@
   "Quality: not scanned": "Kvalita: neskórováno",
   "Quality: rejected": "Kvalita: odmítnuto",
   "Quality: to review": "Kvalita: k posouzení",
+  "Queued work that hasn't started yet is lost.": "Práce ve frontě, která ještě nezačala, bude ztracena.",
   "Queued: it starts when the running preview build finishes": "Zařazeno do fronty: spustí se, jakmile doběhne právě běžící tvorba náhled",
   "Quick Develop Settings": "Nastavení rychlého vyvolání",
   "Quick Settings": "Rychlá nastavení",

@@ -752,10 +752,10 @@ impl PendingCall {
     /// the plug-in's namespace data is saved. A call that isn't a job ignores `job`.
     pub fn run_with(&mut self, host: &mut dyn HostApi, job: &dyn JobReporter) -> crate::Outcome {
         if self.job.is_none() {
-            return self.call_once(host, None);
+            return self.call_once(host, None, None);
         }
         if self.slice {
-            let mut outcome = self.call_once(host, Some(job));
+            let mut outcome = self.call_once(host, Some(job), None);
             if outcome.value.is_err() && job.cancelled() {
                 outcome.value = Err(Error::Cancelled);
             }
@@ -763,7 +763,7 @@ impl PendingCall {
         }
         let mut logs: Vec<LogLine> = Vec::new();
         loop {
-            let outcome = self.call_once(host, Some(job));
+            let outcome = self.call_once(host, Some(job), None);
             logs.extend(outcome.logs);
             if logs.len() > MAX_LOG {
                 logs.drain(..logs.len() - MAX_LOG);
@@ -799,7 +799,18 @@ impl PendingCall {
         }
     }
 
-    fn call_once(&mut self, host: &mut dyn HostApi, job: Option<&dyn JobReporter>) -> crate::Outcome {
+    /// [`PendingCall::run`] for a call that isn't a job (a background hook), stopped by `stop`: once it reports
+    /// cancelled, the plug-in's host calls fail ("shutting down" when [`JobReporter::shutting_down`]) and a wait in
+    /// one (`program.run`, `fs.copy`, a transfer) ends. The plug-in's own code isn't interrupted. A job runs as
+    /// [`PendingCall::run_with`].
+    pub fn run_stoppable(&mut self, host: &mut dyn HostApi, stop: &dyn JobReporter) -> crate::Outcome {
+        if self.job.is_some() {
+            return self.run_with(host, stop);
+        }
+        self.call_once(host, None, Some(stop))
+    }
+
+    fn call_once(&mut self, host: &mut dyn HostApi, job: Option<&dyn JobReporter>, stop: Option<&dyn JobReporter>) -> crate::Outcome {
         let plugin = self.plugin.clone();
         let manifest = plugin.manifest();
         // never more than this module's own manifest asks for: after an update the cell holds the
@@ -825,6 +836,7 @@ impl PendingCall {
             fields: &manifest.settings,
             read_only: self.read_only,
             job,
+            stop,
             askable: &self.askable,
             denied: &self.denied,
             asking: self.asking,

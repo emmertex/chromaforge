@@ -2684,6 +2684,7 @@
   "Quality: not scanned": "Якість: не оцінено",
   "Quality: rejected": "Якість: відхилено",
   "Quality: to review": "Якість: на перегляд",
+  "Queued work that hasn't started yet is lost.": "Робота в черзі, яка ще не почалася, буде втрачена.",
   "Queued: it starts when the running preview build finishes": "У черзі: розпочнеться, коли завершиться поточна збірка попередніх переглядів",
   "Quick Develop Settings": "Налаштування швидкої обробки",
   "Quick Settings": "Швидкі налаштування",

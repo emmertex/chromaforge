@@ -281,6 +281,7 @@
   "denied on {date}": "abgelehnt am {date}",
   "its manifest has no {link} link": "sein Manifest hat keinen Link {link}",
   "on {calibration}": "auf {calibration}",
+  "queued work of {plugin}": "Warteschlange von {plugin}",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app} kann diese RAW-Variante noch nicht dekodieren ({}). Du bearbeitest die eingebettete JPEG-Vorschau der Kamera. Sie enthält bereits deren Bildstil (z. B. Monochrom) und Weißabgleich.",
   "{app} could not open its window: {e}": "{app} konnte sein Fenster nicht öffnen: {e}",
   "{app} could not open its window: {e}\n\nThe log file has the details: {path}": "{app} konnte sein Fenster nicht öffnen: {e}\n\nEinzelheiten stehen in der Protokolldatei: {path}",

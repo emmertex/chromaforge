@@ -281,6 +281,7 @@
   "denied on {date}": "{date} に拒否",
   "its manifest has no {link} link": "マニフェストに {link} のリンクがありません",
   "on {calibration}": "{calibration} 上",
+  "queued work of {plugin}": "{plugin} のキューにある作業",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app}はこのRAWの形式（{}）をまだデコードできません。カメラの埋め込みJPEGプレビューを編集しています。このプレビューには、カメラのピクチャースタイル（モノクロなど）とホワイトバランスがすでに反映されています",
   "{app} could not open its window: {e}": "{app}のウィンドウを開けませんでした: {e}",
   "{app} could not open its window: {e}\n\nThe log file has the details: {path}": "{app}のウィンドウを開けませんでした: {e}\n\n詳しくはログファイルをご覧ください: {path}",

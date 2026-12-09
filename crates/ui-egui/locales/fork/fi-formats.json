@@ -301,6 +301,7 @@
   "denied on {date}": "evätty {date}",
   "its manifest has no {link} link": "sen manifestissa ei ole linkkiä {link}",
   "on {calibration}": "pohjana {calibration}",
+  "queued work of {plugin}": "laajennuksen {plugin} jonossa oleva työ",
   "up to {} px at full resolution, about ${usd} per fill": "enintään {} px täydellä tarkkuudella, noin ${usd} täyttöä kohden",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "{app} ei vielä osaa purkaa tätä raw-muunnelmaa ({}). Muokkaat kameran upotettua JPEG-esikatselua, joka sisältää jo kameran kuvatyylin (esim. mustavalkoinen) ja valkotasapainon.",
   "{app} could not open its window: {e}": "Ikkunan avaaminen epäonnistui ({app}): {e}",

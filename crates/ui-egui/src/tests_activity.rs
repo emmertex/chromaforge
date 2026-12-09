@@ -609,6 +609,21 @@ fn cancelling_the_question_after_the_wait_forgets_that_the_wait_ran_out() {
     assert!(h.app.quit_wait_timed_out.is_none(), "and forgets the wait");
 }
 
+/// Quit Anyway, then Cancel at a later question (unsaved changes, or the backup): the app stays open, and plug-in
+/// background work isn't held back for the rest of the session as though it were still quitting.
+#[test]
+fn cancelling_a_later_question_after_quit_anyway_lets_background_work_start_again() {
+    for prompt in [crate::QuitPrompt::Unsaved("changes not saved".into()), crate::QuitPrompt::Backup("back up?".into())] {
+        let mut h = demo();
+        h.app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
+        assert!(h.app.session.activity.shutting_down());
+        h.app.quit_prompt = Some(prompt);
+        click(&mut h, "button:quitCancel");
+        assert!(h.app.quit_prompt.is_none() && !h.quit_requested(), "Cancel keeps the app open");
+        assert!(!h.app.session.activity.shutting_down(), "and the app is no longer quitting");
+    }
+}
+
 /// Both kinds at once: the prompt names the task quitting stops and the one it may cut off, each with its own words;
 /// a task that loses nothing when cut off is in neither.
 #[test]

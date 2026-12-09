@@ -347,6 +347,7 @@
   "new, inside {parent}": "ახალი, {parent}-ში",
   "on {calibration}": "{calibration}-ზე",
   "on {n} photos": "ფოტოებზე: {n}",
+  "queued work of {plugin}": "{plugin}-ის რიგში მყოფი სამუშაო",
   "up to {} px at full resolution, about ${usd} per fill": "სრული გარჩევადობით {} px-მდე, დაახლ. ${usd} თითო შევსებაზე",
   "{app} stopped unexpectedly: {e}": "{app} მოულოდნელად გაჩერდა: {e}",
   "{app} stopped unexpectedly: {e}\n\nThe log file has the details: {path}": "{app} მოულოდნელად გაჩერდა: {e}\n\nდეტალები ჟურნალის ფაილშია: {path}",

@@ -1747,6 +1747,57 @@ fn program_run_waits_for_the_program_and_its_folder_goes_with_the_call() {
     assert!(host.stopped && host.ran.is_empty());
 }
 
+/// A call that isn't a job, stopped as Quit Anyway stops a background hook
+/// ([`lcc_plugins::PendingCall::run_stoppable`]): a `program.run` wait in progress ends, later host calls fail with
+/// "shutting down", and the `job.*` calls stay a job's.
+#[test]
+fn a_stopped_call_that_isnt_a_job_ends_its_program_wait_and_its_later_calls_fail() {
+    let _one = CONV_RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bg = json!({"method": "program.run", "params": {"program": "bg"}});
+    let why = json!({"method": "job.stopReason", "params": {}});
+    let run = |stop: &dyn lcc_plugins::JobReporter, host: &mut Runner| {
+        let mut m = Manager::in_memory();
+        m.install_bytes_by_user(&fs_module(RUN_PROGRAMS, &[bg.clone(), bg.clone(), why.clone()]), Some(run_grant(&["bg"])), false).unwrap();
+        let lcc_plugins::Begun::Call(mut call) = m.begin_command("test.plugin", "go", &json!({}), &[], &Value::Null, host).unwrap() else {
+            panic!("no prepare step")
+        };
+        let outcome = call.run_stoppable(host, stop);
+        let _ = m.end(*call, Some(outcome));
+        replies(&m)
+    };
+    // never stopped: it runs as a plain call
+    let mut host = Runner { looks: 10, ..Default::default() };
+    let r = run(&lcc_plugins::Unwatched, &mut host);
+    assert_eq!((r[0]["ok"]["code"].as_i64(), r[1]["ok"]["code"].as_i64()), (Some(3), Some(3)), "{r:?}");
+    assert!(!host.stopped);
+    // stopped by a quit while the first program runs
+    let mut host = Runner { looks: 10, ..Default::default() };
+    let r = run(&QuitLater(Default::default()), &mut host);
+    assert!(host.stopped && host.ran.is_empty(), "the wait ended and nothing came back");
+    let e = r[0]["error"].as_str().unwrap_or_default();
+    assert!(e.contains("shutting down") && e.contains("goes on"), "the wait says why it ended: {r:?}");
+    assert!(r[1]["error"].as_str().is_some_and(|e| e == "shutting down"), "a later call fails: {r:?}");
+    assert!(r[2]["error"].as_str().is_some_and(|e| e.contains("job")), "job.stopReason stays a job's: {r:?}");
+}
+
+/// The app quits once the call has asked twice (after it began).
+struct QuitLater(std::cell::Cell<u32>);
+
+impl lcc_plugins::JobReporter for QuitLater {
+    fn progress(&self, _: u64, _: u64, _: lcc_plugins::JobUnit) {}
+    fn detail(&self, _: &str) {}
+    fn item_done(&self) {}
+    fn item_failed(&self, _: &str) {}
+    fn cancelled(&self) -> bool {
+        self.0.set(self.0.get() + 1);
+        self.0.get() > 1
+    }
+    fn shutting_down(&self) -> bool {
+        // (doesn't count as an ask)
+        self.0.get() > 1
+    }
+}
+
 /// A job cancelled once it has been asked twice (after the call began).
 struct CancelLater(std::cell::Cell<u32>);
 

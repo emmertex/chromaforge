@@ -300,6 +300,7 @@
   "denied on {date}": "ditolak pada {date}",
   "its manifest has no {link} link": "manifesnya tidak memiliki tautan {link}",
   "on {calibration}": "pada {calibration}",
+  "queued work of {plugin}": "pekerjaan antrean {plugin}",
   "up to {} px at full resolution, about ${usd} per fill": "hingga {} px pada resolusi penuh, sekitar ${usd} per isian",
   "{app} can't decode this raw variant yet ({}). You're editing the camera's embedded JPEG preview, which already includes the camera's picture style (e.g. Monochrome) and white balance.": "Varian raw ini belum dapat didekode oleh {app} ({}). Anda sedang mengedit pratinjau JPEG tersemat dari kamera, yang sudah menyertakan gaya gambar kamera (mis. Monokrom) dan white balance.",
   "{app} could not open its window: {e}": "Jendela {app} tidak dapat dibuka: {e}",

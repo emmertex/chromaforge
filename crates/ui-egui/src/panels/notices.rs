@@ -142,14 +142,39 @@ pub fn may_close(app: &mut LccApp) -> bool {
     }
 }
 
-/// Rows of plug-in work the quit prompt names apart: a job, a wait for a program a plug-in opened.
+/// Rows of plug-in work the quit prompt names apart: a job or an item of queued work, a wait for a program a plug-in
+/// opened, a background hook (a watch folder's, a timer's).
 fn is_plugin_work(t: &lcc_engine::activity::TaskInfo) -> bool {
-    matches!(t.kind, "pluginJob" | "pluginProgram")
+    matches!(t.kind, "pluginJob" | "pluginProgram" | "pluginBackground")
+}
+
+/// The plug-in whose queued work (`job.spawn`) row `t` is, if it is one.
+fn queue_of(t: &lcc_engine::activity::TaskInfo) -> Option<&str> {
+    t.templates.as_ref()?.names.iter().find(|(k, _)| *k == "queued").map(|(_, v)| v.as_str())
+}
+
+/// What the quit prompt names for plug-in rows: each one's label, but a plug-in's queued work once, however many
+/// items it has; and whether a queue has items waiting (more than the one running).
+fn plugin_work_names(plugins: &[lcc_engine::activity::TaskInfo]) -> (Vec<String>, bool) {
+    let mut names = Vec::new();
+    let mut queues: Vec<&str> = Vec::new();
+    let mut waiting = false;
+    for t in plugins {
+        match queue_of(t) {
+            Some(q) if queues.contains(&q) => waiting = true,
+            Some(q) => {
+                queues.push(q);
+                names.push(crate::i18n::tr_format!("queued work of {plugin}", plugin = q));
+            }
+            None => names.push(crate::panels::activity::label_text(t)),
+        }
+    }
+    (names, waiting)
 }
 
 /// What the quit prompt says about running tasks: the ones quitting stops, the plug-ins it tells to wind down, and the
 /// ones it can't stop and may cut off; `None` when none is running.
-fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
+pub(crate) fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
     let names = |tasks: &[lcc_engine::activity::TaskInfo]| tasks.iter().map(crate::panels::activity::label_text).collect::<Vec<_>>().join(", ");
     let (running, must) = (activity.running_cancellable(), activity.running_must_finish());
     let (plugins, running): (Vec<_>, Vec<_>) = running.into_iter().partition(is_plugin_work);
@@ -158,18 +183,21 @@ fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
         1 => Some(crate::i18n::tr_format!("1 task is still running: {names}. Quitting stops it.", names = names(&running))),
         n => Some(crate::i18n::tr_format!("{n} tasks are still running: {names}. Quitting stops them.", n = n, names = names(&running))),
     };
-    let told = match plugins.len() {
+    let (work, queued) = plugin_work_names(&plugins);
+    let told = match work.len() {
         0 => None,
         1 => Some(crate::i18n::tr_format!(
             "1 plug-in is still working: {names}. Quitting tells it the app is shutting down and gives it a few seconds to finish; what it hasn't saved by then is lost.",
-            names = names(&plugins)
+            names = work.join(", ")
         )),
         n => Some(crate::i18n::tr_format!(
             "{n} plug-ins are still working: {names}. Quitting tells them the app is shutting down and gives them a few seconds to finish; what they haven't saved by then is lost.",
             n = n,
-            names = names(&plugins)
+            names = work.join(", ")
         )),
     };
+    // the items not started yet never run
+    let lost = queued.then(|| crate::i18n::tr("Queued work that hasn't started yet is lost.").to_string());
     // the app never ends a program a plug-in opened (it may hold the user's work)
     let keeps = plugins
         .iter()
@@ -180,7 +208,7 @@ fn tasks_question(activity: &lcc_engine::activity::Activity) -> Option<String> {
         1 => Some(crate::i18n::tr_format!("1 task can't be stopped and may be cut off if you quit now: {names}.", names = names(&must))),
         n => Some(crate::i18n::tr_format!("{n} tasks can't be stopped and may be cut off if you quit now: {names}.", n = n, names = names(&must))),
     };
-    let parts: Vec<String> = [stops, told, keeps, cut].into_iter().flatten().collect();
+    let parts: Vec<String> = [stops, told, lost, keeps, cut].into_iter().flatten().collect();
     (!parts.is_empty()).then(|| parts.join(" "))
 }
 
@@ -427,8 +455,10 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Choice::Retry => app.exit_backup = Some(true),
             Choice::QuitAnyway => app.exit_backup = Some(false),
             Choice::Cancel | Choice::Ok => {
-                // this quit is over: a later one doesn't log that its tasks outlasted this one's wait
+                // this quit is over: a later one doesn't log that its tasks outlasted this one's wait, and plug-in
+                // background work starts again
                 app.quit_wait_timed_out = None;
+                app.session.activity.quit_called_off();
                 return;
             }
         }
@@ -463,6 +493,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             Choice::Cancel | Choice::Ok => {
                 app.quit_prompt = None;
                 app.quit_wait_timed_out = None;
+                app.session.activity.quit_called_off();
             }
         }
         return;

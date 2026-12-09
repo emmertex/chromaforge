@@ -2713,6 +2713,7 @@
   "Quality: not scanned": "Qualità: non analizzata",
   "Quality: rejected": "Qualità: rifiutata",
   "Quality: to review": "Qualità: da rivedere",
+  "Queued work that hasn't started yet is lost.": "Il lavoro in coda non ancora iniziato va perso.",
   "Queued: it starts when the running preview build finishes": "In coda: inizia quando termina la generazione delle anteprime in corso",
   "Quick Develop Settings": "Impostazioni dello sviluppo rapido",
   "Quick Settings": "Impostazioni rapide",

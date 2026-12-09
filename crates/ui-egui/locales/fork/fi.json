@@ -2823,6 +2823,7 @@
   "Quality: not scanned": "Laatu: ei skannattu",
   "Quality: rejected": "Laatu: hylätty",
   "Quality: to review": "Laatu: tarkistettava",
+  "Queued work that hasn't started yet is lost.": "Jonossa oleva työ, joka ei ole vielä alkanut, menetetään.",
   "Queued: it starts when the running preview build finishes": "Jonossa: alkaa, kun käynnissä oleva esikatselujen muodostus valmistuu",
   "Quick Develop Settings": "Pikakehityksen asetukset",
   "Quick Settings": "Pika-asetukset",

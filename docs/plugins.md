@@ -381,12 +381,14 @@ Plug-in Manager show which program it is, not how the plug-in will use it.
 
 ## Quitting
 
-When the user quits while a job or a program wait runs, the quit prompt names each plug-in and what
-it is doing ("Go Far (Job Tools)", "Waiting for DxO PureRAW to finish (Edit in DxO PureRAW)") and
-says that quitting tells it the app is shutting down and gives it a few seconds to finish, and that
-a program a plug-in opened keeps running. The prompt follows the work while it is open: a job or a
-run that ends leaves it at once, with its normal end; with none left the prompt says so, and Quit
-still quits.
+When the user quits while a job, queued work, a background hook or a program wait runs, the quit
+prompt names each plug-in and what it is doing ("Go Far (Job Tools)", "queued work of Job Tools",
+"Running a timer (Watch Tools)", "Waiting for DxO PureRAW to finish (Edit in DxO PureRAW)") and says
+that quitting tells it the app is shutting down and gives it a few seconds to finish, that queued
+work not yet started is lost, and that a program a plug-in opened keeps running. A plug-in's queued
+work is named once, however many items it has. The prompt follows the work while it is open: work
+that ends leaves it at once, with its normal end; with none left the prompt says so, and Quit still
+quits.
 
 On Quit Anyway:
 
@@ -394,21 +396,32 @@ On Quit Anyway:
   `"shutdown"` (✕ gives `"user"`); its next host call fails with "shutting down". A program wait's
   `program.end` runs with `status: "quit"` (✕ gives `cancelled`). A job or run that ended on its own
   before the signal reached it gets its normal end (its last reply, `program.end` with `exited`).
+- **Queued work** (`job.spawn`): the item running gets a job's signal and window; the items still
+  queued are dropped without running, and the plug-in's log names each.
+- **Background hooks** (`watch`, `timer`): a hook that is running gets no `job.*` calls (they stay
+  a job's), so its signal is that its next host call fails with "shutting down", and a
+  `program.run`, `fs.copy` or transfer it is waiting in ends. It gets the window like a job. A hook
+  still waiting for its plug-in doesn't run, and once quitting has begun no new hook or timer call
+  starts.
+- **`program.run`** (in a job, queued work or a background hook): the wait ends at once; the
+  program keeps running and keeps its run folder until it exits, as after a stop.
 - **The window.** Each gets 2 seconds (`PLUGIN_QUIT_WINDOW`, shorter than the 5 seconds the app
   waits for all its tasks) to reply. A job whose last reply comes in time (no `continue`, no error)
   keeps its held writes: they are applied as one undo step before the app closes the library. A `program.end`
   hook's catalog requests made in time are answered.
-- **After the window** the app stops waiting: a job's held writes are dropped (also when its reply
-  comes later), a `program.end` hook's catalog requests are refused ("shutting down"; one already
-  sent as the window ends may still be answered), and the app exits with the call still running.
+- **After the window** the app stops waiting: a job's or queued item's held writes are dropped
+  (also when its reply comes later), a `program.end` or background hook's catalog requests are
+  refused ("shutting down"; one already sent as the window ends may still be answered), a
+  `program.end` hook still waiting for its plug-in never runs, and the app exits with the call still
+  running.
   It never ends a program a plug-in started; the program keeps running, as after "Stop Waiting".
 - **The log.** What happened to each (replied or stopped within its window, didn't reply, left a
-  program running) goes to the plug-in's log and the app's log (`plug-in <id>: quit: …`). The
+  program running, queued items dropped) goes to the plug-in's log and the app's log (`plug-in <id>: quit: …`). The
   plug-in's log is gone once the app exits; the app's log file (`logs/` in the settings folder) keeps it.
 
 What a plug-in should do with it: check `job.cancelled` (or `job.stopReason`) between steps, and on
 `"shutdown"` stop at once and reply with what is safe to keep, without starting new host calls;
-they fail. In `program.end` with `quit`, read only what the program has finished; don't wait for
+they fail. A background hook that sees a host call fail with "shutting down" returns at once. In `program.end` with `quit`, read only what the program has finished; don't wait for
 it. Data the plug-in must not lose goes into its namespace between calls (saved after each
 `continue`), not into a long final call.
 
@@ -582,8 +595,10 @@ as a job, off the thread that asked:
   goes on). A command the user runs meanwhile is still
   refused as busy while a call runs.
 - **Ending:** as a job's: its row goes, the last reply's `message` is shown, and an error is
-  shown and logged (the app's report of the ended job carries `spawned: true` and no `command`). Work still queued when the app quits is lost; a plug-in that must not lose it keeps
-  its own list (its namespace or a file) and queues again on its next call.
+  shown and logged (the app's report of the ended job carries `spawned: true` and no `command`). Quit
+  Anyway stops the item running as it stops a job, and drops the items still queued without
+  running them ([Quitting](#quitting)); a plug-in that must not lose them keeps its own list (its
+  namespace or a file) and queues again on its next call.
 - Queued work reads the catalog as jobs do: answered by the window between frames, refused in a
   session with no window (headless CLI or MCP).
 
@@ -643,7 +658,8 @@ own, so a folder on a share that stopped answering holds up nothing else.
   "Running a timer (Plug-in)", kind `pluginBackground`), and waits while the plug-in is busy (a
   slice of its queued work, another hook) for up to ten minutes. Its catalog requests are answered
   by the window, which a call wakes when it is idle, as a `program.end` hook's are; a session with no window (headless
-  CLI or MCP) runs no background work.
+  CLI or MCP) runs no background work. The row's ✕ stops a call still waiting for its plug-in; once
+  it runs it has no ✕, but Quit Anyway still reaches it ([Quitting](#quitting)).
 - A folder that can't be read (a disk unplugged) is noted once in the plug-in's log and looked at
   again every 10 seconds, and its watch is kept meanwhile; when it is back, the log says so and
   watching goes on, files new since then handed over. A watched folder swapped for a link to
@@ -2102,13 +2118,15 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
 - A job that keeps replying `continue` runs until it is stopped; nothing caps the number of its
   calls. With `wait` from the CLI, only ending the process stops it.
 - While a job holds its plug-in busy, a `program.end` hook of that plug-in waits up to ten
-  minutes, as for any busy plug-in; a job still running then drops the hook, with a warning in the
-  app's log.
+  minutes, as for any busy plug-in (after Quit Anyway, only until the app gives up on it); a job
+  still running then drops the hook, with a warning in the app's log.
 - Quit Anyway waits for the call then running only up to the plug-in window ([Quitting](#quitting));
   after it the app exits with the call still running, and what that call wrote to its namespace is
-  lost. Queued work (`job.spawn`), background hooks and `program.run` don't get the window yet.
+  lost. A background hook learns of the quit only through its failing host calls: there is no
+  `job.stopReason` outside a job.
 - A plug-in call that has started can't be interrupted (✕ takes effect between plug-ins, and
-  between a job's calls; only a job's `fs.copy` and `program.run` wait stop at once), and one
+  between a job's calls; only a job's `fs.copy` and `program.run` wait stop at once, and, at Quit
+  Anyway, a background hook's), and one
   export's hooks run at a time: hooks for an export that ends while the previous ones still run
   are skipped with a message.
 - Background work runs only in the app with its window: a headless session (CLI, MCP) keeps a
@@ -2116,11 +2134,11 @@ filters turn it (long edge 2048, cached per photo and stack; a change of the sta
   is closed (or the plug-in is disabled) are not handed over when it starts again; the plug-in
   can list the folder itself (`fs.list`). A watch hook that fails doesn't get its files again.
 - Queued work (`job.spawn`) lives only in the running app: what is still queued when the app quits
-  is lost, and nothing calls the handler again on the next start. A hook that waits for a slice
+  is dropped unrun (the plug-in's log counts it), and nothing calls the handler again on the next start. A hook that waits for a slice
   holds up what called it (an import waits for its `beforeImport`) and gives up after ten minutes,
   failing as a busy plug-in's hook does. A `convert.toDng` can't be stopped halfway, and outside a job a
-  `program.run` stops waiting when the call's budget runs out (the program goes on, its results
-  unread).
+  `program.run` stops waiting when the call's budget runs out, or in a background hook at Quit Anyway; the program goes
+  on, its results unread.
 - A chunked write (`fs.writeBegin`) can't span a job's `{continue}` slices: it ends with the call
   that opened it. `fs.copy` copies one file per call, checked only after it is written.
 - Beyond the manifest's own roots and hosts, a plug-in reaches only one folder or host per
