@@ -230,7 +230,7 @@ impl Session {
 
     /// Queue `key` on the teeth queue ([`crate::analysis_pool`]: a few run at a time behind one activity row, the photo
     /// on screen first); [`Session::retouch_poll`] applies it.
-    fn segment_parts_later(&mut self, key: &RetouchKey) -> crate::Result<()> {
+    pub(crate) fn segment_parts_later(&mut self, key: &RetouchKey) -> crate::Result<()> {
         let analyse_with = self.parts_analyser(key)?;
         let (job, look) = self.parts_render(key.photo).map_err(crate::EngineError::Other)?;
         #[cfg(any(feature = "sam", test))]

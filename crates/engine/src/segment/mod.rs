@@ -29,6 +29,8 @@ pub mod subject;
 mod worker;
 
 #[cfg(test)]
+pub(crate) use parts::RetouchKey;
+#[cfg(test)]
 pub(crate) use skin::SKIPPED;
 #[cfg(feature = "sam")]
 pub(crate) use skin::face_model;

@@ -875,3 +875,35 @@ fn stop_all_empties_the_skin_queue_within_a_second() {
     wait_for("the row goes", 30, || s.activity.list().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn gated_parts_stub(rgb: &[u8], w: usize, h: usize, parts: &[lcc_develop::PartRequest]) -> Vec<lcc_develop::RetouchMask> {
+    use std::sync::atomic::Ordering;
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !FLOOD_GATE.load(Ordering::SeqCst) && std::time::Instant::now() < end {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    parts_stub(rgb, w, h, parts)
+}
+
+/// Retouch's teeth finder starts a thread, a render and an activity row for every photo that asks. Smooth Skin doing
+/// the same took an import of 240 raws past 25 GB and the app died.
+#[test]
+fn hundreds_of_teeth_analyses_queue_behind_one_row() {
+    let _serial = FLOOD_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    use std::sync::atomic::Ordering;
+    const N: usize = 300;
+    let (mut s, ids, dir) = many_face_session("teeth-flood", N);
+    s.segmenter.parts.stub = Some(gated_parts_stub);
+    FLOOD_GATE.store(false, Ordering::SeqCst);
+    for id in &ids {
+        let parts = vec![lcc_develop::PartRequest { part: lcc_develop::RetouchPart::Teeth, person: 0 }];
+        let key = crate::segment::RetouchKey { photo: *id, parts, orientation: Orientation::default() };
+        s.segment_parts_later(&key).unwrap();
+    }
+    let rows = skin_rows(&s);
+    FLOOD_GATE.store(true, Ordering::SeqCst);
+    assert_eq!(rows.len(), 1, "one row for {N} photos, not one each: {} rows", rows.len());
+    assert_eq!((rows[0].label.as_str(), rows[0].total, rows[0].cancellable), ("Finding teeth", N as u64, true));
+    wait_for("the row goes when the queue is empty", 90, || s.activity.list().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
