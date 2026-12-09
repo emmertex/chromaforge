@@ -17,6 +17,7 @@
 //!   rectangle inside the source (`1 / max` of the bracket over the frame's border radii).
 //! - vignetting: relative illumination in percent at the source radius; the correction is the gain `100 / V`.
 
+use crate::opcodes::OpticalFrame;
 use crate::{Opcode, Rect};
 use lcc_tiff::Ifd;
 
@@ -279,25 +280,33 @@ fn solve<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Option<[f64; 
 
 /// The warp (distortion with the frame-filling zoom) for a recorded image of `w × h` pixels.
 fn warp(model: &str, ifd: &Ifd, w: usize, h: usize) -> Option<Opcode> {
+    // (`half` is the table's scale, the recorded image's half diagonal in pixel-edge units: not the frame's radius)
     let half = (w as f64).hypot(h as f64) / 2.0;
     let table = read(model, ifd, DISTORTION, half)?;
     // Percent: anything beyond a third is not distortion; an all-zero table has nothing to correct.
     if table.values.iter().any(|d| d.abs() > 30.0) || table.values.iter().all(|d| *d == 0.0) {
         return None;
     }
-    let (cw, ch) = (w as f64 - 1.0, h as f64 - 1.0);
-    let nearest = cw.min(ch) / cw.hypot(ch);
+    // The recorded image is the active area and the tables are centred on it: DNG normalises by the farthest corner of
+    // the frame, so the nearest edge sits at `nearest` of it
+    let frame = recorded_frame(w, h);
+    let nearest = (w.min(h) as f64 - 1.0) / 2.0 / frame.radius();
     let g = Geometry { table: Some(&table), zoom: zoom(&table, nearest)? };
     let k = polynomial(|r| g.source(r))?;
-    // The recorded image is the active area and the tables are centred on it: DNG normalises by the farthest
-    // corner, which is the half diagonal used here.
-    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: [0.5, 0.5] })
+    Some(Opcode::WarpRectilinear { planes: vec![[k[0], k[1], k[2], k[3], 0.0, 0.0]], center: frame.relative_centre(), header: Default::default() })
+}
+
+/// The frame of a recorded image of `w × h` pixels: the tables are centred on it, so the optical centre is the middle and
+/// DNG's radius 1 is the distance from there to a corner of the `(w - 1) × (h - 1)` box.
+fn recorded_frame(w: usize, h: usize) -> OpticalFrame {
+    OpticalFrame::new(w, h, [0.5, 0.5])
 }
 
 /// Radial illumination gain `100 / V` as DNG `FixVignetteRadial` (`1 + k0 r² + … + k4 r¹⁰`).
 fn vignette(model: &str, ifd: &Ifd, w: usize, h: usize) -> Option<Opcode> {
     let half = (w as f64).hypot(h as f64) / 2.0;
     let t = read(model, ifd, VIGNETTING, half)?;
+    let centre = recorded_frame(w, h).relative_centre();
     if t.values.iter().any(|v| !(10.0..=130.0).contains(v)) {
         return None;
     }
@@ -314,7 +323,7 @@ fn vignette(model: &str, ifd: &Ifd, w: usize, h: usize) -> Option<Opcode> {
     if error > MAX_GAIN_ERROR || (0..=SAMPLES).any(|j| 1.0 + basis(j as f64 / SAMPLES as f64).iter().zip(k).map(|(a, b)| a * b).sum::<f64>() < 0.5) {
         return None;
     }
-    Some(Opcode::FixVignetteRadial { k, center: [0.5, 0.5] })
+    Some(Opcode::FixVignetteRadial { k, center: centre, header: Default::default() })
 }
 
 /// The lens corrections of a RAF whose camera `model` was validated (anything else, and any table that is not in
@@ -324,7 +333,12 @@ pub(super) fn corrections(model: &str, raw: &Ifd, active: Rect) -> Vec<Opcode> {
     if !VALIDATED.contains(&model) || active.width < 2 || active.height < 2 {
         return Vec::new();
     }
-    warp(model, raw, active.width, active.height).into_iter().chain(vignette(model, raw, active.width, active.height)).collect()
+    // Vignette first, then warp. The vignetting table is the relative illumination at the radius in the recorded image
+    // (see the module docs), so the gain belongs to the picture as recorded: an opcode list acts in order, each opcode
+    // on the picture the one before made, and the warp that follows then moves the gained pixels. (The develop
+    // pipeline reads a vignette at the source position whatever the list order, which is the same thing for this
+    // order and not for the reverse.)
+    vignette(model, raw, active.width, active.height).into_iter().chain(warp(model, raw, active.width, active.height)).collect()
 }
 
 #[cfg(test)]
@@ -370,7 +384,9 @@ mod tests {
     #[test]
     fn x_t4_tables_become_a_warp_and_a_vignette_gain() {
         let ops = corrections("X-T4", &xt4(), XT4_AREA);
-        let [Opcode::WarpRectilinear { planes, center }, Opcode::FixVignetteRadial { k, center: vc }] = ops.as_slice() else { panic!("{ops:?}") };
+        let [Opcode::FixVignetteRadial { k, center: vc, .. }, Opcode::WarpRectilinear { planes, center, .. }] = ops.as_slice() else {
+            panic!("{ops:?}")
+        };
         assert_eq!((*center, *vc), ([0.5, 0.5], [0.5, 0.5]));
         assert_eq!(planes.len(), 1, "no colour planes: lateral CA is not applied");
         // barrel distortion: zoomed to fill the frame, the corner samples inside the raw (-6.4 % bracket; the measured
@@ -397,7 +413,9 @@ mod tests {
         // model: source = s · r · (1 + k1 r² + k2 r⁴ + k3 r⁶), r in half diagonals.
         let measured = [1.0299688, -0.1024252, 0.0195257, 0.0183398];
         let ops = corrections("X-T4", &xt4(), XT4_AREA);
-        let Opcode::WarpRectilinear { planes, .. } = &ops[0] else { panic!() };
+        let Some(Opcode::WarpRectilinear { planes, .. }) = ops.iter().find(|op| matches!(op, Opcode::WarpRectilinear { .. })) else {
+            panic!("{ops:?}")
+        };
         for i in 2..=20 {
             let r = i as f64 / 20.0;
             let r2 = r * r;
@@ -482,7 +500,7 @@ mod tests {
         };
         // X-S20 on its uncropped 26 MP sensor emits both WarpRectilinear and FixVignetteRadial
         let ops = corrections("X-S20", &ifd, XT4_AREA);
-        let [Opcode::WarpRectilinear { planes, center: wc }, Opcode::FixVignetteRadial { k, center: vc }] = ops.as_slice() else {
+        let [Opcode::FixVignetteRadial { k, center: vc, .. }, Opcode::WarpRectilinear { planes, center: wc, .. }] = ops.as_slice() else {
             panic!("expected warp and vignette for X-S20: {ops:?}");
         };
         assert_eq!((*wc, *vc), ([0.5, 0.5], [0.5, 0.5]));

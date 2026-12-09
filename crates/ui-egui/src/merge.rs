@@ -837,15 +837,28 @@ mod tests {
         use lcc_raw::pixel_shift::{HeaderError as H, MetadataField, SeriesError as S};
         let text = |r: R| refusal_text(&r);
         let frame = |why: H| text(R::NotFrame { name: "A.NEF".into(), why });
-        assert!(frame(H::NotPixelShift).contains("A.NEF is not a pixel-shift frame"));
+        // the cause is in the key words (the wording may change; the file or photo named, and what is wrong with it, may not)
+        let says = |t: &str, words: &[&str], not: &[&str]| {
+            for w in words {
+                assert!(t.contains(w), "{t:?} should say {w:?}");
+            }
+            for w in not {
+                assert!(!t.contains(w), "{t:?} should not say {w:?}");
+            }
+        };
+        says(&frame(H::NotPixelShift), &["A.NEF", "pixel-shift"], &["damaged", "could not be read"]);
         for damaged in [H::Malformed, H::NoExifIfd, H::MakerNoteUnreadable, H::IncompletePixelShiftTags] {
             let t = frame(damaged.clone());
-            assert!(t.contains("A.NEF") && t.contains("damaged or cut short"), "{damaged:?}: {t}");
+            says(&t, &["A.NEF", "damaged"], &["is not a pixel-shift frame"]);
         }
-        assert!(frame(H::Unreadable("disk".into())).contains("could not be read: disk"));
-        assert!(text(R::Series(S::NoTime(3))).contains("Photo 3 has no capture time"));
-        assert!(text(R::Series(S::NoCounter(4))).contains("Photo 4 has no exposure counter"));
-        assert!(text(R::Series(S::IncompleteMetadata { field: MetadataField::Lens, photo: 5 })).contains("Photo 5 lacks"));
+        says(&frame(H::Unreadable("disk".into())), &["A.NEF", "disk", "read"], &["damaged", "is not a pixel-shift frame"]);
+        let no_time = text(R::Series(S::NoTime(3)));
+        let no_counter = text(R::Series(S::NoCounter(4)));
+        let lacks = text(R::Series(S::IncompleteMetadata { field: MetadataField::Lens, photo: 5 }));
+        says(&no_time, &["3", "time"], &["4", "5"]);
+        says(&no_counter, &["4", "counter"], &["3", "5"]);
+        says(&lacks, &["5"], &["3", "4"]);
+        assert!(no_time != no_counter && no_counter != lacks && no_time != lacks, "each series refusal has its own sentence");
     }
 
     #[test]

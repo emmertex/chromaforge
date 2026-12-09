@@ -70,6 +70,11 @@ fn meta_of(m: &lcc_meta::Metadata) -> (Meta, Option<String>) {
 /// Lens corrections embedded in a raw's `OpcodeList3` (`WarpRectilinear`, `WarpRectilinear2`, `FixVignetteRadial`: a DNG's own, or the
 /// raw reader's equivalent of the camera's correction, e.g. Panasonic / Leica RW2 distortion), re-expressed for the
 /// default-cropped, EXIF-oriented image. These are the only "profile" corrections the app applies.
+///
+/// What the lens keeps is not the whole list: without a `WarpRectilinear2` the first `WarpRectilinear` and the first
+/// `FixVignetteRadial`, with one up to `WARP_STAGES` warp stages in list order (the rest are not drawn), and the
+/// vignette is read at the source position whatever its place in the list. `lcc_raw::opcodes::apply_list3` applies
+/// every opcode in list order instead; `tests_lens_parity.rs` pins where the two agree and where they do not.
 pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens> {
     use lcc_develop::{EmbeddedLens, EmbeddedVignette, EmbeddedWarp, EmbeddedWarpStage, WARP_STAGES};
     use lcc_geom::Point;
@@ -78,19 +83,13 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
     if aw < 2.0 || ah < 2.0 {
         return None;
     }
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let (cx0, cy0, cw, ch) =
-        if c.width == 0 || c.height == 0 { (0.0, 0.0, aw, ah) } else { (c.x as f64, c.y as f64, c.width as f64, c.height as f64) };
-    let long = cw.max(ch);
-    // opcode centres are relative to the (uncropped) active area, in pixel-index units
+    let c = raw.default_crop();
+    let (cx0, cy0, cw, ch) = (c.x as f64, c.y as f64, c.width as f64, c.height as f64);
+    // opcode centres are relative to the (uncropped) active area; the lens keeps them in the cropped image's pixel-edge units
     let centre = |rel: [f64; 2]| -> (Point, f64) {
-        let (px, py) = (rel[0] * (aw - 1.0), rel[1] * (ah - 1.0));
-        let m = [(0.0, 0.0), (aw - 1.0, 0.0), (0.0, ah - 1.0), (aw - 1.0, ah - 1.0)]
-            .iter()
-            .map(|&(x, y)| (x - px).hypot(y - py))
-            .fold(0.0, f64::max)
-            .max(1e-9);
-        (Point::new((px + 0.5 - cx0) / cw, (py + 0.5 - cy0) / ch), m / long)
+        let frame = lcc_raw::opcodes::OpticalFrame::new(raw.active_area.width, raw.active_area.height, rel);
+        let (c, radius) = frame.in_edge_units([cx0, cy0], [cw, ch]);
+        (Point::new(c[0], c[1]), radius)
     };
     let mut lens = EmbeddedLens::default();
     // opcodes in list order, minus the ones the DNG 1.6 skip rule drops (a WarpRectilinear that follows an optional
@@ -107,29 +106,18 @@ pub fn embedded_lens(raw: &lcc_raw::RawInfo) -> Option<lcc_develop::EmbeddedLens
                 let p = |i: usize| planes[i.min(planes.len() - 1)];
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: *reciprocal });
             }
-            Opcode::WarpRectilinear { planes, center } if chain && !planes.is_empty() => {
-                // WarpRectilinear is the even-power case: kr0 + kr1 r² + kr2 r⁴ + kr3 r⁶, no radius limit
+            Opcode::WarpRectilinear { planes, center, .. } if chain && !planes.is_empty() => {
+                // WarpRectilinear is the even-power case of the WarpRectilinear2 set, with no radius limit
                 let (center, radius) = centre(*center);
-                let p = |i: usize| {
-                    let k = planes[i.min(planes.len() - 1)];
-                    let mut s = [0.0; lcc_raw::opcodes::WR2_LEN];
-                    s[0] = k[0];
-                    s[2] = k[1];
-                    s[4] = k[2];
-                    s[6] = k[3];
-                    s[15] = k[4];
-                    s[16] = k[5];
-                    s[18] = 1e6;
-                    s
-                };
+                let p = |i: usize| lcc_raw::opcodes::rectilinear_as_rectilinear2(&planes[i.min(planes.len() - 1)]);
                 stages.push(EmbeddedWarpStage { planes: [p(0), p(1), p(2)], center, radius, reciprocal: false });
             }
-            Opcode::WarpRectilinear { planes, center } if !chain && !planes.is_empty() && lens.warp.is_none() => {
+            Opcode::WarpRectilinear { planes, center, .. } if !chain && !planes.is_empty() && lens.warp.is_none() => {
                 let (center, radius) = centre(*center);
                 let p = |i: usize| planes[i.min(planes.len() - 1)];
                 lens.warp = Some(EmbeddedWarp { planes: [p(0), p(1), p(2)], center, radius });
             }
-            Opcode::FixVignetteRadial { k, center } if lens.vignette.is_none() => {
+            Opcode::FixVignetteRadial { k, center, .. } if lens.vignette.is_none() => {
                 let (center, radius) = centre(*center);
                 lens.vignette = Some(EmbeddedVignette { k: *k, center, radius });
             }
@@ -565,11 +553,20 @@ pub(crate) fn clipped_white(model: &lcc_color::Mat3) -> [f32; 3] {
 /// instead of a ~1.2 s full demosaic; zooming in still uses the full-size source).
 /// `None` = demosaic at full size.
 pub fn bin_factor(raw: &lcc_raw::RawImage, max_edge: usize) -> Option<usize> {
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { raw.active_area.width.max(raw.active_area.height) };
     let need = (max_edge.saturating_mul(9) / 10).max(1);
     let need3 = (max_edge.saturating_mul(3) / 4).max(1);
-    [8usize, 6, 4, 3, 2].into_iter().find(|&k| raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3)))
+    [8usize, 6, 4, 3, 2].into_iter().find(|&k| {
+        let long = binned_long_edge(raw, k);
+        raw.can_bin(k) && (long / k >= need || (k == 3 && !raw.can_bin(2) && long / k >= need3))
+    })
+}
+
+/// The long side, before binning, of the picture a `k`-binned develop of `raw` bins: its default crop, or the whole active
+/// area when the crop does not hold a block ([`lcc_raw::Rect::default_crop`] with the block size, the rule
+/// `RawImage::develop_binned` itself applies), so the factor a caller picks is for the picture it gets.
+fn binned_long_edge(raw: &lcc_raw::RawImage, k: usize) -> usize {
+    let c = raw.crop.default_crop(raw.active_area.width, raw.active_area.height, k);
+    c.width.max(c.height)
 }
 
 /// The block an export bins a raw by ([`crate::media::LoadOptions::keep_binned`], #1377): the smallest that the
@@ -577,9 +574,7 @@ pub fn bin_factor(raw: &lcc_raw::RawImage, max_edge: usize) -> Option<usize> {
 /// block aliases the detail between its own Nyquist limit and the output's (the `bin_sharpness` example's zone
 /// plate: SSIM 0.96 against a full demosaic with a block of 4 at 1024 px from 45 MP, 0.998 with a block of 2).
 pub fn export_bin_factor(raw: &lcc_raw::RawImage, edge: usize) -> Option<usize> {
-    let c = raw.crop.clipped(raw.active_area.width, raw.active_area.height);
-    let long = if c.width > 1 && c.height > 1 { c.width.max(c.height) } else { raw.active_area.width.max(raw.active_area.height) };
-    [2usize, 3, 4, 6, 8].into_iter().find(|&k| raw.can_bin(k)).filter(|&k| long / k >= edge.max(1))
+    [2usize, 3, 4, 6, 8].into_iter().find(|&k| raw.can_bin(k)).filter(|&k| binned_long_edge(raw, k) / k >= edge.max(1))
 }
 
 /// Decode a file into a linear Rec.2020 image no larger than `max_edge`, oriented.
@@ -759,23 +754,37 @@ impl MosaicRepair {
     }
 }
 
-/// Where a raw file's active area sits on its camera's full sensor, from the file's own header: Nikon's maker note says,
-/// and only a window of the active area's size counts (`lcc_raw::read_sensor_window`). What the file did say decides:
+/// Where a raw file's stored frame sits on its camera's full sensor, from the file's own header: Nikon's maker note says,
+/// and only a window of the size of the active area or of the stored frame counts (`lcc_raw::read_sensor_window`).
+/// What the file did say decides:
 /// - a window of the active area's size: [`Place::At`] its origin;
+/// - a window of the stored frame's size, when the decoder trimmed the active area inside the frame (trailing masked
+///   columns: the D5100 and D7000 write 8, and a dark right edge can be taken for them on any body): [`Place::At`] the
+///   frame's origin. The maps' pixel coordinates are in the stored frame, so a trim that varies from file to file must
+///   not change a photo's place (5 of 38 D7100 files in one catalog were refused before);
 /// - nothing (a camera that doesn't record one): [`Place::Unstated`], and a map is matched by size alone, as before
 ///   windows were read ([`crate::sensor_maps::BodyMap::origin`]);
-/// - a window of another size, or a tag that cannot be read: [`Place::Unplaced`]. The frame may be any crop mode, so no
-///   map is applied to it and nothing is taught from it.
+/// - a window of another size than both, or a tag that cannot be read: [`Place::Unplaced`]. The frame may be any crop
+///   mode, so no map is applied to it and nothing is taught from it.
 ///
 /// `raw` is the file decoded. Everything that places a photo on a body's maps asks
 /// [`crate::sensor_maps::PhotoSensor::of_file`], which calls this.
 pub(crate) fn window_place(raw: &lcc_raw::RawImage, bytes: &[u8]) -> crate::sensor_maps::Place {
     use crate::sensor_maps::Place;
     use lcc_raw::WindowRead;
-    match lcc_raw::read_sensor_window(bytes, [raw.active_area.width, raw.active_area.height]) {
+    let a = raw.active_area;
+    match lcc_raw::read_sensor_window(bytes, [a.width, a.height]) {
         WindowRead::Window(w) => Place::At(w.origin),
         WindowRead::NotStated => Place::Unstated,
-        WindowRead::DoesNotMatchTheActiveArea(_) | WindowRead::Unparsed => Place::Unplaced,
+        WindowRead::DoesNotMatchTheActiveArea(_) => {
+            // (the active area must lie inside the stored frame: both ends checked, the numbers are the file's)
+            let inside = a.x.checked_add(a.width).is_some_and(|e| e <= raw.width) && a.y.checked_add(a.height).is_some_and(|e| e <= raw.height);
+            match lcc_raw::read_sensor_window(bytes, [raw.width, raw.height]) {
+                WindowRead::Window(w) if inside => Place::At(w.origin),
+                _ => Place::Unplaced,
+            }
+        }
+        WindowRead::Unparsed => Place::Unplaced,
     }
 }
 
@@ -922,7 +931,8 @@ fn denoised_camera_rgb(raw: &lcc_raw::RawImage, spec: &DenoiseSpec, factor: usiz
     } else if factor <= 1 {
         // (full size: the opcodes work on the whole demosaiced area, then the default crop)
         let whole = product::read(&spec.product, &spec.key, 1).ok()?;
-        Some(raw.finish_demosaiced(whole))
+        // (no memory for a warp: no twin; the plain development, which reports it, is what the caller falls back on)
+        raw.finish_demosaiced(whole).ok()
     } else {
         // Binned (`OpcodeList3` operations that scale to a block, gain maps and tables, are binned with the mosaic): the
         // plain development bins the whole area, applies the list at the binned scale, then crops there. The same here,
@@ -1363,7 +1373,7 @@ fn source_placement(
 }
 
 /// [`source_placement`] from the parts of a raw's facts it reads (the decode's and a header read's alike).
-fn placement_from(
+pub(crate) fn placement_from(
     a: lcc_raw::Rect,
     crop: lcc_raw::Rect,
     orientation: lcc_geom::Orientation,
@@ -1372,8 +1382,7 @@ fn placement_from(
 ) -> lcc_raw::gaintable::SourcePlacement {
     let (aw, ah) = (a.width.max(1) as f64, a.height.max(1) as f64);
     // (the default crop within the active area, the whole area without one: `RawImage::develop_crop`)
-    let c = crop.clipped(a.width, a.height);
-    let c = if c.width == 0 || c.height == 0 { lcc_raw::Rect::new(0, 0, a.width, a.height) } else { c };
+    let c = crop.default_crop(a.width, a.height, 1);
     let rect = [c.x as f64 / aw, c.y as f64 / ah, c.width as f64 / aw, c.height as f64 / ah];
     let window = window.filter(|w| Some(w.size) == full_active);
     lcc_raw::gaintable::SourcePlacement { active_size: full_active, window, ..lcc_raw::gaintable::SourcePlacement::new(rect, orientation) }
@@ -1708,8 +1717,10 @@ fn planned_preview(file: &mut std::fs::File, path: &str, total: u64, max_edge: u
                     let Some(dst) = buf.get_mut(a..b) else { return Ok(None) };
                     file.seek(SeekFrom::Start(start)).map_err(|e| format!("{path}: {e}"))?;
                     file.read_exact(dst).map_err(|e| format!("{path}: {e}"))?;
-                    loaded.insert(start, end);
                 }
+                // all of the round's ranges in one merge: an insert apiece moves every span after it (a file of a
+                // million strips names a million ranges a round)
+                loaded.extend(ranges.spans().iter().copied());
             }
             lcc_raw::sparse::HeaderPlan::Ready => {
                 // the plan loads every preview's strips, so the JPEG picked for `max_edge` is the whole file's pick
@@ -2979,7 +2990,7 @@ pub(crate) mod tests {
         let mut raw = lcc_raw::decode(&plain).unwrap();
         raw.color.profile.tone_curve = lcc_raw::profile::ToneCurve::from_tag(&[0.0, 0.0, 0.18, 0.4, 1.0, 1.0]);
         let before = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
-        raw.opcodes.list3 = vec![lcc_raw::Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] }];
+        raw.opcodes.list3 = vec![lcc_raw::Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }];
         let corrected = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
         let (before, expected) = load_bytes(&before, 64).unwrap();
         let (after, info) = load_bytes(&corrected, 64).unwrap();
@@ -3017,8 +3028,8 @@ pub(crate) mod tests {
         };
         let plain = lcc_raw::write_dng(&raw, &Default::default()).unwrap();
         raw.opcodes.list3 = vec![
-            Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] },
-            Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] },
+            Opcode::FixVignetteRadial { k: [0.8, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() },
+            Opcode::WarpRectilinear { planes: vec![[0.7, 0.2, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() },
         ];
         let t = lcc_raw::color::camera_transform(&raw, lcc_raw::color::as_shot_white_xy(&raw));
         let corrected = raw.develop(lcc_raw::Method::Bilinear).unwrap();

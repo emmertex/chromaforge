@@ -24,7 +24,8 @@ fn drawn(h: &Headless, id: &str) -> bool {
 /// The demo library with the filter bar over its grid.
 fn filter_bar() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
-    let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
+    // wide enough for the floor's slider and its clear button to sit left of the right column at its default width
+    let mut h = Headless::new(app, [1800.0, 1000.0], 1.0);
     h.app.ui.view = crate::state::ViewMode::PhotoGrid;
     h.app.ui.filter_bar = true;
     h.settle(SETTLE);

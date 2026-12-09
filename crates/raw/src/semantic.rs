@@ -108,10 +108,11 @@ impl SemanticMask {
 
     /// The mask over the developed image ([`crate::RawImage::develop`]: the default `crop` of the
     /// `active_area`, before orientation), at the mask's own resolution, as 0..255 alpha. `None`
-    /// for an empty crop.
+    /// for a crop that is none ([`Rect::default_crop`]: empty, or a pixel across).
     pub fn developed(&self, active_area: Rect, crop: Rect) -> Option<Image<u8>> {
+        // (no mask for a crop that is none: the develop keeps the whole area then, `Rect::default_crop`)
         let c = crop.clipped(active_area.width, active_area.height);
-        if c.width == 0 || c.height == 0 || self.width == 0 || self.height == 0 {
+        if c != crop.default_crop(active_area.width, active_area.height, 1) || self.width == 0 || self.height == 0 {
             return None;
         }
         let (fw, fh) = self.sub_area.map_or((self.width, self.height), |a| (a.full_width as usize, a.full_height as usize));

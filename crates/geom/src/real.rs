@@ -18,6 +18,7 @@ pub trait Real:
     + Sub<f64, Output = Self>
     + Mul<f64, Output = Self>
     + Div<f64, Output = Self>
+    + From<f64>
 {
     /// `if |v| < tiny { tiny } else { v }`: the guard of a denominator against zero ([`crate::Homography::apply`]).
     fn clamp_tiny(self, tiny: f64) -> Self;
@@ -26,6 +27,10 @@ pub trait Real:
     fn sqrt_nonneg(self) -> Self;
     /// `self` limited to `lo..=hi` (`lo <= hi`).
     fn clamp_range(self, lo: f64, hi: f64) -> Self;
+    /// `None` when the value is certainly NaN or infinite, the value otherwise. An [`Interval`] is never `None`: its
+    /// undecided state means "cannot say", not "certainly not finite", and a caller that leaves a point alone where a
+    /// factor is not finite must not do so for a block of points some of which have a finite one.
+    fn finite(self) -> Option<Self>;
 }
 
 impl Real for f64 {
@@ -37,6 +42,9 @@ impl Real for f64 {
     }
     fn clamp_range(self, lo: f64, hi: f64) -> f64 {
         if lo <= hi { self.clamp(lo, hi) } else { self }
+    }
+    fn finite(self) -> Option<f64> {
+        self.is_finite().then_some(self)
     }
 }
 
@@ -193,6 +201,10 @@ impl Real for Interval {
         }
         Interval::new(self.lo.clamp(lo, hi), self.hi.clamp(lo, hi))
     }
+
+    fn finite(self) -> Option<Interval> {
+        Some(self)
+    }
 }
 
 #[cfg(test)]
@@ -234,6 +246,18 @@ mod tests {
             let cl = ib.clamp_range(-1.0, 2.0);
             prop_assert!(contains(cl, b.clamp_range(-1.0, 2.0)));
         }
+    }
+
+    #[test]
+    fn only_a_certainly_non_finite_value_is_none() {
+        assert_eq!(1.5f64.finite(), Some(1.5));
+        assert_eq!(0.0f64.finite(), Some(0.0));
+        assert_eq!(f64::MAX.finite(), Some(f64::MAX));
+        assert!(f64::NAN.finite().is_none() && f64::INFINITY.finite().is_none() && f64::NEG_INFINITY.finite().is_none());
+        let i = Interval::new(-1.0, 1.0);
+        assert!(i.finite().is_some_and(|v| v.lo() == -1.0 && v.hi() == 1.0));
+        assert!(Interval::new(0.0, 0.0).finite().is_some());
+        assert!(Interval::UNDECIDED.finite().is_some(), "undecided is 'cannot say', so it flows on instead of standing for a stay");
     }
 
     #[test]

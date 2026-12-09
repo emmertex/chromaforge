@@ -83,10 +83,17 @@ impl MergeJob {
         // never becomes the 4 × 4 block of identical outliers it is in a merged picture)
         self.prepare(&self.sources[0].1)(&mut first, &bytes);
         let lens = first.opcodes.list3.clone();
+        // what frame 01's file declares and could not be read has no bytes to carry, and the DNG would be refused at the end
+        // (`DngSource`): say so before the hours of merging, not after
+        let path = &self.sources[0].1;
+        first.opcodes.require_all_read().map_err(|e| format!("{path}: {e}"))?;
+        let unread_opcodes = first.opcodes.unread;
         // the colour fit sees the raw without its lens warp, as when the photo opens
         first.opcodes.list3.retain(|op| !op.is_lens_correction());
         let tags = crate::camera_preview::starting_colour_tags(&mut first, &bytes);
         first.opcodes.list3.clone_from(&lens);
+        // (a pixel-shift merge is the whole active area at the merged scale: `lcc_merge::pixelshift::write_dng` keeps this
+        // look's gain table map through `for_picture(ActiveArea)`)
         let mut color = tags.unwrap_or_else(|| first.color.clone());
         if color.as_shot_neutral.is_none()
             && color.as_shot_white_xy.is_none()
@@ -166,8 +173,8 @@ impl MergeJob {
                 .collect(),
             registration: Some(registration.clone()),
         };
-        let source = DngSource { metadata, color, orientation, lens, provenance, preview };
-        let dng = pixelshift::write_dng(merged, source, PIXEL_SHIFT_PACKING).map_err(|e| e.to_string())?;
+        let source = DngSource { metadata, color, orientation, lens, unread_opcodes, provenance, preview };
+        let dng = pixelshift::write_dng(merged, source, PIXEL_SHIFT_PACKING).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
         // a cancel that came while the file was being built still leaves nothing behind
         if !progress(0.99, "Writing DNG") {
             return Err("cancelled".into());

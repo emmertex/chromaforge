@@ -121,3 +121,14 @@ fn hostile_analyses_load_capped_or_not_at_all() {
     assert_eq!(SkinArea::parse("Body Skin"), Some(SkinArea::Body));
     assert_eq!(SkinArea::parse("knees"), None);
 }
+
+#[test]
+fn the_same_settings_but_for_the_analyses() {
+    let plain = DevelopSettings::default();
+    let mut analysed = plain.clone();
+    analysed.skin_analysis = Some(analysis());
+    assert!(analysed.same_ignoring_analyses(&plain) && plain.same_ignoring_analyses(&analysed));
+    let mut edited = analysed.clone();
+    edited.light.exposure = 1.0;
+    assert!(!edited.same_ignoring_analyses(&plain) && !plain.same_ignoring_analyses(&edited));
+}

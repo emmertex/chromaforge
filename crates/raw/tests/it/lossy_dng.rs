@@ -94,3 +94,56 @@ fn lossy_dng_scales_to_the_long_edge_and_is_smaller() {
     let full = lcc_raw::write_dng(&raw, &DngWriteOptions { compression: DngCompression::Uncompressed, ..Default::default() }).unwrap();
     assert!(small.len() < full.len() / 2, "{} vs {}", small.len(), full.len());
 }
+
+/// A 2 × 2 gain table map (the Apple ProRAW kind: a coarse grid of tables, positioned on the active area).
+fn gain_map() -> lcc_raw::gaintable::GainTableMap {
+    lcc_raw::gaintable::GainTableMap {
+        points_v: 2,
+        points_h: 2,
+        points_n: 2,
+        spacing_v: 1.0,
+        spacing_h: 1.0,
+        origin_v: 0.0,
+        origin_h: 0.0,
+        weights: [0.0, 1.0, 0.0, 0.0, 0.0],
+        gamma: 1.0,
+        gains: vec![1.0, 1.5, 1.0, 2.0, 1.0, 2.5, 1.0, 3.0],
+    }
+}
+
+/// The lossy writer develops the raw to its default crop. A gain table map is a grid of fractions of the ACTIVE AREA, so on
+/// a picture cropped from it the map would sit shifted and stretched: it is dropped (as the merge and profile exports drop it),
+/// and kept only when the picture still shows the whole active area, scaled or not. The Deflate/uncompressed writers (which
+/// write the mosaic itself, active area and crop as they were) keep it: the control that the drop is the lossy writer's.
+#[test]
+fn lossy_dng_keeps_the_gain_table_map_only_on_the_whole_active_area() {
+    let map = gain_map();
+    let (w, h) = (80usize, 56usize);
+    let with = |crop: Rect| {
+        let mut raw = mosaic(w, h);
+        raw.crop = crop;
+        raw.color.profile.gain_table_map = Some(map.clone());
+        raw
+    };
+    let stored = |raw: &RawImage, compression: DngCompression| {
+        let bytes = lcc_raw::write_dng(raw, &DngWriteOptions { compression, ..Default::default() }).unwrap();
+        lcc_raw::decode(&bytes).unwrap().color.profile.gain_table_map
+    };
+    let lossy = |raw: &RawImage, long_edge: Option<u32>| stored(raw, DngCompression::LossyJpeg { tile: 32, quality: 95, long_edge });
+    // control: the map is written and read back by the writers that keep the mosaic as it is
+    let cropped = with(Rect::new(2, 2, w - 4, h - 4));
+    assert_eq!(stored(&cropped, DngCompression::Uncompressed).as_ref(), Some(&map), "the mosaic's DNG keeps its map");
+    // a default crop inside the active area (the usual phone ProRAW case): dropped, scaled or not
+    assert_eq!(lossy(&cropped, None), None, "cropped");
+    assert_eq!(lossy(&cropped, Some(40)), None, "cropped and scaled");
+    // a crop one pixel short of the whole area on either axis is still a crop (at / just below the boundary)
+    assert_eq!(lossy(&with(Rect::new(0, 0, w - 1, h)), None), None, "one column short");
+    assert_eq!(lossy(&with(Rect::new(0, 0, w, h - 1)), None), None, "one row short");
+    assert_eq!(lossy(&with(Rect::new(1, 0, w - 1, h)), None), None, "one column short at the other side");
+    // the whole active area, as a full crop or as no crop at all: the map still fits, also when the picture is scaled
+    for (what, crop) in [("full crop", Rect::new(0, 0, w, h)), ("no crop", Rect::new(0, 0, 0, 0))] {
+        let raw = with(crop);
+        assert_eq!(lossy(&raw, None).as_ref(), Some(&map), "{what}");
+        assert_eq!(lossy(&raw, Some(40)).as_ref(), Some(&map), "{what}, scaled");
+    }
+}
