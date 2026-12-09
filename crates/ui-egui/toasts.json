@@ -1343,6 +1343,22 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/histogram.rs::begin::report::<began>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/histogram.rs::set_value::report::<set>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/histogram.rs::finish::report::<ended>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/histogram.rs::finish::report::<cancelled>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/index_controls.rs::show::toast_error::<e>",
    "class": "failure"
   },
@@ -1934,6 +1950,10 @@
    "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note.to_string()>",
    "class": "refusal",
    "note": "Upright found nothing to correct"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/second.rs::run::report::<r>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/settings.rs::general_tab::toast_error::{}: {e}",
