@@ -147,7 +147,9 @@ fn background_requests_never_wait_and_failures_come_back_as_messages() {
         let e = s.execute(cmd, &p).unwrap_err().to_string();
         assert!(t.elapsed() < Duration::from_millis(500), "{cmd}");
         if Segmenter::AVAILABLE {
-            assert!(e.starts_with(NOT_INSTALLED), "{cmd}: {e}");
+            // Object clicks and the prepare step use the open SAM 2.1 under Automatic
+            let want = if p["kind"] == "prompt" { NOT_INSTALLED } else { "The SAM 2.1 model is not installed" };
+            assert!(e.starts_with(want), "{cmd}: {e}");
         } else {
             assert!(e.contains("not available"), "{cmd}: {e}");
         }

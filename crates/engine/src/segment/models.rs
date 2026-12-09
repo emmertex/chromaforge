@@ -260,11 +260,12 @@ impl Segmenter {
 
     /// The model Object clicks use now: `"sam3"` or `"sam2"`. Automatic is the open SAM 2.1, whose download is the one
     /// offered; it takes SAM 3 only when the user has put that in place (installed here, or served by a remote worker).
+    /// Without a folder for the open models only SAM 3 can be offered, as for Describe.
     pub fn object_model_in_use(&self) -> &'static str {
         match self.object_model {
             ObjectModel::Sam3 => "sam3",
             ObjectModel::Sam2 => "sam2",
-            ObjectModel::Auto if self.installed() || self.remote_endpoint().is_some() => "sam3",
+            ObjectModel::Auto if self.installed() || self.remote_endpoint().is_some() || self.open_root().is_none() => "sam3",
             ObjectModel::Auto => "sam2",
         }
     }
