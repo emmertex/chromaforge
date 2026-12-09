@@ -332,17 +332,15 @@ after a deliberate change to a model's outputs, regenerate with `CHROMAFORGE_MOD
 ## Checked in person, not on CI
 
 - **macOS LAN pairing check** (peer sync): finding and pairing devices over the LAN times out on the macOS CI runner,
-  so the two tests that need discovery (`crates/peer` `two_devices_find_each_other_and_pair`; engine
-  `a_shared_collection_brings_photos_files_and_edits_both_ways`) skip on macOS when `CI` is set. They still run on
-  Linux and Windows CI and locally on a Mac. Before calling peer sync done on macOS, pair two real Macs (and a Mac
-  with another OS) on one network, exchange edits, and remove this skip once the runner's discovery problem is
+  so the test that needs real discovery (`crates/peer` `two_devices_find_each_other_over_the_network`) skips on macOS
+  when `CI` is set. It runs on Linux and Windows CI. Before calling peer sync done on macOS, pair two real Macs (and a
+  Mac with another OS) on one network, exchange edits, and remove this skip once the runner's discovery problem is
   understood.
-- **LAN tests on a developer's Mac** (`CHROMAFORGE_SKIP_LAN_TESTS`): every test in `lcc-peer` and `lcc-engine` that
-  starts the device-sync service binds a TCP listener on all interfaces and joins the mDNS group, so macOS asks
-  "accept incoming network connections?" for each rebuilt test binary (`lcc_peer-<hash>`, `lcc_engine-<hash>`) and
-  the run waits for the answer. Set the variable to anything but empty or `0` and they skip with a `system` skip
-  that names it (`lcc_testkit::lan_tests`, first in each such test; a source-scan test in each crate fails for a
-  test that starts the service without it). CI doesn't set it.
+- **LAN tests** (`CHROMAFORGE_LAN_TESTS`): device-sync tests run the service with `Reach::Loopback`, which listens on
+  127.0.0.1 only, so no firewall asks about the rebuilt test binaries (Windows and macOS ask for every new one, and an
+  unattended run piles up prompts). The two `lcc-peer` tests that need the real multicast group skip with a `system`
+  skip unless the variable is set to something other than empty or `0` (`lcc_testkit::lan_tests`, first in each such
+  test; a source-scan test fails for one without it). `ci.yml` and `nightly.yml` set it.
 
 ## Retries, flaky tests and the quarantine
 

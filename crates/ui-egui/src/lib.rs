@@ -236,9 +236,13 @@ mod tests_crop_frame;
 #[cfg(test)]
 mod tests_crop_lock_kept;
 #[cfg(test)]
+mod tests_crop_open_picture;
+#[cfg(test)]
 mod tests_crop_rotate;
 #[cfg(test)]
 mod tests_crop_tool;
+#[cfg(test)]
+mod tests_cull_stand_ins;
 #[cfg(test)]
 mod tests_culling_cells;
 #[cfg(test)]
@@ -1474,6 +1478,18 @@ impl LccApp {
             .is_some_and(|d| d.masks.iter().any(|m| m.id == id && panels::detail::mask_has_settings(m)))
     }
 
+    /// Whether a brush stroke or a tool just armed may leave the mask overlay on: only while it is
+    /// pinned (O), or automatic and the mask has nothing to judge yet. A selected mask with settings,
+    /// or a new one that will start with the next-mask settings, is judged by its effect, so nothing
+    /// forces its overlay on.
+    pub(crate) fn overlay_may_show(&self) -> bool {
+        let judged = match self.session.active_mask {
+            Some(_) => self.active_mask_has_settings(),
+            None => self.session.mask_next != lcc_develop::LocalAdjustments::default(),
+        };
+        self.ui.mask_overlay_pinned || (self.ui.mask_overlay_auto && !judged && !self.ui.mask_overlay_hidden)
+    }
+
     /// A mask was just picked (created, duplicated, selected, an AI click): with the overlay on
     /// automatic it shows by itself while the mask has nothing to judge yet; one with settings
     /// arms a short peek of its overlay instead ([`MASK_SELECT_PEEK_MS`], issue #1109), so the
@@ -1481,9 +1497,9 @@ impl LccApp {
     /// over again. Never latches the overlay on: `mask_overlay` keeps the rule it had.
     fn mask_pick_overlay(&mut self) {
         let has_settings = self.active_mask_has_settings();
-        self.ui.mask_peek_until = (self.ui.mask_overlay_auto && !self.ui.mask_overlay_pinned && has_settings)
+        self.ui.mask_peek_until = (self.ui.mask_overlay_auto && !self.ui.mask_overlay_hidden && !self.ui.mask_overlay_pinned && has_settings)
             .then(|| std::time::Instant::now() + std::time::Duration::from_millis(MASK_SELECT_PEEK_MS));
-        self.ui.mask_overlay = self.ui.mask_overlay_pinned || (self.ui.mask_overlay_auto && !has_settings);
+        self.ui.mask_overlay = self.ui.mask_overlay_pinned || (self.ui.mask_overlay_auto && !has_settings && !self.ui.mask_overlay_hidden);
     }
 
     /// How panel sliders are laid out: always pills in the Modern layout, else as Settings say.
@@ -1910,9 +1926,10 @@ impl LccApp {
                 self.ui.tool.clear();
             }
         }
-        if r.is_ok() && id == "mask.brushStroke" && self.ui.mask_overlay_auto {
+        if r.is_ok() && id == "mask.brushStroke" && self.ui.mask_overlay_auto && self.overlay_may_show() {
             // a released stroke leaves what the mask now covers on show, so the painted area can be judged
-            // (#1042); the next mask slider hides it again (`mask.adjust` below)
+            // (#1042); the next mask slider hides it again (`mask.adjust` below). A mask with settings is
+            // judged by its effect instead: the stroke never switches its overlay on
             self.ui.mask_overlay = true;
         }
         if r.is_ok() && id == "mask.adjust" {
