@@ -998,15 +998,15 @@ impl Journal {
         // A crash here leaves old records in the log; they are skipped by seq on load.
         // (A log that is empty already is left as it is: replacing it with another empty file gives it a new inode and
         // modification time, which a backup copies again.)
-        if !self.log_is_empty() {
-            if let Err(e) = self.store.write_atomic(LOG, b"") {
-                // Emptied, but its folder entry may not survive a power cut: then the old log, whose records
-                // are all `<= seq`, comes back and is skipped on load. So the reset still counts; say so.
-                if !crate::store::published_not_durable(&e) {
-                    return Err(io(e));
-                }
-                log::warn!("catalog: the log was emptied, but its folder could not be made durable: {e}");
+        if !self.log_is_empty()
+            && let Err(e) = self.store.write_atomic(LOG, b"")
+        {
+            // Emptied, but its folder entry may not survive a power cut: then the old log, whose records
+            // are all `<= seq`, comes back and is skipped on load. So the reset still counts; say so.
+            if !crate::store::published_not_durable(&e) {
+                return Err(io(e));
             }
+            log::warn!("catalog: the log was emptied, but its folder could not be made durable: {e}");
         }
         timing.reset_ms = ms_since(t2);
         timing.total_ms = ms_since(t0);
