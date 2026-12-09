@@ -176,3 +176,84 @@ fn the_import_button_leaves_the_filter_and_appearance_icons_apart() {
         assert!(!overlaps(filter, import), "{width} (native menu {native_menu}): filter {filter:?} meets import {import:?}");
     }
 }
+
+#[test]
+fn square_grid_stays_as_it_is_on_an_empty_library() {
+    // "Square Grid stays as it is": only the Detail view and the like open on the Photo Grid
+    let mut a = app(lcc_engine::Session::new());
+    a.ui.view = ViewMode::SquareGrid;
+    a.ui.left_panel = false;
+    empty_library::open_on_empty_library(&mut a);
+    assert_eq!(a.ui.view, ViewMode::SquareGrid);
+    assert!(a.ui.left_panel, "the sidebar, where the way in is, still opens");
+}
+
+/// The hint's shortcut is the one of the command the Import Photos… button runs (`file.addPhotos`),
+/// not another's: by default that command is bound to nothing, and File ▸ Import… (`dialog.import`,
+/// ⇧⌘I, which opens the Import tab) is a different command whose key the hint must not claim.
+#[test]
+fn the_hint_names_the_shortcut_of_the_command_the_button_runs() {
+    let mut keymap = crate::shortcuts::Keymap::new();
+    let drop_only = empty_library::hint(&keymap, true);
+    let import_key = crate::shortcuts::shortcut_of(&keymap, "dialog.import").expect("File ▸ Import… has a default shortcut");
+    assert!(
+        !drop_only.contains(&crate::menubar::shortcut_text(import_key, true)),
+        "the hint shows the key of another command ({import_key}): {drop_only}"
+    );
+    assert!(!drop_only.contains(" · "), "an unbound command has no shortcut to show: {drop_only}");
+    // binding the button's own command shows its key
+    keymap.insert("file.addPhotos".into(), "Cmd+Alt+P".into());
+    let bound = empty_library::hint(&keymap, true);
+    assert!(bound.ends_with(&format!(" · {}", crate::menubar::shortcut_text("Cmd+Alt+P", true))), "{bound}");
+    assert!(bound.starts_with(&drop_only), "the drop text is the same: {bound}");
+    // and rebinding the other command changes nothing
+    keymap.insert("dialog.import".into(), "Cmd+Alt+O".into());
+    assert_eq!(empty_library::hint(&keymap, true), bound);
+    // a shortcut the user removed (an empty entry) shows none
+    keymap.insert("file.addPhotos".into(), String::new());
+    assert_eq!(empty_library::hint(&keymap, true), drop_only);
+    // written as the platform's menus write it
+    keymap.insert("file.addPhotos".into(), "Cmd+Alt+P".into());
+    assert_ne!(empty_library::hint(&keymap, false), bound);
+}
+
+/// The Import Photos… button runs the command the hint takes its shortcut from.
+#[test]
+fn the_import_photos_button_runs_the_command_the_hint_is_about() {
+    let mut a = app(lcc_engine::Session::new());
+    a.ui.view = ViewMode::PhotoGrid;
+    let mut h = Headless::new(a, [1300.0, 900.0], 1.0);
+    h.step();
+    h.step();
+    let asked = counting_picker(&mut h);
+    h.app.ui.settings.keymap.insert("file.addPhotos".into(), "Cmd+Alt+P".into());
+    h.step();
+    h.step();
+    assert_eq!(h.request("ui.clickWidget", json!({"id": "button:emptyImportPhotos"}), T)["ok"], true);
+    h.step();
+    assert_eq!(asked.get(), 1, "the button asks for photos, as the command the hint shows the key of does");
+}
+
+/// The touch (Modern) layout: no keyboard, so the buttons are Import Photos… and Import Folder…,
+/// with Camera Roll only where the platform has one; no Lightroom catalog button.
+#[test]
+fn the_touch_layout_offers_the_ways_in_a_finger_has() {
+    let roll = |present: bool| {
+        let mut a = app(lcc_engine::Session::new());
+        a.ui.modern.enabled = true;
+        a.ui.view = ViewMode::PhotoGrid;
+        if present {
+            a.services.camera_roll = Some(Box::new(|| Err("no camera roll in tests".into())));
+        }
+        let mut h = Headless::new(a, [1300.0, 900.0], 1.0);
+        h.step();
+        h.step();
+        h
+    };
+    let without = roll(false);
+    assert!(has(&without, "button:emptyImportPhotos") && has(&without, "button:emptyImportFolder"));
+    assert!(!has(&without, "button:emptyCameraRoll"), "no camera roll on this platform");
+    assert!(!has(&without, "button:emptyImportLightroom"));
+    let with = roll(true);
+    assert!(has(&with, "button:emptyCameraRoll"));
+}
