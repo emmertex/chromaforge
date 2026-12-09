@@ -189,7 +189,7 @@ impl DialogMemory {
 }
 
 /// The `prefs.json` keys the store holds while a library uses it (kept there as read).
-pub(crate) const SHARED_PREFS_KEYS: [&str; 21] = [
+pub(crate) const SHARED_PREFS_KEYS: [&str; 22] = [
     "gridSort",
     "dialogs",
     "lutProfiles",
@@ -200,6 +200,7 @@ pub(crate) const SHARED_PREFS_KEYS: [&str; 21] = [
     "lastExport",
     "lastMerge",
     "printTemplates",
+    "printTemplateFolders",
     "metadataPresets",
     "filterPresets",
     "curvePresets",
@@ -1121,7 +1122,8 @@ impl Session {
         self.refresh_view();
     }
 
-    fn shared_json(&self) -> Vec<u8> {
+    /// shared.json's bytes. An error is a file not to write (never an empty one in its place).
+    fn shared_json(&self) -> Result<Vec<u8>> {
         let (merged, gathered) = self.app_store.as_ref().map(|s| (s.merged.clone(), s.gathered.clone())).unwrap_or_default();
         // only what shared.json holds: never `content()`, which copies every preset (it runs after
         // every command; 250 ms each with a ten-thousand-preset collection)
@@ -1137,12 +1139,16 @@ impl Session {
             gathered,
             prep: self.prep.app,
         };
-        serde_json::to_vec_pretty(&f).unwrap_or_default()
+        serde_json::to_vec_pretty(&f).map_err(|e| EngineError::Other(format!("{SHARED} could not be serialized: {e}")))
     }
 
     /// What the session holds now counts as on disk (just read).
     fn mark_store_saved(&mut self) {
-        let shared = self.shared_json();
+        // (a file that can't be serialized counts as unknown on disk: the next save tries it again and reports)
+        let shared = self.shared_json().unwrap_or_else(|e| {
+            log::error!("store: {e}");
+            Vec::new()
+        });
         let state = PresetsSaved::state_of(self);
         if let Some(st) = self.app_store.as_mut() {
             st.shared_written = shared;
@@ -1156,20 +1162,25 @@ impl Session {
         if !self.uses_app_store() {
             return Ok(());
         }
-        let shared = self.shared_json();
+        let shared = self.shared_json()?;
         let presets_due = self.app_store.as_ref().is_some_and(|st| st.presets_saved.differs(self));
-        let presets = presets_due.then(|| {
+        let presets = if presets_due {
             // the marks live in shared.json
-            let mut json = crate::library::presets_json(self);
+            let mut json = crate::library::presets_json(self)?;
             if let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(&json) {
                 o.remove("atImport");
                 o.remove("hidden");
                 o.remove("builtinNames");
                 o.remove("builtinGroups");
-                json = serde_json::to_string_pretty(&o).unwrap_or(json);
+                // (the marks stay in this file when it can't be rewritten without them: shared.json holds them too)
+                if let Ok(without) = serde_json::to_string_pretty(&o) {
+                    json = without;
+                }
             }
-            (json, PresetsSaved::state_of(self))
-        });
+            Some((json, PresetsSaved::state_of(self)))
+        } else {
+            None
+        };
         let Some(st) = self.app_store.as_mut() else { return Ok(()) };
         if shared != st.shared_written {
             st.write(SHARED, &shared)?;
@@ -1545,4 +1556,41 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn content_copies() -> usize {
     CONTENT_COPIES.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The keys shared.json holds that are not `prefs.json` keys the store freezes (the merge record, the marks that
+    /// live in presets.json too, the format version, the prep settings kept per app): the one list to extend when
+    /// shared.json grows a key that must NOT be frozen. Every other key is in [`SHARED_PREFS_KEYS`].
+    const NOT_FROZEN: [&str; 5] = ["version", "presetMarks", "merged", "gathered", "prep"];
+
+    /// `SHARED_PREFS_KEYS` decides which `prefs.json` keys a library keeps as read while the store holds them. It is
+    /// checked against what shared.json really serializes (every `Habits` field and the other shared sections, the
+    /// optional ones switched on), so a field added to `Habits` or `SharedFile` and left out of the list fails here
+    /// unless it is named in [`NOT_FROZEN`] on purpose.
+    #[test]
+    fn every_key_the_store_holds_is_frozen_in_a_libraries_prefs_or_named_as_excluded() {
+        let habits = Habits {
+            grid_sort: Some(lcc_catalog::Sort::default()),
+            dialogs: DialogMemory { preset_group: "x".into(), ..DialogMemory::default() },
+            ..Habits::default()
+        };
+        let f = SharedFile { habits, ..SharedFile::default() };
+        let Value::Object(map) = serde_json::to_value(&f).unwrap() else { panic!("shared.json is not an object") };
+        let held: std::collections::BTreeSet<&str> = map.keys().map(String::as_str).filter(|k| !NOT_FROZEN.contains(k)).collect();
+        let frozen: std::collections::BTreeSet<&str> = SHARED_PREFS_KEYS.iter().copied().collect();
+        assert_eq!(frozen.len(), SHARED_PREFS_KEYS.len(), "a key listed twice");
+        assert_eq!(
+            held.difference(&frozen).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "held by the store but not frozen in a library's prefs.json: add to SHARED_PREFS_KEYS, or to NOT_FROZEN if deliberate"
+        );
+        assert_eq!(frozen.difference(&held).collect::<Vec<_>>(), Vec::<&&str>::new(), "frozen but no longer held by the store");
+        for k in NOT_FROZEN {
+            assert!(map.contains_key(k), "{k} is named as excluded but shared.json has no such key");
+        }
+    }
 }

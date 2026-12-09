@@ -143,9 +143,10 @@ impl FsStore {
         }
         let _ = name;
     }
-    fn sync_dir(&self) {
-        // makes the rename durable on POSIX, with the plain `fsync` fallback of an SMB share
-        crate::safe_file::sync_dir(&self.dir);
+    fn sync_dir(&self) -> io::Result<()> {
+        // makes the rename durable on POSIX, with the plain `fsync` fallback of an SMB share; a directory
+        // that can't be synced is an error: the write is not reported durable
+        crate::safe_file::try_sync_dir(&self.dir)
     }
 }
 
@@ -204,8 +205,7 @@ impl Store for FsStore {
             return Err(e);
         }
         std::fs::rename(&tmp, self.path(name))?;
-        self.sync_dir();
-        Ok(())
+        self.sync_dir()
     }
 
     fn write_new(&mut self, name: &str, data: &[u8]) -> io::Result<()> {
@@ -238,7 +238,7 @@ impl Store for FsStore {
             }
         };
         std::fs::rename(&tmp, self.path(name))?;
-        self.sync_dir();
+        self.sync_dir()?;
         Ok(n)
     }
 
@@ -253,7 +253,7 @@ impl Store for FsStore {
                 // opened here, so a link at the name or a failing open is this append's error
                 let (f, created) = crate::safe_file::open_or_create_regular(&self.path(name), std::fs::OpenOptions::new().append(true))?;
                 if created {
-                    self.sync_dir();
+                    self.sync_dir()?;
                 }
                 let len = f.metadata()?.len();
                 drop(f);
@@ -274,7 +274,7 @@ impl Store for FsStore {
             // a dangling link would create that file (issue #2552)
             let (f, created) = crate::safe_file::open_or_create_regular(&self.path(name), std::fs::OpenOptions::new().append(true))?;
             if created {
-                self.sync_dir();
+                self.sync_dir()?;
             }
             self.appender = Some((name.to_string(), f));
         }
@@ -418,6 +418,24 @@ impl Store for MemStore {
     }
     fn background_writer(&self) -> Option<Box<dyn Store>> {
         self.background.then(|| Box::new(self.clone()) as Box<dyn Store>)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests_sync_dir {
+    use super::*;
+
+    /// A directory that can't be synced is an error of the write, not a success that was never verified (the
+    /// directory is gone: nothing to open).
+    #[test]
+    fn a_directory_that_cannot_be_synced_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("lcc-sync-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = FsStore::open(&dir).unwrap();
+        store.sync_dir().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let e = store.sync_dir().unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::NotFound, "{e}");
     }
 }
 

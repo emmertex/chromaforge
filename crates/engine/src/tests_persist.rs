@@ -19,6 +19,10 @@ struct Flaky {
     snapshots_only: bool,
     /// Only appends fail (a dead log handle; fresh files can still be written).
     appends_only: bool,
+    /// Offer a background writer (the handle the presets saver writes through).
+    background: bool,
+    /// While set, writing `presets.json` waits (a share that answers slowly).
+    hold: Arc<AtomicBool>,
 }
 
 impl Flaky {
@@ -41,6 +45,9 @@ impl Store for Flaky {
         self.files.read(name)
     }
     fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        while name == "presets.json" && self.hold.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
         if self.failing() && !self.appends_only {
             return Err(std::io::Error::other("disk full"));
         }
@@ -57,6 +64,9 @@ impl Store for Flaky {
     }
     fn describe(&self) -> String {
         "flaky".into()
+    }
+    fn background_writer(&self) -> Option<Box<dyn Store>> {
+        self.background.then(|| Box::new(self.clone()) as Box<dyn Store>)
     }
 }
 
@@ -330,4 +340,122 @@ fn a_change_a_durable_snapshot_saved_is_not_appended_again_when_the_log_reset_fa
     let p = s2.catalog.photo(id).unwrap();
     assert_eq!((p.rating, p.flag), (2, Flag::Pick));
     assert_eq!((r.replayed, r.failed), (1, 0), "only the change after the snapshot replays: {r:?}");
+}
+
+/// A session saving in the background, its presets store, and the handle on that store.
+fn background_session() -> (Session, Flaky) {
+    let files = Flaky { background: true, ..Default::default() };
+    let mut s = Session::new();
+    s.background_saves = true;
+    let stores = LibraryStores { dir: "flaky".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    (s, files)
+}
+
+fn stored_presets(f: &Flaky) -> String {
+    String::from_utf8_lossy(&f.files.files.lock().unwrap().get("presets.json").cloned().unwrap_or_default()).into_owned()
+}
+
+/// Issue #2266 for the desktop app, whose presets.json is written on the saver's thread: handing the save over is not
+/// saving. A write that fails there keeps the presets unsaved (the top bar warns, a backup refuses), also while the
+/// retry is under way, until the saver reports a write that landed.
+#[test]
+fn a_background_presets_save_that_fails_keeps_the_presets_unsaved_until_a_write_lands() {
+    let (mut s, files) = background_session();
+    assert!(s.unsaved().is_none());
+    files.set_failing(true);
+    s.execute("preset.create", &json!({"name": "Mine"})).unwrap();
+    // the hand-off is not a save: nothing says saved before the saver has answered, and a failure that arrives
+    // later is seen by the frame loop without another command
+    s.flush_presets();
+    s.persist_if_dirty();
+    let (n, why) = s.unsaved().expect("the failed background save is unsaved");
+    assert_eq!(n, 1);
+    assert!(why.contains("presets") && why.contains("disk full"), "{why}");
+    s.flush_presets();
+    // the retry handed over after the failure fails too: still unsaved (it was reset at the hand-off before)
+    s.persist().unwrap();
+    s.flush_presets();
+    s.persist().unwrap();
+    assert!(s.unsaved().is_some(), "still failing: still unsaved");
+    assert!(!stored_presets(&files).contains("Mine"));
+    files.set_failing(false);
+    s.flush_presets();
+    // the saver reports the failure it has, the presets are handed over again, and only the write landing clears it
+    s.persist().unwrap();
+    s.flush_presets();
+    s.persist().unwrap();
+    assert!(stored_presets(&files).contains("Mine"), "the retry wrote the file");
+    assert!(s.unsaved().is_none(), "written once the disk works again");
+}
+
+/// Closing the library while the presets save is still running past the wait: the newest presets may not be on disk,
+/// so closing says so (an error, and the presets count as unsaved) instead of only logging it; no second write of
+/// the same file is started meanwhile.
+#[test]
+fn closing_while_the_presets_save_is_still_running_says_so() {
+    let (mut s, files) = background_session();
+    files.hold.store(true, Ordering::SeqCst);
+    crate::presets_save::tests::FLUSH_WAIT_OVERRIDE.with(|c| c.set(Some(std::time::Duration::from_millis(50))));
+    s.execute("preset.create", &json!({"name": "Slow"})).unwrap();
+    let e = s.close_library().unwrap_err();
+    assert!(matches!(e, EngineError::NotSaved(_)), "{e:?}");
+    assert!(e.to_string().contains("still running"), "{e}");
+    assert!(s.unsaved().is_some(), "counts as unsaved");
+    // the share answers at last: the write the saver had lands
+    files.hold.store(false, Ordering::SeqCst);
+    crate::presets_save::tests::FLUSH_WAIT_OVERRIDE.with(|c| c.set(None));
+    drop(s);
+    assert!(stored_presets(&files).contains("Slow"), "the save that was running finished");
+}
+
+/// A failed write at close is made again in the close (the saver's failure is not lost with the session).
+#[test]
+fn closing_after_a_failed_background_presets_save_writes_them_in_the_close() {
+    let (mut s, files) = background_session();
+    files.set_failing(true);
+    s.execute("preset.create", &json!({"name": "Late"})).unwrap();
+    s.flush_presets();
+    files.set_failing(false);
+    s.close_library().unwrap();
+    assert!(stored_presets(&files).contains("Late"));
+    assert!(s.unsaved().is_none());
+}
+
+/// A library's prefs.json with a `cropAspects` that isn't an object (a hand-edited or newer file) still opens: that list
+/// is the default and every other preference is read, the file is not set aside as damaged.
+#[test]
+fn a_crop_aspects_value_of_the_wrong_kind_does_not_discard_the_other_preferences() {
+    for bad in [json!(5), json!("wide"), json!([1, 2]), json!(null), json!({"custom": 3, "hidden": "all"})] {
+        let files = MemStore::new();
+        files.set("prefs.json", serde_json::to_vec(&json!({"holdView": true, "cropAspects": bad})).unwrap());
+        let mut s = Session::new();
+        let stores = LibraryStores { dir: "prefs".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+        s.open_library_in(stores, true).unwrap();
+        assert!(s.hold_view, "the other preferences are read ({bad})");
+        assert_eq!(s.crop_aspects, Default::default(), "{bad}");
+        let keys: Vec<String> = files.files.lock().unwrap().keys().cloned().collect();
+        assert!(!keys.iter().any(|k| k.contains("corrupt")), "prefs.json was set aside as damaged ({bad}): {keys:?}");
+    }
+}
+
+/// Lists in presets.json cut to their limit say so (the next save writes the cut list back).
+#[test]
+fn a_profile_list_cut_to_its_limit_on_load_is_reported() {
+    let ids: Vec<String> = (0..10_001).map(|i| format!("lut:{i}")).collect();
+    let files = MemStore::new();
+    files.set("presets.json", serde_json::to_vec(&json!({"profileHidden": ids})).unwrap());
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "cut".into(), catalog: Box::new(MemStore::new()), files: Box::new(files), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    assert_eq!(s.profile_hidden.len(), 10_000);
+    let w = s.take_library_warnings();
+    assert!(w.iter().any(|m| m.contains("profileHidden") && m.contains("10001")), "{w:?}");
+    // within the limit: nothing to say
+    let files = MemStore::new();
+    files.set("presets.json", serde_json::to_vec(&json!({"profileHidden": ["a", "b"]})).unwrap());
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "kept".into(), catalog: Box::new(MemStore::new()), files: Box::new(files), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    assert!(s.take_library_warnings().is_empty());
 }

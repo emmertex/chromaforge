@@ -235,6 +235,20 @@ pub fn sync_dir(dir: &Path) {
     }
 }
 
+/// [`sync_dir`] that says when the directory could not be made durable, for a write that reports its own
+/// durability ([`crate::Store::write_atomic`]): a rename that may be lost in a power cut is not a success.
+/// Windows opens no directory (NTFS journals the rename itself), and a volume that can't sync a
+/// directory at all (`Unsupported`, `InvalidInput`) has nothing to verify: those are not errors.
+pub fn try_sync_dir(dir: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        return Ok(());
+    }
+    match File::open(dir).and_then(|d| counted_sync(&d)) {
+        Err(e) if matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
+        r => r,
+    }
+}
+
 /// A new, empty temp file next to `path` (hidden, unique in this process and folder).
 fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
     static N: AtomicU64 = AtomicU64::new(0);
