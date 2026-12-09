@@ -636,3 +636,136 @@ fn a_dropdown_in_a_dialog_holds_the_keys_and_enter_does_not_press_the_dialogs_de
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::Export { .. })), "Enter chose a row; it did not export");
     assert!(!focus_in_front_menu(&h), "the dropdown closed");
 }
+
+/// A key as a keyboard sends it: down on one frame, up on a later one (a `ui.key` press puts both in one frame).
+fn key_down_then_up(h: &mut Headless, key: &str) {
+    ask(h, "ui.key", json!({"key": key, "action": "down"}));
+    ask(h, "ui.key", json!({"key": key, "action": "up"}));
+    h.settle(SETTLE);
+}
+
+fn centre_of(h: &Headless, widget: &str) -> egui::Pos2 {
+    let at = h.app.widgets.iter().find(|(w, _)| w == widget).map(|(_, r)| r.center());
+    let Some(at) = at else { panic!("{widget} is on screen") };
+    at
+}
+
+fn has_focus(h: &Headless, at: egui::Pos2) -> bool {
+    let ctx = &h.view.ctx;
+    let rect = ctx.memory(|m| m.focused()).and_then(|f| ctx.read_response(f)).map(|r| r.rect);
+    rect.is_some_and(|r| r.contains(at))
+}
+
+/// Tab until the widget registered as `widget` has the focus.
+fn tab_to(h: &mut Headless, widget: &str) {
+    let at = centre_of(h, widget);
+    for _ in 0..200 {
+        press(h, "Tab");
+        if has_focus(h, at) {
+            return;
+        }
+    }
+    panic!("{widget}: Tab never reached it");
+}
+
+/// What a control that opens a popup is, where, and what its list does with ↓ and Enter.
+struct Opener {
+    what: &'static str,
+    show: fn(&mut Headless),
+    widget: &'static str,
+    /// ↓ and Enter choose a row and close the list (a list of submenus, a calendar, or one whose
+    /// choice would change the app around the test, is only opened and closed)
+    chooses: bool,
+}
+
+fn run_command(h: &mut Headless, command: &str, params: serde_json::Value) {
+    ask(h, "engine.execute", json!({"command": command, "params": params}));
+    h.settle(SETTLE);
+}
+
+fn rule_editor_with_a_date_rule(h: &mut Headless) {
+    run_command(h, "dialog.smartAlbum", json!({"name": "Dates"}));
+    let Some(crate::state::Dialog::SmartRules { rules, .. }) = &mut h.app.ui.dialog else { panic!("the rule editor is open") };
+    *rules = serde_json::from_value(json!({"rules": [{"field": "captureDate", "op": "is", "value": "2026-01-20"}]})).expect("rules");
+    h.settle(SETTLE);
+}
+
+const OPENERS: [Opener; 6] = [
+    Opener {
+        what: "Export: a combo box",
+        show: |h| run_command(h, "dialog.export", json!({})),
+        widget: "combo:exportDestinationMode",
+        chooses: true,
+    },
+    Opener { what: "Export: Resize to Fit", show: |h| run_command(h, "dialog.export", json!({})), widget: "combo:exportResizeMode", chooses: true },
+    Opener {
+        what: "Settings: the language",
+        show: |h| run_command(h, "app.settings", json!({"tab": "general"})),
+        widget: "combo:settingsLanguage",
+        chooses: false,
+    },
+    Opener { what: "Smart Collection: a rule's field", show: rule_editor_with_a_date_rule, widget: "ruleField:rules-0", chooses: false },
+    Opener { what: "Smart Collection: a date rule's calendar", show: rule_editor_with_a_date_rule, widget: "datePicker:rules-0", chooses: false },
+    Opener {
+        what: "Catalog Settings: the preview size",
+        show: |h| run_command(h, "dialog.catalogSettings", json!({})),
+        widget: "combo:catalogEdge",
+        chooses: true,
+    },
+];
+
+/// Enter or Space on a combo box or calendar button that has the keyboard focus in a dialog opens
+/// its popup, as a click does; its list then works as from a click. (They opened and closed again on the same frame: the key that opened the list was taken
+/// for a choice made in it.)
+#[test]
+fn enter_and_space_open_a_focused_dropdown_in_a_dialog() {
+    for o in OPENERS {
+        for key in ["Enter", "Space"] {
+            let mut h = filter_bar_at(268.0, 270.0);
+            (o.show)(&mut h);
+            let dialog = (h.app.ui.dialog.is_some(), h.app.catalog_ui.dialog.is_some());
+            tab_to(&mut h, o.widget);
+            assert!(!egui::Popup::is_any_open(&h.view.ctx), "{}: no popup is open before {key}", o.what);
+            key_down_then_up(&mut h, key);
+            assert!(egui::Popup::is_any_open(&h.view.ctx), "{}: {key} on the focused button opens its popup", o.what);
+            assert!(focus_in_front_menu(&h), "{}: {key} puts the highlight in the popup", o.what);
+            if o.chooses {
+                key_down_then_up(&mut h, "down");
+                assert!(focus_in_front_menu(&h), "{}: ↓ keeps the highlight in the list", o.what);
+                key_down_then_up(&mut h, "Enter");
+                assert!(!egui::Popup::is_any_open(&h.view.ctx), "{}: Enter chooses a row and closes the list", o.what);
+            } else {
+                key_down_then_up(&mut h, "Escape");
+                assert!(!egui::Popup::is_any_open(&h.view.ctx), "{}: Esc closes the popup", o.what);
+            }
+            assert_eq!((h.app.ui.dialog.is_some(), h.app.catalog_ui.dialog.is_some()), dialog, "{}: the dialog around it stays open", o.what);
+        }
+    }
+}
+
+/// Catalog Settings' preview size, opened with Enter from the keyboard, chooses with ↓ and Enter, and
+/// jumps to a typed size, as it does after a click.
+#[test]
+fn a_dropdown_opened_with_enter_chooses_with_the_arrows_and_enter() {
+    let mut h = filter_bar_at(268.0, 270.0);
+    run_command(&mut h, "dialog.catalogSettings", json!({}));
+    let edge = |h: &Headless| match &h.app.catalog_ui.dialog {
+        Some(crate::catalog_ui::CatalogDialog::Settings { settings }) => settings["previews"]["standardEdge"].as_u64(),
+        _ => None,
+    };
+    let before = edge(&h);
+    tab_to(&mut h, "combo:catalogEdge");
+    key_down_then_up(&mut h, "Enter");
+    assert!(focus_in_front_menu(&h), "Enter opens the list with the highlight in it");
+    key_down_then_up(&mut h, "down");
+    key_down_then_up(&mut h, "Enter");
+    assert!(!egui::Popup::is_any_open(&h.view.ctx), "Enter chose and closed the list");
+    assert!(edge(&h).is_some() && edge(&h) != before, "↓ and Enter chose the next size: {before:?} → {:?}", edge(&h));
+    tab_to(&mut h, "combo:catalogEdge");
+    key_down_then_up(&mut h, "Enter");
+    assert!(focus_in_front_menu(&h), "Enter opens the list again");
+    ask(&mut h, "ui.text", json!({"text": "5"}));
+    h.settle(SETTLE);
+    key_down_then_up(&mut h, "Enter");
+    assert_eq!(edge(&h), Some(5120), "typing 5 moved to 5120 px, and Enter chose it");
+}
