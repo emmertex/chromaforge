@@ -632,9 +632,11 @@ pub struct AppSettings {
     pub ml_device: String,
     /// Windows DirectComposition to prevent VRR flicker; opt-in, applies at next launch.
     pub compose_window: bool,
-    /// macOS: a click in a background window also acts on what is under the pointer (the default),
-    /// or only brings the window forward, as Lightroom Classic does there (Settings ▸ Interface;
-    /// `app.backgroundClicks`). Applies at once, through the host's `background_clicks`.
+    /// macOS: a click in a background window also acts on what is under the pointer, or only
+    /// brings the window forward (the default there), as Lightroom Classic does (Settings ▸
+    /// Interface; `app.backgroundClicks`). Applies at once, through the host's `background_clicks`.
+    /// Settings saved before the choice existed, and settings of earlier versions that stored the
+    /// old default, are left as they are.
     pub accept_background_clicks: bool,
     /// An HDR (extended-range) window where the display offers one; off: always an SDR window.
     /// Applies at next launch. Off helps where the compositor resamples HDR windows on an SDR
@@ -892,6 +894,12 @@ impl GpuBackend {
     }
 }
 
+/// The default of `accept_background_clicks`: Only bring to front on macOS; elsewhere the click
+/// always passes on and the choice has no effect.
+pub(crate) fn default_accept_background_clicks() -> bool {
+    !cfg!(target_os = "macos")
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
@@ -917,7 +925,7 @@ impl Default for AppSettings {
             gpu_helper: String::new(),
             ml_device: String::new(),
             compose_window: false,
-            accept_background_clicks: true,
+            accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
             high_quality_adjustment_previews: false,
@@ -1172,6 +1180,17 @@ pub fn zoom_step(cur: f32, up: bool) -> Option<f32> {
 pub const THUMB_SIZE_MIN: f32 = 90.0;
 pub const THUMB_SIZE_MAX: f32 = 480.0;
 pub const THUMB_SIZE_STEP: f32 = 30.0;
+/// The smallest thumbnail size the Modern (phone) layout takes, by pinching the grid: about eight
+/// columns on a 390 pt screen. The desktop's range starts at [`THUMB_SIZE_MIN`]; a size between
+/// the two is kept when settings load and raised to the desktop's minimum where the grid draws.
+pub const THUMB_SIZE_MIN_PHONE: f32 = 45.0;
+
+/// A thumbnail size in the range any layout takes: [`THUMB_SIZE_MIN_PHONE`] to [`THUMB_SIZE_MAX`].
+/// Nonsense (below the phone's minimum, or not a number) falls back to [`THUMB_SIZE_MIN`], as it
+/// always did.
+pub fn clamp_thumb_size(size: f32) -> f32 {
+    if size >= THUMB_SIZE_MIN_PHONE { size.min(THUMB_SIZE_MAX) } else { THUMB_SIZE_MIN }
+}
 
 /// Width limits of a side panel the user resizes (points).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1758,6 +1777,11 @@ pub struct UiState {
     /// The develop control whose slider is being dragged (geometry sliders show a grid).
     #[serde(skip)]
     pub dragging_control: Option<String>,
+    /// Frames a dragged control's interaction has stayed open with no pointer button down (a drag whose end the
+    /// window never saw: see [`LccApp::end_lost_drag`]).
+    pub drag_idle_frames: u8,
+    /// The open drag has had a pointer button down (a drag that never had one is not a pointer's to end).
+    pub drag_saw_pointer: bool,
     pub search: String,
     /// Search box uses natural-language (semantic) search (`library.filter {"semantic": …}`) instead of text match.
     #[serde(skip)]
@@ -3100,6 +3124,8 @@ impl Default for UiState {
             people_confirmed_anchor: None,
             hidden_locations: Vec::new(),
             dragging_control: None,
+            drag_idle_frames: 0,
+            drag_saw_pointer: false,
             external_edits: Vec::new(),
             was_focused: true,
             auto_import_at: 0.0,
@@ -3654,7 +3680,7 @@ impl UiState {
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
-        self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+        self.thumb_size = clamp_thumb_size(self.thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
         self.import_settings_width = RIGHT_WIDTH.clamp(self.import_settings_width);

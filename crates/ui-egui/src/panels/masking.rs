@@ -2681,6 +2681,10 @@ pub(crate) struct Landing {
     seen: Option<(Option<u64>, bool)>,
     /// The mask selected when a tool was armed for a new one (photo, mask).
     before_arm: Option<(u64, Option<u32>)>,
+    /// The mask that came selected with the photo (photo, mask): landed on by Masks, or carried by the engine from
+    /// the photo before, not picked or made on this one. The Brush key arms a new mask there instead of painting
+    /// into it; picking or making a mask on purpose ends this.
+    pub(crate) auto: Option<(u64, u32)>,
 }
 
 /// Which mask Masks has selected, worked out every frame:
@@ -2706,12 +2710,24 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         && photo == Some(p)
         && let Some(id) = before.filter(|id| has(*id))
     {
-        // put away without making a mask: the one selected before
+        // put away without making a mask: the one selected before (still the one that came with the photo, if it was)
+        let was_auto = app.mask_landing.auto;
         let _ = app.run("mask.select", json!({"id": id}));
+        if was_auto == Some((p, id)) {
+            app.mask_landing.auto = was_auto;
+        }
     }
     let seen = (photo, in_masks);
     let entered = in_masks && app.mask_landing.seen != Some(seen);
+    let arrived = app.mask_landing.seen.map(|s| s.0) != Some(photo);
     app.mask_landing.seen = Some(seen);
+    if arrived
+        && !armed
+        && let Some((p, id)) = photo.zip(app.session.active_mask.filter(|id| has(*id)))
+    {
+        // (the engine carried the linked copy of the mask selected on the photo before)
+        app.mask_landing.auto = Some((p, id));
+    }
     let Some(p) = photo.filter(|_| in_masks) else { return };
     if entered && !armed && !app.session.active_mask.is_some_and(has) {
         let memory = app.mask_landing.memory.get(&p).copied().filter(|id| has(*id));
@@ -2721,6 +2737,7 @@ pub(crate) fn keep_selection(app: &mut LccApp) {
         };
         if let Some(id) = landing {
             let _ = app.run("mask.select", json!({"id": id}));
+            app.mask_landing.auto = Some((p, id));
         }
     }
     if let Some(id) = app.session.active_mask.filter(|id| has(*id)) {

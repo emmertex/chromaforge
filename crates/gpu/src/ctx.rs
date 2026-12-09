@@ -749,6 +749,19 @@ pub(crate) fn pool_limit(limit: u64, vram: Option<u64>, share: u64) -> u64 {
     }
 }
 
+/// Whether the GPU's memory is the system's own RAM: its buffers are taken from the same memory as
+/// the app's caches, the system and every other app, so the pool never grows past the app's limit
+/// for the card's size ([`crate::set_unified_memory`]; off by default). A phone sets it (Adreno, Mali
+/// and the rest map system memory; Vulkan reports its "device-local" heap as about the whole RAM:
+/// 7 GB on the 7 GB S23, which with the card share let the pool keep 2.3 GB, 820 MB of it idle). A
+/// computer leaves it off, an integrated GPU included, and keeps the share of its card's memory.
+pub(crate) static UNIFIED_MEMORY: AtomicBool = AtomicBool::new(false);
+
+/// The memory a device's pool may take a share of: the card's own (`vram`), none on unified memory.
+pub(crate) fn own_memory(vram: Option<u64>, unified: bool) -> Option<u64> {
+    if unified { None } else { vram }
+}
+
 /// Device buffers held by the renderer (bytes).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpuMemory {
@@ -1250,8 +1263,15 @@ impl Gpu {
             }
         }
         if added {
-            self.trim(pool_limit(POOL_LIMIT.load(Ordering::Relaxed), self.vram, POOL_VRAM_SHARE.load(Ordering::Relaxed)));
+            self.trim(self.pool_limit());
         }
+    }
+
+    /// The most bytes this device keeps pooled while it works ([`pool_limit`]): the app's limit,
+    /// and on a card with memory of its own a share of that too (never on unified memory: [`UNIFIED_MEMORY`]).
+    pub fn pool_limit(&self) -> u64 {
+        let own = own_memory(self.vram, UNIFIED_MEMORY.load(Ordering::Relaxed));
+        pool_limit(POOL_LIMIT.load(Ordering::Relaxed), own, POOL_VRAM_SHARE.load(Ordering::Relaxed))
     }
 
     /// Free pooled buffers (oldest first) until at most `keep` bytes stay pooled; emptying the pool
@@ -2612,6 +2632,19 @@ mod tests {
         assert_eq!(super::pool_limit(2 * gib, None, 3), 2 * gib);
         assert_eq!(super::pool_limit(2 * gib, Some(12 * gib), 0), 2 * gib, "no share: the limit");
         assert_eq!(super::pool_limit(0, Some(u64::MAX), 3), u64::MAX / 3, "no overflow");
+    }
+
+    /// Only a phone, which says so ([`crate::set_unified_memory`]), sizes its pool from the app's limit
+    /// alone. A computer, an integrated GPU included, keeps the share of its card's memory: on a Ryzen
+    /// Vega with 13.6 GiB of RAM the limit is 434 MiB and the Vulkan heap 5.86 GiB, so the pool may
+    /// hold 2 GiB, as before the phone's rule.
+    #[test]
+    fn only_a_phone_sizes_its_pool_without_the_cards_memory() {
+        let mib = 1u64 << 20;
+        let (limit, heap) = (434 * mib, 6000 * mib);
+        assert!(!super::UNIFIED_MEMORY.load(std::sync::atomic::Ordering::Relaxed), "off unless an app sets it");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), false), 3), 2000 * mib, "a computer's iGPU");
+        assert_eq!(super::pool_limit(limit, super::own_memory(Some(heap), true), 3), limit, "a phone");
     }
 
     /// The staging pools take the smallest buffer that fits with at most 25 % to spare, and hold

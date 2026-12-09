@@ -1,15 +1,21 @@
-# MIDI controller input
+# MIDI controller input: the `midi.toml` map
 
-> **Last updated:** 2026-10-17 · **Change:** major (first version: configurable TOML map, `midi.reload`, example for the M-VAVE SMC-Mixer)
+> **Last updated:** 2026-12-04 · **Change:** minor (MIDI controllers are set up in Settings ▸ Controls; the map keeps working beside them and goes first; ports re-scanned every second); previously major (first version: configurable TOML map, `midi.reload`, example for the M-VAVE SMC-Mixer)
+
+MIDI controllers are set up in **Settings ▸ Controls ▸ MIDI controllers**, as control surfaces
+([control-surfaces.md → MIDI controllers](control-surfaces.md#midi-controllers)). This page is about the older,
+hand-written map, which keeps working beside them: the ports it names are opened too, and a message it binds does
+what the map says and never reaches the surface.
 
 A MIDI control surface can drive Develop sliders, run commands and step through photos. Windows and macOS
 only for now (Linux's ALSA backend is a C library, which the pure-Rust rule rules out; web has no input).
 
-**MIDI is off until you give the app a map.** Without one, no MIDI port is opened, so other programs keep
-their controllers (Windows gives a port to one program at a time).
+**The map opens only the ports it names** (all ports when it names none), so other programs keep the rest
+(Windows gives a port to one program at a time). Without a map, only the ports ticked in Settings ▸ Controls are
+opened.
 
 - What each message does comes from a **map** in TOML: `midi.toml` in the config folder.
-- The ports named by the map are opened at startup and re-scanned every 3 s, so a device plugged in later works.
+- The ports named by the map are opened at startup and re-scanned every second, so a device plugged in later works.
 - A turn of one fader or knob is **one undo step**: it ends after 0.4 s without an event, or when another
   control moves. Develop edits need an active photo; commands run regardless.
 
@@ -81,5 +87,5 @@ port thread in `apps/app/src/midi.rs`, dispatch in `LccApp::drain_midi` and the 
 UI command (`crates/ui-egui/src/lib.rs`, `menus.rs`), tests in `tests_midi.rs`.
 
 ## Not done yet
-Reloading when the file changes, an editing UI, MIDI learn, pickup mode, other value ranges (`min` / `max`,
-invert), several maps per device, LED feedback (the SMC-Mixer takes Note On on its second output port), Linux.
+Reloading when the file changes, other value ranges (`min` / `max`, invert), several maps per device. An editing UI
+and MIDI learn are in Settings ▸ Controls (see above); the map itself has none.

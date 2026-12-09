@@ -345,7 +345,10 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         "view.toolProfile" => select(app, p),
         "view.toolProfileEdit" => edit(app, p),
         "section.custom" => {
-            app.ui.right = crate::state::RightPanel::Edit;
+            // in Library there is no Edit panel to open a section of
+            if !crate::module::show_edit_for_section(app) {
+                return Some(Ok(Value::Null));
+            }
             if p.get("solo").and_then(Value::as_bool) == Some(true) {
                 app.ui.solo_section(CUSTOM);
             } else {

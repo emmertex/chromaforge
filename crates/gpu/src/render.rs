@@ -166,6 +166,12 @@ impl GpuStages {
         b
     }
 
+    /// Let go of the uploaded source (a render that keeps none).
+    fn drop_source(&self) {
+        let old = self.source.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(old);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
         self.entries.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -658,6 +664,21 @@ fn warp_params(wp: &lcc_pipeline::optics::Warp, base: (usize, usize), out: (usiz
 /// The largest source (bytes on the device) a view's stages keep uploaded between renders.
 const RETAIN_SOURCE_BYTES: usize = 96 << 20;
 
+/// A view keeps its uploaded source only when the output has at least `1/n` of its pixels (0: whatever the output,
+/// within [`RETAIN_SOURCE_BYTES`]); see [`crate::set_view_source_share`].
+pub(crate) static VIEW_SOURCE_SHARE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a render of `out_px` from a `src_px` source that no view keeps samples it on the CPU: only where views keep
+/// sources by `share` (a phone's), and for an output under 1/64 of the source's pixels.
+fn samples_on_cpu(src_px: usize, out_px: usize, share: usize) -> bool {
+    share != 0 && out_px.saturating_mul(64) < src_px
+}
+
+/// Whether a view's stages keep the upload of a `src_px` source rendered at `out_px`.
+fn keeps_source(src_px: usize, out_px: usize, share: usize) -> bool {
+    src_px.saturating_mul(12) <= RETAIN_SOURCE_BYTES && (share == 0 || src_px <= out_px.saturating_mul(share))
+}
+
 /// Big sources uploaded to the shared copy so far (diagnostics and tests).
 static SOURCE_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -856,13 +877,28 @@ pub fn render(
     // 1. geometry (on the CPU when the source exceeds the device's buffer limit)
     let sampled = match &cached {
         Some(e) => e.sampled.clone(),
+        // (a render far smaller than its source and kept by no view, on a device that keeps sources only for views
+        // that render enough of them: sampled on the CPU, with no upload of the whole source; the warm-up of a photo's
+        // full-size source renders one pixel of it, which uploaded the 288 MB of a 24 MP photo)
+        None if stages.is_none() && samples_on_cpu(src.data.len(), n, VIEW_SOURCE_SHARE.load(std::sync::atomic::Ordering::Relaxed)) => {
+            let img = plan.frame.sample(src, w, h);
+            let b = Arc::new(gpu.upload(rgb_words(&img)));
+            host.sampled = Some(img);
+            b
+        }
         // (a WarpRectilinear2 chain also goes to the CPU: its degree-14 polynomial needs f64)
         None if gpu.fits(src.data.len() * 3) && !plan.frame.warp.as_ref().is_some_and(|w| w.needs_f64()) => {
             let upload = || gpu.upload(rgb_words(src));
             // (a source too big for a view's stages to keep is the one shared copy: a window is
             // cut from the photo's own pixels, and what its stages keep is its own sampled pixels)
             let src_buf = match stages {
-                Some(c) if src.data.len() * 12 <= RETAIN_SOURCE_BYTES => c.source(src, upload),
+                Some(c) if keeps_source(src.data.len(), n, VIEW_SOURCE_SHARE.load(std::sync::atomic::Ordering::Relaxed)) => c.source(src, upload),
+                // (a source much bigger than the screen-sized output it is sampled to: uploaded for the render
+                // alone, the view keeping what it sampled from it)
+                Some(c) if src.data.len() * 12 <= RETAIN_SOURCE_BYTES => {
+                    c.drop_source();
+                    Arc::new(upload())
+                }
                 // (an export keeps its own: photos side by side would take the one copy from each other)
                 Some(_) if !crate::gate::is_batch() => shared_source(src, gpu.generation, upload),
                 Some(_) => Arc::new(upload()),
@@ -897,6 +933,9 @@ pub fn render(
             Arc::new(linear(&mut cx, &sampled, info, plan, &mut host, colour_noise.as_ref().map(|c| &c.1), &mut draft_col))
         }
     };
+    // (only a view's stages keep the sampled image: a render without them lets it go before the planes are made,
+    // instead of holding it to the end beside them)
+    let sampled = stages.map(|_| sampled);
     lap("wb/nr", &mut t, &mut cx);
 
     // 3. spatial planes
@@ -917,7 +956,7 @@ pub fn render(
     let kept = kept_masks(plan);
     let (masks, terms, curves) = masks(&mut cx, src, &lin, &prep, plan, &kept, &mut host, &mut planes);
     lap("masks", &mut t, &mut cx);
-    if let Some(c) = stages {
+    if let (Some(c), Some(sampled)) = (stages, sampled) {
         c.put(Entry { src: src.clone(), geo: plan.geo, sampled, lin: Some((plan.lin_key, lin.clone())), colour_noise, draft_col, planes });
     }
 
@@ -1717,6 +1756,16 @@ static RENDERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize:
 /// [`crate::set_nr_band_budget`] (0: not pinned, planned from the device by [`band_budget_from`]).
 pub(crate) static NR_BAND_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The most bytes the joint colour noise reduction's bands may take besides its output (0: no cap), see
+/// [`crate::set_nr_band_cap`].
+pub(crate) static NR_BAND_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Rows per band: the `planned` rows held to the `capped` ones, but never under one band's halo either side and a
+/// few rows of its own (the cap must not send the step to the CPU), nor above what was planned.
+fn capped_band_rows(planned: usize, capped: usize, halo: usize) -> usize {
+    planned.min(capped.max(2 * halo + 64))
+}
+
 /// Held while a noise reduction plans its bands and runs them: two plans made at once from the same
 /// memory would together ask for more than there is.
 static BANDS: Bands = Bands::new();
@@ -1905,6 +1954,11 @@ fn color_nr_joint(
     // no band may exceed the device's largest buffer either (3 values per pixel are the largest)
     let limit_rows = (usize::try_from(cx.gpu.limit()).unwrap_or(usize::MAX) / (12 * w)).max(1);
     let rows = (budget.saturating_sub(out_bytes) / per_row).min(limit_rows);
+    // a cap on the bands' bytes (a phone's: `crate::set_nr_band_cap`) narrows them, but never so far that no band fits
+    let rows = match NR_BAND_CAP.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => rows,
+        cap => capped_band_rows(rows, cap / per_row.max(1), halo),
+    };
     let core = if rows >= h {
         h
     } else if rows > 2 * halo {
@@ -2758,6 +2812,31 @@ mod tests {
         assert_eq!(at("VIG_STOPS", 0), Some(1.0f32.to_bits()));
         assert_eq!(at("SX", 0), Some(2.0f32.to_bits()));
         assert_eq!(at("FIELD_NODES", 0), Some(lcc_pipeline::vignetting_calibration::FIELD_NODES as u32));
+    }
+
+    /// A cap narrows the colour NR's bands, never below one band with its halo, never above the plan.
+    #[test]
+    fn the_band_cap_narrows_bands_but_never_sends_them_to_the_cpu() {
+        assert_eq!(capped_band_rows(3000, 500, 100), 500);
+        assert_eq!(capped_band_rows(3000, 10, 100), 264, "at least a band's halo and some rows");
+        assert_eq!(capped_band_rows(200, 10_000, 100), 200, "never above the plan");
+        assert_eq!(capped_band_rows(0, 10_000, 100), 0, "a plan with no band stays one");
+    }
+
+    /// A view keeps its source upload within the byte cap; with a share set, only when it renders at least that
+    /// share of the source's pixels (a phone's screen-sized view of a 2560 px preview does not). A render no view
+    /// keeps, of a sliver of its source, samples it on the CPU there.
+    #[test]
+    fn a_view_keeps_its_source_only_when_it_renders_enough_of_it() {
+        let preview = 2560 * 1707;
+        assert!(keeps_source(preview, 1088 * 725, 0), "no share: kept as before");
+        assert!(!keeps_source(preview, 1088 * 725, 2), "a screen-sized view of a preview: not kept");
+        assert!(keeps_source(preview, 2560 * 1707, 2), "a view at the preview's size keeps it");
+        assert!(keeps_source(preview, 1920 * 1280, 2));
+        assert!(!keeps_source(6000 * 4000, 6000 * 4000, 0), "over the byte cap whatever the share");
+        assert!(samples_on_cpu(6000 * 4000, 1, 2), "one pixel of a 24 MP source: no upload of it");
+        assert!(!samples_on_cpu(6000 * 4000, 1, 0), "not where views keep their sources whatever they render");
+        assert!(!samples_on_cpu(2560 * 1707, 1088 * 725, 2), "a screen-sized render samples on the device");
     }
 
     fn dabs_of(n: usize, r: f64) -> lcc_pipeline::masks::BrushDabs {
