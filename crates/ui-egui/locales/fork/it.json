@@ -1834,6 +1834,8 @@
   "Last checked 1 hour ago": "Ultimo controllo: 1 ora fa",
   "Last checked 1 minute ago": "Ultimo controllo: 1 minuto fa",
   "Last checked just now": "Ultimo controllo: proprio ora",
+  "Last opened today": "Ultima apertura: oggi",
+  "Last opened yesterday": "Ultima apertura: ieri",
   "Last sync {}: {} from Immich, {} to Immich, {} conflicts": "Ultima sincronizzazione {}: {} da Immich, {} verso Immich, {} conflitti",
   "Last sync: {} checked, {} from Immich, {} to Immich, {} conflicts": "Ultima sincronizzazione: {} controllati, {} da Immich, {} verso Immich, {} conflitti",
   "Last synced just now": "Sincronizzato proprio ora",

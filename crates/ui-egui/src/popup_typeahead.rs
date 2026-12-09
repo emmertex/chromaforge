@@ -452,17 +452,36 @@ pub fn settle(ctx: &Context) {
 /// Enter or Space on an item of an open menu closes the menu, as a click does (egui closes a menu on a
 /// pointer click only): the dialog an item opens is not left under it. Called at the end of each pass.
 /// A submenu's row opens its list instead, and a popup whose items work in place (a preset picker's
-/// folds and stars, a calendar) calls [`stays_open`] and stays.
+/// folds and stars, a calendar) calls [`stays_open`] and stays. The key that opens a popup from its
+/// button (a dropdown, combo box or menu button with the focus) is left alone: egui turns it into a
+/// click on the button, and the list it opened stays open.
 pub fn close_after_keyboard_choice(ctx: &Context) {
     let keyed = ctx.input(|i| (i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) && i.modifiers.is_none() && !i.pointer.any_click());
     if !keyed || ctx.text_edit_focused() || stays_open_now(ctx) || !egui::Popup::is_any_open(ctx) {
         return;
     }
     let Some(focused) = ctx.memory(|m| m.focused()) else { return };
-    let submenu = with_nav(ctx, |nav| nav.now.iter().any(|r| r.id == focused && r.submenu));
-    if !submenu && ctx.read_response(focused).is_some_and(|r| r.clicked()) {
+    let layer = ctx.viewport(|v| v.this_pass.widgets.order(focused)).map(|(layer, _)| layer);
+    let (submenu, rows, registered) = with_nav(ctx, |nav| {
+        let rows: Vec<Row> = nav.now.iter().chain(&nav.last).copied().collect();
+        let registered: Vec<LayerId> = nav.popups.iter().chain(&nav.popups_last).copied().collect();
+        (nav.now.iter().any(|r| r.id == focused && r.submenu), rows, registered)
+    });
+    let in_popup = layer.is_some_and(|l| is_popup_layer(ctx, l, &rows, &registered));
+    if !submenu && in_popup && ctx.read_response(focused).is_some_and(|r| r.clicked()) {
         egui::Popup::close_all(ctx);
     }
+}
+
+/// Whether `layer` is a popup's: an open popup's own layer (a combo box's list, a menu, a context
+/// menu), one a list row was registered in, or a submenu a registered row opened. A submenu of
+/// egui's own `ui.menu_button` is none of these unless a row in it registers (`pick_label`): its
+/// plain buttons close the menu themselves with `ui.close()`.
+fn is_popup_layer(ctx: &Context, layer: LayerId, rows: &[Row], registered: &[LayerId]) -> bool {
+    layer.order == Order::Foreground
+        && (egui::Popup::is_id_open(ctx, layer.id)
+            || registered.contains(&layer)
+            || rows.iter().any(|r| r.submenu && submenu_layer(r.id) == layer.id))
 }
 
 /// The title whose menu `step` places from the open one in the menu bar, when `front` is one of its

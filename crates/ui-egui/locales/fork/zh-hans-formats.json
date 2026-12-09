@@ -137,6 +137,8 @@
   "Last checked {n} hours ago": "上次检查：{n} 小时前",
   "Last checked {n} minutes ago": "上次检查：{n} 分钟前",
   "Last checked {n} seconds ago": "上次检查：{n} 秒前",
+  "Last opened {date}": "上次打开：{date}",
+  "Last opened {n} days ago": "上次打开：{n} 天前",
   "Last synced on {date}": "上次同步于 {date}",
   "Last synced {n} h ago": "上次同步于 {n} 小时前",
   "Last synced {n} min ago": "上次同步于 {n} 分钟前",

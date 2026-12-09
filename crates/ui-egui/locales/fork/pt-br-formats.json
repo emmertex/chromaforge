@@ -137,6 +137,8 @@
   "Last checked {n} hours ago": "Última verificação: há {n} horas",
   "Last checked {n} minutes ago": "Última verificação: há {n} minutos",
   "Last checked {n} seconds ago": "Última verificação: há {n} segundos",
+  "Last opened {date}": "Última abertura: {date}",
+  "Last opened {n} days ago": "Última abertura: há {n} dias",
   "Last synced on {date}": "Última sincronização em {date}",
   "Last synced {n} h ago": "Última sincronização há {n} h",
   "Last synced {n} min ago": "Última sincronização há {n} min",

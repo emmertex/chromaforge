@@ -632,9 +632,11 @@ pub struct AppSettings {
     pub ml_device: String,
     /// Windows DirectComposition to prevent VRR flicker; opt-in, applies at next launch.
     pub compose_window: bool,
-    /// macOS: a click in a background window also acts on what is under the pointer (the default),
-    /// or only brings the window forward, as Lightroom Classic does there (Settings ▸ Interface;
-    /// `app.backgroundClicks`). Applies at once, through the host's `background_clicks`.
+    /// macOS: a click in a background window also acts on what is under the pointer, or only
+    /// brings the window forward (the default there), as Lightroom Classic does (Settings ▸
+    /// Interface; `app.backgroundClicks`). Applies at once, through the host's `background_clicks`.
+    /// Settings saved before the choice existed, and settings of earlier versions that stored the
+    /// old default, are left as they are.
     pub accept_background_clicks: bool,
     /// An HDR (extended-range) window where the display offers one; off: always an SDR window.
     /// Applies at next launch. Off helps where the compositor resamples HDR windows on an SDR
@@ -892,6 +894,12 @@ impl GpuBackend {
     }
 }
 
+/// The default of `accept_background_clicks`: Only bring to front on macOS; elsewhere the click
+/// always passes on and the choice has no effect.
+pub(crate) fn default_accept_background_clicks() -> bool {
+    !cfg!(target_os = "macos")
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         AppSettings {
@@ -917,7 +925,7 @@ impl Default for AppSettings {
             gpu_helper: String::new(),
             ml_device: String::new(),
             compose_window: false,
-            accept_background_clicks: true,
+            accept_background_clicks: default_accept_background_clicks(),
             hdr_display: true,
             preview_limit: 0,
             high_quality_adjustment_previews: false,
