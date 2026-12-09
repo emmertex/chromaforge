@@ -19,7 +19,6 @@
 //! Ported from OneSlips' fork (PERF-UI-STALL).
 
 use std::collections::HashMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -128,6 +127,14 @@ struct State {
     writes: u64,
 }
 
+impl State {
+    /// The newest save handed over is on disk and nothing is waiting or being written (the one rule for
+    /// [`Saver::take_outcome`] and [`Saver::outcome_ready`]).
+    fn settled(&self) -> bool {
+        self.confirmed && !self.busy && self.next.is_none()
+    }
+}
+
 struct Shared {
     state: Mutex<State>,
     cv: Condvar,
@@ -198,7 +205,7 @@ impl Saver {
         if let Some(e) = st.error.take() {
             return Some(Outcome::Failed(e));
         }
-        if st.confirmed && !st.busy && st.next.is_none() {
+        if st.settled() {
             st.confirmed = false;
             return Some(Outcome::Saved);
         }
@@ -208,7 +215,7 @@ impl Saver {
     /// [`Saver::take_outcome`] has something to report (cheap: the frame loop asks).
     pub(crate) fn outcome_ready(&self) -> bool {
         let st = self.lock();
-        st.error.is_some() || (st.confirmed && !st.busy && st.next.is_none())
+        st.error.is_some() || st.settled()
     }
 
     /// Forget what the files hold (a library closed, or the file was written some other way): the
@@ -226,6 +233,12 @@ impl Saver {
             st = self.shared.cv.wait_timeout(st, left).unwrap_or_else(PoisonError::into_inner).0;
         }
         true
+    }
+
+    /// How many targets' hashes are cached (tests).
+    #[cfg(test)]
+    pub(crate) fn cached_hashes(&self) -> usize {
+        self.lock().hashes.len()
     }
 
     /// Files written so far (tests).
@@ -260,15 +273,12 @@ impl Drop for DeadGuard<'_> {
     }
 }
 
-fn panic_text(p: &(dyn std::any::Any + Send)) -> String {
-    p.downcast_ref::<&str>().map(|s| (*s).to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_else(|| "unknown".into())
-}
-
 /// Make `job`'s bytes, compare them with what the target holds, write them if they differ, and
 /// record the outcome. A panic (a store's writer, the serializer) is a failed save, caught here.
 fn execute(shared: &Shared, job: Job) {
     let Job { snapshot, mut store, name, target } = job;
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<(u64, bool), String> {
+    // (`guard::catch` logs the panic's message and words the failure: "<name>: the save failed unexpectedly: <message>")
+    let result = crate::guard::catch(&format!("{name}: the save"), || -> Result<(u64, bool), String> {
         let json = snapshot.json().map_err(|e| format!("{name}: not serialized: {e}"))?;
         drop(snapshot);
         let hash = crate::library::bytes_hash(json.as_bytes());
@@ -278,8 +288,8 @@ fn execute(shared: &Shared, job: Job) {
         }
         store.write_atomic(name, json.as_bytes()).map_err(|e| format!("{name}: {e}"))?;
         Ok((hash, true))
-    }))
-    .unwrap_or_else(|p| Err(format!("{name}: the save panicked: {}", panic_text(p.as_ref()))));
+    })
+    .and_then(|r| r);
     let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
     match result {
         Ok((hash, wrote)) => {
@@ -588,7 +598,7 @@ pub(crate) mod tests {
         saver.save(snapshot(3, &["a"]), Box::new(store.clone()), "presets.json", 0);
         assert!(saver.flush(WAIT), "a panic must not leave the saver busy for ever");
         let Some(Outcome::Failed(why)) = saver.take_outcome() else { panic!("a panic is a failed save") };
-        assert!(why.contains("panicked") && why.contains("the writer broke"), "{why}");
+        assert!(why.contains("failed unexpectedly") && why.contains("the writer broke"), "{why}");
         saver.save(snapshot(3, &["b"]), Box::new(store.clone()), "presets.json", 0);
         assert!(saver.flush(WAIT));
         assert_eq!(saver.take_outcome(), Some(Outcome::Saved));
@@ -629,10 +639,39 @@ pub(crate) mod tests {
         saver.save(snapshot(3, &["a"]), Box::new(mem.clone()), "presets.json", 0);
         assert!(saver.flush(WAIT));
         assert_eq!(saver.writes(), 1);
+        assert_eq!(saver.cached_hashes(), 1);
         saver.forget_hashes();
+        assert_eq!(saver.cached_hashes(), 0);
         saver.save(snapshot(3, &["a"]), Box::new(mem.clone()), "presets.json", 0);
         assert!(saver.flush(WAIT));
         assert_eq!(saver.writes(), 2, "written again once the cache is forgotten");
         assert_ne!(mem.get("presets.json").unwrap(), b"{}".to_vec());
+    }
+
+    /// A thread that unwinds with the guard alive (outside a save, where `execute` catches) is no longer busy and left a
+    /// reason, and `save` then writes on the caller's thread; one that returns normally leaves the state alone.
+    #[test]
+    fn a_worker_that_unwinds_outside_a_save_leaves_a_reason_and_is_not_busy() {
+        let shared = Arc::new(Shared { state: Mutex::new(State { busy: true, ..Default::default() }), cv: Condvar::new() });
+        let s = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            let _guard = DeadGuard(&s);
+        })
+        .join()
+        .expect("a normal end");
+        {
+            let st = shared.state.lock().unwrap();
+            assert!(st.busy && st.error.is_none(), "a normal end is not a failure");
+        }
+        let s = Arc::clone(&shared);
+        let joined = std::thread::spawn(move || {
+            let _guard = DeadGuard(&s);
+            panic!("outside a save");
+        })
+        .join();
+        assert!(joined.is_err());
+        let st = shared.state.lock().unwrap();
+        assert!(!st.busy, "a thread that is gone is not busy");
+        assert_eq!(st.error.as_deref(), Some("presets: the saver stopped unexpectedly"));
     }
 }
