@@ -81,14 +81,9 @@ pub fn sub_layout(title: &str, label: &str) -> Option<&'static [&'static str]> {
 const FILE: &[&str] = &[
     "app.newLibrary=New Catalog…",
     "app.openLibrary=Open Catalog…",
-    "@Open Recent=Libraries",
-    "library.compact=Optimize Catalog",
-    "app.renameLibrary=Rename Catalog…",
-    // The app's own catalog care, beside Classic's
-    "catalog.backup=Back Up Catalog",
-    "file.backupLibrary=Back Up Catalog…",
-    "file.restoreLibrary=Restore Catalog from Backup…",
-    "catalog.checkIntegrity=Test Catalog Integrity",
+    // the recent catalogs only; every action on the current catalog is under Catalog
+    "@Open Recent",
+    "@Catalog",
     "---",
     "dialog.import=Import Photos and Video…",
     "dialog.importCatalog=Import from Another Catalog…",
@@ -104,7 +99,6 @@ const FILE: &[&str] = &[
     "file.export",
     "app.exportPrevious",
     "@Export with Preset",
-    "dialog.exportCatalog=Export as Catalog…",
     "@More Exports",
     "---",
     "dialog.emailPhoto",

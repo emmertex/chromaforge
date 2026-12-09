@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! My Catalog/
-//!   My Catalog.<catalog_ext>   entry point (what File → Libraries → Open Library… picks; JSON, see EntryFile)
+//!   My Catalog.<catalog_ext>   entry point (what File → Open Catalog… picks; JSON, see EntryFile)
 //!   catalog.redb               the v4 store (crate::db)
 //!   catalog.log                op log: undo journal, change feed, crash safety (crate::journal)
 //!   catalog.snap               a stub that makes builds before v4 refuse the folder, untouched

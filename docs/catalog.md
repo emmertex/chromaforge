@@ -235,9 +235,10 @@ both). Photos match by file path and virtual-copy name, so a photo whose origina
 
 ## In the app
 
-- **File ▸ Libraries** holds New Catalog…, Open Catalog…, the recent libraries, Export as Catalog…, Back Up
-  Library (`catalog.backup`; the browser version has its own Back Up Catalog… and Restore Catalog from Backup…
-  there instead), Test Catalog Integrity and Optimize Catalog. The UI commands `catalog.new`, `catalog.open` and
+- **File** starts with New Catalog…, Open Catalog…, **Open Recent ▸** (the recent catalogs, Remove from List and
+  Clear Recent Catalogs) and **Catalog ▸**: Export as Catalog…, Back Up Catalog (`catalog.backup`; the browser
+  version has its own Back Up Catalog… and Restore Catalog from Backup… there instead), Test Catalog Integrity,
+  Optimize Catalog and Rename Catalog…. The UI commands `catalog.new`, `catalog.open` and
   `catalog.openRecent {path?}` (`crates/ui-egui/src/catalog_ui.rs`; the ids keep their older name) open libraries
   like `app.newLibrary` and `app.openLibrary`. Open validates the folder or entry point (`library::resolve`), so a
   folder that is no library is refused instead of becoming an empty one. Every way of opening a library puts it
@@ -274,7 +275,7 @@ both). Photos match by file path and virtual-copy name, so a photo whose origina
   test, optimise after backup; standard preview size, 1:1 discard, previews at import. The preview settings live in
   `catalog-settings.json` (`previews`), no longer in the library's `prefs.json` (read from there once, moved on the next
   save). Browser and in-memory libraries keep them in `prefs.json`.
-- **File ▸ Libraries ▸ Export as Catalog…** (`catalog.export {parent, name, ids? | scope, originals, previews}`) and **File ▸
+- **File ▸ Catalog ▸ Export as Catalog…** (`catalog.export {parent, name, ids? | scope, originals, previews}`) and **File ▸
   More Imports ▸ Import from Another Catalog…** (`catalog.import {path, rule, preview}`): the dialog shows the change preview and the rule for
   changed photos; the import is one undo step.
 - **Metadata vs XMP**: every XMP write (Save Metadata to File, auto-write) and read (Read Metadata from File, import

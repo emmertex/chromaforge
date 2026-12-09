@@ -3142,7 +3142,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 },
             }))
         }),
-        cmd!("library.compact", "Optimize Catalog", ["File", "Libraries"], None, "{}", has_library, |s, _| {
+        cmd!("library.compact", "Optimize Catalog", ["File", "Catalog"], None, "{}", has_library, |s, _| {
             s.compact_library()?;
             ok()
         }),

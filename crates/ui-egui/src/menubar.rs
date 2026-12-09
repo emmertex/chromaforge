@@ -186,18 +186,18 @@ const SUB_LAYOUT: &[(&str, &str, &[&str])] = &[
     ),
     (
         "File",
-        "Libraries",
+        "Catalog",
         &[
-            "app.newLibrary",
-            "app.openLibrary",
-            "---",
             "dialog.exportCatalog",
             "---",
             "catalog.backup",
             "file.backupLibrary",
             "file.restoreLibrary",
+            "---",
             "catalog.checkIntegrity",
             "library.compact",
+            "---",
+            "app.renameLibrary",
         ],
     ),
     (
@@ -793,7 +793,7 @@ pub(crate) fn expanded(app: &LccApp, name: &str) -> Option<Vec<MenuNode>> {
         }
         #[cfg(not(target_arch = "wasm32"))]
         "Plug-ins" => crate::panels::plugins::menu_items(app).into_iter().map(|(id, p, label)| item(&id, p, label, None, true, None)).collect(),
-        "Libraries" => {
+        "Open Recent" => {
             let can = crate::panels::settings::can_switch_library(app).is_ok();
             let open = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
             let mut recent: Vec<String> = Vec::new();
@@ -2332,8 +2332,8 @@ mod tests {
         let mut h = crate::headless::Headless::new(app, [1400.0, 900.0], 1.0);
         let t = std::time::Duration::from_secs(30);
         h.settle(t);
-        // (Back Up Catalog… sits in File's catalog group)
-        for id in ["menu:File", "menuitem:file.backupLibrary"] {
+        // (Back Up Catalog… sits in File ▸ Catalog)
+        for id in ["menu:File", "menusub:Catalog", "menuitem:file.backupLibrary"] {
             let r = h.request("ui.clickWidget", json!({"id": id}), t);
             assert_eq!(r["ok"], true, "{id}: {r}");
             h.step();
