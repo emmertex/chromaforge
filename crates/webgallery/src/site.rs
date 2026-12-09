@@ -481,6 +481,21 @@ mod tests {
         assert!(!file(&site, "index.html").contains("javascript:"));
     }
 
+    /// The footer's contact and link are text and an attribute: a quote or a tag in either cannot end
+    /// the attribute or start an element (review 9f4f M32).
+    #[test]
+    fn the_footer_escapes_the_contact_and_the_link() {
+        let mut s = GallerySettings::default();
+        s.site.contact = "Ann <b>\"quoted\"</b>".into();
+        s.site.link = "https://example.org/?a=1&b=\"><script>x</script>".into();
+        let site = generate(&s, &photos(1)).unwrap();
+        let index = file(&site, "index.html");
+        let footer = index.split("<footer class=\"site\">").nth(1).unwrap().split("</footer>").next().unwrap();
+        assert!(!footer.contains("<b>") && !footer.contains("<script>"), "{footer}");
+        assert!(footer.contains("&lt;b&gt;") && footer.contains("&quot;"), "{footer}");
+        assert!(footer.contains("&amp;b=1") || footer.contains("a=1&amp;b="), "{footer}");
+    }
+
     #[test]
     fn empty_and_oversized_galleries_are_errors() {
         assert!(generate(&GallerySettings::default(), &[]).is_err());
