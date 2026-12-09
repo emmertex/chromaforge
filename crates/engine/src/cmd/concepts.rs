@@ -75,13 +75,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "concepts.find";
                 let name = name_param(p, "name", c)?;
-                // everything is checked before the selection moves
+                // what can be checked up front is, before the selection moves: the parameters, the photo, the object
+                // (its name and its file) and the model. What the finding itself runs into after that (the object
+                // isn't on the photo, a worker error) is the run's own and leaves the selection on the photo.
                 let id = s.photo_or_active(p, c)?;
                 let mask = mask_param(p, c)?;
                 let op = op_param(p, c)?;
                 if s.catalog.photo(id).is_none() {
                     return Err(bad(c, "no such photo"));
                 }
+                s.concept_find_ready(&name).map_err(|e| bad(c, e))?;
                 if s.active() != Some(id) {
                     s.execute("library.select", &json!({"ids": [id.0]}))?;
                 }

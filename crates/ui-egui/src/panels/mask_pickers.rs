@@ -147,6 +147,15 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     });
 }
 
+/// The remembered objects the picker offers, or why it offers none. An unreadable concepts file is said, not shown as
+/// "nothing remembered yet" (and then overwritten).
+fn remembered_objects(session: &mut lcc_engine::Session) -> (Vec<String>, Option<String>) {
+    match session.concept_store_checked() {
+        Ok(s) => (s.concepts.iter().map(|c| c.name.clone()).collect(), None),
+        Err(e) => (Vec::new(), Some(e)),
+    }
+}
+
 /// The Remembered picker: each remembered object, selected on this photo with a click.
 pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     if !app.ui.concept_pick {
@@ -156,11 +165,7 @@ pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     let tr = crate::i18n::tr;
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tr("Remembered")).font(t.semibold(12.5)).color(t.text_label));
-    // An unreadable concepts file is said here, not shown as "nothing remembered yet" (and then overwritten).
-    let (names, problem): (Vec<String>, Option<String>) = match app.session.concept_store_checked() {
-        Ok(s) => (s.concepts.iter().map(|c| c.name.clone()).collect(), None),
-        Err(e) => (Vec::new(), Some(e)),
-    };
+    let (names, problem) = remembered_objects(&mut app.session);
     if let Some(e) = problem {
         ui.add(egui::Label::new(egui::RichText::new(e).color(t.text_dim)).wrap());
     } else if names.is_empty() {
@@ -209,5 +214,32 @@ pub fn remember_item(app: &mut LccApp, ui: &mut egui::Ui, mask: u32) {
     if b.clicked() {
         crate::panels::dialogs::prompt(app, "Remember as", "Name, e.g. Wedding dress", "", "concepts.teach", json!({"mask": mask}), "name");
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remembered_objects;
+
+    /// The picker says why when the concepts file can't be read, instead of listing nothing; a readable one lists its
+    /// objects, and no objects at all is not a problem.
+    #[test]
+    fn the_remembered_picker_reports_an_unreadable_file_instead_of_an_empty_list() {
+        let dir = lcc_testkit::TempDir::new("lcc-ui-remembered-picker");
+        let file = dir.join("concepts.json");
+        std::fs::write(&file, b"{ nope").unwrap();
+        let mut s = lcc_engine::Session::new();
+        s.open_library(&dir, true).unwrap();
+        let (names, problem) = remembered_objects(&mut s);
+        assert!(names.is_empty());
+        assert!(problem.is_some_and(|p| p.contains("damaged")), "the file is said to be damaged");
+        assert_eq!(std::fs::read(&file).unwrap(), b"{ nope", "and it is not written over");
+
+        let dir = lcc_testkit::TempDir::new("lcc-ui-remembered-picker-ok");
+        let mut s = lcc_engine::Session::new();
+        s.open_library(&dir, true).unwrap();
+        assert_eq!(remembered_objects(&mut s), (Vec::new(), None), "nothing remembered is not a problem");
+        s.with_concepts(|st| st.teach("Dress", 1, serde_json::Value::Null)).unwrap().unwrap();
+        assert_eq!(remembered_objects(&mut s), (vec!["Dress".to_string()], None));
     }
 }
