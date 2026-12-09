@@ -122,14 +122,34 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 fn quick_set(app: &mut LccApp, ui: &egui::Ui, p: serde_json::Value) {
+    let preset = p.get("preset").and_then(serde_json::Value::as_str).map(|id| {
+        app.session
+            .presets
+            .iter()
+            .find(|pr| pr.id == id)
+            .map_or_else(|| id.to_string(), |pr| crate::i18n::builtin_label(&pr.name, pr.builtin).to_string())
+    });
     match app.run("develop.quickSet", p) {
         Ok(r) => {
             if let Some(e) = r.field("errors").as_array().and_then(|a| a.first()).and_then(|e| e.as_str()) {
                 app.toast_error(ui.ctx(), e.to_string());
             }
+            // a preset applied without the masks this build can't compute is said so, as the Presets panel does
+            if let Some(m) = skipped_message(preset.as_deref().unwrap_or_default(), &r) {
+                app.toast(ui.ctx(), m);
+            }
         }
         Err(e) => app.toast_error(ui.ctx(), e),
     }
+}
+
+/// The notice for a preset applied minus some masks: `quickSet`'s `skipped` names them. `None` when it
+/// left nothing out (or the reply has no such list). Reads as the Presets panel's own toast does.
+fn skipped_message(name: &str, reply: &serde_json::Value) -> Option<String> {
+    let skipped: Vec<&str> = reply.get("skipped").and_then(serde_json::Value::as_array)?.iter().filter_map(serde_json::Value::as_str).collect();
+    (!skipped.is_empty()).then(|| {
+        crate::i18n::tr_format!("Preset: {name}. Skipped AI masks this build can't compute: {masks}", name = name, masks = skipped.join(", "))
+    })
 }
 
 fn sub_header(ui: &mut egui::Ui, title: &str) {
@@ -190,4 +210,22 @@ fn steps(app: &mut LccApp, ui: &mut egui::Ui, rows: &[(&str, &str, f64, f64)]) {
 
 fn round(d: f64) -> f64 {
     (d * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A preset applied minus some masks says which (as the Presets panel does); one that left nothing
+    /// out, or a reply with no list at all, says nothing.
+    #[test]
+    fn a_preset_applied_without_some_masks_names_them() {
+        let said = skipped_message("Portrait", &json!({"changed": 2, "failed": 0, "skipped": ["Subject", "Sky"]})).unwrap_or_default();
+        assert!(said.contains("Portrait") && said.contains("Subject, Sky"), "{said}");
+        assert_eq!(skipped_message("Portrait", &json!({"changed": 2, "skipped": []})), None);
+        assert_eq!(skipped_message("Portrait", &json!({"changed": 2})), None);
+        assert_eq!(skipped_message("Portrait", &json!({"skipped": "Sky"})), None, "not a list: nothing to name");
+        assert_eq!(skipped_message("Portrait", &json!(null)), None);
+    }
 }

@@ -60,8 +60,7 @@ pub fn parse(bytes: &[u8]) -> Option<Message> {
 pub fn value_for(control: &str, value: u8) -> Option<f64> {
     let spec = controls::find(control)?;
     let v = spec.value_at(f64::from(value.min(127)) / 127.0);
-    let snapped = if spec.step > 0.0 { (v / spec.step).round() * spec.step } else { v };
-    Some(spec.clamp(snapped))
+    Some(spec.snap(v))
 }
 
 /// How a relative knob writes its direction in a control-change value.
@@ -510,5 +509,19 @@ set = \"light.exposure\"
         assert_eq!(value_for("light.contrast", 0), Some(-100.0));
         assert_eq!(value_for("light.contrast", 127), Some(100.0));
         assert_eq!(value_for("nope", 1), None);
+    }
+
+    /// A controller position lands where [`controls::ControlSpec::snap`] puts the track position's
+    /// value, for every control and every position (the one snap-to-step rule, not a copy of it), and
+    /// a position past 127 counts as 127.
+    #[test]
+    fn a_controller_position_lands_where_snap_puts_it() {
+        for spec in controls::CONTROLS {
+            for v in 0..=127u8 {
+                let want = spec.snap(spec.value_at(f64::from(v) / 127.0));
+                assert_eq!(value_for(spec.id, v), Some(want), "{} at {v}", spec.id);
+            }
+            assert_eq!(value_for(spec.id, 200), value_for(spec.id, 127), "{}", spec.id);
+        }
     }
 }
