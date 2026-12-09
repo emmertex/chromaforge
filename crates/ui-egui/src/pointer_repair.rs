@@ -15,6 +15,14 @@
 //! - **Press while down:** a press of a button egui still believes is down gets its missing
 //!   release first.
 //!
+//! A press an agent or a script made (synthetic input) is never finished as a click by the user's
+//! input: a release that isn't the agent's own, made up here or the window's, ends it with the
+//! detour [`TouchCancel`] uses, so egui reads no click. Only the agent's events count as its own,
+//! not the window's events that share their frame. What
+//! only the user may do (allowing a plug-in's permission) refuses a click made in a synthetic
+//! frame; without this an agent's press on Allow would become the user's click at their next
+//! press or release.
+//!
 //! A touch the system takes away is different: Android cancels it (`ACTION_CANCEL`, e.g. when
 //! gesture navigation recognises its Back swipe from a screen edge, or the notification shade is
 //! pulled), and egui-winit turns that into `Touch { phase: Cancel }` and `PointerGone`, with no
@@ -31,6 +39,8 @@ const BUTTONS: usize = egui::NUM_POINTER_BUTTONS;
 pub struct PointerRepair {
     /// Buttons down as far as egui knows (pressed, no release seen).
     down: [bool; BUTTONS],
+    /// Of those, the ones an agent or a script pressed.
+    synthetic_down: [bool; BUTTONS],
     /// Where the pointer was last seen.
     last: Option<egui::Pos2>,
     /// Where the pointer left the window while a button was down (`PointerGone`).
@@ -62,8 +72,9 @@ fn button(i: usize) -> Option<egui::PointerButton> {
 }
 
 impl PointerRepair {
-    /// Puts back the releases egui-winit dropped in `raw` (see the module docs).
-    pub fn repair(&mut self, raw: &mut egui::RawInput) {
+    /// Puts back the releases egui-winit dropped in `raw` (see the module docs). The last
+    /// `synthetic` events of `raw` are an agent's or a script's, the rest the window's.
+    pub fn repair(&mut self, raw: &mut egui::RawInput, synthetic: usize) {
         if let Some(r) = raw.screen_rect {
             self.screen = Some(r);
         }
@@ -72,14 +83,16 @@ impl PointerRepair {
         }
         let modifiers = egui::Modifiers::NONE;
         let mut out = Vec::with_capacity(raw.events.len() + 1);
-        for e in std::mem::take(&mut raw.events) {
+        let first_synthetic = raw.events.len().saturating_sub(synthetic);
+        for (n, e) in std::mem::take(&mut raw.events).into_iter().enumerate() {
+            let synthetic = n >= first_synthetic;
             match e {
                 egui::Event::PointerMoved(p) => {
                     if let Some(at) = self.left_at.take() {
                         let inside = self.screen.is_none_or(|r| r.contains(p));
                         if inside {
                             // back without a move outside: the button went up out there
-                            self.release_all(at, modifiers, &mut out);
+                            self.release_all(at, modifiers, synthetic, &mut out);
                         }
                     }
                     self.last = Some(p);
@@ -93,14 +106,25 @@ impl PointerRepair {
                 }
                 egui::Event::PointerButton { pos, button: b, pressed, modifiers: m } => {
                     let i = index(b);
+                    let was_down = self.down.get(i).copied().unwrap_or(false);
+                    // the user's input ends an agent's press: no click
+                    let unclick = was_down && !synthetic && self.synthetic_down.get(i).copied().unwrap_or(false);
                     if pressed {
-                        if self.down.get(i).copied().unwrap_or(false) {
+                        if was_down {
+                            if unclick {
+                                detour(pos, &mut out);
+                            }
                             out.push(egui::Event::PointerButton { pos, button: b, pressed: false, modifiers: m });
                         }
                         self.left_at = None;
+                    } else if unclick {
+                        detour(pos, &mut out);
                     }
                     if let Some(d) = self.down.get_mut(i) {
                         *d = pressed;
+                    }
+                    if let Some(d) = self.synthetic_down.get_mut(i) {
+                        *d = pressed && synthetic;
                     }
                     self.last = Some(pos);
                     out.push(e);
@@ -109,6 +133,7 @@ impl PointerRepair {
                 // `TouchCancel`'s release, not later where the next touch comes
                 e @ egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. } => {
                     self.down = [false; BUTTONS];
+                    self.synthetic_down = [false; BUTTONS];
                     self.left_at = None;
                     out.push(e);
                 }
@@ -118,8 +143,14 @@ impl PointerRepair {
         raw.events = out;
     }
 
-    fn release_all(&mut self, at: egui::Pos2, modifiers: egui::Modifiers, out: &mut Vec<egui::Event>) {
-        out.push(egui::Event::PointerMoved(at));
+    fn release_all(&mut self, at: egui::Pos2, modifiers: egui::Modifiers, synthetic: bool, out: &mut Vec<egui::Event>) {
+        let unclick = !synthetic && self.down.iter().zip(&self.synthetic_down).any(|(d, s)| *d && *s);
+        self.synthetic_down = [false; BUTTONS];
+        if unclick {
+            detour(at, out);
+        } else {
+            out.push(egui::Event::PointerMoved(at));
+        }
         for (i, d) in self.down.iter_mut().enumerate() {
             if std::mem::take(d)
                 && let Some(b) = button(i)
@@ -128,6 +159,13 @@ impl PointerRepair {
             }
         }
     }
+}
+
+/// Moves the pointer far off and back to `at`, so the release that follows is no click (see
+/// [`TouchCancel`]).
+fn detour(at: egui::Pos2, out: &mut Vec<egui::Event>) {
+    out.push(egui::Event::PointerMoved(at + egui::vec2(DETOUR, DETOUR)));
+    out.push(egui::Event::PointerMoved(at));
 }
 
 /// Ends a press whose touch the system cancelled (see the module docs), on the events egui is
@@ -169,8 +207,7 @@ impl TouchCancel {
                 egui::Event::Touch { phase: egui::TouchPhase::Cancel, pos, .. } if self.down => {
                     self.down = false;
                     let at = self.last.filter(|p| p.is_finite()).unwrap_or(*pos);
-                    out.push(egui::Event::PointerMoved(at + egui::vec2(DETOUR, DETOUR)));
-                    out.push(egui::Event::PointerMoved(at));
+                    detour(at, &mut out);
                     out.push(egui::Event::PointerButton {
                         pos: at,
                         button: egui::PointerButton::Primary,
@@ -197,7 +234,7 @@ mod tests {
 
     fn frame(r: &mut PointerRepair, events: Vec<Event>) -> Vec<Event> {
         let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0))), events, ..Default::default() };
-        r.repair(&mut raw);
+        r.repair(&mut raw, 0);
         raw.events
     }
 
@@ -278,6 +315,56 @@ mod tests {
         // nothing pressed: a cancel changes nothing
         let (down, click, ..) = run(vec![cancel(at), Event::PointerGone]);
         assert!(!down && !click);
+    }
+
+    /// An agent's press (synthetic input) is never finished as a click by the user's input:
+    /// not by a release made up at the user's next press, nor by a real release, nor by a release
+    /// put back when the pointer returns. Only the agent's own release, or the user's own press
+    /// and release, make a click.
+    #[test]
+    fn an_agents_press_is_not_finished_as_a_click_by_the_users_input() {
+        let at = pos2(300.0, 300.0);
+        // one run of frames through the repair and egui (each with how many of its last events are
+        // the agent's): whether each frame made a click
+        let clicks = |frames: Vec<(usize, Vec<Event>)>| -> Vec<bool> {
+            let ctx = egui::Context::default();
+            let mut r = PointerRepair::default();
+            frames
+                .into_iter()
+                .map(|(agents, events)| {
+                    let mut raw =
+                        egui::RawInput { screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(800.0, 600.0))), events, ..Default::default() };
+                    r.repair(&mut raw, agents);
+                    let mut click = false;
+                    let mut out = ctx.run_ui(raw, |ui| click = ui.input(|i| i.pointer.any_click()));
+                    out.textures_delta.clear();
+                    click
+                })
+                .collect()
+        };
+        let agent_press = (2, vec![Event::PointerMoved(at), press(at, true)]);
+        let user_press = (0, vec![Event::PointerMoved(at), press(at, true)]);
+        let user_release = (0, vec![press(at, false)]);
+        assert_eq!(clicks(vec![agent_press.clone(), user_press.clone()]), [false, false], "the release made up at the user's press");
+        assert_eq!(clicks(vec![agent_press.clone(), user_release.clone()]), [false, false], "a real release");
+        assert_eq!(
+            clicks(vec![agent_press.clone(), (1, vec![press(at, false), Event::PointerMoved(at)])]),
+            [false, false],
+            "a real release in a frame that also carries the agent's move"
+        );
+        assert_eq!(
+            clicks(vec![agent_press.clone(), (0, vec![Event::PointerGone]), (0, vec![Event::PointerMoved(at)])]),
+            [false, false, false],
+            "the release put back as the pointer comes back"
+        );
+        // the agent's own click is a click (what only the user may do refuses it elsewhere), and so is the user's
+        assert_eq!(clicks(vec![agent_press.clone(), (1, vec![press(at, false)])]), [false, true]);
+        assert_eq!(clicks(vec![user_press.clone(), user_release.clone()]), [false, true]);
+        // the user's press in a frame that also carries an agent's move is the user's
+        let shared = (1, vec![Event::PointerMoved(at), press(at, true), Event::PointerMoved(at)]);
+        assert_eq!(clicks(vec![shared, user_release.clone()]), [false, true], "the user's click, sharing a frame with the agent");
+        // after the agent's press is ended, the user's own click at the same spot is one
+        assert_eq!(clicks(vec![agent_press, user_press, user_release]), [false, false, true]);
     }
 
     /// Whatever went missing, a new press first ends the stale one.
