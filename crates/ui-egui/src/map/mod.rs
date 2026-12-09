@@ -487,7 +487,11 @@ impl Module for MapModule {
         ModuleId::Map
     }
     fn left_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::MAP_LEFT
+    }
+    // the window's shared columns stay away: `view::center` draws both sides
+    fn own_sides(&self) -> bool {
+        true
     }
     fn right_panels(&self) -> &'static [PanelId] {
         &[]

@@ -188,12 +188,12 @@ pub fn reorder(list: &[PanelId], p: PanelId, slot: usize) -> Option<Vec<PanelId>
     Some(out)
 }
 
-/// The window edge a side's panels sit on: a module's declared left column (Library's, Develop's)
+/// The window edge a side's panels sit on: a module's declared left column (Library's, Develop's, Map's)
 /// is drawn on the left, any other group of panels on the right. Callers pass the module's own
 /// declared list, so which list it is tells the two sides apart (by content: a `const` slice has
 /// no guaranteed single address, so `std::ptr::eq` could miss it).
 fn side_edge(side: &[PanelId]) -> crate::module::Edge {
-    let left = side == crate::module::LIBRARY_LEFT || side == crate::module::DEVELOP_LEFT;
+    let left = side == crate::module::LIBRARY_LEFT || side == crate::module::DEVELOP_LEFT || side == crate::module::MAP_LEFT;
     if left { crate::module::Edge::Left } else { crate::module::Edge::Right }
 }
 
@@ -360,5 +360,20 @@ mod tests_ordered {
         );
         app.ui.panel_order.clear();
         assert_eq!(ordered(&app, crate::module::LIBRARY_RIGHT), crate::module::LIBRARY_RIGHT);
+    }
+}
+
+#[cfg(test)]
+mod side_edge_tests {
+    use crate::module::{DEVELOP_LEFT, Edge, LIBRARY_LEFT, MAP_LEFT};
+
+    /// The header menu's hiding mode (manual / auto hide / auto hide & show) is the column's own edge: every module's
+    /// left column is the left edge, so a pick in Map's column never changes the right one.
+    #[test]
+    fn every_modules_left_column_is_the_left_edge() {
+        for side in [LIBRARY_LEFT, DEVELOP_LEFT, MAP_LEFT] {
+            assert_eq!(super::side_edge(side), Edge::Left, "{side:?} is a left column");
+        }
+        assert_eq!(super::side_edge(&[crate::module::PanelId::Keywording]), Edge::Right);
     }
 }
