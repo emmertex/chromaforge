@@ -1035,12 +1035,7 @@ impl Session {
             for p in &mut self.presets {
                 p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
             }
-            let mut ids: std::collections::HashSet<String> = self.presets.iter().map(|p| p.id.clone()).collect();
-            for u in f.user {
-                if ids.insert(u.id.clone()) {
-                    self.presets.push(u);
-                }
-            }
+            crate::presets::add_user_presets(&mut self.presets, f.user);
             self.apply_builtin_edits();
             let known = |id: &String| crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id);
             self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();

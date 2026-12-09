@@ -238,8 +238,8 @@ fn same(a: &str, b: &str) -> bool {
 /// What a server runs a tile with: four planes of `tile × tile` cells in, three planes of `2·tile × 2·tile` out.
 pub type RunTile = Arc<dyn Fn(&[f32]) -> Result<Vec<f32>, Error> + Send + Sync>;
 
-/// A server's settings.
-#[derive(Clone, Debug)]
+/// A server's settings. `Debug` leaves the token out, so a logged or printed value never shows the secret.
+#[derive(Clone)]
 pub struct ServerOptions {
     /// Shared secret every request must carry (at least [`MIN_TOKEN`] characters).
     pub token: String,
@@ -248,6 +248,17 @@ pub struct ServerOptions {
     pub timeout: Duration,
     /// How long a connection has, in all, to send a first line with a good token ([`AUTH_TIMEOUT`]).
     pub auth_timeout: Duration,
+}
+
+impl std::fmt::Debug for ServerOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerOptions")
+            .field("token", &format_args!("<{} characters, hidden>", self.token.chars().count()))
+            .field("max_connections", &self.max_connections)
+            .field("timeout", &self.timeout)
+            .field("auth_timeout", &self.auth_timeout)
+            .finish()
+    }
 }
 
 impl Default for ServerOptions {
@@ -588,6 +599,14 @@ mod tests {
 
     const TOKEN: &str = "0123456789abcdef-test";
     const T: usize = 8;
+
+    #[test]
+    fn debug_output_never_shows_the_token() {
+        let opts = ServerOptions { token: TOKEN.into(), ..ServerOptions::default() };
+        let shown = format!("{opts:?} {opts:#?}");
+        assert!(!shown.contains(TOKEN) && !shown.contains("0123456789"), "{shown}");
+        assert!(shown.contains("max_connections"), "the other settings still show: {shown}");
+    }
 
     /// A stand-in model: each output pixel is its cell's first plane, times `k`.
     fn model(k: f32) -> RunTile {

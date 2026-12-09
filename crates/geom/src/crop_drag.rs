@@ -197,7 +197,9 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
             };
             let target_w = target_w.min(2.0 * w.max(h * a));
             let slides = matches!(hd, CropHandle::Top | CropHandle::Bottom | CropHandle::Left | CropHandle::Right);
-            let extent = if matches!(hd, CropHandle::Top | CropHandle::Bottom) { w } else { h };
+            let slides_x = matches!(hd, CropHandle::Top | CropHandle::Bottom);
+            let extent = if slides_x { w } else { h };
+            let along = if slides_x { Vec2::new(1.0, 0.0) } else { Vec2::new(0.0, 1.0) };
             // Frame of width `n`, centred on the anchored edge if it fits, else slid the least distance.
             let place = |n: f64| -> Option<Rect> {
                 let at = |o: f64| build(n, o);
@@ -206,6 +208,15 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
                 }
                 if !slides {
                     return None;
+                }
+                // Inside the image, the offsets that fit form one interval, found exactly: take its point nearest
+                // zero. (A stepped search could miss an interval narrower than its step, so a locked edge drag
+                // stopped short of the image edge.) Idea from upstream #5196 and #5252.
+                if !extend {
+                    let slid = slide_range(at(0.0), base.angle, w, h, along).map(|(lo, hi)| at(0.0_f64.clamp(lo, hi))).filter(|r| feasible(*r));
+                    if slid.is_some() {
+                        return slid;
+                    }
                 }
                 const STEPS: u32 = 128;
                 let step = extent / STEPS as f64;
@@ -239,6 +250,30 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
     };
     let rect = out.scale(1.0 / w, 1.0 / h);
     if [rect.x0, rect.y0, rect.x1, rect.y1].iter().all(|v| v.is_finite()) { CropGeometry { rect, angle: base.angle } } else { start }
+}
+
+/// The offsets `o` for which `r` moved by `o · along` (in the straightened frame) lies inside a `w × h` image turned
+/// by `angle` degrees, as a closed interval; `None` when no offset fits. Each corner of the frame moves along one
+/// line in image space, so every image edge bounds `o` on one side.
+fn slide_range(r: Rect, angle: f64, w: f64, h: f64, along: Vec2) -> Option<(f64, f64)> {
+    let back = Affine::rotate_about(-angle.to_radians(), Point::new(w / 2.0, h / 2.0));
+    let d = back.apply_vec(along);
+    let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+    for c in r.corners() {
+        let q = back.apply(c);
+        for (at, step, size) in [(q.x, d.x, w), (q.y, d.y, h)] {
+            if step.abs() < 1e-12 {
+                if !(0.0..=size).contains(&at) {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = (-at / step, (size - at) / step);
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
+        }
+    }
+    (lo <= hi && lo.is_finite() && hi.is_finite()).then_some((lo, hi))
 }
 
 /// The translation (pixels) nearest `want` that keeps the frame `r` inside a `w × h` image turned by `angle` degrees.
@@ -489,6 +524,32 @@ mod tests {
         assert!(g.rect.width() > start.rect.width() + 0.05, "it must grow: {:?}", g.rect);
         assert!(near(px_aspect(&g), a));
         assert!(g.is_within_image(W, H));
+    }
+
+    //   Scenario: a locked edge drag that must slide sideways to reach the image edge
+    #[test]
+    fn given_off_centre_locked_square_when_bottom_dragged_to_the_edge_then_it_fills_a_square_image() {
+        let side = 1000.0;
+        // left of centre, so growing about its midline runs out the left side first and the frame has to slide
+        let start = geo(0.13, 0.0, 0.63, 0.5);
+        let x = start.rect.center().x;
+        let g = drag_crop(start, Bottom, p(x, 0.5), p(x, 1.0), side, side, Some(1.0));
+        let r = g.rect;
+        assert!(near(r.x0, 0.0) && near(r.y0, 0.0) && near(r.x1, 1.0) && near(r.y1, 1.0), "fills the image: {r:?}");
+    }
+
+    #[test]
+    fn given_straightened_photo_when_off_centre_locked_edge_dragged_out_then_it_grows_inside_the_image() {
+        let small = crate::crop_fit_angle(W, H, 8.0, Some(1.5));
+        let c = small.rect.center();
+        // a third of the fitted frame, pushed towards the top-left
+        let (hw, hh) = (small.rect.width() / 6.0, small.rect.height() / 6.0);
+        let start = CropGeometry { rect: Rect::new(c.x - 3.0 * hw, c.y - 3.0 * hh, c.x - hw, c.y - hh), angle: 8.0 };
+        assert!(start.is_within_image(W, H));
+        let g = drag(start, Right, p(start.rect.x1, c.y), p(1.5, c.y), Some(1.5));
+        assert!(g.is_within_image(W, H) && near(px_aspect(&g), 1.5), "{g:?}");
+        assert!(near(g.rect.x0, start.rect.x0), "the anchored edge stays: {g:?}");
+        assert!(g.rect.width() > 2.0 * start.rect.width(), "it grows well past where it started: {g:?}");
     }
 
     #[test]

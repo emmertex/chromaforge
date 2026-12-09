@@ -644,7 +644,7 @@ pub struct Session {
     /// applied to that body's raws at import ([`profile_bodies`]).
     pub body_profiles: std::collections::BTreeMap<String, String>,
     /// The Import panel's camera profile choice as it stands (Automatic / one for all / per body):
-    /// browsed photos preview it as the import will apply it ([`Session::browse_profile`]).
+    /// applied by the import and by Add to My Photos, never to the browse view ([`Session::browse_profile`]).
     pub import_profile_choice: profile_bodies::ImportProfile,
     /// Serial numbers read from raws catalogued without one ([`profile_bodies::FileSerials`]).
     pub(crate) file_serials: profile_bodies::FileSerials,
