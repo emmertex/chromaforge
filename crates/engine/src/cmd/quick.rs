@@ -4,6 +4,7 @@
 //! single-photo command on each target in turn.
 
 use lcc_catalog::PhotoId;
+use lcc_develop::WbMode;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, bad, cmd, has_selection};
@@ -39,26 +40,26 @@ impl Outcome {
 
 /// Run `command` with `params` on each of `ids` alone (selected and active, so Auto Sync does not
 /// spread it to the rest of the selection), then fold the undo steps into one labelled `label`.
-/// The selection is put back afterwards (without photos the run deleted); a photo that is gone
-/// or that the command refuses is skipped and reported.
-fn for_each(s: &mut Session, ids: &[PhotoId], command: &str, params: &Value, label: &str) -> Result<Value> {
+/// The selection is put back afterwards (without photos the run deleted); a photo that the command
+/// refuses is skipped and reported in `out`, which already holds the photos that were not there to begin with.
+fn for_each(s: &mut Session, ids: &[PhotoId], command: &str, params: &Value, label: &str, mut out: Outcome) -> Result<Value> {
     let saved = s.selection.clone();
+    let (saved_mask, saved_spot) = (s.active_mask, s.active_spot);
     let mark = s.undo_mark();
     // the history is not cut while the run's steps are still to be folded (it is full in a long session)
     let hold = s.hold_undo();
-    let mut out = Outcome::default();
     for id in ids {
-        if s.catalog.photo(*id).is_none() {
-            out.fail(*id, "no such photo");
-            continue;
-        }
         s.selection = Selection::single(*id);
         match s.run_step(|s| s.execute(command, params)) {
             Ok(_) => out.changed += 1,
             Err(e) => out.fail(*id, e),
         }
     }
-    s.selection = pruned(s, saved);
+    // as it was, minus the photos the run took out of the library (the session's own rule for that)
+    s.selection = saved;
+    s.active_mask = saved_mask;
+    s.active_spot = saved_spot;
+    s.drop_gone_from_selection();
     let steps = super::steps_since(s, mark);
     s.merge_undo(steps, label);
     drop(hold);
@@ -66,22 +67,38 @@ fn for_each(s: &mut Session, ids: &[PhotoId], command: &str, params: &Value, lab
     Ok(out.into_json())
 }
 
-/// `sel` without the photos that are no longer in the library.
-fn pruned(s: &Session, mut sel: Selection) -> Selection {
-    sel.ids.retain(|id| s.catalog.photo(*id).is_some());
-    if sel.active.is_some_and(|id| s.catalog.photo(id).is_none()) {
-        sel.active = sel.ids.first().copied();
+/// `ids` split into the photos that are in the library and an [`Outcome`] that already lists the others as failed.
+fn split_missing(s: &Session, ids: Vec<PhotoId>) -> (Vec<PhotoId>, Outcome) {
+    let mut out = Outcome::default();
+    let mut there = Vec::with_capacity(ids.len());
+    for id in ids {
+        if s.catalog.photo(id).is_some() {
+            there.push(id);
+        } else {
+            out.fail(id, "no such photo");
+        }
     }
-    sel
+    (there, out)
 }
 
 /// The one choice of a call.
 enum Choice {
     Treatment(bool),
-    Wb(String),
+    Wb(WbMode),
     Aspect(Value),
     AutoTone,
     Preset(String),
+}
+
+/// The white balance presets Quick Develop offers: every mode but `custom`, by the name the commands take.
+fn wb_presets() -> String {
+    let names: Vec<String> = WbMode::ALL
+        .iter()
+        .filter(|m| **m != WbMode::Custom)
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect();
+    names.join(", ")
 }
 
 /// The choice `p` makes: exactly one of `treatment`, `wb`, `aspect`, `autoTone: true`, `preset`
@@ -101,8 +118,10 @@ fn choice(p: &Value, c: &str) -> Result<Choice> {
         found.push(("treatment", Choice::Treatment(bw)));
     }
     if let Some(v) = given("wb") {
-        let m = text("wb", v)?;
-        if m == "custom" {
+        // the mode names are `WbMode`'s own (what `develop.wb` reads), not a list typed here
+        let m: WbMode =
+            serde_json::from_value(Value::String(text("wb", v)?)).map_err(|_| bad(c, format!("`wb` must be one of: {}", wb_presets())))?;
+        if m == WbMode::Custom {
             return Err(bad(c, "wb: pick a preset (custom is set with temperature steps)"));
         }
         found.push(("wb", Choice::Wb(m)));
@@ -129,16 +148,8 @@ fn choice(p: &Value, c: &str) -> Result<Choice> {
 
 /// A preset on `ids`: one batch, one undo step. The photos that are not there are reported;
 /// `skipped` names the masks the build could not compute and left out of the preset.
-fn apply_preset(s: &mut Session, ids: &[PhotoId], preset: &str) -> Result<Value> {
-    let mut out = Outcome::default();
-    let mut there: Vec<u64> = Vec::new();
-    for id in ids {
-        if s.catalog.photo(*id).is_none() {
-            out.fail(*id, "no such photo");
-        } else {
-            there.push(id.0);
-        }
-    }
+fn apply_preset(s: &mut Session, ids: &[PhotoId], preset: &str, mut out: Outcome) -> Result<Value> {
+    let there: Vec<u64> = ids.iter().map(|id| id.0).collect();
     let mut skipped = Value::Array(Vec::new());
     // (nothing to apply it to: no call, so no empty undo step)
     if !there.is_empty() {
@@ -171,12 +182,14 @@ pub fn specs() -> Vec<CommandSpec> {
             let choice = choice(p, c)?;
             let mut seen = std::collections::HashSet::new();
             ids.retain(|id| seen.insert(*id));
+            // the photos that are not there are told apart once, whichever choice is made
+            let (ids, out) = split_missing(s, ids);
             match choice {
-                Choice::Treatment(bw) => for_each(s, &ids, "develop.treatment", &json!({"bw": bw}), "Quick Develop: Treatment"),
-                Choice::Wb(mode) => for_each(s, &ids, "develop.wb", &json!({"mode": mode}), "Quick Develop: White Balance"),
-                Choice::Aspect(a) => for_each(s, &ids, "crop.aspect", &json!({"aspect": a}), "Quick Develop: Crop Ratio"),
-                Choice::AutoTone => for_each(s, &ids, "develop.auto", &json!({}), "Quick Develop: Auto Tone"),
-                Choice::Preset(id) => apply_preset(s, &ids, &id),
+                Choice::Treatment(bw) => for_each(s, &ids, "develop.treatment", &json!({"bw": bw}), "Quick Develop: Treatment", out),
+                Choice::Wb(mode) => for_each(s, &ids, "develop.wb", &json!({"mode": mode}), "Quick Develop: White Balance", out),
+                Choice::Aspect(a) => for_each(s, &ids, "crop.aspect", &json!({"aspect": a}), "Quick Develop: Crop Ratio", out),
+                Choice::AutoTone => for_each(s, &ids, "develop.auto", &json!({}), "Quick Develop: Auto Tone", out),
+                Choice::Preset(id) => apply_preset(s, &ids, &id, out),
             }
         }
     )]
@@ -311,6 +324,20 @@ mod tests {
             json!({"autoTone": false}),
             json!({"treatment": null}),
             json!({"ids": []}),
+            // a value of the right type that is not one of the words
+            json!({"treatment": "sepia"}),
+            json!({"wb": "custom"}),
+            json!({"wb": "Daylight"}),
+            json!({"wb": "nonsense"}),
+            json!({"wb": ""}),
+            // `ids` that are not photo ids are never read as "the selection"
+            json!({"treatment": "bw", "ids": "x"}),
+            json!({"treatment": "bw", "ids": [1.5]}),
+            json!({"treatment": "bw", "ids": [-1]}),
+            json!({"treatment": "bw", "ids": [null]}),
+            json!({"treatment": "bw", "ids": ["1"]}),
+            json!({"treatment": "bw", "ids": 3}),
+            json!({"treatment": "bw", "ids": [1, true]}),
         ] {
             assert!(s.execute("develop.quickSet", &bad).is_err(), "{bad}");
         }
@@ -319,6 +346,45 @@ mod tests {
         // `autoTone: false` and null keys are choices not made, so they do not clash; the alias works
         s.execute("develop.quickSet", &json!({"treatment": "blackAndWhite", "autoTone": false, "wb": null})).unwrap();
         assert!(bw(&s, ids[0]) && bw(&s, ids[1]));
+    }
+
+    /// Each refusal says what is wrong: `custom` is not a preset, a mode that does not exist lists the ones that do (the
+    /// names are `WbMode`'s, so a new mode shows up without this file knowing it), a treatment is `color` or `bw`.
+    #[test]
+    fn refusals_name_the_problem() {
+        let (mut s, _) = demo_with(1);
+        let said = |s: &mut Session, p: serde_json::Value| s.execute("develop.quickSet", &p).unwrap_err().to_string();
+        assert!(said(&mut s, json!({"wb": "custom"})).contains("custom"));
+        let e = said(&mut s, json!({"wb": "nonsense"}));
+        assert!(e.contains("asShot") && e.contains("daylight") && !e.contains("custom"), "{e}");
+        assert!(said(&mut s, json!({"treatment": "sepia"})).contains("color or bw"));
+        let e = said(&mut s, json!({"treatment": "bw", "ids": [1.5]}));
+        assert!(e.contains("ids[0]"), "{e}");
+        // every preset it lists is accepted
+        for mode in ["asShot", "daylight", "cloudy", "shade", "tungsten", "fluorescent", "flash"] {
+            let r = s.execute("develop.quickSet", &json!({"wb": mode})).unwrap();
+            assert_eq!(r["changed"], 1, "{mode}: {r}");
+        }
+    }
+
+    /// The selection comes back as the session's own rule makes it (`drop_gone_from_selection`): photos that are not in
+    /// the library any more are out of it, and when the active one was among them the mask and spot picked on it go too.
+    #[test]
+    fn the_selection_is_put_back_by_the_sessions_own_rule() {
+        let (mut s, ids) = demo_with(2);
+        let ghost = lcc_catalog::PhotoId(987_654_321);
+        s.selection = crate::Selection { ids: vec![ghost, ids[0], ids[1]], active: Some(ghost) };
+        s.active_mask = Some(3);
+        s.active_spot = Some(1);
+        s.execute("develop.quickSet", &json!({"treatment": "bw", "ids": [ids[0].0]})).unwrap();
+        assert_eq!(s.selection.ids, ids, "the photo that is not there is out of it");
+        assert_eq!(s.selection.active, Some(ids[0]), "and the active one is the first left");
+        assert_eq!((s.active_mask, s.active_spot), (None, None), "its mask and spot are not the new active photo's");
+        // an active photo that is still there keeps its mask and spot, whichever photo the run was on
+        s.active_mask = Some(3);
+        s.active_spot = Some(1);
+        s.execute("develop.quickSet", &json!({"treatment": "color", "ids": [ids[1].0]})).unwrap();
+        assert_eq!((s.selection.active, s.active_mask, s.active_spot), (Some(ids[0]), Some(3), Some(1)));
     }
 
     /// A photo named twice is done once (and counted once).
