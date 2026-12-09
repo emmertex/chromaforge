@@ -59,7 +59,9 @@ mod reg {
     pub const MODELS: &[&ModelInfo] = &[];
 
     /// (no files: the Content-Aware networks are not offered without AI masks)
+    #[cfg(not(target_arch = "wasm32"))]
     pub const MIGAN_FILES: &[lcc_fetch::FileSpec<'static>] = &[];
+    #[cfg(not(target_arch = "wasm32"))]
     pub const LAMA_FILES: &[lcc_fetch::FileSpec<'static>] = &[];
 
     pub fn by_key(_: &str) -> Option<&'static ModelInfo> {
@@ -578,6 +580,7 @@ pub enum DescribeModel {
 
 /// The pinned size of a registry model's file (the pipeline reads a Content-Aware file only when it has exactly this
 /// size, so a half-finished download is never loaded).
+#[cfg(not(target_arch = "wasm32"))]
 fn pinned_size(files: &[lcc_fetch::FileSpec<'_>]) -> u64 {
     files.first().and_then(|f| f.size).unwrap_or(u64::MAX)
 }
