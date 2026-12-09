@@ -1212,7 +1212,8 @@ impl Session {
                         polled.changed = true;
                         return polled.messages.push(why);
                     }
-                    Ok(None) => return,
+                    // (a click that finds nothing says so: the mask stays as it was)
+                    Ok(None) => return polled.messages.push("No object was found where you clicked.".to_string()),
                     Err(e) => return polled.messages.push(e),
                 };
                 let Some(d) = self.develop_of(photo) else { return };
@@ -1242,18 +1243,24 @@ impl Session {
                     Ok(None) => return polled.messages.push(format!("Nothing matching “{text}” was found in this photo.")),
                     Err(e) => return polled.messages.push(e),
                 };
-                if self.active() != Some(photo) {
-                    return polled.messages.push(format!("The photo changed before “{text}” was found; try again."));
+                // the user moved on while it was found: the selection (paid for in time) is added to the photo it was asked
+                // on, which stays as the user left it
+                let here = self.active();
+                if self.catalog.photo(photo).is_none() {
+                    return polled.messages.push(format!("The photo “{text}” was asked on is no longer in the library."));
                 }
                 let Ok(seg) = serde_json::to_value(seg) else { return };
                 let mut p = serde_json::json!({"kind": "prompt", "text": text, "seg": seg});
                 if let Some(n) = name {
                     p["name"] = serde_json::json!(n);
                 }
+                let kept = (self.selection.active, self.active_mask);
+                self.selection.active = Some(photo);
                 let r = match mask {
                     None => self.execute("mask.add", &p),
                     Some(m) => {
                         if !self.develop_of(photo).is_some_and(|d| d.masks.iter().any(|x| x.id == m)) {
+                            (self.selection.active, self.active_mask) = kept;
                             return polled.messages.push("The mask was removed before the selection was found.".into());
                         }
                         self.active_mask = Some(m);
@@ -1261,10 +1268,17 @@ impl Session {
                         self.execute("mask.addComponent", &p)
                     }
                 };
+                let landed = self.active_mask;
+                if here != Some(photo) {
+                    (self.selection.active, self.active_mask) = kept;
+                    if r.is_ok() {
+                        polled.messages.push(format!("“{text}” was found and added to the photo you asked on."));
+                    }
+                }
                 match r {
                     Ok(_) => {
                         polled.changed = true;
-                        polled.refine = self.active_mask;
+                        polled.refine = if here == Some(photo) { landed } else { None };
                     }
                     Err(e) => polled.messages.push(e.to_string()),
                 }
@@ -1496,6 +1510,42 @@ mod tests {
         shared.running.store(0, Ordering::SeqCst);
         s.update_recompute_row();
         assert_eq!(row(&s).map(|r| (r.0, r.1)), Some((1, 3)), "between jobs it shows the photos done");
+    }
+
+    /// Audit AI-2: a click that finds no object tells the user, instead of leaving the mask as it was without a word.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_click_that_finds_no_object_says_so() {
+        let mut s = Session::with_demo();
+        let photo = s.active().unwrap_or(PhotoId(1));
+        let (hint, exclude) = (vec![Point::new(0.5, 0.5)], Vec::new());
+        let pending = PendingClicks { photo, mask: 1, comp: 0, hint: hint.clone(), exclude: exclude.clone() };
+        s.segmenter.pending = Some(pending);
+        let tag = Tag::Clicks { photo, mask: 1, comp: 0, hint, exclude };
+        s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(None), superseded: false, notice: None, extra: None }).unwrap();
+        let polled = s.segment_poll();
+        assert_eq!(polled.messages, vec!["No object was found where you clicked.".to_string()]);
+        assert!(s.segmenter.pending.is_none());
+    }
+
+    /// Audit AI-3: a Describe selection that is found after the user moved to another photo is added to the photo it
+    /// was asked on; the photo being edited and its selected mask stay as they are.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn a_describe_found_after_a_photo_change_lands_on_the_photo_it_was_asked_on() {
+        let mut s = Session::with_demo();
+        let ids = s.visible_cloned();
+        let (asked, other) = (ids[0], ids[1]);
+        s.execute("library.select", &serde_json::json!({"ids": [other.0], "active": other.0})).unwrap();
+        let tag = Tag::NewPrompt { photo: asked, mask: None, op: "new".into(), name: None, text: "sky".into() };
+        let seg = SegMask::from_logits(4, &[2.0; 16]);
+        s.segmenter.results.0.send(worker::Outcome { tag, result: Ok(Some(seg)), superseded: false, notice: None, extra: None }).unwrap();
+        let polled = s.segment_poll();
+        assert_eq!(s.active(), Some(other), "the photo being edited is the one the user is on");
+        assert_eq!(s.active_mask, None);
+        assert_eq!(s.develop_of(asked).unwrap().masks.len(), 1, "the selection landed on the photo it was asked on: {:?}", polled.messages);
+        assert!(s.develop_of(other).unwrap().masks.is_empty());
+        assert!(polled.refine.is_none(), "no detail pass for a photo that isn't shown");
     }
 
     #[cfg(feature = "sam")]

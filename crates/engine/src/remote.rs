@@ -67,6 +67,13 @@ pub(crate) enum Msg {
     /// Photos added to Immich collections here were uploaded (or found) and put into the albums.
     ImmichPushed(Box<crate::cmd::immich::collections::Pushed>),
     ImmichPushDone,
+    /// A result of a job that works on the open library's photos (by id), tagged with the library
+    /// the job started in. Photo ids are small numbers every library has, so a result that comes
+    /// back after another library was opened must not be applied to it ([`State::tag`]).
+    InLibrary {
+        library: std::sync::Arc<()>,
+        msg: Box<Msg>,
+    },
     /// `credentials.unlock {background}`: the encrypted file opened (or not).
     FileUnlocked(Result<lcc_credentials::FileStore, CredError>),
     /// `credentials.unlockSystem`: the keychain's own unlock prompt was answered.
@@ -364,6 +371,10 @@ impl Default for State {
 impl State {
     pub(crate) fn sender(&self) -> Sender<Msg> {
         self.tx.clone()
+    }
+    /// `msg` as a result of a job started in `library` (see [`Msg::InLibrary`]).
+    pub(crate) fn tag(library: &std::sync::Arc<()>, msg: Msg) -> Msg {
+        Msg::InLibrary { library: std::sync::Arc::clone(library), msg: Box::new(msg) }
     }
     pub(crate) fn drain(&self) -> Vec<Msg> {
         self.rx.try_iter().collect()

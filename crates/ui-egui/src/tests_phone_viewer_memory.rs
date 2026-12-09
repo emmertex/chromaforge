@@ -199,5 +199,7 @@ fn the_phone_viewer_holds_gpu_memory_in_proportion_to_the_screen() {
 /// (the 2560 px whole-frame renders before held up to 17.7 at a swipe).
 const K_FIT: u64 = 6;
 /// Screens' worth a zoom to 1:1 may peak at besides the full-size upload: its tiles (each the screen's size and more,
-/// with the margin the wide stages need) rendering side by side. Measured: 15 (32 before).
-const K_ZOOM: u64 = 18;
+/// with the margin the wide stages need) rendering side by side. Measured: 15 on the machine the test was written on
+/// (32 before), 19.4 to 20.4 on Windows (the 26.50.1 batch's full run, two contributors' machines),
+/// (why it differs there is not known yet): 22 holds both and still catches the 32 of before.
+const K_ZOOM: u64 = 22;

@@ -204,6 +204,8 @@ mod tests {
     /// The numeric literals of `fn name(` in the WGSL source, in order, as written (`6u`, `1.0e30`): identifiers and
     /// type names with digits in them (`vec3`, `f32`, `y3`) are not literals.
     fn literals(src: &str, name: &str) -> Vec<String> {
+        // (a Windows checkout may carry CRLF line ends in the WGSL files)
+        let src = src.replace("\r\n", "\n");
         let start = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("no fn {name} in the kernels"));
         let body = &src[start..];
         let body = &body[..body.find("\n}\n").unwrap_or_else(|| panic!("fn {name} does not end"))];

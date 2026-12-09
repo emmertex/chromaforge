@@ -34,6 +34,11 @@ fn name_at(app: &LccApp, photo: PhotoId, rect: [f64; 4]) -> Option<String> {
 /// offers Person 1–4, counted from the left.
 pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     let Some((mut person, mut parts)) = app.ui.people_pick.clone() else { return };
+    // "Person 2" on the photo it was picked on is somebody else (or nobody) on another one
+    if app.ui.people_pick_photo.is_some_and(|p| p != photo) {
+        person = 0;
+    }
+    app.ui.people_pick_photo = Some(photo);
     let t = Tokens::get(ui.ctx());
     let tr = crate::i18n::tr;
     ui.add_space(6.0);
