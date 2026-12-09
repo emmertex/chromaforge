@@ -21,7 +21,7 @@
 
 use super::{black_from_columns, canon_aspect_crop, cr2, crx, white_from_data};
 use crate::{BlackLevel, Cfa, ColorData, MAX_SAMPLES, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
-use lcc_meta::cr3::{Cr3ImageArea, Cr3Track, Cr3TrackKind, parse_cr3};
+use lcc_meta::cr3::{Cr3, Cr3ImageArea, Cr3Track, Cr3TrackKind, parse_cr3};
 use lcc_tiff::{Ifd, Tiff};
 
 const SENSOR_INFO: u16 = 0x00e0;
@@ -191,6 +191,68 @@ fn black_at_active(levels: [f32; 4], pattern: u8, active: Rect) -> BlackLevel {
 }
 
 pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
+    decode_sized(bytes, mode, None)?.ok_or_else(|| RawError::Corrupt("CR3 decode gave no image".into()))
+}
+
+/// [`decode`] at a reduced size for a picture whose default crop needs a long edge of only `min_long` px: a
+/// C-RAW (wavelet) file decodes only its coarsest wavelet levels ([`crx::decode_reduced`]): for a thumbnail the LL
+/// band and the coarsest level's three detail bands (1/16 of the samples), a 1/4-size mosaic. The image has the full one's CFA pattern, levels, colour and metadata; its
+/// active area and crop are scaled to its size, keeping their CFA phase. `Ok(None)` when no reduced size covers
+/// `min_long` or the file is lossless: decode it whole.
+pub(crate) fn decode_reduced(bytes: &[u8], min_long: usize) -> Result<Option<RawImage>> {
+    decode_sized(bytes, Mode::Full, Some(min_long))
+}
+
+/// Whether [`decode_reduced`] can decode this file at a reduced size for `min_long` px, read from its headers
+/// alone (a C-RAW file whose crop leaves a level to skip). A file whose tiles don't fall on the reduced grid still
+/// answers `true`; its reduced decode then gives `None`.
+pub(crate) fn reduces_for(bytes: &[u8], min_long: usize) -> bool {
+    let Some(container) = parse_cr3(bytes) else { return false };
+    let Some(track) = main_track(&container.tracks) else { return false };
+    let Some(coding) = track.compression(bytes) else { return false };
+    if coding.levels != 3 {
+        return false;
+    }
+    let static_maker = maker_of(&container);
+    let maker = static_maker.as_ref().and_then(|m| m.ifds.first());
+    let (_, crop) = geometry(track.image_area(bytes).as_ref(), maker, coding.width as usize, coding.height as usize);
+    levels_to_skip(crop.width.max(crop.height), min_long) > 0
+}
+
+/// How many of the finest wavelet levels a picture `min_long` px long can do without: the most (up to 2) that still
+/// leave a crop of `long` px at least twice 90 % of `min_long` (a 2 × 2 bin of the mosaic then covers it). 0: none.
+///
+/// Never all three (the LL band alone, a 1/8-size mosaic): each of its samples is the low-pass of an 8 × 8 block of
+/// its colour, so a block whose brightest samples clipped averages under the clip point, and the highlight rebuild,
+/// which the full decode's binning flags from any clipped sample, leaves it as it is: on 45 MP R5 C files partly
+/// clipped greens turned the thumbnail magenta (ΔE 2 against the sharp render, against 0.7 for a full decode's
+/// thumbnail). The coarsest level's three detail bands cost three more LL-sized streams and halve the block.
+const MAX_SKIP: u8 = 2;
+
+fn levels_to_skip(long: usize, min_long: usize) -> u8 {
+    let need = min_long.saturating_mul(9) / 10;
+    (1..=MAX_SKIP).rev().find(|&s| (long >> s) / 2 >= need.max(1)).unwrap_or(0)
+}
+
+/// A sensor coordinate on the mosaic reduced by 2^`skip`: the same CFA phase, on the 2 × 2 cell that holds it.
+fn reduced_coordinate(v: usize, skip: u8) -> usize {
+    ((v / 2) >> skip).saturating_mul(2).saturating_add(v % 2)
+}
+
+/// `r` (on the full mosaic, or relative to an active area that starts at `origin`) on the mosaic reduced by
+/// 2^`skip`, its CFA phase kept.
+fn reduced_rect(r: Rect, origin: (usize, usize), skip: u8) -> Rect {
+    let map = |start: usize, len: usize, at: usize| {
+        let a = reduced_coordinate(at.saturating_add(start), skip);
+        let b = reduced_coordinate(at.saturating_add(start).saturating_add(len), skip);
+        (a.saturating_sub(reduced_coordinate(at, skip)), b.saturating_sub(a).max(2))
+    };
+    let (x, w) = map(r.x, r.width, origin.0);
+    let (y, h) = map(r.y, r.height, origin.1);
+    Rect::new(x, y, w, h)
+}
+
+fn decode_sized(bytes: &[u8], mode: Mode, min_long: Option<usize>) -> Result<Option<RawImage>> {
     let container = parse_cr3(bytes).ok_or(RawError::NotRaw)?;
     let track = main_track(&container.tracks).ok_or_else(|| RawError::Unsupported("CR3 without a Bayer raw track".into()))?;
     let coding = track.compression(bytes).ok_or_else(|| RawError::Corrupt("CR3 raw track has an invalid CMP1 descriptor".into()))?;
@@ -207,18 +269,31 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         return Err(RawError::Corrupt("CR3 coding header outside sample".into()));
     }
     crx::validate(sample, &coding)?;
-    let data = match mode {
-        Mode::Full => {
+    let static_maker = maker_of(&container);
+    let maker = static_maker.as_ref().and_then(|m| m.ifds.first());
+    let area = track.image_area(bytes);
+    let (active, crop) = geometry(area.as_ref(), maker, width, height);
+    // a reduced decode: how many wavelet levels it skips, and its samples and size
+    let (data, width, height, skip) = match (mode, min_long) {
+        (Mode::Full, Some(min_long)) => {
+            let skip = levels_to_skip(crop.width.max(crop.height), min_long);
+            if skip == 0 {
+                return Ok(None);
+            }
+            match crx::decode_reduced(sample, &coding, skip)? {
+                Some(r) => (r.data, r.width, r.height, skip),
+                None => return Ok(None),
+            }
+        }
+        (Mode::Full, None) => {
             let data = crx::decode(sample, &coding)?;
             if data.len() != samples {
                 return Err(RawError::Corrupt("CR3 decoded sample count does not match CMP1".into()));
             }
-            data
+            (data, width, height, 0)
         }
-        Mode::Header => vec![],
+        (Mode::Header, _) => (vec![], width, height, 0),
     };
-    let static_maker = container.cmt.get(2).and_then(|b| *b).and_then(|b| Tiff::parse(b).ok());
-    let maker = static_maker.as_ref().and_then(|m| m.ifds.first());
     // Retain only the first useful timed maker note: repeated CTMD records must not accumulate
     // independent copies of every bounded TIFF value in memory.
     let timed_maker = container
@@ -228,8 +303,16 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         .filter_map(|b| Tiff::parse(b.data).ok())
         .find(|t| t.ifds.first().is_some_and(|m| m.contains(COLOR_DATA)));
     let color_maker = timed_maker.as_ref().and_then(|t| t.ifds.first()).or(maker);
-    let area = track.image_area(bytes);
-    let (active, crop) = geometry(area.as_ref(), maker, width, height);
+    // the developed size, which the metadata reports whatever size the samples are decoded at
+    let developed = (crop.width, crop.height);
+    let full_active = active;
+    let (active, crop) = if skip == 0 {
+        (active, crop)
+    } else {
+        let a = reduced_rect(active, (0, 0), skip);
+        let a = Rect::new(a.x, a.y, a.width.min(width.saturating_sub(a.x)), a.height.min(height.saturating_sub(a.y)));
+        (a, reduced_rect(crop, (active.x, active.y), skip).clipped(a.width, a.height))
+    };
     let levels = camera_levels(color_maker, coding.bit_depth);
     let black = match levels.black {
         Some(levels) => black_at_active(levels, coding.cfa_pattern, active),
@@ -243,8 +326,8 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
     if metadata.lens_model.is_none() {
         metadata.lens_model = maker.and_then(|m| m.string(LENS_MODEL)).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     }
-    metadata.width = Some(crop.width as u32);
-    metadata.height = Some(crop.height as u32);
+    metadata.width = Some(developed.0 as u32);
+    metadata.height = Some(developed.1 as u32);
     let mut image = RawImage {
         format: RawFormat::Cr3,
         width,
@@ -267,11 +350,19 @@ pub(crate) fn decode(bytes: &[u8], mode: Mode) -> Result<RawImage> {
         lens_metadata: Default::default(),
     };
     // ColorData states a white level below the sensor's saturation point (see `saturation.rs`)
+    // (a reduced mosaic weighs each of its samples as the full one's it stands for, so both find the same point)
     if levels.white.is_some() && mode == Mode::Full {
-        image.extend_white_to_saturation();
+        let sampled = |a: Rect| (a.height.div_ceil(super::sample_row_step(a.height)) as f64) * a.width as f64;
+        let weight = if skip == 0 { 1.0 } else { sampled(full_active) / sampled(active).max(1.0) };
+        image.extend_white_to_saturation_weighted(weight);
     }
     image.validate_for(mode)?;
-    Ok(image)
+    Ok(Some(image))
+}
+
+/// The file's static maker note (`CMT3`), parsed.
+fn maker_of(container: &Cr3<'_>) -> Option<Tiff> {
+    container.cmt.get(2).and_then(|b| *b).and_then(|b| Tiff::parse(b).ok())
 }
 
 #[cfg(test)]

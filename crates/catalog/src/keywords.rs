@@ -48,6 +48,12 @@ pub fn same(a: &str, b: &str) -> bool {
 
 /// `k` is `parent` or one of its descendants (`parent|…`), ignoring case.
 pub fn is_under(k: &str, parent: &str) -> bool {
+    // ASCII on both sides compares in place, with no allocation (idea from upstream #5017); anything else
+    // goes through the Unicode case tables, as a non-ASCII letter can fold to an ASCII one
+    if k.is_ascii() && parent.is_ascii() {
+        let (k, p) = (k.as_bytes(), parent.as_bytes());
+        return k.get(..p.len()).is_some_and(|head| head.eq_ignore_ascii_case(p)) && k.get(p.len()).is_none_or(|&c| char::from(c) == SEP);
+    }
     let (k, p) = (k.to_lowercase(), parent.to_lowercase());
     k == p || k.strip_prefix(&p).is_some_and(|rest| rest.starts_with(SEP))
 }

@@ -115,13 +115,25 @@ impl lcc_ui_egui::render::ScreenTextures for WindowTextures {
 /// HDR monitor (ported from OneSlips: there it always offers the device).
 const HDR_WINDOW_GUARD: bool = cfg!(not(any(windows, target_os = "macos", target_os = "android")));
 
+/// Whether the GPU renderer shares the window's device unless told otherwise. Not on Windows: there
+/// the window's device failed under the renderer's work three ways (2026-11-28/29, RTX 5070, Vulkan,
+/// 45 MP raws with masks): a `Surface::configure` while renders submitted dropped their readbacks
+/// and broke egui's next frame, and a real device loss (the driver's "Device is lost") took the
+/// window with it: every frame was dropped from then on, the screen froze while the renderer had
+/// already recovered on a device of its own. With a device of its own from the start, the same
+/// resize and slider stress raised no surface error and no device failure, a lost render device
+/// is replaced while the window keeps drawing, and the loupe was as quick (Fit 386 against 410 ms
+/// per slider move, the sharp 1:2 view 1.0 against 2.7 s).
+const WINDOW_DEVICE_BY_DEFAULT: bool = !cfg!(windows);
+
 /// Whether the GPU renderer is offered the window's device: `<PREFIX>_GPU_WINDOW` (`env`) `0` never,
-/// `1` always; otherwise yes, except on an HDR window (`hdr`) where `guard` holds.
+/// `1` always; otherwise [`WINDOW_DEVICE_BY_DEFAULT`], except on an HDR window (`hdr`) where `guard`
+/// holds.
 fn offers_window_device(env: Option<&str>, hdr: bool, guard: bool) -> bool {
     match env.map(str::trim) {
         Some("0") => false,
         Some("1") => true,
-        _ => !(hdr && guard),
+        _ => WINDOW_DEVICE_BY_DEFAULT && !(hdr && guard),
     }
 }
 
@@ -164,6 +176,19 @@ impl eframe::App for App {
             // process instead of closing the viewport while AppKit is terminating (PR #444).
             eframe::App::on_exit(self, None);
             std::process::exit(0);
+        }
+        // Dock ▸ Quit, logout, shutdown: the system waits (it was told "later") while the same questions as Cmd-Q
+        // run; a quit ends as the menu's does, and a cancel tells the system the app stays
+        #[cfg(target_os = "macos")]
+        match lcc_ui_egui::panels::notices::system_quit(&mut self.0, ctx, lcc_quitrequest::take()) {
+            lcc_ui_egui::panels::notices::SystemQuit::Wait => {}
+            lcc_ui_egui::panels::notices::SystemQuit::Terminate => {
+                eframe::App::on_exit(self, None);
+                // AppKit ends the process itself once told it may; the exit is for when it doesn't
+                lcc_quitrequest::reply(true);
+                std::process::exit(0);
+            }
+            lcc_ui_egui::panels::notices::SystemQuit::Cancel => lcc_quitrequest::reply(false),
         }
         self.0.logic(ctx);
         self.1.tick(&mut self.0, ctx);
@@ -1702,6 +1727,8 @@ fn run() -> eframe::Result {
     // macOS hands photos opened from Finder, the Dock or Open With to the running app, not as
     // arguments; installed before the event loop exists, so the ones it was launched with arrive too
     lcc_opendocs::install();
+    // and so are its quit requests (Dock ▸ Quit, logout, shutdown), which run the quit questions as Cmd-Q does
+    lcc_quitrequest::install();
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         eframe::run_native(
             lcc_brand::DISPLAY_NAME,
@@ -1710,6 +1737,8 @@ fn run() -> eframe::Result {
                 // opened files that arrive from now on wake the window, which takes them as drops
                 let opened_ctx = cc.egui_ctx.clone();
                 lcc_opendocs::set_waker(move || opened_ctx.request_repaint());
+                let quit_ctx = cc.egui_ctx.clone();
+                lcc_quitrequest::set_waker(move || quit_ctx.request_repaint());
                 // the window's renderer is up (eframe calls this after creating it)
                 win_files_app.started(window_renderer);
                 came_up_app.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1818,9 +1847,9 @@ fn run() -> eframe::Result {
                     app.ui.settings.gpu = false;
                     app.notices.push(notice);
                 }
-                let (midi_actions, midi_reload, midi_problem) = midi::start(cc.egui_ctx.clone());
+                let (midi_actions, midi_reload, midi_problem, midi_raw, midi_ports) = midi::start(cc.egui_ctx.clone());
                 app.notices.extend(midi_problem);
-                app = app.with_midi(midi_actions, midi_reload);
+                app = app.with_midi(midi_actions, midi_reload).with_midi_surface(midi_raw, midi_ports);
                 // requests from --control and from the control-surface listener
                 let (control_tx, control_rx) = std::sync::mpsc::channel();
                 let mut control_started = false;
@@ -1876,9 +1905,9 @@ fn run() -> eframe::Result {
                 // drawn in the window's top bar). <PREFIX>_NO_NATIVE_MENU=1 keeps the in-window menus.
                 #[cfg(target_os = "macos")]
                 let menu = (!lcc_brand::env_is_set("NO_NATIVE_MENU")).then(|| native_menu::NativeMenu::install(&mut app, &cc.egui_ctx));
-                // the GPU renderer on the window's device, when GPU rendering is on
-                // (<PREFIX>_GPU_WINDOW=0: a device of its own, renders read back - for comparison or a
-                // driver that misbehaves with compute and drawing on one device)
+                // the GPU renderer on the window's device, when GPU rendering is on, except on
+                // Windows (`WINDOW_DEVICE_BY_DEFAULT`; <PREFIX>_GPU_WINDOW=1 shares it there, 0 never
+                // anywhere: a device of its own, renders read back)
                 // Not on an HDR window under Linux / BSD for now: with the renderer on the window's
                 // device, turning an edit's HDR on stopped the Wayland window drawing (RADV,
                 // 2026-11-03; fine with a device of its own). `<PREFIX>_GPU_WINDOW=1` offers it
@@ -2046,13 +2075,25 @@ mod tests {
     /// renderer only where the guard holds (Linux / BSD); `<PREFIX>_GPU_WINDOW` decides over both.
     #[test]
     fn an_hdr_window_keeps_the_window_device_where_no_guard_is_needed() {
-        assert!(offers_window_device(None, true, false), "Windows / macOS: an HDR window still gets it");
+        let by_default = WINDOW_DEVICE_BY_DEFAULT;
+        assert_eq!(offers_window_device(None, true, false), by_default, "macOS: an HDR window still gets it");
         assert!(!offers_window_device(None, true, true), "Linux / BSD: an HDR window doesn't");
-        assert!(offers_window_device(None, false, true), "an SDR window always does");
+        assert_eq!(offers_window_device(None, false, true), by_default, "an SDR window does where it is the default");
         assert!(offers_window_device(Some(" 1 "), true, true), "1 offers it anyway");
         assert!(!offers_window_device(Some("0"), false, false), "0 never");
-        assert!(offers_window_device(Some("yes"), false, true), "another value is no choice");
+        assert_eq!(offers_window_device(Some("yes"), false, true), by_default, "another value is no choice");
         assert_eq!(HDR_WINDOW_GUARD, !cfg!(any(windows, target_os = "macos", target_os = "android")));
+    }
+
+    /// On Windows the renderer gets a device of its own unless `<PREFIX>_GPU_WINDOW=1` asks for the
+    /// window's: a loss of a shared device froze the window for good (2026-11-29).
+    #[test]
+    fn windows_renders_on_a_device_of_its_own_by_default() {
+        assert_eq!(WINDOW_DEVICE_BY_DEFAULT, !cfg!(windows));
+        if cfg!(windows) {
+            assert!(!offers_window_device(None, false, false));
+            assert!(offers_window_device(Some("1"), false, false), "1 shares it");
+        }
     }
 
     /// Modal dimming must not expose the desktop through the compositor-capable window.

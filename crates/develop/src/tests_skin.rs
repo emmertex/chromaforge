@@ -10,6 +10,7 @@ fn analysis() -> SkinAnalysis {
         area: SkinArea::Face,
         person: 0,
         orientation: Orientation::Normal,
+        frame: crate::AnalysisFrame::Photo,
         seg: SegMask::from_logits(2, &[4.0, -4.0, 4.0, -4.0]),
         faces: vec![SkinFace { x: 0.5, y: 0.4, eyes: 0.08 }],
     }
@@ -84,6 +85,29 @@ fn an_analysis_belongs_to_its_area_person_and_orientation() {
 }
 
 #[test]
+fn an_analysis_stored_without_its_frame_is_the_old_one_and_is_never_for_a_photo() {
+    use crate::AnalysisFrame;
+    let s = SkinSmoothing::SUBTLE;
+    let a = analysis();
+    assert_eq!(a.frame, AnalysisFrame::Photo);
+    // what a version that kept no frame wrote: no such field
+    let mut v = serde_json::to_value(&a).unwrap();
+    assert_eq!(v["frame"], "photo");
+    v.as_object_mut().unwrap().remove("frame");
+    let old: SkinAnalysis = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(old.frame, AnalysisFrame::Render);
+    assert!(!old.is_for(&s, Orientation::Normal), "found again, never applied");
+    // a frame from a newer version, or a damaged one, costs only the analysis's use, not the photo's settings
+    v["frame"] = json!("sphere");
+    let newer: SkinAnalysis = serde_json::from_value(v).unwrap();
+    assert_eq!(newer.frame, AnalysisFrame::Render);
+    assert!(!newer.is_for(&s, Orientation::Normal));
+    // and the frame round-trips
+    let back: SkinAnalysis = serde_json::from_value(serde_json::to_value(&a).unwrap()).unwrap();
+    assert!(back.is_for(&s, Orientation::Normal));
+}
+
+#[test]
 fn hostile_analyses_load_capped_or_not_at_all() {
     let face = json!({"x": 0.5, "y": 0.5, "eyes": 0.1});
     let doc = json!({"skin_analysis": {"area": "face", "person": 0, "orientation": "Normal",
@@ -96,4 +120,15 @@ fn hostile_analyses_load_capped_or_not_at_all() {
     assert_eq!((s.light.exposure, s.skin.active(), s.skin_analysis.is_none()), (1.0, false, true));
     assert_eq!(SkinArea::parse("Body Skin"), Some(SkinArea::Body));
     assert_eq!(SkinArea::parse("knees"), None);
+}
+
+#[test]
+fn the_same_settings_but_for_the_analyses() {
+    let plain = DevelopSettings::default();
+    let mut analysed = plain.clone();
+    analysed.skin_analysis = Some(analysis());
+    assert!(analysed.same_ignoring_analyses(&plain) && plain.same_ignoring_analyses(&analysed));
+    let mut edited = analysed.clone();
+    edited.light.exposure = 1.0;
+    assert!(!edited.same_ignoring_analyses(&plain) && !plain.same_ignoring_analyses(&edited));
 }

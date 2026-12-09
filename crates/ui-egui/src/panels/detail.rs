@@ -92,6 +92,9 @@ pub enum Gesture {
     SpotMove {
         spot: usize,
         source: bool,
+        /// How far the drag has taken it (photo-normalized). The spot is drawn there and moved once, on release, so the
+        /// fill is worked out once and the drag is one undo step.
+        delta: [f64; 2],
     },
     /// Crop tool: resizing by handle `handle` (0..7), or moving the photo under the box (8).
     CropHandle {
@@ -306,10 +309,18 @@ pub(crate) fn crop_view(
                         _ => (area.width() / b.width()).min(area.height() / b.height()),
                     };
                     let k = if finite(k) { k } else { 1.0 };
-                    let size = b.size() * k;
-                    let pan = bounded_pan(area, size, pan);
-                    let shift = vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y);
-                    (area.center() - shift - b.center().to_vec2() * k, k)
+                    match zoom {
+                        Zoom::Percent(p) if finite(p) && finite(ppp) => {
+                            let size = b.size() * k;
+                            let pan = bounded_pan(area, size, pan);
+                            let shift = vec2((pan.0 - 0.5) * size.x, (pan.1 - 0.5) * size.y);
+                            (area.center() - shift - b.center().to_vec2() * k, k)
+                        }
+                        // fitted: the crop box in the middle of the view, the photo around it
+                        // running off screen where the crop leaves it; a moved photo stays where
+                        // it was dragged
+                        _ => (area.center(), k),
+                    }
                 }
             };
             CanvasMap::new(&cf, Rect::from_center_size(centre, vec2(nw * k, nh * k)))
@@ -615,7 +626,7 @@ pub(crate) fn output_px(frame: &Frame) -> [usize; 2] {
 pub(crate) fn focus_box(photo: &lcc_catalog::Photo) -> Option<lcc_geom::Rect> {
     let f = photo.meta.focus.as_ref()?;
     let d = &photo.develop;
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, photo.embedded_lens.as_deref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, d, true, lcc_engine::media::render_lens(photo));
     let [w, h] = output_px(&frame);
     let to_out = frame.out_to_norm(w, h).inverse()?;
     // stored on the upright photo: the user's Rotate / Flip on top, then the crop
@@ -762,7 +773,13 @@ const TILE_PRIORITY: u32 = 99;
 /// source is copied 1:1 (no resample in the pipeline, whose prefilter and bilinear pass soften
 /// detail near the output's limit) and shrunk once, by the Lanczos display fit. A user's explicit
 /// Preview size below the preview level still caps it.
+///
+/// A screen-sized viewer (a phone's, [`crate::region::screen_sized`]) renders at the drawn size itself: the pipeline's
+/// buffers then hold the screen's pixels, not the preview's five times as many.
 fn rest_edge(settings: &crate::state::AppSettings, main_edge: usize, native_long: usize, texture_side: usize) -> usize {
+    if crate::region::screen_sized() {
+        return main_edge.min(texture_side.max(crate::state::MIN_TEXTURE_SIDE));
+    }
     let limit = if settings.preview_limit == 0 { usize::MAX } else { settings.preview_limit as usize };
     let floor = lcc_engine::SourceLevel::Preview.max_edge().min(limit).min(native_long);
     main_edge.max(floor).min(texture_side.max(crate::state::MIN_TEXTURE_SIDE))
@@ -1081,7 +1098,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             app.gesture = None;
         }
     }
-    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, photo.embedded_lens.as_deref());
+    let frame = Frame::with_lens(photo.width.max(1) as usize, photo.height.max(1) as usize, &d, !crop_tool, lcc_engine::media::render_lens(&photo));
     let aspect = frame.aspect() as f32;
     let ppp = ui.ctx().pixels_per_point();
     let area = canvas.shrink(if fullscreen {
@@ -1138,6 +1155,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::widgets::announce(&resp, crate::i18n::tr("Photo"));
     let mut target_rect = fit_rect(main_area, display_aspect, app.ui.zoom, native, ppp, app.ui.pan);
     let mut img_rect = animated_rect(ui.ctx(), &mut app.ui.zoom_anim, target_rect);
+    // the Modern layout's swipe to the next or previous photo: the photo follows the finger
+    let mut swipe = 0.0;
+    if crate::modern::on(app) {
+        // (the finger's place of this frame: the swipe runs before the photo is placed)
+        crate::modern_swipe::update(app, ui, canvas);
+        swipe = crate::modern_swipe::offset(ui.ctx());
+        if swipe != 0.0 {
+            img_rect = img_rect.translate(vec2(swipe, 0.0));
+        }
+    }
     let in_pane = |pane: Rect, image: Rect| image.translate(pane.center() - main_area.center());
     let mut navigating = false;
     for &view_area in &areas {
@@ -1239,6 +1266,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         draft,
         // (the crop tool shows the whole photo, turned: no zoomed windows)
         windows: !crop_tool,
+        fit_long: Some({
+            let fit = fit_rect(main_area, aspect, Zoom::Fit, native, ppp, (0.0, 0.0));
+            fit.width().max(fit.height()) * ppp
+        }),
     };
     let mut plan = crate::region::plan(&app.ui.settings, sizes);
     if plan.window_edge.is_some_and(|edge| app.window_refused == Some((id, look, edge))) {
@@ -1406,7 +1437,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 targets.retain(|t| lcc_engine::prep::marked(&app.session, *t));
             }
             // a few at a time, nearest first (the pool keeps workers free for the photo the user goes to)
-            let mut room = PREFETCH_AT_ONCE.saturating_sub(app.renderer.prefetches_pending());
+            let at_once = prefetch_at_once(crate::region::screen_sized(), lcc_engine::memory::limits().gpu_pool, render_box(want, aspect));
+            let mut room = at_once.saturating_sub(app.renderer.prefetches_pending());
             let mut nearest = [false; 2];
             for nid in targets {
                 if room == 0 {
@@ -1429,7 +1461,13 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     far_prefetch_slot(at)
                 };
                 let Some(np) = app.session.catalog.photo(nid).cloned() else { continue };
-                let nf = Frame::with_lens(np.width.max(1) as usize, np.height.max(1) as usize, &np.develop, !crop_tool, np.embedded_lens.as_deref());
+                let nf = Frame::with_lens(
+                    np.width.max(1) as usize,
+                    np.height.max(1) as usize,
+                    &np.develop,
+                    !crop_tool,
+                    lcc_engine::media::render_lens(&np),
+                );
                 let na = nf.aspect() as f32;
                 let nnative = output_px(&nf);
                 let nlong = nnative[0].max(nnative[1]);
@@ -1497,10 +1535,21 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64((WARM_FULL_AFTER_S - (now - since)).max(0.05)));
         }
     }
+    // a photo with no picture at all (a folder just opened, every cell's thumbnail still queued, or a jump past the
+    // ones made ahead): its thumbnail, the cheapest picture there is, goes before everything else
+    if app.renderer.thumb(id).is_none() && [Slot::Main, Slot::Preview].iter().all(|s| app.renderer.textures.get(s).is_none_or(|t| t.photo != id)) {
+        super::grid::request_thumb(app, id, AHEAD_THUMB_EDGE, LOUPE_THUMB_PRIORITY);
+    }
     // until the loupe has this photo: show its cached render / embedded preview / a thumbnail
     if app.renderer.textures.get(&Slot::Main).is_none_or(|t| t.photo != id)
-        && let Some(q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
+        && let Some(mut q) = app.session.quick_view_job(id, want.max(8), !crop_tool)
     {
+        // stepping fast through photos (browsed or imported): their thumbnails show (the filmstrip's, made ahead), and
+        // their second picture (a reduced raw decode) waits until the photo stays, as the render does
+        if settling && q.small.is_some() {
+            q.small = None;
+            q.key ^= SETTLING_SALT;
+        }
         let q = cheapest_first(app, id, q, want.max(8), !crop_tool, settling);
         app.renderer.request_quick(Slot::Preview, q, 110);
     }
@@ -1657,7 +1706,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // each picture's corners on the view, when it says where it lies (`Some(None)`: drawn as it
         // is; `None`: it can't be drawn for this view)
         let quad_of = |t: &crate::render::Tex, own: bool| -> Option<Option<[Pos2; 4]>> {
-            let (Some(have), Some(want)) = (t.placement.filter(|_| placed(t) && crop_view.is_none()), view_place) else {
+            let (Some(have), Some(want)) = (t.placement.filter(|_| placed(t)), view_place) else {
                 return Some(None);
             };
             // a picture with another look (the as-shot preview of a photo with a preset since)
@@ -1674,7 +1723,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             if lcc_engine::placement::is_identity(&uv, 1e-3) {
                 return Some(None);
             }
-            placed_quad(r, &uv).map(Some)
+            stand_in_quad(crop_view.as_ref().filter(|_| r == img_rect), r, &uv).map(Some)
         };
         // the first picture that fills the view (as it is, or cut to the crop); else the first that
         // fills part of it, where it lies
@@ -1760,6 +1809,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         p.add(video_frame_mesh(tex, img_rect, &frame));
         shown = if playing { "video" } else { "video-still" };
     } else {
+        // the swipe's neighbours, beside the photo they slide with
+        crate::modern_swipe::draw_neighbours(app, &p, canvas, swipe);
         shown = draw(Slot::Main, img_rect, canvas);
         if shown == "none" {
             match app.renderer.failure_of(Slot::Main, id) {
@@ -1887,6 +1938,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let pill = if !fullscreen && !hide_filter { filter_pill(app, ui, canvas) } else { None };
     if !fullscreen {
         all_masks_pill(app, ui, canvas, img_rect);
+        cull_loupe_pill(app, ui, canvas, &photo);
     }
     info_overlay(app, &p, canvas, &photo, pill);
     // In the full-screen preview the shot-info strip follows the info overlay: with I set to Off
@@ -1993,7 +2045,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     crate::speed_edit::interact(app, ui, canvas);
     // Compact (OneSlips 0c58de7ad): the overlay switched on to stay (O) overrides showing it only when useful, so the
     // photo says so; it steps aside while a slider or dial adjusts (the overlay does too)
-    if right == RightPanel::Masking && crate::theme::compact(ui.ctx()) && app.ui.mask_overlay && !adjusting(app) && !fullscreen {
+    if right == RightPanel::Masking && crate::theme::compact(ui.ctx()) && app.overlay_on() && !adjusting(app) && !fullscreen {
         overlay_on_hint(ui, canvas, app.ui.mask_overlay_color);
     }
     // drawn and hit-tested above the loupe and its tools: clicks on it pan
@@ -2514,6 +2566,40 @@ fn filter_pill(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect) -> Option<Rect
     Some(r)
 }
 
+/// Compact Assisted Culling badge pill at the top-right of the Loupe canvas (issue #1996); clicking
+/// opens the Info panel for the full score and per-face breakdown.
+fn cull_loupe_pill(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, photo: &lcc_catalog::Photo) {
+    let Some(report) = photo.cull_report.as_deref() else { return };
+    let Some(badge) = report.effective_badge() else { return };
+    let t = Tokens::get(ui.ctx());
+    let (icon, color) = match badge {
+        lcc_catalog::CullBadge::Select => (crate::icons::Icon::Check, t.pick),
+        lcc_catalog::CullBadge::Review => (crate::icons::Icon::Eye, t.caution),
+        lcc_catalog::CullBadge::Reject => (crate::icons::Icon::Close, t.reject),
+    };
+    let label = crate::i18n::tr(super::metadata::cull_badge_label(badge));
+    let text = if report.is_measured() { format!("{label} {:.0}", report.overall) } else { label.to_string() };
+    let painter = ui.painter_at(canvas);
+    let g = painter.layout_no_wrap(text, t.semibold(11.5), Color32::WHITE);
+    let size = vec2(g.size().x + 30.0, 24.0);
+    let top_y = canvas.top() + if app.eye_focus_on() { 112.0 } else { 12.0 };
+    let rect = Rect::from_min_size(pos2(canvas.right() - size.x - 12.0, top_y), size);
+    if !canvas.contains_rect(rect) {
+        return;
+    }
+    painter.rect_filled(rect, 12.0, Color32::from_black_alpha(175));
+    painter.rect_stroke(rect, 12.0, Stroke::new(1.0, color.gamma_multiply(0.75)), egui::StrokeKind::Inside);
+    crate::icons::paint(&painter, Rect::from_center_size(pos2(rect.left() + 13.0, rect.center().y), vec2(12.0, 12.0)), icon, color);
+    painter.galley(pos2(rect.left() + 22.0, rect.center().y - g.size().y / 2.0), g, Color32::WHITE);
+    register(ui.ctx(), format!("loupe:cullBadge:{}", photo.id.0), rect);
+    let tip = super::metadata::cull_tooltip(report);
+    let resp = ui.interact(rect, egui::Id::new(("loupe-cull-badge", photo.id.0)), Sense::click());
+    crate::access::named(&resp, egui::WidgetType::Button, &tip);
+    if resp.on_hover_text(tip).clicked() {
+        let _ = app.run("panel.info", json!({}));
+    }
+}
+
 /// While All Mask Overlays is on (Ctrl+Shift+O), a pill at the top of the photo says so and how
 /// to leave it; a click turns it off (widget `loupe:allMasks`). Styled as the filter pill.
 fn all_masks_pill(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, over: Rect) {
@@ -2658,6 +2744,9 @@ const KEEP_AROUND: usize = 64;
 /// The thumbnail size the look-ahead asks for (the filmstrip's at 2x).
 const AHEAD_THUMB_EDGE: usize = 256;
 
+/// The thumbnail of a loupe photo that shows nothing yet: above the loupe's stand-in (110) and render (100).
+pub(crate) const LOUPE_THUMB_PRIORITY: u32 = 111;
+
 /// `ahead` photos in the direction of travel from position `i` of `ids`, nearest first, then
 /// `behind` the other way.
 pub(crate) fn ahead_and_behind(ids: &[PhotoId], i: usize, backward: bool, ahead: usize, behind: usize) -> Vec<PhotoId> {
@@ -2677,6 +2766,10 @@ pub(crate) const FIRST_PICTURE_EDGE: usize = 1600;
 
 /// Told apart from the photo's full-size stand-in (whose key doesn't depend on the size).
 const FIRST_PICTURE_SALT: u64 = 0x5f1e_57ad_c0de_0001;
+
+/// Told apart from the same stand-in with its second picture ([`lcc_engine::media::QuickJob::small`]), which a
+/// fast step leaves out: once the photo stays, the stand-in with it is asked for afresh.
+const SETTLING_SALT: u64 = 0x5e77_1e5a_17ed_0002;
 
 /// The photo's quick stand-in at [`FIRST_PICTURE_EDGE`] (`None`: none of that kind), keyed apart.
 fn first_picture_job(app: &mut LccApp, id: PhotoId, crop: bool) -> Option<lcc_engine::media::QuickJob> {
@@ -2780,6 +2873,25 @@ const DECODED_AHEAD: usize = 2;
 /// in the view: a step keeps the photos still ahead in the slots they have (nothing is asked for
 /// twice), and a jump to another part of the shoot replaces what was waiting.
 const FAR_PREFETCH_SLOTS: usize = 2 * lcc_engine::prep::MAX_AHEAD as usize + 2;
+
+/// Device bytes a screen-sized viewer's render takes per pixel it renders, about: its stages' float planes and the
+/// joint colour noise reduction's bands (measured on the phone-sized viewer: 76 MB at the peak of a 945 x 630 render
+/// from a 2560 px preview, of which 50 MB were the preview's upload).
+const SCREEN_RENDER_BYTES_PER_PX: usize = 48;
+
+/// The preview's upload, which every render of a photo samples from ([`lcc_engine::SourceLevel::Preview`], 4:3).
+const PREVIEW_UPLOAD_BYTES: usize = 2560 * 1920 * 12;
+
+/// The neighbours prepared at once ([`PREFETCH_AT_ONCE`]): on a screen-sized viewer (a phone's), only as many as the
+/// GPU pool's share of the memory budget (`pool` bytes) holds renders of `size` (at least one, so the neighbours are
+/// still ready, one after the other). The swipe on a 7 GB phone had the photo's render and two neighbours' in flight.
+fn prefetch_at_once(screen_sized: bool, pool: u64, size: (usize, usize)) -> usize {
+    if !screen_sized {
+        return PREFETCH_AT_ONCE;
+    }
+    let per_render = size.0.saturating_mul(size.1).saturating_mul(SCREEN_RENDER_BYTES_PER_PX).saturating_add(PREVIEW_UPLOAD_BYTES);
+    (usize::try_from(pool).unwrap_or(usize::MAX) / per_render.max(1)).clamp(1, PREFETCH_AT_ONCE)
+}
 
 fn far_prefetch_slot(at: usize) -> Slot {
     Slot::Prefetch((FIRST_FAR_PREFETCH + at % FAR_PREFETCH_SLOTS) as u8)
@@ -2983,11 +3095,24 @@ pub struct LoupeDrawn {
     pub known: bool,
 }
 
-/// Where a picture's corners go on screen when the view `r` shows the part of it whose corners
-/// (top-left, top-right, bottom-right, bottom-left of `r`) are `uv` on it
+/// Where a stand-in picture's corners go on screen for the view `r`, `uv` being where the view lies on the
+/// picture ([`lcc_engine::placement::stand_in_uv`]). The Crop tool (`crop_view`) asks for the whole photo,
+/// laid out turned as the tool holds it: a picture of the cropped photo (the loupe's render from before the
+/// tool opened) goes where it lies inside that, never stretched over all of it.
+pub(crate) fn stand_in_quad(crop_view: Option<&CropView>, r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
+    let on = match crop_view {
+        Some(v) => v.photo,
+        None => [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
+    };
+    placed_quad(on, uv)
+}
+
+/// Where a picture's corners go on screen when the view whose corners (top-left, top-right,
+/// bottom-right, bottom-left) are `on` shows the part of it whose corners are `uv` on it
 /// ([`lcc_engine::placement::stand_in_uv`]). `None` for a degenerate mapping.
-fn placed_quad(r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
-    // uv = u0 + sx (u1 - u0) + sy (u3 - u0), with (sx, sy) across `r` from 0 to 1
+fn placed_quad(on: [Pos2; 4], uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
+    // uv = u0 + sx (u1 - u0) + sy (u3 - u0), with (sx, sy) across the view from 0 to 1
+    let [p0, p1, _, p3] = on;
     let [u0, u1, _, u3] = *uv;
     let (ax, ay) = (u1[0] - u0[0], u1[1] - u0[1]);
     let (bx, by) = (u3[0] - u0[0], u3[1] - u0[1]);
@@ -2999,7 +3124,7 @@ fn placed_quad(r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
         let (dx, dy) = (c[0] - u0[0], c[1] - u0[1]);
         let sx = (dx * by - bx * dy) / det;
         let sy = (ax * dy - dx * ay) / det;
-        pos2(r.left() + (sx as f32) * r.width(), r.top() + (sy as f32) * r.height())
+        p0 + (p1 - p0) * (sx as f32) + (p3 - p0) * (sy as f32)
     };
     let q = [at([0.0, 0.0]), at([1.0, 0.0]), at([1.0, 1.0]), at([0.0, 1.0])];
     q.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some(q)
@@ -3299,7 +3424,7 @@ pub(crate) fn outlined_in_all_masks_view(app: &LccApp, m: &lcc_develop::Mask) ->
 }
 
 pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) -> lcc_pipeline::Overlay {
-    use lcc_pipeline::{MaskView, Overlay, SharpenView};
+    use lcc_pipeline::{Overlay, SharpenView};
     if app.ui.fullscreen {
         return Overlay::None;
     }
@@ -3322,47 +3447,11 @@ pub(crate) fn view_overlay(app: &LccApp, d: &DevelopSettings, alt_held: bool) ->
     // While a slider or a dial is at work no mask overlay or spot view covers the photo, in any panel: its effect is
     // what is being judged (the ⌥ threshold view of a tone slider still shows: it is what that drag asks for).
     let shown = !adjusting(app);
-    // Show every visible mask's region at once (Ctrl+Shift+O / Cmd+Shift+O), ahead of the selected-mask overlay
-    // so the shortcut is not shadowed by the always-on single-mask overlay.
-    if shown && app.ui.right == RightPanel::Masking && app.ui.mask_overlay_all && d.masks.iter().any(lcc_pipeline::masks::live) {
-        return Overlay::AllMasks {
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
+    // the mask overlay: decided in one place (`overlay_rule`)
+    if let Some(overlay) = crate::overlay_rule::mask_overlay_draw(app, d) {
+        return overlay;
     }
-    // the pointer on a mask's row in the list shows what that mask selects
-    if shown
-        && app.ui.right == RightPanel::Masking
-        && !gesture
-        && let Some(m) = app.ui.mask_hover.or(app.ui.mask_pin_hover).and_then(|id| d.masks.iter().find(|m| m.id == id))
-        && !m.components.is_empty()
-    {
-        return Overlay::Mask {
-            id: m.id.min(u16::MAX as u32) as u16,
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
-    }
-    // a picked mask with settings peeks its overlay for a moment (issue #1109), so the user sees
-    // which mask is on; the Show Overlay checkbox stays as the auto rule left it (not latched on)
-    let peeking = app.ui.mask_peek_until.is_some_and(|t| std::time::Instant::now() < t);
-    if shown
-        && app.ui.right == RightPanel::Masking
-        && (app.ui.mask_overlay || peeking)
-        && let Some(m) = app.session.active_mask.and_then(|id| d.masks.iter().find(|m| m.id == id))
-        && !m.components.is_empty()
-        && ai_computing(app, m).is_none()
-    {
-        return Overlay::Mask {
-            id: m.id.min(u16::MAX as u32) as u16,
-            view: MaskView::parse(&app.ui.mask_overlay_mode).unwrap_or_default(),
-            color: app.ui.mask_overlay_color,
-            opacity: app.ui.mask_overlay_opacity.clamp(0.0, 100.0).round() as u8,
-        };
-    }
-    if shown && app.ui.right == RightPanel::Remove && app.ui.visualize_spots {
+    if shown && app.ui.right == RightPanel::Remove && app.ui.module == crate::module::ModuleId::Develop && app.ui.visualize_spots {
         return Overlay::Spots(app.ui.spots_threshold.clamp(0.0, 100.0).round() as u8);
     }
     let edit = app.ui.right == RightPanel::Edit;
@@ -4351,6 +4440,25 @@ fn hit_pin(grips: &[(u32, usize, u8, Pos2)], active: Option<u32>, q: Pos2) -> Op
         .map(|g| (g.0, g.1))
 }
 
+/// The (mask, component) whose pin a press began on (within the 10 px the pin grips grab at; the nearest), on the
+/// frame the press is a click or the start of a drag.
+fn pin_pressed(ui: &egui::Ui, resp: &egui::Response, grips: &[(u32, usize, u8, Pos2)]) -> Option<(u32, usize)> {
+    if !(resp.drag_started() || resp.clicked()) {
+        return None;
+    }
+    let q = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos())?;
+    grips.iter().filter(|g| g.2 == 0 && g.3.distance(q) < 10.0).min_by(|a, b| a.3.distance(q).total_cmp(&b.3.distance(q))).map(|g| (g.0, g.1))
+}
+
+/// Whether the press now held (or just released as a click or the end of a drag) began on a mask's pin: the 10 px the
+/// pin grips grab at.
+fn press_began_on_pin(ui: &egui::Ui, resp: &egui::Response, grips: &[(u32, usize, u8, Pos2)]) -> bool {
+    if !(resp.is_pointer_button_down_on() || resp.clicked() || resp.drag_stopped()) {
+        return false;
+    }
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| grips.iter().any(|g| g.2 == 0 && g.3.distance(q) < 10.0))
+}
+
 /// Whether `q` is on one of the `active` mask's own pins (within the same 10 px).
 fn own_pin_at(grips: &[(u32, usize, u8, Pos2)], active: Option<u32>, q: Pos2) -> bool {
     active.is_some_and(|a| grips.iter().any(|g| g.0 == a && g.2 == 0 && g.3.distance(q) < 10.0))
@@ -4588,7 +4696,7 @@ const LINE_END: u8 = 12;
 
 /// The selected mask `m`'s gradient part under `q` when no handle is: (component, handle). A
 /// linear gradient's lines first, then a radial gradient's body or the band round it, then the
-/// first linear gradient as a whole (anywhere on the photo moves it).
+/// first linear gradient as a whole (anywhere on the photo moves it; the grey around the photo does not).
 fn gradient_grab(m: &lcc_develop::Mask, q: Pos2, map: &CanvasMap, active: Option<usize>) -> Option<(usize, u8)> {
     let linear = |c: &&lcc_develop::MaskComponent| matches!(c.shape, MaskShape::Linear { .. });
     for (ci, c) in m.components.iter().enumerate().filter(|(_, c)| linear(c)) {
@@ -4601,7 +4709,11 @@ fn gradient_grab(m: &lcc_develop::Mask, q: Pos2, map: &CanvasMap, active: Option
             return Some((ci, h));
         }
     }
-    // anywhere else drags the selected linear gradient (the active component, else the first)
+    // anywhere else on the photo drags the selected linear gradient (the active component, else the first); a press in
+    // the grey beside the photo grabs nothing (a handle or line still can, past the edge)
+    if !map.rect.contains(q) {
+        return None;
+    }
     active.filter(|&ci| m.components.get(ci).is_some_and(|c| linear(&c))).or_else(|| m.components.iter().position(|c| linear(&c))).map(|ci| (ci, 0))
 }
 
@@ -4670,59 +4782,6 @@ fn color_range_pick(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map:
 /// component (click selects its mask, drag moves the component), and brush painting. The mask
 /// itself shows as a rendered overlay ([`view_overlay`]).
 fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map: &CanvasMap, d: &DevelopSettings) {
-    // the mask's Color Mixer targeted adjustment: a vertical drag moves the bands under the point
-    if let Some(group) = app.ui.tool.strip_prefix("maskMixer:").map(str::to_string) {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        if resp.dragged()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let dy = -resp.drag_delta().y;
-            if dy != 0.0 {
-                let n = map.norm(q - resp.drag_delta());
-                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
-            }
-        }
-        return;
-    }
-    // the mask's Point Color eyedropper: one click samples into the active mask
-    if app.ui.tool == "maskPointColor" {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
-                app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
-            }
-            app.ui.tool.clear();
-        }
-        return;
-    }
-    // the mask's Recolor eyedroppers: one click samples into the active mask's colour ("to") or
-    // its Color to Replace ("from")
-    if let Some(target) = match app.ui.tool.as_str() {
-        "maskRecolor" => Some("to"),
-        "maskRecolorFrom" => Some("from"),
-        _ => None,
-    } {
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
-        }
-        if resp.clicked()
-            && let Some(q) = resp.interact_pointer_pos()
-        {
-            let n = map.norm(q);
-            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
-                app.toast_error(ui.ctx(), e);
-            }
-            app.ui.tool.clear();
-        }
-        return;
-    }
     // sizes are in units of the uncropped photo's long edge, as the render reads them
     let long = f64::from(map.per_long());
     let active = app.session.active_mask;
@@ -4750,7 +4809,10 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // Ctrl+Shift+O (`mask_overlay_all`) shows every live mask's region; outline each one
         // too, not just the selected mask. Handles and the rotation grip stay on the selected
         // mask so nothing else becomes draggable.
-        let show_outline = sel || outlined_in_all_masks_view(app, m);
+        // The selected mask's outline, handles and guides are tools: they follow Show Pins and Tool Overlay as its pins do
+        // (hidden is not drawn, and not grabbable).
+        let tools = sel && app.ui.mask_pins && mode.shows(true, live);
+        let show_outline = tools || outlined_in_all_masks_view(app, m);
         let stroke_a: u8 = if sel { 230 } else { 170 };
         for (ci, c) in m.components.iter().enumerate() {
             match &c.shape {
@@ -4766,7 +4828,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                         .collect();
                     p.add(egui::Shape::closed_line(pts, Stroke::new(1.0, Color32::from_white_alpha(stroke_a))));
 
-                    if sel {
+                    if tools {
                         // inside the edge, the feather ring (where the effect is full), with a
                         // handle that sets the feather
                         let inner = radial_inner(*feather);
@@ -4812,7 +4874,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                             p.add(egui::Shape::line(run, Stroke::new(1.0, Color32::from_white_alpha(alpha))));
                         }
                     }
-                    if sel {
+                    if tools {
                         for (i, q) in [a, b].iter().enumerate() {
                             p.circle_stroke(*q, 5.0, Stroke::new(1.5, Color32::WHITE));
                             register(ui.ctx(), format!("maskHandle:{}:{ci}:{i}", m.id), Rect::from_center_size(*q, vec2(14.0, 14.0)));
@@ -4872,16 +4934,102 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             }
         }
     }
-    // Color Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
+    // A press that starts on a mask's pin belongs to that mask, whatever tool is armed: it selects the mask and a
+    // drag moves it. It never makes a mask, a stroke or a pick of its own (every create path below waits for a press
+    // that is not on a pin). A pin of another mask puts a tool waiting for a new mask, or a gradient / range
+    // picker, away: one masking mode at a time.
+    let pin_press = pin_pressed(ui, resp, &grips);
+    if let Some((mid, ci)) = pin_press
+        && Some(mid) != active
+        && app.ui.tool != "brush"
+        && (app.ui.mask_new.is_some() || matches!(app.ui.tool.as_str(), "linear" | "radial" | "colorRange" | "lumRange"))
+    {
+        let _ = app.run("mask.select", json!({"id": mid}));
+        app.ui.active_mask_component = Some(ci);
+        crate::panels::masking::disarm(app);
+    }
+    // the Brush armed on one mask, a press on the pin of another mask that holds no brush: the pick leaves the Brush
+    if let Some((mid, ci)) = pin_press
+        && Some(mid) != active
+        && app.ui.mask_new.is_none()
+        && app.ui.tool == "brush"
+        && !d.masks.iter().find(|m| m.id == mid).and_then(|m| m.components.get(ci)).is_some_and(|c| matches!(c.shape, MaskShape::Brush { .. }))
+    {
+        app.ui.tool.clear();
+    }
+    let pin_press = pin_press.is_some();
+    // the mask's Color Mixer targeted adjustment: a vertical drag moves the bands under the point
+    if let Some(group) = app.ui.tool.strip_prefix("maskMixer:").map(str::to_string).filter(|_| !press_began_on_pin(ui, resp, &grips)) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        // (a press beside the photo samples nothing)
+        if resp.dragged()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let dy = -resp.drag_delta().y;
+            if dy != 0.0 {
+                let n = map.norm(q - resp.drag_delta());
+                let _ = app.run("mask.mixerTargeted", json!({"target": group, "x": n.x, "y": n.y, "delta": f64::from(dy) * 0.5}));
+            }
+        }
+        return;
+    }
+    // the mask's Point Color eyedropper: one click samples into the active mask
+    if app.ui.tool == "maskPointColor" && !press_began_on_pin(ui, resp, &grips) {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let n = map.norm(q);
+            if let Ok(r) = app.run("mask.pointColorPick", json!({"x": n.x, "y": n.y})) {
+                app.ui.mask_point_color = r.field("index").as_u64().unwrap_or(0) as usize;
+            }
+            app.ui.tool.clear();
+        }
+        return;
+    }
+    // the mask's Recolor eyedroppers: one click samples into the active mask's colour ("to") or
+    // its Color to Replace ("from")
+    if let Some(target) = match app.ui.tool.as_str() {
+        "maskRecolor" => Some("to"),
+        "maskRecolorFrom" => Some("from"),
+        _ => None,
+    }
+    .filter(|_| !press_began_on_pin(ui, resp, &grips))
+    {
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if resp.clicked()
+            && press_on_photo(ui, resp, map)
+            && let Some(q) = resp.interact_pointer_pos()
+        {
+            let n = map.norm(q);
+            if let Err(e) = app.run("mask.recolorPick", json!({"x": n.x, "y": n.y, "target": target})) {
+                app.toast_error(ui.ctx(), e);
+            }
+            app.ui.tool.clear();
+        }
+        return;
+    }
+    // Colour Range, Luminance Range, Depth Range and Object armed for a new mask: the first click (or drag) on the photo makes it,
     // and the tool then picks or selects there as usual
-    if let Some((_, kind)) = app.ui.mask_new.clone().filter(|(_, k)| (k == "colorRange" || k == "object") && app.ui.tool == *k)
-        && (resp.clicked() || resp.drag_started())
-        && resp.interact_pointer_pos().is_none_or(|q| hit_pin(&grips, app.session.active_mask, q).is_none())
+    if let Some((_, kind)) =
+        app.ui.mask_new.clone().filter(|(_, k)| matches!(k.as_str(), "colorRange" | "object" | "luminanceRange" | "depthRange") && app.ui.tool == *k)
+        && (resp.clicked() || (resp.drag_started() && kind != "object"))
+        && !pin_press
+        && press_on_photo(ui, resp, map)
     {
         match app.run_typed("mask.add", json!({"kind": kind})) {
             Ok(_) => {
                 app.ui.mask_new = None;
-                app.ui.tool = kind;
+                // (a Luminance Range's picker is `lumRange`: the click that made the mask goes on to pick the range)
+                app.ui.tool = if kind == "luminanceRange" { "lumRange".into() } else { kind };
                 app.ui.active_mask_component = Some(0);
             }
             Err(e) => {
@@ -4892,7 +5040,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
     // Colour Range "Pick": the Masking panel owns the loupe's clicks (general_interaction
     // never runs while it is open), so the eyedropper is handled here too.
-    if app.ui.tool == "colorRange" {
+    if app.ui.tool == "colorRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -4900,7 +5048,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // the Luminance Range picker
-    if app.ui.tool == "lumRange" {
+    if app.ui.tool == "lumRange" && !pin_press && !((resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map)) {
         if let Some(q) = resp.hover_pos() {
             crate::eyedropper::show(ui.ctx(), q);
         }
@@ -4925,6 +5073,8 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         }
         if resp.clicked()
             && let Some(q) = resp.interact_pointer_pos()
+            // (a click beside the photo adds no point, though a pin out there still answers)
+            && (map.rect.contains(q) || other_pin_at(&grips, app.session.active_mask, q).is_some() || own_pin_at(&grips, app.session.active_mask, q))
         {
             if let Some(mid) = other_pin_at(&grips, app.session.active_mask, q) {
                 app.ui.mask_new = None;
@@ -5053,6 +5203,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 // another mask or photo (`LccApp::cancel_brush_gesture`) paints nothing more until
                 // the button is let go
                 _ if !(resp.drag_started() || resp.clicked()) => {}
+                // a press beside the photo (the grey around it) starts no stroke; one that starts on
+                // the photo may run off its edge
+                _ if !press_on_photo(ui, resp, map) => {}
                 _ => {
                     app.brush_live = None;
                     let mut pressure = Vec::new();
@@ -5065,13 +5218,17 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         // stroke's dab spacing, feather and flow (issue #517)
         // a mask with settings and Auto Mask off shows the stroke's effect while it is painted (the
         // stroke goes to the mask live); the red stroke is for a mask without settings, or with the
-        // overlay on
+        // overlay on. A tool armed for a new mask counts as one with settings when the new mask will
+        // start with some (dialed in or a mask effect applied before the first stroke): the first
+        // live send makes the mask, and the rest of the stroke goes into it
         let target = if app.ui.mask_new.is_some() { None } else { d.masks.iter().find(|m| Some(m.id) == active) };
-        let live = !app.ui.brush_auto_mask && target.is_some_and(mask_has_settings);
+        let new_with_settings = app.ui.mask_new.is_some() && app.session.mask_next != lcc_develop::LocalAdjustments::default();
+        let live = !app.ui.brush_auto_mask && (new_with_settings || target.is_some_and(mask_has_settings));
+        // (sent from the press on: the stroke never shows in the overlay colour first)
         if live
             && resp.dragged()
             && let Some(Gesture::Brush { points, pressure, erase, sent }) = &app.gesture
-            && points.len() > 1
+            && !points.is_empty()
         {
             let (points, pressure, erase, sent) = (points.clone(), pressure.clone(), erase.clone(), *sent);
             if sent == 0 {
@@ -5084,14 +5241,23 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
             {
                 *sent = n;
                 ui.ctx().request_repaint();
+                // the first send of a tool armed for a new mask made it: the rest goes into it
+                if app.ui.mask_new.take().is_some() {
+                    app.ui.active_mask_component = Some(0);
+                }
             }
         }
-        if let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture {
+        // the stroke is drawn in the overlay's colour only while the overlay is on: with it off the stroke shows
+        // nothing of its own (a mask with settings shows its effect, sent live)
+        if !live
+            && app.overlay_on()
+            && let Some(Gesture::Brush { points, pressure, sent: 0, .. }) = &app.gesture
+        {
             let screen: Vec<Pos2> = {
                 let mmap = map.for_mask_id(d, active);
                 points.iter().map(|q| mmap.screen(*q)).collect()
             };
-            let opacity = if app.ui.mask_overlay && app.ui.mask_overlay_opacity > 0.0 { app.ui.mask_overlay_opacity / 100.0 } else { 110.0 / 255.0 };
+            let opacity = if app.ui.mask_overlay_opacity > 0.0 { app.ui.mask_overlay_opacity / 100.0 } else { 110.0 / 255.0 };
             let params = crate::brush_live::LiveParams {
                 clip,
                 scale: ui.ctx().pixels_per_point(),
@@ -5119,7 +5285,7 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
         return;
     }
     // a gradient tool armed for a new mask: a drag draws it (one undo step), a click places one
-    if matches!(app.ui.tool.as_str(), "linear" | "radial") && (app.ui.mask_new.is_some() || app.ui.mask_drawing.is_some()) {
+    if matches!(app.ui.tool.as_str(), "linear" | "radial") && !pin_press && (app.ui.mask_new.is_some() || app.ui.mask_drawing.is_some()) {
         draw_new_gradient(app, ui, resp, map, d);
         return;
     }
@@ -5244,6 +5410,12 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
     }
 }
 
+/// Whether the press of `resp`'s click or drag was on the photo, not on the grey around it: a mask
+/// tool starts nothing there.
+fn press_on_photo(ui: &egui::Ui, resp: &egui::Response, map: &CanvasMap) -> bool {
+    ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos()).is_some_and(|q| map.rect.contains(q))
+}
+
 /// The erasing brush's centre: a minus (dark under light, so it reads on any photo).
 fn brush_minus(p: &egui::Painter, c: Pos2) {
     for (w, col) in [(3.5, Color32::from_black_alpha(140)), (1.5, Color32::WHITE)] {
@@ -5269,6 +5441,11 @@ fn draw_new_gradient(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, map
     }
     let kind = app.ui.tool.clone();
     let mmap = map.for_mask_id(d, None);
+    // a press beside the photo makes no mask, whatever the tool (a dead zone: existing pins and handles may be moved
+    // past the edge, nothing is created there)
+    if (resp.clicked() || resp.drag_started()) && !press_on_photo(ui, resp, map) {
+        return;
+    }
     if resp.clicked()
         && app.ui.mask_drawing.is_none()
         && let Some(q) = resp.interact_pointer_pos()
@@ -5637,11 +5814,12 @@ fn frame_long_norm(map: &CanvasMap) -> (f64, f64) {
 }
 
 /// Auto's condition for the Tool Overlay (Shift+H): the pointer is over the photo, or a pin is
-/// being dragged.
+/// being dragged, or (Remove) the Size or Feather slider that shapes the spots' outlines is being dragged. The
+/// pointer on the rest of the Remove panel hides them, so the result of a setting can be judged.
 fn pins_live(app: &LccApp, resp: &egui::Response, map: &CanvasMap) -> bool {
     let hover_pos = resp.hover_pos().or_else(|| resp.ctx.input(|i| i.pointer.hover_pos()));
     hover_pos.is_some_and(|q| map.rect.contains(q))
-        || (app.ui.right == RightPanel::Remove && hover_pos.is_some_and(|q| app.right_panel_rect.is_some_and(|r| r.contains(q))))
+        || (app.ui.right == RightPanel::Remove && app.ui.dragging_control.as_deref().is_some_and(|c| matches!(c, "ui.removeSize" | "ui.removeFeather")))
         || matches!(app.gesture, Some(Gesture::SpotMove { .. } | Gesture::MaskHandle { .. }))
         // a handle moved with the keyboard stays shown while it has the focus
         || crate::canvas_keys::has_focus(&resp.ctx)
@@ -6030,7 +6208,16 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         let (sum_x, sum_y) = s.points.iter().fold((0.0, 0.0), |acc, pt| (acc.0 + pt.x, acc.1 + pt.y));
         let n_pts = s.points.len() as f64;
         let target_centroid = Point::new(sum_x / n_pts, sum_y / n_pts);
-        let tq = map.screen(target_centroid);
+        let tq0 = map.screen(target_centroid);
+        // a drag in hand: this spot's target (the source goes with it) or its source is drawn where it will land
+        let shift = match &app.gesture {
+            Some(Gesture::SpotMove { spot, source, delta }) if *spot == i => {
+                let v = map.screen(Point::new(delta[0], delta[1])) - map.screen(Point::new(0.0, 0.0));
+                if *source { (egui::Vec2::ZERO, v) } else { (v, v) }
+            }
+            _ => (egui::Vec2::ZERO, egui::Vec2::ZERO),
+        };
+        let tq = tq0 + shift.0;
 
         let screen_pts: Vec<Pos2> = s.points.iter().map(|q| map.screen(*q)).collect();
 
@@ -6063,13 +6250,13 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             let alpha = if sel || app.ui.visualize_spots { 255 } else { 190 };
             if a.confirmed { Color32::from_rgba_unmultiplied(255, 166, 0, alpha) } else { Color32::from_rgba_unmultiplied(255, 228, 92, alpha) }
         });
-        draw_tinted_outline(p, &loops, egui::Vec2::ZERO, sel, tint);
+        draw_tinted_outline(p, &loops, shift.0, sel, tint);
 
         if s.mode != lcc_develop::SpotMode::Fill
             && let Some(o) = s.source_offset.filter(|_| sel || hot)
         {
-            let sq = map.screen(Point::new(target_centroid.x + o.x, target_centroid.y + o.y));
-            let offset = sq - tq;
+            let sq = map.screen(Point::new(target_centroid.x + o.x, target_centroid.y + o.y)) + shift.1;
+            let offset = sq - tq0;
             draw_unified_outline(p, &loops, offset, true);
 
             let diff = tq - sq;
@@ -6114,15 +6301,29 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     let r = (app.ui.remove_size as f64 * long) as f32;
     // a target or source under `q`: the selected spot's first, then the nearest pin or stroke
     let hit = |q: Pos2| {
-        let pin_hit = grips
+        let nearest = |reach: &dyn Fn(&(usize, bool, Pos2, f32)) -> f32| {
+            grips
+                .iter()
+                .filter(|g| g.2.distance(q) < reach(g))
+                .min_by(|a, b| {
+                    (Some(a.0) != active, a.2.distance(q)).partial_cmp(&(Some(b.0) != active, b.2.distance(q))).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .copied()
+        };
+        // a press on a pin is that spot's, whichever spot is selected and however wide the others' areas are; then the
+        // area around a pin (the selected spot's first)
+        if let Some(pin) = grips
             .iter()
-            .filter(|g| g.2.distance(q) < g.3.max(12.0))
+            .filter(|g| g.2.distance(q) < 12.0)
             .min_by(|a, b| {
-                (Some(a.0) != active, a.2.distance(q)).partial_cmp(&(Some(b.0) != active, b.2.distance(q))).unwrap_or(std::cmp::Ordering::Equal)
+                (a.2.distance(q), Some(a.0) != active).partial_cmp(&(b.2.distance(q), Some(b.0) != active)).unwrap_or(std::cmp::Ordering::Equal)
             })
-            .copied();
-        if pin_hit.is_some() {
-            return pin_hit;
+            .copied()
+        {
+            return Some(pin);
+        }
+        if let Some(near) = nearest(&|g| g.3.max(12.0)) {
+            return Some(near);
         }
         for (i, s) in d.spots.iter().enumerate() {
             let sel = Some(i) == active;
@@ -6177,27 +6378,33 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         if Some(spot) != active {
             let _ = app.run("spot.select", json!({"index": spot}));
         }
-        // a spot that shows a generated fill stays where the fill was made (a nudge hid it, test note 5)
-        if d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some()) {
-            app.toast(ui.ctx(), crate::i18n::tr("A generated fill stays where it was made. Paint a new area to fill somewhere else."));
-            return;
-        }
-        let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-        app.gesture = Some(Gesture::SpotMove { spot, source });
+        // the drag is drawn as it goes and applied once on release: one undo step, the fill worked out once
+        app.gesture = Some(Gesture::SpotMove { spot, source, delta: [0.0, 0.0] });
     }
-    if let Some(Gesture::SpotMove { spot, source }) = app.gesture.clone() {
+    if let Some(Gesture::SpotMove { spot, source, delta }) = app.gesture.clone() {
+        let mut delta = delta;
         if resp.dragged()
             && let Some(q) = resp.interact_pointer_pos()
         {
             let (n, n0) = (map.norm(q), map.norm(q - resp.drag_delta()));
-            let dn = [n.x - n0.x, n.y - n0.y];
-            if dn != [0.0, 0.0] {
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: dn}));
+            delta = [delta[0] + n.x - n0.x, delta[1] + n.y - n0.y];
+            if delta.iter().all(|v| v.is_finite()) {
+                app.gesture = Some(Gesture::SpotMove { spot, source, delta });
             }
         }
         if resp.drag_stopped() {
             app.gesture = None;
-            let _ = app.run("develop.endInteraction", json!({}));
+            if delta != [0.0, 0.0] {
+                // (a spot showing a generated fill goes stale where it is put: Put Back or Generate again, never paid for on its own)
+                let had_fill = d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some());
+                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta}));
+                if had_fill && !source {
+                    app.toast(
+                        ui.ctx(),
+                        crate::i18n::tr("The generated fill was made for the old place. Put Back shows it there again, or generate it again here."),
+                    );
+                }
+            }
         }
         return;
     }
@@ -7164,6 +7371,21 @@ mod tests {
         assert_eq!(flat.for_mask(true).norm(q), flat.norm(q));
     }
 
+    // Given a phone's screen-sized viewer, the neighbours prepared at once follow the memory budget's GPU share:
+    // one on a 7 GB phone, two (as on a computer) where the share holds both, never none
+    #[test]
+    fn a_phone_prepares_as_many_neighbours_at_once_as_its_budget_holds() {
+        let s23 = lcc_engine::memory::shares((7 << 30) / 8, true).gpu_pool;
+        let big = lcc_engine::memory::shares((16usize << 30) / 8, true).gpu_pool;
+        use super::{PREFETCH_AT_ONCE, prefetch_at_once};
+        let screen = (1088, 725);
+        assert_eq!(prefetch_at_once(false, s23, screen), PREFETCH_AT_ONCE, "a computer as before");
+        assert_eq!(prefetch_at_once(true, s23, screen), 1);
+        assert_eq!(prefetch_at_once(true, big, screen), 2);
+        assert_eq!(prefetch_at_once(true, 0, screen), 1, "at least one: the swipe stays instant");
+        assert_eq!(prefetch_at_once(true, u64::MAX, (usize::MAX, usize::MAX)), 1);
+    }
+
     #[test]
     fn contour_extraction_single_point_stroke_and_degenerate_inputs() {
         use egui::Pos2;
@@ -7459,6 +7681,7 @@ mod tests {
                 max_edge: 100,
                 loader: None,
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: Default::default(),
                 reduced: None,

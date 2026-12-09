@@ -17,6 +17,7 @@
 //! - [`settings`]: everything the user tunes, stored as `control-surfaces.json`.
 //! - [`loupedeck`]: the Loupedeck+ console's controls, their defaults, and importing a Loupedeck
 //!   profile's layout.
+//! - [`midi`]: MIDI controllers: raw messages to input, how each control sends, which ports to use.
 //! - [`tactilebridge`]: imports a TactileBridge `settings.json` and its Logi profiles (`.lp5`).
 //! - [`catalog`]: every action in categories (the editor's picker; plugins list them in their app).
 //! - [`protocol`]: pairing tokens and the message shapes of the surface protocol.
@@ -31,6 +32,7 @@ pub mod devices;
 pub mod icons;
 pub mod layout;
 pub mod loupedeck;
+pub mod midi;
 pub mod motion;
 pub mod profile;
 pub mod protocol;

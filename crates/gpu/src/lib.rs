@@ -36,6 +36,9 @@ use lcc_raster::Rgb32f;
 pub mod ai;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
+/// BiRefNet (the Subject AI mask) on the graphics cards.
+#[cfg(not(target_arch = "wasm32"))]
+pub mod birefnet;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod bm3d;
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,6 +65,8 @@ mod helper;
 mod init;
 #[cfg(not(target_arch = "wasm32"))]
 mod instance;
+#[cfg(not(target_arch = "wasm32"))]
+mod layout;
 #[cfg(all(feature = "denoise", not(target_arch = "wasm32")))]
 pub mod nn;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1472,6 +1477,39 @@ pub fn set_pool_vram_share(share: u64) {
     let _ = share;
 }
 
+/// A view's stages keep its uploaded source between renders only when the view renders at least `1/share` of the
+/// source's pixels (0, the default: whatever size it renders at). A phone's viewer renders the screen's pixels from a
+/// 2560 px preview, five times as many: the 50 MB upload its stages kept was more than everything else they held, and
+/// only a change of geometry (a crop, a zoom) samples the source again; a slider reuses what was sampled.
+pub fn set_view_source_share(share: usize) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::VIEW_SOURCE_SHARE.store(share, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = share;
+}
+
+/// Hold the joint colour noise reduction's bands to at most `bytes` besides its output (`None`, the default: as many
+/// rows as the device's memory allows, see `render::band_budget_from`), but never narrower than one band with its halo:
+/// the cap never sends the step to the CPU. A phone's device reports about all of its RAM as its own memory, so the
+/// plan filtered a zoomed window's whole 4-5 MP at once: a dozen float values a pixel, 300 MB.
+pub fn set_nr_band_cap(bytes: Option<usize>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    render::NR_BAND_CAP.store(bytes.unwrap_or(0), Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = bytes;
+}
+
+/// Whether the GPU's memory is the system's RAM (a phone's): its pool then keeps at most the limit
+/// [`set_pool_limit`] sets, never a share of what the driver reports as the card's own memory
+/// ([`set_pool_vram_share`]), which on a phone is about the whole RAM. Off by default: a computer's
+/// pool, an integrated GPU's included, may hold that share.
+pub fn set_unified_memory(on: bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    ctx::UNIFIED_MEMORY.store(on, Ordering::Relaxed);
+    #[cfg(target_arch = "wasm32")]
+    let _ = on;
+}
+
 /// Keep at most `bytes` of recycled buffers in the free pool from now on (trimming it now), or
 /// more while a card works when [`set_pool_vram_share`] allows it.
 pub fn set_pool_limit(bytes: u64) {
@@ -1556,6 +1594,19 @@ pub fn shared_source_bytes() -> usize {
     }
 }
 
+/// Whole-frame colour noise models the GPU renders worked out so far (a diagnostic: the windows and
+/// tiles of one zoomed frame share one).
+pub fn colour_noise_models() -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        render::noise_models()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        0
+    }
+}
+
 /// Big sources uploaded to the shared copy so far (a diagnostic: one big photo is uploaded once, not once per window).
 pub fn source_uploads() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
@@ -1579,6 +1630,64 @@ pub fn stage_bytes(stages: &StageCache) -> usize {
         let _ = stages;
         0
     }
+}
+
+/// Drop a view's device stages (its CPU stages stay): to keep the views within the card's share
+/// ([`stage_vram_budget`]), and after the card ran out of memory or its device was replaced
+/// ([`take_memory_pressure`]). The view renders them again when it next needs them.
+pub fn drop_stages(stages: &StageCache) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(g) = stages.peek_extension::<GpuStages>() {
+        g.clear();
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = stages;
+}
+
+/// The views' device stages may hold together at most 1/n of the editing card's memory.
+const STAGE_VRAM_SHARE: u64 = 5;
+
+/// Device bytes the views' stage caches may hold together: a fifth of the editing card's memory
+/// (`None` while it is not known). Their budget used to follow the RAM budget alone (a quarter of
+/// it, 4.3 GB with 64 GB of RAM, and the open photo's views up to four times that): on a 12 GB card
+/// with the pool, the renders in flight and the window's own textures beside them, a 1:1 view of a
+/// 45 MP raw with masks took the card to 9.9 GB and renders ran out of memory (2026-11-28).
+/// On unified memory ([`set_unified_memory`]: a phone, whose "card memory" is about all of its RAM)
+/// there is no card share: `None`, and the stage caches keep to the RAM budget's share alone.
+pub fn stage_vram_budget() -> Option<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        slot::existing().and_then(|g| stage_share(g.vram, ctx::UNIFIED_MEMORY.load(Ordering::Relaxed)))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+/// [`stage_vram_budget`] for a card of `vram` bytes, or none on `unified` memory.
+#[cfg(not(target_arch = "wasm32"))]
+fn stage_share(vram: Option<u64>, unified: bool) -> Option<usize> {
+    ctx::own_memory(vram, unified).map(|v| usize::try_from(v / STAGE_VRAM_SHARE).unwrap_or(usize::MAX))
+}
+
+/// The editing card ran out of memory, or its device was replaced (see [`take_memory_pressure`]).
+static MEMORY_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the card ran out of memory, or its device was replaced, since the last call: the views'
+/// device stages should go ([`drop_stages`]), as they hold memory the next render needs (or memory
+/// of a device no longer used).
+pub fn take_memory_pressure() -> bool {
+    MEMORY_PRESSURE.swap(false, Ordering::AcqRel)
+}
+
+/// Free what the renderer keeps between renders beyond the views' stages (the shared original, the
+/// Auto Mask strokes) and ask the views to drop theirs ([`take_memory_pressure`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn release_kept() {
+    render::release_shared_source();
+    strokes::clear();
+    MEMORY_PRESSURE.store(true, Ordering::Release);
 }
 
 /// Render `src` with `s` on the GPU, reusing the device-resident stages kept with `stages` (the
@@ -1770,10 +1879,8 @@ fn try_render_inner(
         // memory, while a view renders and while the window asked for room. Views never wait.
         let out_px = match req.window {
             Some(w) => w.w.saturating_mul(w.h),
-            None => {
-                let (w, h) = lcc_pipeline::output_size(src.width, src.height, s, req);
-                w.saturating_mul(h)
-            }
+            // (the plan's own size: the frame the render draws, lens and all, not a second sizing of it)
+            None => plan.w.saturating_mul(plan.h),
         };
         let vram = gpu.vram.unwrap_or(gpu.max_buffer);
         let enter = || gate::enter(gate::job_bytes(src.width.saturating_mul(src.height), out_px), vram, &shutting_down);
@@ -1792,10 +1899,8 @@ fn try_render_inner(
         // Renders share the device's memory: wait for room instead of running out of it, and after
         // running out anyway (the size is an estimate) try once more with the device to this
         // render alone before the CPU takes over (upstream #1764).
-        // (each card's memory its own)
-        static BUDGET: std::sync::OnceLock<budget::Budget> = std::sync::OnceLock::new();
-        static HELPER_BUDGET: std::sync::OnceLock<budget::Budget> = std::sync::OnceLock::new();
-        let budget = if on_helper { &HELPER_BUDGET } else { &BUDGET }.get_or_init(|| budget::Budget::new(budget::initial(gpu.max_buffer)));
+        // (each card's memory its own, shared with the AI models running there)
+        let budget = budget::of(on_helper, gpu.max_buffer, gpu.vram);
         // (a window of a zoomed view works at the window's size from the one shared copy of the
         // original: counted at the whole source's size, a 1:1 view's tiles of a 45 MP raw ran one
         // at a time under the budget)
@@ -1852,6 +1957,8 @@ fn try_render_inner(
                         }
                         ctx::FailKind::OutOfMemory => {
                             gpu.trim(0);
+                            // (the views' stages and the shared original too: what the next try needs)
+                            release_kept();
                             budget.out_of_memory();
                             if !alone {
                                 fault = fault.filter(|f| *f != Fault::OutOfMemory);
@@ -1934,6 +2041,17 @@ pub(crate) fn validate_wgsl(name: &str, src: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use lcc_pipeline::{OutputDepth, Overlay};
+
+    /// The views' device stages take a fifth of a card's own memory, and none of a phone's: its
+    /// driver reports about all of its RAM as the card's (7 GB on a 7 GB phone, 1.4 GB of stages).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stage_buffers_take_no_share_of_a_phones_card_memory() {
+        let gib = 1u64 << 30;
+        assert_eq!(super::stage_share(Some(10 * gib), false), Some(2 << 30), "a card with memory of its own");
+        assert_eq!(super::stage_share(Some(7 * gib), true), None, "unified memory: the RAM budget alone");
+        assert_eq!(super::stage_share(None, false), None);
+    }
 
     /// Every kind of "unavailable" says something, and what it says is the one text the rest of the program uses for it
     /// (the kind is a value; the words are only its `Display`): a kind that carries a reason shows that reason, the kinds

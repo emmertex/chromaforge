@@ -1516,13 +1516,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Settings from Previous",
             ["Photo", "Develop Settings"],
             Some("Cmd+Alt+V"),
-            "{ids?, groups?: [settingsGroup], settings?: [settingItem] (default: the copy choice)}: from the photo that was active before this one",
+            "{ids?, groups?: [settingsGroup], settings?: [settingItem] (default: every setting, whatever Copy Settings has ticked)}: from the photo that was active before this one",
             has_active,
             |s, p| {
                 let c = "develop.pastePrevious";
                 let prev =
                     s.previous_active.filter(|id| s.catalog.photo(*id).is_some_and(|ph| !ph.deleted)).ok_or_else(|| bad(c, "no previous photo"))?;
-                let pick = pick_param(p, c)?.unwrap_or_else(|| s.dialogs.copy.clone());
+                // Paste from Previous carries every setting; only Copy / Paste and
+                // Sync follow the ticked groups.
+                let pick = pick_param(p, c)?.unwrap_or_else(|| SettingsPick::of_groups(SettingsGroup::ALL.to_vec()));
                 let src = s.develop_of(prev).unwrap_or_default();
                 let mut partial = pick.extract(&src);
                 lcc_develop::presets::to_recipes(&mut partial);
@@ -1838,6 +1840,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     remember_dialogs(s);
                 }
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                // a preset is a recipe, not a member of this photo's linked group: applying it links its masks afresh
+                d.masks.iter_mut().for_each(|m| m.link.clear());
                 // a mask still under its automatic name ("Radial Gradient", "Groom Jamie - Clothes") is
                 // saved unnamed, so applying the preset names it after the preset; a name the
                 // photographer gave it ("Warmth") is kept
@@ -1961,12 +1965,14 @@ pub fn specs() -> Vec<CommandSpec> {
             "Hide Preset Group",
             [],
             None,
-            "{group, hidden?: bool}: every preset in the group (and the groups under it) out of the Presets panel and the pickers, or back → {hidden, count}",
+            "{group, hidden?: bool, own?: bool}: every preset in the group (and the groups under it; with `own`, only the group's own presets, as the Presets Manager's eye) out of the Presets panel and the pickers, or back → {hidden, count}",
             always,
             |s, p| {
                 let c = "preset.hideGroup";
                 let group = str_param(p, "group").map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(c, "missing group"))?;
-                let ids: Vec<String> = s.presets.iter().filter(|q| in_group(q, group)).map(|q| q.id.clone()).collect();
+                let own = bool_or(p, "own", false);
+                let ids: Vec<String> =
+                    s.presets.iter().filter(|q| if own { q.group == group } else { in_group(q, group) }).map(|q| q.id.clone()).collect();
                 if ids.is_empty() {
                     return Err(bad(c, format!("no presets in `{group}`")));
                 }
@@ -2018,22 +2024,45 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"group": group}))
         }),
-        cmd!("preset.renameGroup", "Rename Preset Folder", [], None, "{group, name}: built-in groups too", always, |s, p| {
-            let c = "preset.renameGroup";
-            let old_group = str_param(p, "group").map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(c, "missing group"))?.to_string();
-            let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing name"))?;
-            if name.contains('/') {
-                return Err(bad(c, "folder name cannot contain slashes"));
+        cmd!(
+            "preset.renameGroup",
+            "Rename Preset Folder",
+            [],
+            None,
+            "{group, name} or {group, path} (the whole new path, `Parent/Group`: it can also move the group): built-in groups too → {group}",
+            always,
+            |s, p| {
+                let c = "preset.renameGroup";
+                let old_group = str_param(p, "group").map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(c, "missing group"))?.to_string();
+                if let Some(path) = str_param(p, "path") {
+                    let parts: Vec<&str> = path.split('/').map(str::trim).collect();
+                    if parts.iter().any(|x| x.is_empty()) {
+                        return Err(bad(c, "each part of the group's path needs a name"));
+                    }
+                    let new_group = parts.join("/");
+                    if new_group.starts_with(&format!("{old_group}/")) {
+                        return Err(bad(c, "a group can't go inside itself"));
+                    }
+                    if old_group != new_group {
+                        regroup(s, &old_group, &new_group);
+                    }
+                    return Ok(json!({"group": new_group}));
+                }
+
+                let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, "missing name"))?;
+                if name.contains('/') {
+                    return Err(bad(c, "folder name cannot contain slashes"));
+                }
+                let new_group = match old_group.rsplit_once('/') {
+                    Some((parent, _)) => format!("{parent}/{name}"),
+                    None => name.to_string(),
+                };
+                if old_group != new_group {
+                    regroup(s, &old_group, &new_group);
+                }
+                Ok(json!({"group": new_group}))
             }
-            let new_group = match old_group.rsplit_once('/') {
-                Some((parent, _)) => format!("{parent}/{name}"),
-                None => name.to_string(),
-            };
-            if old_group != new_group {
-                regroup(s, &old_group, &new_group);
-            }
-            Ok(json!({"group": new_group}))
-        }),
+        ),
         cmd!("preset.moveGroup", "Move Preset Folder", [], None, "{group, parent?: group | null}: built-in groups too", always, |s, p| {
             let c = "preset.moveGroup";
             let old_group = str_param(p, "group").map(str::trim).filter(|g| !g.is_empty()).ok_or_else(|| bad(c, "missing group"))?.to_string();
@@ -2155,6 +2184,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if pick.is_empty() {
                     return Err(bad(c, "tick at least one setting to keep in the preset"));
                 }
+                let mut current = (*current).clone();
+                current.masks.iter_mut().for_each(|m| m.link.clear());
                 let before = std::mem::replace(&mut pr.settings, pick.extract(&current));
                 let pid = pr.id.clone();
                 s.preset_undo = Some((pid.clone(), before));
@@ -2197,7 +2228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad("version.create", "no photo"))?;
             let mut versions = ph.versions.clone();
             let name = str_param(p, "name").map(str::to_string).unwrap_or_else(|| format!("Version {}", versions.len() + 1));
-            versions.push(Version { name, created: (s.clock)(), settings: ph.develop.clone(), auto: false });
+            versions.push(Version { name, created: (s.clock)(), settings: DevelopSettings::lean(&ph.develop), auto: false });
             s.commit("Create Version", Op::SetVersions { id, versions })?;
             ok()
         }),
@@ -2383,12 +2414,18 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     let ph = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let st = ph.history.get(i).cloned().ok_or_else(|| bad(c, "no such step"))?;
     let cursor = (i.saturating_add(1) < ph.history.len()).then_some(i);
+    // (a step keeps no analyses: the photo's own skin stays while it still fits the step's Smooth Skin, else it is found again)
+    let mut settings = st.settings;
+    if settings.skin_analysis.is_none()
+        && let Some(a) = ph.develop.skin_analysis.as_ref().filter(|a| a.is_for(&settings.skin, settings.orientation))
+    {
+        let mut d = (*settings).clone();
+        d.skin_analysis = Some(a.clone());
+        settings = std::sync::Arc::new(d);
+    }
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit(
-        &label,
-        Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
-    )?;
+    s.commit(&label, Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] })?;
     ok()
 }
 
@@ -2549,7 +2586,9 @@ mod wb_sample_tests {
 /// Link the masks Paste, Sync Settings or Paste from Previous copy from photo `source` onto
 /// `targets` in one go: each mask of `partial` gets the link its original on `source` has, else a
 /// fresh one, written on `source` too (the returned op, part of the same undo step). Nothing is
-/// linked when the copies land on fewer than two photos in all.
+/// linked when the copies land on fewer than two photos in all. A mask on `source` is the original only while it
+/// still is the one that was copied (same id and name): after the source's own masks were changed since Copy, a
+/// mask that merely has the same id is not tied to the copy.
 fn link_copied_masks(s: &Session, partial: &mut Value, source: Option<PhotoId>, targets: &[PhotoId], label: &str) -> Option<Op> {
     let others = targets.iter().filter(|t| Some(**t) != source).count();
     if others + usize::from(source.is_some_and(|id| s.catalog.photo(id).is_some())) < 2 {
@@ -2564,7 +2603,8 @@ fn link_copied_masks(s: &Session, partial: &mut Value, source: Option<PhotoId>, 
             continue;
         }
         let mid = o.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-        let original = src.as_mut().and_then(|d| mid.and_then(|mid| d.masks.iter_mut().find(|x| x.id == mid)));
+        let name = o.get("name").and_then(Value::as_str);
+        let original = src.as_mut().and_then(|d| mid.and_then(|mid| d.masks.iter_mut().find(|x| x.id == mid && name.is_none_or(|n| n == x.name))));
         let link = match original {
             Some(orig) if !orig.link.is_empty() => orig.link.clone(),
             Some(orig) => {

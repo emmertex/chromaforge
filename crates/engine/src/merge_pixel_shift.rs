@@ -25,6 +25,7 @@ pub fn reason_code(r: &FallbackReason) -> &'static str {
     match r {
         FallbackReason::NoTexture => "noTexture",
         FallbackReason::TooFewTiles { .. } => "tooFewTiles",
+        FallbackReason::DeadFrame => "deadFrame",
         FallbackReason::NoStart | FallbackReason::FrameCount(_) => "noMatch",
         FallbackReason::MeasuredWorse(_) => "measuredWorse",
     }
@@ -36,6 +37,7 @@ pub fn reason_message(code: &str) -> &'static str {
         "noTexture" | "tooFewTiles" => "not enough texture to measure the frame positions",
         "measuredWorse" => "the measured positions were less reliable than the camera's own pattern",
         REASON_MEMORY => "there was not enough memory for the registered merge",
+        "deadFrame" => "a frame is black or far darker or brighter than the others",
         _ => "the frames could not be matched to each other",
     }
 }
@@ -76,12 +78,22 @@ impl MergeJob {
         }
         // frame 01 gives the result its colour, lens data, metadata and place on the sensor
         let bytes = (self.read)(&self.sources[0].1)?;
-        let mut first = crate::raw_decoder::decode(&bytes).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
+        let mut first = self.decode(&self.sources[0].1)(&bytes).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
+        // (a defective photosite is in the same place in every frame: repaired here, before anything reads the samples, it
+        // never becomes the 4 × 4 block of identical outliers it is in a merged picture)
+        self.prepare(&self.sources[0].1)(&mut first, &bytes);
         let lens = first.opcodes.list3.clone();
+        // what frame 01's file declares and could not be read has no bytes to carry, and the DNG would be refused at the end
+        // (`DngSource`): say so before the hours of merging, not after
+        let path = &self.sources[0].1;
+        first.opcodes.require_all_read().map_err(|e| format!("{path}: {e}"))?;
+        let unread_opcodes = first.opcodes.unread;
         // the colour fit sees the raw without its lens warp, as when the photo opens
         first.opcodes.list3.retain(|op| !op.is_lens_correction());
         let tags = crate::camera_preview::starting_colour_tags(&mut first, &bytes);
         first.opcodes.list3.clone_from(&lens);
+        // (a pixel-shift merge is the whole active area at the merged scale: `lcc_merge::pixelshift::write_dng` keeps this
+        // look's gain table map through `for_picture(ActiveArea)`)
         let mut color = tags.unwrap_or_else(|| first.color.clone());
         if color.as_shot_neutral.is_none()
             && color.as_shot_white_xy.is_none()
@@ -119,7 +131,10 @@ impl MergeJob {
             }
             let path = &self.sources[i].1;
             let bytes = (self.read)(path)?;
-            crate::raw_decoder::decode(&bytes).map_err(|e| format!("{path}: {e}"))
+            let mut raw = self.decode(path)(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            // repaired before the merge places a single sample of it (registered or plain)
+            self.prepare(path)(&mut raw, &bytes);
+            Ok(raw)
         };
         let wanted = matches!(self.kind, MergeKind::PixelShift { registered: true });
         let (merged, registration, fallback) = if wanted && !plan.memory_limited {
@@ -158,8 +173,8 @@ impl MergeJob {
                 .collect(),
             registration: Some(registration.clone()),
         };
-        let source = DngSource { metadata, color, orientation, lens, provenance, preview };
-        let dng = pixelshift::write_dng(merged, source, PIXEL_SHIFT_PACKING).map_err(|e| e.to_string())?;
+        let source = DngSource { metadata, color, orientation, lens, unread_opcodes, provenance, preview };
+        let dng = pixelshift::write_dng(merged, source, PIXEL_SHIFT_PACKING).map_err(|e| format!("{}: {e}", self.sources[0].1))?;
         // a cancel that came while the file was being built still leaves nothing behind
         if !progress(0.99, "Writing DNG") {
             return Err("cancelled".into());

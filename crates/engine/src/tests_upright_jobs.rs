@@ -163,3 +163,51 @@ fn a_second_click_on_the_upright_mode_re_analyses_and_keeps_the_sliders() {
     s.execute("geometry.upright", &json!({"mode": "vertical"})).unwrap();
     assert_eq!(s.develop_of(a).unwrap().geometry.rotate, 3.0);
 }
+
+/// A correction is a homography in the frame its analysis looked at. A rotate made while a photo's analysis is in
+/// flight changes that frame: the result is not landed as the photo's correction (it would have stayed, applied without
+/// an undo step), and the photo is analysed again as it now is.
+#[test]
+fn an_analysis_for_a_frame_the_photo_no_longer_has_is_not_landed() {
+    let (mut s, [a, b, c]) = three(true);
+    // (c is the photo that gets turned: its posts are rolled 1°, a correction worth comparing)
+    s.execute("geometry.upright", &json!({"mode": "vertical"})).unwrap();
+    assert_eq!(s.upright_jobs.pending(), 2, "b and c are queued");
+    assert!(transform(&s, a).is_some());
+    let stale = s.upright_now(c, Upright::Vertical).unwrap();
+    // meanwhile the user turns c (alone: Auto Sync off); the edit does not queue c again, its analysis is pending
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    s.execute("library.select", &json!({"ids": [c.0], "active": c.0})).unwrap();
+    s.execute("photo.rotateRight", &json!({"ids": [c.0]})).unwrap();
+    assert_ne!(s.develop_of(c).unwrap().orientation, lcc_geom::Orientation::Normal);
+    let current = s.upright_now(c, Upright::Vertical).unwrap();
+    assert_ne!(stale, current, "the turned photo's correction is not the unturned one's (else this test sees nothing)");
+    let t0 = std::time::Instant::now();
+    while s.upright_jobs.pending() > 0 {
+        s.upright_poll();
+        assert!(t0.elapsed().as_secs() < 60, "the analyses finish");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(transform(&s, c), Some(current), "c holds the correction of the frame it has, not the one it had");
+    assert_eq!(transform(&s, b), s.upright_now(b, Upright::Vertical).ok(), "b, which did not change, holds its own");
+    assert!(!s.activity.list().iter().any(|t| t.kind == "upright"), "the row goes when done");
+}
+
+/// An Upright that tightens the crop under Constrain Crop keeps the crop locked, as the Crop tool shows an
+/// untouched photo's crop (the user, 6 Dec: "cropping after upright drops the aspect lock").
+#[test]
+fn upright_under_constrain_crop_keeps_the_crops_lock() {
+    let (mut s, [a, _, _]) = three(false);
+    s.execute("develop.autoSync", &json!({"on": false})).unwrap();
+    s.execute("library.select", &json!({"ids": [a.0], "active": a.0})).unwrap();
+    s.execute("develop.merge", &json!({"settings": {"geometry": {"constrain_crop": true}}, "label": "Constrain Crop"})).unwrap();
+    s.execute("geometry.upright", &json!({"mode": "vertical"})).unwrap();
+    let d = s.develop_of(a).unwrap();
+    assert!(d.geometry.upright_transform.is_some(), "Upright found the posts");
+    assert!(d.crop.geometry.rect != lcc_develop::Crop::default().geometry.rect, "and the crop tightened");
+    let p = s.catalog.photo(a).unwrap();
+    let r = d.crop.geometry.rect_px(p.width as f64, p.height as f64);
+    let want = r.width() / r.height();
+    let lock = d.crop.aspect.map(|(w, h)| f64::from(w) / f64::from(h));
+    assert!(lock.is_some_and(|l| (l - want).abs() < 0.01), "the crop is still locked, at its ratio: {lock:?} vs {want}");
+}

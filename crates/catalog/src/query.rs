@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId};
+use crate::{AlbumId, Catalog, ColorLabel, Flag, MediaKind, Photo, PhotoId, QualityScan};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -136,6 +136,15 @@ pub struct Filter {
     pub quality_min: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_max: Option<f32>,
+    /// Assisted Culling badge filter (issue #1996): `select`, `review`, `reject`, `cleared`, or
+    /// `unscanned`. `None` = no constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_badge: Option<String>,
+    /// Assisted Culling criteria/reject-category filter (issue #1996): `softSubject`, `softEyes`,
+    /// `closedEyes`, `eyesUncertain`, `misfire`, `underexposed`, `overexposed`, `exposure`,
+    /// `document`, or `burstDuplicate`. `None` = no constraint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cull_reason: Option<String>,
     /// A folder on disk: its files only (browsed ones too); `subfolders` includes everything below.
     pub folder: Option<String>,
     pub subfolders: bool,
@@ -221,11 +230,11 @@ impl Sort {
 /// Where a photo stands among the Image Quality scores: unscanned photos rank below every score (first ascending,
 /// last descending); the score is read to a thousandth (the stored score's precision) and one higher, so a measured
 /// 0 stays above "no score at all"; a score outside 0..100 counts as the nearest end, a score that is not a number
-/// as none. The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
+/// as none, and so is a scan nothing was scored for ([`QualityScan::has_score`]). The one reading of a Quality sort: [`Sort::order`] and the sort a query runs both use it, so a photo put
 /// among a listed order lands where a fresh sort would put it.
 fn quality_rank(p: &Photo) -> u64 {
     match p.analysis.and_then(|a| a.quality) {
-        Some(q) if q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
+        Some(q) if q.has_score() && q.score.is_finite() => (q.score.clamp(0.0, 100.0) * 1_000.0).round() as u64 + 1,
         _ => 0,
     }
 }
@@ -943,8 +952,8 @@ fn token_matches(p: &Photo, tok: &str, kept: Option<&[Box<str>]>) -> bool {
             "iso" => p.meta.iso.is_some_and(|i| cmp(i as f64, val)),
             "f" | "aperture" => p.meta.aperture.is_some_and(|a| cmp32(a, val)),
             "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
-            "camera" => p.meta.camera.to_lowercase().contains(val),
-            "lens" => p.meta.lens.to_lowercase().contains(val),
+            "camera" => contains_folded(&p.meta.camera, val),
+            "lens" => contains_folded(&p.meta.lens, val),
             "keyword" | "kw" => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
             "person" | "who" => has_person(p, val),
             "faces" | "face" | "facecount" => matches_face_spec(p.face_count(), val),
@@ -956,13 +965,12 @@ fn token_matches(p: &Photo, tok: &str, kept: Option<&[Box<str>]>) -> bool {
                 crate::dates::capture_start(c).get(..val.len()).is_some_and(|head| head.eq_ignore_ascii_case(val))
             }),
             "copy" | "virtual" => boolean(val).is_some_and(|copy| copy == p.copy_of.is_some()),
-            "name" | "file" => p.file_name.to_lowercase().contains(val),
+            "name" | "file" => contains_folded(&p.file_name, val),
             // a plug-in metadata field by its key (`job:J-77`), whichever plug-in has it; and, as
             // it isn't a known field, a plain word with the colon in it ("10:30", "Re:")
             key => {
                 p.plugin_fields.iter().any(|(k, v)| {
-                    k.rsplit_once('/').is_some_and(|(_, f)| f.eq_ignore_ascii_case(key))
-                        && crate::rules::plugin_value_text(v).to_lowercase().contains(val)
+                    k.rsplit_once('/').is_some_and(|(_, f)| f.eq_ignore_ascii_case(key)) && contains_folded(&crate::rules::plugin_value_text(v), val)
                 }) || text_matches(p, &t, kept)
             }
         };
@@ -984,6 +992,18 @@ pub(crate) fn search_fields_of(p: &Photo) -> Box<[Box<str>]> {
         .collect()
 }
 
+/// Whether `hay`, lower-cased, contains `needle` (lower-cased already): `hay.to_lowercase().contains(needle)`, with no
+/// allocation when both are ASCII, which lower-cases byte for byte. Other text goes through the Unicode case tables
+/// (a letter's case can change its length, and a few non-ASCII letters fold to ASCII ones, as the Kelvin sign does to
+/// `k`). Searching a large library lower-cased every photo's fields on every pass. Idea from upstream #5018.
+pub(crate) fn contains_folded(hay: &str, needle: &str) -> bool {
+    if hay.is_ascii() && needle.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        return n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(needle)
+}
+
 /// Whether the lower-cased word `t` is in the file name, title, caption, camera, lens, location,
 /// format, a keyword, a person's name or a plug-in field value of `p` (`kept`: those fields,
 /// lower-cased already by the catalog).
@@ -992,10 +1012,10 @@ fn text_matches(p: &Photo, t: &str, kept: Option<&[Box<str>]>) -> bool {
         return t.is_empty() || fields.iter().any(|f| f.contains(t));
     }
     let hay = [&p.file_name, &p.meta.title, &p.meta.caption, &p.meta.camera, &p.meta.lens, &p.meta.location, &p.format];
-    hay.iter().any(|h| h.to_lowercase().contains(t))
-        || p.meta.keywords.iter().any(|k| k.to_lowercase().contains(t))
-        || p.people().iter().any(|n| n.to_lowercase().contains(t))
-        || p.plugin_fields.values().any(|v| crate::rules::plugin_value_text(v).to_lowercase().contains(t))
+    hay.iter().any(|h| contains_folded(h, t))
+        || p.meta.keywords.iter().any(|k| contains_folded(k, t))
+        || p.people().iter().any(|n| contains_folded(n, t))
+        || p.plugin_fields.values().any(|v| contains_folded(&crate::rules::plugin_value_text(v), t))
 }
 
 /// Whether `p` has a named face region called `name` (case-insensitive).
@@ -1023,6 +1043,12 @@ pub struct Tally {
     pub quality_pending: usize,
     pub quality_rejected: usize,
     pub quality_unscanned: usize,
+    /// Assisted Culling badge counts (issue #1996): Select, Review, Reject, Cleared, and unscanned.
+    pub cull_select: usize,
+    pub cull_review: usize,
+    pub cull_reject: usize,
+    pub cull_cleared: usize,
+    pub cull_unscanned: usize,
 }
 
 impl Tally {
@@ -1198,6 +1224,15 @@ impl Filter {
             (Some(a), None) => v.push(format!("quality score at least {a:.0}")),
             (None, Some(b)) => v.push(format!("quality score at most {b:.0}")),
             (None, None) => {}
+        }
+        if let Some(b) = &self.cull_badge {
+            v.push(match b.as_str() {
+                "unscanned" => "not cull scanned".to_string(),
+                other => format!("cull badge {other}"),
+            });
+        }
+        if let Some(r) = &self.cull_reason {
+            v.push(format!("cull reason {r}"));
         }
         if !self.text.trim().is_empty() {
             v.push(format!("“{}”", self.text.trim()));
@@ -1375,10 +1410,25 @@ impl Filter {
             }
         }
         if self.quality_min.is_some() || self.quality_max.is_some() {
-            let Some(score) = p.analysis.and_then(|a| a.quality).map(|q| q.score) else { return false };
+            // (a scan nothing was scored for has no score: it matches neither bound, as a photo never scanned does)
+            let Some(score) = p.analysis.and_then(|a| a.quality).filter(QualityScan::has_score).map(|q| q.score) else { return false };
             if self.quality_min.is_some_and(|min| score < min) || self.quality_max.is_some_and(|max| score > max) {
                 return false;
             }
+        }
+        if let Some(want) = &self.cull_badge {
+            let ok = match want.as_str() {
+                "unscanned" => p.cull_report.is_none(),
+                other => p.cull_report.as_deref().is_some_and(|r| r.badge_key() == other),
+            };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(want) = &self.cull_reason
+            && !p.cull_report.as_deref().is_some_and(|r| r.reasons.matches_key(want))
+        {
+            return false;
         }
         if let Some(want) = &self.merged {
             match merged_kind(&p.file_name) {
@@ -1435,7 +1485,7 @@ impl Filter {
             }
         }
         if let Some(l) = &self.lens
-            && !p.meta.lens.to_lowercase().contains(&l.to_lowercase())
+            && !contains_folded(&p.meta.lens, &l.to_lowercase())
         {
             return false;
         }
@@ -1491,7 +1541,7 @@ impl Filter {
         if !list_matches(&self.keywords, self.keyword_op, &|k| p.meta.keywords.iter().any(|x| crate::keywords::is_under(x, k)))
             || !list_matches(&self.people, self.person_op, &|n| has_person(p, n))
             || !list_matches(&self.cameras, MatchOp::Any, &|c| p.meta.camera.eq_ignore_ascii_case(c))
-            || !list_matches(&self.lenses, self.lens_op, &|l| p.meta.lens.to_lowercase().contains(&l.to_lowercase()))
+            || !list_matches(&self.lenses, self.lens_op, &|l| contains_folded(&p.meta.lens, &l.to_lowercase()))
         {
             return false;
         }
@@ -1612,6 +1662,15 @@ impl Catalog {
                 Some(crate::QualityVerdict::Pending) => t.quality_pending += 1,
                 None => t.quality_unscanned += 1,
             }
+            match p.cull_report.as_deref() {
+                None => t.cull_unscanned += 1,
+                Some(r) => match r.effective_badge() {
+                    Some(crate::CullBadge::Select) => t.cull_select += 1,
+                    Some(crate::CullBadge::Review) => t.cull_review += 1,
+                    Some(crate::CullBadge::Reject) => t.cull_reject += 1,
+                    None => t.cull_cleared += 1,
+                },
+            }
         }
         t
     }
@@ -1625,6 +1684,16 @@ impl Catalog {
     /// the catalog changes, and stops at the first one.
     pub fn any_quality_scanned(&self) -> bool {
         self.photos().any(|p| p.analysis.is_some_and(|a| a.quality.is_some()))
+    }
+
+    /// How many photos carry an Assisted Culling report (issue #1996).
+    pub fn cull_scanned(&self) -> usize {
+        self.photos().filter(|p| p.cull_report.is_some()).count()
+    }
+
+    /// Whether any photo carries an Assisted Culling report (issue #1996).
+    pub fn any_cull_scanned(&self) -> bool {
+        self.photos().any(|p| p.cull_report.is_some())
     }
 
     /// How many photos match `filter`: [`Catalog::query`]'s length without its sorting.

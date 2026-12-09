@@ -240,6 +240,32 @@ fn control_lossless_fixture_decodes_through_the_container() {
     }
 }
 
+/// The container reader's own CR3s (the control fixtures above: `CMP1` present and readable) are what the byte-range planner
+/// describes in part: Ready from the ranges it names, with the header probe of the partly loaded buffer the whole file's. A raw
+/// track whose coding descriptor cannot be read is the one case that is read whole, for the reason the plan gives (the CR3
+/// decoder, which asks the same descriptor, fails there too, so no readable CR3 is lost to it).
+#[test]
+fn the_control_cr3_fixtures_are_planned_in_part() {
+    use crate::sparse_common::run;
+    use lcc_raw::sparse::HeaderPlan;
+    let fixtures = [
+        ("lossless", cr3_file(&cmp1(), &lossless_stream(0xff01, 0xff02, 0xff03, 0, 0))),
+        ("craw", cr3_file(&craw_coding(), &craw_stream(4))),
+        ("adaptive", cr3_file(&adaptive_coding(), &adaptive_stream(&ADAPTIVE_GAINS, 0, 0, ADAPTIVE_QP))),
+    ];
+    for (name, file) in fixtures {
+        let r = run(&file, 16, 0);
+        assert_eq!(r.plan, HeaderPlan::Ready, "{name}");
+        assert_eq!(probe_info(&r.buf).unwrap(), probe_info(&file).unwrap(), "{name}: the buffer probes as the file does");
+        // the descriptor gone: the container reader has no coding for the track, and the plan reads the file whole
+        let mut without = file.clone();
+        let at = without.windows(4).position(|w| w == b"CMP1").expect("the descriptor");
+        without[at..at + 4].copy_from_slice(b"CMPx");
+        assert!(probe_info(&without).is_err(), "{name}: the premise: the header probe fails without it");
+        assert_eq!(run(&without, 16, 0).plan, HeaderPlan::Whole("CR3 coding descriptor"), "{name}");
+    }
+}
+
 // --- supports() gates -------------------------------------------------------
 
 #[test]

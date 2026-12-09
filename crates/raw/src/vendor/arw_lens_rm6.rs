@@ -47,7 +47,7 @@
 //! and the numbers: docs/sony-ilce7rm6-lens-corrections.md.
 
 use super::fit_radial_warp;
-use crate::opcodes::max_radius;
+use crate::opcodes::OpticalFrame;
 use crate::{Opcode, Rect};
 use lcc_tiff::Ifd;
 use std::ops::RangeInclusive;
@@ -228,7 +228,8 @@ fn gated_warp_opcode(t: &LensTables, knot_spacing: f64, unit: f64, active: Rect,
     let z = fill_zoom(&source, cw / 2.0, ch / 2.0)?;
     // DNG's normalisation: pixel-index units, radius 1 = the farthest active-area corner
     let (cx, cy) = (crop.x as f64 + (cw - 1.0) / 2.0, crop.y as f64 + (ch - 1.0) / 2.0);
-    let m = max_radius(cx, cy, aw - 1.0, ah - 1.0);
+    let frame = OpticalFrame::from_index_centre([aw - 1.0, ah - 1.0], [cx, cy]);
+    let m = frame.radius();
     let max_fit_error = fit_error_px * (cw.max(ch) / 1440.0) / m;
     let shown = (cw / 2.0).hypot(ch / 2.0) / m;
     // output radius (px) → green source radius
@@ -249,7 +250,7 @@ fn gated_warp_opcode(t: &LensTables, knot_spacing: f64, unit: f64, active: Rect,
     let plausible = |c: &[f64]| c.iter().all(|v| v.abs() <= CA_MAX_RELATIVE * CA_UNIT);
     let rgb = t.ca.as_ref().filter(|(red, blue)| lateral_ca && plausible(red) && plausible(blue));
     let rgb = rgb.and_then(|(red, blue)| Some(vec![colour(red)?, g, colour(blue)?]));
-    Some(Opcode::WarpRectilinear { planes: rgb.unwrap_or_else(|| vec![g]), center: [cx / (aw - 1.0), cy / (ah - 1.0)] })
+    Some(Opcode::WarpRectilinear { planes: rgb.unwrap_or_else(|| vec![g]), center: frame.relative_centre(), header: Default::default() })
 }
 
 /// The `OpcodeList3` lens corrections of a Sony raw IFD for the body `model` (Exif `Model`); empty for a body whose
@@ -351,7 +352,7 @@ mod tests {
 
     /// The warp's planes and centre against the recipe's numbers (docs/sony-ilce7rm6-lens-corrections.md); returns the planes.
     fn assert_warp(op: Option<Opcode>, center: [f64; 2], k: &[[f64; 4]]) -> Vec<[f64; 6]> {
-        let Some(Opcode::WarpRectilinear { planes, center: c }) = op else { panic!("no warp: {op:?}") };
+        let Some(Opcode::WarpRectilinear { planes, center: c, .. }) = op else { panic!("no warp: {op:?}") };
         assert_eq!(planes.len(), k.len());
         assert!((c[0] - center[0]).abs() < 1e-9 && (c[1] - center[1]).abs() < 1e-9, "centre {c:?}, want {center:?}");
         for (p, k) in planes.iter().zip(k) {

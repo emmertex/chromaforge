@@ -74,11 +74,11 @@ pub fn links<'a>(cat: &'a Catalog, service: &str, album: AlbumId) -> impl Iterat
 }
 
 /// Sort a collection's photos by publish state. A collection whose album is gone has only photos
-/// to remove.
+/// to remove. A smart collection's photos are the ones its rules match now.
 pub fn status(cat: &Catalog, service: &str, album: AlbumId) -> Status {
     let acct = account_id(service, album);
     let mut st = Status::default();
-    let members: Vec<PhotoId> = cat.album(album).map(|a| a.photos.clone()).unwrap_or_default();
+    let members: Vec<PhotoId> = cat.album_photos(album);
     let mut seen = BTreeSet::new();
     for id in members {
         if !seen.insert(id) {

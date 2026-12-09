@@ -104,6 +104,9 @@ pub struct ModernUi {
     /// A long press on photos this frame, where.
     #[serde(skip)]
     long_press: Option<Pos2>,
+    /// This is the phone build (Android; tests of the phone set it): see [`phone`].
+    #[serde(skip)]
+    pub(crate) phone: bool,
 }
 
 /// How Develop's histogram shows in the Modern layout (`modern.histogram {mode}`).
@@ -161,6 +164,18 @@ impl ModernUi {
     pub(crate) fn gesture_busy(&self) -> bool {
         self.scroller.busy()
     }
+
+    /// This frame's scroll is a finger's (the swipe scroller's), not a mouse wheel's or a
+    /// trackpad's: only it is applied ahead of the grid's layout ([`crate::modern_input::scroll_ahead`]).
+    pub(crate) fn finger_scroll(&self) -> bool {
+        self.scroller.finger_scroll()
+    }
+
+    /// The last press was a mouse's (or a pen's without touch), not a finger's: it gets the
+    /// desktop's behaviour (no swipe, no scroll of its own).
+    pub(crate) fn mouse(&self) -> bool {
+        self.mouse
+    }
 }
 
 // (derivable only where `cfg!(target_os = "android")` is false)
@@ -195,6 +210,7 @@ impl Default for ModernUi {
             #[cfg(test)]
             mouse_in_tests: false,
             long_press: None,
+            phone: cfg!(target_os = "android"),
         }
     }
 }
@@ -258,6 +274,13 @@ pub(crate) fn histogram_shown(app: &LccApp) -> bool {
 /// The Modern layout is on.
 pub(crate) fn on(app: &LccApp) -> bool {
     app.ui.modern.enabled
+}
+
+/// The phone build's Modern layout ([`ModernUi::phone`]). What was made for the phone's screen (its
+/// grid's smallest thumbnails, its fast-scroll handle and date label, its viewer opening at Fit) asks
+/// this: a computer's Modern layout keeps the desktop's.
+pub(crate) fn phone(app: &LccApp) -> bool {
+    app.ui.modern.phone
 }
 
 // ------------------------------------------------------------------------ input: Back, insets, scrolling
@@ -575,6 +598,7 @@ pub(crate) fn center(app: &mut LccApp, ui: &mut egui::Ui, m: &'static dyn module
         return;
     }
     gestures(app, ui, canvas);
+    // (the swipe between photos runs in the photo's drawing, `panels::detail`)
     if !app.ui.modern.chrome {
         hint(ui, area);
         return;

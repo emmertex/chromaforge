@@ -371,8 +371,7 @@ impl ImageArea {
         if !window.is_valid() || window.is_full() || window.size != active || pixel_aspect.is_nan() || (pixel_aspect - 1.0).abs() >= 0.01 {
             return None;
         }
-        let c = crop.clipped(aw, ah);
-        let crop = if c.width == 0 || c.height == 0 { lcc_raw::Rect::new(0, 0, aw, ah) } else { c };
+        let crop = crop.default_crop(aw, ah, 1);
         let area = ImageArea { window, crop };
         area.reference().map(|_| area)
     }

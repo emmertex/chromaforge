@@ -4,7 +4,7 @@
 //! geometry of the active area. A sample is read by active-area site `(x, y)`; the colour follows from the Bayer layout.
 
 use super::series::GreenSeries;
-use lcc_raw::{RawData, RawImage};
+use lcc_raw::{Cfa, RawData, RawImage};
 
 /// Samples by frame and active-area site.
 pub trait Samples: Sync {
@@ -32,6 +32,9 @@ pub struct Mosaics {
     black: f64,
     white: f64,
     crop: [usize; 4],
+    /// The first frame's colour filter layout, which every later frame must share (`None` for [`Mosaics::from_parts`],
+    /// which is given its colour table directly).
+    cfa: Option<Cfa>,
 }
 
 impl Mosaics {
@@ -54,8 +57,8 @@ impl Mosaics {
         for (i, t) in table.iter_mut().enumerate() {
             *t = cfa.color_at(a.x + (i & 1), a.y + (i >> 1));
         }
-        let c = first.crop.clipped(a.width, a.height);
-        let crop = if c.width == 0 || c.height == 0 { [0, 0, a.width, a.height] } else { [c.x, c.y, c.width, c.height] };
+        let c = first.crop.default_crop(a.width, a.height, 1);
+        let crop = [c.x, c.y, c.width, c.height];
         Ok(Mosaics {
             frames: Vec::new(),
             stride: first.width,
@@ -68,16 +71,29 @@ impl Mosaics {
             black: f64::from(b.mean()),
             white: f64::from(first.white.first().copied().unwrap_or(16383.0)),
             crop,
+            cfa: first.cfa.clone(),
         })
     }
 
-    /// Takes the samples of a frame (moved, not copied); `Err` if it does not match the first frame.
+    /// Takes the samples of a frame (moved, not copied); `Err` if it does not match the first frame: size and active
+    /// area, black and white levels, colour filter layout (the same rules as the plain merge's `Merger::add_frame`, so
+    /// the two paths agree on what a valid series is: a frame of another layout would be read with the first frame's
+    /// colour table).
     pub fn push(&mut self, frame: RawImage) -> Result<(), String> {
         let a = frame.active_area;
         if (frame.width, frame.height) != (self.stride, self.height)
             || (a.x, a.y, a.width, a.height) != (self.x_origin, self.y_origin, self.aw, self.ah)
         {
             return Err("a frame has a different size from the first".into());
+        }
+        if f64::from(frame.black.mean()) != self.black || f64::from(frame.white.first().copied().unwrap_or(16383.0)) != self.white {
+            return Err("a frame has different black or white levels from the first".into());
+        }
+        if frame.cpp != 1 || frame.cfa.as_ref().is_none_or(|c| !c.is_bayer()) {
+            return Err("pixel shift needs raw frames with a Bayer mosaic of 16-bit samples".into());
+        }
+        if self.cfa.is_some() && self.cfa != frame.cfa {
+            return Err("a frame has a different colour filter layout from the first".into());
         }
         let RawData::U16(d) = frame.data else { return Err("pixel shift needs 16-bit mosaic frames".into()) };
         if d.len() < self.stride.saturating_mul(self.height) {
@@ -111,7 +127,7 @@ impl Mosaics {
         if frames.iter().any(|f| f.len() < stride * height) || frames.len() > super::series::MAX_FRAMES {
             return Err("frames do not fit the mosaic".into());
         }
-        Ok(Mosaics { frames, stride, height, x_origin, y_origin, aw, ah, table, black, white, crop: [0, 0, aw, ah] })
+        Ok(Mosaics { frames, stride, height, x_origin, y_origin, aw, ah, table, black, white, crop: [0, 0, aw, ah], cfa: None })
     }
 
     /// The frames' default crop in active-area sites: `[x, y, width, height]`.
@@ -211,5 +227,157 @@ mod tests {
         assert!(Mosaics::from_parts(vec![], 4, 4, 2, 0, 4, 4, [0, 1, 1, 2], 0.0, 1.0).is_err(), "area past the row");
         assert!(Mosaics::from_parts(vec![vec![0; 3]], 4, 4, 0, 0, 4, 4, [0, 1, 1, 2], 0.0, 1.0).is_err(), "short frame");
         assert!(Mosaics::from_parts(vec![], 4, 4, 0, 0, 0, 4, [0, 1, 1, 2], 0.0, 1.0).is_err(), "empty area");
+    }
+
+    // ---- Mosaics::new and push on raw frames: what a series must share ----
+
+    use lcc_geom::Orientation;
+    use lcc_raw::{BlackLevel, ColorData, RawFormat, Rect};
+
+    const RW: usize = 16;
+    const RH: usize = 12;
+
+    fn raw(layout: &str) -> RawImage {
+        RawImage {
+            format: RawFormat::Nef,
+            width: RW,
+            height: RH,
+            cpp: 1,
+            data: RawData::U16((0..RW * RH).map(|i| (i % 4000) as u16).collect()),
+            cfa: Cfa::bayer(layout),
+            bits: 14,
+            black: BlackLevel::uniform(1008.0),
+            white: vec![16383.0],
+            active_area: Rect::new(0, 0, RW, RH),
+            crop: Rect::new(0, 0, RW, RH),
+            orientation: Orientation::Normal,
+            color: ColorData::default(),
+            wb_multipliers: None,
+            linearized: false,
+            pixel_aspect: 1.0,
+            opcodes: Default::default(),
+            metadata: Default::default(),
+            lens_metadata: Default::default(),
+        }
+    }
+
+    fn series_of(first: &RawImage) -> Mosaics {
+        let mut m = Mosaics::new(first).expect("a plain Bayer frame");
+        m.push(first.clone()).expect("the first frame itself");
+        m
+    }
+
+    /// The default crop of the mosaics is the first frame's as `RawImage::develop_crop` takes it: a crop one pixel wide or
+    /// high, or an empty one, is none and the whole active area stands; two pixels is a crop.
+    #[test]
+    fn a_one_pixel_crop_is_the_whole_area_and_a_two_pixel_one_is_kept() {
+        for (crop, want) in [
+            (Rect::new(2, 1, 1, 9), [0, 0, RW, RH]),
+            (Rect::new(2, 1, 12, 1), [0, 0, RW, RH]),
+            (Rect::new(2, 1, 2, 9), [2, 1, 2, 9]),
+            (Rect::new(2, 1, 12, 2), [2, 1, 12, 2]),
+            (Rect::new(2, 1, 0, 9), [0, 0, RW, RH]),
+            (Rect::new(2, 1, 12, 0), [0, 0, RW, RH]),
+            (Rect::new(0, 0, 0, 0), [0, 0, RW, RH]),
+        ] {
+            let first = RawImage { crop, ..raw("RGGB") };
+            assert_eq!(series_of(&first).crop(), want, "{crop:?}");
+        }
+    }
+
+    #[test]
+    fn a_frame_like_the_first_is_taken() {
+        let first = raw("RGGB");
+        let mut m = series_of(&first);
+        m.push(raw("RGGB")).unwrap();
+        assert_eq!(m.frame_count(), 2);
+        assert_eq!(m.sample(1, 0, 0).map(|(c, _)| c), Some(0), "RGGB: red at (0, 0)");
+    }
+
+    #[test]
+    fn a_frame_of_another_colour_filter_layout_is_refused() {
+        // BGGR frame after RGGB ones: it would be read with the first frame's colour table (red as blue)
+        for other in ["BGGR", "GRBG", "GBRG"] {
+            let mut m = series_of(&raw("RGGB"));
+            let r = m.push(raw(other));
+            assert!(r.as_ref().is_err_and(|e| e.contains("colour filter")), "{other}: {r:?}");
+            assert_eq!(m.frame_count(), 1, "{other}: a refused frame is not kept");
+        }
+    }
+
+    #[test]
+    fn a_frame_with_other_black_or_white_levels_is_refused_at_the_boundary() {
+        for (black, white, ok) in [
+            (1008.0, 16383.0, true),
+            (1008.5, 16383.0, false),
+            (1007.5, 16383.0, false),
+            (1008.0, 16382.0, false),
+            (1008.0, 16384.0, false),
+            (0.0, 16383.0, false),
+        ] {
+            let mut m = series_of(&raw("RGGB"));
+            let mut f = raw("RGGB");
+            f.black = BlackLevel::uniform(black);
+            f.white = vec![white];
+            let r = m.push(f);
+            assert_eq!(r.is_ok(), ok, "black {black} white {white}: {r:?}");
+            if let Err(e) = r {
+                assert!(e.contains("black or white"), "{e}");
+            }
+        }
+        // a frame with no white level reads as the 16383 default, as the first frame's would
+        let mut m = series_of(&raw("RGGB"));
+        let mut f = raw("RGGB");
+        f.white = Vec::new();
+        assert!(m.push(f).is_ok());
+    }
+
+    #[test]
+    fn frames_that_are_not_sixteen_bit_bayer_or_the_wrong_size_are_refused() {
+        let mut m = series_of(&raw("RGGB"));
+        let mut f = raw("RGGB");
+        f.data = RawData::F32(vec![0.0; RW * RH]);
+        assert!(m.push(f).is_err(), "float samples");
+        let mut f = raw("RGGB");
+        f.cpp = 3;
+        assert!(m.push(f).is_err(), "three samples per pixel");
+        let mut f = raw("RGGB");
+        f.cfa = None;
+        assert!(m.push(f).is_err(), "no colour filter array");
+        let mut f = raw("RGGB");
+        f.width = RW + 2;
+        assert!(m.push(f).is_err(), "different width");
+        let mut f = raw("RGGB");
+        f.active_area = Rect::new(2, 0, RW - 4, RH);
+        assert!(m.push(f).is_err(), "different active area");
+        let mut f = raw("RGGB");
+        f.data = RawData::U16(vec![0; RW * RH - 1]);
+        assert!(m.push(f).is_err(), "one sample short");
+        assert_eq!(m.frame_count(), 1);
+    }
+
+    #[test]
+    fn the_frame_count_is_capped_at_the_boundary() {
+        let mut m = Mosaics::new(&raw("RGGB")).unwrap();
+        for k in 0..super::super::series::MAX_FRAMES {
+            m.push(raw("RGGB")).unwrap_or_else(|e| panic!("frame {k}: {e}"));
+        }
+        assert!(m.push(raw("RGGB")).is_err(), "one past the cap");
+    }
+
+    #[test]
+    fn the_first_frame_must_itself_be_a_valid_bayer_mosaic() {
+        let mut f = raw("RGGB");
+        f.cpp = 3;
+        assert!(Mosaics::new(&f).is_err());
+        let mut f = raw("RGGB");
+        f.active_area = Rect::new(0, 0, RW + 1, RH);
+        assert!(Mosaics::new(&f).is_err(), "active area past the row");
+        let mut f = raw("RGGB");
+        f.active_area = Rect::new(0, 0, 0, RH);
+        assert!(Mosaics::new(&f).is_err(), "empty active area");
+        let mut f = raw("RGGB");
+        f.black = BlackLevel { repeat_rows: 1, repeat_cols: 2, values: vec![1000.0, 1010.0], delta_h: Vec::new(), delta_v: Vec::new() };
+        assert!(Mosaics::new(&f).is_err(), "a black level that varies by position");
     }
 }

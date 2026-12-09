@@ -114,6 +114,11 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             let x = header.right() - 16.0 - g.size().x;
             ui.painter().galley(pos2(x, header.center().y - g.size().y / 2.0), g, t.text_label);
             ui.painter().text(pos2(x - 8.0, header.center().y), Align2::RIGHT_CENTER, crate::i18n::tr("Source"), t.font(12.0), t.text_dim);
+            // the summary names the folder, not where it is: the paths are in a tooltip
+            if !d.immich && !d.sources.is_empty() {
+                let tip = Rect::from_min_max(pos2(x - 60.0, header.top()), pos2(header.right() - 16.0, header.bottom()));
+                ui.interact(tip, ui.id().with("import-source-paths"), Sense::hover()).on_hover_text(d.sources.join("\n"));
+            }
         }
         // (the dialog's source line's id)
         if !d.sources.is_empty() {

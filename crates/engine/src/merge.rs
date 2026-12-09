@@ -19,6 +19,8 @@ use lcc_raster::{Rgb32f, Rgba8};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::files::MosaicRepair;
+use crate::media::LoadOptions;
 use crate::{EngineError, Result, Session};
 
 /// Why `merge.hdrBatch` found nothing to merge.
@@ -217,12 +219,15 @@ pub struct MergeFinish {
 pub struct FrameCache(Arc<std::sync::Mutex<Vec<(FrameKey, Frame)>>>);
 
 #[derive(Clone, Debug, PartialEq)]
-struct FrameKey {
+pub(crate) struct FrameKey {
     path: String,
     len: u64,
     modified: Option<std::time::SystemTime>,
     edge: usize,
     orient: bool,
+    /// What the frame's mosaic was repaired and read with, and by which body corrections ([`MosaicRepair`]): a changed
+    /// setting, decoder or body map is another picture.
+    repair: MosaicRepair,
 }
 
 /// Memory the decoded preview photos may take (a 1024 px frame is about 9 MB).
@@ -230,9 +235,9 @@ const FRAME_CACHE_BYTES: usize = 512 << 20;
 
 impl FrameCache {
     /// The key of `path` as it is on disk now; `None` when the file can't be looked at (no caching then).
-    fn key(path: &str, edge: usize, orient: bool) -> Option<FrameKey> {
+    pub(crate) fn key(path: &str, edge: usize, orient: bool, repair: MosaicRepair) -> Option<FrameKey> {
         let m = std::fs::metadata(path).ok()?;
-        Some(FrameKey { path: path.to_string(), len: m.len(), modified: m.modified().ok(), edge, orient })
+        Some(FrameKey { path: path.to_string(), len: m.len(), modified: m.modified().ok(), edge, orient, repair })
     }
 
     fn get(&self, key: &FrameKey) -> Option<Frame> {
@@ -283,6 +288,10 @@ pub struct MergeJob {
     pub read: ByteReader,
     /// Previews: the session's decoded photos ([`FrameCache`]).
     pub frames: Option<FrameCache>,
+    /// How each source's mosaic is repaired before anything reads it (its photo's pixel-repair and outlier settings
+    /// and decoder, by path), as its plain development does ([`crate::files::MosaicRepair`]). A source not listed gets
+    /// [`MergeJob::default_repair`].
+    pub repair: Arc<std::collections::HashMap<String, MosaicRepair>>,
 }
 
 /// What a merge produced.
@@ -310,9 +319,38 @@ impl MergeJob {
         self.load_sources(&self.sources, orient, progress, span)
     }
 
+    /// How a source is repaired when no photo's settings say ([`Self::repair`]): the repair of a raw nobody has edited,
+    /// [`MosaicRepair::default`] (pixel repair and the outlier pass on, as a new raw's develop settings have them). Every
+    /// source a command plans has its photo's own, so this is for a job built by hand.
+    pub fn default_repair() -> MosaicRepair {
+        MosaicRepair::default()
+    }
+
+    /// How the mosaic of the source at `path` is repaired before anything reads it, and which decoder reads it.
+    pub(crate) fn repair_of(&self, path: &str) -> MosaicRepair {
+        self.repair.get(path).copied().unwrap_or_else(Self::default_repair)
+    }
+
+    /// The hook that repairs the mosaic of the source at `path` as its photo's plain development does, with nothing
+    /// learnt into the camera body's map ([`crate::files::repair_for_merge`]). Every loader of a merge's raw frames
+    /// repairs through it (or through the same function): a defective photosite left in every frame is a block of
+    /// identical outliers in the merged picture.
+    pub(crate) fn prepare<'a>(&'a self, path: &'a str) -> impl Fn(&mut lcc_raw::RawImage, &[u8]) + Sync + 'a {
+        let repair = self.repair_of(path);
+        move |raw, bytes| crate::files::repair_for_merge(raw, bytes, path, &repair)
+    }
+
+    /// The hook that decodes the raw at `path` with its camera's decoder ([`crate::raw_decoder::decode_with`] of the
+    /// reader in [`Self::repair_of`], the one the preview cache's key names), as the photo's plain development and the
+    /// denoiser do. Every loader of a merge's raw frames decodes through it.
+    pub(crate) fn decode<'a>(&'a self, path: &'a str) -> impl Fn(&[u8]) -> lcc_raw::Result<lcc_raw::RawImage> + Sync + 'a {
+        let reader = self.repair_of(path).reader;
+        move |bytes| crate::raw_decoder::decode_with(bytes, &reader)
+    }
+
     /// One photo as a merge frame, from the preview cache when it holds it.
-    fn load_one(&self, path: &str, orient: bool) -> std::result::Result<Frame, String> {
-        let key = self.frames.as_ref().and(self.preview).and_then(|edge| FrameCache::key(path, edge, orient));
+    pub(crate) fn load_one(&self, path: &str, orient: bool) -> std::result::Result<Frame, String> {
+        let key = self.frames.as_ref().and(self.preview).and_then(|edge| FrameCache::key(path, edge, orient, self.repair_of(path)));
         if let (Some(cache), Some(k)) = (&self.frames, &key)
             && let Some(f) = cache.get(k)
         {
@@ -320,8 +358,15 @@ impl MergeJob {
         }
         let bytes = (self.read)(path)?;
         // a raw without colour matrices of its own starts from the colour it has when opened alone (#965)
-        let f = lcc_merge::load_frame_with(&bytes, self.preview, orient, &crate::camera_preview::starting_colour_tags)
-            .map_err(|e| format!("{path}: {e}"))?;
+        let f = lcc_merge::load_frame_prepared(
+            &bytes,
+            self.preview,
+            orient,
+            &crate::camera_preview::starting_colour_tags,
+            &self.decode(path),
+            &self.prepare(path),
+        )
+        .map_err(|e| format!("{path}: {e}"))?;
         if let (Some(cache), Some(k)) = (&self.frames, key) {
             cache.put(k, &f);
         }
@@ -382,6 +427,9 @@ impl MergeJob {
         let sub = |a: f32, b: f32| move |f: f32, s: &str| progress(a + (b - a) * f, s);
         // the reference frame's lens corrections (HDR); panoramas carry none
         let mut lens = Vec::new();
+        // the reference photo's unread opcodes and where it is, for the refusal when the DNG is written
+        let mut unread_opcodes = 0;
+        let mut reference_path = None;
         let mut layers = None;
         let (image, color, orientation, metadata, baseline, samples, crop, mut info, ghost) = match &self.kind {
             MergeKind::Hdr { hdr } => {
@@ -405,6 +453,8 @@ impl MergeJob {
                     lcc_merge::merge_hdr_frames(frames, hdr, &p).map_err(err)?
                 };
                 lens = std::mem::take(&mut r.lens);
+                unread_opcodes = r.unread_opcodes;
+                reference_path = self.sources.get(r.reference).map(|s| s.1.as_str());
                 let info = json!({
                     "reference": self.sources[r.reference].0.0,
                     "ev": r.ev, "evExif": r.ev_exif,
@@ -458,6 +508,7 @@ impl MergeJob {
                         metadata: r.metadata,
                         baseline_exposure: r.baseline_exposure,
                         lens: Vec::new(),
+                        unread_opcodes: 0,
                         wb_multipliers: r.wb_multipliers,
                         display_referred: false,
                     };
@@ -494,12 +545,18 @@ impl MergeJob {
                     // only the reference's colour is the result's
                     let colour: &lcc_merge::RawColour =
                         if what == Load::Reference { &crate::camera_preview::starting_colour_tags } else { &no_colour };
-                    let f = lcc_merge::load_frame_with(&bytes, if what == Load::Align { small } else { self.preview }, false, colour).map_err(
-                        |e| match e {
-                            MergeError::Decode(m) => MergeError::Decode(format!("{path}: {m}")),
-                            e => e,
-                        },
-                    )?;
+                    let f = lcc_merge::load_frame_prepared(
+                        &bytes,
+                        if what == Load::Align { small } else { self.preview },
+                        false,
+                        colour,
+                        &self.decode(path),
+                        &self.prepare(path),
+                    )
+                    .map_err(|e| match e {
+                        MergeError::Decode(m) => MergeError::Decode(format!("{path}: {m}")),
+                        e => e,
+                    })?;
                     if reuse && what == Load::Align {
                         kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(i, f.clone());
                     }
@@ -508,6 +565,8 @@ impl MergeJob {
                 let p = sub(0.0, 0.9);
                 let mut r = lcc_merge::stack_focus(self.sources.len(), &load, focus, &p).map_err(err)?;
                 lens = std::mem::take(&mut r.lens);
+                unread_opcodes = r.unread_opcodes;
+                reference_path = self.sources.get(r.reference).map(|s| s.1.as_str());
                 let id = |i: usize| self.sources.get(i).map(|s| s.0.0);
                 let info = json!({
                     "reference": id(r.reference),
@@ -529,7 +588,13 @@ impl MergeJob {
             metadata.caption = Some(format!("Merged from {}", names.join(", ")));
         }
         metadata.software = Some(format!("{} Photo Merge", lcc_brand::DISPLAY_NAME));
-        let dng = lcc_merge::write_linear_dng(&image, &color, orientation, &metadata, baseline, samples, &lens).map_err(err)?;
+        let dng = lcc_merge::write_linear_dng(&image, &color, orientation, &metadata, baseline, samples, &lens, unread_opcodes).map_err(|e| {
+            match (&e, reference_path) {
+                // (the refusal is about one file: say which)
+                (lcc_merge::MergeError::OpcodesUnread(_), Some(path)) => format!("{path}: {e}"),
+                _ => err(e),
+            }
+        })?;
         info["width"] = json!(image.width);
         info["height"] = json!(image.height);
         let preview = match self.preview {
@@ -1086,7 +1151,15 @@ impl Session {
             crate::view::LibrarySource::Album(a) => self.catalog.album(a).filter(|al| !al.is_smart() && !al.folder).map(|al| al.id),
             _ => None,
         };
-        Ok(MergeJob { kind, finish, sources, pixel_shift, preview: preview_edge, album, read, frames })
+        // each source's mosaic is repaired as its photo's plain development repairs it
+        let repair: std::collections::HashMap<String, MosaicRepair> = sources
+            .iter()
+            .filter_map(|(id, path)| {
+                let photo = self.catalog.photo(*id)?;
+                Some((path.clone(), MosaicRepair::of(&LoadOptions::for_photo(photo), photo)))
+            })
+            .collect();
+        Ok(MergeJob { kind, finish, sources, pixel_shift, preview: preview_edge, album, read, frames, repair: Arc::new(repair) })
     }
 
     /// Whether `ids` can be merged as one pixel-shift series: their headers are read (not their pixels), so a front end
@@ -1194,7 +1267,7 @@ impl Session {
     }
 
     /// The pixel-shift header of the photo `id` whose file is `path`: its first 512 KB are read, the whole file when the
-    /// start does not hold the tags.
+    /// start does not hold what the header needs (an ordinary frame is judged from the start).
     fn frame_header(&self, id: PhotoId, path: &str) -> std::result::Result<lcc_raw::pixel_shift::FrameHeader, PixelShiftRefusal> {
         use lcc_raw::pixel_shift::{HEADER_PREFIX_BYTES, read_header, read_header_with};
         use std::io::Read;
@@ -1207,11 +1280,16 @@ impl Session {
                 let len = file.metadata()?.len();
                 let mut prefix = vec![0u8; usize::try_from(len).unwrap_or(usize::MAX).min(HEADER_PREFIX_BYTES)];
                 file.read_exact(&mut prefix)?;
-                Ok(read_header_with(&prefix, len, || std::fs::read(path).ok()))
+                Ok(read_header_with(&prefix, len, || std::fs::read(path)))
             })()
             .map_err(|e| unreadable(e.to_string())),
         }?;
-        header.map_err(|why| PixelShiftRefusal::NotFrame { name: name.clone(), why })
+        header.map_err(|why| match why {
+            // the start of the file did not show whether it is a frame, and the rest could not be read: an I/O failure,
+            // not a verdict on the file
+            lcc_raw::pixel_shift::HeaderError::Unreadable(reason) => unreadable(reason),
+            why => PixelShiftRefusal::NotFrame { name: name.clone(), why },
+        })
     }
 
     /// [`Session::plan_pixel_shift`] with the refusal as a value, for a front end that words it in the person's language.

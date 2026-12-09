@@ -29,8 +29,9 @@ sidebar:
 
 ### Catalog
 - **Location** of the open catalog, **Open Catalog…** and **New Catalog…**.
-- **At launch**: open the last catalog, or **Ask me** (lists recent catalogs; holding Alt/Option as the window appears
-  asks once).
+- **At launch**: open the last catalog, or **Ask me** (lists recent catalogs with when each was last opened, and a click on one opens it; the **X** on a row, shown on the
+  highlighted row and the one under the pointer, or on every row on a touch screen, removes it from the list and leaves the catalog where it is;
+  holding Alt/Option as the window appears asks once).
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
 ### Startup and updates
@@ -79,7 +80,9 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   them: there those choices are greyed out, and a camera set to one of them on another computer is read by the
   built-in decoder.
 - Changing a camera's decoder redraws its photos straight away. The choice is saved with the library. Exporting a
-  photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see.
+  photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see; so do AI Denoise, Enhance
+  and the frames of Photo Merge (HDR, Panorama, Focus Stack and Pixel Shift). A camera's choice changes only that
+  camera's AI Denoise pictures, which are made again in the background.
 
 ### Metadata
 - Metadata added to imported photos that don't already have it, and a **metadata preset** applied on import.
@@ -152,9 +155,10 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
 - **Loupe background** and **Filmstrip background**: Theme Default, Black, Dark Gray, Medium Gray (50 %), Light Gray
   or White behind the photo and behind the filmstrip, whatever the theme (also **Window ▸ Appearance**).
 - **Expanded sliders** (off by default) let sliders that support it go past Lightroom's range; not XMP compliant.
-- **Click through** (macOS only): a click in a background window brings it to the front and, by default, also acts
-  on the window's contents (**Bring to front and click**). **Only bring to front** makes that first click just bring
-  the window to the front, as Lightroom Classic does on the Mac. Applies at once; agents use
+- **Click through** (macOS only): what a click in a background window does. **Only bring to front** (the default for new
+  installs) makes the first click, a context-click (right-click) included, just bring the window to the front, as
+  Lightroom Classic does on the Mac. **Bring to front and click** also acts on what is under the pointer, and a
+  context-click then opens its menu at once. A choice you made earlier is kept. Applies at once; agents use
   `app.backgroundClicks`. Windows and Linux always pass the click on, so the setting isn't shown there.
 
 ### Filmstrip, grid, keywords and presets

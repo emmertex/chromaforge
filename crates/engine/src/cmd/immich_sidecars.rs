@@ -56,11 +56,19 @@ fn linked(s: &Session, account: &str) -> BTreeSet<PhotoId> {
         .collect()
 }
 
+/// Whether the params name the photos (`ids` or `id` given, whatever they hold). A value that is not
+/// photo ids is then refused by [`Session::targets`], never read as "no target": that would turn a
+/// command meant for one photo into one for the selection, or for every linked photo.
+pub(crate) fn has_explicit_target(p: &Value) -> bool {
+    let given = |k: &str| !matches!(p.get(k), None | Some(Value::Null));
+    given("ids") || given("id")
+}
+
 /// The photos a sidecar run covers: `ids` / `id` when given, else `all`, else the selection, else
 /// every photo linked to the account. Only linked photos are ever touched.
 fn targets(s: &Session, p: &Value, account: &str) -> Result<Vec<PhotoId>> {
     let linked = linked(s, account);
-    let explicit = matches!(p.get("ids"), Some(Value::Array(_))) || matches!(p.get("id"), Some(Value::Number(_)));
+    let explicit = has_explicit_target(p);
     if explicit {
         let ids = s.targets(p)?;
         return Ok(ids.into_iter().filter(|id| linked.contains(id)).collect());
@@ -231,7 +239,7 @@ fn push_targets(s: &Session, p: &Value, account: &str, maps: &[extlib::PathMap])
         .map(|ph| ph.id)
         .collect();
     let all: BTreeSet<PhotoId> = linked.union(&mapped).copied().collect();
-    let explicit = matches!(p.get("ids"), Some(Value::Array(_))) || matches!(p.get("id"), Some(Value::Number(_)));
+    let explicit = has_explicit_target(p);
     let selection = if explicit {
         Some(s.targets(p)?)
     } else if bool_or(p, "all", false) {
@@ -312,18 +320,14 @@ fn push(s: &mut Session, p: &Value) -> Result<Value> {
             // a managed asset: the fields Immich keeps in its sidecar, merged into the one it holds
             let Some(ph) = s.catalog.photo(photo) else { continue };
             let snap = merge::local(ph, &cfg, &excluded(&s.catalog));
-            let fields: BTreeSet<merge::Field> = [
-                merge::Field::Rating,
-                merge::Field::Favorite,
-                merge::Field::Description,
-                merge::Field::Keywords,
-                merge::Field::Location,
-                merge::Field::Captured,
-            ]
-            .into_iter()
-            .collect();
+            // the account's per-field rules decide what the push may write, and it never clears a value
+            let fields = merge::push_fields(&snap, &cfg);
             let update: AssetUpdate = merge::remote_update(&snap, &fields, &cfg, None);
-            let tags: Vec<String> = snap.keywords.iter().map(|k| merge::keyword_to_tag(k)).filter(|t| !t.is_empty()).collect();
+            let tags: Vec<String> = if fields.contains(&merge::Field::Keywords) {
+                snap.keywords.iter().map(|k| merge::keyword_to_tag(k)).filter(|t| !t.is_empty()).collect()
+            } else {
+                Vec::new()
+            };
             // full: the whole XMP, merged into the sidecar Immich holds, through a temporary asset
             let full = if full_mode {
                 made = made.wrapping_add(1);
@@ -400,8 +404,9 @@ fn start(s: &mut Session, account: String, done: SidecarsDone, work: Work, clien
     };
     if background {
         let tx = s.remote.sender();
+        let library = std::sync::Arc::clone(&s.library_identity);
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::Sidecars(Box::new(run())));
+            let _ = tx.send(crate::remote::State::tag(&library, Msg::Sidecars(Box::new(run()))));
         });
         Ok(json!({"started": true, "account": account}))
     } else {
@@ -434,6 +439,7 @@ fn pull_work(c: &lcc_immich::Client, work: Vec<SidecarPull>, mut done: SidecarsD
 /// The push's worker: send the metadata updates and tags, then ask Immich to re-read the
 /// external-library sidecars just written by the session (also when stopped: those files are written).
 fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsDone, stopped: &dyn Fn() -> bool) -> SidecarsDone {
+    let pending: Vec<(PhotoId, String)> = work.iter().map(|w| (w.photo, w.asset.clone())).collect();
     for it in work {
         if stopped() {
             done.stopped = true;
@@ -486,8 +492,10 @@ fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsD
             continue;
         }
         let mut update = it.update;
+        // the zone of the asset's own capture time, as the sync takes it (`localDateTime` is local wall
+        // time with a literal `Z`: labelling the catalog's time with that would send local time as UTC)
         if let Some(cap) = &it.captured
-            && let Some(zone) = merge::zone_of(a.local_date_time.as_deref().unwrap_or_default())
+            && let Some(zone) = a.exif_info.as_ref().and_then(|e| e.date_time_original.as_deref()).and_then(merge::zone_of)
         {
             update.date_time_original = Some(format!("{cap}{zone}"));
         }
@@ -519,18 +527,32 @@ fn push_work(c: &lcc_immich::Client, work: Vec<SidecarPush>, mut done: SidecarsD
                                 if fatal(&e) {
                                     done.fatal = Some(e);
                                 } else {
-                                    done.errors.push(format!("{}: {e}", a.original_file_name));
+                                    item.error = Some(format!("tags: {e}"));
                                 }
                                 break;
                             }
                         }
                     }
-                    Err(e) => done.errors.push(format!("{}: tags: {e}", a.original_file_name)),
+                    Err(e) if fatal(&e) => done.fatal = Some(e),
+                    Err(e) => item.error = Some(format!("tags: {e}")),
                 }
             }
         }
+        // (a tag that did not go set `item.error`: the summary counts that photo as failed, not pushed)
         item.pushed = pushed;
         done.items.push(item);
+        if done.fatal.is_some() {
+            break;
+        }
+    }
+    if done.fatal.is_some() {
+        // what the run did not reach is said, not left out of every count
+        let reached: BTreeSet<PhotoId> = done.items.iter().map(|i| i.photo).collect();
+        for (photo, asset) in pending {
+            if !reached.contains(&photo) {
+                done.items.push(SidecarItem { photo, asset, skipped: Some("notReached"), ..SidecarItem::default() });
+            }
+        }
     }
     if !done.dry_run && !done.refresh.is_empty() {
         if let Err(e) = c.discover_sidecars() {
@@ -767,9 +789,11 @@ fn summarize_push(d: SidecarsDone) -> Value {
 
 /// What `remote.pump` and the panel keep: counts and the first errors, never every item (a run
 /// can cover thousands of photos).
-fn summary(out: &Value, now: &str) -> Value {
+pub(crate) fn summary(out: &Value, now: &str) -> Value {
     let len = |k: &str| out.get(k).and_then(Value::as_array).map(|a| a.len() as u64).unwrap_or(0);
-    let errors: Vec<Value> = out.get("failed").and_then(Value::as_array).map(|a| a.iter().take(5).cloned().collect()).unwrap_or_default();
+    // what failed per photo, then what ended or spoiled the run (a fatal error, tag and refresh errors)
+    let list = |k: &str| out.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let errors: Vec<Value> = list("failed").into_iter().chain(list("errors")).chain(list("refreshErrors")).take(5).collect();
     json!({
         "direction": out.get("direction").and_then(Value::as_str).unwrap_or_default(),
         "pulled": out.get("pulled").and_then(Value::as_u64).unwrap_or(0),
@@ -779,7 +803,7 @@ fn summary(out: &Value, now: &str) -> Value {
         "unchanged": out.get("unchanged").and_then(Value::as_u64).unwrap_or(0),
         "skipped": len("skipped"),
         "noSidecar": len("noSidecar"),
-        "failed": len("failed") + len("writeFailed"),
+        "failed": len("failed") + len("writeFailed") + len("errors") + len("refreshErrors"),
         "errors": errors,
         "dryRun": out.get("dryRun").and_then(Value::as_bool).unwrap_or(false),
         "truncated": out.get("truncated").and_then(Value::as_bool).unwrap_or(false),

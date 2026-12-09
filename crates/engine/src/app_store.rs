@@ -652,7 +652,7 @@ pub(crate) fn read_store_folder(dir: &Path, problems: &mut Vec<String>) -> Conte
 }
 
 /// A free id: `base`, else `base-2`, `base-3`…
-fn free_id(base: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(crate) fn free_id(base: &str, taken: impl Fn(&str) -> bool) -> String {
     let mut id = base.to_string();
     let mut n = 2u32;
     while taken(&id) && n < 100_000 {
@@ -1085,7 +1085,7 @@ impl Session {
         self.dialogs = h.dialogs.sanitized();
         self.lut_profiles = c.lut_profiles;
         let dir = self.profiles_dir();
-        crate::cmd::lut_profiles::register_all(self, dir.as_deref());
+        self.lut_profiles_unloaded = crate::cmd::lut_profiles::register_all(self, dir.as_deref());
         self.mask_effects = c.mask_effects;
         self.mask_tool_effects = c.mask_tool_effects;
         let (auto_folder, auto_copy, auto_album, auto_paused) = (
@@ -1100,12 +1100,7 @@ impl Session {
         for p in &mut list {
             p.favorite = c.favorites.contains(&p.id);
         }
-        let mut ids: HashSet<String> = list.iter().map(|p| p.id.clone()).collect();
-        for u in c.presets {
-            if ids.insert(u.id.clone()) {
-                list.push(u);
-            }
-        }
+        crate::presets::add_user_presets(&mut list, c.presets);
         self.presets = crate::presets::PresetList::new(list);
         self.preset_folders = c.folders;
         self.preset_at_import = c.marks.at_import;

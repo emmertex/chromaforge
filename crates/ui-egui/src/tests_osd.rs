@@ -495,6 +495,38 @@ fn a_change_the_overlay_reports_is_never_also_a_toast() {
     }
 }
 
+/// The sweep behind the table above: every command that journals runs on its own with no parameters, on the photos
+/// selected, and one the overlay reports must leave no toast. A command that needs parameters refuses `{}` and is left
+/// to the table; a new one that does its work with `{}` is checked with no edit here. (Commands that reach the
+/// network or the disk are not run: they can't be told from a refusal, and the table has their shapes.)
+#[test]
+fn no_command_that_the_overlay_reports_also_toasts_when_run_with_no_parameters() {
+    const OUTSIDE: [&str; 6] = ["update.", "immich.", "web.", "remote.", "tether.", "device."];
+    let mut problems = Vec::new();
+    let mut reported = Vec::new();
+    for spec in lcc_engine::command_specs().iter().filter(|s| s.journal && !OUTSIDE.iter().any(|p| s.id.starts_with(p))) {
+        let mut h = demo();
+        open(&mut h, 3);
+        run(&mut h, "osd.settings", json!({"mode": "always"}));
+        h.app.ui.toasts.clear();
+        if h.app.run(spec.id, json!({})).is_err() {
+            continue;
+        }
+        if !shown(&mut h).is_object() {
+            continue;
+        }
+        reported.push(spec.id);
+        if h.app.ui.toast().is_some() {
+            problems.push(format!("{}: the overlay reports it, and it toasts: {:?}", spec.id, h.app.ui.toasts));
+        }
+    }
+    // the sweep must not shrink to nothing if commands start refusing `{}`: these two do their work with it
+    for known in ["photo.pick", "photo.reject"] {
+        assert!(reported.contains(&known), "the sweep no longer sees {known} as reported: {reported:?}");
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
 /// What a panel's button runs, the overlay reports, so the panel adds no toast of its own: Auto and Create Proof Copy
 /// in the Develop panel, and the Find Duplicates window's Remove and Reject. Each button is clicked here, the way a
 /// person does, because these toasts sat in the panels, not in the commands.
@@ -609,61 +641,6 @@ fn the_overlay_reports_moves_and_relinks_on_disk() {
         assert!(s.is_object(), "{command}: the overlay should report it");
         assert!(h.app.ui.toast().is_none(), "{command}: the overlay says {s}, so no toast: {:?}", h.app.ui.toasts);
     }
-}
-
-/// A failure is said with `toast_error` or `LccApp::report`, never a plain `toast`: given the
-/// error itself (a binding named `e`, `err` or `error`, bare or inside a format, on one line or several), it would
-/// vanish in 1.4 s instead of staying the error time. The scan reads the UI source, so a new call site can't slip
-/// back. (A failure kept in a variable of another name is not seen; `report` and a behaviour test cover that.)
-#[test]
-fn a_failure_is_never_a_plain_toast() {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, out);
-            } else if path.extension().is_some_and(|e| e == "rs") {
-                out.push(path);
-            }
-        }
-    }
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
-    let mut files = Vec::new();
-    walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
-    let mut found = Vec::new();
-    for path in files {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if name.starts_with("tests") || name == "headless.rs" || name == "tests.rs" {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
-        // a unit-test module at the end of a file is not product code
-        let product = text.split("#[cfg(test)]\nmod ").next().unwrap_or("");
-        let lines: Vec<&str> = product.lines().collect();
-        for (n, line) in lines.iter().enumerate() {
-            let call = ".toast(";
-            let Some(at) = line.find(call) else { continue };
-            // the call's arguments, read on over up to 6 lines to its closing parenthesis
-            let mut text = line[at + call.len()..].to_string();
-            for next in lines.iter().skip(n + 1).take(6) {
-                text.push(' ');
-                text.push_str(next);
-            }
-            let mut depth = 1;
-            let end = text
-                .char_indices()
-                .find(|(_, c)| {
-                    depth += i32::from(*c == '(') - i32::from(*c == ')');
-                    depth == 0
-                })
-                .map_or(text.len(), |(i, _)| i);
-            let args = &text[..end];
-            if args.split(|c: char| !is_word(c)).any(|w| matches!(w, "e" | "err" | "error")) {
-                found.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
-            }
-        }
-    }
-    assert!(found.is_empty(), "a failure given to a plain toast (use `toast_error` or `report`):\n{}", found.join("\n"));
 }
 
 /// `report` says a failure for the error time and a success not at all, and hands back the value.

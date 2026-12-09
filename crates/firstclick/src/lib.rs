@@ -1,5 +1,5 @@
 //! Clicks in a background window (macOS): whether the click that brings one of the app's windows
-//! forward is also acted on, as a press on whatever is under the pointer.
+//! forward, a context-click included, is also acted on, as a press on whatever is under the pointer.
 //!
 //! AppKit asks the view under the pointer (`acceptsFirstMouse:`) each time a click lands in a
 //! window that isn't frontmost. winit's view answers from a value fixed when the window is made
@@ -8,14 +8,22 @@
 //! (`WinitView`, found through the windows' content views; never AppKit's own panels) with one that
 //! answers from a flag, read on every click: a change applies at once, to every window of the app.
 //!
-//! The method is replaced only once the user turns background clicks off; until then winit's own
-//! answer stands. The replacement answers yes while the flag is on, which is winit's default.
+//! A context-click (right button) in a background window never reaches that method and doesn't raise
+//! the window, so it opened the window's context menu, which then ignored clicks until the window was
+//! brought forward. The same call therefore wraps winit's `rightMouseDown:`, `rightMouseDragged:` and
+//! `rightMouseUp:`: with background clicks off, a press in a window that isn't key raises it and is
+//! not passed on, nor are the drags and the release that follow it. A window that could never become
+//! key keeps winit's own handling.
 //!
-//! This is one of the crates allowed `unsafe` (one `class_replaceMethod` and the function pointer
-//! it takes, in `mac`). Its API is safe: the replacement reads only an atomic flag and touches
-//! neither of its object arguments. It replaces the method only on a class that defines it itself,
-//! so `NSView` keeps its own; no window with winit's view, or a view class that doesn't define the
-//! method, is an error, and clicks then work as before. On other platforms every call returns
+//! The methods are replaced only once the user turns background clicks off; until then winit's own
+//! answer stands. The replacements pass everything on while the flag is on, which is winit's default.
+//!
+//! This is one of the crates allowed `unsafe` (`class_replaceMethod` and the function pointers
+//! it takes, and a few message sends to the window, in `mac`). Its API is safe: the first-click
+//! replacement reads only an atomic flag and touches neither of its object arguments, and the
+//! right-button ones only ask the view's window whether it is key or could be, and raise it. It replaces a method
+//! only on a class that defines it itself, so `NSView` keeps its own; no window with winit's view,
+//! or a view class that doesn't define the methods, is an error, and clicks then work as before. On other platforms every call returns
 //! [`Error::Unsupported`].
 //!
 //! Sources: Apple's AppKit documentation (`NSView.acceptsFirstMouse(for:)`) and Objective-C runtime
@@ -52,7 +60,7 @@ impl std::error::Error for Error {}
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Whether a click that brings a window forward is also acted on (the default) or only brings it
+/// Whether a click that brings a window forward is also acted on (winit's default) or only brings it
 /// forward. Call it on the main thread once the window exists; later windows of the same kind
 /// follow it too.
 pub fn set_accept_background_clicks(accept: bool) -> Result<()> {

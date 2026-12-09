@@ -171,7 +171,8 @@ impl Request {
         self.0.get("program").and_then(Value::as_str).unwrap_or("")
     }
     /// How the run ended: `exited`, `cancelled` (the user stopped waiting; the program may still
-    /// run) or `failed` (`hook == "program.end"`).
+    /// run), `quit` (the app is quitting and waits about two seconds for this hook; the program keeps
+    /// running) or `failed` (`hook == "program.end"`).
     pub fn status(&self) -> &str {
         self.0.get("status").and_then(Value::as_str).unwrap_or("")
     }
@@ -1263,10 +1264,17 @@ pub mod job {
         let _ = host::call("job.itemFailed", json!({"why": why}));
     }
 
-    /// Whether the user stopped the job (✕). From then on every other host call fails with
-    /// "cancelled", and a reply asking to continue is not called again: stop, and say how far it got.
+    /// Whether the job was stopped: by the user (✕) or because the app is quitting ([`stop_reason`]). From then on
+    /// every other host call fails with "cancelled" ("shutting down" when the app quits), and a reply asking to
+    /// continue is not called again: stop, and say how far it got.
     pub fn cancelled() -> bool {
         host::call("job.cancelled", json!({})).ok().and_then(|v| v.as_bool()).unwrap_or(false)
+    }
+
+    /// Why the job was stopped: `Some("user")` (✕), `Some("shutdown")` (the app is quitting: it waits about two
+    /// seconds for the reply, so stop at once and keep only what is safe), or `None` while it runs.
+    pub fn stop_reason() -> Option<String> {
+        host::call("job.stopReason", json!({})).ok().and_then(|v| v.as_str().map(str::to_string))
     }
 
     /// The reply that calls the job again, in a fresh instance with a fresh budget, with `state` as

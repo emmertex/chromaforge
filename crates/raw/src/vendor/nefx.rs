@@ -23,8 +23,8 @@
 //!
 //! The result is an ordinary three-sample [`RawImage`] (no CFA), which skips demosaicing like a LinearRaw DNG.
 
-use super::nef::{BLACK_LEVEL, WB_RB_LEVELS, default_crop};
-use crate::{BlackLevel, ColorData, MAX_SAMPLES, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
+use super::nef::{default_crop, maker_black, maker_wb};
+use crate::{BlackLevel, ColorData, Mode, OpcodeLists, RawData, RawError, RawFormat, RawImage, Rect, Result};
 use lcc_geom::Orientation;
 use lcc_tiff::tags::{self as t, photometric};
 use lcc_tiff::{Ifd, Tiff, makernote};
@@ -60,7 +60,7 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
     let ifd0 = tiff.ifds.first().ok_or_else(|| RawError::Corrupt("NEFX: no IFD".into()))?;
     let info = raw.image()?;
     let (w, h) = (info.width as usize, info.height as usize);
-    let total = w.checked_mul(h).and_then(|n| n.checked_mul(3)).filter(|&n| n > 0 && n <= MAX_SAMPLES).ok_or(RawError::Limit("image too large"))?;
+    let total = crate::checked_nonzero_samples(&[w, h, 3])?;
     let stride = row_stride(w).ok_or_else(|| RawError::Unsupported(format!("NEFX of width {w} (the packing is measured for multiples of 4)")))?;
     let expected = stride.checked_mul(h).ok_or(RawError::Limit("image too large"))?;
     let chunks = info.chunks(bytes.len() as u64);
@@ -90,18 +90,14 @@ pub(super) fn decode(bytes: &[u8], tiff: &Tiff, raw: &Ifd, mode: Mode) -> Result
     let model = ifd0.string(t::MODEL).unwrap_or_default();
     let mn =
         tiff.exif().and_then(|e| e.get(t::MAKER_NOTE)).and_then(|e| makernote::parse_makernote(bytes, e.offset, e.count() as u64, tiff.order, &make));
-    // maker note 0x003d: R, G1, G2, B (14-bit units, which these 14-bit samples are)
-    let black = match mn.as_ref().and_then(|m| m.ifd.f64s(BLACK_LEVEL)).as_deref() {
-        Some([r, g1, g2, b]) if [r, g1, g2, b].iter().all(|v| (0.0..16384.0).contains(*v)) => {
-            vec![*r as f32, ((*g1 + *g2) / 2.0) as f32, *b as f32]
-        }
-        _ => vec![0.0; 3],
+    // maker note 0x003d: R, G1, G2, B (14-bit units, which these 14-bit samples are); the planes are colours, so the
+    // greens are averaged
+    let black = match maker_black(mn.as_ref()) {
+        Some([r, g1, g2, b]) => vec![r as f32, ((g1 + g2) / 2.0) as f32, b as f32],
+        None => vec![0.0; 3],
     };
     let black = BlackLevel { repeat_rows: 1, repeat_cols: 1, values: black, ..Default::default() };
-    let wb = mn.as_ref().and_then(|m| m.ifd.f64s(WB_RB_LEVELS)).and_then(|v| match v.as_slice() {
-        [r, b, ..] if *r > 0.1 && *r < 10.0 && *b > 0.1 && *b < 10.0 => Some([*r as f32, 1.0, *b as f32]),
-        _ => None,
-    });
+    let wb = maker_wb(mn.as_ref());
     let active = Rect::new(0, 0, w, h);
     let crop = default_crop(mn.as_ref(), w, h);
     let mut metadata = lcc_meta::from_tiff(tiff);
@@ -197,11 +193,17 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn nefx_with(raw: IfdBuilder, w: usize, h: usize) -> Vec<u8> {
+        let wb = Value::Rational(vec![(948, 512), (730, 512), (512, 512), (512, 512)]);
+        nefx_with_levels(raw, w, h, wb, Value::Short(vec![1008, 1008, 1008, 1008]))
+    }
+
+    /// [`nefx_with`] with the maker note's `0x000c` and `0x003d` as given.
+    pub(crate) fn nefx_with_levels(raw: IfdBuilder, w: usize, h: usize, wb: Value, black: Value) -> Vec<u8> {
         let order = ByteOrder::Little;
         let mut mn = IfdBuilder::new();
-        mn.set(0x000c, Value::Rational(vec![(948, 512), (730, 512), (512, 512), (512, 512)]));
+        mn.set(0x000c, wb);
         mn.set(0x001b, Value::Short(vec![11, 8280, 5520, 8280, 5520, 0, 0]));
-        mn.set(0x003d, Value::Short(vec![1008, 1008, 1008, 1008]));
+        mn.set(0x003d, black);
         mn.set(0x0045, Value::Short(vec![0, 0, w as u16, h as u16]));
         let mut note = b"Nikon\0\x02\x11\0\0".to_vec();
         note.extend(TiffWriter::new(order, false).write(&[mn]).unwrap());
@@ -242,6 +244,48 @@ pub(crate) mod tests {
         assert!((wb[0] - 948.0 / 512.0).abs() < 1e-4 && wb[1] == 1.0 && (wb[2] - 730.0 / 512.0).abs() < 1e-4, "{wb:?}");
         assert_eq!(img.orientation, lcc_geom::Orientation::from_exif(8));
         assert_eq!((img.active_area.width, img.active_area.height), (w, h));
+    }
+
+    /// The same maker note into a camera NEF and a NEFX: the levels they read are the same ones, the NEFX keeping
+    /// the colours apart (the greens averaged) where the NEF lays them over its mosaic; a value either refuses, both
+    /// refuse. (The two used to carry hand-copied windows that had already diverged.)
+    #[test]
+    fn a_camera_nef_and_a_nefx_read_the_same_maker_note_the_same_way() {
+        use crate::vendor::nef::tests::{cfa_ifd_for_parity, nef_for_parity};
+        let (w, h) = (16usize, 4usize);
+        let rb = |r: f64, b: f64| Value::Double(vec![r, b, 1.0, 1.0]);
+        let levels = |v: [f64; 4]| Value::Double(v.to_vec());
+        let read = |wb: Value, black: Value| {
+            let nefx =
+                crate::decode(&nefx_with_levels(raw_ifd(w as u32, h as u32, pack(&samples(w, h), w)), w, h, wb.clone(), black.clone())).unwrap();
+            let nef = crate::decode(&nef_for_parity(cfa_ifd_for_parity(w, h), wb, black)).unwrap();
+            (nefx, nef)
+        };
+        // distinct colours: R 1000, G1 1010, G2 1020, B 1030; the NEF's mosaic is RGGB here
+        let (nefx, nef) = read(rb(1.9, 1.4), levels([1000.0, 1010.0, 1020.0, 1030.0]));
+        assert_eq!(nef.black.values, vec![1000.0, 1010.0, 1020.0, 1030.0]);
+        assert_eq!(nefx.black.values, vec![1000.0, 1015.0, 1030.0]);
+        assert_eq!(nef.wb_multipliers, Some([1.9, 1.0, 1.4]));
+        assert_eq!(nefx.wb_multipliers, nef.wb_multipliers);
+        // values outside the windows are read by neither: no black (0), no white balance
+        for (wb, black) in [
+            (rb(0.1, 1.4), levels([1000.0, 1010.0, 1020.0, 16384.0])),
+            (rb(1.9, 10.0), levels([-1.0, 1010.0, 1020.0, 1030.0])),
+            (rb(f64::NAN, 1.4), levels([1000.0, f64::NAN, 1020.0, 1030.0])),
+            (rb(1.9, f64::INFINITY), levels([1000.0, 1010.0, f64::NEG_INFINITY, 1030.0])),
+        ] {
+            let (nefx, nef) = read(wb, black);
+            assert_eq!(nef.wb_multipliers, None);
+            assert_eq!(nefx.wb_multipliers, None);
+            assert_eq!(nef.black.values, vec![0.0]);
+            assert_eq!(nefx.black.values, vec![0.0; 3]);
+        }
+        // at the edges the windows share: 16383.5 and 9.999 are in
+        let (nefx, nef) = read(rb(9.999, 0.100_1), levels([16383.5, 0.0, 0.0, 0.0]));
+        assert_eq!(nef.wb_multipliers, nefx.wb_multipliers);
+        assert!(nef.wb_multipliers.is_some());
+        assert_eq!(nef.black.values[0], 16383.5);
+        assert_eq!(nefx.black.values[0], 16383.5);
     }
 
     #[test]
@@ -295,6 +339,29 @@ pub(crate) mod tests {
         assert!(crate::decode(&edited(|_| {})).is_ok());
     }
 
+    /// The packing is measured for widths that are a multiple of 4 (four pixels are a whole 21 bytes); every other
+    /// width, the even ones included (2, 6, 10, 14: a row would end mid-byte), is refused rather than guessed, and
+    /// the multiples of 4 decode.
+    #[test]
+    fn only_multiples_of_four_are_read() {
+        for w in 0..=40usize {
+            assert_eq!(super::row_stride(w), (w > 0 && w % 4 == 0).then(|| w / 4 * 21), "width {w}");
+        }
+        let h = 3usize;
+        for w in [1usize, 2, 3, 5, 6, 7, 9, 10, 11, 13, 14, 15, 18] {
+            // a strip long enough for the rows rounded up to whole bytes, so only the width can be at fault
+            let rows = (w * 42).div_ceil(8);
+            let bytes = nefx_with(raw_ifd(w as u32, h as u32, vec![0x55; rows * h]), w, h);
+            for r in [crate::decode(&bytes).map(|_| ()), crate::probe_info(&bytes).map(|_| ())] {
+                assert!(matches!(r, Err(crate::RawError::Unsupported(_))), "width {w}: {r:?}");
+            }
+        }
+        for w in [4usize, 8, 12, 16, 20] {
+            let bytes = nefx(w, h, &samples(w, h));
+            assert!(crate::decode(&bytes).is_ok() && crate::probe_info(&bytes).is_ok(), "width {w}");
+        }
+    }
+
     /// Whatever the damage, decoding gives an error or a picture of the declared size, never a panic.
     fn survives(bytes: &[u8]) {
         if let Ok(img) = crate::decode(bytes)
@@ -314,11 +381,9 @@ pub(crate) mod tests {
         for n in 0..good.len() {
             let cut = good.get(..n).unwrap_or(&good);
             survives(cut);
-            if n < good.len() {
-                // a prefix that loses the image data is an error, in both modes
-                if let Ok(img) = crate::decode(cut) {
-                    assert_eq!(img.data, RawData::U16(samples(w, h)), "a cut file that still decodes holds the whole image");
-                }
+            // a prefix that loses the image data is an error, in both modes
+            if let Ok(img) = crate::decode(cut) {
+                assert_eq!(img.data, RawData::U16(samples(w, h)), "a cut file that still decodes holds the whole image");
             }
         }
         // every byte flipped, then every byte zeroed, in the directories and the maker note (the strip is data)
@@ -375,7 +440,7 @@ pub(crate) mod tests {
     #[test]
     fn the_distortion_correction_applies_at_the_merged_size_with_the_stored_optical_centre() {
         let warp = |img: &crate::RawImage| match img.opcodes.list3.as_slice() {
-            [crate::Opcode::WarpRectilinear { planes, center }] => Some((planes.clone(), *center)),
+            [crate::Opcode::WarpRectilinear { planes, center, .. }] => Some((planes.clone(), *center)),
             _ => None,
         };
         let centred = warp(&crate::decode(&with_lens((0.0, 0.0))).unwrap()).expect("the in-file distortion becomes a warp at the merged size");

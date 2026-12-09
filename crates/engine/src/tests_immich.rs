@@ -916,7 +916,8 @@ fn a_stopped_sidecar_pull_ends_between_photos_and_leaves_the_rest_alone() {
     slow.store(300, std::sync::atomic::Ordering::Relaxed);
     let r = s.execute("immich.pullSidecars", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "background": true})).unwrap();
     assert_eq!(r["started"], true, "{r}");
-    let row = s.activity.list().into_iter().find(|t| t.kind == "immich").expect("the pull has a row");
+    // (by its label: a lookup the import's hashing started can still hold an Immich row of its own)
+    let row = s.activity.list().into_iter().find(|t| t.label == "Pulling XMP sidecars from Immich").expect("the pull has a row");
     assert!(row.cancellable, "its row has a ✕");
     s.activity.cancel(row.id).unwrap();
     let t0 = Instant::now();
@@ -960,7 +961,8 @@ fn a_stopped_sidecar_push_ends_between_photos_and_leaves_the_rest_alone() {
     seen.lock().unwrap().clear();
     let r = s.execute("immich.pushSidecars", &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "background": true})).unwrap();
     assert_eq!(r["started"], true, "{r}");
-    let row = s.activity.list().into_iter().find(|t| t.kind == "immich").expect("the push has a row");
+    // (by its label: a lookup the import's hashing started can still hold an Immich row of its own)
+    let row = s.activity.list().into_iter().find(|t| t.label == "Pushing XMP sidecars to Immich").expect("the push has a row");
     assert!(row.cancellable, "its row has a ✕");
     let until = Instant::now() + Duration::from_secs(10);
     while !seen.lock().unwrap().iter().any(|x| x.starts_with("GET /api/assets/asset-")) {

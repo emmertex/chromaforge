@@ -102,6 +102,17 @@ fn marketplace_busy() -> bool {
     false
 }
 
+/// Whether an update check is out: its answer changes the Updates dialog's rows under a click.
+fn update_checking(session: &lcc_engine::Session) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return session.updater.checking();
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = session;
+        false
+    }
+}
+
 impl HeadlessView {
     pub fn new() -> Self {
         let ctx = egui::Context::default();
@@ -416,7 +427,7 @@ impl Headless {
                     }
                 }
                 ViewportCommand::Close => self.quit = true,
-                ViewportCommand::CancelClose => self.window_commands.push(c),
+                ViewportCommand::CancelClose | ViewportCommand::Minimized(_) | ViewportCommand::Focus => self.window_commands.push(c),
                 ViewportCommand::Maximized(on) => {
                     self.window_maximized = on;
                     self.window_commands.push(c);
@@ -447,6 +458,7 @@ impl Headless {
             || self.app.session.segmenter.busy()
             || self.app.session.segmenter.analyzing()
             || self.app.session.genfill.running()
+            || update_checking(&self.app.session)
             || !self.app.tasks.is_empty()
             || !self.app.synthetic.is_empty()
             || !self.events.is_empty()
@@ -642,7 +654,7 @@ mod tests {
         h.app.session.commit("setup", Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let widgets = |h: &mut Headless| h.request("ui.widgets", json!({}), t).to_string();
         h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);
-        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
         h.app.ui.open_sections = vec!["detail".to_string()];
         h.settle(SETTLE);
         h.step();
@@ -698,7 +710,7 @@ mod tests {
         let he = add(&mut h, 1, "DSC_0001.NEF", "NEF", MediaKind::Raw, Some("Nikon High Efficiency NEF (JPEG XS) is not decoded yet"));
         let jpeg = add(&mut h, 2, "IMG_0002.jpg", "JPEG", MediaKind::Image, None);
         let raw = add(&mut h, 3, "DSC_0003.NEF", "NEF", MediaKind::Raw, None);
-        h.request("ui.set", json!({"view": "detail"}), t);
+        h.request("ui.set", json!({"module": "develop", "view": "detail", "right": "edit"}), t);
         h.app.ui.open_sections = vec!["detail".to_string()];
         let shown = |h: &mut Headless, id: PhotoId| {
             h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0]}}), t);

@@ -38,6 +38,10 @@ pub(crate) struct Server {
     /// as a duplicate, with the asset's id. (Off by default: the publish tests upload files the
     /// server "has" and count on every upload being accepted.)
     pub(crate) check_checksums: bool,
+    /// Every `PUT /assets/{id}` body received, with the asset id.
+    pub(crate) updates: Vec<(String, Value)>,
+    /// Failure injection: assets the tag endpoints refuse per asset (200, `success: false`).
+    tag_refused: Vec<String>,
     /// Milliseconds each `PUT /assets/{id}` takes (a slow server).
     slow_update_ms: u64,
     /// `PUT /assets/{id}` requests received so far (counted as they arrive, before the wait).
@@ -278,7 +282,13 @@ fn handle(state: &Shared, down: &AtomicBool, m: &str, t: &str, key: Option<&str>
             let tag = p.trim_start_matches("/api/tags/").trim_end_matches("/assets").to_string();
             let value = tag.trim_start_matches("tag-").replace('-', "/");
             let now = st.tick();
+            let refused = st.tag_refused.clone();
+            let mut out = Vec::new();
             for id in b["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if refused.iter().any(|r| r == id) {
+                    out.push(json!({"id": id, "success": false, "error": "no_permission"}));
+                    continue;
+                }
                 if let Some(a) = st.asset_mut(id) {
                     let tags = a["tags"].as_array().cloned().unwrap_or_default();
                     let mut tags: Vec<Value> = tags.into_iter().filter(|x| x["id"] != tag.as_str()).collect();
@@ -288,8 +298,19 @@ fn handle(state: &Shared, down: &AtomicBool, m: &str, t: &str, key: Option<&str>
                     a["tags"] = json!(tags);
                     a["updatedAt"] = json!(now);
                 }
+                out.push(json!({"id": id, "success": true}));
             }
-            json(json!([]))
+            json(json!(out))
+        }
+        ("POST", "/api/trash/restore/assets") => {
+            let now = st.tick();
+            for id in b["ids"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if let Some(a) = st.asset_mut(id) {
+                    a["isTrashed"] = json!(false);
+                    a["updatedAt"] = json!(now);
+                }
+            }
+            json(json!({"count": 1}))
         }
         ("DELETE", "/api/assets") => {
             let now = st.tick();
@@ -352,6 +373,9 @@ fn handle(state: &Shared, down: &AtomicBool, m: &str, t: &str, key: Option<&str>
                 return resp("503 Service Unavailable", "application/json", b"{}");
             }
             let now = st.tick();
+            if m == "PUT" {
+                st.updates.push((id.clone(), b.clone()));
+            }
             let stack = st.stacks.iter().enumerate().find(|(_, s)| s.len() >= 2 && s.contains(&id)).map(|(i, s)| json!({"id": format!("stack-{i}"), "primaryAssetId": s[0], "assetCount": s.len()}));
             let Some(a) = st.asset_mut(&id) else { return not_found() };
             a["stack"] = stack.unwrap_or(Value::Null);
@@ -813,6 +837,54 @@ fn edit_versions_upload_and_stack_on_immich() {
     assert!(s.execute("immich.uploadVersion", &json!({"id": loose})).unwrap()["skipped"].is_string());
 }
 
+/// Replace trashes only what this app uploaded. The photo's own link can point at the phone's
+/// upload (a checksum link): saving the edit with Replace uploads the new version and stacks it,
+/// but leaves the phone's asset, in its albums, alone and says so.
+#[test]
+fn replace_leaves_an_asset_the_app_did_not_upload() {
+    let Setup { mut s, state, one, dir, .. } = setup("versions-foreign");
+    {
+        let mut st = state.lock().unwrap();
+        st.asset_mut("aaaa-1").unwrap()["deviceId"] = json!("iPhone");
+        st.albums.push(("album-x".into(), "Trip".into(), vec!["aaaa-1".into()]));
+    }
+    let r = s.execute("immich.uploadVersion", &json!({"id": one.0, "resave": "replace", "background": false})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(r["trashed"].is_null(), "{r}");
+    assert_ne!(remote(&state, "aaaa-1")["isTrashed"], true, "the phone's asset stays out of the trash: {r}");
+    assert!(r["warnings"].to_string().contains("not uploaded by this app"), "the user is told: {r}");
+}
+
+/// The same for an asset the server cannot name an uploader for (no `deviceId`): not ours.
+#[test]
+fn replace_leaves_an_asset_with_no_known_uploader() {
+    let Setup { mut s, state, one, dir, .. } = setup("versions-nodevice");
+    assert!(remote(&state, "aaaa-1").get("deviceId").is_none(), "precondition");
+    let r = s.execute("immich.uploadVersion", &json!({"id": one.0, "resave": "replace", "background": false})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(r["trashed"].is_null(), "{r}");
+    assert_ne!(remote(&state, "aaaa-1")["isTrashed"], true, "{r}");
+}
+
+/// Replace trashes the previous upload only when every album it was in took the new one: with the
+/// album add refused (a key without `albumAsset.create`, a viewer-only shared album) it stays, in
+/// its albums, and the warning names it.
+#[test]
+fn replace_keeps_the_previous_upload_when_its_albums_could_not_be_carried_over() {
+    let Setup { mut s, state, one, dir, .. } = setup("versions-albums");
+    let r = s.execute("photo.editIn", &json!({"id": one.0})).unwrap();
+    let ed = PhotoId(r["id"].as_u64().unwrap());
+    let first = s.execute("immich.uploadVersion", &json!({"id": ed.0, "background": false})).unwrap()["asset"].as_str().unwrap().to_string();
+    state.lock().unwrap().albums.push(("album-x".into(), "Trip".into(), vec![first.clone()]));
+    state.lock().unwrap().album_add_down = true;
+    let r = s.execute("immich.uploadVersion", &json!({"id": ed.0, "resave": "replace", "background": false})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(r["trashed"].is_null(), "{r}");
+    assert_ne!(remote(&state, &first)["isTrashed"], true, "the previous upload stays: {r}");
+    assert!(state.lock().unwrap().albums[0].2.contains(&first), "and stays in its album");
+    assert!(r["warnings"].to_string().contains("kept the previous asset"), "{r}");
+}
+
 /// RT.C3: catalog stacks of linked photos mirror to Immich (top = primary) and back.
 #[test]
 fn stacks_mirror_both_ways() {
@@ -933,7 +1005,8 @@ fn a_stopped_sync_sends_the_rest_next_time() {
     // each update takes a while, so the stop lands while the first is out: in the push, between pairs
     state.lock().unwrap().slow_update_ms = 400;
     assert_eq!(s.execute("immich.sync", &json!({"background": true})).unwrap()["started"], true);
-    let row = s.activity.list().into_iter().find(|t| t.kind == "immich").expect("the sync has a row");
+    // (by its label: another Immich job, such as a lookup of new photos, can hold a row of its own)
+    let row = s.activity.list().into_iter().find(|t| t.label == "Syncing metadata with Immich").expect("the sync has a row");
     assert!(row.cancellable, "its row has a ✕");
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while state.lock().unwrap().updates_started == 0 {
@@ -1256,4 +1329,637 @@ fn background_calls_hold_an_activity_row_and_answer_through_the_pump() {
     assert!(st["preview"]["changes"].as_array().unwrap().iter().any(|c| c["toImmich"]["rating"] == 3), "{st}");
     assert_eq!(remote(&state, "aaaa-1")["exifInfo"]["rating"], Value::Null, "a preview changes nothing");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---- the sync state: a damaged file, a relink, a stale queued deletion (review 9f4f G7, G8, G16)
+
+/// The only account's state file of a `setup` library.
+fn state_file(dir: &std::path::Path) -> PathBuf {
+    let files: Vec<PathBuf> = std::fs::read_dir(dir.join("lib/Immich/sync")).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    assert_eq!(files.len(), 1, "one state file: {files:?}");
+    files.into_iter().next().unwrap()
+}
+
+fn link_to(s: &mut Session, photo: PhotoId, account: &str, asset: &str) {
+    let op = lcc_catalog::Catalog::link_remote_op(lcc_catalog::RemoteIdentity {
+        photo_id: photo,
+        service: lcc_immich::link::SERVICE.to_string(),
+        account_id: account.to_string(),
+        remote_id: asset.to_string(),
+        remote_checksum: None,
+        remote_updated_at: None,
+        last_synced_at: Some(lcc_catalog::rules::now()),
+        sync_state: lcc_catalog::SyncState::Synced,
+    });
+    s.commit("Link to Immich", op).unwrap();
+}
+
+/// A state file that does not parse is moved aside, not overwritten: the account starts over, the
+/// run says so, and the damaged bytes are still there for support or a newer build.
+#[test]
+fn a_damaged_sync_state_is_kept_aside_and_the_run_says_so() {
+    let Setup { mut s, dir, .. } = setup("state-damaged");
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    let file = state_file(&dir);
+    let garbage: &[u8] = b"{\"items\":{\"bbbb-2\":{\"photo\":";
+    std::fs::write(&file, garbage).unwrap();
+    s.remote.sync.clear(); // a new session on the library reads the file again
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    let aside = PathBuf::from(format!("{}.damaged", file.display()));
+    let kept = std::fs::read(&aside).ok();
+    let fresh = serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).is_ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(kept.as_deref(), Some(garbage), "the damaged file is kept as {}", aside.display());
+    assert!(fresh, "and the run wrote a new, readable state");
+    assert!(r["errors"].to_string().contains("kept as"), "the run says so: {r}");
+}
+
+/// A state file that cannot be read at all (here: a directory stands where it is) is not
+/// replaced and no run starts on a blank state; once it reads again, runs go on.
+#[test]
+fn an_unreadable_sync_state_stops_the_run_instead_of_starting_over() {
+    let Setup { mut s, dir, .. } = setup("state-unreadable");
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    let file = state_file(&dir);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    s.remote.sync.clear();
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    assert_eq!(r["started"], false, "{r}");
+    assert_eq!(r["error"]["kind"], "stateFile", "{r}");
+    assert!(file.is_dir(), "nothing was written over it");
+    assert!(s.execute("immich.resolveDeletion", &json!({"action": "keep"})).is_err(), "a save is refused too");
+    std::fs::remove_dir(&file).unwrap();
+    let again = s.execute("immich.sync", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(again["ok"], true, "{again}");
+}
+
+/// A deletion queued for (asset, photo) is dropped, not applied, once the photo has been unlinked
+/// from that asset and linked to another.
+#[test]
+fn a_stale_queued_deletion_is_not_applied_to_a_relinked_photo() {
+    let Setup { mut s, state, one, dir, .. } = setup("deletion-stale");
+    let account = s.catalog.remote_of(one).next().unwrap().account_id.clone();
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    {
+        let mut st = state.lock().unwrap();
+        let a = st.asset_mut("aaaa-1").unwrap();
+        a["isTrashed"] = json!(true);
+        a["updatedAt"] = json!("2026-12-01T00:00:00.000Z");
+    }
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    assert_eq!(r["deletionsQueued"], 1, "precondition: queued: {r}");
+    assert_eq!(s.execute("immich.unlink", &json!({"ids": [one.0]})).unwrap()["removed"], 1);
+    let c = png(62);
+    let mut z = asset("cccc-3", "one-copy.png", &c, json!({"visibility": "timeline", "tags": []}));
+    z["updatedAt"] = json!("2026-12-01T00:00:01.000Z");
+    state.lock().unwrap().assets.push(z);
+    link_to(&mut s, one, &account, "cccc-3");
+    let r = s.execute("immich.resolveDeletion", &json!({"action": "apply"})).unwrap();
+    let deleted = s.catalog.photo(one).is_none_or(|p| p.deleted);
+    let left = s.execute("immich.sync", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!deleted, "photo one, now linked to cccc-3, stays: {r}");
+    assert_eq!(r["resolved"], 0, "{r}");
+    assert_eq!(left["deletionsQueued"], 0, "the stale entry is gone from the queue: {left}");
+}
+
+/// A photo linked to an asset another photo was synced with starts as a first sync: the old
+/// photo's base must not make its blank fields read as "the catalog cleared them".
+#[test]
+fn a_relinked_asset_does_not_inherit_the_previous_photos_base() {
+    let Setup { mut s, state, one, dir, .. } = setup("relink-base");
+    let account = s.catalog.remote_of(one).next().unwrap().account_id.clone();
+    s.execute("photo.rate", &json!({"ids": [one.0], "rating": 4})).unwrap();
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    assert_eq!(remote(&state, "aaaa-1")["exifInfo"]["rating"], 4, "precondition: the rating reached Immich");
+    // the link moves to a new photo with no rating
+    assert_eq!(s.execute("immich.unlink", &json!({"ids": [one.0]})).unwrap()["removed"], 1);
+    std::fs::write(dir.join("three.png"), png(77)).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [dir.join("three.png").to_string_lossy()]})).unwrap();
+    let three = PhotoId(r["imported"][0].as_u64().unwrap());
+    link_to(&mut s, three, &account, "aaaa-1");
+    {
+        let mut st = state.lock().unwrap();
+        st.asset_mut("aaaa-1").unwrap()["updatedAt"] = json!("2026-12-02T00:00:00.000Z");
+    }
+    assert_eq!(s.execute("immich.sync", &json!({"full": true})).unwrap()["ok"], true);
+    let on_immich = remote(&state, "aaaa-1")["exifInfo"]["rating"].clone();
+    let in_catalog = s.catalog.photo(three).unwrap().rating;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(on_immich, 4, "Immich's rating was not cleared");
+    assert_eq!(in_catalog, 4, "the new photo took Immich's rating");
+}
+
+// ---- the collections push (review 9f4f G17, G19, G21; G20 and G18 in `members_to_remove`)
+
+fn one_add(
+    photo: PhotoId,
+    linked: Option<&str>,
+    path: PathBuf,
+    sha1: Option<String>,
+    entry: &(String, String, bool),
+) -> crate::cmd::immich::collections::Add {
+    crate::cmd::immich::collections::Add {
+        photo,
+        linked: linked.map(str::to_string),
+        path,
+        sha1,
+        name: "x.png".into(),
+        created: "2026-01-01T00:00:00.000Z".into(),
+        entry: entry.clone(),
+    }
+}
+
+/// An album add the server refuses (a viewer-only shared album, an asset the key may not share)
+/// is not "added": the queue entry is not reported done, so it stays queued, and the error names
+/// the asset. Once the server accepts, it is done.
+#[test]
+fn a_refused_album_add_keeps_its_queue_entry() {
+    use crate::cmd::immich::collections::{Push, push};
+    let Setup { mut s, state, one, dir, .. } = setup("push-refused");
+    let account = s.catalog.remote_of(one).next().unwrap().account_id.clone();
+    let (_, client) = s.immich_client(&account).unwrap();
+    state.lock().unwrap().albums.push(("al-x".into(), "X".into(), vec![]));
+    state.lock().unwrap().album_add_refused.push("aaaa-1".into());
+    let entry = ("coll".to_string(), "key".to_string(), true);
+    let run = |s: &mut Session| {
+        let task = s.activity.start("immich", "test", crate::activity::Cancel::Yes);
+        let p = Push { album: "al-x".into(), add: vec![one_add(one, Some("aaaa-1"), PathBuf::new(), None, &entry)], remove: vec![] };
+        push(&client, "dev", vec![p], &task)
+    };
+    let (_, done, error) = run(&mut s);
+    assert!(done.is_empty(), "a refused add is not carried out: {done:?}");
+    assert!(error.as_deref().is_some_and(|e| e.contains("aaaa-1") && e.contains("no_permission")), "{error:?}");
+    state.lock().unwrap().album_add_refused.clear();
+    let (_, done, error) = run(&mut s);
+    let in_album = state.lock().unwrap().albums[0].2.contains(&"aaaa-1".to_string());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!((done, error), (vec![entry], None));
+    assert!(in_album);
+}
+
+/// A photo whose bytes match an asset in Immich's trash is linked to that asset, restored from the
+/// trash first, and not uploaded again: the album is not given a trashed asset.
+#[test]
+fn the_push_restores_a_trashed_match_instead_of_linking_the_trash() {
+    use crate::cmd::immich::collections::{Push, push};
+    let Setup { mut s, state, one, dir, .. } = setup("push-trashed");
+    let account = s.catalog.remote_of(one).next().unwrap().account_id.clone();
+    let (_, client) = s.immich_client(&account).unwrap();
+    let bytes = png(90);
+    let path = dir.join("three.png");
+    std::fs::write(&path, &bytes).unwrap();
+    let r = s.execute("library.import", &json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let three = PhotoId(r["imported"][0].as_u64().unwrap());
+    let sha1 = s.catalog.photo(three).unwrap().sha1.clone();
+    assert!(sha1.is_some(), "precondition: the import hashed the file");
+    {
+        let mut st = state.lock().unwrap();
+        st.check_checksums = true;
+        st.albums.push(("al-x".into(), "X".into(), vec![]));
+        st.assets.push(asset("zz-9", "three.png", &bytes, json!({"visibility": "timeline", "isTrashed": true})));
+    }
+    let entry = ("coll".to_string(), "k3".to_string(), true);
+    let task = s.activity.start("immich", "test", crate::activity::Cancel::Yes);
+    let p = Push { album: "al-x".into(), add: vec![one_add(three, None, path, sha1, &entry)], remove: vec![] };
+    let (links, done, error) = push(&client, "dev", vec![p], &task);
+    let st = state.lock().unwrap();
+    let (uploads, in_album) = (st.uploads, st.albums[0].2.clone());
+    drop(st);
+    let trashed = remote(&state, "zz-9")["isTrashed"] == true;
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(error, None);
+    assert_eq!(links.iter().map(|l| (l.0, l.1.as_str())).collect::<Vec<_>>(), vec![(three, "zz-9")]);
+    assert_eq!(done, vec![entry]);
+    assert_eq!(uploads, 0, "found, not uploaded again");
+    assert!(!trashed, "restored from the trash before the album got it");
+    assert_eq!(in_album, vec!["zz-9".to_string()]);
+}
+
+/// What a listing takes out of a collection: what it does not show, except what is still on its
+/// way to the album, and nothing at all from a listing that was cut short.
+#[test]
+fn a_listing_takes_out_only_what_it_proves_is_gone() {
+    use crate::cmd::immich::collections::members_to_remove;
+    let (a, b, c) = ("a".to_string(), "b".to_string(), "c".to_string());
+    let members = vec![a.clone(), b.clone(), c.clone()];
+    let listed: std::collections::BTreeSet<&String> = [&a].into_iter().collect();
+    let waiting: std::collections::BTreeSet<String> = [c.clone()].into_iter().collect();
+    assert_eq!(members_to_remove(members.clone(), &listed, &waiting, false), vec![b.clone()], "b is gone; c is still being sent");
+    assert!(members_to_remove(members.clone(), &listed, &waiting, true).is_empty(), "a cut listing proves nothing");
+    assert_eq!(members_to_remove(members, &listed, &Default::default(), false), vec![b, c]);
+}
+
+/// The collections push takes only a confirmed link for the photo's own asset.
+#[test]
+fn the_collections_push_does_not_take_a_probable_link_for_the_photos_asset() {
+    use crate::cmd::immich::collections::confirmed_link;
+    let Setup { mut s, one, dir, .. } = setup("push-probable");
+    let l = s.catalog.remote_of(one).next().unwrap().clone();
+    assert_eq!(confirmed_link(&s.catalog, one, &l.account_id).as_deref(), Some("aaaa-1"));
+    let mut probable = l.clone();
+    probable.sync_state = lcc_catalog::SyncState::Probable;
+    s.commit("Make the link probable", lcc_catalog::Catalog::link_remote_op(probable)).unwrap();
+    let got = confirmed_link(&s.catalog, one, &l.account_id);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(got, None);
+}
+
+// ---- downloads of originals (review 9f4f G25, G26, G27)
+
+/// A downloaded original that is not what Immich says it holds (a cut or swapped file: here the
+/// same size, one byte changed) is removed and not adopted: the photo stays link-only and a
+/// retry, once the server serves the right bytes, goes through.
+#[test]
+fn a_download_that_does_not_match_the_asset_is_not_adopted() {
+    let Setup { mut s, state, dir, .. } = setup("fetch-mismatch");
+    let good = png(95);
+    {
+        let mut st = state.lock().unwrap();
+        st.assets.push(asset("l-1", "far.png", &good, json!({"visibility": "timeline"})));
+        st.bytes.insert("l-1".into(), good.clone());
+    }
+    let account = s.catalog.remote_of(PhotoId(1)).next().map(|r| r.account_id.clone()).unwrap_or_default();
+    s.execute("immich.import", &json!({"account": account, "assets": ["l-1"], "mode": "link"})).unwrap();
+    pump_until(&mut s, |_, v| v["import"]["active"] == false);
+    let link_only = s.catalog.photos().find(|p| p.file_name.starts_with("far")).map(|p| p.id).expect("the link-only photo");
+    assert_eq!(s.catalog.photo(link_only).unwrap().preview_only.as_deref(), Some(crate::remote::LINK_ONLY), "precondition");
+    // the server now serves the same number of bytes, one of them different
+    let mut bad = good.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xFF;
+    state.lock().unwrap().bytes.insert("l-1".into(), bad);
+    assert_eq!(s.execute("immich.fetchOriginal", &json!({"id": link_only.0})).unwrap()["started"], true);
+    pump_until(&mut s, |s, _| s.remote.fetching.is_empty());
+    let still_link_only = s.catalog.photo(link_only).unwrap().preview_only.is_some();
+    let error = s.remote.fetch_errors.get(&link_only).cloned();
+    let left: Vec<PathBuf> =
+        std::fs::read_dir(dir.join("lib/Immich/originals/l-1")).into_iter().flatten().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    assert!(still_link_only, "the wrong file was not adopted");
+    assert!(error.as_deref().is_some_and(|e| e.contains("does not match")), "{error:?}");
+    assert!(left.is_empty(), "and it was removed: {left:?}");
+    // the right bytes: a retry works
+    state.lock().unwrap().bytes.insert("l-1".into(), good);
+    assert_eq!(s.execute("immich.fetchOriginal", &json!({"id": link_only.0})).unwrap()["started"], true);
+    pump_until(&mut s, |s, _| s.remote.fetching.is_empty());
+    let adopted = s.catalog.photo(link_only).unwrap().preview_only.is_none();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(adopted, "{:?}", s.remote.fetch_errors);
+}
+
+/// The name for a downloaded file: not a file, not an unfinished download of something else (a
+/// download resumes any `<name>.part` it finds), not one already given out; and a name of 200
+/// characters or more still gets different candidates (the number used to be cut off, so the
+/// search never ended).
+#[test]
+fn a_download_name_is_free_even_for_long_names_and_leftover_part_files() {
+    use crate::cmd::immich::free_name;
+    let dir = lcc_testkit::TempDir::new("lcc-engine-free-name");
+    let mut used = std::collections::BTreeSet::new();
+    let first = free_name(&dir, "a.jpg", &used).unwrap();
+    assert_eq!(first, dir.join("a.jpg"));
+    // an unfinished download of another asset with this name
+    std::fs::write(dir.join("a.jpg.part"), b"half of another asset").unwrap();
+    let second = free_name(&dir, "a.jpg", &used).unwrap();
+    assert_eq!(second, dir.join("a-1.jpg"), "the leftover .part is not resumed");
+    used.insert(second);
+    assert_eq!(free_name(&dir, "a.jpg", &used).unwrap(), dir.join("a-2.jpg"), "and what was handed out is taken");
+    // a name past the 200 characters safe_name keeps
+    let long = format!("{}.jpg", "x".repeat(250));
+    let mut names = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let c = free_name(&dir, &long, &names).expect("a free name");
+        assert!(c.file_name().unwrap().to_string_lossy().chars().count() <= 200);
+        assert!(names.insert(c.clone()), "distinct: {c:?}");
+        std::fs::write(&c, b"x").unwrap();
+    }
+}
+
+// ---- sync guards (review 9f4f G37, G38)
+
+/// An asset that is in Immich's trash because its file is offline (an unmounted external library)
+/// is not a deletion the user made, so nothing is queued for it.
+#[test]
+fn an_offline_trashed_asset_is_not_queued_as_a_deletion() {
+    let Setup { mut s, state, dir, .. } = setup("offline-trash");
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    {
+        let mut st = state.lock().unwrap();
+        let a = st.asset_mut("aaaa-1").unwrap();
+        a["isTrashed"] = json!(true);
+        a["isOffline"] = json!(true);
+        a["updatedAt"] = json!("2026-12-01T00:00:00.000Z");
+    }
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    assert_eq!(r["deletionsQueued"], 0, "offline is not a deletion: {r}");
+    // the same asset trashed by a person is queued
+    {
+        let mut st = state.lock().unwrap();
+        let a = st.asset_mut("aaaa-1").unwrap();
+        a["isOffline"] = json!(false);
+        a["updatedAt"] = json!("2026-12-01T00:00:01.000Z");
+    }
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r["deletionsQueued"], 1, "{r}");
+}
+
+/// What may move the sync cursor: an `updatedAt` up to the run start plus the slack, not beyond.
+#[test]
+fn the_sync_cursor_does_not_follow_a_far_future_date() {
+    use crate::cmd::immich::sync::cursor_may_reach;
+    let horizon = lcc_immich::sync::instant("2026-12-08T12:00:00.000Z").map(|t| t + 3_600_000);
+    assert!(cursor_may_reach("2026-12-08T13:00:00.000Z", horizon), "at the horizon");
+    assert!(!cursor_may_reach("2026-12-08T13:00:01.000Z", horizon), "a second past it");
+    assert!(cursor_may_reach("2026-12-08T11:59:59.000Z", horizon), "before it");
+    assert!(!cursor_may_reach("2099-01-01T00:00:00.000Z", horizon), "a clock gone wrong");
+    assert!(cursor_may_reach("2099-01-01T00:00:00.000Z", None), "no horizon (the run start did not parse): as before");
+    assert!(cursor_may_reach("not a time", horizon), "a time that cannot be read is not judged");
+}
+
+/// End to end: one asset dated in 2099 does not pin the cursor, so a change made after the run is
+/// still found by the next incremental run.
+#[test]
+fn a_far_future_asset_does_not_stop_later_changes_from_syncing() {
+    let Setup { mut s, state, dir, .. } = setup("cursor-future");
+    {
+        let mut st = state.lock().unwrap();
+        st.asset_mut("bbbb-2").unwrap()["updatedAt"] = json!("2099-01-01T00:00:00.000Z");
+    }
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    {
+        let mut st = state.lock().unwrap();
+        let a = st.asset_mut("aaaa-1").unwrap();
+        a["exifInfo"]["description"] = json!("Changed on Immich");
+        a["updatedAt"] = json!("2026-12-08T23:00:00.000Z");
+    }
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    let files: Vec<PathBuf> = std::fs::read_dir(dir.join("lib/Immich/sync")).unwrap().filter_map(|e| e.ok().map(|e| e.path())).collect();
+    let state_json: Value = serde_json::from_slice(&std::fs::read(&files[0]).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!state_json["syncedUntil"].as_str().unwrap_or_default().starts_with("2099"), "the cursor: {}", state_json["syncedUntil"]);
+    assert!(r["pulled"].as_u64().unwrap_or(0) >= 1, "the later change was found: {r}");
+}
+
+/// A keyword marked "don't include on export" that is also a tag on the Immich asset (the publish
+/// original's XMP puts it there) is left alone by the sync on every run: not pulled, and not read
+/// as "removed in the catalog" on the second run.
+#[test]
+fn an_export_excluded_keyword_is_not_removed_from_immich_on_a_later_run() {
+    let Setup { mut s, state, one, dir, .. } = setup("excluded-kw");
+    let mut meta = s.catalog.photo(one).unwrap().meta.clone();
+    meta.keywords = vec!["Private|Home".into()];
+    s.catalog.apply(Op::SetMeta { id: one, meta: Box::new(meta) }).unwrap();
+    s.catalog
+        .apply(Op::SetKeyword {
+            path: "Private|Home".into(),
+            info: Some(lcc_catalog::keywords::KeywordInfo { include_on_export: false, ..Default::default() }),
+        })
+        .unwrap();
+    {
+        let mut st = state.lock().unwrap();
+        let a = st.asset_mut("aaaa-1").unwrap();
+        a["tags"] = json!([{"id": "tag-ph", "value": "Private/Home"}]);
+        a["updatedAt"] = json!("2026-12-01T00:00:00.000Z");
+    }
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    {
+        let mut st = state.lock().unwrap();
+        st.asset_mut("aaaa-1").unwrap()["updatedAt"] = json!("2026-12-01T00:00:05.000Z");
+    }
+    assert_eq!(s.execute("immich.sync", &json!({})).unwrap()["ok"], true);
+    let tags = remote_tags(&state, "aaaa-1");
+    let kws = s.catalog.photo(one).unwrap().meta.keywords.clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(tags, vec!["Private/Home".to_string()], "the Immich tag stays");
+    assert_eq!(kws, vec!["Private|Home".to_string()], "and so does the keyword");
+}
+
+// ---- stack sync keeps what is not linked (review 9f4f G5)
+
+/// An Immich stack that holds a photo not linked to the catalog (a phone's JPEG, a publish render)
+/// is not deleted and re-created from the linked members: the unlinked one would lose its stack.
+/// The change that would have touched it is left alone, and the run says so.
+#[test]
+fn stack_sync_leaves_an_immich_stack_that_holds_an_unlinked_photo() {
+    let Setup { mut s, state, one, two, dir, .. } = setup("stacks-unlinked");
+    // Immich: aaaa-1 on top with bbbb-2 and an asset the catalog does not know
+    state.lock().unwrap().stacks.push(vec!["aaaa-1".into(), "bbbb-2".into(), "zzzz-9".into()]);
+    // the catalog stacks the same two photos with bbbb-2 on top
+    s.execute("stack.group", &json!({"ids": [two.0, one.0], "top": two.0})).unwrap();
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    let stacks = state.lock().unwrap().stacks.iter().filter(|x| x.len() >= 2).cloned().collect::<Vec<_>>();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stacks, vec![vec!["aaaa-1".to_string(), "bbbb-2".to_string(), "zzzz-9".to_string()]], "the stack is as it was: {r}");
+    assert!(r["errors"].to_string().contains("left alone"), "the run says so: {r}");
+}
+
+/// When the Immich stack's primary is not linked, the linked rest is compared under the catalog's
+/// top, so a stack that already matches is no change (it used to read as a conflict every run).
+#[test]
+fn a_stack_with_an_unlinked_primary_is_not_a_change_every_run() {
+    let Setup { mut s, state, one, two, dir, .. } = setup("stacks-unlinked-primary");
+    state.lock().unwrap().stacks.push(vec!["zzzz-9".into(), "aaaa-1".into(), "bbbb-2".into()]);
+    s.execute("stack.group", &json!({"ids": [two.0, one.0], "top": two.0})).unwrap();
+    let r = s.execute("immich.sync", &json!({})).unwrap();
+    let stacks = state.lock().unwrap().stacks.iter().filter(|x| x.len() >= 2).cloned().collect::<Vec<_>>();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(stacks.len(), 1);
+    assert_eq!(stacks[0].len(), 3, "untouched: {stacks:?}");
+    assert_eq!((r["stacks"]["toImmich"].as_u64(), r["stacks"]["toCatalog"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert!(!r["errors"].to_string().contains("left alone"), "{r}");
+}
+
+// ---- background results and the library they started in (review 9f4f G13)
+
+/// A download that finishes after another library was opened must not repoint that library's
+/// same-numbered photo at the file: the result is dropped, and the library's own fetch state is not
+/// carried over.
+#[test]
+fn a_download_that_finishes_in_another_library_is_not_adopted() {
+    let Setup { mut s, state, dir, .. } = setup("fetch-other-library");
+    let png95 = png(95);
+    {
+        let mut st = state.lock().unwrap();
+        st.assets.push(asset("l-1", "far.png", &png95, json!({"visibility": "timeline"})));
+        st.bytes.insert("l-1".into(), png95.clone());
+    }
+    let account = s.catalog.remote_of(PhotoId(1)).next().map(|r| r.account_id.clone()).unwrap_or_default();
+    s.execute("immich.import", &json!({"account": account, "assets": ["l-1"], "mode": "link"})).unwrap();
+    pump_until(&mut s, |_, v| v["import"]["active"] == false);
+    let link_only = s.catalog.photos().find(|p| p.file_name.starts_with("far")).map(|p| p.id).expect("the link-only photo");
+    assert_eq!(s.execute("immich.fetchOriginal", &json!({"id": link_only.0})).unwrap()["started"], true);
+    // another library is opened while the download runs
+    s.renew_library_identity();
+    assert!(s.remote.fetching.is_empty(), "the old library's fetch state is forgotten");
+    // let the worker finish, then take in what it sent
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(50));
+        s.execute("remote.pump", &json!({"sync": false, "sha1": false})).unwrap();
+    }
+    let still_link_only = s.catalog.photo(link_only).unwrap().preview_only.is_some();
+    let errors = s.remote.fetch_errors.clone();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(still_link_only, "the result of the other library's download was not applied");
+    assert!(errors.is_empty(), "and it left nothing behind: {errors:?}");
+}
+
+/// A background people import that comes back after a library switch writes nothing, and releases
+/// its key with an answer that says why.
+#[test]
+fn a_people_import_that_finishes_in_another_library_writes_nothing() {
+    let Setup { mut s, dir, .. } = setup("people-other-library");
+    let r = s.execute("immich.importPeople", &json!({"background": true})).unwrap();
+    assert_eq!(r["started"], true, "{r}");
+    let key = r["key"].as_str().unwrap().to_string();
+    s.renew_library_identity();
+    let t = Instant::now();
+    let answer = loop {
+        let a = s.execute("immich.answer", &json!({"key": key})).unwrap();
+        if a["done"] == true || t.elapsed() > Duration::from_secs(10) {
+            break a;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let regions: usize = s.catalog.photos().map(|p| p.meta.regions.len()).sum();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(answer["done"], true, "{answer}");
+    assert_eq!(answer["result"]["error"]["kind"], "libraryChanged", "{answer}");
+    assert_eq!(regions, 0, "no face was written");
+}
+
+// ---- link identity (review 9f4f G35)
+
+/// A probable link (same name, time and size) is not "the original already on Immich": publishing
+/// the original uploads it, and the probable asset is left for the user to confirm.
+#[test]
+fn publish_does_not_treat_a_probable_link_as_the_original() {
+    use crate::cmd::immich::publish::linked_original;
+    let Setup { mut s, one, dir, .. } = setup("publish-probable");
+    let l = s.catalog.remote_of(one).next().unwrap().clone();
+    assert_eq!(linked_original(&s, one, &l.account_id).as_deref(), Some("aaaa-1"), "a confirmed link is the original");
+    let mut probable = l.clone();
+    probable.sync_state = lcc_catalog::SyncState::Probable;
+    s.commit("Make the link probable", lcc_catalog::Catalog::link_remote_op(probable)).unwrap();
+    let linked = linked_original(&s, one, &l.account_id);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(linked, None, "a probable link is not the original");
+}
+
+// ---- the sidecar push (review 9f4f G1, G29, G30, G31, G36)
+
+fn updates_of(state: &Shared, asset: &str) -> Vec<Value> {
+    state.lock().unwrap().updates.iter().filter(|(a, _)| a == asset).map(|(_, b)| b.clone()).collect()
+}
+
+/// A favourite set on the phone is not cleared by the push, whatever the photo's own flag: the
+/// account's rule for favourites is pull-only here, and with the default two-way rule a photo that
+/// is not a Pick still does not unfavourite what the phone favourited.
+#[test]
+fn the_sidecar_push_does_not_clear_the_favourite_set_in_immich() {
+    let Setup { mut s, state, one, dir, .. } = setup("sidecar-fav");
+    {
+        let mut st = state.lock().unwrap();
+        st.asset_mut("aaaa-1").unwrap()["isFavorite"] = json!(true);
+    }
+    assert_eq!(s.catalog.photo(one).unwrap().flag, lcc_catalog::Flag::None, "precondition: not a Pick");
+    // the default rules: two-way
+    s.execute("immich.pushSidecars", &json!({"ids": [one.0]})).unwrap();
+    assert_eq!(remote(&state, "aaaa-1")["isFavorite"], json!(true), "two-way: a blank catalog value does not clear Immich's");
+    // a Pick is sent under the default rule…
+    s.catalog.apply(Op::SetFlag { id: one, flag: lcc_catalog::Flag::Pick }).unwrap();
+    s.execute("immich.pushSidecars", &json!({"ids": [one.0]})).unwrap();
+    let sent: Vec<Value> = updates_of(&state, "aaaa-1").iter().filter_map(|u| u.get("isFavorite").cloned()).collect();
+    assert_eq!(sent, vec![json!(true)], "a Pick is sent as a favourite");
+    // …but not when the account's rule for favourites is pull-only
+    s.execute("immich.setSync", &json!({"config": {"rules": {"favorite": {"direction": "fromImmich"}}}})).unwrap();
+    state.lock().unwrap().asset_mut("aaaa-1").unwrap()["isFavorite"] = json!(false);
+    let before = updates_of(&state, "aaaa-1").len();
+    s.execute("immich.pushSidecars", &json!({"ids": [one.0]})).unwrap();
+    let favs: Vec<Value> = updates_of(&state, "aaaa-1").iter().skip(before).filter_map(|u| u.get("isFavorite").cloned()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(favs.is_empty(), "favourites are From Immich: the push sends none ({favs:?})");
+}
+
+/// A rating of 0 stars or an empty caption does not clear Immich's, and what the catalog has is sent.
+#[test]
+fn the_sidecar_push_sends_values_and_never_clears_them() {
+    let Setup { mut s, state, one, two, dir, .. } = setup("sidecar-values");
+    // photo two: nothing in the catalog, Immich has 4 stars and a description (from setup)
+    s.execute("immich.pushSidecars", &json!({"ids": [two.0]})).unwrap();
+    let a = remote(&state, "bbbb-2");
+    assert_eq!(a["exifInfo"]["rating"], 4, "not cleared");
+    assert_eq!(a["exifInfo"]["description"], "From Immich", "not emptied");
+    // photo one: a rating and a caption are sent
+    s.execute("photo.rate", &json!({"ids": [one.0], "rating": 3})).unwrap();
+    let mut meta = s.catalog.photo(one).unwrap().meta.clone();
+    meta.caption = "Beach day".into();
+    s.catalog.apply(Op::SetMeta { id: one, meta: Box::new(meta) }).unwrap();
+    s.execute("immich.pushSidecars", &json!({"ids": [one.0]})).unwrap();
+    let a = remote(&state, "aaaa-1");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(a["exifInfo"]["rating"], 3);
+    assert_eq!(a["exifInfo"]["description"], "Beach day");
+}
+
+/// A mistyped target is an error, not "no target": it must not turn into every linked photo.
+#[test]
+fn a_mistyped_sidecar_target_is_refused() {
+    let Setup { mut s, state, dir, .. } = setup("sidecar-target");
+    for cmd in ["immich.pushSidecars", "immich.pullSidecars"] {
+        assert!(s.execute(cmd, &json!({"ids": "12"})).is_err(), "{cmd} ids as a string");
+        assert!(s.execute(cmd, &json!({"id": "12"})).is_err(), "{cmd} id as a string");
+        assert!(s.execute(cmd, &json!({"ids": [1, "x"]})).is_err(), "{cmd} a bad entry");
+    }
+    let sent = state.lock().unwrap().updates.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sent, 0, "nothing was sent");
+}
+
+/// The push labels the capture time with the zone of the asset's own capture time, as the sync
+/// does, not with the zone of `localDateTime` (a local wall time carrying a literal `Z`).
+#[test]
+fn the_sidecar_push_keeps_the_zone_of_the_assets_capture_time() {
+    let Setup { mut s, state, one, dir, .. } = setup("sidecar-zone");
+    {
+        let mut st = state.lock().unwrap();
+        let a = st.asset_mut("aaaa-1").unwrap();
+        a["exifInfo"]["dateTimeOriginal"] = json!("2024-03-04T05:06:07+02:00");
+        a["localDateTime"] = json!("2024-03-04T05:06:07.000Z");
+    }
+    s.catalog.apply(Op::SetCaptured { id: one, captured: Some("2024-03-04T06:00:00".into()) }).unwrap();
+    s.execute("immich.pushSidecars", &json!({"ids": [one.0]})).unwrap();
+    let sent: Vec<Value> = updates_of(&state, "aaaa-1").iter().filter_map(|u| u.get("dateTimeOriginal").cloned()).collect();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(sent, vec![json!("2024-03-04T06:00:00+02:00")], "the asset's own offset, not the Z of localDateTime");
+}
+
+/// A tag the server refuses is a failed photo, not a pushed one: the run's summary counts it.
+#[test]
+fn a_refused_tag_makes_the_sidecar_push_report_a_failure() {
+    let Setup { mut s, state, one, dir, .. } = setup("sidecar-tag-refused");
+    let mut meta = s.catalog.photo(one).unwrap().meta.clone();
+    meta.keywords = vec!["Trip|Paris".into()];
+    s.catalog.apply(Op::SetMeta { id: one, meta: Box::new(meta) }).unwrap();
+    state.lock().unwrap().tag_refused.push("aaaa-1".into());
+    let r = s.execute("immich.pushSidecars", &json!({"ids": [one.0]})).unwrap();
+    let last = s.remote.sidecars.last.clone().unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(r["pushed"], 0, "{r}");
+    assert_eq!(r["failed"].as_array().map(Vec::len), Some(1), "{r}");
+    assert!(r["failed"].to_string().contains("refused"), "{r}");
+    assert!(last["failed"].as_u64().unwrap_or(0) >= 1, "the panel's summary says so too: {last}");
+}
+
+/// The summary a finished run leaves for the panel counts a fatal error and the tag and refresh
+/// errors, not just the failed photos.
+#[test]
+fn the_sidecar_summary_counts_every_kind_of_failure() {
+    let out = json!({"direction": "push", "pushed": 0, "failed": [], "errors": ["offline"], "refreshErrors": ["sidecar discovery: x"]});
+    let s = crate::cmd::immich::sidecars::summary(&out, "now");
+    assert_eq!(s["failed"], 2, "{s}");
+    assert_eq!(s["errors"].as_array().map(Vec::len), Some(2), "{s}");
 }

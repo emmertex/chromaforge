@@ -348,6 +348,7 @@ fn install(app: &mut LccApp, ctx: &egui::Context) {
             }
             if v.field("exit").as_bool().unwrap_or(false) {
                 // the installer or the replacement script needs this process gone
+                app.app_closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
