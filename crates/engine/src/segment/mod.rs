@@ -1584,3 +1584,17 @@ mod tests {
         assert!(detail_region(&damaged, 1.0).is_none());
     }
 }
+
+#[cfg(all(test, feature = "sam"))]
+mod readable_examples_tests {
+    use super::readable_examples;
+
+    /// Stored examples this build can't read are not "no examples yet": the error names the real cause.
+    #[test]
+    fn unreadable_stored_examples_are_not_reported_as_none_taught() {
+        let none = readable_examples(Vec::new(), "Dress").unwrap_err();
+        assert!(none.contains("no examples yet"), "{none}");
+        let unreadable = readable_examples(vec![serde_json::Value::Null, serde_json::json!({"x": 1})], "Dress").unwrap_err();
+        assert!(unreadable.contains("2 stored example") && unreadable.contains("none can be read"), "{unreadable}");
+    }
+}
