@@ -701,9 +701,12 @@ impl Session {
     /// photo ids mean other photos now).
     pub(crate) fn renew_library_identity(&mut self) {
         self.library_identity = std::sync::Arc::new(());
-        self.remote.fetching.clear();
-        self.remote.fetch_errors.clear();
-        self.remote.versions.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.remote.fetching.clear();
+            self.remote.fetch_errors.clear();
+            self.remote.versions.clear();
+        }
     }
 
     /// Take over what the thumbnail cache wrote under its name of before (`.jpg` files, which
