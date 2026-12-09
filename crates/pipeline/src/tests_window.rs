@@ -760,6 +760,7 @@ fn with_spot_left_of_in(mut s: DevelopSettings, win: PixelWindow, gap: f64, out:
         source_offset: Some(Point::new(-0.2, 0.05)),
         generated: None,
         auto: None,
+        selection: None,
     };
     let first = crate::spots::spot_reads(&at(0.3), &frame, ow, oh, ppl).map(|(t, _)| t.x1).unwrap_or(0.0);
     // (the box's right edge moves with the centre one for one)
@@ -874,6 +875,7 @@ fn clone_spot(at: (f64, f64)) -> lcc_develop::Spot {
         source_offset: Some(lcc_geom::Point::new(0.1, 0.05)),
         generated: None,
         auto: None,
+        selection: None,
     }
 }
 
