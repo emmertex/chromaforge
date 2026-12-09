@@ -245,10 +245,19 @@ pub(super) mod loaded {
     }
 
     static FACE: Slot<FaceModel> = Mutex::new(None);
+    static FACE_FOR_EDITS: Slot<FaceModel> = Mutex::new(None);
     static PEOPLE: Slot<PeopleModel> = Mutex::new(None);
 
+    /// The face model Detect Faces runs, which may move to the graphics card.
     pub fn face(dir: &Path) -> Result<Arc<FaceModel>, String> {
         get(&FACE, dir, FaceModel::load, "MediaPipe faces")
+    }
+
+    /// The face model whose results a photo's settings keep (Smooth Skin, Retouch). It stays on the processor:
+    /// each graphics card places a face a little differently, and what is kept here shapes the exported pixels,
+    /// so the same photo must get the same answer on every card.
+    pub fn face_for_edits(dir: &Path) -> Result<Arc<FaceModel>, String> {
+        get(&FACE_FOR_EDITS, dir, FaceModel::load, "MediaPipe faces")
     }
 
     pub fn people(dir: &Path) -> Result<Arc<PeopleModel>, String> {
@@ -276,7 +285,7 @@ fn analyse(
 ) -> Result<SkinFound, String> {
     use lcc_segment::people::{PeopleRequest, people_mask};
     let pm = loaded::people(people)?;
-    let fm = loaded::face(face)?;
+    let fm = loaded::face_for_edits(face)?;
     let map = pm.segment(rgb, w, h).map_err(|e| e.to_string())?;
     let faces = fm.faces(rgb, w, h).map_err(|e| e.to_string())?;
     let parts: Vec<String> = match area {
@@ -592,6 +601,27 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Detect Faces moves its model to the graphics card; the one behind Smooth Skin and Retouch is another, so
+    /// what a photo keeps is the processor's answer on every machine.
+    #[cfg(feature = "sam")]
+    #[test]
+    fn what_a_photo_keeps_comes_from_a_face_model_of_its_own() {
+        let Some(root) = std::env::var_os("LC_AI_MODELS_TEST_DIR") else {
+            lcc_testkit::skip!(Model, "LC_AI_MODELS_TEST_DIR is not set");
+            return;
+        };
+        let mut s = crate::Session::with_demo();
+        s.segmenter.models_root = Some(root.into());
+        let Ok(dir) = s.segmenter.require_open_model("face", crate::AiModel::FaceDetector) else {
+            lcc_testkit::skip!(Model, "the face model is not in LC_AI_MODELS_TEST_DIR");
+            return;
+        };
+        let (shared, kept) = (loaded::face(&dir).unwrap(), loaded::face_for_edits(&dir).unwrap());
+        assert!(!std::sync::Arc::ptr_eq(&shared, &kept));
+        assert!(!kept.accelerated());
+        assert!(std::sync::Arc::ptr_eq(&kept, &loaded::face_for_edits(&dir).unwrap()), "loaded once");
+    }
 
     fn face(mesh: bool) -> FoundFace {
         let mut lm = vec![[0.5f32, 0.5]; 478];

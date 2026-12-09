@@ -80,7 +80,7 @@ fn analyse(
 ) -> Result<Vec<RetouchMask>, String> {
     use lcc_segment::people::{PeopleRequest, people_mask_with};
     let pm = super::skin::loaded::people(people)?;
-    let fm = super::skin::loaded::face(face)?;
+    let fm = super::skin::loaded::face_for_edits(face)?;
     let map = pm.segment(rgb, w, h).map_err(|e| e.to_string())?;
     // the faces as People masks see them (confirmed by the people model, left to right), so
     // "person 2" is the same person in Retouch and in a People mask
