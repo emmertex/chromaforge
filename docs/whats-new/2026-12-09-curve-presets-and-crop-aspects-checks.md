@@ -1,0 +1,6 @@
+### Safer point-curve presets and crop ratios
+- Importing point-curve presets now reads only real files of up to 8 MB, checks the file's format and version, and keeps the good presets of a file when one of them is broken. The reply lists every preset it left out and why, what it changed (points moved into range or merged) and any keys it did not know; an import where no file gave a preset is an error that names each file.
+- A preset change that cannot be written to the library preferences (a full disk) is no longer kept in the session: the menu shows what is saved. This holds for saving, deleting and importing presets, as it already did for crop ratios.
+- Point-curve presets are limited to 500, 256 points a curve and 120 characters a name. `curve.reset` refuses a channel that is not a name instead of resetting the whole curve, and takes `rgb` and `luma` for a mask's curve too.
+- Saving a preset from a mask now reports that mask's curve as the current one.
+- Crop ratios: a saved ratio is stored as the pair the crop applies (rounded to hundredths), names compare case-insensitively for accented letters too, names cannot hold control characters, at most 500 can be saved, and `crop.moveAspect` refuses a position past the last one instead of moving to the end.
