@@ -1878,6 +1878,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::quick_set::toast::<m>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/quick_develop.rs::quick_set::toast_error::<e>",
    "class": "failure"
   },
