@@ -1,6 +1,6 @@
 ---
 title: Second window
-description: Show the active photo on a second display.
+description: Show photos on a second display in Grid, Loupe, Compare, Survey or Slideshow.
 sidebar:
   order: 17
 ---
@@ -9,9 +9,22 @@ import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-- **Window ▸ Second Window** (⌘F11) opens the active photo, fitted, in its own native window with its own render.
-- Drag it to the second monitor. Where there are no native windows (web), it is a floating panel.
-- Loupe only: no grid, compare or survey in it.
+- **Window ▸ Second Window** (`Cmd/Ctrl+F11`) opens a second window with its own render. Drag it to the second monitor. Where there are no native windows (web), it is a floating panel.
+- **Window ▸ Secondary Display** picks what it shows; the bar at the top of the window switches too.
+
+| Mode | Shows | Classic keymap |
+|---|---|---|
+| **Grid** | The photos the main window shows | `Shift+G` |
+| **Loupe – Normal** | The active photo | `Shift+E` |
+| **Loupe – Live** | The photo under the pointer in the main window's grid | |
+| **Loupe – Locked** | The photo it was locked on, whatever you select next | `Cmd/Ctrl+Shift+Enter` |
+| **Compare** | The main window's compare pair, or the first two selected photos | `Shift+C` |
+| **Survey** | The selected photos | `Shift+N` |
+| **Slideshow** | The photos the main window shows, one after another | `Cmd/Ctrl+Alt+Shift+Enter` |
+
+- **No filters of its own:** Grid, the filmstrip and Slideshow follow the main window's source and filters, in every module. Change a filter anywhere and the second window follows; switching module changes nothing in it.
+- **Filmstrip:** under the loupe, Compare and Survey; the **Filmstrip** button at the top right hides it.
+- **Click** a grid tile or a filmstrip thumbnail to select that photo.
 
 <NeedsImage what="The second window on a second monitor next to the main window" />
 

@@ -2,13 +2,14 @@
 //! shows the grid or the tools. Its mode ([`crate::module::SecondMode`]) is Grid, Loupe (Normal:
 //! the active photo; Live: the photo under the pointer; Locked: a fixed photo), Compare, Survey or
 //! Slideshow; ⇧G / ⇧E / ⇧C / ⇧N / ⌘⇧↩ in the Classic keymap. The window has its own mode
-//! switcher (top), filter bar (`second.filter`, Grid) and filmstrip (`second.filmstrip`), the
-//! same in a native window and in the floating window egui uses where there are none.
+//! switcher (top) and filmstrip (`second.filmstrip`), the same in a native window and in the
+//! floating window egui uses where there are none. It has no filter of its own: its grid,
+//! filmstrip and slideshow show the photos the main window's source and filters pass, whichever
+//! module is on screen (as Lightroom Classic's Secondary Display does).
 
 use egui::{Color32, Rect, Sense, pos2, vec2};
-use lcc_catalog::{Flag, PhotoId};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use lcc_catalog::PhotoId;
+use serde_json::json;
 
 use crate::LccApp;
 use crate::module::SecondMode;
@@ -24,56 +25,9 @@ const MAX_FILM: usize = 500;
 const BAR_H: f32 = 30.0;
 const FILM_H: f32 = 84.0;
 
-/// The secondary window's filter: text in the file name, a minimum rating, picks only.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct SecondFilter {
-    pub text: String,
-    pub rating: u8,
-    pub picks: bool,
-}
-
-impl SecondFilter {
-    fn is_empty(&self) -> bool {
-        self.text.trim().is_empty() && self.rating == 0 && !self.picks
-    }
-}
-
-/// `second.filter {text?, rating?: 0..5, picks?: bool, clear?: bool}`.
-pub fn set_filter(app: &mut LccApp, p: &Value) -> Result<Value, String> {
-    let f = &mut app.ui.second_filter;
-    if p.get("clear").and_then(Value::as_bool).unwrap_or(false) {
-        *f = SecondFilter::default();
-    }
-    if let Some(t) = p.get("text").and_then(Value::as_str) {
-        f.text = t.chars().take(200).collect();
-    }
-    if let Some(r) = p.get("rating") {
-        let r = r.as_u64().filter(|r| *r <= 5).ok_or("second.filter: rating is 0..5")?;
-        f.rating = r as u8;
-    }
-    if let Some(b) = p.get("picks").and_then(Value::as_bool) {
-        f.picks = b;
-    }
-    Ok(json!(app.ui.second_filter))
-}
-
-/// The library's visible photos that pass the secondary filter (at most `max`).
+/// The photos the main window shows (its source and filters; at most `max`).
 pub fn filtered(app: &mut LccApp, max: usize) -> Vec<PhotoId> {
-    let f = &app.ui.second_filter;
-    let all = app.session.visible_cloned();
-    if f.is_empty() {
-        return all.into_iter().take(max).collect();
-    }
-    let needle = f.text.trim().to_lowercase();
-    all.into_iter()
-        .filter(|id| {
-            app.session.catalog.photo(*id).is_some_and(|p| {
-                p.rating >= f.rating && (!f.picks || p.flag == Flag::Pick) && (needle.is_empty() || p.file_name.to_lowercase().contains(&needle))
-            })
-        })
-        .take(max)
-        .collect()
+    app.session.visible_cloned().into_iter().take(max).collect()
 }
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
@@ -110,12 +64,6 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
     let bar = Rect::from_min_size(full.min, vec2(full.width(), BAR_H));
     area.min.y = bar.bottom();
     mode_bar(app, ui, bar);
-    // filter bar (Grid)
-    if app.ui.second_mode == SecondMode::Grid {
-        let fb = Rect::from_min_size(pos2(full.left(), area.top()), vec2(full.width(), BAR_H));
-        area.min.y = fb.bottom();
-        filter_bar(app, ui, fb);
-    }
     // filmstrip (not under the grid or the slideshow)
     let film_on = app.ui.second_filmstrip && !matches!(app.ui.second_mode, SecondMode::Grid | SecondMode::Slideshow);
     if film_on && area.height() > FILM_H * 2.0 {
@@ -153,32 +101,6 @@ fn mode_bar(app: &mut LccApp, ui: &mut egui::Ui, bar: Rect) {
         if resp.clicked() {
             let _ = app.run("second.filmstrip", json!({}));
         }
-    }
-}
-
-fn filter_bar(app: &mut LccApp, ui: &mut egui::Ui, fb: Rect) {
-    ui.painter().rect_filled(fb, 0.0, Color32::from_gray(32));
-    let mut f = app.ui.second_filter.clone();
-    let mut x = fb.left() + 8.0;
-    let r = Rect::from_min_size(pos2(x, fb.top() + 4.0), vec2(180.0, BAR_H - 8.0));
-    ui.put(r, egui::TextEdit::singleline(&mut f.text).hint_text(crate::i18n::tr("File name")));
-    register(ui.ctx(), "field:secondFilterText", r);
-    x = r.right() + 12.0;
-    for n in 0..=5u8 {
-        let label = if n == 0 { crate::i18n::tr("Any").to_string() } else { format!("≥{}", "★".repeat(n as usize)) };
-        let w = 16.0 + ui.painter().layout_no_wrap(label.clone(), egui::FontId::proportional(11.0), Color32::WHITE).size().x;
-        let r = Rect::from_min_size(pos2(x, fb.top() + 4.0), vec2(w, BAR_H - 8.0));
-        if ui.put(r, egui::Button::new(egui::RichText::new(label).size(11.0)).selected(f.rating == n)).clicked() {
-            f.rating = n;
-        }
-        register(ui.ctx(), format!("secondFilterRating:{n}"), r);
-        x = r.right() + 3.0;
-    }
-    let r = Rect::from_min_size(pos2(x + 10.0, fb.top() + 4.0), vec2(90.0, BAR_H - 8.0));
-    ui.put(r, egui::Checkbox::new(&mut f.picks, crate::i18n::tr("Picks only")));
-    register(ui.ctx(), "check:secondFilterPicks", r);
-    if f != app.ui.second_filter {
-        let _ = app.run("second.filter", json!({"text": f.text, "rating": f.rating, "picks": f.picks}));
     }
 }
 

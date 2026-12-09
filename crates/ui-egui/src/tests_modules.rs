@@ -270,9 +270,9 @@ fn screen_modes_and_lights_out() {
 }
 
 /// The secondary window's own controls (here in egui's embedded window, as on the web): the mode
-/// switcher, the filter bar in Grid, the filmstrip under the loupe; clicks select photos.
+/// switcher and the filmstrip under the loupe; clicks select photos. It has no filter of its own.
 #[test]
-fn secondary_window_has_its_own_switcher_filter_and_filmstrip() {
+fn secondary_window_has_its_own_switcher_and_filmstrip() {
     let mut h = demo();
     // every mode shows the window; Locked keeps the photo it opened on
     let id = h.app.session.visible_cloned()[1];
@@ -284,6 +284,13 @@ fn secondary_window_has_its_own_switcher_filter_and_filmstrip() {
         run(&mut h, m, json!({}));
         h.step();
         assert!(has_widget(&h, "view:secondWindow"), "{m}");
+        assert!(
+            !h.app
+                .widgets
+                .iter()
+                .any(|(w, _)| w.starts_with("field:secondFilter") || w.starts_with("secondFilterRating:") || w.starts_with("check:secondFilter")),
+            "the secondary window has no filter bar of its own ({m})"
+        );
     }
 
     run(&mut h, "second.grid", json!({}));
@@ -291,36 +298,80 @@ fn secondary_window_has_its_own_switcher_filter_and_filmstrip() {
     for m in ["grid", "loupe", "live", "locked", "compare", "survey", "slideshow"] {
         assert!(has_widget(&h, &format!("secondMode:{m}")), "{m}");
     }
-    assert!(has_widget(&h, "field:secondFilterText") && has_widget(&h, "secondFilterRating:3"));
-    // the filter narrows the grid: rate one photo ★★★★★, ask for 5 stars
-    let all = h.app.session.visible_cloned();
-    let star = all[2];
-    run(&mut h, "photo.rate", json!({"ids": [star.0], "rating": 5}));
-    let r = h.request("ui.clickWidget", json!({"id": "secondFilterRating:5"}), T);
-    assert_eq!(r["ok"], true, "{r}");
-    h.step();
-    h.step();
-    assert_eq!(h.app.ui.second_filter.rating, 5);
-    assert!(has_widget(&h, &format!("secondTile:{}", star.0)));
-    assert!(!has_widget(&h, &format!("secondTile:{}", all[0].0)), "filtered out");
     // a tile click selects; the switcher's Normal button goes to the loupe with a filmstrip
-    let r = h.request("ui.clickWidget", json!({"id": format!("secondTile:{}", star.0)}), T);
+    let pick = h.app.session.visible_cloned()[2];
+    let r = h.request("ui.clickWidget", json!({"id": format!("secondTile:{}", pick.0)}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
-    assert_eq!(h.app.session.active(), Some(star));
+    assert_eq!(h.app.session.active(), Some(pick));
     let r = h.request("ui.clickWidget", json!({"id": "secondMode:loupe"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     h.step();
     assert_eq!(h.app.ui.second_mode, crate::module::SecondMode::Loupe);
-    assert!(has_widget(&h, &format!("secondFilm:{}", star.0)));
+    assert!(has_widget(&h, &format!("secondFilm:{}", pick.0)));
     run(&mut h, "second.filmstrip", json!({"show": false}));
-    assert!(!has_widget(&h, &format!("secondFilm:{}", star.0)));
-    // bad filter values are errors
-    let r = h.request("engine.execute", json!({"command": "second.filter", "params": {"rating": 9}}), T);
-    assert_eq!(r["ok"], false, "{r}");
-    run(&mut h, "second.filter", json!({"clear": true}));
-    assert_eq!(h.app.ui.second_filter, crate::panels::second::SecondFilter::default());
+    assert!(!has_widget(&h, &format!("secondFilm:{}", pick.0)));
+    // the old filter command is gone: an error, not a panic
+    let r = h.request("engine.execute", json!({"command": "second.filter", "params": {"rating": 3}}), T);
+    assert_eq!(r["ok"], false, "second.filter should be an unknown command: {r}");
+    h.step();
+    assert!(has_widget(&h, "view:secondWindow"), "the window survives the bad command");
+}
+
+/// The tiles the secondary Grid draws, in order.
+fn second_tiles(h: &Headless) -> Vec<String> {
+    h.app.widgets.iter().filter_map(|(w, _)| w.strip_prefix("secondTile:").map(str::to_string)).collect()
+}
+
+/// The secondary Grid shows the photos the main window's filter passes, whichever module set it,
+/// and a module switch on its own changes nothing in it (Lightroom Classic's Secondary Display has
+/// no filters of its own).
+#[test]
+fn secondary_grid_follows_the_main_windows_filter_in_every_module() {
+    let mut h = demo();
+    run(&mut h, "second.grid", json!({}));
+    h.step();
+    let everything = second_tiles(&h);
+    assert!(everything.len() > 2, "the demo library fills the secondary grid: {everything:?}");
+    // the main window's rating filter narrows the secondary grid to what the main window shows
+    let star = h.app.session.visible_cloned()[2];
+    run(&mut h, "photo.rate", json!({"ids": [star.0], "rating": 5}));
+    run(&mut h, "library.filter", json!({"rating": 5}));
+    h.step();
+    let shown: Vec<String> = h.app.session.visible_cloned().iter().map(|p| p.0.to_string()).collect();
+    assert!(shown.contains(&star.0.to_string()) && shown.len() < everything.len(), "the filter narrows the main window: {shown:?}");
+    assert_eq!(second_tiles(&h), shown, "the secondary grid follows the main window's filter");
+    // a module switch alone changes nothing in the secondary window
+    for m in ["module.develop", "module.map", "module.book", "module.slideshow", "module.print", "module.web", "module.library"] {
+        run(&mut h, m, json!({}));
+        h.step();
+        assert_eq!(second_tiles(&h), shown, "after {m}, the secondary grid is unchanged");
+    }
+    // a filter change made outside Library shows there too
+    run(&mut h, "module.develop", json!({}));
+    run(&mut h, "library.clearFilter", json!({}));
+    h.step();
+    assert_eq!(second_tiles(&h), everything, "clearing the filter in Develop brings every photo back");
+    // nothing passes the main window's filter: the secondary grid is empty
+    run(&mut h, "library.filter", json!({"text": "no-such-photo-anywhere"}));
+    h.step();
+    assert!(second_tiles(&h).is_empty(), "nothing passes the main window's filter");
+    assert!(has_widget(&h, "view:secondWindow"));
+}
+
+/// A `ui.json` written before the secondary window lost its filter still loads: the old
+/// `secondFilter` value is dropped and every other setting kept.
+#[test]
+fn an_old_secondary_filter_in_saved_settings_is_dropped_on_load() {
+    let mut v = serde_json::to_value(crate::UiState::default()).unwrap();
+    assert!(v.get("secondFilter").is_none(), "the secondary filter is no longer saved");
+    v["secondFilter"] = json!({"text": "IMG", "rating": 3, "picks": true});
+    v["secondFilmstrip"] = json!(false);
+    v["secondMode"] = serde_json::to_value(crate::module::SecondMode::Survey).unwrap();
+    let back: crate::UiState = serde_json::from_value(v).unwrap();
+    assert!(!back.second_filmstrip, "the other secondary settings survive");
+    assert_eq!(back.second_mode, crate::module::SecondMode::Survey);
 }
 
 /// Develop's tools are the row under its histogram (Lightroom Classic): a click on the tool in use

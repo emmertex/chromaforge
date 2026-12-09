@@ -978,7 +978,6 @@ pub const SHELL_COMMANDS: &[crate::menus::UiCommand] = &[
     ("second.compare", "Secondary Compare", None, "Window>Secondary Display"),
     ("second.survey", "Secondary Survey", None, "Window>Secondary Display"),
     ("second.slideshow", "Secondary Slideshow", None, "Window>Secondary Display"),
-    ("second.filter", "Secondary Window Filter", None, ""),
     ("second.filmstrip", "Secondary Filmstrip", None, "Window>Secondary Display"),
     ("photo.flagToggle", "Toggle Flagged Status", None, "Photo>Set Flag"),
     // the Slideshow module (crate::slideshow_ui)
@@ -1131,7 +1130,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
         return second(app, mode);
     }
     match id {
-        "second.filter" => crate::panels::second::set_filter(app, p),
         // Classic and Compact: the list of every task under the module bar's activity area ({open?: bool}; toggles without)
         "view.activityList" => {
             let open = bool_param(p, "open").unwrap_or(!app.activity_list);
