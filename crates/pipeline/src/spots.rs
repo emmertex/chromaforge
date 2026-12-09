@@ -909,7 +909,7 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                     FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
                     if !fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed) {
                         let mut gone = cancelled_fills();
-                        gone.push((key, seed));
+                        gone.push(key);
                         if gone.len() > 64 {
                             gone.remove(0);
                         }
