@@ -1692,7 +1692,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         // each picture's corners on the view, when it says where it lies (`Some(None)`: drawn as it
         // is; `None`: it can't be drawn for this view)
         let quad_of = |t: &crate::render::Tex, own: bool| -> Option<Option<[Pos2; 4]>> {
-            let (Some(have), Some(want)) = (t.placement.filter(|_| placed(t) && crop_view.is_none()), view_place) else {
+            let (Some(have), Some(want)) = (t.placement.filter(|_| placed(t)), view_place) else {
                 return Some(None);
             };
             // a picture with another look (the as-shot preview of a photo with a preset since)
@@ -1709,7 +1709,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             if lcc_engine::placement::is_identity(&uv, 1e-3) {
                 return Some(None);
             }
-            placed_quad(r, &uv).map(Some)
+            stand_in_quad(crop_view.as_ref().filter(|_| r == img_rect), r, &uv).map(Some)
         };
         // the first picture that fills the view (as it is, or cut to the crop); else the first that
         // fills part of it, where it lies
@@ -3074,11 +3074,24 @@ pub struct LoupeDrawn {
     pub known: bool,
 }
 
-/// Where a picture's corners go on screen when the view `r` shows the part of it whose corners
-/// (top-left, top-right, bottom-right, bottom-left of `r`) are `uv` on it
+/// Where a stand-in picture's corners go on screen for the view `r`, `uv` being where the view lies on the
+/// picture ([`lcc_engine::placement::stand_in_uv`]). The Crop tool (`crop_view`) asks for the whole photo,
+/// laid out turned as the tool holds it: a picture of the cropped photo (the loupe's render from before the
+/// tool opened) goes where it lies inside that, never stretched over all of it.
+pub(crate) fn stand_in_quad(crop_view: Option<&CropView>, r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
+    let on = match crop_view {
+        Some(v) => v.photo,
+        None => [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
+    };
+    placed_quad(on, uv)
+}
+
+/// Where a picture's corners go on screen when the view whose corners (top-left, top-right,
+/// bottom-right, bottom-left) are `on` shows the part of it whose corners are `uv` on it
 /// ([`lcc_engine::placement::stand_in_uv`]). `None` for a degenerate mapping.
-fn placed_quad(r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
-    // uv = u0 + sx (u1 - u0) + sy (u3 - u0), with (sx, sy) across `r` from 0 to 1
+fn placed_quad(on: [Pos2; 4], uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
+    // uv = u0 + sx (u1 - u0) + sy (u3 - u0), with (sx, sy) across the view from 0 to 1
+    let [p0, p1, _, p3] = on;
     let [u0, u1, _, u3] = *uv;
     let (ax, ay) = (u1[0] - u0[0], u1[1] - u0[1]);
     let (bx, by) = (u3[0] - u0[0], u3[1] - u0[1]);
@@ -3090,7 +3103,7 @@ fn placed_quad(r: Rect, uv: &[[f64; 2]; 4]) -> Option<[Pos2; 4]> {
         let (dx, dy) = (c[0] - u0[0], c[1] - u0[1]);
         let sx = (dx * by - bx * dy) / det;
         let sy = (ax * dy - dx * ay) / det;
-        pos2(r.left() + (sx as f32) * r.width(), r.top() + (sy as f32) * r.height())
+        p0 + (p1 - p0) * (sx as f32) + (p3 - p0) * (sy as f32)
     };
     let q = [at([0.0, 0.0]), at([1.0, 0.0]), at([1.0, 1.0]), at([0.0, 1.0])];
     q.iter().all(|p| p.x.is_finite() && p.y.is_finite()).then_some(q)
