@@ -835,9 +835,11 @@ mod tests {
         assert!(!begin(&mut app, &ctx, exposure));
         assert_eq!(errors(&app), 1, "the refusal is shown");
         assert!(app.ui.dragging_control.is_none() && app.session.interaction.is_none());
-        // a step: refused, shown
+        // a step: refused, shown (the same text is not shown twice, so the first refusal's toast is cleared to count this one)
+        app.ui.toasts.clear();
         assert!(!set_value(&mut app, &ctx, "light.exposure", 1.0));
-        assert_eq!(errors(&app), 2);
+        assert_eq!(errors(&app), 1, "the refused step is shown");
+        app.ui.toasts.clear();
         // the end of a drag whose interaction the engine no longer has (or never had) is not an error, and clears the state
         app.gesture = Some(Gesture::HistogramDrag { control: "light.exposure", value: 1.0 });
         app.ui.dragging_control = Some("light.exposure".into());
@@ -852,7 +854,7 @@ mod tests {
         assert!(set_value(&mut app, &ctx, "light.exposure", 1.0));
         finish(&mut app, &ctx);
         assert!(app.session.interaction.is_none() && app.ui.dragging_control.is_none());
-        assert_eq!(errors(&app), 2, "nothing more was reported");
+        assert_eq!(errors(&app), 0, "nothing more was reported");
     }
 
     /// One frame of `interact` over `plot` with the given pointer events (a real egui pass, so the press, the
