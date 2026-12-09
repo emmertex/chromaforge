@@ -90,7 +90,10 @@ fn a_generated_patch_renders_under_later_white_balance_and_exposure() {
     let before = pixel(&mut s, 0.5, 0.5);
     let plan = s.execute("genfill.plan", &json!({"provider": "stability", "variations": 2})).unwrap();
     assert_eq!((plan["requests"].as_u64(), plan["soft"].as_bool()), (Some(2), Some(false)), "{plan}");
-    let r = s.execute("spot.generate", &json!({"provider": "stability", "variations": 2})).unwrap();
+    // two paid requests are confirmed first
+    let e = s.execute("spot.generate", &json!({"provider": "stability", "variations": 2})).unwrap_err().to_string();
+    assert!(e.contains("paid requests"), "{e}");
+    let r = s.execute("spot.generate", &json!({"provider": "stability", "variations": 2, "confirm": true})).unwrap();
     assert_eq!(r["generated"]["variants"], 2, "{r}");
     let id = s.active().unwrap();
     let sp = s.develop_of(id).unwrap().spots[0].clone();
@@ -359,5 +362,142 @@ fn retry_fetches_an_accepted_generation_instead_of_paying_again() {
     assert_eq!(posts(&mock), 1, "fetched, not bought again");
     assert!(shown(&s, 0).is_some());
     assert!(s.genfill.resume.is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_large_or_unnamed_mask_is_confirmed_before_it_is_removed() {
+    let mut s = Session::with_demo();
+    let id = s.active().unwrap();
+    // a mask over a third of the photo: refused with the question, nothing changed
+    let r = s.execute("mask.add", &json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.35, "ry": 0.45, "feather": 0})).unwrap();
+    let big = r["id"].as_u64().or(s.active_mask.map(u64::from)).unwrap();
+    let e = s.execute("spot.fromMask", &json!({"mask": big})).unwrap_err().to_string();
+    assert!(e.contains("Remove the whole") && e.contains("% of the photo"), "{e}");
+    assert!(s.develop_of(id).unwrap().spots.is_empty() && s.develop_of(id).unwrap().masks.len() == 1);
+    // the app is told what to ask
+    let pending = s.genfill.pending_removal.clone().unwrap();
+    assert_eq!((pending.mask as u64, pending.mode.as_str()), (big, "fill"));
+    assert!(pending.question.contains("Remove the whole"));
+    // confirmed, it goes through
+    s.execute("spot.fromMask", &json!({"mask": big, "confirm": true})).unwrap();
+    assert_eq!(s.develop_of(id).unwrap().spots.len(), 1);
+    // a small selected mask is not assumed: with no `mask` given it asks first
+    let r = s.execute("mask.add", &json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.05, "ry": 0.05, "feather": 0})).unwrap();
+    let small = r["id"].as_u64().or(s.active_mask.map(u64::from)).unwrap();
+    s.active_mask = Some(small as u32);
+    let e = s.execute("spot.fromMask", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Choose the area to remove"), "{e}");
+    s.execute("spot.fromMask", &json!({"mask": small})).unwrap();
+}
+
+#[test]
+fn the_question_names_the_mask_and_its_share() {
+    use crate::cmd::genfill::large_removal;
+    assert!(large_removal("Subject", 0.38, true).unwrap().contains("'Subject' mask area, 38% of the photo"));
+    assert!(large_removal("Subject", 0.02, true).is_none());
+    assert!(large_removal("Subject", 0.02, false).is_some());
+}
+
+#[test]
+fn every_selected_area_is_generated_not_only_the_first() {
+    let dir = temp("two-areas");
+    let (mut s, mock) = session(&dir, blue());
+    s.execute("genfill.setKey", &json!({"provider": "stability", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "stability", "accept": true})).unwrap();
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.25, 0.3]], "size": 0.03})).unwrap();
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.75, 0.7]], "size": 0.03})).unwrap();
+    let id = s.active().unwrap();
+    let plan = s.execute("genfill.plan", &json!({"provider": "stability", "index": 0})).unwrap();
+    assert_eq!(plan["areas"], 2, "the estimate counts both areas: {plan}");
+    // two areas mean two sets of paid requests: confirmed first
+    let e = s.execute("spot.generate", &json!({"provider": "stability", "index": 0, "all": true})).unwrap_err().to_string();
+    assert!(e.contains("paid requests"), "two areas are confirmed first: {e}");
+    s.execute("spot.generate", &json!({"provider": "stability", "index": 0, "all": true, "confirm": true})).unwrap();
+    let d = s.develop_of(id).unwrap();
+    assert!(d.spots.iter().all(|sp| sp.shown_gen().is_some()), "both areas should show a generated fill: {:?}", d.spots.iter().map(|sp| sp.generated.is_some()).collect::<Vec<_>>());
+    let sent = mock.seen().into_iter().filter(|x| x.path.starts_with("/v2beta/")).count();
+    assert!(sent >= 2, "one request per area, saw {sent}");
+}
+
+#[test]
+fn a_remove_instruction_is_sent_as_a_remove_not_painted_as_a_description() {
+    use crate::genfill::effective_prompt;
+    assert_eq!(effective_prompt("remove red patch from skin. Leave the necklace as it is"), "");
+    assert_eq!(effective_prompt("  Erase the sign"), "");
+    assert_eq!(effective_prompt("get rid of the cable"), "");
+    assert_eq!(effective_prompt("a lawn"), "a lawn");
+    assert_eq!(effective_prompt("removed paint on a wall"), "removed paint on a wall");
+    let dir = temp("remove-words");
+    let (mut s, mock) = session(&dir, blue());
+    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    s.execute("spot.generate", &json!({"provider": "bfl", "prompt": "remove red patch from skin. Leave the necklace as it is"})).unwrap();
+    let paths: Vec<String> = mock.seen().into_iter().map(|x| x.path).collect();
+    assert!(paths.iter().any(|p| p.contains("erase")), "the erase service should run: {paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("fill")), "the fill service would paint the words: {paths:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Our side of a generation is right: what the service is sent has no overlay colour in it, and what it returns is
+/// applied in display space as it was returned (no dark blob from a wrong transfer curve, no swapped channels).
+#[test]
+fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
+    let dir = temp("round-trip");
+    let sent: Arc<std::sync::Mutex<Option<(usize, usize, Vec<u8>, Vec<u8>)>>> = Arc::default();
+    let seen = sent.clone();
+    // the surroundings' own mean colour: a correct application leaves no visible patch
+    let filler: Filler = Arc::new(move |w, h, rgb, mask, v| {
+        *seen.lock().unwrap() = Some((w, h, rgb.to_vec(), mask.to_vec()));
+        (mean_filler())(w, h, rgb, mask, v)
+    });
+    let (mut s, _mock) = session(&dir, filler);
+    s.execute("genfill.setKey", &json!({"provider": "bfl", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "bfl", "accept": true})).unwrap();
+    let before = pixel(&mut s, 0.5, 0.5);
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.03})).unwrap();
+    s.execute("spot.generate", &json!({"provider": "bfl"})).unwrap();
+    let (w, h, rgb, mask) = sent.lock().unwrap().clone().expect("the provider was sent a request");
+    assert_eq!((rgb.len(), mask.len()), (w * h * 3, w * h));
+    // the mask marks a hole (white = fill), and a small one
+    let hole = mask.iter().filter(|m| **m >= 128).count();
+    assert!(hole > 0 && hole < w * h / 2, "hole {hole} of {}", w * h);
+    // no overlay colour in the image: the mask's red must not be baked into the crop
+    let red = rgb.chunks_exact(3).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
+    assert!(red * 200 < w * h, "{red} strongly red pixels in the request image");
+    // the patch, applied: the middle of the hole sits at its surroundings' brightness and colour (display space)
+    let after = pixel(&mut s, 0.5, 0.5);
+    let mut ring = [0.0f32; 3];
+    let dirs = [(0.08, 0.0), (-0.08, 0.0), (0.0, 0.08), (0.0, -0.08), (0.057, 0.057), (-0.057, 0.057), (0.057, -0.057), (-0.057, -0.057)];
+    for (dx, dy) in dirs {
+        let p = pixel(&mut s, 0.5 + dx, 0.5 + dy);
+        for c in 0..3 {
+            ring[c] += f32::from(p[c]) / dirs.len() as f32;
+        }
+    }
+    for c in 0..3 {
+        assert!((f32::from(after[c]) - ring[c]).abs() < 40.0, "channel {c}: patch {after:?} vs surroundings {ring:?} (before {before:?})");
+    }
+    assert!(after.iter().take(3).map(|v| u32::from(*v)).sum::<u32>() > 60, "a near-black patch: {after:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_model_openai_will_not_give_falls_back_to_the_next_and_says_so() {
+    let dir = temp("model-fallback");
+    let (mut s, mock) = session(&dir, blue());
+    s.execute("genfill.setKey", &json!({"provider": "openai", "key": KEY})).unwrap();
+    s.execute("genfill.consent", &json!({"provider": "openai", "accept": true})).unwrap();
+    s.execute("spot.add", &json!({"mode": "generate", "points": [[0.5, 0.5]], "size": 0.04})).unwrap();
+    let first = lcc_genfill::cloud::OPENAI_MODELS[0];
+    let second = lcc_genfill::cloud::OPENAI_MODELS[1];
+    mock.reject_model(first);
+    let r = s.execute("spot.generate", &json!({"provider": "openai"})).unwrap();
+    let models: Vec<Option<String>> = mock.seen().into_iter().filter(|x| x.path == "/v1/images/edits").map(|x| x.model).collect();
+    assert_eq!(models, vec![Some(first.to_string()), Some(second.to_string())], "one refused try, one that worked: {models:?}");
+    let note = r["warnings"].to_string();
+    assert!(note.contains(first) && note.contains(second), "the user is told which model made it: {note}");
+    assert!(s.develop_of(s.active().unwrap()).unwrap().spots[0].shown_gen().is_some());
     let _ = std::fs::remove_dir_all(dir);
 }

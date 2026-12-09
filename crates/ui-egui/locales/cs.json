@@ -2610,5 +2610,6 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Zkopíruje fotografie ze zvolené složky do této složky; v kontrole to můžeš změnit",
   "Add to My Photos…": "Přidat do mých fotografií…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Prohlédne fotografie v této složce a pak je přidá do katalogu tam, kde jsou; žádný soubor se nemění",
-  "Base curve": "Základní křivka"
+  "Base curve": "Základní křivka",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Nechte prázdné, aby se odstranilo to, co je namalováno. Text popisuje, co se má do oblasti namalovat."
 }

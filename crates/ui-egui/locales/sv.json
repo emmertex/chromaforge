@@ -2466,5 +2466,6 @@
   "Import to This Folder…": "Importera till den här mappen…",
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Kopierar fotona i en mapp du väljer till den här mappen; i granskningen kan du ändra det",
   "Add to My Photos…": "Lägg till i Mina foton…",
-  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Granskar fotona i den här mappen och lägger sedan till dem i katalogen där de ligger; ingen fil rörs"
+  "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Granskar fotona i den här mappen och lägger sedan till dem i katalogen där de ligger; ingen fil rörs",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Lämna tomt för att ta bort det målade. Texten beskriver vad som ska målas in."
 }

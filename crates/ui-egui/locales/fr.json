@@ -4048,5 +4048,6 @@
   "Copies the photos of a folder you choose into this folder; the review lets you change that": "Copie les photos d'un dossier que vous choisissez dans ce dossier ; la révision permet de le changer",
   "Add to My Photos…": "Ajouter à Mes photos…",
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "Passe en revue les photos de ce dossier, puis les ajoute au catalogue là où elles sont ; aucun fichier n'est touché",
-  "Base curve": "Courbe de base"
+  "Base curve": "Courbe de base",
+  "Leave empty to remove what's painted. Text describes what to paint in.": "Laissez vide pour supprimer ce qui est peint. Le texte décrit ce qu'il faut peindre à la place."
 }

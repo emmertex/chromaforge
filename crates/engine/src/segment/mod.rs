@@ -1179,7 +1179,9 @@ impl Session {
                         polled.changed = true;
                         let mode = removal.unwrap_or_default();
                         if let Err(e) = self.execute("spot.fromMask", &serde_json::json!({"mask": mask, "mode": mode, "deleteMask": true})) {
-                            self.drop_detect_mask(photo, mask);
+                            if self.genfill.pending_removal.as_ref().is_none_or(|p| p.mask != mask) {
+                                self.drop_detect_mask(photo, mask);
+                            }
                             polled.messages.push(e.to_string());
                         }
                     }

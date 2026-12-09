@@ -569,7 +569,7 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
 /// square root of the linear values (closer to how differences are seen than linear light, where
 /// highlights would dominate every match) and squares the result back.
 #[allow(clippy::too_many_arguments)]
-fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bool], bw: usize, bh: usize, seed: u64) {
+fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bool], bw: usize, bh: usize, seed: u64) -> bool {
     // one more pixel than drawn: the completion's edge never shows
     let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| in_hole(*a)).collect::<Vec<_>>(), 1);
     let exclude: Vec<bool> = exclude.iter().zip(&hole).map(|(e, h)| *e && !*h).collect();
@@ -578,14 +578,34 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bo
     let params = lcc_inpaint::CompleteParams { seed, ..Default::default() };
     // (`None`, with nothing to cancel it, means the exclusions leave no whole patch to copy from: the membrane then,
     // never an unguided completion, which would copy from the faces and the other spots they are there to keep out)
-    let out = lcc_inpaint::complete_guided(bw, bh, 3, &flat, &hole, &guide, &params, &|| false)
+    let stop = fill_cancel();
+    let out = lcc_inpaint::complete_guided(bw, bh, 3, &flat, &hole, &guide, &params, &|| stop.load(std::sync::atomic::Ordering::Relaxed))
         .ok()
-        .flatten()
+        .flatten();
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+    let out = out
         .unwrap_or_else(|| lcc_inpaint::membrane_fill(bw, bh, 3, &flat, &hole));
     let (pixels, _) = out.as_chunks::<3>();
     for (d, v) in src.iter_mut().zip(pixels) {
         *d = v.map(|c| c * c);
     }
+    true
+}
+
+/// Set by the "Filling spots" row's cancel: a fill being solved stops, and is left out of the picture.
+pub fn fill_cancel() -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    static FLAG: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicBool>> = std::sync::OnceLock::new();
+    FLAG.get_or_init(Default::default).clone()
+}
+
+/// Fills the user cancelled, by key: left out of renders until the spot or the photo around it changes
+/// (a new key), so a cancelled fill is not started again by the next render.
+static FILLS_CANCELLED: std::sync::Mutex<Vec<u128>> = std::sync::Mutex::new(Vec::new());
+
+fn cancelled_fills() -> std::sync::MutexGuard<'static, Vec<u128>> {
+    FILLS_CANCELLED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// How far Fill and Generate grow the painted area by themselves (to take in an object's soft
@@ -668,7 +688,77 @@ fn fills() -> std::sync::MutexGuard<'static, FillCache> {
     CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The keys (and seeds) of the fills solved so far, in order (tests).
+/// The folder solved fills are also kept in, so a restart or another session of the same library takes them instead of
+/// solving them again (a big fill takes a minute): the library's own folder, set by the engine. `None`: memory only.
+static FILL_DISK: std::sync::Mutex<Option<std::path::PathBuf>> = std::sync::Mutex::new(None);
+
+/// Most files kept in the fill folder; the least recently written are removed past it.
+const FILL_DISK_FILES: usize = 400;
+const FILL_MAGIC: &[u8; 8] = b"CFFILL1\0";
+
+/// Where fills are kept on disk (`None`: nowhere). The key already covers the box's pixels, the stroke and the seed.
+pub fn set_fill_cache_dir(dir: Option<std::path::PathBuf>) {
+    let mut d = FILL_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *d != dir {
+        *d = dir;
+    }
+}
+
+fn fill_file(key: u128) -> Option<std::path::PathBuf> {
+    let d = FILL_DISK.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()?;
+    Some(d.join(format!("{key:032x}.fill")))
+}
+
+/// A fill kept on disk, `pixels` long; `None` when absent, damaged or of another size.
+fn fill_from_disk(key: u128, pixels: usize) -> Option<Vec<[f32; 3]>> {
+    let bytes = std::fs::read(fill_file(key)?).ok()?;
+    let body = bytes.strip_prefix(FILL_MAGIC.as_slice())?;
+    if body.len() != pixels.checked_mul(12)? {
+        return None;
+    }
+    let (px, _) = body.as_chunks::<12>();
+    let v: Vec<[f32; 3]> = px
+        .iter()
+        .map(|c| [0, 4, 8].map(|o| c.get(o..o + 4).and_then(|b| <[u8; 4]>::try_from(b).ok()).map_or(f32::NAN, f32::from_le_bytes)))
+        .collect();
+    v.iter().all(|p| p.iter().all(|c| c.is_finite())).then_some(v)
+}
+
+/// Keep a solved fill on disk (best effort: a full disk or a missing folder just means it is solved again next time).
+fn fill_to_disk(key: u128, v: &[[f32; 3]]) {
+    let Some(path) = fill_file(key) else { return };
+    let Some(dir) = path.parent() else { return };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(8 + v.len() * 12);
+    bytes.extend_from_slice(FILL_MAGIC);
+    for p in v {
+        for c in p {
+            bytes.extend_from_slice(&c.to_le_bytes());
+        }
+    }
+    let tmp = path.with_extension("fill.tmp");
+    if std::fs::write(&tmp, &bytes).is_err() || std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // keep the folder bounded
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "fill"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    if files.len() > FILL_DISK_FILES {
+        files.sort();
+        for (_, f) in files.iter().take(files.len() - FILL_DISK_FILES * 3 / 4) {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// The keys of the fills solved so far, in order (tests).
 #[cfg(test)]
 static FILLS_SOLVED: std::sync::Mutex<Vec<(u128, u64)>> = std::sync::Mutex::new(Vec::new());
 
@@ -802,13 +892,30 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 .enumerate()
                 .filter(|(_, e)| **e)
                 .fold(0u128, |h, (i, _)| h.rotate_left(7) ^ (i as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-            let cached = fills().get(key);
+            if cancelled_fills().contains(&key) {
+                continue;
+            }
+            // the memory lock is released before the disk is read (a held guard would deadlock the put)
+            let in_memory = fills().get(key);
+            let cached = in_memory.or_else(|| {
+                let v = std::sync::Arc::new(fill_from_disk(key, bw * bh)?);
+                fills().put(key, v.clone());
+                Some(v)
+            });
             src = match cached {
                 Some(done) => done.as_ref().clone(),
                 None => {
                     #[cfg(test)]
                     FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
-                    fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
+                    if !fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed) {
+                        let mut gone = cancelled_fills();
+                        gone.push((key, seed));
+                        if gone.len() > 64 {
+                            gone.remove(0);
+                        }
+                        continue;
+                    }
+                    fill_to_disk(key, &src);
                     fills().put(key, std::sync::Arc::new(src.clone()));
                     src
                 }
@@ -1017,6 +1124,36 @@ mod tests {
         let mut b = striped_with_blot(w, h, 7);
         apply(&mut b, &[fill_spot()], &frame, frame.px_per_long(w));
         assert!(solved()[mid..].iter().all(|(k, _)| !first.contains(k)), "the second render solved it again");
+        assert_eq!(a.data, b.data);
+    }
+
+    /// A solved fill is kept in the library's fill folder: after the memory cache is gone (a restart) the same
+    /// render takes it from there, with the same pixels, without solving.
+    #[test]
+    fn a_solved_fill_survives_a_restart_on_disk() {
+        let dir = std::env::temp_dir().join(format!("lcc-fills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        set_fill_cache_dir(Some(dir.clone()));
+        let (w, h) = (230, 150);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let mut a = striped_with_blot(w, h, 9);
+        apply(&mut a, &[fill_spot()], &frame, frame.px_per_long(w));
+        let files = std::fs::read_dir(&dir).map(|r| r.flatten().count()).unwrap_or(0);
+        assert!(files >= 1, "the solved fill was not written to {}", dir.display());
+        // a restart: the memory cache is empty
+        fills().entries.clear();
+        fills().bytes = 0;
+        let mid = FILLS_SOLVED.lock().unwrap().len();
+        let mut b = striped_with_blot(w, h, 9);
+        apply(&mut b, &[fill_spot()], &frame, frame.px_per_long(w));
+        // other tests solve fills at the same time: only the keys kept in this folder count
+        let kept: Vec<u128> = std::fs::read_dir(&dir)
+            .map(|r| r.flatten().filter_map(|e| u128::from_str_radix(e.path().file_stem()?.to_str()?, 16).ok()).collect())
+            .unwrap_or_default();
+        let solved_again: Vec<u128> = FILLS_SOLVED.lock().unwrap()[mid..].iter().copied().filter(|k| kept.contains(k)).collect();
+        set_fill_cache_dir(None);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(solved_again.is_empty(), "the fill was solved again instead of read from disk");
         assert_eq!(a.data, b.data);
     }
 

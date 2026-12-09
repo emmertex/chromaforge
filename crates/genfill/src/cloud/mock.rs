@@ -37,6 +37,8 @@ pub struct Seen {
     /// Size of the image it received.
     pub image: Option<(usize, usize)>,
     pub store_io: Option<String>,
+    /// The model an OpenAI edit asked for.
+    pub model: Option<String>,
 }
 
 struct State {
@@ -50,6 +52,8 @@ struct State {
     /// Requests whose path starts with the prefix are read whole and then the connection is closed without a reply,
     /// this many more times (a connection that breaks after the request arrived).
     drops: Mutex<Vec<(String, usize)>>,
+    /// OpenAI models answered with `400 The model '…' does not exist`.
+    rejected: Mutex<Vec<String>>,
 }
 
 /// A running mock server; it stops when dropped.
@@ -108,6 +112,7 @@ impl MockServer {
             next: AtomicU64::new(1),
             stop: AtomicBool::new(false),
             drops: Mutex::new(Vec::new()),
+            rejected: Mutex::new(Vec::new()),
         });
         let st = state.clone();
         std::thread::Builder::new().name("genfill-mock".into()).spawn(move || {
@@ -129,6 +134,11 @@ impl MockServer {
     /// (they count as seen): what a network failure after the request reached the provider looks like.
     pub fn drop_next(&self, prefix: &str, times: usize) {
         self.state.drops.lock().unwrap_or_else(PoisonError::into_inner).push((prefix.to_string(), times));
+    }
+
+    /// Answer OpenAI edits that ask for `model` with the 400 the real service gives for a model the account cannot use.
+    pub fn reject_model(&self, model: &str) {
+        self.state.rejected.lock().unwrap_or_else(PoisonError::into_inner).push(model.to_string());
     }
 
     /// Requests seen so far.
@@ -249,7 +259,12 @@ fn handle(mut s: TcpStream, st: &State) {
                 return reply_json(&mut s, 400, &json!({"error": {"message": "image and mask must be PNGs of the same size"}}));
             };
             seen.image = Some((w, h));
+            seen.model = get("model").and_then(|v| String::from_utf8(v).ok());
+            let refused = seen.model.clone().filter(|m| openai && st.rejected.lock().unwrap_or_else(PoisonError::into_inner).contains(m));
             record(seen);
+            if let Some(m) = refused {
+                return reply_json(&mut s, 400, &json!({"error": {"message": format!("The model '{m}' does not exist.")}}));
+            }
             if openai {
                 let n: u32 = get("n").and_then(|v| String::from_utf8(v).ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 10);
                 // like the real endpoint, the result has the requested size

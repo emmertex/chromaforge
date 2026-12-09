@@ -384,6 +384,8 @@ mod tests_mask_landing;
 #[cfg(test)]
 mod tests_mask_menus;
 #[cfg(test)]
+mod tests_remove_no_mask_buttons;
+#[cfg(test)]
 mod tests_mask_range_pick;
 #[cfg(test)]
 mod tests_mask_recolor;
@@ -2295,6 +2297,12 @@ impl LccApp {
         }
         if let Some(e) = polled.messages.into_iter().last() {
             self.ai_error(ctx, e, None);
+        }
+        // a removal that waits for the user's yes (a big or unnamed mask): ask
+        if self.ui.dialog.is_none()
+            && let Some(p) = self.session.genfill.pending_removal.take()
+        {
+            self.ui.dialog = Some(crate::state::Dialog::ConfirmRemoval { mask: p.mask, mode: p.mode, question: p.question });
         }
         let seg = &self.session.segmenter;
         if seg.busy() || seg.pending_clicks().is_some() {

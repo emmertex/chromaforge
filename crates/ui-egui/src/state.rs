@@ -2865,6 +2865,13 @@ pub enum Dialog {
         count: usize,
         all: bool,
     },
+    /// Confirm a removal that takes a big part of the photo, or from a mask nobody named
+    /// (`spot.fromMask` with `confirm`): `question` names the mask and its share.
+    ConfirmRemoval {
+        mask: u32,
+        mode: String,
+        question: String,
+    },
     /// Confirm moving photos dropped on a Folders row into that folder on disk
     /// (`photo.moveToFolder`). `name`: the folder's name, as the question says it.
     MovePhotos {

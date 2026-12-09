@@ -247,6 +247,7 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
     if r.committed() {
         app.ui.genfill.plan = None;
     }
+    ui.label(RichText::new(crate::i18n::tr("Leave empty to remove what's painted. Text describes what to paint in.")).size(11.0).color(t.text_dim));
     // each variation is a paid result: 1 unless the user asks for more (remembered)
     let usd_each = current.field("usdPerImage").as_f64().unwrap_or(0.0);
     ui.horizontal(|ui| {
@@ -299,8 +300,10 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         let r = ui.add(egui::Label::new(RichText::new(crate::i18n::tr(e)).size(11.0).color(t.caution)).wrap());
         register(ui.ctx(), "genfill:refused", r.rect);
     } else {
-        let requests = plan.field("requests").as_u64().unwrap_or(1);
-        let usd = plan.field("usd").as_f64().unwrap_or(0.0);
+        // every area without a fill goes out with it: the count and cost are for all of them
+        let areas = plan.field("areas").as_u64().unwrap_or(1).max(1);
+        let requests = plan.field("requests").as_u64().unwrap_or(1) * areas;
+        let usd = plan.field("usd").as_f64().unwrap_or(0.0) * areas as f64;
         let line = crate::i18n::tr_format!(
             "About ${usd} · {requests} request(s), billed to your {name} account",
             usd = format!("{usd:.2}"),
@@ -464,7 +467,7 @@ pub fn start(app: &mut LccApp, ctx: &egui::Context, provider: &str, index: usize
 /// Remove panel's Retry.
 pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, variations: u32) -> Result<Value, String> {
     app.session.genfill.last = None;
-    app.run("spot.generate", json!({"index": index, "provider": provider, "prompt": prompt, "variations": variations})).map_err(|e| {
+    app.run("spot.generate", json!({"index": index, "provider": provider, "prompt": prompt, "variations": variations, "confirm": true, "all": true})).map_err(|e| {
         let e = e.to_string();
         app.session.genfill.last = Some(Err(e.clone()));
         e
