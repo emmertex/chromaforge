@@ -168,6 +168,8 @@
   "Last checked {n} minutes ago": "ბოლოს შემოწმდა {n} წუთის წინ",
   "Last checked {n} seconds ago": "ბოლოს შემოწმდა {n} წამის წინ",
   "Last import: {mapped} brought over, {dropped} left out": "ბოლო იმპორტი: გადმოტანილია {mapped}, გამოტოვებულია {dropped}",
+  "Last opened {date}": "ბოლოს გახსნილი: {date}",
+  "Last opened {n} days ago": "ბოლოს გახსნილი: {n} დღის წინ",
   "Last synced on {date}": "ბოლო სინქრონიზაცია: {date}",
   "Last synced {n} h ago": "ბოლო სინქრონიზაცია {n} სთ-ის წინ",
   "Last synced {n} min ago": "ბოლო სინქრონიზაცია {n} წთ-ის წინ",

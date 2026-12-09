@@ -29,8 +29,9 @@ sidebar:
 
 ### Catalog
 - **Location** of the open catalog, **Open Catalog…** and **New Catalog…**.
-- **At launch**: open the last catalog, or **Ask me** (lists recent catalogs, and a click on one opens it; holding Alt/Option as the window appears
-  asks once).
+- **At launch**: open the last catalog, or **Ask me** (lists recent catalogs with when each was last opened, and a click on one opens it; the **X** on a row, shown on the
+  highlighted row and the one under the pointer, or on every row on a touch screen, removes it from the list and leaves the catalog where it is;
+  holding Alt/Option as the window appears asks once).
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
 ### Startup and updates
