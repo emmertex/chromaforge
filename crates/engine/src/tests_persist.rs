@@ -331,3 +331,41 @@ fn a_change_a_durable_snapshot_saved_is_not_appended_again_when_the_log_reset_fa
     assert_eq!((p.rating, p.flag), (2, Flag::Pick));
     assert_eq!((r.replayed, r.failed), (1, 0), "only the change after the snapshot replays: {r:?}");
 }
+
+/// A library's prefs.json with a `cropAspects` that isn't an object (a hand-edited or newer file) still opens: that list
+/// is the default and every other preference is read, the file is not set aside as damaged.
+#[test]
+fn a_crop_aspects_value_of_the_wrong_kind_does_not_discard_the_other_preferences() {
+    for bad in [json!(5), json!("wide"), json!([1, 2]), json!(null), json!({"custom": 3, "hidden": "all"})] {
+        let files = MemStore::new();
+        files.set("prefs.json", serde_json::to_vec(&json!({"holdView": true, "cropAspects": bad})).unwrap());
+        let mut s = Session::new();
+        let stores = LibraryStores { dir: "prefs".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
+        s.open_library_in(stores, true).unwrap();
+        assert!(s.hold_view, "the other preferences are read ({bad})");
+        assert_eq!(s.crop_aspects, Default::default(), "{bad}");
+        let keys: Vec<String> = files.files.lock().unwrap().keys().cloned().collect();
+        assert!(!keys.iter().any(|k| k.contains("corrupt")), "prefs.json was set aside as damaged ({bad}): {keys:?}");
+    }
+}
+
+/// Lists in presets.json cut to their limit say so (the next save writes the cut list back).
+#[test]
+fn a_profile_list_cut_to_its_limit_on_load_is_reported() {
+    let ids: Vec<String> = (0..10_001).map(|i| format!("lut:{i}")).collect();
+    let files = MemStore::new();
+    files.set("presets.json", serde_json::to_vec(&json!({"profileHidden": ids})).unwrap());
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "cut".into(), catalog: Box::new(MemStore::new()), files: Box::new(files), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    assert_eq!(s.profile_hidden.len(), 10_000);
+    let w = s.take_library_warnings();
+    assert!(w.iter().any(|m| m.contains("profileHidden") && m.contains("10001")), "{w:?}");
+    // within the limit: nothing to say
+    let files = MemStore::new();
+    files.set("presets.json", serde_json::to_vec(&json!({"profileHidden": ["a", "b"]})).unwrap());
+    let mut s = Session::new();
+    let stores = LibraryStores { dir: "kept".into(), catalog: Box::new(MemStore::new()), files: Box::new(files), on_disk: false };
+    s.open_library_in(stores, true).unwrap();
+    assert!(s.take_library_warnings().is_empty());
+}

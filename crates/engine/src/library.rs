@@ -415,6 +415,19 @@ pub(crate) fn library_id(dir: &Path) -> String {
 /// The folder stamps of the last poll ([`crate::folder_watch`]).
 const FOLDER_STAMPS: &str = "folder-stamps.json";
 
+/// The crop aspects as read from prefs.json: a value that isn't an object of the right shape (a hand-edited or
+/// newer file) is the default list, said in the log, never a failure of the whole file (which would set the file
+/// aside and drop every preference with it).
+fn lenient_crop_aspects<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<crate::cmd::crop_aspects::CropAspects, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    if v.is_null() {
+        return Ok(Default::default());
+    }
+    Ok(serde_json::from_value(v)
+        .map_err(|e| log::warn!("library: prefs.json: cropAspects can't be read ({e}); the default aspect list is used"))
+        .unwrap_or_default())
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct PrefsFile {
@@ -439,6 +452,7 @@ struct PrefsFile {
     /// Point-curve presets.
     curve_presets: Vec<crate::cmd::curves::CurvePreset>,
     /// The crop tool's saved and hidden aspect ratios.
+    #[serde(deserialize_with = "lenient_crop_aspects")]
     crop_aspects: crate::cmd::crop_aspects::CropAspects,
     /// Mask effect presets.
     mask_effects: Vec<crate::cmd::mask_effects::MaskEffect>,
@@ -532,6 +546,9 @@ fn poll_compaction(lib: &mut Library) {
         lib.last_error = Some(format!("compaction: {e}"));
     }
 }
+
+/// Most entries read of presets.json's hidden-profile list and camera-body map (a hand-edited file can't grow them without bound).
+const PROFILE_LIST_CAP: usize = 10_000;
 
 /// How long the frame loop waits before retrying a failed append (commands retry at once).
 const RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
@@ -1006,9 +1023,24 @@ impl Session {
             self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
             self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
             // (a hidden id this build doesn't know is kept: a LUT folder may come back)
-            self.profile_hidden = f.profile_hidden.into_iter().take(10_000).collect();
-            self.profile_edits = f.profile_edits.bounded();
-            self.body_profiles = f.body_profiles.into_iter().take(10_000).collect();
+            let (hidden, body_profiles) = (f.profile_hidden.len(), f.body_profiles.len());
+            self.profile_hidden = f.profile_hidden.into_iter().take(PROFILE_LIST_CAP).collect();
+            let edits_read = f.profile_edits.clone();
+            let edits = f.profile_edits.bounded();
+            self.body_profiles = f.body_profiles.into_iter().take(PROFILE_LIST_CAP).collect();
+            // (cut to the limits as before; said, since the next save writes the cut lists back)
+            for (what, read, kept) in
+                [("profileHidden", hidden, self.profile_hidden.len()), ("bodyProfiles", body_profiles, self.body_profiles.len())]
+            {
+                if read > kept {
+                    log::warn!("library: presets.json: {what} lists {read} entries; the first {kept} are kept");
+                    settings.warnings.push(format!("presets.json: {what} lists {read} entries; only the first {kept} are kept."));
+                }
+            }
+            if edits != edits_read {
+                log::warn!("library: presets.json: profileEdits held entries past its limits or without a name; they were dropped");
+            }
+            self.profile_edits = edits;
         }
         stages.mark("settings + presets");
         // view state
