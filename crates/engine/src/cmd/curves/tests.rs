@@ -181,6 +181,67 @@ fn curve_reset_takes_one_channel_vocabulary_and_refuses_what_is_not_a_name() {
     assert!(photo(&s).master.is_empty() && photo(&s).red.is_empty());
 }
 
+/// `develop.curve` and `curve.reset` read channel names through the same list: every point channel name that
+/// `curve.reset` accepts (`luma` included) sets the same channel through `develop.curve`, on the photo and on a mask,
+/// a name that is not a text is refused instead of standing for the master channel, and `PointCurves::channel_mut`
+/// agrees with both.
+#[test]
+fn develop_curve_takes_the_same_channel_names_as_curve_reset() {
+    let mut s = Session::with_demo();
+    s.execute("mask.add", &json!({"kind": "radial"})).unwrap();
+    let mask = s.develop_of(s.active().unwrap()).unwrap().masks[0].id;
+    let pts = json!([[0.0, 0.1], [1.0, 0.9]]);
+    let wanted = |name: &str| match name {
+        "master" | "rgb" | "luma" => PointChannel::Master,
+        "red" => PointChannel::Red,
+        "green" => PointChannel::Green,
+        "blue" => PointChannel::Blue,
+        other => panic!("not a point channel: {other}"),
+    };
+    let point_names: Vec<&str> = reset_channels(true).into_iter().filter(|n| !matches!(*n, "all" | "point")).collect();
+    assert_eq!(point_names, PointChannel::names().collect::<Vec<_>>(), "curve.reset lists the shared vocabulary");
+    for name in point_names {
+        s.execute("curve.reset", &json!({})).unwrap();
+        s.execute("curve.reset", &json!({"mask": mask})).unwrap();
+        s.execute("develop.curve", &json!({"channel": name, "points": pts})).unwrap_or_else(|e| panic!("{name}: {e}"));
+        s.execute("develop.curve", &json!({"channel": name, "points": pts, "mask": mask})).unwrap_or_else(|e| panic!("{name} on a mask: {e}"));
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        let (photo, masked) = (d.curve.points(), d.masks[0].curve.clone());
+        for ch in [PointChannel::Master, PointChannel::Red, PointChannel::Green, PointChannel::Blue] {
+            let set = ch == wanted(name);
+            assert_eq!(!photo.points_of(ch).is_empty(), set, "{name}: photo {ch:?}");
+            assert_eq!(!masked.points_of(ch).is_empty(), set, "{name}: mask {ch:?}");
+        }
+        let mut c = PointCurves::default();
+        assert!(c.channel_mut(name).is_some() && c.channel(name).is_some(), "{name}: PointCurves");
+        // and the same name resets what it set
+        s.execute("curve.reset", &json!({"channel": name})).unwrap();
+        s.execute("curve.reset", &json!({"channel": name, "mask": mask})).unwrap();
+        let d = s.develop_of(s.active().unwrap()).unwrap();
+        assert!(d.curve.points().is_empty() && d.masks[0].curve.is_empty(), "{name} reset");
+    }
+    // not a text: refused (it used to be the master channel), nothing set
+    let before = s.develop_of(s.active().unwrap()).unwrap();
+    for channel in [json!(5), json!(true), json!(["red"]), json!({"red": 1})] {
+        let e = err(&mut s, "develop.curve", json!({"channel": channel, "points": pts}));
+        assert!(e.contains("`channel` must be a channel name"), "{channel}: {e}");
+        assert!(s.execute("develop.curve", &json!({"channel": channel, "points": pts, "mask": mask})).is_err());
+    }
+    // a text that names no channel, any case but lower is one of them
+    for name in ["alpha", "", "Red", "RGB"] {
+        let e = err(&mut s, "develop.curve", json!({"channel": name, "points": pts}));
+        assert!(e.contains("unknown channel") && e.contains("luma"), "{name}: {e}");
+        assert!(PointCurves::default().channel(name).is_none(), "{name}");
+    }
+    assert_eq!(s.develop_of(s.active().unwrap()).unwrap(), before);
+    // absent and null are the master channel
+    for p in [json!({"points": pts}), json!({"channel": null, "points": pts})] {
+        s.execute("develop.curve", &p).unwrap();
+        assert!(!s.develop_of(s.active().unwrap()).unwrap().curve.master.is_empty());
+        s.execute("curve.reset", &json!({})).unwrap();
+    }
+}
+
 /// `mask` is a mask id: a text, a fraction, a negative number or one past `u32` is refused by every point-curve command,
 /// and an id no mask has is an error, not the photo's curve.
 #[test]

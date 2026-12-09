@@ -8,37 +8,13 @@
 
 use std::collections::HashSet;
 
-use lcc_develop::{DevelopSettings, PointCurves, ToneCurve};
+use lcc_develop::{DevelopSettings, PointChannel, PointCurves, ToneCurve};
 use lcc_geom::Point;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, cmd, has_active, str_param};
 use crate::{Result, Session};
-
-/// One of the four point channels. The spellings the `curve.*` commands take for them are listed once, in
-/// [`POINT_CHANNELS`]; everything that reads a channel name goes through [`point_channel`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PointChannel {
-    Master,
-    Red,
-    Green,
-    Blue,
-}
-
-/// Every spelling of a point channel (`rgb` and `luma` are the master channel's other names).
-const POINT_CHANNELS: [(&str, PointChannel); 6] = [
-    ("master", PointChannel::Master),
-    ("rgb", PointChannel::Master),
-    ("luma", PointChannel::Master),
-    ("red", PointChannel::Red),
-    ("green", PointChannel::Green),
-    ("blue", PointChannel::Blue),
-];
-
-fn point_channel(name: &str) -> Option<PointChannel> {
-    POINT_CHANNELS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
-}
 
 /// What `curve.reset` can put back: the whole Tone Curve, its four point curves, its parametric part or one
 /// point channel.
@@ -54,7 +30,7 @@ fn reset_target(name: &str) -> Option<ResetTarget> {
         "all" => Some(ResetTarget::All),
         "point" => Some(ResetTarget::Point),
         "parametric" => Some(ResetTarget::Parametric),
-        other => point_channel(other).map(ResetTarget::Channel),
+        other => PointChannel::parse(other).map(ResetTarget::Channel),
     }
 }
 
@@ -65,7 +41,7 @@ pub fn reset_channels(mask: bool) -> Vec<&'static str> {
     if !mask {
         v.push("parametric");
     }
-    v.extend(POINT_CHANNELS.iter().map(|(n, _)| *n));
+    v.extend(PointChannel::names());
     v
 }
 
@@ -85,10 +61,7 @@ pub fn reset_channel(c: &mut ToneCurve, channel: &str) -> std::result::Result<()
             (c.highlights, c.lights, c.darks, c.shadows) = (d.highlights, d.lights, d.darks, d.shadows);
             (c.split_shadows, c.split_mid, c.split_highlights) = (d.split_shadows, d.split_mid, d.split_highlights);
         }
-        Some(ResetTarget::Channel(PointChannel::Master)) => c.master.clear(),
-        Some(ResetTarget::Channel(PointChannel::Red)) => c.red.clear(),
-        Some(ResetTarget::Channel(PointChannel::Green)) => c.green.clear(),
-        Some(ResetTarget::Channel(PointChannel::Blue)) => c.blue.clear(),
+        Some(ResetTarget::Channel(ch)) => c.point_channel_mut(ch).clear(),
         None => return Err(format!("unknown channel `{channel}` (one of {})", reset_channels(false).join(", "))),
     }
     Ok(())
@@ -98,10 +71,7 @@ pub fn reset_channel(c: &mut ToneCurve, channel: &str) -> std::result::Result<()
 pub fn reset_points(c: &mut PointCurves, channel: &str) -> std::result::Result<(), String> {
     match reset_target(channel) {
         Some(ResetTarget::All | ResetTarget::Point) => *c = PointCurves::default(),
-        Some(ResetTarget::Channel(PointChannel::Master)) => c.master.clear(),
-        Some(ResetTarget::Channel(PointChannel::Red)) => c.red.clear(),
-        Some(ResetTarget::Channel(PointChannel::Green)) => c.green.clear(),
-        Some(ResetTarget::Channel(PointChannel::Blue)) => c.blue.clear(),
+        Some(ResetTarget::Channel(ch)) => c.points_of_mut(ch).clear(),
         Some(ResetTarget::Parametric) | None => {
             return Err(format!("unknown channel `{channel}` for a mask's curve (one of {})", reset_channels(true).join(", ")));
         }
@@ -131,20 +101,21 @@ fn points_of(d: &DevelopSettings, mask: Option<u32>, c: &str) -> Result<PointCur
     }
 }
 
-/// The `channel` parameter of `curve.reset`: absent / null is `all`; anything but a text is an error (a number or a
-/// bool silently resetting the whole curve is worse than a refusal).
-fn channel_param<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
+/// The `channel` parameter of the point-curve commands (`curve.reset`: default `all`; `develop.curve`: default
+/// `master`): absent / null is `default`; anything but a text is an error (a number or a bool silently standing for a
+/// channel, or resetting the whole curve, is worse than a refusal).
+pub(crate) fn channel_param<'a>(p: &'a Value, c: &str, default: &'a str) -> Result<&'a str> {
     match p.get("channel") {
-        None | Some(Value::Null) => Ok("all"),
+        None | Some(Value::Null) => Ok(default),
         Some(Value::String(s)) => Ok(s),
-        Some(other) => Err(bad(c, format!("`channel` must be a channel name (one of {}), not {other}", reset_channels(false).join(", ")))),
+        Some(other) => Err(bad(c, format!("`channel` must be a channel name (a text), not {other}"))),
     }
 }
 
 fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "curve.reset";
     let id = s.active().ok_or_else(|| bad(C, "no active photo"))?;
-    let channel = channel_param(p, C)?;
+    let channel = channel_param(p, C, "all")?;
     let mask = mask_param(p, C)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let what = match mask {

@@ -969,6 +969,49 @@ impl ToneCurve {
         self.green = p.green;
         self.blue = p.blue;
     }
+
+    /// The points of one channel, to change.
+    pub fn point_channel_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+}
+
+/// One of the four point channels of a curve (the Tone Curve's and a mask's local Curve's). The spellings commands
+/// take for them are listed once, in [`PointChannel::NAMES`]; every reader of a channel name goes through
+/// [`PointChannel::parse`] (`develop.curve`, `curve.reset`, [`PointCurves::channel`]), so they can't disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PointChannel {
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+impl PointChannel {
+    /// Every accepted spelling, in the order commands list them: `rgb` and `luma` are the master channel's other names.
+    pub const NAMES: [(&'static str, PointChannel); 6] = [
+        ("master", PointChannel::Master),
+        ("rgb", PointChannel::Master),
+        ("luma", PointChannel::Master),
+        ("red", PointChannel::Red),
+        ("green", PointChannel::Green),
+        ("blue", PointChannel::Blue),
+    ];
+
+    /// The channel `name` spells (exactly, lower case), if any.
+    pub fn parse(name: &str) -> Option<PointChannel> {
+        Self::NAMES.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+    }
+
+    /// The spellings, for an error message.
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        Self::NAMES.iter().map(|(n, _)| *n)
+    }
 }
 
 /// Point curves without a parametric part: a mask's local Curve. Points in 0..1 (in, out); a
@@ -1002,26 +1045,34 @@ impl PointCurves {
         [&self.master, &self.red, &self.green, &self.blue].iter().all(|c| ToneCurve::point_curve_is_identity(c))
     }
 
-    /// Channel `ch`: `master` (also `rgb`), `red`, `green` or `blue`.
-    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+    /// The points of one channel.
+    pub fn points_of(&self, ch: PointChannel) -> &Vec<Point> {
         match ch {
-            "master" | "rgb" => Some(&self.master),
-            "red" => Some(&self.red),
-            "green" => Some(&self.green),
-            "blue" => Some(&self.blue),
-            _ => None,
+            PointChannel::Master => &self.master,
+            PointChannel::Red => &self.red,
+            PointChannel::Green => &self.green,
+            PointChannel::Blue => &self.blue,
         }
+    }
+
+    /// The points of one channel, to change.
+    pub fn points_of_mut(&mut self, ch: PointChannel) -> &mut Vec<Point> {
+        match ch {
+            PointChannel::Master => &mut self.master,
+            PointChannel::Red => &mut self.red,
+            PointChannel::Green => &mut self.green,
+            PointChannel::Blue => &mut self.blue,
+        }
+    }
+
+    /// Channel `ch`, by any spelling in [`PointChannel::NAMES`] (`master`, `rgb`, `luma`, `red`, `green`, `blue`).
+    pub fn channel(&self, ch: &str) -> Option<&Vec<Point>> {
+        PointChannel::parse(ch).map(|c| self.points_of(c))
     }
 
     /// Channel `ch` to change (see [`PointCurves::channel`]).
     pub fn channel_mut(&mut self, ch: &str) -> Option<&mut Vec<Point>> {
-        match ch {
-            "master" | "rgb" => Some(&mut self.master),
-            "red" => Some(&mut self.red),
-            "green" => Some(&mut self.green),
-            "blue" => Some(&mut self.blue),
-            _ => None,
-        }
+        PointChannel::parse(ch).map(|c| self.points_of_mut(c))
     }
 }
 
