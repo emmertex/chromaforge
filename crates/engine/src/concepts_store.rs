@@ -169,10 +169,9 @@ impl ConceptStore {
 pub(crate) struct ConceptState {
     loaded_for: Option<Option<std::path::PathBuf>>,
     store: ConceptStore,
-    /// The file can't be read (or is newer than this build): never overwritten.
-    blocked: bool,
-    /// Why, for the person.
-    blocked_why: String,
+    /// Why the file can't be read (or is newer than this build), for the person: while this is set the file is
+    /// never overwritten.
+    blocked: Option<String>,
 }
 
 impl crate::Session {
@@ -189,44 +188,48 @@ impl crate::Session {
                 Ok(s) => self.concepts.store = s,
                 Err(e) => {
                     log::error!("{e}");
-                    self.concepts.blocked = true;
-                    self.concepts.blocked_why = format!("{e}.");
+                    self.concepts.blocked = Some(format!("{e}."));
                 }
             },
             Err(e) => {
                 log::error!("{FILE}: {e}");
-                self.concepts.blocked = true;
-                self.concepts.blocked_why = format!("{FILE} couldn't be read: {e}.");
+                self.concepts.blocked = Some(format!("{FILE} couldn't be read: {e}."));
             }
         }
     }
 
-    /// The remembered objects.
-    pub fn concept_store(&mut self) -> &ConceptStore {
+    /// The remembered objects, empty when the file can't be read: for tests; the commands ask
+    /// `concept_store_checked`, which says why.
+    #[cfg(test)]
+    pub(crate) fn concept_store(&mut self) -> &ConceptStore {
         self.concepts_load();
         &self.concepts.store
     }
 
     /// The remembered objects, or why they can't be read: a damaged, oversized or newer file is
-    /// an error here, not an empty list (what [`Session::concept_store`] shows of it).
+    /// an error here, not an empty list.
     pub fn concept_store_checked(&mut self) -> Result<&ConceptStore, String> {
         self.concepts_load();
-        if self.concepts.blocked {
-            return Err(self.concepts.blocked_why.clone());
+        match &self.concepts.blocked {
+            Some(why) => Err(why.clone()),
+            None => Ok(&self.concepts.store),
         }
-        Ok(&self.concepts.store)
     }
 
     /// Change the remembered objects and save them: all or nothing (the change is made on a copy
-    /// that replaces the store once the file is written). A session with no library has no file:
-    /// the objects live as long as it does.
+    /// that replaces the store once the file is written). A change that changes nothing (a forget of
+    /// a name that isn't there, a refused rename) writes nothing. A session with no library has no
+    /// file: the objects live as long as it does.
     pub fn with_concepts<T>(&mut self, f: impl FnOnce(&mut ConceptStore) -> T) -> Result<T, String> {
         self.concepts_load();
-        if self.concepts.blocked {
-            return Err(format!("{} It isn't overwritten; move it aside to start a new one.", self.concepts.blocked_why));
+        if let Some(why) = &self.concepts.blocked {
+            return Err(format!("{why} It isn't overwritten; move it aside to start a new one."));
         }
         let mut next = self.concepts.store.clone();
         let out = f(&mut next);
+        if next == self.concepts.store {
+            return Ok(out);
+        }
         let bytes = next.to_bytes()?;
         if let Some(lib) = self.library.as_mut() {
             lib.write_file(FILE, &bytes).map_err(|e| format!("couldn't save {FILE}: {e}"))?;

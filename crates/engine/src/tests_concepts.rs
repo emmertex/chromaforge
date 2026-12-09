@@ -130,6 +130,172 @@ fn an_unreadable_concepts_file_is_reported_and_left_alone() {
     }
 }
 
+/// A `concepts.json` store that can be told to fail its reads or its writes (a full disk, an unreadable file), and
+/// whose other files are in memory.
+#[derive(Clone, Default)]
+struct FaultyFiles {
+    files: lcc_catalog::MemStore,
+    fail_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FaultyFiles {
+    fn on(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl lcc_catalog::Store for FaultyFiles {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        if name == crate::concepts_store::FILE && Self::on(&self.fail_read) {
+            return Err(std::io::Error::other("input/output error"));
+        }
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if name == crate::concepts_store::FILE && Self::on(&self.fail_write) {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "faulty".into()
+    }
+}
+
+/// A session over a library (with the demo photos) whose small files are a [`FaultyFiles`].
+fn session_with_faulty_files() -> (Session, FaultyFiles) {
+    let files = FaultyFiles::default();
+    let mut s = Session::new();
+    let stores = crate::library::LibraryStores {
+        dir: "faulty".into(),
+        catalog: Box::new(lcc_catalog::MemStore::new()),
+        files: Box::new(files.clone()),
+        on_disk: false,
+    };
+    s.open_library_in(stores, true).unwrap();
+    (s, files)
+}
+
+fn file(s: &mut Session) -> Option<Vec<u8>> {
+    s.library.as_mut().unwrap().read_file(crate::concepts_store::FILE).unwrap()
+}
+
+fn names(s: &mut Session) -> Vec<String> {
+    s.concept_store_checked().unwrap().concepts.iter().map(|c| c.name.clone()).collect()
+}
+
+/// All or nothing for a failing FILE WRITE (not only a store too large to serialise): the change is neither kept in
+/// memory nor reported as done, and the file is as it was.
+#[test]
+fn a_change_whose_file_write_fails_leaves_memory_and_file_as_they_were() {
+    use std::sync::atomic::Ordering;
+    let (mut s, files) = session_with_faulty_files();
+    s.with_concepts(|st| st.teach("Dress", 1, json!(null))).unwrap().unwrap();
+    let saved = file(&mut s);
+    assert!(saved.is_some(), "the first change was written");
+    files.fail_write.store(true, Ordering::SeqCst);
+    for attempt in 0..2 {
+        // teach (through the store), rename and forget, each with the disk full
+        let e = s.with_concepts(|st| st.teach("Veil", 2, json!(null))).unwrap_err();
+        assert!(e.contains("couldn't save") && e.contains("disk full"), "{e}");
+        assert_eq!(names(&mut s), ["Dress"], "teach did not stay (attempt {attempt})");
+        let e = refused(&mut s, "concepts.rename", json!({"from": "Dress", "to": "Gown"}));
+        assert!(e.contains("disk full"), "{e}");
+        assert_eq!(names(&mut s), ["Dress"], "rename did not stay");
+        let e = refused(&mut s, "concepts.forget", json!({"name": "Dress"}));
+        assert!(e.contains("disk full"), "{e}");
+        assert_eq!(names(&mut s), ["Dress"], "forget did not stay");
+        assert_eq!(file(&mut s), saved, "the file is untouched");
+    }
+    // the disk comes back: the same change goes through, and what is on disk is what is in memory
+    files.fail_write.store(false, Ordering::SeqCst);
+    s.execute("concepts.rename", &json!({"from": "Dress", "to": "Gown"})).unwrap();
+    assert_eq!(names(&mut s), ["Gown"]);
+    let on_disk = crate::concepts_store::ConceptStore::from_bytes(&file(&mut s).unwrap()).unwrap();
+    assert_eq!(&on_disk, s.concept_store_checked().unwrap());
+}
+
+/// A call that changes nothing writes nothing: a full disk does not turn a forget of a name that isn't there, or a
+/// refused rename, into a failure that is about something else.
+#[test]
+fn a_change_that_changes_nothing_does_not_write_the_file() {
+    use std::sync::atomic::Ordering;
+    let (mut s, files) = session_with_faulty_files();
+    s.with_concepts(|st| st.teach("Dress", 1, json!(null))).unwrap().unwrap();
+    s.with_concepts(|st| st.teach("Veil", 1, json!(null))).unwrap().unwrap();
+    let saved = file(&mut s);
+    files.fail_write.store(true, Ordering::SeqCst);
+    assert_eq!(s.execute("concepts.forget", &json!({"name": "nope"})).unwrap()["forgotten"], false);
+    let e = refused(&mut s, "concepts.rename", json!({"from": "Dress", "to": "veil"}));
+    assert!(e.contains("exists already") && !e.contains("disk full"), "{e}");
+    let e = refused(&mut s, "concepts.rename", json!({"from": "nope", "to": "x"}));
+    assert!(e.contains("no object called") && !e.contains("disk full"), "{e}");
+    // renaming to its own name in another case is a change (the case), so it is written, and fails here
+    let e = refused(&mut s, "concepts.rename", json!({"from": "Dress", "to": "DRESS"}));
+    assert!(e.contains("disk full"), "{e}");
+    assert_eq!(file(&mut s), saved);
+}
+
+/// A concepts file that can't be READ (an I/O error, not a damaged file) is reported by every command, says why, and
+/// is not written over.
+#[test]
+fn a_concepts_file_that_cannot_be_read_is_reported_and_not_written_over() {
+    use std::sync::atomic::Ordering;
+    let files = FaultyFiles::default();
+    lcc_catalog::Store::write_atomic(&mut files.files.clone(), crate::concepts_store::FILE, br#"{"version":1,"concepts":[]}"#).unwrap();
+    files.fail_read.store(true, Ordering::SeqCst);
+    let mut s = Session::new();
+    let stores = crate::library::LibraryStores {
+        dir: "faulty".into(),
+        catalog: Box::new(lcc_catalog::MemStore::new()),
+        files: Box::new(files.clone()),
+        on_disk: false,
+    };
+    s.open_library_in(stores, true).unwrap();
+    let e = refused(&mut s, "concepts.list", json!({}));
+    assert!(e.contains("couldn't be read") && e.contains("input/output error"), "{e}");
+    let e = refused(&mut s, "concepts.find", json!({"name": "Dress"}));
+    assert!(e.contains("couldn't be read"), "the file is the problem, not the name: {e}");
+    let e = refused(&mut s, "concepts.forget", json!({"name": "Dress"}));
+    assert!(e.contains("couldn't be read") && e.contains("isn't overwritten"), "{e}");
+    // the file is still what it was, once it can be read again
+    files.fail_read.store(false, Ordering::SeqCst);
+    assert_eq!(file(&mut s).as_deref(), Some(&br#"{"version":1,"concepts":[]}"#[..]));
+}
+
+/// `concepts.find` that cannot run (an unreadable concepts file, an object that is not there, no model) is refused
+/// before the selection moves to the photo it was asked about.
+#[test]
+fn a_find_that_cannot_run_leaves_the_selection_where_it_was() {
+    let (mut s, _) = session_with_faulty_files();
+    s.segmenter.models_root = Some(std::env::temp_dir().join("no-such-models-folder"));
+    let other = s.visible_cloned().iter().map(|p| p.0).find(|id| Some(*id) != s.active().map(|a| a.0)).unwrap();
+    let selected = s.selection.clone();
+    // not there
+    let e = refused(&mut s, "concepts.find", json!({"name": "Dress", "id": other}));
+    assert!(e.contains("no remembered object"), "{e}");
+    assert_eq!(s.selection, selected);
+    // there, but no model
+    s.with_concepts(|st| st.teach("Dress", 1, json!(null))).unwrap().unwrap();
+    refused(&mut s, "concepts.find", json!({"name": "dress", "id": other}));
+    assert_eq!(s.selection, selected, "no model: the selection did not move");
+    // a file that is damaged
+    let (mut d, _) = session_with_faulty_files();
+    let other = d.visible_cloned().iter().map(|p| p.0).find(|id| Some(*id) != d.active().map(|a| a.0)).unwrap();
+    d.library.as_mut().unwrap().write_file(crate::concepts_store::FILE, b"{ nope").unwrap();
+    let selected = d.selection.clone();
+    let e = refused(&mut d, "concepts.find", json!({"name": "Dress", "id": other}));
+    assert!(e.contains("damaged"), "{e}");
+    assert_eq!(d.selection, selected);
+}
+
 #[cfg(feature = "sam")]
 #[test]
 fn a_taught_object_and_its_concept_recipe_are_found_again_with_sam2() {
