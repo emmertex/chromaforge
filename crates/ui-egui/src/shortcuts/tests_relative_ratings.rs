@@ -102,10 +102,12 @@ fn detail_masking_and_remove_keep_bracket_brush_sizing() {
 /// ⇧`[` / ⇧`]` (feather) keep adjusting the brush while it is held (issue #1179).
 #[test]
 fn alt_brackets_resize_and_refeather_while_masking() {
-    for panel in [RightPanel::Edit, RightPanel::Masking, RightPanel::Remove] {
+    // (the Edit panel: with Lens Blur's brush in hand, which shares the Masking brush's Size)
+    for (panel, tool) in [(RightPanel::Edit, "lensBlurFocus"), (RightPanel::Masking, ""), (RightPanel::Remove, "")] {
         let mut app = app().unwrap();
         app.ui.view = ViewMode::Detail;
         app.ui.right = panel;
+        app.ui.tool = tool.into();
         let ctx = egui::Context::default();
         app.ui.brush_size = 50.0;
         app.ui.brush_feather = 50.0;

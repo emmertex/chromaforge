@@ -5128,6 +5128,9 @@ fn mask_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 // another mask or photo (`LccApp::cancel_brush_gesture`) paints nothing more until
                 // the button is let go
                 _ if !(resp.drag_started() || resp.clicked()) => {}
+                // a press beside the photo (the grey around it) starts no stroke; one that starts on
+                // the photo may run off its edge
+                _ if !press_on_photo(ui, resp, map) => {}
                 _ => {
                     app.brush_live = None;
                     let mut pressure = Vec::new();

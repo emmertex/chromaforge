@@ -601,6 +601,12 @@ pub(crate) fn switch_brush_preset(app: &mut LccApp, slot: u8) -> Value {
     json!({"slot": if u.brush_slot == 0 { "a" } else { "b" }, "size": u.brush_size, "feather": u.brush_feather, "flow": u.brush_flow, "density": u.brush_density})
 }
 
+/// Whether Lens Blur's Focus or Blur brush is on the photo: an Edit panel brush that paints with the
+/// Masking brush's Size and Feather.
+pub(crate) fn lens_blur_brush_in_hand(app: &LccApp) -> bool {
+    app.ui.right == RightPanel::Edit && app.ui.view == crate::state::ViewMode::Detail && crate::panels::lens_blur::is_brush(&app.ui.tool)
+}
+
 /// `[` / `]` (size ×`k`) and ⇧`[` / ⇧`]` (feather +`df`) for the brush in use: the Remove tool's
 /// (and its selected spot's) or the Masking brush's.
 pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
@@ -625,8 +631,9 @@ pub(crate) fn adjust_brush(app: &mut LccApp, k: f32, df: f32) -> Value {
         app.ui.remove_size = (app.ui.remove_size * k).clamp(0.001, 0.25);
         app.ui.remove_feather = (app.ui.remove_feather + df).clamp(0.0, 100.0);
         json!({"size": app.ui.remove_size, "feather": app.ui.remove_feather})
-    } else if app.ui.right != RightPanel::Masking {
-        // the masking brush is resized from the Masking panel: the keys do nothing to it from another one
+    } else if app.ui.right != RightPanel::Masking && !lens_blur_brush_in_hand(app) {
+        // the masking brush is resized from the Masking panel, or while Lens Blur's brush (which shares
+        // its Size) is on the photo: the keys do nothing to it from another panel
         json!({"ignored": "the brush is resized in the Masking panel"})
     } else {
         // the set in use: the eraser's while erasing; Size is a size on the screen (1..100)

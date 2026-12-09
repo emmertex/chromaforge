@@ -2677,8 +2677,9 @@ pub(crate) fn put_tools_away(app: &mut LccApp) {
     let carried = carry_component(app, photo);
     let other_photo = app.ui.tool_photo.is_some() && app.ui.tool_photo != photo && !carried;
     let picked = app.ui.mask_new.is_some() && app.session.active_mask.is_some() && app.ui.mask_drawing.is_none();
-    // a drag in hand does not outlive the Masking panel; nor does a half-typed Describe (its field keeps the keyboard)
-    if left {
+    // a drag in hand does not outlive the Masking panel; nor does a half-typed Describe (its field keeps the keyboard).
+    // The Lens Blur brush paints from the Edit panel, so its stroke stays.
+    if left && !crate::menus::lens_blur_brush_in_hand(app) {
         cancel_mask_gestures(app);
     }
     if left || other_photo {
