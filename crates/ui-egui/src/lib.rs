@@ -102,11 +102,13 @@ pub mod menus;
 pub mod merge;
 pub mod modern;
 mod modern_dock;
+mod modern_fling;
 mod modern_input;
 mod modern_library;
 mod modern_menu;
 pub mod modern_sheets;
 mod modern_sources;
+mod modern_swipe;
 pub mod module;
 pub mod motion;
 mod notes_view;
@@ -148,6 +150,7 @@ pub mod stack;
 pub mod state;
 pub mod surface;
 pub mod surface_icons;
+pub mod surface_midi;
 pub mod surface_plugin;
 pub mod sync;
 pub mod tasks;
@@ -403,6 +406,8 @@ mod tests_midi;
 #[cfg(test)]
 mod tests_module_help;
 #[cfg(test)]
+mod tests_module_panels;
+#[cfg(test)]
 mod tests_modules;
 #[cfg(test)]
 mod tests_mouse_nav;
@@ -422,6 +427,8 @@ mod tests_overlay_on;
 mod tests_panel_restore;
 #[cfg(test)]
 mod tests_panels;
+#[cfg(test)]
+mod tests_phone_viewer_memory;
 #[cfg(test)]
 mod tests_pickers;
 #[cfg(test)]
@@ -534,6 +541,10 @@ mod tests_tool_pan;
 mod tests_tool_profiles;
 #[cfg(test)]
 mod tests_tool_row;
+#[cfg(test)]
+mod tests_touch_feel;
+#[cfg(test)]
+mod tests_trim_memory;
 #[cfg(test)]
 mod tests_unsaved;
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1129,6 +1140,8 @@ pub struct LccApp {
     pub(crate) nav_buttons: Vec<egui::PointerButton>,
     /// Puts back mouse-button releases the window integration dropped (see `pointer_repair`).
     pointer_repair: pointer_repair::PointerRepair,
+    /// Ends the press of a touch the system cancelled, with no click (see `pointer_repair`).
+    touch_cancel: pointer_repair::TouchCancel,
     styled: bool,
     /// The language the installed fonts were built for: the CJK fallback order follows the UI
     /// language's script, so switching language reinstalls them.
@@ -1575,6 +1588,7 @@ impl LccApp {
             synthetic_mods_release: false,
             nav_buttons: vec![],
             pointer_repair: pointer_repair::PointerRepair::default(),
+            touch_cancel: pointer_repair::TouchCancel::default(),
             styled: false,
             font_language: i18n::Locale::En,
             chinese_font: None,
@@ -3271,6 +3285,14 @@ impl LccApp {
         self.screen_profile = icc;
     }
 
+    /// The system wants memory back (Android's `onTrimMemory`, `onLowMemory`): the caches that are made
+    /// again when asked for go ([`render::Renderer::trim_memory`], [`lcc_engine::Session::trim_memory`]).
+    /// `hidden`: the app went to the background, so the photo on screen and the grid's textures go too.
+    pub fn trim_memory(&mut self, hidden: bool) {
+        self.renderer.trim_memory(hidden);
+        self.session.trim_memory(hidden);
+    }
+
     /// Inject synthetic events (pointer events one per frame; key sequences up to the release),
     /// and (Modern layout) turn Back into `modern.back` and swipes into scrolling.
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
@@ -3281,6 +3303,8 @@ impl LccApp {
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
         modern::after_input(self, raw);
+        // (on what egui gets: the Modern layout's scroller holds presses back)
+        self.touch_cancel.end(raw);
         view_state::mirror_input(self, raw);
     }
 

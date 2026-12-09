@@ -240,6 +240,10 @@ pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
     if app.session.active().is_none() {
         return Err("no photo is open".into());
     }
+    // a tool's group is a Develop tool: from Library it enters Develop, as the tool commands do
+    if g.is_tool() && !matches!(app.ui.view, crate::state::ViewMode::Detail | crate::state::ViewMode::Reference) {
+        app.ui.view = crate::state::ViewMode::Detail;
+    }
     match g {
         Group::Crop => app.ui.right = RightPanel::Crop,
         Group::Masks => app.ui.right = RightPanel::Masking,

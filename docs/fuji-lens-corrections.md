@@ -72,7 +72,7 @@ r = 0.76, where this warp pulls the sample inward) and by 1.8 % at the corners (
 measures both figures from the formulas and bounds the real difference by them. The specification (DNG 1.7.1.0, chapter 7) says each opcode is performed in sequence, so a foreign DNG's
 `[WarpRectilinear, FixVignetteRadial]` means the gain acts on the already-warped picture: `apply_list3` does that, the
 develop pipeline (which reads a vignette at the source position whatever the order) does not, so for such a file the
-render differs from the specification by the figures above. Carrying the list order with the lens data (a catalog
+render differs from the specification by the figures above, which are for this deliberately extreme test lens: for a realistic lens the gain error is about 0.43 % per 1 % of corner displacement by the warp (1.3 % of gain, 0.018 EV, for 3 %). Of the 2,385 DNGs of one catalog, 187 list both opcodes and all 187 list the vignette first, so the case has not been seen in a real file (gap 45 in [gaps](gaps.md)). Carrying the list order with the lens data (a catalog
 change) is what would fix it, so neither consumer is changed here; if the pipeline is made to keep the list order the
 difference is 0 and that test still passes.
 

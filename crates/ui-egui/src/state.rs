@@ -1172,6 +1172,17 @@ pub fn zoom_step(cur: f32, up: bool) -> Option<f32> {
 pub const THUMB_SIZE_MIN: f32 = 90.0;
 pub const THUMB_SIZE_MAX: f32 = 480.0;
 pub const THUMB_SIZE_STEP: f32 = 30.0;
+/// The smallest thumbnail size the Modern (phone) layout takes, by pinching the grid: about eight
+/// columns on a 390 pt screen. The desktop's range starts at [`THUMB_SIZE_MIN`]; a size between
+/// the two is kept when settings load and raised to the desktop's minimum where the grid draws.
+pub const THUMB_SIZE_MIN_PHONE: f32 = 45.0;
+
+/// A thumbnail size in the range any layout takes: [`THUMB_SIZE_MIN_PHONE`] to [`THUMB_SIZE_MAX`].
+/// Nonsense (below the phone's minimum, or not a number) falls back to [`THUMB_SIZE_MIN`], as it
+/// always did.
+pub fn clamp_thumb_size(size: f32) -> f32 {
+    if size >= THUMB_SIZE_MIN_PHONE { size.min(THUMB_SIZE_MAX) } else { THUMB_SIZE_MIN }
+}
 
 /// Width limits of a side panel the user resizes (points).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -3665,7 +3676,7 @@ impl UiState {
     /// Put the numeric and enumerated settings back in their valid ranges. Shared by loading a
     /// settings file ([`Self::sanitized`]) and `ui.set`, which merges values from a script.
     pub fn clamp_ranges(&mut self) {
-        self.thumb_size = self.thumb_size.clamp(THUMB_SIZE_MIN, THUMB_SIZE_MAX);
+        self.thumb_size = clamp_thumb_size(self.thumb_size);
         self.left_width = LEFT_WIDTH.clamp(self.left_width);
         self.right_width = RIGHT_WIDTH.clamp(self.right_width);
         self.import_settings_width = RIGHT_WIDTH.clamp(self.import_settings_width);

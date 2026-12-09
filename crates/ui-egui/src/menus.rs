@@ -532,6 +532,10 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     ("surface.plugin", "Surface Plugin Status", None, ""),
     ("surface.installPlugin", "Install the Surface Plugin", None, ""),
     ("surface.uninstallPlugin", "Remove the Surface Plugin", None, ""),
+    ("surface.midi", "MIDI Controllers", None, ""),
+    ("surface.midiPort", "Use a MIDI Port", None, ""),
+    ("surface.midiControl", "Set Up a MIDI Control", None, ""),
+    ("surface.midiInput", "MIDI Controller Input", None, ""),
     // the on-screen overlay (`panels::surface_osd`): its settings, for keys and agents
     ("osd.settings", "Overlay Settings", None, ""),
     ("osd.mode", "Overlay: What It Shows", None, ""),
@@ -565,6 +569,11 @@ fn panel(app: &mut LccApp, ctx: &egui::Context, p: RightPanel, name: &str) {
         let before = if app.ui.right == p { RightPanel::None } else { app.ui.right };
         app.ui.toggle_return = Some((p, before));
         app.ui.right = p;
+        // Develop's Reference view keeps Develop whatever the panel, so a Library panel leaves it for
+        // the loupe, and the module follows the panel
+        if matches!(app.ui.view, ViewMode::Reference) && crate::module::owner(p) == Some(crate::module::ModuleId::Library) {
+            app.ui.view = ViewMode::Detail;
+        }
         app.ui.note_right();
         // opening a panel unfolds the side
         app.ui.right_collapsed = false;
@@ -1668,7 +1677,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 return Some(Ok(json!({"size": app.ui.thumb_size})));
             }
             let step = if up { crate::state::THUMB_SIZE_STEP } else { -crate::state::THUMB_SIZE_STEP };
-            app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::state::THUMB_SIZE_MIN, crate::state::THUMB_SIZE_MAX);
+            app.ui.thumb_size = (app.ui.thumb_size + step).clamp(crate::panels::grid::thumb_min(app), crate::state::THUMB_SIZE_MAX);
             Ok(json!({"size": app.ui.thumb_size}))
         }
         "view.navigate" => {
@@ -1977,6 +1986,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 app.ui.visualize_spots = false;
             } else {
                 app.ui.right = RightPanel::Remove;
+                // a Develop tool: from Library this enters Develop, as Q does
+                app.ui.view = ViewMode::Detail;
                 app.ui.visualize_spots = true;
             }
             Ok(Value::Null)
@@ -2109,7 +2120,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             Ok(Value::Null)
         }
         "panel.profiles" => {
-            // toggles between the profile browser and the Edit panel it belongs to
+            // toggles between the profile browser and the Edit panel it belongs to; a Develop panel,
+            // so from Library the view set below enters Develop
             app.ui.right = if app.ui.right == RightPanel::Profiles && crate::docking::exposed(app, crate::docking::Panel::Tools) {
                 RightPanel::Edit
             } else {
@@ -2154,6 +2166,8 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
             }
             Ok(Value::Null)
         }
+        // ⌘K and ⇧⌘K are Library's own accelerators: they act in Library only
+        "panel.keywords" | "panel.editKeywords" if !crate::module::can_show(app.ui.module, RightPanel::Keywords) => Ok(Value::Null),
         "panel.keywords" => {
             // ⌘K puts the cursor in the Add keyword box (as Lightroom Classic does) instead of
             // toggling the side panel on and off — which in the Library full column made the pinned
@@ -2229,8 +2243,9 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 return Err(format!("{s}: no such Edit section"));
             }
             let sec = &s["section.".len()..];
-            if app.ui.right != RightPanel::Edit {
-                app.ui.right = RightPanel::Edit;
+            // in Library there is no Edit panel to open a section of
+            if !crate::module::show_edit_for_section(app) {
+                return Ok(Value::Null);
             }
             if solo == Some(true) {
                 app.ui.solo_section(sec);
