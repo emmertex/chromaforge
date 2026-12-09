@@ -2682,7 +2682,6 @@
   "Reviews the photos in this folder, then adds them to the catalog where they are; no file is touched": "審閱此資料夾中的照片，然後就地加入目錄；不會更動任何檔案",
   "Base curve": "基礎曲線",
   "Leave empty to remove what's painted. Text describes what to paint in.": "留空會移除塗抹的部分；輸入文字則描述要在該處繪製的內容。",
-  "Leave empty to remove what's painted. Text describes what to paint in.": "留空會移除塗抹的部分；輸入文字則描述要在該處繪製的內容。",
   "Add to the Remove Selection": "加入移除選取範圍",
   "Clear the Remove Selection": "清除移除選取範圍",
   "Undo Remove Selection Step": "復原移除選取範圍步驟",
