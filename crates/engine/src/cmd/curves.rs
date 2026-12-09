@@ -6,6 +6,8 @@
 //! `curve.applyPreset`, `curve.savePreset`) work on that mask's local Curve instead of the photo's
 //! Tone Curve: the same channels without the parametric curve, and the same presets.
 
+use std::collections::HashSet;
+
 use lcc_develop::{DevelopSettings, PointCurves, ToneCurve};
 use lcc_geom::Point;
 use serde::{Deserialize, Serialize};
@@ -14,46 +16,97 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, cmd, has_active, str_param};
 use crate::{Result, Session};
 
-/// Channels `curve.reset` accepts.
-pub const RESET_CHANNELS: [&str; 7] = ["all", "point", "parametric", "master", "red", "green", "blue"];
+/// One of the four point channels. The spellings the `curve.*` commands take for them are listed once, in
+/// [`POINT_CHANNELS`]; everything that reads a channel name goes through [`point_channel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PointChannel {
+    Master,
+    Red,
+    Green,
+    Blue,
+}
+
+/// Every spelling of a point channel (`rgb` and `luma` are the master channel's other names).
+const POINT_CHANNELS: [(&str, PointChannel); 6] = [
+    ("master", PointChannel::Master),
+    ("rgb", PointChannel::Master),
+    ("luma", PointChannel::Master),
+    ("red", PointChannel::Red),
+    ("green", PointChannel::Green),
+    ("blue", PointChannel::Blue),
+];
+
+fn point_channel(name: &str) -> Option<PointChannel> {
+    POINT_CHANNELS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+}
+
+/// What `curve.reset` can put back: the whole Tone Curve, its four point curves, its parametric part or one
+/// point channel.
+enum ResetTarget {
+    All,
+    Point,
+    Parametric,
+    Channel(PointChannel),
+}
+
+fn reset_target(name: &str) -> Option<ResetTarget> {
+    match name {
+        "all" => Some(ResetTarget::All),
+        "point" => Some(ResetTarget::Point),
+        "parametric" => Some(ResetTarget::Parametric),
+        other => point_channel(other).map(ResetTarget::Channel),
+    }
+}
+
+/// The names `curve.reset` accepts: for the photo's Tone Curve, or (`mask`) for a mask's local Curve, which has no
+/// parametric part.
+pub fn reset_channels(mask: bool) -> Vec<&'static str> {
+    let mut v = vec!["all", "point"];
+    if !mask {
+        v.push("parametric");
+    }
+    v.extend(POINT_CHANNELS.iter().map(|(n, _)| *n));
+    v
+}
 
 /// `c` with `channel` back at its default: `all` (the whole Tone Curve, incl. Refine Saturation),
 /// `point` (the four point curves), `parametric` (region sliders and splits) or one point channel.
 pub fn reset_channel(c: &mut ToneCurve, channel: &str) -> std::result::Result<(), String> {
     let d = ToneCurve::default();
-    match channel {
-        "all" => *c = d,
-        "point" => {
+    match reset_target(channel) {
+        Some(ResetTarget::All) => *c = d,
+        Some(ResetTarget::Point) => {
             c.master.clear();
             c.red.clear();
             c.green.clear();
             c.blue.clear();
         }
-        "parametric" => {
+        Some(ResetTarget::Parametric) => {
             (c.highlights, c.lights, c.darks, c.shadows) = (d.highlights, d.lights, d.darks, d.shadows);
             (c.split_shadows, c.split_mid, c.split_highlights) = (d.split_shadows, d.split_mid, d.split_highlights);
         }
-        "master" | "rgb" | "luma" => c.master.clear(),
-        "red" => c.red.clear(),
-        "green" => c.green.clear(),
-        "blue" => c.blue.clear(),
-        other => return Err(format!("unknown channel `{other}` (one of {})", RESET_CHANNELS.join(", "))),
+        Some(ResetTarget::Channel(PointChannel::Master)) => c.master.clear(),
+        Some(ResetTarget::Channel(PointChannel::Red)) => c.red.clear(),
+        Some(ResetTarget::Channel(PointChannel::Green)) => c.green.clear(),
+        Some(ResetTarget::Channel(PointChannel::Blue)) => c.blue.clear(),
+        None => return Err(format!("unknown channel `{channel}` (one of {})", reset_channels(false).join(", "))),
     }
     Ok(())
 }
 
-/// Channels `curve.reset` accepts for a mask's local Curve.
-pub const MASK_RESET_CHANNELS: [&str; 5] = ["all", "master", "red", "green", "blue"];
-
 /// A mask's local Curve `c` with `channel` linear again: `all` (also `point`) or one channel.
 pub fn reset_points(c: &mut PointCurves, channel: &str) -> std::result::Result<(), String> {
-    if matches!(channel, "all" | "point") {
-        *c = PointCurves::default();
-        return Ok(());
+    match reset_target(channel) {
+        Some(ResetTarget::All | ResetTarget::Point) => *c = PointCurves::default(),
+        Some(ResetTarget::Channel(PointChannel::Master)) => c.master.clear(),
+        Some(ResetTarget::Channel(PointChannel::Red)) => c.red.clear(),
+        Some(ResetTarget::Channel(PointChannel::Green)) => c.green.clear(),
+        Some(ResetTarget::Channel(PointChannel::Blue)) => c.blue.clear(),
+        Some(ResetTarget::Parametric) | None => {
+            return Err(format!("unknown channel `{channel}` for a mask's curve (one of {})", reset_channels(true).join(", ")));
+        }
     }
-    c.channel_mut(channel)
-        .map(Vec::clear)
-        .ok_or_else(|| format!("unknown channel `{channel}` for a mask's curve (one of {})", MASK_RESET_CHANNELS.join(", ")))
+    Ok(())
 }
 
 /// The `mask` parameter of the point-curve commands: the id of the mask whose local Curve they work
@@ -78,10 +131,20 @@ fn points_of(d: &DevelopSettings, mask: Option<u32>, c: &str) -> Result<PointCur
     }
 }
 
+/// The `channel` parameter of `curve.reset`: absent / null is `all`; anything but a text is an error (a number or a
+/// bool silently resetting the whole curve is worse than a refusal).
+fn channel_param<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
+    match p.get("channel") {
+        None | Some(Value::Null) => Ok("all"),
+        Some(Value::String(s)) => Ok(s),
+        Some(other) => Err(bad(c, format!("`channel` must be a channel name (one of {}), not {other}", reset_channels(false).join(", ")))),
+    }
+}
+
 fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "curve.reset";
     let id = s.active().ok_or_else(|| bad(C, "no active photo"))?;
-    let channel = str_param(p, "channel").unwrap_or("all");
+    let channel = channel_param(p, C)?;
     let mask = mask_param(p, C)?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
     let what = match mask {
@@ -106,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reset Tone Curve",
             [],
             None,
-            "{channel?: all|point|parametric|master|red|green|blue (default all), mask?: id}: the active photo's tone curve (or one channel) back to linear; with `mask`, that mask's local Curve (no parametric part)",
+            "{channel?: all|point|parametric|master|rgb|luma|red|green|blue (default all; rgb and luma are master; anything but a text is refused), mask?: id}: the active photo's tone curve (or one channel) back to linear; with `mask`, that mask's local Curve (no parametric part)",
             has_active,
             reset
         ),
@@ -151,7 +214,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Import Point Curve Presets",
             [],
             None,
-            "{path | paths: [file]}: .lccurve JSON files ({format, version, presets: [...]}, an array of presets, or one preset); same-named user presets are replaced → {imported: [name], failed: [[file, error]]}",
+            "{path | paths: [file]}: .lccurve JSON files ({format, version, presets: [...]}, an array of presets, or one preset; at most 8 MB, 500 presets, 256 points a curve); same-named user presets are replaced; one preset that can't be read doesn't cost the others → {imported: [name], replaced: [name], failed: [[file, error]], dropped: [{file, index, name, kind, reason}], adjusted: {pointsClamped, pointsMerged, pointsNonFinite, curvesCleared}, ignoredKeys: [[file, key]]}; an error when no file gave a preset",
             always,
             import_presets
         ),
@@ -172,6 +235,22 @@ pub fn specs() -> Vec<CommandSpec> {
 pub const CURVE_PRESET_EXT: &str = "lccurve";
 /// `format` tag of an exported curve-preset file.
 const FILE_FORMAT: &str = crate::legacy::CURVE_PRESETS_FORMAT;
+/// `version` of the exported curve-preset file; a file of a newer version is refused, not half-read.
+const FILE_VERSION: u64 = 1;
+/// Most user presets kept (saved or imported); the rest of an import is reported, not stored.
+pub const MAX_USER_PRESETS: usize = 500;
+/// Most points one channel of a preset may carry (the curve editor's own limit is far lower).
+pub const MAX_POINTS_PER_CURVE: usize = 256;
+/// Longest name of a preset saved or imported, in characters.
+pub const MAX_PRESET_NAME_CHARS: usize = 120;
+/// Largest curve-preset file read.
+const MAX_FILE_BYTES: u64 = 8 << 20;
+
+const LINEAR: &str = "Linear";
+const MEDIUM_CONTRAST: &str = "Medium Contrast";
+const STRONG_CONTRAST: &str = "Strong Contrast";
+/// The names of the built-in presets (reserved).
+const BUILTIN_NAMES: [&str; 3] = [LINEAR, MEDIUM_CONTRAST, STRONG_CONTRAST];
 
 /// A named set of point curves (master + red/green/blue, points in 0..1; empty = linear).
 /// Built-ins ship with the app; the user's are saved with the library preferences.
@@ -188,16 +267,61 @@ pub struct CurvePreset {
     pub builtin: bool,
 }
 
-/// Points clamped to 0..1, sorted by x, duplicates in x dropped; a linear curve becomes empty.
-fn normalize(v: &[[f64; 2]]) -> Vec<[f64; 2]> {
-    let mut out: Vec<[f64; 2]> =
-        v.iter().filter(|p| p[0].is_finite() && p[1].is_finite()).map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)]).collect();
+/// What [`normalize`] changed (counted, so an import can say so).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Normalized {
+    /// Points with a NaN / infinite coordinate, dropped.
+    pub non_finite: usize,
+    /// Points moved into 0..1.
+    pub clamped: usize,
+    /// Points dropped for sharing an x (within 1e-6) with the point before them; the earlier one stays.
+    pub merged: usize,
+    /// Curves that had points but fewer than two usable ones: they became linear.
+    pub cleared: usize,
+}
+
+impl Normalized {
+    fn add(&mut self, o: Normalized) {
+        self.non_finite += o.non_finite;
+        self.clamped += o.clamped;
+        self.merged += o.merged;
+        self.cleared += o.cleared;
+    }
+}
+
+/// Points clamped to 0..1, sorted by x, duplicates in x dropped; a linear curve becomes empty. With what changed.
+///
+/// Thresholds (pinned in the tests): an x within `< 1e-6` of the one before is a duplicate (exactly 1e-6 is not),
+/// fewer than two points is linear, and so is a curve whose every point has `|x - y| < 1e-9`.
+fn normalize_counted(v: &[[f64; 2]]) -> (Vec<[f64; 2]>, Normalized) {
+    let mut n = Normalized::default();
+    let mut out: Vec<[f64; 2]> = Vec::new();
+    for p in v {
+        if !(p[0].is_finite() && p[1].is_finite()) {
+            n.non_finite += 1;
+            continue;
+        }
+        let q = [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)];
+        if q != *p {
+            n.clamped += 1;
+        }
+        out.push(q);
+    }
     out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    let kept = out.len();
     out.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6);
-    if out.len() < 2 || out.iter().all(|p| (p[0] - p[1]).abs() < 1e-9) {
+    n.merged = kept - out.len();
+    if out.len() < 2 {
+        n.cleared = usize::from(!v.is_empty());
+        out.clear();
+    } else if out.iter().all(|p| (p[0] - p[1]).abs() < 1e-9) {
         out.clear();
     }
-    out
+    (out, n)
+}
+
+fn normalize(v: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    normalize_counted(v).0
 }
 
 fn from_points(v: &[Point]) -> Vec<[f64; 2]> {
@@ -259,9 +383,9 @@ impl CurvePreset {
 pub fn builtin_presets() -> Vec<CurvePreset> {
     let s = |name: &str, master: Vec<[f64; 2]>| CurvePreset { name: name.into(), master, builtin: true, ..Default::default() };
     vec![
-        s("Linear", Vec::new()),
-        s("Medium Contrast", vec![[0.0, 0.0], [0.25, 0.2], [0.5, 0.5], [0.75, 0.8], [1.0, 1.0]]),
-        s("Strong Contrast", vec![[0.0, 0.0], [0.25, 0.14], [0.5, 0.5], [0.75, 0.86], [1.0, 1.0]]),
+        s(LINEAR, Vec::new()),
+        s(MEDIUM_CONTRAST, vec![[0.0, 0.0], [0.25, 0.2], [0.5, 0.5], [0.75, 0.8], [1.0, 1.0]]),
+        s(STRONG_CONTRAST, vec![[0.0, 0.0], [0.25, 0.14], [0.5, 0.5], [0.75, 0.86], [1.0, 1.0]]),
     ]
 }
 
@@ -283,14 +407,20 @@ pub fn matching_points_preset(s: &Session, c: &PointCurves) -> Option<String> {
 }
 
 fn is_builtin_name(name: &str) -> bool {
-    builtin_presets().iter().any(|p| p.name.eq_ignore_ascii_case(name))
+    BUILTIN_NAMES.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
-/// Add or replace (same name, ignoring case) a user preset.
-fn upsert(s: &mut Session, p: CurvePreset) {
+/// Add or replace (same name, ignoring case) a user preset; was one replaced?
+fn upsert(s: &mut Session, p: CurvePreset) -> bool {
     match s.curve_presets.iter_mut().find(|x| x.name.eq_ignore_ascii_case(&p.name)) {
-        Some(x) => *x = p,
-        None => s.curve_presets.push(p),
+        Some(x) => {
+            *x = p;
+            true
+        }
+        None => {
+            s.curve_presets.push(p);
+            false
+        }
     }
 }
 
@@ -298,17 +428,21 @@ fn name_param(p: &Value, c: &str) -> Result<String> {
     str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, "missing `name`"))
 }
 
-fn list(s: &Session) -> Value {
-    let current = s.active().and_then(|id| s.develop_of(id)).and_then(|d| matching_preset(s, &d.curve));
-    json!({"presets": all_presets(s), "current": current})
+/// The preset list and the name of the one the active photo's point curves (or, with `mask`, that mask's local Curve)
+/// match, or null.
+fn list(s: &Session, mask: Option<u32>, c: &str) -> Result<Value> {
+    let current = match (s.active(), mask) {
+        (Some(id), mask) => matching_points_preset(s, &points_of(&s.develop_of(id).unwrap_or_default(), mask, c)?),
+        (None, Some(_)) => return Err(bad(c, "no active photo")),
+        (None, None) => None,
+    };
+    Ok(json!({"presets": all_presets(s), "current": current}))
 }
 
 fn list_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "curve.presets";
-    let Some(mask) = mask_param(p, C)? else { return Ok(list(s)) };
-    let id = s.active().ok_or_else(|| bad(C, "no active photo"))?;
-    let curve = points_of(&s.develop_of(id).unwrap_or_default(), Some(mask), C)?;
-    Ok(json!({"presets": all_presets(s), "current": matching_points_preset(s, &curve)}))
+    let mask = mask_param(p, C)?;
+    list(s, mask, C)
 }
 
 fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -339,15 +473,22 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
     if is_builtin_name(&name) {
         return Err(bad(C, format!("`{name}` is a built-in preset: choose another name")));
     }
+    if name.chars().count() > MAX_PRESET_NAME_CHARS {
+        return Err(bad(C, format!("the name is longer than {MAX_PRESET_NAME_CHARS} characters")));
+    }
     let mask = mask_param(p, C)?;
     let id = s.active().ok_or_else(|| bad(C, "no active photo"))?;
     let preset = CurvePreset::from_points(&name, &points_of(&s.develop_of(id).unwrap_or_default(), mask, C)?);
     if preset.is_linear() {
         return Err(bad(C, "the point curve is linear: shape it first"));
     }
+    if s.curve_presets.len() >= MAX_USER_PRESETS && !s.curve_presets.iter().any(|x| x.name.eq_ignore_ascii_case(&name)) {
+        return Err(bad(C, format!("at most {MAX_USER_PRESETS} presets can be saved: delete one first")));
+    }
+    let before = s.curve_presets.clone();
     upsert(s, preset);
-    s.save_prefs()?;
-    Ok(list(s))
+    super::crop_aspects::save_prefs_or_restore(s, |s| &mut s.curve_presets, before)?;
+    list(s, mask, C)
 }
 
 fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -356,81 +497,376 @@ fn delete_preset(s: &mut Session, p: &Value) -> Result<Value> {
     if is_builtin_name(&name) {
         return Err(bad(C, "built-in presets can't be deleted"));
     }
-    let n = s.curve_presets.len();
+    let before = s.curve_presets.clone();
     s.curve_presets.retain(|x| !x.name.eq_ignore_ascii_case(&name));
-    if n == s.curve_presets.len() {
+    if before.len() == s.curve_presets.len() {
         return Err(bad(C, format!("no curve preset `{name}`")));
     }
-    s.save_prefs()?;
-    Ok(list(s))
+    super::crop_aspects::save_prefs_or_restore(s, |s| &mut s.curve_presets, before)?;
+    list(s, None, C)
 }
 
-/// Presets in a curve-preset file: `{format, version, presets: [...]}`, a bare array, or one preset.
-pub fn parse_file(bytes: &[u8]) -> std::result::Result<Vec<CurvePreset>, String> {
+// ---------------------------------------------------------------- reading a preset file
+
+/// Why a preset of a file (or of prefs.json) is left out. A closed list ([`PresetDrop::kind`] is the typed name);
+/// the `Display` text is for a message that names the preset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PresetDrop {
+    NotAnObject,
+    EmptyName,
+    NameTooLong,
+    /// Prefs only: a stored preset with the name of a built-in (an import renames it instead).
+    BuiltinName,
+    /// Prefs only: the name is already used by an earlier preset.
+    DuplicateName,
+    /// Every channel is linear: nothing to apply (`curve.savePreset` refuses these too).
+    Linear,
+    /// A channel (`master`, `red`, ...) with more than [`MAX_POINTS_PER_CURVE`] points.
+    TooManyPoints(&'static str),
+    /// A field of the wrong type, a point that isn't `[x, y]`.
+    Malformed(String),
+    /// This many presets past [`MAX_USER_PRESETS`].
+    OverCap(usize),
+}
+
+impl PresetDrop {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PresetDrop::NotAnObject => "notAnObject",
+            PresetDrop::EmptyName => "emptyName",
+            PresetDrop::NameTooLong => "nameTooLong",
+            PresetDrop::BuiltinName => "builtinName",
+            PresetDrop::DuplicateName => "duplicateName",
+            PresetDrop::Linear => "linear",
+            PresetDrop::TooManyPoints(_) => "tooManyPoints",
+            PresetDrop::Malformed(_) => "malformed",
+            PresetDrop::OverCap(_) => "overCap",
+        }
+    }
+}
+
+impl std::fmt::Display for PresetDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PresetDrop::NotAnObject => f.write_str("not a preset (an object with a name)"),
+            PresetDrop::EmptyName => f.write_str("no name"),
+            PresetDrop::NameTooLong => write!(f, "name longer than {MAX_PRESET_NAME_CHARS} characters"),
+            PresetDrop::BuiltinName => f.write_str("named like a built-in preset"),
+            PresetDrop::DuplicateName => f.write_str("name already used by an earlier preset"),
+            PresetDrop::Linear => f.write_str("every channel is linear: nothing to apply"),
+            PresetDrop::TooManyPoints(ch) => write!(f, "`{ch}` has more than {MAX_POINTS_PER_CURVE} points"),
+            PresetDrop::Malformed(m) => f.write_str(m),
+            PresetDrop::OverCap(n) => write!(f, "{n} more preset{} than the limit of {MAX_USER_PRESETS}", if *n == 1 { "" } else { "s" }),
+        }
+    }
+}
+
+/// A preset that was left out: its position in the file (or list), its name if it had one, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DroppedPreset {
+    pub index: usize,
+    pub name: String,
+    pub reason: PresetDrop,
+}
+
+/// What reading a curve-preset file gave.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedFile {
+    /// The presets that read: (position in the file, preset). Names are trimmed, points normalized.
+    pub presets: Vec<(usize, CurvePreset)>,
+    /// The presets that did not, each with its reason.
+    pub dropped: Vec<DroppedPreset>,
+    /// What normalizing the points of the kept presets changed (clamped, merged, ...).
+    pub adjusted: Normalized,
+    /// Keys of a preset this version doesn't know (a misspelled channel, a newer field): not imported.
+    pub ignored_keys: Vec<String>,
+}
+
+const KNOWN_KEYS: [&str; 8] = ["name", "master", "red", "green", "blue", "builtin", "format", "version"];
+
+fn read_points(v: Option<&Value>, key: &'static str) -> std::result::Result<Vec<[f64; 2]>, PresetDrop> {
+    let a = match v {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(PresetDrop::Malformed(format!("`{key}` is not a list of [x, y] points"))),
+    };
+    if a.len() > MAX_POINTS_PER_CURVE {
+        return Err(PresetDrop::TooManyPoints(key));
+    }
+    let mut out = Vec::with_capacity(a.len());
+    for (i, p) in a.iter().enumerate() {
+        let xy = p.as_array().filter(|x| x.len() == 2).and_then(|x| Some([x.first()?.as_f64()?, x.get(1)?.as_f64()?]));
+        match xy {
+            Some(xy) => out.push(xy),
+            None => return Err(PresetDrop::Malformed(format!("`{key}`: point {i} is not [x, y] with two numbers"))),
+        }
+    }
+    Ok(out)
+}
+
+fn normalized_channel(v: Vec<[f64; 2]>, notes: &mut Normalized) -> Vec<[f64; 2]> {
+    let (out, n) = normalize_counted(&v);
+    notes.add(n);
+    out
+}
+
+/// One preset of a file: its channels normalized and counted, or why it can't be used (with the name, when it had one).
+fn read_preset(v: &Value) -> std::result::Result<(CurvePreset, Normalized, Vec<String>), (String, PresetDrop)> {
+    let Some(o) = v.as_object() else { return Err((String::new(), PresetDrop::NotAnObject)) };
+    let name = match o.get("name") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(n)) => n.trim().to_string(),
+        Some(_) => return Err((String::new(), PresetDrop::Malformed("`name` is not text".into()))),
+    };
+    if name.is_empty() {
+        return Err((name, PresetDrop::EmptyName));
+    }
+    if name.chars().count() > MAX_PRESET_NAME_CHARS {
+        return Err((name, PresetDrop::NameTooLong));
+    }
+    let channel = |key: &'static str| read_points(o.get(key), key).map_err(|d| (name.clone(), d));
+    let (master, red, green, blue) = (channel("master")?, channel("red")?, channel("green")?, channel("blue")?);
+    let mut notes = Normalized::default();
+    let preset = CurvePreset {
+        master: normalized_channel(master, &mut notes),
+        red: normalized_channel(red, &mut notes),
+        green: normalized_channel(green, &mut notes),
+        blue: normalized_channel(blue, &mut notes),
+        name: name.clone(),
+        builtin: false,
+    };
+    if preset.is_linear() {
+        return Err((name, PresetDrop::Linear));
+    }
+    let ignored = o.keys().filter(|k| !KNOWN_KEYS.contains(&k.as_str())).cloned().collect();
+    Ok((preset, notes, ignored))
+}
+
+/// The `format` and `version` tags `to_file` writes: a file of another format, or of a newer version, is refused
+/// by name instead of being read as far as it happens to look like a preset.
+fn check_envelope(o: &serde_json::Map<String, Value>) -> std::result::Result<(), String> {
+    if let Some(f) = o.get("format")
+        && f.as_str() != Some(FILE_FORMAT)
+    {
+        return Err(format!("not a curve preset file (its format is {f})"));
+    }
+    match o.get("version") {
+        None | Some(Value::Null) => Ok(()),
+        Some(v) => match v.as_u64() {
+            Some(n) if n <= FILE_VERSION => Ok(()),
+            Some(n) => Err(format!("written by a newer version of the app (file version {n}; this one reads up to {FILE_VERSION})")),
+            None => Err(format!("the file's `version` is not a whole number ({v})")),
+        },
+    }
+}
+
+/// Presets in a curve-preset file: `{format, version, presets: [...]}`, a bare array, or one preset. Each preset is
+/// read on its own: one that can't be used is listed in `dropped` and the others still come through. An error when
+/// the file is no curve-preset file, or none of its presets can be used.
+pub fn parse_file(bytes: &[u8]) -> std::result::Result<ParsedFile, String> {
     let v: Value = serde_json::from_slice(bytes).map_err(|e| format!("not a curve preset file: {e}"))?;
-    let items = match &v {
-        Value::Object(o) if o.contains_key("presets") => o["presets"].clone(),
-        Value::Array(_) => v.clone(),
-        Value::Object(_) => Value::Array(vec![v.clone()]),
+    let items: &[Value] = match &v {
+        Value::Object(o) => {
+            check_envelope(o)?;
+            match o.get("presets") {
+                Some(Value::Array(a)) => a,
+                Some(_) => return Err("not a curve preset file: `presets` is not a list".into()),
+                None => std::slice::from_ref(&v),
+            }
+        }
+        Value::Array(a) => a,
         _ => return Err("not a curve preset file".into()),
     };
-    let list: Vec<CurvePreset> = serde_json::from_value(items).map_err(|e| format!("not a curve preset file: {e}"))?;
-    let list: Vec<CurvePreset> = list.into_iter().filter(|p| !p.name.trim().is_empty()).collect();
-    if list.is_empty() {
+    if items.is_empty() {
         return Err("no curve presets in the file".into());
     }
-    Ok(list)
+    let mut out = ParsedFile::default();
+    for (index, item) in items.iter().enumerate() {
+        if index >= MAX_USER_PRESETS {
+            out.dropped.push(DroppedPreset { index, name: String::new(), reason: PresetDrop::OverCap(items.len() - index) });
+            break;
+        }
+        match read_preset(item) {
+            Ok((preset, notes, ignored)) => {
+                out.adjusted.add(notes);
+                for k in ignored {
+                    if !out.ignored_keys.contains(&k) {
+                        out.ignored_keys.push(k);
+                    }
+                }
+                out.presets.push((index, preset));
+            }
+            Err((name, reason)) => out.dropped.push(DroppedPreset { index, name, reason }),
+        }
+    }
+    if out.presets.is_empty() {
+        let first = out.dropped.first().map(|d| format!(": {}", d.reason)).unwrap_or_default();
+        return Err(format!("no curve preset in the file could be used ({} left out{first})", out.dropped.len()));
+    }
+    Ok(out)
 }
 
-/// The JSON of a curve-preset file holding `presets`.
-pub fn to_file(presets: &[CurvePreset]) -> String {
-    let presets: Vec<CurvePreset> = presets.iter().map(|p| CurvePreset { builtin: false, ..p.clone() }).collect();
-    serde_json::to_string_pretty(&json!({"format": FILE_FORMAT, "version": 1, "presets": presets})).unwrap_or_default()
+/// What [`sanitize_presets`] made of a stored list.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Sanitized {
+    pub presets: Vec<CurvePreset>,
+    pub dropped: Vec<DroppedPreset>,
+    /// Presets that were kept but changed: name trimmed, points normalized, a hand-set `builtin` flag cleared.
+    pub adjusted: usize,
+}
+
+/// The user presets of a library's prefs.json as the commands could have made them: names trimmed and not empty,
+/// not a built-in's, unique (ignoring case, the first stays); points normalized and at most
+/// [`MAX_POINTS_PER_CURVE`] a channel; `builtin` false (never stored); at most [`MAX_USER_PRESETS`]. A hand-edited
+/// file can't put in what the commands refuse; what is left out is returned with the reason, so the caller can warn
+/// (the next save writes the list without it). Long names and linear presets are kept: older versions stored them.
+pub fn sanitize_presets(list: Vec<CurvePreset>) -> Sanitized {
+    let mut out = Sanitized::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let total = list.len();
+    for (index, mut p) in list.into_iter().enumerate() {
+        let name = p.name.trim().to_string();
+        let too_many = [("master", &p.master), ("red", &p.red), ("green", &p.green), ("blue", &p.blue)]
+            .into_iter()
+            .find(|(_, v)| v.len() > MAX_POINTS_PER_CURVE)
+            .map(|(k, _)| k);
+        let reason = if name.is_empty() {
+            Some(PresetDrop::EmptyName)
+        } else if is_builtin_name(&name) {
+            Some(PresetDrop::BuiltinName)
+        } else if seen.contains(&name.to_ascii_lowercase()) {
+            Some(PresetDrop::DuplicateName)
+        } else {
+            too_many.map(PresetDrop::TooManyPoints)
+        };
+        if let Some(reason) = reason {
+            out.dropped.push(DroppedPreset { index, name, reason });
+            continue;
+        }
+        if out.presets.len() >= MAX_USER_PRESETS {
+            out.dropped.push(DroppedPreset { index, name, reason: PresetDrop::OverCap(total - index) });
+            break;
+        }
+        let (master, red, green, blue) = (normalize(&p.master), normalize(&p.red), normalize(&p.green), normalize(&p.blue));
+        if p.name != name || p.builtin || (&master, &red, &green, &blue) != (&p.master, &p.red, &p.green, &p.blue) {
+            out.adjusted += 1;
+        }
+        (p.name, p.builtin, p.master, p.red, p.green, p.blue) = (name.clone(), false, master, red, green, blue);
+        seen.insert(name.to_ascii_lowercase());
+        out.presets.push(p);
+    }
+    out
+}
+
+/// The JSON of a curve-preset file holding `presets` (points normalized, never the `builtin` flag). An error rather
+/// than an empty string when it can't be written: an export must not write an empty file and call it a success.
+pub fn to_file(presets: &[CurvePreset]) -> std::result::Result<String, String> {
+    let presets: Vec<CurvePreset> = presets
+        .iter()
+        .map(|p| CurvePreset {
+            name: p.name.clone(),
+            master: normalize(&p.master),
+            red: normalize(&p.red),
+            green: normalize(&p.green),
+            blue: normalize(&p.blue),
+            builtin: false,
+        })
+        .collect();
+    serde_json::to_string_pretty(&json!({"format": FILE_FORMAT, "version": FILE_VERSION, "presets": presets}))
+        .map_err(|e| format!("can't write the curve presets: {e}"))
+}
+
+/// A list of texts from `p[key]` (absent / null: none); anything else in it is an error, not skipped.
+fn text_list(p: &Value, key: &str, c: &str) -> Result<Option<Vec<String>>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(c, format!("`{key}` must be a list of texts, not {v}"))))
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(other) => Err(bad(c, format!("`{key}` must be a list of texts, not {other}"))),
+    }
 }
 
 fn import_presets(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "curve.importPresets";
-    let mut paths: Vec<String> =
-        p.get("paths").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    if let Some(x) = str_param(p, "path") {
-        paths.push(x.to_string());
+    let mut paths = text_list(p, "paths", C)?.unwrap_or_default();
+    match p.get("path") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(x)) => paths.push(x.clone()),
+        Some(other) => return Err(bad(C, format!("`path` must be a file path, not {other}"))),
     }
     if paths.is_empty() {
         return Err(bad(C, "missing `path` / `paths`"));
     }
-    let (mut imported, mut failed) = (Vec::new(), Vec::new());
-    // the user presets by name, kept up to date, so a file of many presets replaces or adds each
-    // without a scan of the others (the first of two same-named presets, as `upsert` finds it)
-    let mut by_name: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, x) in s.curve_presets.iter().enumerate() {
-        by_name.entry(x.name.to_ascii_lowercase()).or_insert(i);
-    }
+    let before = s.curve_presets.clone();
+    let (mut imported, mut failed): (Vec<String>, Vec<(String, String)>) = Default::default();
+    let mut dropped: Vec<(String, DroppedPreset)> = Vec::new();
+    let mut adjusted = Normalized::default();
+    let mut ignored_keys: Vec<(String, String)> = Vec::new();
+    // names (lower case) this call stored, and replaced: a name twice in the files is one stored preset, the later wins
+    let mut stored: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut was_replaced: HashSet<String> = HashSet::new();
     for f in &paths {
-        match std::fs::read(f).map_err(|e| e.to_string()).and_then(|b| parse_file(&b)) {
-            Ok(list) => {
-                for mut preset in list {
-                    preset.name = preset.name.trim().to_string();
-                    preset.builtin = false;
-                    if is_builtin_name(&preset.name) {
-                        preset.name = format!("{} (imported)", preset.name);
-                    }
-                    imported.push(preset.name.clone());
-                    match by_name.get(&preset.name.to_ascii_lowercase()).and_then(|&i| s.curve_presets.get_mut(i)) {
-                        Some(x) => *x = preset,
-                        None => {
-                            by_name.insert(preset.name.to_ascii_lowercase(), s.curve_presets.len());
-                            s.curve_presets.push(preset);
-                        }
+        let read = crate::bounded_read::read_bounded(std::path::Path::new(f), MAX_FILE_BYTES).map_err(|e| match e {
+            crate::bounded_read::ReadError::TooLarge(n) => format!("too large for a curve preset file ({} MB)", n >> 20),
+            e => e.to_string(),
+        });
+        let file = match read.and_then(|b| parse_file(&b)) {
+            Ok(file) => file,
+            Err(e) => {
+                failed.push((f.clone(), e));
+                continue;
+            }
+        };
+        adjusted.add(file.adjusted);
+        ignored_keys.extend(file.ignored_keys.into_iter().map(|k| (f.clone(), k)));
+        dropped.extend(file.dropped.into_iter().map(|d| (f.clone(), d)));
+        for (index, mut preset) in file.presets {
+            if is_builtin_name(&preset.name) {
+                preset.name = format!("{} (imported)", preset.name);
+            }
+            let key = preset.name.to_ascii_lowercase();
+            if s.curve_presets.len() >= MAX_USER_PRESETS && !s.curve_presets.iter().any(|x| x.name.eq_ignore_ascii_case(&preset.name)) {
+                dropped.push((f.clone(), DroppedPreset { index, name: preset.name, reason: PresetDrop::OverCap(1) }));
+                continue;
+            }
+            let name = preset.name.clone();
+            if upsert(s, preset) {
+                was_replaced.insert(key.clone());
+            }
+            match stored.get(&key) {
+                // the same name again: one stored preset, under the later spelling
+                Some(&i) => {
+                    if let Some(x) = imported.get_mut(i) {
+                        *x = name;
                     }
                 }
+                None => {
+                    stored.insert(key, imported.len());
+                    imported.push(name);
+                }
             }
-            Err(e) => failed.push(json!([f, e])),
         }
     }
-    if !imported.is_empty() {
-        s.save_prefs()?;
+    // by the last spelling, once each, in the order they were first stored
+    let replaced: Vec<&String> = imported.iter().filter(|n| was_replaced.contains(&n.to_ascii_lowercase())).collect();
+    if imported.is_empty() && !failed.is_empty() && failed.len() == paths.len() {
+        let why: Vec<String> = failed.iter().map(|(f, e)| format!("{f}: {e}")).collect();
+        return Err(bad(C, format!("no presets imported ({})", why.join("; "))));
     }
-    Ok(json!({"imported": imported, "failed": failed}))
+    if !imported.is_empty() {
+        super::crop_aspects::save_prefs_or_restore(s, |s| &mut s.curve_presets, before)?;
+    }
+    Ok(json!({
+        "imported": imported,
+        "replaced": replaced,
+        "failed": failed.iter().map(|(f, e)| json!([f, e])).collect::<Vec<_>>(),
+        "dropped": dropped.iter().map(|(f, d)| json!({"file": f, "index": d.index, "name": d.name, "kind": d.reason.kind(), "reason": d.reason.to_string()})).collect::<Vec<_>>(),
+        "adjusted": {"pointsClamped": adjusted.clamped, "pointsMerged": adjusted.merged, "pointsNonFinite": adjusted.non_finite, "curvesCleared": adjusted.cleared},
+        "ignoredKeys": ignored_keys.iter().map(|(f, k)| json!([f, k])).collect::<Vec<_>>(),
+    }))
 }
 
 fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
@@ -440,8 +876,7 @@ fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
     if path.extension().is_none() {
         path.set_extension(CURVE_PRESET_EXT);
     }
-    let names: Option<Vec<String>> =
-        p.get("names").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect());
+    let names = text_list(p, "names", C)?;
     let chosen: Vec<CurvePreset> = match &names {
         Some(n) => all_presets(s).into_iter().filter(|x| n.iter().any(|m| m.eq_ignore_ascii_case(&x.name))).collect(),
         None => s.curve_presets.clone(),
@@ -451,6 +886,10 @@ fn export_presets(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let target = path.to_string_lossy();
     s.check_write_target(&target).map_err(|e| bad(C, e))?;
-    crate::export::write_file_durable(&target, to_file(&chosen).as_bytes()).map_err(crate::EngineError::Other)?;
+    let json = to_file(&chosen).map_err(|e| bad(C, e))?;
+    crate::export::write_file_durable(&target, json.as_bytes()).map_err(crate::EngineError::Other)?;
     Ok(json!({"path": path.display().to_string(), "count": chosen.len()}))
 }
+
+#[cfg(test)]
+mod tests;
