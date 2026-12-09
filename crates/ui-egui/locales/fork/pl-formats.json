@@ -143,6 +143,8 @@
   "Last checked {n} hours ago": "Ostatnio sprawdzono {n} godz. temu",
   "Last checked {n} minutes ago": "Ostatnio sprawdzono {n} min temu",
   "Last checked {n} seconds ago": "Ostatnio sprawdzono {n} s temu",
+  "Last opened {date}": "Ostatnio otwarte {date}",
+  "Last opened {n} days ago": "Ostatnio otwarte {n} dni temu",
   "Last synced on {date}": "Ostatnia synchronizacja {date}",
   "Last synced {n} h ago": "Ostatnia synchronizacja {n} godz. temu",
   "Last synced {n} min ago": "Ostatnia synchronizacja {n} min temu",
