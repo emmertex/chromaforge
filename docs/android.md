@@ -131,6 +131,29 @@ The Storage Access Framework hands out `content://` documents, but the engine re
   copied a second time into the library's folders. The staged copy then has no photo and is deleted by the next
   cleanup a day later; use Add for picked files to keep one copy.
 
+## Memory
+
+A phone shares its RAM with the GPU, the system and every other app, and Android's low-memory killer takes the
+biggest app first. A pinch-zoom in the viewer took a 7 GB phone to 4.0 GB (and the killer took the app and the music
+player). What holds the memory there, and what an Android
+build does about it:
+
+- **One budget** (`lcc-engine`'s `memory.rs`): an eighth of the RAM (`AUTO_SHARE`; a quarter on a computer) for the
+  decoded sources, previews and the decode gate. The rest of what the app holds is RAM on a phone too, so each is a
+  share of the same budget (`memory::shares`, `Shares`): the GPU's buffer pool, the per-view stage caches (cut at twice
+  their share, not four times), the zoomed view's tiles (and with them how many tiles a view asks for), the grid's
+  kept thumbnail textures and the render workers (each holds float planes the size of the window it renders). Each
+  share has a floor for a 3 GB phone and a ceiling for a 16 GB one; together they stay under a fifth of the RAM
+  (`the_limits_follow_the_devices_ram` prints the table). A computer keeps its fixed caps whatever its RAM. Windows are
+  at most 3072 px on a phone (6144 elsewhere).
+- **Memory pressure**: the activity forwards `onTrimMemory` and `onLowMemory` (`nativeTrim`, `lcc_android_host::trim`).
+  At once, on the activity's thread: the GPU's recycled buffers are freed and the allocator hands its free pages back
+  (`mallopt(M_PURGE_ALL)` through `lcc_sysmem`). In the next frame (`LccApp::trim_memory`): the zoomed views' tiles and
+  windows, the stand-ins made ahead and every stage cache go, and decoded sources other than the photo on screen. When
+  the UI is hidden (the app went to the background, level 20 and up) the photo on screen goes too, the background
+  preview build stops, and the grid's thumbnail textures are cut to 48. An app in the background draws no frames, so the frame's
+  part waits for it to come back; the part at once is what a cached process gives back meanwhile.
+
 ## Toolchain
 
 - Rust targets: `rustup target add aarch64-linux-android x86_64-linux-android` (x86_64 for the emulator and

@@ -1,9 +1,9 @@
 # Control surfaces
 
-> **Last updated:** 2026-11-09 · **Change:** patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-04 · **Change:** minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
 
-Hardware dials, keys and buttons that drive Chromaforge: the **Logitech MX Creative Console** (Keypad + Dialpad) first,
-MIDI controllers and Tangent panels later. Chromaforge owns the whole engine — layouts, what each control does, dial
+Hardware dials, keys and buttons that drive Chromaforge: the **Logitech MX Creative Console** (Keypad + Dialpad), the
+**Loupedeck+** and **MIDI controllers**; Tangent panels later. Chromaforge owns the whole engine — layouts, what each control does, dial
 speed and acceleration, pages that follow the tool you use, one undo step per dial turn, the on-screen readout — and a
 thin plugin on the device's side only forwards ticks and presses and draws what Chromaforge sends.
 
@@ -94,7 +94,8 @@ pairing request (with its code, **Approve** / **Deny**) and, when Logi Options+ 
 | MX Creative Dialpad | drawn as the device: buttons 1 and 2 top left, the roller top right, the big dial in the middle, button 3 bottom left, button 4 bottom right; connected / offline |
 | Actions Ring | its eight slots around a ring (`ring.1`–`ring.8`, the same on every page), with undo, redo, pick, reject, previous / next photo, before / after and fit to start with; the plugin puts its pass-through on the ring's slots in Logi Options+ (`DefaultProfile72.lp5`) |
 | Loupedeck+ | drawn in zones as on the console: the colour knobs P1–P8 (one colour mode at a time, Hue / Sat / Lum / B&W) with the mode buttons, the tone knobs, the Control Dial with the arrows, C1–C6 and L1–L3, then the buttons; a knob's press is the small chip at its corner; Loupedeck's profiles found on this computer to import (see [Loupedeck+](#loupedeck)) |
-| Loupedeck Live / CT, MIDI controllers, Tangent panels | coming later |
+| MIDI controllers | the MIDI ports on this computer, each with **Use** and its state (connected, another program has it, left for other programs); then every control touched or bound, named by what it sends (`CC 16 · ch 1`) or the name given to it, with what it does on the page chosen (All pages or any page); the selected control's **It is** (how a CC sends), **Name** and **Forget**. See [MIDI controllers](#midi-controllers) |
+| Loupedeck Live / CT, Tangent panels | coming later |
 
 The sections under the device bar:
 
@@ -310,14 +311,52 @@ else does what a key bound to it does (a modifier holds until the action is rele
 binds it, else resets the dial's value. Logi's device types: `Loupedeck70` = MX Creative Keypad, `Loupedeck71` = MX
 Creative Dialpad, `Loupedeck72` = the Actions Ring (TactileBridge's `…70` / `…71` / `…72` profile variants).
 
-## Coming next: MIDI and Tangent
+## MIDI controllers
 
-The engine is device-neutral: controls are string ids, a device is a list of them with their kind (encoder, button,
-LCD key) and page group. What each still needs:
+A MIDI controller is one more surface of the same engine: its controls go into the same profiles, pages and contexts,
+turns are one undo step, the readout shows them, and endless knobs have the dial feel (speed, acceleration, fine and
+big steps). Windows and macOS (`midir`; Linux's MIDI needs ALSA, a C library). Code: `lcc_surface::midi` (raw MIDI to
+input, how each control sends, which ports), `crates/ui-egui/src/surface_midi.rs` (the app side and the commands),
+`apps/app/src/midi.rs` (the port thread, shared with `midi.toml`).
 
-- **MIDI**: an input backend that fits the pure-Rust rule (the common `midir` crate links ALSA's C library on Linux); a `midi` device whose controls are `midi.cc.<channel>.<n>` (relative encoders: two's-complement and
-  binary-offset modes; absolute faders as values) and `midi.note.<channel>.<n>` (buttons); learn mode already reports
-  any control id; feedback to motor faders / LED rings from the pushed layout (`position`).
+- **Ports.** The port thread lists every MIDI input port and opens the ones in use, re-scanning every second (a
+  controller plugged in later shows up and connects). Windows lets one program at a time open a port, so a port is
+  used only when ticked in Settings ▸ Controls (`midi.ports`); the rest stay free for other programs. A port that
+  can't be opened says another program has it. `midi.enabled` (on by default) turns MIDI controllers off as a whole;
+  so does *Use control surfaces*.
+- **Controls** are named by what they send, channels 1–16: `midi.cc.<channel>.<number>` (a control change),
+  `midi.note.<channel>.<number>` (Note On is a press, Note Off or velocity 0 the release) and `midi.pb.<channel>` (pitch
+  bend, 14 bits: Mackie-style faders). Notes page with the keys, CCs and pitch bend with the dials.
+- **How a CC sends** (`midi.controls.<id>.mode`): `absolute` (a knob or fader with ends: 0–127 is its place),
+  `signMagnitude` (endless: 1–63 clockwise, 65–127 back by value − 64, as Mackie Control does), `twosComplement`
+  (endless: 1–63 clockwise, 127 = one step back), `offset` (endless: 64 is still, above clockwise) or `button`
+  (non-zero down, 0 up). A CC the settings don't list is read by a guess from its recent values (small steps around 0,
+  64 or 128 are an endless knob, only 0 and 127 a button, anything else a knob with ends); touching it in Settings ▸
+  Controls stores the guess, and **It is** changes it.
+- **Absolute controls** (a fader, a knob with ends, pitch bend) put the value at the same place in its range
+  (`Input::Position` → `Effect::Set`; the frame's last position wins, the move is one gesture and one undo step).
+  Relative ones turn it by ticks, like a dial. Buttons run their binding.
+- **Learn.** Touch to find takes MIDI controls like any other: the control touched is selected (the device bar
+  switches to MIDI controllers) and added to the list with its guessed mode; the photo doesn't change meanwhile.
+- **`midi.toml`** ([midi.md](midi.md)) still works: the ports it names are opened too, and a message it binds does what
+  the map says and never reaches the surface.
+- **Commands**: `surface.midi` (ports, controls, the last control touched), `surface.midiPort {port, use}`,
+  `surface.midiControl {control, mode?, name?, forget?}`, `surface.midiInput {port?, bytes: [status, data1, data2]}` (one
+  raw message as if a controller sent it: scripts and tests drive MIDI surfaces without hardware). Junk bytes are
+  refused or ignored, never acted on; at most 512 controls and 64 ports are remembered.
+
+Settings file:
+
+```jsonc
+"midi": {
+  "enabled": true,
+  "ports": {"X-TOUCH MINI": true},
+  "controls": {"midi.cc.1.1": {"mode": "twosComplement", "name": "Knob 1"}}
+}
+```
+
+## Coming next: Tangent
+
 - **Tangent** (Wave, Element, Ripple): written from Tangent's **public** developer documentation only (the TUBE /
   Hub API); a `tangent` device mapping panel controls to ids, the same layouts and protocol. TactileBridge's Tangent
   hub impersonation for Capture One is not part of Chromaforge and is not used.

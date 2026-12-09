@@ -20,11 +20,12 @@ no screen-reader bridge).
   colour fields), the Metadata panel (fields, rating stars, colour labels) and the Navigator.
 - Keyboard focus moves through each module's side panels with Tab / Shift+Tab in layout order
   (egui's focus order is the order widgets are drawn: top to bottom, left to right).
-- The canvas tools answer the arrow keys (`shortcuts.rs`, `canvas_nudge`): while cropping they
-  move the crop frame and ⌥ arrows move its right / bottom edge; in Remove they move the selected
-  spot. Each press is 1 % of the image (⇧ ×10) and one undo step. Every handle on the photo (crop,
-  spots, red-eye, gradient handles, mask pins) and the brush have a focusable stand-in
-  (`canvas_keys.rs`): Return puts the brush down and the arrows paint while it is down
+- The crop tool answers the arrow keys (`shortcuts.rs`, `canvas_nudge`): they move the crop frame
+  and ⌥ arrows move its right / bottom edge. Each press is 1 % of the image (⇧ ×10) and one undo
+  step. In every other tool ← / → step through the photos; a spot, mask or pin moves with the arrows
+  only after Tab has put the keyboard on its handle. Every handle on the photo (crop, spots,
+  red-eye, gradient handles, mask pins) and the brush have a focusable stand-in (`canvas_keys.rs`):
+  Return puts the brush down and the arrows paint while it is down
   (`tests_canvas_keys::the_brush_paints_by_keyboard`). Library grid cells, Develop sliders (name
   and value), panel headers and buttons are checked by
   `tests_access::library_and_develop_core_widgets_are_named`.

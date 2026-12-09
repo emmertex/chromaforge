@@ -450,7 +450,7 @@ fn the_import_settings_column_resizes_by_its_left_edge_and_remembers_it() {
     exec(&mut h, "dialog.import", json!({}));
     assert!(has_widget(&mut h, "panel:importSettings"));
     let before = widget_rect(&h, "panel:importSettings").unwrap();
-    assert!((before.width() - crate::state::IMPORT_SETTINGS_WIDTH.default).abs() <= 1.0, "{before:?}");
+    assert!((before.width() - crate::state::RIGHT_WIDTH.default).abs() <= 1.0, "{before:?}");
     let (x, y) = (before.left() + 1.0, before.center().y);
     let r = h.request("ui.drag", json!({"x": x, "y": y, "toX": x - 120.0, "toY": y, "steps": 12}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -458,7 +458,7 @@ fn the_import_settings_column_resizes_by_its_left_edge_and_remembers_it() {
         h.step();
     }
     let w = h.app.ui.import_settings_width;
-    assert!((w - (crate::state::IMPORT_SETTINGS_WIDTH.default + 120.0)).abs() <= 2.0, "{w}");
+    assert!((w - (crate::state::RIGHT_WIDTH.default + 120.0)).abs() <= 2.0, "{w}");
     assert!((widget_rect(&h, "panel:importSettings").unwrap().width() - w).abs() <= 1.0);
     // kept in the saved UI state
     let saved = serde_json::to_value(&h.app.ui).unwrap();
@@ -578,12 +578,13 @@ fn the_import_bar_keeps_its_controls_and_the_breadcrumb_gives_way() {
     let img = lcc_raster::Rgba8::from_fn(24, 16, |x, y| [(x * 9) as u8, (y * 12) as u8, 40, 255]);
     std::fs::write(deep.join("p.png"), lcc_engine::export::encode_image(&img, &o).unwrap()).unwrap();
     let mut seen_gives_way = false;
-    // (window width, the controls its bar holds): at 1100 only Show and Include subfolders fit beside Import and
-    // Develop, from 1300 Take too; the breadcrumb used to push each of them out
+    // (window width, the controls its bar holds): at 1200 only Show and Include subfolders fit beside Import and
+    // Develop (with the Import columns at their shared default of 290), from 1400 Take too; the breadcrumb used to
+    // push each of them out
     let cases: [(f32, &[&str]); 4] = [
-        (1100.0, &["check:includeSubfolders", "button:browseShow-0"]),
-        (1300.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
-        (1500.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
+        (1200.0, &["check:includeSubfolders", "button:browseShow-0"]),
+        (1400.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
+        (1600.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
         (1800.0, &["check:includeSubfolders", "button:browseShow-0", "button:importTake-0"]),
     ];
     for (width, controls) in cases {
@@ -606,7 +607,7 @@ fn the_import_bar_keeps_its_controls_and_the_breadcrumb_gives_way() {
         if label.is_none() {
             assert_eq!(crumbs, 0, "{width}: no room for the label means no breadcrumb, and no lone … either");
         }
-        if width == 1100.0 {
+        if width == 1200.0 {
             assert!(label.is_none(), "{width}: the controls leave no room for the label, so it is left out");
         }
         if width == 1800.0 {
@@ -1075,4 +1076,19 @@ fn empty_take_disables_import_button_until_matching_mode_selected() {
     h.step_until(SETTLE, |h| h.app.import.is_none());
     assert_eq!(h.app.session.catalog.photos().filter(|p| p.in_library()).count(), 2);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With both Import columns at 520 in a window just wide enough for them, each leaves the other its minimum and the browsed
+/// photos keep theirs (the first column was cut off the whole width, so the second took what remained).
+#[test]
+fn the_import_columns_in_a_narrow_window_leave_the_photos_their_minimum() {
+    let mut h = app([1000.0, 800.0], "classic");
+    h.settle(SETTLE);
+    exec(&mut h, "dialog.import", json!({}));
+    h.app.ui.import_sources_width = 520.0;
+    h.app.ui.import_settings_width = 520.0;
+    h.settle(SETTLE);
+    let (l, r) = (widget_rect(&h, "panel:importSources").expect("the Folders panel"), widget_rect(&h, "panel:importSettings").expect("the settings"));
+    assert!(r.left() - l.right() >= crate::state::MIN_PHOTO_WIDTH - 1.0, "the photos are {} wide ({l:?} {r:?})", r.left() - l.right());
+    assert!(l.width() >= crate::state::LEFT_WIDTH.min - 0.5 && r.width() >= crate::state::RIGHT_WIDTH.min - 0.5, "{l:?} {r:?}");
 }

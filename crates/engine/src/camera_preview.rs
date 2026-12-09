@@ -59,7 +59,16 @@ use lcc_raw::{
 /// 28: the fit's sensor proxy gets only the share of a lens's vignetting correction its camera JPEG shows
 /// ([`vignetting_shown`]; Canon EOS 6D frames had rendered 5-11 L* under their camera JPEGs).
 /// 29: the bundled Panasonic DMC-GM5 profile (upstream #4064).
-pub const LOOK_VERSION: u32 = 29;
+/// 30: the fit's binned sensor proxy ([`sensor_proxy`], `lcc_raw`'s binned development) normalises each site by its own
+/// black level and reads a non-finite sample as 0, as the full-size development does (review pass 20261207-446b): under
+/// per-colour blacks a clipped highlight now reads exactly white, where it read a little off and tinted, so a fit that
+/// samples bright pixels can come out differently for such a file.
+/// 31: the same DNG corrections pass (review 20261207-99c6 and its follow-up `20261208-21dd`): the fit's sensor proxies
+/// of a file with opcode lists follow the corrected development (`OpcodeList1` before the `LinearizationTable`, binned
+/// lens corrections for an area that is not a multiple of the block, `FixVignetteRadial`'s frame, a Fujifilm RAF's list
+/// order), the DNG tone and colour fits read those pictures, and [`lens_geometry`] refuses a `WarpRectilinear` with
+/// tangential terms, which changes which files get a fitted look at all.
+pub const LOOK_VERSION: u32 = 31;
 
 #[derive(Clone, Debug)]
 pub(crate) struct CameraLook {
@@ -753,14 +762,19 @@ fn with_profile_colour_from(
 }
 
 /// Sensor level (normalised, white = 1) at or above which a raw channel counts as clipped, as in
-/// the render's highlight reconstruction.
-const SENSOR_CLIP: f32 = 0.99;
+/// the render's highlight reconstruction: [`lcc_raw::SENSOR_CLIP_LEVEL`], the app's one clip level.
+const SENSOR_CLIP: f32 = lcc_raw::SENSOR_CLIP_LEVEL;
 
 /// [`SENSOR_CLIP`] relative to the white level the file states, for `raw`'s normalised samples. A CR3 whose white
 /// level the decoder raised to the sensor's saturation point (`white_extension_ev`) still fits its look without the
 /// samples the file calls clipped, so the fit, and every render below the old white level, stays as it was.
 fn sensor_clip(raw: &RawImage) -> f32 {
-    let ev = raw.color.white_extension_ev;
+    scaled_clip(raw.color.white_extension_ev)
+}
+
+/// [`SENSOR_CLIP`] scaled by a white extension of `ev` stops (no extension, or one that is not a finite positive
+/// number: the level itself).
+fn scaled_clip(ev: f64) -> f32 {
     if ev.is_finite() && ev > 0.0 { SENSOR_CLIP * (-ev).exp2() as f32 } else { SENSOR_CLIP }
 }
 
@@ -1663,8 +1677,8 @@ pub(crate) fn fit_profile(pairs: &[([f64; 3], [f64; 3])]) -> Option<(Mat3, Optio
 }
 
 /// A raw's lens-correction warp, as its camera applied it to the embedded JPEG: the first `WarpRectilinear` of
-/// `OpcodeList3` (its green plane; the in-file corrections the app reads have no tangential terms). `None` without
-/// one, or for a DNG 1.6 `WarpRectilinear2` chain (phone DNGs, which carry colour matrices and are not fitted).
+/// `OpcodeList3` (its green plane; radial terms only). `None` without
+/// one, for one with tangential terms, or for a DNG 1.6 `WarpRectilinear2` chain (phone DNGs, which carry colour matrices and are not fitted).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct LensGeometry {
     /// `kr0..kr3`: source radius = r * (kr0 + kr1 r^2 + kr2 r^4 + kr3 r^6), r over the farthest corner distance.
@@ -1679,15 +1693,16 @@ pub(crate) fn lens_geometry(list3: &[lcc_raw::Opcode]) -> Option<LensGeometry> {
     if ops.iter().any(|op| matches!(op, Opcode::WarpRectilinear2 { .. })) {
         return None;
     }
-    ops.into_iter().find_map(|op| match op {
-        Opcode::WarpRectilinear { planes, center } => {
-            let p = planes.get(1).or(planes.first())?;
-            let k = [p[0], p[1], p[2], p[3]];
-            (k.iter().chain(center).all(|v| v.is_finite()) && (0.0..=1.0).contains(&center[0]) && (0.0..=1.0).contains(&center[1]))
-                .then_some(LensGeometry { k, center: *center })
-        }
-        _ => None,
-    })
+    // the first `WarpRectilinear` decides: one that is refused leaves no geometry, not the next one's
+    let Some(Opcode::WarpRectilinear { planes, center, .. }) = ops.into_iter().find(|op| matches!(op, Opcode::WarpRectilinear { .. })) else {
+        return None;
+    };
+    let p = planes.get(1).or(planes.first())?;
+    let k = [p[0], p[1], p[2], p[3]];
+    // (the tangential terms `kt0`, `kt1` are not part of this geometry: a warp that has them is not the one it models)
+    let radial_only = p[4] == 0.0 && p[5] == 0.0;
+    (radial_only && k.iter().chain(center).all(|v| v.is_finite()) && (0.0..=1.0).contains(&center[0]) && (0.0..=1.0).contains(&center[1]))
+        .then_some(LensGeometry { k, center: *center })
 }
 
 /// How well two same-size proxies line up: the correlation of their high-passed log luminance over the pixels both
@@ -1730,17 +1745,15 @@ fn alignment(a: &Rgb32f, b: &Rgb32f) -> f64 {
 /// smaller than a block, at `1/k`) moved into the camera JPEG's geometry: each pixel samples the proxy where `lens`
 /// maps it, and is NaN where that falls outside the proxy (the pairs leave it out). `None` for a proxy of another
 /// size (the demosaiced fallback of linear raws).
-fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometry) -> Option<Rgb32f> {
+pub(crate) fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometry) -> Option<Rgb32f> {
     let a = raw.active_area;
-    let c = raw.crop.clipped(a.width, a.height);
-    let c = if c.width < k || c.height < k { lcc_raw::Rect::new(0, 0, a.width, a.height) } else { c };
+    let c = raw.crop.default_crop(a.width, a.height, k);
     let (w, h) = (img.width, img.height);
     if k == 0 || w != c.width / k || h != c.height / k || w == 0 || h == 0 || a.width < 2 || a.height < 2 {
         return None;
     }
-    let (aw, ah) = (a.width as f64 - 1.0, a.height as f64 - 1.0);
-    let (cx, cy) = (lens.center[0] * aw, lens.center[1] * ah);
-    let m = [(0.0, 0.0), (aw, 0.0), (0.0, ah), (aw, ah)].iter().map(|&(x, y)| (x - cx).hypot(y - cy)).fold(0.0, f64::max).max(1e-9);
+    // the opcode's own frame (centre and radius), as `lcc_raw` applies and re-frames it
+    let frame = lcc_raw::opcodes::OpticalFrame::new(a.width, a.height, lens.center);
     let [k0, k1, k2, k3] = lens.k;
     let kf = k as f64;
     let (x0, y0) = (c.x as f64, c.y as f64);
@@ -1748,10 +1761,11 @@ fn into_lens_geometry(img: &Rgb32f, raw: &RawImage, k: usize, lens: &LensGeometr
     for (i, px) in out.data.iter_mut().enumerate() {
         // the proxy pixel's centre in active-area pixel-index coordinates, mapped to the sensor
         let (ox, oy) = (x0 + ((i % w) as f64 + 0.5) * kf - 0.5, y0 + ((i / w) as f64 + 0.5) * kf - 0.5);
-        let (dx, dy) = ((ox - cx) / m, (oy - cy) / m);
+        let (dx, dy) = frame.normalised(ox, oy);
         let r2 = dx * dx + dy * dy;
         let f = k0 + r2 * (k1 + r2 * (k2 + r2 * k3));
-        let (sx, sy) = ((cx + m * dx * f + 0.5 - x0) / kf, (cy + m * dy * f + 0.5 - y0) / kf);
+        let (ix, iy) = frame.to_index(dx * f, dy * f);
+        let (sx, sy) = ((ix + 0.5 - x0) / kf, (iy + 0.5 - y0) / kf);
         *px = if sx >= 0.5 && sy >= 0.5 && sx <= w as f64 - 0.5 && sy <= h as f64 - 0.5 {
             img.sample_bilinear(sx as f32, sy as f32)
         } else {
@@ -3538,17 +3552,29 @@ mod tests {
         let warp = |k0: f64, c: [f64; 2]| Opcode::WarpRectilinear {
             planes: vec![[9.0, 0.0, 0.0, 0.0, 0.0, 0.0], [k0, 0.1, -0.02, 0.003, 0.0, 0.0], [9.0, 0.0, 0.0, 0.0, 0.0, 0.0]],
             center: c,
+            header: Default::default(),
         };
         assert_eq!(lens_geometry(&[warp(0.97, [0.5, 0.4])]), Some(LensGeometry { k: [0.97, 0.1, -0.02, 0.003], center: [0.5, 0.4] }));
-        let single = Opcode::WarpRectilinear { planes: vec![[1.02, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5] };
+        let single = Opcode::WarpRectilinear { planes: vec![[1.02, 0.0, 0.0, 0.0, 0.0, 0.0]], center: [0.5, 0.5], header: Default::default() };
         assert_eq!(lens_geometry(std::slice::from_ref(&single)).map(|g| g.k[0]), Some(1.02));
         assert!(lens_geometry(&[]).is_none());
         assert!(lens_geometry(&[warp(1.0, [1.5, 0.5])]).is_none());
         assert!(lens_geometry(&[warp(f64::NAN, [0.5, 0.5])]).is_none());
+        // tangential terms in the green plane: not this geometry (they were dropped silently), and not the next warp's either
+        let tangential = |kt0: f64, kt1: f64| Opcode::WarpRectilinear {
+            planes: vec![[1.0, 0.1, 0.0, 0.0, kt0, kt1]],
+            center: [0.5, 0.5],
+            header: Default::default(),
+        };
+        assert!(lens_geometry(&[tangential(0.001, 0.0)]).is_none());
+        assert!(lens_geometry(&[tangential(0.0, -0.001)]).is_none());
+        assert!(lens_geometry(&[tangential(f64::MIN_POSITIVE, 0.0)]).is_none());
+        assert!(lens_geometry(&[tangential(0.0, 0.0)]).is_some());
+        assert!(lens_geometry(&[tangential(0.001, 0.0), single.clone()]).is_none());
         let mut p = [0.0; lcc_raw::opcodes::WR2_LEN];
         p[0] = 1.0;
         p[18] = 1e6;
-        let chain = Opcode::WarpRectilinear2 { planes: vec![p], center: [0.5, 0.5], reciprocal: false, optional: false };
+        let chain = Opcode::WarpRectilinear2 { planes: vec![p], center: [0.5, 0.5], reciprocal: false, header: Default::default() };
         assert!(lens_geometry(&[chain, single]).is_none());
     }
 
@@ -4582,7 +4608,13 @@ mod tests {
                 assert_eq!((look.matrix, &look.hue_sat, look.tone), (fitted.matrix, &fitted.hue_sat, fitted.tone), "{name}");
             }
             let (_, info) = crate::files::load_bytes(&bytes, 400).unwrap();
-            assert_eq!(info.camera_tone, Some(look.tone), "{name}");
+            // the same fit by another path: equal up to float rounding (the nightly saw one-ulp
+            // differences on Linux), not bit for bit
+            let loaded = info.camera_tone.unwrap_or_else(|| panic!("{name}: no camera tone on load"));
+            let near = |a: f32, b: f32| (a - b).abs() <= 1e-5 * a.abs().max(b.abs()).max(1e-3);
+            let knots_near = loaded.knots().iter().zip(look.tone.knots()).all(|(a, b)| near(a[0], b[0]) && near(a[1], b[1]));
+            let chroma_near = loaded.chroma().iter().zip(look.tone.chroma()).all(|(a, b)| near(*a, *b));
+            assert!(knots_near && chroma_near, "{name}: {loaded:?} vs {:?}", look.tone);
         }
     }
 
@@ -5647,7 +5679,7 @@ mod tests {
         let bytes = crate::tests_xmp::synthetic_dng_with(None, Default::default());
         let mut raw = lcc_raw::decode(&bytes).unwrap();
         raw.data = lcc_raw::RawData::U16(vec![4000; raw.width * raw.height]);
-        raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5] }];
+        raw.opcodes.list3 = vec![Opcode::FixVignetteRadial { k: [1.0, 0.0, 0.0, 0.0, 0.0], center: [0.5, 0.5], header: Default::default() }];
         let proxy = sensor_proxy(&raw, 2, 32).expect("a corrected proxy");
         let center = proxy.data[(proxy.height / 2) * proxy.width + proxy.width / 2][1];
         let corner = proxy.data[0][1];
@@ -6076,6 +6108,54 @@ mod tests {
         if let Some(look) = fit_tone_only(&sensor, &reference, None) {
             let sky = luma(displayed(look.matrix.apply([0.9; 3]), &ToneMap::camera(&look.tone, 0.0, 0.0, 0.0)));
             assert!(sky > 0.8, "an accepted curve must not darken what the camera renders at 0.93: {sky}");
+        }
+    }
+}
+
+/// The app has one clip level for sensor samples ([`lcc_raw::SENSOR_CLIP_LEVEL`]): the preview's look fit, the loupe and
+/// export development, the denoiser and the merge frames each used to carry their own copy of the number.
+#[cfg(test)]
+mod one_clip_level_tests {
+    use lcc_raw::SENSOR_CLIP_LEVEL as LEVEL;
+
+    /// A 16 × 16 RGGB raw at half the range with one green sample (3, 2) at `v` of it.
+    fn with_sample(v: f32) -> lcc_raw::RawImage {
+        let at = |v: f32| (256.0 + v * (16000.0 - 256.0)).round() as u16;
+        let mut raw = lcc_raw::decode(&crate::tests_xmp::synthetic_dng_of(16, 16, "RGGB", vec![at(0.5); 256], None, Default::default())).unwrap();
+        // (the samples and levels set here, whatever the decoder made of the file's)
+        let mut data = vec![at(0.5); 16 * 16];
+        data[2 * 16 + 3] = at(v);
+        raw.data = lcc_raw::RawData::U16(data);
+        raw.black = lcc_raw::BlackLevel::uniform(256.0);
+        raw.white = vec![16000.0];
+        raw.color.white_extension_ev = 0.0;
+        raw
+    }
+
+    #[test]
+    fn every_copy_of_the_clip_level_is_the_sensors() {
+        assert_eq!(super::SENSOR_CLIP.to_bits(), LEVEL.to_bits());
+        assert_eq!(crate::files::HIGHLIGHT_CLIP.to_bits(), LEVEL.to_bits());
+        assert_eq!(crate::denoise::CLIP.to_bits(), LEVEL.to_bits());
+        // the preview scales it by a CR3's white extension, and by nothing without one
+        for none in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(super::scaled_clip(none).to_bits(), LEVEL.to_bits(), "{none}");
+        }
+        assert!((super::scaled_clip(1.0) - LEVEL / 2.0).abs() < 1e-6);
+    }
+
+    /// A sample a hair above the level is clipped, one a hair below it is not, whichever path reads it: the loupe and
+    /// export's binned development (mask and block maximum) and the preview's (the fit's clip mask).
+    #[test]
+    fn a_sample_at_the_level_is_clipped_by_the_preview_and_the_export_paths() {
+        for (v, clipped) in [(LEVEL + 0.004, true), (LEVEL - 0.004, false)] {
+            let raw = with_sample(v);
+            let (_, mask) = raw.develop_binned_masked(2, crate::files::HIGHLIGHT_CLIP).unwrap().unwrap();
+            assert_eq!(mask.iter().any(|m| *m != 0), clipped, "export path, sample {v}");
+            let preview = raw.develop_binned(2, super::sensor_clip(&raw)).unwrap().unwrap();
+            assert_eq!(preview.data.iter().any(|p| p[1] > LEVEL), clipped, "preview path, sample {v}");
+            let frame = super::clip_mask(&preview, super::sensor_clip(&raw));
+            assert_eq!(frame.data.iter().any(|p| p[0] == 1.0), clipped, "preview clip mask, sample {v}");
         }
     }
 }

@@ -103,6 +103,35 @@ fn raw_details_and_super_resolution_make_enhanced_dngs() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Raw Details and Super Resolution write a DNG that carries the photo's lens corrections: a raw whose opcode list the reader
+/// could not read whole (4097 opcodes, one past the cap) is refused with the message that says so and names the photo, before
+/// any enhanced file is made; at the cap itself (4096) the photo is enhanced.
+#[test]
+fn enhance_refuses_a_raw_whose_opcode_list_was_not_read_whole() {
+    let dir = temp_dir("unread");
+    let base = bayer_dng(64, 48);
+    let mut s = Session::new().with_fs();
+    for (ops, whole) in [(4097usize, false), (4096, true)] {
+        let src = dir.join(format!("IMG_{ops}.dng"));
+        std::fs::write(&src, crate::tests_xmp::with_opcode_list3(&base, ops, None)).unwrap();
+        let id = import(&mut s, &src);
+        for cmd in ["enhance.rawDetails", "enhance.superResolution"] {
+            let got = s.execute(cmd, &json!({"ids": [id], "wait": true}));
+            let enhanced =
+                std::fs::read_dir(&dir).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains("-Enhanced-")).count();
+            if whole {
+                assert!(got.is_ok(), "{cmd}: {ops} opcodes are read whole: {got:?}");
+            } else {
+                let said = got.expect_err(cmd).to_string();
+                assert!(said.contains(&src.to_string_lossy().to_string()), "{cmd}: names the photo: {said}");
+                assert!(said.contains("1 of its opcodes could not be read, so a copy would silently lose them"), "{cmd}: {said}");
+                assert_eq!(enhanced, 0, "{cmd}: nothing was made");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn hostile_and_unsuitable_photos_give_errors() {
     let dir = temp_dir("bad");

@@ -73,10 +73,24 @@ impl PublishConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(PublishConfig::default()),
             Err(e) => return Err(PublishError::Io(format!("{}: {e}", path.display()))),
         };
-        let mut c: PublishConfig = serde_json::from_slice(&bytes).map_err(|e| PublishError::Config(format!("{} is damaged: {e}", path.display())))?;
-        c.services.truncate(MAX_SERVICES);
-        for s in &mut c.services {
-            s.collections.truncate(MAX_COLLECTIONS);
+        let c: PublishConfig = serde_json::from_slice(&bytes).map_err(|e| PublishError::Config(format!("{} is damaged: {e}", path.display())))?;
+        // Past the caps the file is refused, not cut down: the app saves what it loaded, so a cut-down
+        // copy would drop the services and collections past the cap, and with them where their photos
+        // were published.
+        if c.services.len() > MAX_SERVICES {
+            return Err(PublishError::Config(format!(
+                "{} has {} publish services; at most {MAX_SERVICES} are supported, and the file is left as it is",
+                path.display(),
+                c.services.len()
+            )));
+        }
+        if let Some(s) = c.services.iter().find(|s| s.collections.len() > MAX_COLLECTIONS) {
+            return Err(PublishError::Config(format!(
+                "{}: the service `{}` has {} collections; at most {MAX_COLLECTIONS} are supported, and the file is left as it is",
+                path.display(),
+                s.name,
+                s.collections.len()
+            )));
         }
         Ok(c)
     }

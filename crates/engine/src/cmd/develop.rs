@@ -1840,6 +1840,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     remember_dialogs(s);
                 }
                 let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+                // a preset is a recipe, not a member of this photo's linked group: applying it links its masks afresh
+                d.masks.iter_mut().for_each(|m| m.link.clear());
                 // a mask still under its automatic name ("Radial Gradient", "Groom Jamie - Clothes") is
                 // saved unnamed, so applying the preset names it after the preset; a name the
                 // photographer gave it ("Warmth") is kept
@@ -2182,6 +2184,8 @@ pub fn specs() -> Vec<CommandSpec> {
                 if pick.is_empty() {
                     return Err(bad(c, "tick at least one setting to keep in the preset"));
                 }
+                let mut current = (*current).clone();
+                current.masks.iter_mut().for_each(|m| m.link.clear());
                 let before = std::mem::replace(&mut pr.settings, pick.extract(&current));
                 let pid = pr.id.clone();
                 s.preset_undo = Some((pid.clone(), before));
@@ -2224,7 +2228,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad("version.create", "no photo"))?;
             let mut versions = ph.versions.clone();
             let name = str_param(p, "name").map(str::to_string).unwrap_or_else(|| format!("Version {}", versions.len() + 1));
-            versions.push(Version { name, created: (s.clock)(), settings: ph.develop.clone(), auto: false });
+            versions.push(Version { name, created: (s.clock)(), settings: DevelopSettings::lean(&ph.develop), auto: false });
             s.commit("Create Version", Op::SetVersions { id, versions })?;
             ok()
         }),
@@ -2410,12 +2414,18 @@ fn go_to_history_step(s: &mut Session, c: &str, id: PhotoId, i: usize) -> Result
     let ph = s.catalog.photo(id).ok_or_else(|| bad(c, "no photo"))?;
     let st = ph.history.get(i).cloned().ok_or_else(|| bad(c, "no such step"))?;
     let cursor = (i.saturating_add(1) < ph.history.len()).then_some(i);
+    // (a step keeps no analyses: the photo's own skin stays while it still fits the step's Smooth Skin, else it is found again)
+    let mut settings = st.settings;
+    if settings.skin_analysis.is_none()
+        && let Some(a) = ph.develop.skin_analysis.as_ref().filter(|a| a.is_for(&settings.skin, settings.orientation))
+    {
+        let mut d = (*settings).clone();
+        d.skin_analysis = Some(a.clone());
+        settings = std::sync::Arc::new(d);
+    }
     let label = format!("History: {}", st.label);
     let edited = Some((s.clock)());
-    s.commit(
-        &label,
-        Op::Batch { ops: vec![Op::SetDevelop { id, settings: st.settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] },
-    )?;
+    s.commit(&label, Op::Batch { ops: vec![Op::SetDevelop { id, settings, label: label.clone(), edited }, Op::SetHistoryCursor { id, cursor }] })?;
     ok()
 }
 
@@ -2576,7 +2586,9 @@ mod wb_sample_tests {
 /// Link the masks Paste, Sync Settings or Paste from Previous copy from photo `source` onto
 /// `targets` in one go: each mask of `partial` gets the link its original on `source` has, else a
 /// fresh one, written on `source` too (the returned op, part of the same undo step). Nothing is
-/// linked when the copies land on fewer than two photos in all.
+/// linked when the copies land on fewer than two photos in all. A mask on `source` is the original only while it
+/// still is the one that was copied (same id and name): after the source's own masks were changed since Copy, a
+/// mask that merely has the same id is not tied to the copy.
 fn link_copied_masks(s: &Session, partial: &mut Value, source: Option<PhotoId>, targets: &[PhotoId], label: &str) -> Option<Op> {
     let others = targets.iter().filter(|t| Some(**t) != source).count();
     if others + usize::from(source.is_some_and(|id| s.catalog.photo(id).is_some())) < 2 {
@@ -2591,7 +2603,8 @@ fn link_copied_masks(s: &Session, partial: &mut Value, source: Option<PhotoId>, 
             continue;
         }
         let mid = o.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok());
-        let original = src.as_mut().and_then(|d| mid.and_then(|mid| d.masks.iter_mut().find(|x| x.id == mid)));
+        let name = o.get("name").and_then(Value::as_str);
+        let original = src.as_mut().and_then(|d| mid.and_then(|mid| d.masks.iter_mut().find(|x| x.id == mid && name.is_none_or(|n| n == x.name))));
         let link = match original {
             Some(orig) if !orig.link.is_empty() => orig.link.clone(),
             Some(orig) => {

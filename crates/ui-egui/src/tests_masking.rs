@@ -109,7 +109,8 @@ fn subtract_brush_removes_sky_coverage_and_add_restores_it() {
     h.app.ui.brush_erase = true;
     // (the eraser keeps its own settings: the same as the brush's here)
     h.app.ui.erase_brush = h.app.ui.brush_set(false);
-    brush_at(&mut h, 0.5, 0.5);
+    // (a little off the mask's pin: a press on a pin grabs the pin and never paints)
+    brush_at(&mut h, 0.5, 0.54);
     assert!(mask_coverage(&h, 0, 50, 50) > 0.99);
     click(&mut h, "button:maskPlus:1");
     click(&mut h, "maskComp:add:brush");
@@ -138,11 +139,47 @@ fn new_brush_starts_a_separate_mask_in_paint_mode() {
     h.app.ui.brush_erase = true;
     // (the eraser keeps its own settings: the same as the brush's here)
     h.app.ui.erase_brush = h.app.ui.brush_set(false);
-    brush_at(&mut h, 0.5, 0.5);
+    // (a little off the mask's pin: a press on a pin grabs the pin and never paints)
+    brush_at(&mut h, 0.5, 0.54);
     assert!(mask_coverage(&h, 1, 50, 50) < 0.01);
     exec(&mut h, "edit.undo", json!({}));
     assert!(mask_coverage(&h, 1, 50, 50) > 0.99);
     assert_eq!(develop(&h).masks[0], original);
+    h.settle(SETTLE);
+}
+
+/// A mask tool starts nothing from a press beside the photo, on the grey around it (the user, 6 Dec:
+/// "clicking with a mask tool outside the image should not apply it or START a stroke"); a stroke
+/// that starts on the photo still paints.
+#[test]
+fn a_press_beside_the_photo_starts_no_stroke_or_mask() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.15, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    // (only presses that land on the canvas, the grey beside the photo, test anything)
+    let (img, canvas) = (h.app.image_rect.expect("photo on screen"), h.app.canvas_rect.expect("canvas"));
+    let beside: Vec<(f64, f64)> = [(-0.04, 0.5), (1.04, 0.5), (0.5, -0.04), (0.5, 1.04)]
+        .into_iter()
+        .filter(|(x, y)| canvas.contains(egui::pos2(img.left() + *x as f32 * img.width(), img.top() + *y as f32 * img.height())))
+        .collect();
+    assert!(!beside.is_empty(), "the photo has grey canvas beside it: {img:?} in {canvas:?}");
+    for (x, y) in beside {
+        brush_at(&mut h, x, y);
+        pointer(&mut h, json!([{"kind": "down", "x": x, "y": y}, {"kind": "move", "x": 0.5, "y": 0.5}, {"kind": "up", "x": 0.5, "y": 0.5}]));
+        h.step();
+        h.step();
+        assert!(develop(&h).masks.is_empty(), "a press at ({x}, {y}) made a mask");
+        assert_eq!(h.app.session.active_mask, None);
+    }
+    brush_at(&mut h, 0.5, 0.5);
+    assert_eq!(develop(&h).masks.len(), 1, "a press on the photo still paints");
+    // a click beside the photo with Radial armed makes no gradient either
+    click(&mut h, "maskNew:radial");
+    brush_at(&mut h, -0.04, 0.5);
+    h.step();
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 1, "a Radial click beside the photo made a mask");
     h.settle(SETTLE);
 }
 
@@ -200,8 +237,9 @@ fn a_mask_shows_its_overlay_by_itself_only_without_settings() {
     h.settle(SETTLE);
 }
 
-/// #1042: a released brush stroke leaves the mask's overlay on show (even on a mask with settings),
-/// so the painted area can be judged; the next mask slider hides it so the effect is seen.
+/// #1042: a released brush stroke leaves the mask's overlay on show while the mask has no settings, so the painted
+/// area can be judged; the first mask slider hides it so the effect is seen (a stroke into a mask that has settings
+/// never brings it back: see `a_brush_added_to_a_mask_with_settings_leaves_its_overlay_off_and_o_turns_any_overlay_off`).
 #[test]
 fn a_brush_stroke_leaves_its_overlay_until_a_slider_moves() {
     use lcc_pipeline::Overlay;
@@ -209,14 +247,12 @@ fn a_brush_stroke_leaves_its_overlay_until_a_slider_moves() {
     let shown = |h: &Headless| matches!(crate::panels::detail::view_overlay(&h.app, &develop(h), false), Overlay::Mask { .. });
     exec(&mut h, "mask.add", json!({"kind": "brush"}));
     exec(&mut h, "mask.brushStroke", json!({"points": [[0.3, 0.3], [0.4, 0.3]], "size": 0.02}));
+    assert!(shown(&h), "the stroke's area stays on show after it is released");
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.5}}));
     h.app.ui.mask_adjusting_until = None;
-    assert!(!shown(&h), "a mask with settings shows its effect");
+    assert!(!shown(&h), "a slider hides it: the mask now has settings, its effect is what shows");
     exec(&mut h, "mask.brushStroke", json!({"points": [[0.5, 0.5], [0.6, 0.5]], "size": 0.02}));
-    assert!(shown(&h), "the stroke's area stays on show after it is released");
-    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.6}}));
-    h.app.ui.mask_adjusting_until = None;
-    assert!(!shown(&h), "a slider hides it again");
+    assert!(!shown(&h), "a stroke into a mask with settings leaves its effect on show");
     h.settle(SETTLE);
 }
 
@@ -300,6 +336,8 @@ fn radial_body_drag_moves_rotated_components_and_undoes_once() {
 fn radial_body_drag_keeps_resize_and_rotation_handles() {
     let mut h = detail("panel.masking");
     exec(&mut h, "mask.add", json!({"kind": "radial", "center": [0.5, 0.5], "rx": 0.18, "ry": 0.1}));
+    exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
+    h.step();
     for handle in [1, 5] {
         let widget = format!("maskHandle:1:0:{handle}");
         let rect = h.app.widgets.iter().find(|(id, _)| *id == widget).unwrap().1;
@@ -539,8 +577,8 @@ fn all_masks_overlay_outlines_every_visible_mask_but_only_the_selected_one_is_dr
     exec(&mut h, "view.maskOverlayAll", json!({}));
     assert!(h.app.ui.mask_overlay_all);
     assert_eq!(h.app.session.active_mask, Some(2));
-    // Pins add their own <maskPin:…> elements; keep them out of the handle count.
-    exec(&mut h, "view.maskPins", json!({"show": false}));
+    // (handles show with the pins: always, so they are there to count; the pins' own <maskPin:…> elements are not handles)
+    exec(&mut h, "view.toolOverlay", json!({"mode": "always"}));
     h.settle(SETTLE);
 
     let handles_of = |h: &Headless, id: usize| h.app.widgets.iter().filter(|(w, _)| w.starts_with(&format!("maskHandle:{id}:"))).count();
@@ -2673,6 +2711,25 @@ fn the_eraser_keeps_its_own_settings() {
     assert_eq!(size(&h), 20.0);
 }
 
+/// Audit KEY-7: `[` and `]` resize the Masking brush from the Masking panel only; from another panel they leave its size
+/// alone instead of changing it where nobody sees it.
+#[test]
+fn the_brush_size_keys_work_in_the_masking_panel_only() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_size = 20.0;
+    h.step();
+    exec(&mut h, "panel.edit", json!({}));
+    h.step();
+    exec(&mut h, "brush.larger", json!({}));
+    exec(&mut h, "brush.featherMore", json!({}));
+    assert_eq!(h.app.ui.brush_size, 20.0, "from the Edit panel the brush keeps its size");
+    exec(&mut h, "panel.masking", json!({}));
+    h.step();
+    exec(&mut h, "brush.larger", json!({}));
+    assert!((h.app.ui.brush_size - 24.0).abs() < 1e-3, "in the Masking panel it grows: {}", h.app.ui.brush_size);
+}
+
 /// Size is a size on the screen: a stroke stores the core's screen radius over the photo's screen
 /// size, and Sizes saved as photo fractions by older builds (settings, A / B, the eraser) migrate to
 /// the Size that paints the same at Fit.
@@ -2903,7 +2960,8 @@ fn no_mask_overlay_covers_the_photo_while_a_brush_stroke_is_painted() {
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.6}}));
     h.app.ui.mask_adjusting_until = None;
     exec(&mut h, "view.maskOverlay", json!({"show": true}));
-    exec(&mut h, "tool.brush", json!({}));
+    // (the Add button's brush: painting into the mask that is selected)
+    exec(&mut h, "tool.brush", json!({"op": "add"}));
     let overlay = |h: &Headless| crate::panels::detail::view_overlay(&h.app, &develop(h), false);
     assert!(matches!(overlay(&h), Overlay::Mask { .. }), "O shows the overlay at rest");
     pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.6}, {"kind": "drag", "x": 0.32, "y": 0.6}, {"kind": "drag", "x": 0.45, "y": 0.6}]));
@@ -3126,7 +3184,8 @@ fn brush_release_requests_mask_overlay_immediately() {
     exec(&mut h, "mask.adjust", json!({"values": {"exposure": 0.6}}));
     h.app.ui.mask_adjusting_until = None;
     exec(&mut h, "view.maskOverlay", json!({"show": true}));
-    exec(&mut h, "tool.brush", json!({}));
+    // (the brush on the mask just made: a plain `tool.brush` arms a new one)
+    exec(&mut h, "tool.brush", json!({"selected": true}));
     h.app.ui.brush_auto_mask = false;
     h.settle(SETTLE);
 
@@ -3458,6 +3517,179 @@ fn a_stroke_into_a_mask_with_settings_is_live_from_the_press() {
     h.settle(SETTLE);
 }
 
+/// A mask with settings is judged by its effect: adding a brush to it (Add ▸ Brush) or painting into
+/// it never switches its overlay on (the user, 6 Dec: "added a brush stroke to another selection and
+/// the overlay activated, I can not make it go away"), and O turns off whatever overlay shows,
+/// All Mask Overlays included.
+#[test]
+fn a_brush_added_to_a_mask_with_settings_leaves_its_overlay_off_and_o_turns_any_overlay_off() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.1, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    brush_at(&mut h, 0.3, 0.3);
+    exec(&mut h, "mask.adjust", json!({"values": {"exposure": 1.0}}));
+    h.app.ui.mask_overlay = false;
+    h.app.ui.mask_overlay_pinned = false;
+    h.app.ui.mask_peek_until = None;
+    exec(&mut h, "tool.brush", json!({"op": "add"}));
+    assert!(!h.app.ui.mask_overlay, "adding a brush to a mask with settings switched its overlay on");
+    brush_at(&mut h, 0.6, 0.6);
+    h.step();
+    assert!(!h.app.ui.mask_overlay, "a stroke into a mask with settings switched its overlay on");
+    // shown on purpose, O hides it; so does it with All Mask Overlays on
+    exec(&mut h, "view.maskOverlay", json!({"show": true}));
+    assert!(h.app.ui.mask_overlay);
+    exec(&mut h, "view.maskOverlay", json!({}));
+    assert!(!h.app.ui.mask_overlay && !h.app.ui.mask_overlay_pinned, "O hides it");
+    exec(&mut h, "view.maskOverlayAll", json!({"on": true}));
+    exec(&mut h, "view.maskOverlay", json!({}));
+    assert!(!h.app.ui.mask_overlay && !h.app.ui.mask_overlay_all, "O hides All Mask Overlays too");
+    brush_at(&mut h, 0.4, 0.7);
+    h.step();
+    assert!(!h.app.ui.mask_overlay, "and the next stroke leaves it off");
+    h.settle(SETTLE);
+}
+
+/// A mask with nothing to judge keeps showing its overlay after a stroke (issue #1042), and O still hides it.
+#[test]
+fn a_mask_without_settings_shows_its_overlay_after_a_stroke_and_o_hides_it() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.1, "brushFeather": 0.0, "brushFlow": 100.0}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.app.ui.mask_overlay = false;
+    click(&mut h, "maskNew:brush");
+    brush_at(&mut h, 0.3, 0.3);
+    h.step();
+    assert!(h.app.ui.mask_overlay, "the painted area shows for judging");
+    exec(&mut h, "view.maskOverlay", json!({}));
+    assert!(!h.app.ui.mask_overlay, "O hides it");
+    h.settle(SETTLE);
+}
+
+/// O turns the overlay off and it stays off: no brush stroke, and no new brush mask, brings it back by itself.
+#[test]
+fn an_overlay_turned_off_with_o_stays_off_through_brush_strokes() {
+    let mut h = detail("panel.masking");
+    let r = h.request("ui.set", json!({"brushSize": 0.05, "brushFeather": 50.0, "brushFlow": 100.0, "brushAutoMask": false}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    click(&mut h, "maskNew:brush");
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    h.step();
+    assert!(!h.app.ui.mask_overlay);
+    brush_at(&mut h, 0.3, 0.4);
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 1, "the stroke made a mask");
+    assert!(!h.app.ui.mask_overlay, "the stroke leaves the overlay off");
+    brush_at(&mut h, 0.6, 0.6);
+    h.step();
+    assert!(!h.app.ui.mask_overlay, "so does the next one");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    assert!(!h.app.ui.mask_overlay, "and arming a new brush mask");
+    // turning it on again ends the choice: a mask without settings shows its overlay after a stroke
+    exec(&mut h, "view.maskOverlay", json!({"show": true}));
+    exec(&mut h, "view.maskOverlay", json!({"show": false}));
+    exec(&mut h, "view.maskOverlayAuto", json!({"auto": true}));
+    brush_at(&mut h, 0.5, 0.8);
+    h.step();
+    assert!(h.app.ui.mask_overlay, "turning the automatic rule on again shows it");
+    h.settle(SETTLE);
+}
+
+/// The Brush key on a photo whose mask came selected (landed on, or carried from the photo before) arms a
+/// NEW mask: no old mask shows its handles, and the first stroke makes a mask of its own instead of
+/// going into the gradient.
+#[test]
+fn the_brush_key_on_a_photo_with_a_gradient_arms_a_new_mask_and_leaves_the_gradient_alone() {
+    let mut h = detail("panel.masking");
+    let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
+    let (a, b, e) = (ids[0], ids[1], ids[2]);
+    // a gradient on a, synced to b; another one on e alone
+    exec(&mut h, "library.select", json!({"ids": [e]}));
+    exec(&mut h, "mask.add", json!({"kind": "radial"}));
+    exec(&mut h, "library.select", json!({"ids": [a, b], "active": a}));
+    exec(&mut h, "develop.autoSync", json!({"on": true}));
+    exec(&mut h, "mask.add", json!({"kind": "linear", "start": [0.5, 0.3], "end": [0.5, 0.6]}));
+    exec(&mut h, "develop.autoSync", json!({"on": false}));
+    for (what, land) in [("the linked copy carried over", b), ("a mask landed on", e)] {
+        exec(&mut h, "library.select", json!({"ids": [if land == b { a } else { b }]}));
+        h.step();
+        exec(&mut h, "library.select", json!({"ids": [land]}));
+        h.step();
+        h.step();
+        let before = develop(&h).masks.clone();
+        assert_eq!(before.len(), 1, "{what}");
+        // (the mask the user made on this photo in this visit is selected again; the linked copy is put away)
+        assert_eq!(h.app.session.active_mask.is_some(), land == e, "{what}: only a mask picked on this photo in this visit is selected on arrival");
+        exec(&mut h, "tool.brush", json!({}));
+        h.step();
+        assert_eq!(h.app.session.active_mask, None, "{what}: no old mask is selected, so no handles or guide lines");
+        assert!(h.app.ui.mask_new.is_some() && h.app.ui.tool == "brush", "{what}: a new brush mask is armed");
+        // (away from both masks' pins: a click on a pin picks that mask and paints nothing)
+        brush_at(&mut h, 0.3, 0.7);
+        let after = develop(&h).masks;
+        assert_eq!(after.len(), 2, "{what}: the stroke made a mask of its own");
+        assert_eq!(after[0], before[0], "{what}: the gradient is as it was");
+        assert!(matches!(after[1].components[0].shape, MaskShape::Brush { .. }), "{what}");
+        // a mask picked on purpose is not painted into by the key either: it arms a new mask again
+        exec(&mut h, "mask.select", json!({"id": before[0].id}));
+        exec(&mut h, "tool.brush", json!({}));
+        assert_eq!(h.app.session.active_mask, None, "{what}: the key arms a new mask even with one picked");
+        assert!(h.app.ui.mask_new.is_some(), "{what}");
+        h.settle(SETTLE);
+        // (back to one mask on the photo for the next round)
+        exec(&mut h, "mask.delete", json!({"id": after[1].id}));
+        exec(&mut h, "tool.none", json!({}));
+    }
+}
+
+/// A press on a brush mask's pin never paints: a drag moves the mask's strokes by the drag (one undo
+/// step) and a click only selects it.
+#[test]
+fn dragging_a_brush_masks_pin_moves_the_mask_and_paints_nothing() {
+    let mut h = detail("panel.masking");
+    h.app.ui.brush_auto_mask = false;
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    // (a click: the pin sits exactly where the press was; a drag's first point is where the drag began to move)
+    brush_at(&mut h, 0.3, 0.5);
+    h.step();
+    h.step();
+    let mid = h.app.session.active_mask.expect("the stroke made a mask");
+    assert!(h.app.widgets.iter().any(|(w, _)| *w == format!("maskPin:{mid}:0")), "the mask's pin shows");
+    assert_eq!(h.app.ui.tool, "brush", "the brush is still armed");
+    let points = |h: &Headless| {
+        let MaskShape::Brush { strokes } = &develop(h).masks[0].components[0].shape else { panic!("brush") };
+        (strokes.len(), strokes.iter().flat_map(|s| s.points.iter().map(|p| (p.x, p.y))).collect::<Vec<_>>())
+    };
+    let (n0, before) = points(&h);
+    assert_eq!(n0, 1);
+    // a click on the pin selects the mask and paints nothing
+    brush_at(&mut h, 0.3, 0.5);
+    h.step();
+    assert_eq!((develop(&h).masks.len(), points(&h).0), (1, 1), "a click on the pin paints no stroke");
+    // a drag from the pin moves the whole mask
+    pointer(
+        &mut h,
+        json!([{"kind": "down", "x": 0.3, "y": 0.5}, {"kind": "drag", "x": 0.35, "y": 0.55}, {"kind": "drag", "x": 0.4, "y": 0.6}, {"kind": "up", "x": 0.4, "y": 0.6}]),
+    );
+    h.step();
+    assert_eq!(develop(&h).masks.len(), 1, "no new mask");
+    let (n1, after) = points(&h);
+    assert_eq!(n1, 1, "no new stroke");
+    assert_eq!(before.len(), after.len());
+    for (b, a) in before.iter().zip(&after) {
+        assert!((a.0 - b.0 - 0.1).abs() < 0.01 && (a.1 - b.1 - 0.1).abs() < 0.01, "every point moved by the drag: {b:?} -> {a:?}");
+    }
+    // one undo step takes it back
+    exec(&mut h, "edit.undo", json!({}));
+    let (n2, undone) = points(&h);
+    assert_eq!(n2, 1);
+    for (b, a) in before.iter().zip(&undone) {
+        assert!((a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6, "undone: {b:?} -> {a:?}");
+    }
+    h.settle(SETTLE);
+}
+
 /// With the overlay off (O) a brush stroke is never drawn in the overlay's colour in any frame of the drag; with
 /// the overlay on it is.
 #[test]
@@ -3490,4 +3722,21 @@ fn with_the_overlay_off_a_brush_stroke_is_never_drawn_in_the_overlay_colour() {
     stroke(&mut h, 0.6, false);
     stroke(&mut h, 0.8, true);
     h.settle(SETTLE);
+}
+
+/// Audit KEY-6: with Alt held to erase, `[` and `]` still resize the Masking brush.
+#[test]
+fn the_brush_size_keys_work_with_alt_held() {
+    let mut h = detail("panel.masking");
+    exec(&mut h, "tool.brush", json!({"new": true}));
+    h.app.ui.brush_size = 20.0;
+    h.step();
+    let r = h.request("ui.key", json!({"key": "]", "alt": true}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!((h.app.ui.brush_size - 24.0).abs() < 1e-3, "Alt+] grows the brush: {}", h.app.ui.brush_size);
+    let r = h.request("ui.key", json!({"key": "[", "alt": true}), std::time::Duration::from_secs(20));
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!((h.app.ui.brush_size - 20.0).abs() < 1e-3, "Alt+[ shrinks it: {}", h.app.ui.brush_size);
 }

@@ -644,7 +644,7 @@ pub struct Session {
     /// applied to that body's raws at import ([`profile_bodies`]).
     pub body_profiles: std::collections::BTreeMap<String, String>,
     /// The Import panel's camera profile choice as it stands (Automatic / one for all / per body):
-    /// browsed photos preview it as the import will apply it ([`Session::browse_profile`]).
+    /// applied by the import and by Add to My Photos, never to the browse view ([`Session::browse_profile`]).
     pub import_profile_choice: profile_bodies::ImportProfile,
     /// Serial numbers read from raws catalogued without one ([`profile_bodies::FileSerials`]).
     pub(crate) file_serials: profile_bodies::FileSerials,
@@ -739,6 +739,9 @@ pub struct Session {
     pub mask_next: lcc_develop::LocalAdjustments,
     /// [`mask_next`](Self::mask_next) was dialed in since it was last zeroed.
     pub mask_next_set: bool,
+    /// The highest id of a mask deleted on each photo this session: a new mask is numbered past it, so it never takes
+    /// the id of one deleted a moment ago (a pending AI click or a copy's link may still name that).
+    mask_ids_issued: std::collections::HashMap<u64, u32>,
     /// Reset Settings on New Mask: once a new mask took [`mask_next`](Self::mask_next), it goes back
     /// to zero, so the next one starts at zero unless something is dialed in again.
     pub mask_reset_new: bool,
@@ -1105,6 +1108,7 @@ impl Session {
             mask_tool_effects: Default::default(),
             mask_next: Default::default(),
             mask_next_set: false,
+            mask_ids_issued: Default::default(),
             mask_reset_new: false,
             crop_default_free: false,
             label_sets: Vec::new(),
@@ -1567,13 +1571,14 @@ impl Session {
     /// Saved with the library but not an undo step.
     pub fn auto_version(&mut self, id: PhotoId) {
         let Some(p) = self.catalog.photo(id) else { return };
-        if !p.is_edited() || p.versions.last().is_some_and(|v| *v.settings == *p.develop) || self.interaction.is_some() {
+        if !p.is_edited() || p.versions.last().is_some_and(|v| v.settings.same_ignoring_analyses(&p.develop)) || self.interaction.is_some() {
             return;
         }
         let mut versions = p.versions.clone();
         let created = (self.clock)();
         let name = lcc_catalog::dates::display_time(&created);
-        versions.push(lcc_catalog::Version { name, created, settings: p.develop.clone(), auto: true });
+        // (a version keeps no analyses either: every automatic version is written again with each change of the list)
+        versions.push(lcc_catalog::Version { name, created, settings: DevelopSettings::lean(&p.develop), auto: true });
         let autos = versions.iter().filter(|v| v.auto).count();
         if autos > AUTO_VERSIONS
             && let Some(i) = versions.iter().position(|v| v.auto)
@@ -2160,6 +2165,26 @@ impl Session {
         there.masks.iter().find(|t| t.link == m.link).map(|t| t.id)
     }
 
+    /// The id for a new mask on the active photo: past its highest mask, and past any mask deleted on it this session.
+    pub fn next_mask_id_here(&self) -> u32 {
+        let Some(photo) = self.active() else { return 1 };
+        let masks = self.develop_of(photo);
+        let free = masks.as_ref().map_or(1, |d| d.next_mask_id());
+        let used = |id: u32| masks.as_ref().is_some_and(|d| d.masks.iter().any(|m| m.id == id));
+        match self.mask_ids_issued.get(&photo.0).and_then(|h| h.checked_add(1)) {
+            Some(past) if past > free && !used(past) => past,
+            _ => free,
+        }
+    }
+
+    /// Remember the highest id among the masks of `before` that `after` no longer has, on photo `id`.
+    pub(crate) fn note_masks_gone(&mut self, id: PhotoId, before: &[lcc_develop::Mask], after: &[lcc_develop::Mask]) {
+        if let Some(gone) = before.iter().filter(|b| !after.iter().any(|a| a.id == b.id)).map(|b| b.id).max() {
+            let high = self.mask_ids_issued.entry(id.0).or_insert(0);
+            *high = (*high).max(gone);
+        }
+    }
+
     /// Give the masks of `new` that differ from photo `id`'s (added or edited) and aren't linked yet
     /// a fresh link ([`lcc_develop::Mask::link`]); returns `(mask id, link)` of those.
     fn link_edited_masks(&self, id: PhotoId, new: &mut DevelopSettings) -> Vec<(u32, String)> {
@@ -2229,12 +2254,16 @@ impl Session {
         {
             return Some(op);
         }
-        let step = lcc_catalog::HistoryStep { label: label.into(), settings: settings.clone(), batch: None };
+        // (a step keeps no analyses: [`DevelopSettings::lean`])
+        let step = lcc_catalog::HistoryStep { label: label.into(), settings: DevelopSettings::lean(&settings), batch: None };
         let first = p.history.is_empty();
         let mut ops = vec![Op::SetDevelop { id, settings, label: label.into(), edited: Some((self.clock)()) }];
         // a photo's first edit also lists where it started, as Lightroom's "Import" step: there to go back to
         if let Some(start) = before.filter(|_| first) {
-            ops.push(Op::PushHistory { id, step: lcc_catalog::HistoryStep { label: "Import".into(), settings: start, batch: None } });
+            ops.push(Op::PushHistory {
+                id,
+                step: lcc_catalog::HistoryStep { label: "Import".into(), settings: DevelopSettings::lean(&start), batch: None },
+            });
         }
         ops.push(Op::PushHistory { id, step });
         Some(Op::Batch { ops })
@@ -2245,7 +2274,10 @@ impl Session {
     /// step). The cursor stays on the new step unless it is the latest.
     pub fn history_rewrite_op(&self, id: PhotoId, at: usize, settings: &Arc<DevelopSettings>, label: &str) -> Option<Op> {
         let p = self.catalog.photo(id)?;
-        let r = history_groups::rewrite(&p.history, at, (**settings).clone(), label)?;
+        let mut new = (**settings).clone();
+        new.skin_analysis = None;
+        new.retouch_analysis = None;
+        let r = history_groups::rewrite(&p.history, at, new, label)?;
         let (mut history, mut at) = (r.history, r.at);
         let over = history.len().saturating_sub(lcc_catalog::HISTORY_LIMIT);
         history.drain(..over);
@@ -3106,6 +3138,8 @@ mod tests_album_remove;
 #[cfg(test)]
 mod tests_albums_local;
 #[cfg(test)]
+mod tests_analysis_size;
+#[cfg(test)]
 mod tests_app_store;
 #[cfg(test)]
 mod tests_auto_import;
@@ -3155,6 +3189,8 @@ mod tests_crop_aspects;
 mod tests_crop_same;
 #[cfg(test)]
 mod tests_cull_suggest;
+#[cfg(test)]
+mod tests_default_crop;
 #[cfg(test)]
 mod tests_denoise;
 #[cfg(test)]
@@ -3260,6 +3296,8 @@ mod tests_lens_blur;
 #[cfg(not(target_arch = "wasm32"))]
 mod tests_lens_db;
 #[cfg(test)]
+mod tests_lens_parity;
+#[cfg(test)]
 mod tests_levels;
 #[cfg(test)]
 mod tests_libops;
@@ -3346,6 +3384,8 @@ mod tests_reload_sha1;
 #[cfg(test)]
 mod tests_render_lens;
 #[cfg(test)]
+mod tests_repair_defaults;
+#[cfg(test)]
 mod tests_retouch;
 #[cfg(test)]
 mod tests_sched;
@@ -3355,6 +3395,8 @@ mod tests_segment;
 mod tests_select_menu;
 #[cfg(test)]
 mod tests_sensor;
+#[cfg(test)]
+mod tests_sensor_crop;
 #[cfg(test)]
 mod tests_settings_files;
 #[cfg(test)]

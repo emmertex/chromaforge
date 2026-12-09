@@ -222,15 +222,68 @@ fn the_optical_centre_is_found_and_a_gradient_fits_badly() {
     assert!(sky.rms_ev > 0.01 && sky.rms_ev > 5.0 * shifted.rms_ev, "tilt {sky:?} vs lens {shifted:?}");
 }
 
-#[test]
-fn padding_continues_a_linear_ramp() {
-    let (cols, rows) = (7, 5);
-    let v: Vec<f64> = (0..rows).flat_map(|r| (0..cols).map(move |c| 0.3 + 0.2 * c as f64 - 0.15 * r as f64)).collect();
-    for (a, b) in median3(&v, cols, rows).iter().zip(&v) {
-        assert!((a - b).abs() < 1e-12);
+/// A grid of cell levels as `cell_means` returns them (no sensor behind it).
+fn cell_grid(cols: usize, rows: usize, level: impl Fn(usize, usize) -> f64) -> CellGrid {
+    CellGrid {
+        sensor: [cols * 8, rows * 8],
+        grid: [cols, rows],
+        means: (0..rows).flat_map(|r| (0..cols).map(|c| (c, r)).collect::<Vec<_>>()).map(|(c, r)| level(c, r)).collect(),
     }
-    for (a, b) in gaussian(&v, cols, rows, 1.5).iter().zip(&v) {
-        assert!((a - b).abs() < 1e-12);
+}
+
+/// `smooth_ev` is public and takes any `CellGrid`: a grid with a one-point axis (which `cell_means` never makes) used to
+/// reflect without end. Now the one-point axis stays as it is and the other keeps its slope.
+#[test]
+fn smooth_ev_on_a_grid_with_a_one_point_axis_finishes_and_keeps_the_slope() {
+    let opts = VignettingCalibrationOptions::default();
+    // levels falling by 0.25 EV a cell along the long axis
+    let level = |k: usize| 0.5 * (-0.25 * k as f64).exp2();
+    for (cols, rows) in [(1, 7), (7, 1), (1, 2), (2, 1), (1, 1)] {
+        let cells = cell_grid(cols, rows, |c, r| level(c.max(r)));
+        let ev = smooth_ev(&cells, &opts).unwrap_or_else(|e| panic!("{cols}x{rows}: {e}"));
+        assert_eq!(ev.len(), cols * rows);
+        for (i, e) in ev.iter().enumerate() {
+            let want = (0.5f64).log2() - 0.25 * (i % cols).max(i / cols) as f64;
+            assert!((e - want).abs() < 1e-9, "{cols}x{rows} cell {i}: {e} vs {want}");
+        }
+    }
+}
+
+/// The option is the Gaussian's σ in cells: 0 leaves the median-filtered levels as they are, a larger σ blurs a step more.
+#[test]
+fn smooth_ev_blurs_a_step_by_the_smoothing_option() {
+    let cells = cell_grid(12, 6, |c, _| if c < 6 { 0.5 } else { 0.25 });
+    let at = |sigma: f64| {
+        let ev = smooth_ev(&cells, &VignettingCalibrationOptions { smoothing: sigma, ..Default::default() }).unwrap();
+        // the first row: the bright side's last cell, the dark side's first, and a cell far from the step
+        (ev[5], ev[6], ev[0])
+    };
+    let (bright, dark) = (0.5f64.log2(), 0.25f64.log2());
+    let none = at(0.0);
+    assert_eq!(none, (bright, dark, bright), "σ 0: the median alone keeps a step");
+    let (one, two) = (at(1.0), at(2.0));
+    assert!(one.0 < bright && one.1 > dark, "σ 1 blurs it: {one:?}");
+    assert!(two.0 < one.0 && two.1 > one.1, "σ 2 blurs it more: {two:?} vs {one:?}");
+    assert!((one.2 - bright).abs() < 0.01, "far from the step the level stays: {one:?}");
+}
+
+#[test]
+fn smooth_ev_refuses_what_cell_means_would_have_refused() {
+    let opts = VignettingCalibrationOptions::default();
+    let mut cells = cell_grid(4, 3, |_, _| 0.4);
+    assert!(smooth_ev(&cells, &opts).is_ok());
+    cells.means.pop();
+    assert!(matches!(smooth_ev(&cells, &opts), Err(VignettingCalibrationError::Invalid(_))), "11 cells for a 4 x 3 grid");
+    let huge = CellGrid { sensor: [8, 8], grid: [usize::MAX, 2], means: vec![0.4; 2] };
+    assert!(matches!(smooth_ev(&huge, &opts), Err(VignettingCalibrationError::Invalid(_))), "a grid whose size overflows");
+    let cells = cell_grid(4, 3, |_, _| 0.4);
+    // (σ 16 is the largest `validate` allows; a σ past it, or one that is not a number, is refused, not allocated for)
+    for (sigma, ok) in [(0.0, true), (16.0, true), (16.5, false), (-0.5, false), (f64::NAN, false), (f64::INFINITY, false), (1e12, false)] {
+        let r = smooth_ev(&cells, &VignettingCalibrationOptions { smoothing: sigma, ..opts });
+        assert_eq!(r.is_ok(), ok, "σ {sigma}: {r:?}");
+        if !ok {
+            assert!(matches!(r, Err(VignettingCalibrationError::BadOptions(_))), "σ {sigma}");
+        }
     }
 }
 

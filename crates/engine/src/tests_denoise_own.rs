@@ -132,12 +132,15 @@ struct Setup {
     dir: lcc_testkit::TempDir,
     clean: lcc_catalog::PhotoId,
     noisy: lcc_catalog::PhotoId,
+    /// A denoised product is named by its camera body's corrections ([`crate::sensor_maps::keep_generation`]).
+    _keys: std::sync::RwLockReadGuard<'static, ()>,
 }
 
 const W: usize = 768;
 const H: usize = 512;
 
 fn setup(model: &Path) -> Setup {
+    let keys = crate::sensor_maps::keep_generation();
     let dir = temp_dir("own-denoise");
     let originals = dir.join("originals");
     std::fs::create_dir_all(&originals).unwrap();
@@ -156,7 +159,7 @@ fn setup(model: &Path) -> Setup {
     std::fs::copy(model, src.join("model.onnx")).unwrap();
     std::fs::write(src.join("denoise-model.json"), serde_json::to_vec(&manifest()).unwrap()).unwrap();
     s.execute("denoise.models.install", &json!({"path": src.join("model.onnx").to_string_lossy(), "acknowledged": true})).unwrap();
-    Setup { dir, s, clean, noisy }
+    Setup { dir, s, clean, noisy, _keys: keys }
 }
 
 /// The same develop settings for every version: exposure brought up to a normal picture, no sharpening, the noise

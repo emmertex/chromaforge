@@ -152,3 +152,23 @@ fn the_ai_models_dialog_lists_the_downloadable_denoise_models() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Audit AI-5: a missing model is never swallowed because another dialog is open: Settings jumps to AI Models, any
+/// other dialog stays as it is and the error is a toast.
+#[test]
+fn a_missing_model_with_another_dialog_open_is_still_said() {
+    if !Segmenter::AVAILABLE {
+        return;
+    }
+    let mut h = demo();
+    let ctx = h.view.ctx.clone();
+    let missing = || CommandError { message: "The people model is not installed".into(), kind: ErrorKind::ModelMissing(AiModel::People) };
+    h.app.ui.dialog = Some(Dialog::Settings { tab: "general".into() });
+    h.app.ai_error(&ctx, missing(), None);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::Settings { tab: "ai".into() }), "Settings goes to AI Models");
+    h.app.ui.dialog = Some(Dialog::CropOverlays { picked: Vec::new() });
+    h.app.ui.toasts.clear();
+    h.app.ai_error(&ctx, missing(), None);
+    assert_eq!(h.app.ui.dialog, Some(Dialog::CropOverlays { picked: Vec::new() }), "the other dialog is left alone");
+    assert!(h.app.ui.toasts.iter().any(|t| t.text.contains("not installed")), "{:?}", h.app.ui.toasts);
+}
