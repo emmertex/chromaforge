@@ -745,7 +745,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut area_ui = egui::ScrollArea::vertical().id_salt("grid-scroll").auto_shrink([false, false]).scroll_bar_visibility(if modern {
         egui::scroll_area::ScrollBarVisibility::AlwaysHidden
     } else {
-        egui::scroll_area::ScrollBarVisibility::AlwaysVisible
+        // (drawn solid whenever the shoot is taller than the view, and not at all when it fits)
+        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
     });
     let mut viewport_seen = Rect::NOTHING;
     // a click on the grid's empty space (below the last row, or beside a photo) clears the selection
@@ -768,7 +769,7 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
     {
         area_ui = area_ui.vertical_scroll_offset(y);
     }
-    area_ui.show_viewport(ui, |ui, viewport| {
+    let scrolled = area_ui.show_viewport(ui, |ui, viewport| {
         viewport_seen = viewport;
         let next = GridAnchor::follow(last, lay_id, &ids, &lay, viewport, active);
         ui.ctx().data_mut(|d| match next {
@@ -843,6 +844,8 @@ fn show_inner(app: &mut LccApp, ui: &mut egui::Ui) {
             group_header(app, ui, run, &ids, hr, true);
         }
     });
+    // (where the bar is: the viewport is narrower by the bar's width while there is one)
+    register(ui.ctx(), "gridViewport", scrolled.inner_rect);
     if empty_click {
         // no photo selected and no active photo (Cmd+D clears the active photo too)
         let _ = app.run("library.select", json!({"ids": [], "mode": "replace"}));
