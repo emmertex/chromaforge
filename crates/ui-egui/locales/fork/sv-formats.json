@@ -220,6 +220,7 @@
   "Remove {what} from the catalog for good?": "Ta bort {what} från katalogen permanent?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} flyttade till Nyligen raderade. Grupper kvar: {left}",
   "Removing dust from {n} photos": "Tar bort damm från {n} foton",
+  "Removing {n} cable{}": "Tar bort {n} kabel{:.0}",
   "Rendered {ok} of {total} to DNG": "Renderade {ok} av {total} till DNG",
   "Restore Built-in Looks ({n})": "Återställ inbyggda looks ({n})",
   "Restore {} ignored face": "Återställ {} ignorerat ansikte",

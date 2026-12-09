@@ -216,6 +216,7 @@
   "Remove {what} from the catalog for good?": "Poistetaanko {what} katalogista lopullisesti?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} siirretty Äskettäin poistettuihin. Ryhmiä jäljellä: {left}",
   "Removing dust from {n} photos": "Poistetaan pölyä {n} kuvasta",
+  "Removing {n} cable{}": "Poistetaan {n} kaapelia{:.0}",
   "Rendered {ok} of {total} to DNG": "DNG-muotoon muodostettu {ok} / {total}",
   "Restore Built-in Looks ({n})": "Palauta sisäiset tyylit ({n})",
   "Restore {} ignored face": "Palauta {} ohitettu kasvo",

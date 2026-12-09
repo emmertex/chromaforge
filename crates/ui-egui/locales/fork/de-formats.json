@@ -203,6 +203,7 @@
   "Remove {n} and Keep the Rest": "{n} entfernen, den Rest behalten",
   "Remove {what} from the catalog for good?": "{what} endgültig aus dem Katalog entfernen?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} nach „Kürzlich gelöscht“ verschoben. Verbleibende Gruppen: {left}",
+  "Removing {n} cable{}": "{n} Kabel wird entfernt{:.0}",
   "Restore Built-in Looks ({n})": "Integrierte Looks wiederherstellen ({n})",
   "Restore {} ignored face": "{} ignoriertes Gesicht wiederherstellen",
   "Restore {} ignored faces": "{} ignorierte Gesichter wiederherstellen",

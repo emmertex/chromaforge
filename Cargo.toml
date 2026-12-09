@@ -83,6 +83,7 @@ lcc-segment = { path = "crates/segment" }
 lcc-tflite = { path = "crates/tflite" }
 lcc-text = { path = "crates/text" }
 lcc-inpaint = { path = "crates/inpaint" }
+lcc-cable = { path = "crates/cable" }
 lcc-genfill = { path = "crates/genfill", default-features = false }
 lcc-pdf = { path = "crates/pdf" }
 lcc-print = { path = "crates/print" }

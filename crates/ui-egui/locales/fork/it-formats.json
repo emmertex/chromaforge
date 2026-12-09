@@ -211,6 +211,7 @@
   "Remove {what} from the catalog for good?": "Rimuovere definitivamente {what} dal catalogo?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} spostate in Eliminate di recente. Gruppi rimasti: {left}",
   "Removing dust from {n} photos": "Rimozione della polvere da {n} foto",
+  "Removing {n} cable{}": "Rimozione di {n} cav{}",
   "Rendered {ok} of {total} to DNG": "{ok} di {total} renderizzate in DNG",
   "Restore Built-in Looks ({n})": "Ripristina look integrati ({n})",
   "Restore {} ignored face": "Ripristina {} volto ignorato",

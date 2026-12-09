@@ -203,6 +203,7 @@
   "Remove {n} and Keep the Rest": "{n} 枚を削除して残りを保持",
   "Remove {what} from the catalog for good?": "{what}をカタログから完全に削除しますか？",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} 枚を「最近削除した項目」へ移動しました。残りのグループ: {left}",
+  "Removing {n} cable{}": "ケーブル{n}本を除去中{:.0}",
   "Restore Built-in Looks ({n})": "内蔵ルックを復元（{n}）",
   "Restore {} ignored face": "無視した顔を {} 件元に戻す",
   "Restore {} ignored faces": "無視した顔を {} 件元に戻す",

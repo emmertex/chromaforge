@@ -366,14 +366,19 @@ pub fn window_for_reads_checked_with(
 /// fill reads the spot's surroundings (2 radii); clone, heal and remove read their tone ring (1.5 radii).
 /// [`layout`] adds it to the box, and [`spot_reads`] (so the window growth of [`window_for_reads_checked_with`]) takes the box from there.
 fn box_pad(spot: &Spot) -> f32 {
-    if synthesises(spot) { 2.0 } else { 1.5 }
+    match spot.mode {
+        // a cable is thin: the fill reads grain from beside it, a good way off
+        SpotMode::Cable => 12.0,
+        _ if synthesises(spot) => 2.0,
+        _ => 1.5,
+    }
 }
 
 /// Whether `spot` is rebuilt from its surroundings (content-aware synthesis) rather than copied from
 /// one source: Fill, Generate and a Remove spot without a source. (A Generate spot is laid out as a fill, which is what
 /// [`apply`] would draw; the render skips one whose patch is not there, so it changes nothing until it is.)
 pub fn synthesises(spot: &Spot) -> bool {
-    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && stored_source(spot).is_none())
+    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Cable) || (spot.mode == SpotMode::Remove && stored_source(spot).is_none())
 }
 
 /// Whether `spot` copies its pixels from a source patch: Clone, Heal and a Remove with a source. Fill and Generate
@@ -585,6 +590,18 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bo
     let (pixels, _) = out.as_chunks::<3>();
     for (d, v) in src.iter_mut().zip(pixels) {
         *d = v.map(|c| c * c);
+    }
+}
+
+/// A cable spot's fill: the thin hole the stroke covers rebuilt smooth across the line with the grain of its sides
+/// (`lcc_cable::fill`). `src` comes out holding the whole box (the pixels outside the hole as they were).
+fn fill_cable(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh: usize, seed: u64) {
+    let hole: Vec<bool> = alpha.iter().map(|a| in_hole(*a)).collect();
+    let flat: Vec<f32> = tgt.iter().flatten().copied().collect();
+    let out = lcc_cable::fill(bw, bh, &flat, &hole, seed);
+    let (pixels, _) = out.as_chunks::<3>();
+    for (d, v) in src.iter_mut().zip(pixels) {
+        *d = *v;
     }
 }
 
@@ -808,7 +825,11 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 None => {
                     #[cfg(test)]
                     FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
-                    fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
+                    if spot.mode == SpotMode::Cable {
+                        fill_cable(&mut src, &tgt, &alpha, bw, bh, seed);
+                    } else {
+                        fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
+                    }
                     fills().put(key, std::sync::Arc::new(src.clone()));
                     src
                 }
@@ -816,7 +837,10 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
             // patch voting averages the copied grain away: give the fill the noise of its surroundings
             let ring: Vec<usize> = alpha.iter().zip(&exclude).enumerate().filter(|(_, (a, e))| **a <= 0.0 && !**e).map(|(i, _)| i).collect();
             let around = Rgb32f { width: bw, height: bh, data: tgt.clone() };
-            if let Some(photo) = lcc_genfill::noise::estimate(&around, &ring) {
+            // (a cable's fill takes its grain from beside the line already)
+            if spot.mode != SpotMode::Cable
+                && let Some(photo) = lcc_genfill::noise::estimate(&around, &ring)
+            {
                 let mut filled = Rgb32f { width: bw, height: bh, data: std::mem::take(&mut src) };
                 let inner: Vec<usize> = alpha.iter().enumerate().filter(|(_, a)| **a >= 0.99 * opacity.max(1e-3)).map(|(i, _)| i).collect();
                 let own = lcc_genfill::noise::estimate(&filled, &inner);
@@ -1823,5 +1847,47 @@ mod tests {
         let short = settings(2);
         assert!(dabs_of(&short) < MAX_DABS_CONSIDERED, "{} dabs", dabs_of(&short));
         assert!(window_for_reads_checked(&short, &frame, fw, fh, ppl, win).is_some());
+    }
+
+    /// A Cable spot rebuilds a thin bright line from what is beside it, grain included, and leaves the rest of the photo alone.
+    #[test]
+    fn a_cable_spot_removes_a_thin_line_and_touches_nothing_else() {
+        let (w, h) = (160usize, 120usize);
+        let noise = |x: usize, y: usize| ((x * 7919 + y * 104_729) % 97) as f32 / 97.0 - 0.5;
+        let original = Rgb32f::from_fn(w, h, |x, y| {
+            let line = if (59..=61).contains(&y) && (20..140).contains(&x) { 0.5 } else { 0.0 };
+            let v = 0.3 + 0.1 * y as f32 / h as f32 + 0.03 * noise(x, y) + line;
+            [v, v, v]
+        });
+        let mut img = original.clone();
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = Spot {
+            mode: SpotMode::Cable,
+            points: (20..140).step_by(2).map(|x| Point::new((x as f64 + 0.5) / w as f64, 60.5 / h as f64)).collect(),
+            size: 3.5 / w as f64,
+            feather: 20.0,
+            opacity: 100.0,
+            source_offset: None,
+            generated: None,
+            auto: None,
+        };
+        apply(&mut img, &[spot], &frame, frame.px_per_long(w));
+        let row = |im: &Rgb32f, y: usize| (30..130).map(|x| im.data[y * w + x][0]).sum::<f32>() / 100.0;
+        assert!(row(&original, 60) > row(&original, 40) + 0.3, "the line is there to begin with");
+        assert!(
+            (row(&img, 60) - row(&original, 40) - 0.1 * 20.0 / h as f32).abs() < 0.04,
+            "line row {} vs neighbours {}",
+            row(&img, 60),
+            row(&original, 40)
+        );
+        // far from the line nothing changed; the grain inside is not flattened to a constant
+        for y in (0..40).chain(80..h) {
+            for x in 0..w {
+                assert_eq!(img.data[y * w + x], original.data[y * w + x]);
+            }
+        }
+        let mean = row(&img, 60);
+        let var = (30..130).map(|x| (img.data[60 * w + x][0] - mean).powi(2)).sum::<f32>() / 100.0;
+        assert!(var > 1e-6, "the rebuilt line keeps grain");
     }
 }
