@@ -543,6 +543,122 @@ pub(crate) fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
 pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
 }
+/// A text parameter: absent / null is `None`; a supplied value that is not a text is an error, never "absent"
+/// (`{"name": 5}` is not a missing name).
+pub(crate) fn str_opt<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be text, got {v}"))),
+    }
+}
+/// Like [`str_opt`], but absent / null is an error too.
+pub(crate) fn str_req<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<&'a str> {
+    str_opt(p, key, cmd)?.ok_or_else(|| bad(cmd, format!("missing `{key}`")))
+}
+/// A list of texts from `p[key]` (absent / null: `None`); anything else in it, an entry that is not a text too, is an
+/// error, not skipped.
+pub(crate) fn str_list_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<String>>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, format!("`{key}` must be a list of texts, not {v}"))))
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(other) => Err(bad(cmd, format!("`{key}` must be a list of texts, not {other}"))),
+    }
+}
+/// The files a command names: `paths` (a list of texts) and / or `path` (a text), in that order. Neither given is an
+/// error, and so is a `path` / `paths` of the wrong type or a list entry that is not a text: nothing is skipped.
+pub(crate) fn paths_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    let mut paths = str_list_opt(p, "paths", cmd)?.unwrap_or_default();
+    match p.get("path") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(x)) => paths.push(x.clone()),
+        Some(other) => return Err(bad(cmd, format!("`path` must be a file path, not {other}"))),
+    }
+    if paths.is_empty() {
+        return Err(bad(cmd, "missing `path` / `paths`"));
+    }
+    Ok(paths)
+}
+/// Read the regular file at `path`, at most `cap` bytes (a pipe or a device is refused, not read; see
+/// [`crate::bounded_read`]); the error names the file kind (`what`: "curve preset") and reports a file past the cap in MB.
+pub(crate) fn read_file_capped(path: &str, cap: u64, what: &str) -> std::result::Result<Vec<u8>, String> {
+    crate::bounded_read::read_bounded(std::path::Path::new(path), cap).map_err(|e| match e {
+        crate::bounded_read::ReadError::TooLarge(len) => format!("too large for a {what} file ({} MB)", len >> 20),
+        e => e.to_string(),
+    })
+}
+
+// ---------- the user's named lists (saved crop ratios, point-curve presets): one rule for "the same name"
+
+/// The most entries of a user's named list kept in prefs.json (saved ratios, point-curve presets): one number, so the
+/// lists can't drift apart. (Remembered objects keep their own: `concepts_store::MAX_CONCEPTS`.)
+pub(crate) const MAX_USER_LIST_ENTRIES: usize = 500;
+
+/// `name` as the user's named lists compare names: lower-cased by Unicode rules (`É` and `é` are one name). The standard
+/// library has no full case folding (`ß` stays distinct from `ss`). Trim first (see [`name_param`]).
+pub(crate) fn name_key(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Are `a` and `b` the same name for a named list ([`name_key`])?
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    name_key(a) == name_key(b)
+}
+
+/// Why a (trimmed) name can't be used for a named list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameFault {
+    Empty,
+    /// More than the list's limit, in characters.
+    TooLong,
+    /// A new line, a tab or another control character.
+    ControlCharacters,
+}
+
+/// The faults of `name` (already trimmed) for a list whose names hold at most `max_chars` characters: empty, too long
+/// (counted in characters, `max_chars` itself is fine), a control character. Not a built-in's name: that is each list's own set.
+pub(crate) fn name_fault(name: &str, max_chars: usize) -> Option<NameFault> {
+    if name.is_empty() {
+        Some(NameFault::Empty)
+    } else if name.chars().count() > max_chars {
+        Some(NameFault::TooLong)
+    } else if name.chars().any(char::is_control) {
+        Some(NameFault::ControlCharacters)
+    } else {
+        None
+    }
+}
+
+/// The `name` parameter of a named-list command: a text, trimmed, not empty. A name that is absent, null or blank is
+/// "missing `name`"; one that is not a text says so (`{"name": 5}`).
+pub(crate) fn name_param(p: &Value, cmd: &str) -> Result<String> {
+    let name = str_req(p, "name", cmd)?.trim();
+    if name.is_empty() {
+        return Err(bad(cmd, "missing `name`"));
+    }
+    Ok(name.to_string())
+}
+
+/// Write prefs.json after `field` of the session was changed, or put `before` back when the write fails: the list a
+/// menu shows is the list the write was asked to save. One mechanism for a user list kept in prefs.json (saved ratios,
+/// point-curve presets), so they fail the same way.
+///
+/// Limits: `save_prefs` writes the app store, then prefs.json, and says only that something failed, so when the first
+/// write landed and the second did not, the list is put back in memory while shared.json already holds the new one
+/// (a later save writes the restored list over it). The prefs.json lists not routed through here (filter presets,
+/// mask effects, metadata and export presets, LUT profiles, `library.holdView`) keep a change in memory when the write fails.
+pub(crate) fn save_prefs_or_restore<T>(s: &mut Session, field: fn(&mut Session) -> &mut T, before: T) -> Result<()> {
+    if let Err(e) = s.save_prefs() {
+        *field(s) = before;
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub(crate) fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
 }

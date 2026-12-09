@@ -2,15 +2,19 @@
 //! hid, and the ratios the user saved under a name (as many as they like, in their own order),
 //! kept with the library preferences. Picking one is `crop.aspect` with its value.
 //!
-//! Names are compared with a Unicode lower-casing ([`name_key`]: `É` is `é`), keys of the built-in
-//! ratios exactly: a key is the value `crop.aspect` takes, which only knows the lower-case `4x5`.
+//! Names follow the rules every named list shares ([`super::name_key`]: `É` is `é`; [`super::name_fault`]: trimmed, not
+//! empty, no control characters, at most [`MAX_NAME_CHARS`]); keys of the built-in ratios are compared exactly: a key is
+//! the value `crop.aspect` takes, which only knows the lower-case `4x5`.
 //! What a hand-edited or newer prefs.json holds that this build can't keep is not lost without a word:
 //! [`CropAspects::sanitize`] hands back every entry it leaves out, with the reason.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, cmd, index_req, str_param};
+use super::{
+    CommandSpec, MAX_USER_LIST_ENTRIES, NameFault, always, bad, cmd, index_req, name_fault, name_key, name_param, same_name, save_prefs_or_restore,
+    str_param,
+};
 use crate::{Result, Session};
 
 /// The built-in ratios of the aspect menu, in menu order: (label, `crop.aspect` value).
@@ -33,8 +37,8 @@ pub const ALWAYS_SHOWN: [&str; 2] = ["free", "original"];
 /// The longest name a saved ratio may have, in characters.
 pub const MAX_NAME_CHARS: usize = 64;
 
-/// The most ratios a user may save (the same cap as naming presets).
-pub const MAX_CUSTOM_ASPECTS: usize = 500;
+/// The most ratios a user may save (the cap every named list shares, [`MAX_USER_LIST_ENTRIES`]).
+pub const MAX_CUSTOM_ASPECTS: usize = MAX_USER_LIST_ENTRIES;
 
 /// A ratio the user saved under a name (`[width, height]`): it passes [`valid_ratio`], as `crop.saveAspect` and
 /// [`CropAspects::sanitize`] check (finite, positive, 1:20 to 20:1, neither side rounding to zero hundredths).
@@ -175,20 +179,21 @@ impl CropAspects {
         for a in self.custom {
             let name = a.name.trim();
             let key = name_key(name);
-            let reason = if let Err(r) = check_name(name) {
-                Some(r)
-            } else if !valid_ratio(a.aspect[0], a.aspect[1]) {
-                Some(DropReason::InvalidRatio)
-            } else if custom.iter().any(|c| name_key(&c.name) == key) {
-                Some(DropReason::DuplicateName)
-            } else if custom.len() >= MAX_CUSTOM_ASPECTS {
-                Some(DropReason::TooMany)
-            } else {
-                None
-            };
-            match reason {
-                None => custom.push(CustomAspect { name: name.to_string(), aspect: a.aspect }),
-                Some(reason) => dropped.push(DroppedAspect { list: "custom", what: a.name, reason }),
+            // the ratio as `crop.aspect` stores it (rounded to hundredths): what the commands could have saved
+            let verdict = check_name(name)
+                .and_then(|()| check_ratio("crop.aspect", a.aspect[0], a.aspect[1]).map_err(|_| DropReason::InvalidRatio))
+                .and_then(|aspect| {
+                    if custom.iter().any(|c| name_key(&c.name) == key) {
+                        Err(DropReason::DuplicateName)
+                    } else if custom.len() >= MAX_CUSTOM_ASPECTS {
+                        Err(DropReason::TooMany)
+                    } else {
+                        Ok(aspect)
+                    }
+                });
+            match verdict {
+                Ok(aspect) => custom.push(CustomAspect { name: name.to_string(), aspect }),
+                Err(reason) => dropped.push(DroppedAspect { list: "custom", what: a.name, reason }),
             }
         }
         let mut hidden: Vec<String> = Vec::new();
@@ -202,11 +207,6 @@ impl CropAspects {
             }
         }
         (CropAspects { custom, hidden, unread: Vec::new() }, dropped)
-    }
-
-    /// [`CropAspects::sanitize`] without the report.
-    pub fn sanitized(self) -> CropAspects {
-        self.sanitize().0
     }
 
     pub fn is_hidden(&self, key: &str) -> bool {
@@ -233,28 +233,19 @@ fn hideable(key: &str) -> bool {
     !ALWAYS_SHOWN.contains(&key) && BUILTIN_ASPECTS.iter().any(|(_, k)| *k == key)
 }
 
-/// `name` as names are compared: lower-cased by Unicode rules (`É` and `é` are one name). The standard library has
-/// no full case folding (`ß` stays distinct from `ss`).
-fn name_key(name: &str) -> String {
-    name.chars().flat_map(char::to_lowercase).collect()
-}
-
 fn is_builtin_name(name: &str) -> bool {
     let key = name_key(name);
     BUILTIN_ASPECTS.iter().any(|(label, k)| name_key(label) == key || name_key(k) == key)
 }
 
+/// Why `name` (trimmed) can't name a saved ratio: the shared name rules ([`name_fault`]), then a built-in's name.
 fn check_name(name: &str) -> std::result::Result<(), DropReason> {
-    if name.is_empty() {
-        Err(DropReason::EmptyName)
-    } else if name.chars().count() > MAX_NAME_CHARS {
-        Err(DropReason::NameTooLong)
-    } else if name.chars().any(char::is_control) {
-        Err(DropReason::NameHasControlCharacters)
-    } else if is_builtin_name(name) {
-        Err(DropReason::BuiltinName)
-    } else {
-        Ok(())
+    match name_fault(name, MAX_NAME_CHARS) {
+        Some(NameFault::Empty) => Err(DropReason::EmptyName),
+        Some(NameFault::TooLong) => Err(DropReason::NameTooLong),
+        Some(NameFault::ControlCharacters) => Err(DropReason::NameHasControlCharacters),
+        None if is_builtin_name(name) => Err(DropReason::BuiltinName),
+        None => Ok(()),
     }
 }
 
@@ -266,10 +257,6 @@ fn name_message(reason: DropReason, name: &str) -> String {
         DropReason::BuiltinName => format!("`{name}` is a built-in ratio: choose another name"),
         other => other.describe().into(),
     }
-}
-
-fn name_param(p: &Value, c: &str) -> Result<String> {
-    str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).ok_or_else(|| bad(c, "missing `name`"))
 }
 
 /// `[w, h]` or `"WxH"` (`x`, `X` or `:`), as `crop.aspect` applies it: rounded to hundredths.
@@ -293,8 +280,7 @@ fn ratio_param(p: &Value, c: &str) -> Result<[f64; 2]> {
 }
 
 fn position(s: &Session, name: &str) -> Option<usize> {
-    let key = name_key(name);
-    s.crop_aspects.custom.iter().position(|a| name_key(&a.name) == key)
+    s.crop_aspects.custom.iter().position(|a| same_name(&a.name, name))
 }
 
 /// Built-ins first (each with `hidden`), then the saved ones, in menu order.
@@ -305,17 +291,6 @@ fn list(s: &Session) -> Value {
         .collect();
     v.extend(s.crop_aspects.custom.iter().map(|a| json!({"name": a.name, "aspect": a.aspect, "builtin": false, "hidden": false})));
     json!({"aspects": v})
-}
-
-/// Write prefs.json after `field` of the session was changed, or put `before` back when the write fails: the
-/// menus never show what prefs.json doesn't hold. One mechanism for every user list kept in prefs.json (saved ratios,
-/// point-curve presets), so they fail the same way.
-pub(crate) fn save_prefs_or_restore<T>(s: &mut Session, field: fn(&mut Session) -> &mut T, before: T) -> Result<()> {
-    if let Err(e) = s.save_prefs() {
-        *field(s) = before;
-        return Err(e);
-    }
-    Ok(())
 }
 
 /// Write prefs.json after a change to the saved ratios, and the new list. When the write fails the

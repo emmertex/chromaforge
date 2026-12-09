@@ -995,10 +995,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Point Curve",
             [],
             None,
-            "{channel: master|red|green|blue, points: [[x,y],...] in 0..1, mask?: id (that mask's local Curve instead of the Tone Curve)}",
+            "{channel?: master|rgb|luma|red|green|blue (default master; rgb and luma are master; anything but a text is refused), points: [[x,y],...] in 0..1, mask?: id (that mask's local Curve instead of the Tone Curve)}",
             has_active,
             |s, p| {
-                let ch = str_param(p, "channel").unwrap_or("master").to_string();
+                let ch = super::curves::channel_param(p, "develop.curve", "master")?;
+                let ch = lcc_develop::PointChannel::parse(ch).ok_or_else(|| {
+                    bad(
+                        "develop.curve",
+                        format!("unknown channel `{ch}` (one of {})", lcc_develop::PointChannel::names().collect::<Vec<_>>().join(", ")),
+                    )
+                })?;
                 let mask = super::curves::mask_param(p, "develop.curve")?;
                 let mut pts: Vec<Point> = p
                     .get("points")
@@ -1011,19 +1017,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 pts.sort_by(|a, b| a.x.total_cmp(&b.x));
                 if let Some(m) = mask {
                     return edit(s, "develop.curve", "Mask Curve", |d| {
-                        let c = super::curves::mask_curve_mut(d, m, "develop.curve")?;
-                        *c.channel_mut(&ch).ok_or_else(|| bad("develop.curve", format!("unknown channel `{ch}`")))? = pts;
+                        *super::curves::mask_curve_mut(d, m, "develop.curve")?.points_of_mut(ch) = pts;
                         Ok(())
                     });
                 }
                 edit(s, "develop.curve", "Tone Curve", |d| {
-                    match ch.as_str() {
-                        "master" | "rgb" => d.curve.master = pts,
-                        "red" => d.curve.red = pts,
-                        "green" => d.curve.green = pts,
-                        "blue" => d.curve.blue = pts,
-                        other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
-                    }
+                    *d.curve.point_channel_mut(ch) = pts;
                     Ok(())
                 })
             }

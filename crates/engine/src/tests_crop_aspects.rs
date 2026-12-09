@@ -113,7 +113,8 @@ fn bad_tiny_and_rounded_ratios_names_and_hidden_flags_are_refused_and_change_not
         hidden: Vec::new(),
         ..Default::default()
     }
-    .sanitized();
+    .sanitize()
+    .0;
     assert_eq!(loaded.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Small"]);
 
     // CodeRabbit on #3762: a ratio that is over 20:1 once rounded to hundredths is refused (what `crop.aspect` stores
@@ -508,4 +509,66 @@ fn saved_ratios_are_capped_and_the_overflow_is_reported() {
     assert_eq!(kept.custom.len(), MAX_CUSTOM_ASPECTS);
     assert_eq!(dropped.len(), 1);
     assert_eq!((dropped[0].what.as_str(), dropped[0].reason), ("R500", DropReason::TooMany));
+}
+
+/// A list read from prefs.json holds what the commands could have saved: a ratio is the pair `crop.aspect` applies
+/// (hundredths, as `crop.saveAspect` stores it), not whatever the file said.
+#[test]
+fn a_ratio_loaded_from_prefs_is_the_rounded_pair_the_command_would_have_saved() {
+    let mut s = Session::with_demo();
+    s.execute("crop.saveAspect", &json!({"name": "Saved", "aspect": [4.004, 5.0]})).unwrap();
+    s.execute("crop.saveAspect", &json!({"name": "Up", "aspect": [4.006, 5.0]})).unwrap();
+    let loaded = CropAspects {
+        custom: vec![
+            CustomAspect { name: "Saved".into(), aspect: [4.004, 5.0] },
+            CustomAspect { name: "Up".into(), aspect: [4.006, 5.0] },
+            CustomAspect { name: "Exact".into(), aspect: [3.0, 2.0] },
+        ],
+        ..Default::default()
+    };
+    let (kept, dropped) = loaded.sanitize();
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert_eq!(kept.custom[..2], s.crop_aspects.custom[..], "load and command agree on the stored pair");
+    assert_eq!(kept.custom[2].aspect, [3.0, 2.0], "an exact pair is untouched");
+    assert_eq!(kept.clone().sanitize().0, kept, "rounding is idempotent");
+}
+
+/// Crop ratios and point-curve presets are two lists with one rule for a name: the same name (Unicode case folding,
+/// after trimming), the same refusals (blank, control characters), the same answer for a name that is not text.
+#[test]
+fn crop_ratios_and_curve_presets_share_one_name_rule() {
+    use crate::cmd::{name_fault, same_name};
+    let pairs =
+        [("Éclat", "éclat", true), ("É", "é", true), ("Look", "LOOK", true), ("ß", "ss", false), ("a", "b", false), ("Look", "Look 2", false)];
+    for (a, b, same) in pairs {
+        assert_eq!(same_name(a, b), same, "{a} / {b}");
+        let mut s = Session::with_demo();
+        s.execute("develop.curve", &json!({"channel": "red", "points": [[0.0, 0.1], [1.0, 0.9]]})).unwrap();
+        for name in [a, b] {
+            s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).unwrap();
+            s.execute("curve.savePreset", &json!({"name": name})).unwrap();
+        }
+        let (ratios, presets) = (s.crop_aspects.custom.len(), s.curve_presets.len());
+        assert_eq!((ratios, presets), if same { (1, 1) } else { (2, 2) }, "{a} / {b}: both lists agree");
+    }
+    // the same refusals, the same wording for a name that is not text
+    let mut s = Session::with_demo();
+    s.execute("develop.curve", &json!({"channel": "red", "points": [[0.0, 0.1], [1.0, 0.9]]})).unwrap();
+    for name in [json!("a\nb"), json!("a\tb"), json!("a\u{7f}b"), json!(""), json!("  "), json!(null)] {
+        let ratio = s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).is_err();
+        let preset = s.execute("curve.savePreset", &json!({"name": name})).is_err();
+        assert!(ratio && preset, "{name}: ratio refused {ratio}, preset refused {preset}");
+    }
+    for name in [json!(5), json!(true), json!(["a"])] {
+        let a = s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).unwrap_err().to_string();
+        let b = s.execute("curve.savePreset", &json!({"name": name})).unwrap_err().to_string();
+        assert!(a.contains("`name` must be text") && b.contains("`name` must be text"), "{name}: {a} / {b}");
+    }
+    assert!(s.crop_aspects.custom.is_empty() && s.curve_presets.is_empty());
+    // the rule itself: a length limit counts characters and is per list; a blank name and a control character are faults
+    assert_eq!(name_fault(&"é".repeat(64), 64), None);
+    assert!(name_fault(&"é".repeat(65), 64).is_some());
+    assert!(name_fault("", 64).is_some() && name_fault("a\nb", 64).is_some());
+    // one cap for every named list
+    assert_eq!(MAX_CUSTOM_ASPECTS, crate::cmd::curves::MAX_USER_PRESETS);
 }
