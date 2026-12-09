@@ -292,3 +292,62 @@ fn a_drag_dispatches_live_and_commits_on_the_release() {
     assert_eq!(h.app.session.undo.len() - before, 1, "the whole drag is one undo step");
     assert!(h.app.ui.dragging_control.is_none(), "and no control is left dragged");
 }
+
+/// Press on the Exposure zone and move a tenth of the plot, with no release: the drag is going.
+fn press_and_move(h: &mut Headless) -> (egui::Pos2, egui::Pos2) {
+    let hist = rect(h, "histogram");
+    let from = egui::pos2(hist.left() + hist.width() * 0.5, hist.top() + hist.height() * 0.5);
+    let to = from + egui::vec2(hist.width() * 0.1, 0.0);
+    h.app.synthetic.push(egui::Event::PointerMoved(from));
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: from,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    for i in 1..=6 {
+        h.app.synthetic.push(egui::Event::PointerMoved(from + (to - from) * (i as f32 / 6.0)));
+    }
+    for _ in 0..12 {
+        h.step();
+    }
+    (from, to)
+}
+
+/// Switching the histogram to a scope (no zones there) in the middle of a drag closes the drag's
+/// interaction: the edit is committed as one undo step, not left open for the next edit.
+#[test]
+fn switching_to_a_scope_mid_drag_commits_the_drag() {
+    let mut h = edit_panel();
+    let before = h.app.session.undo.len();
+    let (_, to) = press_and_move(&mut h);
+    assert!(h.app.session.interaction.is_some(), "the drag is going");
+    assert!(value(&h, "light.exposure") > 0.4);
+    h.app.run("view.histogram.mode", json!({"mode": "vectorscope"})).unwrap_or_else(|e| panic!("{e}"));
+    h.step();
+    h.step();
+    assert!(h.app.session.interaction.is_none(), "the interaction was closed");
+    assert!(h.app.gesture.is_none() && h.app.ui.dragging_control.is_none(), "no drag state is left");
+    assert_eq!(h.app.session.undo.len() - before, 1, "the edit was committed as one step");
+    // the late release changes nothing
+    h.app.synthetic.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.undo.len() - before, 1);
+}
+
+/// A drag whose release never reached the histogram (no button is down and no stop was reported) is
+/// ended on the next frame: its interaction is committed, not left open.
+#[test]
+fn a_drag_with_no_button_down_is_ended_and_committed() {
+    let mut h = edit_panel();
+    let before = h.app.session.undo.len();
+    h.app.run("develop.beginInteraction", json!({"label": "Exposure"})).unwrap_or_else(|e| panic!("{e}"));
+    h.app.ui.dragging_control = Some("light.exposure".into());
+    h.app.gesture = Some(crate::panels::detail::Gesture::HistogramDrag { control: "light.exposure", value: 0.5 });
+    set(&mut h, "light.exposure", 0.5);
+    assert!(h.app.session.interaction.is_some());
+    h.step();
+    assert!(h.app.session.interaction.is_none(), "the interaction was closed");
+    assert!(h.app.gesture.is_none() && h.app.ui.dragging_control.is_none());
+    assert_eq!(h.app.session.undo.len() - before, 1, "and the edit committed as one undo step");
+}

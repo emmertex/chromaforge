@@ -842,9 +842,22 @@ pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<(), String> {
 /// watermark logo, the loupe's layout image. Applies EXIF orientation before either consumer sizes it.
 /// The error says why it couldn't be read or decoded.
 pub fn read_graphic(path: &str) -> Result<Rgba8, String> {
+    read_graphic_within(path, GRAPHIC_MAX_PIXELS, GRAPHIC_MAX_BYTES)
+}
+
+/// The most pixels a graphic (a logo or a layout image, not a photo) may have: 8192 x 8192, not the general gigapixel cap.
+const GRAPHIC_MAX_PIXELS: u64 = 1 << 26;
+
+/// The most storage a graphic's decode may need: [`GRAPHIC_MAX_PIXELS`] at 8 bytes a pixel (RGBA, 16 bits), so every
+/// graphic in the pixel limit still reads, and a header that asks for more (a file of a few KB that makes the decoder
+/// allocate gigabytes: the general 4 GiB default) is refused first. An EXR, counted at 16 bytes a pixel, is held to half
+/// the pixels.
+const GRAPHIC_MAX_BYTES: u64 = GRAPHIC_MAX_PIXELS * 8;
+
+/// [`read_graphic`] with its two limits given.
+fn read_graphic_within(path: &str, max_pixels: u64, max_bytes: u64) -> Result<Rgba8, String> {
     let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), 256 << 20).map_err(|e| format!("can't read {path}: {e}"))?;
-    // a graphic is a logo or a layout image, not a photo: held to 8192 x 8192 pixels, not the general gigapixel cap
-    let opts = lcc_codecs::DecodeOptions { max_pixels: 1 << 26, ..Default::default() };
+    let opts = lcc_codecs::DecodeOptions { max_pixels, max_bytes, ..Default::default() };
     let decoded = lcc_codecs::decode(&bytes, opts).map_err(|e| format!("can't decode {path}: {e}"))?;
     Ok(decoded.to_srgb8().into_oriented(lcc_geom::Orientation::from_exif(decoded.orientation)))
 }
@@ -8079,5 +8092,35 @@ mod tests {
         assert_eq!(render_weight(1000 * 500, 1000, SourceLevel::Preview, 0), 1000 * 500 * 12);
         assert_eq!(render_weight(0, 0, SourceLevel::Full, 0), 0);
         assert!(render_weight(usize::MAX, 1, SourceLevel::Full, usize::MAX) > 0, "no overflow");
+    }
+}
+
+#[cfg(test)]
+mod graphic_limit_tests {
+    use super::*;
+
+    /// A graphic's decode is held to a byte limit of its own: a file whose decode needs more than it is
+    /// refused (at the limit it reads, one byte under it does not), and the production limit keeps every graphic
+    /// inside the pixel limit readable.
+    #[test]
+    fn a_graphic_is_held_to_its_own_decode_byte_limit() {
+        // an EXR counts 16 bytes a pixel in the decode, whatever the file holds
+        let (w, h) = (20u32, 10u32);
+        let data = vec![0.5f32; (w * h * 4) as usize];
+        let exr = lcc_codecs::encode_exr(w, h, 4, &data, &lcc_codecs::ExrOptions { half: false, primaries: lcc_codecs::ACESCG })
+            .unwrap_or_else(|e| panic!("{e}"));
+        let dir = lcc_testkit::TempDir::new("graphic-byte-limit");
+        let path = dir.path().join("g.exr");
+        std::fs::write(&path, exr).unwrap_or_else(|e| panic!("{e}"));
+        let path = path.to_string_lossy().to_string();
+        let need = u64::from(w * h) * 16;
+        let at = read_graphic_within(&path, 1 << 26, need);
+        assert!(at.is_ok(), "{at:?}");
+        let under = read_graphic_within(&path, 1 << 26, need - 1);
+        assert!(under.is_err(), "one byte under the need is refused");
+        // the production limit: every graphic within the pixel limit fits at 16-bit RGBA
+        const { assert!(GRAPHIC_MAX_BYTES >= GRAPHIC_MAX_PIXELS * 8) };
+        const { assert!(GRAPHIC_MAX_BYTES < lcc_codecs::DEFAULT_MAX_BYTES) };
+        assert!(read_graphic(&path).is_ok(), "a small graphic reads");
     }
 }

@@ -25,7 +25,10 @@ pub enum CropHandle {
     Right,
     Bottom,
     Left,
-    /// Drag the whole frame.
+    /// Drag the whole frame: it moves by `pointer - grab`, so a `pointer` to the right of `grab` moves the
+    /// frame right over the photo. A caller whose picture follows the pointer under a fixed box (the loupe's
+    /// crop drag) swaps the two points to move the frame the other way; one that moves the frame itself (an
+    /// arrow key on the box) passes them as they are.
     Move,
 }
 
@@ -67,11 +70,15 @@ impl CropHandle {
 /// Drag `handle` of `start` from `grab` to `pointer` (both normalized, in the straightened frame)
 /// on a `w × h` image. `aspect` is the locked width/height ratio in pixels, if any.
 ///
-/// Guarantees (for any input, including hostile numbers):
+/// Guarantees (for any input a frame can be dragged from: finite numbers, a non-empty `start` frame):
 /// - the result lies inside the rotated image;
 /// - the edges opposite the handle stay where they were (a move keeps the size);
 /// - with `aspect`, the frame keeps that shape on every handle (when `start` had it);
 /// - the drag stops at the image edge instead of pushing the frame around, and slides along it.
+///
+/// Input that is not a drag at all (a non-finite number, a `w` or `h` that is not positive, an empty
+/// `start` frame, an `aspect` that is not a positive finite number) returns `start` unchanged, whatever
+/// it is: such a `start` need not lie inside the image, and nothing is made of it.
 pub fn drag_crop(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w: f64, h: f64, aspect: Option<f64>) -> CropGeometry {
     drag(start, handle, grab, pointer, w, h, aspect, false)
 }
@@ -97,13 +104,8 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
     }
     // Start from a valid frame, then work in pixels of the straightened frame.
     let mut base = if extend { start.bounded_extended(w, h) } else { start.constrained(w, h) };
-    // extending: the box the frame stays in, and the turned photo's bounding box it must overlap
+    // extending: the box the frame stays in (and it must keep part of the turned photo itself)
     let bounds = base.extended_bounds(w, h);
-    let photo = Rect::from_center(
-        bounds.center(),
-        bounds.width() / (1.0 + 2.0 * crate::crop::MAX_EXTEND),
-        bounds.height() / (1.0 + 2.0 * crate::crop::MAX_EXTEND),
-    );
     if extend {
         let r = base.rect_px(w, h).intersect(&bounds);
         base.rect = r.scale(1.0 / w, 1.0 / h);
@@ -121,7 +123,7 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
     // would leak out as a sliver past the edge and, after any clamp, a shifted ratio).
     let feasible = |r: Rect| {
         if extend {
-            r.x0 >= bounds.x0 && r.y0 >= bounds.y0 && r.x1 <= bounds.x1 && r.y1 <= bounds.y1 && !r.intersect(&photo).is_empty()
+            r.x0 >= bounds.x0 && r.y0 >= bounds.y0 && r.x1 <= bounds.x1 && r.y1 <= bounds.y1 && overlaps_turned_photo(r, base.angle, w, h)
         } else if base.angle == 0.0 {
             r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= w && r.y1 <= h
         } else {
@@ -133,7 +135,7 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
     let out = match (handle, aspect) {
         (CropHandle::Move, _) => {
             let slide = |cur: Rect, ax: f64, ay: f64| {
-                let t = bisect(0.0, 1.0, |t| feasible(cur.translate(Vec2::new(ax * t, ay * t))));
+                let t = bisect_range(0.0, 1.0, |t| feasible(cur.translate(Vec2::new(ax * t, ay * t))));
                 cur.translate(Vec2::new(ax * t, ay * t))
             };
             // straightened, go to the nearest place that fits, so the frame slides along tilted edges (#2299)
@@ -153,14 +155,17 @@ fn drag(start: CropGeometry, handle: CropHandle, grab: Point, pointer: Point, w:
             let (mx0, mx1, my0, my1) = sides(hd);
             let grow = |cur: Rect, tx: f64, ty: f64| {
                 // `tx`/`ty`: how far the moving edges would go; interpolate towards it
+                // (a frame already narrower than the minimum keeps the width it has as its floor: the drag may not
+                // enlarge it to the minimum while the pointer is moving the edge the other way)
+                let (floor_w, floor_h) = (min_side.min(cur.width()), min_side.min(cur.height()));
                 let target = Rect::new(
-                    if mx0 { (cur.x0 + tx).min(cur.x1 - min_side) } else { cur.x0 },
-                    if my0 { (cur.y0 + ty).min(cur.y1 - min_side) } else { cur.y0 },
-                    if mx1 { (cur.x1 + tx).max(cur.x0 + min_side) } else { cur.x1 },
-                    if my1 { (cur.y1 + ty).max(cur.y0 + min_side) } else { cur.y1 },
+                    if mx0 { (cur.x0 + tx).min(cur.x1 - floor_w) } else { cur.x0 },
+                    if my0 { (cur.y0 + ty).min(cur.y1 - floor_h) } else { cur.y0 },
+                    if mx1 { (cur.x1 + tx).max(cur.x0 + floor_w) } else { cur.x1 },
+                    if my1 { (cur.y1 + ty).max(cur.y0 + floor_h) } else { cur.y1 },
                 );
                 let at = |t: f64| lerp_rect(cur, target, t);
-                at(bisect(0.0, 1.0, |t| feasible(at(t))))
+                at(bisect_range(0.0, 1.0, |t| feasible(at(t))))
             };
             let cur = grow(sr, dx, 0.0);
             grow(cur, 0.0, dy)
@@ -352,8 +357,22 @@ fn bisect_range(lo: f64, hi: f64, ok: impl Fn(f64) -> bool) -> f64 {
     good
 }
 
-fn bisect(lo: f64, hi: f64, ok: impl Fn(f64) -> bool) -> f64 {
-    bisect_range(lo, hi, ok)
+/// Whether the frame `r` (pixels of the straightened frame) covers some of the photo itself: the `w × h`
+/// photo turned by `angle` degrees about its centre, not the axis-aligned box around it (whose corners
+/// are empty on a straightened photo). Overlap has to have an area: touching is not keeping a part.
+fn overlaps_turned_photo(r: Rect, angle: f64, w: f64, h: f64) -> bool {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let turn = Affine::rotate_about(angle.to_radians(), Point::new(w / 2.0, h / 2.0));
+    let photo = [Point::new(0.0, 0.0), Point::new(w, 0.0), Point::new(w, h), Point::new(0.0, h)].map(|c| turn.apply(c));
+    let frame = r.corners();
+    // separating axes of two convex quadrilaterals: the frame's two edge directions and the photo's
+    [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(cos, sin), Vec2::new(-sin, cos)].iter().all(|axis| {
+        let span = |pts: &[Point]| {
+            pts.iter().map(|p| p.x * axis.x + p.y * axis.y).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)))
+        };
+        let (a, b) = (span(&frame), span(&photo));
+        a.0.max(b.0) < a.1.min(b.1)
+    })
 }
 
 #[cfg(test)]
@@ -690,5 +709,199 @@ mod tests {
         let r = b.rect_px(W, H);
         let bounds = b.extended_bounds(W, H);
         assert!(r.x0 >= bounds.x0 - 1e-6 && r.x1 <= bounds.x1 + 1e-6, "{r:?}");
+    }
+
+    /// The overlay's numbering, written out: 0..3 corners clockwise from the top left, 4..7 top, right,
+    /// bottom, left, 8 move; nothing else is a handle (also past `u8`'s own range once a caller has
+    /// narrowed a larger number), and the names are exact (case, empty).
+    #[test]
+    fn the_handle_numbering_and_names_are_the_overlays() {
+        let order = [TopLeft, TopRight, BottomRight, BottomLeft, Top, Right, Bottom, Left, Move];
+        for (i, want) in order.iter().enumerate() {
+            assert_eq!(CropHandle::from_index(i as u8), Some(*want), "index {i}");
+        }
+        for bad in [9u8, 10, 127, 255] {
+            assert_eq!(CropHandle::from_index(bad), None, "{bad}");
+        }
+        assert_eq!(u8::try_from(300u64).ok().and_then(CropHandle::from_index), None, "a number past u8 narrows to no handle");
+        for (name, want) in [
+            ("topLeft", TopLeft),
+            ("topRight", TopRight),
+            ("bottomRight", BottomRight),
+            ("bottomLeft", BottomLeft),
+            ("top", Top),
+            ("right", Right),
+            ("bottom", Bottom),
+            ("left", Left),
+            ("move", Move),
+        ] {
+            assert_eq!(CropHandle::from_name(name), Some(want), "{name}");
+        }
+        for bad in ["", "TopLeft", "TOP", "topleft", " top", "top ", "sideways"] {
+            assert_eq!(CropHandle::from_name(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The smallest side is `MIN_CROP_FRACTION` of the image's *shorter* side: an edge dragged across the
+    /// frame stops at exactly that (not below, and not at the longer side's share); a request just
+    /// under it is raised to it, one at it or just over it is honoured.
+    #[test]
+    fn an_over_dragged_edge_stops_at_exactly_the_minimum_side() {
+        let min = MIN_CROP_FRACTION * W.min(H);
+        assert!((min - 8.0).abs() < 1e-12, "the shorter side's share, not the longer's (12)");
+        let start = geo(0.2, 0.2, 0.8, 0.8);
+        let width_after = |to_x: f64| drag(start, Right, p(0.8, 0.5), p(to_x, 0.5), None).rect.width() * W;
+        // the pointer leaves the frame this wide (px): below, at, just above the minimum
+        for (want_px, expect) in [(min - 3.0, min), (min - 1e-3, min), (min, min), (min + 1e-3, min + 1e-3), (min + 3.0, min + 3.0)] {
+            let got = width_after(0.2 + want_px / W);
+            assert!((got - expect).abs() < 1e-6, "asked {want_px}: {got}, expected {expect}");
+        }
+        assert!((width_after(-0.5) - min).abs() < 1e-6, "dragged across the opposite edge");
+        // the other axis: the same minimum, in pixels, so it is a different fraction of the height
+        let h_after = drag(start, Bottom, p(0.5, 0.8), p(0.5, -0.5), None).rect.height() * H;
+        assert!((h_after - min).abs() < 1e-6, "{h_after}");
+        // a locked shape: the minimum frame has that shape and no side under the minimum
+        for a in [1.5, 0.5] {
+            let g = drag(start, BottomRight, p(0.8, 0.8), p(-0.5, -0.5), Some(a));
+            let (gw, gh) = (g.rect.width() * W, g.rect.height() * H);
+            assert!(near(gw / gh, a) && gw >= min - 1e-9 && gh >= min - 1e-9, "{a}: {gw} x {gh}");
+            assert!((gw.min(gh) - min).abs() < 1e-6, "{a}: the smaller side is the minimum itself: {gw} x {gh}");
+        }
+    }
+
+    /// A drag that is not one returns the start frame, on each guard's boundary: a width or height of
+    /// zero or below, an aspect of zero or below, and a start frame with nothing in it.
+    #[test]
+    fn input_that_is_not_a_drag_returns_the_start_frame() {
+        let s = geo(0.2, 0.2, 0.8, 0.8);
+        let moved = |w: f64, h: f64, aspect: Option<f64>| drag_crop(s, BottomRight, p(0.8, 0.8), p(0.9, 0.9), w, h, aspect);
+        assert_ne!(moved(W, H, None), s, "a real drag moves it");
+        for (w, h) in [(0.0, H), (-1.0, H), (W, 0.0), (W, -1.0), (0.0, 0.0), (-0.0, H)] {
+            assert_eq!(moved(w, h, None), s, "{w} x {h}");
+        }
+        assert_ne!(moved(1e-9, 1e-9, None), s, "a tiny positive size is still a size");
+        for a in [0.0, -0.0, -1.0, -1e-300, f64::NAN, f64::INFINITY] {
+            assert_eq!(moved(W, H, Some(a)), s, "aspect {a}");
+        }
+        assert_ne!(moved(W, H, Some(1e-300)), s, "a tiny positive aspect is clamped to the longest ratio, not refused");
+        for empty in [geo(0.5, 0.5, 0.5, 0.5), geo(0.5, 0.2, 0.5, 0.8), geo(0.8, 0.8, 0.2, 0.2)] {
+            assert_eq!(drag(empty, BottomRight, p(0.5, 0.5), p(0.9, 0.9), None), empty, "{empty:?}");
+        }
+        // and non-finite input hands the start back even when the start is nowhere near the image
+        let outside = geo(5.0, 5.0, 6.0, 6.0);
+        assert_eq!(drag(outside, Move, p(5.5, 5.5), p(f64::NAN, 0.0), None), outside);
+    }
+
+    /// A locked ratio is held to `MAX_RATIO` (20:1 either way): 20 itself is kept, anything longer
+    /// comes out as 20, and the inverse side likewise.
+    #[test]
+    fn a_locked_ratio_beyond_the_limit_is_held_to_it() {
+        let start = geo(0.1, 0.1, 0.2, 0.2);
+        let aspect_after = |hd: CropHandle, a: f64, to: Point| {
+            let g = drag(start, hd, p(0.2, 0.2), to, Some(a));
+            px_aspect(&g)
+        };
+        for (asked, got) in [
+            (MAX_RATIO, MAX_RATIO),
+            (MAX_RATIO + 0.01, MAX_RATIO),
+            (60.0, MAX_RATIO),
+            (1.0 / MAX_RATIO, 1.0 / MAX_RATIO),
+            (1.0 / (MAX_RATIO + 0.01), 1.0 / MAX_RATIO),
+            (1.0 / 60.0, 1.0 / MAX_RATIO),
+        ] {
+            let r = aspect_after(BottomRight, asked, p(0.6, 0.6));
+            assert!((r - got).abs() < 1e-6 * got.max(1.0), "asked {asked}: got {r}, expected {got}");
+        }
+        // an edge drag holds it too
+        let r = aspect_after(Right, 60.0, p(0.5, 0.2));
+        assert!((r - MAX_RATIO).abs() < 1e-5, "{r}");
+    }
+
+    /// A start frame already smaller than the minimum side can't be dragged larger by shrinking it: the
+    /// edge the pointer pushes inward stays where it is (the minimum is its floor), while dragging it
+    /// outward still grows it.
+    #[test]
+    fn a_frame_under_the_minimum_is_not_enlarged_by_a_shrinking_drag() {
+        let tiny = geo(0.5, 0.5, 0.5 + 3.0 / W, 0.5 + 3.0 / H); // 3 px, the minimum is 8
+        let shrink = drag(tiny, Left, p(0.5, 0.5), p(0.5 + 1.0 / W, 0.5), None);
+        assert!(near(shrink.rect.x0, tiny.rect.x0) && near(shrink.rect.x1, tiny.rect.x1), "{:?}", shrink.rect);
+        let shrink_v = drag(tiny, Top, p(0.5, 0.5), p(0.5, 0.5 + 1.0 / H), None);
+        assert!(near(shrink_v.rect.y0, tiny.rect.y0) && near(shrink_v.rect.y1, tiny.rect.y1), "{:?}", shrink_v.rect);
+        let grow = drag(tiny, Left, p(0.5, 0.5), p(0.5 - 20.0 / W, 0.5), None);
+        assert!(near(grow.rect.x0, 0.5 - 20.0 / W) && near(grow.rect.x1, tiny.rect.x1), "{:?}", grow.rect);
+    }
+
+    /// `is_within_image` forgives 1e-6 of the image's size (relative): the drag's "absorb the tolerance"
+    /// steps are written for exactly that, so the two are pinned together. A frame just inside the
+    /// tolerance passes, one just outside does not.
+    #[test]
+    fn the_within_image_tolerance_this_module_relies_on_is_one_millionth() {
+        let past = |k: f64| CropGeometry { rect: Rect::new(0.5, 0.5, 1.0 + k, 1.0), angle: 0.0 };
+        assert!(past(0.5e-6).is_within_image(W, H));
+        assert!(!past(2e-6).is_within_image(W, H));
+        // and the drag never leaves such a sliver on an unrotated image: it clamps to the edge exactly
+        let g = drag(past(0.5e-6), Move, p(0.7, 0.7), p(0.7, 0.7), None);
+        assert!(g.rect.x1 <= 1.0, "{:?}", g.rect);
+    }
+
+    /// Extending past the edge keeps part of the *turned photo*, not just of the axis-aligned box around it:
+    /// on a straightened photo the box's corners are empty, and a frame parked in one holds no photo at all.
+    #[test]
+    fn an_extending_drag_on_a_straightened_photo_keeps_part_of_the_photo_itself() {
+        // does the frame cover any of the turned photo? (sampled, independent of the code under test)
+        let covers_photo = |g: &CropGeometry| {
+            let r = g.rect_px(W, H);
+            let back = Affine::rotate_about(-g.angle.to_radians(), Point::new(W / 2.0, H / 2.0));
+            (0..=40).any(|i| {
+                (0..=40).any(|j| {
+                    let q = back.apply(Point::new(r.x0 + r.width() * i as f64 / 40.0, r.y0 + r.height() * j as f64 / 40.0));
+                    q.x > 0.0 && q.x < W && q.y > 0.0 && q.y < H
+                })
+            })
+        };
+        for angle in [30.0, -30.0, 45.0, 12.0] {
+            let start = CropGeometry { rect: Rect::new(0.4, 0.4, 0.5, 0.5), angle };
+            assert!(covers_photo(&start));
+            for to in [p(-9.0, -9.0), p(9.0, -9.0), p(9.0, 9.0), p(-9.0, 9.0)] {
+                let g = drag_crop_extended(start, Move, p(0.45, 0.45), to, W, H, None);
+                assert!(covers_photo(&g), "angle {angle}, towards {to:?}: parked at {:?}, holding none of the photo", g.rect);
+                assert_eq!(g.angle, angle);
+                // an edge pulled out to the far corner keeps part of the photo too
+                let e = drag_crop_extended(start, TopLeft, p(0.4, 0.4), to, W, H, None);
+                assert!(covers_photo(&e), "angle {angle}, corner towards {to:?}: {:?}", e.rect);
+            }
+        }
+        // unturned, the photo is its own box: the old rule and the new one agree
+        let start = geo(0.4, 0.4, 0.5, 0.5);
+        let g = drag_crop_extended(start, Move, p(0.45, 0.45), p(9.0, 9.0), W, H, None);
+        assert!(g.rect.x0 < 1.0 && g.rect.y0 < 1.0 && g.rect.width() > 0.0, "{:?}", g.rect);
+    }
+
+    /// The overlap test is a real one: a frame touching the turned photo's edge only does not keep part of it,
+    /// one that overlaps by a sliver does, and a frame in an empty corner of the box around the photo does not.
+    #[test]
+    fn overlap_with_the_turned_photo_needs_an_area() {
+        // 600 x 400 turned 30 degrees: the box around it is about 720 x 646 about the centre (300, 200)
+        let (a, c) = (30.0, Point::new(W / 2.0, H / 2.0));
+        let corner_of_box = Rect::new(c.x - 359.0, c.y - 322.0, c.x - 340.0, c.y - 304.0);
+        assert!(!overlaps_turned_photo(corner_of_box, a, W, H), "the box's top left corner is empty");
+        assert!(overlaps_turned_photo(Rect::new(250.0, 150.0, 350.0, 250.0), a, W, H), "the centre is photo");
+        assert!(overlaps_turned_photo(Rect::new(0.0, 0.0, W, H), 0.0, W, H));
+        assert!(!overlaps_turned_photo(Rect::new(W, 0.0, W + 10.0, H), 0.0, W, H), "touching along an edge is not overlap");
+        assert!(overlaps_turned_photo(Rect::new(W - 1e-3, 0.0, W + 10.0, H), 0.0, W, H), "a sliver is");
+    }
+
+    /// A move takes the frame by `pointer - grab`: right and down are positive, and swapping the two
+    /// points moves it the opposite way by the same amount (the loupe's pointer drag swaps them; the arrow
+    /// keys do not).
+    #[test]
+    fn a_move_goes_the_way_from_grab_to_pointer() {
+        let start = geo(0.4, 0.4, 0.6, 0.6);
+        let (a, b) = (p(0.5, 0.5), p(0.55, 0.45));
+        let fwd = drag(start, Move, a, b, None);
+        assert!(near(fwd.rect.x0, 0.45) && near(fwd.rect.x1, 0.65), "right: {:?}", fwd.rect);
+        assert!(near(fwd.rect.y0, 0.35) && near(fwd.rect.y1, 0.55), "up: {:?}", fwd.rect);
+        let back = drag(start, Move, b, a, None);
+        assert!(near(back.rect.x0, 0.35) && near(back.rect.y0, 0.45), "swapped, the other way: {:?}", back.rect);
     }
 }

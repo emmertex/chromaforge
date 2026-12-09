@@ -5,25 +5,33 @@
 
 use crate::state::CropOverlay;
 
+/// The golden ratio: the golden-section lines and the spiral's rectangle are both made from it.
+const GOLDEN: f32 = std::f32::consts::GOLDEN_RATIO;
+
 /// Guide lines for `kind` on a `w × h` (pixels, any unit) crop. `orient` (0..4) mirrors the
 /// asymmetric guides (triangle, spiral): bit 0 across, bit 1 down.
 pub fn paths(kind: CropOverlay, orient: u8, w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
     let (w, h) = (w.max(1e-3), h.max(1e-3));
     let lines = |fracs: &[f32]| fracs.iter().flat_map(|&f| [vec![(f, 0.0), (f, 1.0)], vec![(0.0, f), (1.0, f)]]).collect();
-    let out: Vec<Vec<(f32, f32)>> = match kind {
-        CropOverlay::None => vec![],
-        CropOverlay::Thirds => lines(&[1.0 / 3.0, 2.0 / 3.0]),
-        CropOverlay::Grid => lines(&(1..8).map(|i| i as f32 / 8.0).collect::<Vec<_>>()),
-        CropOverlay::Golden => lines(&[0.382, 0.618]),
+    // each guide with whether it is asymmetric (so `orient` mirrors it)
+    let (out, mirrors): (Vec<Vec<(f32, f32)>>, bool) = match kind {
+        CropOverlay::None => (vec![], false),
+        CropOverlay::Thirds => (lines(&[1.0 / 3.0, 2.0 / 3.0]), false),
+        CropOverlay::Grid => (lines(&(1..8).map(|i| i as f32 / 8.0).collect::<Vec<_>>()), false),
+        // the section that leaves the larger part 1/φ of the whole (0.618) and the smaller what is left (0.382)
+        CropOverlay::Golden => (lines(&[1.0 - 1.0 / GOLDEN, 1.0 / GOLDEN]), false),
         // 45° (in pixels) from each corner until it meets the far side
         CropOverlay::Diagonal => {
             let (du, dv) = (w.min(h) / w, w.min(h) / h);
-            vec![
-                vec![(0.0, 0.0), (du, dv)],
-                vec![(1.0, 0.0), (1.0 - du, dv)],
-                vec![(0.0, 1.0), (du, 1.0 - dv)],
-                vec![(1.0, 1.0), (1.0 - du, 1.0 - dv)],
-            ]
+            (
+                vec![
+                    vec![(0.0, 0.0), (du, dv)],
+                    vec![(1.0, 0.0), (1.0 - du, dv)],
+                    vec![(0.0, 1.0), (du, 1.0 - dv)],
+                    vec![(1.0, 1.0), (1.0 - du, 1.0 - dv)],
+                ],
+                false,
+            )
         }
         // the main diagonal and the perpendiculars to it from the other two corners
         CropOverlay::Triangle => {
@@ -33,16 +41,16 @@ pub fn paths(kind: CropOverlay, orient: u8, w: f32, h: f32) -> Vec<Vec<(f32, f32
                 let t = px * dx + py * dy;
                 (t * dx / w, t * dy / h)
             };
-            vec![vec![(0.0, 0.0), (1.0, 1.0)], vec![(1.0, 0.0), foot(w, 0.0)], vec![(0.0, 1.0), foot(0.0, h)]]
+            (vec![vec![(0.0, 0.0), (1.0, 1.0)], vec![(1.0, 0.0), foot(w, 0.0)], vec![(0.0, 1.0), foot(0.0, h)]], true)
         }
-        CropOverlay::Spiral => spiral(w, h),
+        CropOverlay::Spiral => (spiral(w, h), true),
     };
+    if !mirrors {
+        return out;
+    }
     let (fu, fv) = (orient & 1 == 1, orient & 2 == 2);
     let flip = |(u, v): (f32, f32)| (if fu { 1.0 - u } else { u }, if fv { 1.0 - v } else { v });
-    match kind {
-        CropOverlay::Triangle | CropOverlay::Spiral => out.into_iter().map(|l| l.into_iter().map(flip).collect()).collect(),
-        _ => out,
-    }
+    out.into_iter().map(|l| l.into_iter().map(flip).collect()).collect()
 }
 
 /// The golden spiral: squares carved off a golden-ratio rectangle (left, top, right, bottom, …), a
@@ -57,7 +65,7 @@ pub fn paths(kind: CropOverlay, orient: u8, w: f32, h: f32) -> Vec<Vec<(f32, f32
 /// price of the guide staying complete and is what the report asks for.
 fn spiral(w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
     // A `PHI × 1` rectangle less a `1 × 1` square is `1 × 1/PHI`, the same shape again.
-    const PHI: f32 = std::f32::consts::GOLDEN_RATIO;
+    const PHI: f32 = GOLDEN;
     // work landscape; transpose back for portrait crops
     let portrait = h > w;
     let (rw, rh) = (PHI, 1.0);
@@ -167,6 +175,48 @@ mod tests {
             for pair in curve.windows(2) {
                 let d = ((pair[1].0 - pair[0].0) * w).hypot((pair[1].1 - pair[0].1) * h);
                 assert!(d < 0.2 * w.max(h), "jump {d} in {w}×{h}");
+            }
+        }
+    }
+
+    /// The golden-section lines sit at 1/φ and 1 − 1/φ (0.618 and 0.382), both ways, from the same ratio
+    /// the spiral is carved from.
+    #[test]
+    fn the_golden_lines_are_the_golden_section() {
+        let p = paths(CropOverlay::Golden, 0, 3.0, 2.0);
+        assert_eq!(p.len(), 4, "two lines each way");
+        let mut us: Vec<f32> = p.iter().filter(|l| l[0].1 == 0.0 && l[1].1 == 1.0).map(|l| l[0].0).collect();
+        us.sort_by(f32::total_cmp);
+        assert!((us[0] - 0.381_966).abs() < 1e-5 && (us[1] - 0.618_034).abs() < 1e-5, "{us:?}");
+        assert!((us[0] + us[1] - 1.0).abs() < 1e-6, "symmetric about the middle");
+        // the golden lines don't mirror: orientation changes nothing for them
+        assert_eq!(paths(CropOverlay::Golden, 3, 3.0, 2.0), p);
+    }
+
+    /// Only the asymmetric guides (triangle, spiral) mirror with `orient`; the rest ignore it. Only its low
+    /// two bits count (across, down), so 4 is 0 and 7 is 3, and a crop with no usable size (zero,
+    /// negative, NaN) still draws a finite guide inside the crop.
+    #[test]
+    fn orientation_mirrors_only_the_asymmetric_guides_and_only_by_its_two_bits() {
+        for kind in [CropOverlay::Thirds, CropOverlay::Grid, CropOverlay::Golden, CropOverlay::Diagonal] {
+            for o in 1..8 {
+                assert_eq!(paths(kind, o, 3.0, 2.0), paths(kind, 0, 3.0, 2.0), "{kind:?} {o}");
+            }
+        }
+        for kind in [CropOverlay::Triangle, CropOverlay::Spiral] {
+            let at = |o| paths(kind, o, 3.0, 2.0);
+            assert_ne!(at(1), at(0), "{kind:?} across");
+            assert_ne!(at(2), at(0), "{kind:?} down");
+            assert_ne!(at(3), at(1));
+            for o in 4..=255u8 {
+                assert_eq!(at(o), at(o & 3), "{kind:?} orient {o}");
+            }
+        }
+        for kind in [CropOverlay::Thirds, CropOverlay::Diagonal, CropOverlay::Triangle, CropOverlay::Spiral] {
+            for (w, h) in [(0.0, 0.0), (-5.0, 2.0), (3.0, -1.0), (f32::NAN, 2.0), (2.0, f32::NAN), (0.0, 4.0)] {
+                let p = paths(kind, 0, w, h);
+                assert!(!p.is_empty() && in_unit(&p), "{kind:?} {w}x{h}: {p:?}");
+                assert!(p.iter().flatten().all(|&(u, v)| u.is_finite() && v.is_finite()), "{kind:?} {w}x{h}");
             }
         }
     }
