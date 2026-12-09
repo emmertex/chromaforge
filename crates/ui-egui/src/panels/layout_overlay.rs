@@ -9,9 +9,11 @@
 //! be read says so at the canvas' bottom left (so does one the monitor's profile can't be applied
 //! to: it isn't shown in wrong colours). Graphics larger than [`MAX_SIDE`] are scaled down once,
 //! premultiplied so transparent edges stay clean; one over [`BUDGET_PIXELS`] is first averaged down
-//! by a whole factor, so no copy of it in floating point is larger than that.
+//! by a whole factor ([`reduction`]), so no copy of it in floating point is much larger than that (the
+//! factor is the one the budget needs, even where that leaves the graphic a little under [`MAX_SIDE`]).
 //!
-//! The worker has no activity-stack row: [`draw`] only has the app by `&`, and starting a row takes
+//! One graphic is decoded at a time, and one that was replaced while it waited is not decoded at all. The
+//! worker has no activity-stack row: [`draw`] only has the app by `&`, and starting a row takes
 //! `&mut` (a follow-up for `detail.rs`'s caller). A decoder that panics is caught and shown as the
 //! error, never as a read that doesn't end.
 
@@ -28,7 +30,7 @@ use crate::widgets::register;
 /// ceiling over the GPU's own texture limit, which is read as well and wins when it is smaller.
 pub const MAX_SIDE: usize = 4096;
 
-/// The most pixels the graphic is held as in floating point (premultiplied, 16 bytes a pixel: 256 MB) while it is
+/// The most pixels the graphic is held as in floating point (premultiplied, 16 bytes a pixel: about 256 MB) while it is
 /// scaled down.
 pub const BUDGET_PIXELS: usize = 16 << 20;
 
@@ -75,8 +77,20 @@ pub fn fit_within(img: Rgba8, max: usize) -> Result<Rgba8, String> {
     fit_within_budget(img, max, BUDGET_PIXELS)
 }
 
-/// [`fit_within`] holding at most about `budget` pixels in floating point: a graphic with more is first averaged down
-/// by the whole factor that brings it under (never so far that it comes out under `max`).
+/// The whole factor a `w` x `h` graphic is averaged down by to hold about `budget` pixels or fewer in floating point:
+/// 1 when it is within the budget already, else the least whole factor that brings its area to the budget (whatever the
+/// size limit, which is applied afterwards: a 8000 x 8000 graphic is 64 M pixels, a gigabyte of floats, even though
+/// its longest side is under twice the limit).
+pub fn reduction(w: usize, h: usize, budget: usize) -> usize {
+    let pixels = w.saturating_mul(h);
+    if pixels <= budget {
+        return 1;
+    }
+    ((pixels as f64 / budget.max(1) as f64).sqrt().ceil() as usize).max(1)
+}
+
+/// [`fit_within`] holding at most about `budget` pixels in floating point ([`reduction`]). A graphic the factor brings
+/// under `max` is that size; one still over it is scaled to it.
 fn fit_within_budget(img: Rgba8, max: usize, budget: usize) -> Result<Rgba8, String> {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 {
@@ -88,39 +102,81 @@ fn fit_within_budget(img: Rgba8, max: usize, budget: usize) -> Result<Rgba8, Str
     }
     let s = max as f32 / w.max(h) as f32;
     let (nw, nh) = (((w as f32 * s).round() as usize).clamp(1, max), ((h as f32 * s).round() as usize).clamp(1, max));
-    let pixels = w.saturating_mul(h);
-    let by = if pixels > budget { ((pixels as f64 / budget.max(1) as f64).sqrt().ceil() as usize).min(w.max(h) / max).max(1) } else { 1 };
-    let pre = premultiplied(&img, by);
-    let scaled = lcc_raster::resample::resize(&pre, nw, nh, lcc_raster::resample::Filter::Mitchell);
-    Ok(Rgba8::from_fn(nw, nh, |x, y| {
-        let [r, g, b, a] = scaled.get(x, y);
+    // (allocations are fallible: a machine that can't give the memory is an error shown, not an abort)
+    let pre = premultiplied(&img, reduction(w, h, budget)).map_err(|e| e.to_string())?;
+    let scaled = if pre.width.max(pre.height) <= max {
+        pre
+    } else {
+        lcc_raster::resample::try_resize(&pre, nw, nh, lcc_raster::resample::Filter::Mitchell).map_err(|e| e.to_string())?
+    };
+    let mut out = Rgba8::try_new(scaled.width, scaled.height).map_err(|e| e.to_string())?;
+    for (o, px) in out.data.iter_mut().zip(&scaled.data) {
+        let [r, g, b, a] = *px;
         let a = a.clamp(0.0, 1.0);
         let c = |v: f32| if a <= 1e-4 { 0 } else { (v / a).round().clamp(0.0, 255.0) as u8 };
-        [c(r), c(g), c(b), (a * 255.0).round() as u8]
-    }))
+        *o = [c(r), c(g), c(b), (a * 255.0).round() as u8];
+    }
+    Ok(out)
 }
 
 /// `img` premultiplied, in floating point, each `by` x `by` block of it averaged into one pixel (a block cut
-/// short at the right and bottom edges averages the pixels it has). `by` of 1 is the image itself.
-fn premultiplied(img: &Rgba8, by: usize) -> lcc_raster::Image<[f32; 4]> {
+/// short at the right and bottom edges averages the pixels it has). `by` of 1 is the image itself. An image
+/// that can't be had in memory is an error.
+fn premultiplied(img: &Rgba8, by: usize) -> Result<lcc_raster::Image<[f32; 4]>, lcc_raster::AllocError> {
     let by = by.max(1);
     let (w, h) = (img.width, img.height);
-    lcc_raster::Image::from_fn(w.div_ceil(by), h.div_ceil(by), |x, y| {
-        let (x0, y0) = (x * by, y * by);
-        let (x1, y1) = ((x0 + by).min(w), (y0 + by).min(h));
-        let mut sum = [0.0f32; 4];
-        for yy in y0..y1 {
-            for xx in x0..x1 {
-                let p = img.get(xx, yy);
-                let a = p[3] as f32 / 255.0;
-                for (s, v) in sum.iter_mut().zip([p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]) {
-                    *s += v;
+    let mut out = lcc_raster::Image::<[f32; 4]>::try_new(w.div_ceil(by), h.div_ceil(by))?;
+    for y in 0..out.height {
+        for x in 0..out.width {
+            let (x0, y0) = (x * by, y * by);
+            let (x1, y1) = ((x0 + by).min(w), (y0 + by).min(h));
+            let mut sum = [0.0f32; 4];
+            for yy in y0..y1 {
+                for xx in x0..x1 {
+                    let p = img.get(xx, yy);
+                    let a = p[3] as f32 / 255.0;
+                    for (s, v) in sum.iter_mut().zip([p[0] as f32 * a, p[1] as f32 * a, p[2] as f32 * a, a]) {
+                        *s += v;
+                    }
                 }
             }
+            let n = ((x1 - x0) * (y1 - y0)).max(1) as f32;
+            if let Some(o) = out.data.get_mut(y * out.width + x) {
+                *o = sum.map(|v| v / n);
+            }
         }
-        let n = ((x1 - x0) * (y1 - y0)).max(1) as f32;
-        sum.map(|v| v / n)
-    })
+    }
+    Ok(out)
+}
+
+/// Newest [`start`] (each gets a number): a decode that finds a newer one waiting behind it is not worth doing.
+static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Held while a graphic is decoded: one decode at a time, however often the file is chosen again.
+static DECODING: Mutex<()> = Mutex::new(());
+
+/// Runs `job`, a decoder that panics (a hostile file) being the error the note shows, not a read that never ends.
+fn guarded(job: impl FnOnce() -> Result<Rgba8, String> + std::panic::UnwindSafe) -> Result<Rgba8, String> {
+    std::panic::catch_unwind(job).unwrap_or_else(|_| Err("the file could not be decoded".to_string()))
+}
+
+/// The decode of ticket number `ticket` (the number [`start`] took): one decode runs at a time, and a ticket that a
+/// newer one has overtaken by the time it is its turn is not decoded.
+fn decode_turn(ticket: u64, decode: impl FnOnce() -> Result<Rgba8, String> + std::panic::UnwindSafe) -> Result<Rgba8, String> {
+    decode_turn_in(&DECODING, &LATEST, ticket, decode)
+}
+
+/// [`decode_turn`] on the given lock and newest-ticket counter (the tests' own, not the process-wide pair).
+fn decode_turn_in(
+    lock: &Mutex<()>,
+    latest: &std::sync::atomic::AtomicU64,
+    ticket: u64,
+    decode: impl FnOnce() -> Result<Rgba8, String> + std::panic::UnwindSafe,
+) -> Result<Rgba8, String> {
+    let _turn = lock.lock().unwrap_or_else(PoisonError::into_inner);
+    if latest.load(std::sync::atomic::Ordering::SeqCst) != ticket {
+        return Err("a newer layout image was chosen".into());
+    }
+    guarded(decode)
 }
 
 /// Reads and decodes `path` on a worker thread (in place on the web, which has no threads and no
@@ -132,10 +188,9 @@ fn start(ctx: &egui::Context, path: &str) -> Loaded {
         m => m.min(MAX_SIDE),
     };
     let (out, repaint, path) = (loaded.clone(), ctx.clone(), path.to_string());
+    let ticket = LATEST.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let work = move || {
-        // a decoder that panics (a hostile file) is the error the note shows, not a read that never ends
-        let r = std::panic::catch_unwind(|| lcc_engine::export::read_graphic(&path).and_then(|img| fit_within(img, max)))
-            .unwrap_or_else(|_| Err("the file could not be decoded".to_string()));
+        let r = decode_turn(ticket, || lcc_engine::export::read_graphic(&path).and_then(|img| fit_within(img, max)));
         *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(r);
         repaint.request_repaint();
     };
@@ -299,19 +354,40 @@ mod tests {
         assert!(over.height >= 499 && over.height <= 501, "{}", over.height);
         let tiny = fit_within(at(10), 0).unwrap();
         assert_eq!(tiny.width.max(tiny.height), 1, "a limit of 0 is 1");
-        assert_eq!(MAX_SIDE, 4096);
     }
 
-    /// A graphic over the floating-point budget is averaged down by a whole factor first and comes out the
-    /// same size and shape as one that went straight through: the opaque band stays, the transparent part stays
-    /// transparent, and the factor never takes it under the limit.
+    /// The factor that brings a graphic to the budget: 1 at the budget and below, 2 one pixel over it, and in step with
+    /// the area from there, whatever the size limit; at the real budget a 64 M pixel graphic (longest side under twice
+    /// the side limit) is held to about the budget, which the old cap by the side limit did not do.
+    #[test]
+    fn the_reduction_factor_follows_the_budget_alone() {
+        assert_eq!(reduction(1000, 1000, 1_000_000), 1, "at the budget");
+        assert_eq!(reduction(999, 1000, 1_000_000), 1, "below");
+        assert_eq!(reduction(1000, 1001, 1_000_000), 2, "one row over");
+        assert_eq!(reduction(2000, 2000, 1_000_000), 2, "four times the area: twice a side");
+        assert_eq!(reduction(2001, 2000, 1_000_000), 3, "just over four times the area");
+        assert_eq!(reduction(10, 10, 0), 10, "a budget of nothing counts as one pixel");
+        assert!(reduction(usize::MAX, usize::MAX, BUDGET_PIXELS) >= 1, "no overflow");
+        for (w, h) in [(4097, 4097), (5000, 5000), (8000, 8000), (8192, 8192), (65_536, 1024), (16_384, 4096), (4096, 4097)] {
+            let by = reduction(w, h, BUDGET_PIXELS);
+            let (rw, rh) = (w.div_ceil(by), h.div_ceil(by));
+            // (a block cut short at an edge adds at most a row and a column)
+            assert!(rw * rh <= BUDGET_PIXELS + rw + rh, "{w}x{h} by {by}: {rw}x{rh} floats");
+            assert!(by == 1 || w * h > BUDGET_PIXELS, "{w}x{h}: only a graphic over the budget is reduced");
+        }
+        assert_eq!(reduction(4096, 4096, BUDGET_PIXELS), 1, "the largest square the side limit allows needs no reduction");
+    }
+
+    /// A graphic over the floating-point budget is averaged down by the whole factor the budget needs and comes out
+    /// no larger than the limit, the same shape, with the opaque band kept and the transparent part transparent; a
+    /// graphic still over the limit after it is scaled to it, the same as one that went straight through.
     #[test]
     fn a_graphic_over_the_budget_is_reduced_first_and_comes_out_alike() {
         let band = |_x: usize, y: usize| if (400..600).contains(&y) { [255, 0, 255, 255] } else { [0, 0, 0, 0] };
         let img = Rgba8::from_fn(2000, 1000, band);
         let whole = fit_within_budget(img.clone(), 500, usize::MAX).unwrap();
-        // a budget that makes the factor 4 (the most the limit allows: 2000 / 500), then ones that make it smaller
-        for budget in [1usize, 100_000, 500_000] {
+        // budgets whose factor leaves it at or over the limit (2 M px: 500 k gives 2, 200 k gives 4: 500 x 250)
+        for budget in [500_000usize, 200_000] {
             let reduced = fit_within_budget(img.clone(), 500, budget).unwrap();
             assert_eq!((reduced.width, reduced.height), (500, 250), "budget {budget}");
             assert_eq!(reduced.get(250, 125), [255, 0, 255, 255], "budget {budget}: the band");
@@ -319,14 +395,77 @@ mod tests {
             assert_eq!(reduced.get(250, 220)[3], 0, "budget {budget}: transparent below");
             assert_eq!(whole.get(250, 125), reduced.get(250, 125));
         }
+        // a budget that needs more than the limit allows is met: the result is what the factor leaves, under the limit
+        for budget in [100_000usize, 10_000] {
+            let by = reduction(2000, 1000, budget);
+            let reduced = fit_within_budget(img.clone(), 500, budget).unwrap();
+            assert_eq!((reduced.width, reduced.height), (2000usize.div_ceil(by), 1000usize.div_ceil(by)), "budget {budget}");
+            assert!(
+                reduced.width * reduced.height <= budget.max(1) + reduced.width + reduced.height,
+                "budget {budget}: {}x{}",
+                reduced.width,
+                reduced.height
+            );
+            assert!(reduced.width.max(reduced.height) <= 500);
+            assert_eq!(reduced.get(reduced.width / 2, reduced.height / 2)[3], 255, "budget {budget}: the band is kept");
+        }
         // the block cut short at the edge averages what it has: 7 x 5 reduced by 3 is 3 x 2, no pixel left out
-        let odd = premultiplied(&Rgba8::from_fn(7, 5, |_, _| [200, 100, 50, 255]), 3);
+        let odd = premultiplied(&Rgba8::from_fn(7, 5, |_, _| [200, 100, 50, 255]), 3).unwrap();
         assert_eq!((odd.width, odd.height), (3, 2));
         assert_eq!(odd.get(2, 1), [200.0, 100.0, 50.0, 1.0], "an edge block is the mean of its own pixels, not diluted");
         // a half-transparent pixel is premultiplied before it is averaged
         let two = Rgba8::from_fn(2, 1, |x, _| if x == 0 { [255, 0, 0, 255] } else { [0, 255, 0, 0] });
-        let m = premultiplied(&two, 2).get(0, 0);
+        let m = premultiplied(&two, 2).unwrap().get(0, 0);
         assert!((m[0] - 127.5).abs() < 1e-3 && m[1].abs() < 1e-3 && (m[3] - 0.5).abs() < 1e-6, "transparent green adds no green: {m:?}");
+    }
+
+    /// The same relation as the real constants, at a size a test can hold: a graphic with a longest side between the
+    /// limit and twice it (the case the old cap left whole) is reduced, and what is held in floating point is within
+    /// the budget.
+    #[test]
+    fn a_graphic_under_twice_the_limit_is_still_reduced_to_the_budget() {
+        let (max, budget) = (64usize, 64 * 64);
+        // 100 x 100 is 10 000 px: over the 4096 budget, longest side 1.6 x the limit
+        let img = Rgba8::from_fn(100, 100, |x, _| if x < 50 { [255, 0, 0, 255] } else { [0, 0, 255, 255] });
+        let by = reduction(100, 100, budget);
+        assert!(by >= 2, "{by}");
+        let pre = premultiplied(&img, by).unwrap();
+        assert!(pre.width * pre.height <= budget + pre.width + pre.height, "{}x{} floats for a budget of {budget}", pre.width, pre.height);
+        let out = fit_within_budget(img, max, budget).unwrap();
+        assert!(out.width.max(out.height) <= max, "{}x{}", out.width, out.height);
+        assert_eq!((out.get(2, 2), out.get(out.width - 2, 2)), ([255, 0, 0, 255], [0, 0, 255, 255]), "the two halves keep their colours");
+    }
+
+    /// A decoder that panics is the error shown, a decode that answers is passed through.
+    #[test]
+    fn a_decoder_that_panics_is_the_error_shown() {
+        let why = guarded(|| panic!("the decoder broke")).err().unwrap_or_default();
+        assert_eq!(why, "the file could not be decoded");
+        assert_eq!(guarded(|| Err("no such file".into())).err().as_deref(), Some("no such file"));
+        assert_eq!(guarded(|| Ok(Rgba8::new(1, 1))).map(|i| (i.width, i.height)), Ok((1, 1)));
+    }
+
+    /// One decode at a time, and one that was overtaken while it waited is not decoded: the decoder is not even called.
+    #[test]
+    fn a_layout_image_that_was_replaced_before_its_turn_is_not_decoded() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let (lock, latest, calls) = (Mutex::new(()), AtomicU64::new(0), AtomicUsize::new(0));
+        let run = |ticket: u64| {
+            decode_turn_in(&lock, &latest, ticket, || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Rgba8::new(2, 2))
+            })
+        };
+        latest.store(3, Ordering::SeqCst);
+        assert!(run(1).is_err() && run(2).is_err(), "older tickets are overtaken");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "and are not decoded");
+        assert!(run(3).is_ok(), "the newest is");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(run(4).is_err(), "a ticket that is not the newest (one from the future cannot be) is not decoded either");
+        // a decoder that panicked inside its turn leaves the next turn usable
+        let panicked = decode_turn_in(&lock, &latest, 3, || panic!("broke"));
+        assert!(panicked.is_err());
+        assert!(run(3).is_ok(), "the lock is not stuck");
     }
 
     /// The matte's veil and the graphic's alpha: each held to 0..=1, at the ends exact, and a value that is

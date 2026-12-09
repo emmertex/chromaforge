@@ -527,11 +527,13 @@ pub fn rows_in_view(tops: &[f32], y0: f32, y1: f32) -> (usize, usize) {
 /// room it is given, drawing only those in view: `draw` gets each row's index and is laid out at
 /// its place. Returns the rows drawn.
 pub fn virtual_list(ui: &mut Ui, id: &str, heights: &[f32], height: f32, mut draw: impl FnMut(&mut Ui, usize)) -> std::ops::Range<usize> {
-    let mut tops = Vec::with_capacity(heights.len() + 1);
+    // each row's slot, one rule for the offsets below and for the row drawn in it (a row is as tall as its slot)
+    let slots: Vec<f32> = heights.iter().map(|h| h.max(1.0)).collect();
+    let mut tops = Vec::with_capacity(slots.len() + 1);
     let mut y = 0.0;
-    for h in heights {
+    for h in &slots {
         tops.push(y);
-        y += h.max(1.0);
+        y += h;
     }
     tops.push(y);
     let total = y;
@@ -557,9 +559,8 @@ pub fn virtual_list(ui: &mut Ui, id: &str, heights: &[f32], height: f32, mut dra
         let origin = ui.min_rect().top();
         let width = ui.available_width().max(0.0);
         for i in first..end {
-            let (Some(top), Some(h)) = (tops.get(i), heights.get(i)) else { continue };
-            // (the row is as tall as its slot in `tops`: heights under a point are a point)
-            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + top), vec2(width, h.max(1.0)));
+            let (Some(top), Some(h)) = (tops.get(i), slots.get(i)) else { continue };
+            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + top), vec2(width, *h));
             ui.scope_builder(UiBuilder::new().id_salt(("virtualRow", i)).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 draw(ui, i);
