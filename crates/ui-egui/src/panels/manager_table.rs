@@ -27,6 +27,10 @@ const ICON_W: f32 = 28.0;
 const GROUP_W: f32 = 74.0;
 /// Where a preset's star sits (inside the indent guide).
 const INDENT: f32 = 26.0;
+/// Where a preset's group's indent guide runs (a line down the left of its rows).
+const GUIDE_X: f32 = INDENT - 12.0;
+/// Where the hairline under a preset's row starts (clear of the guide).
+const SEPARATOR_LEFT: f32 = INDENT - 6.0;
 /// Where a preset's name starts.
 pub const ITEM_NAME_LEFT: f32 = INDENT + 26.0;
 /// Where a group's name starts (after its fold arrow).
@@ -71,18 +75,19 @@ pub struct RowRects {
     /// The name (after the fold arrow or the star).
     pub name: Rect,
     pub info: Rect,
-    cols: Vec<(Col, Rect)>,
+    cols: [(Col, Rect); 5],
 }
 
 impl RowRects {
     pub fn new(rect: Rect, id: egui::Id, c: &Columns, name_left: f32) -> RowRects {
         let mut x = rect.right() - 6.0;
-        let mut cols: Vec<(Col, Rect)> = Vec::new();
-        for (col, w) in c.cols().into_iter().rev() {
-            cols.push((col, Rect::from_min_max(pos2(x - w, rect.top()), pos2(x, rect.bottom()))));
+        let spec = c.cols();
+        // the columns from the right edge in: each takes its width off `x`
+        let mut cols = spec.map(|(col, _)| (col, Rect::NOTHING));
+        for (slot, (col, w)) in cols.iter_mut().zip(spec).rev() {
+            *slot = (col, Rect::from_min_max(pos2(x - w, rect.top()), pos2(x, rect.bottom())));
             x -= w;
         }
-        cols.reverse();
         let info = Rect::from_min_max(
             pos2((x - c.info_w - 8.0).max(rect.left() + name_left), rect.top()),
             pos2((x - 8.0).max(rect.left() + name_left), rect.bottom()),
@@ -213,29 +218,31 @@ pub fn dragged(ctx: &egui::Context, key: &str) -> Option<Dragged> {
 /// While something is dragged in the list `key` over row `rect`: the row outlined as the place
 /// it would go, and whether it was dropped this frame.
 pub fn drop_target(ui: &Ui, t: &Tokens, key: &str, rect: Rect) -> Option<(Dragged, bool)> {
+    let (d, _, released) = hover_drop(ui, key, rect)?;
+    ui.painter().rect_stroke(rect.shrink(1.0), 3.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+    Some((d, released))
+}
+
+/// What is dragged in the list `key` while the pointer is over row `rect` (and in view): it, where
+/// the pointer is, and whether the button was released this frame.
+fn hover_drop(ui: &Ui, key: &str, rect: Rect) -> Option<(Dragged, egui::Pos2, bool)> {
     let d = dragged(ui.ctx(), key)?;
     let pos = ui.input(|i| i.pointer.latest_pos())?;
     if !rect.contains(pos) || !ui.clip_rect().contains(pos) {
         return None;
     }
-    ui.painter().rect_stroke(rect.shrink(1.0), 3.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
     let released = ui.input(|i| i.pointer.any_released());
-    Some((d, released))
+    Some((d, pos, released))
 }
 
 /// While a group is dragged in the list `key` over header row `rect`: a line at its top or bottom
 /// edge where the group would go, whether it was dropped this frame, and whether below the row.
 pub fn place_target(ui: &Ui, t: &Tokens, key: &str, rect: Rect) -> Option<(Dragged, bool, bool)> {
-    let d = dragged(ui.ctx(), key)?;
-    let pos = ui.input(|i| i.pointer.latest_pos())?;
-    if !rect.contains(pos) || !ui.clip_rect().contains(pos) {
-        return None;
-    }
+    let (d, pos, released) = hover_drop(ui, key, rect)?;
     let after = pos.y > rect.center().y;
     let y = if after { rect.bottom() - 1.0 } else { rect.top() + 1.0 };
     ui.painter().line_segment([pos2(rect.left() + 4.0, y), pos2(rect.right() - 4.0, y)], egui::Stroke::new(3.0, t.accent));
     ui.painter().circle_filled(pos2(rect.left() + 5.0, y), 4.0, t.accent);
-    let released = ui.input(|i| i.pointer.any_released());
     Some((d, released, after))
 }
 
@@ -280,10 +287,10 @@ pub fn paint_item(ui: &Ui, t: &Tokens, rect: Rect, n: usize, hovered: bool) {
     } else if n % 2 == 1 {
         ui.painter().rect_filled(rect, 0.0, t.inset.gamma_multiply(0.45));
     }
-    let x = rect.left() + 14.0;
+    let x = rect.left() + GUIDE_X;
     ui.painter().line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], egui::Stroke::new(1.0, t.divider));
     ui.painter().line_segment(
-        [pos2(rect.left() + 20.0, rect.bottom()), pos2(rect.right(), rect.bottom())],
+        [pos2(rect.left() + SEPARATOR_LEFT, rect.bottom()), pos2(rect.right(), rect.bottom())],
         egui::Stroke::new(0.5, t.divider.gamma_multiply(0.5)),
     );
 }
@@ -298,6 +305,12 @@ pub fn text_in(ui: &Ui, r: Rect, text: &str, font: egui::FontId, color: egui::Co
 pub fn info_in(ui: &Ui, t: &Tokens, r: Rect, text: &str) {
     let g = crate::widgets::one_line(ui.painter(), text, t.font(11.0), t.text_dim, (r.width() - 2.0).max(8.0));
     ui.painter().with_clip_rect(r.intersect(ui.clip_rect())).galley(pos2(r.right() - g.size().x, r.center().y - g.size().y / 2.0), g, t.text_dim);
+}
+
+/// The automation id of part `part` of a group's header (`Fold`, `Rename`, `Hide`, `Delete`,
+/// `Head`; `""` for the row itself): `{key}Group{part}:{name}`. Tests and agents key on these.
+fn group_widget(key: &str, part: &str, name: &str) -> String {
+    format!("{key}Group{part}:{name}")
 }
 
 /// A group's header row as the table draws it.
@@ -337,6 +350,13 @@ pub enum GroupAction {
     },
 }
 
+/// Whether group `moved` dropped on the header of group `target` goes inside it: not on itself and
+/// not on a group inside itself (`{moved}/…`: a group can't go into its own subtree). The reorder
+/// ([`GroupAction::PlaceGroup`]) leaves the same question to `preset_order::drop_place`.
+fn can_drop_group(moved: &str, target: &str) -> bool {
+    moved != target && !target.starts_with(&format!("{moved}/"))
+}
+
 /// A group's header row: a shaded band with the fold arrow, its name and count; Rename, Hide /
 /// Show and Delete in their columns. Clicking the band folds it; double-clicking its name renames
 /// it; dragging it moves the group.
@@ -344,7 +364,7 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
     let mut out = None;
     let sz = vec2(24.0, 24.0);
     let (rect, resp, id) = row(ui, ROW_H, (h.key, "group", h.name));
-    register(ui.ctx(), format!("{}Group:{}", h.key, h.name), rect);
+    register(ui.ctx(), group_widget(h.key, "", h.name), rect);
     paint_group(ui, t, rect, resp.contains_pointer());
     let renaming_this = renaming.as_ref().is_some_and(|(rg, _)| rg == h.name);
     if resp.drag_started() && renaming.is_none() {
@@ -360,7 +380,7 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
     } else if let Some((d, true)) = drop_target(ui, t, h.key, rect) {
         out = match d {
             Dragged::Items(ids) => Some(GroupAction::DropItems(ids)),
-            Dragged::Group(g) if g != h.name && !h.name.starts_with(&format!("{g}/")) => Some(GroupAction::DropGroup(g)),
+            Dragged::Group(g) if can_drop_group(&g, h.name) => Some(GroupAction::DropGroup(g)),
             Dragged::Group(_) => None,
         };
     }
@@ -369,7 +389,7 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
     let fold_r = rr.in_lead(ui, fold, |ui| {
         icon_button(
             ui,
-            &format!("{}GroupFold:{}", h.key, h.name),
+            &group_widget(h.key, "Fold", h.name),
             if h.open { Icon::ChevronDown } else { Icon::ChevronRight },
             sz,
             false,
@@ -377,32 +397,43 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
             if h.open { "Collapse" } else { "Expand" },
         )
     });
-    let rename_text = if h.paths { h.name } else { leaf(h.name) };
+    let rename_text = if h.paths { h.name } else { crate::preset_order::leaf(h.name) };
     if h.renamable && resp.double_clicked() && rr.name.contains(resp.interact_pointer_pos().unwrap_or_default()) {
         *renaming = Some((h.name.to_string(), rename_text.to_string()));
+        // the first click of the double-click folded or unfolded the group (a click on the band
+        // does, and egui reports it as a click before the second one makes it a double): put it back
+        if !renaming_this {
+            out = out.or(Some(GroupAction::Fold(!h.open)));
+        }
     } else if fold_r.clicked() || (resp.clicked() && !renaming_this) {
         out = out.or(Some(GroupAction::Fold(!h.open)));
     }
     let mut done = None;
     if let Some((rg, text)) = renaming.as_mut().filter(|(rg, _)| rg == h.name) {
         rr.in_name(ui, |ui| {
-            let r = crate::text_field::TextField::singleline(&format!("field:{}GroupRename:{rg}", h.key), text)
+            let field = format!("field:{}", group_widget(h.key, "Rename", rg));
+            let r = crate::text_field::TextField::singleline(&field, text)
                 .width(rr.name.width().clamp(40.0, if h.paths { 520.0 } else { 300.0 }))
                 .select_on_focus(true)
                 .show(ui);
+            // the text the edit starts from, as the field first shows it: the owner may have seeded
+            // it with something other than what `GroupHead::name` (an identity, e.g. "look:Landscapes")
+            // gives, and committing that unchanged is no rename
+            let base_id = egui::Id::new(("managerRenameBase", &field));
             if !r.editing && r.ending.is_none() {
                 r.response.request_focus();
+                ui.ctx().data_mut(|d| d.insert_temp(base_id, text.clone()));
             }
-            if r.committed() {
-                done = Some(Some(text.trim().to_string()).filter(|n| !n.is_empty() && n != rename_text));
-            } else if r.cancelled() {
-                done = Some(None);
+            if r.committed() || r.cancelled() {
+                let base = ui.ctx().data(|d| d.get_temp::<String>(base_id)).unwrap_or_else(|| rename_text.to_string());
+                ui.ctx().data_mut(|d| d.remove::<String>(base_id));
+                done = Some(Some(text.trim().to_string()).filter(|n| r.committed() && !n.is_empty() && *n != base));
             }
         });
     } else {
         let color = if h.all_hidden { t.text_disabled } else { t.text_label };
         text_in(ui, rr.name, &h.shown, t.semibold(13.0), color);
-        register(ui.ctx(), format!("{}GroupHead:{}", h.key, h.name), rr.name);
+        register(ui.ctx(), group_widget(h.key, "Head", h.name), rr.name);
         let count = crate::panels::grid::group_digits(h.count);
         let count = if h.all_hidden { format!("{} · {count}", tr("Hidden")) } else { count };
         info_in(ui, t, rr.info, &count);
@@ -414,31 +445,21 @@ pub fn group_header(ui: &mut Ui, t: &Tokens, c: &Columns, h: &GroupHead, renamin
         }
     }
     if rr
-        .in_col(ui, Col::Rename, |ui| {
-            icon_button(ui, &format!("{}GroupRename:{}", h.key, h.name), Icon::Pencil, sz, false, h.renamable, "Rename Group")
-        })
+        .in_col(ui, Col::Rename, |ui| icon_button(ui, &group_widget(h.key, "Rename", h.name), Icon::Pencil, sz, false, h.renamable, "Rename Group"))
         .clicked()
     {
         *renaming = Some((h.name.to_string(), rename_text.to_string()));
     }
     let (icon, tip) =
         if h.all_hidden { (Icon::EyeOff, "Show the group in the Presets panel") } else { (Icon::Eye, "Hide the group from the Presets panel") };
-    if rr.in_col(ui, Col::Hide, |ui| icon_button(ui, &format!("{}GroupHide:{}", h.key, h.name), icon, sz, h.all_hidden, h.count > 0, tip)).clicked() {
+    if rr.in_col(ui, Col::Hide, |ui| icon_button(ui, &group_widget(h.key, "Hide", h.name), icon, sz, h.all_hidden, h.count > 0, tip)).clicked() {
         out = Some(GroupAction::Hide(!h.all_hidden));
     }
     let tip = if h.deletable { "Delete Group" } else { "Groups with built-in presets can be hidden, not deleted" };
-    if rr
-        .in_col(ui, Col::Delete, |ui| icon_button(ui, &format!("{}GroupDelete:{}", h.key, h.name), Icon::Trash, sz, false, h.deletable, tip))
-        .clicked()
-    {
+    if rr.in_col(ui, Col::Delete, |ui| icon_button(ui, &group_widget(h.key, "Delete", h.name), Icon::Trash, sz, false, h.deletable, tip)).clicked() {
         out = Some(GroupAction::Delete);
     }
     out
-}
-
-/// A group path's last part (what Rename edits).
-pub fn leaf(group: &str) -> &str {
-    group.rsplit_once('/').map_or(group, |(_, l)| l)
 }
 
 fn confirm_h_id() -> egui::Id {
@@ -537,7 +558,8 @@ pub fn virtual_list(ui: &mut Ui, id: &str, heights: &[f32], height: f32, mut dra
         let width = ui.available_width().max(0.0);
         for i in first..end {
             let (Some(top), Some(h)) = (tops.get(i), heights.get(i)) else { continue };
-            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + top), vec2(width, *h));
+            // (the row is as tall as its slot in `tops`: heights under a point are a point)
+            let r = Rect::from_min_size(pos2(ui.min_rect().left(), origin + top), vec2(width, h.max(1.0)));
             ui.scope_builder(UiBuilder::new().id_salt(("virtualRow", i)).max_rect(r).layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 draw(ui, i);
@@ -592,5 +614,321 @@ mod tests {
         // a row narrower than its columns keeps its name inside the row
         let n = RowRects::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, ROW_H)), id, &c, ITEM_NAME_LEFT);
         assert!(n.name.width() >= 0.0 && n.info.width() >= 0.0);
+    }
+
+    fn ids(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    const NONE: egui::Modifiers = egui::Modifiers::NONE;
+    const SHIFT: egui::Modifiers = egui::Modifiers { shift: true, ..egui::Modifiers::NONE };
+    const CTRL: egui::Modifiers = egui::Modifiers { ctrl: true, ..egui::Modifiers::NONE };
+    const CMD: egui::Modifiers = egui::Modifiers { command: true, ..egui::Modifiers::NONE };
+
+    /// A plain click selects one row and makes it the anchor.
+    #[test]
+    fn a_plain_click_selects_only_that_row_and_anchors_there() {
+        let order = ids(&["a", "b", "c"]);
+        let (mut sel, mut anchor) = (ids(&["a", "c"]), None);
+        select_click(&mut sel, &mut anchor, "b", &order, NONE);
+        assert_eq!((sel, anchor), (ids(&["b"]), Some("b".to_string())));
+    }
+
+    /// Ctrl and ⌘ both toggle: a row not selected is added, one selected is taken out; the anchor moves
+    /// to the clicked row either way.
+    #[test]
+    fn ctrl_or_command_click_adds_and_takes_out() {
+        let order = ids(&["a", "b", "c", "d"]);
+        for m in [CTRL, CMD] {
+            let (mut sel, mut anchor) = (ids(&["a"]), Some("a".to_string()));
+            select_click(&mut sel, &mut anchor, "c", &order, m);
+            assert_eq!(sel, ids(&["a", "c"]), "added");
+            assert_eq!(anchor.as_deref(), Some("c"));
+            select_click(&mut sel, &mut anchor, "a", &order, m);
+            assert_eq!(sel, ids(&["c"]), "taken out");
+            assert_eq!(anchor.as_deref(), Some("a"), "the anchor is the row last clicked, even one just taken out");
+            select_click(&mut sel, &mut anchor, "c", &order, m);
+            assert!(sel.is_empty(), "the last one can be taken out");
+        }
+    }
+
+    /// Shift-click selects the run from the anchor to the row, both ends in, whichever is first; the
+    /// anchor stays; the run replaces the selection (it does not add to it).
+    #[test]
+    fn shift_click_selects_the_run_between_the_anchor_and_the_row() {
+        let order = ids(&["a", "b", "c", "d", "e"]);
+        // downwards
+        let (mut sel, mut anchor) = (ids(&["e"]), Some("b".to_string()));
+        select_click(&mut sel, &mut anchor, "d", &order, SHIFT);
+        assert_eq!(sel, ids(&["b", "c", "d"]), "both ends are in, and the old selection is replaced");
+        assert_eq!(anchor.as_deref(), Some("b"), "the anchor stays");
+        // upwards, from the same anchor
+        select_click(&mut sel, &mut anchor, "a", &order, SHIFT);
+        assert_eq!(sel, ids(&["a", "b"]));
+        // on the anchor itself: that row alone
+        select_click(&mut sel, &mut anchor, "b", &order, SHIFT);
+        assert_eq!(sel, ids(&["b"]));
+        // next door either way
+        let (mut sel, mut anchor) = (Vec::new(), Some("c".to_string()));
+        select_click(&mut sel, &mut anchor, "d", &order, SHIFT);
+        assert_eq!(sel, ids(&["c", "d"]));
+        select_click(&mut sel, &mut anchor, "b", &order, SHIFT);
+        assert_eq!(sel, ids(&["b", "c"]));
+        // the whole list
+        let mut anchor = Some("a".to_string());
+        select_click(&mut sel, &mut anchor, "e", &order, SHIFT);
+        assert_eq!(sel, order);
+        // shift with ctrl is still a run
+        let mut anchor = Some("a".to_string());
+        select_click(&mut sel, &mut anchor, "b", &order, egui::Modifiers { shift: true, ctrl: true, ..NONE });
+        assert_eq!(sel, ids(&["a", "b"]));
+    }
+
+    /// Shift-click with nothing to run from (no anchor, an anchor that is no longer listed, or a row
+    /// that isn't listed) is a plain click: no panic, and the row becomes the anchor.
+    #[test]
+    fn shift_click_without_a_usable_anchor_is_a_plain_click() {
+        let order = ids(&["a", "b", "c"]);
+        for anchor in [None, Some("gone".to_string())] {
+            let (mut sel, mut anchor) = (ids(&["a"]), anchor);
+            select_click(&mut sel, &mut anchor, "c", &order, SHIFT);
+            assert_eq!((sel, anchor), (ids(&["c"]), Some("c".to_string())));
+        }
+        // a row that is not in the list (the list changed under the click)
+        let (mut sel, mut anchor) = (ids(&["a"]), Some("a".to_string()));
+        select_click(&mut sel, &mut anchor, "gone", &order, SHIFT);
+        assert_eq!((sel, anchor), (ids(&["gone"]), Some("gone".to_string())));
+        // an empty list
+        let (mut sel, mut anchor) = (Vec::new(), Some("a".to_string()));
+        select_click(&mut sel, &mut anchor, "a", &[], SHIFT);
+        assert_eq!(sel, ids(&["a"]));
+        // a row listed twice: the first place is the one that counts, and it doesn't panic
+        let dup = ids(&["a", "b", "a", "c"]);
+        let (mut sel, mut anchor) = (Vec::new(), Some("c".to_string()));
+        select_click(&mut sel, &mut anchor, "a", &dup, SHIFT);
+        assert_eq!(sel, ids(&["a", "b", "a", "c"]));
+    }
+
+    /// The glide's constants: nothing at the band's inner edge, in step with the depth into it,
+    /// capped at 1.5 bands (a pointer far past the edge), dt clamped to 0.1 s, and the strict `top > 0`
+    /// at the edge itself.
+    #[test]
+    fn the_edge_glide_is_capped_clamped_and_starts_inside_the_band() {
+        let view = Rect::from_min_size(pos2(0.0, 100.0), vec2(400.0, 400.0));
+        let at = |y: f32, dt: f32| drag_scroll(view, Some(pos2(200.0, y)), 0.0, dt);
+        let dt = 0.05;
+        // 140 is exactly the band's inner edge at the top, 460 at the bottom: nothing yet
+        assert_eq!(at(140.0, dt), 0.0);
+        assert_eq!(at(460.0, dt), 0.0);
+        assert!(at(139.0, dt) < 0.0 && at(461.0, dt) > 0.0, "one point inside the band glides");
+        // proportional inside the band: half-way in is half the speed of the edge
+        assert!((at(120.0, dt) - -(900.0 * 0.5 * dt)).abs() < 1e-3, "{}", at(120.0, dt));
+        assert!((at(100.0, dt) + 900.0 * dt).abs() < 1e-3, "the view's own edge is full speed");
+        // past the edge it keeps speeding up, to 1.5 times, and no more
+        assert!((at(70.0, dt) + 900.0 * 1.5 * dt).abs() < 1e-3, "{}", at(70.0, dt));
+        assert_eq!(at(-5000.0, dt), at(70.0, dt), "capped");
+        assert_eq!(at(5000.0, dt), at(530.0, dt), "capped at the bottom as at the top");
+        // a long frame glides no further than 0.1 s of it; a negative dt is none
+        assert_eq!(at(100.0, 5.0), at(100.0, 0.1));
+        assert_eq!(at(100.0, -1.0), 0.0);
+        // a pointer beside the list doesn't glide it
+        assert_eq!(drag_scroll(view, Some(pos2(-1.0, 100.0)), 0.0, dt), 0.0);
+        assert_eq!(drag_scroll(view, Some(pos2(401.0, 100.0)), 0.0, dt), 0.0);
+    }
+
+    /// A band that starts exactly where a row does has that row first, and one that ends exactly
+    /// where a row starts leaves that row out.
+    #[test]
+    fn rows_in_view_at_exact_row_edges() {
+        let tops = [0.0, 30.0, 60.0, 136.0, 166.0];
+        assert_eq!(rows_in_view(&tops, 30.0, 60.0), (1, 2), "row 1 only: row 0 ends at 30, row 2 starts at 60");
+        assert_eq!(rows_in_view(&tops, 29.999, 60.001), (0, 3));
+        assert_eq!(rows_in_view(&tops, 60.0, 60.0), (2, 2), "an empty band shows no row");
+        assert_eq!(rows_in_view(&[], 0.0, 10.0), (0, 0));
+    }
+
+    /// A confirmation's height: as drawn when that is sensible (over 20 points), at most 400, else
+    /// the guess.
+    #[test]
+    fn the_confirm_height_is_what_was_drawn_within_limits() {
+        let ctx = egui::Context::default();
+        assert_eq!(confirm_h(&ctx), CONFIRM_H, "not drawn yet");
+        note_confirm_h(&ctx, 20.5);
+        assert_eq!(confirm_h(&ctx), 20.5);
+        note_confirm_h(&ctx, 20.0);
+        assert_eq!(confirm_h(&ctx), CONFIRM_H, "20 or less is no height");
+        note_confirm_h(&ctx, 400.0);
+        assert_eq!(confirm_h(&ctx), 400.0);
+        note_confirm_h(&ctx, 400.5);
+        assert_eq!(confirm_h(&ctx), 400.0, "capped");
+        note_confirm_h(&ctx, f32::NAN);
+        assert_eq!(confirm_h(&ctx), 400.0, "a NaN is not recorded");
+    }
+
+    /// A group dropped on a header goes inside it unless that is the group itself or a group inside
+    /// it; a name that only begins like it (`ab` for `a`) is not inside. `preset_order::drop_place`,
+    /// which the reordering lists ask, refuses the same moves.
+    #[test]
+    fn a_group_cannot_be_dropped_into_itself_or_its_own_subtree() {
+        assert!(!can_drop_group("a", "a"));
+        assert!(!can_drop_group("a", "a/b"));
+        assert!(!can_drop_group("a", "a/b/c"));
+        assert!(can_drop_group("a", "ab"), "a sibling whose name starts like it");
+        assert!(can_drop_group("a/b", "a"), "out of its parent into its parent's header: the parent is not inside the child");
+        assert!(can_drop_group("a", "b/a"));
+        assert!(can_drop_group("a/b", "c"));
+        for (moved, target) in [("a", "a"), ("a", "a/b"), ("a", "a/b/c")] {
+            assert_eq!(crate::preset_order::drop_place(moved, target), None, "{moved} -> {target}");
+        }
+    }
+
+    /// Row heights under a point are a point in the slot and in the drawn row alike.
+    #[test]
+    fn a_row_is_as_tall_as_its_slot() {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0))), ..Default::default() };
+        let mut seen = Vec::new();
+        let mut out = ctx.run_ui(input, |ui| {
+            virtual_list(ui, "t", &[0.0, 30.0, f32::NAN, 0.25], 200.0, |ui, i| seen.push((i, ui.max_rect().height())));
+        });
+        out.textures_delta.clear();
+        assert_eq!(seen.len(), 4);
+        for (i, h) in seen {
+            let want = [1.0, 30.0, 1.0, 1.0][i];
+            assert!((h - want).abs() < 1e-3, "row {i}: {h}");
+        }
+    }
+
+    /// A bare egui context that drives [`group_header`] with scripted pointer and key events.
+    struct Rig {
+        ctx: egui::Context,
+        time: f64,
+        renaming: Option<(String, String)>,
+        open: bool,
+        actions: Vec<String>,
+        widgets: Vec<(String, Rect)>,
+    }
+
+    fn describe(a: &GroupAction) -> String {
+        match a {
+            GroupAction::Fold(o) => format!("fold:{o}"),
+            GroupAction::Hide(h) => format!("hide:{h}"),
+            GroupAction::Rename(n) => format!("rename:{n}"),
+            GroupAction::Delete => "delete".into(),
+            GroupAction::DropItems(i) => format!("items:{}", i.len()),
+            GroupAction::DropGroup(g) => format!("dropGroup:{g}"),
+            GroupAction::PlaceGroup { group, after } => format!("place:{group}:{after}"),
+        }
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let ctx = egui::Context::default();
+            crate::theme::install_fonts(&ctx);
+            Rig { ctx, time: 1.0, renaming: None, open: true, actions: Vec::new(), widgets: Vec::new() }
+        }
+
+        /// One frame of the header `name` (a profile-style group: a key, not a path) with `events`; the
+        /// action it returned is recorded and applied as an owner would (a fold toggles `open`).
+        fn frame(&mut self, name: &str, events: Vec<egui::Event>) {
+            self.time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(700.0, 300.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            self.ctx.data_mut(|d| d.remove::<crate::widgets::Registry>(egui::Id::new("lc-registry")));
+            let head = GroupHead {
+                key: "t",
+                name,
+                shown: name.to_string(),
+                count: 3,
+                open: self.open,
+                all_hidden: false,
+                deletable: true,
+                renamable: true,
+                paths: false,
+            };
+            let (t, c) = (Tokens::default(), Columns { info_w: 80.0 });
+            let mut act = None;
+            let renaming = &mut self.renaming;
+            let mut out = self.ctx.run_ui(input, |ui| act = group_header(ui, &t, &c, &head, renaming));
+            out.textures_delta.clear();
+            self.widgets = self.ctx.data(|d| d.get_temp::<crate::widgets::Registry>(egui::Id::new("lc-registry"))).map(|r| r.0).unwrap_or_default();
+            if let Some(a) = act {
+                if let GroupAction::Fold(o) = a {
+                    self.open = o;
+                }
+                self.actions.push(describe(&a));
+            }
+        }
+
+        fn rect(&self, id: &str) -> Rect {
+            self.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("no widget {id} in {:?}", self.widgets))
+        }
+
+        fn click(&mut self, name: &str, at: egui::Pos2) {
+            let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: NONE };
+            self.frame(name, vec![egui::Event::PointerMoved(at)]);
+            self.frame(name, vec![button(true)]);
+            self.frame(name, vec![button(false)]);
+        }
+
+        fn key(&mut self, name: &str, key: egui::Key) {
+            let ev = |pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: NONE };
+            self.frame(name, vec![ev(true)]);
+            self.frame(name, vec![ev(false)]);
+        }
+    }
+
+    /// Double-clicking a group's name renames it, and the group is left as it was: the first click of
+    /// the pair folded it (a click on the band does), the second puts it back.
+    #[test]
+    fn double_clicking_a_group_name_renames_without_leaving_it_folded() {
+        let mut rig = Rig::new();
+        let name = "look:Landscapes";
+        for _ in 0..3 {
+            rig.frame(name, vec![]);
+        }
+        let at = rig.rect("tGroupHead:look:Landscapes").center();
+        // a single click folds it
+        rig.click(name, at);
+        assert_eq!(rig.actions, ["fold:false"], "one click folds");
+        assert!(rig.renaming.is_none());
+        rig.actions.clear();
+        rig.open = true;
+        rig.time += 2.0; // (long enough after it that it is no first half of a double-click)
+        // two clicks in quick succession: a rename, and the group as it was
+        rig.click(name, at);
+        rig.click(name, at);
+        assert!(rig.renaming.is_some(), "the double-click starts the rename: {:?}", rig.actions);
+        assert!(rig.open, "the group is not left folded by the first click of the double-click: {:?}", rig.actions);
+    }
+
+    /// Committing the text a rename started with is no rename, however the owner seeded it: a profile
+    /// group's header is identified by a key ("look:Landscapes") but edited by its name; Return on the
+    /// unchanged name emits nothing, and a different name emits it.
+    #[test]
+    fn committing_an_unchanged_group_name_renames_nothing() {
+        for (typed, expected) in [(None, vec![]), (Some("Landscapes 2"), vec!["rename:Landscapes 2".to_string()]), (Some("  Landscapes  "), vec![])] {
+            let mut rig = Rig::new();
+            let name = "look:Landscapes";
+            // the owner starts a rename of the group seeding the edit with the group's name
+            rig.renaming = Some((name.to_string(), "Landscapes".to_string()));
+            for _ in 0..4 {
+                rig.frame(name, vec![]);
+            }
+            if let Some(t) = typed {
+                if let Some((_, text)) = rig.renaming.as_mut() {
+                    *text = t.to_string();
+                }
+                rig.frame(name, vec![]);
+            }
+            rig.key(name, egui::Key::Enter);
+            assert_eq!(rig.actions, expected, "typed {typed:?}");
+            assert!(rig.renaming.is_none(), "the edit ended (typed {typed:?})");
+        }
     }
 }
