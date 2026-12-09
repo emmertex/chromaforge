@@ -380,6 +380,71 @@ fn libraw() -> Option<Arc<dyn Backend>> {
     libraw_slot().read().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
+/// What reads one camera's files, as a value that can be kept: the choice made for the camera when the reader was
+/// made, and a number for that choice and the decoders there are ([`Reader::key`]). A job that names its product or its
+/// cached frame by the reader and decodes with it ([`decode_with`]) names what it reads: a choice changed in between
+/// cannot leave a picture named for one decoder holding another's mosaic. The number moves only when *this camera's*
+/// choice (or a decoder's availability) does, not when another camera's does ([`key`] is every camera's).
+///
+/// A reader of no camera (an empty label: a photo whose camera the catalog does not know) keeps no choice: it decides
+/// from the file when it reads, as [`decode`] does, and its number is [`key`]'s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reader {
+    /// The camera's choice then; `None`: not a known camera, [`decode`] decides from the file.
+    choice: Option<Decoder>,
+    key: u64,
+}
+
+impl Reader {
+    /// A number for what this reader reads with: 0 for a known camera on Auto with no other decoder to hand a file to
+    /// (the number the cache keys had before decoders could be chosen), else a hash of the choice and the decoders'
+    /// names; for a reader of no camera, [`key`].
+    pub fn key(&self) -> u64 {
+        self.key
+    }
+
+    /// The choice kept for the camera; `None` for a reader of no camera.
+    pub fn choice(&self) -> Option<Decoder> {
+        self.choice
+    }
+}
+
+impl Default for Reader {
+    /// The reader of no camera ([`reader_for`] of an empty label).
+    fn default() -> Self {
+        reader_for("")
+    }
+}
+
+/// The reader of the camera with library label `camera` (as chosen now).
+pub fn reader_for(camera: &str) -> Reader {
+    if camera_key(camera).is_empty() {
+        return Reader { choice: None, key: key() };
+    }
+    let choice = choice_for(camera);
+    let names = [libraw_name(), dnglab_name()];
+    let key = if choice == Decoder::Auto && names.iter().all(Option::is_none) {
+        0
+    } else {
+        // FNV-1a over the choice and the decoders' names (as [`key`] does over every camera's choice)
+        let text = format!("{}|{}|{}", choice.id(), names[0].as_deref().unwrap_or_default(), names[1].as_deref().unwrap_or_default());
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in text.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        h.max(1)
+    };
+    Reader { choice: Some(choice), key }
+}
+
+/// [`decode`] with the choice `reader` kept (the decoders available are the ones installed now).
+pub fn decode_with(bytes: &[u8], reader: &Reader) -> lcc_raw::Result<lcc_raw::RawImage> {
+    match reader.choice {
+        None => decode(bytes),
+        Some(choice) => decode_as(bytes, choice, libraw().as_deref(), dnglab().as_deref()).map(|(r, _)| r),
+    }
+}
+
 /// The choice for a camera label (`Auto` when it has none).
 pub fn choice_for(camera: &str) -> Decoder {
     choice_in(&choices().read().unwrap_or_else(PoisonError::into_inner), camera)
@@ -396,6 +461,20 @@ fn choice_in(map: &BTreeMap<String, Decoder>, camera: &str) -> Decoder {
 pub fn key() -> u64 {
     ensure_key();
     KEY.load(Ordering::Relaxed)
+}
+
+/// Whether this file's camera reads with lcc-raw (no choice, Auto or lcc-raw): only then does a reduced decode of
+/// it ([`lcc_raw::decode_reduced`], a C-RAW CR3's coarsest wavelet levels) give the same levels and colour as the
+/// full decode its other pictures come from. A camera set to LibRaw or dnglab decodes whole every time.
+pub fn reads_with_lcc(bytes: &[u8]) -> bool {
+    let camera = {
+        if choices().read().unwrap_or_else(PoisonError::into_inner).is_empty() {
+            return true;
+        }
+        let m = lcc_meta::extract(bytes);
+        lcc_catalog::camera_label(m.make.as_deref().unwrap_or_default(), m.model.as_deref().unwrap_or_default())
+    };
+    matches!(choice_for(&camera), Decoder::Auto | Decoder::Lcc)
 }
 
 /// The decoder that read a file.

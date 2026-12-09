@@ -140,6 +140,11 @@ libraw = ["dep:lcc-libraw"]
 # and CLI; not the web build, where a panic inside a decoder aborts the page instead of being caught.
 dnglab = ["dep:lcc-dnglab"]
 
+[[example]]
+# the subject model's speed on the CPU and each graphics card, and its masks' agreement (`--features sam`)
+name = "subject_bench"
+required-features = ["sam"]
+
 [dev-dependencies]
 # tests/net_fetch_parity.rs runs both HTTP stacks on the same inputs
 lcc-net = { workspace = true }

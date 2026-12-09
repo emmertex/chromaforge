@@ -50,6 +50,40 @@ Existing AI masks become 1–2 px tighter at a subject's edges, on every process
 outside and edges without contrast in the photo are unchanged. It landed in place as a bug fix: the
 outline is output that is neither in the photo nor in the edit, not a look anyone chose.
 
+**In-place landings of the pipeline fix passes (2026-12-04 and 2026-12-05).** Each of these changes how an existing edit
+renders on every process, frozen ones included, and each landed in place as a bug fix: the old output was wrong against
+the app's own other renders (preview against export, a mask against the picture it is meant to select),
+not a look anyone chose. `process-baseline.json` is not regenerated for them: its gate renders the global tools on four 256 px procedural scenes
+(`TOOLS` in `crates/pipeline/tests/it/fidelity.rs`: no masks, faces, spots, Glow or Remove CA, nothing over 1024 px) and compares
+aggregate means within a tolerance of 0.35, so only the curve-table change reaches it, by one level in 0.09 % of its 16-bit
+entries. If a later run of `frozen_processes_keep_their_committed_baseline` shows otherwise, regenerate with
+`cargo xtask fidelity --baseline` and say here what moved. The record is here so a later reader knows what changed and by how much.
+
+- **Curve table in f64** (`curve.rs`; the parametric tone curve's level table is computed in f64 and rounded once to f32,
+  where it was f32 throughout). Measured over 1.9 million entries (625 amount combinations over 3 split sets, plus 2):
+  worst difference 2.4e-7, 1 entry changes its 8-bit rounding, 1667 (0.09 %) change their 16-bit rounding by one level.
+- **Remove CA's estimate is measured at one size** (`estimate_lateral_ca_uncached` shrinks a source over 1024 px to 1024 px
+  on the long edge). Only Remove CA, only photos whose estimate used to saturate (a corner fringe past about 3 px at the
+  render's size, alpha above about 0.0008 at 6000 px): the full-size export now corrects what the preview already did;
+  below that the estimate agrees with the old one to 0.0008 and moves by sub-pixel measurement noise. A 4800 px frame with
+  alpha 0.004 measured 0.0019 before and measures the real value now.
+- **Smooth Skin's fine band on small faces** (`skin::Bucket::fine`). Faces under 58 px between the eyes keep more of the
+  finest detail (a pixel-scale bump pattern kept at 38 % where it was kept at 34 %, at 40 px; always towards the export);
+  faces of 58 to 82 px are softened a little less, the variance taken out falling from 1.98 to 1.0 times the wanted at 58 px
+  and linearly in between (this removed a jump at 58 px); faces over 82 px are unchanged.
+- **Glow's H/V Ratio in small windows** (`Halo::new`). A render under about 768 px on its long side with a Ratio away from 50
+  now has the halo's shape the slider asks for (a 300 x 300 window at Ratio 100: 3.2 to 4.8 times as wide as high, about 2 before).
+  A Ratio of 50 is unchanged, as is every render at a larger size.
+- **Whites / Blacks fits, Recolor alphas and the Colour / Luminance Range pickers read the image the masks are tested on**
+  (`reference_proxy`, `masked_image`). Only where the Tone Equalizer, Smooth Skin, the retouch or the camera's local tone map is on
+  together with a Whites / Blacks mask, a Recolor mask or a range pick: a Tone Equalizer at +2 EV moves a patch's fitted Whites
+  range by more than 1 EV, a +2 EV camera tone map by 2 EV. An edit without those is unchanged. Recolor and the Whites /
+  Blacks fit also read the photo after the Source plug-in filters now (Recolor used to read it before them).
+- **A Clone or Heal spot stored without a source** (a sidecar, the command line or an agent made it; the app stores one when
+  you click) picks its source from the 512 px render of the original in every render, where the whole picture and the
+  export used the output-size image: it can be a different candidate. A spot whose stored offset is not a number now counts
+  as having no source and gets a picked one (it used to sample the photo's top-left corner).
+
 **Base curves** (optional `profile.base_curve`, a curve file the user keeps in the `base-curves` folder) are not a process: the setting is empty by default and left out of the JSON while empty, so no existing setting renders differently, on any process. A photo that selects one replaces the base tone `base_tone` picks, whatever the process.
 
 ## Adding a process

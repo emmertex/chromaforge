@@ -507,7 +507,7 @@ pub fn finish_block(fp: &FinishParams, masks: &[[f32; MASK_TERMS]], curves: &[Op
     p.fs("OUT_Y", &fp.out_luma);
     let (trc, gamma) = fp.out_trc.code();
     p.u("OUT_TRC", trc);
-    p.f("PEAK", if fp.peak.is_finite() { fp.peak.max(1.0) } else { 1.0 });
+    p.f("PEAK", lcc_pipeline::tone::sane_peak(fp.peak));
     p.f("OUT_GAMMA", gamma);
     if let Some(pp) = fp.proof.as_ref().filter(|pp| pp.table.is_none()) {
         p.b("PROOF", true);

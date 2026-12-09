@@ -1,0 +1,2 @@
+### Raws shown from their embedded preview export at the size they show
+- A raw the app can only show from the preview inside the file (a camera whose raw format is not decoded yet) is drawn without lens corrections. Its export size, Constrain Crop and the places its masks, heal spots and dust are worked out at now assume the same, so the exported picture is the size the export dialog states even with Enable Profile Corrections on.

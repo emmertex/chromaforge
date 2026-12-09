@@ -228,7 +228,11 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     } else if rows.is_empty() {
         ui.label(egui::RichText::new(crate::i18n::tr("No effect matches")).color(t.text_dim));
     }
-    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(420.0).auto_shrink([false, true]).show(ui, |ui| {
+    // (the grip under the list makes it taller or shorter, up to most of the window)
+    let screen_h = ui.ctx().content_rect().height();
+    let list_max = (screen_h - 160.0).max(200.0);
+    let list_h = crate::panels::pane_size::height(app, "maskEffectList", 420.0_f32.min(list_max), 120.0, list_max);
+    egui::ScrollArea::vertical().id_salt("maskEffectList").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
         let mut section: Option<&str> = None;
         for (i, (group, name, widget)) in rows.iter().enumerate() {
             if section != Some(group.as_str()) {
@@ -277,6 +281,7 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
             crate::widgets::context_menu(&resp, |ui| row_menu(app, ui, mask, name, fav));
         }
     });
+    crate::panels::pane_size::grip(app, ui, "maskEffectList", list_h, 120.0, list_max);
     // resting on an effect previews it on the photo (no history entry)
     if let Some(name) = hovered.or_else(|| st.highlight.and_then(|h| rows.get(h)).map(|(_, n, _)| n.clone())) {
         preview(app, mask, &name);
@@ -523,7 +528,10 @@ pub fn manage_body(
     let effects = app.session.mask_effects.clone();
     let mut toggle_star: Option<(String, bool)> = None;
     let mut commit_rename: Option<(String, String)> = None;
-    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(380.0).auto_shrink([false, true]).show(ui, |ui| {
+    let screen_h = ui.ctx().content_rect().height();
+    let list_max = (screen_h - 200.0).max(200.0);
+    let list_h = crate::panels::pane_size::height(app, "manageEffects", 380.0_f32.min(list_max), 120.0, list_max);
+    egui::ScrollArea::vertical().id_salt("manageEffects").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
         for (group, ix) in fx::menu_order(&effects) {
             let list: Vec<&MaskEffect> = ix
                 .iter()
@@ -600,6 +608,8 @@ pub fn manage_body(
             }
         }
     });
+    crate::panels::pane_size::grip(app, ui, "manageEffects", list_h, 120.0, list_max);
+
     if let Some((name, on)) = toggle_star {
         let _ = app.run("mask.favoriteEffect", json!({"name": name, "favorite": on}));
     }

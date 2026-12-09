@@ -50,6 +50,7 @@ pub mod comments_ui {
 }
 pub mod control;
 pub mod creations_ui;
+mod cull_scan;
 pub mod date_picker;
 pub mod dialog_frame;
 pub mod dng_update_task;
@@ -85,6 +86,8 @@ pub mod legacy;
 pub mod libtools;
 pub mod lightroom_destination;
 pub mod lightroom_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lightroom_publish;
 pub mod links;
 pub mod loupe_timing;
 pub mod lrc_menus;
@@ -115,6 +118,7 @@ pub mod pick;
 pub mod plate;
 mod pointer_repair;
 pub mod popup_typeahead;
+pub mod preset_order;
 pub mod print_ui;
 pub mod print_view;
 pub mod progress;
@@ -363,6 +367,8 @@ mod tests_libtools;
 #[cfg(test)]
 mod tests_lightroom_destination;
 #[cfg(test)]
+mod tests_lightroom_publish;
+#[cfg(test)]
 mod tests_loading_cell;
 #[cfg(test)]
 mod tests_lrc_menus;
@@ -518,6 +524,8 @@ mod tests_temp_slider;
 mod tests_thumb_churn;
 #[cfg(test)]
 mod tests_titlebar;
+#[cfg(test)]
+mod tests_toast_sites;
 #[cfg(test)]
 mod tests_tool_overlay;
 #[cfg(test)]
@@ -1050,6 +1058,12 @@ pub struct LccApp {
     /// The quit questions allowed the close: the close request the host sends back for the app's own close goes
     /// through without asking again (a task that can't be stopped is still running) or logging twice.
     pub quit_closing: bool,
+    /// The system asked the app to quit (Dock ▸ Quit, logout, shutdown) and is waiting for the answer: owed until
+    /// the app ends or the user cancels ([`panels::notices::system_quit`]).
+    pub system_quit_owed: bool,
+    /// The app itself asked the window to close (Quit, the Update window's relaunch): that close request is a quit.
+    /// One the host starts (⌘W, the close button) opens Open Catalog instead, on macOS.
+    pub app_closing: bool,
     /// The quit prompt's answer about a due catalog backup: `Some(true)` Back Up and Quit, `Some(false)` Skip This
     /// Time, `None` not asked (the host backs up when due).
     pub exit_backup: Option<bool>,
@@ -1370,6 +1384,30 @@ pub struct LccApp {
 }
 
 impl LccApp {
+    /// A close the host started (⌘W, the close button) is answered by Open Catalog over the library on show, and the
+    /// window stays. Not while a quit question is up or the quit is under way, with no library open (a catalog that
+    /// couldn't be opened has its own window), or when switching catalogs isn't possible now (an import running):
+    /// the close then goes on as a quit. On macOS only: elsewhere the window's × is how the app is quit, and a
+    /// cancelled close would also stand in the way of a logoff or shutdown.
+    #[cfg(target_os = "macos")]
+    fn close_opens_catalogs(&mut self) -> bool {
+        if self.quit_confirmed || self.quit_prompt.is_some() || self.quit_drain.is_some() || self.session.library.is_none() {
+            return false;
+        }
+        // (with the list already up, ⌘W leaves it there; over any other window it's the close it always was)
+        let listed = self.library_problem.as_ref().is_some_and(|p| p.chooser.is_some());
+        if !listed && keyboard::modal_open(self) {
+            return false;
+        }
+        panels::library_problem::offer_list(self).is_ok()
+    }
+
+    /// (other systems: the close is a quit, as it always was)
+    #[cfg(not(target_os = "macos"))]
+    fn close_opens_catalogs(&mut self) -> bool {
+        false
+    }
+
     /// A cell on screen or the loupe has no picture yet in frame `pass` ([`render::Renderer::frame`]),
     /// its first one on its way: this window's own background requests (the neighbours prepared
     /// ahead, real thumbnails behind stand-ins) wait, and so does the engine's background work
@@ -1451,23 +1489,6 @@ impl LccApp {
         self.ui.settings.compact_layout && !self.ui.modern.enabled
     }
 
-    /// The right panel's default width follows the layout (Compact: [`state::COMPACT_RIGHT_WIDTH`],
-    /// LAYOUT-DENSE, ported from OneSlips) while it is at the other layout's default; a width the
-    /// user dragged to stays.
-    fn follow_compact_width(&mut self, ctx: &egui::Context) {
-        let key = egui::Id::new("compact-right-width");
-        let now = self.compact();
-        let was = ctx.data(|d| d.get_temp::<bool>(key));
-        if was == Some(now) {
-            return;
-        }
-        ctx.data_mut(|d| d.insert_temp(key, now));
-        // (at launch only Compact moves it: Classic's default needs no change)
-        if was.is_some() || now {
-            self.ui.right_width = state::follow_compact_width(self.ui.right_width, now);
-        }
-    }
-
     pub fn new(mut session: Session, services: Services) -> Self {
         if cfg!(test) {
             // unit tests never open the file manager or start other programs
@@ -1513,6 +1534,8 @@ impl LccApp {
             quit_tasks_answered: false,
             quit_wait_timed_out: None,
             quit_closing: false,
+            system_quit_owed: false,
+            app_closing: false,
             exit_backup: None,
             control_rx: None,
             midi_rx: None,
@@ -1799,6 +1822,13 @@ impl LccApp {
         if r.is_ok() && matches!(id, "faces.splitUnknown" | "faces.maintain") {
             self.caches.faces_epoch = self.caches.faces_epoch.wrapping_add(1);
         }
+        // a preset group renamed or moved keeps its place in the shared order
+        if let Ok(v) = &r
+            && matches!(id, "preset.renameGroup" | "preset.moveGroup")
+            && let (Some(old), Some(new)) = (params.get("group").and_then(Value::as_str), v.get("group").and_then(Value::as_str))
+        {
+            preset_order::renamed(&mut self.ui.settings.preset_group_order, old.trim(), new);
+        }
         if let Ok(v) = &r
             && id == "ml.status"
             && (params.get("device").is_some() || params.get("preference").is_some() || params.get("onnxBackend").is_some())
@@ -1903,10 +1933,7 @@ impl LccApp {
                 "library.compact" => Some(format!("✓ {}", i18n::tr("Optimize Catalog"))),
                 // from File ▸ Libraries or Library Settings
                 "catalog.backup" => r.as_ref().ok().map(|v| format!("{} {}", i18n::tr("Catalog backed up to"), v["backup"].as_str().unwrap_or(""))),
-                "catalog.checkIntegrity" if r.as_ref().is_ok_and(|v| v["ok"] == true) => {
-                    Some(integrity_passed_message(r.as_ref().unwrap_or(&Value::Null)))
-                }
-                "catalog.checkIntegrity" => Some(i18n::tr("The catalog failed the integrity test: back it up and optimize it").to_string()),
+                "catalog.checkIntegrity" => Some(integrity_result_message(r.as_ref().unwrap_or(&Value::Null))),
                 "catalog.optimize" => Some(i18n::tr("Catalog optimized").to_string()),
                 "library.clearPreviews" => Some(format!("✓ {}", i18n::tr("Discard Preview Cache"))),
                 // a build asked for while another runs waits for its turn (the menu stays open
@@ -1934,6 +1961,14 @@ impl LccApp {
                         )),
                     }
                 }
+                // a clip is never turned: say so when a mixed selection left some out (a selection of clips only is refused)
+                "photo.rotateLeft" | "photo.rotateRight" => r
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("skippedClips"))
+                    .and_then(Value::as_u64)
+                    .filter(|n| *n > 0)
+                    .map(|n| i18n::tr_format!("Video clips were not rotated ({n}): their frames are shown as they were shot.", n = n)),
                 _ => None,
             };
             if let Some(message) = completed {
@@ -2696,7 +2731,6 @@ impl LccApp {
         theme::set_ui_font_size(ctx, self.ui.settings.ui_font_size);
         theme::set_slider_layout(ctx, self.slider_layout());
         theme::set_compact(ctx, self.compact());
-        self.follow_compact_width(ctx);
         theme::set_slider_text(ctx, self.ui.settings.slider_text);
         theme::set_slider_control(ctx, self.ui.settings.slider_control);
         if !self.styled {
@@ -2727,8 +2761,13 @@ impl LccApp {
         panels::cells::auto_read(self);
         // closing the window (or Quit) with changes only in memory: retry, else ask first; the request that comes
         // back for a close the quit questions already allowed goes through
-        if ctx.input(|i| i.viewport().close_requested()) && !std::mem::take(&mut self.quit_closing) && !panels::notices::may_close(self) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let own = std::mem::take(&mut self.app_closing);
+            let allowed = std::mem::take(&mut self.quit_closing);
+            // (on macOS ⌘W and the close button leave the app running: Open Catalog comes over the catalog)
+            if !allowed && ((!own && self.close_opens_catalogs()) || !panels::notices::may_close(self)) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
         }
         // (once a frame: a pass drawn again after a discard has no input of its own, and still the
         // widgets of the pass thrown away, where a request would find them out of place)
@@ -2931,12 +2970,15 @@ impl LccApp {
         panels::denoise::pump(self, ctx);
         panels::plugin_filters::pump(self, ctx);
         quality_scan::pump(self, ctx);
+        cull_scan::pump(self, ctx);
         panels::right::dust_pump(self, ctx);
         panels::faces::pump(self, ctx);
         focus_scan::pump(self, ctx);
         eye_strip::reject_pump(self);
         self.faces_detect_pump();
         panels::masking::put_tools_away(self);
+        // the crop tool's remembered "free" decides whether Constrain Crop's first fit locks the crop
+        self.session.crop_default_free = self.ui.crop_default_aspect == Some(serde_json::json!("free"));
         enhance_pump::pump(self, ctx);
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
@@ -3485,6 +3527,7 @@ impl LccApp {
         panels::dialogs::prepare(self, ui);
         let t0 = now_ms();
         if std::mem::take(&mut self.ui.quit) {
+            self.app_closing = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
         self.library_changed(&ctx);
@@ -3649,7 +3692,7 @@ pub struct HoverPreview {
 }
 
 pub fn is_bw(d: &lcc_develop::DevelopSettings) -> bool {
-    d.treatment == lcc_develop::Treatment::Bw || d.profile.id == "lc.mono" || d.profile.id.starts_with("lc.bw.")
+    lcc_pipeline::is_bw(d)
 }
 
 /// "Found 3 faces in 2 photos" for a `faces.detect` result.
@@ -4625,6 +4668,23 @@ mod gpu_warm_up_tests {
     }
 }
 
+/// What the integrity test says, passed or not. A catalog with records that could not be read is told so, with the
+/// advice that fits (a backup, not Optimise, which refuses while such a record is in the store); any other failure keeps
+/// the older advice.
+pub(crate) fn integrity_result_message(done: &Value) -> String {
+    let unreadable = done["unreadableRecords"].as_u64().unwrap_or(0);
+    if done["ok"] == true {
+        integrity_passed_message(done)
+    } else if unreadable > 0 {
+        i18n::tr_format!(
+            "The catalog failed the integrity test. Records that could not be read when it was opened: {n}. Restore it from a backup.",
+            n = unreadable
+        )
+    } else {
+        i18n::tr("The catalog failed the integrity test: back it up and optimize it").to_string()
+    }
+}
+
 /// What a passed integrity test says. When opening found things a repair would change (never changed on their own),
 /// they are said, not hidden; an id counter that was behind is not one of them (it is lifted as the library opens).
 pub(crate) fn integrity_passed_message(done: &Value) -> String {
@@ -4639,6 +4699,24 @@ pub(crate) fn integrity_passed_message(done: &Value) -> String {
 #[cfg(test)]
 mod tests_integrity_message {
     use serde_json::json;
+
+    /// A failed test says what failed: records that could not be read get their own message with the count (and no
+    /// advice to optimize, which refuses for them); an answer without the count (an older engine), or any other
+    /// failure, keeps the older advice; a pass is not a failure whatever else the answer holds.
+    #[test]
+    fn a_failed_integrity_test_names_unreadable_records_and_other_failures_keep_their_advice() {
+        let other = super::integrity_result_message(&json!({"ok": false, "storeOk": false}));
+        assert_eq!(super::integrity_result_message(&json!({"ok": false, "unreadableRecords": 0})), other);
+        assert_eq!(super::integrity_result_message(&json!({"ok": false})), other, "an older engine gives no count");
+        let said = super::integrity_result_message(&json!({"ok": false, "unreadableRecords": 12}));
+        assert_ne!(said, other);
+        assert!(said.contains("12"), "{said}");
+        let also = super::integrity_result_message(&json!({"ok": false, "unreadableRecords": 1, "storeOk": false}));
+        assert!(also.contains('1') && also != other, "unreadable records are said first, whatever else failed: {also}");
+        let passed = super::integrity_passed_message(&json!({"ok": true}));
+        assert_eq!(super::integrity_result_message(&json!({"ok": true, "unreadableRecords": 0})), passed);
+        assert_ne!(passed, other);
+    }
 
     /// A passed integrity test says so; when opening found things a repair would change it says that too, but an id
     /// counter that was behind is not one of them, and an answer with no list (an older engine) says only that it passed.

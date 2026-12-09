@@ -53,16 +53,34 @@ are recognised and refused by name); other bodies and shot counts are refused un
 There is no series id in the files. The Nikon maker note of each frame has the pixel-shift mode (`0x005e` byte 4: 1, 2, 3, 4 for
 a series of 4, 8, 16, 32 shots; 0 for a lone frame), the frame's number in the series (`0x0056` byte 8, 1-based), its
 placement slot (`0x005e` byte 5: the number, except 17 to 20 for frames 5 to 8 of an 8-shot series), a per-exposure
-counter (`0x00a7`) and the sensor position of the frame (`0x0054`, reported only). Tag `0x0034` says 16 in every mode and
-for lone frames, so it is not the shot count and is only reported. These meanings were checked on every series of a Z 8 test
-set of all four modes, with lone frames. A frame whose slot does not match its number for its
-mode has no number. The selection's mode is judged first: a series of 4, 8 or 32 shots is refused by name ("n-shot
-pixel-shift series are not supported yet"), whichever of its frames are chosen, and frames of different modes are refused as
-different shot counts. A 16-shot selection is one series when its frames have the same camera, lens,
-exposure (shutter, aperture, ISO, exposure compensation, white balance), raw size and image area, the numbers 1..N once
-each, consecutive counters, and capture times spaced evenly relative to the series' own median interval (the camera's
-interval setting runs from none, about 0.12 s, to many seconds). Only the first 512 KB of each file is read; the whole
-file when the start does not hold the tags. Code: `crates/raw/src/pixel_shift.rs`.
+counter (`0x00a7`), where the stored frame sits on the sensor (`0x001b`) and the image area inside it (`0x0045`), and the
+camera's white balance (`0x000c`). Two tags are deliberately not read: `0x0034` says 16 in every mode and for lone frames, so it
+is not the shot count and carries nothing, and the sensor position `0x0054` follows the real shift to about 0.1 px but nothing
+uses it (the merge places frames from the pixels and the camera's pattern). These meanings were checked on every series of a Z 8
+test set of all four modes, with lone frames. A frame whose slot does not match its number for its mode has no number.
+
+The selection's mode is judged first: a series of 4, 8 or 32 shots is refused by name ("n-shot pixel-shift series are not
+supported yet"), whichever of its frames are chosen, and frames of different modes are refused as different shot counts. A 16-shot
+selection is one series when its frames have the same camera, lens, exposure (shutter, aperture, ISO, exposure compensation,
+white balance), raw size, image area and sensor region, the numbers 1..N once each, exposure counters that follow the frame
+numbers, and capture times that never go back and are spaced evenly relative to the series' own median interval (the camera's
+interval setting runs from none, about 0.12 s, to many seconds). The refusals say which of these failed, naming the photo
+(by its position in the selection) where one is at fault: no frame number, a different shot count, too many photos, a
+frame twice or missing, different cameras or lenses, different exposure settings, different sizes or image areas, a field that
+some frames have and one lacks (the message names the field and the photo, since the frames cannot then be compared), no
+readable counter or capture time, counters that do not follow one another (also a counter that would wrap past 2^32, which no
+burst comes near: that is a damaged value, not a series), and frames not shot one right after the other.
+
+Capture times with a sub-second part (`SubSecTimeOriginal`: digits only, read as a decimal fraction and cut off, not rounded, at
+the third) are compared as they are. A series in which any frame has none has times in whole seconds, each cut down from the real
+time, so two equal intervals can read a second apart: the spacing is then judged with a second more of tolerance, and the series
+says it (`Series::subsecond_times`).
+
+Only the first 512 KiB of each file is read. The whole file is read again only when the start cut something the reader wanted: a
+tag the file lists but whose values lie past the end of the start, an entry table or the chain of directories cut off, or a
+damage a longer read might cure. An ordinary frame, a file of another make and a mode this reader does not know are judged from
+the start; a file over 1 GiB, or one that cannot be read whole, is refused as unreadable with the reason. Code:
+`crates/raw/src/pixel_shift.rs`.
 
 ## What the plain merge does
 
@@ -107,7 +125,7 @@ XMP namespace `<project homepage>/ns/pixelshift/1.0/` (like the project's other 
 for a later Vignetting Calibration), and `Frames`: for each frame its `Index`, `FileName`, `Captured` and `Counter`. How the
 image was merged is written beside them, additively (a reader that does not know the attributes ignores them): `Method`
 (`registered` or `plain`), `MergedAt` (when it was made, UTC), `GateVerdict` (`better`, `equal` or `worse`), `Reason` (why the plain merge was used:
-`noTexture`, `tooFewTiles`, `noMatch`, `measuredWorse` or `memory`), `GainsApplied` (the frames' brightness differed by
+`noTexture`, `tooFewTiles`, `noMatch`, `deadFrame`, `measuredWorse` or `memory`), `GainsApplied` (the frames' brightness differed by
 more than noise, 0.5 % standard deviation, and was corrected), `Tiles` (the tiles the positions rest on) and `Models`
 (each frame's shift, rotation and scale against frame 1: 16 × 4 numbers, under 1 KB, so a later tool can reproduce the
 placement without measuring again). The catalog keeps the same without the models (`Photo.merge_sources`, catalog
@@ -124,11 +142,12 @@ has nothing to act on. Several merges of one stack may list the same frames; eac
 Sources acts only on photos that are still there and still agree with the recorded file name, so after the first one a
 second finds the frames missing and touches nothing else.
 
-A frame's header is read from the first 512 KB of its file; a note that is truncated, has tags of the wrong type or count,
-offsets outside the file or loops, whose frame-number tags disagree, or whose counters wrap gives a header with no frame
-number or a clean refusal, in bounded work (a date is bounded before it is used, all arithmetic on times is saturating,
-counters wrap). Seeded mutation tests of both readers run in the normal test suite (`crates/raw/tests/it/hostile_pixel_shift.rs`,
-`merged_dng.rs`; `LCC_FUZZ_ITERS` makes them longer).
+A frame's header is read from the first 512 KiB of its file (the whole file again only when the start cut something the reader
+wanted); a note that is truncated, has tags of the wrong type or count, offsets outside the file or loops, or whose frame-number
+tags disagree gives a header with no frame number (a field it could not use is listed as unusable) or a clean refusal, in bounded
+work (a date is bounded before it is used, and all arithmetic on times is saturating). Exposure counters are not wrapped: a step
+past 2^32 is a counter gap. Seeded mutation tests of both readers run in the normal test suite
+(`crates/raw/tests/it/hostile_pixel_shift.rs`, `merged_dng.rs`; `LCC_FUZZ_ITERS` makes them longer).
 
 **A file is untrusted input.** The block is read from files that may be crafted, so it is bounded: a packet over
 1 MiB is not read; a block is used only when it is well formed and within its limits (a shot count of 4, 8, 16 or 32; at

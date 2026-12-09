@@ -32,6 +32,13 @@ def main() -> int:
         args.tail_file.write_text("\n".join(tail) + ("\n" if tail else ""), encoding="utf-8")
     except OSError as error:
         print(f"Could not save CI output tail: {error}", file=sys.stderr)
+
+    # Put a bounded failure tail directly on the GitHub check annotation. This remains queryable
+    # through the API even when Actions' large raw log archive is not yet available.
+    if result != 0 and tail:
+        diagnostic = "\n".join(list(tail)[-30:])[-8000:]
+        diagnostic = diagnostic.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        print(f"::error title=Linux cargo CI failure details::{diagnostic}", flush=True)
     return result
 
 

@@ -1,6 +1,7 @@
 //! Demosaicing: CFA mosaic → camera RGB ([`Rgb32f`]), values as normalised (white = 1.0).
 //!
-//! Methods (all from published descriptions, see the README):
+//! Methods (each module's header says where it comes from: published descriptions, except RCD, which is translated
+//! from RawTherapee):
 //! - [`Method::Bilinear`] — average of same-colour neighbours (drafts / thumbnails); works for any pattern.
 //! - [`Method::Ppg`] — Patterned Pixel Grouping (Chuan-kai Lin): gradient-selected green, colour-difference R/B.
 //! - [`Method::Ahd`] — Adaptive Homogeneity-Directed (Hirakawa & Parks, IEEE TIP 2005): horizontal/vertical
@@ -8,17 +9,42 @@
 //! - [`Method::Detail`] — Enhance ▸ Raw Details: Hamilton–Adams green blended by gradient weights (GBTF-style) and
 //!   residual red/blue interpolated along edges (after Kiku et al. 2013); see `detail.rs`.
 //! - [`Method::Rcd`] — Ratio Corrected Demosaicing (Luis Sanz Rodríguez), translated from RawTherapee; see `rcd.rs`.
+//!   Only an example uses it today (`demosaic_bench`); no render path selects it.
 //!
 //! X-Trans (and other non-Bayer patterns):
-//! - [`Method::Ahd`] → [`xtrans_ri`]: on the white-balanced mosaic ([`Options::balance`]), a classified linear
-//!   (LMMSE) green trained on real X-Trans raws, then red and blue by residual interpolation. X-Trans in any phase,
-//!   at least 24 × 24; otherwise `xtrans::directional`.
+//! - [`Method::Ahd`], [`Method::Detail`] and [`Method::Rcd`] → [`xtrans_ri`]: on the white-balanced mosaic
+//!   ([`Options::balance`]), a classified linear (LMMSE) green trained on real X-Trans raws, then red and blue by
+//!   residual interpolation. X-Trans in any phase, at least 24 × 24; otherwise `xtrans::directional`.
 //! - [`Method::Ppg`] → `xtrans::directional`: our own edge-weighted colour-difference interpolation (faster).
 //! - [`Method::Bilinear`] → bilinear.
 //!
+//! "Bayer" means [`Cfa::is_bayer`]: a 2 × 2 cell with one red, one blue and two greens on a diagonal. Every other
+//! pattern, a 2 × 2 one with its greens in a row or column included, takes the non-Bayer path above: the Bayer
+//! methods and the GPU kernel read a checkerboard of greens.
+//!
 //! [`remosaic_rggb`] goes the other way, for callers that need Bayer geometry from a sensor that has none.
 //!
-//! Every method reproduces a constant-colour mosaic exactly.
+//! Every method reproduces a constant-colour mosaic to within 1e-5 (rounding of the weighted means).
+//!
+//! # Input contract
+//!
+//! [`Normalized`] data is expected to be finite ([`crate::RawImage::normalized`] guarantees it). What the entry points
+//! do with anything else, exactly:
+//!
+//! - **One sample a pixel with a colour filter array** (every method, Bayer or not): the samples are scanned, and the
+//!   mosaic is read with every non-finite one (NaN, ±∞ of a damaged float raw) as 0 ("black"), so every method treats them
+//!   alike. A finite sample is never altered (the common path pays one scan and no copy), whatever its size. The picture the
+//!   method returns is scanned too: a pixel that came out NaN or ±∞ anyway, because the interpolation overflowed on a huge
+//!   finite sample (it starts from about 1e36 with [`Method::Detail`] and about 2e38 with the others, whose
+//!   Hamilton–Adams estimate doubles a sample), reads 0. So the picture is always finite, and only the pixels around
+//!   such a sample differ from what a clean mosaic gives. Values below 0 are read by [`Method::Rcd`] as 0 (its ratios
+//!   need it); the other methods keep them. Past that, no method clamps: normalised data carries headroom above white.
+//! - **Three or more samples a pixel, and one sample a pixel without a colour filter array** (a monochrome sensor): copied
+//!   as they are (a fourth sample is dropped), non-finite ones included. They are not scanned.
+//! - **A mosaic that is not consistent** (see [`try_demosaic_with`]) is refused: [`demosaic_with`] returns a 0 × 0 picture
+//!   for it.
+//!
+//! No method panics on any of it.
 
 mod ahd;
 mod bilinear;
@@ -28,6 +54,11 @@ mod rcd;
 mod xtrans;
 mod xtrans_ri;
 mod xtrans_taps;
+
+pub use ahd::{
+    AHD_CUBE_ROOT_BIAS, AHD_LAB_A_SCALE, AHD_LAB_B_SCALE, AHD_LAB_CLAMP_MAX, AHD_LAB_EPSILON, AHD_LAB_KAPPA, AHD_LAB_MATRIX, AHD_LAB_OFFSET_DEN,
+    AHD_LAB_OFFSET_NUM, AHD_LAB_WHITE_X, AHD_LAB_WHITE_Z, AHD_MARGIN,
+};
 
 use crate::{Cfa, Normalized, Rgb32f};
 use serde::{Deserialize, Serialize};
@@ -39,14 +70,35 @@ pub enum Method {
     #[default]
     Ahd,
     /// Enhance ▸ Raw Details: gradient-weighted green and edge-aware residual red/blue (`detail.rs`). Slower than
-    /// AHD; used for the enhanced DNG, not live previews. Non-Bayer patterns use the directional method.
+    /// AHD; used for the enhanced DNG, not live previews. Non-Bayer patterns take the path AHD takes for them (the
+    /// X-Trans interpolator, `xtrans::directional` where that does not apply).
     Detail,
     /// Ratio Corrected Demosaicing (`rcd.rs`, translated from RawTherapee). Non-Bayer patterns use the method AHD
     /// uses for them.
     Rcd,
 }
 
-/// Mirror-reflected access to a single-plane mosaic (reflection keeps Bayer parity: −k → k, w−1+k → w−1−k).
+/// A full-size plane with mirror-reflected reads (reflection keeps Bayer parity: −k → k, w−1+k → w−1−k): the one
+/// reader of "the sample at `(x, y)`, which may lie outside the picture" for every method. A short buffer reads 0
+/// (`T::default()`) rather than panicking; every caller sizes its buffer `w × h`.
+#[derive(Clone, Copy)]
+pub(crate) struct Plane<'a, T = f32> {
+    pub w: usize,
+    pub h: usize,
+    pub data: &'a [T],
+}
+
+impl<'a, T: Copy + Default> Plane<'a, T> {
+    pub fn new(w: usize, h: usize, data: &'a [T]) -> Self {
+        Plane { w, h, data }
+    }
+    #[inline]
+    pub fn get(&self, x: isize, y: isize) -> T {
+        self.data.get(reflect(y, self.h) * self.w + reflect(x, self.w)).copied().unwrap_or_default()
+    }
+}
+
+/// A single-plane mosaic with its colour filter array; reads reflect like [`Plane`].
 #[derive(Clone, Copy)]
 pub(crate) struct Mosaic<'a> {
     pub w: usize,
@@ -57,11 +109,18 @@ pub(crate) struct Mosaic<'a> {
 
 #[inline]
 pub(crate) fn reflect(i: isize, n: usize) -> usize {
-    if i >= 0 && (i as usize) < n {
+    // inside (one unsigned compare: a negative `i` wraps past any `n`), which is nearly every read
+    if (i as usize) < n {
         return i as usize;
     }
+    reflect_outside(i, n)
+}
+
+#[cold]
+#[inline(never)]
+fn reflect_outside(i: isize, n: usize) -> usize {
     let n = n as isize;
-    if n == 1 {
+    if n <= 1 {
         return 0;
     }
     let period = 2 * (n - 1);
@@ -80,10 +139,23 @@ pub(crate) fn clamp_between(v: f32, a: f32, b: f32) -> f32 {
     if lo <= hi { v.clamp(lo, hi) } else { v }
 }
 
-impl Mosaic<'_> {
+/// The Hamilton–Adams estimate (US 5,629,734) of the missing colour at a site `c` from its two neighbours `a` and
+/// `b` along one axis and the same-colour sites `far_a` and `far_b` two steps out: the neighbours' mean plus a
+/// quarter of the site's Laplacian against them. Unclamped; each method limits it its own way.
+#[inline]
+pub(crate) fn hamilton_adams(a: f32, b: f32, c: f32, far_a: f32, far_b: f32) -> f32 {
+    (a + b) * 0.5 + (2.0 * c - far_a - far_b) * 0.25
+}
+
+impl<'a> Mosaic<'a> {
+    /// The samples as a reflected-read plane.
+    #[inline]
+    pub fn plane(&self) -> Plane<'a> {
+        Plane { w: self.w, h: self.h, data: self.data }
+    }
     #[inline]
     pub fn get(&self, x: isize, y: isize) -> f32 {
-        self.data[reflect(y, self.h) * self.w + reflect(x, self.w)]
+        self.plane().get(x, y)
     }
     #[inline]
     pub fn color(&self, x: isize, y: isize) -> u8 {
@@ -106,13 +178,99 @@ pub struct Options {
     pub balance: Option<[f32; 3]>,
 }
 
-/// [`demosaic`] with [`Options`].
+/// Why [`try_demosaic_with`] refused a [`Normalized`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum DemosaicError {
+    /// `cpp` is 0: a picture of pixels without samples.
+    #[error("the picture has no samples per pixel")]
+    NoSamples,
+    /// `width × height × cpp` does not fit in `usize`, or is not the number of samples there are.
+    #[error("{width} × {height} pixels of {cpp} samples are not {got} values")]
+    SampleCount { width: usize, height: usize, cpp: usize, got: usize },
+    /// A one-sample picture whose colour filter array is empty, larger than 16 × 16, has a pattern of another length
+    /// than `width × height`, or holds a colour that is not red, green or blue.
+    #[error("the colour filter array is not a {0}")]
+    BadCfa(&'static str),
+}
+
+/// [`demosaic`] with [`Options`]. A [`Normalized`] that is not consistent (see [`try_demosaic_with`]) gives a 0 × 0
+/// picture, not a panic or a partial picture.
 pub fn demosaic_with(n: &Normalized, method: Method, opts: Options) -> Rgb32f {
-    let (w, h) = (n.width, n.height);
-    if w == 0 || h == 0 {
-        return Rgb32f::new(w, h);
+    try_demosaic_with(n, method, opts).unwrap_or_else(|_| Rgb32f::new(0, 0))
+}
+
+/// The method for a one-sample mosaic with a colour filter array.
+fn dispatch(m: &Mosaic, method: Method, opts: Options) -> Rgb32f {
+    if !m.cfa.is_bayer() {
+        return match method {
+            Method::Bilinear => bilinear::bilinear(m),
+            Method::Ppg => xtrans::directional(m),
+            Method::Ahd | Method::Detail | Method::Rcd => xtrans_ri::demosaic(m, opts.balance).unwrap_or_else(|| xtrans::directional(m)),
+        };
     }
-    match (&n.cfa, n.cpp) {
+    if m.w < 4 || m.h < 4 {
+        return bilinear::bilinear(m);
+    }
+    match method {
+        Method::Bilinear => bilinear::bilinear(m),
+        Method::Ppg => ppg::ppg(m),
+        Method::Ahd => ahd::ahd(m),
+        Method::Detail => detail::detail(m),
+        Method::Rcd => rcd::rcd(m),
+    }
+}
+
+/// Whether every sample is finite: one pass that reads the samples and stops for nothing (about a percent of an AHD
+/// demosaic of the same mosaic).
+fn all_finite(data: &[f32]) -> bool {
+    use rayon::prelude::*;
+    data.par_chunks(1 << 16).all(|c| c.iter().fold(true, |ok, v| ok & v.is_finite()))
+}
+
+/// The samples as the methods read them: every non-finite one as 0, the rest as they are (borrowed untouched when all
+/// are finite).
+fn finite_samples(data: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    if all_finite(data) {
+        std::borrow::Cow::Borrowed(data)
+    } else {
+        std::borrow::Cow::Owned(data.iter().map(|&v| if v.is_finite() { v } else { 0.0 }).collect())
+    }
+}
+
+/// Every non-finite value of `v` set to 0, after one scan that finds none in the usual case (a picture from finite
+/// samples is finite unless the interpolation overflowed).
+fn zero_non_finite(v: &mut [f32]) {
+    if !all_finite(v) {
+        for x in v.iter_mut().filter(|x| !x.is_finite()) {
+            *x = 0.0;
+        }
+    }
+}
+
+/// [`demosaic_with`] that says why it refused. A `Normalized` is consistent when `cpp` is at least 1, `data` holds
+/// exactly `width × height × cpp` samples (a zero side is an empty picture, of the size it names) and, for one
+/// sample a pixel with a colour filter array, that array is a valid pattern (non-empty, at most 16 × 16, exactly
+/// `width × height` entries, only colours 0 to 2). On a mosaic, samples that are not finite are read as 0 and pixels that
+/// overflowed come out 0; three-sample and monochrome data pass through as they are (see the module docs).
+pub fn try_demosaic_with(n: &Normalized, method: Method, opts: Options) -> Result<Rgb32f, DemosaicError> {
+    let (w, h, cpp) = (n.width, n.height, n.cpp);
+    if cpp == 0 {
+        return Err(DemosaicError::NoSamples);
+    }
+    let expected = w.checked_mul(h).and_then(|p| p.checked_mul(cpp));
+    if expected != Some(n.data.len()) {
+        return Err(DemosaicError::SampleCount { width: w, height: h, cpp, got: n.data.len() });
+    }
+    if cpp == 1
+        && let Some(cfa) = &n.cfa
+        && (!cfa.valid() || cfa.pattern.iter().any(|&c| c > 2))
+    {
+        return Err(DemosaicError::BadCfa("valid pattern of red, green and blue sites"));
+    }
+    if w == 0 || h == 0 {
+        return Ok(Rgb32f::new(w, h));
+    }
+    Ok(match (&n.cfa, cpp) {
         (_, 3) => Rgb32f { width: w, height: h, data: n.data.as_chunks::<3>().0.iter().map(|c| [c[0], c[1], c[2]]).collect() },
         // four colours develop from their first three; narrower data (refused by `RawImage::validate`, issue #1511)
         // repeats its last sample instead of reading past the pixel
@@ -121,7 +279,7 @@ pub fn demosaic_with(n: &Normalized, method: Method, opts: Options) -> Rgb32f {
             height: h,
             data: n
                 .data
-                .chunks_exact(cpp.max(1))
+                .chunks_exact(cpp)
                 .map(|c| {
                     let s = |i: usize| c.get(i).or(c.last()).copied().unwrap_or(0.0);
                     [s(0), s(1), s(2)]
@@ -130,33 +288,24 @@ pub fn demosaic_with(n: &Normalized, method: Method, opts: Options) -> Rgb32f {
         },
         (None, _) => Rgb32f { width: w, height: h, data: n.data.iter().map(|&v| [v; 3]).collect() },
         (Some(cfa), _) => {
-            let m = Mosaic { w, h, data: &n.data, cfa };
-            if !cfa.is_bayer() {
-                return match method {
-                    Method::Bilinear => bilinear::bilinear(&m),
-                    Method::Ppg => xtrans::directional(&m),
-                    Method::Ahd | Method::Detail | Method::Rcd => xtrans_ri::demosaic(&m, opts.balance).unwrap_or_else(|| xtrans::directional(&m)),
-                };
-            }
-            if w < 4 || h < 4 {
-                return bilinear::bilinear(&m);
-            }
-            match method {
-                Method::Bilinear => bilinear::bilinear(&m),
-                Method::Ppg => ppg::ppg(&m),
-                Method::Ahd => ahd::ahd(&m),
-                Method::Detail => detail::detail(&m),
-                Method::Rcd => rcd::rcd(&m),
-            }
+            // the one place that handles a sample that is not finite, so every method sees the same mosaic
+            let data = finite_samples(&n.data);
+            let mut rgb = dispatch(&Mosaic { w, h, data: &data, cfa }, method, opts);
+            zero_non_finite(rgb.data.as_flattened_mut());
+            rgb
         }
-    }
+    })
 }
 
-/// Adapted from upstream #1828; the fork's quality X-Trans path (`xtrans_ri`) is not used here.
 /// A non-Bayer mosaic (Fujifilm X-Trans, …) rebuilt as an RGGB mosaic of the same size, so that tools
 /// written around Bayer geometry can read a sensor they were not written for: the AI denoiser, whose
 /// model contract is four RGGB planes. The mosaic is interpolated as `xtrans::directional` ([`Method::Ppg`]) would and one channel is
-/// kept per site, the one RGGB wants there, without building the full RGB picture in between.
+/// kept per site, the one RGGB wants there, without building the full RGB picture in between. The quality X-Trans path
+/// ([`Method::Ahd`]'s `xtrans_ri`) is not used here.
+///
+/// Provenance: cherry-picked from the upstream project's #1828 (its commits 8da2f0088 and 19c4c6d76, by Paolo Rizzo,
+/// the upstream project being MIT OR Apache-2.0) and adapted by hand (this project's `xtrans::directional`
+/// stands in for upstream's interpolator). See `NOTICE`, "Upstream attribution".
 ///
 /// Where the sensor already carries that colour at that site the interpolation returns the sample
 /// itself, so those sites keep their original value and their original noise, while the rest are
@@ -167,7 +316,8 @@ pub fn demosaic_with(n: &Normalized, method: Method, opts: Options) -> Rgb32f {
 /// `None` when the mosaic is not one this can rebuild: already demosaiced data (`cpp != 1`), no CFA, a
 /// CFA that is already Bayer (read that one as it is), a pattern whose size does not match its colours
 /// or holding a colour that is not red, green or blue (RGBE, CYGM) or missing one of the three, or a
-/// size that does not match the samples.
+/// size that does not match the samples. The samples are read as [`try_demosaic_with`] reads a mosaic: a sample that is not
+/// finite as 0, and a value that came out not finite (an overflow on a huge sample) as 0.
 pub fn remosaic_rggb(n: &Normalized) -> Option<Normalized> {
     let cfa = n.cfa.as_ref()?;
     if n.cpp != 1 || cfa.is_bayer() {
@@ -182,7 +332,9 @@ pub fn remosaic_rggb(n: &Normalized) -> Option<Normalized> {
     if n.width == 0 || n.height == 0 || n.width.checked_mul(n.height) != Some(n.data.len()) {
         return None;
     }
-    let data = xtrans::rggb(&Mosaic { w: n.width, h: n.height, data: &n.data, cfa });
+    let samples = finite_samples(&n.data);
+    let mut data = xtrans::rggb(&Mosaic { w: n.width, h: n.height, data: &samples, cfa });
+    zero_non_finite(&mut data);
     Some(Normalized { width: n.width, height: n.height, cpp: 1, data, cfa: Some(Cfa::bayer_static("RGGB")) })
 }
 
@@ -210,6 +362,11 @@ pub fn psnr(a: &Rgb32f, b: &Rgb32f, border: usize) -> f64 {
     }
     10.0 * (1.0 / (se / n as f64)).log10()
 }
+
+#[cfg(test)]
+mod tests_hostile;
+#[cfg(test)]
+mod tests_quality;
 
 #[cfg(test)]
 mod tests {
@@ -244,6 +401,34 @@ mod tests {
 
     fn run(img: &Rgb32f, cfa: &Cfa, m: Method) -> Rgb32f {
         demosaic(&mosaic_from_rgb(img, cfa), m)
+    }
+
+    /// F38: the Bayer methods take mosaics from 4 × 4 up; a mosaic under 4 on either axis is bilinear whatever the method asked
+    /// for. At, one under and one over the gate on each axis (and every combination): the answer of every method is the bilinear
+    /// one exactly where an axis is under 4, and is the method's own (not the bilinear picture) where both are 4 or more.
+    #[test]
+    fn a_bayer_mosaic_under_four_pixels_on_either_axis_is_bilinear_whatever_the_method() {
+        let cfa = Cfa::bayer("RGGB").unwrap();
+        let mut seed = 99u32;
+        for w in 1usize..=6 {
+            for h in 1usize..=6 {
+                let data: Vec<f32> = (0..w * h)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        0.05 + 0.9 * (seed >> 8) as f32 / (1u32 << 24) as f32
+                    })
+                    .collect();
+                let n = Normalized { width: w, height: h, cpp: 1, data, cfa: Some(cfa.clone()) };
+                let bilinear = demosaic(&n, Method::Bilinear);
+                for m in [Method::Ppg, Method::Ahd, Method::Detail, Method::Rcd] {
+                    let out = demosaic(&n, m);
+                    assert_eq!((out.width, out.height), (w, h), "{m:?} {w}x{h}");
+                    assert!(out.data.iter().all(|p| p.iter().all(|v| v.is_finite())), "{m:?} {w}x{h}");
+                    let same = out.data.iter().zip(&bilinear.data).all(|(p, q)| p.map(f32::to_bits) == q.map(f32::to_bits));
+                    assert_eq!(same, w < 4 || h < 4, "{m:?} {w}x{h}: the bilinear picture exactly when an axis is under 4");
+                }
+            }
+        }
     }
 
     #[test]
@@ -377,6 +562,9 @@ mod tests {
             assert!(fd < fb * 0.6, "{pat}: false colour {fd} vs bilinear {fb}");
             let pa = psnr(&run(&img, &cfa, Method::Ahd), &img, 3);
             assert!(pd > pa - 0.5, "{pat}: detail {pd:.2} dB vs AHD {pa:.2} dB");
+            // the comparison above only says "no worse than AHD": both also keep what they measured (2026-12-07: detail
+            // 39.2 to 39.5 dB, AHD 37.6 to 37.9 over the four orders, less 1.5 dB), so neither can slide with the other
+            assert!(pd > 37.7 && pa > 36.1, "{pat}: detail {pd:.2} dB, AHD {pa:.2} dB");
         }
     }
 
@@ -390,6 +578,8 @@ mod tests {
             let rcd = run(&img, &cfa, Method::Rcd);
             let pr = psnr(&rcd, &img, 3);
             assert!(pr > pb + 8.0 && pr > pp - 2.0, "{pat}: rcd {pr:.2} dB, bilinear {pb:.2}, ppg {pp:.2}");
+            // measured 2026-12-07: RCD 37.2 to 37.6 dB, PPG 38.0 to 38.1 (less 1.5 dB): the line above is relative to PPG
+            assert!(pr > 35.6 && pp > 36.5, "{pat}: rcd {pr:.2} dB, ppg {pp:.2}");
             assert!(false_colour(&rcd, &img) < false_colour(&run(&img, &cfa, Method::Bilinear), &img) * 0.6, "{pat}");
         }
     }
@@ -411,7 +601,9 @@ mod tests {
             let out = demosaic(&n, Method::Rcd);
             assert_eq!(out.data.len(), 192);
             if fill.abs() < 2.0 {
-                assert!(out.data.iter().all(|p| p.iter().all(|v| (v - fill).abs() < 1e-4)), "{fill}");
+                // RCD reads negative samples as 0 (the lower end of RawTherapee's `LIM01`, see `rcd.rs`)
+                let want = fill.max(0.0);
+                assert!(out.data.iter().all(|p| p.iter().all(|v| (v - want).abs() < 1e-4)), "{fill}");
             }
         }
         let alt = Normalized { width: 16, height: 12, cpp: 1, data: (0..192).map(|i| if i % 3 == 0 { -0.5 } else { 2.0 }).collect(), cfa: Some(cfa) };
@@ -426,6 +618,25 @@ mod tests {
         assert_eq!(reflect(6, 5), 2);
         assert_eq!(reflect(3, 1), 0);
         assert_eq!(reflect(-7, 2), 1);
+        // against stepping a mirror one pixel at a time (0, 1, .., n-1, n-2, .., 1, 0, ..): inside, at both edges,
+        // a whole period out and far out, for every small size including the 0 and 1 that have no mirror
+        for n in 0..9usize {
+            for i in -40isize..40 {
+                let want = if n <= 1 {
+                    0
+                } else {
+                    let period = 2 * (n - 1);
+                    let k = i.rem_euclid(period as isize) as usize;
+                    if k < n { k } else { period - k }
+                };
+                assert_eq!(reflect(i, n), want, "reflect({i}, {n})");
+            }
+        }
+        for n in [3usize, 1 << 40] {
+            for i in [isize::MIN, isize::MAX, isize::MIN + 1, -1, n as isize - 1, n as isize] {
+                assert!(reflect(i, n) < n, "reflect({i}, {n})");
+            }
+        }
     }
 
     /// The single-pass re-mosaic must give exactly what demosaicing and then keeping each site's RGGB
@@ -492,12 +703,13 @@ mod tests {
     /// but must stay close: it is the picture the denoiser's Bayer contract starts from.
     #[test]
     fn remosaic_round_trip_stays_close_to_the_direct_demosaic() {
-        for img in [smooth_scene(96, 80), edgy_scene(96, 80)] {
+        // the floors are what it measured on 2026-12-07 (through RGGB 57.3 and 32.8 dB), less 1.5 dB
+        for (img, floor) in [(smooth_scene(96, 80), 55.8), (edgy_scene(96, 80), 31.3)] {
             let n = mosaic_from_rgb(&img, &Cfa::xtrans());
             let direct = psnr(&img, &demosaic(&n, Method::Ppg), 6); // the interpolator the re-mosaic uses
             let through = psnr(&img, &demosaic(&remosaic_rggb(&n).unwrap(), Method::Ahd), 6);
             eprintln!("direct {direct:.1} dB, through RGGB {through:.1} dB");
-            assert!(through > 24.0, "through RGGB {through:.1} dB");
+            assert!(through > floor, "through RGGB {through:.1} dB under {floor}");
             assert!(through > direct - 2.0, "through RGGB {through:.1} dB against direct {direct:.1} dB");
         }
     }

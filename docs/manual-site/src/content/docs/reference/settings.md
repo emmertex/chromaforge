@@ -29,7 +29,7 @@ sidebar:
 
 ### Catalog
 - **Location** of the open catalog, **Open Catalog…** and **New Catalog…**.
-- **At launch**: open the last catalog, or **Ask me** (lists recent catalogs; holding Alt/Option as the window appears
+- **At launch**: open the last catalog, or **Ask me** (lists recent catalogs, and a click on one opens it; holding Alt/Option as the window appears
   asks once).
 - **When importing a Lightroom or Capture One catalog**: ask where it goes, or always merge into the open catalog.
 
@@ -79,7 +79,9 @@ Its own page (General keeps none of it): every editor Photo ▸ Edit In offers, 
   them: there those choices are greyed out, and a camera set to one of them on another computer is read by the
   built-in decoder.
 - Changing a camera's decoder redraws its photos straight away. The choice is saved with the library. Exporting a
-  photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see.
+  photo as a DNG reads the raw with the same decoder, so the DNG holds the picture you see; so do AI Denoise, Enhance
+  and the frames of Photo Merge (HDR, Panorama, Focus Stack and Pixel Shift). A camera's choice changes only that
+  camera's AI Denoise pictures, which are made again in the background.
 
 ### Metadata
 - Metadata added to imported photos that don't already have it, and a **metadata preset** applied on import.

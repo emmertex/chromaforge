@@ -13,7 +13,7 @@
 //! dialog; nothing is downloaded on its own.
 
 use lcc_catalog::{Op, PhotoId};
-use lcc_develop::{DevelopSettings, PartRequest, RetouchAnalysis, RetouchMask};
+use lcc_develop::{AnalysisFrame, DevelopSettings, PartRequest, RetouchAnalysis, RetouchMask};
 use lcc_geom::Orientation;
 
 use crate::Session;
@@ -38,11 +38,19 @@ pub(crate) struct RetouchDone {
     result: Result<Vec<RetouchMask>, String>,
 }
 
+/// A test's stand-in for the models: given the 8-bit RGB picture they would be (`w × h`) and the parts asked for, what
+/// they found of each (see [`super::skin::SkinStub`]).
+#[cfg(test)]
+pub(crate) type RetouchStub = fn(&[u8], usize, usize, &[PartRequest]) -> Vec<RetouchMask>;
+
 /// The session's retouch requests: queued, failed (asked again only on request), kept results.
 #[derive(Default)]
 pub(crate) struct RetouchJobs {
     pub pending: Vec<RetouchKey>,
     pub failed: Vec<RetouchKey>,
+    /// Stands in for the models (tests).
+    #[cfg(test)]
+    pub(crate) stub: Option<RetouchStub>,
     cache: Vec<(RetouchKey, u64, Vec<RetouchMask>)>,
     #[cfg_attr(not(feature = "sam"), allow(dead_code))]
     results: Option<(std::sync::mpsc::Sender<RetouchDone>, std::sync::mpsc::Receiver<RetouchDone>)>,
@@ -117,7 +125,7 @@ fn surfaces(names: &[&str], rgb: &[u8], w: usize, h: usize, dir: &std::path::Pat
 /// Settings `d` with analysis `a` merged into theirs, when it is for their orientation and adds
 /// something (`None`: nothing to change).
 fn with(d: &DevelopSettings, a: &RetouchAnalysis) -> Option<DevelopSettings> {
-    if a.orientation != d.orientation {
+    if a.orientation != d.orientation || a.frame != lcc_develop::AnalysisFrame::Photo {
         return None;
     }
     let merged = match &d.retouch_analysis {
@@ -160,6 +168,18 @@ impl Session {
 
     /// Find `key`'s parts, waiting for the models (CLI, MCP, tests).
     fn segment_parts(&mut self, key: &RetouchKey) -> crate::Result<Vec<RetouchMask>> {
+        #[cfg(test)]
+        if let Some(stub) = self.segmenter.parts.stub {
+            let (job, look) = self.parts_render(key.photo).map_err(crate::EngineError::Other)?;
+            if let Some(m) = self.parts_cached(key, look) {
+                return Ok(m);
+            }
+            let img = job.run().rendered.map_err(crate::EngineError::Other)?.image;
+            let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+            let masks = stub(&rgb, img.width, img.height, &key.parts);
+            self.parts_keep(key.clone(), look, &masks);
+            return Ok(masks);
+        }
         let (people, face) = self.skin_models()?;
         let (job, look) = self.parts_render(key.photo).map_err(crate::EngineError::Other)?;
         if let Some(m) = self.parts_cached(key, look) {
@@ -220,8 +240,8 @@ impl Session {
     }
 
     /// Give photo `id` the parts found (`a`) when its settings are for the same orientation: in its settings, every
-    /// undo and redo step, an interaction's starting points and the History steps ([`Session::merge_background`]:
-    /// edits made while it ran are kept). Saved like any change, without an undo step: the app found them, not the
+    /// undo and redo step and an interaction's starting points ([`Session::merge_derived`]: edits made while it ran are
+    /// kept; the History keeps no analyses). Saved like any change, without an undo step: the app found them, not the
     /// user.
     pub(crate) fn store_retouch_analysis(&mut self, id: PhotoId, a: &RetouchAnalysis) -> crate::Result<()> {
         let give = |d: &mut DevelopSettings| match with(d, a) {
@@ -231,7 +251,7 @@ impl Session {
             }
             None => false,
         };
-        self.merge_background(id, "Find Teeth", false, &give).map(|_| ())
+        self.merge_derived(id, "Find Teeth", &give).map(|_| ())
     }
 
     /// The parts photo `id`'s retouch sections want and its settings don't hold (`None`: none).
@@ -262,7 +282,9 @@ impl Session {
         let r = if self.segmenter.background {
             self.segment_parts_later(&key).map(|()| self.segmenter.parts.pending.push(key.clone()))
         } else {
-            self.segment_parts(&key).and_then(|masks| self.store_retouch_analysis(id, &RetouchAnalysis { orientation: key.orientation, masks }))
+            self.segment_parts(&key).and_then(|masks| {
+                self.store_retouch_analysis(id, &RetouchAnalysis { orientation: key.orientation, frame: AnalysisFrame::Photo, masks })
+            })
         };
         match r {
             Ok(()) => Ok(true),
@@ -327,7 +349,7 @@ impl Session {
                 if masks.iter().all(|m| m.seg.is_none()) {
                     polled.messages.push("Retouch: no teeth were found in this photo.".to_string());
                 }
-                match self.store_retouch_analysis(key.photo, &RetouchAnalysis { orientation: key.orientation, masks }) {
+                match self.store_retouch_analysis(key.photo, &RetouchAnalysis { orientation: key.orientation, frame: AnalysisFrame::Photo, masks }) {
                     Ok(()) => polled.changed = true,
                     Err(e) => polled.messages.push(e.to_string()),
                 }

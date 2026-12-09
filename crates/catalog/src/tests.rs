@@ -839,6 +839,35 @@ fn a_smart_album_can_exclude_another() {
     let _ = (red, rejected);
 }
 
+/// `smart_photos` lists what a smart album with the same rules lists once made (deleted photos left out, a rule that
+/// tests another smart album answered), and changes nothing.
+#[test]
+fn smart_photos_are_what_the_album_would_hold() {
+    let mut c = Catalog::new();
+    let filter = |rules: serde_json::Value| -> Filter { serde_json::from_value(serde_json::json!({"ruleSet": rules})).unwrap() };
+    let rejects = filter(serde_json::json!({"rules": [{"field": "flag", "op": "is", "value": "reject"}]}));
+    c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(rejects)), ..Album::new(AlbumId(1), "Rejects") } }).unwrap();
+    let travel = |c: &mut Catalog, name: &str, flag: Flag, deleted: bool| {
+        let id = c.alloc_photo_id();
+        let mut p = Photo::new(id, Source::Demo { scene: 1 }, name, "JPEG", 6000, 4000, "2026-09-30T10:00:00");
+        p.meta.keywords = vec!["travel".into()];
+        p.flag = flag;
+        p.deleted = deleted;
+        c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
+        id
+    };
+    let keep = travel(&mut c, "keep.jpg", Flag::Pick, false);
+    travel(&mut c, "rejected.jpg", Flag::Reject, false);
+    travel(&mut c, "deleted.jpg", Flag::None, true);
+    let rules = filter(serde_json::json!({"rules": [
+        {"field": "keywords", "op": "contains", "value": "travel"}, {"field": "album", "op": "isNot", "value": 1}]}));
+    let albums = c.albums().count();
+    assert_eq!(c.smart_photos(&rules), vec![keep]);
+    assert_eq!(c.albums().count(), albums, "no album is made");
+    c.apply(Op::AddAlbum { album: Album { smart: Some(Box::new(rules.clone())), ..Album::new(AlbumId(2), "Travel") } }).unwrap();
+    assert_eq!(c.album_photos(AlbumId(2)), c.smart_photos(&rules), "the album holds the same photos");
+}
+
 /// An album can't include itself, directly or through other smart albums: the check refuses the
 /// loop for the album being edited, and a loop saved anyway (an older version, a hand-edited file)
 /// neither recurses forever nor crashes: inside it, the album being evaluated counts as holding no

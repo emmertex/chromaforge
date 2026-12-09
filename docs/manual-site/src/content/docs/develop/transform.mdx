@@ -17,7 +17,7 @@ import { Aside } from '@astrojs/starlight/components';
 - **Constrain Crop** fits the crop to the corrected photo.
 - **Sliders**: **Vertical**, **Horizontal**, **Rotate**, **Aspect**, **Scale**, **Offset X**, **Offset Y**.
 - A fine **grid** shows over the photo while a slider is dragged.
-- Auto modes sync to other photos as a recipe and are analysed on each; Guided is not synced.
+- Auto modes sync to other photos as a recipe and are analysed on each; Guided is not synced. An analysis that is still running when you rotate the photo, switch its lens profile or change the Optics settings is dropped and run again for the photo as it is now. Until an analysis has finished, a mask drawn on the photo (from an XMP or the command line) stays where it was drawn.
 
 <Aside type="note" title="Modern layout">
   **Optics ▸ Transform** in the dock.

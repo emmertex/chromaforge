@@ -491,7 +491,7 @@ fn command_sweep() {
         }
         // empty params scan the photos in view, a real scan of the demo library on a thread of
         // its own (its own tests run it, and cancel it)
-        if c.id == "photo.qualityScan" {
+        if matches!(c.id, "photo.qualityScan" | "photo.analyze" | "cull.stackBursts") {
             continue;
         }
         let _ = s.execute(c.id, &Value::Null);
@@ -956,6 +956,35 @@ fn paste_from_previous_and_copy_paste_and_sync_metadata() {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_ne!(s.catalog.photo(ids[2]).unwrap().meta.creator, "Me");
     }
+}
+
+/// Paste from Previous carries every setting (Calibration, Smooth Skin…) whatever
+/// Copy Settings has ticked; Copy / Paste keeps to the ticked groups.
+#[test]
+fn paste_from_previous_takes_every_group_and_copy_paste_the_ticked_ones() {
+    let mut s = demo();
+    let ids: Vec<_> = s.visible().iter().copied().take(3).collect();
+    s.execute("library.select", &json!({"ids": [ids[0].0]})).unwrap();
+    s.execute(
+        "develop.set",
+        &json!({"values": {"light.exposure": 0.6, "calibration.redHue": 30.0, "calibration.blueSat": -22.0, "skin.amount": 50.0, "skin.evenTone": 20.0}}),
+    )
+    .unwrap();
+    // the Copy choice leaves Calibration and Smooth Skin out (as the user's saved one did)
+    s.execute("develop.copy", &json!({"groups": ["light"]})).unwrap();
+    s.execute("library.select", &json!({"ids": [ids[1].0]})).unwrap();
+    s.execute("develop.pastePrevious", &json!({})).unwrap();
+    let d = active_dev(&s);
+    assert_eq!(d.light.exposure, 0.6);
+    assert_eq!((d.calibration.red_hue, d.calibration.blue_sat), (30.0, -22.0), "Calibration comes along");
+    assert_eq!((d.skin.amount, d.skin.even_tone), (50.0, 20.0), "Smooth Skin comes along");
+    // Copy / Paste: only the ticked Light group
+    s.execute("library.select", &json!({"ids": [ids[2].0]})).unwrap();
+    s.execute("develop.paste", &json!({})).unwrap();
+    let d = active_dev(&s);
+    assert_eq!(d.light.exposure, 0.6);
+    assert_eq!(d.calibration.red_hue, 0.0, "Copy / Paste keeps to the ticked groups");
+    assert_eq!(d.skin.amount, 0.0);
 }
 
 #[test]

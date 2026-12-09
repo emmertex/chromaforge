@@ -41,7 +41,7 @@ use lcc_raster::{Plane, Rgb32f};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::align::{self, Alignment};
+use crate::align::{self, Alignment, model_name};
 use crate::features::Features;
 use crate::frame::{Frame, FrameColor};
 use crate::pano::blend::{Buf, down_into, sub_up, up};
@@ -187,7 +187,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
             // a similarity only: a homography fitted to features crowded into the sharp slice of
             // the scene extrapolates badly to the corners
             let a = align::align_pair_with(&refine::SIMILARITY, &small[j].features, &small[i].features, 1.0, sw, sh, (j * n + i) as u64);
-            (a.model != "identity").then_some((j, a))
+            (!a.is_identity()).then_some((j, a))
         };
         let steps: Vec<Option<(usize, Alignment)>> = (1..n).into_par_iter().map(|i| pair(i - 1, i)).collect();
         for (i, s) in (1..n).zip(steps) {
@@ -203,7 +203,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         }
     } else {
         for (i, l) in link.iter_mut().enumerate().skip(1) {
-            *l = Some((i - 1, Alignment { model: "none", ..Alignment::identity() }));
+            *l = Some((i - 1, Alignment { model: model_name::NONE, ..Alignment::identity() }));
         }
     }
     check(progress, 0.27, "Aligning")?;
@@ -260,7 +260,7 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
     // 3. fuse at full size, one frame at a time, outwards from the reference: each frame's chained alignment is
     //    refined at full size against its neighbour, already aligned (neighbours share the most sharp detail)
     let mut fuser: Option<Fuser> = None;
-    let mut alignments = vec![Alignment { model: "failed", ..Alignment::identity() }; n];
+    let mut alignments = vec![Alignment { model: model_name::FAILED, ..Alignment::identity() }; n];
     let mut reference_frame: Option<Frame> = None;
     let below: Vec<usize> = used.iter().rev().copied().filter(|&i| i < reference).collect();
     let above: Vec<usize> = used.iter().copied().filter(|&i| i > reference).collect();
@@ -288,10 +288,10 @@ pub fn stack_focus(n: usize, load: &Loader, opts: &FocusOptions, progress: &Prog
         let scale = sw as f64 / w as f64;
         let mut hfull = align::scale_homography(&chain[i].mul(&to_ref), scale);
         let (model, inliers, rms) = match (i == reference, &link[i]) {
-            (true, _) => ("reference", 0, 0.0),
+            (true, _) => (model_name::REFERENCE, 0, 0.0),
             (false, Some((_, a))) => (a.model, a.inliers, a.rms / scale),
             // the group's first frame: aligned through the frames chained to it
-            (false, None) => (if opts.align { "similarity" } else { "none" }, 0, 0.0),
+            (false, None) => (if opts.align { model_name::SIMILARITY } else { model_name::NONE }, 0, 0.0),
         };
         alignments[i] = Alignment { h: hfull, model, inliers, rms };
         let gain = (-ev[i] * std::f64::consts::LN_2).exp().clamp(1.0 / 16.0, 16.0) as f32;

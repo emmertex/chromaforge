@@ -1,0 +1,3 @@
+## Fixes
+
+- **A pending Upright analysis no longer lands a correction for a frame the photo has since left:** in the desktop app, an automatic Upright mode that reached a photo by Auto Sync, Sync or Paste is analysed in the background, and a rotate, a lens-profile switch or an Optics change made to that photo in the meantime made the result a correction for the wrong frame, which then stayed as the photo's stored correction. The result is now dropped and the photo analysed again as it is now. The cached analysis was also keyed without the Optics section's switch and the file's embedded lens, so toggling either could be answered from the other's lines; both are in the key.

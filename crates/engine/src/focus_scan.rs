@@ -370,7 +370,8 @@ fn status(s: &Session) -> Value {
 /// `focus.pump {pace?}`: cheap to call every frame.
 pub(crate) fn pump(s: &mut Session, p: &Value) -> Result<Value> {
     follow_library(s);
-    let pace = Pace::parse(p.get("pace").and_then(Value::as_str));
+    // (rank 3: paused while an export, an import or the photo on screen needs the machine, `crate::sched`)
+    let pace = Pace::parse(s.spare_pace(p));
     s.focus_scan.pace = pace;
     if !step(s, pace) && !s.focus_scan.auto_checked {
         // once per library opening: start by itself when photos are left to look at (a few KB each)

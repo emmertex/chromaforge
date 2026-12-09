@@ -107,6 +107,43 @@ fn the_tally_counts_each_verdict_and_the_scanned_photos() {
     assert!(c.any_quality_scanned());
 }
 
+/// A scan nothing could be scored for (stored as score 0 with a Pending verdict, so it is never rejected for it) has no
+/// score: the filter's bounds, the `qualityScore` rule and the Quality sort read it as they read a photo never scanned, while
+/// a measured 0 (which is Rejected, never Pending) stays a score. Its factors and its Pending verdict are still its own.
+#[test]
+fn a_scan_nothing_was_scored_for_has_no_score_to_read() {
+    let unscored = QualityScan { sharpness: 80.0, noise: 70.0, exposure: 60.0, score: 0.0, verdict: QualityVerdict::Pending, ..Default::default() };
+    assert!(!unscored.has_score());
+    // every score a scan can measure has one, whatever the cutoffs: 0 is at or below any rejected cutoff
+    for (accepted, rejected) in [(70.0, 25.0), (100.0, 0.0), (1.0, 0.0), (50.0, 50.0)] {
+        for score in [0.0, 0.0004, 1.0, 50.0, 100.0] {
+            assert!(scanned(score, accepted, rejected).has_score(), "{score} against {accepted}/{rejected}");
+        }
+    }
+    assert_eq!(scanned(0.0, 70.0, 25.0).verdict, QualityVerdict::Rejected, "a measured 0 is not Pending");
+    let mut c = Catalog::new();
+    for (i, q) in [Some(unscored), Some(scanned(0.0, 70.0, 25.0)), Some(scanned(50.0, 70.0, 25.0)), None].into_iter().enumerate() {
+        c.apply(Op::AddPhoto { photo: Box::new(photo(i as u64 + 1, q)) }).unwrap();
+    }
+    let shown = |f: Filter| -> Vec<u64> { c.query(&f, &Sort::default()).iter().map(|id| id.0).collect() };
+    // the bounds: the unscored photo (1) matches neither, the measured 0 (2) does
+    assert_eq!(shown(Filter { quality_max: Some(20.0), ..Default::default() }), [2]);
+    assert_eq!(shown(Filter { quality_min: Some(0.0), ..Default::default() }), [2, 3]);
+    // its verdict is Pending, and it is a scanned photo: the verdict filter and the tally say so
+    assert_eq!(shown(Filter { quality: Some("pending".into()), ..Default::default() }), [1, 3]);
+    // the rule: no number to compare, as for the never-scanned photo 4; the verdict and the factors are still there
+    let rules = |rule: serde_json::Value| -> Vec<u64> {
+        let f: Filter = serde_json::from_value(serde_json::json!({"ruleSet": {"match": "all", "rules": [rule]}})).unwrap();
+        c.query(&f, &Sort::default()).iter().map(|id| id.0).collect()
+    };
+    assert_eq!(rules(serde_json::json!({"field": "qualityScore", "op": "lt", "value": 25})), [2]);
+    assert_eq!(rules(serde_json::json!({"field": "qualityVerdict", "op": "is", "value": "pending"})), [1, 3]);
+    assert_eq!(rules(serde_json::json!({"field": "qualitySharpness", "op": "gte", "value": 80})), [1]);
+    // the sort: it ranks with the photos that have no score (first ascending, by name then id), below the measured 0
+    let asc = c.query(&Filter::default(), &Sort { key: SortKey::Quality, ascending: true, ..Default::default() });
+    assert_eq!(asc.iter().map(|id| id.0).collect::<Vec<_>>(), [1, 4, 2, 3]);
+}
+
 /// The score survives the journal and the snapshot: it is the photo's own data (catalog format 20).
 #[test]
 fn a_scan_is_written_and_read_back_on_the_photo() {
@@ -182,7 +219,7 @@ fn the_quality_order_of_one_photo_agrees_with_the_sort_of_a_query() {
     let scores = [Some(50.0001), Some(50.0004), Some(50.0006), Some(50.0), None, None, Some(150.0), Some(100.0), Some(-5.0), Some(0.0), Some(0.0004)];
     for (i, score) in scores.into_iter().enumerate() {
         // names run against the ids, so a tie decided by the name differs from one decided by the id
-        let mut p = photo(i as u64 + 1, score.map(|s| QualityScan { score: s, ..Default::default() }));
+        let mut p = photo(i as u64 + 1, score.map(|s| scanned(s, 70.0, 25.0)));
         p.file_name = format!("IMG_{:04}.jpg", 100 - i);
         c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     }

@@ -269,6 +269,10 @@ pub struct Updater {
     /// Tests only: one more origin whose feed and files are trusted, plain `http` included
     /// ([`lcc_updater::Options::extra_origin`]). Only this crate's tests can set it.
     extra_origin: Option<String>,
+    /// The release list a check reads instead of fetching the feed: set only by tests
+    /// ([`Updater::use_test_feed`]), so a dialog test's check answers at once and never reaches the
+    /// network.
+    test_feed: Option<String>,
     /// The key a release's checksum list must be signed with: the brand's
     /// ([`lcc_updater::UpdateKey::pinned`]). `None`: this build checks for updates but downloads and
     /// installs none. Only tests change it (`Updater::trust_test_key`).
@@ -314,6 +318,7 @@ impl Updater {
             dir,
             manifest_url: None,
             extra_origin: None,
+            test_feed: None,
             key: lcc_updater::UpdateKey::pinned(),
             stage,
             cache: lcc_updater::Cache::default(),
@@ -545,6 +550,14 @@ impl Updater {
         self.extra_origin = origin.map(|o| o.trim().to_string()).filter(|o| !o.is_empty());
     }
 
+    /// Tests only: checks read `feed` (a release list, as the feed would send it) instead of
+    /// fetching the project's feed, so they answer at once, the same way each time, with no
+    /// network. `None` goes back to the feed. Same reach as [`Updater::trust_test_key`].
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn use_test_feed(&mut self, feed: Option<String>) {
+        self.test_feed = feed;
+    }
+
     /// Tests only: tell the updater what time it is (Unix seconds), so "last checked … ago" can be
     /// walked forward. Same reach as [`Updater::trust_test_key`].
     #[cfg(any(test, feature = "test-support"))]
@@ -591,8 +604,9 @@ impl Updater {
         self.check = Check::Running;
         self.error = None;
         let (tx, rx) = std::sync::mpsc::channel();
+        let feed = self.test_feed.clone();
         let spawned = std::thread::Builder::new().name("lc-update-check".into()).spawn(move || {
-            let checked = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lcc_updater::check(&opts, None, None))) {
+            let checked = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lcc_updater::check(&opts, feed.as_deref(), None))) {
                 Ok(Ok(Some(u))) => lcc_updater::Checked::Found(Box::new(u)),
                 Ok(Ok(None)) => lcc_updater::Checked::Current(env!("CARGO_PKG_VERSION").to_string()),
                 Ok(Err(e)) => lcc_updater::Checked::Failed(e.to_string()),
@@ -618,7 +632,7 @@ impl Updater {
     /// Run a check in this thread (a one-shot caller: the CLI, or `wait: true`).
     pub fn check_now(&mut self) {
         let opts = self.options();
-        let checked = match lcc_updater::check(&opts, None, None) {
+        let checked = match lcc_updater::check(&opts, self.test_feed.as_deref(), None) {
             Ok(Some(u)) => lcc_updater::Checked::Found(Box::new(u)),
             Ok(None) => lcc_updater::Checked::Current(env!("CARGO_PKG_VERSION").to_string()),
             Err(e) => lcc_updater::Checked::Failed(e.to_string()),

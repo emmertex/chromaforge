@@ -1,0 +1,3 @@
+### Colour Range, Luminance Range, Whites / Blacks and Recolor follow the tone stages
+- With the Tone Equalizer, Smooth Skin, Lens Blur or the camera's tone map on, the Colour Range and Luminance Range pickers now read the same pixels the masks test, so a colour or brightness you pick on the photo selects the place you clicked even when the Tone Equalizer has moved it by a stop or two.
+- A mask's Whites and Blacks range, and the colour a Recolor mask measures, also follow the Tone Equalizer, Smooth Skin and the camera's local tone map. Before, they were fitted to the picture before those stages, so an existing mask with one of them on can select a slightly different area. A mask edit with none of them on is unchanged.

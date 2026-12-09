@@ -35,6 +35,8 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
 - **Detach the mask list**: right-click a mask and pick **Detach Mask List** (or turn it on in **Settings ▸ Develop**). The masks move to a window of their own over the photo; Feather, Refine Edges and the mask's sliders stay in the panel, so they no longer sit below a long list. **Dock Mask List** puts it back.
 
+- **Tool keys**: **M** (Linear Gradient), **K** (Brush) and **Shift+M** (Radial Gradient) open Masking with that tool ready (with the Default keyboard set: **L**, **B**, **R**). Press the same key again to close Masking; another tool's key switches to that tool.
+
 - **Delete**, **X** and the tool keys act only on a tool that is on screen, not on a saved panel in the grid, Compare, Survey or full-screen preview.
 
 - **Create from the photo**: Object, Describe (text prompt), Subject, Sky, Background, People, Remembered (reuse a saved selection). AI selections need their model installed.
@@ -45,7 +47,8 @@ import { Aside, Steps } from '@astrojs/starlight/components';
 
   <NeedsImage what="The Style Brush menu under Create New Mask, listing effect presets by group" />
 
-- **Range**: Luminance, Color, Depth (needs the Depth Anything model; see [AI masks](../../ai/masks-ai/#depth)).
+- **Effect lists**: the effect preset menu and the Manage Effect Presets window have a grip under their list. Drag it to make the list taller or shorter; double-click it for the usual height. The height is kept between sessions.
+- **Range**: Luminance, Color, Depth (needs the Depth Anything model; see [AI masks](../../ai/masks-ai/#depth)). The Colour and Luminance pickers read the picture the mask tests (after noise reduction, Smooth Skin, the Tone Equalizer and Lens Blur), so a colour or brightness picked on the photo selects the place you clicked. A mask's Whites and Blacks range and the colour Recolor measures follow the Tone Equalizer, Smooth Skin and the camera's tone map too, so a mask made before this was fitted may select a slightly different area.
 - **Clipping previews**: hold `Alt` (`Option` on macOS) while dragging a mask's **Exposure**, **Highlights**, **Whites**, **Shadows** or **Blacks** slider and the photo shows what that drag clips, as in the Edit panel: red where highlights clip, blue where shadows clip. While the preview shows, the mask's tint, outlines and pins step aside, and the `J` clipping overlay yields to it; releasing `Alt` or the slider brings everything back.
 - **Before any mask exists**: the panel shows the settings the next mask will start from ("Settings for the next mask"), dimmed and inert. Create a mask first; once one exists those sliders work, and with masks present but none selected they again set up the next mask.
 - **Colour tools**: under Colour's sliders are **Color** (paint-bucket icon), **Color Mixer** (palette icon) and **Point Color** (eyedropper icon). **Color Grading** is its own section right under Colour, with the colour-wheels icon. The Targeted Adjustment buttons (Tone Curve, Color Mixer, the mask's Color Mixer) show a reticle.

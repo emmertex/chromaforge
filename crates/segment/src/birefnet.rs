@@ -898,6 +898,35 @@ impl BiRefNet {
     }
 }
 
+/// A checkpoint file's tensors by name as plain f32 values: the weights the GPU runner
+/// (`lcc_gpu::birefnet`) uploads.
+pub struct Checkpoint(Arc<Weights>);
+
+impl Checkpoint {
+    /// Open `model.safetensors` in `dir`.
+    pub fn open_dir(dir: &Path) -> Result<Self> {
+        if !is_model_dir(dir) {
+            return Err(err(format!("no {WEIGHTS_FILE} in {}", dir.display())));
+        }
+        Self::open(&dir.join(WEIGHTS_FILE))
+    }
+
+    /// Open a safetensors file.
+    pub fn open(path: &Path) -> Result<Self> {
+        Ok(Self(Weights::open(path)?))
+    }
+
+    /// The shape of tensor `name`, if the checkpoint has it.
+    pub fn shape(&self, name: &str) -> Option<Vec<usize>> {
+        self.0.shape(name).map(<[usize]>::to_vec)
+    }
+
+    /// Tensor `name`'s values, row-major.
+    pub fn read(&self, name: &str) -> Result<Vec<f32>> {
+        crate::nn::to_vec(&self.0.read(name)?)
+    }
+}
+
 /// An RGB image resized to `side²` (a triangle filter as wide as the scale, like PIL's bilinear
 /// resize) and normalized for the model: `[3, side, side]` planar.
 pub fn preprocess(rgb: &[u8], w: usize, h: usize, side: usize) -> Result<Vec<f32>> {
