@@ -291,6 +291,7 @@ impl<'a> DatePicker<'a> {
                 let text = if holds_today(&date, today) { RichText::new(text).strong().underline() } else { RichText::new(text) };
                 let r = ui.add_enabled(allowed, egui::Button::selectable(*value == Some(date), text).min_size(vec2(26.0, 0.0)));
                 register(ui.ctx(), format!("datePickerCell:{}:{id}", date.iso()), r.rect);
+                crate::popup_typeahead::register(ui, &r, *value == Some(date), false);
                 if r.clicked() {
                     *picked = Some(date);
                 }

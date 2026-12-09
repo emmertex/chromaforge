@@ -226,6 +226,8 @@ impl<'a> AlbumPicker<'a> {
         let mut state: State = ui.data(|d| d.get_temp(key)).unwrap_or_default();
         let mut picked: Option<u64> = None;
         egui::Popup::from_toggle_button_response(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            // (folds and rows work in place)
+            crate::popup_typeahead::stays_open(ui);
             // A wide popup remembered before a window resize must still fit the current viewport.
             let margin = egui::Frame::popup(ui.style()).total_margin().sum().x;
             let max_width = (ui.ctx().content_rect().width() - margin).max(1.0);
@@ -318,6 +320,7 @@ impl<'a> AlbumPicker<'a> {
                 } else {
                     let hits = search(entries, &state.query);
                     // ↑ / ↓ move through the results that can be picked, Enter picks one
+                    crate::popup_typeahead::own_arrows(ui);
                     let pickable: Vec<usize> = hits.iter().copied().filter(|&i| entries.get(i).is_some_and(|e| e.blocked.is_none())).collect();
                     let (down, up, enter) = ui.input_mut(|i| {
                         (

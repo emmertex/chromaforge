@@ -1749,6 +1749,8 @@
   "Last checked 1 hour ago": "Dernière vérification : il y a 1 heure",
   "Last checked 1 minute ago": "Dernière vérification : il y a 1 minute",
   "Last checked just now": "Dernière vérification : à l’instant",
+  "Last opened today": "Dernière ouverture : aujourd’hui",
+  "Last opened yesterday": "Dernière ouverture : hier",
   "Last sync {}: {} from Immich, {} to Immich, {} conflicts": "Dernière synchronisation {} : {} depuis Immich, {} vers Immich, {} conflits",
   "Last sync: {} checked, {} from Immich, {} to Immich, {} conflicts": "Dernière synchronisation : {} vérifiés, {} depuis Immich, {} vers Immich, {} conflits",
   "Last synced just now": "Dernière synchronisation : à l’instant",
