@@ -1050,51 +1050,52 @@ impl Session {
         }
         self.start_smart_scan();
         // presets
-        if let Some(f) = settings.read::<PresetsFile>(files.as_mut(), "presets.json") {
-            self.preset_folders = f.folders;
-            self.preset_at_import = f.at_import;
-            self.preset_hidden = f.hidden;
-            self.preset_builtin_names = f.builtin_names;
-            self.preset_builtin_groups = f.builtin_groups;
-            for p in &mut self.presets {
-                p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
-            }
-            let left_out = crate::presets::add_user_presets(&mut self.presets, f.user);
-            if left_out > 0 {
-                log::warn!("library: presets.json: {left_out} user preset(s) share the id of a built-in preset and are left out");
-                settings.warnings.push(format!(
-                    "presets.json: {left_out} of your presets have the id of a built-in preset and were left out; the next save writes the list without them."
-                ));
-            }
-            self.apply_builtin_edits();
-            let known = |id: &String| crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id);
-            self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
-            self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
-            // (a hidden id this build doesn't know is kept: a LUT folder may come back)
-            let (hidden, body_profiles) = (f.profile_hidden.len(), f.body_profiles.len());
-            // (the limit `profileEdits` has: a hand-edited file can't grow these lists without bound either)
-            self.profile_hidden = f.profile_hidden.into_iter().take(PROFILE_LIST_CAP).collect();
-            let edits_read = f.profile_edits.clone();
-            let edits = f.profile_edits.bounded();
-            self.body_profiles = f.body_profiles.into_iter().take(PROFILE_LIST_CAP).collect();
-            // (cut to the limits as before; said, since the next save writes the cut lists back)
-            for (what, read, kept) in
-                [("profileHidden", hidden, self.profile_hidden.len()), ("bodyProfiles", body_profiles, self.body_profiles.len())]
-            {
-                if read > kept {
-                    log::warn!("library: presets.json: {what} lists {read} entries; the first {kept} are kept");
-                    settings.warnings.push(format!("presets.json: {what} lists {read} entries; only the first {kept} are kept."));
-                }
-            }
-            if edits != edits_read {
-                log::warn!("library: presets.json: profileEdits held entries past its limits or without a name; they were dropped");
-                settings.warnings.push(
-                    "presets.json: profileEdits held entries without a name, past its limit or out of order; they were left out, and the next save writes the list without them."
-                        .to_string(),
-                );
-            }
-            self.profile_edits = edits;
+        // Nothing of the library closed before is this one's: the list starts from the built-in presets, and a library with
+        // no presets.json (a new one), or one that can't be read, has the defaults, as its prefs.json does. (In the app
+        // store's mode the store's list replaces this one below.)
+        self.presets = crate::presets::PresetList::new(crate::presets::builtin());
+        let f = settings.read::<PresetsFile>(files.as_mut(), "presets.json").unwrap_or_default();
+        self.preset_folders = f.folders;
+        self.preset_at_import = f.at_import;
+        self.preset_hidden = f.hidden;
+        self.preset_builtin_names = f.builtin_names;
+        self.preset_builtin_groups = f.builtin_groups;
+        for p in &mut self.presets {
+            p.favorite = p.builtin && f.favorites.contains(&p.id) || (!p.builtin && p.favorite);
         }
+        let left_out = crate::presets::add_user_presets(&mut self.presets, f.user);
+        if left_out > 0 {
+            log::warn!("library: presets.json: {left_out} user preset(s) share the id of a built-in preset and are left out");
+            settings.warnings.push(format!(
+                "presets.json: {left_out} of your presets have the id of a built-in preset and were left out; the next save writes the list without them."
+            ));
+        }
+        self.apply_builtin_edits();
+        let known = |id: &String| crate::presets::profile(id).is_some() || self.lut_profiles.iter().any(|p| &p.id == id);
+        self.profile_favorites = f.profile_favorites.into_iter().filter(known).collect();
+        self.profile_recent = f.profile_recent.into_iter().filter(known).take(crate::presets::RECENT_PROFILES).collect();
+        // (a hidden id this build doesn't know is kept: a LUT folder may come back)
+        let (hidden, body_profiles) = (f.profile_hidden.len(), f.body_profiles.len());
+        // (the limit `profileEdits` has: a hand-edited file can't grow these lists without bound either)
+        self.profile_hidden = f.profile_hidden.into_iter().take(PROFILE_LIST_CAP).collect();
+        let edits_read = f.profile_edits.clone();
+        let edits = f.profile_edits.bounded();
+        self.body_profiles = f.body_profiles.into_iter().take(PROFILE_LIST_CAP).collect();
+        // (cut to the limits as before; said, since the next save writes the cut lists back)
+        for (what, read, kept) in [("profileHidden", hidden, self.profile_hidden.len()), ("bodyProfiles", body_profiles, self.body_profiles.len())] {
+            if read > kept {
+                log::warn!("library: presets.json: {what} lists {read} entries; the first {kept} are kept");
+                settings.warnings.push(format!("presets.json: {what} lists {read} entries; only the first {kept} are kept."));
+            }
+        }
+        if edits != edits_read {
+            log::warn!("library: presets.json: profileEdits held entries past its limits or without a name; they were dropped");
+            settings.warnings.push(
+                "presets.json: profileEdits held entries without a name, past its limit or out of order; they were left out, and the next save writes the list without them."
+                    .to_string(),
+            );
+        }
+        self.profile_edits = edits;
         stages.mark("settings + presets");
         // view state
         if let Some(v) = settings.read::<ViewFile>(files.as_mut(), "view.json") {
