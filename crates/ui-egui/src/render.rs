@@ -347,8 +347,12 @@ pub(crate) fn color_image(img: &lcc_raster::Rgba8) -> egui::ColorImage {
     egui::ColorImage { size: [img.width, img.height], source_size: egui::vec2(img.width as f32, img.height as f32), pixels }
 }
 
-/// How far over the budget the open photo's window and before caches may run before they are cut.
-const HARD_FACTOR: usize = 4;
+/// How far over the stage budget the open photo's window and before caches may run before they are
+/// cut: 4 times on a computer, twice on a phone, where four times an eighth of 7 GB was 220 MB of
+/// float planes the loupe's caches could hold besides the budget's own ([`lcc_engine::memory::Shares`]).
+fn hard_factor() -> usize {
+    lcc_engine::memory::shares(0, lcc_engine::memory::COMPACT).stage_hard_factor
+}
 
 /// Which stage caches to clear, in order, so that the rest fit `budget` bytes.
 ///
@@ -356,7 +360,7 @@ const HARD_FACTOR: usize = 4;
 /// compare, second window, background work). The open photo's own views are what a slider drag
 /// reuses on every tick, and a cache cleared every frame is rebuilt every frame (a drag on a
 /// 2800 px canvas got 3.6x slower), so they stay — counted and reported — up to
-/// [`HARD_FACTOR`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
+/// [`hard_factor`] times the budget; past that (a runaway: 8:1 on a huge canvas, both sides of
 /// Before/After) the before side's and the zoom window's go, the before side first. The
 /// whole-frame view's cache is never named. Empty caches are never named.
 ///
@@ -396,7 +400,7 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
         held = held.saturating_sub(bytes);
         out.push(slot);
     }
-    let hard = budget.saturating_mul(HARD_FACTOR);
+    let hard = budget.saturating_mul(hard_factor());
     let mut views: Vec<(Slot, usize, u8)> = sizes.iter().filter_map(|(s, b)| view_rank(*s).filter(|_| *b > 0).map(|r| (*s, *b, r))).collect();
     views.sort_by_key(|(_, _, r)| *r);
     for (slot, bytes, _) in views {
@@ -426,12 +430,6 @@ pub(crate) fn stage_trim_order(sizes: &[(Slot, usize)], budget: usize) -> Vec<Sl
     }
     out
 }
-
-/// The share of the memory budget the per-view stage caches (the loupe's, the zoom window's, the
-/// before / hover renders') may hold together before the idle ones are cleared (see
-/// [`stage_trim_order`] for the open photo's own): they are the decoded-image sized buffers that the
-/// engine's own caches do not count.
-const STAGE_BUDGET_SHARE: usize = 4;
 
 /// Variant thumbnails kept as textures (LRU), when nothing asks for more.
 pub const VARIANT_TEXTURES: usize = 96;
@@ -620,9 +618,12 @@ pub const BIG_UPLOAD_BYTES: usize = 32 << 20;
 /// The [`Slot::Prefetch`] of the open photo's full-resolution source, decoded ahead of a zoom to 1:1.
 pub const FULL_SOURCE_PREFETCH: u8 = 2;
 
-/// After this long without renders the GPU renderer's pool of recycled buffers is freed.
+/// After this long without renders the GPU renderer's pool of recycled buffers is freed. On a phone,
+/// whose GPU buffers are RAM the system wants back, a second and a half: 820 MB sat idle in its pool,
+/// and the next render of a pinch-zoom reallocates in moments.
 #[cfg(not(target_arch = "wasm32"))]
-const IDLE_TRIM: std::time::Duration = std::time::Duration::from_secs(3);
+const IDLE_TRIM: std::time::Duration =
+    if cfg!(target_os = "android") { std::time::Duration::from_millis(1500) } else { std::time::Duration::from_secs(3) };
 
 /// What [`Renderer::trim_when_idle`] reads and does on the GPU: batch renders running, bytes of
 /// recycled buffers pooled (both cards), and the trim itself.
@@ -643,10 +644,21 @@ impl Slot {
 
 impl Default for Renderer {
     fn default() -> Self {
-        let threads = if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(6) };
+        let threads =
+            if cfg!(target_arch = "wasm32") { 0 } else { JobPool::<Slot, Finished>::default_threads().min(lcc_engine::memory::limits().workers) };
         Self::with_worker_threads(threads)
     }
 }
+
+/// The most render workers whatever the memory. Each holds a photo's worth of float planes while it
+/// renders (a window of a big photo, 100 MB and up), so a phone's eight cores would keep six of them
+/// at once, a few times what its memory has room for: [`Renderer::default`] takes the fewer of the
+/// cores' and the budget's ([`lcc_engine::memory::Shares::workers`]: a phone's budget over 256 MB,
+/// 3 on a 7 GB one).
+pub const MAX_WORKERS: usize = 6;
+
+/// The grid thumbnail textures kept when the app goes to the background ([`Renderer::trim_memory`]).
+pub const HIDDEN_THUMBS: usize = 48;
 
 /// Workers kept for the stand-ins ([`Slot::is_stand_in`]) on top of the others: the cheapest
 /// pictures (a raw's embedded JPEG, a cached thumbnail or render) never wait for a worker while the
@@ -685,10 +697,10 @@ impl Renderer {
         pool
     }
 
-    /// Explicit worker count for hosts and bounded validation runs (one to six on native).
+    /// Explicit worker count for hosts and bounded validation runs (one to [`MAX_WORKERS`] on native).
     /// Browser hosts continue to use inline jobs or their installed worker offload.
     pub fn with_worker_threads(threads: usize) -> Self {
-        let threads = if cfg!(target_arch = "wasm32") { 0 } else { threads.clamp(1, 6) };
+        let threads = if cfg!(target_arch = "wasm32") { 0 } else { threads.clamp(1, MAX_WORKERS) };
         Renderer {
             #[cfg(test)]
             thumb_jobs_built: 0,
@@ -2386,7 +2398,7 @@ impl Renderer {
         if let Some(b) = self.stage_budget_override {
             return b;
         }
-        lcc_engine::memory::budget() / STAGE_BUDGET_SHARE
+        lcc_engine::memory::limits().stage_cache
     }
 
     /// Clear stage caches, least useful first, until what they hold fits [`Self::stage_budget`],
@@ -2399,6 +2411,8 @@ impl Renderer {
                 lcc_engine::gpu::drop_stages(c);
             }
         }
+        // (the tiles' share follows the budget when a person sets another one)
+        self.tiles.set_budget(crate::region::tile_budget());
         let sizes: Vec<(Slot, usize)> = self.stages.iter().map(|(slot, c)| (*slot, c.bytes() + lcc_engine::gpu::stage_bytes(c))).collect();
         for slot in stage_trim_order(&sizes, self.stage_budget()) {
             if let Some(c) = self.stages.get(&slot) {
@@ -2407,10 +2421,10 @@ impl Renderer {
             }
         }
         // the device buffers on their own budget, from the card's memory (the open photo's views
-        // may hold up to `HARD_FACTOR` times what `stage_trim_order` is given: that is the share)
+        // may hold up to [`hard_factor`] times what `stage_trim_order` is given: that is the share)
         if let Some(gpu_budget) = self.stage_gpu_budget() {
             let sizes: Vec<(Slot, usize)> = self.stages.iter().map(|(slot, c)| (*slot, lcc_engine::gpu::stage_bytes(c))).collect();
-            for slot in stage_trim_order(&sizes, gpu_budget / HARD_FACTOR) {
+            for slot in stage_trim_order(&sizes, gpu_budget / hard_factor()) {
                 if let Some(c) = self.stages.get(&slot) {
                     lcc_engine::gpu::drop_stages(c);
                     self.stages_trimmed += 1;
@@ -2478,6 +2492,48 @@ impl Renderer {
         self.requests.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
         self.textures.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
         self.quick_tried.retain(|s, _| !matches!(s, Slot::Duplicates(_)));
+    }
+
+    /// The system wants memory back (Android's `onTrimMemory`, [`LccApp::trim_memory`]): everything
+    /// that is made again when it is drawn goes. The zoomed views' tiles and windows, the camera JPEG
+    /// under them, the stand-ins made ahead, the Before / Compare / second-window renders and every
+    /// stage cache (the float planes a slider drag re-uses: the next render makes them again). The
+    /// pinch-zoom of a big photo is where the memory goes, and these are what it holds. `hidden` (the
+    /// app went to the background): the grid's thumbnail textures go down to [`HIDDEN_THUMBS`].
+    pub fn trim_memory(&mut self, hidden: bool) {
+        self.tiles.clear();
+        self.tile_meta.clear();
+        let slots: Vec<Slot> = self
+            .textures
+            .keys()
+            .copied()
+            .filter(|s| {
+                matches!(
+                    s,
+                    Slot::Window(_)
+                        | Slot::QuickFull
+                        | Slot::QuickAhead(_)
+                        | Slot::Hover
+                        | Slot::Before
+                        | Slot::Compare(_)
+                        | Slot::Second
+                        | Slot::Slide(_)
+                        | Slot::SlidePreview
+                        | Slot::Variant(_)
+                        | Slot::Import(_)
+                        | Slot::Duplicates(_)
+                )
+            })
+            .collect();
+        for slot in slots {
+            self.forget(slot);
+        }
+        for cache in self.stages.values() {
+            cache.clear();
+        }
+        if hidden {
+            self.evict_thumbs(&std::collections::HashSet::new(), HIDDEN_THUMBS);
+        }
     }
 
     /// Drop thumbnails that aren't in `keep` (bounded memory for huge libraries), and queued
@@ -4329,7 +4385,7 @@ mod stage_budget_tests {
         assert!(main > 0 && gpu(&renderer, Slot::Hover) > 0 && gpu(&renderer, Slot::Second) > 0);
         renderer.stage_budget_override = Some(usize::MAX / 8);
         // room on the card for the loupe's device stages alone
-        renderer.stage_gpu_budget_override = Some(main * HARD_FACTOR);
+        renderer.stage_gpu_budget_override = Some(main * hard_factor());
         renderer.trim_stages();
         assert_eq!(gpu(&renderer, Slot::Main), main, "the loupe's device stages stay");
         assert_eq!((gpu(&renderer, Slot::Hover), gpu(&renderer, Slot::Second)), (0, 0), "the idle views' go");
@@ -4355,13 +4411,13 @@ mod stage_budget_tests {
     // Given the open photo's views over the budget, they are not trimmed: they are what a slider
     // drag reuses on every tick, and clearing them every frame costs far more than the memory
     // (issue #323 review: 3.6x slower drags on a 2800 px canvas). They are counted and reported,
-    // and only a runaway (more than HARD_FACTOR times the budget) cuts the window and before
+    // and only a runaway (more than hard_factor() times the budget) cuts the window and before
     // caches, never the whole-frame view's.
     #[test]
     fn the_open_photos_views_are_trimmed_only_in_a_runaway_and_never_the_whole_frame() {
         let views = [(Slot::Main, 400 * MB), (Slot::Window(PANE_AFTER), 500 * MB), (Slot::Window(PANE_BEFORE), 500 * MB), (Slot::Before, 100 * MB)];
         assert_eq!(stage_trim_order(&views, 400 * MB), vec![], "1.5 GB against a 400 MB budget is a busy Before/After, not a runaway");
-        // against a 100 MB budget (HARD_FACTOR 4 = 400 MB) it is: the before side goes first, then the window
+        // against a 100 MB budget (a hard factor of 4 = 400 MB) it is: the before side goes first, then the window
         assert_eq!(stage_trim_order(&views, 100 * MB), vec![Slot::Window(PANE_BEFORE), Slot::Before, Slot::Window(PANE_AFTER)]);
         let mut with_idle = views.to_vec();
         with_idle.push((Slot::Hover, 50 * MB));
@@ -4534,6 +4590,7 @@ mod extended_linear_tests {
                 max_edge: 100,
                 loader: None,
                 fallback: None,
+                fallback_fit: false,
                 denoise: None,
                 options: Default::default(),
                 reduced: None,
