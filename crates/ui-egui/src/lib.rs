@@ -1352,6 +1352,8 @@ pub struct LccApp {
     pub(crate) screen_profile_read: Option<f64>,
     /// The background-click choice last passed to `services.background_clicks`.
     pub(crate) background_clicks_applied: Option<bool>,
+    /// The choice that failed to reach the host, and when (egui time, s) it first failed and last did (see `apply_background_clicks`).
+    pub(crate) background_clicks_failed: Option<(bool, f64, f64)>,
     /// The library failed to open at launch: the blocking window, then the temporary-session
     /// banner (issue #100). Cleared once a library opens.
     pub library_problem: Option<panels::library_problem::LibraryProblem>,
@@ -1674,6 +1676,7 @@ impl LccApp {
             screen_profile: None,
             screen_profile_read: None,
             background_clicks_applied: None,
+            background_clicks_failed: None,
             library_problem: None,
             waiting_import: Vec::new(),
             alt_asks_for_library: false,
@@ -3199,7 +3202,7 @@ impl LccApp {
         if self.ui.settings.display_profile.is_empty() {
             self.follow_screen_profile(ctx);
         }
-        self.apply_background_clicks();
+        self.apply_background_clicks(ctx);
         if let Some(fs) = ctx.input(|i| i.viewport().fullscreen) {
             self.window_is_fullscreen = fs;
         }
@@ -3240,17 +3243,43 @@ impl LccApp {
     }
 
     /// Passes Settings ▸ Interface ▸ Click through to the host when it changes
-    /// (macOS). A failure is logged and clicks keep working as before; it is tried again only
-    /// once the choice changes.
-    fn apply_background_clicks(&mut self) {
+    /// (macOS). The host can fail because the window isn't made yet at the first frame, so a failure
+    /// is tried again every `RETRY` seconds for `GIVE_UP` seconds, then logged and given up on;
+    /// clicks keep working as before. Other repaints don't make the tries come sooner. A change of
+    /// the choice starts afresh.
+    fn apply_background_clicks(&mut self, ctx: &egui::Context) {
+        const RETRY: f64 = 0.25;
+        const GIVE_UP: f64 = 5.0;
         let accept = self.ui.settings.accept_background_clicks;
         if self.background_clicks_applied == Some(accept) {
             return;
         }
+        let now = ctx.input(|i| i.time);
+        let first = match self.background_clicks_failed {
+            Some((failed, _, last)) if failed == accept && now - last < RETRY => {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(RETRY - (now - last)));
+                return;
+            }
+            Some((failed, first, _)) if failed == accept => Some(first),
+            _ => None,
+        };
         let Some(set) = self.services.background_clicks.as_mut() else { return };
-        self.background_clicks_applied = Some(accept);
-        if let Err(msg) = set(accept) {
-            log::warn!("background clicks: {msg}");
+        match set(accept) {
+            Ok(()) => {
+                self.background_clicks_applied = Some(accept);
+                self.background_clicks_failed = None;
+            }
+            Err(msg) => {
+                let first = first.unwrap_or(now);
+                if now - first < GIVE_UP {
+                    self.background_clicks_failed = Some((accept, first, now));
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(RETRY));
+                } else {
+                    log::warn!("background clicks: {msg}");
+                    self.background_clicks_applied = Some(accept);
+                    self.background_clicks_failed = None;
+                }
+            }
         }
     }
 
