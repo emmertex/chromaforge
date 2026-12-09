@@ -1725,8 +1725,19 @@ fn limits_override() -> Option<(u64, u64)> {
     parse_limits(&lcc_brand::env("GPU_LIMITS")?)
 }
 
-/// `limits` lowered to `cap` ([`limits_override`]: storage binding bytes, buffer bytes).
+/// The most bytes one buffer or storage binding may hold here: just under 4 GiB, on every backend.
+///
+/// wgpu's Metal backend passes each binding's length to the shader bounds checks as a 32-bit number, so the part
+/// of a larger buffer past 4 GiB reads as out of bounds (zeros: a very large photo came out half blue). Keeping
+/// every buffer under this size sends such a photo down the existing "too big for the GPU" path, which renders it
+/// on the CPU. Idea from upstream #5090 (issue #5086); written here independently.
+const MAX_INDEXABLE_BUFFER: u64 = u32::MAX as u64 + 1 - wgpu::COPY_BUFFER_ALIGNMENT;
+
+/// `limits` lowered to [`MAX_INDEXABLE_BUFFER`] and to `cap` ([`limits_override`]: storage binding bytes, buffer
+/// bytes).
 fn capped(mut limits: wgpu::Limits, cap: Option<(u64, u64)>) -> wgpu::Limits {
+    limits.max_buffer_size = limits.max_buffer_size.min(MAX_INDEXABLE_BUFFER);
+    limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(MAX_INDEXABLE_BUFFER);
     if let Some((binding, buffer)) = cap {
         limits.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size.min(binding);
         limits.max_buffer_size = limits.max_buffer_size.min(buffer);
@@ -2846,6 +2857,24 @@ mod tests {
         assert!(matches!(e, super::PollFailure::Lost(_)) && e.to_string().contains("lost"), "{e}");
         drop(held);
         println!("CHILD: survived");
+    }
+
+    /// A device that reports buffers past 4 GiB is held under what a shader can index, so a photo whose float
+    /// buffer would cross 4 GiB takes the CPU path instead of rendering with its far part read as zeros.
+    #[test]
+    fn buffers_stay_where_a_shader_can_index_them() {
+        let huge = wgpu::Limits { max_storage_buffer_binding_size: 64 << 30, max_buffer_size: 64 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(huge, None);
+        assert!(c.max_storage_buffer_binding_size <= u64::from(u32::MAX));
+        assert!(c.max_buffer_size <= u64::from(u32::MAX));
+        assert_eq!(c.max_buffer_size % wgpu::COPY_BUFFER_ALIGNMENT, 0, "a capped size is still a legal buffer size");
+        // A 400 MP RGB float image (about 4.8 GB) no longer fits, so it goes to the CPU.
+        let rgb_f32_400mp = 400_000_000u64 * 3 * 4;
+        assert!(rgb_f32_400mp > c.max_storage_buffer_binding_size);
+        // An adapter already under the cap keeps its own limits.
+        let small = wgpu::Limits { max_storage_buffer_binding_size: 1 << 29, max_buffer_size: 1 << 30, ..wgpu::Limits::default() };
+        let c = super::capped(small, None);
+        assert_eq!((c.max_storage_buffer_binding_size, c.max_buffer_size), (1 << 29, 1 << 30));
     }
 
     /// ``<PREFIX>_GPU_LIMITS`` caps the window's device as it caps a device of its own (review of

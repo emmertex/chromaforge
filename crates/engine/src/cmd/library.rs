@@ -911,12 +911,15 @@ fn select_by(s: &mut Session, p: &Value) -> Result<Value> {
             && label.is_none_or(|l| ph.label == l)
     };
     let mut ids: Vec<PhotoId> = if bool_or(p, "add", false) { s.selection.ids.clone() } else { Vec::new() };
-    for id in s.visible_cloned() {
-        if !ids.contains(&id) && s.catalog.photo(id).is_some_and(|ph| matches(ph)) {
+    // (a set, not `Vec::contains` per photo: that was quadratic in the view's size; idea from upstream #5259)
+    let mut chosen: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
+    let (_, view) = s.visible_shared();
+    for &id in view.iter() {
+        if s.catalog.photo(id).is_some_and(|ph| matches(ph)) && chosen.insert(id) {
             ids.push(id);
         }
     }
-    let active = s.selection.active.filter(|a| ids.contains(a)).or(ids.first().copied());
+    let active = s.selection.active.filter(|a| chosen.contains(a)).or(ids.first().copied());
     let n = ids.len();
     s.selection = Selection { ids, active };
     Ok(json!({"selected": n}))

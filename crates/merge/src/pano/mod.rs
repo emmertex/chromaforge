@@ -418,18 +418,21 @@ pub fn stitch_with_output_pixel_limit(
     // fails the merge with an error instead of aborting the process
     let mut best = lcc_raster::try_vec(output_pixels, 0f32, pw, ph).map_err(out_of_memory)?;
     let mut label = lcc_raster::try_vec(output_pixels, u16::MAX, pw, ph).map_err(out_of_memory)?;
+    // (each tile's rows in parallel: rows don't share canvas pixels; idea from upstream #5278)
     for (i, t) in tiles.iter().enumerate() {
-        let Some(t) = t else { continue };
-        for ty in 0..t.h {
-            let row = (t.y0 + ty) * pw + t.x0;
-            for tx in 0..t.w {
-                let w = t.wgt[ty * t.w + tx];
-                if w > best[row + tx] {
-                    best[row + tx] = w;
-                    label[row + tx] = i as u16;
+        let Some(t) = t.as_ref().filter(|_| pw > 0) else { continue };
+        let Some(rows) = (t.y0 * pw).checked_add(t.h * pw).map(|end| t.y0 * pw..end) else { continue };
+        let (Some(best), Some(label)) = (best.get_mut(rows.clone()), label.get_mut(rows)) else { continue };
+        best.par_chunks_mut(pw).zip(label.par_chunks_mut(pw)).enumerate().for_each(|(ty, (best, label))| {
+            let weights = t.wgt.get(ty * t.w..(ty + 1) * t.w).unwrap_or_default();
+            let (best, label) = (best.iter_mut().skip(t.x0), label.iter_mut().skip(t.x0));
+            for ((&w, b), l) in weights.iter().zip(best).zip(label) {
+                if w > *b {
+                    *b = w;
+                    *l = i as u16;
                 }
             }
-        }
+        });
     }
     check(progress, 0.7, "Blending")?;
     // each frame as the blend takes it: gain, then the flare offset in the camera's white (flare is the light's colour,
@@ -461,20 +464,24 @@ pub fn stitch_with_output_pixel_limit(
         let Some(t) = t else { continue };
         let mut vals = Buf::new(t.w, t.h, 3);
         let mut mask = Buf::new(t.w, t.h, 1);
-        for ty in 0..t.h {
-            for tx in 0..t.w {
-                let k = ty * t.w + tx;
-                if t.wgt[k] > 0.0 {
-                    let v = compensate(i, t.rgb[k]);
-                    let u = leveling.at(i, t.x0 + tx, t.y0 + ty);
-                    for c in 0..3 {
-                        vals.data[k * 3 + c] = v[c].max(1e-6).ln() + u[c];
+        if t.w > 0 {
+            vals.data.par_chunks_mut(t.w * 3).zip(mask.data.par_chunks_mut(t.w)).enumerate().for_each(|(ty, (vals, mask))| {
+                for (tx, (v3, m)) in vals.as_chunks_mut::<3>().0.iter_mut().zip(mask.iter_mut()).enumerate() {
+                    let k = ty * t.w + tx;
+                    if t.wgt.get(k).is_some_and(|&w| w > 0.0)
+                        && let Some(&rgb) = t.rgb.get(k)
+                    {
+                        let v = compensate(i, rgb);
+                        let u = leveling.at(i, t.x0 + tx, t.y0 + ty);
+                        for c in 0..3 {
+                            v3[c] = v[c].max(1e-6).ln() + u[c];
+                        }
+                    }
+                    if label.get((t.y0 + ty) * pw + t.x0 + tx) == Some(&(i as u16)) {
+                        *m = 1.0;
                     }
                 }
-                if label[(t.y0 + ty) * pw + t.x0 + tx] == i as u16 {
-                    mask.data[k] = 1.0;
-                }
-            }
+            });
         }
         push_pull(&mut vals, &t.wgt);
         blender.add(t.x0, t.y0, vals, mask);
@@ -483,14 +490,18 @@ pub fn stitch_with_output_pixel_limit(
     let out = blender.finish();
     let mut image = Rgb32f::try_new(cw, ch).map_err(out_of_memory)?;
     let mut alpha = Plane::try_new(cw, ch).map_err(out_of_memory)?;
-    for y in 0..ch {
-        for x in 0..cw {
-            let k = y * pw + x;
-            if label[k] != u16::MAX {
-                image.data[y * cw + x] = [0, 1, 2].map(|c| out.data[k * 3 + c].exp());
-                alpha.data[y * cw + x] = 1.0;
+    if cw > 0 {
+        image.data.par_chunks_mut(cw).zip(alpha.data.par_chunks_mut(cw)).enumerate().for_each(|(y, (row, alpha))| {
+            for (x, (px, a)) in row.iter_mut().zip(alpha.iter_mut()).enumerate() {
+                let k = y * pw + x;
+                if label.get(k).is_some_and(|&l| l != u16::MAX)
+                    && let Some(v) = out.data.get(k * 3..k * 3 + 3)
+                {
+                    *px = [v[0].exp(), v[1].exp(), v[2].exp()];
+                    *a = 1.0;
+                }
             }
-        }
+        });
     }
     check(progress, 0.92, "Finishing")?;
     let (mut image, alpha) = finish::boundary_warp(&image, &alpha, opts.boundary_warp / 100.0);
