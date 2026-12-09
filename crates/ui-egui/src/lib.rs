@@ -4659,6 +4659,8 @@ mod tests_docking_acceptance;
 #[cfg(test)]
 mod tests_grid_empty_click;
 #[cfg(test)]
+mod tests_grid_scroll_bar;
+#[cfg(test)]
 mod tests_modern;
 #[cfg(test)]
 mod tests_modern_gestures;
