@@ -1122,7 +1122,8 @@ impl Session {
         self.refresh_view();
     }
 
-    fn shared_json(&self) -> Vec<u8> {
+    /// shared.json's bytes. An error is a file not to write (never an empty one in its place).
+    fn shared_json(&self) -> Result<Vec<u8>> {
         let (merged, gathered) = self.app_store.as_ref().map(|s| (s.merged.clone(), s.gathered.clone())).unwrap_or_default();
         // only what shared.json holds: never `content()`, which copies every preset (it runs after
         // every command; 250 ms each with a ten-thousand-preset collection)
@@ -1138,12 +1139,16 @@ impl Session {
             gathered,
             prep: self.prep.app,
         };
-        serde_json::to_vec_pretty(&f).unwrap_or_default()
+        serde_json::to_vec_pretty(&f).map_err(|e| EngineError::Other(format!("{SHARED} could not be serialized: {e}")))
     }
 
     /// What the session holds now counts as on disk (just read).
     fn mark_store_saved(&mut self) {
-        let shared = self.shared_json();
+        // (a file that can't be serialized counts as unknown on disk: the next save tries it again and reports)
+        let shared = self.shared_json().unwrap_or_else(|e| {
+            log::error!("store: {e}");
+            Vec::new()
+        });
         let state = PresetsSaved::state_of(self);
         if let Some(st) = self.app_store.as_mut() {
             st.shared_written = shared;
@@ -1157,20 +1162,25 @@ impl Session {
         if !self.uses_app_store() {
             return Ok(());
         }
-        let shared = self.shared_json();
+        let shared = self.shared_json()?;
         let presets_due = self.app_store.as_ref().is_some_and(|st| st.presets_saved.differs(self));
-        let presets = presets_due.then(|| {
+        let presets = if presets_due {
             // the marks live in shared.json
-            let mut json = crate::library::presets_json(self);
+            let mut json = crate::library::presets_json(self)?;
             if let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(&json) {
                 o.remove("atImport");
                 o.remove("hidden");
                 o.remove("builtinNames");
                 o.remove("builtinGroups");
-                json = serde_json::to_string_pretty(&o).unwrap_or(json);
+                // (the marks stay in this file when it can't be rewritten without them: shared.json holds them too)
+                if let Ok(without) = serde_json::to_string_pretty(&o) {
+                    json = without;
+                }
             }
-            (json, PresetsSaved::state_of(self))
-        });
+            Some((json, PresetsSaved::state_of(self)))
+        } else {
+            None
+        };
         let Some(st) = self.app_store.as_mut() else { return Ok(()) };
         if shared != st.shared_written {
             st.write(SHARED, &shared)?;
