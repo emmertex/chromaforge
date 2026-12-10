@@ -785,6 +785,16 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         SpotMode::Generate => "generate",
         SpotMode::Flat => "flat",
     });
+    // picking a spot (its pin, its area, the keyboard) arms its tool, so the next stroke is made with it
+    let seen = egui::Id::new("removeSeenSpot");
+    let now = app.session.active_spot;
+    if ui.data(|m| m.get_temp::<Option<usize>>(seen)) != Some(now) {
+        ui.data_mut(|m| m.insert_temp(seen, now));
+        if let Some(tool) = spot_tool.filter(|t| *t != "flat") {
+            app.ui.tool = tool.into();
+            app.ui.remove_tool = tool.into();
+        }
+    }
     let armed = spot_tool.map(str::to_string).unwrap_or_else(|| app.ui.tool.clone());
     padded(ui, |ui| {
         if let Some(tool) = mode_segmented_bar(ui, "removeMode", &armed) {

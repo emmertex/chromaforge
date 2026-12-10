@@ -384,4 +384,18 @@ fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
     exec(&mut h, "spot.select", json!({"index": null}));
     stroke(&mut h, 0.3);
     assert_eq!(spots(&h).len(), 2);
+    // Clone makes a clone of every stroke, whichever selection tool was picked for Remove
+    exec(&mut h, "spot.select", json!({"index": null}));
+    h.app.ui.remove_sel_tool = Some("object".into());
+    h.app.ui.tool = "clone".into();
+    h.app.ui.remove_tool = "clone".into();
+    h.settle(Duration::from_secs(120));
+    stroke(&mut h, 0.45);
+    let s = spots(&h);
+    assert_eq!(s.len(), 3);
+    assert_eq!(s.last().map(|s| (s.mode, s.selection.is_some())), Some((lcc_develop::SpotMode::Clone, false)));
+    // picking a spot arms its tool
+    exec(&mut h, "spot.select", json!({"index": 0}));
+    h.settle(Duration::from_secs(120));
+    assert_eq!(h.app.ui.tool, "fill");
 }
