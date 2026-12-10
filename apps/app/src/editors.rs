@@ -201,8 +201,10 @@ fn find_photocraft() -> Option<Launcher> {
         let usual = [Some(PathBuf::from("/Applications/PhotoCraft.app")), home].into_iter().flatten().find(|p| p.is_dir());
         let spotlight = || {
             let query = format!("kMDItemCFBundleIdentifier == '{PHOTOCRAFT_ID}' || kMDItemFSName == 'PhotoCraft.app'");
-            let out = Command::new("mdfind").arg(query).output().ok().filter(|o| o.status.success())?;
-            mdfind_app(&String::from_utf8_lossy(&out.stdout))
+            // (Spotlight can hang while it rebuilds its index: a lookup that takes longer than a moment finds nothing)
+            let mut c = Command::new("mdfind");
+            c.arg(query);
+            mdfind_app(&stdout_within(c, std::time::Duration::from_secs(5))?)
         };
         return usual.or_else(spotlight).map(|p| Launcher::MacApp(p.to_string_lossy().to_string()));
     }
@@ -338,6 +340,35 @@ fn desktop_exec(entry: &str) -> Option<PathBuf> {
 fn is_photocraft_appimage(p: &Path) -> bool {
     let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
     name.contains("photocraft") && name.ends_with(".appimage")
+}
+
+/// What `cmd` writes to stdout when it ends successfully within `limit`; `None` when it fails, can't start or runs longer
+/// (then it is stopped).
+fn stdout_within(mut cmd: Command, limit: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    // (read on a thread of its own: a child that fills the pipe would otherwise never end)
+    let reader = std::thread::spawn(move || {
+        let mut s = Vec::new();
+        out.read_to_end(&mut s).map(|_| s)
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
+    let bytes = reader.join().ok()?.ok()?;
+    status.success().then(|| String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The first application bundle in `mdfind` output (one path per line).
@@ -674,6 +705,24 @@ mod tests {
     /// A named program resolves to what a plain command line starts (issue #1315): the program
     /// itself, a macOS application name for `open -a`; the system default and the Flatpak are
     /// None (the host opener starts those), and PhotoCraft resolves only when it is installed.
+    /// A lookup that hangs (Spotlight rebuilding its index hung `mdfind` for good on a CI Mac) is given up on, not waited
+    /// for; one that ends says what it wrote.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_lookup_is_given_up_on() {
+        let mut slow = Command::new("sh");
+        slow.args(["-c", "sleep 30"]);
+        let started = std::time::Instant::now();
+        assert_eq!(stdout_within(slow, std::time::Duration::from_millis(200)), None);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "waited {:?}", started.elapsed());
+        let mut quick = Command::new("sh");
+        quick.args(["-c", "echo /Applications/PhotoCraft.app"]);
+        assert_eq!(stdout_within(quick, std::time::Duration::from_secs(10)).as_deref(), Some("/Applications/PhotoCraft.app\n"));
+        let mut failing = Command::new("sh");
+        failing.args(["-c", "echo x; exit 3"]);
+        assert_eq!(stdout_within(failing, std::time::Duration::from_secs(10)), None);
+    }
+
     #[test]
     fn resolve_names_a_startable_command() {
         assert_eq!(resolve(""), None);
