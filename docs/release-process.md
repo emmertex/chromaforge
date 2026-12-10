@@ -18,7 +18,7 @@ Workflow: [`.github/workflows/release.yml`](../.github/workflows/release.yml) (r
 3. **Prep PR to `main` & full CI:** `gh workflow run CI --ref prep/release-<ver>` (~2.5 h).
 4. **Fix CI failures** via `fix/release-<ver>-ci` PRs to `main` (never directly on `release`). Sync `main` → `staging` via `sync/main-to-staging-<date>` PR (never head `main`, [`ci.md`](ci.md)).
 5. **Merge `main` → `release`:** Branch `prep/release-<ver>-to-release` from `origin/release`, merge `origin/main`, PR to `release`, `gh pr merge --admin --merge`. **Release source** check requires tree identical to `main` tip; workflow aborts if newest completed Nightly is red (`gh run list --workflow nightly.yml -L 3` → fix on `main`, rerun Nightly, retry from `-to-release-2`).
-6. **Release notes:** Once draft `v<ver>` exists, run `gh release edit v<ver> --notes-file docs/changelog/<ver>.md` before final `release` job builds `latest.json` (if late, patch `notes` + `releases[0].notes` in `latest.json` and `gh release upload v<ver> latest.json --clobber` — not in `SHA256SUMS.txt`).
+6. **Release notes:** Once draft `v<ver>` exists, run `.github/scripts/release-contributors.sh v<ver> docs/changelog/<ver>.md > notes.md`, then `gh release edit v<ver> --notes-file notes.md` before the final `release` job builds `latest.json` (if late, patch `notes` + `releases[0].notes` in `latest.json` and `gh release upload v<ver> latest.json --clobber` — not in `SHA256SUMS.txt`). The script appends `## Contributors` (@mentions of every PR author since the previous release, from GitHub's generated notes, bots excluded; optional third arg names the previous tag) — the release page's Contributors row is built from @mentions in the notes, which the changelog lacks.
 7. **Verify run:** Confirm *Sign the checksums* prints `SHA256SUMS.txt.sig verified`. Size gate `cargo xtask package-size dist/release/*` fails on > 10% growth vs `packaging/size-budget.toml` (update via `cargo xtask package-size --update <files>`).
 8. **Publish:** Verify asset count (19 in 26.46.2) → `gh release edit v<ver> --draft=false --latest`. Delete prep branches, worktrees, scratch/target dirs.
 
@@ -41,6 +41,7 @@ Workflow: [`.github/workflows/release.yml`](../.github/workflows/release.yml) (r
 
 ## Known Pitfalls
 
+- `gh release …` says "release not found" when the checkout has an `upstream` remote (`gh` defaults to it): pass `--repo` (brand.toml `repository`) or `gh repo set-default` once.
 - Full CI runs only on dispatch: run affected integration tests locally when changing command semantics.
 - Vulkan validation stdout (`VUID-StandaloneSpirv-None-10684`): patched in `vendor/naga` (`vendor/README.md`); check `WGPU_BACKEND=vulkan cargo test -p lcc-gpu --lib` after wgpu bumps.
 - `exports_are_atomic_without_a_sync`: counts syncs on export thread; use `write_atomic_nosync` for recreatable caches.
