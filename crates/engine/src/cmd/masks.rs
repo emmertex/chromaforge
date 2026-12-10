@@ -1,8 +1,8 @@
 //! Masking and Remove (spot) commands on the active photo.
 
 use lcc_develop::{
-    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS, Mask, MaskComponent, MaskOp,
-    MaskShape, Mixer, PointColor, RedEye, Spot, SpotMode,
+    BRUSH_MODEL_LEGACY, BRUSH_MODEL_LRC, BrushStroke, LocalAdjustments, MAX_MASK_COMPONENTS, MAX_MASKS, MAX_POINT_COLORS, MAX_RED_EYES, MIXER_BANDS,
+    Mask, MaskComponent, MaskOp, MaskShape, Mixer, PointColor, RedEye, Spot, SpotMode,
 };
 use lcc_geom::Point;
 use serde_json::{Value, json};
@@ -296,7 +296,11 @@ fn masks_edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut Vec<Mas
     }
     // automatic names follow what the masks select (until the photographer names one)
     s.refresh_mask_names(id, &before, &mut d.masks);
-    s.set_develop(id, d, label)?;
+    s.note_masks_gone(id, &before, &d.masks);
+    // (an edit that changes nothing, such as a pin of an Object or Prompt mask moved by key, is no undo step)
+    if d.masks != before {
+        s.set_develop(id, d, label)?;
+    }
     s.active_mask = active;
     Ok(json!({"activeMask": active}))
 }
@@ -563,11 +567,14 @@ pub fn specs() -> Vec<CommandSpec> {
                     segment(s, |s| s.segment_text_later(id, None, "add", name, text))?;
                     return Ok(json!({"pending": true}));
                 }
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 // the next-mask settings (what was dialed in with no mask selected)
                 let adjust = super::mask_effects::new_mask_adjust(s, &kind);
                 let feather = default_feather(&shape);
                 let out = masks_edit(s, "mask.add", "Add Mask", |masks, active| {
+                    if masks.len() >= MAX_MASKS {
+                        return Err(bad("mask.add", format!("a photo holds at most {MAX_MASKS} masks")));
+                    }
                     masks.push(Mask {
                         id: next,
                         name: name.unwrap_or_else(|| format!("Mask {next}")),
@@ -609,6 +616,9 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut comp = 0;
                 let out = masks_edit(s, "mask.addComponent", "Edit Mask", |masks, _| {
                     let i = find(masks, mid, "mask.addComponent")?;
+                    if masks[i].components.len() >= MAX_MASK_COMPONENTS {
+                        return Err(bad("mask.addComponent", format!("a mask holds at most {MAX_MASK_COMPONENTS} parts")));
+                    }
                     masks[i].components.push(MaskComponent { anchor: None, name: None, op, invert: bool_or(p, "invert", false), shape });
                     comp = masks[i].components.len() - 1;
                     Ok(())
@@ -637,7 +647,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 // a ⇧-click line goes on from one click, not a gesture in parts or a live update
                 let connect = bool_or(p, "connect", false) && new.len() == 1 && !again;
                 let mut connected = false;
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 let want = mask_id_param(p, "mask.brushStroke")?.or(s.active_mask);
                 // (the next-mask settings are used up only when a new mask is made)
                 let exists = want.is_some_and(|m| s.active().and_then(|id| s.develop_of(id)).is_some_and(|d| d.masks.iter().any(|x| x.id == m)));
@@ -1252,7 +1262,10 @@ pub fn specs() -> Vec<CommandSpec> {
                     Ok(clamp_local(a))
                 };
                 // no mask selected (nor named), a tool armed or not: the settings for the next new mask
-                if s.active_mask.is_none() && p.get("id").and_then(Value::as_u64).is_none() {
+                // (a selection that names no mask any more, after an undo, counts as none)
+                let selected = s.active().and_then(|photo| s.develop_of(photo)).is_some_and(|d| d.masks.iter().any(|m| Some(m.id) == s.active_mask));
+                // (an `id` that is not a mask id is an error, never "no id": the next mask's settings are not set by it)
+                if !selected && mask_id_param(p, "mask.adjust")?.is_none() {
                     s.mask_next = merged(s.mask_next)?;
                     s.mask_next_set = true;
                     return Ok(json!({"next": s.mask_next}));
@@ -1604,12 +1617,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let mid = mask_id(p, s.active_mask, "mask.duplicate")?;
                 let invert = bool_or(p, "invert", false);
-                let next = s.active().and_then(|id| s.develop_of(id)).map(|d| d.next_mask_id()).unwrap_or(1);
+                let next = s.next_mask_id_here();
                 let label = if invert { "Duplicate and Invert Mask" } else { "Duplicate Mask" };
                 masks_edit(s, "mask.duplicate", label, |masks, active| {
                     let i = find(masks, mid, "mask.duplicate")?;
                     let mut m = masks[i].clone();
                     m.id = next;
+                    // (the copy is a mask of its own: sharing the original's link would make an edit or a delete of
+                    // the copy reach the original's counterparts on the other photos; Auto Sync links the copy afresh)
+                    m.link.clear();
                     m.name = format!("{} copy", m.name);
                     if invert {
                         m.invert = !m.invert;
@@ -1752,7 +1768,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
+            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
             has_active,
             |s, p| {
                 let c = "spot.update";
@@ -1765,9 +1781,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let before = s.develop_of(id).unwrap_or_default();
                 let mut dd = (*before).clone();
                 let sp = dd.spots.get_mut(i).ok_or_else(|| bad(c, "no such spot"))?;
-                // a generated fill is paid for and fits only the stroke it was made for: its spot is not moved or
-                // resized (a brush size or a nudge meant for the next stroke hid it, test note 5)
-                if sp.shown_gen().is_some() && (p.get("move").is_some() || p.get("size").is_some()) {
+                // a generated fill is paid for and fits only the stroke it was made for: its spot is not resized (a
+                // brush size meant for the next stroke hid it, test note 5). Moving it is allowed: the fill then
+                // shows as stale (Put Back or Generate again) and is never generated again on its own
+                if sp.shown_gen().is_some() && p.get("size").is_some() {
                     return Err(bad(c, GENERATED_STAYS));
                 }
                 if let Some(d) = point(p, "move") {

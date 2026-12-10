@@ -1,3 +1,0 @@
-## Fixes
-
-- **Find Blemishes works on flipped and lens-corrected photos:** the face's landmarks and the skin the models found are on the photo before any flip, lens correction, Upright or Transform, but were laid over the picture that has them as if they were not, so on a flipped photo the face outline, the eye, brow, nose and mouth cut-outs and the skin sat mirrored (nothing was found, or the wrong places were searched), on a strongly corrected one they were off by the correction, and the spots that were found were stored mirrored. The search now looks where the face is in the picture and stores each heal spot where the blemish is on the unflipped picture.

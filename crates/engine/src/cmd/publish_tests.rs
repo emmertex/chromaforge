@@ -127,6 +127,48 @@ fn hard_drive_publish_cycle() {
     assert!(s2.catalog.album(lcc_catalog::AlbumId(set)).is_none());
 }
 
+/// Moving a service to another folder forgets its links: they are names relative to the old folder.
+/// Photos then read as not published there, the old files are left alone, and a re-publish writes
+/// into the new folder. Changing something that is not the destination keeps the links.
+#[test]
+fn moving_a_service_forgets_its_links_and_leaves_the_old_files() {
+    let (root, mut s) = library("move");
+    let ids = import(&mut s, &root, 2);
+    let (old, new) = (root.join("old"), root.join("new"));
+    let svc = s
+        .execute(
+            "publish.createService",
+            &json!({"name": "Disk", "dir": old.to_string_lossy(), "export": {"format": "jpeg", "longEdge": 20, "naming": "{name}"}}),
+        )
+        .unwrap();
+    let sid = svc["id"].as_str().unwrap().to_string();
+    s.execute("library.select", &json!({"ids": [ids[0]]})).unwrap();
+    let st = s.execute("publish.createCollection", &json!({"service": "Disk", "name": "Web", "addSelected": true})).unwrap();
+    let coll = st["collection"].as_u64().unwrap();
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    assert_eq!(files(&old.join("Web")), vec!["p0.jpg"]);
+    // a same-named file the user already has in the new folder
+    std::fs::create_dir_all(new.join("Web")).unwrap();
+    std::fs::write(new.join("Web").join("p0.jpg"), b"the user's own file").unwrap();
+    // renaming the service is not a move: the links stay
+    let r = s.execute("publish.updateService", &json!({"service": sid, "name": "Disk 2"})).unwrap();
+    assert_eq!(r["linksCleared"], false, "{r}");
+    assert_eq!(s.execute("publish.status", &json!({"collection": coll})).unwrap()["pending"], 0);
+    // moving it is
+    let r = s.execute("publish.updateService", &json!({"service": sid, "dir": new.to_string_lossy()})).unwrap();
+    assert_eq!(r["linksCleared"], true, "{r}");
+    assert_eq!(s.catalog.remote_links().iter().filter(|r| r.service == lcc_publish::SERVICE).count(), 0, "no link to a place that is gone");
+    let st = s.execute("publish.status", &json!({"collection": coll})).unwrap();
+    assert_eq!(st["new"], json!([ids[0]]), "the photo is not published at the new place: {st}");
+    assert_eq!(files(&old.join("Web")), vec!["p0.jpg"], "the old files stay");
+    assert_eq!(std::fs::read(new.join("Web").join("p0.jpg")).unwrap(), b"the user's own file", "and the user's own file is untouched");
+    // keepLinks keeps them
+    s.execute("publish.run", &json!({"collection": coll})).unwrap();
+    let r = s.execute("publish.updateService", &json!({"service": sid, "dir": old.to_string_lossy(), "keepLinks": true})).unwrap();
+    assert_eq!(r["linksCleared"], false);
+    assert_eq!(s.catalog.remote_links().iter().filter(|r| r.service == lcc_publish::SERVICE).count(), 1);
+}
+
 /// A smart published collection (Lightroom: Create Smart Collection… in a publish service) publishes the photos its
 /// rules match: a photo that starts matching is new, one that stops matching is taken off the service.
 #[test]

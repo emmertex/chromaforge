@@ -100,7 +100,22 @@ impl DevelopSettings {
     pub fn from_untrusted_json(v: &Value) -> Result<DevelopSettings, serde_json::Error> {
         let mut s = DevelopSettings::from_json(v)?;
         s.keep_in_range(&DevelopSettings::default());
+        s.renumber_duplicate_mask_ids();
         Ok(s)
+    }
+
+    /// Masks that share an id (a hand-edited or merged sidecar) take fresh ones, past the largest: every command
+    /// finds a mask by its id, so the second of two would never be reached.
+    pub fn renumber_duplicate_mask_ids(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let mut next = self.masks.iter().map(|m| m.id).max().unwrap_or(0);
+        for m in &mut self.masks {
+            if !seen.insert(m.id) {
+                next = next.saturating_add(1);
+                m.id = next;
+                seen.insert(next);
+            }
+        }
     }
 
     /// [`Self::from_untrusted_json`] that does not lose the whole document to one key it cannot read (a field of the
@@ -130,7 +145,8 @@ impl DevelopSettings {
                 }
                 let kept = Value::Object(kept);
                 // (each key read on its own; read together they could still not, in which case the whole error stands)
-                let settings = DevelopSettings::default().merged(&kept).map_err(|_| whole)?;
+                let mut settings = DevelopSettings::default().merged(&kept).map_err(|_| whole)?;
+                settings.renumber_duplicate_mask_ids();
                 Ok(ReadableSettings { settings, kept, dropped })
             }
         }
@@ -161,7 +177,9 @@ impl DevelopSettings {
         if !doc.contains_key("process") {
             doc.insert("process".to_string(), serde_json::to_value(ProcessVersion::legacy()).unwrap_or(Value::Null));
         }
-        DevelopSettings::default().merged(&Value::Object(doc))
+        let mut merged = DevelopSettings::default().merged(&Value::Object(doc))?;
+        merged.renumber_duplicate_mask_ids();
+        Ok(merged)
     }
 
     /// Merge a partial JSON object into these settings (fields not mentioned are kept). A white balance that
@@ -615,6 +633,20 @@ mod tests {
         // within the limits, nothing changes
         let few = json!({"masks": [{"id": 3, "components": [linear.clone(), linear]}], "redEye": []});
         assert_eq!(DevelopSettings::from_json(&few).unwrap().masks[0].components.len(), 2);
+    }
+
+    /// Audit ENG-15: masks that share an id in a sidecar's settings get distinct ones.
+    #[test]
+    fn a_sidecars_duplicate_mask_ids_are_made_distinct() {
+        let mask = |id: u32, name: &str| serde_json::json!({"id": id, "name": name});
+        let v = serde_json::json!({"masks": [mask(3, "A"), mask(3, "B"), mask(4, "C"), mask(3, "D")]});
+        let s = DevelopSettings::from_untrusted_json(&v).unwrap();
+        let ids: Vec<u32> = s.masks.iter().map(|m| m.id).collect();
+        assert_eq!(ids[0], 3, "the first keeps its id");
+        assert_eq!(ids[2], 4);
+        let distinct: std::collections::HashSet<u32> = ids.iter().copied().collect();
+        assert_eq!(distinct.len(), 4, "{ids:?}");
+        assert_eq!(s.masks.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["A", "B", "C", "D"], "order and names kept");
     }
 
     /// `over_list_limits` and `cap_lists` cover the same lists: settings built in code past every

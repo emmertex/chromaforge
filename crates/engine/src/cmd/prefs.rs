@@ -275,7 +275,9 @@ fn set_import_default(s: &mut Session, p: &Value) -> Result<Value> {
             pid
         }
         None => {
-            let pid = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            // (the list's length comes round again once a preset is deleted, so the id is checked against the list)
+            let base = format!("user.{}.{}", s.presets.len(), name.to_lowercase().replace(' ', "-"));
+            let pid = crate::app_store::free_id(&base, |id| s.presets.iter().any(|x| x.id == id));
             let mut fresh = Preset::from_settings(&pid, &name, "User Presets", &d, &groups);
             s.portable_settings(&mut fresh.settings);
             s.presets.push(fresh);

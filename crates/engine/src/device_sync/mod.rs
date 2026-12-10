@@ -192,6 +192,9 @@ pub(crate) struct Lib {
 pub struct State {
     /// `<settings>/sync/peers.json`; `None` keeps the feature off (tests, `--memory`).
     pub store_path: Option<PathBuf>,
+    /// Who can reach the service: 127.0.0.1 only unless [`Session::with_default_peers`] (the app)
+    /// asked for the local network, so a test never opens a listener a firewall asks about.
+    pub reach: lcc_peer::Reach,
     /// The multicast DNS port; `None` = [`lcc_peer::beacon::PORT`] (5353; tests use their own).
     pub port: Option<u16>,
     /// How often exchanges start; `None` = [`EXCHANGE_EVERY`] (tests go faster).
@@ -235,7 +238,8 @@ impl State {
     fn ensure(&mut self, activity: &Activity) -> Result<&Arc<lcc_peer::Service>> {
         if self.service.is_none() {
             let path = self.store_path.clone().ok_or_else(|| EngineError::Other("sync needs a settings folder".into()))?;
-            let svc = Arc::new(lcc_peer::Service::start(path, &default_device_name(), self.port.unwrap_or(lcc_peer::beacon::PORT)).map_err(other)?);
+            let port = self.port.unwrap_or(lcc_peer::beacon::PORT);
+            let svc = Arc::new(lcc_peer::Service::start(path, &default_device_name(), port, self.reach).map_err(other)?);
             let hub = Arc::new(Hub {
                 me: svc.device_id(),
                 activity: activity.clone(),
@@ -285,8 +289,10 @@ impl State {
 }
 
 impl Session {
-    /// Keep the sync identity and paired devices in `<settings>/sync/peers.json`.
+    /// Keep the sync identity and paired devices in `<settings>/sync/peers.json`, and find other
+    /// devices on the local network.
     pub fn with_default_peers(mut self) -> Self {
+        self.device_sync.reach = lcc_peer::Reach::Lan;
         self.device_sync.store_path = crate::config::config_dir().map(|d| d.join("sync").join("peers.json"));
         self
     }

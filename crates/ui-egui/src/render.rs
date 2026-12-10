@@ -798,6 +798,11 @@ impl Renderer {
         self.thumb_inputs.get(&photo.id).filter(|(old, ..)| old.as_ptr() == Arc::as_ptr(photo)).map(|(_, size, ..)| *size)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_priority(&self, slot: Slot) -> Option<u32> {
+        self.pending.get(&slot).map(|p| p.1)
+    }
+
     pub fn thumb_current(&self, photo: &Arc<lcc_catalog::Photo>, bucket: usize, priority: u32) -> bool {
         let Some(&(ref old, size, key, quick)) = self.thumb_inputs.get(&photo.id) else { return false };
         // a larger thumbnail serves a smaller request: two views of the same photo asking for different sizes (the
@@ -2687,6 +2692,7 @@ mod thumbnail_tests {
     fn queued_quick_thumbnail(id: PhotoId) -> (Arc<Photo>, QuickJob) {
         let mut session = Session::new();
         session.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
+        let loader = session.media.preview_loader.clone().unwrap();
         let mut raw = (*photo()).clone();
         raw.id = id;
         raw.kind = lcc_catalog::MediaKind::Raw;
@@ -2694,7 +2700,24 @@ mod thumbnail_tests {
         session.catalog.apply(Op::AddPhoto { photo: Box::new(raw) }).unwrap();
         let p = session.catalog.photo(id).unwrap().clone();
         let job = session.thumb_job(id, 384).unwrap();
-        (p, session.quick_thumb_job(&job).unwrap())
+        // (no view of a photo shows its camera JPEG first any more; the import dialog's cells still do, as a quick job
+        // like this one, so the queue's handling of such a stand-in is checked with one built by hand)
+        let quick = QuickJob {
+            request_id: 0,
+            photo: id,
+            key: job.key,
+            cached: Vec::new(),
+            embedded: Some(("a.cr3".into(), loader, 384)),
+            embedded_cache: None,
+            embedded_on_disk: false,
+            small: Some(Box::new(job)),
+            latest: Vec::new(),
+            fit: None,
+            draft: None,
+            want: None,
+            kept: None,
+        };
+        (p, quick)
     }
 
     #[test]
@@ -2983,6 +3006,13 @@ mod thumbnail_tests {
     fn take_job(work: &std::rc::Rc<std::cell::RefCell<Work>>) -> (Slot, RenderJob) {
         work.borrow_mut().jobs.pop().unwrap()
     }
+    /// Photo `id`'s thumbnail (at `edge`) as an earlier render left it in the cache: a stand-in that is the photo's own
+    /// render, shown at once and final (the app has no other kind of first picture for a raw).
+    fn cache_thumb(session: &mut Session, id: PhotoId, edge: usize, rgba: [u8; 4]) {
+        let job = session.thumb_job(id, edge).unwrap();
+        let (cache, key) = job.cache.clone().unwrap();
+        cache.put(key, Arc::new(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![rgba; 16] }));
+    }
 
     /// The loupe's stand-ins made ahead are taken over at the step (no job, the texture
     /// at once), a photo still wanted keeps its slot as the photos shift, and a step to a photo whose
@@ -2999,6 +3029,8 @@ mod thumbnail_tests {
         let raw = |id: u64| {
             let mut p = Photo::new(PhotoId(id), Source::File { path: format!("r{id}.cr3") }, &format!("r{id}.cr3"), "CR3", 6000, 4000, "2026-01-01");
             p.kind = lcc_catalog::MediaKind::Raw;
+            // (browsed: only a photo not imported stands in with its camera JPEG)
+            p.local = true;
             p.develop = Arc::new(p.camera_defaults());
             p
         };
@@ -3264,15 +3296,16 @@ mod thumbnail_tests {
         std::fs::remove_file(replacement).unwrap();
     }
 
-    /// An edited raw: a fast draft of its edit from the camera JPEG (never the camera JPEG itself,
-    /// unedited) is the cell's first picture, ahead of every render, and the real thumbnail behind
-    /// it is background work that waits while another cell on screen still lacks its first picture.
+    /// An edited raw never rendered: the render of its edit is the cell's first picture (never the camera JPEG, which
+    /// is unedited, nor a draft developed from it that the render would then change), asked for once at the priority of
+    /// a cell on screen, and it is the work the on-screen cell waits for.
     #[test]
-    fn an_edited_raw_shows_a_draft_of_its_edit_first_and_the_render_waits_behind_the_stand_ins() {
+    fn an_edited_raw_never_rendered_has_its_render_as_the_first_picture() {
         let mut s = Session::new();
         s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        raw.local = true;
         let mut d = raw.camera_defaults();
         d.light.exposure = 0.3;
         raw.develop = Arc::new(d);
@@ -3281,39 +3314,32 @@ mod thumbnail_tests {
         let id = PhotoId(1);
         assert!(!app.session.embedded_thumb_is_final(app.session.catalog.photo(id).unwrap()));
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
-        assert_eq!(app.renderer.pending[&Slot::ThumbQuick(id)].1, crate::panels::grid::STAND_IN_ON_SCREEN, "the stand-in comes before renders");
-        assert!(work.borrow().jobs.is_empty(), "no raw render before the stand-in");
+        assert!(!app.renderer.is_pending(Slot::ThumbQuick(id)), "no stand-in from the camera JPEG");
+        assert!(app.renderer.is_pending(Slot::Thumb(id)), "the render is the first picture");
         // the cell on screen has no picture yet: background work waits for it
         crate::panels::grid::note_cell(&mut app, id);
         assert!(app.pictures_busy(app.renderer.frame()));
-        assert!(lcc_engine::prep::pictures_busy());
-        assert_eq!(app.renderer.pool.run_inline(1), 1);
-        app.renderer.poll(&ctx, &mut app.session);
-        assert_eq!(app.renderer.thumb(id).and_then(|t| t.quick), Some(QuickSource::Draft), "the draft of the edit is on screen");
-        // another cell still waits for its picture in this frame: the real render is held back
-        app.pictures_missing(app.renderer.frame());
-        crate::panels::grid::request_thumb(&mut app, id, 384, 10);
-        assert!(work.borrow().jobs.is_empty(), "the real thumbnail waits while a cell lacks its first picture");
-        // a couple of frames later every cell has one: the real render follows, at background priority
-        app.renderer.poll(&ctx, &mut app.session);
-        app.renderer.poll(&ctx, &mut app.session);
-        assert!(!app.pictures_busy(app.renderer.frame()));
-        crate::panels::grid::request_thumb(&mut app, id, 384, 10);
-        let (slot, _) = take_job(&work);
-        assert_eq!(slot, Slot::Thumb(id), "the edit is rendered behind the stand-in");
-        assert_eq!(app.renderer.thumb(id).and_then(|t| t.quick), Some(QuickSource::Draft), "the stand-in stays until then");
+        let (slot, job) = take_job(&work);
+        assert_eq!(slot, Slot::Thumb(id));
+        assert_eq!(job.settings.light.exposure, 0.3, "a render of the edit");
+        finish(&mut app, &work, &ctx, slot, job.run());
+        assert!(app.renderer.thumb(id).is_some_and(|t| t.quick.is_none()), "its picture is the render, not a stand-in");
     }
 
     #[test]
     fn grid_queued_standin_changes_priority_without_restarting() {
-        let mut s = Session::new();
-        s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
+        // a raw whose thumbnail an earlier render left in the cache: that render is the cell's stand-in (final: it is the
+        // photo's own picture)
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
-        raw.develop = Arc::new(raw.camera_defaults());
-        let (mut app, work, ctx) = fixture_with(s, raw);
+        raw.local = true;
+        let mut d = raw.camera_defaults();
+        d.light.exposure = 0.3;
+        raw.develop = Arc::new(d);
+        let (mut app, work, ctx) = fixture_with(Session::new(), raw);
         app.renderer.pool = JobPool::new(0); // deterministic: no quick job starts until run_inline
         let id = PhotoId(1);
+        cache_thumb(&mut app.session, id, 384, [200, 100, 50, 255]);
         let slot = Slot::ThumbQuick(id);
 
         crate::panels::grid::request_thumb(&mut app, id, 384, 5);
@@ -3336,15 +3362,16 @@ mod thumbnail_tests {
         assert_eq!(app.renderer.requests[&slot].id, request_id);
         assert_eq!(app.renderer.pool.queued(), 0);
         app.renderer.poll(&ctx, &mut app.session);
-        assert_eq!(app.renderer.textures[&slot].quick, Some(QuickSource::Embedded));
+        // the cached render is the photo's own picture: installed as its thumbnail, not as a stand-in
+        assert_eq!(app.renderer.textures[&Slot::Thumb(id)].quick, Some(QuickSource::Cached));
 
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
         crate::panels::grid::request_thumb(&mut app, id, 384, 5);
         assert_eq!(app.renderer.thumb_jobs_built, built);
         assert_eq!(app.renderer.pool.queued(), 0);
         assert!(!app.renderer.is_pending(Slot::Thumb(id)));
-        assert!(!app.renderer.textures.contains_key(&Slot::Thumb(id)));
-        assert!(work.borrow().jobs.is_empty(), "the final embedded thumbnail needs no real render");
+        assert!(!app.renderer.textures.contains_key(&slot));
+        assert!(work.borrow().jobs.is_empty(), "the cached thumbnail needs no real render");
     }
 
     #[test]
@@ -3482,49 +3509,35 @@ mod thumbnail_tests {
     }
 
     #[test]
-    fn raw_quick_path_frames_build_no_jobs() {
-        // an unedited raw: the grid shows its embedded preview (held here until released) and stops
-        // there — the camera JPEG at 4 416 × 2 944 already covers a 512 px thumbnail, so decoding the
-        // whole raw behind it only costs the file read (45 s a photo on a 1.2 MB/s share)
-        let gate = Arc::new(std::sync::Mutex::new(()));
-        let held = gate.lock().unwrap();
+    fn raw_thumbnail_frames_build_no_extra_jobs() {
+        // a raw as shot, browsed or imported: its thumbnail is rendered, never its camera JPEG (which the render would
+        // then replace with another colour, tone and framing). The grid asking every frame neither rebuilds the job nor
+        // starts a stand-in, and the camera JPEG is never read
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut s = Session::new();
-        let g = gate.clone();
+        let r = reads.clone();
         s.media.preview_loader = Some(Arc::new(move |_: &str, _| {
-            drop(g.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })
         }));
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
+        raw.local = true;
         raw.develop = Arc::new(raw.camera_defaults());
-        let (mut app, _, ctx) = fixture_with(s, raw);
+        let (mut app, _, _ctx) = fixture_with(s, raw);
         app.renderer.set_offload(Box::new(Blocked));
-        let quick = Slot::ThumbQuick(PhotoId(1));
-        // the stand-in is running
         for _ in 0..180 {
             request(&mut app);
         }
-        assert!(app.renderer.is_pending(quick));
         assert_eq!(app.renderer.thumb_jobs_built, 1);
-        drop(held);
-        let t0 = std::time::Instant::now();
-        while !app.renderer.textures.contains_key(&quick) {
-            assert!(t0.elapsed() < std::time::Duration::from_secs(60), "the embedded preview never arrived");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            app.renderer.poll(&ctx, &mut app.session);
-        }
-        // the embedded preview is the thumbnail: no real render is queued behind it, and the grid
-        // asking every frame neither rebuilds the job nor re-requests the preview
-        for _ in 0..180 {
-            request(&mut app);
-        }
-        assert_eq!(app.renderer.thumb_jobs_built, 1, "an unedited raw's embedded preview is the thumbnail");
-        assert!(app.renderer.queue.is_empty(), "nothing is decoded behind it");
-        assert!(!app.renderer.is_pending(Slot::Thumb(PhotoId(1))));
+        assert!(!app.renderer.is_pending(Slot::ThumbQuick(PhotoId(1))), "no stand-in from the camera JPEG");
+        assert!(app.renderer.is_pending(Slot::Thumb(PhotoId(1))) || !app.renderer.queue.is_empty(), "the thumbnail is rendered");
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0, "the camera JPEG is never read for the cell");
 
-        // an edit takes the embedded preview out of the picture: the real thumbnail is rendered then
+        // an edit renders its thumbnail the same way
         let mut edited = (*photo()).clone();
         edited.kind = lcc_catalog::MediaKind::Raw;
+        edited.local = true;
         edited.develop = Arc::new({
             let mut d = edited.camera_defaults();
             d.light.exposure = 0.5;
@@ -4236,15 +4249,18 @@ mod thumbnail_tests {
     }
 
     #[test]
-    fn undo_to_embedded_thumb_rejects_late_full_render() {
-        let mut s = Session::new();
-        s.media.preview_loader = Some(Arc::new(|_, _| Some(lcc_raster::Rgba8 { width: 4, height: 4, data: vec![[200, 100, 50, 255]; 16] })));
+    fn undo_to_a_cached_thumb_rejects_late_full_render() {
+        // settings A: a raw whose thumbnail an earlier render left in the cache (final: no render behind it)
         let mut raw = (*photo()).clone();
         raw.kind = lcc_catalog::MediaKind::Raw;
-        raw.develop = Arc::new(raw.camera_defaults());
-        let (mut app, work, ctx) = fixture_with(s, raw);
+        raw.local = true;
+        let mut d = raw.camera_defaults();
+        d.light.exposure = 0.3;
+        raw.develop = Arc::new(d);
+        let (mut app, work, ctx) = fixture_with(Session::new(), raw);
         app.renderer.pool = JobPool::new(0);
         let id = PhotoId(1);
+        cache_thumb(&mut app.session, id, 384, [200, 100, 50, 255]);
         let quick_slot = Slot::ThumbQuick(id);
         let full_slot = Slot::Thumb(id);
         let settings_a = app.session.catalog.photo(id).unwrap().develop.clone();
@@ -4254,17 +4270,16 @@ mod thumbnail_tests {
         app.renderer.poll(&ctx, &mut app.session);
         let (key_a, pixels_a) = {
             let shown = app.renderer.thumb(id).unwrap();
-            assert_eq!(shown.quick, Some(QuickSource::Embedded));
+            assert_eq!(shown.quick, Some(QuickSource::Cached));
             (shown.key, shown.pixels.as_ref().unwrap().pixels.clone())
         };
-        assert!(app.renderer.textures.contains_key(&quick_slot));
-        assert!(!app.renderer.textures.contains_key(&full_slot));
+        assert!(app.renderer.textures.contains_key(&full_slot), "the cached render is the photo's thumbnail");
+        assert!(!app.renderer.textures.contains_key(&quick_slot));
         assert!(work.borrow().jobs.is_empty());
 
         let mut settings_b = (*settings_a).clone();
         settings_b.light.exposure += 0.5;
         app.session.commit("Exposure", Op::SetDevelop { id, settings: Arc::new(settings_b), label: "Exposure".into(), edited: None }).unwrap();
-        assert!(!app.session.embedded_thumb_is_final(app.session.catalog.photo(id).unwrap()));
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
         // Manual owns dispatched jobs: hold B until the real Undo command restores A.
         let (slot, held_b) = take_job(&work);
@@ -4275,15 +4290,23 @@ mod thumbnail_tests {
 
         app.run("edit.undo", serde_json::json!({})).unwrap();
         assert_eq!(app.session.catalog.photo(id).unwrap().develop.as_ref(), settings_a.as_ref());
-        assert!(app.session.embedded_thumb_is_final(app.session.catalog.photo(id).unwrap()));
         crate::panels::grid::request_thumb(&mut app, id, 384, 10);
         {
             let restored = app.renderer.thumb(id).unwrap();
             assert_eq!(restored.key, key_a);
             assert_eq!(restored.pixels.as_ref().unwrap().pixels, pixels_a);
-            assert_eq!(restored.quick, Some(QuickSource::Embedded));
+            assert_eq!(restored.quick, Some(QuickSource::Cached));
         }
-        assert!(work.borrow().jobs.is_empty(), "restoring embedded-final A needs no full render");
+        // as for any undo over a pending edit, A may be asked for again to supersede B: that job is answered by the
+        // cache (the stored picture comes back, nothing is rendered)
+        let again = std::mem::take(&mut work.borrow_mut().jobs);
+        assert!(again.len() <= 1, "one request for A at most");
+        for (s, job) in again {
+            assert_eq!((s, job.key), (full_slot, key_a));
+            let result = job.run();
+            assert_eq!(color_image(&result.rendered.as_ref().unwrap().image).pixels, pixels_a, "the cached picture, not a new render");
+            finish(&mut app, &work, &ctx, s, result);
+        }
         assert_eq!(app.renderer.pool.queued(), 0);
 
         let result_b = held_b.run();
@@ -4293,12 +4316,10 @@ mod thumbnail_tests {
         finish(&mut app, &work, &ctx, slot, result_b);
 
         let shown = app.renderer.thumb(id).unwrap();
-        assert_eq!(shown.key, key_a, "late edited Thumb(B) must not replace restored embedded ThumbQuick(A)");
+        assert_eq!(shown.key, key_a, "late edited Thumb(B) must not replace the restored cached thumbnail of A");
         assert_eq!(shown.pixels.as_ref().unwrap().pixels, pixels_a);
-        assert_eq!(shown.quick, Some(QuickSource::Embedded));
-        let quick = app.renderer.textures.get(&quick_slot).expect("the correct embedded thumbnail must remain installed");
+        let quick = app.renderer.textures.get(&full_slot).expect("the correct cached thumbnail must remain installed");
         assert_eq!(quick.key, key_a);
-        assert_eq!(quick.quick, Some(QuickSource::Embedded));
         assert_eq!(quick.pixels.as_ref().unwrap().pixels, pixels_a);
         assert!(!app.renderer.is_pending(full_slot));
     }

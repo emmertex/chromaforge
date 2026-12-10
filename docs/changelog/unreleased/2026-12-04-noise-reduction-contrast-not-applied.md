@@ -1,3 +1,0 @@
-## Fixes
-
-- **The manual says what Noise Reduction Contrast does, which is nothing yet:** the slider is stored with the edit and a Lightroom value is imported and kept, but no part of the render reads it, so moving it changes no pixel. The feature checklist no longer counts luminance noise reduction as complete, and a new test fails when a slider changes nothing in the render of a test scene, so the next one is caught; it exempts only a short list whose readers lie outside that render (the raw decode's pixel fixes, the denoise model, the vignetting calibration's Amount), each with the test that covers it.

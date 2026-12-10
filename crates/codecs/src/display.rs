@@ -249,15 +249,23 @@ fn from_linear(t: &Trc, y: f32) -> f32 {
 
 fn apply(x: &Arc<Transform8BitExecutor>, img: &mut Rgba8) -> Result<(), String> {
     const CHUNK: usize = 1 << 14; // pixels
-    let src = img.data.clone();
-    let run = |s: &[[u8; 4]], d: &mut [[u8; 4]]| guarded(|| x.transform(s.as_flattened(), d.as_flattened_mut()).ok()).is_some();
+    // Each worker copies one chunk at a time into its own scratch buffer and transforms it back into place, so the
+    // extra memory is a chunk per thread rather than a copy of the whole image.
+    let run = |scratch: &mut Vec<[u8; 4]>, d: &mut [[u8; 4]]| {
+        scratch.clear();
+        scratch.extend_from_slice(d);
+        guarded(|| x.transform(scratch.as_flattened(), d.as_flattened_mut()).ok()).is_some()
+    };
     #[cfg(feature = "parallel")]
     let ok = {
         use rayon::prelude::*;
-        src.par_chunks(CHUNK).zip(img.data.par_chunks_mut(CHUNK)).all(|(s, d)| run(s, d))
+        img.data.par_chunks_mut(CHUNK).map_init(|| Vec::with_capacity(CHUNK), run).all(|ok| ok)
     };
     #[cfg(not(feature = "parallel"))]
-    let ok = src.chunks(CHUNK).zip(img.data.chunks_mut(CHUNK)).all(|(s, d)| run(s, d));
+    let ok = {
+        let mut scratch = Vec::with_capacity(CHUNK);
+        img.data.chunks_mut(CHUNK).all(|d| run(&mut scratch, d))
+    };
     if ok { Ok(()) } else { Err("display profile transform failed".into()) }
 }
 

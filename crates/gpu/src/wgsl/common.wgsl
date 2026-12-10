@@ -22,16 +22,15 @@ fn is_nan(x: f32) -> bool {
 // `lcc_raster::smoothstep`, the one rule for every kernel (the CPU's doc is the contract, `ctx`'s parity test the check):
 // edges that meet (or a NaN edge) are a hard step at e1 (a pixel on the edge is 1), descending edges are the falling
 // curve, a NaN x stays NaN.
+// Branch-free on purpose: the same rule written with early returns miscompiles on the DX12 software adapter (WARP) once
+// it is inlined into the big kernels (47 of the equivalence tests rendered wrong), so every case is a `select`.
 fn sstep(e0: f32, e1: f32, x: f32) -> f32 {
     let width = e1 - e0;
-    if (width == 0.0 || is_nan(width)) {
-        return select(1.0, 0.0, !is_nan(x) && !is_nan(e1) && x < e1);
-    }
-    if (is_nan(x)) {
-        return x;
-    }
-    let t = clamp((x - e0) / width, 0.0, 1.0);
-    return t * t * (3.0 - 2.0 * t);
+    let hard = width == 0.0 || is_nan(width);
+    let t = clamp((x - e0) / select(width, 1.0, hard), 0.0, 1.0);
+    let curve = select(t * t * (3.0 - 2.0 * t), x, is_nan(x));
+    let step_v = select(1.0, 0.0, !is_nan(x) && !is_nan(e1) && x < e1);
+    return select(curve, step_v, hard);
 }
 
 fn rem_euclid(a: f32, b: f32) -> f32 {
