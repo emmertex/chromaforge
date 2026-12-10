@@ -12,8 +12,6 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
-/// Modify the active photo's settings with `f` and commit (or preview during an interaction).
-/// Auto's tone and colour numbers onto a photo's settings.
 fn set_auto_tone(d: &mut DevelopSettings, a: &lcc_pipeline::auto::AutoTone) {
     d.light.exposure = a.exposure;
     d.light.contrast = a.contrast;
@@ -33,9 +31,7 @@ fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettin
     ok()
 }
 
-/// `develop.profile` with a camera profile (OneSlips, LR-PROF-LAYERS `dcp_profiles::choose`): it becomes the photo's
-/// camera profile (`profile.camera`). One with a look of its own (tone curve, look table) comes with that look, "As
-/// profile": the look goes back to the default, so no look of the app's is stacked on it. One without keeps the look.
+/// `develop.profile` for camera profile: resets look to default only if the profile carries its own look.
 fn choose_camera_profile(s: &mut Session, id: &str) -> Result<Value> {
     const C: &str = "develop.profile";
     let profile = crate::camera_profiles::choice_profile(id);
@@ -52,10 +48,7 @@ fn choose_camera_profile(s: &mut Session, id: &str) -> Result<Value> {
     })
 }
 
-/// `d` (photo with source `info`, crop frame `dims`) with control `ctl` moved by `delta` from its
-/// own value: white balance on the photo's own scale (As Shot read as the file's white first),
-/// clamped to the control's range. Quick Develop and the live multi-photo edit use it, so every
-/// photo moves by the same amount whatever its starting point.
+/// Offset `ctl` by `delta` on `d` (WB uses photo's own scale, clamped to control range).
 fn nudge(info: &lcc_pipeline::SourceInfo, dims: (f64, f64), d: &DevelopSettings, ctl: &str, delta: f64, default: f64) -> DevelopSettings {
     let mut nd = d.clone();
     let wb = ctl == "wb.temp" || ctl == "wb.tint";
@@ -88,8 +81,6 @@ pub(super) fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGrou
     }
 }
 
-/// `groups` (whole groups) and `settings` (single settings of a group: `light.exposure`,
-/// `detail.sharpening`…; `develop.settingItems` lists them) as one pick; `None` when neither is given.
 fn pick_param(p: &Value, c: &str) -> Result<Option<SettingsPick>> {
     let groups = groups_param(p, c)?;
     let settings: Option<Vec<String>> = match p.get("settings") {
@@ -106,7 +97,6 @@ fn pick_param(p: &Value, c: &str) -> Result<Option<SettingsPick>> {
     Ok(Some(SettingsPick { groups: groups.unwrap_or_default(), settings }.normalized()))
 }
 
-/// `masks` (Copy: which of the photo's masks, by id); `None` when not given.
 fn mask_ids_param(p: &Value, c: &str) -> Result<Option<Vec<u32>>> {
     match p.get("masks") {
         None | Some(Value::Null) => Ok(None),
@@ -119,8 +109,7 @@ fn mask_ids_param(p: &Value, c: &str) -> Result<Option<Vec<u32>>> {
     }
 }
 
-/// A preset group named like `name` (trimmed, any case) that exists already, else `name` trimmed:
-/// typing "wedding " never makes a second "Wedding" group.
+/// Case-insensitive match against existing preset groups, else trimmed `name`.
 pub(crate) fn existing_preset_group(s: &Session, name: &str) -> String {
     let name = name.trim();
     let same = |g: &str| g.trim().eq_ignore_ascii_case(name);
@@ -133,17 +122,14 @@ pub(crate) fn existing_preset_group(s: &Session, name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// Remember the dialogs' choices (saved with the store or the library; a failed save is logged,
-/// the command itself went through).
+/// Persist dialog choices (logs on failure; command still succeeds).
 fn remember_dialogs(s: &mut Session) {
     if let Err(e) = s.save_prefs() {
         log::error!("dialogs: remembering the choices: {e}");
     }
 }
 
-/// The leaves of `a` that differ from `b` (same shape), as a partial JSON object: `None` when they
-/// are equal. Used to store only what a batch-edit recipe names, so applying the saved preset
-/// later never overrides the settings the recipe doesn't name.
+/// Partial JSON of leaves in `a` differing from `b` (`None` if equal).
 fn partial_diff(a: &Value, b: &Value) -> Option<Value> {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
@@ -159,10 +145,7 @@ fn partial_diff(a: &Value, b: &Value) -> Option<Value> {
     }
 }
 
-/// The partial settings a batch-edit recipe names, with the values the import would give (clamped
-/// by the control specs). Each named control is compared with the same control at a value it is not
-/// set to, so a control the recipe sets to its default (a reset) is stored too, and nothing else is.
-/// `None` when the recipe names nothing that is stored, or a control that cannot be written.
+/// Partial JSON for a batch-edit recipe (clamped, includes explicit resets to default).
 fn recipe_partial(recipe: &[(String, f64)]) -> Option<Value> {
     let (mut named, mut other) = (DevelopSettings::default(), DevelopSettings::default());
     for (id, v) in recipe {
@@ -179,7 +162,6 @@ fn recipe_partial(recipe: &[(String, f64)]) -> Option<Value> {
     partial_diff(&named.to_json(), &other.to_json())
 }
 
-/// The longest name or group a saved recipe preset may have (characters).
 const MAX_PRESET_TEXT: usize = 100;
 
 pub(crate) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
@@ -189,17 +171,13 @@ pub(crate) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
     if o.swaps_axes() { (h, w) } else { (w, h) }
 }
 
-/// Photo `id`'s frame as oriented with `orientation`; `None` when the catalog doesn't know its size.
 fn oriented_dims(s: &Session, id: PhotoId, orientation: lcc_geom::Orientation) -> Option<(f64, f64)> {
     let p = s.catalog.photo(id)?;
     let (w, h) = (p.width as f64, p.height as f64);
     (w > 0.0 && h > 0.0).then_some(if orientation.swaps_axes() { (h, w) } else { (w, h) })
 }
 
-/// Paste, Paste from Previous and Sync Settings: when `partial` carries a crop, photo `id`'s pasted settings take
-/// the crop `src` (made on a frame `from`) refitted to `id`'s frame as the paste orients it (the Crop group carries
-/// the orientation), as Auto Sync does ([`crate::sync_same::synced_crop`], upstream #3148). Without both frames the
-/// crop goes on as it is.
+/// Refit pasted crop `src` from `from` frame to `id`'s oriented frame (upstream #3148).
 fn refit_pasted_crop(s: &Session, partial: &Value, src: &lcc_develop::Crop, from: Option<(f64, f64)>, id: PhotoId, pasted: &mut DevelopSettings) {
     if partial.get("crop").is_none() {
         return;
@@ -209,10 +187,7 @@ fn refit_pasted_crop(s: &Session, partial: &Value, src: &lcc_develop::Crop, from
     }
 }
 
-/// Sets photo `id`'s crop as `crop.set` does (`c` names the command in errors): `rect` `[x0, y0,
-/// x1, y1]` normalized in the straightened frame (any order), `angle` in degrees (clamped to ±45°).
-/// A new angle alone turns the crop as Straighten does; a rect is fitted inside the photo. One
-/// History step ("Crop"). Returns the crop as set.
+/// Set `id`'s crop (`rect` normalized, `angle` clamped ±45°); records one "Crop" history step.
 pub(crate) fn set_crop_of(s: &mut Session, id: PhotoId, c: &str, rect: Option<[f64; 4]>, angle: Option<f64>) -> Result<CropGeometry> {
     if s.catalog.photo(id).is_none() {
         return Err(bad(c, format!("no photo {}", id.0)));
@@ -251,9 +226,7 @@ pub(crate) fn set_crop_of(s: &mut Session, id: PhotoId, c: &str, rect: Option<[f
     Ok(geometry)
 }
 
-/// After a generic control write (`develop.set`, `develop.adjust`, …) that touched `crop.angle`:
-/// refit the crop as `crop.straighten` does, from the crop it had `before`, so the box never takes in
-/// canvas outside the photo (issue #742).
+/// Refit crop after `crop.angle` write so box stays inside photo (#742).
 fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings, (w, h): (f64, f64)) {
     if touched {
         d.crop.geometry = if d.crop.extend {
@@ -266,17 +239,12 @@ fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings
 
 const CROP_ANGLE: &str = "crop.angle";
 
-/// Whether a white balance mode renders its own white instead of the numbers stored on the photo: `As Shot`
-/// renders the source's as-shot white, and on a raw edited in Kelvin a named preset renders its own Kelvin / tint
-/// ([`WbMode::preset`]). Either way a number written into `temp` / `tint` is stored but read by nothing, so the
-/// panel shows the number while the render uses the mode's white. `Custom` reads its stored numbers, and so does
-/// `Auto` on such a raw: its white is resolved and stored when the mode is set (`develop.wb`), not at render time.
+/// True when `mode` ignores stored `temp`/`tint` (`As Shot`, or named preset on Kelvin raw).
 fn wb_mode_ignores_its_numbers(mode: WbMode, info: &lcc_pipeline::SourceInfo) -> bool {
     mode == WbMode::AsShot || (info.raw && !info.relative_wb && mode.preset().is_some())
 }
 
-/// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the only partial
-/// [`prepare_photo_for_wb_partial`] prepares a photo for (so callers can skip reading the source's facts otherwise).
+/// True if `partial` names exactly one of `temp`/`tint` (needs `prepare_photo_for_wb_partial`).
 pub(crate) fn wb_partial_names_one_number(partial: &Value) -> bool {
     partial.get("wb").and_then(Value::as_object).is_some_and(|wb| wb.contains_key("temp") != wb.contains_key("tint"))
 }
@@ -653,42 +621,44 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(())
             })
         }),
-        cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
-            let ids = s.targets(p)?;
-            let ops = ids
-                .iter()
-                .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
-                .filter_map(|(id, _d)| {
-                    // back to the photo's import defaults when a default preset gave it its look
-                    let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
-                    let fresh = match look {
-                        Some(l) => (*l).clone(),
-                        None => {
-                            // the photo's built-in defaults (raws: capture sharpening and colour noise
-                            // reduction, embedded lens corrections), as at import, with the white balance
-                            // of its current as-shot reference
-                            let info = s.source_info(id);
-                            let defaults = s.catalog.photo(id).map(|p| p.camera_defaults()).unwrap_or_default();
-                            let mut fresh = DevelopSettings {
-                                wb: lcc_develop::WhiteBalance {
-                                    mode: WbMode::AsShot,
-                                    temp: info.as_shot_temp,
-                                    tint: info.as_shot_tint,
-                                    ..Default::default()
-                                },
-                                ..defaults
-                            };
-                            lcc_pipeline::local::normalize_wb(&mut fresh, &info);
-                            fresh
-                        }
-                    };
-                    // a fresh start renders with the current process (a section or slider reset doesn't change it)
-                    s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
-                })
-                .collect();
-            s.commit("Reset", Op::Batch { ops })?;
-            ok()
-        }),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!("develop.reset", "Reset Edits", ["Photo"], Some("Cmd+Shift+R"), "{ids?}", has_selection, |s, p| {
+                let ids = s.targets(p)?;
+                let ops = ids
+                    .iter()
+                    .filter_map(|id| s.develop_of(*id).map(|d| (*id, d)))
+                    .filter_map(|(id, _d)| {
+                        // back to import defaults when a default preset gave the look
+                        let look = s.catalog.photo(id).and_then(|p| p.import_look.clone());
+                        let fresh = match look {
+                            Some(l) => (*l).clone(),
+                            None => {
+                                // built-in defaults as at import (raws: capture sharpening, colour NR, embedded lens
+                                // corrections) with WB from the current as-shot reference
+                                let info = s.source_info(id);
+                                let defaults = s.catalog.photo(id).map(|p| p.camera_defaults()).unwrap_or_default();
+                                let mut fresh = DevelopSettings {
+                                    wb: lcc_develop::WhiteBalance {
+                                        mode: WbMode::AsShot,
+                                        temp: info.as_shot_temp,
+                                        tint: info.as_shot_tint,
+                                        ..Default::default()
+                                    },
+                                    ..defaults
+                                };
+                                lcc_pipeline::local::normalize_wb(&mut fresh, &info);
+                                fresh
+                            }
+                        };
+                        // fresh start uses the current process (section/slider resets don't change it)
+                        s.develop_op(id, DevelopSettings { process: ProcessVersion::LATEST, ..fresh }, "Reset")
+                    })
+                    .collect();
+                s.commit("Reset", Op::Batch { ops })?;
+                ok()
+            })
+        },
         CommandSpec {
             explicit_targets: true,
             ..cmd!(
@@ -995,10 +965,16 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Point Curve",
             [],
             None,
-            "{channel: master|red|green|blue, points: [[x,y],...] in 0..1, mask?: id (that mask's local Curve instead of the Tone Curve)}",
+            "{channel?: master|rgb|luma|red|green|blue (default master; rgb and luma are master; anything but a text is refused), points: [[x,y],...] in 0..1, mask?: id (that mask's local Curve instead of the Tone Curve)}",
             has_active,
             |s, p| {
-                let ch = str_param(p, "channel").unwrap_or("master").to_string();
+                let ch = super::curves::channel_param(p, "develop.curve", "master")?;
+                let ch = lcc_develop::PointChannel::parse(ch).ok_or_else(|| {
+                    bad(
+                        "develop.curve",
+                        format!("unknown channel `{ch}` (one of {})", lcc_develop::PointChannel::names().collect::<Vec<_>>().join(", ")),
+                    )
+                })?;
                 let mask = super::curves::mask_param(p, "develop.curve")?;
                 let mut pts: Vec<Point> = p
                     .get("points")
@@ -1011,19 +987,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 pts.sort_by(|a, b| a.x.total_cmp(&b.x));
                 if let Some(m) = mask {
                     return edit(s, "develop.curve", "Mask Curve", |d| {
-                        let c = super::curves::mask_curve_mut(d, m, "develop.curve")?;
-                        *c.channel_mut(&ch).ok_or_else(|| bad("develop.curve", format!("unknown channel `{ch}`")))? = pts;
+                        *super::curves::mask_curve_mut(d, m, "develop.curve")?.points_of_mut(ch) = pts;
                         Ok(())
                     });
                 }
                 edit(s, "develop.curve", "Tone Curve", |d| {
-                    match ch.as_str() {
-                        "master" | "rgb" => d.curve.master = pts,
-                        "red" => d.curve.red = pts,
-                        "green" => d.curve.green = pts,
-                        "blue" => d.curve.blue = pts,
-                        other => return Err(bad("develop.curve", format!("unknown channel `{other}`"))),
-                    }
+                    *d.curve.point_channel_mut(ch) = pts;
                     Ok(())
                 })
             }
@@ -1462,55 +1431,63 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         // ---- copy / paste / sync
-        cmd!(
-            "develop.copy",
-            "Copy Edit Settings",
-            ["Photo", "Develop Settings"],
-            Some("Cmd+C"),
-            "{groups?: [settingsGroup], settings?: [settingItem] (single settings of a group, develop.settingItems), masks?: [maskId] (with the masks group: only these of the photo's masks, by id (develop.get); default all)} (default: what was ticked last; at first all but crop, masks, remove): the group choice is remembered, the masks one is for this copy only → {groups, settings, masks? (the mask ids copied, when `masks` was given)}",
-            has_active,
-            |s, p| {
-                let c = "develop.copy";
-                let id = active(s, c)?;
-                let pick = pick_param(p, c)?;
-                let only_masks = mask_ids_param(p, c)?;
-                let d = s.develop_of(id).unwrap_or_default();
-                if let Some(only) = &only_masks {
-                    if !pick.as_ref().unwrap_or(&s.dialogs.copy).has(SettingsGroup::Masks.id()) {
-                        return Err(bad(c, "`masks` picks which masks to copy: add \"masks\" to `groups`"));
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.copy",
+                "Copy Edit Settings",
+                ["Photo", "Develop Settings"],
+                Some("Cmd+C"),
+                "{id?: photoId (default: the active photo), groups?: [settingsGroup], settings?: [settingItem] (single settings of a group, develop.settingItems), masks?: [maskId] (with the masks group: only these of the photo's masks, by id (develop.get); default all)} (default: what was ticked last; at first all but crop, masks, remove): the group choice is remembered, the masks one is for this copy only → {groups, settings, masks? (the mask ids copied, when `masks` was given)}",
+                has_active,
+                |s, p| {
+                    let c = "develop.copy";
+                    let id = s.photo_or_active(p, c)?;
+                    if s.catalog.photo(id).is_none() {
+                        return Err(bad(c, format!("no photo {}", id.0)));
                     }
-                    if let Some(unknown) = only.iter().find(|m| !d.masks.iter().any(|x| x.id == **m)) {
-                        return Err(bad(c, format!("this photo has no mask {unknown} (develop.get: masks[].id)")));
+                    let pick = pick_param(p, c)?;
+                    let only_masks = mask_ids_param(p, c)?;
+                    let d = s.develop_of(id).unwrap_or_default();
+                    if let Some(only) = &only_masks {
+                        if !pick.as_ref().unwrap_or(&s.dialogs.copy).has(SettingsGroup::Masks.id()) {
+                            return Err(bad(c, "`masks` picks which masks to copy: add \"masks\" to `groups`"));
+                        }
+                        if let Some(unknown) = only.iter().find(|m| !d.masks.iter().any(|x| x.id == **m)) {
+                            return Err(bad(c, format!("this photo has no mask {unknown} (develop.get: masks[].id)")));
+                        }
                     }
+                    if let Some(pick) = pick
+                        && pick != s.dialogs.copy
+                    {
+                        s.dialogs.copy = pick;
+                        remember_dialogs(s);
+                    }
+                    // whole settings: Paste Selected Settings can paste a group the copy left out (upstream #3148)
+                    let mut copied = d.to_json();
+                    if let Some(only) = &only_masks
+                        && let Some(masks) = copied.get_mut("masks").and_then(Value::as_array_mut)
+                    {
+                        // (photo's own order, regardless of naming order)
+                        masks.retain(|m| {
+                            m.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).is_some_and(|mid| only.contains(&mid))
+                        });
+                    }
+                    // portable: a flat-field map still applies when pasted in another catalog
+                    s.clipboard = Some(s.portable(&copied));
+                    s.clipboard_dims = oriented_dims(s, id, d.orientation);
+                    s.clipboard_from = Some(id);
+                    let mut out = json!({"groups": s.dialogs.copy.groups, "settings": s.dialogs.copy.settings});
+                    if let Some(only) = only_masks
+                        && let Some(o) = out.as_object_mut()
+                    {
+                        let ids: Vec<u32> = d.masks.iter().map(|m| m.id).filter(|mid| only.contains(mid)).collect();
+                        o.insert("masks".into(), json!(ids));
+                    }
+                    Ok(out)
                 }
-                if let Some(pick) = pick
-                    && pick != s.dialogs.copy
-                {
-                    s.dialogs.copy = pick;
-                    remember_dialogs(s);
-                }
-                // the whole settings: Paste Selected Settings can paste a group the copy left out (upstream #3148)
-                let mut copied = d.to_json();
-                if let Some(only) = &only_masks
-                    && let Some(masks) = copied.get_mut("masks").and_then(Value::as_array_mut)
-                {
-                    // (in the photo's own order, whatever order they were named in)
-                    masks.retain(|m| m.get("id").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).is_some_and(|mid| only.contains(&mid)));
-                }
-                // portable: pasted in another catalog, a flat-field map still applies
-                s.clipboard = Some(s.portable(&copied));
-                s.clipboard_dims = oriented_dims(s, id, d.orientation);
-                s.clipboard_from = Some(id);
-                let mut out = json!({"groups": s.dialogs.copy.groups, "settings": s.dialogs.copy.settings});
-                if let Some(only) = only_masks
-                    && let Some(o) = out.as_object_mut()
-                {
-                    let ids: Vec<u32> = d.masks.iter().map(|m| m.id).filter(|mid| only.contains(mid)).collect();
-                    o.insert("masks".into(), json!(ids));
-                }
-                Ok(out)
-            }
-        ),
+            )
+        },
         cmd!(
             "develop.pastePrevious",
             "Paste Settings from Previous",
@@ -1545,54 +1522,57 @@ pub fn specs() -> Vec<CommandSpec> {
                 Ok(json!({"changed": n, "from": prev.0}))
             }
         ),
-        cmd!(
-            "develop.paste",
-            "Paste Edit Settings",
-            ["Photo", "Develop Settings"],
-            Some("Cmd+V"),
-            "{ids?, groups?: [settingsGroup], settings?: [settingItem] (default: what Copy ticked; any part of the copied photo's settings, also one the copy left out: Paste Selected Settings)} → {changed, vignettingCalibrationSkipped: [{id, reason}] (a vignetting map left off a photo it doesn't fit)}",
-            has_clipboard,
-            |s, p| {
-                let c = "develop.paste";
-                let mut whole = s.clipboard.clone().ok_or_else(|| bad(c, "no settings copied"))?;
-                // (copied in another catalog, the map comes with it: stored with the paste)
-                s.absorb_settings(&mut whole);
-                // the clipboard holds the copied photo's whole settings: what Copy ticked, or any part of them
-                // Paste Selected Settings names, also a group the copy left out (upstream #3148)
-                let pick = pick_param(p, c)?.unwrap_or_else(|| s.dialogs.copy.clone());
-                let src = lcc_develop::apply_partial(&DevelopSettings::default(), &whole, 1.0);
-                let mut clip = pick.extract(&src);
-                // (the copied masks go as they were copied)
-                if let (Some(m), Some(o)) = (whole.get("masks").cloned(), clip.as_object_mut())
-                    && o.contains_key("masks")
-                {
-                    o.insert("masks".into(), m);
-                }
-                lcc_develop::presets::to_recipes(&mut clip);
-                let from_dims = s.clipboard_dims;
-                let ids = s.targets(p)?;
-                let from = s.clipboard_from;
-                let link_source = link_copied_masks(s, &mut clip, from, &ids, "Paste Settings");
-                let mut ops = Vec::new();
-                let mut vignetting_calibration_skipped = Vec::new();
-                for id in ids {
-                    let Some(d) = s.develop_of(id) else { continue };
-                    let mut pasted = lcc_develop::apply_partial(&d, &clip, 1.0);
-                    refit_pasted_crop(s, &clip, &src.crop, from_dims, id, &mut pasted);
-                    // (a vignetting map from another lens stays off this photo)
-                    if let Some(why) = s.keep_fitting_vignetting_calibration(id, &d, &mut pasted) {
-                        vignetting_calibration_skipped.push(json!({"id": id.0, "reason": why}));
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "develop.paste",
+                "Paste Edit Settings",
+                ["Photo", "Develop Settings"],
+                Some("Cmd+V"),
+                "{ids?, groups?: [settingsGroup], settings?: [settingItem] (default: what Copy ticked; any part of the copied photo's settings, also one the copy left out: Paste Selected Settings)} → {changed, vignettingCalibrationSkipped: [{id, reason}] (a vignetting map left off a photo it doesn't fit)}",
+                has_clipboard,
+                |s, p| {
+                    let c = "develop.paste";
+                    let mut whole = s.clipboard.clone().ok_or_else(|| bad(c, "no settings copied"))?;
+                    // (copied from another catalog: the map comes with it, stored with the paste)
+                    s.absorb_settings(&mut whole);
+                    // clipboard = copied photo's whole settings: Copy's ticks or any part Paste Selected Settings names
+                    // (incl. a group the copy left out, upstream #3148)
+                    let pick = pick_param(p, c)?.unwrap_or_else(|| s.dialogs.copy.clone());
+                    let src = lcc_develop::apply_partial(&DevelopSettings::default(), &whole, 1.0);
+                    let mut clip = pick.extract(&src);
+                    // (copied masks go as copied)
+                    if let (Some(m), Some(o)) = (whole.get("masks").cloned(), clip.as_object_mut())
+                        && o.contains_key("masks")
+                    {
+                        o.insert("masks".into(), m);
                     }
-                    crate::upright_jobs::as_recipe(&d, &mut pasted);
-                    let next = crate::smart_masks::completed(s, id, pasted);
-                    ops.extend(s.develop_op(id, next, "Paste Settings"));
+                    lcc_develop::presets::to_recipes(&mut clip);
+                    let from_dims = s.clipboard_dims;
+                    let ids = s.targets(p)?;
+                    let from = s.clipboard_from;
+                    let link_source = link_copied_masks(s, &mut clip, from, &ids, "Paste Settings");
+                    let mut ops = Vec::new();
+                    let mut vignetting_calibration_skipped = Vec::new();
+                    for id in ids {
+                        let Some(d) = s.develop_of(id) else { continue };
+                        let mut pasted = lcc_develop::apply_partial(&d, &clip, 1.0);
+                        refit_pasted_crop(s, &clip, &src.crop, from_dims, id, &mut pasted);
+                        // (a vignetting map from another lens stays off this photo)
+                        if let Some(why) = s.keep_fitting_vignetting_calibration(id, &d, &mut pasted) {
+                            vignetting_calibration_skipped.push(json!({"id": id.0, "reason": why}));
+                        }
+                        crate::upright_jobs::as_recipe(&d, &mut pasted);
+                        let next = crate::smart_masks::completed(s, id, pasted);
+                        ops.extend(s.develop_op(id, next, "Paste Settings"));
+                    }
+                    let n = ops.len();
+                    ops.extend(link_source);
+                    s.commit("Paste Settings", Op::Batch { ops })?;
+                    Ok(json!({"changed": n, "vignettingCalibrationSkipped": vignetting_calibration_skipped}))
                 }
-                let n = ops.len();
-                ops.extend(link_source);
-                s.commit("Paste Settings", Op::Batch { ops })?;
-                Ok(json!({"changed": n, "vignettingCalibrationSkipped": vignetting_calibration_skipped}))
-            }
-        ),
+            )
+        },
         cmd!(
             "develop.sync",
             "Sync Settings",
@@ -2223,15 +2203,26 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         // ---- versions & history
-        cmd!("version.create", "Create Version", ["Photo", "Develop Settings"], None, "{name?}", has_active, |s, p| {
-            let id = active(s, "version.create")?;
-            let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad("version.create", "no photo"))?;
-            let mut versions = ph.versions.clone();
-            let name = str_param(p, "name").map(str::to_string).unwrap_or_else(|| format!("Version {}", versions.len() + 1));
-            versions.push(Version { name, created: (s.clock)(), settings: DevelopSettings::lean(&ph.develop), auto: false });
-            s.commit("Create Version", Op::SetVersions { id, versions })?;
-            ok()
-        }),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "version.create",
+                "Create Version",
+                ["Photo", "Develop Settings"],
+                None,
+                "{id?: photoId (default: the active photo), name?}",
+                has_active,
+                |s, p| {
+                    let id = s.photo_or_active(p, "version.create")?;
+                    let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad("version.create", "no photo"))?;
+                    let mut versions = ph.versions.clone();
+                    let name = str_param(p, "name").map(str::to_string).unwrap_or_else(|| format!("Version {}", versions.len() + 1));
+                    versions.push(Version { name, created: (s.clock)(), settings: DevelopSettings::lean(&ph.develop), auto: false });
+                    s.commit("Create Version", Op::SetVersions { id, versions })?;
+                    ok()
+                }
+            )
+        },
         cmd!("version.restore", "Restore Version", [], None, "{index}", has_active, |s, p| {
             let id = active(s, "version.restore")?;
             let i = index_req(p, "index", "version.restore")?;

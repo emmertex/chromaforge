@@ -1,9 +1,3 @@
-//! Procedurally generated, photographic-looking demo scenes.
-//!
-//! Scenes are resolution independent (`render(w, h)` evaluates a continuous function) and return
-//! scene-referred linear Rec.2020 radiance with real highlight headroom (the sun is ≫ 1.0), so the
-//! develop pipeline's highlight recovery, tone mapping and colour tools have something real to do.
-//! Every scene is deterministic for its seed. No external assets: zero licensing or privacy risk.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -15,7 +9,6 @@ use serde::Serialize;
 
 pub use paint::{Label, render_labels, render_srgb_linear};
 
-/// Kinds of scene the generator knows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Kind {
@@ -31,7 +24,6 @@ pub enum Kind {
     BlueHour,
 }
 
-/// Fake capture metadata so the library looks like a real shoot.
 #[derive(Clone, Debug, Serialize)]
 pub struct SceneMeta {
     pub camera: &'static str,
@@ -40,7 +32,6 @@ pub struct SceneMeta {
     pub aperture: f32,
     pub shutter: &'static str,
     pub iso: u32,
-    /// ISO 8601 local time.
     pub captured: String,
     pub location: &'static str,
     pub keywords: Vec<&'static str>,
@@ -52,7 +43,6 @@ pub struct Scene {
     pub name: String,
     pub kind: Kind,
     pub seed: u32,
-    /// Native pixel size (what an import would report).
     pub width: u32,
     pub height: u32,
     pub meta: SceneMeta,
@@ -63,31 +53,25 @@ impl Scene {
         self.width as f32 / self.height as f32
     }
 
-    /// Render at `w × h` (any size; the aspect should match `aspect()`).
     pub fn render(&self, w: usize, h: usize) -> Rgb32f {
         paint::render(self.kind, self.seed, w, h)
     }
 
-    /// Render fitting within `max_edge` on the long side (at most the scene's own size).
     pub fn render_fit(&self, max_edge: usize) -> Rgb32f {
         let (w, h) = self.fit(max_edge);
         self.render(w, h)
     }
 
-    /// [`Scene::render_fit`] on the calling thread alone, without rayon (the same pixels).
     pub fn render_fit_serial(&self, max_edge: usize) -> Rgb32f {
         let (w, h) = self.fit(max_edge);
         paint::render_serial(self.kind, self.seed, w, h)
     }
 
-    /// The scene's reference labels at `w × h` ([`render_labels`]).
     pub fn labels(&self, w: usize, h: usize) -> Vec<[f32; 4]> {
         paint::render_labels(self.kind, self.seed, w, h)
     }
 
     fn fit(&self, max_edge: usize) -> (usize, usize) {
-        // never past the scene's own size: that is a demo photo's full resolution, and a size
-        // from a damaged catalog (a width of 4294967295) asked for more memory than exists
         let max_edge = max_edge.min(self.width.max(self.height).max(1) as usize);
         let a = self.aspect();
         let (w, h) = if a >= 1.0 { (max_edge, (max_edge as f32 / a).round() as usize) } else { ((max_edge as f32 * a).round() as usize, max_edge) };
@@ -152,7 +136,6 @@ const CAMERAS: &[(&str, &str, f32)] = &[
     ("Synthetic X2", "90mm f/2.8 Macro", 90.0),
 ];
 
-/// The demo library: 24 scenes, 6000×4000 (or 4000×6000) nominal size.
 pub fn demo_library() -> Vec<Scene> {
     DEFS.iter()
         .enumerate()
@@ -226,7 +209,6 @@ mod tests {
         let a = lib[0].render(64, 43);
         let b = lib[0].render(64, 43);
         assert_eq!(a, b);
-        // every scene renders finite, non-negative, non-trivial images
         for s in &lib {
             let img = s.render_fit(48);
             assert!(img.data.iter().all(|p| p.iter().all(|v| v.is_finite() && *v >= 0.0)), "{}", s.name);
@@ -235,9 +217,6 @@ mod tests {
         }
     }
 
-    /// Found by fuzzing catalog snapshots: a demo photo whose width read 4294967295 asked its scene
-    /// for a render that size, and the pixel buffer's size overflowed (a panic on the render
-    /// thread). A scene renders at most at its own size, which is the photo's full resolution.
     #[test]
     fn a_scene_renders_at_most_at_its_own_size() {
         let mut s = demo_library().remove(0);
@@ -256,8 +235,6 @@ mod tests {
         assert!(max > 2.0, "{max}");
     }
 
-    /// The serial render is the parallel one, pixel for pixel (both with and without supersampling), and
-    /// an empty size is an empty image.
     #[test]
     fn the_serial_render_is_the_same_picture() {
         for s in demo_library().iter().take(3) {

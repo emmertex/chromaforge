@@ -47,6 +47,8 @@ pub(crate) type RetouchStub = fn(&[u8], usize, usize, &[PartRequest]) -> Vec<Ret
 #[derive(Default)]
 pub(crate) struct RetouchJobs {
     pub pending: Vec<RetouchKey>,
+    /// Asked for, not yet in the pool ([`Session::parts_pump`] hands a few over each frame).
+    pub queued: std::collections::VecDeque<RetouchKey>,
     pub failed: Vec<RetouchKey>,
     /// Stands in for the models (tests).
     #[cfg(test)]
@@ -203,14 +205,36 @@ impl Session {
         }
     }
 
-    /// Queue `key` on a background thread (one activity row); [`Session::retouch_poll`] applies it.
-    fn segment_parts_later(&mut self, key: &RetouchKey) -> crate::Result<()> {
-        let (people, face) = self.skin_models()?;
-        let (job, look) = self.parts_render(key.photo).map_err(crate::EngineError::Other)?;
+    /// The models (or a test stand-in) as a function of the 8-bit RGB picture `w × h`, for `key`'s parts.
+    #[allow(clippy::type_complexity)]
+    fn parts_analyser(&self, key: &RetouchKey) -> crate::Result<Box<dyn FnOnce(&[u8], usize, usize) -> Result<Vec<RetouchMask>, String> + Send>> {
+        #[cfg(test)]
+        if let Some(stub) = self.segmenter.parts.stub {
+            let parts = key.parts.clone();
+            return Ok(Box::new(move |rgb, w, h| Ok(stub(rgb, w, h, &parts))));
+        }
         #[cfg(feature = "sam")]
         {
+            let (people, face) = self.skin_models()?;
             let scene = self.segmenter.scene_dir_in_use();
             let sam2 = self.segmenter.require_sam2().ok();
+            let parts = key.parts.clone();
+            Ok(Box::new(move |rgb, w, h| analyse(rgb, w, h, &parts, &people, &face, scene.as_deref(), sam2.as_deref())))
+        }
+        #[cfg(not(feature = "sam"))]
+        {
+            let _ = key;
+            Err(crate::EngineError::Other("AI masks are not available in this build".into()))
+        }
+    }
+
+    /// Queue `key` on the teeth queue ([`crate::analysis_pool`]: few at a time, one activity row, on-screen photo
+    /// first); [`Session::retouch_poll`] applies it.
+    pub(crate) fn segment_parts_later(&mut self, key: &RetouchKey) -> crate::Result<()> {
+        let analyse_with = self.parts_analyser(key)?;
+        let (job, look) = self.parts_render(key.photo).map_err(crate::EngineError::Other)?;
+        #[cfg(any(feature = "sam", test))]
+        {
             let results = self.segmenter.parts.results.get_or_insert_with(std::sync::mpsc::channel);
             let tx = results.0.clone();
             let key = key.clone();
@@ -218,23 +242,41 @@ impl Session {
                 let _ = tx.send(RetouchDone { key, look, result: Ok(masks) });
                 return Ok(());
             }
-            let task =
-                self.activity.start("retouch", "Finding teeth", crate::activity::Cancel::Drop("writes nothing: the UI thread applies what it finds"));
-            let spawned = std::thread::Builder::new().name("retouch-parts".into()).spawn(move || {
-                let _task = task;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let img = job.run_for_edits().rendered?.image;
-                    let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
-                    analyse(&rgb, img.width, img.height, &key.parts, &people, &face, scene.as_deref(), sam2.as_deref())
-                }))
-                .unwrap_or_else(|_| Err("the AI model failed unexpectedly".into()));
-                let _ = tx.send(RetouchDone { key, look, result });
-            });
-            spawned.map(|_| ()).map_err(|e| crate::EngineError::Other(format!("could not start finding the teeth: {e}")))
+            let urgent = self.active() == Some(key.photo);
+            let ask = crate::analysis_pool::Ask { kind: "retouch", label: "Finding teeth", key: Some(key.photo.0), urgent };
+            let (skipped_tx, skipped_key) = (tx.clone(), key.clone());
+            self.segmenter
+                .pools
+                .submit(
+                    &self.activity,
+                    ask,
+                    move |stop| {
+                        let result = if stop.is_set() {
+                            Err(super::skin::SKIPPED.to_string())
+                        } else {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                crate::analysis_pool::capped(|| {
+                                    let img = job.run_for_edits().rendered?.image;
+                                    if stop.is_set() {
+                                        return Err(super::skin::SKIPPED.to_string());
+                                    }
+                                    let rgb: Vec<u8> = img.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
+                                    analyse_with(&rgb, img.width, img.height)
+                                })
+                            }))
+                            .unwrap_or_else(|_| Err("the AI model failed unexpectedly".into()))
+                        };
+                        let _ = tx.send(RetouchDone { key, look, result });
+                    },
+                    move || {
+                        let _ = skipped_tx.send(RetouchDone { key: skipped_key, look, result: Err(super::skin::SKIPPED.to_string()) });
+                    },
+                )
+                .map_err(|e| crate::EngineError::Other(format!("could not start finding the teeth: {e}")))
         }
-        #[cfg(not(feature = "sam"))]
+        #[cfg(not(any(feature = "sam", test)))]
         {
-            let _ = (key, people, face, job, look);
+            let _ = (key, analyse_with, job, look);
             Err(crate::EngineError::Other("AI masks are not available in this build".into()))
         }
     }
@@ -280,7 +322,11 @@ impl Session {
             return Err(crate::EngineError::Other("Retouch couldn't find the teeth on this photo before; use Find Again to try again".into()));
         }
         let r = if self.segmenter.background {
-            self.segment_parts_later(&key).map(|()| self.segmenter.parts.pending.push(key.clone()))
+            // models are looked up now; render and queueing wait for later polls ([`Session::parts_pump`])
+            self.parts_analyser(&key).map(|_| {
+                self.segmenter.parts.queued.push_back(key.clone());
+                self.segmenter.parts.pending.push(key.clone());
+            })
         } else {
             self.segment_parts(&key).and_then(|masks| {
                 self.store_retouch_analysis(id, &RetouchAnalysis { orientation: key.orientation, frame: AnalysisFrame::Photo, masks })
@@ -327,8 +373,35 @@ impl Session {
         self.segmenter.parts.pending.iter().any(|k| k.photo == id)
     }
 
+    /// Hand queued retouch requests to the pool within the skin pump's budget (on-screen photo first).
+    fn parts_pump(&mut self, polled: &mut super::Polled) {
+        let t0 = std::time::Instant::now();
+        let on_screen = self.active();
+        if let Some(i) = self.segmenter.parts.queued.iter().position(|k| Some(k.photo) == on_screen)
+            && let Some(first) = self.segmenter.parts.queued.remove(i)
+        {
+            self.segmenter.parts.queued.push_front(first);
+        }
+        while let Some(key) = self.segmenter.parts.queued.pop_front() {
+            if let Err(e) = self.segment_parts_later(&key) {
+                self.segmenter.parts.pending.retain(|k| *k != key);
+                if !matches!(e, crate::EngineError::ModelMissing { .. }) {
+                    self.segmenter.parts.failed.push(key);
+                    let m = format!("Retouch: {e}");
+                    if !polled.messages.contains(&m) {
+                        polled.messages.push(m);
+                    }
+                }
+            }
+            if t0.elapsed() >= super::skin::PUMP_BUDGET {
+                break;
+            }
+        }
+    }
+
     /// Apply the background retouch requests that finished (called with [`Session::skin_poll`]).
     pub(crate) fn retouch_poll(&mut self, polled: &mut super::Polled) {
+        self.parts_pump(polled);
         #[cfg(feature = "sam")]
         {
             let done: Vec<RetouchDone> = match &self.segmenter.parts.results {
@@ -337,6 +410,10 @@ impl Session {
             };
             for RetouchDone { key, look, result } in done {
                 self.segmenter.parts.pending.retain(|k| *k != key);
+                // never ran (superseded or stopped): can be asked again; silent
+                if result.as_ref().is_err_and(|e| e == super::skin::SKIPPED) {
+                    continue;
+                }
                 let masks = match result {
                     Ok(m) => m,
                     Err(e) => {

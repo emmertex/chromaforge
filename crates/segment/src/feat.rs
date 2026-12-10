@@ -1,23 +1,16 @@
-//! Plain-`Vec<f32>` rows and the CPU operations the OWLv2 port ([`crate::owl`]) runs on them:
-//! dense layers (candle matrix products), layer norm, GELU, and reading a checkpoint's tensors as
-//! vectors.
-//!
 //! Ported from OneSlips' fork of the upstream app (MIT), where it also serves its BiRefNet port; only what
-//! OWLv2 uses is here.
 
 use candle_core::{Device, Tensor};
 use rayon::prelude::*;
 
 use crate::{Error, Result};
 
-/// An activation applied after a layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Act {
     None,
     Gelu,
 }
 
-/// Applies `act` and the per-column bias to `rows × cols` values in place, in parallel.
 pub fn bias_act(x: &mut [f32], cols: usize, bias: Option<&[f32]>, act: Act) {
     if cols == 0 || (bias.is_none() && act == Act::None) {
         return;
@@ -35,7 +28,6 @@ pub fn bias_act(x: &mut [f32], cols: usize, bias: Option<&[f32]>, act: Act) {
     });
 }
 
-/// `nn.GELU()` (the exact, erf-based form; erf to ~1e-7, Abramowitz & Stegun 7.1.26).
 pub fn gelu(x: f32) -> f32 {
     let z = (x * std::f32::consts::FRAC_1_SQRT_2).abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * z);
@@ -48,7 +40,6 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-/// A dense layer `x · W + b` over rows (`W` stored `[in, out]`).
 pub struct Dense {
     w: Tensor,
     b: Option<Vec<f32>>,
@@ -57,7 +48,6 @@ pub struct Dense {
 }
 
 impl Dense {
-    /// From a row-major `[out, in]` matrix (PyTorch's `nn.Linear` layout).
     pub fn from_out_in(w: &[f32], out: usize, inp: usize, b: Option<Vec<f32>>, dev: &Device) -> Result<Self> {
         if Some(w.len()) != out.checked_mul(inp) || b.as_ref().is_some_and(|b| b.len() != out) {
             return Err(Error::Model(format!("dense layer: {} weights for {out} × {inp}", w.len())));
@@ -73,7 +63,6 @@ impl Dense {
         Self::from_in_out(t, inp, out, b, dev)
     }
 
-    /// From a row-major `[in, out]` matrix.
     pub fn from_in_out(w: Vec<f32>, inp: usize, out: usize, b: Option<Vec<f32>>, dev: &Device) -> Result<Self> {
         if Some(w.len()) != out.checked_mul(inp) || b.as_ref().is_some_and(|b| b.len() != out) {
             return Err(Error::Model(format!("dense layer: {} weights for {inp} × {out}", w.len())));
@@ -81,7 +70,6 @@ impl Dense {
         Ok(Self { w: Tensor::from_vec(w, (inp, out), dev)?, b, inp, out })
     }
 
-    /// `x` (`rows × in`, row-major) → `rows × out`, with the bias and `act` applied.
     pub fn forward(&self, x: &[f32], act: Act) -> Result<Vec<f32>> {
         let mut y = matmul(x, self.inp, &self.w)?;
         bias_act(&mut y, self.out, self.b.as_deref(), act);
@@ -89,7 +77,6 @@ impl Dense {
     }
 }
 
-/// `a` (`rows × k`, row-major) times `w` (`[k, n]`), on `w`'s device.
 pub fn matmul(a: &[f32], k: usize, w: &Tensor) -> Result<Vec<f32>> {
     if k == 0 || !a.len().is_multiple_of(k) {
         return Err(Error::Model(format!("matrix of {} values with rows of {k}", a.len())));
@@ -102,7 +89,6 @@ pub fn matmul(a: &[f32], k: usize, w: &Tensor) -> Result<Vec<f32>> {
     Ok(t.matmul(w)?.flatten_all()?.to_vec1::<f32>()?)
 }
 
-/// `nn.LayerNorm` over rows of `c` values, in place.
 pub fn layer_norm(x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
     let c = gamma.len();
     if c == 0 {
@@ -120,7 +106,6 @@ pub fn layer_norm(x: &mut [f32], gamma: &[f32], beta: &[f32], eps: f32) {
     });
 }
 
-/// Named tensors of a checkpoint as `f32` vectors.
 pub struct Params<'a> {
     pub weights: &'a crate::weights::Weights,
     pub dev: Device,
@@ -131,14 +116,12 @@ impl Params<'_> {
         self.weights.contains(name)
     }
 
-    /// Tensor `name`: values and shape.
     pub fn get(&self, name: &str) -> Result<(Vec<f32>, Vec<usize>)> {
         let t = self.weights.read(name)?;
         let shape = t.dims().to_vec();
         Ok((t.flatten_all()?.to_vec1::<f32>()?, shape))
     }
 
-    /// Tensor `name`, which must hold `n` values.
     pub fn vec(&self, name: &str, n: usize) -> Result<Vec<f32>> {
         let (v, _) = self.get(name)?;
         if v.len() != n {
@@ -147,7 +130,6 @@ impl Params<'_> {
         Ok(v)
     }
 
-    /// `nn.Linear` `name` (`weight` `[out, in]`, optional `bias`).
     pub fn linear(&self, name: &str) -> Result<Dense> {
         let (w, shape) = self.get(&format!("{name}.weight"))?;
         let &[out, inp] = shape.as_slice() else { return Err(Error::Model(format!("{name}: weight of shape {shape:?}"))) };
@@ -155,13 +137,11 @@ impl Params<'_> {
         Dense::from_out_in(&w, out, inp, b, &self.dev)
     }
 
-    /// `nn.LayerNorm` `name` of `n` channels: (gamma, beta).
     pub fn norm(&self, name: &str, n: usize) -> Result<(Vec<f32>, Vec<f32>)> {
         Ok((self.vec(&format!("{name}.weight"), n)?, self.vec(&format!("{name}.bias"), n)?))
     }
 }
 
-/// Per-stage wall-clock timings on stderr when `<PREFIX>_PROFILE` is set.
 pub struct Profile {
     on: bool,
     what: &'static str,
@@ -181,7 +161,6 @@ impl Profile {
     }
 }
 
-/// `a += b` elementwise, in parallel.
 pub fn add_assign(a: &mut [f32], b: &[f32]) {
     a.par_chunks_mut(4096).zip(b.par_chunks(4096)).for_each(|(x, y)| x.iter_mut().zip(y).for_each(|(x, y)| *x += y));
 }
@@ -197,7 +176,7 @@ mod tests {
         let mut x = vec![1.0, 2.0, 3.0, 4.0];
         layer_norm(&mut x, &[1.0, 1.0], &[0.0, 0.5], 1e-5);
         assert!((x[0] + 1.0).abs() < 1e-3 && (x[1] - 1.5).abs() < 1e-3);
-        // [out, in] = [[1, 2], [3, 4]], bias [10, 20]: row (1, 1) → (13, 27)
+
         let d = Dense::from_out_in(&[1.0, 2.0, 3.0, 4.0], 2, 2, Some(vec![10.0, 20.0]), &Device::Cpu).unwrap();
         assert_eq!(d.forward(&[1.0, 1.0], Act::None).unwrap(), vec![13.0, 27.0]);
         assert!(Dense::from_out_in(&[1.0], 2, 2, None, &Device::Cpu).is_err());

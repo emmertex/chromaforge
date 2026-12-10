@@ -1,6 +1,3 @@
-//! A middle-button drag (the mouse wheel pressed) pans the zoomed photo in Detail whatever tool is
-//! active: the healing brush doesn't paint meanwhile, and the hand cursor shows.
-
 use std::time::Duration;
 
 use egui::{Event, PointerButton, Pos2, vec2};
@@ -16,7 +13,6 @@ fn spots(h: &Headless) -> usize {
     h.app.session.develop_of(id).unwrap_or_default().spots.len()
 }
 
-/// Press `button` at `from`, move to `to` over a few frames and release; the cursor seen mid-drag.
 fn drag(h: &mut Headless, button: PointerButton, from: Pos2, to: Pos2) -> egui::CursorIcon {
     let modifiers = egui::Modifiers::NONE;
     h.app.synthetic.push(Event::PointerMoved(from));
@@ -53,7 +49,7 @@ fn a_middle_drag_pans_with_the_healing_brush_and_adds_no_spot() {
     assert_eq!(cursor, egui::CursorIcon::Grabbing, "the hand shows while panning");
     assert_ne!(h.app.ui.pan, pan, "the middle drag pans");
     assert_eq!(spots(&h), 0, "the healing brush doesn't paint during a middle drag");
-    // the left button still paints a spot, and doesn't pan
+
     let pan = h.app.ui.pan;
     let at = h.app.image_rect.expect("the photo is shown").center();
     drag(&mut h, PointerButton::Primary, at, at + vec2(40.0, 0.0));

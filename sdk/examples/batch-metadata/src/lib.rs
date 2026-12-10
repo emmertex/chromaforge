@@ -1,16 +1,4 @@
-//! Example plug-in: batch metadata. Build: `cargo build --release --target wasm32-unknown-unknown`,
-//! then install `target/wasm32-unknown-unknown/release/batch_metadata.wasm` from the Plug-in Manager
-//! and grant it `catalog` (to read each photo) and `metadataWrite` (to write the result).
-//!
-//! - **Title / Caption from Template…** (menu command with a dialog): fills the title or the caption
-//!   of every selected photo from a template such as `{name} · {date} · #{n}`, with a start number.
-//!   Tokens: `{name}` (file name without extension), `{file}` (file name), `{date}` (capture date),
-//!   `{year}`, `{camera}`, `{n}` (the sequence number). Unknown tokens are left as written.
-//! - **Add Keywords…** (menu command with a dialog): adds comma-separated keywords to every
-//!   selected photo, keeping the keywords it already has.
-//!
-//! Every write goes through `metadata.setStandard`, so the host checks the permission and the
-//! field names, and the edit is one undoable catalog change like any other.
+//! Example: batch metadata (`metadata.setStandard` templates + keywords).
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, host};
@@ -33,7 +21,6 @@ const MANIFEST: &str = r#"{
   ]
 }"#;
 
-/// Most photos one call changes (the host also caps the work a call may do).
 const MAX_PHOTOS: usize = 5000;
 
 fn handle(req: &Request) -> Result<Value, String> {
@@ -76,7 +63,6 @@ fn handle(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// Fills `{token}`s from a `photo.inspect` result; `n` is the sequence number.
 fn expand(template: &str, photo: &Value, n: u64) -> String {
     let file = photo.get("file_name").and_then(Value::as_str).unwrap_or_default();
     let name = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
@@ -113,7 +99,6 @@ fn expand(template: &str, photo: &Value, n: u64) -> String {
     out
 }
 
-/// Trimmed, non-empty, de-duplicated keywords from `a, b ,c`.
 fn split_keywords(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for w in text.split([',', ';']).map(str::trim).filter(|w| !w.is_empty()) {

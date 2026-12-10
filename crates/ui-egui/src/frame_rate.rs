@@ -1,45 +1,32 @@
-//! Help ▸ Debug ▸ Frame Rate (`view.frameRate`; `<PREFIX>_FPS=1` starts with it on): a
-//! frame-rate display in the window's top-right corner, to watch how a slider drag or a zoom holds
-//! up. It shows where a frame's time goes: the UI
-//! thread's CPU time (layout, painting, texture uploads) and the rest of the frame interval, which
-//! is waiting — for vsync, or for the GPU when render work is ahead of the window's frame. A
-//! tick over the graph marks each frame in which a render arrived, so spikes can be put next to
-//! renders. While it shows, the window repaints continuously, so the rate is the one a drag gets.
-
 use std::collections::VecDeque;
 
 use crate::LccApp;
 use crate::render::Slot;
 
-/// Frames kept for the graph (about two seconds at 120 Hz).
 const KEEP: usize = 240;
 
-/// A gap between frames longer than this is a pause (window hidden or occluded, the machine
-/// asleep), not a frame: the display starts counting again instead of showing it as a spike.
 const PAUSE: f64 = 2.0;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Frame {
     at: f64,
-    /// Seconds since the previous frame.
+
     pub(crate) dt: f64,
-    /// The previous frame's CPU time on the UI thread, seconds.
+
     cpu: f64,
-    /// Renders that arrived this frame.
+
     renders: u64,
-    /// Of those, thrown away (superseded by a newer request).
+
     discarded: u64,
 }
 
-/// The display's state, kept in the context's temp data (one per window or headless view) and
-/// dropped while the display is off, so turning it back on starts a fresh count.
 #[derive(Clone, Default)]
 struct Hud {
     last: Option<f64>,
     completed: u64,
     discarded: u64,
     frames: VecDeque<Frame>,
-    /// When the numbers were last logged.
+
     logged: Option<f64>,
 }
 
@@ -47,14 +34,10 @@ fn hud_id() -> egui::Id {
     egui::Id::new("fps-hud-state")
 }
 
-/// The display is off: drop its state, so the time it was off never shows as one long frame.
 pub(crate) fn forget(ctx: &egui::Context) {
     ctx.data_mut(|d| d.remove::<Hud>(hud_id()));
 }
 
-/// Record a frame at `now` (`completed`/`discarded`: the renderer's running totals; `cpu`: the
-/// previous frame's UI CPU time, seconds). Returns the frames kept for the display, and whether
-/// the numbers are due in the log (once a second; A/B runs read them).
 fn record(ctx: &egui::Context, now: f64, completed: u64, discarded: u64, cpu: f64) -> (Vec<Frame>, bool) {
     ctx.data_mut(|d| {
         let hud = d.get_temp_mut_or_default::<Hud>(hud_id());
@@ -81,7 +64,6 @@ fn record(ctx: &egui::Context, now: f64, completed: u64, discarded: u64, cpu: f6
     })
 }
 
-/// The frames the display holds now (tests).
 #[cfg(test)]
 pub(crate) fn frames(ctx: &egui::Context) -> Vec<Frame> {
     ctx.data_mut(|d| d.get_temp::<Hud>(hud_id())).map(|h| h.frames.into_iter().collect()).unwrap_or_default()
@@ -91,7 +73,6 @@ fn mb(bytes: u64) -> f64 {
     bytes as f64 / (1 << 20) as f64
 }
 
-/// Count this frame and draw the display over everything.
 pub fn show(ctx: &egui::Context, app: &LccApp) {
     let now = ctx.input(|i| i.time);
     let cpu = app.perf.host_frame_ms.unwrap_or(0.0) / 1e3;
@@ -104,10 +85,10 @@ pub fn show(ctx: &egui::Context, app: &LccApp) {
     let slow = recent.iter().filter(|f| f.dt > 1.0 / 50.0).count();
     let renders_s: u64 = recent.iter().map(|f| f.renders).sum();
     let discarded_s: u64 = recent.iter().map(|f| f.discarded).sum();
-    // (the zoomed view's draft window: tiles render apart)
+
     let window = app.renderer.textures.get(&Slot::Window(crate::render::PANE_AFTER));
     let mem = lcc_engine::gpu::memory();
-    // (`ready` first: `available` would wait for a device still being created)
+
     let device = match lcc_engine::gpu::unavailable_reason() {
         Some(why) => format!("off ({why})"),
         None if lcc_engine::gpu::ready() && lcc_engine::gpu::available() => lcc_engine::gpu::adapter_name().unwrap_or_else(|| "on".into()),
@@ -165,13 +146,10 @@ pub fn show(ctx: &egui::Context, app: &LccApp) {
                 );
             });
         });
-    // a rate the drag gets, not the idle one
+
     ctx.request_repaint();
 }
 
-/// Frame intervals, 0 at the bottom and 50 ms at the top: the UI thread's CPU part in blue and
-/// the waiting part above it (green within 60 fps, orange within 30, red beyond), with a tick
-/// over each frame in which a render arrived.
 fn graph(ui: &mut egui::Ui, frames: &[Frame], width: f32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 70.0), egui::Sense::hover());
     let p = ui.painter_at(rect);
@@ -224,7 +202,6 @@ mod tests {
         r["result"]["show"].as_bool()
     }
 
-    /// The Help ▸ Debug item for it, and its checkmark.
     fn debug_item(app: &LccApp) -> Option<Option<bool>> {
         let help = menu_bar(app).into_iter().find(|(t, _)| t == "Help").map(|(_, items)| items).unwrap_or_default();
         help.into_iter().find_map(|n| match n {
@@ -236,8 +213,6 @@ mod tests {
         })
     }
 
-    /// Help ▸ Debug ▸ Frame Rate toggles the display (a checked menu item), `{show}` sets it,
-    /// and frames draw with it on.
     #[test]
     fn show_frame_rate_is_a_debug_toggle() {
         let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -246,7 +221,7 @@ mod tests {
         assert_eq!(debug_item(&h.app), Some(Some(was)), "Help ▸ Debug lists it, checked as it is");
         assert_eq!(set(&mut h, json!({})), Some(!was));
         assert_eq!(debug_item(&h.app), Some(Some(!was)));
-        // frames with the display on draw (and keep the window repainting)
+
         assert_eq!(set(&mut h, json!({"show": true})), Some(true));
         for _ in 0..3 {
             h.step();
@@ -259,8 +234,6 @@ mod tests {
         super::frames(&h.view.ctx).iter().map(|f| f.dt * 1e3).fold(0.0, f64::max)
     }
 
-    /// Turned off and on again later, the display starts a fresh count: the time it was off is not
-    /// one long frame (a red spike and a "worst" of the whole time off).
     #[test]
     fn turning_it_back_on_shows_no_spike_for_the_time_it_was_off() {
         let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -280,7 +253,6 @@ mod tests {
         assert!(worst_ms(&h) < 1000.0, "worst frame {} ms after turning it back on", worst_ms(&h));
     }
 
-    /// A pause while it shows (window hidden, machine asleep) starts a fresh count too.
     #[test]
     fn a_long_pause_while_it_shows_is_not_a_frame() {
         let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -296,7 +268,6 @@ mod tests {
         assert!(worst_ms(&h) < 1000.0, "worst frame {} ms after a pause", worst_ms(&h));
     }
 
-    /// Each window (egui context) keeps its own count.
     #[test]
     fn each_context_keeps_its_own_count() {
         let (a, b) = (egui::Context::default(), egui::Context::default());

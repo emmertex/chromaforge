@@ -1,6 +1,3 @@
-//! Panning a zoomed photo in the Masking panel with no tool armed: a drag that grabs no pin,
-//! handle or gradient pans, as in the loupe (Space+drag over an armed tool: `tests_space_hand`).
-
 use std::time::Duration;
 
 use serde_json::json;

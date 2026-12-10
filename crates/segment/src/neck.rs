@@ -1,9 +1,5 @@
-//! The feature pyramid (`Sam3VisionNeck`): the backbone's 72 × 72 map at four scales
-//! (288, 144, 72 and 36 per side), each projected to 256 channels.
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
 //! the Python/PyTorch SAM 3 code of Hugging Face Transformers (`models/sam3/modeling_sam3.py`), Copyright The HuggingFace
-//! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
 use candle_core::{Module, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, ConvTranspose2d, ConvTranspose2dConfig, VarBuilder};
@@ -14,11 +10,10 @@ use crate::{Result, cpu};
 pub const FPN: usize = 256;
 
 enum Scale {
-    /// Two 2× transposed convolutions with GELU between (4×).
     Up4(ConvTranspose2d, ConvTranspose2d),
     Up2(ConvTranspose2d),
     Same,
-    /// 2 × 2 max pooling (½×).
+
     Down2,
 }
 
@@ -33,7 +28,6 @@ pub struct Neck {
 }
 
 impl Neck {
-    /// `vb` at `…neck` (detector) or `tracker_neck`.
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let up = ConvTranspose2dConfig { stride: 2, ..Default::default() };
         let mut levels = Vec::new();
@@ -60,7 +54,6 @@ impl Neck {
         Ok(Self { levels })
     }
 
-    /// `x`: the backbone's `[1, 1024, 72, 72]`; `n`: how many levels (from the finest) to compute.
     pub fn forward(&self, x: &Tensor, n: usize) -> Result<Vec<Tensor>> {
         let mut out = Vec::with_capacity(n);
         for l in self.levels.iter().take(n) {

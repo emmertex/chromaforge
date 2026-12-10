@@ -1,35 +1,19 @@
-//! Space held over a tool on the photo: the view's hand, as in Lightroom (issue #1895).
-//!
-//! Masking, Remove, Red Eye and the pickers (white balance, colour range, point colour, a
-//! targeted adjustment) take the primary click and drag on the photo, so the loupe's own click
-//! zoom and drag pan are out of reach while one is open. Holding Space lends them back until the
-//! key goes up: a click zooms (Fit ↔ the click-zoom ratio, at the point clicked), a drag pans the
-//! zoomed photo, and the tool sees neither. A quick tap with no click still toggles the zoom, on
-//! its release. Without a tool Space toggles the zoom on the press, as before. A held key's
-//! auto-repeat toggles neither (`shortcuts::handle` lets only a fresh press through).
-
 use egui::{CursorIcon, Key, Rect, Sense};
 use serde_json::json;
 
 use crate::LccApp;
 use crate::state::{RightPanel, ViewMode};
 
-/// The longest Space press (s) that still toggles the zoom when it lets go without a click.
 pub(crate) const TAP: f64 = 0.4;
 
-/// Space is held over a tool on the photo.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpaceHand {
-    /// When the key went down (egui input time, s).
     since: f64,
-    /// A pointer button went down while it was held: letting go is not a tap.
+
     used: bool,
 }
 
-/// A tool on the photo takes the primary click and drag, so Space has to lend them to the view.
-/// (Not Crop: the Classic crop view always shows the whole photo and is not zoomed or panned.)
 pub(crate) fn tool_owns_pointer(app: &LccApp) -> bool {
-    // the full-screen preview shows no tool overlays, but a picker still takes its click there
     let panel = !app.ui.fullscreen && matches!(app.ui.right, RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
     let picker =
         matches!(app.ui.tool.as_str(), "wbPicker" | "fringe" | "colorRange" | "pointColor" | "maskPointColor" | "maskRecolor" | "maskRecolorFrom")
@@ -37,13 +21,11 @@ pub(crate) fn tool_owns_pointer(app: &LccApp) -> bool {
     app.ui.view == ViewMode::Detail && app.ui.slideshow.is_none() && app.session.active().is_some() && (panel || picker)
 }
 
-/// Space went down (a fresh press, not a repeat). Over a tool the hand takes over until the key
-/// is up and the press does nothing else (true); otherwise false leaves it to Toggle Zoom.
 pub(crate) fn begin(app: &mut LccApp, ctx: &egui::Context) -> bool {
     if !tool_owns_pointer(app) {
         return false;
     }
-    // in the middle of a stroke or a drag the press neither zooms nor lends the pointer
+
     let (now, busy) = ctx.input(|i| (i.time, i.pointer.any_down()));
     if !busy && app.space_hand.is_none() {
         app.space_hand = Some(SpaceHand { since: now, used: false });
@@ -51,23 +33,18 @@ pub(crate) fn begin(app: &mut LccApp, ctx: &egui::Context) -> bool {
     true
 }
 
-/// Mark the space hand as used (by a pointer button or navigation gesture), so letting go of Space
-/// does not toggle the zoom as a tap.
 pub(crate) fn mark_used(app: &mut LccApp) {
     if let Some(hand) = app.space_hand.as_mut() {
         hand.used = true;
     }
 }
 
-/// Runs every frame before the shortcuts: ends the hold once Space is up and a drag it started has
-/// ended, or at once when the tool closes or a dialog opens. A quick tap with no click toggles the
-/// zoom as it ends.
 pub(crate) fn tick(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut hand) = app.space_hand else { return };
     let (held, pointer, now) = ctx.input(|i| (i.key_down(Key::Space), i.pointer.any_down(), i.time));
     hand.used |= pointer;
     let tool = tool_owns_pointer(app) && app.ui.dialog.is_none();
-    // held, or let go in the middle of a pan: the hand stays until the button is up
+
     if tool && (held || pointer) {
         app.space_hand = Some(hand);
         return;
@@ -78,10 +55,6 @@ pub(crate) fn tick(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// The hand over the photo while Space is held. Registered above the loupe and the tool overlays
-/// (the navigator stays above it), so it takes the click or the drag and they get neither: they
-/// still draw, without the pointer. `main` is the pane the photo `img` is laid out in; `before`
-/// the Before pane of a side-by-side or stacked view with its photo, where a press there acts.
 pub(crate) fn interact(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, main: (Rect, Rect), before: Option<(Rect, Rect)>) {
     if app.space_hand.is_none() {
         return;

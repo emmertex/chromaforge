@@ -703,7 +703,7 @@ fn the_update_commands_check_ask_and_install() {
     let sha: String = sha2::Sha256::digest(&v2).iter().map(|b| format!("{b:02x}")).collect();
     let entry = json!({"id": id, "version": "2.0.0", "url": "https://feed.test/v2.wasm", "sha256": sha, "permissions": ["catalog"],
         "changelog": "https://feed.test/CHANGELOG.md", "notes": "Writes captions now."});
-    served.0.lock().unwrap().insert(feed_url.into(), json!({"updated": entry}).to_string().into_bytes());
+    served.0.lock().unwrap().insert(feed_url.into(), json!({"format": 1, "updated": entry}).to_string().into_bytes());
     served.0.lock().unwrap().insert("https://feed.test/v2.wasm".into(), v2.clone());
     let dir = folder("updates");
     // a manager with a folder (an update keeps the version it replaced there), put back however

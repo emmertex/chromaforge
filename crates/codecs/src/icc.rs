@@ -8,7 +8,6 @@ use moxcms::{
 };
 use serde::{Deserialize, Serialize};
 
-/// Colour model of the profile's device space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IccColorModel {
     Rgb,
@@ -17,7 +16,6 @@ pub enum IccColorModel {
     Other,
 }
 
-/// How a profile can be applied.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum IccKind {
     /// RGB matrix/TRC (shaper) profile: exact, applied by us.
@@ -28,17 +26,15 @@ pub enum IccKind {
     NeedsCms,
 }
 
-/// Summary of a parsed ICC profile.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct IccInfo {
     pub model: IccColorModel,
     pub kind: IccKind,
-    /// Recognised well-known RGB space (by colorants), if any.
     pub named: Option<NamedSpace>,
     pub description: Option<String>,
 }
 
-/// Parse an ICC profile. Returns `None` for malformed or unsupported data (never panics).
+/// Parses an ICC profile; returns `None` on malformed/unsupported data (never panics).
 pub fn parse(bytes: &[u8]) -> Option<IccInfo> {
     let p = std::panic::catch_unwind(|| ColorProfile::new_from_slice(bytes)).ok()?.ok()?;
     Some(info_of(&p))
@@ -120,11 +116,9 @@ fn xyzd(v: [f64; 3]) -> Xyzd {
     Xyzd { x: v[0], y: v[1], z: v[2] }
 }
 
-/// ICC PCS illuminant (D50) as stored in profiles.
 const ICC_D50: [f64; 3] = [0.9642, 1.0, 0.8249];
 
-/// Build an ICC v4 display-class matrix/TRC profile for `space` with the given encoding curve
-/// (D50 PCS, Bradford `chad`), for embedding in exported files.
+/// Builds ICC v4 display-class matrix/TRC profile (D50 PCS, Bradford `chad`) for export embedding.
 pub fn write_matrix_trc(space: &RgbSpace, trc: &Trc) -> Vec<u8> {
     let m = rgb_to_xyz_d50(space).0;
     let mut p = ColorProfile::new_srgb();
@@ -149,11 +143,7 @@ pub fn write_matrix_trc(space: &RgbSpace, trc: &Trc) -> Vec<u8> {
     align_tags(&fixed_date(p.encode().unwrap_or_default()))
 }
 
-/// Zero the header's creation date/time (ICC.1 §7.2.8, bytes 24..36) so a profile's bytes depend
-/// only on its colour space and curve. `moxcms` stamps the wall clock there on every `encode`
-/// (ignoring `ColorProfile::creation_date_time`), which made two exports of one photo differ in
-/// the embedded profile and nowhere else, so output hashes could not be compared (#180). Readers
-/// do not interpret the field; all zeros is the conventional "unspecified" value.
+/// Zeros header creation date (bytes 24..36) for deterministic output hashes (#180); moxcms stamps wall clock.
 fn fixed_date(mut b: Vec<u8>) -> Vec<u8> {
     if let Some(date) = b.get_mut(24..36) {
         date.fill(0);
@@ -161,9 +151,7 @@ fn fixed_date(mut b: Vec<u8>) -> Vec<u8> {
     b
 }
 
-/// Re-lay a profile's tag data on 4-byte boundaries (ICC.1 §7.3.1). The encoder packs tags back to
-/// back, so a tag of odd length (e.g. a `mluc` description with an odd number of characters)
-/// misaligns every following tag — which some readers (macOS ImageIO for PNG `iCCP`) reject.
+/// Aligns tag data to 4-byte boundaries (ICC.1 §7.3.1); odd-length tags break macOS ImageIO PNG `iCCP`.
 fn align_tags(b: &[u8]) -> Vec<u8> {
     let be = |i: usize| b.get(i..i + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as usize);
     let Some(n) = be(128) else { return b.to_vec() };

@@ -219,7 +219,6 @@ pub(crate) mod tests {
         TiffWriter::new(order, false).write(&[ifd0]).unwrap()
     }
 
-    /// Step 1 of a NEFX's way through the library: does `probe` call it a raw?
     #[test]
     fn a_nefx_is_probed_as_a_nikon_raw() {
         let (w, h) = (16, 6);
@@ -227,7 +226,6 @@ pub(crate) mod tests {
         assert_eq!(crate::probe(&bytes), Some(RawFormat::Nef));
     }
 
-    /// Step 2: does the decoder give the three-channel samples and the file's levels, white balance and orientation?
     #[test]
     fn a_nefx_decodes_to_three_channel_linear_samples() {
         let (w, h) = (16, 6);
@@ -335,7 +333,6 @@ pub(crate) mod tests {
                 assert!(mode.is_err(), "{what} must be refused");
             }
         }
-        // the layout that is measured is not refused
         assert!(crate::decode(&edited(|_| {})).is_ok());
     }
 
@@ -377,7 +374,6 @@ pub(crate) mod tests {
     fn truncated_and_corrupted_nefx_files_fail_cleanly() {
         let (w, h) = (16, 6);
         let good = nefx(w, h, &samples(w, h));
-        // every prefix of the file: the strip or a directory is cut off
         for n in 0..good.len() {
             let cut = good.get(..n).unwrap_or(&good);
             survives(cut);
@@ -396,7 +392,6 @@ pub(crate) mod tests {
                 survives(&bad);
             }
         }
-        // a strip offset and byte count that point far past the end
         let tiff = lcc_tiff::Tiff::parse(&good).unwrap();
         let raw = super::raw_ifd(&tiff).unwrap();
         for tag in [t::STRIP_OFFSETS, t::STRIP_BYTE_COUNTS] {
@@ -418,7 +413,6 @@ pub(crate) mod tests {
         let tiff = lcc_tiff::Tiff::parse(&good).unwrap();
         let raw = super::raw_ifd(&tiff).unwrap();
         let chunk = raw.image().unwrap().chunks(good.len() as u64)[0];
-        // keep everything up to the middle of the strip
         let cut = &good[..chunk.offset as usize + chunk.len as usize / 2];
         for r in [crate::decode(cut).map(|_| ()), crate::probe_info(cut).map(|_| ())] {
             // (the TIFF reader itself may already refuse a strip that leaves the file: then it isn't called a raw at all)

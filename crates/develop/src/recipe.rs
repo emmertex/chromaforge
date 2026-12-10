@@ -1,65 +1,44 @@
-//! Mask recipes: masks as presets carry them — what to select, never the pixels a model found on
-//! another photo. A recipe is an ordinary [`Mask`] whose AI components have no segmentation
-//! ([`Mask::strip_ai`]); each photo computes its own when the mask is applied. Two additions make
-//! recipes say more than "the sky":
-//!
-//! - [`Who`]: People by name ("Sam") or by role in the shoot ("Bride"), resolved per photo;
-//! - [`Anchor`]: a gradient placed relative to a selection's box ("from the bottom of the
-//!   couple"), resolved into the component's shape on each photo.
-//!
-//! Ported from OneSlips' fork (own design there). Subject, Sky, Background, People and
-//! Landscape keep no pixels in our model (the segmenter's per-photo cache holds them), so
-//! only Object and Describe selections carry a segmentation to drop.
+//! Mask recipes for presets: [`Mask`] with AI pixel segmentations stripped ([`Mask::strip_ai`]),
+//! plus [`Who`] (person by name or role) and [`Anchor`] (gradient relative to a selection's box).
+//! Ported from OneSlips' fork.
 
 use lcc_geom::Point;
 use serde::{Deserialize, Serialize};
 
 use crate::{Mask, MaskShape, clamp_finite};
 
-/// Who a People selection is about.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Who {
-    /// A person by name, the same across the catalog ("Sam").
     Name(String),
-    /// A role in the shoot ("Bride", "Groom"): the person tagged with it where the photo is.
     Role(String),
 }
 
 impl Who {
-    /// The name or role as written.
     pub fn text(&self) -> &str {
         match self {
             Who::Name(s) | Who::Role(s) => s,
         }
     }
 
-    /// For a mask's name: "Bride", "Sam".
     pub fn label(&self) -> String {
         self.text().trim().to_string()
     }
 }
 
-/// The aspect ratio a recipe's gradients are written for when no photo is at hand (3:2).
+/// Default aspect ratio (3:2) when no photo is at hand.
 pub const RECIPE_ASPECT: f64 = 1.5;
 
-/// What an anchored gradient is placed relative to.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AnchorTo {
-    /// The subject's box (BiRefNet, else the people).
     Subject,
-    /// The box around everyone in the photo (MediaPipe people).
     People,
-    /// One person's box.
     Who(Who),
 }
 
-/// A gradient in the frame of a selection's box: `shape` (Linear or Radial) has its points in
-/// 0..1 of the box (0,0 its top left, 1,1 its bottom right), radial radii as fractions of the
-/// box's width / height. `bounds` is the box found on this photo (normalized image coordinates),
-/// filled in when the photo's AI masks are computed; the component's own shape is `shape` placed
-/// through it (the whole image while none is known).
+/// Gradient in a selection box's frame: `shape` points in `0..1` of the box, radial radii as fractions of box width/height.
+/// `bounds` is the resolved normalized image box (defaults to whole image when `None`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Anchor {
     pub to: AnchorTo,
@@ -68,15 +47,14 @@ pub struct Anchor {
     pub bounds: Option<[f64; 4]>,
 }
 
-/// A sane box: finite, inside 0..1, not empty.
+/// Finite, inside `0..=1`, non-empty.
 pub fn valid_box(b: [f64; 4]) -> Option<[f64; 4]> {
     let c = b.map(|v| clamp_finite(v, 0.0, 1.0, f64::NAN));
     (c.iter().all(|v| v.is_finite()) && c[2] - c[0] > 1e-4 && c[3] - c[1] > 1e-4).then_some(c)
 }
 
 impl Anchor {
-    /// The gradient placed through `bounds` (the whole image when unknown) on an image of
-    /// `aspect` = width / height (oriented). `None` when `shape` isn't a gradient.
+    /// Places gradient through `bounds` (or whole image) for oriented `aspect = width / height`.
     pub fn placed(&self, aspect: f64) -> Option<MaskShape> {
         let b = self.bounds.and_then(valid_box).unwrap_or([0.0, 0.0, 1.0, 1.0]);
         let map = |p: Point| Point::new(b[0] + p.x.clamp(-2.0, 3.0) * (b[2] - b[0]), b[1] + p.y.clamp(-2.0, 3.0) * (b[3] - b[1]));
@@ -170,20 +148,17 @@ pub fn content_name(m: &Mask) -> String {
     if out.is_empty() { "Mask".into() } else { out }
 }
 
-/// Whether `name` is a placeholder ("Mask 3", "Mask") that an automatic name may replace.
+/// True if `name` is an auto-replaceable placeholder ("Mask", "Mask 3", empty).
 pub fn generic_name(name: &str) -> bool {
     let n = name.trim();
     n.is_empty() || n == "Mask" || n.strip_prefix("Mask ").is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Whether `name` is `base` or `base` numbered ("Brush", "Brush 2"): an automatic name that
-/// [`unique_name`] may have numbered.
 pub fn numbered_name(name: &str, base: &str) -> bool {
     name == base || name.strip_prefix(base).and_then(|r| r.strip_prefix(' ')).is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// `base`, or `base` with the lowest number from 2 up that none of `taken` has ("Brush 2"), so
-/// two masks of a photo never share an automatic name.
+/// Returns `base` or `base N` (lowest N >= 2) not in `taken`.
 pub fn unique_name(base: &str, taken: &[&str]) -> String {
     if !taken.contains(&base) {
         return base.to_string();
@@ -191,8 +166,7 @@ pub fn unique_name(base: &str, taken: &[&str]) -> String {
     (2..=taken.len().saturating_add(2)).map(|n| format!("{base} {n}")).find(|c| !taken.contains(&c.as_str())).unwrap_or_else(|| base.to_string())
 }
 
-/// What a mask is made of: the kinds of its components in order, each once ("Radial Gradient,
-/// Brush", "People - Eyes"); Copy Settings shows it next to each mask's name.
+/// Unique component kinds in order ("Radial Gradient, Brush").
 pub fn composition(m: &Mask) -> String {
     let mut kinds: Vec<String> = Vec::new();
     for c in &m.components {

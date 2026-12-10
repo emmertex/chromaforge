@@ -838,7 +838,6 @@ pub(crate) mod tests {
             assert_eq!(image.crop, Rect::new(0, 0, 64, 48), "{aspect:?}");
             assert_eq!((image.metadata.width, image.metadata.height), (Some(64), Some(48)));
         }
-        // aspect info that does not fit is ignored
         // Rectangles that don't fit the image area leave the crop alone and cannot overflow; without a usable
         // `SensorInfo` the origin `AspectInfo` is measured from is unknown, so it isn't applied either.
         {
@@ -849,7 +848,6 @@ pub(crate) mod tests {
             let image = decode_with_note(&[(CANON_ASPECT_INFO, 4, aspect)]);
             assert_eq!((image.active_area, image.crop), (Rect::new(0, 0, 64, 10), Rect::new(0, 0, 64, 10)));
         }
-        // aspect info the camera jpeg disagrees with is ignored
         // Issue #964: an EOS 7D CR2 carries a 4:3 `AspectInfo` although the camera recorded (and its full-size JPEG
         // shows) the whole 3:2 frame. A rectangle the camera's own JPEG disagrees with is not applied; one it agrees
         // with still is.

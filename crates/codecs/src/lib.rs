@@ -1,50 +1,15 @@
-//! Standard image codecs (layer L1).
+//! Standard image codecs (L1).
 //!
-//! - [`sniff`] detects the container format (and flags camera raws for `lcc-raw`).
-//! - [`decode`] decodes JPEG, PNG, TIFF, WebP, GIF, BMP, PSD (merged composite) and JPEG XL into
-//!   **linear-light** [`Rgb32f`] in the source's own primaries, described by [`SourceSpace`]; ICC
-//!   profiles (matrix/TRC exactly, LUT/CMYK via the `moxcms` CMS), 16-bit and float precision are
-//!   preserved. EXIF/XMP/ICC blobs are passed through untouched; orientation is reported, never applied.
-//! - [`to_working`] converts a decode result to linear Rec.2020 D65 (the pipeline working space).
-//! - [`read_header`] reads a file's stored dimensions and orientation from its headers, without
-//!   decoding pixels (import probes).
-//! - [`decode_thumbnail`] is the fast path for grid thumbnails (EXIF thumbnail or DCT-scaled decode).
-//! - [`encode`] writes JPEG, PNG, TIFF, lossless WebP and, on native targets, AVIF (feature `avif`) and
-//!   JPEG XL ([`encode_jxl`], feature `jxl`), embedding
-//!   ICC/EXIF/XMP. [`icc::write_matrix_trc`] builds profiles for export.
-//! - [`video`] encodes AV1 video (native, feature `avif`) and writes it as MP4 or WebM.
+//! - [`sniff`]: container detection (flags camera raws for `lcc-raw`).
+//! - [`decode`]: JPEG/PNG/TIFF/WebP/GIF/BMP/PSD(composite)/JXL/EXR/HEIF/AVIF -> linear-light [`Rgb32f`]
+//!   in source primaries ([`SourceSpace`]); preserves 16-bit/float precision, raw EXIF/XMP/ICC blobs;
+//!   reports orientation without applying it.
+//! - [`to_working`]: converts [`Decoded`] to linear Rec.2020 D65.
+//! - [`read_header`]: dimensions + orientation without pixel decode.
+//! - [`decode_thumbnail`]: EXIF/MPF preview or DCT-scaled decode.
+//! - [`encode`]: JPEG/PNG/TIFF/lossless WebP/EXR, plus native AVIF (`avif`) and JXL (`jxl`).
+//! - [`video`]: AV1 encoding (`avif`, native) + MP4/WebM muxers.
 //!
-//! No decoder panics on malformed input (property-tested).
-//!
-//! # Non-finite samples (NaN, +/-infinity) of a float source
-//!
-//! Each stage that can meet one makes it finite in its own way; the rules differ because the stages read different things,
-//! and the pinned ones are tested in this crate (`working_space_tests`):
-//!
-//! | stage | +infinity | NaN | -infinity |
-//! |---|---|---|---|
-//! | float TIFF / JPEG XL decode (`convert::normalize_float`, through `finish`) | 1.0 (white) | 0 | 0 |
-//! | EXR decode | passed through; made finite by [`to_working`] | same | same |
-//! | [`to_working`] / [`finite_sample`] (float sources) | 65504 (largest half float) | 0 | 0 |
-//! | [`Decoded::to_srgb8`] (float sources; the same clean and [`after_matrix`] as `to_working`) | 65504, so 255 once encoded | 0 | 0 |
-//! | the denoise model's input (`lcc_engine`'s `srgb_encoded`, through [`Decoded::finite_alpha`] and [`finite_sample`]) | 65504, so 1.0 once clipped | 0 | 0 |
-//! | raw decode (`lcc_raw` `normalized`) | 0 | 0 | 0 |
-//! | DNG writers (`lcc_raw`: Render to DNG, the lossy DNG's picture, half-float HDR data; [`finite_sample`], then held to the half range) | 65504 | 0 | 0 |
-//! | merge DNG output (`lcc_merge` `write_linear_dng`; its frames were cleaned by [`finite_sample`] on reading) | 0 | 0 | 0 |
-//! | merge half-float storage (`lcc_merge` `HalfImage`; `lcc_raster::half_range_sample`) | 65504 | 0 | 0 |
-//! | video LUT grade (gpu `video_lut`, cpu `GradeLut::apply`) | not stated here | not stated here | not stated here |
-//!
-//! The last five rows are other crates': the raw row is read from `lcc_raw`'s `normalized`, the merge DNG row is 0 on purpose
-//! (the output scale comes from the finite peak, so a 65504 would not fit it; only an overflow of the merge's own arithmetic
-//! reaches it) and is pinned in `lcc_merge`'s tests, the DNG writers' row is
-//! pinned in `lcc_raw`'s tests (`dngwrite`, `rendered_dng`; they take [`finite_sample`] from `lcc_raster`, where it is defined,
-//! because `lcc_raw` cannot depend on this crate), and the video row is only checked there for the CPU and GPU grades
-//! agreeing on a NaN (its value is not pinned anywhere); none is tested here. A
-//! float file decoded to a size (`DecodeOptions::max_size`) is made finite by `normalize_float` before the resize
-//! (EXR decode does not resize at all), so one +infinity cannot spread across the resize kernel. [`to_working`] also
-//! cleans after the colour matrix ([`after_matrix`]): finite samples near `f32::MAX` can overflow in the multiply. A NaN alpha
-//! sample is transparent and an alpha plane of another size than the picture is no alpha ([`alpha_weight`],
-//! [`Decoded::finite_alpha`]), whichever of the three reads it.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -110,7 +75,6 @@ pub use space::{NamedSpace, SourceSpace, SpaceOrigin, Trc};
 use lcc_raster::{Plane, Rgb32f, Rgba8};
 use serde::{Deserialize, Serialize};
 
-/// Codec errors.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("unrecognised image format")]
@@ -125,11 +89,8 @@ pub enum Error {
     Encode(String),
 }
 
-/// The text of [`Error::TooLarge`]: the size and, when that is over [`DEFAULT_MAX_PIXELS`], the
-/// limit, so the message says what is wrong (issue #1477). Past the limit both are exact pixel
-/// counts: the limit is Lightroom Classic's "512 megapixels", which counts 2^20 pixels to the
-/// megapixel (536,870,912), so a size in decimal megapixels near it (536.9) would read the same as
-/// the limit. A refusal under the limit came from a decoder's memory budget or a failed allocation.
+/// Format [`Error::TooLarge`] with exact pixel counts past [`DEFAULT_MAX_PIXELS`] (512 × 2^20; issue #1477).
+/// Refusals under the limit indicate a decoder memory budget or failed allocation.
 fn too_large_message(w: u64, h: u64) -> String {
     let px = w.saturating_mul(h);
     if px > DEFAULT_MAX_PIXELS {
@@ -143,7 +104,6 @@ fn too_large_message(w: u64, h: u64) -> String {
     }
 }
 
-/// `n` with a comma between each group of three digits (536,870,912).
 fn grouped(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
@@ -156,42 +116,25 @@ fn grouped(n: u64) -> String {
     out
 }
 
-/// `w × h × c` samples, or [`Error::TooLarge`] when that overflows `usize` (a 32-bit `usize` on wasm32 wraps on
-/// ordinary 16-bit dimensions).
+/// `w * h * c` or [`Error::TooLarge`] on `usize` overflow (guards wasm32 32-bit `usize`).
 pub(crate) fn checked_samples(w: usize, h: usize, c: usize) -> Result<usize> {
     w.checked_mul(h).and_then(|n| n.checked_mul(c)).ok_or(Error::TooLarge(w as u64, h as u64))
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Decode options.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecodeOptions {
-    /// Fit the result within this box (never upscales). JPEG uses DCT-domain scaling (1/2, 1/4,
-    /// 1/8) before a final linear-light resample; other formats decode fully then resample. EXR is the exception: it has no
-    /// fit step, so an EXR always decodes at its own size (a caller that needs it smaller fits the result, and
-    /// [`decode_thumbnail_with`]'s EXR thumbnail is the full-size picture made 8-bit).
     pub max_size: Option<(u32, u32)>,
-    /// Refuse images with more pixels than this (default [`DEFAULT_MAX_PIXELS`], 512 × 2^20 pixels).
     pub max_pixels: u64,
-    /// Refuse images whose decode storage needs more bytes than this (default [`DEFAULT_MAX_BYTES`], 4 GiB): the buffer
-    /// a format decoder allocates from the header alone, which a few-KB compressed file can make huge (issues #2116,
-    /// #2125). Most formats are counted in the file's own sample layout; an EXR is counted as what its decode holds,
-    /// 16 bytes a pixel (`f32` colour and alpha), whatever its half or float samples take in the file, so the default
-    /// refuses an EXR above about 268 MP (2^28 pixels).
     #[serde(default = "default_max_bytes")]
     pub max_bytes: u64,
 }
 
-/// Default [`DecodeOptions::max_pixels`]: 512 × 2^20 pixels, the largest image Lightroom Classic opens, so every
-/// file it reads is in range. Adobe's "512 megapixels" counts a megapixel as 2^20 pixels: Lightroom Classic 16.0
-/// imported grey TIFFs of 524,400,000 and 536,848,900 pixels and refused 536,895,241 and 538,240,000 ("The file sizes
-/// exceed supported file dimensions (512 megapixels or 65k pixel long edge)"; issue #1477). It does not limit the long
-/// edge here: Lightroom refuses one over 65,000 px (65,000 imported, 65,001 did not), a decode of a long, thin file is
-/// not a memory risk, and such files are read.
+/// 512 × 2^20 px (Lightroom Classic's "512 MP" limit, issue #1477); long-edge >65k px is allowed.
 pub const DEFAULT_MAX_PIXELS: u64 = 512 * 1024 * 1024;
 
-/// Default [`DecodeOptions::max_bytes`]: 4 GiB, a 512 × 2^20 pixel image at 8 bytes a pixel (RGBA, 16 bits).
+/// 4 GiB (512 × 2^20 px × 8 B/px RGBA16).
 pub const DEFAULT_MAX_BYTES: u64 = 4 << 30;
 
 fn default_max_bytes() -> u64 {
@@ -210,42 +153,30 @@ impl DecodeOptions {
     }
 }
 
-/// A decoded image.
 #[derive(Clone, Debug)]
 pub struct Decoded {
     pub format: Format,
-    /// Linear light, in the primaries described by [`Decoded::space`].
+    /// Linear light in [`Decoded::space`] primaries.
     pub image: Rgb32f,
-    /// Straight (unassociated) alpha 0..1, when the source has transparency. Invariant: the picture's own size (every decoder
-    /// here makes it so); a plane of another size is read as no alpha at all ([`Decoded::finite_alpha`]: opaque), while
-    /// `has_alpha` stays true, so a `Decoded` built elsewhere with a mismatch is not an error but is not transparent either.
     pub alpha: Option<Plane>,
-    /// A film scanner's infrared pass (a VueScan or SilverFast "RGBI" TIFF: four 16-bit samples
-    /// a pixel, the fourth lit by the scanner's infrared lamp), 0..1 at `image`'s size: bright
-    /// where the film is clear, dark under dust, hairs and scratches, which block infrared while
-    /// the dyes pass it. Not transparency: such a file decodes as an opaque RGB image.
+    /// Film scanner IR channel (VueScan/SilverFast RGBI TIFF), 0..1: bright=clear, dark=dust/scratches. Not alpha.
     pub infrared: Option<Plane>,
     pub space: SourceSpace,
-    /// Bits per sample in the file (8, 16, 32, …).
     pub bit_depth: u8,
-    /// Sample format in the file was floating point.
     pub float: bool,
     pub has_alpha: bool,
-    /// The source is grayscale (expanded to RGB in `image`).
+    /// Grayscale expanded to RGB in `image`.
     pub grayscale: bool,
-    /// The source was CMYK (converted).
     pub cmyk: bool,
-    /// EXIF orientation value 1..=8 (1 when absent). **Not applied** to `image`.
+    /// EXIF orientation 1..=8 (1 when absent); **not applied** to `image`.
     pub orientation: u16,
-    /// TIFF-structured EXIF bytes (starting at the `II`/`MM` byte-order mark), if embedded.
-    /// For TIFF files the file itself is the TIFF structure and this is `None`.
+    /// TIFF-structured EXIF (`II`/`MM`); `None` for TIFF files.
     pub exif: Option<Vec<u8>>,
     pub xmp: Option<String>,
     pub icc: Option<Vec<u8>>,
-    /// Dimensions of `image`.
     pub width: u32,
     pub height: u32,
-    /// Full-resolution dimensions of the source (differs from `width`/`height` when scaled).
+    /// Unscaled source dimensions.
     pub source_width: u32,
     pub source_height: u32,
 }
@@ -350,18 +281,10 @@ pub struct Header {
     pub orientation: u16,
 }
 
-/// Read the stored dimensions and orientation of any format [`decode`] supports, agreeing with
-/// what a decode reports, without decoding pixels: JPEG, PNG, TIFF, WebP, PSD, HEIF and AVIF are read
-/// from their headers (markers, chunks, IFD, resources, boxes); GIF and BMP from theirs (a small one
-/// also has its pixel data checked); JPEG XL from its codestream, with its frames parsed but never
-/// rendered (upstream #2182).
-///
-/// The header readers also refuse what a decode would refuse before reaching the pixels (an
-/// unsupported layout, compression or frame type) and files whose image data is cut short
-/// (truncated: the data runs past the end of the file, or a JPEG's markers don't reach its
-/// end-of-image marker). Damage *inside* compressed data that is all present is only found by a
-/// decode. Malformed input yields an error, never a panic (as for [`decode`], a panic inside a
-/// third-party parser is caught on unwinding targets).
+/// Stored dimensions and orientation from headers without full pixel decode (JXL parses frames
+/// without rendering, upstream #2182; GIF/BMP <= [`HEADER_CHECK_PIXELS`] check pixels).
+/// Rejects unsupported layouts/truncation; interior compressed-stream corruption is only caught by [`decode`].
+/// Catches third-party panics on unwinding targets.
 pub fn read_header(bytes: &[u8]) -> Result<Header> {
     let format = sniff(bytes).ok_or(Error::UnknownFormat)?;
     std::panic::catch_unwind(|| read_header_unguarded(bytes, format))
@@ -526,17 +449,7 @@ pub fn to_working(d: &Decoded) -> Rgb32f {
     img
 }
 
-/// A float sample the working space can hold: NaN and negative infinity are 0 (as the 8-bit path reads them), positive
-/// infinity is the largest finite half float, 65504 (as bright as an EXR can say). Defined in `lcc_raster`, where the DNG writers
-/// (`lcc_raw`, which cannot depend on this crate) take the same rule, so there is one.
 pub use lcc_raster::finite_sample;
-
-/// Undo [`to_working`]'s flatten onto white for an output that keeps transparency (issue #2976):
-/// the straight colour `c` from the flattened `f = c·a + (1 − a)` and the alpha `a` it was flattened
-/// with. Exact in linear light, and after any linear resample of both (fitting, orienting), where it
-/// gives the alpha-weighted colour. Pixels with almost no alpha keep the white: their colour is not
-/// recoverable, and white is what edits around them saw before. `None` when `alpha` does not match
-/// `img`.
 pub fn unflatten(img: &Rgb32f, alpha: &Plane) -> Option<Rgb32f> {
     if (alpha.width, alpha.height) != (img.width, img.height) || alpha.data.len() != img.data.len() {
         return None;
@@ -553,21 +466,16 @@ pub fn unflatten(img: &Rgb32f, alpha: &Plane) -> Option<Rgb32f> {
     Some(out)
 }
 
-/// Where a thumbnail came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThumbnailSource {
-    /// The JPEG thumbnail embedded in EXIF (IFD1).
     ExifThumbnail,
-    /// An MPF (CIPA DC-007) preview image embedded in a JPEG.
     MpfPreview,
-    /// A (DCT-)scaled decode of the main image.
     Scaled,
 }
 
-/// A small display-ready image.
 #[derive(Clone, Debug)]
 pub struct Thumbnail {
-    /// 8-bit sRGB with alpha, fitted within `max_edge` (orientation **not** applied).
+    /// 8-bit sRGB + alpha, fitted to `max_edge` (orientation **not** applied).
     pub image: Rgba8,
     pub orientation: u16,
     pub source: ThumbnailSource,
@@ -575,17 +483,12 @@ pub struct Thumbnail {
     pub source_height: u32,
 }
 
-/// Thumbnail request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThumbnailOptions {
-    /// Fit the result within `max_edge × max_edge`.
     pub max_edge: u32,
-    /// Accept an embedded preview whose long edge is at least this (it is then returned at its own,
-    /// smaller size). Defaults to `max_edge`, i.e. only previews that need no upscaling. Lower it
-    /// (e.g. 160 for typical EXIF thumbnails) for an instant placeholder.
+    /// Minimum long edge for accepting an embedded preview without upscaling (e.g. 160 for EXIF placeholders).
     pub min_embedded_edge: u32,
-    /// Maximum source pixels for fallback decoding (default 64 MP). Non-JPEG formats
-    /// decode at source resolution before resizing, so output size does not bound memory.
+    /// Max source pixels for fallback decode (default 64 MP; non-JPEG decoders allocate full source).
     #[serde(default = "thumbnail_max_pixels")]
     pub max_pixels: u64,
 }
@@ -607,7 +510,6 @@ pub fn decode_thumbnail(bytes: &[u8], max_edge: u32) -> Result<Thumbnail> {
     decode_thumbnail_with(bytes, &ThumbnailOptions::new(max_edge))
 }
 
-/// [`decode_thumbnail`] with options.
 pub fn decode_thumbnail_with(bytes: &[u8], opts: &ThumbnailOptions) -> Result<Thumbnail> {
     let max_edge = opts.max_edge.max(1);
     let min_edge = opts.min_embedded_edge.clamp(1, max_edge);

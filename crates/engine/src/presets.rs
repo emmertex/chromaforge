@@ -67,7 +67,6 @@ impl PresetList {
         self.generation
     }
 
-    /// Mark the list as changed (bumps the generation).
     pub fn bump(&mut self) {
         self.generation = next_generation();
     }
@@ -111,23 +110,28 @@ impl<'a> IntoIterator for &'a mut PresetList {
 }
 
 /// Add the user presets `user`, read from a settings file, to `list` (the built-ins, or what is listed already). One
-/// with the id of a preset already in `list` is left out, as before. Two of `user` under one id (an older build
-/// could hand a new preset an id in use once another was deleted) are both kept: the later gets an id that nothing
-/// in `list` or `user` has. Idea from upstream #4924.
-pub(crate) fn add_user_presets(list: &mut Vec<Preset>, user: Vec<Preset>) {
+/// with the id of a preset already in `list` is left out (count returned, for the caller to report: the next save
+/// no longer writes them). Two of `user` under one id (older builds could reuse an id after a delete) are both kept:
+/// the later gets an id unused in `list` and `user`. A user entry marked built-in (hand edit) is treated as a user
+/// preset (the writer skips built-in ones; it would be lost at next save). Idea from upstream #4924.
+pub(crate) fn add_user_presets(list: &mut Vec<Preset>, user: Vec<Preset>) -> usize {
+    let mut left_out = 0;
     let listed: std::collections::HashSet<String> = list.iter().map(|p| p.id.clone()).collect();
     let mut taken: std::collections::HashSet<String> = listed.iter().cloned().chain(user.iter().map(|u| u.id.clone())).collect();
     let mut seen = std::collections::HashSet::new();
     for mut u in user {
         if listed.contains(&u.id) {
+            left_out += 1;
             continue;
         }
         if !seen.insert(u.id.clone()) {
             u.id = crate::app_store::free_id(&u.id, |id| taken.contains(id));
             taken.insert(u.id.clone());
         }
+        u.builtin = false;
         list.push(u);
     }
+    left_out
 }
 
 /// Lower-case ASCII slug for ids (`"Warm & Soft"` → `warm-soft`).
@@ -544,7 +548,6 @@ pub fn builtin() -> Vec<Preset> {
             "Cinematic",
             json!({"treatment": "color", "curve": {"shadows": 20.0, "highlights": -10.0}, "grading": {"shadows": {"hue": 190.0, "sat": 25.0, "lum": 0.0}, "highlights": {"hue": 30.0, "sat": 18.0, "lum": 0.0}}, "light": {"contrast": 15.0}, "vignette": {"amount": -20.0}}),
         ),
-        // ---- Portrait
         p(
             "Portrait",
             "moody-portrait",
@@ -563,7 +566,6 @@ pub fn builtin() -> Vec<Preset> {
             "Clean Studio",
             json!({"treatment": "color", "light": {"contrast": 10.0, "whites": 15.0, "blacks": -8.0}, "effects": {"texture": -10.0}, "color": {"vibrance": 5.0}}),
         ),
-        // ---- Landscape
         p(
             "Landscape",
             "crisp-vista",
@@ -594,7 +596,6 @@ pub fn builtin() -> Vec<Preset> {
             "Misty Morning",
             json!({"treatment": "color", "effects": {"dehaze": -18.0, "clarity": -12.0}, "light": {"contrast": -18.0, "highlights": -10.0}, "grading": {"shadows": {"hue": 210.0, "sat": 10.0, "lum": 0.0}}, "color": {"saturation": -10.0}}),
         ),
-        // ---- Urban
         p(
             "Urban",
             "gritty-street",
@@ -619,7 +620,6 @@ pub fn builtin() -> Vec<Preset> {
             "Faded Urban",
             json!({"treatment": "color", "curve": {"shadows": 30.0}, "color": {"saturation": -22.0}, "light": {"contrast": -8.0}, "grain": {"amount": 12.0, "size": 25.0, "roughness": 45.0}}),
         ),
-        // ---- Food
         p(
             "Food",
             "fresh-bright",
@@ -638,7 +638,6 @@ pub fn builtin() -> Vec<Preset> {
             "Dark & Moody",
             json!({"treatment": "color", "light": {"exposure": -0.3, "contrast": 22.0, "highlights": -20.0, "blacks": -15.0}, "effects": {"texture": 18.0}, "vignette": {"amount": -22.0}}),
         ),
-        // ---- Seasons
         p(
             "Seasons",
             "autumn-gold",
@@ -663,7 +662,6 @@ pub fn builtin() -> Vec<Preset> {
             "Summer Haze",
             json!({"treatment": "color", "effects": {"dehaze": -12.0}, "curve": {"shadows": 18.0}, "grading": {"highlights": {"hue": 45.0, "sat": 14.0, "lum": 0.0}}, "light": {"contrast": -10.0}}),
         ),
-        // ---- Vintage
         p(
             "Vintage",
             "instant-70s",
@@ -682,7 +680,6 @@ pub fn builtin() -> Vec<Preset> {
             "Bleach Bypass",
             json!({"treatment": "color", "color": {"saturation": -40.0}, "light": {"contrast": 35.0, "highlights": -15.0}, "effects": {"clarity": 15.0}}),
         ),
-        // ---- B&W toners
         p(
             "B&W",
             "bw-sepia",
@@ -732,7 +729,6 @@ pub const PROFILES: &[ProfileInfo] = &[
     ProfileInfo { id: "lc.bw.sepia", name: "Sepia Tone", group: "B&W" },
 ];
 
-/// Profile groups in menu/browser order.
 pub fn profile_groups() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for p in PROFILES {
@@ -743,7 +739,6 @@ pub fn profile_groups() -> Vec<&'static str> {
     out
 }
 
-/// A profile by id.
 pub fn profile(id: &str) -> Option<&'static ProfileInfo> {
     PROFILES.iter().find(|p| p.id == id)
 }

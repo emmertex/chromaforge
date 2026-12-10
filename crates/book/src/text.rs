@@ -1,13 +1,12 @@
-//! Book text: the Type panel's style turned into `lcc-text` blocks, laid out in boxes with
-//! columns and vertical alignment, and drawn into rasters (preview, JPEG) or PDF pages (vector,
-//! embedded fonts). Also the built-in text style presets.
+//! Book text: Type-panel styles → `lcc-text` blocks, laid out in boxes with columns and vertical
+//! alignment, drawn into rasters (preview, JPEG) or PDF pages (vector, embedded fonts). Also the
+//! built-in text style presets.
 
 use lcc_raster::Rgba8;
 use lcc_text::{CharStyle, ParagraphRun, ParagraphStyle, TextAlign, TextBlock, TextEngine, TextLayout, TextRun, TextShape, Xform};
 
 use crate::{FontStyle, HAlign, KernPair, Kerning, TextPreset, TypeStyle, VAlign};
 
-/// Built-in text style presets.
 pub fn builtin_presets() -> Vec<TextPreset> {
     let p = |name: &str, style: TypeStyle| TextPreset { name: name.into(), style };
     vec![
@@ -20,16 +19,15 @@ pub fn builtin_presets() -> Vec<TextPreset> {
     ]
 }
 
-/// A built-in or user preset by name.
 pub fn find_preset(book: &crate::Book, name: &str) -> Option<TypeStyle> {
     book.text_presets.iter().cloned().chain(builtin_presets()).find(|p| p.name.eq_ignore_ascii_case(name)).map(|p| p.style)
 }
 
-/// Manual kerning in laid-out text: (byte offset of the left character, 1/1000 em), sorted.
+/// Manual kerning in laid-out text: (byte offset of the left char, 1/1000 em), sorted.
 pub type Kerns = Vec<(usize, f32)>;
 
-/// Expands the tokens of `template` like [`lcc_layout::tokens::expand`] and maps manual kerning
-/// pairs (character indices in `template`) to byte offsets in the expanded text.
+/// Expand `template` tokens like [`lcc_layout::tokens::expand`], mapping kern pairs (char indices
+/// in `template`) to byte offsets in the expanded text.
 pub fn expand_kerned(template: &str, info: &lcc_layout::tokens::PhotoInfo, pairs: &[KernPair]) -> (String, Kerns) {
     if pairs.is_empty() {
         return (lcc_layout::tokens::expand(template, info), Vec::new());
@@ -41,7 +39,7 @@ pub fn expand_kerned(template: &str, info: &lcc_layout::tokens::PhotoInfo, pairs
     let mut i = 0;
     while let Some(&(b, c)) = chars.get(i) {
         let next = chars.get(i + 1).map(|x| x.1);
-        // a token `{…}` (no nested `{`) or an escape `{{` / `}}` spans several characters
+        // a `{…}` token (no nested `{`) or `{{`/`}}` escape spans several chars
         let span = if (c == '{' && next == Some('{')) || (c == '}' && next == Some('}')) {
             2
         } else if c == '{' {
@@ -97,7 +95,7 @@ fn block(text: &str, s: &TypeStyle, kerns: &[(usize, f32)], width_px: f32, heigh
         HAlign::Right => TextAlign::Right,
         HAlign::Justify => TextAlign::JustifyLeft,
     };
-    // one run per kerned character, the rest in runs of the plain style
+    // one run per kerned char, the rest in plain-style runs
     let mut runs = Vec::new();
     let mut at = 0;
     for &(o, k) in kerns {
@@ -126,16 +124,16 @@ fn block(text: &str, s: &TypeStyle, kerns: &[(usize, f32)], width_px: f32, heigh
     }
 }
 
-/// Text laid out for one column of a box.
+/// Laid-out text for one column of a box.
 pub struct Placed {
     pub layout: TextLayout,
     pub text: String,
-    /// Offset of the column's text origin from the box's top-left, pixels at the layout dpi.
+    /// Column origin offset from the box's top-left, pixels at layout dpi.
     pub origin: (f32, f32),
 }
 
-/// Lays `text` out in a `w`×`h` point box at `dpi`: split over `style.columns` columns (lines
-/// that don't fit the last column are dropped), single columns aligned vertically.
+/// Lay `text` in a `w`×`h` pt box at `dpi`: split over `style.columns` columns (lines not fitting
+/// the last are dropped); single columns aligned vertically.
 pub fn layout_box(engine: &mut TextEngine, text: &str, style: &TypeStyle, w: f32, h: f32, dpi: f32) -> Vec<Placed> {
     layout_box_kerned(engine, text, style, &[], w, h, dpi)
 }
@@ -160,7 +158,7 @@ pub fn layout_box_kerned(engine: &mut TextEngine, text: &str, style: &TypeStyle,
         } - top.min(0.0);
         return vec![Placed { layout: full, text: text.to_string(), origin: (0.0, dy) }];
     }
-    // distribute whole lines over the columns
+    // distribute whole lines over columns
     let mut cols: Vec<(usize, usize)> = Vec::new();
     let mut col_top = None::<f32>;
     for line in &full.lines {
@@ -192,8 +190,7 @@ pub fn layout_box_kerned(engine: &mut TextEngine, text: &str, style: &TypeStyle,
         .collect()
 }
 
-/// Draws laid-out text into `img`, its box's top-left at `(bx, by)` pixels, clipped to
-/// `(bx, by, bw, bh)`.
+/// Draw laid-out text into `img`; box top-left at `(bx, by)` px, clipped to `(bx, by, bw, bh)`.
 pub fn draw(img: &mut Rgba8, placed: &[Placed], bx: f32, by: f32, bw: f32, bh: f32) {
     for p in placed {
         let xf = Xform([1.0, 0.0, 0.0, 1.0, f64::from(bx + p.origin.0), f64::from(by + p.origin.1)]);
@@ -226,7 +223,7 @@ pub fn draw(img: &mut Rgba8, placed: &[Placed], bx: f32, by: f32, bw: f32, bh: f
     }
 }
 
-/// Draws laid-out text (laid out at 72 dpi) on a PDF page, its box at `rect` (points), clipped.
+/// Draw text laid out at 72 dpi onto a PDF page; box at `rect` (points), clipped.
 pub fn draw_pdf(page: &mut lcc_pdf::Page, placed: &[Placed], rect: lcc_pdf::Rect) {
     page.save();
     page.clip(lcc_pdf::Path::rect(rect));
@@ -268,11 +265,11 @@ mod tests {
     fn manual_kerning_maps_through_tokens_and_moves_glyphs() {
         let info = lcc_layout::tokens::PhotoInfo { title: "Été".into(), ..Default::default() };
         let k = |at, amount| KernPair { at, amount };
-        // "A{Title}B": 0 'A', 1..=7 the token, 8 'B'; kerns after A, after the token, inside it (ignored)
+        // "A{Title}B": 0 'A', 1..=7 token, 8 'B'; kerns after A/token count, inside the token ignored
         let (t, kerns) = expand_kerned("A{Title}B", &info, &[k(0, 50.0), k(7, -20.0), k(3, 99.0)]);
         assert_eq!(t, "AÉtéB");
         assert_eq!(kerns, vec![(0, 50.0), ("AÉt".len(), -20.0)]);
-        // escapes, a trailing pair, an index past the end and hostile templates
+        // escapes, a trailing pair, an index past the end, hostile templates
         assert_eq!(expand_kerned("{{x}}", &info, &[k(1, 10.0), k(4, 5.0), k(99, 1.0)]), ("{x}".into(), vec![(0, 10.0), (2, 5.0)]));
         assert_eq!(expand_kerned("{", &info, &[k(0, 1.0)]).0, "{");
         assert_eq!(expand_kerned("a{b{c}", &info, &[k(1, 1.0)]).0, lcc_layout::tokens::expand("a{b{c}", &info));
@@ -284,7 +281,7 @@ mod tests {
         let x = |p: &[Placed], i: usize| p[0].layout.glyphs[i].x;
         assert_eq!(x(&kerned, 0), x(&plain, 0));
         assert!((x(&kerned, 1) - x(&plain, 1) - 10.0).abs() < 1e-3, "{} vs {}", x(&kerned, 1), x(&plain, 1));
-        // offsets that aren't character starts are skipped, not a panic
+        // offsets that aren't char starts are skipped, not a panic
         let bad = layout_box_kerned(&mut e, "É", &style, &[(1, 100.0), (50, 1.0)], 1000.0, 200.0, 72.0);
         assert_eq!(bad.len(), 1);
     }

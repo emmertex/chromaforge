@@ -1,7 +1,3 @@
-//! Switching libraries must not leave the old library's sidebar numbers, keyword tree or date
-//! groups on screen. A library loaded from disk starts at catalog revision 0, and so does a brand
-//! new empty one, so caches keyed on the revision alone would see "nothing changed".
-
 use serde_json::json;
 
 use crate::{LccApp, Services};
@@ -14,7 +10,6 @@ fn opening_another_library_drops_the_old_librarys_cached_panels() {
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(&b).unwrap();
 
-    // library A with photos, reopened from disk (as at launch)
     let mut session = lcc_engine::Session::new().with_fs();
     session.open_library(&a, true).unwrap();
     session.close_library().unwrap();
@@ -27,7 +22,6 @@ fn opening_another_library_drops_the_old_librarys_cached_panels() {
     assert!(!caches.keyword_tree(cat).is_empty());
     assert!(!caches.date_groups(cat).is_empty());
 
-    // the grid's own list is cached too
     assert!(!app.session.visible().is_empty());
 
     app.run("app.openLibrary", json!({"path": b.to_string_lossy()})).unwrap();
@@ -76,8 +70,6 @@ fn switching_libraries_dismisses_the_previous_lightroom_result() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Photo IDs are local to a library: the brief info overlay's last photo is forgotten, so a photo
-/// in the new library with the same ID shows the info again.
 #[test]
 fn switching_libraries_restarts_the_brief_info_overlay() {
     let dir = temp("switch-brief-info");
@@ -98,8 +90,6 @@ fn recent_submenu(app: &LccApp) -> Vec<crate::menubar::MenuNode> {
     }
 }
 
-/// Issue #902: File ▸ New Library… creates a named library and opens it; it shows in the window
-/// title and in Open Recent Library, newest first.
 #[test]
 fn new_library_creates_opens_and_is_remembered_and_named() {
     let dir = temp("newlib");
@@ -115,7 +105,6 @@ fn new_library_creates_opens_and_is_remembered_and_named() {
     assert_eq!(app.window_title(), format!("{}: Client A", lcc_brand::DISPLAY_NAME));
     assert_eq!(app.ui.settings.library_path, a.to_string_lossy());
 
-    // a second New Library at the same place is refused and the current one stays open
     let e = app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Client A"})).unwrap_err();
     assert!(e.contains("catalog here already"), "{e}");
     let e = app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "../x"})).unwrap_err();
@@ -128,7 +117,6 @@ fn new_library_creates_opens_and_is_remembered_and_named() {
     assert_eq!(list[0]["open"], true);
     assert_eq!(list[1]["exists"], true);
 
-    // Open Recent Library reopens "first"
     let items = recent_submenu(&app);
     let first = items
         .iter()
@@ -147,7 +135,6 @@ fn new_library_creates_opens_and_is_remembered_and_named() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// From the menu, New Library… asks for a name (default prefilled), then where to put it.
 #[test]
 fn new_library_from_the_menu_asks_for_a_name_then_a_location() {
     let dir = temp("newlibprompt");
@@ -161,22 +148,20 @@ fn new_library_from_the_menu_asks_for_a_name_then_a_location() {
     assert_eq!(value, lcc_engine::library::DEFAULT_NAME);
     assert_eq!((command.as_str(), key.as_str()), ("app.newLibrary", "name"));
     *value = "Wedding".into();
-    // what the dialog's OK runs
+
     app.ui.dialog = None;
     app.run("app.newLibrary", json!({"name": "Wedding"})).unwrap();
     assert_eq!(app.session.library.as_ref().unwrap().dir, dir.join("Wedding"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A remembered library that's gone is greyed out in the menu; opening it anyway is an error that
-/// keeps the current library open and drops it from the list. The list is capped.
 #[test]
 fn missing_recent_libraries_are_greyed_out_and_pruned_and_the_list_is_capped() {
     let dir = temp("recentlib");
     let mut app = app_in(&dir);
     let gone = dir.join("gone").to_string_lossy().into_owned();
     app.ui.settings.recent_libraries = vec![gone.clone()];
-    // the menu takes what a background check found (issue #1290 review): let it answer first
+
     let ctx = egui::Context::default();
     crate::panels::library_problem::logic(&mut app, &ctx);
     assert!(crate::tasks::wait(&mut app, &ctx, std::time::Duration::from_secs(20)), "the check answered");
@@ -234,15 +219,13 @@ fn reference_photo_ids_do_not_cross_library_boundaries() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A library another program has open is refused before the current one is closed: the current
-/// library stays open with its photos, and the window title keeps its name.
 #[test]
 fn switching_to_a_locked_library_keeps_the_current_one_open() {
     let dir = temp("lockedlib");
     let mut app = app_in(&dir);
     app.run("app.newLibrary", json!({"path": dir.to_string_lossy(), "name": "Other"})).unwrap();
     app.run("app.openLibrary", json!({"path": dir.join("first").to_string_lossy()})).unwrap();
-    // "another program" holds Other's lock
+
     let other = dir.join("Other");
     let held = lcc_catalog::LibraryLock::acquire(&other, "someone else").unwrap();
     let e = app.run("app.openLibrary", json!({"path": other.to_string_lossy()})).unwrap_err();
@@ -256,8 +239,6 @@ fn switching_to_a_locked_library_keeps_the_current_one_open() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Library names that can't be folder names everywhere (Windows' reserved characters, a
-/// trailing dot) are refused; spaces around a name are trimmed.
 #[test]
 fn library_names_must_work_as_folder_names_on_every_system() {
     let dir = temp("libnames");
@@ -272,8 +253,6 @@ fn library_names_must_work_as_folder_names_on_every_system() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The web build's page title names the active photo (a host embedding the page reads it to know
-/// which document a drop opened), with • while changes are not yet in storage (issue #2397).
 #[test]
 fn page_title_names_the_active_photo_and_unsaved_changes() {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services::default());
@@ -284,7 +263,7 @@ fn page_title_names_the_active_photo_and_unsaved_changes() {
     assert_eq!(app.page_title(true), format!("{} •: {}", name(&app, ids[0]), lcc_brand::DISPLAY_NAME));
     app.run("library.select", json!({"ids": [ids[1].0]})).unwrap();
     assert_eq!(app.page_title(false), format!("{}: {}", name(&app, ids[1]), lcc_brand::DISPLAY_NAME));
-    // no photo: the window title
+
     let empty = LccApp::new(lcc_engine::Session::new(), Services::default());
     assert!(empty.session.active().is_none());
     assert_eq!(empty.page_title(false), lcc_brand::DISPLAY_NAME);
@@ -346,7 +325,7 @@ fn rename_catalog_follows_photos_stored_inside_the_catalog() {
     assert!(moved.is_file());
     let p = app.session.catalog.photo(id).expect("photo kept");
     assert!(matches!(&p.source, lcc_catalog::Source::File { path } if std::path::Path::new(path) == moved), "{:?}", p.source);
-    // undoing must not point the photo back at a folder that is gone
+
     let _ = app.run("edit.undo", json!({}));
     let p = app.session.catalog.photo(id).expect("photo kept");
     assert!(matches!(&p.source, lcc_catalog::Source::File { path } if std::path::Path::new(path) == moved), "{:?}", p.source);
@@ -366,7 +345,7 @@ fn rename_catalog_refuses_bad_names_and_leaves_the_library_alone() {
         assert_eq!(app.session.catalog.len(), photos);
     }
     assert!(app.run("app.renameLibrary", json!({"name": 5})).is_err());
-    // no name: asks for one
+
     app.run("app.renameLibrary", json!({})).unwrap();
     assert!(matches!(app.ui.dialog, Some(crate::state::Dialog::TextPrompt { .. })));
     let _ = std::fs::remove_dir_all(&root);

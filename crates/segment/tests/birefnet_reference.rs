@@ -1,9 +1,3 @@
-//! The BiRefNet port against the reference implementation (fp32).
-//!
-//! Needs the checkpoint and a reference file made by `tools/birefnet_reference.py`:
-//! `{ENV_PREFIX}_BIREFNET_DIR=<model dir> {ENV_PREFIX}_BIREFNET_REF=<ref.safetensors> cargo test -p lcc-segment --release --test birefnet_reference -- --nocapture`.
-//! Skipped (passes) when either is missing.
-
 use std::path::PathBuf;
 
 use candle_core::{Device, Tensor};
@@ -13,7 +7,6 @@ fn vec(t: &Tensor) -> Vec<f32> {
     t.to_device(&Device::Cpu).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()
 }
 
-/// Max |a − b| relative to the reference's max |b|.
 fn rel_err(name: &str, a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "{name}: length");
     let scale = b.iter().fold(0f32, |m, v| m.max(v.abs())).max(1e-6);

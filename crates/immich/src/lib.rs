@@ -1,23 +1,15 @@
-//! Immich integration (L3): a typed client for the endpoints the app uses, written from Immich's
-//! public API documentation (plan/immich.md; no Immich code or generated SDK), plus the pure parts
-//! of the integration that need the catalog:
+//! Immich integration (L3), written from Immich's public API docs (plan/immich.md; no Immich code
+//! or generated SDK). Native-only: [`client`], [`error`], [`publish`], [`share`]. Pure modules
+//! (catalog logic, no I/O) build everywhere:
 //!
-//! - [`client`]: connect (version check against [`types::MIN_VERSION`], user, key permissions),
-//!   paged metadata search, thumbnails, original downloads, albums, people, external libraries;
-//!   retries for idempotent calls; errors ([`ImmichError`]) a user can act on.
-//! - [`link`]: match assets to catalog photos by SHA-1, else by name + capture time + size
-//!   ("probable"), and the remote-link ops to write.
-//! - [`mapping`]: Immich metadata → catalog metadata on import (one way).
-//! - [`sync`]: two-way metadata sync (IMM-SYNC): snapshots, the three-way merge, conflicts.
-//! - [`people`]: Immich faces → face regions, names back to Immich people (IMM-PEOPLE).
-//! - [`extlib`]: path mapping between Immich's container paths and local folders.
-//! - [`share`]: IMM-SHARELINK, upload photos into a new album and create a shared link.
-//! - [`stacks`]: catalog stacks ⇄ Immich stacks, the three-way merge (RT.C3).
-//! - [`sidecars`]: the sidecars Immich stores for its assets (IMM-SIDECARS): the version that
-//!   serves them, the pull's conflict rules and the naming Immich expects.
-//! - [`accounts`]: the connected accounts as kept in settings (never the API key).
-//!
-//! The client is native only; the pure modules build everywhere.
+//! - [`link`]: asset→photo matching (SHA-1, external-library path, probable) + link ops.
+//! - [`mapping`]: Immich→catalog metadata on import (one way).
+//! - [`sync`]: two-way metadata sync (IMM-SYNC): snapshots, three-way merge, conflicts.
+//! - [`people`]: Immich faces→face regions, names→Immich people (IMM-PEOPLE).
+//! - [`extlib`]: container↔local path mapping for external libraries.
+//! - [`stacks`]: catalog⇄Immich stacks three-way merge (RT.C3).
+//! - [`sidecars`]: sidecar serving, pull conflict rules, naming (IMM-SIDECARS).
+//! - [`accounts`]: connected accounts in settings (never the API key).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]

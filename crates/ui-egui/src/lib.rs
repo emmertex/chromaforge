@@ -168,6 +168,7 @@ pub mod view_state;
 pub mod web_module;
 pub mod web_templates;
 pub mod widgets;
+pub mod window_config;
 pub mod window_place;
 
 #[cfg(test)]
@@ -228,6 +229,8 @@ mod tests_colour_export;
 mod tests_compact_layout;
 #[cfg(test)]
 mod tests_compare;
+#[cfg(test)]
+mod tests_context_targets;
 #[cfg(test)]
 mod tests_copy_paste_dialogs;
 #[cfg(test)]
@@ -570,6 +573,8 @@ mod tests_viewperf;
 mod tests_vignetting_calibration_ui;
 #[cfg(test)]
 mod tests_wb_selector;
+#[cfg(test)]
+mod tests_window_config;
 #[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
@@ -1212,6 +1217,8 @@ pub struct LccApp {
     pub prep_module: module::ModuleId,
     /// The loupe's video frames (playback worker, paused still).
     pub video_view: video_view::VideoView,
+    /// The clip in the loupe whose playback controls hold Space and the arrow keys (`video.focus`), if any.
+    pub video_focus: video_ui::VideoFocus,
     /// The zoomed view the loupe asked tiles for last (see [`region`]): the frame, the part its
     /// on-screen tiles cover and their look; for drawing while a pinch runs, and the inspector.
     pub region_view: Option<region::RegionView>,
@@ -1309,6 +1316,10 @@ pub struct LccApp {
     /// Full Screen Preview (F) put the window into full screen itself: leaving the preview takes
     /// the window back out (issue #2: the preview must cover the taskbar). `None` = no preview.
     preview_window: Option<bool>,
+    /// The open catalog's window records, saved with it and applied when it opens.
+    pub catalog_windows: window_config::CatalogWindows,
+    /// The Secondary Display's window between frames.
+    pub(crate) second_host: panels::second::Host,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// The GPU device is to be made in the background once the window has drawn
@@ -1602,6 +1613,7 @@ impl LccApp {
             prep_backward: false,
             prep_module: module::ModuleId::Library,
             video_view: Default::default(),
+            video_focus: Default::default(),
             region_view: None,
             region_before_view: None,
             size_hold: Default::default(),
@@ -1652,6 +1664,8 @@ impl LccApp {
             clipping_hover: None,
             window_is_fullscreen: false,
             preview_window: None,
+            catalog_windows: Default::default(),
+            second_host: Default::default(),
             gpu_applied: None,
             gpu_warm_up_pending: false,
             gpu_cards_applied: None,
@@ -2722,6 +2736,7 @@ impl LccApp {
         }
         // painting on the loupe (OneSlips, NOTES-1028 note 29): a brush stroke in progress and a moment after it
         let now = ctx.input(|i| i.time);
+        window_config::tick(self, ctx, now);
         let painting = matches!(self.gesture, Some(panels::detail::Gesture::Brush { .. }));
         if painting {
             self.paint_hold_until = now + panels::detail::PAINT_HOLD_SECS;
@@ -3014,6 +3029,7 @@ impl LccApp {
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
         edit_in::show(self, ctx);
+        video_ui::sync_focus(self, ctx);
         if self.fonts_ready {
             shortcuts::handle(self, ctx);
         }
@@ -3310,9 +3326,9 @@ impl LccApp {
     /// and (Modern layout) turn Back into `modern.back` and swipes into scrolling.
     pub fn raw_input_hook(&mut self, raw: &mut egui::RawInput) {
         modern::before_input(self, raw);
-        self.synthetic_input(raw);
+        let synthetic_pointer = self.synthetic_input(raw);
         // put back button releases the window integration dropped (OneSlips)
-        self.pointer_repair.repair(raw);
+        self.pointer_repair.repair(raw, synthetic_pointer);
         self.take_nav_buttons(raw);
         drop_space_repeats(raw);
         modern::after_input(self, raw);
@@ -3337,7 +3353,10 @@ impl LccApp {
         });
     }
 
-    fn synthetic_input(&mut self, raw: &mut egui::RawInput) {
+    /// Returns how many events at the end of `raw.events` are a synthetic pointer event and what was put with it (the
+    /// move before it, the modifiers it carries; 0 for a frame of keys or none): the window's own events come first,
+    /// and what runs next takes only Tab keys out ([`shell::defer_tabs`]).
+    fn synthetic_input(&mut self, raw: &mut egui::RawInput) -> usize {
         // the frame after a synthetic release / key: modifiers back up
         if std::mem::take(&mut self.synthetic_mods_release) && self.synthetic_mods != egui::Modifiers::NONE {
             self.synthetic_mods = egui::Modifiers::NONE;
@@ -3363,7 +3382,7 @@ impl LccApp {
                 raw.events.push(e);
             }
             shell::defer_tabs(self, raw);
-            return;
+            return 0;
         }
         let pointer =
             |e: &egui::Event| matches!(e, egui::Event::PointerMoved(_) | egui::Event::PointerButton { .. } | egui::Event::MouseWheel { .. });
@@ -3379,6 +3398,8 @@ impl LccApp {
                 (r, q) => r.or(q).unwrap_or(self.synthetic.len()),
             }
         };
+        let pointer_batch = self.synthetic.first().is_some_and(pointer);
+        let before = raw.events.len();
         if let Some(egui::Event::PointerMoved(p) | egui::Event::PointerButton { pos: p, .. }) = self.synthetic.first() {
             raw.events.push(egui::Event::PointerMoved(*p));
         }
@@ -3398,7 +3419,9 @@ impl LccApp {
             self.synthetic_mods_release = ends;
         }
         raw.events.extend(self.synthetic.drain(..n));
+        let tail = if pointer_batch { raw.events.len().saturating_sub(before) } else { 0 };
         shell::defer_tabs(self, raw);
+        tail
     }
 
     /// Frame timings once layout is done (`t0`: when layout started).
@@ -3679,8 +3702,6 @@ impl LccApp {
         plate::show_setup(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
         panels::plugins::show(self, &ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        panels::marketplace::show(self, &ctx);
         panels::library_problem::show(self, &ctx);
         camera_roll::prompt(self, &ctx);
         export_task::poll(self, &ctx);

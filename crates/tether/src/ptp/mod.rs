@@ -1,14 +1,3 @@
-//! Native tethering over the Picture Transfer Protocol (PTP, ISO 15740 / PIMA 15740, public
-//! standard). Transports: USB still-image class ([`usb`], via `nusb`), PTP/IP over a network
-//! ([`ptpip`], CIPA DC-005) and an in-process simulated camera ([`sim`]) for tests and demos.
-//! [`Camera`] speaks the generic operations (session, device info, capture, object events,
-//! download, delete, device properties); [`vendor`] adds what is known per maker from public
-//! specifications only.
-//!
-//! Sources: ISO 15740 / PIMA 15740:2000 (operation, response, event, property and data type
-//! codes, dataset layouts), USB Still Image Capture Device Definition 1.0 (container format),
-//! CIPA DC-005 (PTP/IP packets). Own design otherwise. No GPL code was read.
-
 pub mod camera;
 pub mod data;
 pub mod ptpip;
@@ -23,10 +12,8 @@ pub use data::{DeviceInfo, ObjectInfo, PropDesc, PropForm, PropValue};
 pub use transport::{Container, Event, Transport};
 pub use vendor::Vendor;
 
-/// The most bytes one container or object may carry (a 2 GiB raw is far beyond any camera's).
 pub const MAX_DATA: usize = 1 << 31;
 
-/// Operation codes (ISO 15740 §10.4).
 pub mod op {
     pub const GET_DEVICE_INFO: u16 = 0x1001;
     pub const OPEN_SESSION: u16 = 0x1002;
@@ -42,7 +29,6 @@ pub mod op {
     pub const SET_DEVICE_PROP_VALUE: u16 = 0x1016;
 }
 
-/// Response codes (ISO 15740 §11).
 pub mod rc {
     pub const OK: u16 = 0x2001;
     pub const GENERAL_ERROR: u16 = 0x2002;
@@ -58,7 +44,6 @@ pub mod rc {
     pub const SESSION_ALREADY_OPEN: u16 = 0x201E;
 }
 
-/// Event codes (ISO 15740 §12).
 pub mod ev {
     pub const OBJECT_ADDED: u16 = 0x4002;
     pub const DEVICE_PROP_CHANGED: u16 = 0x4006;
@@ -66,22 +51,16 @@ pub mod ev {
     pub const CAPTURE_COMPLETE: u16 = 0x400D;
 }
 
-/// Device property codes (ISO 15740 §13).
 pub mod prop {
     pub const BATTERY_LEVEL: u16 = 0x5001;
     pub const WHITE_BALANCE: u16 = 0x5005;
-    /// f-number × 100.
     pub const F_NUMBER: u16 = 0x5007;
-    /// Seconds × 10 000.
     pub const EXPOSURE_TIME: u16 = 0x500D;
     pub const EXPOSURE_PROGRAM_MODE: u16 = 0x500E;
-    /// ISO speed.
     pub const EXPOSURE_INDEX: u16 = 0x500F;
-    /// EV × 1000 (signed).
     pub const EXPOSURE_BIAS: u16 = 0x5010;
 }
 
-/// Data type codes (ISO 15740 §5.3).
 pub mod dt {
     pub const INT8: u16 = 0x0001;
     pub const UINT8: u16 = 0x0002;
@@ -94,21 +73,14 @@ pub mod dt {
     pub const STR: u16 = 0xFFFF;
 }
 
-/// The ObjectFormat code of an association (folder).
 pub const FORMAT_ASSOCIATION: u16 = 0x3001;
 
-/// What went wrong talking to a camera.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PtpError {
-    /// The camera answered with a response code other than OK.
     Response(u16),
-    /// The bytes did not follow the protocol.
     Protocol(String),
-    /// The link failed (USB, network).
     Io(String),
-    /// No answer in time.
     Timeout,
-    /// The camera or this transport can't do it.
     Unsupported(String),
 }
 
@@ -135,7 +107,6 @@ impl From<std::io::Error> for PtpError {
     }
 }
 
-/// A readable name for a response code.
 pub fn response_name(code: u16) -> String {
     let n = match code {
         rc::OK => "OK",

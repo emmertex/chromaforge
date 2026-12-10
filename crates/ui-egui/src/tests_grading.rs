@@ -1,6 +1,3 @@
-//! Headless tests of the Color Grading flyout (issue #737): the 3-Way / Shadows / Midtones /
-//! Highlights tabs, the equal-size wheels, and each wheel's eye that hides its effect for viewing.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -17,7 +14,7 @@ fn demo() -> Headless {
     let mut h = Headless::new(app, [1400.0, 2400.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    // the Color Grading panel, on its own (the fork's Lightroom Classic panels)
+
     h.app.ui.solo_section("grading");
     h.settle(SETTLE);
     h
@@ -72,15 +69,15 @@ fn the_eye_hides_a_wheel_for_viewing_only_and_resets_on_another_photo() {
     h.step();
     click(&mut h, "wheelEye:midtones");
     assert_eq!(h.app.ui.grading_hidden_for(id), [false, true, false]);
-    // not an edit
+
     assert_eq!(h.app.session.catalog.photo(id).unwrap().develop.grading.midtones.sat, 50.0);
-    // the eye stays on screen while the wheel is hidden, and shows it again
+
     h.request("ui.move", json!({"x": 5.0, "y": 5.0}), T);
     h.step();
     assert!(widget(&h, "wheelEye:midtones").is_some());
     click(&mut h, "wheelEye:midtones");
     assert_eq!(h.app.ui.grading_hidden_for(id), [false; 3]);
-    // hidden state belongs to one photo
+
     h.app.ui.set_grading_hidden(id, 0, true);
     let other = lcc_catalog::PhotoId(id.0 + 1);
     assert_eq!(h.app.ui.grading_hidden_for(other), [false; 3]);
@@ -102,22 +99,22 @@ fn hovering_a_three_way_wheel_shows_its_hue_and_saturation(h: &mut Headless) {
 fn wheel_pick_reads_the_angle_and_distance_and_honours_a_lock() {
     use crate::panels::edit::{WheelLock, wheel_pick};
     let close = |a: f32, b: f32| (a - b).abs() < 0.01;
-    // free: hue from the angle (screen y points down), saturation from the distance
+
     let (h, s) = wheel_pick(egui::vec2(0.0, -20.0), 40.0, None);
     assert!(close(h, 90.0) && close(s, 50.0), "{h} {s}");
-    // hue locked at 0°: a rough drag up and right keeps the hue; only the part along the spoke counts
+
     let (h, s) = wheel_pick(egui::vec2(30.0, -12.0), 40.0, Some(WheelLock::Hue(0.0)));
     assert!(close(h, 0.0) && close(s, 75.0), "{h} {s}");
-    // past the centre or the rim: clamped to 0..100
+
     assert_eq!(wheel_pick(egui::vec2(-10.0, 0.0), 40.0, Some(WheelLock::Hue(0.0))).1, 0.0);
     assert_eq!(wheel_pick(egui::vec2(90.0, 0.0), 40.0, Some(WheelLock::Hue(0.0))).1, 100.0);
     assert_eq!(wheel_pick(egui::vec2(90.0, 0.0), 40.0, None).1, 100.0);
-    // saturation locked: the hue follows the pointer's angle whatever its distance
+
     let (h, s) = wheel_pick(egui::vec2(0.0, -39.0), 40.0, Some(WheelLock::Sat(25.0)));
     assert!(close(h, 90.0) && close(s, 25.0), "{h} {s}");
     let (h, s) = wheel_pick(egui::vec2(-3.0, 0.0), 40.0, Some(WheelLock::Sat(25.0)));
     assert!(close(h, 180.0) && close(s, 25.0), "{h} {s}");
-    // a degenerate radius doesn't divide by zero
+
     assert!(wheel_pick(egui::vec2(1.0, 1.0), 0.0, None).1.is_finite());
 }
 
@@ -136,7 +133,7 @@ fn wheel_pick_never_returns_nan_or_inf() {
             }
         }
     }
-    // at the exact centre a saturation lock still answers
+
     assert_eq!(wheel_pick(egui::Vec2::ZERO, 40.0, Some(WheelLock::Sat(30.0))).1, 30.0);
 }
 
@@ -144,21 +141,21 @@ fn wheel_pick_never_returns_nan_or_inf() {
 fn a_grab_keeps_the_pucks_own_hue_not_the_pointers_angle() {
     use crate::panels::edit::{WheelGrab, WheelLock, WheelMods};
     let shift = WheelMods { keep_hue: true, ..Default::default() };
-    // the puck is at 100° / 60 %, the pointer grabs it at 10°: the locked hue is 100°
+
     let g = WheelGrab::new(shift, 100.0, 60.0, egui::vec2(30.0, -5.0), 40.0);
     assert_eq!(g.lock(), Some(WheelLock::Hue(100.0)));
-    // a puck at the centre has no hue yet: the pointer's angle at the grab stands in for it
+
     let g = WheelGrab::new(shift, 100.0, 0.0, egui::vec2(0.0, -20.0), 40.0);
     match g.lock() {
         Some(WheelLock::Hue(h)) => assert!((h - 90.0).abs() < 0.01, "{h}"),
         other => panic!("{other:?}"),
     }
-    // Cmd/Ctrl keeps the puck's saturation; Shift wins when both are down
+
     let m = crate::panels::edit::WheelMods::from_modifiers(egui::Modifiers { shift: true, command: true, ..Default::default() });
     assert!(m.keep_hue && !m.keep_sat);
     let m = crate::panels::edit::WheelMods::from_modifiers(egui::Modifiers { command: true, ..Default::default() });
     assert_eq!(WheelGrab::new(m, 100.0, 60.0, egui::Vec2::ZERO, 40.0).lock(), Some(WheelLock::Sat(60.0)));
-    // nothing held: free
+
     assert_eq!(WheelGrab::new(WheelMods::default(), 100.0, 60.0, egui::Vec2::ZERO, 40.0).lock(), None);
 }
 
@@ -166,23 +163,20 @@ fn a_grab_keeps_the_pucks_own_hue_not_the_pointers_angle() {
 fn a_fine_grab_moves_the_puck_a_tenth_as_far_as_the_pointer() {
     use crate::panels::edit::{WheelGrab, WheelMods};
     let fine = WheelMods { fine: true, ..Default::default() };
-    // the puck at 0° / 50 % on a wheel of radius 40 sits 20 right of the centre; the pointer
-    // grabs it there and moves 10 up: the puck moves 1 up (hue ≈ 2.9°), not 10
+
     let g = WheelGrab::new(fine, 0.0, 50.0, egui::vec2(20.0, 0.0), 40.0);
     let (h, s) = g.pick(egui::vec2(20.0, -10.0), 40.0);
     assert!((h - (1.0f32 / 20.0).atan().to_degrees()).abs() < 0.01 && (s - 50.0 * (1.0 + 0.0025f32).sqrt()).abs() < 0.1, "{h} {s}");
-    // with no travel the puck stays put, wherever the pointer grabbed it
+
     let g = WheelGrab::new(fine, 120.0, 30.0, egui::vec2(-5.0, 5.0), 40.0);
     let (h, s) = g.pick(egui::vec2(-5.0, 5.0), 40.0);
     assert!((h - 120.0).abs() < 0.01 && (s - 30.0).abs() < 0.01, "{h} {s}");
 }
 
-/// A wheel's size on screen: its radius.
 fn wheel_radius(h: &Headless, key: &str) -> f32 {
     widget(h, &format!("wheel:{key}")).unwrap().width() / 2.0
 }
 
-/// Where a puck at `hue` / `sat` sits, from the centre of a wheel of radius `rad`.
 fn puck(hue: f64, sat: f64, rad: f32) -> egui::Vec2 {
     let a = (hue as f32).to_radians();
     egui::vec2(a.cos(), -a.sin()) * rad * (sat as f32 / 100.0)
@@ -205,8 +199,6 @@ fn set_wheel(h: &mut Headless, key: &str, hue: f64, sat: f64) {
     h.step();
 }
 
-/// Drag the midtones wheel from `from` (an offset from its centre) by `by`, holding `mods`
-/// (`shift`, `cmd`, `alt`); the puck's new hue and saturation, and how many undo steps it took.
 fn drag_wheel(h: &mut Headless, from: egui::Vec2, by: egui::Vec2, mods: &[&str]) -> ((f64, f64), usize) {
     let w = widget(h, "wheel:midtones").unwrap().width();
     let mut req = json!({"id": "wheel:midtones", "fx": 0.5 + from.x / w, "fy": 0.5 + from.y / w, "dx": by.x, "dy": by.y, "steps": 12});
@@ -221,7 +213,6 @@ fn drag_wheel(h: &mut Headless, from: egui::Vec2, by: egui::Vec2, mods: &[&str])
     (wheel_value(h, "midtones"), h.app.session.undo.len() - undo)
 }
 
-/// The distance a puck moved, in points.
 fn travelled(rad: f32, a: (f64, f64), b: (f64, f64)) -> f32 {
     (puck(b.0, b.1, rad) - puck(a.0, a.1, rad)).length()
 }
@@ -232,13 +223,13 @@ fn shift_dragging_across_the_tangent_keeps_the_hue_and_moves_saturation(h: &mut 
     let a = 30f32.to_radians();
     let radial = egui::vec2(a.cos(), -a.sin());
     let tangent = egui::vec2(-a.sin(), -a.cos());
-    // grab the puck and go 10 points outward and 15 round the wheel (rad 40: +25 % saturation)
+
     let by = (radial * 10.0 + tangent * 15.0) * (rad / 40.0);
     let ((hue, sat), undo) = drag_wheel(h, puck(30.0, 50.0, rad), by, &["shift"]);
     assert!((hue - 30.0).abs() <= 1.0, "hue stays: {hue}");
     assert!((sat - 75.0).abs() <= 1.5, "saturation follows the radial part: {sat}");
     assert_eq!(undo, 1, "one undo step per drag");
-    // the same drag unconstrained does swing the hue round, so the lock is what held it
+
     set_wheel(h, "midtones", 30.0, 50.0);
     let ((hue, _), undo) = drag_wheel(h, puck(30.0, 50.0, rad), by, &[]);
     assert!(hue > 50.0, "unlocked, the hue follows the pointer: {hue}");
@@ -247,8 +238,7 @@ fn shift_dragging_across_the_tangent_keeps_the_hue_and_moves_saturation(h: &mut 
 
 fn shift_drag_keeps_the_pucks_hue_wherever_the_pointer_grabs(h: &mut Headless) {
     let rad = wheel_radius(h, "midtones");
-    // the puck is at 30°, the pointer grabs the wheel far off that angle (at 120°, and at 250°):
-    // the hue stays the puck's own, it doesn't take the angle under the pointer
+
     for grab_angle in [120.0f64, 250.0] {
         set_wheel(h, "midtones", 30.0, 50.0);
         let from = puck(grab_angle, 60.0, rad);
@@ -265,14 +255,14 @@ fn shift_drag_keeps_the_pucks_hue_wherever_the_pointer_grabs(h: &mut Headless) {
 fn cmd_drag_keeps_the_saturation_and_changes_only_the_hue(h: &mut Headless) {
     let rad = wheel_radius(h, "midtones");
     set_wheel(h, "midtones", 30.0, 50.0);
-    // drag the puck out to 200° at 90 % of the radius: the hue follows, the saturation stays
+
     let from = puck(30.0, 50.0, rad);
     let to = puck(200.0, 90.0, rad);
     let ((hue, sat), undo) = drag_wheel(h, from, to - from, &["cmd"]);
     assert!((hue - 200.0).abs() <= 1.0, "{hue}");
     assert_eq!(sat, 50.0, "the saturation is held");
     assert_eq!(undo, 1, "one undo step per drag");
-    // and the same drag without Cmd takes the pointer's saturation too
+
     set_wheel(h, "midtones", 30.0, 50.0);
     let ((_, sat), _) = drag_wheel(h, from, to - from, &[]);
     assert!((sat - 90.0).abs() <= 1.5, "{sat}");
@@ -299,7 +289,7 @@ fn alt_works_with_shift_and_cmd_constraints(h: &mut Headless) {
     let rad = wheel_radius(h, "midtones");
     let from = puck(30.0, 50.0, rad);
     let a = 30f32.to_radians();
-    // 20 points outward along the spoke, then 20 round the wheel
+
     let radial = egui::vec2(a.cos(), -a.sin()) * 20.0 * (rad / 40.0);
     let tangent = egui::vec2(-a.sin(), -a.cos()) * 20.0 * (rad / 40.0);
     set_wheel(h, "midtones", 30.0, 50.0);
@@ -310,7 +300,7 @@ fn alt_works_with_shift_and_cmd_constraints(h: &mut Headless) {
     set_wheel(h, "midtones", 30.0, 50.0);
     let ((hue, sat), undo) = drag_wheel(h, from, tangent, &["cmd", "alt"]);
     assert_eq!(sat, 50.0);
-    // 2 points round a circle 20 points from the centre: 0.1 rad ≈ 5.7°
+
     assert!((hue - 35.7).abs() <= 1.5, "{hue}");
     assert_eq!(undo, 1);
 }
@@ -334,8 +324,6 @@ fn double_click_still_resets_the_wheel_with_a_modifier_held(h: &mut Headless) {
     assert_eq!(wheel_value(h, "midtones"), (0.0, 0.0));
 }
 
-/// Issue #77: the wheels looked muddy. Painted on screen, the rim of each hue reaches full
-/// saturation at normal brightness and the centre is neutral.
 #[test]
 fn wheel_rim_is_fully_saturated_and_the_centre_neutral() {
     let mut h = demo();
@@ -356,13 +344,11 @@ fn wheel_rim_is_fully_saturated_and_the_centre_neutral() {
         let (hi, lo) = (p.r().max(p.g()).max(p.b()), p.r().min(p.g()).min(p.b()));
         assert!(hi >= 225 && lo <= 40, "rim at {deg}° is not a vivid hue: {p:?}");
     }
-    // just off the centre (the puck sits on it at zero), the disc is still close to neutral
+
     let p = at(0.12, 0.12);
     let (hi, lo) = (p.r().max(p.g()).max(p.b()), p.r().min(p.g()).min(p.b()));
     assert!(hi - lo <= 40 && lo >= 100, "centre is not a neutral grey: {p:?}");
 }
-
-// ------------------------------------------------------------------ the held pointer (issue #1899)
 
 fn pointer_event(h: &mut Headless, e: egui::Event) {
     h.events.push(e);
@@ -374,8 +360,6 @@ fn button(h: &mut Headless, at: egui::Pos2, pressed: bool) {
     pointer_event(h, e);
 }
 
-/// Press the midtones wheel at `at` and move the pointer 10 to the right, far enough to make it
-/// a drag; where the pointer is then.
 fn start_wheel_drag(h: &mut Headless, at: egui::Pos2) -> egui::Pos2 {
     pointer_event(h, egui::Event::PointerMoved(at));
     button(h, at, true);
@@ -403,7 +387,7 @@ fn a_held_wheel_follows_the_mouses_motion_not_where_the_pointer_sits() {
     set_wheel(&mut h, "midtones", 0.0, 0.0);
     let c = widget(&h, "wheel:midtones").unwrap().center();
     let held = start_wheel_drag(&mut h, c + egui::vec2(rad * 0.4, 0.0));
-    // the pointer stays where it is (macOS locks it there) while the mouse goes on moving up
+
     for _ in 0..5 {
         pointer_event(&mut h, egui::Event::MouseMoved(egui::vec2(0.0, -rad * 0.1)));
     }
@@ -435,7 +419,7 @@ fn a_wheel_drag_hides_the_pointer_and_releasing_puts_it_back_where_it_was_presse
         [&egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked), &egui::ViewportCommand::CursorGrab(egui::CursorGrab::None)],
         "locked for the drag, unlocked at the end"
     );
-    // a click is not a drag: the pointer stays visible where it is
+
     h.window_commands.clear();
     let r = h.request("ui.clickWidget", json!({"id": "wheel:midtones"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -457,7 +441,7 @@ fn escape_or_losing_focus_gives_the_pointer_back_mid_drag() {
         h.step();
         assert_ne!(h.last_cursor, egui::CursorIcon::None, "{let_go:?}: shown again");
         assert_eq!(cursor_moves(&h), [press], "{let_go:?}: back where it was pressed");
-        // the rest of the drag no longer moves the puck, and the pointer stays visible
+
         let before = wheel_value(&h, "midtones");
         pointer_event(&mut h, egui::Event::PointerMoved(at + egui::vec2(-rad * 0.5, -rad * 0.5)));
         assert_eq!(wheel_value(&h, "midtones"), before, "{let_go:?}");
@@ -475,7 +459,7 @@ fn a_wheel_that_goes_away_mid_drag_gives_the_pointer_back() {
     let press = widget(&h, "wheel:midtones").unwrap().center() + egui::vec2(rad * 0.3, 0.0);
     start_wheel_drag(&mut h, press);
     assert_eq!(h.last_cursor, egui::CursorIcon::None);
-    // the Color Grading section closes under the drag: no wheel is drawn to let go of the pointer itself
+
     h.app.ui.toggle_section("grading");
     h.step();
     h.step();

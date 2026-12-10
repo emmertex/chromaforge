@@ -1,7 +1,3 @@
-//! The Classic Folders panel's own parts: the volume rows with their free space, the header's +
-//! menu, and the folder rows' disk actions (create inside, synchronise, update location, show
-//! parent). The folder tree itself is `left::folders_body`.
-
 use egui::{Align2, Rect, Sense, pos2, vec2};
 use serde_json::json;
 
@@ -10,9 +6,6 @@ use crate::icons::Icon;
 use crate::theme::Tokens;
 use crate::widgets::{icon_button, register};
 
-/// The + menu at the right end of the Folders header: Add Folder… (Import from Folder…, its photos
-/// added where they are), Create Folder…. Hosts with only the background picker (Android) get Add
-/// Folder… alone: their picker copies a picked folder into the app, no place to create one in. Show Photos in Subfolders ends the menu on every host.
 pub fn header_buttons(app: &mut LccApp, ui: &mut egui::Ui, header: Rect, viewport: Rect) {
     let can_create = app.services.pick_folder.is_some();
     let can_add = can_create || app.services.picker.is_some();
@@ -32,8 +25,6 @@ pub fn header_buttons(app: &mut LccApp, ui: &mut egui::Ui, header: Rect, viewpor
     });
 }
 
-/// Show Photos in Subfolders, as a checked menu item: whether a chosen folder also shows the
-/// photos of the folders inside it (`library.showSubfolderPhotos`).
 pub fn subfolder_photos_item(app: &mut LccApp, ui: &mut egui::Ui) {
     let mut on = app.session.folder_subfolders;
     let r = ui.checkbox(&mut on, crate::i18n::tr("Show Photos in Subfolders"));
@@ -47,7 +38,6 @@ pub fn subfolder_photos_item(app: &mut LccApp, ui: &mut egui::Ui) {
 }
 
 fn add_folder_items(app: &mut LccApp, ui: &mut egui::Ui, can_create: bool) {
-    // disabled while a Lightroom catalog import runs, as File ▸ Import from Folder… is
     {
         let enabled = crate::menus::ui_enabled(app, "file.addFolder");
         let add = ui
@@ -55,7 +45,6 @@ fn add_folder_items(app: &mut LccApp, ui: &mut egui::Ui, can_create: bool) {
             .on_hover_text(crate::i18n::tr("Add the photos of a folder to the catalog where they are"));
         register(ui.ctx(), "button:folderAddFolder", add.rect);
         if add.clicked() {
-            // File ▸ Import from Folder…: the dialog and the scan run off the UI thread (#734)
             if let Err(e) = app.run("file.addFolder", json!({})) {
                 app.toast_error(ui.ctx(), e);
             }
@@ -93,10 +82,6 @@ fn human_bytes(b: u64) -> String {
     }
 }
 
-/// A disk's bar, as Lightroom Classic heads each disk's folders: its disclosure triangle (`open`), a
-/// status light (green: online with room, yellow: under 10 % free, red: under 2 % free, grey:
-/// offline), its name and its free / total space. A click opens or closes the folders below.
-/// Widget id `volume:<path>`.
 pub fn volume_bar(ui: &mut egui::Ui, n: &lcc_catalog::FolderNode, open: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (path, name, count) = (&n.path, &n.name, n.count);

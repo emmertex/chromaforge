@@ -1,13 +1,12 @@
-//! What a slideshow looks like and how it plays: the panels of the Classic Slideshow module
-//! (Options, Layout, Overlays, Backdrop, Titles, Playback, Music), as one serialisable value that is
-//! also a template. Every length is relative (a fraction of the frame's short edge or of its sides),
-//! so a preview, a full-screen show and an export at any size look the same.
+//! Slideshow look + playback: the module's panels (Options, Layout, Overlays, Backdrop, Titles,
+//! Playback, Music) as one serialisable template. Every length is relative (a fraction of the
+//! frame's short edge or sides), so preview, show and export look the same at any size.
 
 use serde::{Deserialize, Serialize};
 
 pub use lcc_engine::export::Anchor;
 
-/// The whole look and playback of a slideshow (a template is one of these with a name).
+/// Whole slideshow look + playback (a template is these + a name).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -20,23 +19,23 @@ pub struct Settings {
     pub music: Music,
 }
 
-/// Options: how the photo sits in its cell.
+/// How the photo sits in its cell.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Options {
-    /// Fill the cell (cropping the photo) instead of fitting inside it.
+    /// Fill (crop) instead of fit.
     pub zoom_to_fill: bool,
     pub stroke: bool,
-    /// Stroke width, a fraction of the frame's short edge.
+    /// Fraction of the short edge.
     pub stroke_width: f32,
     pub stroke_color: [u8; 3],
     pub shadow: bool,
     /// 0..1.
     pub shadow_opacity: f32,
-    /// Fractions of the short edge.
+    /// Short-edge fractions.
     pub shadow_offset: f32,
     pub shadow_radius: f32,
-    /// Degrees, 0 = to the right, counter-clockwise (−45 = down-right).
+    /// Degrees, 0 = right, CCW (−45 = down-right).
     pub shadow_angle: f32,
 }
 
@@ -56,11 +55,11 @@ impl Default for Options {
     }
 }
 
-/// The aspect the slide is laid out for.
+/// The slide layout aspect.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Aspect {
-    /// The screen's (or the export size's) aspect.
+    /// The frame's own aspect.
     #[default]
     Screen,
     Wide16x9,
@@ -68,7 +67,7 @@ pub enum Aspect {
 }
 
 impl Aspect {
-    /// Width / height, `None` = whatever the frame is.
+    /// Width / height; `None` = frame aspect.
     pub fn ratio(self) -> Option<f32> {
         match self {
             Aspect::Screen => None,
@@ -78,14 +77,14 @@ impl Aspect {
     }
 }
 
-/// Layout: the photo cell's margins.
+/// Photo cell margins.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Layout {
     pub show_guides: bool,
-    /// Left, top, right, bottom, each a fraction of the frame's width (left/right) or height.
+    /// LT RB, fractions of the frame's width (left/right) or height.
     pub margins: [f32; 4],
-    /// Moving one margin moves all four.
+    /// Moving one moves all four.
     pub linked: bool,
     pub aspect: Aspect,
 }
@@ -96,15 +95,15 @@ impl Default for Layout {
     }
 }
 
-/// A line of text on the slide; `{Tokens}` are filled per photo (see [`crate::tokens`]).
+/// A slide text line; `{Tokens}` filled per photo (see [`crate::tokens`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TextOverlay {
     pub text: String,
     pub anchor: Anchor,
-    /// Anchored to the photo (else to the frame).
+    /// Anchored to the photo (else the frame).
     pub on_photo: bool,
-    /// Text height, a fraction of the frame's short edge.
+    /// Text height, fraction of the short edge.
     pub size: f32,
     pub color: [u8; 3],
     pub opacity: f32,
@@ -125,12 +124,12 @@ impl Default for TextOverlay {
     }
 }
 
-/// Overlays: identity plate, rating stars, watermark and text.
+/// Plate, rating stars, watermark and text overlays.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Overlays {
     pub identity_plate: bool,
-    /// The identity plate's text (empty: the app's plate text, filled in by the UI).
+    /// Empty: the UI supplies the plate text.
     pub plate_text: String,
     pub plate_anchor: Anchor,
     pub plate_size: f32,
@@ -139,7 +138,6 @@ pub struct Overlays {
     pub rating_color: [u8; 3],
     pub rating_size: f32,
     pub rating_opacity: f32,
-    /// A watermark (text) over the photo.
     pub watermark: String,
     pub texts: Vec<TextOverlay>,
 }
@@ -162,7 +160,6 @@ impl Default for Overlays {
     }
 }
 
-/// Backdrop: a colour, a colour wash and an image.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Backdrop {
@@ -171,9 +168,9 @@ pub struct Backdrop {
     pub wash_color: [u8; 3],
     /// 0..1.
     pub wash_opacity: f32,
-    /// Degrees; the wash fades from `wash_color` at this side to nothing at the other.
+    /// Degrees; `wash_color` at this side, nothing at the other.
     pub wash_angle: f32,
-    /// A background image file (empty = none).
+    /// File; empty = none.
     pub image: String,
     pub image_opacity: f32,
 }
@@ -198,7 +195,7 @@ impl Default for Backdrop {
 pub struct TitleScreen {
     pub enabled: bool,
     pub color: [u8; 3],
-    /// Draw the identity plate (else nothing but the colour).
+    /// Draw the identity plate (else colour only).
     pub plate: bool,
     pub text: String,
     pub text_color: [u8; 3],
@@ -218,17 +215,16 @@ pub struct Titles {
     pub ending: TitleScreen,
 }
 
-/// Playback.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Playback {
     /// Advance only on a key press.
     pub manual: bool,
-    /// Seconds each slide is shown (fades excluded).
+    /// Hold seconds per slide (fades excluded).
     pub slide_secs: f32,
-    /// Seconds of each cross-fade.
+    /// Cross-fade seconds.
     pub fade_secs: f32,
-    /// Fade through a colour instead of cross-fading.
+    /// Fade through a colour, not a cross-fade.
     pub color_fade: bool,
     pub fade_color: [u8; 3],
     pub random: bool,
@@ -237,7 +233,7 @@ pub struct Playback {
     pub pan_zoom: bool,
     /// 0..1.
     pub pan_zoom_amount: f32,
-    /// Draft quality (the preview renders) instead of full renders.
+    /// Draft quality instead of full renders.
     pub draft: bool,
 }
 
@@ -258,13 +254,12 @@ impl Default for Playback {
     }
 }
 
-/// Music: the tracks, played one after another.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Music {
     pub enabled: bool,
     pub tracks: Vec<String>,
-    /// Stretch the slide durations so the show lasts as long as the music.
+    /// Stretch slide durations so the show lasts as long as the music.
     pub fit_to_music: bool,
     /// 0..1.
     pub volume: f32,
@@ -321,12 +316,12 @@ impl Settings {
         self
     }
 
-    /// Parse settings JSON (unknown keys ignored, missing ones defaulted), sanitized.
+    /// Parse + sanitize settings JSON; unknown keys ignored, missing ones defaulted.
     pub fn from_json(v: &serde_json::Value) -> Result<Settings, String> {
         serde_json::from_value::<Settings>(v.clone()).map(Settings::sanitized).map_err(|e| format!("bad slideshow settings: {e}"))
     }
 
-    /// Merge `patch` (a partial settings object) into these settings.
+    /// Deep-merge a partial settings JSON `patch` into these settings.
     pub fn patched(&self, patch: &serde_json::Value) -> Result<Settings, String> {
         let mut base = serde_json::to_value(self).map_err(|e| e.to_string())?;
         merge(&mut base, patch);
@@ -355,7 +350,7 @@ fn merge(base: &mut serde_json::Value, patch: &serde_json::Value) {
 #[serde(default, rename_all = "camelCase")]
 pub struct Template {
     pub name: String,
-    /// The Template Browser folder the template is listed in; `None`: "User Templates".
+    /// Template Browser folder; `None`: "User Templates".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     pub settings: Settings,
@@ -382,7 +377,7 @@ pub struct SavedSlideshow {
     pub photos: Vec<u64>,
 }
 
-/// The templates that come with the app (own designs).
+/// Built-in templates (own designs).
 pub fn builtin_templates() -> Vec<Template> {
     let default = Settings::default();
     let mut caption = default.clone();

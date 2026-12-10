@@ -1,18 +1,17 @@
-//! A local stand-in for the providers, for tests and for trying generative fill without an
-//! account (`lcc-cli genfill-mock`). It speaks each provider's request and response shapes
-//! (as documented by the providers, see the PR notes) on `127.0.0.1` only:
+//! Local stand-in for the providers, for tests and account-free trials (`lcc-cli genfill-mock`);
+//! `127.0.0.1` only. Speaks each provider's request/response shapes (as the providers document
+//! them):
 //!
 //! | Provider | Requests |
 //! |---|---|
 //! | OpenAI | `POST /v1/images/edits` (multipart) → `{data: [{b64_json}]}` |
 //! | Stability | `POST /v2beta/stable-image/edit/{inpaint,erase}` (multipart, `Accept: application/json`) → `{image, finish_reason, seed}` |
-//! | BFL | `POST /v1/flux-pro-1.0-fill`, `/v1/flux-tools/erase-v1` (JSON) → `{id, polling_url}`; `GET /v1/get_result?id=` → `{status: "Ready", result: {sample}}`; `GET /mock/sample/<id>.png` |
+//! | BFL | `POST /v1/flux-pro-1.0-fill`, `/v1/flux-tools/erase-v1` (JSON; `/v1/flux-2-pro` takes no mask: the selection is the solid green in `input_image`) → `{id, polling_url}`; `GET /v1/get_result?id=` → `{status: "Ready", result: {sample}}`; `GET /mock/sample/<id>.png` |
 //! | fal | `POST /fal-ai/flux-pro/v1/fill`, `/fal-ai/object-removal/mask` (JSON, data URIs) → `{request_id, status_url, response_url}`; `GET …/requests/<id>/status`, `GET …/requests/<id>` → `{images: [{url}]}` |
 //!
-//! Each request must carry the provider's auth header with the expected key (when one is set),
-//! else the reply is the provider's 401. What fills the hole is up to the caller ([`Filler`]):
-//! the CLI uses the app's own content-aware fill, so the whole raw-level round trip can be
-//! checked with real photos without sending them anywhere.
+//! Each request must carry the provider's auth header with the expected key (when set), else the
+//! provider's 401. What fills the hole is the caller's [`Filler`]; the CLI uses the app's own
+//! content-aware fill, so the raw-level round trip is checkable with real photos, offline.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,16 +26,20 @@ use super::util::{b64_decode, b64_encode, data_uri_bytes, parse_multipart, png_d
 /// Fills a hole: `(w, h, rgb, mask (255 = fill), variation) → rgb` (all interleaved 8-bit).
 pub type Filler = Arc<dyn Fn(usize, usize, &[u8], &[u8], u32) -> Vec<u8> + Send + Sync>;
 
-/// A request the mock saw (for tests): path, whether the key matched, the form or JSON fields.
+/// A request the mock saw (for tests): path, key match, form/JSON fields.
 #[derive(Clone, Debug, Default)]
 pub struct Seen {
     pub method: String,
     pub path: String,
     pub authorized: bool,
     pub fields: Vec<String>,
-    /// Size of the image it received.
+    /// Received image size.
     pub image: Option<(usize, usize)>,
     pub store_io: Option<String>,
+    /// The prompt it received, where it was sent as text.
+    pub prompt: Option<String>,
+    /// The model field it received (OpenAI).
+    pub model: Option<String>,
 }
 
 struct State {
@@ -47,12 +50,12 @@ struct State {
     seen: Mutex<Vec<Seen>>,
     next: AtomicU64,
     stop: AtomicBool,
-    /// Requests whose path starts with the prefix are read whole and then the connection is closed without a reply,
-    /// this many more times (a connection that breaks after the request arrived).
+    /// Paths whose next requests are read whole then dropped without a reply (connection breaks
+    /// after the request arrived), with remaining counts.
     drops: Mutex<Vec<(String, usize)>>,
 }
 
-/// A running mock server; it stops when dropped.
+/// Running mock server; stops when dropped.
 pub struct MockServer {
     state: Arc<State>,
     pub base: String,
@@ -66,8 +69,8 @@ impl Drop for MockServer {
     }
 }
 
-/// The simplest fill: every hole pixel becomes the mean of the kept pixels, shifted a little per
-/// variation (so variations differ).
+/// Simplest fill: every hole pixel = mean of the kept pixels, shifted a little per variation (so
+/// variations differ).
 pub fn mean_filler() -> Filler {
     Arc::new(|w, h, rgb, mask, var| {
         let (mut s, mut n) = ([0u64; 3], 0u64);
@@ -125,8 +128,8 @@ impl MockServer {
         Ok(MockServer { state, base })
     }
 
-    /// Break the connection of the next `times` requests whose path starts with `prefix`, after reading them whole
-    /// (they count as seen): what a network failure after the request reached the provider looks like.
+    /// Break the connection of the next `times` requests whose path starts with `prefix`, after
+    /// reading them whole (counted as seen): a failure after the request reached the provider.
     pub fn drop_next(&self, prefix: &str, times: usize) {
         self.state.drops.lock().unwrap_or_else(PoisonError::into_inner).push((prefix.to_string(), times));
     }
@@ -213,7 +216,6 @@ fn handle(mut s: TcpStream, st: &State) {
         }
     };
     if drop_it {
-        // the request arrived; the connection breaks before any reply
         record(seen);
         let _ = s.shutdown(std::net::Shutdown::Both);
         return;
@@ -242,6 +244,9 @@ fn handle(mut s: TcpStream, st: &State) {
             let boundary = header("content-type").and_then(|c| c.split("boundary=").nth(1).map(str::to_string)).unwrap_or_default();
             let form = parse_multipart(&body, &boundary);
             seen.fields = form.iter().map(|p| p.name.clone()).collect();
+            let text = |n: &str| form.iter().find(|p| p.name == n).and_then(|p| String::from_utf8(p.data.clone()).ok());
+            seen.prompt = text("prompt");
+            seen.model = text("model");
             let get = |n: &str| form.iter().find(|p| p.name == n || p.name == format!("{n}[]")).map(|p| p.data.clone());
             let openai = path == "/v1/images/edits";
             let Some((w, h, rgb, m)) = get("image").zip(get("mask")).and_then(|(i, m)| pair(&i, &m, openai)) else {
@@ -252,7 +257,7 @@ fn handle(mut s: TcpStream, st: &State) {
             record(seen);
             if openai {
                 let n: u32 = get("n").and_then(|v| String::from_utf8(v).ok()).and_then(|v| v.trim().parse().ok()).unwrap_or(1).clamp(1, 10);
-                // like the real endpoint, the result has the requested size
+                // like the real endpoint: result has the requested size
                 let size = get("size").and_then(|v| String::from_utf8(v).ok()).unwrap_or_else(|| "1024x1024".into());
                 let (sw, sh) = size.split_once('x').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))).unwrap_or((w, h));
                 let (rgb, m) = (resize_nearest(&rgb, w, h, sw, sh, 3), resize_nearest(&m, w, h, sw, sh, 1));
@@ -266,12 +271,23 @@ fn handle(mut s: TcpStream, st: &State) {
                 )
             }
         }
-        ("POST", "/v1/flux-pro-1.0-fill") | ("POST", "/v1/flux-tools/erase-v1") => {
+        ("POST", "/v1/flux-pro-1.0-fill") | ("POST", "/v1/flux-tools/erase-v1") | ("POST", "/v1/flux-2-pro") => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             seen.fields = v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-            let img = v.get("image").and_then(Value::as_str).and_then(b64_decode);
-            let mask = v.get("mask").and_then(Value::as_str).and_then(b64_decode);
-            let Some((w, h, rgb, m)) = img.zip(mask).and_then(|(i, m)| pair(&i, &m, false)) else {
+            seen.prompt = v.get("prompt").and_then(Value::as_str).map(str::to_string);
+            // FLUX.2 [pro] has no mask: the selection is the solid green the app painted into `input_image`
+            let flux2 = path == "/v1/flux-2-pro";
+            let decoded = if flux2 {
+                v.get("input_image").and_then(Value::as_str).and_then(b64_decode).and_then(|i| png_decode_rgb(&i).ok()).map(|(w, h, rgb)| {
+                    let m: Vec<u8> = rgb.as_chunks::<3>().0.iter().map(|p| if *p == [0, 255, 0] { 255 } else { 0 }).collect();
+                    (w, h, rgb, m)
+                })
+            } else {
+                let img = v.get("image").and_then(Value::as_str).and_then(b64_decode);
+                let mask = v.get("mask").and_then(Value::as_str).and_then(b64_decode);
+                img.zip(mask).and_then(|(i, m)| pair(&i, &m, false))
+            };
+            let Some((w, h, rgb, m)) = decoded else {
                 record(seen);
                 return reply_json(
                     &mut s,

@@ -1,6 +1,4 @@
-//! Convert to DNG: a raw photo's original is re-encoded as a lossless DNG (its develop settings
-//! embedded as XMP) next to it, and the photo is relinked to the DNG. The original stays on
-//! disk; undo relinks the photo to it.
+//! Convert to DNG: re-encodes raw original as lossless DNG (with XMP) next to it and relinks; undo relinks back to original.
 
 use std::path::Path;
 
@@ -19,24 +17,12 @@ fn dng_names(path: &str) -> impl Iterator<Item = std::path::PathBuf> {
     (1u64..).map(move |n| if n == 1 { dir.join(format!("{stem}.dng")) } else { dir.join(format!("{stem}-{n}.dng")) })
 }
 
-/// Write the DNG for raw file `path` (develop settings in `packet`) next to it under a free name;
-/// returns the new path. An empty `packet` writes no XMP.
-///
-/// The DNG is checked before anyone relies on it (Convert to DNG relinks the photo to it, Copy as
-/// DNG deletes the raw copy): the encoded file must decode to the same raw data, and it is
-/// written to a temp file, synced, read back identical and only then given its name — never
-/// replacing an existing file. On any failure no DNG is left behind and the raw stays in use.
+/// Writes lossless DNG for `path` (with `packet` XMP if non-empty) to a temp file, verifies round-trip decode + read-back, then atomically renames.
 pub(crate) fn write_dng_for(s: &Session, path: &str, packet: String) -> std::result::Result<String, String> {
     write_dng_with(s.media.file_bytes.as_ref(), path, packet)
 }
 
-/// [`write_dng_with`] without the session (imports convert on a worker thread).
-///
-/// The raw is read as any media file (a regular file of at most
-/// [`crate::bounded_read::MAX_MEDIA_BYTES`]). Run as an I/O scheduler job (Copy as DNG, where the
-/// raw is the copy just made), its reads and writes count as progress on the destination, the
-/// decode, encode and check between them as computing, and the DNG's flush as flushing (§5.2 of
-/// the I/O spec).
+/// [`write_dng_for`] without session (for worker-thread imports); reports I/O scheduler phases (§5.2).
 pub(crate) fn write_dng_with(file_bytes: Option<&crate::merge::ByteReader>, path: &str, packet: String) -> std::result::Result<String, String> {
     write_dng_to(file_bytes, path, packet, &mut dng_names(path))
 }
@@ -75,11 +61,6 @@ pub(crate) fn write_dng_to(
     Ok(out.to_string_lossy().to_string())
 }
 
-/// Check that `dng`, written from `raw`, decodes to the same raw data: size, samples per pixel and every sample (floats by
-/// their bits). The DNG is read back with [`lcc_raw::decode_unlifted`], the samples as stored: [`lcc_raw::decode`] raises a
-/// colour that piles up below the white level to the white (the saturation lift), so for a raw with a channel that clips
-/// early (a Nikon whose white comes from the data) it is not the samples that were written, and comparing that with the raw
-/// refused a conversion that was right.
 fn check_written(raw: &lcc_raw::RawImage, dng: &[u8], path: &str) -> std::result::Result<(), String> {
     let back = lcc_raw::decode_unlifted(dng).map_err(|e| format!("{path}: the DNG written for it doesn't decode ({e}); the raw is kept"))?;
     let same = match (&back.data, &raw.data) {
@@ -92,10 +73,6 @@ fn check_written(raw: &lcc_raw::RawImage, dng: &[u8], path: &str) -> std::result
     }
     Ok(())
 }
-
-/// The DNG's write as the thread's I/O job sees it: bytes written and read back on the
-/// destination, and the temp file's flush as [`crate::memory::while_flushing`], as a copy's own
-/// flush is (a large DNG flushed to a slow drive or a share is not a stall).
 struct JobWrites;
 
 impl lcc_catalog::safe_file::WriteProgress for JobWrites {
@@ -195,9 +172,7 @@ pub fn specs() -> Vec<CommandSpec> {
     )]
 }
 
-/// Edit in an external editor, the engine half: render the photo with its edits as a 16-bit
-/// TIFF (or PSD, or 8-bit) next to the original (`<name>-Edit.tif`, never overwriting), add it to
-/// the library and stack it on top of the original. The host opens the file in the editor.
+/// Render edit copy next to original (`<name>-Edit.tif`), import, and stack on top; host opens file.
 fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "photo.editExternal";
     let mut ids = s.targets(p)?;
@@ -242,11 +217,8 @@ fn edit_external(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": first["path"], "id": first["id"], "original": first["original"], "copies": copies}))
 }
 
-/// Most photos one Edit In renders (each becomes a full-size file on disk and a library photo).
 const MAX_EDIT_COPIES: usize = 50;
 
-/// One photo's edit copy for [`edit_external`]: rendered with `opts` next to its original (a demo
-/// photo into `dir`), added to the library and stacked on top of the original, expanded.
 fn edit_copy(s: &mut Session, p: &Value, id: lcc_catalog::PhotoId, opts: &crate::export::ExportOptions, cmd: &'static str) -> Result<Value> {
     let ph = s.catalog.photo(id).cloned().ok_or_else(|| bad(cmd, format!("no photo {}", id.0)))?;
     let dir = match &ph.source {
@@ -779,15 +751,18 @@ pub fn edit_specs() -> Vec<CommandSpec> {
             has_selection,
             duplicate
         ),
-        cmd!(
-            "photo.reload",
-            "Reload from Disk",
-            ["Photo", "File"],
-            None,
-            "{ids?}: re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable) and the reply is {background: true, count} unless `wait: true` → {reloaded, failed: [{id, error}] (files that couldn't be read, left unchanged)}",
-            has_selection,
-            reload
-        ),
+        CommandSpec {
+            explicit_targets: true,
+            ..cmd!(
+                "photo.reload",
+                "Reload from Disk",
+                ["Photo", "File"],
+                None,
+                "{ids?}: re-read photos whose files changed on disk (e.g. saved by an external editor), or raws shown from their embedded preview that can be decoded now; camera fields the catalog lacks are filled in, and so is the lens data the file carries (an untouched photo then gets its lens correction turned on as import would; an edited one keeps its settings); in the app the files are read in the background (activity row `reload`, cancellable) and the reply is {background: true, count} unless `wait: true` → {reloaded, failed: [{id, error}] (files that couldn't be read, left unchanged)}",
+                has_selection,
+                reload
+            )
+        },
         cmd!(
             "photo.editExternal",
             "Edit Copy for External Editor",

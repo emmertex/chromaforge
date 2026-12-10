@@ -1,29 +1,13 @@
-//! Photoshop layer data embedded in TIFF files (layered TIFF).
+//! Photoshop layer data embedded in TIFFs (tags 37724 `ImageSourceData` and 34377).
 //!
-//! Photoshop keeps a layered TIFF's layers in two private tags, described by Adobe's
-//! *Photoshop TIFF Technical Notes* (March 2002) together with the PSD specification:
+//! 37724: `"Adobe Photoshop Document Data Block\0"` (or `V0002\0` for PSB 8-byte lengths) +
+//! 4-byte-padded tagged blocks (`Layr`/`Lr16`/`Lr32`, `LMsk`, etc.).
+//! 34377: PSD image resources (`8BIM` blocks, no section length).
 //!
-//! * **37724 `ImageSourceData`**: the string `"Adobe Photoshop Document Data Block\0"`
-//!   (`"Adobe Photoshop Document Data V0002\0"` for PSB-sized data, whose long keys carry
-//!   8-byte lengths) followed by tagged blocks in the usual `8BIM` + key + length + data form,
-//!   each padded to a multiple of 4. `Layr` (8-bit), `Lr16` and `Lr32` hold the layer info, the
-//!   same structure as a PSD's layer info section; `LMsk` holds the global layer mask; every other
-//!   block is a global additional-layer-information block (`Patt`, `Anno`, `FMsk`, `Txt2`, …).
-//! * **34377**: the PSD image resources (`8BIM` resource blocks, without the section length).
-//!
-//! **Byte order.** Adobe's note is silent, but Photoshop files show (and open-source readers such as psdtags
-//! implement) that the block structure follows the TIFF's byte order: in an Intel-order (`II`)
-//! file every integer and double is little-endian and every four-character signature and key is
-//! stored reversed (`MIB8`, `ryaL`), while the pixel samples inside channel data stay big-endian
-//! as in a PSD, and RLE row-count tables follow the container. [`ImageSourceData::from_bytes`]
-//! normalizes either order to the big-endian PSD model, and [`ImageSourceData::to_bytes`] writes
-//! either order, by transcoding every structure it knows field by field ([`transcode`]).
-//! A block the transcoder does not know is never dropped on the way in: its bytes are kept
-//! verbatim with the signature `MIB8` (`46B8` for `8B64`) marking that they are in little-endian
-//! layout ([`TaggedBlock::is_foreign_order`]), so a later save to a little-endian TIFF writes it
-//! back exactly. Only a save to the *other* byte order has to drop such a block, with a warning:
-//! a byte-swapped block passed through unchanged would be read as garbage by every other
-//! application (and would end the block list for readers that stop at a bad signature).
+//! Intel (`II`) TIFFs reverse signatures/keys (`MIB8`, `ryaL`) and store integers/doubles LE,
+//! while pixel samples stay BE and RLE row counts follow container order (per `psdtags`).
+//! Unknown LE blocks keep `MIB8`/`46B8` verbatim for round-trip; saving to the opposite order
+//! drops them with a warning.
 
 use crate::descriptor::MAX_DEPTH;
 use crate::error::{PsdError, Result};
@@ -112,8 +96,7 @@ fn block_order(rest: &[u8]) -> Result<ByteOrder> {
 }
 
 impl ImageSourceData {
-    /// Parses a 37724 tag. Returns the data together with warnings about blocks that were
-    /// dropped because they could not be converted from the file's byte order.
+    /// Parses tag 37724; returns data and warnings for dropped unconvertible blocks.
     pub fn from_bytes(data: &[u8]) -> Result<(Self, Vec<String>)> {
         let (version, rest) = match data.get(..36) {
             Some(s) if s == SIGNATURE => (Version::Psd, &data[36..]),

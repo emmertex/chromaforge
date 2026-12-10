@@ -55,7 +55,6 @@ impl Coalesced {
         }
     }
 
-    /// Whether a helper is running.
     pub(crate) fn running(&self) -> bool {
         self.running.load(Ordering::Acquire)
     }

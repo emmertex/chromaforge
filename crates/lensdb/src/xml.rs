@@ -53,9 +53,8 @@ fn entity(name: &str) -> Option<char> {
     })
 }
 
-/// Where the `;` of a reference starting at `rest` (its `&`) ends it, looked for only as far as
-/// the longest reference reaches (`&#x10FFFF;`): a text of many `&` with a distant `;` is read
-/// once, not once per `&`.
+/// Where the `;` of an entity at `rest` (its `&`) ends it, searched at most to the longest entity
+/// (`&#x10FFFF;`): many `&` with a distant `;` are read once, not once per `&`.
 fn entity_end(rest: &str) -> Option<usize> {
     rest.char_indices().take(11).find(|&(_, c)| c == ';').map(|(i, _)| i)
 }

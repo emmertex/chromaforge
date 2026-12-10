@@ -1,0 +1,3 @@
+## Library
+
+- **A right-click keeps the selection:** the photo menu in the grid, filmstrip and loupe no longer selects the photo right-clicked. It acts on that photo alone, or on the whole selection when the photo is in it; a flag, rating or label on a collapsed stack marks all its photos, and items about one photo act on the photo right-clicked. Items that open a dialog select the photo first. Compare and Survey keep making a right-clicked selected photo the active one. Create Version and Copy Edit Settings take an `id`, and the commands the menu runs act on the photos a call names (`ids` / `id`) even when nothing is selected.

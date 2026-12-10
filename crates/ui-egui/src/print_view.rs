@@ -1,10 +1,3 @@
-//! The Print dialog (File ▸ Print…): settings on the left, the pages drawn to scale on the right.
-//!
-//! Every change goes through a `print.*` command ([`lcc_engine::cmd`]); this file only draws
-//! the session's print ([`lcc_engine::Session::print`]) and turns pointer input into
-//! commands: dragging a cell is `print.cell.move`, its corner handle `print.cell.resize`, with
-//! the guides' snapping done by the command. Widgets register under `print:*`, `button:print*`
-//! and `drag:print*` ids for the control channel and the headless tests.
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
@@ -20,41 +13,35 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
 
-/// Width of the settings column.
 const SETTINGS_W: f32 = 290.0;
-/// Handle for resizing the selected cell, screen points.
+
 const HANDLE: f32 = 12.0;
-/// Snap distance while dragging, screen points.
+
 const SNAP_PX: f32 = 8.0;
-/// Cell sizes offered as buttons, inches (width, height).
+
 const CELL_SIZES: &[(f64, f64)] = &[(2.0, 2.0), (2.5, 3.5), (3.5, 5.0), (4.0, 5.0), (4.0, 6.0), (5.0, 7.0), (8.0, 10.0), (3.0, 3.0)];
 
-/// A drag of a cell in progress: the cell's rectangle when it began and how far the pointer went.
 #[derive(Clone, Debug)]
 pub struct Drag {
     cell: u32,
     origin: layout::Rect,
     resize: bool,
-    /// Where the pointer was pressed; the distance dragged is measured from it, so the first few
-    /// points egui spends deciding between a click and a drag are not lost.
+
     press: Pos2,
     total: Vec2,
 }
 
-/// What the Print dialog remembers between frames (not saved).
 #[derive(Clone, Debug, Default)]
 pub struct PrintUi {
-    /// The page being shown, zero-based.
     pub page: usize,
-    /// The selected cell.
+
     pub selected: Option<u32>,
     drag: Option<Drag>,
-    /// The name typed for Save Template.
+
     pub template_name: String,
-    /// The folder chosen for Save and Import; `None` until one is picked (a save over an existing
-    /// name then leaves that template in its folder, a new one goes to User Templates).
+
     pub folder: Option<String>,
-    /// Size of the next cell added, inches.
+
     pub new_cell: Option<(f64, f64)>,
 }
 
@@ -100,7 +87,6 @@ fn fmt_len(inches: f64, unit: Unit) -> String {
     format!("{:.*} {}", decimals(unit), unit.from_inches(inches), unit.label())
 }
 
-/// A length field in the ruler's unit; the new value in inches when it changed.
 fn length(ui: &mut Ui, id: &str, inches: f64, unit: Unit, min_in: f64, max_in: f64) -> Option<f64> {
     let mut v = unit.from_inches(inches);
     let r = ui.add(
@@ -146,7 +132,7 @@ fn paper_label(name: &str) -> String {
         "legal" => "Legal".into(),
         "tabloid" => "Tabloid".into(),
         "custom" => "Custom".into(),
-        // Japanese photo and postcard papers: the customary name and its metric size.
+
         "l" => "L判 (89 × 127 mm)".into(),
         "2l" => "2L判 (127 × 178 mm)".into(),
         "kg" => "KG判 (102 × 152 mm)".into(),
@@ -159,13 +145,10 @@ fn paper_label(name: &str) -> String {
     }
 }
 
-/// The paper the selector shows as current: `custom`, or the canonical name an alias stands for,
-/// so a `print.set` with `はがき` still selects the `postcard` option.
 fn current_paper(paper: &str) -> &str {
     if paper.eq_ignore_ascii_case("custom") { "custom" } else { layout::paper_name(paper).unwrap_or(paper) }
 }
 
-/// The dialog's body: the settings column and the page preview side by side.
 pub fn body(app: &mut LccApp, ui: &mut Ui, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let screen = ctx.content_rect();
@@ -173,9 +156,9 @@ pub fn body(app: &mut LccApp, ui: &mut Ui, t: &Tokens) {
     let height = (screen.height() - 190.0).clamp(280.0, 780.0);
     let mut pu = std::mem::take(&mut app.ui.print);
     let st = app.session.print.clone();
-    // (no `id`/`ids` given: the selection, which never fails to parse)
+
     let ids = app.session.targets(&json!({})).unwrap_or_default();
-    // the page shown stays inside the print
+
     let pages = st.layout.page_count(ids.len());
     pu.page = pu.page.min(pages.saturating_sub(1));
     if pu.selected.is_some_and(|c| st.layout.cell(c).is_none_or(|c| c.page as usize != pu.page)) && pu.drag.is_none() {
@@ -189,7 +172,7 @@ pub fn body(app: &mut LccApp, ui: &mut Ui, t: &Tokens) {
                 settings(app, ui, t, &mut pu, &st, ids.len());
             });
         });
-        // (a `separator` would take the dialog's whole free height)
+
         let (line, _) = ui.allocate_exact_size(vec2(1.0, height), Sense::hover());
         ui.painter().line_segment([line.center_top(), line.center_bottom()], Stroke::new(1.0, t.divider));
         let w = (width - SETTINGS_W - 24.0).max(300.0);
@@ -236,7 +219,7 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
     });
     let folders: Vec<String> = app.session.print_template_folders.clone();
     let default_folder = lcc_engine::template_folders::DEFAULT_FOLDER;
-    // the folder Save and Import use, and a way to make one
+
     ui.horizontal(|ui| {
         let shown = pu.folder.clone().unwrap_or_else(|| crate::i18n::tr(default_folder).to_string());
         let c = egui::ComboBox::from_id_salt("printTemplateFolder").width(140.0).selected_text(shown).show_ui(ui, |ui| {
@@ -295,7 +278,7 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
                         pu.page = 0;
                         pu.selected = None;
                     }
-                    // the template's folder: another choice moves it there
+
                     let here = folder.clone().unwrap_or_else(|| crate::i18n::tr(default_folder).to_string());
                     let c = egui::ComboBox::from_id_salt(format!("printTemplateMove-{i}")).width(110.0).selected_text(here).show_ui(ui, |ui| {
                         let targets = std::iter::once((None, crate::i18n::tr(default_folder).to_string()))
@@ -533,7 +516,6 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
             }
         }
     } else if let Some(v) = check(ui, "printCropMarks", "Cut Guides", st.page.crop_marks) {
-        // a package's Cut Guides are the crop marks, at each cell's corners
         patch(app, &ctx, json!({"page": {"cropMarks": v}}));
     }
 
@@ -549,7 +531,6 @@ fn settings(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pr
     print_job_color(app, ui, t, &st.job.color);
 }
 
-/// Send one colour setting of the print job (the rest stay as they are).
 fn patch_color(app: &mut LccApp, ctx: &egui::Context, key: &str, value: Value) {
     patch(app, ctx, json!({"job": {"color": {(key): value}}}));
 }
@@ -558,7 +539,6 @@ fn to_value<V: serde::Serialize>(v: V) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
-/// The Print Job panel's colour management, print adjustment, print sharpening and depth.
 fn print_job_color(app: &mut LccApp, ui: &mut Ui, t: &Tokens, color: &PrintColorSettings) {
     let ctx = ui.ctx().clone();
     let managed = |space| PrintProfile::Managed { space };
@@ -644,12 +624,9 @@ fn add_cell(app: &mut LccApp, ctx: &egui::Context, pu: &mut PrintUi, w: f64, h: 
     }
 }
 
-// ---- preview -------------------------------------------------------------------------------
-
-/// Screen geometry of the page on show.
 struct Sheet {
     page: Rect,
-    /// Screen points per inch.
+
     scale: f32,
 }
 
@@ -661,7 +638,7 @@ impl Sheet {
 
 fn preview(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &PrintSettings, ids: &[PhotoId], pages: usize) {
     let ctx = ui.ctx().clone();
-    // room for the page buttons and, for a package, the selected cell's row (which may wrap)
+
     let footer = if st.layout.style.is_package() { 104.0 } else { 44.0 };
     let size = vec2(ui.available_width(), (ui.available_height() - footer).max(120.0));
     let (area, _) = ui.allocate_exact_size(size, Sense::hover());
@@ -732,7 +709,6 @@ fn preview(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &Pri
         page_options(&painter, st, &sheet, &shown, pu.page + 1);
     }
 
-    // footer: page navigation and the selected cell
     ui.horizontal(|ui| {
         if text_button(ui, "printPagePrev", "◀", false).clicked() && pu.page > 0 {
             pu.page -= 1;
@@ -761,7 +737,6 @@ fn press_origin(ui: &Ui, resp: &egui::Response) -> Pos2 {
     ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos()).unwrap_or_default()
 }
 
-/// Draws and handles every cell of a package page, back to front.
 #[allow(clippy::too_many_arguments)]
 fn package_cells(
     app: &mut LccApp,
@@ -819,7 +794,7 @@ fn package_cells(
         });
     }
     page_options(painter, st, sheet, &shown, pu.page + 1);
-    // the selected cell's outline and resize handle go over everything
+
     let Some(sel) = pu.selected.and_then(|s| cells.iter().find(|c| c.id == s)) else { return };
     let rect = sheet.rect(&sel.rect);
     painter.rect_stroke(rect, 0.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
@@ -848,7 +823,6 @@ fn package_cells(
     }
 }
 
-/// The selected cell's numbers, its place in the stack and its photo.
 fn inspector(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &PrintSettings) {
     let ctx = ui.ctx().clone();
     let Some(cell) = pu.selected.and_then(|id| st.layout.cell(id)) else {
@@ -892,7 +866,6 @@ fn inspector(app: &mut LccApp, ui: &mut Ui, t: &Tokens, pu: &mut PrintUi, st: &P
     });
 }
 
-/// One cell on screen: the photo as it will print (fit or fill, turned, border, stroke).
 #[allow(clippy::too_many_arguments)]
 fn paint_cell(
     app: &mut LccApp,
@@ -917,12 +890,12 @@ fn paint_cell(
     if avail.width() < 1.0 || avail.height() < 1.0 {
         return None;
     }
-    // the photo's shape: its cropped size, or 3:2 for a placeholder
+
     let (nw, nh) = photo.and_then(|id| app.session.catalog.photo(id)).map_or((3.0, 2.0), |p| {
         let (w, h) = lcc_engine::export::output_size(p, &ExportOptions::default());
         (w as f64, h as f64)
     });
-    let scale = 8.0; // sub-point resolution for the rounding in `place`
+    let scale = 8.0;
     let aw = (f64::from(avail.width()) * scale).round() as usize;
     let ah = (f64::from(avail.height()) * scale).round() as usize;
     let p = place(nw, nh, aw, ah, im.zoom_to_fill, im.rotate_to_fit)?;
@@ -935,9 +908,6 @@ fn paint_cell(
     }
     let clip = painter.with_clip_rect(avail.intersect(painter.clip_rect()));
     let tex = photo.and_then(|id| {
-        // Use the library's thumbnail when there is one. A thumbnail is kept at one size, so asking
-        // for another size here every frame made the preview and the grid behind the dialog
-        // re-render each other's thumbnail for as long as the dialog stayed open.
         if app.renderer.thumb(id).is_none() {
             let px = (shown.width().max(shown.height()) * 2.0).clamp(64.0, 1024.0) as usize;
             crate::panels::grid::request_thumb(app, id, px, 10);
@@ -947,8 +917,7 @@ fn paint_cell(
     match tex {
         Some(id) => {
             let mut mesh = egui::Mesh::with_texture(id);
-            // an unturned quad maps the texture straight; a turned one (a quarter clockwise) takes
-            // the left edge to the top
+
             let uv: [Pos2; 4] = if p.rotated {
                 [pos2(0.0, 1.0), pos2(0.0, 0.0), pos2(1.0, 0.0), pos2(1.0, 1.0)]
             } else {
@@ -962,8 +931,6 @@ fn paint_cell(
             clip.add(egui::Shape::mesh(mesh));
         }
         None => {
-            // the page is paper in every theme (its colour is the print's, not the theme's), so
-            // these stay fixed greys: a photo still to come, and an empty cell
             clip.rect_filled(shown, 0.0, if photo.is_some() { Color32::from_gray(52) } else { Color32::from_gray(200) });
         }
     }
@@ -982,10 +949,6 @@ fn paint_cell(
     Some(visible)
 }
 
-/// The Page Options as the print draws them ([`compose`]): crop marks at the corners of each
-/// photo, the page number at the bottom right and the print settings at the bottom left.
-/// Packages draw only the crop marks, as their Cut Guides at each cell's corners
-/// ([`compose::has_page_options`]).
 fn page_options(painter: &egui::Painter, st: &PrintSettings, sheet: &Sheet, photos: &[Rect], number: usize) {
     let p = &st.page;
     let ink = compose::mark_ink(p.background);
@@ -1022,7 +985,6 @@ fn dashed(painter: &egui::Painter, r: Rect, stroke: Stroke) {
     painter.extend(egui::Shape::dashed_line(&pts, stroke, 5.0, 4.0));
 }
 
-/// Rulers along the top and left of the preview, in `unit`, zero at the page's corner.
 fn rulers(painter: &egui::Painter, t: &Tokens, sheet: &Sheet, area: Rect, pw: f64, ph: f64, unit: Unit) {
     let (major, minor) = match unit {
         Unit::Inches => (1.0, 0.25),
@@ -1068,13 +1030,13 @@ mod tests {
         assert_eq!(trim(2.5), "2.5");
         assert_eq!(paper_label("a4"), "A4");
         assert_eq!(paper_label("4x6"), "4 × 6 in");
-        // The Japanese photo and postcard papers show their customary name and metric size.
+
         assert_eq!(paper_label("l"), "L判 (89 × 127 mm)");
         assert_eq!(paper_label("postcard"), "はがき (100 × 148 mm)");
         assert_eq!(paper_label("double-postcard"), "往復はがき (148 × 200 mm)");
         assert_eq!(paper_label("6cut"), "六切 (203 × 254 mm)");
         assert_eq!(paper_label("4cut"), "四切 (254 × 305 mm)");
-        // The selector resolves an alias stored by print.set to the canonical option.
+
         assert_eq!(current_paper("はがき"), "postcard");
         assert_eq!(current_paper("L判"), "l");
         assert_eq!(current_paper("Custom"), "custom");

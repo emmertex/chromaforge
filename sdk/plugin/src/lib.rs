@@ -1,33 +1,6 @@
-//! Guest-side SDK for the app's WebAssembly plug-ins (ABI v1, see `docs/plugins.md`).
-//!
-//! A plug-in is a `cdylib` built for `wasm32-unknown-unknown`:
-//!
-//! ```ignore
-//! use lcc_plugin_sdk::{export_plugin, host, Request};
-//! use serde_json::{json, Value};
-//!
-//! const MANIFEST: &str = r#"{"id": "org.example.hello", "name": "Hello",
-//!   "permissions": {"catalog": true},
-//!   "commands": [{"id": "count", "label": "Count Photos"}]}"#;
-//!
-//! fn handle(req: &Request) -> Result<Value, String> {
-//!     match req.hook() {
-//!         "command" => Ok(json!({"message": format!("{}", host::call("catalog.stats", json!({}))?)})),
-//!         other => Err(format!("unsupported hook {other}")),
-//!     }
-//! }
-//! export_plugin!(MANIFEST, handle);
-//! ```
-//!
-//! `export_plugin!(package: MANIFEST, handle)` takes the manifest's `version`, `description`,
-//! `author`, `homepage`, `repository` and `license` from the crate's `Cargo.toml` where the JSON
-//! doesn't set them, so they can't drift apart. Other manifest fields go in the JSON as they are,
-//! such as `"updateUrl"` (the plug-in's update feed; `"requires": ["updates"]`): see the host's
-//! `docs/plugins.md`.
-//!
-//! The SDK itself has no `unsafe` blocks: buffers the host fills are ordinary `Vec`s kept in a
-//! table by address; the host imports are declared `safe`. The only `unsafe` token is the
-//! `#[unsafe(no_mangle)]` the [`export_plugin!`] macro puts on the four ABI exports.
+//! Guest WASM plug-in SDK (ABI v1; see `docs/plugins.md`).
+//! `export_plugin!(package: MANIFEST, handle)` fills `version`, `description`, `author`, `homepage`, `repository`, `license` from `Cargo.toml` when absent in JSON.
+//! No `unsafe` blocks; only `#[unsafe(no_mangle)]` on the four ABI exports.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -35,7 +8,6 @@ use std::collections::BTreeMap;
 pub use serde_json;
 use serde_json::{Value, json};
 
-/// The ABI version this SDK implements.
 pub const ABI_VERSION: i32 = 1;
 
 #[cfg(target_arch = "wasm32")]
@@ -49,7 +21,6 @@ unsafe extern "C" {
     safe fn host_log(ptr: i32, len: i32);
 }
 
-// Off wasm (unit tests of a plug-in's logic): no host.
 #[cfg(not(target_arch = "wasm32"))]
 fn host_call(_: i32, _: i32) -> i32 {
     -1
@@ -60,9 +31,7 @@ fn host_response(_: i32) {}
 fn host_log(_: i32, _: i32) {}
 
 thread_local! {
-    /// Buffers handed to the host by `lcc_alloc`, by address.
     static BUFFERS: RefCell<BTreeMap<usize, Vec<u8>>> = const { RefCell::new(BTreeMap::new()) };
-    /// The last reply, kept alive until the next call.
     static REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static MANIFEST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
@@ -110,26 +79,20 @@ pub fn __handle(ptr: i32, len: i32, handler: fn(&Request) -> Result<Value, Strin
     })
 }
 
-/// A request from the host.
 #[derive(Clone, Debug)]
 pub struct Request(pub Value);
 
 impl Request {
-    /// `command`, `command.prepare`, `settings.prepare`, `export`, `export.destination`, `metadata`,
-    /// `publish.upload`, `publish.delete`, `publish.comments`, `publish.begin`, `publish.end`,
-    /// `program.end`, `beforeImport`, `afterImport`, `job`, `watch`, `timer`.
+    /// Hook name: `command`, `command.prepare`, `settings.prepare`, `export`, `export.destination`, `metadata`, `publish.{upload,delete,comments,begin,end}`, `program.end`, `beforeImport`, `afterImport`, `job`, `watch`, `timer`.
     pub fn hook(&self) -> &str {
         self.0.get("hook").and_then(Value::as_str).unwrap_or("")
     }
-    /// The command id (`hook == "command"` or `"command.prepare"`).
     pub fn command(&self) -> &str {
         self.0.get("command").and_then(Value::as_str).unwrap_or("")
     }
-    /// A dialog value or argument.
     pub fn arg(&self, key: &str) -> &Value {
         self.0.get("args").and_then(|a| a.get(key)).unwrap_or(&Value::Null)
     }
-    /// Selected photo ids (`hook == "command"` or `"command.prepare"`).
     pub fn selection(&self) -> Vec<String> {
         self.0
             .get("selection")
@@ -137,14 +100,10 @@ impl Request {
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
             .unwrap_or_default()
     }
-    /// The Library source the command was started from (`hook == "command"` or
-    /// `"command.prepare"`): `{kind: "album" | "smartAlbum", id, name, quick?}`, `{kind: "folder",
-    /// path}`, `{kind: "allPhotos"}` or `{kind: "other", name}`; null from an older app.
+    /// `{kind: "album"|"smartAlbum", id, name, quick?}` | `{kind: "folder", path}` | `{kind: "allPhotos"}` | `{kind: "other", name}` | null.
     pub fn source(&self) -> &Value {
         self.get("source")
     }
-    /// The album the command was started from, when it can hold photos (`source` is an `album`):
-    /// its id, for `host::library_add`.
     pub fn source_album(&self) -> Option<&str> {
         let s = self.source();
         (s.get("kind").and_then(Value::as_str) == Some("album")).then(|| s.get("id").and_then(Value::as_str)).flatten()
@@ -152,48 +111,35 @@ impl Request {
     pub fn get(&self, key: &str) -> &Value {
         self.0.get(key).unwrap_or(&Value::Null)
     }
-    /// A job's state from its last reply (`hook == "command"` of a job, see [`job::continue_with`]):
-    /// null on its first call. For queued work (`hook == "job"`, `jobSpawn`): the state
-    /// [`job::spawn`] queued it with, then the one its last reply continued with.
+    /// Job/queued-work state from last reply (`command`/`job`); null on first call.
     pub fn state(&self) -> &Value {
         self.get("state")
     }
-    /// What queued work is called, as [`job::spawn`] named it (`hook == "job"`, `jobSpawn`).
     pub fn label(&self) -> &str {
         self.0.get("label").and_then(Value::as_str).unwrap_or("")
     }
-    /// The run a `program.start` returned (`hook == "program.end"`).
     pub fn run(&self) -> &str {
         self.0.get("run").and_then(Value::as_str).unwrap_or("")
     }
-    /// The program's id in the manifest (`hook == "program.end"`).
     pub fn program(&self) -> &str {
         self.0.get("program").and_then(Value::as_str).unwrap_or("")
     }
-    /// How the run ended: `exited`, `cancelled` (the user stopped waiting; the program may still
-    /// run), `quit` (the app is quitting and waits about two seconds for this hook; the program keeps
-    /// running) or `failed` (`hook == "program.end"`).
+    /// `program.end`: `exited` | `cancelled` | `quit` (~2s grace) | `failed`.
     pub fn status(&self) -> &str {
         self.0.get("status").and_then(Value::as_str).unwrap_or("")
     }
-    /// The program's exit code, when the app knows it (`hook == "program.end"`, status `exited`):
-    /// `None` on macOS, where the app starts programs through `open`, and for a program ended by a
-    /// signal.
+    /// `program.end` (`exited`): `None` on macOS (`open`) or signal termination.
     pub fn code(&self) -> Option<i64> {
         self.0.get("code").and_then(Value::as_i64)
     }
-    /// The run's folder, lent for reading (`hook == "program.end"`); with the `importFiles` host
-    /// feature, the plug-in's scratch folder for the import, lent for reading and writing below it
-    /// and removed when the import ends (`hook == "beforeImport"`; empty when the host couldn't
-    /// make one).
+    /// `program.end`: read-only run dir. `beforeImport` (`importFiles`): rw scratch dir, deleted after import.
     pub fn tmp_dir(&self) -> &str {
         self.0.get("tmpDir").and_then(Value::as_str).unwrap_or("")
     }
-    /// The export destination id (`hook == "export.destination"`).
     pub fn destination(&self) -> &str {
         self.0.get("destination").and_then(Value::as_str).unwrap_or("")
     }
-    /// Exported files `(path, photo id)` (`hook == "export"` or `"export.destination"`).
+    /// `(path, photo_id)` (`export` | `export.destination`).
     pub fn files(&self) -> Vec<(String, String)> {
         self.0
             .get("files")
@@ -213,56 +159,42 @@ impl Request {
             })
             .unwrap_or_default()
     }
-    /// The file an import is preparing (`hook == "beforeImport"`).
     pub fn path(&self) -> &str {
         self.0.get("path").and_then(Value::as_str).unwrap_or("")
     }
-    /// Its size in bytes, as the file system reports it (`hook == "beforeImport"`).
     pub fn size(&self) -> u64 {
         self.0.get("size").and_then(Value::as_u64).unwrap_or(0)
     }
-    /// The file the import found, when an earlier plug-in replaced it with [`Request::path`]
-    /// (`hook == "beforeImport"`, `importFiles`).
+    /// `beforeImport` (`importFiles`): original path if replaced by an earlier plug-in.
     pub fn original(&self) -> Option<&str> {
         self.0.get("original").and_then(Value::as_str)
     }
-    /// How the import takes its files: `"add"` (where they are), `"copy"` or `"move"` into the
-    /// library's folder (`hook == "beforeImport"`, `importFiles`). A temporary replacement only
-    /// works when it isn't `"add"`.
+    /// `beforeImport`: `"add"` | `"copy"` | `"move"`. Temporary replacements require non-`"add"`.
     pub fn import_mode(&self) -> &str {
         self.0.get("mode").and_then(Value::as_str).unwrap_or("add")
     }
-    /// Whether someone started this import and is there for it (`hook == "beforeImport"`,
-    /// `importFiles`): `false` for Auto Import, a watched folder, tethering and imports other
-    /// plug-ins or agents start, so a plug-in can leave those alone when its setting says so.
-    /// `true` from a host that doesn't say.
+    /// `beforeImport`: `false` for auto-import/watched/tether/scripted; defaults `true`.
     pub fn attended(&self) -> bool {
         self.0.get("attended").and_then(Value::as_bool).unwrap_or(true)
     }
-    /// What the plug-in asked before this one answered: `{plugin, replace?, temporary?, failed?}`
-    /// (`hook == "beforeImport"`, `importFiles`; `None` for the first one asked).
+    /// `beforeImport` (`importFiles`): `{plugin, replace?, temporary?, failed?}` from prior plug-in.
     pub fn previous(&self) -> Option<&Value> {
         self.0.get("previous")
     }
-    /// The photos an import added, as `photo.inspect` JSON (`hook == "afterImport"`), like the
-    /// metadata hook's `photos`.
+    /// `afterImport`: `photo.inspect` JSON array.
     pub fn imported(&self) -> Vec<&Value> {
         self.0.get("photos").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default()
     }
-    /// The run's context: what this plug-in's `publish.begin` answered with [`publish_begun`]
-    /// (`hook == "publish.upload"`, `"publish.delete"` or `"publish.end"`, `publishBatch`); null
-    /// when it gave none.
+    /// `publish.{upload,delete,end}` (`publishBatch`): context from `publish.begin`.
     pub fn context(&self) -> &Value {
         self.get("context")
     }
-    /// What a publish run is about to do (`hook == "publish.begin"`, `publishBatch`).
     pub fn run_counts(&self) -> RunCounts {
         let c = self.get("counts");
         let n = |k: &str| c.get(k).and_then(Value::as_u64).unwrap_or(0);
         RunCounts { new: n("new"), update: n("update"), remove: n("remove") }
     }
-    /// What happened to each photo of the run (`hook == "publish.end"`, `publishBatch`):
-    /// failures, then removals, then publications. A cancelled run lists only the photos it reached.
+    /// `publish.end` (`publishBatch`): failures, removals, then publications (truncated at cancel).
     pub fn run_results(&self) -> Vec<RunResult> {
         self.0
             .get("results")
@@ -279,13 +211,9 @@ impl Request {
             })
             .unwrap_or_default()
     }
-    /// The watch the files came in (`hook == "watch"`): the id [`background::watch`] started it
-    /// with. [`Request::path`] is its folder.
     pub fn watch_id(&self) -> &str {
         self.0.get("watch").and_then(Value::as_str).unwrap_or("")
     }
-    /// The files that came in the watched folder (`hook == "watch"`): new or changed, each the same
-    /// size at two looks a moment apart; lent for reading for this call.
     pub fn watched_files(&self) -> Vec<WatchedFile> {
         self.0
             .get("files")
@@ -300,50 +228,36 @@ impl Request {
             })
             .unwrap_or_default()
     }
-    /// The timer that came round (`hook == "timer"`): the id [`background::timer`] started it with.
     pub fn timer_id(&self) -> &str {
         self.0.get("timer").and_then(Value::as_str).unwrap_or("")
     }
-    /// The user stopped the run before every photo was sent (`hook == "publish.end"`).
     pub fn cancelled(&self) -> bool {
         self.0.get("cancelled").and_then(Value::as_bool).unwrap_or(false)
     }
-    /// [`run_results`](Self::run_results) was cut short: the run had more results than the host
-    /// sends (10,000), so the list is not the whole run (`hook == "publish.end"`).
+    /// True when `run_results` was capped at 10,000.
     pub fn truncated(&self) -> bool {
         self.0.get("truncated").and_then(Value::as_bool).unwrap_or(false)
     }
 }
 
-/// One file that came in a watched folder, from [`Request::watched_files`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WatchedFile {
     pub path: String,
-    /// In bytes.
     pub size: u64,
 }
 
-/// What a publish run is about to do, from [`Request::run_counts`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunCounts {
-    /// Photos sent for the first time.
     pub new: u64,
-    /// Photos sent again (their `remoteId` is set).
     pub update: u64,
-    /// Photos to take off the service.
     pub remove: u64,
 }
 
-/// What happened to one photo of a publish run, from [`Request::run_results`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunResult {
-    /// Catalog photo id.
     pub photo: String,
-    /// Where it was published.
     pub remote_id: Option<String>,
-    /// It was taken off the service.
     pub removed: bool,
-    /// Why it failed.
     pub error: Option<String>,
 }
 
@@ -398,16 +312,12 @@ pub fn imported_from(photo: &Value) -> Option<ImportOrigin> {
     })
 }
 
-/// A `beforeImport` reply importing `path` instead of the file asked about. `temporary`
-/// (`importFiles`): the host deletes `path` once the import has copied it into the library; only
-/// for a copying import ([`Request::import_mode`]) and a file in [`Request::tmp_dir`] or a folder
-/// the plug-in may write.
+/// `beforeImport` reply: substitute `path`. `temporary` deletes `path` after copy (requires non-`"add"` `import_mode` and `tmp_dir` or writable root).
 pub fn replace_with(path: &str, temporary: bool) -> Value {
     if temporary { json!({"replace": path, "temporary": true}) } else { json!({ "replace": path }) }
 }
 
-/// A photo's pixels from [`host::photo_pixels`]: `width × height`, 8-bit sRGB, interleaved RGB
-/// rows top to bottom.
+/// `width × height` 8-bit sRGB, interleaved RGB rows top-to-bottom.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pixels {
     pub width: usize,
@@ -415,86 +325,68 @@ pub struct Pixels {
     pub rgb: Vec<u8>,
 }
 
-/// What `http.request` answered, from [`host::http_request`] and the helpers beside it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HttpResponse {
     pub status: u16,
     pub content_type: Option<String>,
-    /// Where a redirect points (redirects are never followed: request it again).
+    /// Redirect target (redirects not followed).
     pub location: Option<String>,
-    /// The response's headers (`"httpFiles"`): names in lower case, a repeated one's values
-    /// joined by `, ` (`set-cookie` by line breaks).
+    /// Lowercase header names; repeated values joined by `, ` (`set-cookie` by `\n`).
     pub headers: serde_json::Map<String, Value>,
-    /// The answer (empty when it was saved to a file).
     pub body: Vec<u8>,
-    /// Where `saveTo` put the answer (a 2xx one only).
+    /// `saveTo` path (2xx only).
     pub saved: Option<String>,
-    /// The saved file's size in bytes.
     pub size: Option<u64>,
 }
 
 impl HttpResponse {
-    /// A 2xx status.
     pub fn is_success(&self) -> bool {
         (200..300).contains(&self.status)
     }
 
-    /// The answer as text (bytes that aren't UTF-8 replaced).
     pub fn text(&self) -> String {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 }
 
-/// A text field of a [`host::http_form`] form.
 pub fn form_text(name: &str, text: &str) -> Value {
     json!({"name": name, "text": text})
 }
 
-/// A file part of a [`host::http_form`] form, streamed from `path` by the host (a readable root
-/// or a lent file), sent under its own file name.
 pub fn form_file(name: &str, path: &str, content_type: &str) -> Value {
     json!({"name": name, "file": path, "contentType": content_type})
 }
 
-/// A file part of a [`host::http_form`] form from memory (the form's text and memory parts: at
-/// most 8 MiB together).
+/// Form memory part (text + memory parts <= 8 MiB total).
 pub fn form_bytes(name: &str, filename: &str, content_type: &str, bytes: &[u8]) -> Value {
     json!({"name": name, "filename": filename, "contentType": content_type, "base64": crate::base64::encode(bytes)})
 }
 
-/// One entry of a folder, from [`host::list`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub dir: bool,
 }
 
-/// What is at a path, from [`host::stat`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stat {
-    /// Bytes (0 for a folder).
     pub size: u64,
-    /// Last modified, in seconds since 1970-01-01 UTC, when the system can tell.
+    /// Unix epoch seconds.
     pub mtime: Option<i64>,
     pub dir: bool,
 }
 
-/// Part of a file, from [`host::read`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Chunk {
     pub data: Vec<u8>,
-    /// The whole file's size.
     pub size: u64,
-    /// This chunk reaches the end of the file.
     pub eof: bool,
 }
 
-/// Standard base64 (with padding), as `fs.readBytes` / `fs.writeBytes` / `bodyBase64` use.
+/// Standard padded base64.
 pub mod base64 {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     const INVALID: u8 = 0xff;
-    /// Each byte's value in [`ALPHABET`] ([`INVALID`] for others): a table, not a search, as
-    /// plug-ins decode megabytes (`photo.pixels`, `fs.readBytes`) in an interpreter.
     const DECODE: [u8; 256] = {
         let mut t = [INVALID; 256];
         let mut i = 0;
@@ -559,16 +451,13 @@ pub mod base64 {
     }
 }
 
-/// Calls into the host.
 pub mod host {
     use super::*;
 
-    /// Sends `{method, params}`; the host's reply or its error message.
     pub fn call(method: &str, params: Value) -> Result<Value, String> {
         parse_reply(&call_raw(method, params)?)
     }
 
-    /// Sends `{method, params}`; the host's reply as it came, unparsed.
     fn call_raw(method: &str, params: Value) -> Result<Vec<u8>, String> {
         let req = serde_json::to_vec(&json!({"method": method, "params": params})).map_err(|e| e.to_string())?;
         let n = host_call(addr(&req), req.len() as i32);
@@ -577,11 +466,10 @@ pub mod host {
         }
         let mut buf = vec![0u8; n as usize];
         host_response(buf.as_mut_ptr() as usize as i32);
-        // the host wrote the reply into `buf`; read it through a black box so it isn't assumed zero
+        // host wrote into `buf`; black_box prevents zero-init optimization
         Ok(std::hint::black_box(buf))
     }
 
-    /// A host reply's value, or its error message.
     fn parse_reply(buf: &[u8]) -> Result<Value, String> {
         let mut reply: Value = serde_json::from_slice(buf).map_err(|e| format!("bad host reply: {e}"))?;
         if let Some(e) = reply.get("error") {
@@ -590,68 +478,55 @@ pub mod host {
         Ok(reply.get_mut("ok").map(Value::take).unwrap_or(Value::Null))
     }
 
-    /// A line in the plug-in's log (Plug-in Manager → Log).
     pub fn log(line: &str) {
         host_log(addr(line.as_bytes()), line.len() as i32);
     }
 
-    /// `catalog.query` (needs the `catalog` permission).
     pub fn query(params: Value) -> Result<Value, String> {
         call("catalog.query", params)
     }
 
-    /// This plug-in's own metadata for `photo`.
     pub fn ns_get(photo: &str) -> Result<Value, String> {
         call("ns.get", json!({"photo": photo}))
     }
 
-    /// Sets (or with `Value::Null`, removes) a key in this plug-in's own metadata for `photo`.
     pub fn ns_set(photo: &str, key: &str, value: Value) -> Result<(), String> {
         call("ns.set", json!({"photo": photo, "key": key, "value": value})).map(|_| ())
     }
 
-    /// This plug-in's settings (`settings` in the manifest): every key, defaults for those never set.
     pub fn settings() -> Result<Value, String> {
         call("settings.get", json!({}))
     }
 
-    /// One setting (its default when never set, `Value::Null` when there is no host or no such key).
     pub fn setting(key: &str) -> Value {
         settings().ok().and_then(|mut s| s.get_mut(key).map(Value::take)).unwrap_or(Value::Null)
     }
 
-    /// Changes a setting (`Value::Null`: back to its default); the host checks it against its
-    /// field and returns the value kept (a number clamped to its range).
+    /// `Value::Null` resets to default; host validates/clamps and returns stored value.
     pub fn set_setting(key: &str, value: Value) -> Result<Value, String> {
         call("settings.set", json!({"key": key, "value": value}))
     }
 
-    /// The folder the user chose in `folder` setting `key` (needs `"folderSettings"` in `requires`),
-    /// `None` while none is chosen. The folder is granted to this plug-in while it is chosen.
+    /// Requires `"folderSettings"`; grants folder while chosen.
     pub fn chosen_folder(key: &str) -> Option<String> {
         setting(key).as_str().filter(|s| !s.is_empty()).map(str::to_string)
     }
 
-    /// The host the user chose in `host` setting `key` (`"folderSettings"`), `None` while none is
-    /// set. The host is granted to this plug-in while it is chosen.
+    /// Requires `"folderSettings"`; grants host while chosen.
     pub fn chosen_host(key: &str) -> Option<String> {
         chosen_folder(key)
     }
 
-    /// This plug-in's secret `name` (a `secret` setting's key, or a name it keeps one under with
-    /// [`secret_set`]), `None` when none is kept. Needs `"secrets"` in `requires` and
-    /// `"secrets": true` in the permissions; the host hides the value in this plug-in's log.
+    /// Requires `"secrets"` + `"secrets": true`; value redacted in logs.
     pub fn secret(name: &str) -> Result<Option<String>, String> {
         call("secrets.get", json!({"name": name})).map(|v| v.as_str().map(str::to_string))
     }
 
-    /// Keeps secret `name` (a refreshed token, say) in the app's secret store, replacing one kept
-    /// before. At most 16 KiB.
+    /// Max 16 KiB.
     pub fn secret_set(name: &str, value: &str) -> Result<(), String> {
         call("secrets.set", json!({"name": name, "value": value})).map(|_| ())
     }
 
-    /// Deletes secret `name`; `true` when one was kept.
     pub fn secret_delete(name: &str) -> Result<bool, String> {
         call("secrets.delete", json!({"name": name})).map(|v| v.as_bool().unwrap_or(false))
     }
@@ -664,27 +539,22 @@ pub mod host {
         call("fs.writeText", json!({"path": path, "text": text})).map(|_| ())
     }
 
-    /// A binary file (needs a readable root, or a file lent to this call such as an exported file).
     pub fn read_bytes(path: &str) -> Result<Vec<u8>, String> {
         call("fs.readBytes", json!({"path": path})).and_then(|v| crate::base64::decode(v.as_str().unwrap_or_default()))
     }
 
-    /// Writes a binary file (needs a writable root, or a file lent to this call).
     pub fn write_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
         call("fs.writeBytes", json!({"path": path, "base64": crate::base64::encode(bytes)})).map(|_| ())
     }
 
-    /// Removes a file below a writable root.
     pub fn remove(path: &str) -> Result<(), String> {
         call("fs.remove", json!({"path": path})).map(|_| ())
     }
 
-    /// Does `path` exist (needs a readable root)?
     pub fn exists(path: &str) -> Result<bool, String> {
         call("fs.exists", json!({"path": path})).map(|v| v.as_bool().unwrap_or(false))
     }
 
-    /// The entries of folder `path`, sorted by name (`fs.list`; needs a readable root).
     pub fn list(path: &str) -> Result<Vec<crate::Entry>, String> {
         let v = call("fs.list", json!({"path": path}))?;
         Ok(v.as_array()
@@ -696,8 +566,7 @@ pub mod host {
             .unwrap_or_default())
     }
 
-    /// What is at `path`, `None` when nothing is (`fs.stat`; needs `"fsFiles"` in `requires` and
-    /// a readable root, or a lent file).
+    /// Requires `"fsFiles"`.
     pub fn stat(path: &str) -> Result<Option<crate::Stat>, String> {
         let v = call("fs.stat", json!({"path": path}))?;
         if v.is_null() {
@@ -706,8 +575,7 @@ pub mod host {
         Ok(Some(crate::Stat { size: v["size"].as_u64().unwrap_or(0), mtime: v["mtime"].as_i64(), dir: v["dir"].as_bool().unwrap_or(false) }))
     }
 
-    /// At most `length` bytes (8 MiB a call) of file `path` from byte `offset` (`fs.read`; needs
-    /// `"fsFiles"`). Read a large file in a loop until [`crate::Chunk::eof`].
+    /// Requires `"fsFiles"`. Max 8 MiB/call.
     pub fn read(path: &str, offset: u64, length: u64) -> Result<crate::Chunk, String> {
         let v = call("fs.read", json!({"path": path, "offset": offset, "length": length}))?;
         Ok(crate::Chunk {
@@ -717,45 +585,39 @@ pub mod host {
         })
     }
 
-    /// Bytes free on the drive that holds `path`, `None` when the host can't tell
-    /// (`fs.freeSpace`; needs `"fsFiles"` and a readable root).
+    /// Requires `"fsFiles"`.
     pub fn free_space(path: &str) -> Result<Option<u64>, String> {
         call("fs.freeSpace", json!({"path": path})).map(|v| v.as_u64())
     }
 
-    /// Makes folder `path` and any missing folders above it (`fs.mkdir`; needs `"fsFiles"` and a
-    /// writable root).
+    /// Requires `"fsFiles"`.
     pub fn mkdir(path: &str) -> Result<(), String> {
         call("fs.mkdir", json!({"path": path})).map(|_| ())
     }
 
-    /// Renames (moves) `from` to `to`, both below writable roots; a file at `to` is replaced only
-    /// with `overwrite`, a folder never (`fs.rename`; needs `"fsFiles"`).
+    /// Requires `"fsFiles"`; `overwrite` replaces files only, never dirs.
     pub fn rename(from: &str, to: &str, overwrite: bool) -> Result<(), String> {
         call("fs.rename", json!({"from": from, "to": to, "overwrite": overwrite})).map(|_| ())
     }
 
-    /// Starts writing file `path` in pieces: the bytes go to a temp file that [`write_end`] puts in
-    /// place at once (`fs.writeBegin`; needs `"fsFiles"`). → its handle, valid until the call ends.
+    /// Requires `"fsFiles"`. Returns handle valid for this call; `write_end` atomically renames temp file.
     pub fn write_begin(path: &str, overwrite: bool) -> Result<u64, String> {
         let v = call("fs.writeBegin", json!({"path": path, "overwrite": overwrite}))?;
         v["handle"].as_u64().ok_or_else(|| "fs.writeBegin: no handle".to_string())
     }
 
-    /// Appends at most 8 MiB to write `handle` (`fs.writeChunk`). → the bytes written so far.
+    /// Max 8 MiB/chunk; returns total bytes written.
     pub fn write_chunk(handle: u64, bytes: &[u8]) -> Result<u64, String> {
         let v = call("fs.writeChunk", json!({"handle": handle, "base64": crate::base64::encode(bytes)}))?;
         Ok(v["written"].as_u64().unwrap_or(0))
     }
 
-    /// Ends write `handle`: synced, then renamed over its path (`fs.writeEnd`). → the file's size.
+    /// Syncs and renames temp file; returns file size.
     pub fn write_end(handle: u64) -> Result<u64, String> {
         let v = call("fs.writeEnd", json!({"handle": handle}))?;
         Ok(v["size"].as_u64().unwrap_or(0))
     }
 
-    /// Writes `bytes` (any size the plug-in's memory holds) to `path` with
-    /// [`write_begin`] / [`write_chunk`] / [`write_end`], 4 MiB at a time.
     pub fn write_large(path: &str, bytes: &[u8], overwrite: bool) -> Result<u64, String> {
         let h = write_begin(path, overwrite)?;
         for chunk in bytes.chunks(4 << 20) {
@@ -764,18 +626,13 @@ pub mod host {
         write_end(h)
     }
 
-    /// Copies file `from` to `to` on the host's side: no size cap, synced and verified (against
-    /// `expect_hash`, a photo's 32-hex-digit content hash, when given, else the source), never
-    /// leaving a partial copy; a file at `to` is replaced only with `overwrite` (`fs.copy`; needs
-    /// `"fsFiles"`, `from` readable, `to` below a writable root). In a job its time doesn't count
-    /// against the call's budget, it shows its bytes on the row and stops on cancel; outside a job
-    /// it counts, and a copy still running when the budget runs out fails. → the bytes copied.
+    /// Requires `"fsFiles"`. Host-side synced copy, verified against `expect_hash` (32-hex) or source.
+    /// In a job: excluded from call time budget, reports progress, honours cancel.
     pub fn copy(from: &str, to: &str, expect_hash: Option<&str>, overwrite: bool) -> Result<u64, String> {
         let v = call("fs.copy", json!({"from": from, "to": to, "expectHash": expect_hash, "overwrite": overwrite}))?;
         Ok(v["size"].as_u64().unwrap_or(0))
     }
 
-    /// An HTTP request with a binary body (e.g. a WebDAV `PUT` of an exported file).
     pub fn http_bytes(method: &str, url: &str, headers: Value, content_type: &str, body: &[u8]) -> Result<Value, String> {
         call(
             "http.request",
@@ -783,75 +640,46 @@ pub mod host {
         )
     }
 
-    /// The programs this plug-in declares: `[{program, name, granted, installed: [{bundleId?, path?,
-    /// version?}]}]`. Needs nothing; tells the user what to install or allow. `path` only once the
-    /// program is granted.
+    /// `[{program, name, granted, installed: [{bundleId?, path?, version?}]}]`.
     pub fn program_list() -> Result<Value, String> {
         call("program.list", json!({}))
     }
 
-    /// Starts a granted program (`programs` permission): `files` (`{name: text}`) are written into
-    /// a fresh folder for the run first, and `{tmpDir}` in `args` becomes its path. → `{run,
-    /// tmpDir}`; the plug-in's `program.end` hook is called when it exits or the user stops
-    /// waiting. `bundle_id` picks one of the entry's versions (macOS).
+    /// `programs` perm. Substitutes `{tmpDir}` in `args`; triggers `program.end`. Returns `{run, tmpDir}`.
     pub fn program_start(program: &str, args: &[&str], files: Value, bundle_id: Option<&str>) -> Result<Value, String> {
         call("program.start", json!({"program": program, "args": args, "files": files, "bundleId": bundle_id}))
     }
 
-    /// Runs a granted program to its end (`programs` permission, `"programRun"` in `requires`):
-    /// as [`program_start`], then waits for it. → `{code, tmpDir}`: its exit code (null when the
-    /// app can't tell, as on macOS) and its folder, which the plug-in may read until this call
-    /// ends (copy what it needs out with [`copy`]). From a hook or a job only a program whose
-    /// manifest entry says `"hooks": true` runs; in a job the wait doesn't count against the
-    /// call's budget and a cancel stops it, elsewhere it stops when the budget runs out.
+    /// `programs` perm + `"programRun"`. Blocking `program_start`; hooks/jobs require `"hooks": true`. Returns `{code, tmpDir}`.
     pub fn program_run(program: &str, args: &[&str], files: Value, bundle_id: Option<&str>) -> Result<Value, String> {
         call("program.run", json!({"program": program, "args": args, "files": files, "bundleId": bundle_id}))
     }
 
-    /// Writes the raw file at `path` (one the plug-in may read) as a lossless DNG at `out` (a new
-    /// `.dng` where it may write, in a folder that exists), with the app's own converter
-    /// (`"convert"` in `requires`): checked to hold the same raw data, never written over a file.
-    /// → the DNG's size in bytes. In a job its time doesn't count against the call's budget.
+    /// `"convert"` req. Lossless DNG to new `out` path; returns size. Excluded from job time budget.
     pub fn convert_to_dng(path: &str, out: &str) -> Result<u64, String> {
         let v = call("convert.toDng", json!({"path": path, "out": out}))?;
         Ok(v["size"].as_u64().unwrap_or(0))
     }
 
-    /// Adds the file at `path`, made from photo `from`, to the library (`libraryAdd` permission).
-    /// `path` must be in the folder of `from`'s original or below it. With `stack`, it is stacked
-    /// on `from`; with `album`, it goes in that album, which must be a regular album holding
-    /// `from`. A file the library already has is read again if it changed. → `{photo, added,
-    /// reloaded}`
+    /// `libraryAdd` perm. `path` must be under `from`'s dir. Returns `{photo, added, reloaded}`.
     pub fn library_add(path: &str, from: &str, stack: bool, album: Option<&str>) -> Result<Value, String> {
         call("library.add", json!({"path": path, "from": from, "stack": stack, "album": album}))
     }
 
-    /// Moves photos to Recently Deleted (`libraryRemove` permission): `{removed, skipped}`. The
-    /// files on disk are never touched; photos already there are skipped. The user empties
-    /// Recently Deleted as they would any delete.
+    /// `libraryRemove` perm. Moves to Recently Deleted (files untouched). Returns `{removed, skipped}`.
     pub fn library_remove(ids: &[&str]) -> Result<Value, String> {
         call("library.remove", json!({ "ids": ids }))
     }
 
-    /// Imports files or folders (folders with what is below them) into the library
-    /// (`libraryImport` permission, `"libraryImport"` in `requires`), as the user's own import
-    /// does: `mode` `"add"` (where they are), `"copy"` or `"move"` into the library's folder; with
-    /// `album`, the photos go in that regular album. Each path must be one the plug-in may read
-    /// (to move: write). No plug-in's import hooks are asked about them. → `{imported, restored,
-    /// duplicates: [{path, existing}], failed: [{path, error}]}` (photo ids as strings)
+    /// `libraryImport` perm + req; `mode`: `"add"`|`"copy"`|`"move"`. Skips import hooks. Returns `{imported, restored, duplicates, failed}`.
     pub fn library_import(paths: &[&str], mode: &str, album: Option<&str>) -> Result<Value, String> {
         call("library.import", json!({"paths": paths, "mode": mode, "album": album}))
     }
 
-    /// A downsized copy of photo `photo` (`pixels` permission): the whole frame as the crop tool
-    /// shows it before cropping (orientation, flips, lens and perspective; no crop, no
-    /// straighten), long edge at most `long_edge` (the host keeps it within 64..=1536), 8-bit sRGB.
-    /// A point's position in it, normalized, is where [`set_crop`] puts that point.
+    /// `pixels` perm. Pre-crop frame (oriented/lens-corrected), 8-bit sRGB, long edge clamped to 64..=1536.
     pub fn photo_pixels(photo: &str, long_edge: u32) -> Result<crate::Pixels, String> {
         let mut buf = call_raw("photo.pixels", json!({"photo": photo, "longEdge": long_edge}))?;
-        // the base64 is decoded straight from the reply and cut out of it before the rest is
-        // parsed: parsing a megabyte into a JSON string first would double the work, which an
-        // interpreted plug-in feels (base64 never needs escaping, so its string ends at a quote)
+        // Decode & drain base64 before JSON parse to avoid double allocation in wasm interpreter.
         const KEY: &[u8] = b"\"data\":\"";
         let data = buf
             .windows(KEY.len())
@@ -873,40 +701,30 @@ pub mod host {
             Some(rgb) => rgb,
             None => crate::base64::decode(v["data"].as_str().unwrap_or_default())?,
         };
-        // checked: on wasm32 a usize product of two reply numbers can overflow
+        // checked: wasm32 usize product can overflow
         if width.checked_mul(height).and_then(|n| n.checked_mul(3)) != Some(rgb.len()) {
             return Err(format!("photo.pixels: {} bytes for {width} × {height}", rgb.len()));
         }
         Ok(crate::Pixels { width, height, rgb })
     }
 
-    /// Makes a virtual copy of photo `photo` (`virtualCopy` permission): a new catalog entry
-    /// sharing its file, with a copy of its settings, stacked after it, named `name` or "Copy N".
-    /// → the copy's id. One History step; the selection stays as it was.
+    /// `virtualCopy` perm. Returns copy id.
     pub fn virtual_copy(photo: &str, name: Option<&str>) -> Result<String, String> {
         let v = call("photo.virtualCopy", json!({"photo": photo, "name": name}))?;
         v["photo"].as_str().map(str::to_string).ok_or_else(|| "photo.virtualCopy: no `photo` in the reply".into())
     }
 
-    /// Sets photo `photo`'s crop (`crop` permission): `rect` `[x0, y0, x1, y1]`, normalized (0..1)
-    /// in the frame [`photo_pixels`] gives turned by `angle` (degrees, clockwise; `None` is 0) about
-    /// its centre, so a box found in those pixels, turned to level them, is set as found. One
-    /// History step; the user adjusts it in the crop tool like any crop. → `{rect, angle}` as set
-    /// (the host fits it inside the photo).
+    /// `crop` perm. `rect` `[x0,y0,x1,y1]` normalized in `photo_pixels` frame rotated `angle` deg CW. Returns `{rect, angle}`.
     pub fn set_crop(photo: &str, rect: [f64; 4], angle: Option<f64>) -> Result<Value, String> {
         call("develop.setCrop", json!({"photo": photo, "rect": rect, "angle": angle}))
     }
 
-    /// An HTTP request (needs the URL's host in the `network` permission) →
-    /// `{status, contentType, location, body}`.
+    /// `network` perm. Returns `{status, contentType, location, body}`.
     pub fn http(method: &str, url: &str, headers: Value, body: Option<&str>) -> Result<Value, String> {
         call("http.request", json!({"method": method, "url": url, "headers": headers, "body": body}))
     }
 
-    /// `http.request` with any of its parameters (`{url, method?, headers?, body? | bodyBase64? |
-    /// bodyFile? | multipart?, contentType?, saveTo?, overwrite?, responseBase64?, timeout?}`; all
-    /// but the basic ones need `"httpFiles"` in `requires`), its answer typed. A body sent as base64
-    /// comes back as bytes.
+    /// `http.request` (`"httpFiles"` req for file/multipart/saveTo/responseBase64). Base64 bodies decode to bytes.
     pub fn http_request(params: Value) -> Result<crate::HttpResponse, String> {
         let v = call("http.request", params)?;
         let body = match v["bodyBase64"].as_str() {
@@ -951,12 +769,8 @@ pub mod host {
     }
 }
 
-/// Files on an SFTP server (`sftp.*`; needs `"sftp"` in `requires` and the server's host in the
-/// `sftp` permission). The host logs in only when the server's host key is trusted: the one pinned
-/// for a saved upload server, or one the user trusted for this plug-in when a command they started
-/// met it; any other fails naming the key's fingerprint. One connection per server and login is
-/// kept for the rest of the call. Transfers are streamed by the host (any size); in a job their
-/// bytes show on its row and a cancel stops them.
+/// SFTP client (`sftp.*`; `"sftp"` req + `sftp` host perm). Requires trusted/pinned host key.
+/// One connection per server/login per call; streamed transfers report progress and honour cancel in jobs.
 pub mod sftp {
     use serde_json::{Value, json};
 
@@ -965,33 +779,27 @@ pub mod sftp {
     pub struct Server(pub Value);
 
     impl Server {
-        /// An upload server the user saved in the app (Web module, or `web.saveServer`): its
-        /// login, folder and pinned host key are the app's; the plug-in never sees the password.
+        /// Saved app upload server (login/folder/host key managed by host).
         pub fn saved(name: &str) -> Server {
             Server(json!(name))
         }
-        /// `user` at `host`, logging in with the password kept as the plug-in's secret `secret`
-        /// (`secrets.set`, or a `secret` setting; needs `secrets`).
         pub fn with_password(host: &str, user: &str, secret: &str) -> Server {
             Server(json!({"host": host, "user": user, "passwordSecret": secret}))
         }
-        /// `user` at `host`, logging in with the private key in file `key_file` (a readable root
-        /// or lent file), its passphrase the plug-in's secret `passphrase_secret` if it has one.
         pub fn with_key(host: &str, user: &str, key_file: &str, passphrase_secret: Option<&str>) -> Server {
             Server(json!({"host": host, "user": user, "keyFile": key_file, "passphraseSecret": passphrase_secret}))
         }
-        /// Only where it is, for [`host_key`] (no login).
+        /// Host-only target for `host_key` (no login).
         pub fn at(host: &str) -> Server {
             Server(json!({"host": host}))
         }
-        /// Another port than 22 (not for a saved server: it has its own).
         pub fn port(mut self, port: u16) -> Server {
             if let Value::Object(o) = &mut self.0 {
                 o.insert("port".into(), json!(port));
             }
             self
         }
-        /// The folder relative remote paths start from (not for a saved server: it has its own).
+        /// Base dir for relative remote paths (not for saved servers).
         pub fn path(mut self, folder: &str) -> Server {
             if let Value::Object(o) = &mut self.0 {
                 o.insert("path".into(), json!(folder));
@@ -1000,26 +808,19 @@ pub mod sftp {
         }
     }
 
-    /// What [`host_key`] found.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct HostKey {
         pub host: String,
         pub port: u16,
-        /// `SHA256:…`, as OpenSSH prints it.
         pub fingerprint: String,
-        /// Whether it is pinned for the server or trusted for this plug-in.
         pub trusted: bool,
     }
 
-    /// A remote file or folder, from [`stat`] and [`list`].
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub struct Entry {
-        /// Its name (empty from [`stat`]).
         pub name: String,
         pub dir: bool,
-        /// Bytes (0 for a folder).
         pub size: u64,
-        /// Last modified, in seconds since 1970-01-01 UTC, when the server says.
         pub mtime: Option<i64>,
     }
 
@@ -1037,7 +838,6 @@ pub mod sftp {
         crate::host::call(method, params)
     }
 
-    /// The server's host key, without logging in (`sftp.hostKey`).
     pub fn host_key(server: &Server) -> Result<HostKey, String> {
         let v = call("sftp.hostKey", server, json!({}))?;
         Ok(HostKey {
@@ -1048,56 +848,40 @@ pub mod sftp {
         })
     }
 
-    /// What is at remote `path`, `None` when nothing is (`sftp.stat`).
     pub fn stat(server: &Server, path: &str) -> Result<Option<Entry>, String> {
         let v = call("sftp.stat", server, json!({"path": path}))?;
         Ok(if v.is_null() { None } else { Some(entry(&v)) })
     }
 
-    /// The entries of remote folder `path`, sorted by name (`sftp.list`).
     pub fn list(server: &Server, path: &str) -> Result<Vec<Entry>, String> {
         let v = call("sftp.list", server, json!({"path": path}))?;
         Ok(v.as_array().map(|a| a.iter().map(entry).collect()).unwrap_or_default())
     }
 
-    /// Makes remote folder `path`; with `parents`, each missing folder above it too, and one
-    /// already there is fine (`sftp.mkdir`).
     pub fn mkdir(server: &Server, path: &str, parents: bool) -> Result<(), String> {
         call("sftp.mkdir", server, json!({"path": path, "parents": parents})).map(|_| ())
     }
 
-    /// Renames remote `from` to `to`; a file at `to` is replaced only with `overwrite` (never lost
-    /// on the way), a folder never (`sftp.rename`).
     pub fn rename(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<(), String> {
         call("sftp.rename", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|_| ())
     }
 
-    /// Deletes remote file `path`, or an empty folder (`sftp.remove`).
     pub fn remove(server: &Server, path: &str) -> Result<(), String> {
         call("sftp.remove", server, json!({"path": path})).map(|_| ())
     }
 
-    /// Sends local file `from` (a readable root or lent file) to remote `to`, through a temporary
-    /// name so `to` is never half a file; something already at `to` is replaced only with
-    /// `overwrite` (`sftp.upload`). → the bytes sent.
+    /// Atomic upload via temp file; returns bytes sent.
     pub fn upload(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<u64, String> {
         call("sftp.upload", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|v| v["size"].as_u64().unwrap_or(0))
     }
 
-    /// Fetches remote file `from` into local `to` (below a writable root; its folder must exist),
-    /// put in place once whole; a file already at `to` is replaced only with `overwrite`
-    /// (`sftp.download`). → the bytes received.
+    /// Atomic download via temp file (parent dir must exist); returns bytes received.
     pub fn download(server: &Server, from: &str, to: &str, overwrite: bool) -> Result<u64, String> {
         call("sftp.download", server, json!({"from": from, "to": to, "overwrite": overwrite})).map(|v| v["size"].as_u64().unwrap_or(0))
     }
 }
 
-/// Printing ready-made PDF and JPEG files on IPP printers (`print.*`; needs `"print"` in
-/// `requires` and the `print` permission). A printer is reached when it is on the local network
-/// (`localhost`, a `.local` name, a private address, ...) or on one of the plug-in's `network`
-/// hosts. An `ipps://` printer's certificate must be trusted: by the app (the Print module), or
-/// for this plug-in when the user says so as a command they started meets it; any other fails
-/// naming its fingerprint, and nothing is sent.
+/// IPP printing for PDF/JPEG (`print.*`; `"print"` req + perm). Local/private/permitted-`network` hosts; `ipps://` requires trusted cert.
 pub mod print {
     use serde_json::{Value, json};
 
@@ -1157,8 +941,7 @@ pub mod print {
         v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     }
 
-    /// The printers the CUPS server `server` (`host[:port]`; `None`: `localhost:631`) shares
-    /// (`print.printers`).
+    /// `server`: `host[:port]` (default `localhost:631`).
     pub fn printers(server: Option<&str>) -> Result<Vec<Printer>, String> {
         let v = crate::host::call("print.printers", json!({"server": server}))?;
         Ok(v.as_array()
@@ -1174,16 +957,12 @@ pub mod print {
             .unwrap_or_default())
     }
 
-    /// What the printer at `printer` says about itself (`print.info`): `{name, state: idle |
-    /// processing | stopped, stateCode, formats, media: [{name, width, height, margins}] (points),
-    /// mediaDefault, options: {mediaTypes, mediaTypeDefault, mediaSources, mediaSourceDefault,
-    /// qualities, qualityDefault, sides, sidesDefault}}`.
+    /// Printer capabilities (`print.info`): `{name, state: idle|processing|stopped, stateCode, formats, media: [{name, width, height, margins}], mediaDefault, options: {mediaTypes, mediaTypeDefault, mediaSources, mediaSourceDefault, qualities, qualityDefault, sides, sidesDefault}}`.
     pub fn info(printer: &str) -> Result<Value, String> {
         crate::host::call("print.info", json!({"printer": printer}))
     }
 
-    /// Prints `file` (a PDF or JPEG it may read, at most 256 MiB) on `printer` as it is, `copies`
-    /// times (1-999), its queue showing it as `name` (`None`: the file's name) (`print.send`).
+    /// Print `file` (PDF/JPEG <= 256 MiB) on `printer`; `copies` 1..=999 (`print.send`).
     pub fn send(printer: &str, file: &str, format: Format, copies: u32, name: Option<&str>, options: &Options) -> Result<Sent, String> {
         let format = match format {
             Format::Pdf => "pdf",
@@ -1202,7 +981,7 @@ pub mod print {
         Ok(Sent { job: v["job"].as_i64().unwrap_or(0), warnings: strings(&v["warnings"]) })
     }
 
-    /// The state of job `job` (what [`send`] gave) on `printer` (`print.status`).
+    /// Job status (`print.status`).
     pub fn status(printer: &str, job: i64) -> Result<JobStatus, String> {
         let v = crate::host::call("print.status", json!({"printer": printer, "job": job}))?;
         Ok(JobStatus {
@@ -1214,161 +993,100 @@ pub mod print {
     }
 }
 
-/// A job's calls (a command with `"job": true`; needs `"jobs"` in `requires`): its row in the
-/// activity stack and its cancel. Outside a job they fail (`cancelled()` is then false).
-///
-/// A job keeps each call short and goes on with [`continue_with`]:
-///
-/// ```ignore
-/// fn handle(req: &Request) -> Result<Value, String> {
-///     let photos = req.selection();
-///     let mut next = req.state().as_u64().unwrap_or(0) as usize;
-///     for photo in photos.iter().skip(next).take(20) {
-///         if job::cancelled() {
-///             return Ok(json!({"message": format!("Stopped after {next} photos")}));
-///         }
-///         job::detail(photo);
-///         // … work on the photo …
-///         job::item_done();
-///         next += 1;
-///     }
-///     job::progress(next as u64, photos.len() as u64);
-///     if next < photos.len() { Ok(job::continue_with(json!(next))) } else { Ok(json!({"message": "Done"})) }
-/// }
-/// ```
+/// Job activity/cancel calls (`"job": true`, `"jobs"` req). Fails outside a job (`cancelled()` = false). Use [`continue_with`] to yield between batches.
 pub mod job {
     use super::*;
 
-    /// `done` of `total` things (0 total: not known, the bar sweeps).
+    /// `done` / `total` (0 = indeterminate).
     pub fn progress(done: u64, total: u64) {
         let _ = host::call("job.progress", json!({"done": done, "total": total}));
     }
 
-    /// [`progress`] in `unit`: `"count"`, `"bytes"` ("12 of 340 MB") or `"percent"`.
+    /// [`progress`] with `unit`: `"count"` | `"bytes"` | `"percent"`.
     pub fn progress_in(done: u64, total: u64, unit: &str) -> Result<(), String> {
         host::call("job.progress", json!({"done": done, "total": total, "unit": unit})).map(|_| ())
     }
 
-    /// What the job is working on: a name (a file, a photo), not a sentence.
+    /// Current item name (not a sentence).
     pub fn detail(text: &str) {
         let _ = host::call("job.detail", json!({"text": text}));
     }
 
-    /// One photo done: the row counts photos from now on, with the time left and a summary at the end.
+    /// Increment completed item count.
     pub fn item_done() {
         let _ = host::call("job.itemDone", json!({}));
     }
 
-    /// One photo failed; `why` names it and gives the reason (kept for the summary).
+    /// Record failed item (`why` = item + reason).
     pub fn item_failed(why: &str) {
         let _ = host::call("job.itemFailed", json!({"why": why}));
     }
 
-    /// Whether the job was stopped: by the user (✕) or because the app is quitting ([`stop_reason`]). From then on
-    /// every other host call fails with "cancelled" ("shutting down" when the app quits), and a reply asking to
-    /// continue is not called again: stop, and say how far it got.
+    /// True if stopped by user or shutdown ([`stop_reason`]). Subsequent host calls fail; `continue` replies are ignored.
     pub fn cancelled() -> bool {
         host::call("job.cancelled", json!({})).ok().and_then(|v| v.as_bool()).unwrap_or(false)
     }
 
-    /// Why the job was stopped: `Some("user")` (✕), `Some("shutdown")` (the app is quitting: it waits about two
-    /// seconds for the reply, so stop at once and keep only what is safe), or `None` while it runs.
+    /// `Some("user")` | `Some("shutdown")` (~2s grace) | `None`.
     pub fn stop_reason() -> Option<String> {
         host::call("job.stopReason", json!({})).ok().and_then(|v| v.as_str().map(str::to_string))
     }
 
-    /// The reply that calls the job again, in a fresh instance with a fresh budget, with `state` as
-    /// [`Request::state`](crate::Request::state). The next request must still fit in a message.
+    /// Continues job in fresh instance/budget with `state`.
     pub fn continue_with(state: Value) -> Value {
         json!({"continue": state})
     }
 
-    /// Queues work for the plug-in's job handler (`"hooks": {"job": true}`, `"jobSpawn"` in
-    /// `requires`) from any call but a prepare step, a hook's included: it is called later with
-    /// `{"hook": "job", "label", "state"}` on a worker, as a job (these calls work in it), after
-    /// the plug-in's earlier queued work; `label` (1-128 characters) names its activity row. Its
-    /// replies may [`continue_with`]: between two calls the plug-in's hooks get in, so keep each
-    /// call short. → the row's id.
+    /// Queue `{"hook": "job", "label", "state"}` (`"hooks": {"job": true}`, `"jobSpawn"` req; not in prepare steps). `label` 1..=128 chars. Returns job id.
     pub fn spawn(label: &str, state: Value) -> Result<u64, String> {
         let v = host::call("job.spawn", json!({"label": label, "state": state}))?;
         Ok(v["job"].as_u64().unwrap_or(0))
     }
 }
 
-/// Background work (`"watch"` / `"timers"` in `requires`, `"hooks": {"watch": true}` /
-/// `{"timer": true}`): folders the app watches for the plug-in and timers that call it. Started
-/// from one of its commands only (the user chose it); kept and resumed when the app starts while
-/// the plug-in is enabled (and, for a watch, may still read the folder); listed in the Plug-in
-/// Manager, where the user can stop each.
-///
-/// ```ignore
-/// fn handle(req: &Request) -> Result<Value, String> {
-///     match req.hook() {
-///         "command" => {
-///             let folder = host::chosen_folder("inbox").ok_or("choose the inbox folder in Settings")?;
-///             background::watch("inbox", &folder, false, &["*.cr3", "*.nef"])?;
-///             Ok(json!({"message": "Watching the inbox"}))
-///         }
-///         "watch" => {
-///             for f in req.watched_files() {
-///                 job::spawn("Archive new files", json!({"path": f.path}))?;
-///             }
-///             Ok(json!({}))
-///         }
-///         _ => Ok(json!({})),
-///     }
-/// }
-/// ```
+/// Persistent folder watches & timers (`"watch"`/`"timers"` req, `"hooks": {"watch": true}`/`{"timer": true}`). Started from commands only; resumed on startup.
 pub mod background {
     use super::*;
 
-    /// Watches `folder` (below one of the plug-in's readable folders) as `id` (1-64 characters of
-    /// `A-Z a-z 0-9 . _ -`; an id in use is replaced): files that come in it (in its subfolders
-    /// too with `recursive`) whose names match one of `patterns` (`*`, `?`; none: every file) are
-    /// handed to `{"hook": "watch"}` ([`Request::watched_files`]) once their size settles. Files
-    /// already there are not. From a command only; at most 16 per plug-in.
+    /// Watch `folder` (under readable root) as `id` (1..=64 `[A-Za-z0-9._-]`, replaces existing). Emits `{"hook": "watch"}` ([`Request::watched_files`]) for new settled files matching `patterns` (`*`, `?`; empty = all). Max 16/plugin; command-only.
     pub fn watch(id: &str, folder: &str, recursive: bool, patterns: &[&str]) -> Result<Value, String> {
         host::call("watch.start", json!({"id": id, "path": folder, "recursive": recursive, "patterns": patterns}))
     }
 
-    /// Stops watch `id`: whether it was there.
+    /// Stop watch `id`; returns whether it existed.
     pub fn stop_watch(id: &str) -> Result<bool, String> {
         Ok(host::call("watch.stop", json!({"id": id}))?["stopped"].as_bool().unwrap_or(false))
     }
 
-    /// Calls `{"hook": "timer", "timer": id}` every `every_seconds` (at least 5; raised to it) until
-    /// stopped. From a command only; at most 16 per plug-in. → the interval it runs at.
+    /// Emit `{"hook": "timer", "timer": id}` every `every_seconds` (min 5s). Max 16/plugin; command-only. Returns actual interval.
     pub fn timer(id: &str, every_seconds: f64) -> Result<u64, String> {
         let v = host::call("timer.start", json!({"id": id, "everySeconds": every_seconds}))?;
         Ok(v["everySeconds"].as_u64().unwrap_or(0))
     }
 
-    /// Stops timer `id`: whether it was there.
+    /// Stop timer `id`; returns whether it existed.
     pub fn stop_timer(id: &str) -> Result<bool, String> {
         Ok(host::call("timer.stop", json!({"id": id}))?["stopped"].as_bool().unwrap_or(false))
     }
 
-    /// What it runs: `{watches: [{id, path, recursive, patterns}], timers: [{id, everySeconds}]}`.
+    /// Active `{watches: [{id, path, recursive, patterns}], timers: [{id, everySeconds}]}`.
     pub fn list() -> Result<Value, String> {
         host::call("watch.list", json!({}))
     }
 }
 
-/// The plug-in crate's own `Cargo.toml` package fields, as [`package!`] reads them at compile
-/// time (an unset field is empty).
+/// Compile-time `Cargo.toml` fields via [`package!`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Package {
     pub version: &'static str,
     pub description: &'static str,
-    /// `authors`, `:`-separated as Cargo gives them.
+    /// `:`-separated Cargo `authors`.
     pub authors: &'static str,
     pub homepage: &'static str,
     pub repository: &'static str,
     pub license: &'static str,
 }
 
-/// The [`Package`] of the crate this is written in (it expands there, so `env!` reads that
-/// crate's `Cargo.toml`).
 #[macro_export]
 macro_rules! package {
     () => {
@@ -1383,10 +1101,7 @@ macro_rules! package {
     };
 }
 
-/// Manifest JSON `manifest` with `version`, `description`, `author`, `homepage`, `repository` and
-/// `license` filled from `package` where the JSON doesn't set them; a field `package` leaves empty
-/// stays out (`author` joins Cargo's `authors` with ", "). Manifest text that isn't a JSON object
-/// is returned as it is, for the host to report.
+/// Fill absent `version`, `description`, `author`, `homepage`, `repository`, `license` in `manifest` JSON from `package`.
 pub fn with_package(manifest: &str, package: &Package) -> String {
     let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(manifest) else { return manifest.to_string() };
     let authors = package.authors.split(':').map(str::trim).filter(|a| !a.is_empty()).collect::<Vec<_>>().join(", ");
@@ -1407,10 +1122,7 @@ pub fn with_package(manifest: &str, package: &Package) -> String {
     Value::Object(m).to_string()
 }
 
-/// Exports the ABI: `export_plugin!(MANIFEST_JSON, handler)` with
-/// `fn handler(&Request) -> Result<Value, String>`. `export_plugin!(package: MANIFEST_JSON,
-/// handler)` fills the manifest's `version`, `description`, `author`, `homepage`, `repository` and
-/// `license` from the plug-in crate's `Cargo.toml` where the JSON leaves them out ([`with_package`]).
+/// Exports ABI (`handler: fn(&Request) -> Result<Value, String>`). Use `package:` prefix to merge `Cargo.toml` fields.
 #[macro_export]
 macro_rules! export_plugin {
     (package: $manifest:expr, $handler:path) => {

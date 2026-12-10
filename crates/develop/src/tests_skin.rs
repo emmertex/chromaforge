@@ -1,4 +1,4 @@
-//! Smooth Skin settings: their JSON, the copy group and the stored analysis.
+//! Smooth Skin: JSON, copy group, stored analysis.
 
 use serde_json::json;
 
@@ -61,16 +61,15 @@ fn copying_smooth_skin_never_carries_the_photos_own_analysis() {
     let copied = extract_groups(&a, &SettingsGroup::ALL);
     assert!(copied.get("skin_analysis").is_none(), "no group holds the analysis");
     assert_eq!(copied["skin"]["amount"], json!(35.0));
-    // the target keeps its own analysis (or none) and gets the sliders
+    // target keeps its own analysis (or none) and gets the sliders
     let target = DevelopSettings::default();
     let pasted = apply_partial(&target, &copied, 1.0);
     assert_eq!(pasted.skin, SkinSmoothing::SUBTLE);
     assert!(pasted.skin_analysis.is_none());
-    // copying it off switches it off where it lands
     let off = extract_groups(&DevelopSettings::default(), &[SettingsGroup::SmoothSkin]);
     let cleared = apply_partial(&pasted, &off, 1.0);
     assert!(!cleared.skin.active());
-    // not copied by default (a local retouch, like spots)
+    // not copied by default: a local retouch, like spots
     assert!(!SettingsGroup::default_copy().contains(&SettingsGroup::SmoothSkin));
 }
 

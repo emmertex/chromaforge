@@ -1,13 +1,7 @@
-//! One painter for the small info boxes the modules put in a corner of their view: the Map's
-//! info and key, the Book's info overlay, the Print module's page info. A box is a translucent
-//! panel (the theme's chrome colour, so it follows light and dark) holding rows; a row is a line
-//! of text, optionally led by a small symbol (the Map key's legend).
-
 use egui::{Align2, Color32, CornerRadius, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, pos2, vec2};
 
 use crate::theme::Tokens;
 
-/// Which corner of the view the box sits in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Corner {
     TopLeft,
@@ -16,18 +10,15 @@ pub enum Corner {
     BottomRight,
 }
 
-/// The symbol that leads a legend row, drawn in a square of [`SYMBOL`] points.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Symbol {
-    /// A filled disc with a white rim, like a map pin; `label` is written in it (a cluster's count).
     Disc { fill: Color32, label: Option<&'static str> },
-    /// A short thick line, like a track.
+
     Line { color: Color32 },
-    /// A translucent disc with a coloured rim, like a saved location's circle.
+
     Ring { color: Color32 },
 }
 
-/// One row: text, with a symbol in a legend.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     pub symbol: Option<Symbol>,
@@ -44,16 +35,13 @@ impl Row {
     }
 }
 
-/// Width and height of a legend symbol.
 pub const SYMBOL: f32 = 16.0;
 const PAD: f32 = 8.0;
 const GAP: f32 = 8.0;
 const LINE_GAP: f32 = 3.0;
-/// Distance of the box from the view's edge.
+
 pub const MARGIN: f32 = 10.0;
 
-/// Where a box of `size` goes inside `area`, `offset` further in from its corner. The box always
-/// stays inside the area (a view smaller than the box pins it to the corner).
 pub fn place(area: Rect, corner: Corner, size: Vec2, offset: Vec2) -> Rect {
     let x = match corner {
         Corner::TopLeft | Corner::BottomLeft => area.left() + MARGIN + offset.x,
@@ -68,8 +56,6 @@ pub fn place(area: Rect, corner: Corner, size: Vec2, offset: Vec2) -> Rect {
     Rect::from_min_size(pos2(x, y), size)
 }
 
-/// Paint the box (clipped to `area`) and return its rectangle, or `None` with nothing to show.
-/// `offset` keeps it clear of controls drawn in the same corner.
 pub fn paint(painter: &Painter, t: &Tokens, area: Rect, corner: Corner, offset: Vec2, rows: &[Row]) -> Option<Rect> {
     if rows.is_empty() {
         return None;

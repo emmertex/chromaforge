@@ -14,6 +14,10 @@
  ],
  "sites": [
   {
+   "key": "apps/app/src/main.rs::logic::toast::The window started a fresh graphics device and carries on.",
+   "class": "result"
+  },
+  {
    "key": "apps/web/src/web.rs::import_dropped::toast::Close the open dialog, then drop the files again",
    "class": "guidance"
   },
@@ -1343,6 +1347,22 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/histogram.rs::begin::report::<began>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/histogram.rs::set_value::report::<set>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/histogram.rs::finish::report::<ended>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/histogram.rs::finish::report::<cancelled>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/index_controls.rs::show::toast_error::<e>",
    "class": "failure"
   },
@@ -1537,7 +1557,7 @@
    "class": "guidance"
   },
   {
-   "key": "crates/ui-egui/src/panels/marketplace.rs::poll::toast::from",
+   "key": "crates/ui-egui/src/panels/marketplace.rs::poll::toast::Installed {name} {version}",
    "class": "result"
   },
   {
@@ -1886,6 +1906,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/quick_develop.rs::quick_set::toast::<m>",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/quick_develop.rs::quick_set::toast_error::<e>",
    "class": "failure"
   },
@@ -1943,11 +1967,19 @@
    "class": "progress"
   },
   {
+   "key": "crates/ui-egui/src/panels/right.rs::remove::toast::Removing {n} cable{}",
+   "class": "result"
+  },
+  {
    "key": "crates/ui-egui/src/panels/right.rs::remove::toast::No dust spots found",
    "class": "refusal"
   },
   {
    "key": "crates/ui-egui/src/panels/right.rs::remove::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::remove::toast_error::<e>#2",
    "class": "failure"
   },
   {
@@ -1958,6 +1990,10 @@
    "key": "crates/ui-egui/src/panels/right.rs::upright_note::toast::<note.to_string()>",
    "class": "refusal",
    "note": "Upright found nothing to correct"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/second.rs::run::report::<r>",
+   "class": "failure"
   },
   {
    "key": "crates/ui-egui/src/panels/settings.rs::general_tab::toast_error::{}: {e}",

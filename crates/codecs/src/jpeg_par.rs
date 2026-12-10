@@ -1,13 +1,5 @@
-//! Parallel baseline JPEG encoder (ITU-T T.81 / JFIF).
-//!
-//! The image is cut into bands of MCU rows separated by restart markers (`DRI` + `RSTn`): DC
-//! prediction restarts at every marker, so bands are entropy-coded independently on all cores and
-//! concatenated. Quantization uses the example tables of T.81 Annex K scaled by the usual 1–100
-//! quality convention. Huffman tables are made for each image from its own symbol counts (T.81
-//! Annex K.2): a first pass over the bands counts the symbols, a second codes them. The file stays
-//! interleaved baseline with the tables in its `DHT` segments, readable by every decoder, and is
-//! smaller than with the Annex K example tables at the same pixels. Supports grayscale and YCbCr
-//! 4:4:4 / 4:2:0.
+//! Parallel baseline JPEG encoder (ITU-T T.81 / JFIF): MCU-row bands separated by `DRI`/`RSTn`,
+//! 2-pass optimal Huffman tables (T.81 Annex K.2), gray & YCbCr 4:4:4 / 4:2:0.
 
 use crate::encode::ChromaSubsampling;
 use crate::{Error, Result};
@@ -80,10 +72,7 @@ impl Huff {
 /// Symbol counts of one Huffman table: index = symbol (DC size category, or AC run/size byte).
 type Freq = [u64; 256];
 
-/// The code lengths (`BITS`, counts per length 1..16) and symbols (`HUFFVAL`) of an optimal
-/// Huffman table for `freq`, limited to 16-bit codes and never assigning the all-ones code
-/// (T.81 Annex K.2, figures K.1–K.4). Symbols with a zero count get no code. At least one symbol
-/// is always present (a table nothing used gets symbol 0), so the result is a valid `DHT`.
+/// Optimal `BITS` (1..16) and `HUFFVAL` for `freq`, ≤16-bit codes, no all-ones code (T.81 Annex K.2).
 fn optimal_table(freq: &Freq) -> ([u8; 16], Vec<u8>) {
     // 256 is the reserved pseudo-symbol: counted once, it takes the longest code, which is
     // then dropped so no real code is all ones (K.2)
@@ -259,8 +248,8 @@ fn fdct_quant(block: &[f32; 64], recip: &[f32; 64], out: &mut [i16; 64]) {
         out[i] = round_i16(d[i] * recip[i]);
     }
 }
-/// `x.round() as i16` (half away from zero, saturating, NaN to 0) for every `x` (checked for all of them), in plain
-/// arithmetic: without SSE4.1 `f32::round` is a libm call, one per coefficient, that keeps the loop from vectorising.
+/// `x.round() as i16` (half away from zero, saturating, NaN→0) in plain arithmetic so the loop
+/// vectorizes without SSE4.1 `f32::round` libm calls.
 #[inline(always)]
 fn round_i16(x: f32) -> i16 {
     // (below 2^24 the truncation is exact and so is the remainder)
@@ -308,9 +297,8 @@ fn block_symbols(q: &[i16; 64], pred: &mut i32, mut sym: impl FnMut(bool, usize,
     }
 }
 
-/// One coded symbol of the entropy-coded data: bits 0–7 the symbol, 8–9 its table (0 DC luma,
-/// 1 AC luma, 2 DC chroma, 3 AC chroma), 10–13 the number of extra bits, 14–29 those bits (a
-/// baseline coefficient needs at most 11).
+/// Packed coded symbol: bits 0–7 symbol, 8–9 table (0 DC Y, 1 AC Y, 2 DC C, 3 AC C),
+/// 10–13 extra bit count, 14–29 extra bits.
 type Token = u32;
 
 /// Append one block's symbols to `out` and count them in `freq` (by table, as in [`Token`]).
@@ -363,11 +351,10 @@ impl Plane {
     }
 }
 
-/// The largest payload one marker segment can hold: its length field is 16 bits and counts itself (T.81 B.1.1.4).
+/// Max segment payload (16-bit length includes itself, T.81 B.1.1.4).
 pub const MAX_SEGMENT_PAYLOAD: usize = u16::MAX as usize - 2;
 
-/// Appends marker segment `marker` with `payload`, refusing a payload its 16-bit length field can't state (it would
-/// wrap into a length that cuts the segment short and breaks the file).
+/// Appends marker segment `marker` + `payload`; errors if > [`MAX_SEGMENT_PAYLOAD`].
 fn segment(out: &mut Vec<u8>, marker: u8, payload: &[u8]) -> Result<()> {
     let len = payload
         .len()
@@ -387,9 +374,7 @@ fn dht(out: &mut Vec<u8>, class_id: u8, bits: &[u8; 16], vals: &[u8]) -> Result<
     segment(out, 0xC4, &p)
 }
 
-/// Encode interleaved 8-bit samples (`channels` 1, 3 or 4; alpha is dropped), with Huffman
-/// tables made for the image. Refuses dimensions it can't encode from `data` and an APP segment
-/// larger than [`MAX_SEGMENT_PAYLOAD`].
+/// Encode interleaved 8-bit samples (`channels` 1, 3, 4; drops alpha) with per-image Huffman tables.
 pub fn encode(
     data: &[u8],
     width: usize,

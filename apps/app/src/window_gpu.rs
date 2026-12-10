@@ -258,6 +258,10 @@ impl LossWatch {
         self.streak = 0;
         self.since = None;
     }
+    /// The window got a new device: its frames count from nothing again, even after the watch tripped.
+    pub fn recovered(&mut self) {
+        *self = LossWatch::default();
+    }
     /// A frame was dropped at `now` (`device_lost`: the GPU reported a lost device). `true` once,
     /// when the window's device is judged gone for good.
     pub fn dropped(&mut self, now: std::time::Instant, device_lost: bool) -> bool {
@@ -318,6 +322,38 @@ pub fn watch_device_loss(options: &mut WgpuConfiguration, files: std::sync::Arc<
         action
     });
     options.on_frame_acquired = Some(std::sync::Arc::new(|| watch().acquired()));
+}
+
+static REPLACED: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
+
+/// A window whose device ran out of memory or was lost gets a new one instead of staying blank (a 748-photo import ran
+/// the device out of memory and the window never drew again): egui-wgpu makes the device after a run of failed frames
+/// and re-uploads egui's textures (`vendor/egui-wgpu/src/recover.rs`); the app is told by [`take_device_replaced`].
+/// Not while the GPU renderer works on the window's device (it holds the old one; its recovery is renderer-wide): the
+/// window then ends the run as before ([`LossWatch`]).
+pub fn recover_window_device(options: &mut WgpuConfiguration) {
+    options.replace_device = Some(std::sync::Arc::new(|adapter, desc| {
+        if lcc_engine::gpu::on_window_device() {
+            return Err("the GPU renderer works on the window's device".to_string());
+        }
+        let (device, queue) = pollster::block_on(adapter.request_device(desc)).map_err(|e| e.to_string())?;
+        install_error_handler(&device);
+        Ok((device, queue))
+    }));
+    options.on_device_replaced = Some(std::sync::Arc::new(|replaced| {
+        // the new device starts a new count (and a lost-device verdict on the old one no longer holds)
+        watch().recovered();
+        LOST.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        *REPLACED.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(replaced.lost_textures.len());
+        if let Some(ctx) = CTX.get() {
+            ctx.request_repaint();
+        }
+    }));
+}
+
+/// `Some(n)` once after the window got a new device: `n` textures the app had put on the old one itself are gone.
+pub fn take_device_replaced() -> Option<usize> {
+    REPLACED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
 }
 
 /// The window's context, so a lost device can wake the app (see [`watch_device_loss`]).

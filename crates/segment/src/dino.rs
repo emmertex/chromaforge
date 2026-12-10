@@ -1,11 +1,6 @@
-//! DINOv2-style ViT building blocks shared by the scene (EoMT) and depth (Depth Anything)
-//! models: the pre-norm transformer layer with layer scale, the positional-embedding
-//! interpolation, and the small convolutions their heads use.
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
-//! the Python/PyTorch code of Hugging Face Transformers (`models/dinov2/modeling_dinov2.py`,
+
 //! `models/eomt/modeling_eomt.py`), Copyright The HuggingFace Team, Meta Platforms, Inc. and the
-//! EoMT authors; translated to Rust on candle and restructured. See NOTICE.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +14,6 @@ use crate::nn::ln;
 use crate::weights::{Backend, Weights};
 use crate::{Error, Result, WEIGHTS_FILE};
 
-/// The Hugging Face `config.json` of a model directory, when it is there, small and valid JSON.
 pub fn read_config(dir: &Path) -> Option<serde_json::Value> {
     let path = dir.join("config.json");
     let len = std::fs::metadata(&path).ok()?.len();
@@ -29,13 +23,10 @@ pub fn read_config(dir: &Path) -> Option<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(&path).ok()?).ok()
 }
 
-/// Whether `dir` holds `model.safetensors` and a `config.json` with this `model_type`.
 pub fn is_model_dir(dir: &Path, model_type: &str) -> bool {
     dir.join(WEIGHTS_FILE).is_file() && read_config(dir).is_some_and(|c| c.get("model_type").and_then(|t| t.as_str()) == Some(model_type))
 }
 
-/// Open the checkpoint of `what` (a human-readable model name) in `dir`, checking its
-/// `config.json` declares `model_type`; returns a weight builder on `device` and the config.
 pub fn open_checkpoint<'a>(dir: &Path, what: &str, model_type: &str, device: &Device) -> Result<(VarBuilder<'a>, serde_json::Value)> {
     let missing = || Error::Message(format!("{what} model files not found in {} (expected model.safetensors and config.json)", dir.display()));
     if !dir.join(WEIGHTS_FILE).is_file() {
@@ -53,7 +44,6 @@ pub fn open_checkpoint<'a>(dir: &Path, what: &str, model_type: &str, device: &De
     Ok((VarBuilder::from_backend(Box::new(Backend(weights)), DType::F32, device.clone()), config))
 }
 
-/// A config entry as an integer, or an error naming it.
 pub fn config_usize(config: &serde_json::Value, path: &[&str], what: &str) -> Result<usize> {
     let mut v = config;
     for p in path {
@@ -62,7 +52,6 @@ pub fn config_usize(config: &serde_json::Value, path: &[&str], what: &str) -> Re
     v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| Error::Message(format!("{what} config.json: `{}` is not a count", path.join("."))))
 }
 
-/// Errors from building the model (missing or misshaped tensors) with the model's name.
 pub fn named<T>(what: &str, r: Result<T>) -> Result<T> {
     r.map_err(|e| match e {
         Error::Candle(c) => Error::Message(format!("{what} model: unexpected weights ({c})")),
@@ -71,7 +60,6 @@ pub fn named<T>(what: &str, r: Result<T>) -> Result<T> {
     })
 }
 
-/// Parameter names of a layer's attention projections (q, k, v, out).
 pub struct AttnNames {
     pub q: &'static str,
     pub k: &'static str,
@@ -79,24 +67,20 @@ pub struct AttnNames {
     pub o: &'static str,
 }
 
-/// EoMT's names (`EomtAttention`).
 pub const EOMT_ATTN: AttnNames = AttnNames { q: "attention.q_proj", k: "attention.k_proj", v: "attention.v_proj", o: "attention.out_proj" };
-/// The Hugging Face DINOv2 checkpoint names (`Dinov2SelfAttention` + `Dinov2SelfOutput`).
+
 pub const DINOV2_ATTN: AttnNames =
     AttnNames { q: "attention.attention.query", k: "attention.attention.key", v: "attention.attention.value", o: "attention.output.dense" };
 
-/// A linear layer whose output rows are scaled by `scale` (layer scale folded into the weights:
-/// `(x·Wᵀ + b)·λ = x·(λ·W)ᵀ + λ·b`).
 fn scaled_linear(i: usize, o: usize, scale: &Tensor, vb: VarBuilder) -> Result<Linear> {
     let w = vb.get((o, i), "weight")?.broadcast_mul(&scale.reshape((o, 1))?)?;
     let b = vb.get(o, "bias")?.mul(scale)?;
     Ok(Linear::new(w, Some(b)))
 }
 
-/// `Dinov2Layer` / `EomtLayer`: x + λ₁·attn(norm1(x)); x + λ₂·mlp(norm2(x)).
 pub struct Block {
     norm1: LayerNorm,
-    /// q (pre-scaled by head_dim^-½), k and v in one matmul.
+
     qkv: Linear,
     o: Linear,
     norm2: LayerNorm,
@@ -135,7 +119,6 @@ impl Block {
         })
     }
 
-    /// `x`: `[B, N, hidden]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (b, n, _) = x.dims3()?;
         let head_dim = self.hidden / self.heads;
@@ -150,12 +133,8 @@ impl Block {
     }
 }
 
-/// Query rows per attention work item on the CPU (scores of one block stay in cache).
 const QUERY_BLOCK: usize = 128;
 
-/// Softmax attention `softmax(q·kᵀ)·v` (q pre-scaled) on `[1, H, N, d]` tensors, returning the
-/// heads merged as `[1, N, H·d]`. On the CPU, (head, query block) items run in parallel with
-/// the softmax done in place; elsewhere plain tensor ops.
 pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     let (b, h, n, d) = q.dims4()?;
     if !q.device().is_cpu() || b != 1 {
@@ -188,7 +167,6 @@ pub fn attention(q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     Ok(Tensor::from_vec(out, (1, n, h * d), q.device())?)
 }
 
-/// In-place softmax of one row of scores.
 fn softmax_row(row: &mut [f32]) {
     let m = row.iter().fold(f32::NEG_INFINITY, |a, b| a.max(*b));
     row.iter_mut().for_each(|x| *x = exp_nonpositive(*x - m));
@@ -204,26 +182,22 @@ fn softmax_row(row: &mut [f32]) {
     row.iter_mut().for_each(|x| *x *= inv);
 }
 
-/// `eˣ` for `x ≤ 0` (branch-free, so the compiler vectorizes it): range reduction by ln 2 and a
-/// degree-6 Taylor polynomial, relative error ≈ 2·10⁻⁷; results below e⁻⁸⁷ flush to ≈ 0.
 fn exp_nonpositive(x: f32) -> f32 {
     const LOG2E: f32 = std::f32::consts::LOG2_E;
     const LN2_HI: f32 = 0.693_145_75;
     const LN2_LO: f32 = 1.428_606_8e-6;
-    // adding and subtracting 1.5·2²³ rounds to the nearest integer
+
     const ROUND: f32 = 12_582_912.0;
     let x = x.clamp(-87.0, 0.0);
     let n = (x * LOG2E + ROUND) - ROUND;
     let r = x - n * LN2_HI - n * LN2_LO;
     let p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * (1.0 / 120.0 + r * (1.0 / 720.0))))));
-    // n ∈ [−126, 0]: 2ⁿ from its exponent bits
+
     p * f32::from_bits(((n as i32 + 127) as u32) << 23)
 }
 
-/// Elements per parallel work item of the CPU kernels.
 const CHUNK: usize = 1 << 14;
 
-/// Exact (erf) GELU; on the CPU in parallel (candle's element-wise ops run on one thread).
 pub fn gelu(t: &Tensor) -> Result<Tensor> {
     if !t.device().is_cpu() {
         return Ok(t.gelu_erf()?);
@@ -237,7 +211,6 @@ fn gelu1(x: f32) -> f32 {
     (candle_core::cpu::erf::erf_f32(x * std::f32::consts::FRAC_1_SQRT_2) + 1.0) * 0.5 * x
 }
 
-/// Per-stage timings on stderr when `<PREFIX>_PROFILE` is set (like the develop pipeline's).
 pub struct Profile {
     on: bool,
     what: &'static str,
@@ -249,7 +222,6 @@ impl Profile {
         Self { on: lcc_brand::env_os("PROFILE").is_some(), what, last: std::time::Instant::now() }
     }
 
-    /// Report the time since the previous mark (after waiting for `t` to be computed).
     pub fn mark(&mut self, stage: &str, t: &Tensor) {
         if self.on {
             let _ = t.device().synchronize();
@@ -260,7 +232,6 @@ impl Profile {
     }
 }
 
-/// PyTorch's cubic convolution weights (A = −0.75) for fractional offset `t`.
 fn cubic_weights(t: f64) -> [f64; 4] {
     let a = -0.75;
     let far = |x: f64| ((a * x - 5.0 * a) * x + 8.0 * a) * x - 4.0 * a;
@@ -268,8 +239,6 @@ fn cubic_weights(t: f64) -> [f64; 4] {
     [far(t + 1.0), near(t), near(1.0 - t), far(2.0 - t)]
 }
 
-/// Source taps and weights of `F.interpolate(mode="bicubic", align_corners=False)` (no
-/// antialiasing) from `src` to `dst` samples.
 fn bicubic_taps(src: usize, dst: usize) -> Vec<([usize; 4], [f64; 4])> {
     let scale = src as f64 / dst.max(1) as f64;
     let last = src.saturating_sub(1) as i64;
@@ -285,9 +254,6 @@ fn bicubic_taps(src: usize, dst: usize) -> Vec<([usize; 4], [f64; 4])> {
         .collect()
 }
 
-/// A `[side × side, C]` table (row-major grid) resized to `[oh × ow, C]` like
-/// `F.interpolate(…, mode="bicubic", align_corners=False)` on the `[1, C, side, side]` layout
-/// (`Dinov2Embeddings.interpolate_pos_encoding`).
 pub fn interpolate_table(table: &[f32], side: usize, c: usize, oh: usize, ow: usize) -> Result<Vec<f32>> {
     if side == 0 || table.len() != side.saturating_mul(side).saturating_mul(c) || oh > 4096 || ow > 4096 {
         return Err(Error::Message(format!("cannot interpolate a {side}² table to {oh} × {ow}")));
@@ -315,9 +281,6 @@ pub fn interpolate_table(table: &[f32], side: usize, c: usize, oh: usize, ow: us
     Ok(out)
 }
 
-/// `ConvTranspose2d(kernel_size = stride = k)` on `[1, Cin, H, W]` as one matmul (the kernel
-/// patches don't overlap), optionally followed by an exact GELU. `weight`: `[Cin, Cout, k, k]`,
-/// `bias`: `[Cout]`.
 pub fn conv_transpose_patches(x: &Tensor, weight: &Tensor, bias: &Tensor, then_gelu: bool) -> Result<Tensor> {
     let (b, cin, h, w) = x.dims4()?;
     let (wcin, cout, k, k2) = weight.dims4()?;
@@ -325,13 +288,13 @@ pub fn conv_transpose_patches(x: &Tensor, weight: &Tensor, bias: &Tensor, then_g
         return Err(Error::Message(format!("transposed convolution of {:?} with {:?}", x.dims(), weight.dims())));
     }
     let xt = x.reshape((cin, h * w))?.t()?.contiguous()?;
-    let y = xt.matmul(&weight.reshape((cin, cout * k * k))?)?; // [HW, Cout·k·k]
+    let y = xt.matmul(&weight.reshape((cin, cout * k * k))?)?;
     if !x.device().is_cpu() {
         let y = y.reshape((h, w, cout, k, k))?.permute((2, 0, 3, 1, 4))?.reshape((1, cout, h * k, w * k))?;
         let y = y.broadcast_add(&bias.reshape((1, cout, 1, 1))?)?;
         return if then_gelu { gelu(&y) } else { Ok(y) };
     }
-    // CPU: scatter the patches into NCHW planes in parallel, adding the bias (and GELU)
+
     let yv = y.flatten_all()?.to_vec1::<f32>()?;
     let bv = bias.flatten_all()?.to_vec1::<f32>()?;
     let (oh, ow, kk) = (h * k, w * k, k * k);
@@ -350,7 +313,6 @@ pub fn conv_transpose_patches(x: &Tensor, weight: &Tensor, bias: &Tensor, then_g
     Ok(Tensor::from_vec(out, (1, cout, oh, ow), x.device())?)
 }
 
-/// Source taps of PyTorch's bilinear interpolation from `src` to `dst` samples.
 fn bilinear_taps(src: usize, dst: usize, align_corners: bool) -> Vec<(usize, usize, f32)> {
     let last = src.saturating_sub(1);
     (0..dst)
@@ -366,8 +328,6 @@ fn bilinear_taps(src: usize, dst: usize, align_corners: bool) -> Vec<(usize, usi
         .collect()
 }
 
-/// `F.interpolate(x, size=(oh, ow), mode="bilinear", align_corners=…)` on `[1, C, H, W]`; in
-/// parallel over channels on the CPU.
 pub fn upsample_bilinear(x: &Tensor, oh: usize, ow: usize, align_corners: bool) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
     if !x.device().is_cpu() || b != 1 || h == 0 || w == 0 {
@@ -390,7 +350,6 @@ pub fn upsample_bilinear(x: &Tensor, oh: usize, ow: usize, align_corners: bool) 
     Ok(Tensor::from_vec(out, (1, c, oh, ow), x.device())?)
 }
 
-/// A 1 × 1 convolution with bias as one matmul (`[Cout, Cin] · [Cin, H·W]`).
 pub struct Pointwise {
     w: Tensor,
     b: Tensor,
@@ -401,7 +360,6 @@ impl Pointwise {
         Ok(Self { w: vb.get((cout, cin, 1, 1), "weight")?.reshape((cout, cin))?, b: vb.get(cout, "bias")?.reshape((1, cout, 1, 1))? })
     }
 
-    /// `x`: `[1, Cin, H, W]`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (b, cin, h, w) = x.dims4()?;
         let cout = self.w.dim(0)?;
@@ -410,16 +368,12 @@ impl Pointwise {
     }
 }
 
-/// A 3 × 3 convolution (stride 1, padding 1, optional bias) on `[1, Cin, H, W]`. On the CPU:
-/// row bands of the output in parallel, each an im2col block times the `[Cout, Cin·9]` kernel.
 pub struct Conv3x3 {
-    /// `[Cout, Cin·9]`.
     w: Tensor,
     b: Option<Tensor>,
     conv: candle_nn::Conv2d,
 }
 
-/// Output pixels per band of [`Conv3x3`] (about; whole rows).
 const BAND: usize = 2048;
 
 impl Conv3x3 {
@@ -445,7 +399,7 @@ impl Conv3x3 {
             .map(|&r0| {
                 let nr = rows.min(h - r0);
                 let t = nr * w;
-                // col[(ci·9 + dy·3 + dx), (r, x)] = x[ci, r0 + r + dy − 1, x + dx − 1] (0 outside)
+
                 let mut col = vec![0f32; k * t];
                 for (kk, dst) in col.chunks_exact_mut(t).enumerate() {
                     let (ci, dy, dx) = (kk / 9, kk % 9 / 3, kk % 3);
@@ -453,7 +407,7 @@ impl Conv3x3 {
                     for (r, drow) in dst.chunks_exact_mut(w).enumerate() {
                         let Some(sy) = (r0 + r + dy).checked_sub(1).filter(|v| *v < h) else { continue };
                         let Some(src) = plane.get(sy * w..(sy + 1) * w) else { continue };
-                        // x + dx − 1 for x in 0..w
+
                         match dx {
                             0 => {
                                 if let (Some(d), Some(s)) = (drow.get_mut(1..), src.get(..w - 1)) {
@@ -492,8 +446,6 @@ impl Conv3x3 {
     }
 }
 
-/// A depthwise 3 × 3 convolution with padding 1 and no bias on `[1, C, H, W]`
-/// (`weight`: `[C, 1, 3, 3]`).
 pub fn depthwise3x3(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
     if b != 1 || weight.dims() != [c, 1, 3, 3] {
@@ -525,7 +477,6 @@ pub fn depthwise3x3(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     Ok(Tensor::from_vec(out, (1, c, h, w), x.device())?)
 }
 
-/// Layer norm over the channels of `[1, C, H, W]` (`LayerNorm2d`), in parallel on the CPU.
 pub fn layer_norm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
     if !x.device().is_cpu() || b != 1 || c == 0 {
@@ -536,7 +487,7 @@ pub fn layer_norm2d(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Res
     let xv = x.flatten_all()?.to_vec1::<f32>()?;
     let wv = weight.flatten_all()?.to_vec1::<f32>()?;
     let bv = bias.flatten_all()?.to_vec1::<f32>()?;
-    // per-pixel mean and 1/σ over pixel ranges (channel-outer loops keep the reads sequential)
+
     const PIX: usize = 1024;
     let mut stats = vec![(0f32, 0f32); n];
     stats.par_chunks_mut(PIX).enumerate().for_each(|(ci, st)| {

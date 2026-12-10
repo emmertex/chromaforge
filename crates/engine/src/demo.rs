@@ -236,7 +236,6 @@ enum Generation {
 }
 
 impl SlotState {
-    /// Start a generation; its number.
     fn start(&mut self) -> u64 {
         self.started += 1;
         self.generation = Generation::Running;

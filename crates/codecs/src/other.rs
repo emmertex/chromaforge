@@ -4,14 +4,11 @@ use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::{DecodeOptions, Decoded, Error, Format, Result};
 use image::{DynamicImage, ImageDecoder};
 
-/// Canvases up to this many pixels are still decoded by [`header`] (at most 16 MB), so a truncated
-/// small file is refused at import as before.
+/// Decode canvases up to this size in [`header`] (<=16 MB) to catch truncation.
 const HEADER_DECODE_MAX_PIXELS: u64 = 4_000_000;
 
-/// Stored size for the import probe (issue #2553). The probe used to decode these in full, and a
-/// few-dozen-byte file declaring a gigapixel canvas allocated gigabytes. The size now comes from the
-/// header and must be one the file's bytes can fill; only a canvas small enough to be cheap is
-/// decoded (to catch truncation). Orientation is always 1: neither format carries EXIF here.
+/// Probe dimensions without full decode (issue #2553); verifies pixel data can fill canvas.
+/// Orientation is always 1 (no EXIF).
 pub(crate) fn header(bytes: &[u8], format: Format) -> Result<(u32, u32, u16)> {
     let err = |e: image::ImageError| Error::Malformed(format, e.to_string());
     let cursor = std::io::Cursor::new(bytes);
@@ -31,36 +28,18 @@ pub(crate) fn header(bytes: &[u8], format: Format) -> Result<(u32, u32, u16)> {
     Ok((w, h, 1))
 }
 
-/// The decoder's allocation limit: the RGBA buffer of the largest image `opts` allows. It bounds the
-/// decoders' own frame buffers only: `DynamicImage::from_decoder` allocates the canvas without
-/// consulting it, so the canvas is bounded by `check_size` and [`check_fillable`] beforehand (a
-/// mostly blank one by [`SPARSE_MAX_PIXELS`]).
+/// Bounds decoder's own frame buffers; canvas allocation is guarded beforehand by `check_size` and [`check_fillable`].
 fn limits(opts: &DecodeOptions) -> image::Limits {
     let mut l = image::Limits::default();
     l.max_alloc = Some(opts.max_pixels.saturating_mul(4));
     l
 }
 
-/// The largest canvas allowed that the file's pixel data leaves mostly blank: a GIF screen its
-/// first frame's codes don't cover, or an RLE BMP whose runs don't. Its decode still allocates the
-/// whole canvas (16 MB at this size), so it is held well below `max_pixels`.
+/// Max canvas when pixel data leaves it mostly blank (<=16 MB).
 const SPARSE_MAX_PIXELS: u64 = 4_000_000;
 
-/// Refuses a canvas larger than the file's pixel data can describe, before the decoder allocates it
-/// (issue #2553). Coverage is measured from the pixel data itself, never from the file's length, so
-/// padding (comments, bytes after an end code, trailing bytes) covers nothing:
-///
-/// - Uncompressed BMP rows are read in full, padding included, from the offset the file header
-///   gives, so the data must hold every row: anything shorter fails to decode once the canvas is
-///   allocated, and is refused here instead.
-/// - An RLE BMP covers the pixels its runs and absolute blocks draw, as the decoder paints them; an
-///   end-of-row, end-of-bitmap or delta code leaves the rest blank.
-/// - A GIF covers the pixels its first frame's LZW codes draw up to the end code. A code expands to
-///   at most 4096 pixels and takes 12 bits once the table holds that many (fewer bits only while its
-///   strings are shorter), so a frame larger than 2731 pixels per byte of LZW data is refused
-///   outright. The screen around the frame may be larger, and is blank there.
-///
-/// Canvases the data leaves mostly blank are limited to [`SPARSE_MAX_PIXELS`].
+/// Refuse canvases larger than pixel data can describe before allocation (issue #2553).
+/// Measures actual pixel data (uncompressed BMP rows, RLE runs, GIF LZW <=2731 px/byte).
 fn check_fillable(format: Format, bytes: &[u8], w: u32, h: u32) -> Result<()> {
     let area = |w: u32, h: u32| u64::from(w).saturating_mul(u64::from(h));
     let canvas = area(w, h);
@@ -104,19 +83,12 @@ fn check_fillable(format: Format, bytes: &[u8], w: u32, h: u32) -> Result<()> {
     Ok(())
 }
 
-/// Where a BMP's pixels start (the offset in its file header, which the decoder seeks to) and how
-/// they are stored.
 enum BmpLayout {
-    /// RLE8 or RLE4 commands.
     Rle { offset: usize, rle4: bool },
-    /// Rows of `bits` per pixel, each padded to 4 bytes.
     Rows { offset: usize, bits: u16 },
 }
 
-/// The layout the decoder reads, from the file header and the bitmap header: a 12-byte core header
-/// (bits per pixel at 24, never compressed) or a 40-byte or larger one (bits at 28, compression at
-/// 30). Fields the decoder would have refused are read as 1 bit per pixel at offset 0, the most
-/// lenient layout.
+/// Core (12-byte) or >=40-byte BMP header; invalid fields fall back to 1 bpp at offset 0.
 fn bmp_layout(bytes: &[u8]) -> BmpLayout {
     let u16_at = |i: usize| bytes.get(i..i.checked_add(2)?).and_then(|b| b.try_into().ok()).map(u16::from_le_bytes);
     let u32_at = |i: usize| bytes.get(i..i.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
@@ -132,10 +104,7 @@ fn bmp_layout(bytes: &[u8]) -> BmpLayout {
     }
 }
 
-/// The pixels an RLE8 or RLE4 BMP's commands draw on a `w` × `h` canvas, read the way the decoder
-/// paints them: a run is clipped at the end of its row, an end-of-row code moves to the next row, a
-/// delta skips pixels (left blank), and an end-of-bitmap code, a truncated command or the last row
-/// ends the picture. Every command takes at least 2 bytes, so the walk is linear in the file.
+/// Linear walk of RLE8/RLE4 commands to bound covered pixels.
 fn bmp_rle_pixels(bytes: &[u8], offset: usize, rle4: bool, w: u32, h: u32) -> u64 {
     let (w, h) = (u64::from(w), u64::from(h));
     let (mut pos, mut x, mut y, mut covered) = (offset, 0u64, 0u64, 0u64);

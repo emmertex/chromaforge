@@ -1,35 +1,5 @@
-//! Edit In (P4.4): external editor presets, Edit In with Lightroom's copy options, layered PSD
-//! round trips (PhotoCraft) and Open as Layers.
-//!
-//! Upstream already renders a 16-bit TIFF edit copy (`photo.editExternal`), stacks it and reloads
-//! it when the app regains focus (`photo.reload`); this module adds what Lightroom's Edit In
-//! dialog offers on top:
-//!
-//! - **presets** (`editIn.presets` / `editIn.savePreset` / `editIn.deletePreset`): application,
-//!   arguments, file format (TIFF, layered PSD, PNG, scene-linear OpenEXR, or a raw's DNG), colour
-//!   space, bit depth, mode, naming, stacking, an XMP sidecar for a copy-of/original hand-over;
-//!   kept in `editors.json` in the settings folder. Built in: the system's TIFF editor and
-//!   PhotoCraft (layered PSD). A preset's `menu` says what Photo ▸ Edit In shows for it: one
-//!   *Edit in <name>* (`single`), Lightroom's choices (`choices`), or its own items with their
-//!   launch arguments (`actions`: a denoiser's three ways to process), which also open a batch
-//!   of photos with one start.
-//! - **`photo.editIn`**: *Edit a Copy with Lightroom Adjustments* (`copyWithAdjustments`, rendered
-//!   with the edits), *Edit a Copy* (`copy`, the original file's bytes) or *Edit Original*
-//!   (`original`), the last two for files an editor can open (not raws). The new file is added to
-//!   the library and stacked on the original; its metadata is carried over (TIFF: the export
-//!   metadata; PSD: an XMP resource). The result names the file and the application to open it
-//!   with (`openWith`); the desktop app opens it and reloads the photo when it regains focus,
-//!   `launch: true` starts the application from the engine (CLI, MCP).
-//! - **`photo.openAsLayers`**: one layered PSD from the selection, each photo rendered with its
-//!   edits as a layer (PSB past 30 000 px), added to the library and stacked on the active photo.
-//! - **PhotoCraft's control channel**: a preset with `control: {port, tokenFile, root}` asks a
-//!   PhotoCraft running with `--control` to open the file (`app.open`, relative to its automation
-//!   read root) instead of starting a new process.
-//!
-//! Layered PSDs are written with `lcc-psd` (PhotoCraft's PSD writer, ported).
-//!
-//! Sources: own design; behaviour from Lightroom's documented Edit In options; PSD layout from
-//! Adobe's public file format specification (via lcc-psd).
+//! Edit In (P4.4): external editor presets (`editors.json`), `photo.editIn`, `photo.openAsLayers` (layered PSD/PSB via `lcc-psd`), and PhotoCraft `--control` handoff.
+//! Sources: own design; PSD layout from Adobe's public file format specification (via lcc-psd).
 
 use std::path::{Path, PathBuf};
 
@@ -44,13 +14,11 @@ pub mod editor;
 pub mod link;
 pub use link::stack_derived;
 
-/// Files an image editor opens as they are (Edit a Copy / Edit Original).
 const EDITABLE: &[&str] = &["jpg", "jpeg", "tif", "tiff", "png", "psd", "psb", "webp"];
-/// Most photos in one Open as Layers.
 pub(crate) const MAX_LAYERS: usize = 64;
-/// Most pixels (canvas × layers) one Open as Layers holds in memory at 16 bits.
+/// Max 16-bit canvas*layers pixels in memory for Open as Layers.
 pub(crate) const MAX_LAYER_PIXELS: u64 = 800_000_000;
-/// PSD's (version 1) largest side; larger documents are PSB.
+/// PSD v1 max side; larger documents use PSB.
 pub(crate) const PSD_MAX_SIDE: u32 = 30_000;
 
 /// How Edit In hands the photo over.
@@ -85,8 +53,7 @@ pub enum Menu {
 }
 
 impl Menu {
-    /// The preset field's value; anything else ([`Menu::Choices`] for an unreadable one) is the
-    /// default, so an older `editors.json` reads as before.
+    /// Defaults to `Choices` on unrecognized field for backwards compatibility with older `editors.json`.
     pub fn of(field: &str) -> Menu {
         match field {
             "single" => Menu::Single,
@@ -95,7 +62,6 @@ impl Menu {
         }
     }
 
-    /// The preset field's value.
     pub fn as_str(self) -> &'static str {
         match self {
             Menu::Single => "single",
@@ -105,10 +71,8 @@ impl Menu {
     }
 }
 
-/// Most items a preset's menu holds.
 pub const MAX_ACTIONS: usize = 8;
 
-/// One item of a [`Menu::Actions`] preset's menu.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Action {

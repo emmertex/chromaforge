@@ -1,20 +1,6 @@
-//! A small IPP/1.1 client (RFC 8010 encoding, RFC 8011 operations) over plain HTTP, enough to
-//! print to CUPS on Linux and macOS: list the printers of a CUPS server, read a printer's media
-//! sizes and margins, and send a PDF or JPEG with Print-Job.
-//!
-//! Pure Rust (no libcups): `ipp://` and `http://` over `std::net`; `ipps://` and `https://` over
-//! TLS through `lcc-net` (rustls). A printer's certificate is trusted when it chains to the Mozilla
-//! roots or when its fingerprint was trusted earlier ([`trust_certificate`], or on first use when
-//! [`set_trust_on_first_use`] is on); otherwise the request fails with
-//! [`PrintError::UntrustedCertificate`], which names the fingerprint to check. The printer's own
-//! options (paper type, tray, quality, two-sided: [`DriverOptions`]) are read with its attributes
-//! and sent with the job. Every length read from the network is bounded and checked.
-//!
-//! Sources: RFC 8010 (IPP/1.1 encoding and transport), RFC 8011 (model and semantics), PWG
-//! 5100.13 (media-col, margins), PWG 5101.1 (self-describing media size names), CUPS
-//! "CUPS-Get-Printers" operation (CUPS IPP extensions documentation), RFC 7472 (IPP over HTTPS,
-//! the `ipps` scheme), PWG 5100.7 / 5100.13 (media-type, media-source, print-quality, sides).
-//! Own design.
+//! Pure-Rust IPP/1.1 client (`ipp://` over `std::net`, `ipps://` over `lcc-net` TLS with TOFU/pinned certs).
+//! All network-read lengths are bounded and checked.
+//! Sources: RFC 8010, RFC 8011, RFC 7472, PWG 5100.7/5100.13/5101.1, CUPS-Get-Printers; own design.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};

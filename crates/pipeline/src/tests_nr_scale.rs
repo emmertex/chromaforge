@@ -314,3 +314,51 @@ fn colour_nr_speckle_pull_keeps_a_hue_edge() {
     eprintln!("colour NR hue edge: step near {near:.3}, far {far:.3}");
     assert!(near > 0.5 * far, "the hue edge bleeds: near {near} vs far {far}");
 }
+
+/// Noise Reduction Contrast (process V11, gap 44): at 0 = V10's render; raised, edges keep more contrast while flat
+/// noise is still smoothed; under V1–V10 the slider does nothing.
+#[test]
+fn contrast_keeps_edges_from_v11_and_changes_nothing_before() {
+    let src = noisy_scene(0.08);
+    let run = |process: Process, contrast: f64| {
+        let mut s = DevelopSettings { process: process.version(), ..DevelopSettings::default() };
+        s.detail.nr_luminance = 80.0;
+        s.detail.nr_detail = 20.0;
+        s.detail.nr_contrast = contrast;
+        let mut img = src.clone();
+        denoise(&mut img, &s, 1.0);
+        img
+    };
+    let (v10, v10_contrast) = (run(Process::V10, 0.0), run(Process::V10, 100.0));
+    assert_eq!(v10.data, v10_contrast.data, "before V11 the slider reads nothing");
+    let (off, on) = (run(Process::V11, 0.0), run(Process::V11, 100.0));
+    assert_eq!(off.data, v10.data, "Contrast 0 is the V10 render");
+    // step at x = 900: height in stops, from columns a few px either side
+    let step = |img: &Rgb32f| {
+        let col = |x: usize| (200..800).map(|y| log_lum(img.data[y * W + x])).sum::<f32>() / 600.0;
+        col(902) - col(897)
+    };
+    let (original, smoothed, kept) = (step(&src), step(&off), step(&on));
+    assert!(kept > smoothed && (original - kept).abs() < (original - smoothed).abs(), "edge {original} → {smoothed} off, {kept} on");
+    // flat noise still well below the source's
+    let flat = |img: &Rgb32f| {
+        let v: Vec<f32> = (300..340).flat_map(|y| (300..340).map(move |x| (x, y))).map(|(x, y)| log_lum(img.data[y * W + x])).collect();
+        let m = v.iter().sum::<f32>() / v.len() as f32;
+        (v.iter().map(|x| (x - m).powi(2)).sum::<f32>() / v.len() as f32).sqrt()
+    };
+    assert!(flat(&on) < 0.8 * flat(&src), "noise still reduced: {} vs {}", flat(&on), flat(&src));
+    assert!(flat(&on) >= flat(&off) * 0.99, "Contrast never smooths more than without it");
+}
+
+#[test]
+fn contrast_keep_is_whole_below_the_knee_and_none_past_twice_it() {
+    use crate::local::{nr_contrast_keep, nr_contrast_knee};
+    let k = nr_contrast_knee(1.0);
+    assert_eq!(nr_contrast_keep(0.5 * k, k), 1.0);
+    assert_eq!(nr_contrast_keep(-2.5 * k, k), 0.0);
+    assert!((0.0..1.0).contains(&nr_contrast_keep(1.5 * k, k)));
+    assert_eq!(nr_contrast_knee(0.0), 0.0);
+    assert_eq!(nr_contrast_keep(100.0, 0.0), 1.0, "no knee: everything applies");
+    assert!(nr_contrast_knee(0.25) > nr_contrast_knee(1.0), "less Contrast holds back only larger changes");
+    assert_eq!(nr_contrast_knee(f32::NAN), 0.0);
+}

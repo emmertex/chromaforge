@@ -3,7 +3,6 @@
 
 use crate::{Guide, Page, PageLayout, Rect};
 
-/// Lines a cell can snap to.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SnapTargets {
     /// Vertical lines (x positions).

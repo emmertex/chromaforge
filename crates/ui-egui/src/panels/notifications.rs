@@ -1,8 +1,3 @@
-//! Settings ▸ Notifications: what the on-screen overlay pill says about edits to the images and the library, and how
-//! the messages at the bottom of the window look and how long they stay. The pill's settings are saved with the
-//! control surfaces and the messages' with the app's; the page reads and writes both through
-//! [`NotificationSettings`], and each kind has a test button (`notifications.testFire`).
-
 use serde_json::json;
 
 use super::settings::{check, choices, heading_help, hint, row};
@@ -14,12 +9,10 @@ use crate::theme::Tokens;
 use crate::toast::{self, ToastKind};
 use lcc_surface::settings::{OsdArea, OsdMode};
 
-/// A button that fires a sample of `kind`; true when clicked.
 fn test_button(ui: &mut egui::Ui, kind: &str) -> bool {
     test_button_if(ui, kind, true)
 }
 
-/// [`test_button`], greyed out when `usable` is false (the pill would show nothing).
 fn test_button_if(ui: &mut egui::Ui, kind: &str, usable: bool) -> bool {
     ui.add_enabled_ui(usable, |ui| crate::widgets::text_button(ui, &format!("testFire.{kind}"), "Test", false).clicked()).inner
 }
@@ -45,14 +38,11 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             tr("Control surfaces are defined in Settings ▸ Controls.")
         ),
     );
-    // with Show changes Off nothing below can be used: there is nothing to look at
     ui.add_enabled_ui(s.pill.mode != OsdMode::Off, |ui| {
         let p = &s.pill;
         let (mut in_develop, mut elsewhere) = (p.in_develop, p.elsewhere);
-        // a sample shows as a control surface's would, so only the kind switched off can't be fired
         let (can_develop, can_elsewhere) = (p.allows(OsdArea::Develop, true), p.allows(OsdArea::Elsewhere, true));
         row(ui, t, "In Develop", |ui| {
-            // the last one on can't be turned off
             ui.add_enabled_ui(!in_develop || elsewhere, |ui| check(ui, "notifications.inDevelop", &mut in_develop, "On"));
             if test_button_if(ui, "develop", can_develop) {
                 fire = Some("develop");
@@ -84,7 +74,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                 fire = Some(kind);
             }
         });
-        // the time follows the Shown for slider below, without any reading time a long text adds; persistent has none
         let text = match toast_kind {
             ToastKind::Sticky => tr(text).to_string(),
             k => {

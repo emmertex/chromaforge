@@ -1,5 +1,4 @@
-//! The plug-in manifest (`lcc_manifest`, UTF-8 JSON): identity, requested capabilities and what
-//! the plug-in contributes (commands with declarative dialogs, hooks, a publish service, settings).
+//! Plug-in manifest (`lcc_manifest`, UTF-8 JSON): identity, capabilities, commands, hooks, publish, settings.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -8,33 +7,19 @@ use crate::about::About;
 use crate::permissions::Permissions;
 use crate::{Error, Result};
 
-/// Longest manifest the host reads.
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-/// Most commands one plug-in may declare.
 pub const MAX_COMMANDS: usize = 64;
-/// Most fields one dialog may have.
 pub const MAX_FIELDS: usize = 32;
-/// Most export destinations one plug-in may declare.
 pub const MAX_DESTINATIONS: usize = 16;
-/// Most custom metadata fields one plug-in may declare.
 pub const MAX_METADATA_FIELDS: usize = 32;
-/// Most commands one plug-in may put in the quick settings bar (`quickAction`).
 pub const MAX_QUICK_ACTIONS: usize = 4;
-/// Most host features one plug-in may require.
 pub const MAX_REQUIRES: usize = 64;
-/// Longest `version` the host reads.
 pub const MAX_VERSION_BYTES: usize = 64;
-/// Most options a choice field may have.
 pub const MAX_OPTIONS: usize = 64;
-/// Longest option of a choice field filled at run time.
 pub const MAX_OPTION_BYTES: usize = 1024;
-/// Longest text value a field takes.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
 
-/// The host features this version of the app has, by name. A plug-in lists the ones it uses in
-/// `requires` and isn't installed (or loaded) where one is missing. Every manifest field,
-/// permission group or host call added from now on gets a name here; what the host had before
-/// `requires` existed is the baseline and has none.
+/// Host features supported by this build; plug-ins declare dependencies in `requires`.
 pub const HOST_FEATURES: &[&str] = &[
     // `programs` in the permissions, `program.list` / `program.start` and the `program.end` hook
     "programs",

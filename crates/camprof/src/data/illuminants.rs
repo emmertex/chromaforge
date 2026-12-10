@@ -1,18 +1,7 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/data/illuminants.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Relative spectral power distributions of the standard illuminants.
-//!
-//! Six distributions are tabulated: the tungsten standard illuminant A, the
-//! daylight phases D50, D55, D65 and D75, and the equal-energy illuminant E,
-//! which is included because it is the reference white the profiler falls
-//! back on when no measured illuminant is available.
-//!
-//! The amplitudes are the published values, in ascending wavelength order and
-//! spaced `spacing` nanometres apart from `start`. They are published on a
-//! 0..100 scale, so each table also records the divisor `scale` it was
-//! published with: dividing the amplitudes by `scale` gives the
-//! unity-normalised weights.
+//! Standard illuminant SPDs (StdA, D50, D55, D65, D75, StdE fallback). Published 0..100-normalised values in ascending wavelength; divide by `scale` for unity-normalised weights.
 
 /// StdA, 300-830 nm in 5 nm steps.
 #[rustfmt::skip]
@@ -172,24 +161,20 @@ pub(crate) static STD_E: [f64; 107] = [
     100.0, 100.0,
 ];
 
-/// One tabulated illuminant spectrum.
 #[derive(Clone, Copy)]
 pub(crate) struct IlluminantTable {
-    /// The distribution's name, as published.
     pub name: &'static str,
-    /// EXIF LightSource tag value, or `-1` when the illuminant has none.
+    /// EXIF `LightSource` tag, or `-1` if none.
     pub exif_tag: i32,
-    /// First sampled wavelength in nanometres.
+    /// Start wavelength (nm).
     pub start: f64,
-    /// Distance between neighbouring samples in nanometres.
+    /// Sample step (nm).
     pub spacing: f64,
-    /// Divisor the amplitudes were published with.
+    /// Normalization divisor for `amps`.
     pub scale: f64,
-    /// The amplitudes, in ascending wavelength order.
     pub amps: &'static [f64],
 }
 
-/// Every tabulated distribution, keyed by its published name.
 pub(crate) static TABLES: [(&str, IlluminantTable); 6] = [
     ("StdA", IlluminantTable { name: "StdA", exif_tag: 17, start: 300.0, spacing: 5.0, scale: 100.0, amps: &STD_A }),
     ("D50", IlluminantTable { name: "D50", exif_tag: 23, start: 300.0, spacing: 5.0, scale: 100.0, amps: &D50 }),
@@ -199,11 +184,7 @@ pub(crate) static TABLES: [(&str, IlluminantTable); 6] = [
     ("StdE", IlluminantTable { name: "StdE", exif_tag: -1, start: 300.0, spacing: 5.0, scale: 100.0, amps: &STD_E }),
 ];
 
-/// Look up a distribution by name.
-///
-/// Matching ignores case and any `-` or `_` separators, so `"D-50"`,
-/// `"d_50"` and `"D50"` are the same table. The bare aliases `A` and `E`
-/// stand for the standard light A and the equal-energy distribution.
+/// Case-insensitive lookup ignoring `-`/`_`; aliases `a` → `StdA`, `e` → `StdE`.
 pub(crate) fn lookup(name: &str) -> Option<IlluminantTable> {
     let key: String = name.trim().to_ascii_lowercase().chars().filter(|c| *c != '-' && *c != '_').collect();
     let key = match key.as_str() {
@@ -227,9 +208,7 @@ mod tests {
                 assert!(amp.is_finite() && *amp > 0.0, "{name}: {amp}");
             }
         }
-        // band count matches declared range
         {
-            // (published name, band_end) exactly as the source table declares.
             let declared: [(&str, i32); 6] = [("StdA", 830), ("D50", 830), ("D55", 780), ("D65", 830), ("D75", 780), ("StdE", 830)];
             assert_eq!(declared.len(), TABLES.len());
             for (name, band_end) in declared {

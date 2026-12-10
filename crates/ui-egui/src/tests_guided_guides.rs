@@ -1,7 +1,3 @@
-//! Headless tests of Guided Upright guide selection and Delete (issue: remove one guide): a click
-//! near a guide selects it, Delete removes the selected guide alone, a click away clears the
-//! selection, and with no selection Delete removes nothing (never the photo).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -12,7 +8,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// Crop with Guided Upright on and two horizontal guides drawn (in lens-corrected coordinates).
 fn guided() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
@@ -41,9 +36,7 @@ fn guide_rect(h: &Headless, i: usize) -> egui::Rect {
     h.app.widgets.iter().rev().find(|(w, _)| *w == format!("uprightGuide:{i}")).map(|(_, r)| *r).expect("the guide is on screen")
 }
 
-/// A click near a guide selects it (Delete has a visible target); the guides stay put.
 fn a_click_near_a_guide_selects_it(h: &mut Headless) {
-    // (not a double-click with the step before)
     h.time += 1.0;
     assert_eq!(guides_len(h), 2);
     let id = h.app.session.active().expect("a photo");
@@ -54,11 +47,9 @@ fn a_click_near_a_guide_selects_it(h: &mut Headless) {
     assert_eq!(guides_len(h), 2, "selecting removes nothing");
 }
 
-/// Delete removes the selected guide alone; the other one stays, and nothing stays selected.
 fn delete_removes_the_selected_guide(h: &mut Headless) {
-    // (not a double-click with the step before)
     h.time += 1.0;
-    // (the endpoint click before left the second guide selected; a click on a selected guide lets go of it)
+
     if h.app.ui.selected_guide.map(|(_, i)| i) != Some(1) {
         let r = h.request("ui.click", json!({"x": guide_at(h, 1).x, "y": guide_at(h, 1).y}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -70,7 +61,7 @@ fn delete_removes_the_selected_guide(h: &mut Headless) {
     h.settle(SETTLE);
     assert_eq!(guides_len(h), 1, "one guide is gone");
     assert_eq!(h.app.ui.selected_guide, None, "and nothing is selected afterwards");
-    // the survivor is the first guide: the second one's endpoints are gone
+
     let id = h.app.session.active().expect("a photo");
     let d = h.app.session.catalog.photo(id).expect("the photo");
     let (a, b) = d.develop.geometry.guides[0];
@@ -90,16 +81,14 @@ fn clicks_select_a_guide_and_delete_removes_only_the_selected_one() {
     delete_removes_the_selected_guide(&mut h);
 }
 
-/// A click away from every guide clears the selection (and removes nothing).
 fn a_click_away_clears_the_selection(h: &mut Headless) {
-    // (not a double-click with the step before)
     h.time += 1.0;
     let r = h.request("ui.click", json!({"x": guide_at(h, 0).x, "y": guide_at(h, 0).y}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.app.ui.selected_guide.is_some());
     let img = h.app.image_rect.expect("the photo on screen");
-    // below both guides, far from them
+
     let r = h.request("ui.click", json!({"x": img.center().x, "y": img.top() + 0.95 * img.height()}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -107,7 +96,6 @@ fn a_click_away_clears_the_selection(h: &mut Headless) {
     assert_eq!(guides_len(h), 2, "and removes nothing");
 }
 
-/// With nothing selected Delete removes no guide and never deletes the photo: the tool is open.
 fn delete_with_no_selection_removes_nothing(h: &mut Headless) {
     let undo = h.app.session.undo.len();
     let r = h.request("ui.key", json!({"key": "Delete"}), T);
@@ -118,8 +106,6 @@ fn delete_with_no_selection_removes_nothing(h: &mut Headless) {
     assert!(h.app.session.active().is_some(), "the photo is still active");
 }
 
-/// A press on an endpoint drags it: the guide follows the pointer — the other end and the other
-/// guide untouched — the moved guide ends up selected, and nothing is added (one edit, on release).
 #[test]
 fn dragging_a_guide_endpoint_moves_it() {
     let mut h = guided();
@@ -129,7 +115,7 @@ fn dragging_a_guide_endpoint_moves_it() {
     let before = guide_rect(&h, 0);
     let from = before.left_top();
     let to = egui::pos2(from.x + 24.0, from.y + 60.0);
-    // ui.pointer speaks normalized image coordinates
+
     let norm = |p: egui::Pos2| (((p.x - img.left()) / img.width()) as f64, ((p.y - img.top()) / img.height()) as f64);
     let (fx, fy) = norm(from);
     let (tx, ty) = norm(to);
@@ -148,10 +134,7 @@ fn dragging_a_guide_endpoint_moves_it() {
     assert_eq!(h.app.ui.selected_guide, Some((id.0, 0)), "the moved guide is selected");
 }
 
-/// A press-release on an endpoint without moving it selects the guide and changes nothing: no
-/// coordinate moves and no undo entry appears for a click.
 fn clicking_an_endpoint_selects_it_without_changing_it(h: &mut Headless) {
-    // (not a double-click with the step before)
     h.time += 1.0;
     let id = h.app.session.active().expect("a photo");
     let undo = h.app.session.undo.len();
@@ -173,14 +156,11 @@ fn clicking_an_endpoint_selects_it_without_changing_it(h: &mut Headless) {
     assert_eq!(h.app.session.undo.len(), undo, "a click is not an edit");
 }
 
-/// A new guide starts at the press point itself: a press, one far jump, a release — the guide
-/// spans exactly those two points (it used to start where the drag threshold was crossed, so the
-/// anchor was already at the far end).
 #[test]
 fn a_new_guide_starts_at_the_press_point() {
     let mut h = guided();
     assert_eq!(guides_len(&h), 2);
-    // a guide selected before: drawing a new one clears the selection first
+
     let r = h.request("ui.click", json!({"x": guide_at(&h, 0).x, "y": guide_at(&h, 0).y}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -202,11 +182,6 @@ fn a_new_guide_starts_at_the_press_point() {
     assert!(rect.right_top().distance(p2) < 2.0, "and ends at the release point: {rect:?} vs {p2:?}");
 }
 
-/// A slow frame can swallow press, move and release into a single batch: egui then reports
-/// `primary_pressed` with `press_origin` already cleared by the release, and the gesture must
-/// still start at the press point — the guide spans the drag, not a zero-length stub at the
-/// release. The control channel spreads pointer events one per frame, so the batch is pushed
-/// raw into one frame here.
 #[test]
 fn a_drag_whose_press_and_release_share_one_frame_still_draws() {
     let mut h = guided();
@@ -227,8 +202,6 @@ fn a_drag_whose_press_and_release_share_one_frame_still_draws() {
     assert!(rect.right_top().distance(p2) < 2.0, "and ends at the release point: {rect:?} vs {p2:?}");
 }
 
-/// The right button is the pan / context menu's, never the guides': on a guide it selects
-/// nothing and draws nothing.
 #[test]
 fn a_right_click_on_a_guide_selects_nothing() {
     let mut h = guided();
@@ -239,8 +212,6 @@ fn a_right_click_on_a_guide_selects_nothing() {
     assert_eq!(guides_len(&h), 2, "and draws nothing");
 }
 
-/// The navigator pans the zoomed photo: a press on it never reaches the guides — it neither
-/// selects one under it nor starts drawing a new guide from it.
 #[test]
 fn a_press_on_the_navigator_draws_no_guide() {
     let mut h = guided();
@@ -262,17 +233,13 @@ fn a_press_on_the_navigator_draws_no_guide() {
     assert_eq!(h.app.ui.selected_guide, None, "and selected nothing");
 }
 
-/// The context menu (anything floating above the photo) owns its own press: a left press on the
-/// menu that sits over a guide line selects nothing under it and starts no guide gesture — the
-/// canvas has to actually receive the press, not merely lie under the pointer.
 #[test]
 fn a_press_on_a_menu_over_a_guide_selects_nothing() {
     let mut h = guided();
     let id = h.app.session.active().expect("a photo");
     let undo = h.app.session.undo.len();
     let line = guide_at(&h, 0);
-    // right-click 30px up-left of that point: the context menu opens with its top-left corner
-    // at the pointer (gap 0), so its frame covers the guide from 30px inside every edge
+
     let r = h.request("ui.click", json!({"x": line.x - 30.0, "y": line.y - 30.0, "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -294,8 +261,6 @@ fn a_press_on_a_menu_over_a_guide_selects_nothing() {
     );
 }
 
-/// Same for an endpoint under the menu: a press-drag on it moves nothing and selects nothing —
-/// the endpoint-drag gesture never starts because the menu, not the canvas, took the press.
 #[test]
 fn a_press_on_a_menu_over_an_endpoint_moves_nothing() {
     let mut h = guided();
@@ -327,21 +292,17 @@ fn a_press_on_a_menu_over_an_endpoint_moves_nothing() {
     );
 }
 
-/// The press can leave the menu within the same frame it started (one batch: down on the menu,
-/// pointer onto bare photo, release): containment of the *current* pointer would pass then, but
-/// the press belongs to the menu — the press point decides, so no guide is drawn from it.
 #[test]
 fn a_press_that_leaves_the_menu_in_one_frame_draws_nothing() {
     let mut h = guided();
     let undo = h.app.session.undo.len();
     let end = guide_rect(&h, 0).left_top();
-    // right-click up-left of the endpoint: the menu opens with its top-left at the pointer
+
     let r = h.request("ui.click", json!({"x": end.x - 30.0, "y": end.y - 30.0, "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert!(h.view.ctx.any_popup_open(), "the context menu is open over the photo");
-    // one batch: go down 1px inside the menu, then straight off it to bare photo, far below
-    // both guides, and release there — the current pointer never sees the menu again
+
     let img = h.app.image_rect.expect("the photo on screen");
     let menu = end - egui::vec2(29.0, 29.0);
     let bare = egui::pos2(img.center().x, img.top() + 0.95 * img.height());

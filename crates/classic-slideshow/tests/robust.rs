@@ -1,6 +1,5 @@
-//! Never-crash (P6.2): slideshow settings, templates and saved slideshows come from files, users
-//! and agents; music files from anywhere. Damaged ones are errors or clamped values, never a
-//! panic, a hang or an unbounded allocation.
+//! Never-crash (P6.2): damaged settings, templates, saved slideshows and music files — from
+//! files, users and agents — must error or clamp, never panic, hang or allocate unbounded.
 
 use std::path::Path;
 
@@ -51,16 +50,16 @@ fn wav(channels: u16, bits: u16, n: usize) -> Vec<u8> {
 fn flac() -> Vec<u8> {
     let mut v = b"fLaC".to_vec();
     v.extend([0x80, 0, 0, 34]);
-    v.extend([0x10, 0x00, 0x10, 0x00]); // block sizes 4096
-    v.extend([0, 0, 0, 0, 0, 0]); // frame sizes unknown
+    v.extend([0x10, 0x00, 0x10, 0x00]);
+    v.extend([0, 0, 0, 0, 0, 0]);
     // 20 bits rate (8000), 3 bits channels-1 (1), 5 bits bps-1 (15), 36 bits total samples (0)
     let packed: u64 = (8000u64 << 44) | (1 << 41) | (15 << 36);
     v.extend(packed.to_be_bytes());
-    v.extend([0u8; 16]); // MD5
+    v.extend([0u8; 16]);
     v
 }
 
-/// One Ogg page holding a Vorbis identification header (the stream then lacks its other headers).
+/// One Ogg page: a Vorbis identification header only (the stream lacks its other headers).
 fn ogg() -> Vec<u8> {
     let mut id = b"\x01vorbis".to_vec();
     id.extend(0u32.to_le_bytes());
@@ -70,9 +69,9 @@ fn ogg() -> Vec<u8> {
     id.push(0xB8);
     id.push(1);
     let mut page = b"OggS\0\x02".to_vec();
-    page.extend([0u8; 8]); // granule
-    page.extend(1u32.to_le_bytes()); // serial
-    page.extend(0u32.to_le_bytes()); // sequence
+    page.extend([0u8; 8]);
+    page.extend(1u32.to_le_bytes());
+    page.extend(0u32.to_le_bytes());
     page.extend([0u8; 4]); // crc, filled below
     page.push(1);
     page.push(id.len() as u8);

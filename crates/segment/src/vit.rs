@@ -1,9 +1,5 @@
-//! The SAM 3 vision backbone: a 32-layer ViT (Perception Encoder) with 2-D axial rotary
-//! position encoding, windowed attention (24 × 24) in most layers and global attention in four.
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
 //! the Python/PyTorch SAM 3 code of Hugging Face Transformers (`models/sam3/modeling_sam3.py`), Copyright The HuggingFace
-//! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
 use candle_core::{D, Device, Module, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, VarBuilder};
@@ -13,7 +9,7 @@ use crate::{Error, Result, cpu};
 
 pub const IMAGE: usize = 1008;
 pub const PATCH: usize = 14;
-/// Patches per side (72).
+
 pub const GRID: usize = IMAGE / PATCH;
 pub const HIDDEN: usize = 1024;
 const HEADS: usize = 16;
@@ -24,20 +20,16 @@ const WINDOW: usize = 24;
 const GLOBAL: [usize; 4] = [7, 15, 23, 31];
 const PRETRAIN_GRID: usize = 336 / PATCH;
 const EPS: f64 = 1e-6;
-/// The attention score scale, `HEAD_DIM^-0.5`. A power of two, so scaling the queries instead
-/// of the scores (on the CPU) gives the same scores, bit for bit.
+
 const SCALE: f32 = 0.125;
 const _: () = assert!(HEAD_DIM == 64);
 
-/// Cosine and sine tables `[N, head_dim]`, also as plain values for the CPU kernels.
 struct Rope {
     cos: Tensor,
     sin: Tensor,
     values: (Vec<f32>, Vec<f32>),
 }
 
-/// Cosine and sine tables `[N, head_dim]` for a `side × side` grid whose coordinates are scaled
-/// by `scale` (`Sam3ViTRotaryEmbedding`: x frequencies then y, each duplicated pairwise).
 fn rope_tables(side: usize, scale: f64, device: &Device) -> Result<Rope> {
     let spatial = HEAD_DIM / 2;
     let inv: Vec<f64> = (0..spatial).step_by(2).map(|i| 1.0 / 10000f64.powf(i as f64 / spatial as f64)).collect();
@@ -59,7 +51,6 @@ fn rope_tables(side: usize, scale: f64, device: &Device) -> Result<Rope> {
     Ok(Rope { cos: Tensor::from_slice(&cos, (n, HEAD_DIM), device)?, sin: Tensor::from_slice(&sin, (n, HEAD_DIM), device)?, values: (cos, sin) })
 }
 
-/// `x·cos + rotate_pairwise(x)·sin`, where rotate_pairwise maps (a, b) pairs to (−b, a).
 fn apply_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let dims = x.dims().to_vec();
     let last = *dims.last().ok_or_else(|| Error::Model("rope on a scalar".into()))?;
@@ -82,24 +73,21 @@ struct Layer {
 }
 
 impl Layer {
-    /// `x`: `[B, H, W, C]`.
     fn forward(&self, x: &Tensor, rope: &Rope) -> Result<Tensor> {
         if x.device().is_cpu() { self.forward_cpu(x, rope) } else { self.forward_tensors(x, rope) }
     }
 
-    /// With candle's tensor operations (any device).
     fn forward_tensors(&self, x: &Tensor, rope: &Rope) -> Result<Tensor> {
         let (b, h, w, c) = x.dims4()?;
         let y = self.ln1.forward(x)?;
         let y = match (h.checked_div(self.window), w.checked_div(self.window)) {
             (Some(nh), Some(nw)) => {
-                // non-overlapping windows (72 is a multiple of 24: no padding)
                 let ws = self.window;
                 let y = y.reshape((b, nh, ws, nw, ws, c))?.permute((0, 1, 3, 2, 4, 5))?.reshape((b * nh * nw, ws, ws, c))?;
                 let y = self.attend(&y, rope)?;
                 y.reshape((b, nh, nw, ws, ws, c))?.permute((0, 1, 3, 2, 4, 5))?.reshape((b, h, w, c))?
             }
-            // global attention
+
             _ => self.attend(&y, rope)?,
         };
         let x = (x + y)?;
@@ -107,8 +95,6 @@ impl Layer {
         Ok((x + y)?)
     }
 
-    /// [`Self::forward`] on the CPU: the same arithmetic, with the window partitioning, head
-    /// split, rotary encoding, bias adds, GELU and residual adds in fused parallel kernels.
     fn forward_cpu(&self, x: &Tensor, rope: &Rope) -> Result<Tensor> {
         let (b, h, w, _) = x.dims4()?;
         let grid = cpu::Grid { b, h, w, win: self.window, heads: HEADS, head_dim: HEAD_DIM };
@@ -123,7 +109,6 @@ impl Layer {
         self.mlp.forward_add(&self.ln2.forward(&x)?, &x)
     }
 
-    /// RoPE self-attention over `[B, H, W, C]`.
     fn attend(&self, x: &Tensor, rope: &Rope) -> Result<Tensor> {
         let (b, h, w, c) = x.dims4()?;
         let seq = x.reshape((b, h * w, c))?;
@@ -153,13 +138,12 @@ pub struct Vit {
 }
 
 impl Vit {
-    /// `vb` at `detector_model.vision_encoder.backbone`.
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let device = vb.device().clone();
         let cfg = Conv2dConfig { stride: PATCH, ..Default::default() };
         let patch = candle_nn::conv2d_no_bias(3, HIDDEN, PATCH, cfg, vb.pp("embeddings.patch_embeddings.projection"))?;
         let pos = vb.get((1, PRETRAIN_GRID * PRETRAIN_GRID, HIDDEN), "embeddings.position_embeddings")?;
-        // tile (not interpolate) the 24 × 24 pretraining table over the 72 × 72 grid
+
         let reps = GRID.div_ceil(PRETRAIN_GRID);
         let pos = pos
             .reshape((1, PRETRAIN_GRID, PRETRAIN_GRID, HIDDEN))?
@@ -188,9 +172,8 @@ impl Vit {
         })
     }
 
-    /// `pixels`: `[1, 3, 1008, 1008]` normalized to −1..1. Returns `[1, 1024, 72, 72]`.
     pub fn forward(&self, pixels: &Tensor) -> Result<Tensor> {
-        let x = self.patch.forward(pixels)?; // [1, C, 72, 72]
+        let x = self.patch.forward(pixels)?;
         let b = x.dim(0)?;
         let x = x.flatten_from(2)?.transpose(1, 2)?.broadcast_add(&self.pos)?;
         let mut x = self.ln_pre.forward(&x.reshape((b, GRID, GRID, HIDDEN))?)?;
@@ -210,7 +193,6 @@ mod tests {
 
     use super::*;
 
-    /// A layer with random weights.
     fn layer(window: usize) -> Layer {
         let d = Device::Cpu;
         let mut t = HashMap::new();
@@ -241,7 +223,6 @@ mod tests {
 
     #[test]
     fn cpu_kernels_match_the_tensor_ops() {
-        // two images each: 12 × 24 tokens in 6 × 6 windows, and 12 × 12 with global attention
         for (window, (h, w), side, scale) in [(6, (12, 24), 6, 1.0), (0, (12, 12), 12, 0.5)] {
             let x = Tensor::randn(0f32, 1.0, (2, h, w, HIDDEN), &Device::Cpu).unwrap();
             let (l, rope) = (layer(window), rope_tables(side, scale, &Device::Cpu).unwrap());
@@ -250,7 +231,7 @@ mod tests {
             assert_eq!(got.dims(), x.dims());
             let got = got.flatten_all().unwrap().to_vec1::<f32>().unwrap();
             let err = want.iter().zip(&got).fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-            // the same arithmetic (one attention block per window here): equal on x86-64
+
             assert!(err <= 1e-5, "window {window}: max error {err}");
         }
     }

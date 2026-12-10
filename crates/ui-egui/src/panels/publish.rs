@@ -1,11 +1,3 @@
-//! Library's Publish Services panel (Classic, left column): each publish service with its
-//! published collections and what is waiting to go (new, modified, to remove). A click shows a
-//! collection in the grid (it is an album); its context menu publishes it, marks it up to date
-//! or deletes it. The status line under the services publishes the shown collection. Set Up adds
-//! a Hard Drive, SFTP, Immich or plug-in service (Edit Settings… changes one). Everything goes
-//! through the `publish.*` commands; a publish renders and
-//! sends on a worker thread.
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Sense, pos2, vec2};
@@ -18,37 +10,26 @@ use crate::widgets::register;
 
 const TASK: &str = "Publish";
 
-/// The inline forms' text, kept between frames.
 #[derive(Clone, Default)]
 struct Form {
-    /// Set Up / Edit: shown.
     setup: bool,
-    /// Editing this service (else a new one).
     editing: Option<String>,
-    /// `hardDrive`, `sftp`, `immich` or `plugin:<id>`.
     kind: String,
     name: String,
-    /// Hard Drive: the folder.
     dir: String,
-    /// SFTP: a saved upload server's name (empty: the inline server below).
     sftp_saved: String,
     sftp_host: String,
     sftp_port: String,
     sftp_user: String,
     sftp_path: String,
     sftp_key: String,
-    /// Immich: account id, what to send, trash removed renders.
     immich_account: String,
     immich_send: String,
     delete_removed: bool,
-    /// Plug-in services: their settings as JSON.
     plugin_settings: String,
-    /// Choices, read when the form opens: saved upload servers, Immich accounts (id, label),
-    /// plug-in services (kind, name).
     servers: Vec<String>,
     accounts: Vec<(String, String)>,
     plugins: Vec<(String, String)>,
-    /// New collection: the service it goes into.
     coll_for: Option<String>,
     coll_name: String,
 }
@@ -57,7 +38,6 @@ fn form_id() -> egui::Id {
     egui::Id::new("publish-panel-form")
 }
 
-/// `publish.services`, asked again when the catalog changed or every two seconds.
 fn services(app: &mut LccApp, ui: &egui::Ui) -> Value {
     let id = egui::Id::new("publish-services-cache");
     let now = ui.ctx().input(|i| i.time);
@@ -77,7 +57,6 @@ fn refresh(ui: &egui::Ui) {
     ui.data_mut(|d| d.remove::<(f64, u64, Value)>(egui::Id::new("publish-services-cache")));
 }
 
-/// The panel: header plus, when open, the services.
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
     let (r, open) = super::classic::header(app, ui, PanelId::Publish, side);
     let _ = r;
@@ -206,7 +185,6 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui) {
             });
         }
     }
-    // the shown published collection: what's waiting, and Publish
     if let Some(a) = shown.filter(|a| list.iter().any(|s| s["collections"].as_array().into_iter().flatten().any(|c| c["album"].as_u64() == Some(*a))))
     {
         status_line(app, ui, a);
@@ -259,7 +237,6 @@ fn status_line(app: &mut LccApp, ui: &mut egui::Ui, album: u64) {
     });
 }
 
-/// A service kind as people call it.
 fn kind_label(kind: &str, plugins: &[(String, String)]) -> String {
     match kind {
         lcc_publish::KIND_HARD_DRIVE => crate::i18n::tr("Hard Drive").to_string(),
@@ -273,7 +250,6 @@ fn kind_label(kind: &str, plugins: &[(String, String)]) -> String {
 }
 
 impl Form {
-    /// Show the form for a new service (`svc` None) or to edit `svc`, reading the choices.
     fn open(&mut self, app: &mut LccApp, svc: Option<&Value>) {
         let (coll_for, coll_name) = (self.coll_for.take(), std::mem::take(&mut self.coll_name));
         *self = Form { coll_for, coll_name, setup: true, ..Form::default() };
@@ -342,7 +318,6 @@ impl Form {
         }
     }
 
-    /// The kind's settings from the fields.
     fn settings(&self) -> Result<Value, String> {
         Ok(match self.kind.as_str() {
             lcc_publish::KIND_HARD_DRIVE => json!({"dir": self.dir.trim()}),
@@ -371,7 +346,6 @@ impl Form {
 fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
     let title = if form.editing.is_some() { "Edit Publish Service" } else { "New Publish Service" };
     ui.label(egui::RichText::new(crate::i18n::tr(title)).strong().size(12.0));
-    // the kind: fixed once the service exists
     let mut kinds: Vec<String> =
         [lcc_publish::KIND_HARD_DRIVE, lcc_publish::KIND_SFTP, lcc_publish::KIND_IMMICH].iter().map(|k| k.to_string()).collect();
     kinds.extend(form.plugins.iter().map(|(k, _)| k.clone()));
@@ -490,7 +464,6 @@ fn setup_form(app: &mut LccApp, ui: &mut egui::Ui, form: &mut Form) {
     });
 }
 
-/// Publish one collection: set up here, rendered and sent on a worker thread, recorded when done.
 pub fn publish(app: &mut LccApp, ctx: &egui::Context, album: u64) {
     if app.tasks.is_running(TASK) {
         app.toast(ctx, crate::i18n::tr("A publish is already running"));

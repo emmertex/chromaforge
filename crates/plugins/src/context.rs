@@ -411,7 +411,7 @@ pub trait JobReporter {
 }
 
 /// The error of a host call made after `job` was stopped.
-fn stopped(job: &dyn JobReporter) -> String {
+pub(crate) fn stopped(job: &dyn JobReporter) -> String {
     if job.shutting_down() { "shutting down".into() } else { "cancelled".into() }
 }
 
@@ -464,6 +464,9 @@ pub(crate) struct CallContext<'a> {
     pub read_only: bool,
     /// The job this call is part of (`None`: not a job; the `job.*` calls are refused).
     pub job: Option<&'a dyn JobReporter>,
+    /// Stops a non-job call ([`crate::PendingCall::run_stoppable`]: a background hook at app quit): once cancelled,
+    /// host calls fail as a stopped job's do and long waits end. `job.*` calls stay refused.
+    pub stop: Option<&'a dyn JobReporter>,
     /// What the user may be asked to allow: the manifest's request, less what no one may grant.
     pub askable: &'a Permissions,
     /// What the user said no to: refused quietly.
@@ -701,6 +704,9 @@ impl CallContext<'_> {
         }
         if method.starts_with("job.") && method != "job.spawn" {
             return self.job_call(method, p);
+        }
+        if let Some(halt) = self.stop.filter(|s| s.cancelled()) {
+            return Err(stopped(halt));
         }
         if let Some(job) = self.job {
             if job.cancelled() {
@@ -1235,13 +1241,14 @@ impl CallContext<'_> {
         }
         crate::safe_io::exists_check(&to, overwrite).map_err(|e| format!("{e} ({})", crate::paths::shown(&to)))?;
         let req = CopyRequest { from, to, expect_hash, overwrite };
-        let (job, deadline) = (self.job, self.deadline);
+        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
         let mut out_of_time = false;
         let mut tick = |done: u64| match job {
             Some(j) => {
                 j.progress(done, size, JobUnit::Bytes);
                 !j.cancelled()
             }
+            None if halt.is_some_and(|s| s.cancelled()) => false,
             None => {
                 out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
                 !out_of_time
@@ -1251,6 +1258,9 @@ impl CallContext<'_> {
         let r = self.host.copy_file(&req, &mut tick);
         if job.is_some() {
             self.paused = self.paused.saturating_add(started.elapsed());
+        }
+        if let Some(halt) = halt.filter(|s| r.is_err() && s.cancelled()) {
+            return Err(format!("fs.copy: {} (copying {})", stopped(halt), crate::paths::shown(&req.from)));
         }
         if out_of_time && r.is_err() {
             return Err(format!(
@@ -1401,10 +1411,11 @@ impl CallContext<'_> {
             ));
         }
         let req = self.prepare_run(p)?;
-        let (job, deadline) = (self.job, self.deadline);
+        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
         let mut out_of_time = false;
         let mut stop = || match job {
             Some(j) => j.cancelled(),
+            None if halt.is_some_and(|s| s.cancelled()) => true,
             None => {
                 out_of_time = deadline.is_some_and(|d| std::time::Instant::now() >= d);
                 out_of_time
@@ -1414,6 +1425,9 @@ impl CallContext<'_> {
         let r = self.host.run_program(req, &mut stop);
         if job.is_some() {
             self.paused = self.paused.saturating_add(started.elapsed());
+        }
+        if let Some(halt) = halt.filter(|s| r.is_err() && s.cancelled()) {
+            return Err(format!("{id}: {}; it goes on, and what it makes won't come back to this call", stopped(halt)));
         }
         if out_of_time && r.is_err() {
             return Err(format!(
@@ -1566,11 +1580,12 @@ impl CallContext<'_> {
         };
         // stops the transfer once the job is cancelled or (outside a job) the budget runs out;
         // in a job, its bytes go to the row
-        let (job, deadline) = (self.job, self.deadline);
+        let (job, deadline, halt) = (self.job, self.deadline, self.stop);
         let out_of_time = AtomicBool::new(false);
         let stop = || {
             let stop = match job {
                 Some(j) => j.cancelled(),
+                None if halt.is_some_and(|s| s.cancelled()) => true,
                 None => {
                     let late = deadline.is_some_and(|d| std::time::Instant::now() >= d);
                     out_of_time.store(late, Ordering::Relaxed);
@@ -1656,7 +1671,7 @@ impl CallContext<'_> {
             Err(lcc_net::NetError::Cancelled) if out_of_time.load(Ordering::Relaxed) => Err(format!(
                 "{M} {host}: the call's time budget ran out (a command declared as a job (\"job\": true) may transfer for as long as it takes)"
             )),
-            Err(lcc_net::NetError::Cancelled) => Err("cancelled".into()),
+            Err(lcc_net::NetError::Cancelled) => Err(job.or(halt).map_or_else(|| "cancelled".into(), stopped)),
             Err(lcc_net::NetError::UntrustedCertificate { .. }) => {
                 let (fp, why) = met.lock().unwrap_or_else(PoisonError::into_inner).clone().unwrap_or_default();
                 Err(self.untrusted(&host, &fp, &why))

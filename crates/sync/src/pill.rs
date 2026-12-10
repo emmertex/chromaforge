@@ -1,21 +1,13 @@
-//! The pill on a photo or a collection: two letters (where the original lives, how much of it is
-//! here) and an arrow (which way changes are still to travel).
-
 use serde::{Deserialize, Serialize};
 
 use crate::model::{Collection, Grant};
 
-/// Where the original lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Location {
-    /// This device owns the original.
     Local,
-    /// Another device owns the original.
     Remote,
-    /// An Immich server holds the original.
     Immich,
-    /// Every device holds the originals and may add to them.
     Equal,
 }
 
@@ -30,16 +22,12 @@ impl Location {
     }
 }
 
-/// How much of a photo is synced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Depth {
-    /// Neither the image nor a preview.
     #[default]
     None,
-    /// The owning device keeps the original; a preview (good for developing) travels.
     Preview,
-    /// The original travels.
     Full,
 }
 
@@ -53,21 +41,16 @@ impl Depth {
     }
 }
 
-/// Which way changes are still to travel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Status {
-    /// Nothing waits on either side.
     #[default]
     Synced,
-    /// This device has changes the others don't have yet.
     LocalAhead,
-    /// Another device has something this one hasn't fetched yet.
     RemoteAhead,
 }
 
 impl Status {
-    /// `↑` out, `↓` in, nothing when in step.
     pub fn arrow(self) -> Option<char> {
         match self {
             Status::Synced => None,
@@ -77,23 +60,19 @@ impl Status {
     }
 }
 
-/// What is shown on a photo or a collection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Pill {
     pub location: Location,
     pub depth: Depth,
     pub status: Status,
-    /// Travelling right now (the arrow pulses).
     pub syncing: bool,
 }
 
 impl Pill {
-    /// The two letters, e.g. `RF`.
     pub fn letters(&self) -> String {
         [self.location.letter(), self.depth.letter()].iter().collect()
     }
-    /// The letters and the arrow, e.g. `RF ↓`.
     pub fn text(&self) -> String {
         match self.status.arrow() {
             Some(a) => format!("{} {a}", self.letters()),
@@ -102,7 +81,6 @@ impl Pill {
     }
 }
 
-/// The letters of collection `c` on device `me`.
 pub fn of_collection(c: &Collection, me: &str) -> (Location, Depth) {
     if c.is_immich() {
         return (Location::Immich, c.take_of(me).depth());
@@ -120,8 +98,6 @@ pub fn of_collection(c: &Collection, me: &str) -> (Location, Depth) {
     (location, take.depth())
 }
 
-/// The letters of a photo in several collections: those of the collection that syncs the most
-/// of it (the first such, so the answer doesn't flicker).
 pub fn of_photo<'a>(collections: impl Iterator<Item = &'a Collection>, me: &str) -> Option<(Location, Depth)> {
     let mut best: Option<(Location, Depth)> = None;
     for c in collections.filter(|c| !c.gone()) {

@@ -1,5 +1,4 @@
-//! The `lcc-video` backend (pure-Rust FilmCraft decoders). Keeps the last clip's reader open so
-//! scrubbing and frame steps don't re-open the file.
+//! `lcc-video` backend. Caches the last clip's reader for scrubbing.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -9,7 +8,7 @@ use super::{FrameImage, FrameIter, VideoBackend, VideoInfo};
 #[derive(Default)]
 pub struct LccVideo {
     reader: Mutex<Option<(PathBuf, lcc_video::FrameReader)>>,
-    /// The last clip asked about by `can_play_audio` and the answer (opening its audio costs a demux).
+    /// Cached `(path, can_play_audio)` to avoid repeated demux.
     audio: Mutex<Option<(PathBuf, bool)>>,
 }
 

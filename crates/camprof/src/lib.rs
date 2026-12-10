@@ -1,21 +1,6 @@
-//! Camera profiling for the app: photograph a ColorChecker, and build a DNG Camera Profile
-//! (`.dcp`) for that camera from it.
-//!
-//! This is the profiling engine of RADcamProfiles (© RAD Films - Roman Alurkoff, MIT; relicensed
-//! here as MIT OR Apache-2.0 by its author), embedded without its raw readers and container codecs:
-//! the app's own decoders build the [`frame::RawFrame`] the chart is measured on, and the
-//! profile is written by [`lcc_raw::dcp::write`]. `NOTICE` and `assets/ATTRIBUTION.md` say what came over and
-//! where its data comes from.
-//!
-//! # Pipeline
-//!
-//! 1. [`find_chart`] looks for the chart by its colours (or [`refine`] moves hand-placed corners
-//!    onto it).
-//! 2. [`build`] measures the patches ([`reference::measure_rotated`]), evens out the light on the
-//!    chart ([`uneven::even_out`]), fits a forward matrix, a colour matrix and a correction table
-//!    ([`profile::fit`]), and expresses them as a DCP
-//!    ([`dcp::build`]): `ColorMatrix1`, `ForwardMatrix1` and a `ProfileHueSatMap`.
-//! 3. The [`Built`] report says how closely the profile reproduces each patch (CIEDE2000).
+//! Camera profiling from a ColorChecker raw frame to DCP (`lcc_raw::dcp::Dcp`).
+//! Provenance: RADcamProfiles engine (MIT OR Apache-2.0, © RAD Films - Roman Alurkoff). See `NOTICE` and `assets/ATTRIBUTION.md`.
+//! Pipeline: `find_chart`/`refine` -> `reference::measure_rotated` -> `uneven::even_out` -> `profile::fit` -> `dcp::build`.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 // The numerics below are a port: keep their long-hand style.
@@ -49,23 +34,17 @@ pub use reference::ChartCorners;
 
 use lcc_raw::dcp::Dcp;
 
-/// Generator name, for profile descriptions.
 pub const GENERATOR: &str = "the app camera profiling (RADcamProfiles engine)";
 
-/// How much of each patch's cell is sampled (the rest is margin against misplacement).
+/// Fraction of each patch cell sampled (margin against misplacement).
 pub const SAMPLE_FRACTION: f64 = 0.6;
 
-/// The calibration illuminants a chart photograph can be declared to be lit by.
 pub const ILLUMINANTS: &[&str] = &["D50", "D55", "D65", "D75", "A"];
 
-/// Why a profile could not be made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CamprofError {
-    /// The chart could not be found or the corners don't lie on it.
     NoChart(String),
-    /// An option is out of range (an unknown illuminant, empty name…).
     Options(String),
-    /// The measurement could not be fitted.
     Fit(String),
 }
 
@@ -79,27 +58,21 @@ impl core::fmt::Display for CamprofError {
 
 impl std::error::Error for CamprofError {}
 
-/// Where the chart lies in a frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Located {
-    /// Outer corners of the patch grid, in frame pixels, screen order (top left, top right, bottom
-    /// right, bottom left).
+    /// Outer grid corners in frame pixels, screen order (TL, TR, BR, BL).
     pub corners: ChartCorners,
-    /// Quarter turns 0 to 3: patch A01 at the top left, top right, bottom right or bottom left.
+    /// Quarter turns 0..3 (A01 at TL, TR, BR, BL).
     pub turns: u8,
-    /// How closely the cells' colours follow the chart's (−1 to 1), when found by them.
+    /// Colour pattern match score (-1..1).
     pub score: Option<f64>,
-    /// Which chart it is ([`reference::CHARTS`]).
     pub chart: &'static reference::Chart,
 }
 
-/// The chart assumed when none was found: the ColorChecker 24.
 pub fn chart() -> &'static reference::Chart {
     &reference::COLORCHECKER_CLASSIC
 }
 
-/// Look for a chart in `frame` by its colours (any position, size and quarter turn): every built-in chart
-/// ([`reference::CHARTS`]) is tried and the best match wins.
 pub fn find_chart(frame: &RawFrame) -> Option<Located> {
     reference::CHARTS
         .iter()
@@ -108,8 +81,7 @@ pub fn find_chart(frame: &RawFrame) -> Option<Located> {
         .map(|(found, chart)| Located { corners: found.corners, turns: found.quarter_turns % 4, score: Some(found.score), chart })
 }
 
-/// Move corners placed by hand onto the chart (`turns` is kept: the refinement cannot tell a grid
-/// from its half turn). `None` when they are too far from a chart.
+/// Snap hand-placed corners onto the chart (preserves `turns`). `None` if too far.
 pub fn refine(frame: &RawFrame, chart: &'static reference::Chart, corners: &ChartCorners, turns: u8) -> Option<Located> {
     if !corners.is_usable() {
         return None;
@@ -118,30 +90,23 @@ pub fn refine(frame: &RawFrame, chart: &'static reference::Chart, corners: &Char
     Some(Located { corners: placement.corners, turns: turns % 4, score: None, chart })
 }
 
-/// Which way round the chart lies inside corners placed by hand: the quarter turn whose matrix
-/// fit is best (the corners' shape only says upright or on its side).
+/// Best quarter turn (0..3) by matrix fit inside `corners`.
 pub fn orient(frame: &RawFrame, chart: &reference::Chart, corners: &ChartCorners) -> u8 {
     let start = corners.plausible_turns(chart)[0];
     let placement = align::Placement { corners: *corners, quarter_turns: start, variation: f64::NAN };
     align::resolve_orientation(frame, chart, &placement, &profile::FitOptions::default(), SAMPLE_FRACTION).placement.quarter_turns % 4
 }
 
-/// How to build a profile.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BuildOptions {
-    /// The light the chart was photographed under ([`ILLUMINANTS`]).
     pub illuminant: String,
-    /// "Photographic" (the default): colours match the chart, each keeping the lightness the camera
-    /// recorded. Off: "Reproduction", everything matches the chart exactly, lightness included.
+    /// True: photographic (preserves camera lightness); false: reproduction (exact chart lightness).
     pub natural: bool,
-    /// Fit a correction table (a `HueSatMap`) on top of the matrix.
+    /// Fit HueSatMap on top of matrix.
     pub correction_table: bool,
-    /// `UniqueCameraModel`: the camera, as raw converters name it.
     pub camera_model: String,
-    /// `ProfileName`.
     pub name: String,
-    /// Even out the light on the chart ([`uneven::even_out`]): divide out the falloff across the
-    /// card and subtract the glare on the patches, kept only when the grey ramp ends more linear.
+    /// Divide falloff and subtract glare; kept only if grey ramp becomes more linear.
     pub even_light: bool,
 }
 
@@ -151,51 +116,37 @@ impl Default for BuildOptions {
     }
 }
 
-/// One patch of the fit report.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PatchReport {
-    /// `A01`…`D06`.
     pub id: String,
-    /// "Dark Skin"…
     pub name: String,
-    /// CIEDE2000 through the whole profile.
+    /// CIEDE2000 (full profile).
     pub delta_e: f64,
-    /// CIEDE2000 through the matrix alone.
+    /// CIEDE2000 (matrix only).
     pub matrix_delta_e: f64,
-    /// The chart's value, CIELAB D50.
+    /// CIELAB D50.
     pub reference_lab: [f64; 3],
-    /// What the profile renders, CIELAB D50.
+    /// CIELAB D50.
     pub rendered_lab: [f64; 3],
 }
 
-/// A built profile and how well it fits the chart.
 #[derive(Clone, Debug)]
 pub struct Built {
-    /// The DCP.
     pub dcp: Dcp,
-    /// Where the chart was measured.
     pub located: Located,
-    /// Mean and largest CIEDE2000 over the patches used.
     pub mean_delta_e: f64,
     pub max_delta_e: f64,
-    /// Mean CIEDE2000 of the matrix alone.
     pub matrix_mean_delta_e: f64,
-    /// Patches measured and used (clipped or too-dark patches are left out).
     pub patches_read: usize,
     pub patches_used: usize,
-    /// The grey patches the white balance was taken from.
     pub neutral_ids: Vec<String>,
-    /// Per patch.
     pub patches: Vec<PatchReport>,
-    /// Notes worth showing.
     pub notes: Vec<String>,
-    /// The light it was calibrated for ([`ILLUMINANTS`]).
     pub illuminant: String,
-    /// The camera's signal for a neutral surface under that light (largest channel 1).
+    /// Camera signal for neutral under `illuminant` (max channel = 1).
     pub neutral: [f64; 3],
 }
 
-/// Measure the chart at `located` in `frame` and build a profile from it.
 pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result<Built, CamprofError> {
     let chart = located.chart;
     if !located.corners.is_usable() {
@@ -274,8 +225,6 @@ pub fn build(frame: &RawFrame, located: &Located, opts: &BuildOptions) -> Result
     })
 }
 
-/// How an illuminant reads in a profile's name and to people: D55 is "Daylight" (daylight and
-/// flash), A (StdA) is "Tungsten"; any other keeps its standard name.
 pub fn light_code(illuminant: &str) -> &str {
     match illuminant.trim().to_ascii_uppercase().as_str() {
         "A" | "STDA" => "Tungsten",
@@ -284,10 +233,7 @@ pub fn light_code(illuminant: &str) -> &str {
     }
 }
 
-/// A profile's name when none is given: `<camera> · <light(s)> · <Photo | Repro> · <date>`, e.g.
-/// `Canon EOS R5 C 71 · Daylight · Photo · 2026-10-13` or `Sony ILCE-9 SA · Tungsten + Daylight · Repro · 2026-10-13`
-/// (Photo: Photographic, Repro: Reproduction; see [`BuildOptions::natural`]). `lights` is one
-/// illuminant or `low + high`; an empty `date` is left out.
+/// Format: `<camera> · <light(s)> · <Photo | Repro> [· <date>]`.
 pub fn default_name(camera_model: &str, lights: &str, photographic: bool, date: &str) -> String {
     let lights = lights.split('+').map(light_code).collect::<Vec<_>>().join(" + ");
     let mut parts = vec![camera_model.trim().to_string(), lights, if photographic { "Photo".into() } else { "Repro".into() }];
@@ -298,9 +244,7 @@ pub fn default_name(camera_model: &str, lights: &str, photographic: bool, date: 
     parts.join(" · ")
 }
 
-/// A file name stem for a profile named `name`: ASCII letters, digits and `-`, everything else
-/// (spaces, dots, `·`, `+`, characters some system forbids) one `_`; at most 100 characters; never
-/// empty or a name Windows reserves.
+/// Sanitized filename stem (ASCII alphanumeric/`-`/`_`, max 100 chars, non-empty, non-reserved).
 pub fn file_stem(name: &str) -> String {
     let mut out = String::new();
     for c in name.chars() {
@@ -327,7 +271,6 @@ pub fn file_stem(name: &str) -> String {
     out
 }
 
-/// Correlated colour temperature (K) of a calibration illuminant ([`ILLUMINANTS`]).
 pub fn illuminant_cct(name: &str) -> Option<f64> {
     Some(match name.trim().to_ascii_uppercase().as_str() {
         "A" | "STDA" => 2856.0,
@@ -339,7 +282,7 @@ pub fn illuminant_cct(name: &str) -> Option<f64> {
     })
 }
 
-/// The calibration illuminant ([`ILLUMINANTS`]) nearest a colour temperature, in mired.
+/// Nearest [`ILLUMINANTS`] entry to `cct` in mired.
 pub fn nearest_illuminant(cct: f64) -> &'static str {
     if !cct.is_finite() || cct <= 0.0 {
         return "D55";
@@ -348,34 +291,24 @@ pub fn nearest_illuminant(cct: f64) -> &'static str {
     ILLUMINANTS.iter().copied().min_by(|a, b| off(a).total_cmp(&off(b))).unwrap_or("D55")
 }
 
-/// Two chart photos must be lit at least this far apart (in mired, 10⁶ / K) for a dual-illuminant
-/// profile: D50 and D65 are 46 apart, D65 and D75 21, StdA and D65 196.
+/// Minimum mired separation (10^6 / K) required for dual-illuminant profiles.
 pub const MIN_MIRED_APART: f64 = 25.0;
 
-/// One chart photo of a dual-illuminant profile.
 #[derive(Clone, Copy, Debug)]
 pub struct Shot<'a> {
     pub frame: &'a RawFrame,
     pub located: Located,
-    /// The light it was taken under ([`ILLUMINANTS`]).
     pub illuminant: &'a str,
 }
 
-/// A dual-illuminant profile: calibration 1 (the lower colour temperature) and 2.
+/// Dual-illuminant profile; `calibrations` ordered low-CCT first.
 #[derive(Clone, Debug)]
 pub struct BuiltDual {
-    /// The DCP, with `CalibrationIlluminant1/2`, `ColorMatrix1/2`, `ForwardMatrix1/2` and
-    /// `ProfileHueSatMapData1/2`.
     pub dcp: Dcp,
-    /// Each light's own fit and report, the lower colour temperature first.
     pub calibrations: [Built; 2],
 }
 
-/// Build a dual-illuminant profile from two chart photos under different lights (typically one
-/// daylight, one tungsten). Each is fitted on its own; the raw converter interpolates between the
-/// two by the photo's white balance (DNG 6.3, inverse colour temperature). Two photos under
-/// effectively the same light are refused rather than made into a profile with two copies of one
-/// calibration.
+/// Build a dual-illuminant profile from two shots >= `MIN_MIRED_APART` apart.
 pub fn build_dual(a: &Shot<'_>, b: &Shot<'_>, opts: &BuildOptions) -> Result<BuiltDual, CamprofError> {
     let (Some(ta), Some(tb)) = (illuminant_cct(a.illuminant), illuminant_cct(b.illuminant)) else {
         return Err(CamprofError::Options(format!("unknown illuminant (one of {})", ILLUMINANTS.join(", "))));
@@ -423,10 +356,7 @@ pub fn build_dual(a: &Shot<'_>, b: &Shot<'_>, opts: &BuildOptions) -> Result<Bui
     Ok(BuiltDual { dcp, calibrations: [low, high] })
 }
 
-/// The camera name raw converters match a DCP's `UniqueCameraModel` against, the way Adobe names
-/// cameras: the model alone when it already starts with the maker (`Canon EOS R5 C`), otherwise the
-/// maker's first word in title case, then the model (`Sony ILCE-9`). A DNG's own
-/// `UniqueCameraModel`, when the caller has it, takes precedence over this.
+/// `UniqueCameraModel` string: `model` if it starts with `make`'s first word, else `<TitleCase(make[0])> <model>`.
 pub fn camera_name(make: &str, model: &str) -> String {
     let (make, model) = (make.trim(), model.trim());
     if make.is_empty() {

@@ -11,12 +11,9 @@ use super::{CommandSpec, bad, bool_or, cmd, f64_or, has_active, ok, point, str_p
 use crate::segment::{Click, MAX_CLICKS};
 use crate::{Result, Session};
 
-/// A colour-range mask compares every pixel against every sample, so render and export cost is
-/// pixels x samples. The interactive sampler stops at 5; automation (`mask.add`/`mask.update`)
-/// passed its `samples` array straight through, so a few hundred samples on a large render hung.
+/// Cap color-range samples: render cost is pixels * samples (automation could pass hundreds).
 const MAX_COLOR_RANGE_SAMPLES: usize = 64;
 
-/// Caps a colour-range shape's sample list at [`MAX_COLOR_RANGE_SAMPLES`] (render cost is pixels x samples).
 fn cap_color_range_samples(shape: &mut MaskShape) {
     if let MaskShape::ColorRange { samples, .. } = shape {
         samples.truncate(MAX_COLOR_RANGE_SAMPLES);
@@ -108,8 +105,7 @@ fn shape_from(kind: &str, p: &Value, c: &str) -> Result<MaskShape> {
     })
 }
 
-/// The Landscape classes `mask.add {kind: "landscape"}` takes ("Select Landscape"): the first three the photo analysis
-/// finds, the rest need the EoMT scene model.
+/// First 3 use photo analysis; rest require EoMT scene model.
 pub const LANDSCAPE_CLASSES: &[&str] = &["sky", "water", "vegetation", "mountains", "architecture", "natural ground", "artificial ground"];
 
 /// The canonical Landscape class a name means (`Mountain`, `building`, `sand`, `road`…), `None` for anything else.
@@ -131,8 +127,7 @@ fn landscape_class(raw: &str) -> Option<&'static str> {
     }
 }
 
-/// The whole-mask Feather a new mask starts with: a People mask of the eyebrows alone comes soft (#1458), since
-/// the brows' thin hard-edged shape reads as drawn-on once adjusted, as in Lightroom; everything else starts at 0.
+/// Eyebrows-only People mask starts soft (#1458) to avoid drawn-on look; others start at 0.
 fn default_feather(shape: &MaskShape) -> f64 {
     match shape {
         MaskShape::People { parts, .. } if !parts.is_empty() && parts.iter().all(|n| n.eq_ignore_ascii_case("Eyebrows")) => EYEBROW_FEATHER,
@@ -172,10 +167,7 @@ enum Later {
     Recompute,
 }
 
-/// Compute the segmentation of a new AI shape (Object with clicks, Prompt) — or, in background
-/// mode, say what to queue. An Object without clicks stays empty until the photo is clicked
-/// (the photo is analyzed meanwhile); a Prompt that matches nothing is an error. Shapes given
-/// with their `seg` need no model.
+/// Resolve AI segmentation or queue for background worker; pre-supplied `seg` skips model.
 fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> {
     let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
     let background = s.segmenter.background;
@@ -219,7 +211,7 @@ fn resolve_ai(s: &mut Session, shape: &mut MaskShape, c: &str) -> Result<Later> 
         MaskShape::People { seg: None, .. } if background => return Ok(Later::Recompute),
         MaskShape::Concept { name, seg: None } if background => {
             s.segmenter.require_sam2()?;
-            if !s.concept_store().get(name).is_some_and(|c| !c.examples.is_empty()) {
+            if !s.concept_store_checked().map_err(ai_err)?.get(name).is_some_and(|c| !c.examples.is_empty()) {
                 return Err(ai_err(format!("no remembered object called “{name}” with examples")));
             }
             return Ok(Later::Recompute);
@@ -1742,7 +1734,10 @@ pub fn specs() -> Vec<CommandSpec> {
                 let mut dd = (*s.develop_of(id).unwrap_or_default()).clone();
                 // a brushed Remove stroke is rebuilt from its surroundings (no single source fits it)
                 let synthesised = spot.mode == SpotMode::Remove && lcc_pipeline::spots::brushed(&spot);
-                if spot.source_offset.is_none() && !synthesised && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat) {
+                if spot.source_offset.is_none()
+                    && !synthesised
+                    && !matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Flat | SpotMode::Cable)
+                {
                     // resolve the automatic source now: it gets a pin and stays put at every size
                     spot.source_offset = pick_source(s, id, &dd, &spot, None);
                 }

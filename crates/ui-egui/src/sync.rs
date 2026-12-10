@@ -1,9 +1,3 @@
-//! Synchronize Folder in the app: the folder is scanned on a worker thread (a network share can
-//! take minutes; no frame waits for it) while its dialog is open, and the dialog then says what
-//! changed and what to do about it. Synchronize runs `folder.synchronize`, which acts on exactly
-//! the scan the dialog showed (see `lcc_engine::sync`). Both the scan and the run show a row in the activity
-//! stack (issue #345); its ✕ stops them like the dialog's Cancel.
-
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -15,21 +9,16 @@ use crate::LccApp;
 use crate::state::{Dialog, SyncCounts};
 use crate::theme::Tokens;
 
-/// A running scan of the dialog's folder.
 pub struct SyncTask {
     path: String,
-    /// What the dialog calls the folder (its row's detail).
+
     name: String,
     progress: Arc<SyncProgress>,
     rx: std::sync::mpsc::Receiver<FolderChanges>,
-    /// Its row in the activity stack; ✕ cancels the scan and closes the dialog.
+
     guard: TaskGuard,
 }
 
-/// What a scan's row shows: (done, of how many, detail). While the folder is listed, which comes
-/// first and on a network share can take minutes, a bar that moves on its own and how many
-/// folders and files were listed (a count stuck at "0 of 64085" looks like a scan that stopped);
-/// then the files and photos checked.
 pub(crate) fn scan_row(progress: &SyncProgress, name: &str) -> (u64, u64, String) {
     match progress.listing() {
         Some((folders, files)) => (0, 0, format!("{} · {name}", listing_text(folders, files))),
@@ -44,7 +33,6 @@ fn listing_text(folders: usize, files: usize) -> String {
     crate::i18n::tr_format!("Listing folders (folders: {folders}, files: {files})", folders = folders, files = files)
 }
 
-/// Open the dialog for folder `path` (called `name` in it) and start scanning.
 pub fn open(app: &mut LccApp, path: &str, name: &str, disk: bool) -> Result<(), String> {
     cancel(app);
     let input = SyncInput::new(&mut app.session, path, disk).map_err(|e| e.to_string())?;
@@ -68,7 +56,7 @@ pub fn open(app: &mut LccApp, path: &str, name: &str, disk: bool) -> Result<(), 
         disk,
         counts: None,
         import_new: d.import_new,
-        // as the library's setting was last left
+
         import_duplicates: app.session.import_defaults.import_duplicates,
         relink_moved: d.relink_moved,
         remove_missing: d.remove_missing,
@@ -77,8 +65,6 @@ pub fn open(app: &mut LccApp, path: &str, name: &str, disk: bool) -> Result<(), 
     Ok(())
 }
 
-/// Stop a running scan and let go of a finished one the dialog made (one an agent made with
-/// `folder.scanChanges` is the agent's).
 fn cancel(app: &mut LccApp) {
     if let Some(t) = app.sync.take() {
         t.progress.files.cancel.store(true, Ordering::Relaxed);
@@ -88,8 +74,6 @@ fn cancel(app: &mut LccApp) {
     }
 }
 
-/// Collect a finished scan into the dialog (called every frame). A scan whose dialog was closed
-/// is cancelled.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let open_for = match &app.ui.dialog {
         Some(Dialog::SynchronizeFolder { path, .. }) => Some(path.clone()),
@@ -107,7 +91,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     if task.guard.is_cancelled() {
-        // ✕ on its row: a scan stopped part-way has nothing to show
         cancel(app);
         app.ui.dialog = None;
         return;
@@ -144,8 +127,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// How far the scan is: the folders and files listed while it lists the folder, else the files
-/// and photos checked (done, of how many).
 enum ScanStage {
     Listing(usize, usize),
     Checking(usize, usize),
@@ -161,7 +142,6 @@ fn progress(app: &LccApp) -> Option<ScanStage> {
     })
 }
 
-/// The dialog's body.
 pub fn body(app: &LccApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     let Dialog::SynchronizeFolder { path, name, counts, import_new, import_duplicates, relink_moved, remove_missing, read_metadata, .. } = dlg else {
         return;
@@ -193,7 +173,7 @@ pub fn body(app: &LccApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     };
     let count = |text: &str, n: usize| format!("{} ({n})", crate::i18n::tr(text));
     let dim = |ui: &mut egui::Ui, s: &str| ui.label(egui::RichText::new(s).color(t.text_dim));
-    // the files skipped for being in the library elsewhere (`dups` of them), and those that can't be read
+
     let skipped = |ui: &mut egui::Ui, dups: usize| {
         if dups > 0 {
             dim(ui, &count("Skipped: files already in the catalog elsewhere", dups));
@@ -203,14 +183,11 @@ pub fn body(app: &LccApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
         }
     };
     if c.up_to_date() {
-        // nothing to choose: the answer takes the choices' place, and the one button closes
-        // (`only_shows`)
         ui.label(crate::i18n::tr("The catalog is up to date with this folder."));
         skipped(ui, c.duplicates);
         return;
     }
-    // (the copies of library photos come in with the new ones when the box under is unticked; a copy
-    // of a photo in Recently Deleted never does: that photo is restored from there)
+
     let incoming = c.new.saturating_add(if *import_duplicates { c.copies } else { 0 });
     choice(ui, import_new, incoming, count("Import new photos", incoming), "syncImportNew");
     if c.copies > 0 {
@@ -240,12 +217,6 @@ pub fn body(app: &LccApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
     skipped(ui, if *import_duplicates { c.duplicates.saturating_sub(c.copies) } else { c.duplicates });
 }
 
-/// Synchronize with the dialog's choices: the scan the dialog showed is handed to a worker
-/// thread at once ([`SyncRun`]); nothing is read from disk on the UI thread. A scan that went
-/// stale (the folder's photos changed meanwhile) is refused and made again, keeping the choices.
-/// A folder where nothing would be brought in, relinked, removed or read with these choices has
-/// nothing to hand over: confirming it only closes the dialog (keeping the choice about files
-/// already in the library).
 pub fn confirm(app: &mut LccApp, dlg: &Dialog) -> Result<Value, String> {
     let Dialog::SynchronizeFolder {
         path,
@@ -262,9 +233,7 @@ pub fn confirm(app: &mut LccApp, dlg: &Dialog) -> Result<Value, String> {
     else {
         return Err("the folder is still being scanned".into());
     };
-    // (before the busy checks: nothing is imported or written, so a running import or
-    // synchronize can't clash with it, and the dialog closes either way. Like every result the
-    // dialog shows, it is the scan's: a file added since is found by the next Synchronize)
+
     if counts.nothing_to_do(*import_new, *import_duplicates) {
         remember_import_duplicates(app, *import_duplicates);
         return Ok(json!({"upToDate": true}));
@@ -272,7 +241,7 @@ pub fn confirm(app: &mut LccApp, dlg: &Dialog) -> Result<Value, String> {
     if app.sync_run.is_some() {
         return Err(crate::i18n::tr("A folder is already being synchronized").to_string());
     }
-    // (an import readies its files against the library as it was: both could add the same file)
+
     if app.import.is_some() {
         return Err(crate::i18n::tr("Wait for the import to finish").to_string());
     }
@@ -292,7 +261,6 @@ pub fn confirm(app: &mut LccApp, dlg: &Dialog) -> Result<Value, String> {
     let (work, commit) = match started {
         Ok(halves) => halves,
         Err(e) => {
-            // look again, in the background, keeping what was ticked
             if open(app, path, name, *disk).is_ok()
                 && let Some(Dialog::SynchronizeFolder {
                     import_new: i,
@@ -312,16 +280,12 @@ pub fn confirm(app: &mut LccApp, dlg: &Dialog) -> Result<Value, String> {
     Ok(json!({"started": true}))
 }
 
-/// Run a readied synchronize in the background ([`SyncRun`]): Synchronize Folder's, or a
-/// poll's adding of a folder's new files (`crate::folder_poll`).
 pub(crate) fn start_run(app: &mut LccApp, name: String, work: lcc_engine::sync::SyncWork, commit: SyncCommit) {
     let progress = Arc::new(SyncProgress::default());
     let crashed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (tx, rx) = std::sync::mpsc::channel();
     let (p, c) = (progress.clone(), crashed.clone());
     let job = move || {
-        // (a panic in the work ends it; what was handed over is still committed, and the end
-        // says it failed)
         if lcc_engine::guard::catch("synchronize", || work.run(&p, |step| tx.send(step).is_ok())).is_err() {
             c.store(true, Ordering::Relaxed);
         }
@@ -335,8 +299,6 @@ pub(crate) fn start_run(app: &mut LccApp, name: String, work: lcc_engine::sync::
     app.sync_run = Some(SyncRun { name, progress, crashed, rx, commit: Some(commit), stopping: false, not_saved: Vec::new(), guard });
 }
 
-/// The library remembers the choice about files already in it for the next Synchronize (and the
-/// next time this dialog opens).
 fn remember_import_duplicates(app: &mut LccApp, import_duplicates: bool) {
     if import_duplicates != app.session.import_defaults.import_duplicates
         && let Err(e) = app.run("library.preferences", json!({"import": {"importDuplicates": import_duplicates}}))
@@ -345,30 +307,26 @@ fn remember_import_duplicates(app: &mut LccApp, import_duplicates: bool) {
     }
 }
 
-/// A synchronize at work: the file-system half on a worker thread, its steps committed here
-/// between frames ([`poll_run`]).
 pub struct SyncRun {
     name: String,
     progress: Arc<SyncProgress>,
-    /// The work ended in a panic (logged).
+
     crashed: Arc<std::sync::atomic::AtomicBool>,
     rx: std::sync::mpsc::Receiver<SyncStep>,
-    /// Steps that went into the catalog but could not be saved (a full disk…), and why.
+
     not_saved: Vec<String>,
     commit: Option<SyncCommit>,
-    /// Cancel was pressed: nothing new is started; what was readied is still committed. Whether
-    /// that left work undone is decided when the worker ends.
+
     stopping: bool,
-    /// Its row in the activity stack (its ✕ is Cancel).
+
     guard: TaskGuard,
 }
 
 impl SyncRun {
-    /// (done, of how many) — for a progress row.
     pub fn counts(&self) -> (usize, usize) {
         self.progress.counts()
     }
-    /// Stop after the piece in progress.
+
     pub fn cancel(&mut self) {
         self.stopping = true;
         self.progress.files.cancel.store(true, Ordering::Relaxed);
@@ -376,16 +334,11 @@ impl SyncRun {
 }
 
 impl Drop for SyncRun {
-    /// A dropped run (the app closing) stops its worker at the next piece.
     fn drop(&mut self) {
         self.progress.files.cancel.store(true, Ordering::Relaxed);
     }
 }
 
-/// Tests: a synchronize whose worker is over once the returned sender is dropped, having done
-/// `done` of `total` pieces of work (what [`SyncRun::counts`] says): the end of a run, without a
-/// real folder to race against. It has nothing to commit; the caller cancels it (or not) before
-/// the drop.
 #[cfg(test)]
 pub(crate) fn ending_run(app: &mut LccApp, name: &str, (done, total): (usize, usize)) -> std::sync::mpsc::Sender<SyncStep> {
     let progress = Arc::new(SyncProgress::default());
@@ -408,8 +361,6 @@ pub(crate) fn ending_run(app: &mut LccApp, name: &str, (done, total): (usize, us
     tx
 }
 
-/// Commit what the worker readied (called every frame); when it is done, one undo step and a
-/// word on what happened.
 pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
     let Some(run) = app.sync_run.as_mut() else { return };
     ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -429,7 +380,6 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut commit) = run.commit.take() else { return };
     let mut not_saved = Vec::new();
     for step in steps {
-        // (a step that went in but couldn't be saved — a full disk — is said at the end)
         if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
             commit.apply(s, step);
             Ok(Value::Null)
@@ -443,8 +393,7 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
         run.commit = Some(commit);
         return;
     }
-    // The worker is over, so its counts are final. A Cancel that came after the last piece was
-    // handed over left nothing undone: that run finished.
+
     let (done, total) = run.counts();
     let (name, stopped, crashed, mut not_saved) =
         (run.name.clone(), run.stopping && done < total, run.crashed.load(Ordering::Relaxed), std::mem::take(&mut run.not_saved));
@@ -472,7 +421,7 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
             .filter(|(_, n)| *n > 0)
             .map(|(what, n)| format!("{} {n}", crate::i18n::tr(what)))
             .collect();
-    // how it ended comes first: never "up to date" for a run that was stopped or failed
+
     if crashed {
         parts.insert(0, crate::i18n::tr("Stopped by an error (see the log)").to_string());
     } else if stopped {

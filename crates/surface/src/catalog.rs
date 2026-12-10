@@ -1,11 +1,3 @@
-//! Every action a control can be given, in categories: the editor's action picker and the
-//! actions a surface plugin lists in its own app (the Logi Options+ actions panel), so a user can
-//! put the app actions on keys and dials there too.
-//!
-//! Each entry has a stable `key` (`v.light.exposure`, `c.photo.rate.rating-5`, `s.applyToSelected`)
-//! that plugins store in their own profiles; it is made from the binding alone, so it stays the
-//! same between the app versions as long as the binding does.
-
 use serde::Serialize;
 use serde_json::Value;
 
@@ -13,27 +5,19 @@ use crate::binding::{Binding, Modifier};
 use crate::devices::PageGroup;
 use crate::targets::{TargetKind, all_targets};
 
-/// One action.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
-    /// Stable id (see the module docs).
     pub key: String,
-    /// The category (English; hosts translate it).
     pub group: &'static str,
-    /// The action's name (English; hosts translate it or use a better label of their own).
     pub label: String,
-    /// The icon (`surface.icons` returns its SVG).
     pub icon: Option<&'static str>,
-    /// A value (turned on a dial) rather than something a key does once.
     pub value: bool,
     pub binding: Binding,
 }
 
-/// Categories of key actions, in the order lists show them.
 pub const COMMAND_GROUPS: &[&str] = &["Rating & Labels", "Browse & Select", "Edit", "Tools", "Masking", "View", "Photo", "Control Surface", "Other"];
 
-/// The category of a key action.
 pub fn command_group(b: &Binding) -> &'static str {
     let Binding::Command { command, .. } = b else { return "Control Surface" };
     let head = command.split('.').next().unwrap_or("");
@@ -55,7 +39,6 @@ pub fn command_group(b: &Binding) -> &'static str {
     }
 }
 
-/// A short, safe slug of a JSON value for keys (`5`, `red`, `none`, `true`).
 fn slug(v: &Value) -> String {
     let raw = match v {
         Value::Null => "none".to_string(),
@@ -65,7 +48,6 @@ fn slug(v: &Value) -> String {
     raw.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(32).collect()
 }
 
-/// The stable key of a binding.
 pub fn key_of(b: &Binding) -> String {
     match b {
         Binding::Value { target } => format!("v.{target}"),
@@ -104,7 +86,6 @@ fn group_suffix(g: Option<PageGroup>) -> &'static str {
     }
 }
 
-/// The surface's own actions (pages, modifiers, toggles).
 fn surface_actions() -> Vec<Binding> {
     vec![
         Binding::PageNext { group: Some(PageGroup::Keys) },
@@ -120,8 +101,6 @@ fn surface_actions() -> Vec<Binding> {
     ]
 }
 
-/// Every action: the dial values (develop panels in order, then masks, brush, Remove and view),
-/// then the key actions by category. Keys are unique.
 pub fn entries() -> Vec<Entry> {
     let mut out: Vec<Entry> = all_targets()
         .into_iter()
@@ -141,7 +120,6 @@ pub fn entries() -> Vec<Entry> {
             }
         })
         .collect();
-    // key actions: TactileBridge's list as the app maps it, then what the built-in profiles use
     let mut commands: Vec<Binding> = crate::tactilebridge::COMMANDS.iter().filter_map(|k| crate::tactilebridge::binding_of(k)).collect();
     for p in crate::defaults::profiles() {
         commands.extend(p.base.values().cloned());
@@ -168,18 +146,15 @@ pub fn entries() -> Vec<Entry> {
     out
 }
 
-/// [`entries`], built once.
 pub fn cached() -> &'static [Entry] {
     static ALL: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
     ALL.get_or_init(entries)
 }
 
-/// The entry with this key.
 pub fn find(key: &str) -> Option<Entry> {
     cached().iter().find(|e| e.key == key).cloned()
 }
 
-/// The entry of a binding, if the catalogue has it.
 pub fn of(b: &Binding) -> Option<&'static Entry> {
     let key = key_of(b);
     cached().iter().find(|e| e.key == key)

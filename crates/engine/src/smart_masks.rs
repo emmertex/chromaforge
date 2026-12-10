@@ -23,7 +23,6 @@ use crate::people_smart::Resolved;
 /// A face box `[x0, y0, x1, y1]` (normalized, oriented) and the person's name, if any.
 type Face = ([f64; 4], Option<String>);
 
-/// The faces on photo `id`, left to right.
 fn faces(s: &Session, id: PhotoId) -> Vec<Face> {
     let Some(p) = s.catalog.photo(id) else { return Vec::new() };
     let mut f: Vec<Face> = p
@@ -56,7 +55,6 @@ fn union(boxes: impl Iterator<Item = [f64; 4]>) -> Option<[f64; 4]> {
 /// What completing a photo's recipes found.
 #[derive(Debug, Default, PartialEq)]
 pub struct Completed {
-    /// Components changed.
     pub changed: usize,
     /// What couldn't be found, for the user.
     pub notes: Vec<String>,

@@ -117,6 +117,23 @@ fn red_eye_commands_controls_update_and_catchlight() {
     assert_eq!(lcc_develop::DevelopSettings::from_json(&d.to_json()).unwrap(), d);
 }
 
+/// Point-curve channel names match `develop.curve`/`curve.reset`: `rgb` and `luma` alias the master curve; a
+/// misspelling is refused, not read as the master curve.
+#[test]
+fn targeted_adjustment_takes_the_shared_channel_names_and_refuses_a_misspelling() {
+    let mut s = demo();
+    let before = active_dev(&s);
+    let e = s.execute("develop.targeted", &json!({"target": "curve", "channel": "gren", "x": 0.5, "y": 0.35, "delta": 12.75})).unwrap_err();
+    assert!(e.to_string().contains("channel must be"), "{e}");
+    assert_eq!(active_dev(&s), before, "a refused call changes nothing");
+    for name in ["master", "rgb", "luma"] {
+        let r = s.execute("develop.targeted", &json!({"target": "curve", "channel": name, "x": 0.5, "y": 0.35, "delta": 12.75})).unwrap();
+        assert!(r.get("curve.master").is_some(), "{name}: {r}");
+    }
+    let r = s.execute("develop.targeted", &json!({"target": "curve", "channel": "red", "x": 0.5, "y": 0.35, "delta": 12.75})).unwrap();
+    assert!(r.get("curve.red").is_some(), "{r}");
+}
+
 #[test]
 fn targeted_adjustment_on_curve_and_mixer() {
     let mut s = demo();

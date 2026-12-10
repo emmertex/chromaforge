@@ -1,5 +1,3 @@
-//! Check painted text as well as widget rectangles: custom painters can overflow a valid widget.
-
 use egui::{Rect, pos2, vec2};
 use serde_json::json;
 
@@ -56,7 +54,6 @@ fn masking_tile_labels_fit_without_eliding_at_supported_panel_widths() {
     }
     for locale in [Locale::En, Locale::De, Locale::PtBr] {
         for width in [250.0, 270.0, 330.0, 520.0] {
-            // (the high-density pass only at the narrowest width, where a label is closest to its tile's edge)
             for &scale in if width == 250.0 { &[1.0_f32, 2.0][..] } else { &[1.0_f32][..] } {
                 let (texts, widgets) = panel(width, scale, locale, false);
                 for (kind, label) in [("background", "Background"), ("luminanceRange", "Luminance"), ("prompt", "Describe")] {
@@ -86,7 +83,7 @@ fn masking_long_names_and_describe_controls_stay_inside_the_panel() {
         for width in [250.0, 270.0, 520.0] {
             let (texts, widgets) = panel(width, 2.0, locale, true);
             let row = widgets.iter().find(|(id, _)| id == "mask:1").unwrap().1;
-            // the name in the mask row (the panel also titles the mask's sliders with it, above)
+
             let name = texts.iter().find(|t| t.galley.job.text == LONG_NAME && row.y_range().contains(t.pos.y + 1.0)).unwrap();
             assert!(name.galley.elided, "long mask names should be elided");
             assert!(
@@ -96,7 +93,7 @@ fn masking_long_names_and_describe_controls_stay_inside_the_panel() {
             let field = widgets.iter().find(|(id, _)| id == "maskDescribe").unwrap().1;
             let button = widgets.iter().find(|(id, _)| id == "button:maskDescribeGo").unwrap().1;
             assert!(field.right() <= button.left(), "the prompt must not overlap Select");
-            // (inside the panel's 12 pt left and 16 pt right margins)
+
             assert!(field.left() >= 12.0 && button.right() <= width - 16.0, "{locale:?} {width}: {field:?} {button:?}");
         }
     }

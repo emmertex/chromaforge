@@ -1,38 +1,29 @@
 # Release versions
 
-Releases are numbered by the week they ship, not by `0.x` semantic versions. The last numbered release was 0.9.6.
+ISO-week calendar versioning (last `0.x` release was `0.9.6`).
 
-## Scheme
+## Format: `vYY.WW.B`
 
-`vYY.WW.B`: the ISO week-numbering year (two digits), the ISO week (1–53), and the release's number within that
-week, from 1. The counter starts again at 1 each week. The tag and the version are the same string (the tag adds
-`v`), with no leading zeros, so it is a valid semantic version everywhere.
+- `YY`: 2-digit ISO week-numbering year (**not** calendar year — e.g. 2027-01-01 is `v26.53.n`; 2025-12-30 is `v26.1.n`; obtain via `date +%G.%V`).
+- `WW`: ISO week `1–53`, no leading zeros.
+- `B`: 1-based release counter within that week.
+- Tag: `vYY.WW.B`; version string: `YY.WW.B`; prerelease: `-rcN` (e.g. `v26.43.4-rc1`); changelog: `docs/changelog/<version>.md`.
+- Sort numerically (`git tag --sort=v:refname`), not lexicographically (`26.9` vs `26.10`).
 
-| Release | Tag | Version |
+| Example | Tag | Version |
 |---|---|---|
-| first in week 43 of 2026 | `v26.43.1` | `26.43.1` |
-| fourth that week (22 Oct 2026) | `v26.43.4` | `26.43.4` |
-| first in week 1 of 2027 | `v27.1.1` | `27.1.1` |
+| First in week 43 of 2026 | `v26.43.1` | `26.43.1` |
+| Fourth in week 43 of 2026 (22 Oct 2026) | `v26.43.4` | `26.43.4` |
+| First in week 1 of 2027 | `v27.1.1` | `27.1.1` |
 
-**Use the ISO week-year, not the calendar year.** Around New Year the two differ: 1 Jan 2027 is in week 53 of 2026
-(`v26.53.n`), and 30 Dec 2025 is in week 1 of 2026 (`v26.1.n`). Taking the calendar year there would put a release
-behind the one before it. `date +%G.%V` prints the year and week (`2026.43`).
+## Package compatibility
 
-A prerelease is `-rcN` on the version it leads up to (`v26.43.4-rc1`). The changelog file is
-`docs/changelog/26.43.4.md`. Compared as numbers (`git tag --sort=v:refname`), every release is newer than the one
-before. Compared as plain text it isn't (`26.9` vs `26.10`).
-
-## Package formats
-
-- **Windows MSI** `ProductVersion` (`major.minor.build`, major and minor ≤ 255, build ≤ 65535): fits.
-- **Android:** `versionName` is the version. `versionCode` keeps its formula `YY·10⁶ + WW·10⁴ + B·100 + 99`,
-  and `-rcN` uses `N` in place of 99 (`26.43.4` → 26 430 499). This allows up to 99 releases a week and fits under
-  Android's 2 100 000 000 limit until year 2099.
-- **macOS** `CFBundleShortVersionString` / `CFBundleVersion` (three integers): fits.
-- **Cargo, the in-app updater, `.deb`, `.rpm`, Flatpak / AppStream:** ordinary `X.Y.Z` and compared correctly.
+- **Windows MSI** `ProductVersion` (`major≤255`, `minor≤255`, `build≤65535`): compatible.
+- **Android**: `versionName` = version; `versionCode = YY·10⁶ + WW·10⁴ + B·100 + 99` (uses `N` instead of `99` for `-rcN`, e.g. `26.43.4` → `26430499`). Supports ≤99 releases/week, stays under `2,100,000,000` until 2099.
+- **macOS** (`CFBundleShortVersionString` / `CFBundleVersion`), Cargo, updater, `.deb`, `.rpm`, Flatpak/AppStream: standard 3-int `X.Y.Z`.
 
 ## Release steps
 
-1. `date +%G.%V` gives `YY.WW` (drop the century, and any leading zero from the week).
-2. B is one more than the latest `vYY.WW.*` tag, or 1 if there is none.
-3. Set `version` in the root `Cargo.toml`, then release as before (`cargo xtask notes --release <version>`).
+1. Run `date +%G.%V` → `YY.WW` (strip century and leading week zero).
+2. Set `B` = latest `vYY.WW.*` tag + 1 (or `1` if none).
+3. Update `version` in root `Cargo.toml` and run `cargo xtask notes --release <version>`.

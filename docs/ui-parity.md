@@ -1,171 +1,74 @@
-| 2026-10-25 | minor | Shortcuts: Shift+Up / Shift+Down and Ctrl+Shift+arrows extend the selection in the two library grids, with keyboard tests |# UI parity
+# UI parity
 
-> **Last updated:** 2026-10-23 · **Change:** patch (upstream merge: context menus move instead of flashing, issue #1877); minor (upstream: diagnostic overlays noted as the zoom row's remainder; brush A / B presets; zoom row: overlays and soft proofing sharp at 1:1; gap closed; canvas tools by keyboard; focus-order test; ~50 unnamed hand-drawn widgets named) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+Assessment of UI/UX vs Lightroom Classic / Lightroom desktop. Menu/shortcut rows live in [parity-checklist.md](parity-checklist.md) (sections Y, Z, Classic keys); visual references in `plan/lightroom/` (`10-observed-ui.md` + screenshots, gitignored).
 
-How the app's interaction compares with Lightroom's: views, panels, tools and handles, modifier
-keys, shortcuts, zoom, context menus and feel. Rows for individual menu items and shortcuts live in
-[parity-checklist.md](parity-checklist.md) (sections Y and Z, Classic keys); this page is the
-assessment and the notes that don't fit a row. Visual reference for agents: `plan/lightroom/`
-(local, gitignored; `10-observed-ui.md` and screenshots).
+## Counts (2026-10-10)
 
-## Measured counts (2026-10-10)
+- Engine commands: 226 (`crates/engine/src/cmd/`, 30 modules).
+- UI commands: 143 (`UI_COMMANDS`, `crates/ui-egui/src/menus.rs`, 73 shortcutted) + 10 language commands + 23 `ALIASES` (`crates/ui-egui/src/shortcuts.rs`) + keymap editor.
+- Develop controls: 122 + 10 indexed templates (`crates/develop/src/controls.rs`).
+- Checklist: menus 95.3% (86 rows), desktop shortcuts 94.4% (81 rows), Classic extras 48.2% (82 rows).
+- Modules/sites: 31 panel modules (`crates/ui-egui/src/panels/`), 26+ context-menu sites.
 
-- 226 engine commands (`crates/engine/src/cmd/`, 30 modules) and 143 UI commands (`UI_COMMANDS` in
-  `crates/ui-egui/src/menus.rs`, 73 with a shortcut) plus 10 language commands; 23 secondary
-  shortcut bindings (`ALIASES`, `crates/ui-egui/src/shortcuts.rs`); a keymap editor.
-- 122 develop controls plus 10 indexed templates (`crates/develop/src/controls.rs`).
-- Checklist: menus 95.3% (86 in-scope rows), desktop shortcuts 94.4% (81 rows), Classic extras
-  48.2% (82 rows), measured by recounting [parity-checklist.md](parity-checklist.md).
-- 31 panel modules (`crates/ui-egui/src/panels/`), 26 context-menu sites.
+## Area assessment
 
-## Assessment by area
-
-| Area | Target | The app | Ready | Main gaps |
+| Area | Target | App | Ready | Gaps |
 |---|---|---|---:|---|
-| Layout and views | Lightroom: grid / detail / edit; Classic: Library, Develop, Map, Book, Slideshow, Print, Web modules, filmstrip, panels | Lightroom-style single window: Photo Grid, Square Grid, Detail, Compare, Survey (≤ 48), Before / After, People, quick slideshow, second window, filmstrip | 75% | no Classic module switcher (by design) or output modules; dark theme only |
-| Develop panels and sliders | Light, Color, Effects, Detail, Optics, Geometry, Lens Blur, Calibration | every global slider; scrub, double-click reset, Alt-drag previews where implemented | 80% | Lens Blur, Calibration panel depth; slider feel (acceleration, fine Shift-drag) unmeasured |
-| Crop, Upright, transform handles | handles, aspect lock, angle, overlays (O / ⇧O), guided Upright | ✅ all of them; overlay cycle on ⇧O | 85% | crop opacity of cut-out area (15.5) |
-| Masking tools | brush (A / B, flow, density, auto mask, pressure), linear / radial, range masks, AI masks, pins | brush, linear, radial, colour / luminance range, add / subtract / intersect / invert, masks panel, pins | 65% | no pen pressure, no depth range, AI masks |
-| Remove / heal | content-aware remove, heal, clone, visualize spots | heal, clone, auto source, visualize spots, red / pet eye | 65% | content-aware (patch synthesis) remove, generative remove, detect distractions |
-| Zoom and navigation | Fit / Fill / 1:1 / 2:1 … 11:1, Navigator, spacebar pan | Fit to 800%, pinch zoom, pan, Navigator-like, Space-held hand over tools | 90% | original-pixel detail at 1:1–8:1 everywhere: loupe, Before/After, mask overlays, soft proofing, Compare and Reference are tiled zoom windows (LR-VIEW-ZOOM); left: diagnostic overlays (Visualize Spots, Point Color range, HDR range) render the whole frame instead of a zoom window |
-| Library culling and metadata | ratings, flags, labels with keys, painter, keywording, metadata panel, filter bar | ratings / flags / labels and advance, keyword list and sets, keywording box, metadata fields, smart albums, filter bar | 85% | painter tool, quick collection, some Classic keys |
-| Shortcuts | Lightroom desktop and Classic keymaps | Lightroom-desktop keymap with Classic additions, editable | 85% | deliberate differences below; no Classic keymap layer |
-| Context menus | everywhere | 31 sites (grid, filmstrip, albums, folders, keywords, masks, presets, text fields…), all through `widgets::context_menu` (`crates/ui-egui/src/widgets.rs`): a right-click elsewhere while a menu is open closes it and opens the menu there, also on the same widget (issue #1877: that one flashed at the new spot and closed, as egui counts the opening click as a click while open) | 70% | unaudited against Lightroom's menus item by item |
-| Text fields | native editing behaviour | custom text field (LR-BEHAV-TEXTFIELD) | 70% | IME and selection edge cases |
-| Accessibility | VoiceOver / Narrator, keyboard navigation | AccessKit tree audited by a test in every view, Develop tool and the main dialogs: every control named, sliders with value, range and Increment / Decrement, dialogs titled, tool sliders reachable with Tab; crop handles, spots, gradient handles and mask pins by keyboard | 75% | brush strokes and red-eye ellipses need the pointer; not tried with a real screen reader ([audit](#accessibility-audit)) |
-| Feel and responsiveness | GPU-interactive sliders (15.3) | ≤ 16 ms slider budget on GPU; background renders | 75% | colour NR at half resolution, 100k-photo grid test |
-| **UI/UX overall** | | | **~70%** | estimated, weighted by use (develop and library 60%, tools 25%, rest 15%) |
+| Layout & views | Lr grid/detail/edit; Classic modules | Photo Grid, Square Grid, Detail, Compare, Survey (≤48), Before/After, People, quick slideshow, second window, filmstrip | 75% | no Classic module switcher (by design) or output modules; dark theme only |
+| Develop panels & sliders | Light, Color, Effects, Detail, Optics, Geometry, Lens Blur, Calibration | all global sliders; scrub, double-click reset, Alt-drag previews | 80% | Lens Blur, Calibration depth; slider feel/Shift-drag unmeasured |
+| Crop, Upright, handles | handles, aspect lock, angle, overlays (`O`/`⇧O`), guided Upright | all implemented; overlay cycle on `⇧O` | 85% | crop cutout opacity (15.5) |
+| Masking tools | brush (A/B, flow, density, auto mask, pressure), linear/radial, range, AI, pins | brush, linear, radial, colour/luma range, add/subtract/intersect/invert, masks panel, pins | 65% | no pen pressure, depth range, AI masks |
+| Remove / heal | content-aware, heal, clone, visualize spots | heal, clone, auto source, visualize spots, red/pet eye | 65% | patch-synthesis remove, generative remove, detect distractions |
+| Zoom & navigation | Fit/Fill/1:1..11:1, Navigator, Space pan | Fit–800%, pinch, pan, Navigator-like, Space-held hand | 90% | `LR-VIEW-ZOOM` tiled zoom windows everywhere; diagnostic overlays (Visualize Spots, Point Color range, HDR range) still render whole frame |
+| Library culling & metadata | ratings, flags, labels, painter, keywording, metadata, filter bar | ratings/flags/labels + advance, keyword list/sets/box, metadata, smart albums, filter bar | 85% | painter tool, quick collection, some Classic keys |
+| Shortcuts | Lightroom desktop & Classic keymaps | desktop keymap + Classic additions, editable | 85% | deliberate conflicts below; no Classic keymap layer |
+| Context menus | everywhere | 31 sites via `widgets::context_menu` (`crates/ui-egui/src/widgets.rs`); right-click while open closes & reopens at new spot incl. same widget (#1877 fixed) | 70% | unaudited item-by-item |
+| Text fields | native editing | custom `TextField` (`LR-BEHAV-TEXTFIELD`) | 70% | IME & selection edge cases |
+| Accessibility | VoiceOver/Narrator, keyboard nav | AccessKit audited across views/panels/dialogs; named controls, slider value/range/step, keyboard canvas handles | 75% | brush strokes & red-eye ellipses require pointer; untested with live screen reader |
+| Feel & responsiveness | GPU sliders (15.3) | ≤16 ms GPU slider budget; background renders | 75% | half-res colour NR, 100k grid test |
+| **Overall** | | | **~70%** | weighted: develop/library 60%, tools 25%, rest 15%; remaining **40–70 h** |
 
-Remaining: **40–70 h** (zoom detail 8–15 h, brush pen pressure 3–6 h, accessibility audit 10–20
-h, Classic keymap layer 4–8 h, context-menu audit 4–8 h, text-field and IME polish 4–8 h). Output
-modules and AI tools are counted with their features in [target-app-parity.md](target-app-parity.md).
+Remaining breakdown: zoom detail 8–15 h, brush pen pressure 3–6 h, accessibility 10–20 h, Classic keymap layer 4–8 h, context menus 4–8 h, text-field/IME 4–8 h.
 
 ## Shortcuts
 
-Compared `plan/lightroom/06-shortcuts.md` (desktop part) with our bindings: command specs in `crates/engine/src/cmd/`,
-`UI_COMMANDS` in `crates/ui-egui/src/menus.rs` and secondary bindings (`ALIASES`) in `crates/ui-egui/src/shortcuts.rs`.
-`no_conflicting_bindings` (same file) fails when one key fires two actions.
+- Verified against `plan/lightroom/06-shortcuts.md`; `no_conflicting_bindings` (`crates/ui-egui/src/shortcuts.rs`) enforces uniqueness.
+- **M16.1 aliases**: `⌘D` Select None, `⇧E` Export, `Space` Toggle zoom, `⇧M` Create Version, `⇧X` Reject+advance, `⇧U` Unflag+advance; `⇧Y` kept on Before/After Split (removed from History); UI commands take precedence over underlying engine bindings for `W` and `⇧⌘I`.
+- **Space hand (#1895, `crates/ui-egui/src/space_hand.rs`)**: holding Space over Crop/Masking/Remove/Red Eye/pickers activates temporary Hand/Zoom (click zooms, drag pans; tap toggles zoom on release; auto-repeat ignored).
 
-**Fixed (M16.1):** added Lightroom-desktop keys as secondary bindings for existing commands — ⌘D Select None, ⇧E
-Export dialog, Space Toggle zoom, ⇧M Create Version, ⇧X Reject + advance, ⇧U Unflag + advance. `⇧Y` fired both
-Before/After Split and the History panel; History lost the binding. `W` and `⇧⌘I` also fired the engine command
-under the UI command that wraps it (a no-op error); the UI command now wins.
+### Deliberate binding differences
 
-**Fixed (#1895):** Space held over a tool on the photo (Crop, Masking, Remove, Red Eye, a picker) is the view's hand
-until the key is up, as Lightroom's temporary Hand / Zoom: a click zooms at the point clicked (or back to Fit), a drag
-pans, the tool gets neither; a tap still toggles the zoom (on its release). A held Space toggles once; its
-auto-repeat used to flip the zoom back and forth (`crates/ui-egui/src/space_hand.rs`).
-
-**Deliberate differences (our key → Lightroom desktop key)** — each is a conflict with another binding we have:
-
-| Action | Ours | Lightroom desktop | Why |
+| Action | App | Lightroom desktop | Reason |
 |---|---|---|---|
-| Pick flag | P | Z | Z = toggle zoom (Classic convention); P is the Classic pick key |
-| Photos panel (left) | ⌘⇧L | P | P = pick |
-| Expand/collapse edit sections | ⌘⌥1–5 | ⌘1–6 | ⌘0 = Zoom to Fit, ⌘1 = Zoom 100 %; Geometry lives in the Crop panel |
-| Histogram | ⌘⇧H | ⌘0 | ⌘0 = Zoom to Fit |
-| Square Grid | ⇧G | (none; ⇧G = Guided Upright) | Guided Upright is a button in the Crop panel |
-| Hide / show pins (Tool Overlay) | ⇧H (cycles Auto, Always, Selected, Never) | H (Classic) | H opens Remove; View ▸ Tool Overlay and the Remove / Masking panels pick a mode |
-| Export dialog | ⌘⇧E (+ ⇧E) | ⇧E | ⌘⇧E is "Edit in Photoshop" there; no external-editor command yet |
-| Crop overlay cycle | ⇧O | O | O = mask overlay; ⇧O (mask colour / overlay orientation) unused otherwise |
-| Create Version | ⌘⇧S (+ ⇧M) | ⇧M (Windows: Ctrl+⇧S) | — |
-| Select None | ⌘⇧A (+ ⌘D) | ⌘D | — |
+| Pick flag | `P` | `Z` | `Z` = zoom toggle (Classic) |
+| Photos panel (left) | `⌘⇧L` | `P` | `P` = Pick |
+| Expand/collapse edit sections | `⌘⌥1–5` | `⌘1–6` | `⌘0` Fit, `⌘1` 100%; Geometry inside Crop |
+| Histogram | `⌘⇧H` | `⌘0` | `⌘0` = Fit |
+| Square Grid | `⇧G` | — (`⇧G` = Guided Upright) | Guided Upright is a button in Crop |
+| Tool Overlay cycle | `⇧H` (Auto/Always/Selected/Never) | `H` (Classic) | `H` = Remove |
+| Export dialog | `⌘⇧E` (+ `⇧E`) | `⇧E` | no Edit in Photoshop |
+| Crop overlay cycle | `⇧O` | `O` | `O` = mask overlay |
+| Create Version | `⌘⇧S` (+ `⇧M`) | `⇧M` (Win `Ctrl+⇧S`) | — |
+| Select None | `⌘⇧A` (+ `⌘D`) | `⌘D` | — |
 
-**Library culling (KEYC-RATING):** `0–5`, `6–9` and `P/X/U` reach egui on macOS even when displayed in the native menu (adapted from PR #261; issue #283). `Shift+0–9` and `Shift+P/X/U` apply and advance once in every photo view (issue #1707); Presets has no default key. See [library shortcuts](library-shortcuts.md) for the verified Classic mapping and regression coverage. Rating `[` / `]` (grids), \` flag toggle (in the Classic keymap; `photo.cycleFlag` cycles unflagged → pick → reject → unflagged), ⌘↑ / ⌘↓ raising / lowering the flag (the native menu leaves ⌘↑ / ⌘↓ to egui so Compare/Survey act on the active photo), `\` filter bar and ⌘L Library ▸ Filters ▸ Enable Filters (`library.toggleFilters`, keeps the filter while off) are bound too (G28).
+### Library & navigation keys
 
-**Edit Keywords key (KEYC-METADATA):** `⌘⇧K` (`Ctrl+Shift+K` on Windows and Linux) is Edit Keywords (`panel.editKeywords`): it shows the Keywords panel, opens its Keyword List when that is folded shut, and opens the keyword picked in the list in Edit Keyword Tag, as the keyword's Edit Keyword Tag… menu item does. With no keyword picked, or with the picked keyword deleted, it opens no dialog. The tests are in `crates/ui-egui/src/tests_keyword_list.rs`.
-
-**Grid thumbnail size (KEYC-COMPARE):** Classic's `=` and `-` increase and decrease the Grid thumbnail size (same keys on macOS and Windows; `+` also works for the larger size here, as Shift+`=` or the keypad). They move the bottom-bar slider inside its 90–480 pt range, in Photo Grid, Square Grid and People: one column per press in Square Grid, the next size at which a row changes in Photo Grid (where the keys and the slider stop once only each group's last row would still grow), 30 pt in People; in the loupe they first switch to the grid last shown and resize it; Compare, Survey and Reference ignore them. In a grid ⌘= opens the active photo in the loupe at Fit and ⌘− does nothing; in the loupe ⌘= / ⌘− stay Zoom In / Out. See [library shortcuts](library-shortcuts.md).
-
-**Library navigation keys (KEYC-COMPARE):** in Photo Grid and Square Grid, `Home` / `End` make the first / last photo of the view the active, selected one, and `Shift+Left` / `Shift+Right` add the previous / next photo of the view to the selection, `Shift+Up` / `Shift+Down` every photo up to the cell above / below the active one (the cell plain Up / Down move to); `Ctrl+Shift` with an arrow does the same, as the Windows file manager's Ctrl+Shift+arrows keep a scattered selection (the added photo, or the cell reached, becomes active; the keys never remove a photo from the selection, and do nothing at either end of the view, or in the top / bottom row for Up / Down). They wait in the other views, in the full-screen preview, while a text field or a dialog has the keyboard, and when you gave the key to a command; they are listed under Fixed keys in Help → Keyboard Shortcuts. `Cmd+O` (`Ctrl+O` on Windows and Linux) runs File → Open Catalog… ; View → Visualize HDR has no default key (`Shift+H` cycles the Tool Overlay, issue #224; the Histogram moved to `Cmd+Alt+Shift+H` in the Alternative set, as `Cmd+Shift+H` is Always-show Tool Overlay in Develop and `Ctrl+Shift+H` HDR with Last Settings on Windows and Linux). Covered by `crates/ui-egui/src/tests_keymap.rs`; the macOS native menu path for `Cmd+O` is not exercised by the headless tests.
-
-**Still missing / broken:**
-- Tab / ⇧Tab (hide the side panels / all panels): Tab moves the keyboard focus here (accessibility), so it is
-  not bound; F5 (hide the top panel) is not bound either.
-- ⌘M / ⌘H / ⌘Q / ⌘W rely on the platform window defaults (unverified).
-
+- **Culling (`KEYC-RATING`)**: `0–5`, `6–9`, `P/X/U` reach egui on macOS despite native menu (PR #261, #283); `Shift+` applies and advances once (#1707); `[`/`]` rating in grids; `` ` `` flag cycle (`photo.cycleFlag`); `⌘↑`/`⌘↓` raise/lower flag; `\` filter bar; `⌘L` `library.toggleFilters` (G28). Details: [library-shortcuts.md](library-shortcuts.md).
+- **Keywords (`KEYC-METADATA`)**: `⌘⇧K` (`Ctrl+Shift+K` Win/Linux) runs `panel.editKeywords` (opens Keywords panel/Keyword List and Edit Keyword Tag dialog for selected keyword; no-op if none). Tests: `crates/ui-egui/src/tests_keyword_list.rs`.
+- **Grid thumbnail size (`KEYC-COMPARE`)**: `=`/`-`/`+` adjust thumbnail slider (90–480 pt; 1 col in Square Grid, next row-count step in Photo Grid, 30 pt in People; switches from Loupe to last grid). `⌘=` opens active photo in Loupe at Fit (`⌘=`/`⌘-` stay Zoom In/Out in Loupe).
+- **Grid navigation (`KEYC-COMPARE`)**: `Home`/`End` jump to first/last; `Shift+Arrow` / `Ctrl+Shift+Arrow` extend selection without deselecting (disabled outside grids, in fullscreen/text fields/dialogs, or if overridden). `Cmd+O`/`Ctrl+O` opens Catalog. `Shift+H` cycles Tool Overlay (#224); Histogram moved to `Cmd+Alt+Shift+H` in Alternative set (`Cmd+Shift+H` Always-show Tool Overlay, `Ctrl+Shift+H` HDR with Last Settings on Win/Linux). Tests: `crates/ui-egui/src/tests_keymap.rs` (macOS native `Cmd+O` untested headless).
+- **Missing**: `Tab`/`⇧Tab` (Tab reserved for focus nav), `F5`, unverified platform defaults (`⌘M`/`⌘H`/`⌘Q`/`⌘W`).
 
 ## Accessibility audit
 
-`crates/ui-egui/tests/it/accessibility.rs` walks the AccessKit tree egui hands to VoiceOver, Narrator and
-AT-SPI, headless, in Photo Grid, Square Grid, Detail, Compare, Survey and Reference, in each right
-panel (Edit, Profiles, Crop, Remove, Masking, Red Eye, Versions, Activity, Keywords, Info) and in 13
-dialogs (Export, Copy / Paste Settings, Create Preset, Rename, New Album, New Smart Album, Capture
-Time, Label Names, All Metadata, Save Metadata Preset, Auto Stack, Contact Sheet). It fails on a
-button, check box, slider, text field, dropdown, tab, link or menu item without a name, on a slider
-without its value and range, and on a dialog window without a title.
-
-Found and fixed (2026-10-12): 47 problems in the views and tools, 11 more in the dialogs.
-- Every text field announced only its contents: the top search box, the Info panel's metadata fields
-  and GPS, the keyword fields, Crop's custom aspect, and plain egui fields in the dialogs (export file
-  name, folder, subfolder, watermark, preset names, label names, rename template, metadata filter).
-  `TextField` now names itself by its caption (`.label`) or hint; plain egui fields are named with
-  `widgets::named`.
-- Develop sliders announced a value but no range: they now carry min, max, step, the value as shown
-  ("+0.50"), and answer a screen reader's Increment / Decrement (VoiceOver Ctrl-Option-Up / Down) by
-  one step, as the arrow keys do. A slider reached with Tab takes the arrow keys as a clicked one does.
-- Auto Stack's time slider had no name.
-
-Keyboard reach: Crop (angle, offsets, scale, aspect) and Remove (size, feather, opacity) settings
-are reached with Tab and adjusted with the arrow keys (tested).
-
-Canvas tools by keyboard (`crates/ui-egui/src/canvas_keys.rs`, tests in `tests_canvas_keys.rs`):
-every handle drawn on the photo has an invisible stand-in that takes the focus. Tab reaches it, a
-screen reader reads its name and position ("Crop bottom-right corner", "left 0%, top 0%, right
-100%, bottom 100%"; "Spot 1", "x 30%, y 60%, size 5%"), and the arrow keys move it by 0.5% of the
-photo (Shift: 5%), one undo step per press. While it has the focus it keeps the arrows, Return
-and Space, and the app's other shortcuts still work.
-- Crop: four corners, four edges and the whole box (`crop.drag`, so the aspect lock and image
-  bounds apply as they do for a drag); Return applies the crop.
-- Remove: each spot's target and source; a "New spot" point that starts at the centre, moves
-  with the arrows, and turns into a spot of the brush's size when you press Return.
-- Masking: the four edges and the rotation handle of a radial gradient, the start and end of a
-  linear one, and each mask pin (moving one selects its mask).
-
-Focus order: the audit now also counts any widget that takes the focus or a click, whatever its
-role. That found about 50 hand-drawn icons, tiles and rows with no name: top-bar icons, flags and
-stars, filmstrip and survey tiles, preset and profile rows, curve channels, colour wheels, mask
-tiles and rows, slider labels and readouts. They are now announced as buttons. A test walks Tab
-through the Edit, Crop, Remove and Masking panels and checks that it goes top to bottom (the tool
-strip beside them is its own column, walked first). No reordering was needed once nothing
-unnamed was in the way.
-
-Not done: brush strokes and red-eye ellipses still need a pointer. Nobody has tried the app with
-a real screen reader on any platform yet.
+- Test: `crates/ui-egui/tests/it/accessibility.rs` validates AccessKit tree across Photo Grid, Square Grid, Detail, Compare, Survey, Reference, 10 right panels, and 13 dialogs (names on controls, slider min/max/step/value, dialog titles).
+- Fixes (2026-10-12, 47 view/tool + 11 dialog issues): `TextField` auto-names from `.label`/hint, plain egui fields via `widgets::named`, slider Increment/Decrement + range metadata, Auto Stack time slider named, ~50 hand-drawn icons/tiles/rows exposed as named buttons, top-to-bottom Tab order verified.
+- **Canvas keyboard control (`crates/ui-egui/src/canvas_keys.rs`, `tests_canvas_keys.rs`)**: invisible focusable stand-ins for Crop (4 corners, 4 edges, whole box via `crop.drag`, `Return` applies), Remove (target/source per spot, "New spot" at center, `Return` creates), Masking (radial edges + rotation, linear start/end, mask pins). Arrows move by 0.5% (Shift: 5%), 1 undo step/press.
+- Remaining: pointer required for brush strokes & red-eye ellipses; untested with real screen reader.
 
 ## Reference view lifecycle
 
-Escape leaves Reference for Detail, preserving the active photo and its edits; a second Escape
-returns to the grid. Existing dialogs, tools and Lights Out retain their higher-priority Escape
-handling. The reference stays pinned when leaving the view, but a successful Open/New Catalog
-clears it: numeric photo IDs are local to each catalog. A refused switch keeps the current pin,
-including Open/New refused while an import or its folder scan is running.
-
-`photo.setReference` refuses missing or Recently Deleted photos without replacing the current
-pin. Deleting a pinned reference stops drawing it; re-entering Reference falls back to a live
-active photo. Restoring the photo permits pinning it again. An empty catalog cannot supply one.
-
-Verification: four new behavioral regressions failed on upstream `76b5377` before the fix.
-The patched Windows x64 app on RTX 5080 / DX12 passed Escape, edit preservation, delete/restore,
-and New/Open Catalog checks using isolated catalogs. Saved exposure survived reopening. Native
-1400 × 900 captures did not fall back to headless rendering. Control-channel input does not
-establish OS keyboard delivery or cross-platform acceptance.
-
-## Revision history
-
-| Date | Change | Summary |
-|---|---|---|
-| 2026-10-16 | minor | Shortcuts: Space held over a tool on the photo pans and click-zooms (Lightroom's temporary hand), a tap still toggles, auto-repeat no longer toggles (issue #1895) |
-| 2026-10-15 | patch | Context menus: a right-click elsewhere on the same widget while its menu is open moves the menu to the pointer; before it flashed at the new spot and closed (issue #1877); every site uses `widgets::context_menu`; 70% unchanged |
-| 2026-10-14 | patch | Shortcuts: Visualize HDR loses its default ⇧H, which cycles the Tool Overlay (issue #224); both PRs had claimed it |
-| 2026-10-12 | minor | Accessibility: crop handles, spots, gradient handles and mask pins operable by keyboard with AccessKit names and values; Tab order test for the right panels; hand-drawn icons and rows named; 55% → 75%; UI remaining 34–58 h → 32–54 h |
-| 2026-10-13 | minor | Shortcuts: Tool Overlay modes for spot and mask pins on ⇧H (H stays Remove; issue #224), listed with the deliberate differences; dropped from the missing list |
-| 2026-10-13 | minor | Library culling: backtick cycles the flag; ⌘↑ / ⌘↓ raise / lower flag status |
-| 2026-10-13 | minor | KEYC-COMPARE: `=` / `-` grid thumbnail size keys noted in the shortcuts section |
-| 2026-10-13 | minor | Shortcuts: Home / End and Shift+Left / Right in the two library grids, Cmd+O (Open Library…) and Shift+H (Visualize HDR) get bindings and keyboard tests; percentages and the dated counts above are unchanged |
-| 2026-10-14 | minor | Zoom row: soft proofing gets zoom windows; LR-VIEW-ZOOM gap closed |
-| 2026-10-12 | minor | Accessibility: an AccessKit tree audit test over every view, Develop tool and 13 dialogs; unnamed fields, slider ranges and the Auto Stack slider fixed; 30% → 55%; UI remaining 40–70 h → 34–58 h |
-| 2026-10-13 | minor | Masking tools: brush A / B presets and Density landed; pen pressure remains |
-| 2026-10-13 | minor | Zoom row: overlays and soft proofing are zoom windows too (already tiled since P1.6); LR-VIEW-ZOOM gap closed |
-| 2026-10-11 | minor | Zoom row: Compare and Reference get zoom windows; what remains of LR-VIEW-ZOOM is overlays and soft proofing |
-| 2026-10-10 | major | Created: measured command and shortcut counts, assessment by area, estimates; moved the shortcut conflicts section here from the checklist |
+- `Escape` returns Reference → Detail (preserving edits/active photo) → Grid; dialogs/tools/Lights Out retain higher-priority `Escape`.
+- Pin persists when leaving view; cleared on successful Open/New Catalog (IDs are catalog-local). Refused catalog switches keep pin.
+- `photo.setReference` rejects missing/Recently Deleted photos without clearing pin. Deleting pinned photo stops rendering it and falls back to live active photo on re-entry; restoring allows re-pinning.
+- Verified against upstream `76b5377` failures and Win x64 RTX 5080/DX12 (1400×900 native); control-channel tests do not cover OS-level keyboard routing.

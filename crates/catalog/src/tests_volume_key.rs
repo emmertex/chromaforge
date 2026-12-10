@@ -1,5 +1,4 @@
-//! [`crate::folders::volume_key`]: which volume a file is read from, for the engine's I/O
-//! scheduler, from the path and a mount list alone.
+//! `crate::folders::volume_key`: volume identity from path + mount list.
 
 use crate::folders::{MAX_MOUNTS, Mounts, volume_key};
 
@@ -11,7 +10,6 @@ fn case_sensitive_none() -> Mounts {
     Mounts::from_points(Vec::<String>::new(), false)
 }
 
-/// With no list, `place()`'s rules decide, for every prefix form it knows.
 #[test]
 fn without_a_list_place_decides_every_prefix_form() {
     let m = case_sensitive_none();
@@ -33,7 +31,6 @@ fn without_a_list_place_decides_every_prefix_form() {
     }
 }
 
-/// Windows verbatim forms reduce to the drive or share; drive letters and shares fold case.
 #[test]
 fn verbatim_forms_and_drive_letters() {
     let m = case_sensitive_none();
@@ -47,7 +44,6 @@ fn verbatim_forms_and_drive_letters() {
     assert_eq!(id("//server/", &m), "//server");
 }
 
-/// The longest listed mount point holding the path wins, compared by whole names.
 #[test]
 fn longest_mount_by_whole_components() {
     let m = Mounts::from_points(["/", "/srv", "/srv/nas", "/Volumes/Photo"], false);
@@ -63,7 +59,6 @@ fn longest_mount_by_whole_components() {
     assert_eq!(id("/Volumes/Photos 2/a.jpg", &m), "/Volumes/Photos 2");
 }
 
-/// Case folding: macOS lists compare without case and keep the first spelling for messages.
 #[test]
 fn case_folding_follows_the_list() {
     let mac = Mounts::from_volume_names(["Archive2"]);
@@ -78,8 +73,6 @@ fn case_folding_follows_the_list() {
     assert_ne!(volume_key("/srv/Nas/a", &linux), volume_key("/srv/nas/a", &linux));
 }
 
-/// On macOS the names in `/Volumes` give the same keys as `place()` (the helper only costs a
-/// little there).
 #[test]
 fn macos_list_matches_place() {
     let mac = Mounts::from_volume_names(["archive2", "archive3", "Macintosh HD"]);

@@ -1,6 +1,4 @@
-//! `cargo xtask docs [--check]`: renders `README.md.in` and every `*.md.in` below `docs/` into the `.md` next to it,
-//! replacing `{{app}}` (the display name), `{{binary}}`, `{{cli_binary}}`, `{{env_prefix}}` and every other
-//! `brand.toml` key. `--check` fails when a rendered file is missing or out of date (part of `cargo xtask ci`).
+//! `cargo xtask docs [--check]`: render `README.md.in` and `docs/**/*.md.in` with `brand.toml` keys.
 
 use std::path::{Path, PathBuf};
 

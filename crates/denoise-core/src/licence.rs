@@ -4,20 +4,18 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "camelCase")]
 pub enum Commercial {
     Yes,
-    /// Research or personal use only. Never bundled or redistributed by the app.
+    /// Research/personal use only; never bundled or redistributed.
     No,
-    /// The licence or the training data is unclear: the user is told so before installing.
+    /// Unclear licence/training data; warn user before install.
     Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct Licence {
-    /// SPDX id or a short name ("MIT", "Apache-2.0", "InsightFace non-commercial research").
     pub name: String,
     pub commercial: Commercial,
     pub url: Option<String>,
-    /// Plain-language terms shown before the model is enabled.
     pub notice: String,
 }
 

@@ -1,15 +1,4 @@
-//! `cargo xtask i18n`: keeps the fork's own message catalogs (`crates/ui-egui/locales/fork/*.json`) sorted by
-//! key, so two PRs that add strings conflict only when their keys sort next to each other (appending puts every
-//! new key after the same last line, and JSON's missing trailing comma changes that line too).
-//!
-//! - `--check` (a `cargo xtask ci` step): every fork catalog is a JSON object of strings with no repeated key,
-//!   its keys in Unicode code-point order (what `BTreeMap` and Python's `sorted` give), in the catalog format:
-//!   two-space indent, UTF-8 with no `\u` escapes beyond what JSON requires, a newline at the end.
-//! - `--sort`: rewrites the fork catalogs in that order and format. It never adds, drops or changes a key or a
-//!   value, and writes nothing when any catalog is broken.
-//!
-//! Upstream's catalogs (`crates/ui-egui/locales/*.json`) are left as they are, so upstream catalog changes
-//! ported by hand still apply where upstream put them.
+//! `cargo xtask i18n --check|--sort`: keep fork catalogs (`crates/ui-egui/locales/fork/*.json`) sorted by code point in 2-space UTF-8 JSON.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -29,10 +18,8 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// A catalog's entries in file order.
 type Entries = Vec<(String, String)>;
 
-/// Reads a catalog's entries in file order: a JSON object of strings, each key once.
 fn parse(text: &str) -> Result<Entries, String> {
     struct CatalogVisitor;
 
@@ -66,7 +53,6 @@ fn parse(text: &str) -> Result<Entries, String> {
     Ok(entries)
 }
 
-/// The catalog file for `entries`, in their order.
 fn render(entries: &[(String, String)]) -> Result<String, String> {
     if entries.is_empty() {
         return Ok("{}\n".to_string());
@@ -80,7 +66,6 @@ fn render(entries: &[(String, String)]) -> Result<String, String> {
     Ok(format!("{{\n{}\n}}\n", lines.join(",\n")))
 }
 
-/// The first key that sorts before the key above it, with that key.
 fn first_out_of_order(entries: &[(String, String)]) -> Option<(&str, &str)> {
     entries.windows(2).find_map(|pair| match pair {
         [(above, _), (key, _)] if key < above => Some((key.as_str(), above.as_str())),
@@ -88,7 +73,6 @@ fn first_out_of_order(entries: &[(String, String)]) -> Option<(&str, &str)> {
     })
 }
 
-/// The fork catalogs, by file name.
 fn catalogs(root: &Path) -> Result<Vec<PathBuf>, String> {
     let dir = root.join(FORK_DIR);
     let mut paths = Vec::new();
@@ -102,13 +86,11 @@ fn catalogs(root: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-/// `crates/ui-egui/locales/fork/<name>`, for messages.
 fn shown(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     format!("{FORK_DIR}/{name}")
 }
 
-/// A catalog's text (line endings as git writes them, whatever the checkout did) and its entries.
 fn read(path: &Path) -> Result<(String, Entries), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", shown(path)))?;
     let text = text.replace("\r\n", "\n");
@@ -167,7 +149,7 @@ pub fn sort(root: &Path) -> Result<(), String> {
         return Err(format!("i18n: fork catalogs to fix first; nothing changed:{problems}"));
     }
     for (path, text) in &sorted {
-        // through a file beside it and a rename, so a full disk leaves the catalog as it was
+        // Atomic write via temp + rename.
         let partial = path.with_extension("json.partial");
         std::fs::write(&partial, text).and_then(|()| std::fs::rename(&partial, path)).map_err(|e| {
             let _ = std::fs::remove_file(&partial);
@@ -187,7 +169,6 @@ mod tests {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
-    /// A throwaway repo root holding `locales/fork/<name>` and upstream's `locales/<name>` files.
     struct Root(PathBuf);
 
     impl Root {
@@ -224,7 +205,6 @@ mod tests {
 
     #[test]
     fn keys_sort_in_code_point_order() {
-        // upper case before lower, ASCII before accented letters and CJK, by code point not by locale
         let shuffled = "{\"é\": \"\", \"b\": \"\", \"Z\": \"\", \"中\": \"\", \"a|x\": \"\", \"a\": \"\", \"{app}\": \"\"}";
         let root = Root::new("code-points", &[("ja.json", shuffled)], &[]);
         sort(&root.0).unwrap();
@@ -259,14 +239,12 @@ mod tests {
 
     #[test]
     fn check_reports_order_format_and_repeated_keys() {
-        // check names the file and the first key out of place
         {
             let root = Root::new("check-order", &[("de.json", SORTED), ("fr.json", UNSORTED)], &[]);
             let err = check(&root.0).unwrap_err();
             assert!(err.contains("locales/fork/fr.json: \"a\" is out of order"), "the error should name the file and key: {err}");
             assert!(!err.contains("de.json"), "a sorted catalog should not be reported: {err}");
         }
-        // check passes sorted catalogs and refuses another format
         {
             let root = Root::new("check-format", &[("de.json", SORTED), ("de-formats.json", "{}\n")], &[]);
             assert_eq!(check(&root.0), Ok(()));
@@ -280,7 +258,6 @@ mod tests {
                 assert!(err.contains("de.json: in order, but not in the catalog format"), "{test}: {err}");
             }
         }
-        // check and sort report a repeated key and change nothing
         {
             let dup = "{\n  \"b\": \"2\",\n  \"b\": \"3\"\n}\n";
             let root = Root::new("dup", &[("de.json", dup), ("fr.json", UNSORTED)], &[]);

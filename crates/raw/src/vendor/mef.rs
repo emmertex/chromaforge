@@ -227,7 +227,6 @@ mod tests {
         assert_eq!(crate::probe(&f), Some(RawFormat::Mef));
         assert!(matches!(crate::probe_info(&f), Err(RawError::Corrupt(_))));
         assert!(matches!(crate::decode(&f), Err(RawError::Corrupt(_))));
-        // a strip too short for the declared samples is refused
         // A strip that cannot hold the declared samples is a truncated file, refused as corrupt
         // instead of unpacked: `unpack_msb` would otherwise run `n` samples through the few real
         // bytes, filling the rest from nothing.

@@ -1,10 +1,3 @@
-//! File ▸ More Exports ▸ Export with Several Presets… (process recipes, as Capture One calls them):
-//! tick several export presets in `Dialog::RunPresets` (drawn in `panels::dialogs`) and export the
-//! selection with all of them at once. The run is `lcc_engine::run_presets` on a worker: each photo
-//! is decoded once for every preset, and its one row in the activity stack has ✕.
-//!
-//! Sources: own design after Capture One's process recipes (behaviour only).
-
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
@@ -16,12 +9,8 @@ use crate::json_ext::JsonExt as _;
 use crate::pick::{PickRequest, Picked};
 use crate::state::Dialog;
 
-/// UI commands: (id, label, shortcut, menu).
-pub const COMMANDS: &[crate::menus::UiCommand] = &[
-    ("dialog.runPresets", "Export with Several Presets…", None, "File>More Exports"),
-    // {presetIds, ids?, dir?, pluginDestination?}: asks for a folder when a picked preset names none
-    ("app.runPresets", "Export with Several Presets", None, ""),
-];
+pub const COMMANDS: &[crate::menus::UiCommand] =
+    &[("dialog.runPresets", "Export with Several Presets…", None, "File>More Exports"), ("app.runPresets", "Export with Several Presets", None, "")];
 
 /// Why the web build doesn't run several presets (FX-227): the run writes every file with the native file writer
 /// (`lcc_engine::export::write_file`), which the web build doesn't have, so each file would fail. Greyed out there, as
@@ -56,7 +45,7 @@ fn run_on(app: &mut LccApp, id: &str, p: &Value, web: bool) -> Option<Result<Val
                 return Some(Err("an export is already running".into()));
             }
             let mut params = p.clone();
-            // the folder asked for goes to the presets that name none; the others keep their own
+
             if p.get("dir").is_none() && p.get("fallbackDir").is_none() && needs_folder(app, p) {
                 let paths = match crate::pick::ask(app, id, p, "fallbackDir", PickRequest::folder(crate::i18n::tr("Export To")), |_| None) {
                     Picked::Now(paths) => paths,
@@ -72,7 +61,6 @@ fn run_on(app: &mut LccApp, id: &str, p: &Value, web: bool) -> Option<Result<Val
     })
 }
 
-/// Whether one of the presets `p.presetIds` names no folder of its own (so the run needs `fallbackDir`).
 fn needs_folder(app: &LccApp, p: &Value) -> bool {
     let names = p.get("presetIds").and_then(Value::as_array).cloned().unwrap_or_default();
     names.iter().filter_map(Value::as_str).any(|name| {
@@ -82,13 +70,11 @@ fn needs_folder(app: &LccApp, p: &Value) -> bool {
     })
 }
 
-/// The dialog's `export.runPresets` params.
 pub fn dialog_params(d: &Dialog) -> Option<Value> {
     let Dialog::RunPresets { picked } = d else { return None };
     Some(json!({"presetIds": picked}))
 }
 
-/// Prepare on the UI thread (every argument checked), run on a worker with one activity row.
 pub fn start(app: &mut LccApp, params: &Value) -> Result<Value, String> {
     if app.export.is_some() {
         return Err("an export is already running".into());
@@ -163,7 +149,7 @@ mod tests {
         for name in ["A", "B"] {
             assert_eq!(std::fs::read_dir(dir.join(name)).unwrap().count(), 2, "{name}");
         }
-        // an unknown preset is refused before anything runs
+
         assert!(h.app.run("app.runPresets", json!({"presetIds": ["Nope"]})).is_err());
     }
 

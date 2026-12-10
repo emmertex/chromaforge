@@ -2032,7 +2032,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     draw_face_overlay(app, ui, &p, &resp, &map, d.orientation, id);
                 } else if browsing {
                     // no Develop picker works on a browsed photo: a click only zooms, as in Library
-                    click_zoom_and_pan(app, &resp, img, pane);
+                    frame_click(app, &resp, img, pane);
                 } else {
                     general_interaction(app, ui, &resp, &map, img, pane, native, aspect)
                 }
@@ -3615,8 +3615,17 @@ fn general_interaction(
         }
         return;
     }
-    click_zoom_and_pan(app, resp, img, canvas);
+    frame_click(app, resp, img, canvas);
     let _ = (native, aspect);
+}
+
+/// Click/drag on the frame with no tool armed: a photo zooms and pans; a clip takes the click as playback-controls
+/// focus ([`crate::video_ui::frame_pointer`]) and only pans.
+fn frame_click(app: &mut LccApp, resp: &egui::Response, img: Rect, canvas: Rect) {
+    let pan = |app: &mut LccApp, delta: egui::Vec2| pan_image(app, canvas, img, delta);
+    if !crate::video_ui::frame_pointer(app, resp, zoomed(img, canvas), pan) {
+        click_zoom_and_pan(app, resp, img, canvas);
+    }
 }
 
 /// The White Balance Selector's sample sizes (side of the averaged square, preview pixels).
@@ -3907,7 +3916,7 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| to_straight(map.norm(q0), angle, frame)).unwrap_or(n);
                 // moving: the photo follows the pointer under the box, so the box moves the other way
                 // over the photo
-                let (orig, n) = if handle == 8 { (n, orig) } else { (orig, n) };
+                let (orig, n) = if is_move_handle(usize::from(handle)) { (n, orig) } else { (orig, n) };
                 // Shift keeps the current proportions for this drag only; the Lock toggle is untouched.
                 let keep_ratio = ui.input(|i| i.modifiers.shift);
                 let _ = app.run(
@@ -3981,6 +3990,17 @@ fn crop_zone(pts: &[Pos2], q: Pos2, inside: bool) -> Option<usize> {
 mod crop_zone_tests {
     use super::*;
 
+    /// Move handle is the number the geometry calls `Move` (`crop_zone` for the box inside); no other number, in or out
+    /// of range, is.
+    #[test]
+    fn the_move_handle_is_the_geometrys_own() {
+        let pts = [pos2(0.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(0.0, 100.0)];
+        assert_eq!(crop_zone(&pts, pos2(100.0, 50.0), true).map(is_move_handle), Some(true));
+        for i in (0..8).chain([9, 255, 256, 1 << 20]) {
+            assert!(!is_move_handle(i), "{i}");
+        }
+    }
+
     #[test]
     fn edges_grab_along_their_whole_length_and_hostile_points_never_panic() {
         let pts = [pos2(0.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(0.0, 100.0)];
@@ -3995,6 +4015,12 @@ mod crop_zone_tests {
         assert_eq!(crop_zone(&[pos2(0.0, 0.0); 4], pos2(50.0, 50.0), true), Some(8), "a box of no size");
         assert_eq!(crop_zone(&[], pos2(1.0, 1.0), false), None);
     }
+}
+
+/// Whether overlay handle `i` is the crop's move handle: by the geometry's numbering (`CropHandle::from_index`), not a
+/// literal that would drift.
+fn is_move_handle(i: usize) -> bool {
+    u8::try_from(i).ok().and_then(lcc_geom::CropHandle::from_index) == Some(lcc_geom::CropHandle::Move)
 }
 
 /// The crop handles' names for screen readers, in `crop.drag`'s numbering: 0..3 corners, 4..7
@@ -4020,7 +4046,7 @@ fn crop_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, handles: &[Po
     let pct = |v: f64| if v.is_finite() { (v * 100.0).round() as i64 } else { 0 };
     let value = format!("left {}%, top {}%, right {}%, bottom {}%", pct(r.x0), pct(r.y0), pct(r.x1), pct(r.y1));
     for (i, name) in CROP_HANDLE_NAMES.iter().enumerate() {
-        let Some(at) = handles.get(i).copied().or_else(|| (i == 8).then_some(centre)) else { continue };
+        let Some(at) = handles.get(i).copied().or_else(|| is_move_handle(i).then_some(centre)) else { continue };
         let keys = crate::canvas_keys::handle(ui, &format!("crop:{i}"), crate::i18n::tr(name), value.clone(), at);
         if keys.activated {
             let _ = app.run("tool.done", json!({}));
@@ -5851,7 +5877,7 @@ fn spot_pin(p: &egui::Painter, c: Pos2, sel: bool, mode: lcc_develop::SpotMode, 
     let icon = match mode {
         lcc_develop::SpotMode::Heal | lcc_develop::SpotMode::Flat => crate::icons::Icon::Bandage,
         lcc_develop::SpotMode::Clone => crate::icons::Icon::Stamp,
-        lcc_develop::SpotMode::Remove => crate::icons::Icon::Eraser,
+        lcc_develop::SpotMode::Remove | lcc_develop::SpotMode::Cable => crate::icons::Icon::Eraser,
         lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate => crate::icons::Icon::Sparkle,
     };
     crate::icons::paint(p, icon_rect, icon, Color32::WHITE);
@@ -6440,6 +6466,13 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             _ => "remove",
         };
         let pts: Vec<[f64; 2]> = points.iter().map(|q| [q.x, q.y]).collect();
+        // Special ▸ Cable Brush: the stroke snaps onto its cable and becomes a Cable spot
+        if app.ui.tool == "cable" {
+            if pts.len() >= 2 {
+                let _ = app.run("spot.cableSnap", json!({"points": pts}));
+            }
+            return;
+        }
         // Remove Options ▸ Detect Objects: the stroke picks the object under it instead of being the area
         if app.ui.remove_detect_objects && matches!(mode, "remove" | "generate") {
             let mode = if mode == "generate" { "generate" } else { "fill" };

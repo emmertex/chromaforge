@@ -1,5 +1,3 @@
-//! Rename Person from the People overview and from a person's page.
-
 use std::time::Duration;
 
 use lcc_catalog::Op;
@@ -56,7 +54,7 @@ fn right_click(h: &mut Headless, id: &str) {
 fn open_people(h: &mut Headless) {
     let r = h.request("engine.execute", json!({"command": "view.people"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    // the people's cards are under Confirmed; the view opens on the unknown faces (issue #1050)
+
     h.app.ui.people_category = crate::state::PeopleCategory::Confirmed;
     h.settle(T);
     h.step();
@@ -66,8 +64,6 @@ fn stored(h: &Headless, id: lcc_catalog::PhotoId) -> Vec<Option<String>> {
     h.app.session.catalog.photo(id).unwrap().meta.regions.iter().map(|r| r.name.clone()).collect()
 }
 
-/// Both entry points open the dialog. Cancel and an empty name change nothing; a real rename updates
-/// the person page, the way back to it, and a person filter.
 #[test]
 fn rename_person_from_the_card_and_the_page() {
     let mut h = demo();
@@ -110,7 +106,6 @@ fn rename_person_from_the_card_and_the_page() {
     assert_eq!(stored(&h, ids[0]), vec![Some("Jane Doe".into()), Some("jane doe".into())]);
 }
 
-/// Renaming onto someone else waits for Combine, then one undo step restores both people.
 #[test]
 fn rename_person_asks_before_merging() {
     let mut h = demo();

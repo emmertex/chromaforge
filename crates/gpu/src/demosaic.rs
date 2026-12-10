@@ -1,12 +1,5 @@
-//! The AHD demosaic of a Bayer raw on the GPU (`wgsl/demosaic.wgsl`; issue #1377 step 3). The CPU's
-//! (`lcc_raw::demosaic`, AHD) is the reference: the kernels are a pass-for-pass port of it, on strips of the mosaic
-//! padded by mirror reflection as the CPU pads its tiles, so a pixel differs from the CPU's only by the rounding of
-//! the device's arithmetic (and, where that rounding tips a homogeneity count, by which of the two candidates, both
-//! good, it takes).
-//!
-//! Strips keep each buffer under the device's limit and the device memory used at a few hundred MB for any size of
-//! sensor. Any failure (no device, out of memory, a device error, a panic in wgpu) is `None`: the caller demosaics on
-//! the CPU. A device error also stops renders on the device, as a render's would.
+//! GPU AHD Bayer demosaic (`wgsl/demosaic.wgsl`, #1377 step 3): pass-for-pass port of `lcc_raw::demosaic`
+//! over mirror-padded strips to bound device buffer sizes. Any failure returns `None` for CPU fallback.
 
 use std::sync::Arc;
 
@@ -14,14 +7,13 @@ use lcc_raster::Rgb32f;
 
 use crate::ctx::{self, FailKind, Gpu};
 
-/// Rows of the padding on each side of a strip: as deep as AHD reads (`lcc_raw::demosaic::AHD_MARGIN`; a test checks).
+/// Strip padding rows (`lcc_raw::demosaic::AHD_MARGIN`).
 const MARGIN: usize = 6;
-/// The most rows of output a strip has: about 100 MB of device buffers at 8256 columns (45 MP).
+/// Max output rows per strip (~100 MB device buffers at 8256 cols).
 const MAX_ROWS: usize = 512;
-/// The smallest strip worth a dispatch (narrower devices than this give up).
 const MIN_ROWS: usize = 16;
 
-/// `x` reflected into `0..n` as `lcc_raw::demosaic::reflect` does (keeps Bayer parity).
+/// Mirror-reflect `i` into `0..n` (preserves Bayer parity).
 fn reflect(i: isize, n: usize) -> usize {
     if i >= 0 && (i as usize) < n {
         return i as usize;
@@ -38,14 +30,12 @@ fn reflect(i: isize, n: usize) -> usize {
     i as usize
 }
 
-/// AHD of the `w × h` Bayer mosaic `data` (one sample a pixel, normalised), whose colour at `(x, y)` is
-/// `pattern[(y & 1) * 2 + (x & 1)]` (0 red, 1 green, 2 blue), on the renderer's GPU. `None`: no GPU, turned off, a
-/// mosaic this does not do (smaller than 4 × 4, a pattern that is not Bayer), or the device failed.
+/// GPU AHD demosaic of `w × h` Bayer `data` (`pattern[(y & 1) * 2 + (x & 1)]` in `0..=2` = R/G/B).
+/// Returns `None` if unavailable, disabled, < 4×4, non-Bayer, or on device failure.
 pub fn ahd(w: usize, h: usize, data: &[f32], pattern: [u8; 4]) -> Option<Rgb32f> {
     ahd_in_strips(w, h, data, pattern, MAX_ROWS)
 }
 
-/// [`ahd`] in strips of at most `max_rows` rows.
 fn ahd_in_strips(w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_rows: usize) -> Option<Rgb32f> {
     if w < 4 || h < 4 || data.len() != w.checked_mul(h)? || pattern.iter().any(|&c| c > 2) {
         return None;
@@ -78,10 +68,9 @@ fn ahd_in_strips(w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_rows: u
     }
 }
 
-/// Output rows a strip of `bw` padded columns can have on `gpu`, or `None` when not even [`MIN_ROWS`] fit.
 fn strip_rows(gpu: &Gpu, bw: usize, h: usize, max_rows: usize) -> Option<usize> {
     let limit = gpu.limit() as usize / 4;
-    // the largest buffer is the Lab: 6 values a padded pixel
+    // Lab buffer is largest: 6 floats per padded pixel.
     let rows = (limit / 6 / bw.max(1)).saturating_sub(2 * MARGIN).min(max_rows.max(1)).min(h);
     (rows >= MIN_ROWS.min(h).min(max_rows.max(1))).then_some(rows)
 }
@@ -105,8 +94,7 @@ fn run(gpu: &Arc<Gpu>, w: usize, h: usize, data: &[f32], pattern: [u8; 4], max_r
             padded.extend_from_slice(row);
             padded.extend((0..MARGIN).map(|k| row.get(reflect((w + k) as isize, w)).copied().unwrap_or(0.0)));
         }
-        // the padded strip's colour at (bx, by) is the image's at (bx - MARGIN, y0 + by - MARGIN): the same parity
-        // in x (MARGIN is even), shifted by y0's in y
+        // Padded strip (bx, by) maps to (bx - MARGIN, y0 + by - MARGIN); MARGIN is even so x parity is preserved.
         let mut pat = 0u32;
         for py in 0..2 {
             for px in 0..2 {

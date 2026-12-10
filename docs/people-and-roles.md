@@ -1,29 +1,19 @@
 # People and roles in masks
 
-Chromaforge's People masks can say *who* they are about, so a mask made on one photo follows the same person on
-the next. Ported from OneSlips' fork.
+Ported from OneSlips' fork. People masks can bind to a named person or role so masks follow subjects across photos.
 
-- **By name:** `{"kind": "people", "parts": ["Clothes"], "who": {"name": "Alex"}}` selects the person whose face
-  is named Alex on the photo. People are counted from the left by their faces, as the People mask counts them.
-- **By role:** `"who": {"role": "Bride"}` uses the person bound to the role for that photo. `people.setRole
-  {role, person, scope}` binds it to a folder (the default: the photo's folder and its sub-folders), an album, a
-  date range or a list of photos; the most specific binding wins. `people.roles` lists them, `people.clearRole`
-  removes them.
-- **Anchored gradients:** a component's `anchor` (`{"to": "people" | "subject" | {"who": …}, "shape": …}`) places
-  a linear or radial gradient in the box of the people (or one person) on each photo, estimated from their faces.
-- **When:** presets, Paste, Paste from Previous and Sync complete these per photo. `masks.recompute {id | ids,
-  force?}` does it again and also makes Object and Describe selections for the photo they are on (with the SAM
-  model installed); nobody in a role, or a name not on the photo, means everyone, and the result says so.
-- **In the app:** select a People component in the Masking panel: *Who* picks everyone, a named person or a role;
-  *Set Role…* binds a role for this folder.
+- **By name:** `{"kind": "people", "parts": ["Clothes"], "who": {"name": "Alex"}}` selects the face named `Alex` (faces numbered left-to-right).
+- **By role:** `"who": {"role": "Bride"}` resolves via `people.setRole {role, person, scope}` (scope: folder + subfolders by default, album, date range, or photo list; most specific wins). Manage with `people.roles` and `people.clearRole`.
+- **Anchored gradients:** `anchor: {"to": "people" | "subject" | {"who": …}, "shape": …}` places a linear/radial gradient over the target's face-estimated bounding box.
+- **Resolution:** Presets, Paste, Paste from Previous, and Sync resolve per photo. `masks.recompute {id | ids, force?}` recomputes roles/names plus Object/Describe selections (requires SAM model). Missing name/role falls back to everyone (reported).
+- **UI:** Masking panel → People component → *Who* picker (everyone / name / role) and *Set Role…* (folder binding).
 
 ## Privacy
 
-Roles and appearance examples live only in the library's `people.json`; they are never written to sidecars, XMP,
-exports or the network. `people.forget {person}` and `people.forgetAll` delete them. Face names stay on the photos
-and face recognition data under `faces.*`.
+- Roles and appearance examples live only in library `people.json` (never written to sidecars, XMP, exports, or network).
+- `people.forget {person}` and `people.forgetAll` delete them; face names and recognition data remain under `faces.*`.
 
-## Not ported yet
+## Not ported
 
-Recognising a person by appearance (clothes, hair, face proportions) without a named face, remembered objects
-("concepts"), SMART-5's per-person silhouettes where people overlap, and the Masking panel's thumbnail tree.
+- Appearance-based recognition (clothes, hair, face proportions) without a named face.
+- Remembered objects ("concepts"), SMART-5 overlapping per-person silhouettes, and the Masking panel thumbnail tree.

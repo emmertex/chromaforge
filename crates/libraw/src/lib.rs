@@ -1,14 +1,11 @@
-//! Reads a raw file with [LibRaw](https://github.com/LibRaw/LibRaw): its unpacked mosaic, colour filter layout,
-//! black and white levels, as-shot multipliers and LibRaw's camera matrix. Nothing more: LibRaw's own processing
-//! (black subtraction, scaling, white balance, demosaic, colour) is never run, the app develops the mosaic itself.
+//! Reads a raw file with [LibRaw](https://github.com/LibRaw/LibRaw): unpacked mosaic, colour filter layout,
+//! black/white levels, as-shot multipliers, camera matrix. Nothing more: LibRaw's own processing never runs;
+//! the app develops the mosaic itself.
 //!
-//! LibRaw is C++, the one C/C++ dependency of the product (AGENTS.md, "Non-negotiables"), so it is opt-in: this
-//! crate links it only when its build finds LibRaw (`LIBRAW_DIR` or `LIBRAW_SYSTEM=1`, see `build.rs`), and the engine
-//! uses this crate only with its `libraw` feature. Built without it (and always on the web, Android and iOS)
-//! [`available`] is false and [`decode`] says so.
-//!
-//! The unsafe FFI calls live in `ffi` (built with `cfg(lcc_libraw)` only); the layout arithmetic in [`layout`] is
-//! plain Rust and checks LibRaw's numbers as hostile input.
+//! LibRaw (C++, the one C/C++ dependency) is opt-in: linked only when `build.rs` finds it (`LIBRAW_DIR` or
+//! `LIBRAW_SYSTEM=1`), used only with the engine's `libraw` feature; absent on web/Android/iOS, where
+//! [`decode`] says so. The `unsafe` FFI lives in `ffi`; [`layout`] is plain Rust checking LibRaw's numbers
+//! as hostile input.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 

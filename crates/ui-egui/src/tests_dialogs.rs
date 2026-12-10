@@ -1,5 +1,3 @@
-//! Modal application dialogs block background input while retaining their own controls.
-
 use crate::headless::Headless;
 use crate::{LccApp, Services};
 use serde_json::json;
@@ -17,19 +15,16 @@ fn demo(size: [f32; 2], ui: serde_json::Value) -> Headless {
     h
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn a_click_outside_closes_the_dialog_when_settings_allow_it_but_not_with_a_dropdown_open() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
-    // a click outside closes the dialog when settings allow it
-    // Settings → Close a dialog by clicking outside it: a click on the backdrop closes the dialog
-    // like Esc, without reaching the panels below; a click inside it, or a drag that ends outside, keeps it.
+
     {
         let active = h.app.session.active().unwrap();
         let rating = h.app.session.catalog.photo(active).unwrap().rating;
         h.app.run("dialog.copySettings", json!({})).unwrap();
         h.step();
-        // off by default: the background click is blocked and the dialog stays
+
         let r = h.request("ui.clickWidget", json!({"id": "star:bottom:5"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -49,8 +44,7 @@ fn a_click_outside_closes_the_dialog_when_settings_allow_it_but_not_with_a_dropd
         h.step();
         assert!(h.app.ui.dialog.is_none(), "a click on the backdrop closes the dialog");
         assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, rating, "the click doesn't reach the panel below");
-        // the click that opens a dialog lands outside its window; a quick one on a slow frame arrives
-        // pressed and released in that one frame
+
         let gear = h.app.widgets.iter().find(|(id, _)| id == "icon:copyGear").map(|(_, r)| r.center()).unwrap();
         let press =
             |pressed| egui::Event::PointerButton { pos: gear, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
@@ -63,15 +57,13 @@ fn a_click_outside_closes_the_dialog_when_settings_allow_it_but_not_with_a_dropd
         h.step();
         assert!(h.app.ui.dialog.is_none(), "the next click on the backdrop does");
     }
-    // a click outside an open dropdown keeps the dialog
-    // With a dropdown open in the dialog, a click on the backdrop only closes the dropdown, even when
-    // it arrives pressed and released in one frame (the dropdown closes while the dialog is drawn).
+
     {
         h.app.ui.settings.close_dialogs_outside = true;
         h.app.run("dialog.export", json!({})).unwrap();
         h.step();
         h.step();
-        // (a wide window lists the presets beside the settings: the destination dropdown)
+
         let r = h.request("ui.clickWidget", json!({"id": "combo:exportDestinationMode"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -86,11 +78,10 @@ fn a_click_outside_closes_the_dialog_when_settings_allow_it_but_not_with_a_dropd
     }
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn modal_dialogs_close_menus_and_block_background_shortcuts_and_clicks() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
-    // modal dialogs close background menus
+
     {
         let r = h.request("ui.clickWidget", json!({"id": "menu:Photo"}), T);
         assert_eq!(r["ok"], true, "{r}");
@@ -102,7 +93,7 @@ fn modal_dialogs_close_menus_and_block_background_shortcuts_and_clicks() {
         h.app.ui.dialog = None;
         h.step();
     }
-    // modal dialogs block background shortcuts and keep escape
+
     {
         h.app.session.execute("photo.rate", &json!({"ids": [h.app.session.active().unwrap().0], "rating": 0})).unwrap();
         let active = h.app.session.active().unwrap();
@@ -126,15 +117,13 @@ fn modal_dialogs_close_menus_and_block_background_shortcuts_and_clicks() {
         h.step();
         assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, 5, "closing restores shortcuts");
     }
-    // modal dialogs block background clicks and preserve choices
-    // Application dialogs block the toolbar, including the gear that would reopen Copy Settings
-    // and discard its choices. Their own controls work, and closing restores background input.
+
     {
         h.app.session.execute("photo.rate", &json!({"ids": [h.app.session.active().unwrap().0], "rating": 0})).unwrap();
         let active = h.app.session.active().unwrap();
         let rating = h.app.session.catalog.photo(active).unwrap().rating;
         h.app.run("dialog.copySettings", json!({})).unwrap();
-        // Also exercise the first frame of a newly opened dialog.
+
         let r = h.request("ui.clickWidget", json!({"id": "star:bottom:5"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -156,14 +145,14 @@ fn modal_dialogs_close_menus_and_block_background_shortcuts_and_clicks() {
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, 5, "closing restores toolbar input");
-        // A different dialog uses the same barrier.
+
         h.app.run("app.settings", json!({})).unwrap();
         h.step();
         let r = h.request("ui.clickWidget", json!({"id": "star:bottom:1"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
         assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, 5);
-        // (Settings fills the window; its ‹ closes it)
+
         let r = h.request("ui.clickWidget", json!({"id": "settings:back"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.step();
@@ -171,12 +160,10 @@ fn modal_dialogs_close_menus_and_block_background_shortcuts_and_clicks() {
     }
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn delete_rejected_asks_how_and_rename_asks_for_a_presets_text() {
     let mut h = demo([1400.0, 900.0], json!({"view": "photoGrid"}));
-    // delete rejected photos asks how
-    // Photo ▸ Delete Rejected Photos… always asks, with the number of rejects and how: removing them
+
     // (the default, undoable) or trashing their files too. Ported from OneSlips' LR-DELETE-REJECTED.
     {
         let ids: Vec<u64> = h.app.session.visible_cloned().iter().map(|p| p.0).collect();
@@ -194,15 +181,14 @@ fn delete_rejected_asks_how_and_rename_asks_for_a_presets_text() {
         crate::menubar::run_item(&mut h.app, "library.deleteRejected", json!({})).unwrap();
         assert!(h.app.ui.dialog.is_none(), "nothing left to delete: no dialog");
     }
-    // rename with a text preset asks for the text
-    // Rename Photos: a naming preset sets the template, a `{text:…}` tag gets its own field, and the
+
     // rename uses what was typed. Ported from OneSlips' LR-LIB-RENAME.
     {
         let first = h.app.session.visible_cloned()[0];
         h.app.session.execute("library.select", &json!({"ids": [first.0]})).unwrap();
         h.app.ui.dialog = Some(crate::state::Dialog::Rename { template: "{name}".into(), start: 1, texts: Default::default() });
         h.settle(Duration::from_secs(60));
-        // the built-in "Custom Text - Number" preset is the fourth
+
         let r = h.request("ui.clickWidget", json!({"id": "button:renamePreset-3"}), T);
         assert_eq!(r["ok"], true, "{r}");
         h.settle(Duration::from_secs(60));
@@ -222,7 +208,6 @@ fn delete_rejected_asks_how_and_rename_asks_for_a_presets_text() {
     }
 }
 
-/// Show Alternatives: the bar over the frames around a photo appears, and Back leaves them.
 #[test]
 fn alternatives_bar_shows_and_goes_back() {
     let dir = lcc_testkit::TempDir::new("lcc-ui-alternatives");
@@ -257,16 +242,12 @@ fn alternatives_bar_shows_and_goes_back() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The windows that sit over the app and wait to be closed but aren't a `Dialog`: each one takes the
-/// keyboard and the pointer while it is open (a plain key or a click doesn't rate the photo behind
-/// it, and the native menu bar would drop its shortcuts too, as for a dialog), and gives them back
-/// once it closes.
 #[test]
 fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     use crate::keyboard::{MenuChoice, Owner, menu_choice, owner};
     type Step = fn(&mut Headless);
     // (the ⌘/ shortcuts overlay closes on any key: `tests_module_help` checks that key runs nothing)
-    let rows: [(&str, Step, Step); 28] = [
+    let rows: [(&str, Step, Step); 27] = [
         ("the quit question", |h| h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("changes not saved".into())), |h| h.app.quit_prompt = None),
         ("the settings-file notice", |h| h.app.notices.push("settings file unreadable".into()), |h| h.app.notices.clear()),
         (
@@ -316,18 +297,16 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
             |h| click(h, "button:cameraRollNotNow"),
         ),
         ("Plug-in Manager", |h| drop(h.app.run("plugins.manager", json!({"open": true})).unwrap()), |h| click(h, "plugin-manager:close")),
-        ("Plug-in Marketplace", |h| drop(h.app.run("plugins.marketplace", json!({"open": true})).unwrap()), |h| click(h, "plugin-marketplace:close")),
         (
             "the Marketplace's signer question",
             |h| {
                 h.app.run("plugins.marketplace", json!({"open": true})).unwrap();
                 crate::panels::marketplace::ask_signer();
             },
-            // (Esc, above, answered the question; its Cancel: `the_marketplace_keeps_its_own_controls`)
             |h| {
                 let (open, asking, _) = crate::panels::marketplace::showing();
                 assert!(open && !asking, "Esc answers the signer question and leaves the Marketplace open");
-                click(h, "plugin-marketplace:close");
+                click(h, "plugin-manager:close");
             },
         ),
         ("Install Plug-in", |h| crate::panels::plugins::show_for_test(&h.view.ctx, "approve"), |h| click(h, "button:pluginInstallCancel")),
@@ -386,20 +365,17 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         ),
         ("Settings", |h| drop(h.app.run("app.settings", json!({})).unwrap()), |h| h.app.ui.dialog = None),
     ];
-    // the keys of the report: a rating, and the three menu bar shortcuts (⌘= / ⌘- zoom the photo,
-    // ⌘⌫ deletes the rejected photos), which AppKit hands to the menu bar before the window
+
     let menu = [("view.zoomIn", "Cmd+=", "Equals"), ("view.zoomOut", "Cmd+-", "Minus"), ("library.deleteRejected", "Cmd+Delete", "Backspace")];
     let mut leaks = Vec::new();
-    // the ones Esc closes, as before; the others wait for their own buttons (and Esc goes no
-    // further: it doesn't take the loupe back to the grid behind them)
+
     let esc_closes = [
         "Refine Photos (a catalog dialog)",
         "New Catalog (a catalog dialog)",
         "the catalog chooser over the open library",
         "the Export sheet",
         "Plug-in Manager",
-        "Plug-in Marketplace",
-        // (the manager under it closes on Esc, and the question goes with it)
+        // (Esc closes the manager under it, and the question with it)
         "a plug-in update's question",
         "Getting Started",
         "Edit In Presets",
@@ -418,8 +394,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         let active = h.app.session.active().unwrap();
         (h, active)
     };
-    // every modal windows.json lists has a row here (or an owner check below: the catalog opening or
-    // upgrading)
+
     let owner_checked = ["the catalog opening", "the catalog upgrading"];
     for w in crate::window_list::WINDOWS.iter().filter(|w| w.modal) {
         let survey = w.survey.as_str();
@@ -430,12 +405,10 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         );
     }
     for &(name, open, close) in &rows {
-        // a session of its own: a key that got through must not change what the next row sees
         let (mut h, active) = fresh();
         h.app.session.execute("photo.rate", &json!({"ids": [active.0], "rating": 0})).unwrap();
         h.app.session.execute("photo.flag", &json!({"ids": [active.0], "flag": "reject"})).unwrap();
-        // the toolbar's stars, for a click behind the window (the Modern layout's Export sheet has
-        // no toolbar behind it: a sheet covers the photo)
+
         let star = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| r.center());
         open(&mut h);
         let behind = star(&h, "star:bottom:5");
@@ -464,9 +437,9 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         if photo.deleted || h.app.ui.zoom != zoom || (!edits_its_field && h.app.ui.dialog != dialog) {
             leaks.push(format!("{name}: a command key reached the photo behind it"));
         }
-        // (the window's own layer: it keeps out what isn't in the panels, a tap on the Modern grid;
+
         // the dimmed ones, the quit question, the notice, the chooser and the sheet, block with
-        // their dimming instead)
+
         let dims = ["the quit question", "the settings-file notice", "the catalog chooser over the open library", "the Export sheet"];
         if dialog.is_none() && !dims.contains(&name) && h.view.ctx.memory(|m| m.top_modal_layer()).is_none() {
             leaks.push(format!("{name}: it doesn't take the modal layer"));
@@ -522,7 +495,6 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     }
     assert!(leaks.is_empty(), "every window that waits over the app keeps the keys:\n{}", leaks.join("\n"));
 
-    // …and with nothing open, the same keys do reach the photo (so the checks above can fail)
     let (mut h, active) = fresh();
     h.app.session.execute("photo.flag", &json!({"ids": [active.0], "flag": "reject"})).unwrap();
     let zoom = h.app.ui.zoom;
@@ -542,15 +514,13 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     );
     h.app.ui.dialog = None;
 
-    // the full-screen preview draws none of the tool windows: one opened meanwhile (Find Duplicates
-    // from the menu bar, an import's warnings) waits, and the keys stay with the photo on show
     h.app.ui.fullscreen = true;
     h.app.run("library.findDuplicates", json!({})).unwrap();
     assert_eq!(owner(&h.app, &h.view.ctx), Owner::Window, "a tool window that isn't drawn leaves the keys alone");
     h.app.ui.fullscreen = false;
     assert_eq!(owner(&h.app, &h.view.ctx), Owner::Modal, "and takes them once it shows");
     h.app.duplicates = None;
-    // (the Plug-in Marketplace, too)
+
     h.app.ui.fullscreen = true;
     h.app.run("plugins.marketplace", json!({"open": true})).unwrap();
     h.step();
@@ -559,9 +529,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     assert_eq!(owner(&h.app, &h.view.ctx), Owner::Modal, "the Marketplace takes the keys once it shows");
     h.app.run("plugins.marketplace", json!({"open": false})).unwrap();
     h.step();
-    // the questions and the Edit In, Immich and tethering windows show in full screen too, and keep
-    // the keys there
-    // (their state outlives a session: each closes before the next)
+
     for (name, id) in [
         ("Edit In Presets", "edit-in-presets"),
         ("Edit Photo", "edit-in-ask"),
@@ -582,8 +550,6 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         assert_eq!(owner(&h.app, &h.view.ctx), Owner::Window, "{name}: closed, it gives the keys back");
     }
 
-    // the catalog opening or upgrading (the owner only: with no open really running, the first
-    // frame turns either into the window of a catalog that won't open)
     for (name, opening) in owner_checked.into_iter().zip([true, false]) {
         let p = crate::panels::library_problem::LibraryProblem::new("/nowhere", "");
         h.app.library_problem = Some(crate::panels::library_problem::LibraryProblem { opening, upgrading: !opening, ..p });
@@ -591,8 +557,6 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         h.app.library_problem = None;
     }
 
-    // with no library open behind them, the launch windows leave the menu bar alone: it is their
-    // way to Settings, About and Check for Updates (issue #929), and to another catalog
     let launch: [(&str, Step); 3] = [
         ("Welcome", |h| {
             h.app.catalog_ui.dialog = Some(crate::catalog_ui::CatalogDialog::Welcome {
@@ -618,8 +582,6 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     }
 }
 
-/// The windows `windows.json` makes exceptions leave the keys with the photos: with Actions (it
-/// records them), Roles (it follows the photo) or Live View (shooting) open, 5 still rates the photo.
 #[test]
 fn the_exception_windows_leave_the_keys_with_the_photos() {
     use crate::keyboard::{Owner, owner};
@@ -639,7 +601,7 @@ fn the_exception_windows_leave_the_keys_with_the_photos() {
     assert!(shows(&h, "actions-panel"), "Actions is open");
     rates(&mut h, "Actions");
     h.app.run("panel.actions", json!({"show": false})).unwrap();
-    // (the masking panel draws it, under a mask)
+
     let r = h.request("engine.execute", json!({"command": "panel.masking"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.app.run("mask.add", json!({"kind": "radial"})).unwrap();
@@ -648,7 +610,6 @@ fn the_exception_windows_leave_the_keys_with_the_photos() {
     assert!(shows(&h, "rolesWindow"), "Roles is open");
     rates(&mut h, "Roles");
 
-    // Live View: the simulated Nikon (it has live view), tethered into a catalog on disk
     let dir = lcc_testkit::TempDir::new("lcc-ui-live-view");
     let mut session = lcc_engine::Session::new().with_fs();
     session.open_library(dir.join("lib"), false).unwrap();
@@ -668,15 +629,12 @@ fn the_exception_windows_leave_the_keys_with_the_photos() {
     let _ = h.app.run("tether.stop", json!({}));
 }
 
-/// A syncing catalog with a new collection to ask about (Share the New Collection?).
 fn new_collection_undecided() -> serde_json::Value {
     let group = json!({"id": "g", "mode": "catalogue", "keeper": "me", "invited": [], "devices": []});
     json!({"running": false, "paired": [],
         "catalogue": {"name": "Main", "photos": 0, "unkeyed": 0, "group": group, "collections": [], "undecided": [{"album": 7, "name": "New"}]}})
 }
 
-/// Over the Plug-in Marketplace its own controls still work: the search field takes what is typed
-/// (5 there rates nothing), and its signer question's Cancel answers the question alone.
 #[test]
 fn the_marketplace_keeps_its_own_controls() {
     use crate::panels::marketplace::{ask_signer, showing};
@@ -693,15 +651,14 @@ fn the_marketplace_keeps_its_own_controls() {
     assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, 0, "typing in the search field rates nothing behind it");
     ask_signer();
     h.settle(T);
-    // the question holds the pointer, not the Marketplace under it
+
     let top = h.view.ctx.memory(|m| m.top_modal_layer()).map(|l| l.id);
-    assert_eq!(top, Some(egui::Id::new("plugin-marketplace").with("signer")), "the signer question holds the modal layer");
+    assert_eq!(top, Some(egui::Id::new("plugin-manager").with("signer")), "the signer question holds the modal layer");
     click(&mut h, "button:marketplaceSignerCancel");
     let (open, asking, _) = showing();
     assert!(open && !asking, "Cancel answers the question and leaves the Marketplace open");
 }
 
-/// In a window that closes on Esc, the first Esc in its text field only leaves the field.
 #[test]
 fn esc_in_a_marketplace_search_leaves_the_field_first() {
     use crate::panels::marketplace::showing;
@@ -726,14 +683,11 @@ fn esc_in_a_marketplace_search_leaves_the_field_first() {
     assert!(!showing().0, "the next Esc closes it");
 }
 
-/// Holding \ peeks at the Before view only when the main window has the keyboard: behind a
-/// window that waits over the app, or while typing in a text field, it shows nothing.
 #[test]
 fn holding_backslash_peeks_at_before_only_when_the_window_has_the_keys() {
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
     h.settle(T);
-    // (with the keys, the press also runs the shortcut of `\`, the Before view, which stays on:
-    // back off before each look)
+
     let peeks = |h: &mut Headless| {
         h.app.ui.before_after = crate::state::BeforeAfter::Off;
         h.step();
@@ -755,7 +709,7 @@ fn holding_backslash_peeks_at_before_only_when_the_window_has_the_keys() {
         ("Find Duplicates", |h| drop(h.app.run("library.findDuplicates", json!({})).unwrap()), |h| h.app.duplicates = None),
         ("a Dialog", |h| drop(h.app.run("dialog.copySettings", json!({})).unwrap()), |h| h.app.ui.dialog = None),
         (
-            "Plug-in Marketplace",
+            "the Plug-in Manager's Marketplace tab",
             |h| drop(h.app.run("plugins.marketplace", json!({"open": true})).unwrap()),
             |h| drop(h.app.run("plugins.marketplace", json!({"open": false})).unwrap()),
         ),
@@ -771,14 +725,12 @@ fn holding_backslash_peeks_at_before_only_when_the_window_has_the_keys() {
     assert!(!peeks(&mut h), "typing \\ in a text field shows no Before");
 }
 
-/// In a modal's text field the editing shortcuts edit the field: ⌘A selects its text, cut and
-/// paste change it, and none of them (nor ⌘Z) reaches the photos behind (Select All, Undo).
 #[test]
 fn a_modal_text_field_keeps_its_editing_shortcuts() {
     use crate::keyboard::{MenuChoice, Owner, menu_choice, owner};
     let mut h = demo([1400.0, 1000.0], json!({"view": "detail", "right": "edit"}));
     let active = h.app.session.active().unwrap();
-    // something for ⌘Z to undo behind the dialog, were it to get there
+
     let before = h.app.session.catalog.photo(active).unwrap().rating;
     let rating = if before == 1 { 2 } else { 1 };
     let r = h.request("ui.key", json!({"key": rating.to_string()}), T);
@@ -815,7 +767,7 @@ fn a_modal_text_field_keeps_its_editing_shortcuts() {
     assert_eq!(h.app.session.catalog.photo(active).unwrap().rating, rating, "⌘Z stays in the field: the rating isn't undone");
     assert_eq!(h.app.session.selected(), selected, "⌘A stays in the field: the photos aren't all selected");
     assert!(matches!(h.app.ui.dialog, Some(crate::state::Dialog::NewAlbum { .. })), "the dialog is still open");
-    // …where, with the dialog closed, the same keys reach the photos (so the checks above can fail)
+
     h.app.ui.dialog = None;
     h.step();
     req(&mut h, "ui.key", json!({"key": "Z", "cmd": true}));
@@ -824,7 +776,6 @@ fn a_modal_text_field_keeps_its_editing_shortcuts() {
     assert_ne!(h.app.session.selected(), selected, "with nothing open, ⌘A selects every photo");
 }
 
-/// Clicks one of the open window's own controls: they still work while it keeps the app's.
 fn click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
