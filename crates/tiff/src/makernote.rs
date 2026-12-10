@@ -80,9 +80,8 @@ pub fn parse_makernote(data: &[u8], offset: u64, len: u64, order: ByteOrder, mak
         return Some(m);
     }
     let _ = make;
-    // A plain note is a directory only when its entry table lies within the note's own bytes: a note of another layout (a
-    // Pixel's "HDRP" data) read as one has a count of thousands and a table that runs past the note into the image data,
-    // judged from bytes a partly loaded file does not hold.
+    // A plain note is a directory only if its entry table fits inside the note: a foreign layout (a Pixel's "HDRP" data)
+    // read as one claims a huge count and a table running past the note into image data a partly loaded file may not hold.
     let count = u64::from(order.read_u16(note, 0)?);
     if count.checked_mul(12)?.checked_add(2)? > note.len() as u64 {
         return None;
