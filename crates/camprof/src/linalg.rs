@@ -1,50 +1,36 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/linalg.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Small fixed-size linear algebra used throughout the colour pipeline.
-//!
-//! Only the shapes the engine actually needs are implemented: 3-vectors and
-//! 3x3 matrices, plus a dense row-major matrix used by the spectral and
-//! optimization code. Everything is plain `f64` and stack allocated, so the
-//! hot loops stay allocation free.
+//! Fixed-size (`Vec3`, `Mat3`) and dense row-major `f64` linear algebra for the colour pipeline.
 
 use core::fmt;
 use core::ops::{Add, AddAssign, Div, Index, IndexMut, Mul, Neg, Sub, SubAssign};
 
-/// A three component vector: either a tristimulus value, a camera signal or a
-/// chromaticity triple, depending on context.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub struct Vec3 {
-    /// Components.
     pub v: [f64; 3],
 }
 
-/// A 3x3 matrix, row major.
+/// 3x3 row-major matrix.
 #[derive(Clone, Copy, PartialEq, Default)]
 pub struct Mat3 {
-    /// Rows, then columns.
     pub v: [[f64; 3]; 3],
 }
 
 impl Vec3 {
-    /// Zero vector.
     pub const ZERO: Self = Self { v: [0.0; 3] };
-    /// Ones vector.
     pub const ONE: Self = Self { v: [1.0; 3] };
 
-    /// Build from components.
     #[inline]
     pub const fn new(x: f64, y: f64, z: f64) -> Self {
         Self { v: [x, y, z] }
     }
 
-    /// Build from an array.
     #[inline]
     pub const fn from_array(v: [f64; 3]) -> Self {
         Self { v }
     }
 
-    /// Largest component.
     #[inline]
     pub fn max(&self) -> f64 {
         let mut m = self.v[0];
@@ -57,7 +43,6 @@ impl Vec3 {
         m
     }
 
-    /// Smallest component.
     #[inline]
     pub fn min(&self) -> f64 {
         let mut m = self.v[0];
@@ -70,92 +55,79 @@ impl Vec3 {
         m
     }
 
-    /// Sum of all components.
     #[inline]
     pub fn sum(&self) -> f64 {
         self.v[0] + self.v[1] + self.v[2]
     }
 
-    /// Arithmetic mean of all components.
     #[inline]
     pub fn avg(&self) -> f64 {
         self.sum() / 3.0
     }
 
-    /// Component-wise absolute value.
     #[inline]
     pub fn abs(&self) -> Self {
         Self::new(self.v[0].abs(), self.v[1].abs(), self.v[2].abs())
     }
 
-    /// Component-wise reciprocal.
     #[inline]
     pub fn recip(&self) -> Self {
         Self::new(1.0 / self.v[0], 1.0 / self.v[1], 1.0 / self.v[2])
     }
 
-    /// True when every component is finite.
     #[inline]
     pub fn is_finite(&self) -> bool {
         self.v.iter().all(|c| c.is_finite())
     }
 
-    /// True when every component is exactly zero.
     #[inline]
     pub fn is_zero(&self) -> bool {
         self.v == [0.0; 3]
     }
 
-    /// True when any component is outside the unit range.
     #[inline]
     pub fn outside_unit_range(&self) -> bool {
         self.v.iter().any(|&c| !(0.0..=1.0).contains(&c))
     }
 
-    /// Clamp every component into `[0, 1]`.
     #[inline]
     pub fn clamp01(&self) -> Self {
         Self::new(self.v[0].clamp(0.0, 1.0), self.v[1].clamp(0.0, 1.0), self.v[2].clamp(0.0, 1.0))
     }
 
-    /// Flush negative components to zero.
     #[inline]
     pub fn clamp_low(&self) -> Self {
         Self::new(self.v[0].max(0.0), self.v[1].max(0.0), self.v[2].max(0.0))
     }
 
-    /// Clamp only the upper bound.
     #[inline]
     pub fn clamp_high(&self) -> Self {
         Self::new(self.v[0].min(1.0), self.v[1].min(1.0), self.v[2].min(1.0))
     }
 
-    /// Euclidean length.
     #[inline]
     pub fn length(&self) -> f64 {
         self.dot(self).sqrt()
     }
 
-    /// Dot product.
     #[inline]
     pub fn dot(&self, o: &Self) -> f64 {
         self.v[0] * o.v[0] + self.v[1] * o.v[1] + self.v[2] * o.v[2]
     }
 
-    /// Divide by the largest component so the vector peaks at 1.0.
+    /// Scale by `1 / max()` so the largest component is 1.0.
     #[inline]
     pub fn normalized(&self) -> Self {
         let m = self.max();
         if m == 0.0 { *self } else { *self / m }
     }
 
-    /// Euclidean distance to another vector.
     #[inline]
     pub fn distance(&self, o: &Self) -> f64 {
         (*self - *o).length()
     }
 
-    /// Index of the smallest, middle and largest component.
+    /// `(min_idx, mid_idx, max_idx)`.
     #[inline]
     pub fn min_mid_max(&self) -> (usize, usize, usize) {
         let mut mini = 0;
@@ -183,7 +155,6 @@ impl Vec3 {
         (mini, midi, maxi)
     }
 
-    /// Index of the largest component.
     #[inline]
     pub fn argmax(&self) -> usize {
         if self.v[0] >= self.v[1] && self.v[0] >= self.v[2] {

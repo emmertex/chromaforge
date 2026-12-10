@@ -1,7 +1,3 @@
-//! The menu bar follows Lightroom Classic's (`crate::lrc_menus`): the menus change with the module,
-//! the job file is the Catalog, "Coming soon" items are greyed and never run, and Classic's keys
-//! reach the same commands.
-
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -24,7 +20,6 @@ fn titles(app: &LccApp) -> Vec<String> {
     menu_bar(app).into_iter().map(|(t, _)| t).collect()
 }
 
-/// Every item of the bar, depth first, with its submenu path.
 fn items(bar: &[(String, Vec<MenuNode>)]) -> Vec<(String, MenuNode)> {
     fn walk(path: &str, nodes: &[MenuNode], out: &mut Vec<(String, MenuNode)>) {
         for n in nodes {
@@ -74,19 +69,19 @@ fn the_menu_bar_changes_with_the_module() {
         let t = titles(&a);
         assert!(shared(&t), "{module:?}: {t:?}");
         assert_eq!(&t[2..t.len() - 2], middle, "{module:?}");
-        // every menu has rows
+
         for (title, nodes) in menu_bar(&a) {
             assert!(nodes.iter().any(|n| !matches!(n, MenuNode::Separator)), "{module:?} {title} is empty");
         }
     }
-    // Develop's own menus hold Develop's commands; the Library menu is gone there
+
     a.ui.module = ModuleId::Develop;
     let develop = items(&menu_bar(&a));
     let (path, snapshot) = find(&develop, "version.create").expect("New Snapshot");
     assert_eq!((path.as_str(), label_of(snapshot)), ("Develop", "New Snapshot"));
     assert!(find(&develop, "crop.reset").is_some_and(|(p, _)| p == "Settings"), "Reset Crop in Settings");
     assert!(find(&develop, "dialog.newAlbum").is_none(), "Library's New Collection is not in Develop's menus");
-    // the menu shows the module's key: ⌘N is New Snapshot in Develop, New Collection in Library
+
     assert!(matches!(snapshot, MenuNode::Item { shortcut: Some(s), .. } if s == "Cmd+N"), "{snapshot:?}");
     a.ui.module = ModuleId::Library;
     let library = items(&menu_bar(&a));
@@ -97,14 +92,14 @@ fn the_menu_bar_changes_with_the_module() {
 fn a_coming_soon_item_is_greyed_and_does_nothing() {
     let mut a = app();
     let all = items(&menu_bar(&a));
-    // whichever Coming soon items the menu bar for this module shows are greyed
+
     let shown: Vec<_> = COMING_SOON.iter().filter_map(|c| find(&all, c.id).map(|(_, n)| (c, n))).collect();
     for (c, n) in shown {
         assert!(matches!(n, MenuNode::Item { enabled: false, .. }), "{n:?}");
         assert_eq!(label_of(n), c.label);
         assert!(!crate::menus::ui_enabled(&a, c.id));
     }
-    // every greyed item of every module, run from the menu or by id, changes nothing
+
     let before = (a.session.undo.len(), a.ui.module, a.session.selection.ids.clone(), a.ui.dialog.is_some());
     for c in COMING_SOON {
         let r = run_item(&mut a, c.id, Value::Null);
@@ -112,7 +107,7 @@ fn a_coming_soon_item_is_greyed_and_does_nothing() {
         assert!(a.run(c.id, json!({})).is_err(), "{}", c.id);
     }
     assert_eq!(before, (a.session.undo.len(), a.ui.module, a.session.selection.ids.clone(), a.ui.dialog.is_some()));
-    // and none can be given a key
+
     assert!(crate::shortcuts::bindable().iter().all(|b| !b.id.starts_with("soon.")));
 }
 
@@ -155,8 +150,6 @@ fn slots_parse() {
     assert_eq!(parse(r#"x{"a":1}"#), Slot::Item("x", Some(r#"{"a":1}"#), None));
 }
 
-/// `docs/lrc-menu-gaps.md` is generated from the tables; rewrite it with
-/// `cargo test -p lcc-ui-egui lrc_menu_gaps_doc -- --ignored`.
 fn gaps_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/lrc-menu-gaps.md")
 }
@@ -179,8 +172,6 @@ fn lrc_menu_gaps_doc() {
     std::fs::write(gaps_path(), crate::lrc_menus::gaps_doc()).expect("write docs/lrc-menu-gaps.md");
 }
 
-// ---- Classic's keys
-
 fn headless() -> Headless {
     let mut h = Headless::new(app(), [1280.0, 800.0], 1.0);
     h.settle(SETTLE);
@@ -198,11 +189,11 @@ fn key(h: &mut Headless, key: &str, modifiers: Value) {
 #[test]
 fn classic_keys_reach_classic_commands() {
     crate::shortcuts::set_active(crate::shortcuts::KeymapSet::Classic);
-    // ⇧⌘E: Export (the Export module, or its dialog in the Modern layout)
+
     let mut h = headless();
     key(&mut h, "E", json!({"cmd": true, "shift": true}));
     assert!(h.app.ui.module == ModuleId::Export || h.app.ui.dialog.is_some(), "⇧⌘E opens Export");
-    // ⌘D: Select None (nothing stays selected, and no photo is active)
+
     let mut h = headless();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     h.app.run("library.select", json!({"ids": ids, "active": ids[0]})).unwrap();
@@ -211,8 +202,6 @@ fn classic_keys_reach_classic_commands() {
     assert!(h.app.session.selection.ids.is_empty(), "⌘D selects none");
     assert_eq!(h.app.session.active(), None, "⌘D leaves no active photo");
 }
-
-// ---- Library / Edit / View / File items that used to be "Coming soon"
 
 fn slash_deselects_the_active_photo_and_f6_still_toggles_the_filmstrip(h: &mut Headless) {
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
@@ -274,10 +263,10 @@ fn folder_items_need_a_chosen_folder_and_open_the_existing_dialogs(a: &mut LccAp
         "the create-folder prompt for the chosen folder"
     );
     a.ui.dialog = None;
-    // no library photo in it: an error, not a dialog
+
     assert!(a.run("dialog.synchronizeFolder", json!({})).is_err());
     assert!(a.ui.dialog.is_none());
-    // a blank path is no folder
+
     a.session.library_folder = Some("  ".into());
     assert!(!crate::menus::ui_enabled(a, "dialog.newDiskFolder"));
 }

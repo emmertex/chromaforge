@@ -1,11 +1,3 @@
-//! The Duplicate Finder's review window (`library.findDuplicates`, Library ▸ Find Duplicates…):
-//! groups of photos that are copies of one picture, each with the best copy to keep first and the
-//! others marked for removal. The same-bytes groups are there at once (the catalog's content
-//! hashes); Find Similar Copies reads every photo's picture in the background and adds the groups
-//! that differ — resized, re-compressed, renamed — plus raw + JPEG pairs of the same shot, which
-//! are there to stack, not delete. What is marked goes to Recently Deleted (`photo.delete`), is
-//! rejected, or is stacked, all through the existing commands. Fork-owned.
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -25,41 +17,30 @@ use crate::widgets::register;
 
 pub const OPEN: &str = "library.findDuplicates";
 
-/// Width of a member's card: its thumbnail and the facts under it.
 const CARD_W: f32 = 184.0;
 
-/// Show one group's photos large and side by side: the group becomes the selection and the view
-/// is Survey (`{group?}`: 0-based index into the window's groups, default the first). The window
-/// steps aside with its marks kept; Find Duplicates… brings it back.
 pub const COMPARE: &str = "library.compareDuplicateGroup";
 
-/// Settle one group as it is marked, at once (#1399): its marked photos go to Recently Deleted (one undo step), the
-/// rest are kept, and the group leaves the list (`{group, above?, keepAll?}`: `above` settles every group from the
-/// first down to this one, as one step; `keepAll` keeps the whole group whatever is marked). So a long list can be
-/// worked through a few groups at a time.
 pub const APPLY: &str = "library.applyDuplicateGroup";
 
 pub const COMMANDS: &[UiCommand] =
     &[(OPEN, "Find Duplicates…", None, "Library"), (COMPARE, "Compare Group in Survey", None, ""), (APPLY, "Apply Duplicate Group", None, "")];
 
-/// The review window's state, kept while it can be reopened.
 pub struct Finder {
     pub open: bool,
     pub groups: Vec<Group>,
-    /// Whether the groups include the similar scan's (Find Similar Copies ran for them).
+
     pub similar_ran: bool,
-    /// (done, total) while the similar scan runs.
+
     pub progress: Option<Arc<Mutex<(usize, usize)>>>,
-    /// The running scan's cancel, for the window's Stop button (the activity row's ✕ shares it).
+
     pub cancel: Option<Arc<AtomicBool>>,
-    /// Pictures the similar scan could not read.
+
     pub failed: usize,
-    /// The window stepped aside to show a group in Survey; opening Find Duplicates… again brings
-    /// it back with its marks instead of scanning anew.
+
     pub parked: bool,
 }
 
-/// One group: the best copy to keep first, each member with whether it is marked for removal.
 pub struct Group {
     pub kind: GroupKind,
     pub members: Vec<Member>,
@@ -67,14 +48,13 @@ pub struct Group {
 
 pub struct Member {
     pub id: PhotoId,
-    /// Same file bytes as the group's best copy.
+
     pub identical: bool,
     pub marked: bool,
 }
 
 impl Finder {
-    /// The window's state from a finished scan: every member marked except each group's best copy
-    /// (a raw + JPEG pair is there to stack, so nothing in it starts marked).
+
     fn from_report(report: &ScanReport, similar_ran: bool) -> Finder {
         let groups = report
             .groups
@@ -92,12 +72,10 @@ impl Finder {
         Finder { open: true, groups, similar_ran, progress: None, cancel: None, failed: report.failed, parked: false }
     }
 
-    /// The ids marked for removal.
     fn marked(&self) -> Vec<PhotoId> {
         self.groups.iter().flat_map(|g| g.members.iter().filter(|m| m.marked).map(|m| m.id)).collect()
     }
 
-    /// The marked photos of the groups `first..=last` (indices past the end are left out).
     fn marked_in(&self, first: usize, last: usize) -> Vec<PhotoId> {
         self.groups
             .iter()
@@ -107,7 +85,6 @@ impl Finder {
             .collect()
     }
 
-    /// Take the groups `first..=last` off the list (indices past the end are left out).
     fn drop_groups(&mut self, first: usize, last: usize) {
         let end = last.saturating_add(1).min(self.groups.len());
         if first < end {
@@ -115,8 +92,6 @@ impl Finder {
         }
     }
 
-    /// Drop `gone` from the groups; a group left with fewer than two photos is no longer a group.
-    /// The survivors keep their marks.
     fn drop_ids(&mut self, gone: &[PhotoId]) {
         for g in &mut self.groups {
             g.members.retain(|m| !gone.contains(&m.id));
@@ -125,10 +100,6 @@ impl Finder {
     }
 }
 
-/// Open the window with the same-bytes groups, which the catalog answers at once. Returns the
-/// scan's JSON (what the `library.findDuplicates` command returns) for the control channel. A
-/// window that stepped aside for Survey comes back as it was (marks and similar groups kept),
-/// minus the photos that are gone or in Recently Deleted by now.
 fn open(app: &mut LccApp) -> Result<Value, String> {
     let report = scan(&candidates(&app.session.catalog), None, None, false, &AtomicBool::new(false), &|_, _| {});
     let out = report_to_json(&app.session.catalog, &report);
@@ -145,9 +116,6 @@ fn open(app: &mut LccApp) -> Result<Value, String> {
     Ok(out)
 }
 
-/// `library.compareDuplicateGroup`: the group's photos become the selection (the group's best copy
-/// active) and Survey shows them large, side by side. Reuses the library's Survey rather than a
-/// viewer of its own; the window is parked until Find Duplicates… is chosen again.
 fn compare_group(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let group = match p.get("group") {
         None | Some(Value::Null) => 0,
@@ -167,9 +135,6 @@ fn compare_group(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"group": group, "photos": ids}))
 }
 
-/// `library.applyDuplicateGroup`: settle group `group` (and, `above`, every group before it) as marked: the marked
-/// photos go to Recently Deleted in one `photo.delete` (one undo step), the others are kept, and the groups leave the
-/// list. `keepAll` keeps every photo of the group instead. Returns what was removed and how many groups are left.
 fn apply_group(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let group = match p.get("group") {
         None | Some(Value::Null) => 0,
@@ -199,14 +164,11 @@ fn apply_group(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         }
         None => 0,
     };
-    // the thumbnails are drawn by index: the groups below moved up
+
     app.renderer.forget_duplicates();
     Ok(json!({"removed": removed.iter().map(|i| i.0).collect::<Vec<_>>(), "groupsLeft": left}))
 }
 
-/// Find Similar Copies: read every photo's picture on a worker and swap the groups in when it is
-/// done. The scan never touches the session; the snapshot, the raw-embedded-JPEG loader and the
-/// preview cache travel with it.
 fn start_similar(app: &mut LccApp, ctx: &egui::Context) {
     if app.duplicates.as_ref().is_some_and(|f| f.progress.is_some()) {
         return;
@@ -278,7 +240,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     }
 }
 
-/// What a footer button asked for, applied after the window drew.
 enum Action {
     Remove(Vec<PhotoId>),
     Reject(Vec<PhotoId>),
@@ -298,7 +259,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let mut similar = false;
     let mut forget = false;
     let mut compare: Option<usize> = None;
-    // a group settled from its own buttons: (group, above, keep all)
+
     let mut settle: Option<(usize, bool, bool)> = None;
     let (done_count, total) = finder.progress.as_ref().and_then(|p| p.lock().ok().map(|p| *p)).unwrap_or((0, 0));
     let scanning = finder.progress.is_some();
@@ -375,7 +336,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                             if r.clicked() {
                                 compare = Some(gi);
                             }
-                            // settle this group now (#1399), or every group down to it, like the faces review's ↑
+
                             ui.horizontal_wrapped(|ui| {
                                 let n = g.members.iter().filter(|m| m.marked).count();
                                 let label = if n == 0 {
@@ -452,7 +413,7 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, id, shown.as_ref().map(|w| w.response.rect));
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
@@ -518,12 +479,11 @@ fn kind_label(kind: GroupKind) -> &'static str {
     }
 }
 
-/// What the window says about one photo, whole: nothing is cut to fit (the labels wrap).
 struct Facts {
     name: String,
-    /// The folder the file is in (empty for a photo that is not a file, or a bare name).
+
     folder: String,
-    /// The capture time as the catalog stores it, `YYYY-MM-DD HH:MM:SS` (empty when unknown).
+
     captured: String,
     width: u32,
     height: u32,
@@ -537,7 +497,7 @@ impl Facts {
             lcc_catalog::Source::File { path } => path.as_str(),
             _ => "",
         };
-        // `/` and `\` are one byte, so the split is at a char boundary
+
         let folder = path.rfind(['/', '\\']).and_then(|i| path.get(..i)).unwrap_or("");
         let folder = if folder.is_empty() && path.starts_with(['/', '\\']) { path.get(..1).unwrap_or("") } else { folder };
         let captured = p.captured.as_deref().map(|c| c.chars().take(19).map(|ch| if ch == 'T' { ' ' } else { ch }).collect()).unwrap_or_default();
@@ -553,7 +513,6 @@ impl Facts {
     }
 }
 
-/// A wrapping label that may break inside a long word (a path has no spaces to break at).
 fn wrapped(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32, width: f32) {
     let mut job = egui::text::LayoutJob::single_section(text.to_string(), egui::TextFormat::simple(font, color));
     job.wrap.max_width = width;
@@ -561,10 +520,6 @@ fn wrapped(ui: &mut egui::Ui, text: &str, font: egui::FontId, color: Color32, wi
     ui.add(egui::Label::new(job));
 }
 
-/// One photo of a group: its thumbnail (click to change the mark), a badge for the copy to keep
-/// (or for being the same file as it), and under it the whole story: file name, folder, capture
-/// date, size in pixels and bytes, so the copies can be told apart and the right one kept. The
-/// texts wrap rather than cut; the full path is also the tooltip.
 fn member_cell(session: &mut Session, renderer: &mut Renderer, ui: &mut egui::Ui, t: &Tokens, index: u32, m: &mut Member, kind: GroupKind) {
     let facts = session.catalog.photo(m.id).map(|p| Facts::of(p)).unwrap_or_else(|| Facts {
         name: String::new(),
@@ -602,7 +557,7 @@ fn member_cell(session: &mut Session, renderer: &mut Renderer, ui: &mut egui::Ui
                     if m.marked { Color32::from_gray(110) } else { Color32::WHITE },
                 );
             }
-            // the mark's checkbox, top left
+
             let cb = Rect::from_min_size(rect.left_top() + vec2(6.0, 6.0), vec2(16.0, 16.0));
             if m.marked || kind != GroupKind::SameShot {
                 p.rect(
@@ -617,7 +572,7 @@ fn member_cell(session: &mut Session, renderer: &mut Renderer, ui: &mut egui::Ui
                     p.line_segment([cb.center_bottom() + vec2(-1.0, -4.0), cb.right_top() + vec2(-3.5, 4.0)], Stroke::new(2.0, Color32::WHITE));
                 }
             }
-            // badge: the copy to keep, or the same file as it
+
             let badge = if !m.marked && kind != GroupKind::SameShot {
                 Some((tr("Keep").to_string(), t.accent))
             } else if m.identical {
@@ -632,7 +587,7 @@ fn member_cell(session: &mut Session, renderer: &mut Renderer, ui: &mut egui::Ui
                 p.galley(br.min + vec2(4.0, 2.0), g, Color32::WHITE);
             }
         }
-        // the facts under the photo, whole
+
         let name_color = if m.marked { t.text_dim } else { t.text_label };
         wrapped(ui, &facts.name, t.semibold(11.5), name_color, side);
         if !facts.folder.is_empty() {
@@ -657,8 +612,6 @@ fn member_cell(session: &mut Session, renderer: &mut Renderer, ui: &mut egui::Ui
     });
 }
 
-/// Apply the footer's choice: what is marked leaves for Recently Deleted (one undo step), is
-/// rejected, or each group becomes a stack. The groups then drop the photos that went.
 fn apply(app: &mut LccApp, ctx: &egui::Context, action: Action) {
     let ids = |v: &[PhotoId]| json!({"ids": v.iter().map(|i| i.0).collect::<Vec<_>>()});
     match action {

@@ -21,7 +21,6 @@ use std::path::Path;
 use crate::crs::Props;
 use crate::preset_import::{Imported, MAX_ZIP_ENTRY, MAX_ZIP_TOTAL, build, group_from_dir, read_zip_spending};
 
-// ----------------------------------------------------------------------------- property lists
 
 /// A value of an XML property list.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,7 +148,6 @@ impl Parser<'_> {
             }
         }
     }
-    /// The next tag: (name, closing, self-closing).
     fn tag(&mut self) -> Result<(String, bool, bool), String> {
         self.skip();
         let r = &self.s[self.i..];
@@ -255,7 +253,6 @@ pub fn parse_plist(bytes: &[u8]) -> Result<Plist, String> {
     p.value()
 }
 
-// ------------------------------------------------------------------------------------ mapping
 
 /// Luminar's colour bands (`h`/`s`/`l` + band in the HSL tool) — the same eight as `crs:`.
 const BANDS: [&str; 8] = ["Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta"];
@@ -524,7 +521,6 @@ mod tests {
         assert_eq!(unescape("&#65;&#x41;"), "AA");
     }
 
-    /// One effect's parameter as Luminar writes it.
     fn param(name: &str, v: f64) -> String {
         format!("<key>{name}</key><dict><key>OptionalDataType</key><integer>0</integer><key>Value</key><real>{v}</real></dict>")
     }

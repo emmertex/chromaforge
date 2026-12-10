@@ -1,12 +1,3 @@
-//! Faces: the Settings ▸ Faces tab (the on/off toggle and the list of face models) and the dialog that
-//! shows a model file's licence terms before it is installed.
-//!
-//! Adding a model is: pick or drop a `.onnx` file → the engine inspects it (`faces.models.inspect`) →
-//! this dialog shows what it is and its terms → the user ticks "I accept" → `faces.models.install`.
-//! The app fetches a model only when the user presses Download on a model it has a pinned address for: the
-//! same dialog shows its terms first, and accepting them downloads it (`faces.models.download`: checked against its
-//! size and SHA-256), installs it and chooses it; recognition stays off until the user switches it on (the scan can
-//! take a long time). "Open page" opens the model's own page in the browser for anything else.
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -18,17 +9,10 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Whether the loupe draws the photo's face boxes: when switched on (View ▸ Face Boxes), and otherwise
-/// only while they are needed: a face being named, a photo opened from the People view. A hook for the
-/// People mask picker joins here when named people land.
 pub(crate) fn face_boxes_shown(app: &LccApp) -> bool {
     app.ui.face_boxes || app.ui.draw_faces || app.ui.name_edit.is_some() || app.ui.person_from.is_some()
 }
 
-/// How hard the background scan may work (the engine's `faces.pump` pace), from what the user is doing: nothing new
-/// while they drag, type or scroll; one photo at a time while they are around or the window is minimized; half the
-/// machine once they have been idle for a few seconds, or while another app has the keyboard but this window is still
-/// on screen; most of it while they are looking at the scan's progress.
 fn scan_pace(app: &LccApp, ctx: &egui::Context, now: f64) -> (&'static str, bool) {
     let (focused, minimized) = ctx.input(|i| (i.focused, i.raw.viewports.get(&i.raw.viewport_id).and_then(|v| v.minimized).unwrap_or(false)));
     let watching =
@@ -36,21 +20,15 @@ fn scan_pace(app: &LccApp, ctx: &egui::Context, now: f64) -> (&'static str, bool
     (pace_for(focused, minimized, now - app.caches.last_input, now - app.caches.last_move, watching), focused && !minimized)
 }
 
-/// The pace for other background work that reads the library's files (the focus-point reader): the face scan's, without
-/// the "watching" speed-up.
 pub(crate) fn background_pace(app: &LccApp, ctx: &egui::Context, now: f64) -> &'static str {
     let (focused, minimized) = ctx.input(|i| (i.focused, i.raw.viewports.get(&i.raw.viewport_id).and_then(|v| v.minimized).unwrap_or(false)));
     pace_for(focused, minimized, now - app.caches.last_input, now - app.caches.last_move, false)
 }
 
-/// The pace for a window that has the keyboard (or not) and is minimized (or not), `worked` seconds after the user last
-/// dragged, typed or scrolled and `moved` seconds after they last moved the pointer, while they are (or are not) looking
-/// at the scan's progress.
 fn pace_for(focused: bool, minimized: bool, worked: f64, moved: f64, watching: bool) -> &'static str {
     if minimized {
         "light"
     } else if !focused {
-        // still on screen, but the user is working in another app: no input here to get in the way of
         "normal"
     } else if worked < 0.4 {
         "pause"
@@ -63,14 +41,12 @@ fn pace_for(focused: bool, minimized: bool, worked: f64, moved: f64, watching: b
     }
 }
 
-/// How long a read of the model list is reused (it is a few small files, but not for every frame).
 const REFRESH_SECS: f64 = 1.5;
 
 fn list_id() -> egui::Id {
     egui::Id::new("faces-model-list")
 }
 
-/// The engine's model list, re-read at most every [`REFRESH_SECS`], or at once after an action changed it.
 fn models(app: &mut LccApp, ctx: &egui::Context) -> Value {
     let now = ctx.input(|i| i.time);
     let epoch = app.caches.faces_epoch;
@@ -85,21 +61,14 @@ fn models(app: &mut LccApp, ctx: &egui::Context) -> Value {
     v
 }
 
-/// What stands between the user and name suggestions, for the prompts where faces are shown or named.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Setup {
-    /// Recognition is on (or about to start): nothing to offer.
     Running,
-    /// A model is installed and chosen; only the switch is off.
     TurnOn,
-    /// No model to use yet: Settings ▸ Faces has the download.
     GetModel,
-    /// This build cannot keep or run models: nothing to offer.
     Unavailable,
 }
 
-/// Where the user stands with face recognition. Cheap: the model list is read at most every 1.5 s, and not at all while
-/// recognition runs.
 pub fn setup(app: &mut LccApp, ctx: &egui::Context) -> Setup {
     if app.caches.faces_active {
         return Setup::Running;
@@ -119,7 +88,6 @@ pub fn setup(app: &mut LccApp, ctx: &egui::Context) -> Setup {
 }
 
 impl Setup {
-    /// The sentence and the button label that offer the next step; none when there is nothing to do.
     pub fn prompt(self) -> Option<(&'static str, &'static str)> {
         match self {
             Setup::TurnOn => Some(("Face recognition is off. Turn it on to get name suggestions and see look-alike faces together.", "Turn on")),
@@ -130,7 +98,6 @@ impl Setup {
         }
     }
 
-    /// The same offer as one line of a small box (the name box in the loupe).
     pub fn short(self) -> Option<&'static str> {
         match self {
             Setup::TurnOn => Some("Turn on name suggestions"),
@@ -140,7 +107,6 @@ impl Setup {
     }
 }
 
-/// The prompt's button: switch recognition on, or open Settings ▸ Faces, where the model is one click away.
 pub fn take_step(app: &mut LccApp, ctx: &egui::Context, step: Setup) {
     match step {
         Setup::TurnOn => {
@@ -157,7 +123,6 @@ pub fn take_step(app: &mut LccApp, ctx: &egui::Context, step: Setup) {
     }
 }
 
-/// A slim line under a view's heading offering to set recognition up, shown only while it is not set up.
 pub fn setup_banner(app: &mut LccApp, ui: &mut egui::Ui) {
     let step = setup(app, ui.ctx());
     let Some((message, button)) = step.prompt() else { return };
@@ -174,7 +139,6 @@ pub fn setup_banner(app: &mut LccApp, ui: &mut egui::Ui) {
     });
 }
 
-/// The switch for averaging each face with its mirror image: a little steadier matching for twice the scanning time.
 fn mirror_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, list: &Value) {
     heading(ui, t, "Detection sensitivity");
     let mut score = list["detectionScore"].as_f64().unwrap_or(0.75) as f32;
@@ -211,7 +175,6 @@ fn mirror_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, list: &Value)
         match app.run("faces.matching", json!({"skipOdd": skip})) {
             Ok(_) => {
                 app.caches.faces_epoch += 1;
-                // a person's page asks again for the faces that look like them
                 app.caches.person_page = None;
             }
             Err(e) => app.toast_error(ui.ctx(), e),
@@ -224,8 +187,6 @@ fn mirror_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, list: &Value)
     );
 }
 
-/// Where the face models run (the GPU only once a check shows it gives the CPU's results faster), and the
-/// hardware device / precision selectors.
 fn gpu_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, gpu: &Value) {
     heading(ui, t, "Processor");
 
@@ -350,7 +311,6 @@ fn gpu_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, gpu: &Value) {
     hint(ui, t, "A face model uses the GPU only when a check shows it gives the same results faster.");
 }
 
-/// A download-style size: decimal megabytes, as file managers and model pages show them.
 fn mb(bytes: Option<u64>) -> String {
     match bytes {
         Some(b) if b >= 10_000_000 => format!("{} MB", (b as f64 / 1e6).round() as u64),
@@ -360,7 +320,6 @@ fn mb(bytes: Option<u64>) -> String {
     }
 }
 
-/// "its input is not an image" → "Its input is not an image."
 fn sentence(s: &str) -> String {
     let s = s.trim();
     let mut out = crate::i18n::upper_first(s);
@@ -370,7 +329,6 @@ fn sentence(s: &str) -> String {
     out
 }
 
-/// "Apache-2.0 · commercial use allowed"
 fn licence_line(m: &Value) -> String {
     let name = m.field("licence").field("name").as_str().filter(|s| !s.is_empty()).unwrap_or("Unknown licence");
     let terms = match m.field("licence").field("commercial").as_str() {
@@ -387,7 +345,6 @@ fn open_page(app: &mut LccApp, url: &str) {
     }
 }
 
-/// The Settings ▸ Faces tab.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     super::settings::heading_help(ui, t, "Face recognition", "faces");
@@ -397,8 +354,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     let mut on = list.field("enabled").as_bool().unwrap_or(false);
     let runtime = list.field("runtime").as_bool() == Some(true);
-    // a chosen recognition model that is installed: without one the switch has nothing to run
-    // (issue #678), so it can only be switched off, with the hint below saying what to do first
     let usable = list
         .field("embedder")
         .as_str()
@@ -432,7 +387,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// The face detector and the recognition models, with their downloads (Settings ▸ AI Models).
 pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let list = models(app, ui.ctx());
     if list.field("dir").is_null() {
@@ -446,7 +400,6 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         .map(|v| v.field("downloads").as_array().cloned().unwrap_or_default())
         .unwrap_or_default();
     heading(ui, t, "Face detector");
-    // faces are found by the open MediaPipe face model (the one Retouch uses), not by a model of this list
     let face_model = app.session.segmenter.open_model_installed("face");
     ui.horizontal(|ui| {
         ui.label(RichText::new("MediaPipe Face Landmarker").color(t.text));
@@ -464,7 +417,6 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if !face_model {
         hint(ui, t, "Detect Faces (Photo menu), the face scan, Find Blemishes and Smooth Skin need it: a small one-time download.");
     }
-    // a detector an older version installed (YuNet) is no longer used: listed so it can be removed
     for m in all.iter().filter(|m| m["role"] == "detector" && m["installed"] == true) {
         model_row(app, ui, t, m, None, runtime);
         hint(ui, t, "No longer used: its training data (WIDER FACE) does not allow commercial use. You can remove it.");
@@ -483,13 +435,11 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         }
         ui.label(RichText::new(crate::i18n::tr("or drop a .onnx file on the window")).color(t.text_dim));
     });
-    // what is wrong with the user's own catalog (catalog.json in the models folder), if anything
     for e in list.field("catalog").field("errors").as_array().into_iter().flatten().filter_map(Value::as_str).take(3) {
         ui.add(egui::Label::new(RichText::new(format!("catalog.json: {e}")).font(t.font(11.5)).color(t.caution)).wrap());
     }
 }
 
-/// The face scan: where it stands (`faces.status`), how many faces it learned, and Pause / Resume, Clear… and Restart….
 fn scan_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "Face scan", "faceScan");
     let status = app.session.execute("faces.status", &json!({})).unwrap_or(Value::Null);
@@ -504,7 +454,6 @@ fn scan_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     };
     if super::index_controls::show(app, ui, t, &scan, &status) {
         app.caches.faces_epoch += 1;
-        // the next frame's pump looks at once, so the row and the status follow the button
         app.caches.faces_next_pump = 0.0;
     }
     let faces = status.field("indexedFaces").as_u64().unwrap_or(app.caches.faces_indexed);
@@ -553,7 +502,6 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
     let detector = m["role"] == "detector";
     let (installed, selected) = (m["installed"].as_bool() == Some(true), m["selected"].as_bool() == Some(true));
     let dl_state = if installed { None } else { dl.and_then(|d| d["state"].as_str()) };
-    // a build that cannot run recognition models has no use for a download
     let host = if can_run { m["downloadHost"].as_str().unwrap_or("").to_string() } else { String::new() };
     egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 3)).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -575,8 +523,6 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
                 } else {
                     t.caution
                 }));
-                // how fast it is, as times faster than a ResNet-100 model (milliseconds would depend on the computer),
-                // with whether it passed its test when it has been installed
                 let speed = m["speedText"].as_str().filter(|s| !s.is_empty());
                 let (line, ok) = match m.field("accepted").field("selfTest").as_object() {
                     Some(test) if test.get("ok").and_then(Value::as_bool) == Some(true) => {
@@ -641,7 +587,6 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
                                 app.caches.faces_dl_watch.retain(|w| w != &id);
                             }
                         }
-                        // the engine installs it within a moment; nothing to press
                         Some("done") => {}
                         _ => {
                             if let Some(url) = m["source"].as_str() {
@@ -674,8 +619,6 @@ fn model_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, m: &Value, dl: Opt
     });
 }
 
-/// The body of the "Add Face Model" dialog: what the file is, its terms, and the accept box.
-/// `info` is the engine's `faces.models.inspect` answer.
 pub fn model_dialog(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, info: &Value, accepted: &mut bool) {
     let kind = info["kind"].as_str().unwrap_or("unsupported");
     let file = info["fileName"].as_str().unwrap_or("");
@@ -751,8 +694,6 @@ pub fn model_dialog(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, info: &Valu
     ui.label(RichText::new(crate::i18n::tr(closing)).font(t.font(11.5)).color(t.text_dim));
 }
 
-/// Pressing Download: the model's terms first, in the same dialog as a model file. Accepting them starts the download;
-/// nothing is fetched before.
 pub fn open_download_dialog(app: &mut LccApp, m: &Value) {
     let info = json!({
         "kind": "known",
@@ -768,23 +709,18 @@ pub fn open_download_dialog(app: &mut LccApp, m: &Value) {
     app.ui.dialog = Some(crate::state::Dialog::FaceModel { path: String::new(), info, accepted: false });
 }
 
-/// Photo ▸ Detect Faces without the detector: offer to download it (its terms first), the same as in Settings.
 pub fn offer_detector(app: &mut LccApp) {
-    // the face model lives with the other AI models: their dialog names its size and licence first
     if lcc_engine::segment::Segmenter::AVAILABLE && !app.session.segmenter.open_model_installed("face") {
         app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "ai".into() });
     }
 }
 
-/// Inspect `path` and open the dialog for it (also what dropping a `.onnx` file on the window does).
 pub fn open_dialog(app: &mut LccApp, path: &str) -> Result<Value, String> {
     let info = app.run("faces.models.inspect", json!({"path": path}))?;
     app.ui.dialog = Some(crate::state::Dialog::FaceModel { path: path.to_string(), info, accepted: false });
     Ok(Value::Null)
 }
 
-/// The dialog's OK (the engine refuses without the acceptance): for a download, start it and watch it; for a file,
-/// install it. Either way the model ends up installed, in use, with recognition on.
 pub fn install(app: &mut LccApp, path: &str, info: &Value, accepted: bool) -> Result<Value, String> {
     if !accepted {
         return Err("Tick the box to accept the model's terms first".into());
@@ -795,7 +731,6 @@ pub fn install(app: &mut LccApp, path: &str, info: &Value, accepted: bool) -> Re
         let r = app.run("faces.models.download", json!({"id": id, "acknowledged": true}));
         if r.is_ok() {
             app.caches.faces_dl_watch.push(id.to_string());
-            // the progress is in Settings: stay there
             back_to_settings(app);
         }
         return r;
@@ -813,24 +748,17 @@ pub fn install(app: &mut LccApp, path: &str, info: &Value, accepted: bool) -> Re
     r
 }
 
-// ---------------------------------------------------------------------------------------------------
-// Naming faces in the loupe
-
-/// A suggestion for one unnamed face: the best guess (when it passes the bar) and the closest few people.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hint {
     pub suggestion: Option<(String, f32)>,
     pub candidates: Vec<(String, f32)>,
 }
 
-/// Suggestions for the unnamed faces of one photo, by region index.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Hints {
     pub by_index: std::collections::HashMap<usize, Hint>,
 }
 
-/// Suggestions for `photo`'s unnamed faces from what is already indexed (nothing is embedded for this: the background
-/// indexer does that). Asked again only when the catalog or the index changed.
 pub fn hints_for(app: &mut LccApp, photo: u64) -> Option<std::sync::Arc<Hints>> {
     let (rev, indexed) = (app.session.catalog.revision, app.caches.faces_indexed);
     if let Some((p, r, i, h)) = &app.caches.face_hints
@@ -853,17 +781,13 @@ pub fn hints_for(app: &mut LccApp, photo: u64) -> Option<std::sync::Arc<Hints>> 
     Some(hints)
 }
 
-/// What the name box did this frame.
 pub enum Editor {
     Open,
     Submit(String),
     Cancel,
-    /// The offer to set up recognition was pressed.
     Setup,
 }
 
-/// The inline name box under a face: type a name (completed from the people already named), pick one of the
-/// suggestions, Enter to confirm, Escape to cancel. While recognition is not set up it offers the next step (`setup`).
 pub fn name_editor(
     ctx: &egui::Context,
     at: egui::Pos2,
@@ -923,7 +847,6 @@ pub fn name_editor(
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         outcome = Editor::Cancel;
     }
-    // a click anywhere else closes it (not on the frame it opened, which is the click that opened it)
     if !opening && ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !shown.response.rect.contains(p))
     {
         outcome = Editor::Cancel;
@@ -931,8 +854,6 @@ pub fn name_editor(
     outcome
 }
 
-/// Called every frame: keeps the background face indexer going while recognition is on, and notes whether it is
-/// running, how many faces it has done and how many photos are left (the loupe's suggestions depend on it).
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     watch_downloads(app, ctx);
     let now = ctx.input(|i| i.time);
@@ -973,13 +894,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
             );
         }
     }
-    // the progress bar's whole: the most photos that were left at once since the scan last finished (the engine keeps
-    // it, so Settings and the activity stack agree)
     app.caches.faces_peak = v.field("peak").as_u64().unwrap_or(0);
-    // Frames are drawn only when something asks for one, so nothing here wakes the window needlessly: while there is work it
-    // asks to be called again in 50 ms (the progress in Settings, the next photos for the workers); with recognition on and
-    // nothing to do it looks again every few seconds (a few wake-ups a minute); with recognition off it asks for nothing
-    // (and is called on every frame, which is cheap: whatever makes a frame, such as switching recognition on, is seen at once).
     let busy = app.caches.faces_active && (app.caches.faces_pending > 0 || v.field("inFlight").as_u64().unwrap_or(0) > 0);
     let wait = match (busy, app.caches.faces_active) {
         (true, _) => Some(0.05),
@@ -999,8 +914,6 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Sort the watched downloads: those that have been installed (to announce), and those still to watch (running, or
-/// arrived and being installed). A failed or cancelled one is dropped: the model's row in Settings says what happened.
 fn due(rows: &[Value], watched: Vec<String>) -> (Vec<String>, Vec<String>) {
     let (mut installed, mut keep) = (Vec::new(), Vec::new());
     for id in watched {
@@ -1013,8 +926,6 @@ fn due(rows: &[Value], watched: Vec<String>) -> (Vec<String>, Vec<String>) {
     (installed, keep)
 }
 
-/// Follows the downloads the user started: keeps redrawing while one runs (the progress bar), and says so when a
-/// model has been installed and chosen (the engine does that by itself; recognition is switched on by the user).
 fn watch_downloads(app: &mut LccApp, ctx: &egui::Context) {
     if app.caches.faces_dl_watch.is_empty() {
         return;
@@ -1059,15 +970,12 @@ mod tests {
 
     #[test]
     fn the_scan_works_hard_only_when_nobody_is_in_the_way() {
-        // (focused, minimized, seconds since a drag/key/scroll, seconds since the pointer moved, watching the progress)
         assert_eq!(pace_for(true, false, 0.1, 0.1, true), "pause", "dragging a slider: nothing new, even if watching");
         assert_eq!(pace_for(true, false, 2.0, 0.2, false), "light", "the pointer is moving: one photo at a time");
         assert_eq!(pace_for(true, false, 5.0, 2.9, true), "light");
         assert_eq!(pace_for(true, false, 5.0, 4.0, false), "normal", "idle for a few seconds: half the machine");
         assert_eq!(pace_for(true, false, 60.0, 60.0, true), "full", "idle and looking at the progress: most of it");
-        // minimized: gentle, whatever the user did last
         assert_eq!([pace_for(true, true, 0.0, 0.0, true), pace_for(false, true, 99.0, 99.0, true)], ["light", "light"]);
-        // on screen behind another app: the user is elsewhere, so the scan gets on with it, however recent the last input
         assert_eq!([pace_for(false, false, 0.0, 0.0, true), pace_for(false, false, 99.0, 99.0, false)], ["normal", "normal"]);
     }
 
@@ -1081,7 +989,6 @@ mod tests {
         let watched = ["a", "b", "c", "d", "e", "gone"].map(String::from).to_vec();
         let (installed, keep) = due(&rows, watched);
         assert_eq!(installed, ["c"]);
-        // running and just-arrived ones are watched; failed, cancelled and vanished ones are dropped
         assert_eq!(keep, ["a", "b"]);
         assert_eq!(due(&[], vec!["x".into()]), (vec![], vec![]));
     }

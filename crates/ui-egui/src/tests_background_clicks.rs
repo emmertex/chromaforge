@@ -1,7 +1,3 @@
-//! Settings ▸ Interface ▸ Click through (macOS): the setting, its command
-//! `app.backgroundClicks`, and that the host is told when it changes. Whether AppKit then drops the
-//! activating click is `lcc-firstclick`'s, and only a real window shows it.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,7 +9,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(20);
 
-/// A demo app whose host records each background-click choice it is given.
 fn demo() -> (Headless, Arc<Mutex<Vec<bool>>>) {
     let told = Arc::new(Mutex::new(Vec::new()));
     let seen = told.clone();

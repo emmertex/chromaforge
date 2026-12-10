@@ -1,7 +1,3 @@
-//! Vertical type (tategaki): column flow, upright CJK, vertical alternates, rotated Latin,
-//! box wrapping, carets and hit tests. Tests needing a CJK font use an installed system font
-//! and skip (with a note) when none is found.
-
 use crate::Xform;
 use crate::style::TextBlock as TextLayer;
 use crate::style::{CharStyle, Orientation, TextRun, TextShape};
@@ -18,7 +14,6 @@ fn vertical(text: &str, family: &str, size_pt: f32) -> TextLayer {
     }
 }
 
-/// An engine with an installed Japanese font registered, and that font's family.
 fn cjk_engine() -> Option<(TextEngine, String)> {
     if crate::craft_fonts::install_from_env() > 0 {
         let e = TextEngine::new();
@@ -63,15 +58,11 @@ fn latin_is_rotated_and_runs_down_columns_right_to_left() {
     assert_eq!(l.lines.len(), 2);
     assert!(l.glyphs.iter().all(|g| g.orient == GlyphOrient::Rotated));
     let (a, b, c, d) = (l.glyphs[0], l.glyphs[1], l.glyphs[2], l.glyphs[3]);
-    // Down the first column, on one vertical baseline.
     assert!(a.y < b.y && b.y < c.y, "{a:?} {b:?} {c:?}");
     assert!((a.x - b.x).abs() < 1e-3 && (b.x - c.x).abs() < 1e-3);
-    // The second column is to the left (by the leading) and starts at the top again.
     assert!((a.x - d.x - 24.0).abs() < 1e-3, "{a:?} {d:?}");
     assert!((d.y - a.y).abs() < 1e-3);
-    // Rotated text is centred on the column through the anchor (x = 0): its baseline sits left.
     assert!(a.x < 0.0 && a.x > -10.0, "{a:?}");
-    // Bounds: one column for "abc" is taller than wide.
     let one = e.layout(&vertical("abcdef", "Inter", 20.0), 72.0);
     let [x0, y0, x1, y1] = one.bounds().unwrap();
     assert!((y1 - y0) > 2.0 * (x1 - x0), "{:?}", one.bounds());
@@ -87,9 +78,7 @@ fn rotated_render_ink_is_taller_than_wide() {
     let (_, v) = e.render(&TextLayer { orientation: Orientation::Vertical, ..horizontal }, 72.0, &at);
     assert!(h.width > h.height);
     assert!(v.height > 2 * v.width, "{v:?}");
-    // The rotated word is the horizontal word turned: same ink length.
     assert!(v.height.abs_diff(h.width) <= 3);
-    // It runs down from the anchor, centred on x = 100.
     assert!(v.y0 >= 49 && v.x0 < 100 && v.x0 + v.width as i32 > 100);
 }
 
@@ -97,17 +86,13 @@ fn rotated_render_ink_is_taller_than_wide() {
 fn caret_hit_test_and_arrow_geometry_follow_columns() {
     let mut e = TextEngine::new();
     let l = e.layout(&vertical("abc\ndef", "Inter", 20.0), 72.0);
-    // Above the first column's top → offset 0; below it → end of the first line.
     assert_eq!(l.hit_test(0.0, -5.0), 0);
     assert_eq!(l.hit_test(0.0, 1000.0), 3);
-    // Left of the anchor is the second column.
     assert_eq!(l.hit_test(-24.0, -5.0), 4);
-    // The caret is a horizontal segment across the column, lower for later offsets.
     let [(x0, y0), (x1, y1)] = l.caret_segment(1);
     assert!((y0 - y1).abs() < 1e-4 && x0 > x1 && (x0 - x1 - 20.0).abs() < 1e-3, "{x0} {y0} {x1} {y1}");
     let [(_, y2), _] = l.caret_segment(2);
     assert!(y2 > y0);
-    // Round trip through line space.
     let (u, v) = l.to_line(-7.0, 33.0);
     assert_eq!(l.to_text(u, v), (-7.0, 33.0));
 }
@@ -120,13 +105,11 @@ fn box_text_wraps_columns_within_the_box_height() {
     let l = e.layout(&t, 72.0);
     assert!(l.lines.len() >= 3, "{}", l.lines.len());
     let [x0, y0, x1, y1] = l.bounds().unwrap();
-    // Columns start at the box's right edge and wrap within its height.
     assert!((x1 - 210.0).abs() < 1e-3, "{x1}");
     assert!(x0 >= 10.0 - 1e-3 && y0 >= 20.0 - 1e-3 && y1 <= 80.0 + 1e-3, "{:?}", l.bounds());
     for g in &l.glyphs {
         assert!(g.y >= 20.0 - 1e-3 && g.y <= 80.0 + 1e-3, "{g:?}");
     }
-    // A narrow box drops the columns that don't fit (like overflowing lines).
     let narrow = TextLayer { shape: TextShape::Box { x: 0.0, y: 0.0, width: 30.0, height: 60.0 }, ..t };
     assert_eq!(e.layout(&narrow, 72.0).lines.len(), 1);
 }
@@ -150,41 +133,31 @@ fn cjk_is_upright_centred_with_vertical_alternates() {
     let g = &l.glyphs;
     assert_eq!(g.len(), text.chars().count(), "{fam}");
     assert!(g.iter().all(|g| g.id != 0), "{fam}: no .notdef");
-    // Ideographs and kana: upright, centred on the column (full-width advance ≈ 40 px).
     for (i, gl) in g.iter().take(8).enumerate() {
         assert_eq!(gl.orient, GlyphOrient::Upright, "{fam}: glyph {i}");
         assert!((gl.x + 20.0).abs() < 4.0, "{fam}: glyph {i} at {gl:?}");
     }
-    // Positions go down the column.
     assert!(g.windows(2).all(|w| w[1].y > w[0].y), "{fam}: {g:?}");
-    // The first glyph's baseline is inside its em cell (vertical origin within the em).
     assert!(g[0].y > 20.0 && g[0].y < 40.0, "{fam}: {:?}", g[0]);
-    // 、 and 。 use their vertical alternates (different glyphs than in horizontal type).
     for i in [3usize, 7] {
         assert_ne!(g[i].id, h.glyphs[i].id, "{fam}: char {i} should use its vertical alternate");
     }
-    // ー: upright through its alternate when the font has one, else rotated.
     let dash = g[8];
     if dash.id != h.glyphs[8].id {
         assert_eq!(dash.orient, GlyphOrient::Upright);
     } else {
         assert_eq!(dash.orient, GlyphOrient::Rotated);
     }
-    // Latin inside vertical CJK runs rotated.
     assert_eq!(g[9].orient, GlyphOrient::Rotated);
-    // Punctuation squeeze: 、「 takes 1.5 em down the column, ト、 keeps full cells.
     let s = e.layout(&vertical("ト、「東", &fam, 40.0), 72.0);
     let cx: Vec<f32> = s.clusters.iter().map(|c| c.x).collect();
     assert!((cx[1] - cx[0] - 40.0).abs() < 1.0 && (cx[2] - cx[1] - 20.0).abs() < 1.0, "{fam}: {cx:?}");
     assert!((s.glyphs[2].y - s.glyphs[1].y - 20.0).abs() < 1.0, "{fam}: glyphs follow the clusters");
-    // Rendered: the column is tall and narrow.
     let (_, r) = e.render(&vertical("縦書きテスト", &fam, 40.0), 72.0, &Xform([1.0, 0.0, 0.0, 1.0, 900.0, 30.0]));
     assert!(r.height > 4 * r.width, "{fam}");
     assert!(r.x0 > 870 && r.x0 + (r.width as i32) < 930 && r.y0 >= 28 && r.y0 + (r.height as i32) < 30 + 6 * 40 + 4, "{fam}");
 }
 
-/// Regular (400) from a family with only W3/W6 (Hiragino Mincho ProN) used W3 *and* asked for
-/// synthetic bold, rendering a smeared bold serif. Only bold requests on non-bold faces embolden.
 #[test]
 fn nearest_face_is_not_synthetically_emboldened() {
     use crate::layout::synthetic_bold;
@@ -193,7 +166,6 @@ fn nearest_face_is_not_synthetically_emboldened() {
     assert!(synthetic_bold(true, 700, 400.0), "bold from a regular-only family");
     assert!(!synthetic_bold(true, 700, 600.0), "W6 is bold enough");
     assert!(!synthetic_bold(false, 900, 100.0), "matcher didn't ask");
-    // With an installed W3/W6 family (macOS Hiragino Mincho), the regular request uses W3, unemboldened.
     #[cfg(target_os = "macos")]
     {
         let path = "/System/Library/Fonts/ヒラギノ明朝 ProN.ttc";
@@ -208,7 +180,6 @@ fn nearest_face_is_not_synthetically_emboldened() {
             runs: vec![TextRun { len: "縦".len(), style: CharStyle { font_family: fam.clone(), size_pt: 30.0, weight: 700, ..Default::default() } }],
             ..vertical("縦", &fam, 30.0)
         };
-        // W6 serves the bold request: still no synthesis.
         assert!(e.layout(&bold, 72.0).faces.iter().all(|f| !f.embolden));
     }
 }
@@ -216,7 +187,6 @@ fn nearest_face_is_not_synthetically_emboldened() {
 #[test]
 fn punctuation_squeeze_removes_half_em_between_marks() {
     use crate::layout::{ClusterInfo, squeeze_punctuation};
-    // Line-space clusters of 40 px full-width cells: ト、「東」。
     let text = "ト、「東」。";
     let mut clusters = Vec::new();
     let mut glyphs = Vec::new();
@@ -227,12 +197,10 @@ fn punctuation_squeeze_removes_half_em_between_marks() {
         x += 40.0;
     }
     let cut = squeeze_punctuation(text, &mut clusters, &mut glyphs);
-    // 、「 and 」。 each lose half an em.
     assert_eq!(cut, 40.0);
     let xs: Vec<f32> = clusters.iter().map(|c| c.x).collect();
     assert_eq!(xs, vec![0.0, 40.0, 60.0, 100.0, 140.0, 160.0]);
     assert_eq!(glyphs.iter().map(|g| g.x).collect::<Vec<_>>(), xs);
-    // Opening + opening: the second bracket's leading half goes.
     let text = "「「a";
     let mut cl: Vec<ClusterInfo> = text
         .char_indices()
@@ -241,7 +209,6 @@ fn punctuation_squeeze_removes_half_em_between_marks() {
         .collect();
     assert_eq!(squeeze_punctuation(text, &mut cl, &mut []), 20.0);
     assert_eq!(cl.iter().map(|c| c.x).collect::<Vec<_>>(), vec![0.0, 20.0, 60.0]);
-    // Nothing to squeeze, and no panic on empty input or ranges outside the text.
     let mut none = vec![ClusterInfo { range: 0..3, x: 0.0, advance: 40.0, line: 0, rtl: false }];
     assert_eq!(squeeze_punctuation("東京", &mut none, &mut []), 0.0);
     let mut bad = vec![ClusterInfo { range: 50..60, x: 0.0, advance: 1.0, line: 0, rtl: false }; 3];
@@ -265,8 +232,6 @@ fn hostile_vertical_input_does_not_panic() {
     }
 }
 
-/// Manual kerning in vertical type moves the following glyphs down the column (#206); with a
-/// CJK font, upright characters too, and the punctuation squeeze still applies.
 #[test]
 fn manual_kerning_runs_along_the_column() {
     use crate::style::Kerning;
@@ -281,7 +246,6 @@ fn manual_kerning_runs_along_the_column() {
         k
     };
     let mut e = TextEngine::new();
-    // Rotated Latin: 100/1000 em at 40 px = 4 px further down for the second glyph on.
     let t = vertical("HOH", "Inter", 40.0);
     let plain = e.layout(&t, 72.0);
     let k = e.layout(&kerned(&t, 100.0), 72.0);
@@ -293,7 +257,6 @@ fn manual_kerning_runs_along_the_column() {
     }
     let (b0, b1) = (plain.bounds().unwrap(), k.bounds().unwrap());
     assert!((b1[3] - b0[3] - 4.0).abs() < 1e-3, "the column grows by the kern");
-    // Optical kerning in vertical type (rotated Latin) lays out without trouble.
     let mut opt = vertical("AVATAR", "Inter", 40.0);
     opt.runs[0].style.kerning = Kerning::Optical;
     let o = e.layout(&opt, 72.0);
@@ -304,7 +267,6 @@ fn manual_kerning_runs_along_the_column() {
     let plain = e.layout(&t, 72.0);
     let k = e.layout(&kerned(&t, -250.0), 72.0);
     assert!((k.glyphs[1].y - plain.glyphs[1].y + 10.0).abs() < 1e-3, "upright CJK moves up by 10 px");
-    // The squeeze between 、 and 「 is unchanged (same gap as without kerning).
     let gap = |l: &crate::TextLayout| l.glyphs[3].y - l.glyphs[2].y;
     assert!((gap(&k) - gap(&plain)).abs() < 1e-3);
 }

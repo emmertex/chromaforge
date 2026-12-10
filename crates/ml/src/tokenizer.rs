@@ -388,10 +388,10 @@ mod tests {
         let tok = sample_tokenizer();
         let enc = tok.encode("  Sun   CAT  ");
         assert_eq!(enc.ids.len(), 8);
-        assert_eq!(enc.ids[0], 13); // BOS
-        assert_eq!(enc.ids[1], 7); // "sun</w>"
-        assert_eq!(enc.ids[2], 8); // "cat</w>"
-        assert_eq!(enc.ids[3], 14); // EOS
+        assert_eq!(enc.ids[0], 13);
+        assert_eq!(enc.ids[1], 7);
+        assert_eq!(enc.ids[2], 8);
+        assert_eq!(enc.ids[3], 14);
         assert_eq!(enc.eos_index, 3);
     }
 

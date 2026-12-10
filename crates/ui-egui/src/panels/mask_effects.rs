@@ -1,8 +1,3 @@
-//! Mask effect presets in the UI: the Effect menu above a mask's sliders (grouped, searchable,
-//! keyboard-driven, previews the effect on the photo while the pointer rests on it), the
-//! New Effect Preset dialog (which sliders, Amount, brush settings) and the Manage Effect Presets
-//! window (search, rename, update, duplicate, stars, groups, delete). Every change runs a
-//! `mask.*Effect` command.
 
 use egui::{Sense, vec2};
 use lcc_develop::Mask;
@@ -14,7 +9,6 @@ use crate::state::Dialog;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// A slider's label in the effect lists (the colour tint's hue and saturation are one "Color").
 pub fn field_label(k: &str) -> &'static str {
     match k {
         "color_hue" | "color_sat" => "Color",
@@ -22,12 +16,10 @@ pub fn field_label(k: &str) -> &'static str {
     }
 }
 
-/// The choices of the New Effect Preset checklist: each slider once (Color = hue + saturation).
 fn checklist() -> Vec<&'static str> {
     FIELDS.iter().copied().filter(|k| *k != "color_hue").collect()
 }
 
-/// "Exposure +0.50 · Clarity −20" — what an effect sets, for the lists.
 pub fn summary(e: &MaskEffect) -> String {
     let fields = e.field_list();
     let mut parts: Vec<String> = fx::changed_fields(&e.adjust)
@@ -51,20 +43,16 @@ pub fn summary(e: &MaskEffect) -> String {
     parts.join(" · ").replace('-', "−")
 }
 
-/// An effect's name as shown: runs of spaces collapsed (Lightroom users pad names to line up
-/// parts of them in its menu; the stored name keeps them).
 pub fn display_name(name: &str) -> String {
     name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The effect the selected mask's tool last applied (what Update / Rename in the menu act on).
 fn last_applied(app: &LccApp, mask: &Mask) -> Option<String> {
     let tool = fx::mask_tool(mask)?;
     let name = app.session.mask_tool_effects.get(&tool)?;
     app.session.mask_effects.iter().find(|e| e.name.eq_ignore_ascii_case(name)).map(|e| e.name.clone())
 }
 
-/// Apply an effect to `mask` (and take the brush settings it carries).
 pub fn apply(app: &mut LccApp, ctx: &egui::Context, name: &str, params: Value) {
     let mut p = params;
     crate::json_set(&mut p, "name", json!(name));
@@ -78,7 +66,6 @@ fn take_brush(app: &mut LccApp, b: &Value) {
     let Some(b) = b.as_object() else { return };
     let f = |k: &str| b.get(k).and_then(Value::as_f64).filter(|v| v.is_finite());
     let mut s = app.ui.brush_set(false);
-    // (a size an older build saved as a fraction of the photo becomes the Size that paints the same)
     if let Some(v) = f("size") {
         s.size = crate::state::brush_size_of(v as f32);
     }
@@ -95,16 +82,13 @@ fn take_brush(app: &mut LccApp, b: &Value) {
     if let Some(v) = b.get("auto_mask").and_then(Value::as_bool) {
         app.ui.brush_auto_mask = v;
     }
-    // (left out when it is the default)
     app.ui.brush_auto_range = f("auto_range").unwrap_or(0.0).clamp(-lcc_develop::AUTO_RANGE_MAX, lcc_develop::AUTO_RANGE_MAX) as f32;
 }
 
-/// The brush settings in use, as an effect carries them.
 fn brush_now(app: &LccApp) -> Value {
     json!({"size": app.ui.brush_size, "feather": app.ui.brush_feather, "flow": app.ui.brush_flow, "density": app.ui.brush_density, "auto_mask": app.ui.brush_auto_mask, "auto_range": app.ui.brush_auto_range})
 }
 
-/// Open the New Effect Preset dialog for the selected mask.
 pub fn open_save(app: &mut LccApp) {
     let brush = app.ui.tool == "brush";
     app.ui.dialog = Some(Dialog::SaveEffect {
@@ -116,13 +100,11 @@ pub fn open_save(app: &mut LccApp) {
     });
 }
 
-/// Open the Manage Effect Presets window.
 pub fn open_manage(app: &mut LccApp) {
     app.ui.dialog =
         Some(Dialog::ManageEffects { search: String::new(), selected: Vec::new(), rename: None, confirm_delete: false, new_group: String::new() });
 }
 
-/// The menu's search text and keyboard highlight.
 #[derive(Clone, Default)]
 struct MenuState {
     search: String,
@@ -134,7 +116,6 @@ fn state_id() -> egui::Id {
     egui::Id::new("maskEffectMenuState")
 }
 
-/// The effects the menu lists for `query`: (section heading, effect name, its row widget id).
 fn menu_rows(effects: &[MaskEffect], query: &str) -> Vec<(String, String, String)> {
     let q = query.trim().to_lowercase();
     let hit = |e: &MaskEffect| q.is_empty() || e.name.to_lowercase().contains(&q) || e.group.to_lowercase().contains(&q);
@@ -152,14 +133,10 @@ fn menu_rows(effects: &[MaskEffect], query: &str) -> Vec<(String, String, String
     rows
 }
 
-/// The mask an effect action is for: `None` (no mask selected; mask id 0) means the settings for
-/// the next new mask.
 fn mask_id(mask: &Mask) -> Option<u32> {
     (mask.id != 0).then_some(mask.id)
 }
 
-/// The Effect menu above the mask's sliders. `enabled = false` (issue #1190: the settings for the
-/// next mask with no masks on the photo yet) dims it and ignores clicks.
 pub fn effect_row(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, enabled: bool) {
     let t = Tokens::get(ui.ctx());
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 2, bottom: 4 }, 2, 3)).show(ui, |ui| {
@@ -200,7 +177,6 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
         st.highlight = None;
     }
     let rows = menu_rows(&app.session.mask_effects, &st.search);
-    // ↑ ↓ move through the list, Return applies
     crate::popup_typeahead::own_arrows(ui);
     let (down, up, enter) = ui.input_mut(|i| {
         (
@@ -247,7 +223,6 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
             }
             let fav = app.session.mask_effects.iter().any(|e| e.favorite && &e.name == name);
             let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::click());
-            // (rows scrolled out of view can't be clicked)
             if ui.is_rect_visible(rect) {
                 register(ui.ctx(), widget.clone(), rect);
             }
@@ -284,7 +259,6 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
         }
     });
     crate::panels::pane_size::grip(app, ui, "maskEffectList", list_h, 120.0, list_max);
-    // resting on an effect previews it on the photo (no history entry)
     if let Some(name) = hovered.or_else(|| st.highlight.and_then(|h| rows.get(h)).map(|(_, n, _)| n.clone())) {
         preview(app, mask, &name);
     }
@@ -334,7 +308,6 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, current: Option<&str>)
     }
 }
 
-/// The photo with `name` applied to `mask`, shown while the pointer rests on it.
 fn preview(app: &mut LccApp, mask: &Mask, name: &str) {
     let Some(id) = app.session.active() else { return };
     let Some(e) = app.session.mask_effects.iter().find(|e| e.name == name) else { return };
@@ -345,7 +318,6 @@ fn preview(app: &mut LccApp, mask: &Mask, name: &str) {
     app.hover_preview = Some(crate::HoverPreview { label: crate::i18n::tr_format!("Effect: {name}", name = display_name(name)), settings: d });
 }
 
-/// The right-click menu of an effect in the Effect menu.
 fn row_menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, name: &str, fav: bool) {
     let run = |app: &mut LccApp, ui: &mut egui::Ui, text: &str, cmd: &str, p: Value| {
         let r = ui.button(crate::i18n::tr(text));
@@ -384,7 +356,6 @@ fn row_menu(app: &mut LccApp, ui: &mut egui::Ui, mask: &Mask, name: &str, fav: b
     }
 }
 
-/// The groups to move effects `names` to, None, and New Group….
 fn group_menu(app: &mut LccApp, ui: &mut egui::Ui, names: &[String]) {
     let groups: Vec<String> = fx::menu_order(&app.session.mask_effects).into_iter().map(|(g, _)| g).filter(|g| !g.is_empty()).collect();
     for g in groups.iter().map(String::as_str).chain(std::iter::once("")) {
@@ -402,7 +373,6 @@ fn group_menu(app: &mut LccApp, ui: &mut egui::Ui, names: &[String]) {
     }
 }
 
-/// The New Effect Preset dialog's body.
 pub fn save_body(
     app: &LccApp,
     ui: &mut egui::Ui,
@@ -445,7 +415,6 @@ pub fn save_body(
         for (i, k) in list.iter().enumerate() {
             let mut on = fields.iter().any(|f| f == k);
             let text = egui::RichText::new(crate::i18n::tr(field_label(k)));
-            // the sliders this mask changes stand out; the others are dimmed
             let text = if changed.iter().any(|c| c == k) { text.color(t.text).strong() } else { text.color(t.text_dim) };
             let Some(col) = cols.get_mut(i % 2) else { continue };
             let r = col.checkbox(&mut on, text);
@@ -483,7 +452,6 @@ pub fn save_body(
     enter
 }
 
-/// Save from the New Effect Preset dialog.
 pub fn save_confirm(app: &mut LccApp, name: &str, group: &str, fields: &[String], amount: bool, brush: bool) -> Result<Value, String> {
     if name.trim().is_empty() {
         return Err(crate::i18n::tr("Name the preset").to_string());
@@ -504,7 +472,6 @@ pub fn save_confirm(app: &mut LccApp, name: &str, group: &str, fields: &[String]
     app.run("mask.saveEffect", p)
 }
 
-/// The Manage Effect Presets window's body.
 pub fn manage_body(
     app: &mut LccApp,
     ui: &mut egui::Ui,
@@ -516,7 +483,6 @@ pub fn manage_body(
 ) {
     let t = Tokens::get(ui.ctx());
     ui.set_min_width(500.0);
-    // effects that went away (deleted, renamed) leave the selection
     selected.retain(|n| app.session.mask_effects.iter().any(|e| &e.name == n));
     ui.horizontal(|ui| {
         crate::text_field::TextField::singleline("field:effectSearch", search)
@@ -551,7 +517,6 @@ pub fn manage_body(
             );
             register(ui.ctx(), format!("effectGroup:{group}"), h.rect);
             if h.clicked() {
-                // a click on the heading selects the group
                 *selected = list.iter().map(|e| e.name.clone()).collect();
             }
             for e in list {
@@ -716,8 +681,6 @@ pub fn manage_body(
     }
 }
 
-/// The toast after an import (`preset.import` / `mask.importEffects` result): how many effects,
-/// in how many groups, and the settings they carry that the app can't apply.
 pub fn import_toast(v: &Value) -> String {
     let rows: Vec<&Value> = v["effects"].as_array().or_else(|| v["imported"].as_array()).into_iter().flatten().collect();
     let n = rows.len();
@@ -737,8 +700,6 @@ pub fn import_toast(v: &Value) -> String {
     msg
 }
 
-/// Start a style brush: a new Brush mask with effect `name` already set, selected with the brush
-/// armed on it, and the effect's brush settings taken (`mask.styleBrush`).
 pub fn start_style_brush(app: &mut LccApp, ctx: &egui::Context, name: &str) {
     app.cancel_brush_gesture();
     crate::panels::masking::disarm(app);
@@ -758,8 +719,6 @@ pub fn start_style_brush(app: &mut LccApp, ctx: &egui::Context, name: &str) {
     }
 }
 
-/// The Style Brush menu under Create New Mask: every effect preset, in menu order; choosing one
-/// starts a Brush mask that paints with it.
 pub fn style_brush_row(app: &mut LccApp, ui: &mut egui::Ui) {
     if app.session.mask_effects.is_empty() {
         return;

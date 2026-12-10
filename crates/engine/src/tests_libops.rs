@@ -747,7 +747,6 @@ fn tracklog_auto_tag_rejects_malformed_capture_time_without_history_changes() {
     assert_eq!(s.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().meta.gps, None);
 }
 
-// ---- random sort: Given the library, When the user picks Random, Then the grid is a stable shuffle
 
 #[test]
 fn random_sort_is_stable_until_reshuffled() {

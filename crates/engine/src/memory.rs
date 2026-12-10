@@ -131,7 +131,6 @@ fn read_total_ram() -> Option<usize> {
 
 static BUDGET: AtomicUsize = AtomicUsize::new(0);
 
-/// The current budget (bytes).
 pub fn budget() -> usize {
     match BUDGET.load(Ordering::Relaxed) {
         0 => {
@@ -572,7 +571,6 @@ impl Drop for Permit<'_> {
 
 thread_local! {
     static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The I/O job this thread runs ([`with_job`]).
     static JOB: std::cell::RefCell<Option<std::sync::Arc<crate::io_sched::JobState>>> = const { std::cell::RefCell::new(None) };
     /// Nanoseconds this thread has waited at work gates ([`gate_wait_nanos`]).
     static GATE_WAIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

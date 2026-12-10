@@ -1,12 +1,4 @@
-//! Opt-in accuracy check of the built-in denoiser's noise estimator (public CC0 raws from `cargo xtask corpus --download`).
-//!
-//! 1. `a_quantile_of_pure_noise_blocks_...`: white noise of a known level: what fraction of the true variance a quantile of
-//!    the blocks' variances is (the correction `NoiseProbe::correction` divides by).
-//! 2. `the_noise_estimate_...`: noise of known levels added to 2 x 2-binned crops of many raws (which halves the pictures'
-//!    own noise), then the estimates against the truth, for the first version and the current one, at 0.03 (the dark
-//!    cells of a typical photo) and 0.18 (mid-grey).
-//!
-//!   LC_CORPUS=C:/.../corpus/raw LC_STRIDE=6 cargo test --release -p lcc-engine --test denoise_noise_estimate -- --ignored --nocapture
+//! Opt-in noise estimator accuracy check against public CC0 raws (`LC_CORPUS`).
 use lcc_denoise_core::builtin::{NoiseProbe, estimate_noise_v1, estimate_noise_with};
 
 struct Rng(u64);
@@ -30,8 +22,7 @@ fn env(k: &str) -> Option<f32> {
     std::env::var(k).ok().and_then(|v| v.parse().ok())
 }
 
-/// Prints what fraction of the true variance a quantile of pure-noise blocks' variances is, for each block size and
-/// quantile: the calibration behind `NoiseProbe::correction`.
+/// Calibration behind `NoiseProbe::correction`: pure-noise block variance quantiles.
 #[test]
 #[ignore = "calibration printout"]
 fn a_quantile_of_pure_noise_blocks_is_a_known_fraction_of_the_true_variance() {

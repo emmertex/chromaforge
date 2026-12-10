@@ -1,44 +1,29 @@
-//! One button for the whole interface: what it is for ([`Kind`]: Primary, Secondary, Danger,
-//! Ghost), how big ([`Size`]: Small, Medium, Large), and what it shows (text, an icon and text,
-//! or an icon alone, which then needs a name for screen readers). It looks the same everywhere,
-//! answers hover, press and the keyboard the same way, and its text always reads at WCAG AA on
-//! its fill.
-//!
-//! ```ignore
-//! if Button::new("Import Photos…").primary().widget("button:emptyImportPhotos").show(ui).clicked() { … }
-//! Button::icon_only(Icon::Trash, "Delete mask").ghost().small().show(ui);
-//! Button::new("Remove").icon(Icon::Trash).danger().show(ui);
-//! ```
-
 use egui::{Color32, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 
-/// What a button is for, which decides how loud it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
-    /// The step to take: filled with the accent. One per place (a dialog's confirm, the welcome's
-    /// Import Photos…).
+
     Primary,
-    /// Any other action: a neutral fill with a border.
+
     #[default]
     Secondary,
-    /// A step that removes or erases something, when it is the one being asked for: filled red.
+
     Danger,
-    /// A quiet action among content (a toolbar, a banner's Hide): no fill until hovered.
+
     Ghost,
 }
 
-/// How big a button is: its height, padding, text and icon size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Size {
-    /// 24 points: in toolbars, banners and dense rows.
+
     Small,
-    /// 30 points: dialogs and panels.
+
     #[default]
     Medium,
-    /// 36 points: a page's one main action (the welcome, About's Discord link).
+
     Large,
 }
 
@@ -87,7 +72,6 @@ impl Size {
     }
 }
 
-/// Where the pointer and the keyboard are, for the colours.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     Idle,
@@ -96,8 +80,6 @@ pub enum State {
     Disabled,
 }
 
-/// The colours a button of `kind` takes in `state`: fill (if any), border (if any), and what is
-/// drawn on it (text and icon).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub fill: Option<Color32>,
@@ -105,7 +87,6 @@ pub struct Look {
     pub content: Color32,
 }
 
-/// WCAG 2 contrast of two opaque colours.
 pub fn contrast(a: Color32, b: Color32) -> f32 {
     let lum = |c: Color32| {
         let ch = |v: u8| {
@@ -118,13 +99,10 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// `c` toward black by `amount` (0 to 1).
 fn darker(c: Color32, amount: f32) -> Color32 {
     crate::widgets::lerp(c, Color32::BLACK, amount)
 }
 
-/// `fill`, darkened as little as needed for white to read on it at 4.5:1 (a light theme's or a
-/// bright red's fill would otherwise be too pale for white text).
 fn fill_for_white(fill: Color32) -> Color32 {
     let mut f = fill;
     for _ in 0..20 {
@@ -136,11 +114,10 @@ fn fill_for_white(fill: Color32) -> Color32 {
     f
 }
 
-/// The colours of a `kind` button in `state` with the theme `t`.
 pub fn look(t: &Tokens, kind: Kind, state: State) -> Look {
     let filled = |base: Color32| {
         let base = fill_for_white(base);
-        // hover and press go darker: white on them only reads better
+
         let fill = match state {
             State::Idle | State::Disabled => base,
             State::Hovered => darker(base, 0.12),
@@ -178,8 +155,6 @@ pub fn look(t: &Tokens, kind: Kind, state: State) -> Look {
     }
 }
 
-/// A button, built and then shown with [`Button::show`] (in the layout) or [`Button::show_at`]
-/// (in a given rectangle).
 #[derive(Clone, Debug)]
 pub struct Button<'a> {
     text: Option<&'a str>,
@@ -197,7 +172,7 @@ pub struct Button<'a> {
 }
 
 impl<'a> Button<'a> {
-    /// A button with `text` (an English string, translated when drawn).
+
     pub fn new(text: &'a str) -> Self {
         Button {
             text: Some(text),
@@ -215,12 +190,10 @@ impl<'a> Button<'a> {
         }
     }
 
-    /// A button showing `icon` alone; `name` is what a screen reader says and the tooltip shows.
     pub fn icon_only(icon: Icon, name: &'a str) -> Self {
         Button { text: None, icon: Some(icon), name: Some(name), ..Button::new("") }
     }
 
-    /// An icon before the text.
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
         self
@@ -254,55 +227,43 @@ impl<'a> Button<'a> {
         self.size(Size::Large)
     }
 
-    /// Off: drawn faded, and a click does nothing.
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
     }
 
-    /// Working on what it was pressed for: a spinner takes the icon's place (or sits before the
-    /// text, inside the button's own padding, so the button keeps its width), a click does nothing,
-    /// and screen readers hear it is busy.
     pub fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self
     }
 
-    /// Registered under this id (`button:…`) for scripts, tests and `ui.clickWidget`; unique on
-    /// screen, as every registered id is.
     pub fn widget(mut self, id: impl Into<String>) -> Self {
         self.widget = Some(id.into());
         self
     }
 
-    /// Shown on hover (an icon-only button shows its name without one).
     pub fn tooltip(mut self, text: &'a str) -> Self {
         self.tooltip = Some(text);
         self
     }
 
-    /// Told apart from buttons of the same widget id in other places (each dialog's confirm is
-    /// `button:dialogOk`: salted with the dialog, the keyboard's place doesn't carry from one
-    /// dialog to the next).
     pub fn id_salt(mut self, salt: impl std::hash::Hash + std::fmt::Debug) -> Self {
         self.id_salt = Some(egui::Id::NULL.with(salt));
         self
     }
 
-    /// At least this wide (a row of buttons of one width).
     pub fn min_width(mut self, width: f32) -> Self {
         self.min_width = width;
         self
     }
 
-    /// At least this tall (finger-sized footers on a phone's bottom sheets).
     pub fn min_height(mut self, height: f32) -> Self {
         self.min_height = height;
         self
     }
 
     fn font(&self, t: &Tokens) -> egui::FontId {
-        // the loud kinds speak a little bolder
+
         match self.kind {
             Kind::Primary | Kind::Danger => t.semibold(self.size.text()),
             Kind::Secondary | Kind::Ghost => t.font(self.size.text()),
@@ -314,12 +275,11 @@ impl<'a> Button<'a> {
         self.text.filter(|s| !s.is_empty()).map(|s| ui.painter().layout_no_wrap(crate::i18n::tr(s).to_string(), self.font(&t), Color32::WHITE))
     }
 
-    /// How big it is drawn.
     pub fn desired_size(&self, ui: &Ui) -> Vec2 {
         let h = self.size.height();
         let text_w = self.galley(ui).map_or(0.0, |g| g.size().x);
         let w = match (self.icon.is_some(), text_w > 0.0) {
-            // an icon alone: a square
+
             (true, false) => h,
             (true, true) => self.size.padding() * 2.0 + self.size.icon() + self.size.gap() + text_w,
             (false, _) => self.size.padding() * 2.0 + text_w,
@@ -327,18 +287,15 @@ impl<'a> Button<'a> {
         vec2(w.max(self.min_width), h.max(self.min_height))
     }
 
-    /// Show it where the layout puts it.
     pub fn show(self, ui: &mut Ui) -> Response {
         let size = self.desired_size(ui);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
         self.show_at(ui, rect)
     }
 
-    /// Show it in `rect` (sized by the caller, e.g. a row of equal buttons).
     pub fn show_at(self, ui: &mut Ui, rect: Rect) -> Response {
         let t = Tokens::get(ui.ctx());
-        // stable across frames and moves: its widget id (with its salt) when it has one, else its
-        // place in the ui (moved on, so the next button in the same ui gets another)
+
         let id = match &self.widget {
             Some(w) => ui.id().with(("lc-button", w.as_str(), self.id_salt)),
             None => {
@@ -347,7 +304,7 @@ impl<'a> Button<'a> {
                 id
             }
         };
-        // a button in a disabled part of the window is disabled too
+
         let enabled = self.enabled && ui.is_enabled();
         let resp = ui.interact(
             rect,
@@ -355,7 +312,7 @@ impl<'a> Button<'a> {
             if !enabled {
                 Sense::hover()
             } else if self.busy {
-                // still reachable by the keyboard, but nothing to press
+
                 Sense::focusable_noninteractive()
             } else {
                 Sense::click()
@@ -381,9 +338,9 @@ impl<'a> Button<'a> {
             State::Idle
         };
         let lk = look(&t, self.kind, state);
-        // (its own rectangle and its focus ring: a long text never runs over its neighbours)
+
         let p = &ui.painter_at(rect.expand(5.0));
-        // softly rounded, a pill when short
+
         let radius = t.radius((rect.height() / 2.0).min(self.size.radius() + 5.0));
         if let Some(fill) = lk.fill {
             p.rect_filled(rect, radius, fill);
@@ -391,14 +348,13 @@ impl<'a> Button<'a> {
         if let Some(border) = lk.border {
             p.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
         }
-        // where the keyboard is: an accent ring around it
+
         if resp.has_focus() {
             p.rect_stroke(rect.expand(2.0), radius + 2.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
         }
         let galley = self.galley(ui);
         let icon_s = self.size.icon();
-        // busy: the spinner is the icon's slot; with text alone it is a smaller one in the button's
-        // own padding (a little tighter), so the button never grows
+
         let spinner_only = self.busy && self.icon.is_none() && galley.is_some();
         let (slot, gap) = if spinner_only { ((self.size.padding() * 2.0 - 12.0).clamp(8.0, icon_s), 4.0) } else { (icon_s, self.size.gap()) };
         let has_slot = self.icon.is_some() || spinner_only;
@@ -425,9 +381,7 @@ impl<'a> Button<'a> {
             let at = pos2(x, rect.center().y - g.size().y / 2.0);
             p.galley_with_override_text_color(at, g, lk.content);
         }
-        // the tooltip, or an icon's name, also while disabled (what the button would do). egui
-        // calls a response disabled only in a disabled ui: a button turned off on its own still
-        // answers hover, and takes the ordinary tooltip
+
         match self.tooltip.or(if self.text.is_none() { self.name } else { None }) {
             Some(tip) if resp.enabled() => resp.on_hover_text(crate::i18n::tr(tip)),
             Some(tip) => resp.on_disabled_hover_text(crate::i18n::tr(tip)),

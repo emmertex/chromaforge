@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use crate::i18n::{tr, tr_format};
 
-/// The question a module not signed by the key pinned for the installed plug-in asks.
 #[derive(Clone, Debug, PartialEq)]
 struct SignerAsk {
     id: String,
@@ -46,17 +45,12 @@ fn signer_key() -> egui::Id {
 #[cfg(not(test))]
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-// Under test every test has a window of its own, as the Plug-in Manager's.
 #[cfg(test)]
 thread_local! {
     static STATE: std::cell::RefCell<Option<State>> = const { std::cell::RefCell::new(None) };
-    /// Whether this test lets the window reach its (served) network: without it, opening the
-    /// window fetches nothing and the automatic pass never starts, so no other test ever
-    /// contacts the real marketplace.
     pub(crate) static LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Lets the automatic pass look again at whether it is due, as a restart of the app would.
 #[cfg(test)]
 pub(crate) fn look_again() {
     let mut s = state();
@@ -64,7 +58,6 @@ pub(crate) fn look_again() {
     set_state(s);
 }
 
-/// Puts the "A different signer" question up, as an install refused for its signer does.
 #[cfg(test)]
 pub(crate) fn ask_signer() {
     let mut s = state();
@@ -144,17 +137,14 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(r)
 }
 
-/// Field `key` of JSON object `v`, `Null` when it has none: a read that can't panic.
 fn at<'a>(v: &'a Value, key: &str) -> &'a Value {
     v.get(key).unwrap_or(&Value::Null)
 }
 
-/// Whether field `key` of `v` is `true`.
 fn is(v: &Value, key: &str) -> bool {
     v.get(key).and_then(Value::as_bool) == Some(true)
 }
 
-/// Field `key` of the first update an update pass installed.
 fn first_updated<'a>(r: &'a Value, key: &str) -> Option<&'a str> {
     r.get("updated")?.get(0)?.get(key)?.as_str()
 }
@@ -179,16 +169,13 @@ fn open_link(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     crate::links::open(app, &url)
 }
 
-/// Work on the marketplace's worker ([`start`]).
 enum Done {
     Refreshed(Result<(), String>),
-    /// An entry's module downloaded (or why not), to install here.
     Downloaded {
         id: String,
         how: InstallAs,
         download: Result<Box<Download>, String>,
     },
-    /// The updates of a pass downloaded, to install here; `auto`: the automatic pass.
     Updates {
         auto: bool,
         downloads: Vec<Result<Download, (String, String)>>,
@@ -197,7 +184,6 @@ enum Done {
 
 struct Task {
     done: std::sync::mpsc::Receiver<Done>,
-    /// Its row in the activity stack, while it runs.
     _guard: TaskGuard,
 }
 
@@ -217,12 +203,10 @@ fn task_lock() -> std::sync::MutexGuard<'static, Option<Task>> {
     task.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Whether the marketplace is fetching or downloading (`ui.inspect`, tests).
 pub fn running() -> bool {
     task_lock().is_some()
 }
 
-/// Runs `work` on a worker with an activity row `label`, one at a time.
 fn start(app: &mut LccApp, ctx: &egui::Context, label: &str, work: impl FnOnce() -> Done + Send + 'static) -> Result<(), String> {
     let mut g = task_lock();
     if g.is_some() {
@@ -257,7 +241,6 @@ fn start_install(app: &mut LccApp, ctx: &egui::Context, id: String, how: Install
     })
 }
 
-/// The automatic pass: the list fetched again, then the updates that may install unasked.
 fn start_auto(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
     start(app, ctx, "Checking plug-ins for updates", || {
         if let Err(e) = market::refresh() {
@@ -268,12 +251,8 @@ fn start_auto(app: &mut LccApp, ctx: &egui::Context) -> Result<(), String> {
     })
 }
 
-/// How often the app looks at whether the automatic pass is due while it runs.
 const AUTO_LOOK: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// Per frame: starts the automatic update pass when it is due (once when the app starts, then a
-/// day after the last fetch, and only while a plug-in is set to update by itself), and takes a
-/// finished worker's result: installs what it downloaded and says what happened.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let mut s = state();
     let first = s.auto_looked.is_none();
@@ -300,7 +279,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     };
     match done {
         Done::Refreshed(Ok(())) => {}
-        // the list says why under its date: no second copy here
         Done::Refreshed(Err(e)) => log::info!("marketplace: {e}"),
         Done::Downloaded { download: Err(e), .. } => s.message = e,
         Done::Downloaded { id, how, download: Ok(d) } => match market::install_downloaded(&mut app.session, &d, &how) {
@@ -336,8 +314,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                 (1, Some(name), Some(version)) => app.toast(ctx, tr_format!("Updated {name} to version {version}", name = name, version = version)),
                 (n, ..) => app.toast(ctx, tr_format!("Updated {count} plug-ins", count = n)),
             }
-            // an update the user asked for and didn't get says why; the automatic pass keeps its
-            // reasons on each entry's page
             if !auto && let Some(why) = at(&r, "waiting").get(0).and_then(|w| w.get("why")).and_then(Value::as_str) {
                 s.message = why.to_string();
             }
@@ -505,7 +481,6 @@ pub(crate) fn finish(app: &mut LccApp, ctx: &egui::Context, v: View) -> Option<T
                 Ok(())
             }
             "market.refresh" => start_refresh(app, ctx),
-            // the user's own click, unless the control channel made it (then as the command)
             "market.install" => {
                 let how =
                     InstallAs { by_user: !app.synthetic_frame, any_signer: is(&p, "anySigner") && !app.synthetic_frame, ..InstallAs::default() };
@@ -553,7 +528,6 @@ fn list_ui(ui: &mut egui::Ui, list: &Value, entries: &[&Value], selected: Option
     }
 }
 
-/// An entry's state here, as its row and page word it.
 fn status(e: &Value) -> Option<&'static str> {
     if is(e, "update") {
         Some(tr("Update"))
@@ -566,8 +540,6 @@ fn status(e: &Value) -> Option<&'static str> {
     }
 }
 
-/// The tier's mark, drawn by the app: a filled dot with a tick for a vetted entry, an open ring
-/// for a community one.
 fn paint_tier(painter: &egui::Painter, c: egui::Pos2, vetted: bool, t: &crate::theme::Tokens) {
     if vetted {
         painter.circle_filled(c, 5.5, t.accent);
@@ -578,7 +550,6 @@ fn paint_tier(painter: &egui::Painter, c: egui::Pos2, vetted: bool, t: &crate::t
     }
 }
 
-/// One row of the list (`marketplaceEntry:<id>`): icon, tier mark, name, and its version or state.
 fn entry_row(ui: &mut egui::Ui, e: &Value, selected: bool) -> bool {
     let t = crate::theme::Tokens::get(ui.ctx());
     let (id, name) = (at(e, "id").as_str().unwrap_or(""), at(e, "name").as_str().unwrap_or(""));
@@ -629,7 +600,6 @@ fn entry_row(ui: &mut egui::Ui, e: &Value, selected: bool) -> bool {
     resp.clicked()
 }
 
-/// A small rounded label.
 fn chip(ui: &mut egui::Ui, text: &str, fill: egui::Color32, fg: egui::Color32) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(11.5), fg);
     let (rect, resp) = ui.allocate_exact_size(galley.size() + egui::vec2(14.0, 6.0), egui::Sense::hover());
@@ -638,7 +608,6 @@ fn chip(ui: &mut egui::Ui, text: &str, fill: egui::Color32, fg: egui::Color32) -
     resp
 }
 
-/// A platform as people call it. These are names, the same in every language.
 fn platform_name(p: &str) -> &str {
     match p {
         "macos" => "macOS",
@@ -649,14 +618,12 @@ fn platform_name(p: &str) -> &str {
     }
 }
 
-/// The platforms the app runs plug-ins on, in the order the page shows them.
 const SHOWN_PLATFORMS: &[&str] = &["macos", "windows", "linux", "android"];
 
 fn strings(v: &Value) -> Vec<&str> {
     v.as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
 
-/// What an entry may ask the user for, one line each, as the Plug-in Manager words permissions.
 fn asks(e: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for g in strings(at(e, "permissions")) {
@@ -862,9 +829,6 @@ fn footer_ui(ui: &mut egui::Ui, list: &Value, actions: &mut Vec<(&'static str, V
     crate::widgets::register(ui.ctx(), "pluginsFooter", row.response.rect);
 }
 
-/// The question a file not signed by the key pinned for the installed plug-in asks: why, then
-/// **Install Anyway** (downloaded and checked again, then installed with that signer pinned) or
-/// **Cancel**. Install Anyway ignores a click the control channel made.
 fn signer_ask_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str, Value)>) {
     use crate::button::{Button, Kind};
     let Some(ask) = s.ask.clone() else { return };

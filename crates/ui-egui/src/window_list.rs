@@ -1,16 +1,11 @@
-//! The UI's windows as `windows.json` lists them (`cargo xtask windows` keeps the list true to the
-//! source), read by the tests: the survey test (`tests_dialogs.rs`) has a row for every modal, and
-//! after each headless frame no modal with an id shows while [`crate::keyboard::modal_open`] is false.
-
 use std::sync::LazyLock;
 
-/// One window of the list.
 pub(crate) struct Window {
     pub name: String,
     pub modal: bool,
-    /// Its row in the survey test.
+
     pub survey: String,
-    /// Its egui id, for a modal that is one at every time it shows.
+
     pub checked: Option<egui::Id>,
 }
 
@@ -37,8 +32,6 @@ pub(crate) static WINDOWS: LazyLock<Vec<Window>> = LazyLock::new(|| {
         .collect()
 });
 
-/// After a frame that began and ended with [`crate::keyboard::modal_open`] false: no modal of the
-/// list was on screen in it (one counted nowhere lets keys and clicks through to the photos).
 pub(crate) fn assert_no_uncounted_modal(ctx: &egui::Context) {
     let shown = ctx.memory(|m| m.areas().visible_layer_ids());
     for w in WINDOWS.iter() {

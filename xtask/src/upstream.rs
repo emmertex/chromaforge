@@ -523,7 +523,6 @@ pub fn build_review(log: &str, manifest: &Manifest, range: &str) -> Report {
     Report { text, commits }
 }
 
-// ---------------------------------------------------------------- upstream-pr
 
 pub fn pr(root: &Path, args: &[&str]) -> Result<(), String> {
     let usage = "usage: cargo xtask upstream-pr <branch> <commit>...";
@@ -577,7 +576,6 @@ pub fn pr(root: &Path, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- shared-check
 
 /// `ci` passes `ci = true`: warn only, short list.
 pub fn shared_check(root: &Path, args: &[&str], ci: bool) -> Result<(), String> {

@@ -1,14 +1,9 @@
-//! Lightroom-style widgets: sliders with gradient tracks and hollow thumbs, section headers,
-//! flyout rows, bordered buttons. Every interactive widget registers an automation id + rect
-//! ([`register`]) so the control channel can find and click it by name.
-
 use egui::{Align2, Color32, Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lcc_develop::{ControlSpec, Shade, Track};
 
 use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 
-/// Standard dropdown chevrons, including settings, import/export and rule editors.
 pub fn combo_box(id: impl egui::AsIdSalt) -> egui::ComboBox {
     egui::ComboBox::from_id_salt(id)
         .icon(|ui, rect, visuals, _| {
@@ -17,14 +12,10 @@ pub fn combo_box(id: impl egui::AsIdSalt) -> egui::ComboBox {
         .popup_style(list_style.into())
 }
 
-/// A dropdown's list and its submenus: items without the resting border of a button, as egui's
-/// own menus draw them. An unhovered item gives up its border's width of padding, so with one it
-/// grew 2 points when hovered, and the longest name of a list sized to it wrapped (#2354).
 fn list_style(style: &mut egui::Style) {
     style.visuals.widgets.inactive.bg_stroke = Stroke::NONE;
 }
 
-/// A native button with a vector arrow beside its text; egui reserves the icon's space.
 pub fn arrow_button<'a>(ui: &mut Ui, text: impl egui::IntoAtoms<'a>, icon: Icon, leading: bool) -> Response {
     let id = ui.next_auto_id().with("arrow");
     let mut atoms = text.into_atoms();
@@ -41,7 +32,6 @@ pub fn arrow_button<'a>(ui: &mut Ui, text: impl egui::IntoAtoms<'a>, icon: Icon,
     r.response
 }
 
-/// Keep egui's submenu interaction and layout, using our vector chevron instead of a font glyph.
 pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
     if !egui::containers::menu::is_in_menu(ui) {
         return ui.menu_button(atoms, contents);
@@ -64,15 +54,6 @@ pub fn menu_button<'a, R>(ui: &mut Ui, atoms: impl egui::IntoAtoms<'a>, contents
     egui::InnerResponse::new(inner.map(|r| r.inner), response)
 }
 
-/// A context menu on `response`, as `Response::context_menu` gives, that a right-click moves
-/// (#1877). egui closes a menu on any click once it was open on the previous frame, and judges
-/// that by the menu's id: a right-click elsewhere on the same widget while its menu is open
-/// reopened the menu at the pointer and closed it again on the same frame, a one-frame flash.
-/// The click that opens (or moves) the menu is not the one that closes it.
-///
-/// A menu taller than the window scrolls, so the arrow keys can bring its rows into view; without
-/// its own scroll area the request would go to the grid the menu hangs from, and scrolling that
-/// closes the menu. (Other menus are left as they are: egui shifts one that fits the window.)
 pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
     let limit = (response.ctx.content_rect().height() - 24.0).max(120.0);
     // (judged from the pass before: the first pass of a tall menu is drawn whole)
@@ -99,28 +80,18 @@ pub fn context_menu(response: &Response, add_contents: impl FnOnce(&mut Ui)) -> 
     })
 }
 
-/// How a context menu on `response` closes this frame: `default`, except on the frame of the
-/// right-click that opens or moves it, which must not close it (see [`context_menu`]).
 pub fn context_menu_close(response: &Response, default: egui::PopupCloseBehavior) -> egui::PopupCloseBehavior {
     if response.secondary_clicked() { egui::PopupCloseBehavior::IgnoreClicks } else { default }
 }
 
-// ------------------------------------------------------------------ automation registry
-
 #[derive(Clone, Default)]
 pub struct Registry(pub Vec<(String, Rect)>);
 
-/// Record a widget's automation id and screen rect for this frame.
 pub fn register(ctx: &egui::Context, id: impl Into<String>, rect: Rect) {
     let id = id.into();
     ctx.data_mut(|d| d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0.push((id, rect)));
 }
 
-/// Called at the end of a scroll area's contents: when the keyboard focus (Tab) has just moved onto
-/// one of its widgets that lies scrolled out of view, scroll it in, so the focused control is never
-/// hidden (egui leaves that to each widget). A pass with a pointer press or release is left alone:
-/// the pointer's widget is already in view, a drag must not scroll under it, and egui's response
-/// lookup would hand the focus back on a click elsewhere.
 pub fn follow_focus(ui: &Ui) {
     if ui.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released()) {
         return;
@@ -136,14 +107,11 @@ pub fn follow_focus(ui: &Ui) {
     }
 }
 
-/// Esc was handled this frame by something nested (an open popup closed on it): containers such
-/// as dialogs shouldn't close too. Keyed to the frame, so it lapses by itself on the next one.
 pub fn take_escape(ctx: &egui::Context) {
     let frame = ctx.cumulative_frame_nr();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("lc-escape-taken"), frame));
 }
 
-/// Whether [`take_escape`] was called this frame.
 pub fn escape_taken(ctx: &egui::Context) -> bool {
     ctx.data(|d| d.get_temp::<u64>(egui::Id::new("lc-escape-taken"))) == Some(ctx.cumulative_frame_nr())
 }
@@ -152,15 +120,10 @@ pub fn take_registry(ctx: &egui::Context) -> Vec<(String, Rect)> {
     ctx.data_mut(|d| std::mem::take(&mut d.get_temp_mut_or_default::<Registry>(egui::Id::new("lc-registry")).0))
 }
 
-// ------------------------------------------------------------------ preview-only raws
-
-/// The decoder's reason why a raw is shown from its embedded preview, shortened for the UI
-/// ("Nikon Huffman-compressed NEF (no clean-room …)" → "Nikon Huffman-compressed NEF").
 pub fn preview_only_variant(reason: &str) -> &str {
     reason.split(" (").next().unwrap_or(reason).trim()
 }
 
-/// What a preview-only raw means for the user (see `Photo::preview_only`).
 pub fn preview_only_explanation(reason: &str) -> String {
     if reason.starts_with("Immich link only") {
         return crate::i18n::tr(
@@ -181,8 +144,7 @@ pub fn preview_only_explanation(reason: &str) -> String {
 }
 
 /// A panel notice for a raw shown from its embedded preview (Edit, Info): an amber info icon,
-/// "Preview only", the explanation and a Reload from Disk button (`button:reloadPreviewOnly:{key}`:
-/// for a file a newer version can decode that was offline when its library opened). Registered as
+
 /// `notice:previewOnly:{key}`. `true` when the button was clicked.
 pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
     let mut reload = false;
@@ -211,8 +173,6 @@ pub fn preview_only_notice(ui: &mut Ui, key: &str, reason: &str) -> bool {
     reload
 }
 
-// ------------------------------------------------------------------ colour helpers
-
 pub fn hex(s: &str) -> Color32 {
     let v = u32::from_str_radix(s.trim_start_matches('#'), 16).unwrap_or(0x808080);
     Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
@@ -224,10 +184,8 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
     Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
 }
 
-/// Band colours for the 8 colour-mixer bands (swatches and tracks).
 pub const BAND_COLORS: [&str; 8] = ["#aa0000", "#bb6600", "#aaaa00", "#009900", "#00aaaa", "#0044cc", "#7722aa", "#aa0077"];
 
-/// The colour of HSL band `i` (wrapping round the eight bands).
 fn band_color(i: usize) -> Color32 {
     hex(BAND_COLORS.get(i % BAND_COLORS.len()).copied().unwrap_or("#808080"))
 }
@@ -265,7 +223,7 @@ fn paint_track(ui: &Ui, rect: Rect, track: &Track, shade: Shade, t: &Tokens, thu
     let y = rect.center().y;
     let h = 1.0;
     if shade != Shade::Plain && track_stops(track).is_none() {
-        // the Compact layout's grey ramp: one mesh with a colour per column of vertices
+
         let hh = h + 0.5;
         let steps: u32 = 48;
         let mut mesh = egui::Mesh::default();
@@ -283,18 +241,18 @@ fn paint_track(ui: &Ui, rect: Rect, track: &Track, shade: Shade, t: &Tokens, thu
         }
         p.add(egui::Shape::mesh(mesh));
         if matches!(track, Track::Centered) {
-            // where the slider has no effect, lighter than the ramp around it
+
             p.rect_filled(Rect::from_center_size(pos2(rect.center().x, y), vec2(1.0, 6.0)), 0.0, t.text_label);
         }
     } else if let Some(stops) = track_stops(track) {
-        // gradient: segments between stops
+
         let n = stops.len().max(2) - 1;
         let steps = 48;
         for i in 0..steps {
             let (a, b) = (i as f32 / steps as f32, (i + 1) as f32 / steps as f32);
             let seg = (a * n as f32).floor() as usize;
             let local = a * n as f32 - seg as f32;
-            // clamped to the last stop: a one-stop track is flat rather than read past its end
+
             let at = |k: usize| stops.get(k.min(stops.len().saturating_sub(1))).copied().unwrap_or(Color32::GRAY);
             let c = lerp(at(seg), at(seg + 1), local);
             let x0 = rect.left() + rect.width() * a;
@@ -304,13 +262,10 @@ fn paint_track(ui: &Ui, rect: Rect, track: &Track, shade: Shade, t: &Tokens, thu
     } else {
         p.rect_filled(Rect::from_min_max(pos2(rect.left(), y - h), pos2(rect.right(), y + h)), 1.0, t.track);
     }
-    // gap around the hollow thumb
+
     p.rect_filled(Rect::from_center_size(pos2(thumb_x, y), vec2(ring * 2.0 + 4.0, 6.0)), 0.0, t.chrome);
 }
 
-/// The colour of a grey track shaded `shade` at `x` (0 = left end, 1 = right end): between the
-/// theme's track colour pulled toward its darkest and its lightest colour, so it stays subtle in
-/// every theme. A plain shade is the track colour.
 pub(crate) fn shade_color(shade: Shade, t: &Tokens, x: f32) -> Color32 {
     let x = if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.5 };
     let lum = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
@@ -326,52 +281,38 @@ pub(crate) fn shade_color(shade: Shade, t: &Tokens, x: f32) -> Color32 {
     }
 }
 
-/// Result of a slider interaction this frame.
 #[derive(Default, Debug, Clone, Copy)]
 pub struct SliderOut {
     pub value: Option<f64>,
     pub drag_started: bool,
     pub drag_stopped: bool,
     pub reset: bool,
-    /// A pill with more settings behind it was long-pressed or right-clicked ([`pill`]).
+
     pub more: bool,
 }
 
-/// What a value typed into a slider asks for (issue #322): a number such as `0.5`, `+12`, `-1,5`
-/// (comma or point) or `5600 K`, on the control's steps and clamped to its range. `None` when it
-/// isn't a finite number, so the slider keeps its value.
 pub fn typed_value(spec: &ControlSpec, text: &str) -> Option<f64> {
     let t = text.trim().replace(',', ".");
-    // a unit typed after the number: "%", "K", "°" (an angle)
+
     let t = t.trim_end_matches(|c: char| c == '%' || c == 'K' || c == 'k' || c == '°' || c.is_whitespace());
     let v: f64 = t.parse().ok().filter(|v: &f64| v.is_finite())?;
     Some(spec.snap(v))
 }
 
-/// A slider's value as shown next to its label.
 pub(crate) fn shown_value(spec: &ControlSpec, v: f64) -> String {
     let shown = if spec.id == "wb.temp" { format!("{v:.0}") } else { spec.format(v).replace("+0.00", "0").replace("-0.00", "0") };
     if shown == "+0" || shown == "-0" { "0".to_string() } else { shown }
 }
 
-/// Pointer travel (points, sideways from the press) that turns a press on a slider's value into a
-/// scrub rather than a click that types a value.
 const SCRUB_START: f32 = 3.0;
 
-/// How far (points) the pointer moves after a press on a slider's track before the press drags it: any move, so the
 /// thumb follows from the first frame (ported from OneSlips, NOTES-1028 note 15).
 const DRAG_START: f32 = 1.0;
 
-/// The radius of a slider's thumb: a small solid dot, as in DaVinci Resolve (issue #346: the
-/// larger ring crowded the panel), a quarter larger than it was so it is easier to see and grab
-/// (issue #449).
 const THUMB_RING: f32 = 5.0;
 
-/// Size of a slider's name and value in a panel (issue #346: small enough that names fit).
 const LABEL_FONT: f32 = 10.5;
 
-/// The font of a panel slider's name and value: [`LABEL_FONT`] when compact, the interface's
-/// regular text (`TextStyle::Body`, as dialog form sliders) at Full Size (Settings ▸ Interface).
 fn slider_font(ui: &Ui) -> egui::FontId {
     match crate::theme::slider_text(ui.ctx()) {
         crate::theme::SliderText::Compact => Tokens::get(ui.ctx()).font(LABEL_FONT),
@@ -379,24 +320,14 @@ fn slider_font(ui: &Ui) -> egui::FontId {
     }
 }
 
-/// How much larger the slider text is than [`LABEL_FONT`], to widen the value and name columns.
 fn text_scale(font: &egui::FontId) -> f32 {
     if font.size.is_finite() && font.size > 0.0 { (font.size / LABEL_FONT).max(1.0) } else { 1.0 }
 }
 
-/// A slider row: the name (left-aligned, flush with section headers),
-/// a track with a hollow ring thumb occupying most of the panel width, and a compact value readout.
-/// Double-click the label or thumb to reset (hovering either says so). Shift-drag = fine adjustment.
-/// Scroll sideways over it to nudge it. Click the value to type one: Return or clicking away applies it,
-/// Esc keeps the old one. Drag the value sideways to scrub it, as if dragging the thumb (Shift: a tenth
-/// as far).
 pub fn slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_override: Option<&str>) -> SliderOut {
     slider_laid_out(ui, spec, value, enabled, label_override, None)
 }
 
-/// [`slider`] as a row of a dialog form: the name right-aligned in the form's label column
-/// ([`crate::dialog_frame::label_width`]), the track and value in its control column, so the name
-/// has the room every other row's label has.
 pub fn form_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool) -> SliderOut {
     let label_w = crate::dialog_frame::label_width(ui);
     slider_laid_out(ui, spec, value, enabled, None, Some(label_w))
@@ -408,7 +339,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     }
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
-    // a panel slider on two rows (Settings ▸ Interface): name and value, then the track under them
+
     let two_rows = form_label.is_none() && crate::theme::slider_layout(ui.ctx()) == crate::theme::SliderLayout::TwoRows;
     let font = slider_font(ui);
     let k = text_scale(&font);
@@ -416,18 +347,18 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     let row_h = if two_rows {
         t.slider_row_h + TWO_ROW_EXTRA + TWO_ROW_TEXT_H * (k - 1.0)
     } else if compact {
-        // one dense line, still tall enough for the text at its size
+
         crate::theme::COMPACT_SLIDER_ROW_H.max(font.size + 4.0)
     } else {
         t.slider_row_h
     };
     let (row, _) = ui.allocate_exact_size(vec2(w, row_h), Sense::hover());
-    // one row: name (left-aligned flush with section header) | wide track | compact value
+
     let label_str = crate::i18n::tr(label_override.unwrap_or(spec.label)).to_string();
     let geo = match form_label {
         Some(label_w) => SliderGeometry::form(row, label_w),
         None if two_rows => SliderGeometry::two_rows(row, k),
-        // Compact: the name column fitted to the longest name of its section or flyout
+
         None if compact => {
             let name_w = ui.painter().layout_no_wrap(label_str.clone(), font.clone(), t.text_label).size().x.ceil();
             SliderGeometry::dense(row, name_column(ui, name_w).clamp(24.0_f32.min(max_label_col(w, k)), max_label_col(w, k)), k)
@@ -437,13 +368,11 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     let (label_rect, track_rect, value_rect) = (geo.label, geo.track, geo.value);
     let id = ui.id().with(spec.id);
     let resp = ui.interact(track_rect.expand2(vec2(THUMB_RING - 1.0, 0.0)), id, if enabled { Sense::click_and_drag() } else { Sense::hover() });
-    // Keyboard focus survives leaving the row; vertical wheel edits need a fresh click or drag
-    // in it (at most one slider is armed: `wheel_slider_key`).
+
     let wheel_id = id.with("wheel-rem");
     let mut wheel_armed = ui.data(|d| d.get_temp::<egui::Id>(wheel_slider_key())) == Some(id);
     let pointer_in_row = ui.rect_contains_pointer(row);
-    // Every move this frame counts, not only where the pointer ended up: a slow frame (a slider
-    // drag, soft proofing) can merge leaving the row and coming back into one.
+
     let left_row = wheel_armed
         && ui.input(|i| {
             i.events.iter().any(|e| match e {
@@ -452,7 +381,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 _ => false,
             })
         });
-    // Tab reaching the slider selects it for arrow keys, not vertical wheel edits.
+
     if enabled && resp.gained_focus() {
         ui.data_mut(|d| d.insert_temp(focused_slider_key(), id));
     }
@@ -461,14 +390,12 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         resp.request_focus();
         ui.data_mut(|d| d.insert_temp(focused_slider_key(), id));
     }
-    // egui's arrow-key focus moves must not carry the focus to a neighbouring widget: the slider
-    // keeps Up / Down and Left / Right reach the photo shortcuts (#880)
+
     if resp.has_focus() {
         let lock = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, lock));
     }
-    // A drag that leaves the row disarms too (it keeps dragging: that needs no wheel selection),
-    // and one that only starts once the pointer is outside doesn't arm it again.
+
     if selected && pointer_in_row && !left_row {
         ui.data_mut(|d| {
             d.insert_temp(wheel_slider_key(), id);
@@ -482,10 +409,10 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         });
         wheel_armed = false;
     }
-    // screen readers: a slider named after its control, with its value
+
     let label_text = crate::i18n::tr(label_override.unwrap_or(spec.label)).to_string();
     resp.widget_info(|| egui::WidgetInfo::slider(enabled, value, label_text.clone()));
-    // and its range, step and the value as shown ("+0.50", "5600")
+
     let shown = shown_value(spec, value);
     ui.ctx().accesskit_node_builder(resp.id, |node| {
         node.set_min_numeric_value(spec.min);
@@ -497,25 +424,24 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             node.add_action(egui::accesskit::Action::Decrement);
         }
     });
-    // the name: double-click it to reset, as the thumb (a disabled slider's name is only text)
+
     let label_resp = ui.interact(label_rect, id.with("label"), if enabled { Sense::click() } else { Sense::hover() });
-    // say how to reset (issue #1436: the double-click was hard to discover), as the curve channels do
+
     let reset_hint = crate::i18n::tr_format!("{name}: double-click to reset it", name = label_text);
     let label_resp = if enabled { label_resp.on_hover_text(reset_hint.as_str()) } else { label_resp };
     crate::widgets::announce(&label_resp, crate::i18n::tr_format!("Reset {name}", name = label_text.clone()));
     register(ui.ctx(), format!("sliderLabel:{}", spec.id), label_rect);
     register(ui.ctx(), format!("slider:{}", spec.id), track_rect);
-    // the value: click it to type an exact one, drag it sideways to scrub
+
     let value_resp = ui.interact(value_rect, id.with("value"), if enabled { Sense::click_and_drag() } else { Sense::hover() });
     crate::widgets::announce(&value_resp, format!("{label_text}: {}", crate::i18n::tr("Click to type a value, drag to change it")));
     register(ui.ctx(), format!("sliderValue:{}", spec.id), value_rect);
-    // say that an exact value can be typed here (issue #534: an exact crop angle was hard to find)
+
     let value_resp = if enabled { value_resp.on_hover_text(crate::i18n::tr("Click to type a value, drag to change it")) } else { value_resp };
     let typing_id = id.with("typing");
-    // Keep the short focus-acquisition guard, but let an explicit Return/Escape end the edit.
+
     let mut typing: Option<(String, u8, bool)> = ui.data(|m| m.get_temp(typing_id));
-    // A scrub: the unrounded track position (0..1) it has reached, so a slow drag adds up instead
-    // of rounding back to the same step every frame.
+
     let scrub_id = id.with("scrub-pos");
     let mut scrub: Option<f64> = if value_resp.dragged() || value_resp.drag_stopped() { ui.data(|m| m.get_temp(scrub_id)) } else { None };
     let mut scrub_started = false;
@@ -525,11 +451,11 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         && let (Some(origin), Some(p)) = ui.input(|i| (i.pointer.press_origin(), i.pointer.interact_pos()))
         && (p.x - origin.x).abs() >= SCRUB_START
     {
-        // a press on the value that moves sideways scrubs: the edit the press opened is dropped
+
         typing = None;
         ui.data_mut(|m| m.remove::<(String, u8, bool)>(typing_id));
         ui.memory_mut(|m| m.surrender_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
-        // the travel so far counts, so the value doesn't lag the pointer by the start distance
+
         let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
         scrub = Some((spec.position(value) + f64::from((p.x - origin.x) / track_rect.width()) * fine).clamp(0.0, 1.0));
         scrub_started = true;
@@ -538,14 +464,12 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         ui.data_mut(|m| m.remove::<f64>(scrub_id));
     }
     let value_pressed = value_resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
-    // Focus on the owned primary press before fast typing; retain the readout's click activation.
+
     if enabled && typing.is_none() && (value_resp.clicked() || value_pressed) {
         typing = Some((shown_value(spec, value).trim_start_matches('+').to_string(), 0, value_pressed));
     }
     let value_released = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
-    // A release over the value keeps the field the press opened, however long the button was held
-    // (a press held past egui's click time ends without a click). A release elsewhere cancels the
-    // gesture, and a press that scrubs already dropped the field above.
+
     let released_over_value = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| value_rect.contains(p));
     if value_released && !released_over_value && typing.as_ref().is_some_and(|(_, _, pressed)| *pressed) && !value_resp.clicked() {
         typing = None;
@@ -553,23 +477,21 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         ui.memory_mut(|m| m.surrender_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
     }
     let mut out = SliderOut::default();
-    // value ↔ track position: linear, except for the Kelvin temperature (`ControlSpec::position`)
+
     let to_x = |v: f64| track_rect.left() + spec.position(v) as f32 * track_rect.width();
     let from_x = |x: f32| spec.value_at(f64::from((x - track_rect.left()) / track_rect.width()));
-    // the thumb: a click there doesn't move the value, and resting on it says how to reset (the rest
-    // of the track, which is clicked and dragged, gets no tooltip)
+
     let on_thumb = |p: egui::Pos2| (p.x - to_x(value)).abs() <= THUMB_RING + 1.0;
     if enabled && !resp.dragged() && resp.hover_pos().is_some_and(on_thumb) {
         resp.clone().on_hover_text(reset_hint.as_str());
     }
     let mut v = value;
     if let Some(mut pos) = scrub {
-        // scrubbing the value moves it as dragging the thumb would: the pointer's sideways travel
-        // over the track's width (a tenth with Shift), on the control's steps
+
         if !scrub_started && value_resp.dragged() {
             let fine = if ui.input(|i| i.modifiers.shift) { 0.1 } else { 1.0 };
             let dx = ui.input(|i| i.pointer.delta().x);
-            // with acceleration on the number, slow movement moves it less (Settings ▸ Slider control)
+
             let gain = if fine == 1.0 && crate::theme::slider_control(ui.ctx()).on_number() { drag_gain(dx) } else { 1.0 };
             pos = (pos + f64::from(dx * gain / track_rect.width()) * fine).clamp(0.0, 1.0);
         }
@@ -586,17 +508,15 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             ui.data_mut(|m| m.insert_temp(scrub_id, pos));
         }
     } else if let Some((mut text, frames, pressed)) = typing.take() {
-        // Keep the owned opening release focused without restarting its draft or selection.
-        // egui gives that release's click to the readout, so the field under it gives up the focus
-        // whatever frame it lands on (issue #1362): the field takes it back after drawing too.
+
         let opening_release = pressed && value_released;
         if opening_release {
             ui.memory_mut(|m| m.request_focus(crate::text_field::id(&format!("sliderField:{}", spec.id))));
         }
         let pressed = pressed && !value_released;
-        // a child over the value, so the field never moves the rows around it
+
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(value_rect).layout(egui::Layout::right_to_left(egui::Align::Center)));
-        // the old value is selected when the field takes the focus, so typing replaces it
+
         let field = crate::text_field::TextField::singleline(&format!("sliderField:{}", spec.id), &mut text)
             .font(if form_label.is_some() { t.font(LABEL_FONT) } else { font.clone() })
             .horizontal_align(egui::Align::RIGHT)
@@ -611,7 +531,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             typing = Some((text.clone(), frames, pressed));
             ui.data_mut(|m| m.insert_temp(typing_id, (text, frames, pressed)));
         } else if field.ending.is_some() || !field.editing || !enabled {
-            // Esc (or the slider turning off) keeps the old value; Return or clicking away applies
+
             let cancelled = !enabled || field.cancelled();
             if let Some(nv) = typed_value(spec, &text).filter(|nv| !cancelled && (nv - value).abs() > 1e-12) {
                 out.value = Some(nv);
@@ -629,9 +549,9 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         out.value = Some(spec.default);
         v = spec.default;
     } else {
-        // The drag starts with the pointer's first move after the press, not once it has gone past egui's click
+
         // distance (6 points): a slow, careful drag moved nothing for a second or two (ported from OneSlips,
-        // NOTES-1028 note 15). Held as this slider's own state until the button is let go.
+
         let early_id = id.with("drag-early");
         let pressed = enabled && resp.is_pointer_button_down_on();
         let was: bool = ui.data(|m| m.get_temp(early_id)).unwrap_or(false);
@@ -655,26 +575,24 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         if dragging && let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
             let fine = ui.input(|i| i.modifiers.shift);
             let step = spec.step.max(1e-9);
-            // the thumb's track position under pointer x, less where on the thumb it was grabbed
+
             let grab_id = id.with("grab");
             let at = |x: f32, grab: f32| f64::from((x - grab - track_rect.left()) / track_rect.width()).clamp(0.0, 1.0);
             let nv = if fine {
-                // a tenth of the pointer's movement along the track; the unrounded position is kept, so a
-                // slow drag adds up instead of rounding back to the same step every frame
+
                 let fine_id = id.with("fine-pos");
                 let dx = ui.input(|i| i.pointer.delta().x);
                 let kept = ui.data(|m| m.get_temp::<f64>(fine_id)).filter(|&p| (spec.snap(spec.value_at(p)) - value).abs() < step / 2.0);
                 let pos = (kept.unwrap_or_else(|| spec.position(value)) + f64::from(dx / track_rect.width()) * 0.1).clamp(0.0, 1.0);
                 ui.data_mut(|m| {
                     m.insert_temp(fine_id, pos);
-                    // letting go of Shift carries on from here: the thumb stays where it is
+
                     m.insert_temp(grab_id, p.x - (track_rect.left() + pos as f32 * track_rect.width()));
                     m.insert_temp(id.with("accel-pos"), pos);
                 });
                 spec.value_at(pos)
             } else if start_now {
-                // pressed on the thumb, it keeps the spot it was grabbed by; elsewhere on the track it
-                // comes under the pointer
+
                 let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
                 let grab = if on_thumb(origin) { origin.x - to_x(value) } else { 0.0 };
                 let pos = at(p.x, grab);
@@ -684,8 +602,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 });
                 spec.value_at(pos)
             } else if crate::theme::slider_control(ui.ctx()).on_slider() {
-                // with acceleration on the slider (Settings ▸ Slider control, issue #346): slow movement
-                // moves the thumb at 30 % speed, for fine changes; a quick one at full speed
+
                 let accel_id = id.with("accel-pos");
                 let dx = ui.input(|i| i.pointer.delta().x);
                 let pos = (ui.data(|m| m.get_temp::<f64>(accel_id)).unwrap_or_else(|| spec.position(value))
@@ -694,8 +611,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 ui.data_mut(|m| m.insert_temp(accel_id, pos));
                 spec.value_at(pos)
             } else {
-                // then it stays under the pointer, as in Lightroom Classic: past an end it waits there
-                // until the pointer comes back over it
+
                 let grab = ui.data(|m| m.get_temp::<f32>(grab_id)).unwrap_or(0.0);
                 spec.value_at(at(p.x, grab))
             };
@@ -707,8 +623,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         } else if !ended
             && resp.clicked()
             && let Some(p) = resp.interact_pointer_pos()
-            // a click on the thumb leaves it there, so the first click of a double-click on it isn't a
-            // history step of its own before the reset
+
             && !on_thumb(p)
         {
             let nv = spec.snap(from_x(p.x));
@@ -720,7 +635,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
         if ended || (!was && !dragging && resp.drag_stopped()) {
             out.drag_stopped = true;
         }
-        // a screen reader's increment / decrement (VoiceOver: Ctrl-Option-Up / Down)
+
         let (inc, dec) = ui.input(|i| {
             i.events.iter().fold((false, false), |(inc, dec), e| match e {
                 egui::Event::AccessKitActionRequest(r) if r.target_node == resp.id.accesskit_id() => {
@@ -729,7 +644,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 _ => (inc, dec),
             })
         });
-        // Arrow keys work with either a hovered or a focused slider.
+
         if enabled && out.value.is_none() && typing.is_none() && (pointer_in_row || resp.has_focus() || inc || dec) {
             crate::popup_typeahead::own_arrows(ui);
             let (up, down, shift) = ui.input_mut(|i| {
@@ -748,16 +663,13 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 }
             }
         }
-        // Sideways scrolling (a trackpad swipe, a tilting wheel, Shift+wheel) adjusts the slider under
-        // the pointer, selected or not: the panel only scrolls vertically, so nothing else wants it.
-        // Only a mostly sideways movement counts, so a slightly diagonal swipe that scrolls the panel
-        // leaves the sliders it passes alone. Right raises the value, as dragging the thumb right does.
+
         let side_id = id.with("side-rem");
         let (dx, dy) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
         if !enabled || typing.is_some() || out.value.is_some() || !pointer_in_row || dx.abs() <= dy.abs() {
             ui.data_mut(|m| m.remove::<f32>(side_id));
         } else {
-            // the vertical part would scroll the panel and move the slider out from under the pointer
+
             ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
             let mut remainder = ui.data(|m| m.get_temp::<f32>(side_id)).unwrap_or(0.0);
             let steps = wheel_nudges(&mut remainder, dx);
@@ -770,9 +682,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 v = nv;
             }
         }
-        // Wheel nudges require an explicitly selected slider, unlike regular panel scrolling.
-        // Consume only the vertical component so a trackpad's horizontal scroll still works.
-        // (`wheel_armed` is cleared above with its remainder whenever focus or the pointer leaves.)
+
         if wheel_armed && enabled && typing.is_none() && out.value.is_none() && pointer_in_row {
             let delta = ui.input_mut(|i| {
                 let dy = i.smooth_scroll_delta.y;
@@ -797,17 +707,16 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             }
         }
     }
-    // paint
+
     let hovered = resp.hovered() || resp.dragged();
     let text_c = if enabled { t.text_label } else { t.text_disabled };
     let p = ui.painter();
-    // the name, right-aligned against its track; ellipsized when the column is too narrow for it
-    // (in a form, the font of the other rows' labels)
+
     let label_font = if form_label.is_some() { egui::TextStyle::Body.resolve(ui.style()) } else { font.clone() };
     let mut job = egui::text::LayoutJob::simple_singleline(label_str, label_font, text_c);
     job.wrap = egui::text::TextWrapping { max_width: label_rect.width(), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     let galley = ui.painter().layout_job(job);
-    // (on two rows, left-aligned over the start of the track)
+
     let gx = if two_rows { label_rect.left() } else { label_rect.right() - galley.size().x };
     let gpos = pos2(gx, label_rect.center().y - galley.size().y / 2.0);
     p.galley(gpos, galley, text_c);
@@ -819,14 +728,14 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             if form_label.is_some() { t.font(LABEL_FONT) } else { font.clone() },
             text_c,
         );
-        // the scrub pointer, as over Lightroom's values: a drag here changes the value
+
         if enabled && (value_resp.hovered() || scrub.is_some()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
         }
     }
     let ring = THUMB_RING;
     let tx = to_x(v);
-    // (the grey ramps are the Compact layout's; Classic's tracks stay flat)
+
     let shade = if compact { spec.shade } else { Shade::Plain };
     paint_track(ui, track_rect, &spec.track, shade, &t, tx, ring);
     let p = ui.painter();
@@ -845,22 +754,12 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
     out
 }
 
-/// A pill slider's height (points): big enough for a finger, small enough for a mouse.
 pub(crate) const PILL_H: f32 = 40.0;
 
-/// The Modern layout's slider (also Settings ▸ Sliders ▸ Pill): one rounded bar the width of the
-/// panel with the name on the left and the value on the right, inside it. A drag anywhere on it
-/// moves the value by the drag's travel over the bar's width (Shift: a tenth), so a tap never jumps
-/// it; the colour grows from the default (the middle of a ± slider). Double-click resets, a click on
-/// the value types one, sideways scrolling and the arrow keys nudge it. Registers the same ids as
-/// [`slider`] (`slider:`, `sliderLabel:`, `sliderValue:`). Own design.
-/// A [`pill_slider`] that says it has more settings behind it (`more`): a small mark after its name,
-/// and a long press or right-click sets [`SliderOut::more`].
 pub fn pill(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, more: bool) -> SliderOut {
     pill_slider(ui, spec, value, enabled, None, more)
 }
 
-/// How long a still press on a pill waits before it opens its settings (s).
 const PILL_HOLD: f64 = 0.5;
 
 fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label_override: Option<&str>, more: bool) -> SliderOut {
@@ -870,7 +769,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
     let pill = row.shrink2(vec2(0.0, 2.0));
     let radius = pill.height() / 2.0;
     let name = crate::i18n::tr(label_override.unwrap_or(spec.label)).to_string();
-    // Settings ▸ Slider text: Full Size makes the name and value larger, as on the other layouts
+
     let k = text_scale(&slider_font(ui));
     let font = t.semibold(13.0 * k);
     let value_font = t.font(13.0 * k);
@@ -899,15 +798,14 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
     if enabled && (resp.clicked() || resp.drag_started()) {
         resp.request_focus();
     }
-    // egui's arrow-key focus moves must not carry the focus to a neighbouring widget: the slider
-    // keeps Up / Down and Left / Right reach the photo shortcuts (#880)
+
     if resp.has_focus() {
         let lock = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, lock));
     }
     let mut out = SliderOut::default();
     if more && enabled {
-        // a right-click, or a still press held a moment, opens the settings behind it (once a press)
+
         let held_id = id.with("more-held");
         let held = ui.input(|i| i.pointer.press_start_time().map(|t| i.time - t).unwrap_or(0.0));
         let still = ui.input(|i| match (i.pointer.press_origin(), i.pointer.interact_pos()) {
@@ -931,7 +829,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
     }
     let snap = |v: f64| spec.snap(v);
     let mut v = value;
-    // typing a value: (text, frames since it opened)
+
     let typing_id = id.with("typing");
     let field_id = format!("sliderField:{}", spec.id);
     let mut typing: Option<(String, u8)> = ui.data(|m| m.get_temp(typing_id));
@@ -953,7 +851,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
             field.response.request_focus();
             typing = Some((text, frames.saturating_add(1)));
         } else if field.ending.is_some() || !field.editing || !enabled {
-            // Esc keeps the old value; Return or clicking away applies the typed one
+
             let cancelled = !enabled || field.cancelled();
             if let Some(nv) = typed_value(spec, &text).filter(|nv| !cancelled && (nv - value).abs() > 1e-12) {
                 out.value = Some(nv);
@@ -977,7 +875,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
         out.value = Some(spec.default);
         v = spec.default;
     } else {
-        // (the drag starts with the first move, as on the track slider)
+
         let early_id = id.with("drag-early");
         let pressed = enabled && resp.is_pointer_button_down_on();
         let was: bool = ui.data(|m| m.get_temp(early_id)).unwrap_or(false);
@@ -1016,7 +914,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
             out.drag_stopped = true;
             ui.data_mut(|m| m.remove::<f64>(pos_id));
         }
-        // the arrow keys (hovered or focused), a screen reader's increment / decrement
+
         let (inc, dec) = ui.input(|i| {
             i.events.iter().fold((false, false), |(inc, dec), e| match e {
                 egui::Event::AccessKitActionRequest(r) if r.target_node == resp.id.accesskit_id() => {
@@ -1044,7 +942,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
                 }
             }
         }
-        // a mostly sideways scroll over it nudges it (the panel scrolls only up and down)
+
         let side_id = id.with("side-rem");
         let (dx, dy) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
         if !enabled || out.value.is_some() || !pointer_in || dx.abs() <= dy.abs() {
@@ -1063,7 +961,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
             }
         }
     }
-    // paint: the bar, the fill from the default to the value, the default's tick, name and value
+
     let p = ui.painter();
     let active = resp.dragged() || resp.has_focus();
     p.rect_filled(pill, radius, t.button);
@@ -1075,7 +973,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
         p.with_clip_rect(fill.intersect(p.clip_rect())).rect_filled(pill, radius, c);
     }
     if let Some(stops) = track_stops(&spec.track) {
-        // a coloured track (temperature, tint, hue…) as a thin line along the bottom
+
         let line = Rect::from_min_max(
             pos2(pill.left() + radius, pill.bottom() - 6.0),
             pos2((pill.right() - radius).max(pill.left() + radius), pill.bottom() - 4.0),
@@ -1105,12 +1003,12 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
     p.galley(pos2(label_rect.left(), label_rect.center().y - galley.size().y / 2.0), galley, text_c);
     let mut after = label_rect.left() + gw;
     if (v - spec.default).abs() > 1e-9 && !spec.id.starts_with("wb.") {
-        // changed from its default: a small dot after the name
+
         p.circle_filled(pos2(after + 7.0, label_rect.center().y), 2.5, t.pick);
         after += 10.0;
     }
     if more {
-        // more settings behind it: a small "more" mark (long press or right-click)
+
         let m = Rect::from_center_size(pos2(after + 12.0, label_rect.center().y), egui::Vec2::splat(12.0));
         crate::icons::paint(p, m, crate::icons::Icon::More, t.text_dim);
         register(ui.ctx(), format!("sliderMore:{}", spec.id), m);
@@ -1124,41 +1022,29 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
     out
 }
 
-/// Where a one-row slider's parts go: name column, track and value.
 struct SliderGeometry {
     label: Rect,
     track: Rect,
     value: Rect,
 }
 
-/// The right margin of a panel's rows (the `right: 16` of their frames): a slider's value ends on it too.
 const PANEL_PAD_R: f32 = 16.0;
 
-/// How much taller a two-row slider is than a one-row one.
 const TWO_ROW_EXTRA: f32 = 14.0;
 
-/// Height of a two-row slider's name and value line at [`LABEL_FONT`].
 const TWO_ROW_TEXT_H: f32 = 12.0;
 
-/// Width of a slider's value column: fits numbers like "+100", "8978", "+0.80", "-5.00" at
-/// [`LABEL_FONT`].
 const VALUE_W: f32 = 28.0;
 
-/// Space between a Compact slider row's name, track and value.
 const DENSE_GAP: f32 = 6.0;
 
-/// Gap between a Compact slider's right-aligned name and its track: room for the thumb sitting at
-/// the track's left end (and its hover halo), so a name never runs into it.
 const NAME_GAP: f32 = DENSE_GAP + THUMB_RING + 1.5;
 
-/// Maximum width of the slider label column: room for names such as "Vignetting Midpoint" or
-/// "Shadows Luminance" at [`LABEL_FONT`] (issue #346: names were cut off), while the track keeps
-/// more than half the panel.
 const MAX_LABEL_COL: f32 = 76.0;
 
 impl SliderGeometry {
     fn new(row: Rect, label_col: f32, k: f32) -> Self {
-        // the value ends on the panel's right margin, as the rows of buttons above the sliders do (issue #449)
+
         let (pad_l, pad_r, gap) = (12.0, PANEL_PAD_R, 8.0);
         let label = Rect::from_min_size(pos2(row.left() + pad_l, row.top()), vec2(label_col, row.height()));
         let value =
@@ -1170,9 +1056,7 @@ impl SliderGeometry {
     }
 
     /// The Compact layout's row (LAYOUT-DENSE, ported from OneSlips): on the rows' shared margins
-    /// ([`PAD_L`], [`PAD_R`]), the name right-aligned in its column [`NAME_GAP`] before the track,
-    /// so it never runs into the thumb at the track's left end (the gap shrinks in a very narrow
-    /// row).
+
     fn dense(row: Rect, label_col: f32, k: f32) -> Self {
         let left = row.left() + PAD_L;
         let right = (row.right() - PAD_R).max(left);
@@ -1186,12 +1070,9 @@ impl SliderGeometry {
         Self { label, track, value }
     }
 
-    /// Two rows: the name at the left and the value at the right of the top line, the track the
-    /// width of both under them (its thumb at either end just inside the row's padding).
     fn two_rows(row: Rect, k: f32) -> Self {
         let (pad_l, pad_r) = (12.0, PANEL_PAD_R);
-        // the name and value sit close over their own track, with the gap above them, so each
-        // slider reads as one unit and the rows stand apart (issue #346)
+
         let split = (row.bottom() - 14.0).max(row.top());
         let text_top = (split - TWO_ROW_TEXT_H * k).max(row.top());
         let value = Rect::from_min_max(pos2((row.right() - pad_r - VALUE_W * k).max(row.left() + pad_l), text_top), pos2(row.right() - pad_r, split));
@@ -1202,8 +1083,6 @@ impl SliderGeometry {
         Self { label, track, value }
     }
 
-    /// A form row: the name in the label column (`label_w`), the track from the control column
-    /// (the thumb at its minimum just inside it), the value at the right.
     fn form(row: Rect, label_w: f32) -> Self {
         let pad_r = 8.0;
         let label = Rect::from_min_size(row.left_top(), vec2(label_w.min(row.width()), row.height()));
@@ -1215,10 +1094,6 @@ impl SliderGeometry {
     }
 }
 
-/// The name column's width for a panel slider: the widest name of any develop control at
-/// [`LABEL_FONT`] in the current language, so the column (and every track) stays the same width as
-/// sections and flyouts open and close (issue #397), strictly capped so the interactive track
-/// occupies most of the panel width (names past it are ellipsized).
 fn label_column(ui: &Ui, row_w: f32, font: &egui::FontId, k: f32) -> f32 {
     let key = egui::Id::new("slider-label-column");
     let lang = format!("{:?}/{}", crate::i18n::language(), font.size);
@@ -1240,28 +1115,19 @@ fn label_column(ui: &Ui, row_w: f32, font: &egui::FontId, k: f32) -> f32 {
     widest.clamp(24.0_f32.min(max_col), max_col)
 }
 
-/// The widest a slider's name column may be in a row `row_w` wide, so the track keeps most of it.
 fn max_label_col(row_w: f32, k: f32) -> f32 {
     ((row_w - 48.0) * (0.34 * k).min(0.42)).clamp(24.0, MAX_LABEL_COL * k)
 }
 
-/// Where the current slider group is kept, per layer (a dialog's sliders aren't the panel's).
 fn group_slot(layer: egui::LayerId) -> egui::Id {
     egui::Id::new(("slider-group", layer))
 }
 
-/// Starts a group of sliders whose names share one column in the Compact layout (a section:
-/// [`section_header`] calls it). Sliders drawn outside any group this pass share a column with
-/// the others in their `Ui`.
 pub(crate) fn begin_slider_group(ui: &Ui, id: &str) {
     let pass = ui.ctx().cumulative_pass_nr();
     ui.data_mut(|d| d.insert_temp(group_slot(ui.layer_id()), (egui::Id::new(("slider-names", id)), pass)));
 }
 
-/// Draws `body` as a slider group of its own (a flyout such as SDR Rendition or Defringe): in the
-/// Compact layout its names get their own column, so a few long ones neither shorten the tracks
-/// of the section around it nor move them as it opens and closes. The section's group carries on
-/// after it.
 pub(crate) fn slider_group<R>(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
     let slot = group_slot(ui.layer_id());
     let outer = ui.data(|d| d.get_temp::<(egui::Id, u64)>(slot));
@@ -1276,9 +1142,6 @@ pub(crate) fn slider_group<R>(ui: &mut Ui, id: &str, body: impl FnOnce(&mut Ui) 
     out
 }
 
-/// The Compact layout's name column of the slider group being drawn: the longest name in it, as
-/// measured over this pass and the one before (a group's rows below this one count once they
-/// have been drawn), so a section's tracks start together just after its longest name.
 fn name_column(ui: &Ui, name_w: f32) -> f32 {
     let pass = ui.ctx().cumulative_pass_nr();
     let group = match ui.data(|d| d.get_temp::<(egui::Id, u64)>(group_slot(ui.layer_id()))) {
@@ -1287,28 +1150,22 @@ fn name_column(ui: &Ui, name_w: f32) -> f32 {
     };
     let name_w = if name_w.is_finite() { name_w.max(0.0) } else { 0.0 };
     let (seen, cur, prev) = ui.data(|d| d.get_temp::<(u64, f32, f32)>(group)).unwrap_or((pass, 0.0, 0.0));
-    // a new pass: the last one's widest becomes the remembered one
+
     let (cur, prev) = if seen == pass { (cur, prev) } else { (0.0, cur) };
     let cur = cur.max(name_w);
     ui.data_mut(|d| d.insert_temp(group, (pass, cur, prev)));
     cur.max(prev)
 }
 
-/// How far a slider moves per point of pointer travel in a frame that moved it `dx`, with
-/// acceleration: 30 % for slow movement (up to 2 points a frame), rising to one for quick movement
-/// (8 points or more).
 fn drag_gain(dx: f32) -> f32 {
     const SLOW: f32 = 2.0;
     const FAST: f32 = 8.0;
-    // the slowest speed: 30 % of the pointer's (issue #346)
+
     const MIN_GAIN: f32 = 0.3;
     let t = ((dx.abs() - SLOW) / (FAST - SLOW)).clamp(0.0, 1.0);
     MIN_GAIN + (1.0 - MIN_GAIN) * t
 }
 
-/// Convert vertical wheel movement to bounded slider steps, keeping sub-notch
-/// trackpad movement between frames without amplifying a single large event. One mouse-wheel
-/// notch ([`crate::theme::WHEEL_LINE_POINTS`]) is one step.
 fn wheel_nudges(remainder: &mut f32, delta: f32) -> f64 {
     const POINTS_PER_STEP: f32 = crate::theme::WHEEL_LINE_POINTS;
     let total = (*remainder + delta).clamp(-10.0 * POINTS_PER_STEP, 10.0 * POINTS_PER_STEP);
@@ -1317,17 +1174,12 @@ fn wheel_nudges(remainder: &mut f32, delta: f32) -> f64 {
     f64::from(steps)
 }
 
-/// `value` moved by `steps` keyboard nudges: one nudge is about 1/200 of the range, a whole
-/// number of the control's steps (exposure 0.05, most sliders 1, temperature 50 K).
 pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
     let step = spec.step.max(1e-9);
     let unit = if spec.id == "wb.temp" { 50.0 } else { (((spec.max - spec.min) / 200.0 / step).round().max(1.0)) * step };
     spec.snap(value + unit * steps)
 }
 
-/// Collapsible section header ("› Light"). Returns the response (click toggles). In the Compact
-/// layout it is a loud band ([`paint_section_band`]) that the sub-tool rows under it stay quieter
-/// than.
 pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
     if crate::theme::compact(ui.ctx()) {
         return dense_section_header(ui, id, title, open, enabled, badge);
@@ -1336,7 +1188,7 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
-    // the section's sliders share one name column (Compact)
+
     begin_slider_group(ui, id);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, title));
     register(ui.ctx(), format!("section:{id}"), r);
@@ -1352,9 +1204,7 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
         section_badge(ui, id, pos2(r.left() + 32.0 + galley.size().x + 8.0, r.center().y), b, &t);
     }
     let mut toggled = None;
-    // shown while the pointer is anywhere on the header: `resp.hovered()` turns false as soon as the
-    // pointer is over the eye itself (the eye is on top), which hid the eye before it could be
-    // clicked (issue #316)
+
     if let Some(on) = enabled
         && (ui.rect_contains_pointer(r) || !on)
     {
@@ -1364,8 +1214,6 @@ pub fn section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: O
     (resp, toggled)
 }
 
-/// A section title's small pill (`badge`, e.g. "Witchcraft"): the grading mode the section
-/// belongs to, beside the title. Registered as `sectionBadge:{id}` for the control channel.
 fn section_badge(ui: &Ui, id: &str, at: Pos2, text: &str, t: &Tokens) {
     let p = ui.painter();
     let galley = p.layout_no_wrap(crate::i18n::tr(text).to_string(), t.font(9.5), t.accent);
@@ -1376,7 +1224,6 @@ fn section_badge(ui: &Ui, id: &str, at: Pos2, text: &str, t: &Tokens) {
     register(ui.ctx(), format!("sectionBadge:{id}"), r);
 }
 
-/// A section's eye (show the photo without the section), drawn at `eye`; the new state when clicked.
 fn section_eye(ui: &mut Ui, id: &str, eye: Rect, on: bool) -> Option<bool> {
     let t = Tokens::get(ui.ctx());
     let er = ui.interact(eye, ui.id().with(("eye", id)), Sense::click());
@@ -1389,19 +1236,14 @@ fn section_eye(ui: &mut Ui, id: &str, eye: Rect, on: bool) -> Option<bool> {
     er.clicked().then_some(!on)
 }
 
-/// Left and right margins of the Compact layout's panel rows: sliders, captions, buttons and
 /// checkboxes line up on them (LAYOUT-DENSE, ported from OneSlips).
 pub const PAD_L: f32 = 14.0;
 pub const PAD_R: f32 = 12.0;
 
-/// A panel row's frame margin: Classic's `classic` as it always was, or in the Compact layout the
-/// rows' shared margins ([`PAD_L`], [`PAD_R`]), `top` and `bottom` apart.
 pub fn row_margin(ui: &Ui, classic: egui::Margin, top: i8, bottom: i8) -> egui::Margin {
     if crate::theme::compact(ui.ctx()) { egui::Margin { left: PAD_L as i8, right: PAD_R as i8, top, bottom } } else { classic }
 }
 
-/// A caption over a row of buttons (Upright, Adjust): Classic's body label as it always was; in the Compact layout a
-/// quiet one in the slider names' small type (`label:{id}`), so it reads below the section header and its buttons.
 pub fn row_caption(ui: &mut Ui, id: &str, text: &str) -> Response {
     let r = if crate::theme::compact(ui.ctx()) {
         let t = Tokens::get(ui.ctx());
@@ -1413,32 +1255,23 @@ pub fn row_caption(ui: &mut Ui, id: &str, text: &str) -> Response {
     r
 }
 
-/// Title size of a Compact section header (Basic, Detail…); sub-tool rows use [`SUB_TITLE`].
 pub(crate) const SECTION_TITLE: f32 = 13.0;
-/// Title size of a Compact sub-tool row (Defringe, SDR Rendition…): smaller and regular weight, so
-/// it reads as part of its section.
+
 pub(crate) const SUB_TITLE: f32 = 12.0;
 
-/// The fill of a Compact section header's band: the section-band token, a shade lighter (darker in
-/// light themes) under the pointer.
 pub(crate) fn section_fill(t: &Tokens, hovered: bool) -> Color32 {
     if hovered { t.section_band.lerp_to_gamma(t.text, 0.06) } else { t.section_band }
 }
 
-/// The fill of a Compact sub-tool row: none at rest, a light hover, so the rows stay quieter than
-/// the section header above them.
 pub(crate) fn flyout_fill(t: &Tokens, hovered: bool) -> Option<Color32> {
     hovered.then(|| t.chrome.lerp_to_gamma(t.hover, 0.6))
 }
 
-/// Paints a Compact section header's band over `r`: the band fill and a separator along its top.
 pub(crate) fn paint_section_band(p: &egui::Painter, r: Rect, t: &Tokens, hovered: bool) {
     p.rect_filled(r, 0.0, section_fill(t, hovered));
     p.rect_filled(Rect::from_min_max(r.left_top(), pos2(r.right(), r.top() + 1.0)), 0.0, t.divider);
 }
 
-/// The Compact layout's section header: one banded bar ([`crate::theme::COMPACT_SECTION_H`]), the
-/// chevron and name at the left on the rows' margin, the eye at the right.
 fn dense_section_header(ui: &mut Ui, id: &str, title: &str, open: bool, enabled: Option<bool>, badge: Option<&str>) -> (Response, Option<bool>) {
     let title = crate::i18n::tr(title);
     let t = Tokens::get(ui.ctx());
@@ -1473,8 +1306,6 @@ fn section_folds_id() -> egui::Id {
     egui::Id::new("persisted-section-folds")
 }
 
-/// Carry the side-panel folds between the UI state (saved in `ui.json`) and the frame: changes
-/// made by [`folding_section`] last frame go to `saved`, then `saved` is what this frame draws.
 pub fn sync_section_folds(ctx: &egui::Context, saved: &mut std::collections::BTreeMap<String, bool>) {
     let changed: Option<(bool, std::collections::BTreeMap<String, bool>)> = ctx.data(|d| d.get_temp(section_folds_id()));
     if let Some((true, folds)) = changed {
@@ -1483,8 +1314,6 @@ pub fn sync_section_folds(ctx: &egui::Context, saved: &mut std::collections::BTr
     ctx.data_mut(|d| d.insert_temp(section_folds_id(), (false, saved.clone())));
 }
 
-/// A collapsible side-panel section whose open state is remembered across launches under `key`
-/// (see [`sync_section_folds`]); `default_open` until the user folds or unfolds it.
 pub fn folding_section<R>(
     ui: &mut Ui,
     key: &str,
@@ -1509,10 +1338,6 @@ pub fn folding_section<R>(
     r
 }
 
-/// Where a panel row that isn't a slider puts its name so it lines up with the sliders' names:
-/// (left padding, name column width, gap before the control) and the names' font, or `None` when
-/// sliders put their name on a line of their own (Settings ▸ Interface: two rows), so rows lay
-/// themselves out.
 pub(crate) fn name_columns(ui: &Ui) -> Option<(f32, f32, f32, egui::FontId)> {
     if crate::theme::slider_layout(ui.ctx()) == crate::theme::SliderLayout::TwoRows {
         return None;
@@ -1524,7 +1349,6 @@ pub(crate) fn name_columns(ui: &Ui) -> Option<(f32, f32, f32, egui::FontId)> {
     Some(if crate::theme::compact(ui.ctx()) { (PAD_L, col, NAME_GAP, font) } else { (12.0, col, 8.0, font) })
 }
 
-/// Thin divider between groups.
 pub fn divider(ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
     let w = ui.available_width();
@@ -1532,8 +1356,6 @@ pub fn divider(ui: &mut Ui) {
     ui.painter().rect_filled(r, 0.0, t.divider);
 }
 
-/// A flyout row inside a section (Curve, Color Mixer, Color Grading…): inset dark box with icon
-/// tile. In the Compact layout a quiet row ([`dense_flyout_row`]).
 pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) -> Response {
     if crate::theme::compact(ui.ctx()) {
         return dense_flyout_row(ui, id, title, icon, open);
@@ -1561,12 +1383,8 @@ pub fn flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) ->
     resp
 }
 
-/// Height of a Compact row that holds a control (a sub-tool row, a caption, a button or segment
-/// row), so the rows of a section line up at one height.
 pub const DENSE_ROW_H: f32 = 22.0;
 
-/// The Compact layout's sub-tool row (Defringe, SDR Rendition…): an indented icon and a
-/// regular-weight title on the rows' margin, no box of its own, so it reads as part of the section
 /// above it (LAYOUT-DENSE, ported from OneSlips).
 fn dense_flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) -> Response {
     let title = crate::i18n::tr(title);
@@ -1581,7 +1399,7 @@ fn dense_flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) 
     if let Some(fill) = flyout_fill(&t, resp.hovered()) {
         p.rect_filled(r, t.radius(crate::theme::DENSE_RADIUS), fill);
     }
-    // indented under the section's title: a nested part of it, not a section of its own
+
     let tile = Rect::from_center_size(pos2(r.left() + 4.0 + 16.0 - 5.0, r.center().y), vec2(13.0, 13.0));
     paint(p, tile, icon, t.text_dim);
     p.text(pos2(tile.right() + 6.0, r.center().y), Align2::LEFT_CENTER, title, t.font(SUB_TITLE), t.text_label);
@@ -1594,13 +1412,10 @@ fn dense_flyout_row(ui: &mut Ui, id: &str, title: &str, icon: Icon, open: bool) 
     resp
 }
 
-/// A small bordered text button (Auto, B&W, HDR…).
 pub fn text_button(ui: &mut Ui, id: &str, label: &str, active: bool) -> Response {
     text_button_sized(ui, id, label, active, None)
 }
 
-/// [`text_button`] exactly `width` wide (at least 37 points), its label cut at the edges when it doesn't fit: for
-/// buttons that share a bar's width between them, as Lightroom Classic's do (issue #221).
 pub fn text_button_wide(ui: &mut Ui, id: &str, label: &str, active: bool, width: f32) -> Response {
     text_button_sized(ui, id, label, active, Some(width))
 }
@@ -1608,9 +1423,9 @@ pub fn text_button_wide(ui: &mut Ui, id: &str, label: &str, active: bool, width:
 fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Option<f32>) -> Response {
     let label = if id.starts_with("labelSet-") { label } else { crate::i18n::tr(label) };
     let t = Tokens::get(ui.ctx());
-    // finger-sized on the touch Settings screen
+
     let finger = crate::dialog_frame::finger_sized(ui);
-    // (Compact: the panels' 20 pt buttons, as their segment rows)
+
     let dense = t.dense && !finger;
     let font = t.semibold(if finger {
         14.0
@@ -1648,19 +1463,18 @@ fn text_button_sized(ui: &mut Ui, id: &str, label: &str, active: bool, width: Op
         t.button
     };
     let p = ui.painter();
-    // #122: an "on" choice gets a brighter edge as well as a brighter fill, so it reads as selected.
+
     let edge = if active { t.text_dim } else { t.button_border };
     p.rect(r, t.radius(if finger { 10.0 } else { 6.0 }), fill, Stroke::new(1.0, edge), StrokeKind::Inside);
     p.with_clip_rect(r.intersect(p.clip_rect())).galley(r.center() - galley.size() / 2.0, galley, t.text);
     resp
 }
 
-/// The font, option height, track padding and each option's width of [`segments`] for `labels`.
 fn segment_metrics(ui: &Ui, labels: &[&str]) -> (egui::FontId, f32, f32, Vec<f32>) {
     let t = Tokens::get(ui.ctx());
     let finger = crate::dialog_frame::finger_sized(ui);
     let font = t.semibold(if finger { 13.5 } else { 11.5 });
-    // (Compact: a tighter track)
+
     let (h, pad) = if finger {
         (34.0, 3.0)
     } else if t.dense {
@@ -1675,15 +1489,11 @@ fn segment_metrics(ui: &Ui, labels: &[&str]) -> (egui::FontId, f32, f32, Vec<f32
     (font, h, pad, widths)
 }
 
-/// How wide [`segments`] draws `labels` on one row.
 pub fn segments_width(ui: &Ui, labels: &[&str]) -> f32 {
     let (_, _, pad, widths) = segment_metrics(ui, labels);
     widths.iter().sum::<f32>() + 2.0 * pad
 }
 
-/// A segmented choice: the options side by side in one rounded track, the chosen one raised on a
-/// soft highlight. Each option is a button registered `button:{id}-{i}`; returns the one clicked.
-/// Wraps onto further rows when the options don't fit. Own design.
 pub fn segments(ui: &mut Ui, id: &str, labels: &[&str], chosen: Option<usize>) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let (font, h, pad, widths) = segment_metrics(ui, labels);
@@ -1718,7 +1528,7 @@ pub fn segments(ui: &mut Ui, id: &str, labels: &[&str], chosen: Option<usize>) -
     if one_row {
         draw(ui, 0..labels.len(), &mut clicked);
     } else {
-        // too wide for one track: one per option, wrapping
+
         ui.horizontal_wrapped(|ui| {
             for i in 0..labels.len() {
                 draw(ui, i..i + 1, &mut clicked);
@@ -1728,15 +1538,11 @@ pub fn segments(ui: &mut Ui, id: &str, labels: &[&str], chosen: Option<usize>) -
     clicked
 }
 
-/// The width each of `n` buttons gets when they share `room` points, `gap` apart.
 pub fn shared_width(room: f32, n: usize, gap: f32) -> f32 {
     let n = n.max(1) as f32;
     ((room - gap * (n - 1.0)) / n).floor().max(0.0)
 }
 
-/// A segmented control: `labels` share the available width equally, `per_row` per row, the rows `gap`
-/// apart as the segments in a row are (one even gap over a grid of several rows, issue #1684). Each
-/// segment is addressable as `button:{id}-{key}` (keys parallel to labels). Returns the clicked index.
 pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, per_row: usize) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let finger = crate::dialog_frame::finger_sized(ui);
@@ -1752,8 +1558,7 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
     let rows = items.chunks(per_row).count();
     let outer_y = ui.spacing().item_spacing.y;
     for (row_i, row) in items.chunks(per_row).enumerate() {
-        // (a row is followed by the spacing in force when it is placed: `gap` before the next row, the
-        // panel's own again under the last)
+
         ui.spacing_mut().item_spacing.y = if row_i + 1 < rows { gap } else { outer_y };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
@@ -1782,9 +1587,6 @@ pub fn segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<u
     clicked
 }
 
-/// The Compact layout's [`segmented`]: the options as equal cells of one flat track
-/// ([`DENSE_ROW_H`] tall, the chosen cell raised), all on one row when every label fits its cell,
-/// else `per_row` to a row. Same widget ids (`button:{id}-{key}`).
 fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option<usize>, per_row: usize) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let font = t.font(11.0);
@@ -1827,15 +1629,12 @@ fn dense_segmented(ui: &mut Ui, id: &str, items: &[(&str, &str)], active: Option
     clicked
 }
 
-/// `text` on one line at most `max_w` wide, cut short with … when it doesn't fit.
 fn one_line_clipped(ui: &Ui, text: &str, font: egui::FontId, color: Color32, max_w: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = egui::text::TextWrapping { max_width: max_w.max(1.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
     ui.painter().layout_job(job)
 }
 
-/// [`segmented`] with icons: one row of equal icon segments, each with its label as hover text and
-/// accessible name, addressable as `button:{id}-{key}`. Returns the clicked index.
 pub fn icon_segmented(ui: &mut Ui, id: &str, items: &[(Icon, &str, &str)], active: Option<usize>) -> Option<usize> {
     let t = Tokens::get(ui.ctx());
     let gap = 4.0;
@@ -1875,14 +1674,11 @@ pub fn icon_segmented(ui: &mut Ui, id: &str, items: &[(Icon, &str, &str)], activ
     clicked
 }
 
-/// An icon-only button. `active` draws the selected background (tool strip).
 pub fn icon_button(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, tooltip: &str) -> Response {
     let tooltip = crate::i18n::tr(tooltip);
     icon_button_named(ui, id, icon, size, active, enabled, tooltip, tooltip)
 }
 
-/// The tooltip a panel's icon button shows: its (translated) label, then the shortcut of
-/// `command` as menus write it (`Rotate Left (⌘[)`), when it has one.
 pub fn command_tooltip(ui: &Ui, label: &str, shortcut: Option<&str>) -> String {
     let label = crate::i18n::tr(label);
     match shortcut {
@@ -1891,8 +1687,6 @@ pub fn command_tooltip(ui: &Ui, label: &str, shortcut: Option<&str>) -> String {
     }
 }
 
-/// [`icon_button`] with its accessible `name` (already translated) apart from its hover text
-/// (`tooltip`, e.g. the name plus a shortcut).
 #[allow(clippy::too_many_arguments)]
 pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, active: bool, enabled: bool, name: &str, tooltip: &str) -> Response {
     let t = Tokens::get(ui.ctx());
@@ -1925,13 +1719,10 @@ pub fn icon_button_named(ui: &mut Ui, id: &str, icon: Icon, size: egui::Vec2, ac
     if !tooltip.is_empty() { resp.on_hover_text(tooltip) } else { resp }
 }
 
-/// A borderless dropdown button: `text` followed by a painted chevron (no font glyph needed).
 pub fn dropdown(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32) -> Response {
     dropdown_within(ui, id, text, font, color, f32::INFINITY)
 }
 
-/// [`dropdown`] at most `max` wide, chevron included: a longer `text` is cut short with …, and
-/// shown in full on hover.
 pub fn dropdown_within(ui: &mut Ui, id: &str, text: &str, font: egui::FontId, color: Color32, max: f32) -> Response {
     let t = Tokens::get(ui.ctx());
     let galley = one_line(ui.painter(), text, font, color, max - 20.0);
@@ -1979,7 +1770,7 @@ mod tests {
 
     #[test]
     fn wheel_steps_accumulate_small_movements_and_preserve_direction() {
-        // one mouse-wheel notch is one step, whatever a notch scrolls
+
         let notch = crate::theme::WHEEL_LINE_POINTS;
         let mut remainder = 0.0;
         assert_eq!(wheel_nudges(&mut remainder, notch * 0.375), 0.0);
@@ -1993,8 +1784,6 @@ mod tests {
         assert_eq!(wheel_nudges(&mut remainder, notch * 50.0), 10.0, "a single huge event is capped");
     }
 
-    /// Shift-drag moves a tenth of the pointer's way along the track, also on the Kelvin track (where a pixel of
-    /// fine drag near the centre is about 4 K): a pointer creeping a pixel a frame still adds up to steps.
     #[test]
     fn a_slow_shift_drag_adds_up() {
         let ctx = egui::Context::default();
@@ -2012,7 +1801,7 @@ mod tests {
             let track = take_registry(&ctx).into_iter().find(|(id, _)| id == "slider:wb.temp").unwrap().1;
             (out, track)
         };
-        // Shift is held from the start (the modifiers stay until they change)
+
         let (_, track) = frame(0.0, vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)], value);
         let mut at = pos2(track.left() + temp.position(value) as f32 * track.width(), track.center().y);
         let press =
@@ -2025,13 +1814,12 @@ mod tests {
             value = out.value.unwrap_or(value);
         }
         frame(2.0, vec![press(at, false)], value);
-        // the drag starts once the pointer has moved a few pixels; every pixel after that counts
+
         let lo = temp.value_at(temp.position(7000.0) + f64::from(moves - 10) / f64::from(track.width()) * 0.1);
         let hi = temp.value_at(temp.position(7000.0) + f64::from(moves) / f64::from(track.width()) * 0.1);
         assert!(value >= lo - 50.0 && value <= hi + 50.0 && value > 7000.0, "{value} K, expected {lo:.0}–{hi:.0} K");
     }
 
-    /// Typed values (issue #322): signs, a decimal comma, units; on the control's steps, in range.
     #[test]
     fn typed_values_are_stepped_and_clamped() {
         let exposure = lcc_develop::controls::find("light.exposure").unwrap();
@@ -2088,8 +1876,6 @@ mod tests {
 mod access_tests {
     use super::*;
 
-    /// Screen readers see the custom widgets: sliders by control name with their value, buttons
-    /// by label or tooltip.
     #[test]
     fn custom_widgets_describe_themselves() {
         let ctx = egui::Context::default();
@@ -2133,44 +1919,31 @@ mod access_tests {
     }
 }
 
-/// Names a widget for screen readers (`name` replaces what egui gave it): for a plain egui field
-/// whose caption is a separate label beside it.
 pub(crate) fn screen_reader_name(ctx: &egui::Context, id: egui::Id, name: &str) {
     ctx.accesskit_node_builder(id, |node| node.set_label(name.to_string()));
 }
 
-/// A hand-drawn clickable area (an icon, a tile, a row) announced as a button named `name`.
 pub(crate) fn announce(resp: &egui::Response, name: impl Into<String>) {
     let name = name.into();
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, resp.enabled(), name.clone()));
 }
 
-/// The same for one that is on or off (a toggle, a selected row or swatch).
 pub(crate) fn announce_selected(resp: &egui::Response, name: impl Into<String>, selected: bool) {
     let name = name.into();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, resp.enabled(), selected, name.clone()));
 }
 
-/// `r`, named `name` for screen readers: a plain egui field or slider whose caption is drawn
-/// beside it, or whose hint is all it shows.
 pub(crate) fn named(r: egui::Response, name: &str) -> egui::Response {
     screen_reader_name(&r.ctx, r.id, name);
     r
 }
 
-/// `text` laid out on one line, cut short with … when it is wider than `max` (the galley's
-/// `elided` says whether it was): for text painted into a fixed box (a tile, a row before its
-/// buttons), which a plain `Painter::text` would draw past.
 pub(crate) fn one_line(painter: &egui::Painter, text: &str, font: egui::FontId, color: Color32, max: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_string(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(max.max(1.0));
     painter.layout_job(job)
 }
 
-/// `text` shortened to fit `max` (as `width` measures it): leading folders drop first
-/// (`Users/me/Pictures/Lightroom` → `…/Pictures/Lightroom`) so the end of a path, which says the
-/// most, stays; a single name still too long loses its end (`2024-06-12 Tri…`: folders tend to
-/// differ at the start). Cuts fall on characters. The result is never empty.
 pub(crate) fn elide_head(text: &str, max: f32, width: impl Fn(&str) -> f32) -> String {
     if width(text) <= max {
         return text.to_string();
@@ -2197,11 +1970,9 @@ pub(crate) fn elide_head(text: &str, max: f32, width: impl Fn(&str) -> f32) -> S
 #[path = "widgets/tests_numeric_entry.rs"]
 mod numeric_entry_tests;
 
-/// Whether Up / Down go to a slider this frame (the pointer over a slider's row, or a slider holding
-/// the keyboard focus), as [`slider`] reads them: the photo-stepping shortcuts then leave them alone.
 pub fn arrows_go_to_a_slider(ctx: &egui::Context, widgets: &[(String, egui::Rect)]) -> bool {
     let pointer = ctx.input(|i| i.pointer.hover_pos());
-    // the registered rect is the track; its row reaches up over the label and out to the paddings
+
     let over = pointer.is_some_and(|p| {
         widgets.iter().any(|(id, r)| {
             id.starts_with("slider:") && Rect::from_min_max(pos2(r.left() - 24.0, r.top() - 22.0), pos2(r.right() + 22.0, r.bottom())).contains(p)
@@ -2218,13 +1989,10 @@ fn focused_slider_key() -> egui::Id {
     egui::Id::new("app-focused-slider")
 }
 
-/// The slider a click or drag armed for vertical wheel edits, if any.
 fn wheel_slider_key() -> egui::Id {
     egui::Id::new("app-wheel-slider")
 }
 
-/// Whether the widget with keyboard focus is a develop slider selected by a click, drag or Tab.
-/// It owns only the arrow keys: every other shortcut still works. Wheel selection is separate.
 pub fn slider_has_focus(ctx: &egui::Context) -> bool {
     let focused = ctx.memory(|m| m.focused());
     focused.is_some() && focused == ctx.data(|d| d.get_temp::<egui::Id>(focused_slider_key()))

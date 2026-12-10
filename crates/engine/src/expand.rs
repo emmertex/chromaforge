@@ -302,7 +302,6 @@ fn generate(cl: &Cloud, src: &Rgb32f, rect: [f64; 4], seed: u64, cancel: &Atomic
     patch(&c, lin, rect, src.width, src.height, k, info.id, neutral)
 }
 
-/// A running or finished Fill Edges job.
 pub struct Job {
     pub photo: PhotoId,
     pub kind: EdgeFillKind,

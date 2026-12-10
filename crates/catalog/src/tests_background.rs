@@ -1,6 +1,4 @@
-//! Background compaction (issue #37): a snapshot written by a worker while appends go on.
-//! "Crashes" are simulated by copying the files at a given moment and loading the copy: every
-//! acknowledged (appended) op must be there, in order, whatever the snapshot was doing.
+//! #37: Background compaction (worker snapshot concurrent with appends); crash recovery keeps all acked ops in order.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,8 +9,7 @@ use proptest::prelude::*;
 use crate::journal::{LOG, SNAPSHOT};
 use crate::*;
 
-/// A MemStore whose snapshot writes wait for a gate (to hold a background snapshot mid-flight)
-/// and can be made to fail.
+/// MemStore with gated/failable `SNAPSHOT` writes.
 #[derive(Clone)]
 struct Gated {
     files: MemStore,
@@ -28,7 +25,6 @@ impl Gated {
         *self.gate.0.lock().unwrap() = open;
         self.gate.1.notify_all();
     }
-    /// The files as a crash at this moment would leave them.
     fn crash(&self) -> MemStore {
         let m = MemStore::new();
         *m.files.lock().unwrap() = self.files.files.lock().unwrap().clone();
@@ -77,7 +73,6 @@ impl Store for Gated {
     }
 }
 
-/// Apply and durably append one edit (two ops in one append every fourth time).
 fn edit(j: &mut Journal, live: &mut Catalog, k: u64) {
     let one = |live: &mut Catalog, k: u64| {
         let op = if live.len() < 4 || k.is_multiple_of(3) {
@@ -96,7 +91,6 @@ fn edit(j: &mut Journal, live: &mut Catalog, k: u64) {
     j.append(&ops).unwrap();
 }
 
-/// Load the files a crash now would leave: they must hold exactly the live state.
 fn assert_recovers(g: &Gated, live: &Catalog) -> LoadReport {
     let (_, c, r) = Journal::open(Box::new(g.crash())).unwrap();
     assert_eq!(c.to_snapshot(), live.to_snapshot(), "{r:?}");

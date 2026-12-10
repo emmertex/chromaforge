@@ -1,49 +1,31 @@
-//! Remembered objects ("concepts"): the photographer selects a thing on a few photos (a wedding
-//! dress, the groom's suit, the bouquet) and names it; the app finds it on other photos. All
 //! local and few-shot, on SAM 2.1's image encoder (Apache-2.0):
-//!
-//! 1. [`learn`]: the encoder's 64 × 64 × 256 embedding is pooled into prototypes — up to
-//!    [`POSITIVES`] inside the selection, [`NEGATIVES`] outside it (k-means on unit vectors) — plus
-//!    the selection's mean colour and spread. One [`Example`] per taught photo.
-//! 2. [`score_map`]: on a new photo every cell scores "closest positive minus closest negative"
-//!    (cosine), plus a small colour term (the best over the examples, so a white and a black dress
-//!    can both be taught).
-//! 3. [`find`]: the best cells become SAM 2.1 clicks; the mask SAM draws from them is kept only
-//!    where the score map agrees (dilated), so it doesn't spill into the person wearing the dress.
-//!
-//! SAM's encoder features are trained for segmentation, not recognition: they match appearance
-//! (white satin with folds, a dark tailored jacket) rather than "this exact dress".
-//! Own design.
 
 use serde::{Deserialize, Serialize};
 
 use crate::{Error, Result, Sam2, Sam2Encoded};
 
-/// Prototypes kept from inside a taught selection.
 pub const POSITIVES: usize = 8;
-/// Prototypes kept from outside it.
+
 pub const NEGATIVES: usize = 16;
-/// Examples a concept keeps (the oldest go first).
+
 pub const MAX_EXAMPLES: usize = 12;
-/// Below this best cell score nothing is found.
+
 pub const FOUND: f32 = 0.15;
 
-/// What one taught photo contributed.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Example {
-    /// Unit vectors (`dim` each), base64 f32 little-endian.
+
     #[serde(with = "b64")]
     pub positives: Vec<Vec<f32>>,
     #[serde(with = "b64")]
     pub negatives: Vec<Vec<f32>>,
-    /// Mean colour inside the selection (opponent L, a, b) and its spread.
+
     pub color: [f32; 3],
     pub spread: [f32; 3],
-    /// The selection's share of the photo.
+
     pub area: f32,
 }
 
-/// Base64 (standard alphabet) of f32 vectors, one string per vector.
 mod b64 {
     use serde::{Deserialize, Deserializer, Serializer};
 
@@ -87,7 +69,7 @@ mod b64 {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Vec<f32>>, D::Error> {
         let strings: Vec<String> = Vec::deserialize(d)?;
-        // (a damaged vector is dropped, not an error: the concept still works with the rest)
+
         Ok(strings
             .iter()
             .take(64)
@@ -107,7 +89,6 @@ fn opponent(p: &[u8]) -> [f32; 3] {
     [(r + g + b) / 3.0, r - g, (r + g) / 2.0 - b]
 }
 
-/// The mean colour of each of the `side²` cells of the (stretched) image.
 fn cell_colors(rgb: &[u8], w: usize, h: usize, side: usize) -> Vec<[f32; 3]> {
     let mut out = vec![[0f32; 3]; side * side];
     if w == 0 || h == 0 || side == 0 {
@@ -118,7 +99,7 @@ fn cell_colors(rgb: &[u8], w: usize, h: usize, side: usize) -> Vec<[f32; 3]> {
         let (x0, x1) = (cx * w / side, ((cx + 1) * w / side).max(cx * w / side + 1).min(w));
         let (y0, y1) = (cy * h / side, ((cy + 1) * h / side).max(cy * h / side + 1).min(h));
         let mut acc = [0f32; 4];
-        // a few samples per cell are plenty for a mean
+
         let (sx, sy) = (((x1 - x0) / 4).max(1), ((y1 - y0) / 4).max(1));
         for y in (y0..y1).step_by(sy) {
             for x in (x0..x1).step_by(sx) {
@@ -144,7 +125,6 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
-/// Spherical k-means: up to `k` unit prototypes of `vectors` (farthest-point start, 8 rounds).
 fn prototypes(vectors: &[Vec<f32>], k: usize) -> Vec<Vec<f32>> {
     let Some(first) = vectors.first() else { return Vec::new() };
     let mut centres = vec![first.clone()];
@@ -177,16 +157,12 @@ fn prototypes(vectors: &[Vec<f32>], k: usize) -> Vec<Vec<f32>> {
     centres
 }
 
-/// Every `stride`-th cell's unit vector where `keep(cell)` holds.
 fn cell_vectors(emb: &[f32], side: usize, dim: usize, keep: impl Fn(usize) -> bool, max: usize) -> Vec<Vec<f32>> {
     let cells: Vec<usize> = (0..side * side).filter(|k| keep(*k)).collect();
     let stride = cells.len().div_ceil(max.max(1)).max(1);
     cells.iter().step_by(stride).filter_map(|k| emb.get(k * dim..(k + 1) * dim)).map(unit).collect()
 }
 
-/// Learn an example from a photo's embedding (`side² × dim`, channel-last) and the taught
-/// selection: `alpha(u, v)` its strength at normalized photo point (u, v); the photo's 8-bit RGB
-/// (`w × h`) for colours. `None` when the selection is (nearly) empty or the embedding is damaged.
 pub fn learn(emb: &[f32], side: usize, dim: usize, alpha: impl Fn(f32, f32) -> f32, rgb: &[u8], w: usize, h: usize) -> Option<Example> {
     if side == 0 || dim == 0 || emb.len() != side * side * dim {
         return None;
@@ -210,8 +186,6 @@ pub fn learn(emb: &[f32], side: usize, dim: usize, alpha: impl Fn(f32, f32) -> f
     Some(Example { positives: pos, negatives: neg, color: mean, spread: var.map(f32::sqrt), area: n_in as f32 / (side * side) as f32 })
 }
 
-/// How much each cell of a photo's embedding looks like the concept (about −1..1; above
-/// [`FOUND`]: likely it).
 pub fn score_map(emb: &[f32], side: usize, dim: usize, examples: &[Example], rgb: &[u8], w: usize, h: usize) -> Vec<f32> {
     let cells = side * side;
     if dim == 0 || emb.len() != cells * dim {
@@ -226,8 +200,7 @@ pub fn score_map(emb: &[f32], side: usize, dim: usize, examples: &[Example], rgb
             let Some(v) = emb.get(k * dim..(k + 1) * dim) else { return -1.0 };
             let v = unit(v);
             let c = colors.get(k).copied().unwrap_or_default();
-            // each example on its own terms: like what it taught, unlike what was around it there
-            // (a black dress's example knows the groom's black suit was not it), its colours
+
             examples
                 .iter()
                 .filter(|e| e.positives.iter().any(|p| p.len() == dim))
@@ -242,8 +215,6 @@ pub fn score_map(emb: &[f32], side: usize, dim: usize, examples: &[Example], rgb
         .collect()
 }
 
-/// Up to `k` peak cells of `score` (at least `min_gap` cells apart, each at least 70 % of the best
-/// and above `threshold`), as normalized points.
 pub fn seeds(score: &[f32], side: usize, threshold: f32, k: usize, min_gap: usize) -> Vec<(f32, f32)> {
     let mut order: Vec<usize> = (0..score.len().min(side * side)).collect();
     order.sort_by(|a, b| score.get(*b).copied().unwrap_or(f32::MIN).total_cmp(&score.get(*a).copied().unwrap_or(f32::MIN)));
@@ -265,7 +236,6 @@ pub fn seeds(score: &[f32], side: usize, threshold: f32, k: usize, min_gap: usiz
     picked.iter().map(|i| (((i % side) as f32 + 0.5) / side as f32, ((i / side) as f32 + 0.5) / side as f32)).collect()
 }
 
-/// `score` (`side²`) dilated by `r` cells and sampled at normalized `(u, v)` (nearest).
 fn dilated_at(dil: &[f32], side: usize, u: f32, v: f32) -> f32 {
     let x = ((u * side as f32) as usize).min(side.saturating_sub(1));
     let y = ((v * side as f32) as usize).min(side.saturating_sub(1));
@@ -287,17 +257,14 @@ fn dilate(score: &[f32], side: usize, r: usize) -> Vec<f32> {
         .collect()
 }
 
-/// What [`find`] found: the logits (`mask_side²` over the stretched photo) and how sure it is.
 pub struct Found {
     pub logits: Vec<f32>,
     pub mask_side: usize,
-    /// The best cell's score.
+
     pub score: f32,
     pub seeds: Vec<(f32, f32)>,
 }
 
-/// Find the concept on an encoded photo (`rgb`, `w × h` is the image SAM 2.1 encoded). `None`
-/// when nothing scores above [`FOUND`].
 pub fn find(sam: &Sam2, enc: &Sam2Encoded, examples: &[Example], rgb: &[u8], w: usize, h: usize) -> Result<Option<Found>> {
     if examples.is_empty() {
         return Err(Error::Message("the object has no examples yet".into()));
@@ -315,7 +282,7 @@ pub fn find(sam: &Sam2, enc: &Sam2Encoded, examples: &[Example], rgb: &[u8], w: 
     if p.logits.len() != mask_side * mask_side {
         return Err(Error::Message("SAM 2.1 gave an unexpected mask size".into()));
     }
-    // keep SAM's mask only where the concept's map agrees (dilated by two cells)
+
     let dil = dilate(&score, side, 2);
     let gate = (0.5 * best).max(FOUND * 0.5);
     let logits = p
@@ -330,8 +297,7 @@ pub fn find(sam: &Sam2, enc: &Sam2Encoded, examples: &[Example], rgb: &[u8], w: 
     if logits.iter().all(|l| *l <= 0.0) {
         return Ok(None);
     }
-    // SAM selects whole things: when what it drew is mostly not like the concept (it grew from a
-    // stray seed into a person or a wall), it isn't the concept
+
     let (mut inside, mut n) = (0.0f32, 0usize);
     for (i, l) in logits.iter().enumerate() {
         if *l > 0.0 {
@@ -350,7 +316,6 @@ pub fn find(sam: &Sam2, enc: &Sam2Encoded, examples: &[Example], rgb: &[u8], w: 
 mod tests {
     use super::*;
 
-    /// A 16 × 16 embedding of 4 channels: "dress" cells point one way, the rest another.
     fn emb(dress: impl Fn(usize, usize) -> bool) -> Vec<f32> {
         let side = 16;
         (0..side * side).flat_map(|k| if dress(k % side, k / side) { [1.0, 0.1, 0.0, 0.0] } else { [0.0, 0.0, 1.0, 0.2] }).collect()
@@ -364,16 +329,16 @@ mod tests {
         let ex = learn(&taught, side, 4, alpha, &[], 0, 0).unwrap();
         assert!(!ex.positives.is_empty() && !ex.negatives.is_empty());
         assert!((ex.area - 32.0 / 256.0).abs() < 1e-6);
-        // the same thing elsewhere on another photo
+
         let other = emb(|x, y| (10..14).contains(&x) && (2..6).contains(&y));
         let s = score_map(&other, side, 4, std::slice::from_ref(&ex), &[], 0, 0);
         let picks = seeds(&s, side, FOUND, 3, 2);
         assert!(!picks.is_empty());
         assert!(picks.iter().all(|(u, v)| (0.6..0.9).contains(u) && (0.1..0.4).contains(v)), "{picks:?}");
-        // a photo without it
+
         let none = emb(|_, _| false);
         assert!(seeds(&score_map(&none, side, 4, std::slice::from_ref(&ex), &[], 0, 0), side, FOUND, 3, 2).is_empty());
-        // round trip through JSON (base64 vectors)
+
         let json = serde_json::to_string(&ex).unwrap();
         let back: Example = serde_json::from_str(&json).unwrap();
         assert_eq!(back, ex);

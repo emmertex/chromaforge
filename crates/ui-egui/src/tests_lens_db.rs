@@ -1,12 +1,7 @@
-//! Develop ▸ Optics says why Enable Lens Corrections has nothing to apply, and its "no lens database" link opens
-//! Settings at the Lens profiles section (`app.settings {section}`).
-
 use serde_json::json;
 
 use crate::tests_classic::{T, click, demo, has, run};
 
-/// A raw photo (rendered from a demo scene) whose metadata names `lens`, made active in Develop with Enable Lens
-/// Corrections on and the Optics section open.
 fn raw_in_develop(h: &mut crate::headless::Headless, lens: &str) -> lcc_catalog::PhotoId {
     let id = h.app.session.catalog.alloc_photo_id();
     let mut p = lcc_catalog::Photo::new(id, lcc_catalog::Source::Demo { scene: 0 }, "LENS0001.NEF", "NEF", 300, 200, "2026-01-01T10:00:00");
@@ -26,8 +21,6 @@ fn raw_in_develop(h: &mut crate::headless::Headless, lens: &str) -> lcc_catalog:
     id
 }
 
-/// Scrolls the right panel until widget `id` lies wholly above the panel's bottom bar (Previous / Reset),
-/// the last thing the panel's scroll area shows.
 fn scroll_right_panel_to(h: &mut crate::headless::Headless, id: &str) {
     let rect = |h: &crate::headless::Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
     let panel = rect(h, "panel:right_panel").expect("the right panel is drawn");
@@ -63,11 +56,11 @@ fn optics_link_opens_settings_at_lens_profiles() {
     assert!(has(&h, "section:lensProfiles"), "the Lens profiles section is shown");
     assert!(h.app.ui.settings_section.is_none(), "brought into view once");
     assert!(has(&h, "button:lensDbFolder"));
-    // an unknown section is an error that lists the known ones
+
     let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"section": "nope"}}), T);
     assert!(r["error"].as_str().is_some_and(|e| e.contains("lensProfiles")), "{r}");
     lcc_engine::lens_profiles::set_dir(before);
-    // (one test: the lens database is process-wide)
+
     optics_names_the_lens_the_database_lacks();
 }
 
@@ -93,7 +86,7 @@ fn optics_names_the_lens_the_database_lacks() {
     let st = h.app.session.execute("lens.db.photo", &json!({"ids": [id.0]})).unwrap();
     assert_eq!(st, json!({"state": "notFound", "lens": "70-200mm F4"}));
     assert!(!has(&h, "label:lensStatus"), "nothing applied: no profile is named");
-    // a lens the database has: Optics names the profile it applies (issue #307)
+
     let found = raw_in_develop(&mut h, "Testcam 18-55mm f/3.5-5.6");
     for _ in 0..4 {
         h.step();
@@ -102,7 +95,7 @@ fn optics_names_the_lens_the_database_lacks() {
     assert_eq!(st["state"], json!("found"), "{st}");
     assert!(has(&h, "label:lensStatus"), "the applied profile is shown");
     assert!(!has(&h, "label:lensNote"));
-    // the lens picker: Make → Model from the database; a picked lens is named "(chosen)"
+
     let manual = raw_in_develop(&mut h, "Oldglass 50mm");
     assert!(has(&h, "combo:lensMake") && has(&h, "combo:lensModel"), "the lens picker is shown");
     let st = h.app.session.execute("lens.choose", &json!({"lens": {"maker": "Testcam", "model": "Testcam 18-55mm f/3.5-5.6"}})).unwrap();
@@ -123,21 +116,15 @@ fn optics_names_the_lens_the_database_lacks() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Develop ▸ Optics says what photos imported from now on start from and can make these settings it
-/// under a name of the user's choosing (issue #148: the two checkboxes reset on every photo, so a
-/// batch wants a default) — without touching the photo on screen or any photo already in the library.
 #[test]
 fn optics_can_become_the_default_for_new_photos() {
     let mut h = demo();
     let id = raw_in_develop(&mut h, "70-200mm F4");
-    // the second of the pair, as a person would turn it on
+
     run(&mut h, "develop.merge", json!({"settings": {"optics": {"remove_ca": true}}, "label": "Remove CA"}));
     let photo_before = (*h.app.session.develop_of(id).expect("the photo has settings")).clone();
     assert!(has(&h, "button:opticsNewPhotoDefault"), "the Optics panel offers the action");
 
-    // the action opens the naming dialog; nothing is saved yet. The row sits under the lens controls,
-    // so with the Develop sections above it the panel is scrolled until it clears the bottom bar, as a
-    // person would (a click on a row laid out under the bar lands on the bar).
     scroll_right_panel_to(&mut h, "button:opticsNewPhotoDefault");
     click(&mut h, "button:opticsNewPhotoDefault");
     let Some(crate::state::Dialog::NewPhotoDefault { name }) = h.app.ui.dialog.clone() else {
@@ -146,7 +133,6 @@ fn optics_can_become_the_default_for_new_photos() {
     assert!(name.is_empty(), "a first save starts from the engine's own name, not a stale one");
     assert!(h.app.session.import_defaults.raw_preset.is_none(), "nothing is set until it is named and saved");
 
-    // and saving it under a name makes these settings the default for new photos
     h.app.ui.dialog = Some(crate::state::Dialog::NewPhotoDefault { name: "Birding optics".into() });
     h.step();
     click(&mut h, "button:dialogOk");

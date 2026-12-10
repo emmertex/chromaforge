@@ -1,5 +1,3 @@
-//! The right-hand panel next to the tool strip: Edit, Crop, Remove, Masking, Red Eye, Info,
-//! Keywords, Versions, Activity.
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -15,11 +13,9 @@ use crate::theme::Tokens;
 use crate::widgets::{divider, register, slider, text_button};
 use lcc_engine::cmd::crop_aspects::{BUILTIN_ASPECTS, CustomAspect};
 
-/// The fork's crop tool, laid out as Lightroom Classic's Crop & Straighten drawer (fork-owned).
 #[path = "classic_crop.rs"]
 mod classic_crop;
 pub(crate) use classic_crop::transform_body;
-/// Develop's tool row under the histogram, each tool's drawer in the panels' place (fork-owned).
 #[path = "classic_tools.rs"]
 mod classic_tools;
 
@@ -27,10 +23,8 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let frame = egui::Frame::NONE.fill(t.chrome).stroke(egui::Stroke::new(1.0, t.divider));
     frame.show(ui, |ui| {
-        // (taken on every pass the panel is drawn; one from earlier than the pass before is forgotten)
         let held = held_offset(ui.ctx());
         let Some(id) = app.session.active() else {
-            // the Keyword List is the library's, not a photo's: it is there without a selection
             if app.ui.right == RightPanel::Keywords {
                 egui::ScrollArea::vertical().id_salt("right-scroll").auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
@@ -45,7 +39,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                 return;
             }
             let r = ui.max_rect();
-            // every tab (Edit, Info, Versions…) says it: nothing to show until photos come in
             if super::empty_library::shown(&app.session) {
                 super::empty_message(ui, r, "No photos yet", "Import photos to get started");
             } else {
@@ -53,14 +46,11 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             }
             return;
         };
-        // Edit: Lightroom Classic's Previous / Sync… bar under the panels, outside the scrolling
         let full = ui.available_rect_before_wrap();
         app.right_panel_rect = Some(full);
-        // (Develop: under its tools' drawers too, and with the tool row under the histogram)
         let tools = classic_tools::develop_tools(app);
         let footer = (app.ui.right == RightPanel::Edit || tools).then(|| Rect::from_min_max(pos2(full.left(), full.bottom() - SYNC_BAR_H), full.max));
         let mut body = footer.map_or(full, |f| Rect::from_min_max(full.min, pos2(full.right(), f.top())));
-        // Edit: the histogram pinned above the scrolling controls, so it stays in view
         if (app.ui.right == RightPanel::Edit || tools) && (app.ui.histogram || tools) {
             let pinned = ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
@@ -73,12 +63,10 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             body = Rect::from_min_max(pos2(body.left(), bottom), body.max);
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
-            // each panel keeps its own scroll position: Edit is where it was after Masking or Crop
             let mut area = egui::ScrollArea::vertical().id_salt(("right-scroll", app.ui.right)).auto_shrink([false, false]);
             if let Some(offset) = held {
                 area = area.vertical_scroll_offset(offset);
             }
-            // (where the pass starts: by its end egui may have pulled a shrunken panel's offset back)
             let area_id = ui.data(|d| d.get_temp::<egui::Id>(egui::Id::new(AREA)));
             let start = held.or_else(|| area_id.and_then(|a| egui::scroll_area::State::load(ui.ctx(), a)).map(|s| s.offset.y));
             ui.data_mut(|d| match start {
@@ -89,8 +77,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
             });
             let scrolled = area.show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
-                // Compact: checkboxes, labels and notes in the panel's small type, so they line up with
-                // the slider rows (LAYOUT-DENSE)
                 if crate::theme::compact(ui.ctx()) {
                     ui.style_mut().text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(12.0));
                     ui.style_mut().text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(12.0));
@@ -108,21 +94,16 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     RightPanel::Activity => activity(app, ui, id),
                     RightPanel::None => {}
                 }
-                // (a tool's drawer stands alone, as in Lightroom Classic: the Develop panels come
-                // back when the tool closes, #618)
                 crate::widgets::follow_focus(ui);
             });
             ui.data_mut(|d| d.insert_temp(egui::Id::new(AREA), scrolled.id));
         });
-        // drawn after the panels: a pending numeric edit commits on blur before Reset takes precedence
         if let Some(f) = footer {
             ui.scope_builder(egui::UiBuilder::new().max_rect(f), |ui| sync_bar(app, ui, f));
         }
     });
 }
 
-/// Only the open tool's own controls (Crop, Remove / Heal, Masking), without the histogram, the
-/// tool row or the Previous / Sync bar around them: the Modern layout's tool card.
 pub(crate) fn tool_only(app: &mut LccApp, ui: &mut egui::Ui) {
     let Some(id) = app.session.active() else { return };
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -134,26 +115,20 @@ pub(crate) fn tool_only(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Height of the Previous / Sync… bar under the Edit panel.
 const SYNC_BAR_H: f32 = 44.0;
 
-/// Lightroom Classic's bar under the Develop panels: the Auto Sync switch, then Previous (one photo:
-/// paste the previous photo's settings), Sync… (several: Synchronize Settings) or Auto Sync (while
-/// it is on: edits already go to every selected photo; a click turns it off).
 fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     let t = Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     ui.painter().hline(r.x_range(), r.top() + 0.5, egui::Stroke::new(1.0, t.divider));
     let auto = app.session.auto_sync;
     let several = app.session.selection.ids.len() > 1;
-    // after the switch, the two buttons share the rest of the bar (issue #221)
     let (left, switch_w, gap, right) = (16.0, 30.0, 8.0, 12.0);
     let w = crate::widgets::shared_width(r.width() - left - switch_w - gap - right, 2, gap);
     ui.add_space(10.0);
     ui.horizontal(|ui| {
         ui.add_space(left);
         ui.spacing_mut().item_spacing.x = gap;
-        // the switch
         let (sr, resp) = ui.allocate_exact_size(vec2(switch_w, 16.0), Sense::click());
         register(ui.ctx(), "button:autoSyncSwitch", sr);
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, auto, crate::i18n::tr("Auto Sync")));
@@ -177,7 +152,6 @@ fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
                 (false, false) => app.run("develop.pastePrevious", json!({})),
             };
         }
-        // Lightroom Classic: Reset fills the bar's right half
         if crate::widgets::text_button_wide(ui, "reset", crate::i18n::tr("Reset"), false, w)
             .on_hover_text(super::edit::reset_tip(&app.ui.settings.keymap, ui.ctx().os() == egui::os::OperatingSystem::Mac))
             .clicked()
@@ -187,7 +161,6 @@ fn sync_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
     });
 }
 
-/// The Classic Metadata panel (Library's right column).
 pub fn metadata_panel(app: &mut LccApp, ui: &mut egui::Ui) {
     match app.session.active() {
         Some(id) => super::metadata::show(app, ui, id),
@@ -197,15 +170,10 @@ pub fn metadata_panel(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The panel's scroll area, its offset as the last pass started, and how far
-/// [`hold_list_in_place`] asks it to move.
 const AREA: &str = "right-scroll-id";
 const OFFSET: &str = "right-scroll-offset";
 const HOLD: &str = "right-scroll-hold";
 
-/// Where [`hold_list_in_place`] holds the panel: its offset as the pass before started, moved by as much as
-/// the Keywords box grew. Set on the scroll area as it starts, so the pass drawn again shows the list
-/// in place (a scroll asked for during a pass only lands a frame later).
 fn held_offset(ctx: &egui::Context) -> Option<f32> {
     let (grew, asked) = ctx.data_mut(|d| d.remove_temp::<(f32, u64)>(egui::Id::new(HOLD)))?;
     if asked.checked_add(1) != Some(ctx.cumulative_pass_nr()) {
@@ -221,15 +189,12 @@ pub fn header(ui: &mut egui::Ui, title: &str) {
     ui.painter().text(pos2(r.left() + 12.0, r.center().y + 2.0), Align2::LEFT_CENTER, crate::i18n::tr(title), t.semibold(15.0), t.text);
 }
 
-/// A panel title that folds its section shut and open again (`section:{id}`; kept in
-/// [`crate::state::UiState::folded_sections`]). Says whether the section is open.
 pub fn fold_header(app: &mut LccApp, ui: &mut egui::Ui, id: &str, title: &str) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
     let title = crate::i18n::tr(title);
     fold_title(app, ui, id, r, &resp, title)
 }
 
-/// [`fold_header`] for a title whose room is already taken (`r`, answering as `resp`).
 pub fn fold_title(app: &mut LccApp, ui: &egui::Ui, id: &str, r: Rect, resp: &egui::Response, title: &str) -> bool {
     let t = Tokens::get(ui.ctx());
     let open = !app.ui.section_folded(id);
@@ -258,16 +223,10 @@ pub fn label_row(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.painter().text(pos2(r.left() + 110.0, r.center().y), Align2::LEFT_CENTER, value, t.font(12.5), t.text_label);
 }
 
-/// A panel body's margins: what the Versions and History rows sit in, and what a message standing in for them takes
-/// too, so it starts where they would (issue #1385).
 pub(crate) fn padded(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE.inner_margin(crate::widgets::row_margin(ui, egui::Margin { left: 12, right: 16, top: 6, bottom: 6 }, 3, 3)).show(ui, add);
 }
 
-/// What the aspect button says for the stored lock (`aspect` = width × 100, height × 100):
-/// "Original" for the photo's own shape, else the name of a ratio the user saved, else a built-in
-/// ratio's name, when the ratio matches one in either orientation; otherwise the ratio as
-/// `1.37 : 1`.
 pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, custom: &[CustomAspect]) -> String {
     let Some((w, h)) = aspect else { return "Free".into() };
     if w == 0 || h == 0 {
@@ -278,8 +237,6 @@ pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, cu
     if original.is_some_and(is) {
         return "Original".into();
     }
-    // the lock is the rounded pair (`crop.aspect` stores hundredths): a saved ratio that rounds to it, in either
-    // orientation, before one that is only close
     let hundredths = |v: f64| (v * 100.0).round();
     let exact = custom.iter().find(|a| {
         let (x, y) = (hundredths(a.aspect[0]), hundredths(a.aspect[1]));
@@ -299,8 +256,6 @@ pub(crate) fn aspect_label(aspect: Option<(u32, u32)>, original: Option<f64>, cu
     format!("{:.2} : 1", r.max(1.0 / r))
 }
 
-/// "Custom" rows of the aspect menu: width × height with Apply (`crop.aspect` `[w, h]`), and a
-/// name with Save, which keeps the ratio in the menu (`crop.saveAspect`) and applies it.
 fn custom_aspect(app: &mut LccApp, ui: &mut egui::Ui) {
     let key = egui::Id::new("crop-custom-aspect");
     let (mut w, mut h, mut name): (String, String, String) =
@@ -319,8 +274,6 @@ fn custom_aspect(app: &mut LccApp, ui: &mut egui::Ui) {
         let go = text_button(ui, "cropCustomSave", "Save", false);
         save = go.clicked() || n.ending == Some(Ending::Return);
     });
-    // Accept `3`, `2.5` and `3,5`. A ratio `crop.aspect` can't take (zero, negative, text, too
-    // wide, too small) or a Save the engine refuses says why and leaves the menu open.
     let save = save && !name.trim().is_empty();
     if !(save || apply) {
         ui.data_mut(|d| d.insert_temp(key, (w, h, name)));
@@ -352,29 +305,22 @@ fn custom_aspect(app: &mut LccApp, ui: &mut egui::Ui) {
     ui.data_mut(|d| d.insert_temp(key, (w, h, name)));
 }
 
-/// The aspect menu is in its Edit List mode (egui temp data, a `bool`).
 const ASPECT_EDITING: &str = "crop-aspect-edit";
 
-/// The aspect menu: the built-in ratios the user didn't hide, the saved ones, the Custom rows,
-/// and Edit List, which turns the list into one to reorder, delete and hide in (the menu stays
-/// open for it).
 fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     // (Edit List, Done, the checkboxes and Save work in place: a key choosing one leaves the menu open, as a click does)
     crate::popup_typeahead::stays_open(ui);
     let editing_id = egui::Id::new(ASPECT_EDITING);
     let editing = ui.data(|d| d.get_temp::<bool>(editing_id)).unwrap_or(false);
     if editing {
-        // room for a name beside its ↑ ↓ Delete buttons
         ui.set_min_width(260.0);
     }
-    // many saved ratios scroll rather than run off the window; Custom and Edit List stay below them
     let max = (ui.ctx().content_rect().bottom() - ui.max_rect().top() - 160.0).max(120.0);
     egui::ScrollArea::vertical().max_height(max).auto_shrink([true, true]).show(ui, |ui| {
         for (label, key) in BUILTIN_ASPECTS {
             let hidden = app.session.crop_aspects.is_hidden(key);
             if editing {
                 if matches!(key, "free" | "original") {
-                    // always in the menu: shown ticked, and not to be unticked
                     ui.add_enabled(false, egui::Checkbox::new(&mut true, crate::i18n::tr(label)));
                     continue;
                 }
@@ -444,7 +390,6 @@ fn aspect_menu(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-// upstream's Crop panel, kept as it is for merges: the fork draws `classic_crop` instead
 #[allow(dead_code)]
 fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
@@ -458,16 +403,13 @@ fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.label(crate::i18n::tr("Aspect Ratio"));
             let cur = aspect_label(app.crop_tool_aspect(), original, &app.session.crop_aspects.custom);
             let t = Tokens::get(ui.ctx());
-            // a saved ratio's name is the user's own words: not looked up for a translation
             let saved = app.session.crop_aspects.custom.iter().any(|a| a.name == cur);
             let text = if saved { cur.as_str() } else { crate::i18n::tr(&cur) };
             let r = crate::widgets::dropdown(ui, "cropAspect", text, t.font(12.5), t.text);
 
             if r.clicked() {
-                // the menu opens as a list to pick from, not in the middle of an edit
                 ui.data_mut(|d| d.insert_temp(egui::Id::new(ASPECT_EDITING), false));
             }
-            // picking a ratio closes it; editing the list or typing in its fields does not
             egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| aspect_menu(app, ui));
             let locked = app.crop_tool_aspect().is_some();
             let (icon, label) = if locked { (Icon::Link, "Aspect Locked") } else { (Icon::Unlink, "Lock Aspect") };
@@ -476,8 +418,6 @@ fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             }
         });
         ui.add_space(6.0);
-        // one row of icon buttons, as in the suite's transform panels (issue #972); each command's
-        // name and shortcut show on hover
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let row = [
@@ -499,7 +439,6 @@ fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     if let Some(spec) = ang {
         let out = slider(ui, &spec, d.crop.geometry.angle, true, Some("Straighten"));
         super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("crop.straighten", json!({"angle": v})));
-        // an exact angle, typed (issue #534): a field of its own, besides the slider's value
         padded(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(crate::i18n::tr("Angle"));
@@ -511,24 +450,15 @@ fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                         .clamp_existing_to_range(false)
                         .speed(0.05)
                         .fixed_decimals(2)
-                        // as the readout writes it: "+2.50", and every zero "0.00"
                         .custom_formatter(|v, _| super::detail::crop_angle_label(v).trim_end_matches('°').to_string())
                         .suffix("°")
-                        // read as the Straighten value reads a typed one: "-3,25" too
                         .custom_parser(|text| crate::widgets::typed_value(&spec, text.trim().trim_end_matches('°')))
-                        // a typed angle applies on Return (or leaving the field), not keystroke by
-                        // keystroke: no half-typed angles, one undo step
                         .update_while_editing(false),
                 );
                 crate::widgets::register(ui.ctx(), "cropAngleField", r.rect);
-                // a drag on the field is one undo step, like the slider's
                 if r.drag_started() {
                     let _ = app.run("develop.beginInteraction", json!({"label": "Straighten"}));
                 }
-                // egui reports a change while text is typed even when the value isn't updated yet:
-                // apply only a new angle
-                // Esc keeps the old angle, but egui applies the typed text on the frame after the
-                // one where Esc took the focus away: remember the Esc for that frame
                 let cancel = egui::Id::new("cropAngleFieldEscaped");
                 let escaped = ui.data_mut(|m| m.remove_temp::<bool>(cancel)).unwrap_or(false);
                 if escape && r.lost_focus() {
@@ -597,7 +527,6 @@ fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
     divider(ui);
     header(ui, "Geometry");
-    // a clip takes Upright and the transform sliders too (every frame); Guided Upright is photo-only
     crate::video_ui::video_gate(ui, false, |ui| {
         padded(ui, |ui| {
             classic_crop::upright_controls(app, ui, &d);
@@ -615,7 +544,6 @@ fn crop(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// The Remove panel's tools: icon, label, tool id and what each is for, in plain words (its tooltip).
 pub(crate) const REMOVE_MODES: [(Icon, &str, &str, &str); 5] = [
     (
         Icon::Eraser,
@@ -696,16 +624,12 @@ fn mode_segmented_bar(ui: &mut egui::Ui, id: &str, active_key: &str) -> Option<&
     chosen
 }
 
-/// Makes (or remakes) the film-dust mask from the infrared pass at the develop settings' sensitivity and expand.
 fn film_dust_mask(app: &mut LccApp, ctx: &egui::Context, d: &lcc_develop::DevelopSettings) {
     if let Err(e) = app.run("spot.filmDustMask", json!({"sensitivity": d.film_dust.sensitivity, "expand": d.film_dust.expand})) {
         app.toast_error(ctx, e);
     }
 }
 
-/// The Remove panel's Infrared Dust Removal, on a photo with a scanner's infrared pass: one
-/// switch (the develop step), what the photo shows (the photo, the infrared pass, or the marks
-/// that are filled), the two settings, and the marks as a mask for the brush and generative fill.
 fn infrared_dust(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSettings) {
     let t = Tokens::get(ui.ctx());
     padded(ui, |ui| {
@@ -727,7 +651,6 @@ fn infrared_dust(app: &mut LccApp, ui: &mut egui::Ui, d: &lcc_develop::DevelopSe
             .color(t.text_dim),
         );
         ui.add_space(4.0);
-        // what the photo shows
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(crate::i18n::tr("View")).size(11.5).color(t.text_dim));
             for (v, label, hint) in [
@@ -765,7 +688,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let d = app.session.develop_of(id).unwrap_or_default();
     header(ui, "Remove");
     let t = Tokens::get(ui.ctx());
-    // a film scanner's RGBI file: its infrared pass drives Remove Film Dust (a develop step)
     let has_infrared = app.session.source_info(id).infrared.is_some();
     if has_infrared {
         infrared_dust(app, ui, &d);
@@ -775,14 +697,12 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     }
 
     padded(ui, |ui| {
-        // Mode icon segmented bar
         if let Some(tool) = mode_segmented_bar(ui, "removeMode", &app.ui.tool) {
             app.ui.tool = tool.into();
             app.ui.remove_tool = tool.into();
         }
         ui.add_space(6.0);
 
-        // Status row: spot count on left, Find Dust on right
         ui.horizontal(|ui| {
             let count_str = crate::i18n::tr_format!("{} spot(s) on this photo", d.spots.len());
             ui.label(egui::RichText::new(count_str).size(12.0).color(t.text_dim));
@@ -820,7 +740,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
 
-        // the camera body's dust map, when it has one
         let body = app.session.source_info(id).pixels.and_then(|p| p.body);
         if let Some(m) = body.as_deref().and_then(lcc_engine::sensor_maps::get).filter(|m| m.dust.iter().any(|d| d.confirmed)) {
             let confirmed = m.dust.iter().filter(|d| d.confirmed).count();
@@ -847,8 +766,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         }
     });
 
-    // with a spot selected the brush sliders edit that spot too, except a spot that shows a generated fill: it
-    // keeps the stroke its paid fill was made for, and the sliders are the next stroke's
     let sel = app.session.active_spot.and_then(|i| d.spots.get(i).map(|sp| (i, sp.clone())));
     let bound = sel.as_ref().is_some_and(|(_, sp)| sp.shown_gen().is_none());
 
@@ -889,13 +806,11 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             super::edit::apply_slider_out(app, &spec, out, |app, v| app.run("spot.update", json!({"index": i, key: v / scale})));
         }
     }
-    // generative fill: for a generative spot, or with the Generative tool
     let generative = sel.as_ref().is_some_and(|(_, sp)| sp.mode == lcc_develop::SpotMode::Generate);
     if generative || (sel.is_none() && app.ui.tool == "generate") {
         divider(ui);
         padded(ui, |ui| super::genfill::remove_section(app, ui, sel.clone().filter(|_| generative)));
     }
-    // a mask (an Object selection, a brushed area) can become a spot
     if let Some(mid) = app.session.active_mask.filter(|m| d.masks.iter().any(|x| x.id == *m)) {
         padded(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -914,7 +829,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
         });
     }
 
-    // --- Dedicated Selected Spot Section ---
     if let Some((i, sp)) = sel {
         divider(ui);
         padded(ui, |ui| {
@@ -962,7 +876,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
-                // (Fill, Generative and Even Out spots, and a brushed Remove, have no source)
                 if sp.source_offset.is_some()
                     && !matches!(
                         sp.mode,
@@ -1083,8 +996,6 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// Tool Overlay: when the spot and mask pins show on the photo (Auto / Always / Selected / Never;
-/// Shift+H steps through them). Remove and Masking panels.
 pub(crate) fn tool_overlay_options(app: &mut LccApp, ui: &mut egui::Ui) {
     use crate::state::ToolOverlay;
     let t = Tokens::get(ui.ctx());
@@ -1105,8 +1016,6 @@ pub(crate) fn tool_overlay_options(app: &mut LccApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Called every frame: a background Remove Dust's finished photos get their spots (`dust.pump`), and the window
-/// keeps redrawing while it runs.
 pub fn dust_pump(app: &mut LccApp, ctx: &egui::Context) {
     let Some(job) = app.session.sensor_job.clone() else { return };
     if job.what != "removeDust" {
@@ -1216,7 +1125,6 @@ pub fn focus_add_keyword(app: &mut LccApp, ctx: &egui::Context) {
 }
 
 fn keywords(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
-    // (the box is the selection's: the active photo only says that there is one)
     if app.session.catalog.photo(id).is_none() {
         return;
     }
@@ -1228,39 +1136,26 @@ fn keywords(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     super::keyword_list::show(app, ui);
 }
 
-/// The keyword entry, chips, keyword set, painter and suggestions for the selected photos (the
-/// Classic shell's Keywording panel; the Keywords panel adds the Keyword List below them).
 pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     padded(ui, |ui| {
         let kid = egui::Id::new("kw-input");
         let mut text = ui.data_mut(|d| d.get_temp::<String>(kid).unwrap_or_default());
-        // the keywords every selected photo has: those only some have are still offered and suggested
         let selection = app.session.selected();
         let have: Vec<String> =
             app.caches.keyword_chips(&app.session.catalog, &selection).iter().filter(|c| c.on_all()).map(|c| c.path.clone()).collect();
-        // while the box has the cursor it offers the library's keywords for what is being typed,
-        // right under itself; it stays for a click on one of them, which takes the cursor away
         let field = crate::text_field::id("field:keyword");
         let oid = egui::Id::new("kw-offers");
         let pass = ui.ctx().cumulative_pass_nr();
-        // (remembered from the last frame: the text the highlight was for and the keyword it was
-        // on, where the offers were drawn, and whether the box was in sight)
         let (typed_then, at_then, drawn, drawn_pass, hidden): (String, Option<String>, Rect, u64, bool) =
             ui.data(|d| d.get_temp(oid)).unwrap_or((String::new(), None, Rect::NOTHING, 0, false));
         let last_frame = drawn_pass.checked_add(1) == Some(pass);
         let clicking = last_frame
             && ui.input(|i| (i.pointer.any_down() || i.pointer.any_released()) && i.pointer.interact_pos().is_some_and(|p| drawn.contains(p)));
         let typed = super::keywording::typing(&text).to_string();
-        // (none while the box is scrolled out of the panel: they would float over what is there)
         let offers = ((ui.memory(|m| m.has_focus(field)) || clicking) && !(last_frame && hidden))
             .then(|| app.caches.completions(&app.session.catalog, &have, &typed))
             .filter(|o| !o.keywords.is_empty() || o.create.is_some());
-        // ↓ / ↑ move through the offers (none is highlighted at first, and ↑ from the first goes
-        // back to none: Return then gives what was typed, as without offers); Return gives the
-        // highlighted one. The highlight is on a keyword, not a line: it stays with it when the
-        // library changes under it, and goes when the keyword does. With Shift or Alt the keys
-        // are the text's own.
         let mut at = at_then.filter(|k| typed_then == typed && offers.as_ref().is_some_and(|o| o.keywords.contains(k)));
         let mut picked = None;
         if let Some(o) = offers.as_ref().filter(|o| !o.keywords.is_empty()) {
@@ -1286,9 +1181,6 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
                 picked = Some(super::keywording::Picked::Keyword(k.clone()));
             }
         }
-        // (after an offer was taken the box starts a new edit, empty: Esc has nothing to bring back)
-        // (asked for on the frame before this one only: a box that wasn't drawn then, its panel
-        // switched away, doesn't claim the cursor whenever it is next drawn)
         let bid = egui::Id::new("kw-begin");
         let begin = ui.data_mut(|d| d.remove_temp::<u64>(bid)).is_some_and(|asked| asked.checked_add(1) == Some(pass));
         let r = crate::text_field::TextField::singleline("field:keyword", &mut text)
@@ -1298,12 +1190,10 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             .show(ui);
         let in_sight = ui.clip_rect().contains(r.response.rect.center());
         let mut drawn = Rect::NOTHING;
-        // (what isn't drawn can't be taken: Return on the frame the box scrolls out gives nothing)
         if !in_sight {
             picked = None;
         }
         if offers.is_none() {
-            // (not over the offers)
             r.response.clone().on_hover_text(crate::i18n::tr("Separate several keywords with commas. Return gives them to the selected photos."));
         }
         if let Some(o) = offers.as_ref().filter(|_| in_sight) {
@@ -1312,15 +1202,11 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             picked = picked.or(clicked);
         }
         ui.data_mut(|d| d.insert_temp(oid, (typed.clone(), at, drawn, pass, !in_sight)));
-        // Return gives the keywords to the selected photos; Esc gives back what was there before
-        // this edit (the shared field does)
         let returned = r.ending == Some(crate::text_field::Ending::Return) && !text.trim().is_empty();
-        // a new name goes inside the default parent (Put New Keywords Inside This Keyword)
         let as_typed = |app: &LccApp, text: &str| -> Vec<String> {
             text.split(',').map(|s| app.session.catalog.typed_keyword(s)).filter(|s| !s.is_empty()).collect()
         };
         let adding: Option<Vec<String>> = match picked {
-            // an offer: it, and the keywords typed before the last comma
             Some(super::keywording::Picked::Keyword(k)) => {
                 let mut kws = super::keywording::typed_before(&app.session.catalog, &text);
                 kws.push(k);
@@ -1331,11 +1217,9 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             None => None,
         };
         if let Some(kws) = adding {
-            // (refused, the text stays to be put right, and the refusal is said)
             match app.run("photo.setMeta", json!({"addKeywords": kws})) {
                 Ok(_) => {
                     text.clear();
-                    // an offer taken leaves the cursor in the box, for the next keyword
                     if !returned {
                         ui.data_mut(|d| d.insert_temp(bid, pass));
                     }
@@ -1356,12 +1240,10 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
         ui.add_space(10.0);
         keyword_set(app, ui);
         ui.add_space(8.0);
-        // the painter: click photos in the grid to give them (or take away) a keyword
         ui.horizontal(|ui| {
             let pid = egui::Id::new("kw-painter");
             let painting = app.ui.lib.painter.as_ref().filter(|p| p.kind == crate::libtools::PaintKind::Keywords).map(|p| p.value.clone());
             let mut k: String = ui.data(|d| d.get_temp(pid)).unwrap_or_else(|| painting.clone().unwrap_or_default());
-            // (fixed while painting: Stop first)
             let field = ui
                 .add_enabled_ui(painting.is_none(), |ui| {
                     crate::text_field::TextField::singleline("field:keywordPainter", &mut k)
@@ -1382,14 +1264,9 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             }
         });
         ui.add_space(10.0);
-        // suggestions: keywords used together with the selection's keywords, else the most used
-        // ones (what matches the text being typed is offered under the box itself)
-        // nine of them in three equal columns, like the keyword set above (issue #222)
         let suggestions = (*app.caches.suggestions(&app.session.catalog, &have, "", 9)).clone();
         if !suggestions.is_empty() {
             ui.label(egui::RichText::new(crate::i18n::tr("Suggestions")).color(t.text_dim));
-            // grouped: the keyword's own name; else its path. Either is cut from the front so its own name stays,
-            // and the whole path is in the tooltip.
             let grouped = app.ui.settings.keyword_chips == crate::state::KeywordChips::Grouped;
             let names = if grouped { super::keywording::suggestion_names(&suggestions) } else { Vec::new() };
             let bw = ((ui.available_width() - 8.0) / 3.0).floor().max(40.0);
@@ -1397,7 +1274,6 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
             egui::Grid::new("kw-suggest-grid").num_columns(3).spacing([4.0, 4.0]).show(ui, |ui| {
                 for (i, k) in suggestions.into_iter().enumerate() {
                     let whole = k.replace('|', " › ");
-                    // (a grouped name shared by two keywords is the whole path again)
                     let shown = names.get(i).filter(|n| !n.contains(" › ")).map_or(k.as_str(), String::as_str);
                     let name = super::keywording::chip_label(shown, false, bw - 12.0, |s| {
                         ui.painter().layout_no_wrap(s.to_string(), font.clone(), t.text_label).size().x
@@ -1418,16 +1294,10 @@ pub(crate) fn keywording(app: &mut LccApp, ui: &mut egui::Ui) {
     });
 }
 
-/// Keeps the Keyword List where it is on screen when the Keywords box above it (starting at
-/// `top`) grows or shrinks: a keyword ticked or unticked in the list, another selection. Without it
-/// a long tree slides away from under the pointer by a row of chips each time. It holds only while
-/// the box's top is scrolled out of sight (at the top of the panel the box is watched growing) and
-/// while the change does not come from the box itself (the pointer on it, or typing in its field).
 fn hold_list_in_place(ui: &mut egui::Ui, top: f32) {
     let height = ui.cursor().top() - top;
     let key = egui::Id::new("kw-box-height");
     let pass = ui.ctx().cumulative_pass_nr();
-    // (the height drawn on the pass before: one from an earlier visit to the panel says nothing)
     let before = ui.data(|d| d.get_temp::<(f32, u64)>(key)).filter(|&(_, drawn)| drawn.checked_add(1) == Some(pass)).map(|(h, _)| h);
     ui.data_mut(|d| d.insert_temp(key, (height, pass)));
     let Some(before) = before else { return };
@@ -1435,7 +1305,6 @@ fn hold_list_in_place(ui: &mut egui::Ui, top: f32) {
     if !grew.is_finite() || grew.abs() < 0.5 || top >= ui.clip_rect().top() - 0.5 {
         return;
     }
-    // (only the part of it in sight: the pointer on the top bar above a half-hidden box isn't on it)
     let old_box = Rect::from_x_y_ranges(ui.max_rect().x_range(), top..=top + before).intersect(ui.clip_rect());
     let on_box = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| old_box.contains(p));
     let typing = ui.memory(|m| m.has_focus(crate::text_field::id("field:keyword")));
@@ -1443,11 +1312,9 @@ fn hold_list_in_place(ui: &mut egui::Ui, top: f32) {
         return;
     }
     ui.data_mut(|d| d.insert_temp(egui::Id::new(HOLD), (grew, pass)));
-    // (drawn again at once at the new offset, so the list never shows a frame out of place)
     ui.ctx().request_discard("the Keyword List holds its place");
 }
 
-/// Edit Set…: the current set's nine slots in the Edit Keyword Set dialog (Recent Keywords becomes a named set).
 pub(crate) fn edit_keyword_set(app: &mut LccApp) {
     let sets = lcc_engine::cmd::keywords::keyword_sets_json(&app.session);
     let current = sets.field("current").as_str().unwrap_or_default().to_string();
@@ -1462,10 +1329,7 @@ pub(crate) fn edit_keyword_set(app: &mut LccApp) {
     });
 }
 
-/// The keyword set: pick a set, then nine buttons (⌥1–⌥9; Alt+1–Alt+9 off macOS) that toggle its keywords on
-/// the selected photos, empty slots included; "Save as Set…" keeps the current nine under a name.
 fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
-    // on: every selected photo has it (⌥1–⌥9 then take it off them); partly on: only some do
     let selection = app.session.selected();
     let chips = app.caches.keyword_chips(&app.session.catalog, &selection);
     let t = Tokens::get(ui.ctx());
@@ -1483,7 +1347,6 @@ fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
                     }
                 }
                 ui.separator();
-                // Edit Set…: the current nine, slot by slot (named, Recent Keywords becomes a set)
                 let edit = ui.button(crate::i18n::tr("Edit Set…"));
                 register(ui.ctx(), "keywordSetMenu:edit", edit.rect);
                 if edit.clicked() {
@@ -1508,8 +1371,6 @@ fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
         register(ui.ctx(), "keywordSetCombo", combo.response.rect);
     });
     let mut kws: Vec<String> = sets.field("keywords").as_array().into_iter().flatten().filter_map(|k| k.as_str().map(str::to_string)).collect();
-    // nothing in the set yet (no recent keywords): its nine slots show empty, as they will fill, rather
-    // than a sentence about them (issue #220); each still names its key
     if kws.is_empty() {
         kws = vec![String::new(); 9];
     }
@@ -1518,10 +1379,8 @@ fn keyword_set(app: &mut LccApp, ui: &mut egui::Ui) {
     let bw = ((ui.available_width() - 8.0) / 3.0).floor().max(40.0);
     egui::Grid::new("kw-set-grid").num_columns(3).spacing([4.0, 4.0]).show(ui, |ui| {
         for (i, k) in kws.iter().enumerate() {
-            // an empty slot: an idle button, so the others keep their ⌥ keys
             if k.is_empty() {
                 let r = ui.add_enabled_ui(false, |ui| ui.add_sized([bw, 22.0], egui::Button::new(""))).inner.on_disabled_hover_text(key(i));
-                // (named for screen readers by the set and its key, as the slot has no text)
                 let said = format!("{} {}", crate::i18n::tr("Keyword Set"), key(i));
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, &said));
                 register(ui.ctx(), format!("kwSetEmpty:{}", i + 1), r.rect);
@@ -1561,8 +1420,6 @@ fn versions(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     versions_body(app, ui, id);
 }
 
-/// The Versions rows without the right column's own header: the fork's Develop column draws them
-/// under its Classic "Versions" header (see `panels::classic_left`).
 pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
     let t = Tokens::get(ui.ctx());
@@ -1571,7 +1428,6 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let _ = app.run("version.create", json!({}));
         }
         ui.add_space(8.0);
-        // Named (made by you) and Auto (made by the app) versions
         let tab_id = egui::Id::new("versions-tab");
         let mut auto: bool = ui.data(|d| d.get_temp(tab_id)).unwrap_or(false);
         let named_n = p.versions.iter().filter(|v| !v.auto).count();
@@ -1589,7 +1445,6 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let msg = if auto { "No automatic versions." } else { "No versions yet. Create one to keep this look." };
             ui.label(egui::RichText::new(crate::i18n::tr(msg)).color(t.text_dim));
         }
-        // newest first
         for (i, v) in shown.into_iter().rev() {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 58.0), Sense::click());
             crate::widgets::announce(&resp, format!("{} {}", crate::i18n::tr("Version"), i + 1));
@@ -1598,10 +1453,8 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             if resp.hovered() {
                 ui.painter().rect_filled(r, 4.0, t.hover.gamma_multiply(0.7));
             }
-            // thumbnail of the version's look
             let tr = Rect::from_min_size(r.min + vec2(4.0, 5.0), vec2(72.0, 48.0));
             ui.painter().rect_filled(tr, 2.0, t.canvas);
-            // (only the versions in view: a photo can have many)
             if ui.is_rect_visible(tr)
                 && let Some(job) = app.session.variant_job(id, &v.settings, 160)
                 && let Some(tex) = app.renderer.variant(job)
@@ -1621,7 +1474,6 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             if current {
                 paint(ui.painter(), Rect::from_center_size(pos2(r.right() - 14.0, r.center().y), vec2(14.0, 14.0)), Icon::Check, t.accent);
             }
-            // resting on a version shows it in the loupe (nothing is changed)
             if resp.hovered() && !current {
                 app.hover_preview =
                     Some(crate::HoverPreview { label: crate::i18n::tr_format!("Version: {}", v.name), settings: (*v.settings).clone() });
@@ -1658,14 +1510,11 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// "Sep 30, 2026, 12:00 PM" from an ISO time.
 fn short_time(iso: &str) -> String {
-    // Other languages use their own date patterns (`i18n::display_time`).
     if crate::i18n::language() != crate::i18n::Locale::En {
         return crate::i18n::display_time(iso);
     }
     let long = lcc_catalog::dates::display_time(iso);
-    // "September 30, 2026 at 12:00:00 PM" → month abbreviated, seconds dropped
     let (date, time) = long.split_once(" at ").map_or((long.as_str(), None), |(d, t)| (d, Some(t)));
     let date = match date.split_once(' ') {
         Some((m, rest)) => format!("{} {rest}", m.chars().take(3).collect::<String>()),
@@ -1677,8 +1526,6 @@ fn short_time(iso: &str) -> String {
     }
 }
 
-/// How a History row is drawn: the step the settings are at is highlighted, the steps after it
-/// (still there to return to until a new edit) are greyed out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoryRow {
     Done,
@@ -1686,7 +1533,6 @@ enum HistoryRow {
     Undone,
 }
 
-/// Upright that found nothing to correct says why, as a note over the photo.
 pub(crate) fn upright_note(app: &mut LccApp, ctx: &egui::Context, result: Option<&serde_json::Value>) {
     if let Some(note) = result.and_then(|r| r.get("note")).and_then(serde_json::Value::as_str) {
         app.toast(ctx, note.to_string());
@@ -1706,8 +1552,6 @@ fn activity(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     history_body(app, ui, id);
 }
 
-/// The heading of a History group: its Develop section, or for a step that spans several sections
-/// (a preset, paste, sync…) the step itself.
 pub(crate) fn group_title(section: Option<&str>, step_label: &str, presets: &[lcc_develop::Preset]) -> String {
     let name = match section {
         Some("basic") => "Basic",
@@ -1733,10 +1577,6 @@ pub(crate) fn group_title(section: Option<&str>, step_label: &str, presets: &[lc
     crate::i18n::tr(name).to_string()
 }
 
-/// The History rows without the right column's own header: the fork's Develop column draws them
-/// under its Classic "History" header (see `panels::classic_left`). Two levels, newest first:
-/// groups of consecutive steps on one section, each expanding (its chevron) to its steps. Going
-/// back to a step and editing there keeps the later groups and replays them on top.
 pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     let Some(p) = app.session.catalog.photo(id).cloned() else { return };
     let t = Tokens::get(ui.ctx());
@@ -1759,7 +1599,6 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             let title = group_title(g.section.as_deref(), first, &app.session.presets);
             let title = if several { format!("{title} ({})", g.end - g.start + 1) } else { title };
             let holds_cursor = cursor.is_some_and(|c| (g.start..=g.end).contains(&c));
-            // a closed group reads as its newest step: current when the cursor is inside it
             let row = if holds_cursor && !open { HistoryRow::Current } else { history_row(g.end, cursor) };
             let lead = if !several {
                 Icon::Clock
@@ -1774,7 +1613,6 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 register(ui.ctx(), format!("history:{}", g.end), r);
             }
             if resp.clicked() {
-                // the chevron expands; the rest of the row goes to the group's newest step
                 if several && resp.interact_pointer_pos().is_some_and(|pos| pos.x < r.left() + 20.0) {
                     ui.ctx().data_mut(|d| d.insert_temp(open_id, !open));
                 } else {
@@ -1799,7 +1637,6 @@ pub(crate) fn history_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
     });
 }
 
-/// One History row (a group heading in semibold, or an indented step), drawn by its `row` state.
 fn history_row_ui(ui: &mut egui::Ui, t: &Tokens, text: &str, icon: Icon, row: HistoryRow, indent: f32, heading: bool) -> (Rect, egui::Response) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
     crate::widgets::announce(&resp, text);
@@ -1837,9 +1674,6 @@ fn step_menu(app: &mut LccApp, resp: &egui::Response, label: &str, i: usize) {
     });
 }
 
-/// A panel icon button for `label` (translated: the accessible name), its hover text the label plus
-/// `command`'s current shortcut. Addressable as `button:{id}` (as the text button it replaced was)
-/// and `icon:{id}`.
 pub(crate) fn cmd_icon(app: &LccApp, ui: &mut egui::Ui, id: &str, icon: Icon, label: &str, command: Option<&str>, active: bool) -> egui::Response {
     let sc = command.and_then(|c| crate::shortcuts::shortcut_of(&app.ui.settings.keymap, c));
     let tip = crate::widgets::command_tooltip(ui, label, sc);
@@ -1878,7 +1712,6 @@ mod tests {
         assert_eq!(history_row(0, None), HistoryRow::Done);
     }
 
-    // Feature: the aspect button tells what is locked
     #[test]
     fn aspect_label_names_presets_in_either_orientation() {
         assert_eq!(super::aspect_label(None, Some(1.5), &[]), "Free");

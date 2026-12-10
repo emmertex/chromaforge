@@ -23,7 +23,6 @@ fn queue<T: Send + 'static>() -> Queue<T> {
     Queue::new(Config::default(), gpu_probe(Arc::new(AtomicUsize::new(0))), None)
 }
 
-/// Collect results until `n` have come.
 fn collect<T: Send + 'static>(q: &Queue<T>, n: usize) -> Vec<Finished<T>> {
     let mut out = Vec::new();
     wait_for(|| {
@@ -33,7 +32,6 @@ fn collect<T: Send + 'static>(q: &Queue<T>, n: usize) -> Vec<Finished<T>> {
     out
 }
 
-/// A job that holds the worker until `open` is set (or it is cancelled).
 fn gate(open: Arc<AtomicBool>, started: Arc<AtomicBool>) -> Job<u32> {
     Job::new("gate", move |ctx: &Ctx| {
         started.store(true, Ordering::SeqCst);
@@ -135,7 +133,6 @@ fn cancel_all_ends_what_runs_and_what_waits() {
     let r = collect(&q, 6);
     assert!(r.iter().all(|f| f.outcome == Outcome::Cancelled));
     wait_for(|| !q.busy());
-    // the queue keeps working afterwards
     q.submit(Job::new("after", |_: &Ctx| Ok(9))).unwrap();
     assert_eq!(collect(&q, 1)[0].outcome, Outcome::Done(9));
 }
@@ -285,9 +282,6 @@ fn dropping_the_queue_stops_the_running_job() {
     wait_for(|| stopped.load(Ordering::SeqCst));
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
-// the batch row
-
 #[derive(Default)]
 struct Log {
     events: Mutex<Vec<String>>,
@@ -358,7 +352,6 @@ fn a_batch_has_one_row_while_busy_and_none_when_idle() {
     assert!(ev.contains(&"failed IMG_2.CR3: no model".to_string()), "{ev:?}");
     assert_eq!(ev.iter().filter(|e| *e == "done").count(), 2, "{ev:?}");
     assert!(ev.contains(&"progress 3/3".to_string()), "{ev:?}");
-    // a later job starts a new batch
     q.submit(Job::new("c", |_: &Ctx| Ok(1))).unwrap();
     collect(&q, 1);
     wait_for(|| log.events().iter().filter(|e| *e == "end").count() == 2);
@@ -374,13 +367,11 @@ fn the_rows_cancel_flag_cancels_the_batch() {
     for i in 0..3 {
         q.submit(Job::new(format!("j{i}"), move |_: &Ctx| Ok(i))).unwrap();
     }
-    // the row's ✕
     let flag = log.flags.lock().unwrap()[0].clone();
     flag.store(true, Ordering::SeqCst);
     let r = collect(&q, 4);
     assert!(r.iter().all(|f| f.outcome == Outcome::Cancelled), "{r:?}");
     wait_for(|| !q.busy() && log.events().last().map(String::as_str) == Some("end"));
-    // the next batch has a fresh flag and runs
     q.submit(Job::new("next", |_: &Ctx| Ok(5))).unwrap();
     assert_eq!(collect(&q, 1)[0].outcome, Outcome::Done(5));
     let flags = log.flags.lock().unwrap();

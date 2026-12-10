@@ -1,34 +1,19 @@
-//! `cargo xtask rename-crates`: the internal crate prefix is a codename that never reaches users, and this command
-//! is the only place it changes.
-//!
-//! - `cargo xtask rename-crates <prefix>`: rewrite every `dac-*` / `dac_*` package and crate path in the workspace
-//!   (manifests, `Cargo.lock`, code, docs, scripts) to `<prefix>-*` / `<prefix>_*`. The current prefix is detected
-//!   from the workspace packages (override with `--from OLD`).
-//! - `cargo xtask rename-crates --upstream [--since REV]`: during an upstream merge, rewrite the upstream crate
-//!   paths `lightcraft-<crate>` / `lightcraft_<crate>` to the current prefix in every file that differs from REV
-//!   (default `fork-base`) or has a merge conflict. Only names of crates this workspace has are rewritten, so
-//!   binary names, file names and prose mentioning the upstream product are left for `cargo xtask brand check`.
-//!   The upstream app package `lightcraft` (now `<prefix>-app`) is rewritten only as `-p lightcraft`.
+//! `cargo xtask rename-crates <prefix> [--from OLD] | --upstream [--since REV]`: rename internal crate prefix.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
-/// The upstream project's crate prefix.
 pub const UPSTREAM_PREFIX: &str = "lightcraft";
 
 fn is_word(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Every `old-x` / `old_x` that starts a token (not preceded by a word character or `-`) becomes `new-x` /
-/// `new_x`; also the bare prefix strings `"old-"` / `"old_"`.
 pub fn rewrite_all(text: &str, old: &str, new: &str) -> String {
     rewrite(text, old, new, |rest, _| rest.first().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'"'))
 }
 
-/// Only `old-<suffix>` / `old_<suffix_with_underscores>` for the given crate suffixes (longest first), each ending
-/// at a token boundary.
 pub fn rewrite_known(text: &str, old: &str, new: &str, suffixes: &[String]) -> String {
     let mut sorted: Vec<&String> = suffixes.iter().collect();
     sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
@@ -40,9 +25,6 @@ pub fn rewrite_known(text: &str, old: &str, new: &str, suffixes: &[String]) -> S
     })
 }
 
-/// Everything `rename-crates --upstream` rewrites in one file: known crate paths, `-p lightcraft` (the upstream app
-/// package), feature paths of that package (`lightcraft/heif` -> `<prefix>-app/heif`) and type names built from the
-/// prefix (`LightcraftApp` -> `DacApp`).
 pub fn rewrite_upstream(text: &str, current: &str, suffixes: &[String]) -> String {
     let out = rewrite_known(text, UPSTREAM_PREFIX, current, suffixes).replace(&format!("-p {UPSTREAM_PREFIX} "), &format!("-p {current}-app "));
     let out = rewrite_feature_paths(&out, UPSTREAM_PREFIX, &format!("{current}-app"));
@@ -54,7 +36,6 @@ fn capitalize(s: &str) -> String {
     c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
 }
 
-/// `old/<feature>` (a Cargo feature path of the package `old`) after a space, quote, `=`, `,` or `[`.
 fn rewrite_feature_paths(text: &str, old: &str, new: &str) -> String {
     let pat = format!("{old}/");
     let mut out = String::with_capacity(text.len());
@@ -77,7 +58,6 @@ fn rewrite_feature_paths(text: &str, old: &str, new: &str) -> String {
     out
 }
 
-/// `OldX` -> `NewX` for an identifier that starts with `Old` followed by an upper-case letter.
 fn rewrite_type_names(text: &str, old: &str, new: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -112,7 +92,6 @@ fn rewrite(text: &str, old: &str, new: &str, accept: impl Fn(&[u8], u8) -> bool)
         if !boundary || (sep != b'-' && sep != b'_') {
             continue;
         }
-        // `"old-"`: the bare prefix as a string literal
         let bare = at > 0 && bytes[at - 1] == b'"' && bytes.get(end + 1) == Some(&b'"');
         if bare || accept(&bytes[end + 1..], sep) {
             out.push_str(&text[last..at]);
@@ -124,9 +103,7 @@ fn rewrite(text: &str, old: &str, new: &str, accept: impl Fn(&[u8], u8) -> bool)
     out
 }
 
-/// Workspace package names (from `cargo metadata`). Mid-merge a manifest may not parse (conflict markers, or a
-/// dependency on an upstream crate name not renamed yet), so `cargo metadata` fails; then the names are read
-/// straight from the `[package]` tables of the `crates/*`, `apps/*` and `xtask` manifests.
+/// Fallback to `[package]` table scan if `cargo metadata` fails mid-merge.
 pub(crate) fn packages() -> Result<Vec<String>, String> {
     if let Ok(meta) = crate::metadata()
         && let Some(pkgs) = meta["packages"].as_array()
@@ -148,7 +125,6 @@ pub(crate) fn packages() -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// `name = "…"` from a manifest's `[package]` table, read line by line (tolerates conflict markers elsewhere).
 fn package_name(manifest: &str) -> Option<String> {
     let mut in_package = false;
     for line in manifest.lines().map(str::trim) {
@@ -161,7 +137,6 @@ fn package_name(manifest: &str) -> Option<String> {
     None
 }
 
-/// The prefix most workspace packages share (`dac` for `dac-raw`, `dac-engine`, …).
 pub fn detect_prefix(names: &[String]) -> Option<String> {
     let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
     for n in names {
@@ -184,7 +159,6 @@ pub(crate) fn git_lines(root: &Path, args: &[&str]) -> Result<Vec<String>, Strin
     Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
 }
 
-/// Rewrites `files` with `f`; returns how many changed. Binary, missing and allowlisted files are skipped.
 pub(crate) fn apply(root: &Path, files: &[String], f: impl Fn(&str) -> String) -> Result<Vec<String>, String> {
     let mut changed = Vec::new();
     for rel in files {
@@ -192,7 +166,6 @@ pub(crate) fn apply(root: &Path, files: &[String], f: impl Fn(&str) -> String) -
             continue;
         }
         let path = root.join(rel);
-        // binaries are skipped; valid UTF-8 is text even with NUL bytes (`\0` in Rust byte strings)
         let Ok(bytes) = std::fs::read(&path) else { continue };
         let Ok(text) = String::from_utf8(bytes) else { continue };
         let new = f(&text);
@@ -279,13 +252,11 @@ mod tests {
 
     #[test]
     fn rewrites_crate_tokens() {
-        // rewrites all tokens
         {
             let src = "dac-raw = { path = \"crates/raw\" }\nuse dac_engine::Session;\npkg.strip_prefix(\"dac-\")\nadac-x dac x-dac-y\n";
             let out = rewrite_all(src, "dac", "foo");
             assert_eq!(out, "foo-raw = { path = \"crates/raw\" }\nuse foo_engine::Session;\npkg.strip_prefix(\"foo-\")\nadac-x dac x-dac-y\n");
         }
-        // upstream rewrites known crates only
         {
             let suffixes = vec!["denoise".to_string(), "denoise-core".to_string(), "ui-egui".to_string(), "cli".to_string()];
             let src = "lightcraft-denoise-core lightcraft_ui_egui::x lightcraft-cli lightcraft_zh_hans.otf lightcraft-0.2.tar.gz LightCraft";
@@ -293,7 +264,6 @@ mod tests {
             assert_eq!(out, "dac-denoise-core dac_ui_egui::x dac-cli lightcraft_zh_hans.otf lightcraft-0.2.tar.gz LightCraft");
             assert_eq!(rewrite_known("lightcraft-denoise-extra", "lightcraft", "dac", &suffixes), "lightcraft-denoise-extra");
         }
-        // upstream rewrites type names and feature paths
         {
             let suffixes = vec!["ui-egui".to_string()];
             let src = "use lightcraft_ui_egui::LightcraftApp;\ncargo run -p lightcraft --features lightcraft/heif\nf = [\"lightcraft/heif\"]\nLightCraft Lightcraft github.com/x/lightcraft/y";

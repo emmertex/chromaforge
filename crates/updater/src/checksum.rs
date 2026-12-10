@@ -1,11 +1,3 @@
-//! `SHA256SUMS.txt` from a release: the checksums the pipeline publishes beside every artifact.
-//!
-//! It is coreutils' format — `<hex sha256>  <file name>` per line, `*` instead of the second space
-//! for binary mode, `#` comments. The updater reads it only after its signature has checked out
-//! ([`crate::signature`]); a list that is missing, unsigned or silent about the file stops the
-//! update.
-
-/// The SHA-256 recorded for `name`, lower-case hex, if the file lists it.
 pub fn lookup(text: &str, name: &str) -> Option<String> {
     let want = name.trim();
     if want.is_empty() {
@@ -21,7 +13,6 @@ pub fn lookup(text: &str, name: &str) -> Option<String> {
             continue;
         }
         let file = rest.trim_start().strip_prefix('*').unwrap_or(rest.trim_start()).trim();
-        // the pipeline writes plain file names; a path is matched on its last segment
         if file == want || file.rsplit('/').next() == Some(want) || file.rsplit('\\').next() == Some(want) {
             return Some(digest.to_ascii_lowercase());
         }
@@ -51,7 +42,6 @@ mod tests {
 
     #[test]
     fn finds_a_named_file_by_name_path_or_case() {
-        // finds a named file
         {
             let text = sums();
             assert_eq!(lookup(&text, "app-1.2.3-windows-x64.msi"), None, "a short digest is not a SHA-256");
@@ -61,7 +51,6 @@ mod tests {
             assert_eq!(lookup(&text, ""), None);
             assert_eq!(lookup("", "x"), None);
         }
-        // accepts paths and case
         {
             let text = format!("{APPIMAGE_SHA_UPPER}  dist/app.msi\n");
             assert_eq!(lookup(&text, "app.msi").as_deref(), Some(APPIMAGE_SHA));

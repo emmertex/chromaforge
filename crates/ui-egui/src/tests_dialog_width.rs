@@ -1,9 +1,3 @@
-//! Small dialogs are sized to their content, not to the widest dialog shown before them: egui keeps
-//! a window's size and never shrinks it, and every dialog without a window of its own shared one,
-//! so after the Presets Manager (or any wide dialog) Create Collection opened ~2000 points wide on a
-//! 3840-point window, its Name field the whole width. Each dialog kind now has its window id, and
-//! no dialog is wider than the window.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -36,7 +30,7 @@ fn dialog_width(h: &Headless) -> f32 {
 #[test]
 fn small_dialogs_stay_their_size_after_a_wide_one() {
     let mut h = demo([3200.0, 1400.0]);
-    // a wide dialog first
+
     open(&mut h, "dialog.presetsManager", json!({}));
     let wide = dialog_width(&h);
     assert!(wide >= 600.0, "the Presets Manager is wide: {wide}");
@@ -46,7 +40,7 @@ fn small_dialogs_stay_their_size_after_a_wide_one() {
         open(&mut h, command, json!({"name": "Ceremony"}));
         let w = dialog_width(&h);
         assert!(w < 560.0, "{command}: {w} points wide after a {wide}-point dialog, on a 3200-point window");
-        // a long name doesn't stretch it either
+
         if let Some(crate::state::Dialog::NewAlbum { name, .. }) = h.app.ui.dialog.as_mut() {
             *name = "A very long collection name for the ceremony and the speeches after it".into();
         }
@@ -55,7 +49,7 @@ fn small_dialogs_stay_their_size_after_a_wide_one() {
         h.app.ui.dialog = None;
         h.settle(T);
     }
-    // the Presets Manager keeps its own (wide) size
+
     open(&mut h, "dialog.presetsManager", json!({}));
     assert!(dialog_width(&h) >= 600.0, "{} vs {wide}", dialog_width(&h));
 }

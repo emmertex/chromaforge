@@ -1,17 +1,9 @@
-//! Actions: recorded, parameterised sequences of engine commands (P4.5).
-//!
 //! An [`Action`] is a name plus a list of [`Step`]s (`command` id + JSON params), optional
 //! [`Param`]s that steps refer to as `{{name}}`, an optional shortcut and whether it runs once per
 //! photo of the selection. This crate holds the model, the file format (`actions.json`), the rules
 //! for turning a command journal into steps ([`steps_from_journal`]) and for binding arguments
 //! ([`bind`]); the engine (`crates/engine/src/cmd/actions.rs`) runs the steps through its command
 //! registry, so the UI, CLI, control channel and MCP share one implementation.
-//!
-//! Sources: own design, after PhotoCraft's `actions_cmds` (record from the journal, replay through
-//! the command registry, stop at the first error, bounded nesting).
-//!
-//! Everything here is input-hostile: files and arguments come from users and agents, so sizes and
-//! nesting are capped and nothing panics.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]

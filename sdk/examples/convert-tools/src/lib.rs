@@ -1,29 +1,4 @@
-//! Example plug-in: converting raws as they are imported, handing work to a job handler, and
-//! importing a folder. Build: `cargo build --release --target wasm32-unknown-unknown`, then install
-//! `target/wasm32-unknown-unknown/release/convert_tools.wasm` from the Plug-in Manager. Needs the
-//! `importFiles`, `convert`, `programRun`, `jobSpawn` and `libraryImport` hosts.
-//!
-//! - **Settings**: *Convert files with these extensions* (comma-separated, say `cr2, nef`),
-//!   *Converter* (`built-in`, the app's own DNG converter, or `program`, an installed converter
-//!   declared in the manifest with `"hooks": true`) and *Inbox folder* (a `folder` setting).
-//! - **Before import** (`hooks.beforeImport`): a file with one of those extensions, in an import
-//!   that copies (`req.import_mode()` `copy` or `move`), is converted into the import's scratch
-//!   folder (`req.tmp_dir()`): with the built-in converter by `host::convert_to_dng`, or with the
-//!   program by `host::program_run` (it writes `out.dng` in its own run folder, which lives only
-//!   until the call ends, so the hook copies it out with `host::copy`). The reply
-//!   `replace_with(dng, true)` imports the DNG instead, and the host deletes it once the import has
-//!   copied it into the library. An import that adds files where they are keeps the original (a
-//!   scratch file would be gone after it), and so does any failure: an import is never failed by
-//!   its hooks.
-//! - **After import** (`hooks.afterImport`): finds the photos a plug-in converted
-//!   (`imported_from(photo)` with `replaced_from`) and queues one item for its job handler
-//!   (`job::spawn`), so the hook returns at once.
-//! - **The job handler** (`hooks.job`): records each converted photo's original in the read-only
-//!   *Converted from* field, ten photos per call, with progress and cancel, going on with
-//!   `job::continue_with`. That is little work, to show the hand-off: a real plug-in copies to an
-//!   archive or uploads here, where its calls' time doesn't hold up an import.
-//! - **Import Inbox…** (menu command): imports the chosen inbox folder with `host::library_import`
-//!   (`copy` or `add`), into the album it was started from; no plug-in's import hooks are asked.
+//! Example: convert-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, export_plugin, host, imported_from, job, replace_with};
@@ -55,7 +30,6 @@ const MANIFEST: &str = r#"{
   ]
 }"#;
 
-/// Photos the job handler records per call.
 const PER_CALL: usize = 10;
 
 fn handle(req: &Request) -> Result<Value, String> {
@@ -68,19 +42,16 @@ fn handle(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// The extension of `path`, lower case.
 fn ext_of(path: &str) -> String {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
 }
 
-/// `path`'s file name without its extension.
 fn stem_of(path: &str) -> &str {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     name.rsplit_once('.').map_or(name, |(s, _)| s)
 }
 
-/// The extensions the *Convert* setting lists, lower case.
 fn wanted(settings: &Value) -> Vec<String> {
     settings["extensions"]
         .as_str()
@@ -91,8 +62,6 @@ fn wanted(settings: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Converts a listed raw into the scratch folder and imports the DNG instead; anything else, or
-/// any failure, imports the file as it is.
 fn before_import(req: &Request) -> Result<Value, String> {
     let settings = host::settings()?;
     let path = req.path();
@@ -107,7 +76,6 @@ fn before_import(req: &Request) -> Result<Value, String> {
     if tmp.is_empty() {
         return Ok(json!({}));
     }
-    // one scratch folder per import: give each file a name of its own
     let mut out = format!("{tmp}/{}.dng", stem_of(path));
     let mut n = 1;
     while host::stat(&out)?.is_some() {
@@ -130,18 +98,15 @@ fn before_import(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// Runs the declared converter on `path` to its end and copies what it made to `out`.
 fn with_program(path: &str, out: &str) -> Result<(), String> {
     let ran = host::program_run("converter", &["-o", "{tmpDir}/out.dng", path], json!({}), None)?;
     if let Some(code) = ran["code"].as_i64().filter(|c| *c != 0) {
         return Err(format!("the converter exited with {code}"));
     }
     let made = format!("{}/out.dng", ran["tmpDir"].as_str().unwrap_or(""));
-    // the run's folder goes when this call ends: copy the result out now
     host::copy(&made, out, None, false).map(|_| ())
 }
 
-/// Queues the converted photos for the job handler.
 fn after_import(req: &Request) -> Result<Value, String> {
     let items: Vec<Value> = req
         .imported()
@@ -160,7 +125,6 @@ fn after_import(req: &Request) -> Result<Value, String> {
     Ok(json!({"message": format!("Recording {n} converted photo(s) in the background")}))
 }
 
-/// One call of queued work: up to [`PER_CALL`] photos, then on with the rest.
 fn record(req: &Request) -> Result<Value, String> {
     let state = req.state();
     let items = state["items"].as_array().cloned().unwrap_or_default();
@@ -190,7 +154,6 @@ fn record(req: &Request) -> Result<Value, String> {
     Ok(json!({"message": format!("Recorded {total} converted photo(s)")}))
 }
 
-/// Imports the chosen inbox folder.
 fn import_inbox(req: &Request) -> Result<Value, String> {
     let Some(inbox) = host::chosen_folder("inbox") else {
         return Ok(json!({"message": "Choose an inbox folder on the plug-in's Settings tab first."}));

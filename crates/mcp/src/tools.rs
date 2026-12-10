@@ -800,7 +800,6 @@ pub fn call_tool(b: &mut dyn Backend, name: &str, args: &Value) -> ToolResult {
                     }
                     exec(b, "develop.merge", p)?;
                 }
-                // Echo the resulting values of the touched sliders.
                 let controls = exec(b, "develop.controls", json!({}))?;
                 let touched: Vec<Value> = match (values, controls) {
                     (Some(Value::Object(v)), Value::Array(all)) => all

@@ -1,10 +1,3 @@
-//! Photo ▸ People: the items that act on "the chosen face" (fork-owned). One accessor,
-//! [`chosen_face`], says which face that is, so every People item agrees:
-//! - in the People view, the one unnamed face selected;
-//! - in the loupe, the face whose name box is open, else the face box the pointer last rested on.
-//!
-//! Without a chosen face the items are disabled.
-
 use crate::json_ext::JsonExt as _;
 use serde_json::{Value, json};
 
@@ -27,7 +20,6 @@ pub const COMMANDS: &[UiCommand] = &[
     (DRAW_REGIONS, "Draw Face Regions", None, ""),
 ];
 
-/// The face the People items act on: (photo, region index), when it is a face region that exists.
 pub fn chosen_face(app: &LccApp) -> Option<(u64, usize)> {
     let key = match app.ui.view {
         ViewMode::People => {
@@ -55,8 +47,6 @@ fn region_name(app: &LccApp, (photo, index): (u64, usize)) -> Option<String> {
     app.session.catalog.photo(lcc_catalog::PhotoId(photo))?.meta.regions.get(index)?.name.clone()
 }
 
-/// Opens the page of the person the chosen face belongs to (a named face), or looks most like (an unnamed one, by the
-/// faces already embedded: nothing is scanned here). That page lists their faces and the unnamed faces that look like them.
 fn find_similar(app: &mut LccApp, (photo, index): (u64, usize)) -> Result<Value, String> {
     let name = match region_name(app, (photo, index)) {
         Some(n) => n,
@@ -82,7 +72,7 @@ fn find_similar(app: &mut LccApp, (photo, index): (u64, usize)) -> Result<Value,
 
 pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
     if id == DRAW_REGIONS {
-        // the mode can always be left; it starts on a photo open in the Library's loupe
+
         return Some(app.ui.draw_faces || (app.ui.view == ViewMode::Detail && app.ui.module == ModuleId::Library && app.session.active().is_some()));
     }
     let face = chosen_face(app);
@@ -95,7 +85,7 @@ pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
 
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == DRAW_REGIONS {
-        // {on?}: no params toggles
+
         app.ui.draw_faces = p.get("on").and_then(Value::as_bool).unwrap_or(!app.ui.draw_faces);
         if !app.ui.draw_faces {
             return Some(Ok(json!({"on": false})));
@@ -123,7 +113,7 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
         FIND_SIMILAR => find_similar(app, (photo, index)),
         _ => {
             if app.ui.view == ViewMode::People {
-                // the naming bar's box takes the keyboard
+
                 app.ui.unnamed_focus = true;
             } else {
                 let text = region_name(app, (photo, index)).unwrap_or_default();

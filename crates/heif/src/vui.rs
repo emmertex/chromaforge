@@ -1,13 +1,7 @@
-//! The colour description in an HEVC sequence parameter set's VUI (Rec. ITU-T H.265, 7.3.2.2 and
-//! Annex E): the fallback a HEIF reader uses when the item carries no `colr` box of type `nclx`.
-//! iPhone photos are the common case: they label their colour with an ICC profile only and say in
-//! the VUI that their YCbCr is full range.
-//!
-//! Only the syntax up to `matrix_coeffs` is read. Anything this parser can't follow returns `None`
-//! and the caller falls back to the H.265 defaults; it never fails a decode.
+//! H.265 SPS VUI colour parser (7.3.2.2, Annex E), fallback when `colr` `nclx` is absent.
+//! Reads up to `matrix_coeffs`; returns `None` on unparseable syntax (caller uses H.265 defaults).
 
-/// What the VUI's `video_signal_type` says (H.265 E.3.1). Absent fields keep the defaults the
-/// standard infers: limited range, every code point 2 ("unspecified").
+/// VUI `video_signal_type` (H.265 E.3.1); defaults: limited range, code points 2 (unspecified).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Signal {
     pub full_range: bool,

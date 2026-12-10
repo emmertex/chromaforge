@@ -1,107 +1,56 @@
-# The app in the browser
+# Chromaforge in the browser
 
-`apps/web` runs the same egui UI as the desktop app (`crates/ui-egui`) in the browser,
-compiled to WebAssembly and drawn with WebGL2 (eframe's `glow` backend).
+`apps/web` compiles `crates/ui-egui` to `wasm32-unknown-unknown` rendered via WebGL2 (eframe `glow`).
 
-## Build and run locally
-
-One-time setup:
+## Build & serve
 
 ```sh
 rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version <the wasm-bindgen version in Cargo.lock> --locked
-```
-
-`cargo xtask web` checks the CLI against `Cargo.lock` and prints the exact install command if
-it's missing or a different version.
-
-Build, then serve:
-
-```sh
+cargo install wasm-bindgen-cli --version <Cargo.lock version> --locked
 cargo xtask web            # → <target>/web-site/{index.html, worker.js, lcc_web.js, lcc_web_bg.wasm}
-cargo xtask web --serve    # build, then serve on http://127.0.0.1:8080/ (or `--serve 9000`)
-cargo xtask web --dev      # unoptimized build with debug info (faster to compile, slow to run)
+cargo xtask web --serve    # http://127.0.0.1:8080/ (or --serve 9000)
+cargo xtask web --dev      # unoptimized debug build
 ```
 
-`<target>` is `target/` unless `CARGO_TARGET_DIR` is set. Any static HTTP server works, as long as
-it serves `.wasm` as `application/wasm`. The bundle can't be opened from `file://` (module
-workers and OPFS need an HTTP(S) origin; `localhost`/`127.0.0.1` count as secure). If `wasm-opt`
-(binaryen) is on `PATH`, the release build also runs it over the module.
+- Requires HTTP(S) origin (`localhost`/`127.0.0.1` ok; `file://` fails for module workers/OPFS) and `application/wasm` MIME type.
+- Release runs `wasm-opt` if on `PATH` and writes pure-Rust `.gz` (`-9`) and `.br` (`-11`) precompressed assets (`gzip_static`/`brotli_static` in prod).
 
-The release build uses the `web` Cargo profile (see *Bundle size* below) and writes gzip (`-9`)
-and brotli (`-11`) precompressed copies next to each file (`*.gz`, `*.br`, pure Rust, printed
-as a size table). `--serve` sends them with `Content-Encoding` when the browser accepts them;
-configure a production server the same way (e.g. nginx `gzip_static`/`brotli_static`).
+## Bundle size & fonts
 
-## Bundle size
+Measured full bundle (all codecs/raw decoders, without `wasm-opt`):
 
-Measured on the full bundle (every codec and raw decoder is in the module), without `wasm-opt`:
+| `web` profile | `.wasm` bytes | gzip -9 | brotli -11 | slider job* |
+|---|---:|---:|---:|---:|
+| release, thin LTO | 15,742,091 | 5,251,664 | 3,473,726 | 3.8 ms |
+| fat LTO, 1 CGU, strip, `panic=abort`, opt 3 | 12,924,849 | 4,779,686 | 3,210,246 | 3.9 ms |
+| same, `opt-level = "s"` | 13,056,715 | 4,362,536 | 2,959,126 | 6.1 ms |
+| same, `opt-level = "z"` | 12,648,958 | 4,152,661 | 2,860,173 | 9.0 ms |
+| **current**: `"s"` + pixel crates at `opt-level = 3` | 13,533,126 | 4,583,465 | 3,093,780 | 4.0 ms |
 
-| `web` profile                                   | `.wasm` bytes | gzip -9 | brotli -11 | slider job* |
-|-------------------------------------------------|--------------:|--------:|-----------:|------------:|
-| before: release, thin LTO                       |    15 742 091 | 5 251 664 | 3 473 726 | 3.8 ms |
-| fat LTO, 1 CGU, strip, panic=abort, opt 3       |    12 924 849 | 4 779 686 | 3 210 246 | 3.9 ms |
-| same, opt-level "s"                             |    13 056 715 | 4 362 536 | 2 959 126 | 6.1 ms |
-| same, opt-level "z"                             |    12 648 958 | 4 152 661 | 2 860 173 | 9.0 ms |
-| **current:** "s", per-pixel crates at opt 3     |    13 533 126 | 4 583 465 | 3 093 780 | 4.0 ms |
+\* Median `?bench` loupe Exposure draft render in worker, headless Chrome. Pixel crates kept at `opt 3`: pipeline, raster, color, develop, geom, raw, codecs, scenes, preview, JPEG/PNG codecs.
 
-\* median Exposure draft render of the `?bench` loupe in a worker (stage-cached), headless
-Chrome. Size-optimizing the pipeline crates costs 50–130 % render time, so `Cargo.toml` keeps
-them (pipeline, raster, color, develop, geom, raw, codecs, scenes, preview and the JPEG/PNG
-codecs) at opt-level 3 and the rest (egui, eframe, serde, glue) at "s". What goes over the wire
-is the brotli column: 3.1 MB, 11 % less than the old build's brotli size and 41 % less than its
-gzip size (5.25 MB). `wasm-opt -Oz`, when installed, shrinks it further.
+- **Fonts** (`CRAFT_FONTS_DIR=../craft-fonts cargo xtask web`, always set in releases): `crates/engine/build.rs` embeds BIZ UDPGothic Regular + Noto Sans Thai Regular (~214 KiB) in wasm; Noto Sans CJK SC Regular ships separately as `app_zh_hans.otf` to stay under Cloudflare's 25 MiB file limit.
 
-**Fonts.** The browser has no system fonts to fall back on, so CJK text comes from
-[craft-fonts](https://github.com/storytold/craft-fonts), the optional `CRAFT_FONTS_DIR` build
-input (`CRAFT_FONTS_DIR=../craft-fonts cargo xtask web`; release builds always set it). On wasm32
-`crates/engine/build.rs` embeds BIZ UDPGothic Regular (UI and watermark fallback) and Noto Sans
-Thai Regular (~214 KiB, for Thai file and folder names in every UI language). The web
-bundle also ships Noto Sans CJK SC Regular as `app_zh_hans.otf` and loads it before the UI
-starts. Keeping the 16 MB Chinese face separate leaves the module under Cloudflare's 25 MiB
-per-file limit (the older Japanese-only module measured 21.8 MB). Without `CRAFT_FONTS_DIR`, the
-web build still works, but Chinese and Japanese text lack glyphs.
+## Hosting headers
 
-## Deploying: headers
-
-`cargo xtask web --serve` sends these on every response. A production server may send them too;
-today they are optional:
-
+`cargo xtask web --serve` sends (required only for future `SharedArrayBuffer` / wasm-threads and high-res `performance.now()`, optional today):
 ```
 Cross-Origin-Opener-Policy: same-origin
 Cross-Origin-Embedder-Policy: require-corp
 Cross-Origin-Resource-Policy: same-origin
 ```
+Serve with `Cache-Control: no-cache` (filenames unhashed). See `packaging/web/README.md` (`HOSTING.md`).
 
-COOP + COEP make the page *cross-origin isolated* (`crossOriginIsolated === true`). That will be
-**required** for `SharedArrayBuffer`, i.e. for a future wasm-threads build (`+atomics`, nightly
-`build-std`), and gives full-resolution `performance.now()`. The current render workers (below)
-don't share memory, so the app runs without them; with COEP on, every subresource must be
-same-origin or send CORP/CORS headers (the bundle has no third-party resources). The file names
-are the same in every version, so serve them with `Cache-Control: no-cache` (not `immutable`);
-`packaging/web/README.md` (shipped as `HOSTING.md`) has the hosting details.
+## Implemented features & data safety
 
-## What works
+- **Storage**: OPFS (`FileSystemFileHandle.createWritable`), fallback IndexedDB. Layout: `library/{catalog.snap,catalog.log}`, `{presets,view,prefs,ui}.json` (`apps/web/src/files.rs`, atomic flush in background; view/UI prefs saved every 1 s); `originals/<content hash>` (`web/<hash>/<file name>`, ≤768 MB RAM cache + active prefetch); `thumbs/<key>.jpg` + `thumbs/index.json` (2 GB LRU pruned to 80%). URL flags: `?store=idb`, `?store=memory`, `?reset`.
+- **Persistence & locking**: requests `navigator.storage.persist()`; single-tab guard via `navigator.locks` (`lightcraft-library`).
+- **Backup / Restore**: `file.backupLibrary` downloads uncompressed `.zip` (≤4 GB; blocked if saves are failing, #1508); `file.restoreLibrary` unpacks into `library-restored-<time>/`, verifies CRC + content hashes, updates `active-library`, reloads (keeps prior library).
+- **Error handling**: failed save blocks writes (`saved in memory but not written`), sets top-bar warning, retries every 2 s (`web.stats` → `saveError`); non-`NotFoundError` startup read failures abort opening without overwriting storage (#1507); unreadable `thumbs/index.json` keeps stored thumbnails; panic (`panic = "abort"`) displays reload banner preserving stored library.
+- **Import / Render / Export**: File picker (`⌘⇧I`) + drag-and-drop → storage → `lcc_engine::files::{probe_bytes, load_bytes}`. Up to 4 dedicated Web Workers (`hardwareConcurrency − 1`, `?workers=N`, `?workers=0` inline; `index.html` shares compiled `WebAssembly.Module` with `worker.js`, affinity per decoded photo). Export (`⌘⇧E`) downloads via browser.
+- **Automation & title**: `await app.command(id, jsonParams)` (empty/null → `{}`; non-object rejects); `await app.request(method, params)` ([control-protocol.md](control-protocol.md)); `web.stats` reports storage/workers/queue. `LccApp::page_title` sets `<file name>: Chromaforge` (+ ` •` when unsaved, #2397).
 
-- **A persistent library.** The library lives in the browser's storage for the page's origin:
-  [OPFS](https://developer.mozilla.org/docs/Web/API/File_System_API/Origin_private_file_system)
-  when the main thread can write it (`FileSystemFileHandle.createWritable`: Chrome, Edge,
-  Firefox, recent Safari), otherwise IndexedDB. Both hold the same layout:
-  - `library/catalog.snap`, `library/catalog.log`: the same crash-safe journal as the desktop app
-    (`lcc-catalog`), plus `presets.json`, `view.json`, `prefs.json` and `ui.json` (panel
-    layout). The catalog `Store` is a memory mirror loaded at start-up; every change is flushed in
-    the background within a frame or two, each file replaced atomically, in modification order
-    (`apps/web/src/files.rs`). View state and UI prefs are saved every second when they
-    change (a tab can close without notice).
-  - Known limitation: the browser storage has no file locks, so two tabs of the same origin open
-    the same library and the last one to write a snapshot wins (the desktop app and the CLI lock
-    a library folder: `catalog.lock`, issue #99). Use one tab at a time; a guard through the Web
-    Locks API (`navigator.locks`) is still to do.
-  - `originals/<content hash>`: the bytes of every imported photo. The catalog refers to them as
-    `web/<hash>/<file name>`; the main thread keeps recently used originals in memory (≤ 768 MB)
-    and loads the rest on demand (the active photo is prefetched).
-  - `thumbs/<key>.jpg` + `thumbs/index.json`: the rendered-thumbnail cache, with the desktop's
-    budget (2 GB, least recently used pruned to 80 %).
+## Limitations
 
   A new library starts with the procedural demo photos. URL options: `?store=idb` forces
   IndexedDB, `?store=memory` keeps nothing, `?reset` deletes the stored library first (after a
@@ -172,41 +121,10 @@ are the same in every version, so serve them with `Cache-Control: no-cache` (not
   ignores the window title the desktop app sets, and a host that embeds the page reads this title to
   tell which photo a drop opened and whether it is saved (issue #2397).
 
-## Not yet
+## Benchmarking
 
-- **Exports and auto-adjustments run on the main thread** (they need the original's pixels
-  there). Right after a reload, the first such command on a photo whose original isn't in memory
-  yet fails with "still loading" and works a moment later.
-- **Durability is "a frame later", not fsync-before-return:** a crash or tab kill in the few
-  milliseconds between a command and its flush loses that command.
-- **Data-safety gaps still open** (issue #107): a panic in a decoder still ends the page (and a
-  photo that panics while its thumbnail renders can do so again after a reload; there is no
-  `?safe` start that skips rendering yet); removing photos doesn't delete their stored originals
-  (`originals/<hash>`; they are kept, and included in backups); restored-over libraries stay in
-  storage until the site's data is cleared; backups larger than 4 GB need zip64, which isn't
-  written yet.
-- **Preset files** (import/export `.json`) aren't wired to browser pickers yet.
-- **Control channel / MCP.** These are desktop-only, because they need a TCP socket.
-- **AVIF export** is untested in the browser; it's the one encoder that may not be wasm-safe.
-- **JPEG XL export** is native only: the encoder (`jixel`) starts threads of its own, which wasm32 has not got; the
-  web build reports "not available in this build". JPEG XL import works.
-
-## Measuring
-
-Open `http://127.0.0.1:8080/?bench` to run a scripted measurement. It always runs on the generated demo photos in an unsaved library
-(`?bench` implies `?store=memory`), so it never edits the library kept in browser storage:
-
-1. Wait for the grid thumbnails.
-2. Open the first photo in Detail.
-3. Drag Exposure through 8 steps, exactly as a slider drag does (begin interaction → `develop.set`
-   ×8 → end).
-
-The page then logs one console line:
-
+Open `http://127.0.0.1:8080/?bench` (uses demo photos in `?store=memory`), runs grid thumbnails → Detail → 8-step Exposure drag, logs:
 ```
 app-bench {"first_frame_ms":…,"thumbs_done_ms":…,"slider_draft_ms":[…],"slider_draft_median_ms":…,"slider_job_ms":[…],"release_full_ms":…}
 ```
-
-- `slider_draft_ms`: time from the `develop.set` command until the new loupe texture is ready.
-- `slider_job_ms`: the pipeline's share of that time.
-- `release_full_ms`: the full-quality render after the drag ends.
+(`slider_draft_ms` = command→texture; `slider_job_ms` = pipeline portion; `release_full_ms` = post-drag full render).

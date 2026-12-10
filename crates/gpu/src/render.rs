@@ -1,6 +1,4 @@
-//! The GPU renderer: the CPU pipeline's stages, evaluated on the device where a kernel exists and
-//! on the CPU otherwise (per-stage hybrid). Stage results stay on the device and are cached per
-//! view exactly like [`lcc_pipeline::StageCache`] (same keys, see [`lcc_pipeline::Plan`]).
+//! Per-stage hybrid GPU renderer; caches device-resident stages keyed like [`lcc_pipeline::StageCache`].
 
 use std::sync::{Arc, Mutex};
 

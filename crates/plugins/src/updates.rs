@@ -27,49 +27,34 @@ use crate::permissions::{Group, Permissions, Request};
 pub const FORMAT: u64 = 1;
 /// Largest feed the host reads.
 pub const MAX_FEED_BYTES: u64 = 1024 * 1024;
-/// Most characters of an entry's `notes` shown, the ellipsis included.
 pub const MAX_NOTES_CHARS: usize = 280;
-/// How long a check's result stands before opening the Plug-in Manager checks again.
 pub const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
-/// The longest one fetch (a feed or an update's file) may take, start to end: a host that keeps
-/// sending a byte now and then can't hold the update worker longer.
+/// End-to-end fetch deadline (prevents slow-loris stalling).
 pub const FETCH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-/// Longest `notes` text read before it is cut (a feed is capped anyway).
 const MAX_NOTES_BYTES: usize = 64 * 1024;
 
-/// A newer version a plug-in's feed offers, as the Plug-in Manager shows it before downloading.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Offer {
     pub version: String,
-    /// The `.wasm` to download (`https://`).
     pub url: String,
-    /// The file's SHA-256, lowercase hex.
     pub sha256: String,
-    /// Host features that version needs, as its manifest names them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<String>,
-    /// The permission groups that version asks for, as the feed declares them: shown before the
-    /// download, never trusted (the file's own manifest decides).
+    /// Feed-declared permission groups (advisory only; file's own manifest is authoritative).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub permissions: Vec<String>,
-    /// Its changelog (`https://`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changelog: Option<String>,
-    /// What's new, as plain text of at most [`MAX_NOTES_CHARS`] characters ([`plain_notes`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
 
 impl Offer {
-    /// The host features in [`Offer::requires`] that `features` lacks: such an update is shown but
-    /// can't be installed.
     pub fn missing(&self, features: &[String]) -> Vec<String> {
         self.requires.iter().filter(|r| !features.contains(r)).cloned().collect()
     }
 
-    /// The declared permission groups that `installed` (the installed version's request) has none
-    /// of.
     pub fn adds(&self, installed: &Permissions) -> Vec<String> {
         self.permissions.iter().filter(|g| Group::parse(g).is_some_and(|g| !installed.holds(&Request::group(g)))).cloned().collect()
     }
@@ -148,10 +133,7 @@ fn read_entry(e: &Value) -> Result<Offer, String> {
     Ok(Offer { version, url, sha256, requires, permissions, changelog, notes })
 }
 
-/// `notes` as the Plug-in Manager shows it: plain text on one line (each run of white space one
-/// space, control and invisible characters gone), cut to [`MAX_NOTES_CHARS`] characters on a word
-/// boundary with an ellipsis. Markup and links stay as the text they are. `None` when nothing is
-/// left.
+/// Collapses whitespace, strips hidden/control chars, and truncates to `MAX_NOTES_CHARS` on a word boundary.
 pub fn plain_notes(notes: &str) -> Option<String> {
     let head = notes.get(..notes.floor_char_boundary(MAX_NOTES_BYTES)).unwrap_or_default();
     let words: Vec<String> =

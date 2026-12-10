@@ -1,7 +1,3 @@
-//! LR-BEHAV-EMPTY-STATES: a library with no photos leads to Import. It opens on the Photo Grid
-//! with the sidebar, the grid and the Detail view offer Import Photos… and Import Lightroom
-//! Catalog… as buttons, and the top bar has an Import button for every library.
-
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
@@ -23,7 +19,6 @@ fn app(session: lcc_engine::Session) -> LccApp {
     LccApp::new(session, Services::default())
 }
 
-/// A picker that records that it was asked and gives no files (the person cancelled).
 fn counting_picker(h: &mut Headless) -> Rc<Cell<usize>> {
     let asked = Rc::new(Cell::new(0));
     let seen = asked.clone();
@@ -36,13 +31,13 @@ fn counting_picker(h: &mut Headless) -> Rc<Cell<usize>> {
 
 #[test]
 fn an_empty_library_opens_on_the_grid_with_the_sidebar() {
-    // Given a library with no photos, left in the Detail view with the sidebar hidden
+
     let mut a = app(lcc_engine::Session::new());
     a.ui.view = ViewMode::Detail;
     a.ui.left_panel = false;
-    // When it opens at launch
+
     empty_library::open_on_empty_library(&mut a);
-    // Then it shows the Photo Grid and the sidebar, where Import is offered
+
     assert_eq!(a.ui.view, ViewMode::PhotoGrid);
     assert!(a.ui.left_panel);
 }
@@ -77,7 +72,7 @@ fn the_empty_grid_offers_import_as_buttons() {
     assert!(has(&h, "button:emptyImportPhotos"));
     #[cfg(not(target_arch = "wasm32"))]
     assert!(has(&h, "button:emptyImportLightroom"));
-    // a click asks for the photos, as File ▸ Import Photos… does
+
     let asked = counting_picker(&mut h);
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:emptyImportPhotos"}), T)["ok"], true);
     h.step();
@@ -86,7 +81,7 @@ fn the_empty_grid_offers_import_as_buttons() {
 
 #[test]
 fn the_empty_detail_view_offers_import_instead_of_the_grid() {
-    // the dead end the critique found: Detail pointed at a grid with nothing in it
+
     let mut a = app(lcc_engine::Session::new());
     a.ui.view = ViewMode::Detail;
     let mut h = Headless::new(a, [1300.0, 900.0], 1.0);
@@ -117,10 +112,10 @@ fn the_top_bar_imports_in_every_library() {
     let asked = counting_picker(&mut h);
     assert_eq!(h.request("ui.clickWidget", json!({"id": "icon:import"}), T)["ok"], true);
     h.step();
-    // Import as a tab (the default): the button shows the Import tab, where a folder or card is chosen
+
     assert_eq!(h.app.ui.tab, crate::import_tab::Tab::Import, "the Import tab shows");
     assert_eq!(asked.get(), 0, "no file picker of its own");
-    // with the option off it opens the Import dialog, where files, folders and subfolders are picked
+
     h.app.ui.settings.import_as_tab = false;
     h.app.ui.tab = crate::import_tab::Tab::Library;
     h.step();
@@ -132,7 +127,7 @@ fn the_top_bar_imports_in_every_library() {
 
 #[test]
 fn a_folder_browsed_under_local_is_not_the_empty_library() {
-    // its photos aren't in the library, but they are what is on screen: no import prompt
+
     let mut a = app(lcc_engine::Session::new());
     a.ui.view = ViewMode::Detail;
     a.session.source = lcc_engine::LibrarySource::Folder;
@@ -146,7 +141,7 @@ fn a_folder_browsed_under_local_is_not_the_empty_library() {
 
 #[test]
 fn recently_deleted_is_not_the_empty_library() {
-    // the deleted photos are on screen there: no import prompt beside them
+
     let mut s = lcc_engine::Session::with_demo();
     let ids: Vec<_> = s.catalog.photos().map(|p| p.id).collect();
     s.selection.ids = ids.clone();
@@ -158,11 +153,10 @@ fn recently_deleted_is_not_the_empty_library() {
 
 #[test]
 fn the_import_button_leaves_the_filter_and_appearance_icons_apart() {
-    // the search field is centred: a seventh icon on the right must not push it into them
-    // with the menus in the window (Windows, Linux, web) and in the native menu bar (macOS)
+
     for (width, native_menu) in [900.0, 1600.0].into_iter().flat_map(|w| [(w, false), (w, true)]) {
         let mut a = app(lcc_engine::Session::with_demo());
-        // a native menu bar comes with the title bar drawn in the window (macOS): a wider left margin
+
         a.native_menu = native_menu;
         a.integrated_titlebar = native_menu;
         let mut h = Headless::new(a, [width, 800.0], 1.0);
@@ -170,7 +164,7 @@ fn the_import_button_leaves_the_filter_and_appearance_icons_apart() {
         h.step();
         let rect = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r).unwrap_or_else(|| panic!("{id} at {width}"));
         let (filter, appearance, import) = (rect("icon:filter"), rect("icon:appearance"), rect("icon:import"));
-        // (side by side is fine: a shared edge isn't an overlap)
+
         let overlaps = |a: egui::Rect, b: egui::Rect| a.intersect(b).area() > 0.0;
         assert!(!overlaps(filter, appearance), "{width} (native menu {native_menu}): filter {filter:?} meets appearance {appearance:?}");
         assert!(!overlaps(filter, import), "{width} (native menu {native_menu}): filter {filter:?} meets import {import:?}");

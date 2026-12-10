@@ -1,5 +1,3 @@
-//! Tests for applying and creating metadata presets directly in the Import dialog (issue #467).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -34,7 +32,6 @@ fn metadata_preset_field_always_visible_in_import_dialog() {
     let dir = create_test_images("visible", 1);
     let mut h = app();
 
-    // Verify session starts with no metadata presets
     assert!(h.app.session.metadata_presets.is_empty());
 
     let r = h.request("engine.execute", json!({"command": "file.addPhotos", "params": {"paths": [dir.to_string_lossy()]}}), T);
@@ -46,7 +43,6 @@ fn metadata_preset_field_always_visible_in_import_dialog() {
     assert_eq!(opts.candidates.len(), 1);
     assert_eq!(opts.metadata_preset, "");
 
-    // Check that combo:importMetadata is registered and present in UI widgets
     let widgets = h.request("ui.widgets", json!({"filter": "combo:importMetadata"}), T);
     assert!(widgets.to_string().contains("combo:importMetadata"), "combo:importMetadata must be visible even with 0 presets: {widgets}");
 
@@ -58,7 +54,6 @@ fn import_defaults_metadata_preset_is_preselected_in_dialog_and_applied() {
     let dir = create_test_images("preselected", 1);
     let mut h = app();
 
-    // Create a metadata preset and set it as the import default
     h.request(
         "engine.execute",
         json!({
@@ -99,7 +94,6 @@ fn import_defaults_metadata_preset_is_preselected_in_dialog_and_applied() {
     h.settle(SETTLE);
     h.step_until(SETTLE, |h| h.app.import.is_none());
 
-    // Verify imported photo received the preset metadata
     let photo = h.app.session.catalog.photos().find(|p| p.file_name == "photo_0.png").expect("imported photo");
     assert_eq!(photo.meta.creator, "Jane Doe");
     assert_eq!(photo.meta.copyright, "© 2026 Jane Doe");
@@ -117,7 +111,6 @@ fn create_new_metadata_preset_inline_in_import_dialog() {
     h.settle(SETTLE);
     h.step_until(SETTLE, |h| matches!(h.app.ui.dialog, Some(crate::state::Dialog::Import { .. })));
 
-    // Open the metadata dropdown and click "New Preset…"
     let open_combo = h.request("ui.clickWidget", json!({"id": "combo:importMetadata"}), T);
     assert_eq!(open_combo["ok"], true, "{open_combo}");
     h.settle(SETTLE);
@@ -126,7 +119,6 @@ fn create_new_metadata_preset_inline_in_import_dialog() {
     assert_eq!(click_new["ok"], true, "{click_new}");
     h.settle(SETTLE);
 
-    // Set inline creation fields in the dialog
     if let Some(crate::state::Dialog::Import { opts }) = &mut h.app.ui.dialog {
         assert!(opts.creating_meta_preset);
         opts.new_meta_name = "Field Work".into();
@@ -137,7 +129,6 @@ fn create_new_metadata_preset_inline_in_import_dialog() {
     }
     h.settle(SETTLE);
 
-    // Click Save Preset
     let save = h.request("ui.clickWidget", json!({"id": "button:importMetaPresetSave"}), T);
     assert_eq!(save["ok"], true, "{save}");
     h.settle(SETTLE);
@@ -156,7 +147,6 @@ fn create_new_metadata_preset_inline_in_import_dialog() {
     h.settle(SETTLE);
     h.step_until(SETTLE, |h| h.app.import.is_none());
 
-    // Verify imported photo received the newly created preset's metadata
     let photo = h.app.session.catalog.photos().find(|p| p.file_name == "photo_0.png").expect("imported photo");
     assert_eq!(photo.meta.creator, "Alex Smith");
     assert_eq!(photo.meta.copyright, "© 2026 Alex Smith");

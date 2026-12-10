@@ -1,7 +1,5 @@
-//! Fuzz target `develop` (`cargo xtask fuzz develop`): develop settings from outside the app (sidecar
-//! `lc:settings`, presets, catalog rows) as JSON, structurally and byte-mutated, through
-//! `from_untrusted_json`, `merged` and the reads the renderer makes. A short run in `cargo test`;
-//! time-boxed long runs under `LCC_FUZZ_SECS` (see `lcc-fuzzkit`).
+//! Fuzz `develop` (`cargo xtask fuzz develop`): untrusted develop settings JSON (`lc:settings`, presets,
+//! catalog rows) mutated, through `from_untrusted_json` and `merged`; long runs via `LCC_FUZZ_SECS`.
 
 use lcc_develop::DevelopSettings;
 

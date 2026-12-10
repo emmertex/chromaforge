@@ -116,7 +116,6 @@ fn chain_subifds_and_pointer_ifds() {
             assert_eq!(exif.f64(tags::F_NUMBER), Some(5.6));
             assert_eq!(exif.interop.as_ref().unwrap().string(1).as_deref(), Some("R98"));
             assert_eq!(t.gps().unwrap().string(tags::GPS_LATITUDE_REF).as_deref(), Some("N"));
-            // IFD0, sub0, sub0.sub, sub1, exif, interop, gps, ifd1, ifd2
             assert_eq!(t.all_ifds().len(), 9);
         }
     }
@@ -231,7 +230,6 @@ fn bad_headers() {
 
 #[test]
 fn ifd_loops_are_detected() {
-    // IFD0 at 8 whose next pointer points back to itself, and whose SubIFDs point to itself too.
     let mut b = b"II*\0\x08\0\0\0".to_vec();
     b.extend_from_slice(&1u16.to_le_bytes());
     b.extend_from_slice(&330u16.to_le_bytes());
@@ -252,7 +250,6 @@ fn out_of_range_entries_are_skipped() {
     let mut bytes = TiffWriter::default().write(&[ifd]).unwrap();
     let t = Tiff::parse(&bytes).unwrap();
     let e = t.ifds[0].get(1).unwrap().clone();
-    // point tag 1's value offset past EOF
     let ifd_off = t.ifds[0].offset as usize;
     let field = ifd_off + 2 + 8;
     assert_eq!(u32::from_le_bytes(bytes[field..field + 4].try_into().unwrap()) as u64, e.offset);
@@ -264,7 +261,6 @@ fn out_of_range_entries_are_skipped() {
 
 #[test]
 fn value_budget_limits_allocation() {
-    // 50 entries all pointing at the same 1000-byte blob.
     let mut ifd = IfdBuilder::new();
     ifd.set(1, Value::Undefined(vec![7; 1000]));
     let bytes = TiffWriter::default().write(&[ifd]).unwrap();
@@ -291,7 +287,6 @@ fn value_budget_limits_allocation() {
 
 #[test]
 fn parse_ifd_with_base() {
-    // an IFD blob embedded at 100 whose offsets are relative to 100
     let mut blob = Vec::new();
     let o = ByteOrder::Big;
     o.put_u16(&mut blob, 1);
@@ -382,20 +377,15 @@ proptest! {
     }
 }
 
-/// A BigTIFF whose IFD says it has an enormous number of entries, with one readable, computed where the next-IFD
-/// offset would be from the advertised count: an add overflow, a panic in builds with overflow checks (issue
-/// #1516). The readable entry is kept and there is no next IFD; complete chains still link.
 #[test]
 fn bigtiff_with_an_enormous_entry_count_does_not_panic() {
     for order in ORDERS {
         for count in [u64::MAX, 1 << 62, 2] {
-            // little-endian bytes, reversed for big-endian files
             let e = |le: &[u8]| -> Vec<u8> { if order == ByteOrder::Little { le.to_vec() } else { le.iter().rev().copied().collect() } };
             let mut f = if order == ByteOrder::Little { b"II".to_vec() } else { b"MM".to_vec() };
             for part in [e(&43u16.to_le_bytes()), e(&8u16.to_le_bytes()), e(&0u16.to_le_bytes()), e(&16u64.to_le_bytes()), e(&count.to_le_bytes())] {
                 f.extend(part);
             }
-            // one entry: ImageWidth, LONG, 1 value (inline in the 8-byte field)
             for part in [e(&tags::IMAGE_WIDTH.to_le_bytes()), e(&4u16.to_le_bytes()), e(&1u64.to_le_bytes()), e(&640u32.to_le_bytes())] {
                 f.extend(part);
             }
@@ -406,7 +396,6 @@ fn bigtiff_with_an_enormous_entry_count_does_not_panic() {
             let t = Tiff::parse(&f).unwrap();
             assert_eq!(t.ifds.len(), 1);
         }
-        // a complete chain of two IFDs still links
         let mut a = IfdBuilder::new();
         a.set(1000, Value::Short(vec![1]));
         let mut b = IfdBuilder::new();

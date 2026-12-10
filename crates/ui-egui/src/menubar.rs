@@ -1,11 +1,6 @@
-//! The menu bar model: File, Edit, View, Photo, Window, Help, generated from the command registry
-//! (engine commands with menu paths + [`crate::menus::ui_commands`]) with live labels, shortcuts,
-//! enabled and checked state.
-//!
-//! One model drives every menu surface: the native macOS menu bar (built by the desktop host), the
-//! in-window menu bar (web, Windows, Linux — [`show_in_window`]) and the control channel
-//! (`ui.menu.tree`). Items are a command id plus parameters, run through [`run_item`] so they
-//! behave exactly like their keyboard shortcuts.
+//! Menu bar model (File, Edit, View, Photo, Window, Help) from the command registry +
+//! [`crate::menus::ui_commands`]. Drives native macOS menu bar, in-window menu bar
+//! ([`show_in_window`]), and control channel (`ui.menu.tree`); items dispatch via [`run_item`].
 
 use crate::json_ext::JsonExt as _;
 use serde::Serialize;

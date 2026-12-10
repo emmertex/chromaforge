@@ -1,15 +1,6 @@
-//! SAM 2's image encoder: the Hiera backbone (`Sam2HieraDetModel`) and the feature pyramid neck
-//! (`Sam2VisionNeck`).
-//!
-//! Hiera is a hierarchical vision transformer: four stages at 1/4, 1/8, 1/16 and 1/32 of the
-//! input, windowed attention (a few blocks attend globally), and query max-pooling at the first
-//! block of each later stage. The neck projects each stage to 256 channels and adds the
-//! upsampled coarser level to the levels listed in `fpn_top_down_levels`.
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
-//! the Python/PyTorch SAM 2 code of Hugging Face Transformers (`models/sam2/modeling_sam2.py`),
+
 //! Copyright The HuggingFace Team and Meta Platforms, Inc.; translated to Rust on candle and
-//! restructured. See NOTICE.
 
 use candle_core::{D, Module, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, VarBuilder};
@@ -18,29 +9,28 @@ use crate::nn::{ln, to_vec};
 use crate::sam2_kernels::{Act, attention, linear};
 use crate::{Error, Result, nn};
 
-/// The Hiera hyper-parameters (`Sam2HieraDetConfig`) and the neck's top-down levels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HieraConfig {
-    /// Channels after the patch embedding (`hidden_size`).
+
     pub embed: usize,
     pub blocks_per_stage: Vec<usize>,
     pub dims: Vec<usize>,
     pub heads: Vec<usize>,
     pub windows: Vec<usize>,
-    /// Blocks (counted over all stages) with global attention.
+
     pub global: Vec<usize>,
-    /// Size of the interpolated background position embedding.
+
     pub pos_bkg: [usize; 2],
-    /// How many stages (after the first) start with query pooling.
+
     pub q_pool: usize,
-    /// Side of the square input.
+
     pub image: usize,
-    /// Neck levels that add the upsampled coarser level.
+
     pub top_down: Vec<usize>,
 }
 
 impl HieraConfig {
-    /// SAM 2.1 Hiera-Tiny (`facebook/sam2.1-hiera-tiny`).
+
     pub fn tiny() -> Self {
         Self {
             embed: 96,
@@ -56,8 +46,6 @@ impl HieraConfig {
         }
     }
 
-    /// Read from a transformers `config.json` (`sam2` or `sam2_video`); fields it lacks keep the
-    /// Hiera-Tiny values.
     pub fn from_json(v: &serde_json::Value) -> Result<Self> {
         let mut c = Self::tiny();
         let vision = v.get("vision_config");
@@ -95,7 +83,7 @@ impl HieraConfig {
         if let Some(x) = usizes(vision, "fpn_top_down_levels") {
             c.top_down = x;
         }
-        // the parts this port assumes fixed (true of every released SAM 2 / 2.1 checkpoint)
+
         let fixed = |key: &str, want: &[usize]| match usizes(bb, key) {
             Some(x) if x != want => Err(Error::Model(format!("unsupported Hiera {key} {x:?} (expected {want:?})"))),
             _ => Ok(()),
@@ -131,7 +119,7 @@ impl HieraConfig {
         if self.windows.iter().any(|w| *w > 256) || self.pos_bkg.iter().any(|s| *s == 0 || *s > 256) {
             return bad("window sizes");
         }
-        // 1/4 … 1/32 of the input must be whole, and the first window must tile the 1/4 grid
+
         let grid = self.image / 4;
         let w0 = self.windows.first().copied().unwrap_or(0);
         if self.image == 0 || !self.image.is_multiple_of(32) || self.image > 4096 || w0 == 0 || !grid.is_multiple_of(w0) {
@@ -143,18 +131,15 @@ impl HieraConfig {
         Ok(())
     }
 
-    /// Side of the image-embedding grid the mask decoder reads (1/16 of the input).
     pub fn grid(&self) -> usize {
         self.image / 16
     }
 }
 
-/// 2 × 2 max pooling of an NHWC tensor.
 fn pool2(x: &Tensor) -> Result<Tensor> {
     Ok(x.permute((0, 3, 1, 2))?.max_pool2d(2)?.permute((0, 2, 3, 1))?.contiguous()?)
 }
 
-/// `[B, H, W, C]` → windows `[B·nh·nw, w, w, C]` (zero padding to a multiple of `w`).
 fn partition(x: &Tensor, w: usize) -> Result<(Tensor, usize, usize)> {
     let (b, h, wd, c) = x.dims4()?;
     let (ph, pw) = (h.div_ceil(w) * w, wd.div_ceil(w) * w);
@@ -165,7 +150,6 @@ fn partition(x: &Tensor, w: usize) -> Result<(Tensor, usize, usize)> {
     Ok((x.reshape((b * nh * nw, w, w, c))?, ph, pw))
 }
 
-/// The inverse of [`partition`], cropped to `h × wd`.
 fn unpartition(x: &Tensor, w: usize, (ph, pw): (usize, usize), (h, wd): (usize, usize)) -> Result<Tensor> {
     let c = x.dim(D::Minus1)?;
     let (nh, nw) = (ph / w, pw / w);
@@ -176,13 +160,12 @@ fn unpartition(x: &Tensor, w: usize, (ph, pw): (usize, usize), (h, wd): (usize, 
     Ok(x.contiguous()?)
 }
 
-/// `Sam2MultiScaleBlock`.
 struct Block {
     ln1: LayerNorm,
     ln2: LayerNorm,
     qkv: Linear,
     attn_proj: Linear,
-    /// Skip-connection projection when the width changes.
+
     proj: Option<Linear>,
     mlp_in: Linear,
     mlp_out: Linear,
@@ -203,21 +186,19 @@ impl Block {
         let a = if self.window > 0 {
             let (win, _, _) = partition(&xn, self.window)?;
             let a = self.attention(&win)?;
-            // after query pooling, the windows and the map are half the size
+
             let ws = if self.pool { self.window / 2 } else { self.window };
             let (rh, rw) = (residual.dim(1)?, residual.dim(2)?);
             unpartition(&a, ws, (rh.div_ceil(ws) * ws, rw.div_ceil(ws) * ws), (rh, rw))?
         } else {
             self.attention(&xn)?
         };
-        // the output projection is per token, so it runs after un-windowing, fused with the skip
+
         let x = linear(&a, &self.attn_proj, Act::None, Some(&residual))?;
         let m = linear(&self.ln2.forward(&x)?, &self.mlp_in, Act::Gelu, None)?;
         linear(&m, &self.mlp_out, Act::None, Some(&x))
     }
 
-    /// `Sam2MultiScaleAttention` without its output projection: `[B, H, W, C]` →
-    /// `[B, H', W', dim_out]`.
     fn attention(&self, x: &Tensor) -> Result<Tensor> {
         let (b, h, w, _) = x.dims4()?;
         let hd = self.dim_out / self.heads;
@@ -236,7 +217,6 @@ impl Block {
     }
 }
 
-/// Cubic convolution weights (PyTorch's bicubic, A = −0.75) for a fractional offset `t`.
 fn cubic(t: f32) -> [f32; 4] {
     const A: f32 = -0.75;
     let c1 = |x: f32| ((A + 2.0) * x - (A + 3.0)) * x * x + 1.0;
@@ -244,7 +224,6 @@ fn cubic(t: f32) -> [f32; 4] {
     [c2(t + 1.0), c1(t), c1(1.0 - t), c2(2.0 - t)]
 }
 
-/// `F.interpolate(x, size, mode="bicubic", align_corners=False)` of a `[c, h, w]` map.
 fn bicubic(src: &[f32], (c, h, w): (usize, usize, usize), (oh, ow): (usize, usize)) -> Vec<f32> {
     let taps = |n: usize, on: usize| -> Vec<([usize; 4], [f32; 4])> {
         let scale = n as f32 / on as f32;
@@ -280,18 +259,17 @@ fn bicubic(src: &[f32], (c, h, w): (usize, usize, usize), (oh, ow): (usize, usiz
     out
 }
 
-/// The Hiera backbone.
 pub struct Hiera {
     patch: Conv2d,
-    /// Background + tiled window position embedding, NHWC `[1, image/4, image/4, embed]`.
+
     pos: Tensor,
     blocks: Vec<Block>,
-    /// Indices of the last block of each stage.
+
     stage_ends: Vec<usize>,
 }
 
 impl Hiera {
-    /// `vb` at `vision_encoder.backbone`.
+
     pub fn new(cfg: &HieraConfig, vb: VarBuilder) -> Result<Self> {
         let e = cfg.embed;
         let patch = candle_nn::conv2d(3, e, 7, Conv2dConfig { stride: 4, padding: 3, ..Default::default() }, vb.pp("patch_embed.projection"))?;
@@ -350,7 +328,6 @@ impl Hiera {
         Ok(Self { patch, pos, blocks, stage_ends })
     }
 
-    /// `pixels` `[1, 3, S, S]` → the four stage outputs (NHWC; 1/4 … 1/32 of the input).
     pub fn forward(&self, pixels: &Tensor) -> Result<Vec<Tensor>> {
         let x = self.patch.forward(pixels)?.permute((0, 2, 3, 1))?;
         if x.dims() != self.pos.dims() {
@@ -368,9 +345,8 @@ impl Hiera {
     }
 }
 
-/// `Sam2VisionNeck`: 1 × 1 projections of the stages to 256 channels, with top-down fusion.
 pub struct FpnNeck {
-    /// Indexed by stage (finest first).
+
     lateral: Vec<Linear>,
     top_down: Vec<usize>,
 }
@@ -378,9 +354,9 @@ pub struct FpnNeck {
 pub const FPN: usize = 256;
 
 impl FpnNeck {
-    /// `vb` at `vision_encoder.neck`.
+
     pub fn new(cfg: &HieraConfig, vb: VarBuilder) -> Result<Self> {
-        // `convs.j` projects stage `n − j` (the coarsest first)
+
         let n = cfg.dims.len();
         let mut lateral = Vec::with_capacity(n);
         for (i, &c) in cfg.dims.iter().enumerate() {
@@ -391,8 +367,6 @@ impl FpnNeck {
         Ok(Self { lateral, top_down: cfg.top_down.clone() })
     }
 
-    /// The three finest levels (NCHW, 256 channels; 1/4, 1/8 and 1/16 of the input) from the
-    /// stage outputs.
     pub fn forward(&self, stages: &[Tensor]) -> Result<Vec<Tensor>> {
         let n = self.lateral.len();
         if stages.len() != n {
@@ -413,7 +387,7 @@ impl FpnNeck {
             levels.push(cur.clone());
             prev = Some(cur);
         }
-        levels.reverse(); // finest first
+        levels.reverse();
         levels.truncate(3);
         Ok(levels)
     }
@@ -430,7 +404,7 @@ mod tests {
         let x = Tensor::arange(0f32, (2 * 10 * 9 * 3) as f32, &d).unwrap().reshape((2, 10, 9, 3)).unwrap();
         let (w, ph, pw) = partition(&x, 4).unwrap();
         assert_eq!((w.dims(), ph, pw), (&[2 * 3 * 3, 4, 4, 3][..], 12, 12));
-        // window (0, 1) of image 0 starts at row 0, column 4
+
         let first = w.get(1).unwrap().get(0).unwrap().get(0).unwrap().to_vec1::<f32>().unwrap();
         assert_eq!(first, x.get(0).unwrap().get(0).unwrap().get(4).unwrap().to_vec1::<f32>().unwrap());
         let back = unpartition(&w, 4, (ph, pw), (10, 9)).unwrap();
@@ -441,7 +415,7 @@ mod tests {
     fn bicubic_keeps_constants_and_matches_torch() {
         let flat = vec![2.5f32; 3 * 4 * 4];
         assert!(bicubic(&flat, (3, 4, 4), (9, 7)).iter().all(|v| (v - 2.5).abs() < 1e-5));
-        // torch.nn.functional.interpolate(torch.tensor([[[[0.,1.,2.]]]]), size=(1,5), mode="bicubic")
+
         let r = bicubic(&[0.0, 1.0, 2.0], (1, 1, 3), (1, 5));
         let want = [-0.0960, 0.3160, 1.0000, 1.6840, 2.0960];
         for (a, b) in r.iter().zip(want) {

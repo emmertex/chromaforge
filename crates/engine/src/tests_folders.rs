@@ -62,7 +62,6 @@ fn session() -> Session {
 
 #[test]
 fn folders_are_listed_and_a_folder_filter_shows_one_folder_or_nothing() {
-    // --- the folders command lists where the photos were imported from
     {
         let mut s = session();
         let r = s.execute("library.folders", &json!({})).unwrap();
@@ -73,7 +72,6 @@ fn folders_are_listed_and_a_folder_filter_shows_one_folder_or_nothing() {
             pics["children"].as_array().unwrap().iter().map(|c| (c["name"].as_str().unwrap(), c["count"].as_u64().unwrap())).collect();
         assert_eq!(kids, [("home", 1), ("trip", 2)]);
     }
-    // --- choosing a folder shows its photos and a chip that clears it
     {
         let mut s = session();
         assert_eq!(s.visible().len(), 3);
@@ -85,13 +83,11 @@ fn folders_are_listed_and_a_folder_filter_shows_one_folder_or_nothing() {
         s.execute("library.filter", &chips[0].clear).unwrap();
         assert_eq!(s.visible().len(), 3, "clearing the chip shows everything again");
     }
-    // --- a path that is not a library folder shows nothing
     {
         let mut s = session();
         let r = s.execute("library.filter", &json!({"libraryFolder": "/elsewhere"})).unwrap();
         assert_eq!(r["count"], 0);
     }
-    // --- the folder filter takes only a text path
     {
         let mut s = session();
         assert!(s.execute("library.filter", &json!({"libraryFolder": 5})).is_err());
@@ -101,7 +97,6 @@ fn folders_are_listed_and_a_folder_filter_shows_one_folder_or_nothing() {
         s.execute("library.filter", &json!({"libraryFolder": "."})).unwrap();
         assert_eq!(s.visible().len(), 0, "a path that names no folder shows nothing, not everything");
     }
-    // --- a blank folder filter is no filter
     {
         let mut s = session();
         s.execute("library.filter", &json!({"libraryFolder": "  "})).unwrap();
@@ -111,7 +106,6 @@ fn folders_are_listed_and_a_folder_filter_shows_one_folder_or_nothing() {
 
 #[test]
 fn removing_a_folder_moves_its_photos_to_recently_deleted_out_of_stacks_and_undo_brings_them_back() {
-    // --- removing a folder moves its photos to recently deleted and undo brings them back
     {
         let mut s = session();
         let r = s.execute("library.removeFolder", &json!({"path": "/pics//trip/"})).unwrap();
@@ -125,7 +119,6 @@ fn removing_a_folder_moves_its_photos_to_recently_deleted_out_of_stacks_and_undo
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.visible().len(), 3, "one undo step");
     }
-    // --- removing a folder drops its photos from stacks
     {
         let mut s = session();
         let trip: Vec<_> =
@@ -139,7 +132,6 @@ fn removing_a_folder_moves_its_photos_to_recently_deleted_out_of_stacks_and_undo
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.catalog.stack_of(trip[0]).unwrap().photos.len(), 2);
     }
-    // --- removing a folder leaves browsed and already deleted photos alone
     {
         let mut s = session();
         for (path, local, deleted) in [("/pics/trip/browsed.jpg", true, false), ("/pics/trip/gone.jpg", false, true)] {
@@ -157,7 +149,6 @@ fn removing_a_folder_moves_its_photos_to_recently_deleted_out_of_stacks_and_undo
 
 #[test]
 fn removing_a_folder_that_holds_nothing_names_no_folder_or_is_a_whole_disk_is_refused() {
-    // --- removing a folder that holds nothing or a whole disk is refused
     {
         let mut s = session();
         assert!(s.execute("library.removeFolder", &json!({"path": "/elsewhere"})).is_err());
@@ -166,7 +157,6 @@ fn removing_a_folder_that_holds_nothing_names_no_folder_or_is_a_whole_disk_is_re
         assert!(s.execute("library.removeFolder", &json!({})).is_err());
         assert_eq!(s.visible().len(), 3, "nothing changed");
     }
-    // --- a path that names no folder removes nothing
     {
         let mut s = session();
         for path in [".", "./", "a/..", "../..", "x/../.."] {
@@ -178,7 +168,6 @@ fn removing_a_folder_that_holds_nothing_names_no_folder_or_is_a_whole_disk_is_re
 
 #[test]
 fn removing_the_folder_that_is_chosen_or_shown_clears_the_choice_but_another_stays() {
-    // --- removing the folder that is chosen clears the choice but a parent stays
     {
         let mut s = session();
         s.execute("library.filter", &json!({"libraryFolder": "/pics/trip"})).unwrap();
@@ -189,7 +178,6 @@ fn removing_the_folder_that_is_chosen_or_shown_clears_the_choice_but_another_sta
         s.execute("library.removeFolder", &json!({"path": "/pics/trip"})).unwrap();
         assert_eq!(s.filter.library_folder.as_deref(), Some("/pics"));
     }
-    // --- removing the folder being shown returns to all photos
     {
         let mut s = session();
         source_folder(&mut s, "/pics/trip");
@@ -207,7 +195,6 @@ fn removing_the_folder_that_is_chosen_or_shown_clears_the_choice_but_another_sta
 
 #[test]
 fn a_whole_disk_or_a_folder_above_disks_goes_only_when_asked_for_by_name_and_never_the_startup_disk() {
-    // --- a whole disk goes only when asked for by name and never the startup disk
     {
         let mut s = Session::new();
         for p in ["/Volumes/nas/a/1.jpg", "/Volumes/nas/2.jpg", "/Users/me/3.jpg", r"C:\x\4.jpg", r"\\srv\share\5.jpg"] {
@@ -226,7 +213,6 @@ fn a_whole_disk_or_a_folder_above_disks_goes_only_when_asked_for_by_name_and_nev
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(s.visible().len(), 5);
     }
-    // --- a folder that spans several disks is removed only when asked for by name
     {
         let mut s = Session::new();
         for p in ["/Volumes/nas/a/1.jpg", "/Volumes/tokyo/2.jpg", "/Volumes/3.jpg"] {
@@ -237,7 +223,6 @@ fn a_whole_disk_or_a_folder_above_disks_goes_only_when_asked_for_by_name_and_nev
         let r = s.execute("library.removeFolder", &json!({"path": "/Volumes", "disk": true})).unwrap();
         assert_eq!(r["removed"], 3);
     }
-    // --- removing a folder above a disk needs asking by name even with one disk
     {
         let mut s = Session::new();
         for p in ["/Volumes/nas/a/1.jpg", "/Users/me/2.jpg"] {
@@ -262,7 +247,6 @@ fn same_folder(actual: Option<&str>, expected: &str, why: &str) {
 
 #[test]
 fn a_renamed_or_moved_folder_stays_the_chosen_or_shown_one_and_undo_follows_it_back() {
-    // --- a renamed folder stays the chosen one and undo follows it back
     {
         let dir = Scratch::new("rename");
         std::fs::create_dir_all(dir.0.join("trip/day1")).unwrap();
@@ -279,7 +263,6 @@ fn a_renamed_or_moved_folder_stays_the_chosen_or_shown_one_and_undo_follows_it_b
         same_folder(s.filter.library_folder.as_deref(), &trip, "the choice is the same folder");
         assert_eq!(s.visible().len(), 2);
     }
-    // --- a moved folder keeps a chosen subfolder chosen
     {
         let dir = Scratch::new("move");
         std::fs::create_dir_all(dir.0.join("trip/day1")).unwrap();
@@ -294,7 +277,6 @@ fn a_renamed_or_moved_folder_stays_the_chosen_or_shown_one_and_undo_follows_it_b
         s.execute("edit.undo", &json!({})).unwrap();
         same_folder(s.filter.library_folder.as_deref(), &day1, "the choice is the same folder");
     }
-    // --- a renamed folder stays the one shown and undo follows it back
     {
         let dir = Scratch::new("source-rename");
         std::fs::create_dir_all(dir.0.join("trip/day1")).unwrap();
@@ -314,7 +296,6 @@ fn a_renamed_or_moved_folder_stays_the_chosen_or_shown_one_and_undo_follows_it_b
 
 #[test]
 fn following_a_folder_reads_both_spellings_keeps_case_and_leaves_other_folders_alone() {
-    // --- following a folder reads both spellings the same way
     {
         // the choice was typed with a `..` in it; the folder that moved was not
         let mut s = Session::new();
@@ -325,7 +306,6 @@ fn following_a_folder_reads_both_spellings_keeps_case_and_leaves_other_folders_a
         crate::cmd::browse::follow_folder(&mut s, "/a/b", "/a/c");
         assert_eq!(s.filter.library_folder.as_deref(), Some("/elsewhere/b"), "other folders are left alone");
     }
-    // --- a folder criterion of the filter follows the folder when it moves
     {
         // the standalone `folder` criterion, not the library folder: the photos moved with it must keep matching
         let mut s = Session::new();
@@ -345,7 +325,6 @@ fn following_a_folder_reads_both_spellings_keeps_case_and_leaves_other_folders_a
             assert_eq!(s.filter.library_folder.as_deref(), Some("/elsewhere/lib"), "a library folder outside the move is left alone");
         }
     }
-    // --- following a folder keeps the case of the subfolder names
     {
         // Windows compares folders in lower case; the name the user sees must not change with it
         let mut s = Session::new();
@@ -353,7 +332,6 @@ fn following_a_folder_reads_both_spellings_keeps_case_and_leaves_other_folders_a
         crate::cmd::browse::follow_folder(&mut s, "/A/Trip", "/B");
         assert_eq!(s.filter.library_folder.as_deref(), Some(std::path::Path::new("/B").join("Day1").to_str().unwrap()));
     }
-    // --- the shown folder follows reading both spellings the same way
     {
         let mut s = Session::new();
         s.library_folder = Some("/a/x/../b/sub".into());
@@ -364,7 +342,6 @@ fn following_a_folder_reads_both_spellings_keeps_case_and_leaves_other_folders_a
 
 #[test]
 fn choosing_a_folder_replaces_the_source_the_way_an_album_does() {
-    // --- choosing a folder replaces the source the way an album does
     {
         let mut s = session();
         s.execute("library.source", &json!({"kind": "picks"})).unwrap();
@@ -387,7 +364,6 @@ fn choosing_a_folder_replaces_the_source_the_way_an_album_does() {
         s.execute("library.source", &json!({"kind": "all"})).unwrap();
         assert_eq!(s.visible().len(), 3, "back to everything");
     }
-    // --- switching from one folder to another changes what is shown
     {
         let mut s = session();
         assert_eq!(source_folder(&mut s, "/pics/trip")["count"], 2);
@@ -396,7 +372,6 @@ fn choosing_a_folder_replaces_the_source_the_way_an_album_does() {
         assert_eq!(s.visible().len(), 1);
         assert_eq!(s.source_total(), Some(1));
     }
-    // --- the state names a folder only while it is shown
     {
         let mut s = session();
         source_folder(&mut s, "/pics/trip");
@@ -408,7 +383,6 @@ fn choosing_a_folder_replaces_the_source_the_way_an_album_does() {
 
 #[test]
 fn only_a_library_folder_that_shows_exactly_its_own_photos_can_be_the_source() {
-    // --- the folder source takes a library folder path only
     {
         let mut s = session();
         for params in [
@@ -423,7 +397,6 @@ fn only_a_library_folder_that_shows_exactly_its_own_photos_can_be_the_source() {
         assert!(s.execute("library.source", &json!({"kind": "libraryFolder", "path": "/elsewhere"})).is_err(), "no photo was imported from it");
         assert_eq!(s.source, LibrarySource::All);
     }
-    // --- only a folder that shows exactly its own photos can be the source
     {
         let mut s = Session::new();
         for p in ["/Volumes/nas/a/1.jpg", "/Users/me/2.jpg", "/Volumes/3.jpg"] {
@@ -440,7 +413,6 @@ fn only_a_library_folder_that_shows_exactly_its_own_photos_can_be_the_source() {
 
 #[test]
 fn a_folder_source_never_disagrees_with_a_folder_filter_and_falls_back_to_all_photos_when_empty() {
-    // --- a folder source and a folder filter never disagree
     {
         let mut s = session();
         s.execute("library.filter", &json!({"libraryFolder": "/pics/home"})).unwrap();
@@ -452,7 +424,6 @@ fn a_folder_source_never_disagrees_with_a_folder_filter_and_falls_back_to_all_ph
         s.execute("library.source", &json!({"kind": "all"})).unwrap();
         assert!(s.execute("library.filter", &json!({"libraryFolder": "/pics/home"})).is_ok(), "fine while no folder is the source");
     }
-    // --- a folder source with no folder falls back to all photos
     {
         let mut s = session();
         s.source = LibrarySource::LibraryFolder;
@@ -461,7 +432,6 @@ fn a_folder_source_never_disagrees_with_a_folder_filter_and_falls_back_to_all_ph
         assert_eq!((s.source, s.library_folder.as_deref()), (LibrarySource::All, None));
         assert_eq!(s.source_total(), Some(3));
     }
-    // --- a shown folder that loses its last photo gives way to all photos
     {
         let mut s = session();
         source_folder(&mut s, "/pics/home");
@@ -531,7 +501,6 @@ fn listed_label(s: &mut Session, path: &str) -> Option<String> {
 
 #[test]
 fn a_folder_takes_a_known_label_shown_in_the_folder_list_until_undone() {
-    // --- a labelled folder shows its label in the folder list until undone
     {
         let mut s = session();
         s.execute("folder.label", &json!({"path": "/pics/trip", "label": "green"})).unwrap();
@@ -544,7 +513,6 @@ fn a_folder_takes_a_known_label_shown_in_the_folder_list_until_undone() {
         s.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(listed_label(&mut s, "/pics/trip"), None);
     }
-    // --- only a folder of the library takes a known label
     {
         let mut s = session();
         let before = s.catalog.to_snapshot();
@@ -560,7 +528,6 @@ fn a_folder_takes_a_known_label_shown_in_the_folder_list_until_undone() {
         }
         assert_eq!(s.catalog.to_snapshot(), before, "nothing changed");
     }
-    // --- a label comes off a folder whose photos are gone
     {
         let mut s = session();
         s.execute("folder.label", &json!({"path": "/pics/trip", "label": "red"})).unwrap();
@@ -573,7 +540,6 @@ fn a_folder_takes_a_known_label_shown_in_the_folder_list_until_undone() {
 
 #[test]
 fn labels_follow_a_renamed_or_moved_folder_and_undo_puts_them_back() {
-    // --- labels follow a renamed folder and undo puts them back
     {
         let dir = Scratch::new("label-rename");
         std::fs::create_dir_all(dir.0.join("trip/day1")).unwrap();
@@ -593,7 +559,6 @@ fn labels_follow_a_renamed_or_moved_folder_and_undo_puts_them_back() {
         s.execute("edit.redo", &json!({})).unwrap();
         assert_eq!(listed_label(&mut s, &dir.path("holiday")).as_deref(), Some("red"), "redo carries them again");
     }
-    // --- labels follow a moved folder
     {
         let dir = Scratch::new("label-move");
         std::fs::create_dir_all(dir.0.join("trip")).unwrap();
@@ -692,7 +657,6 @@ fn a_stored_path_never_relinks_a_photo_outside_the_new_place() {
 
 #[test]
 fn labels_follow_a_relocated_folder_and_undo_puts_them_back() {
-    // --- labels follow a relocated folder and undo puts them back
     {
         let dir = Scratch::new("label-relocate");
         std::fs::create_dir_all(dir.0.join("shoot/day1")).unwrap();
@@ -720,7 +684,6 @@ fn labels_follow_a_relocated_folder_and_undo_puts_them_back() {
         assert_eq!(listed_label(&mut s, &dir.path("moved")).as_deref(), Some("red"), "redo carries them again");
         assert_eq!(listed_label(&mut s, &dir.path("moved/day1")).as_deref(), Some("blue"));
     }
-    // --- relocating into a known folder keeps the labels already there
     {
         let dir = Scratch::new("label-relocate-known");
         std::fs::create_dir_all(dir.0.join("p/b")).unwrap();
@@ -741,7 +704,6 @@ fn labels_follow_a_relocated_folder_and_undo_puts_them_back() {
     }
 }
 
-// ---- folder.create and photo.moveToFolder (issue #765)
 
 /// A library photo of the real file `path` (written with `body`); returns its id.
 fn add_file(s: &mut Session, path: &str, body: &str) -> lcc_catalog::PhotoId {
@@ -762,7 +724,6 @@ fn file_of(s: &Session, id: lcc_catalog::PhotoId) -> String {
 
 #[test]
 fn a_folder_can_be_made_in_a_bare_drive_or_a_disks_root() {
-    // --- a folder made in a bare drive goes at its root
     {
         use crate::cmd::browse::child_path;
         assert_eq!(child_path("D:", "picks", '\\'), "D:\\picks");
@@ -770,7 +731,6 @@ fn a_folder_can_be_made_in_a_bare_drive_or_a_disks_root() {
         // anything else joins as the host joins paths
         assert_eq!(child_path("/Volumes/nas", "picks", '/'), std::path::Path::new("/Volumes/nas").join("picks").to_string_lossy());
     }
-    // --- a folder can be made in a disks root
     {
         use crate::cmd::browse::without_trailing_separators as trimmed;
         assert_eq!((trimmed("/"), trimmed("//"), trimmed("\\")), ("/", "/", "\\"));
@@ -831,7 +791,6 @@ fn photos_move_to_another_folder_with_their_sidecars_and_back_on_undo() {
 
 #[test]
 fn a_move_to_a_taken_name_a_missing_folder_or_of_a_missing_original_is_refused_and_overwrites_nothing() {
-    // --- a name taken in the destination refuses the move and overwrites nothing
     {
         let dir = Scratch::new("move-clash");
         std::fs::create_dir_all(dir.0.join("in")).unwrap();
@@ -846,7 +805,6 @@ fn a_move_to_a_taken_name_a_missing_folder_or_of_a_missing_original_is_refused_a
         assert!(dir.0.join("in/a.jpg").is_file() && !dir.0.join("out/a.jpg").exists(), "all or nothing");
         assert_eq!(file_of(&s, a), dir.path("in/a.jpg"));
     }
-    // --- moving to a missing folder or a missing original is refused
     {
         let dir = Scratch::new("move-missing");
         std::fs::create_dir_all(dir.0.join("in")).unwrap();

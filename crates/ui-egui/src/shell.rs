@@ -1,11 +1,5 @@
-//! The module shell's steps of [`LccApp::ui`] and [`LccApp::raw_input_hook`], kept out of the
-//! shared `lib.rs` (U.5): the window's edges (top bar, module bar, strip and right column, left
-//! panel, toolbar) as the module asks for them, and Tab held back from focus navigation.
-
 use crate::{LccApp, module, panels, state};
 
-/// The edges, in order (earlier panels take the full edge); returns the module, which draws the
-/// centre.
 pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) -> &'static dyn module::Module {
     module::sync(app);
     // Visualize Spots is a view of the Remove tool in Develop: it goes with the tool or the module
@@ -22,12 +16,7 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
     }
     panels::library_problem::banner(app, ui);
     if module::edge_visible(app, module::Edge::Right) && !m.own_sides() {
-        // (the tool strip that stood at the far right is gone: its show/hide button is in the top
-        // bar, Versions is in the left column and About in the Help menu)
-        // Library's right column is its Classic panels, unless one of the strip's panels (Versions,
-        // History & Activity) is open in its place. The presets are never here: they are a panel
-        // of Develop's left column. (The top bar's button folding the side away is part of
-        // `edge_visible`.)
+
         if app.ui.module == module::ModuleId::Library && app.ui.right == state::RightPanel::None {
             panels::classic::right_column(app, ui);
         } else if app.ui.right != state::RightPanel::None {
@@ -43,10 +32,8 @@ pub(crate) fn edges(app: &mut LccApp, ui: &mut egui::Ui, ctx: &egui::Context) ->
     m
 }
 
-/// The shared panels draw only their contents (upstream's docking hosts them); the Classic edges give
-/// them their resizable sides.
 fn right(app: &mut LccApp, ui: &mut egui::Ui) {
-    // the left sidebar is laid out after this panel: leave it its room
+
     let reserve = if app.ui.left_panel { state::LEFT_WIDTH.min } else { 0.0 };
     let width = app.ui.right_width;
     let drag =
@@ -64,10 +51,6 @@ fn left(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Tab outside a text field toggles panels (Classic): keep it from moving egui's focus. A Tab
-/// the keymap gives no command (the Alternative set's) moves the keyboard focus, as usual. With a
-/// dialog or window over the app (`keyboard::modal_open`) Tab is the dialog's: it moves the focus,
-/// and nothing is held back.
 pub(crate) fn defer_tabs(app: &mut LccApp, raw: &mut egui::RawInput) {
     // a dialog or window over the app owns Tab: it moves the focus through that surface, and a
     // press held back here would wait in `deferred_tabs` and fold the side panels once it closes
@@ -103,8 +86,6 @@ mod tests {
         egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers }
     }
 
-    /// The Classic set's Tab hides the side panels and does not move the focus; in the
-    /// Alternative set, where no command has Tab, Tab moves the keyboard focus.
     #[test]
     fn only_a_tab_the_keymap_binds_is_held_back_from_focus_navigation() {
         let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });

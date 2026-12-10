@@ -1,12 +1,3 @@
-//! Settings ▸ Slideshow: the slide's Layout, Options and Backdrop sections (Lightroom Classic's
-//! Slideshow panels of the same names) and a small live preview of the composed slide (with the
-//! overlays of [`super::slide_overlays`]).
-//!
-//! Every control goes through `slideshow.layout` (validated there, saved with the library).
-//! Sliders change the layout in memory while dragged (the preview follows) and save it when let
-//! go. The preview is the active photo's slide rendered off the UI thread ([`Slot::SlidePreview`])
-//! by the same composer playback uses; it is requested once the layout has been still for
-//! [`DEBOUNCE`] seconds, so a drag doesn't queue a render per frame.
 
 use egui::{Align2, Color32, Rect, Sense, Stroke, pos2, vec2};
 use lcc_engine::slide::{Aspect, SlideSettings};
@@ -20,16 +11,12 @@ use crate::render::Slot;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Seconds the layout must stay unchanged before the preview is rendered again.
 pub const DEBOUNCE: f64 = 0.15;
-/// The preview's greatest width in points (less where the room is narrower).
 pub const PREVIEW_W: f32 = 300.0;
-/// The least tall the preview is drawn.
 pub const PREVIEW_MIN_H: f32 = 80.0;
 
 #[derive(Clone, Copy)]
 enum Unit {
-    /// A fraction shown as a percentage (of the slide's shorter side, or an opacity).
     Percent,
     Degrees,
 }
@@ -38,7 +25,6 @@ fn set(app: &mut LccApp, p: Value) {
     let _ = app.run("slideshow.layout", p);
 }
 
-/// A layout slider (`slider:{id}`): `key`'s value, 0–`max` (percent) or −180–180° (degrees).
 fn slider(app: &mut LccApp, ui: &mut egui::Ui, id: &str, key: &str, value: f64, max: f64, unit: Unit) {
     let (mut v, range, suffix) = match unit {
         Unit::Percent => (value * 100.0, 0.0..=max * 100.0, " %"),
@@ -60,7 +46,6 @@ fn slider(app: &mut LccApp, ui: &mut egui::Ui, id: &str, key: &str, value: f64, 
     }
 }
 
-/// A colour button (`button:{id}`) for `key`.
 fn colour(app: &mut LccApp, ui: &mut egui::Ui, id: &str, key: &str, value: [u8; 3]) {
     let mut c = value;
     let r = egui::color_picker::color_edit_button_srgb(ui, &mut c);
@@ -70,7 +55,6 @@ fn colour(app: &mut LccApp, ui: &mut egui::Ui, id: &str, key: &str, value: [u8; 
     }
 }
 
-/// A checkbox (`check:settings.{id}`) for `key`; true when it is on.
 fn toggle(app: &mut LccApp, ui: &mut egui::Ui, id: &str, key: &str, value: bool, label: &str) -> bool {
     let mut v = value;
     if check(ui, &format!("settings.{id}"), &mut v, label) {
@@ -79,7 +63,6 @@ fn toggle(app: &mut LccApp, ui: &mut egui::Ui, id: &str, key: &str, value: bool,
     v
 }
 
-/// The Layout, Options and Backdrop sections.
 pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let s = app.session.slide_layout.clone();
 
@@ -157,25 +140,18 @@ pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// The aspect of the screen a slideshow plays on (the monitor, else the window).
 fn screen_aspect(ctx: &egui::Context) -> f64 {
     let monitor = ctx.input(|i| i.viewport().monitor_size).filter(|m| m.x > 0.0 && m.y > 0.0);
     let r = monitor.unwrap_or_else(|| ctx.content_rect().size());
     if r.y > 0.0 { (r.x / r.y) as f64 } else { 1.6 }
 }
 
-/// The small composed slide of the active photo, with the margin guides when they are on. It is
-/// at most `max_h` tall (but for [`PREVIEW_MIN_H`], and without counting its heading).
 pub fn preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
     heading(ui, t, "Preview");
-    // the template the pointer is over in the Template Browser, else the settings
     let template = super::slide_templates::hovered(ui.ctx()).and_then(|id| app.session.slide_template(&id).ok());
     let look = template.as_ref().map_or_else(|| SlideLook::of(&app.session), |t| t.look.clone());
     let s = look.layout.clone();
     let overlays = look.overlays.clone();
-    // The room for the preview is the settings' own shape, whichever template is pointed at: the
-    // page below it must not move as the pointer goes over the templates (it would leave the
-    // row it is over). A template of another shape is drawn as large as fits in that room.
     let ratio = s.aspect.ratio(screen_aspect(ui.ctx())) as f32;
     let own = SlideLook::of(&app.session).layout.aspect.ratio(screen_aspect(ui.ctx())) as f32;
     let w = ui.available_width().clamp(1.0, PREVIEW_W);
@@ -190,7 +166,6 @@ pub fn preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
     p.rect_stroke(rect, 0.0, Stroke::new(1.0, t.text_dim.gamma_multiply(0.5)), egui::StrokeKind::Outside);
     super::slide_titles::preview_choice(ui);
     if let Some(tpl) = &template {
-        // (said over the bottom of the preview and not below it, which would move the page)
         let name = if tpl.builtin { crate::i18n::tr(&tpl.name).to_string() } else { tpl.name.clone() };
         let mut said = crate::i18n::tr_format!("Template preview: {name}", name = name).to_string();
         if !tpl.description.is_empty() {
@@ -219,7 +194,6 @@ pub fn preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
     };
     let ppp = ui.ctx().pixels_per_point();
     let (pw, ph) = (((w * ppp).round() as usize).max(16), ((h * ppp).round() as usize).max(16));
-    // the overlays and what they show of the photo (its rating, its metadata) change it too
     let shown = app.session.catalog.photo(id).filter(|_| overlays.any()).map_or(0, |p| {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -237,7 +211,6 @@ pub fn preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
         ui.ctx().data_mut(|d| d.insert_temp(mem, (key, now)));
     }
     let still = if last == key { now - since } else { 0.0 };
-    // the first preview (or another photo's) at once, a changing layout once it has settled
     if current.is_none() || still >= DEBOUNCE {
         let side = super::detail::texture_side(ui.ctx());
         let edge = app.ui.settings.loupe_edge(pw.max(ph) as f32, usize::MAX, side);
@@ -255,7 +228,6 @@ pub fn preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
     let drawn = super::detail::fit_texture_rect(rect, tex.size);
     p.image(tex.id(), drawn, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     if s.show_guides {
-        // the margins, as lines across the slide (where the image cell's edges are)
         let aspect = app.session.slide_photo_aspect(id).unwrap_or(1.5);
         let l = lcc_slideshow::layout(&s, aspect, tex.size[0], tex.size[1]);
         let (kx, ky) = (drawn.width() / tex.size[0].max(1) as f32, drawn.height() / tex.size[1].max(1) as f32);
@@ -272,8 +244,6 @@ pub fn preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
     hint(ui, t, "The selected photo as a slide. Playback fills the screen; the aspect preview only changes this preview.");
 }
 
-/// The preview showing title screen `title` (composed off the UI thread like the photo's slide,
-/// once its settings have been still for [`DEBOUNCE`] seconds).
 fn title_preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, title: lcc_engine::slideshow::Title, look: &SlideLook) {
     let ppp = ui.ctx().pixels_per_point();
     let (pw, ph) = (((rect.width() * ppp).round() as usize).max(16), ((rect.height() * ppp).round() as usize).max(16));
@@ -286,7 +256,6 @@ fn title_preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, ti
         ui.ctx().data_mut(|d| d.insert_temp(mem, (key, now)));
     }
     let still = if last == key { now - since } else { 0.0 };
-    // a title render in the slot (a photo's has its id): shown until the new one lands
     let current = app.renderer.textures.get(&Slot::SlidePreview).filter(|tex| tex.photo == lcc_catalog::PhotoId(0));
     if current.is_none() || still >= DEBOUNCE {
         app.renderer.request_title(Slot::SlidePreview, compose, 90);
@@ -313,7 +282,6 @@ fn title_preview(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, rect: Rect, ti
     hint(ui, t, hint_text);
 }
 
-/// The default layout (for the Reset button).
 pub fn reset(app: &mut LccApp) {
     let d = SlideSettings::default().to_json();
     set(app, d);

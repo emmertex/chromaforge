@@ -1,6 +1,6 @@
-//! Never-crash (P6.2): gallery settings (agents, saved galleries in `web.json`) and photo
-//! metadata are untrusted; a damaged one is an error or a sanitized value, never a panic, and
-//! metadata never escapes into the generated HTML as markup.
+//! Never-crash (P6.2): gallery settings (agent args, `web.json`) and photo metadata are untrusted;
+//! a damaged one is an error or a sanitized value, never a panic, and metadata never reaches the
+//! HTML as markup.
 
 use std::collections::BTreeMap;
 
@@ -18,7 +18,7 @@ fn photos(fields: &[(&str, &str)], n: usize, aspect: f32) -> Vec<GalleryPhoto> {
 #[test]
 fn hostile_gallery_settings_never_panic() {
     let seed = serde_json::to_string(&GallerySettings::default()).unwrap();
-    // a web.json as the engine keeps it: saved galleries and SFTP servers
+    // a web.json as the engine keeps it: galleries + servers
     let store = format!(
         r#"{{"galleries":[{{"name":"g","settings":{seed},"ids":[1,2]}}],"servers":[{{"name":"s","host":"h","port":22,"user":"u","path":"/www","keyFile":"","knownFingerprint":"SHA256:x"}}]}}"#
     );

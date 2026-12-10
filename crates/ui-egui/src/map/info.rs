@@ -1,7 +1,3 @@
-//! The Map's two corner boxes (View ▸ Show Map Info / Show Map Key), painted with the shared
-//! [`crate::overlay`] box: the info box names the place at the centre of the view (from the
-//! offline place list when it is downloaded), the zoom and the style; the key explains the
-//! symbols the canvas draws.
 
 use egui::{Color32, Painter, Rect, vec2};
 
@@ -13,13 +9,11 @@ use crate::i18n::tr;
 use crate::overlay::{self, Corner, Row, Symbol};
 use crate::theme::Tokens;
 
-/// Pin colours, shared with the canvas so the key never drifts from what it explains.
 pub const PIN: Color32 = Color32::from_rgb(0x20, 0x20, 0x24);
 pub const TRACK: Color32 = Color32::from_rgb(0xe0, 0x40, 0x30);
 pub const SAVED: Color32 = Color32::from_rgb(0x30, 0x80, 0xe0);
 pub const SAVED_PRIVATE: Color32 = Color32::from_rgb(0xd0, 0x40, 0x40);
 
-/// "City, State, Country" for the nearest place, whichever parts are known.
 pub fn place_text(names: &GeoNames, at: LatLon) -> Option<String> {
     let p = names.reverse(at)?;
     let parts: Vec<&str> = [p.city.as_str(), p.state.as_str(), p.country.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
@@ -27,7 +21,6 @@ pub fn place_text(names: &GeoNames, at: LatLon) -> Option<String> {
 }
 
 impl MapUi {
-    /// The offline place list, read the first time it is wanted (`None`: not downloaded).
     #[cfg(not(target_arch = "wasm32"))]
     fn place_names(&mut self) -> Option<std::sync::Arc<GeoNames>> {
         if self.names.is_none() {
@@ -42,7 +35,6 @@ impl MapUi {
         self.names.clone().flatten()
     }
 
-    /// The name of the place at the centre of the view, looked up again only after the centre moves.
     fn centre_place(&mut self) -> Option<String> {
         let c = self.centre();
         if let Some((at, text)) = &self.centre_name
@@ -56,7 +48,6 @@ impl MapUi {
         text
     }
 
-    /// The info box's rows: the centre's place, its position, the zoom and the style.
     pub fn info_rows(&mut self) -> Vec<Row> {
         let c = self.centre();
         let mut rows = Vec::new();
@@ -70,7 +61,6 @@ impl MapUi {
     }
 }
 
-/// The key's rows: what each symbol on the map means (the selected pin in `accent`).
 pub fn key_rows(accent: Color32) -> Vec<Row> {
     vec![
         Row::symbol(Symbol::Disc { fill: PIN, label: None }, tr("Photos at this place")),
@@ -82,8 +72,6 @@ pub fn key_rows(accent: Color32) -> Vec<Row> {
     ]
 }
 
-/// Paint the boxes the View menu turned on: the info in the top right, the key in the bottom
-/// left above the scale bar. Returns their rectangles (info, key).
 pub fn paint(m: &mut MapUi, painter: &Painter, t: &Tokens, r: Rect) -> (Option<Rect>, Option<Rect>) {
     let info = if m.prefs.show_info { overlay::paint(painter, t, r, Corner::TopRight, vec2(0.0, 0.0), &m.info_rows()) } else { None };
     let key = if m.prefs.show_key { overlay::paint(painter, t, r, Corner::BottomLeft, vec2(0.0, 22.0), &key_rows(t.accent)) } else { None };

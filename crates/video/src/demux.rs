@@ -272,7 +272,7 @@ fn pixel_aspect(clip: &mut Clip) {
     let rot = clip.info.rotation % 2 == 1;
     let (w, h) = if rot { (clip.info.height, clip.info.width) } else { (clip.info.width, clip.info.height) };
     let (bits, interlaced) = bitstream_par(clip);
-    // the container wins (it is what players honour), then the bitstream
+    // container wins, then bitstream
     let par = container_par(clip, (w, h)).or(bits).unwrap_or((1, 1));
     let (dw, dh) = display_size(w, h, par);
     let i = &mut clip.info;
@@ -361,9 +361,6 @@ fn hdr_of(w: u32, h: u32, colr: Option<Codes>) -> bool {
     colr.is_some_and(|c| colour::is_hdr(&colour::resolve(w, h, None, Some(c))))
 }
 
-// ---------------------------------------------------------------------------------------------
-// MP4 / MOV
-
 fn mp4_codec(c: &CodecConfig, fourcc: [u8; 4]) -> (String, Result<Codec, String>) {
     match c {
         CodecConfig::Avc(a) => {
@@ -414,7 +411,7 @@ fn open_mp4(src: FileSource) -> Result<Clip, VideoError> {
     let entry = t.entries.first().ok_or_else(|| VideoError::Invalid("video track without a sample description".into()))?;
     let (name, codec) = mp4_codec(&entry.codec, entry.format.0);
     let vp = entry.video.as_ref();
-    // VP9 carries its transfer and primaries in `vpcC`, which a `colr` box overrides
+    // VP9 colour in vpcC; colr overrides
     let vpc = match &entry.codec {
         CodecConfig::Vp9(v) => Some(Codes {
             primaries: v.colour_primaries.into(),
@@ -520,14 +517,12 @@ fn mvhd_created(src: &FileSource, moov: u64) -> Option<String> {
         return None;
     }
     let unix = i64::try_from(secs).ok()?.checked_sub(2_082_844_800)?;
-    // chrono's local zone lookup can panic far outside the years a camera writes
+    // chrono local zone lookup panics far outside camera years
     if !(0..=253_402_300_799).contains(&unix) {
         return None;
     }
-    // Phones, Canon and Nikon Z write UTC here, but photos are sorted and grouped by the camera's
-    // clock time, so a UTC time would put the clip hours away from the photos taken with it.
-    // Older Nikon bodies (D750, D5300) write their clock time instead, which is why their own tags
-    // come first; older Sony bodies do too and come out shifted by the zone offset.
+    // Phones/Canon/Nikon Z write UTC; grouping by the camera's clock needs local time. Older
+    // Nikons write clock time (hence their own tags first); old Sony shifts by the zone offset.
     let local = chrono::DateTime::from_timestamp(unix, 0)?.with_timezone(&chrono::Local);
     Some(local.to_rfc3339_opts(chrono::SecondsFormat::Secs, false))
 }
@@ -542,11 +537,11 @@ fn nikon_created(src: &FileSource, moov: u64) -> Option<String> {
     let (at, end) = child_box(src, at, end, b"udta")?;
     let (at, end) = child_box(src, at, end, b"NCDT")?;
     let (at, end) = child_box(src, at, end, b"NCTG")?;
-    // about 1 KB in the clips seen; the dates come first
+    // ~1 KB in the clips seen; dates first
     let mut tags = vec![0u8; usize::try_from(end.checked_sub(at)?.min(64 * 1024)).ok()?];
     src.read(at, &mut tags).ok()?;
     let (mut created, mut zone, mut world) = (None, None, None);
-    // entries of tag (u32), type (u16), count (u16) and the values, big-endian and unpadded
+    // entries: tag u32, type u16, count u16, values; big-endian, unpadded
     let mut rest = tags.as_slice();
     while let [t0, t1, t2, t3, y0, y1, n0, n1, data @ ..] = rest {
         let size = match u16::from_be_bytes([*y0, *y1]) {
@@ -608,9 +603,6 @@ fn split(codec: Result<Codec, String>, samples: usize) -> (Option<Codec>, Option
         Err(why) => (None, Some(why)),
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Matroska / WebM
 
 fn mkv_codec(c: &filmcraft_matroska::Codec, private: &[u8]) -> (String, Result<Codec, String>) {
     use filmcraft_matroska::Codec as M;
@@ -705,9 +697,6 @@ fn open_mkv(src: FileSource) -> Result<Clip, VideoError> {
     Ok(Clip { src, container: Container::Mkv { file: Box::new(file), track }, info, colr, codec, unsupported, table })
 }
 
-// ---------------------------------------------------------------------------------------------
-// MPEG transport / program streams and MPEG video elementary streams
-
 /// The sequence header with its extensions at the start of an MPEG video sample.
 pub fn mpeg2_sequence_header(sample: &[u8]) -> Option<Vec<u8>> {
     let codes = filmcraft_mpeg2v::start_codes(sample);
@@ -754,11 +743,9 @@ fn open_ts(src: FileSource) -> Result<Clip, VideoError> {
     let first_key = st.units.iter().position(|u| u.key);
     let sel = first_key.and_then(|k| st.units.get(k..)).unwrap_or(&[]);
     let mpeg = matches!(st.codec, T::Mpeg1Video | T::Mpeg2Video);
-    // One sample per picture: filmcraft-mpegts splits an H.264/HEVC stream at access-unit
-    // boundaries and only the first access unit of a PES packet keeps its timestamp, so a PAFF
-    // field pair (two access units, one frame) and the later pictures of one PES arrive as
-    // timestamp-less follow-up units. Grouping each of them with the unit it follows gives the
-    // one sample per frame the decoders produce (with the timestamps the stream was muxed with).
+    // One sample per picture: only the first AU of a PES keeps its PTS, so PAFF field pairs and
+    // later pictures of one PES arrive as PTS-less follow-up units; group each with its
+    // predecessor to get one sample per frame with the muxed timestamps.
     let nal = matches!(st.codec, T::H264 | T::Hevc);
     let groups: Vec<std::ops::Range<usize>> = {
         let mut g: Vec<Vec<usize>> = Vec::new();
@@ -932,9 +919,6 @@ fn size_from_first_picture(clip: &mut Clip) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// MXF
-
 fn open_mxf(src: FileSource) -> Result<Clip, VideoError> {
     use filmcraft_mxf::{Codec as X, TrackKind};
     let file = filmcraft_mxf::open(&src).map_err(|e| match e {
@@ -957,7 +941,7 @@ fn open_mxf(src: FileSource) -> Result<Clip, VideoError> {
                 }
             }
             if t.needs_reorder {
-                // B pictures without temporal offsets: presentation order would need the slice headers
+                // B pictures without temporal offsets: display order needs slice headers
                 c = c.and(Err("H.264 in MXF with B pictures and no index temporal offsets".into()));
             }
             ("h264".into(), c)

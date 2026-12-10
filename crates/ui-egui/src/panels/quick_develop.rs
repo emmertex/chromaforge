@@ -1,6 +1,3 @@
-//! The Library module's Quick Develop panel (Classic): changes for every selected photo at once.
-//! The arrows add a step to each photo's own value (`develop.quickAdjust`); the menus and Auto
-//! Tone set one choice on each (`develop.quickSet`); each click is one undo step.
 
 use crate::json_ext::JsonExt as _;
 use serde_json::json;
@@ -9,7 +6,6 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Crop ratios offered (value for `crop.aspect`, label).
 const RATIOS: &[(&str, &str)] = &[
     ("original", "Original"),
     ("free", "Free"),
@@ -23,7 +19,6 @@ const RATIOS: &[(&str, &str)] = &[
     ("16x10", "16 × 10"),
 ];
 
-/// White balance choices (`develop.wb` modes).
 const WB: &[(&str, &str)] = &[
     ("asShot", "As Shot"),
     ("auto", "Auto"),
@@ -35,7 +30,6 @@ const WB: &[(&str, &str)] = &[
     ("flash", "Flash"),
 ];
 
-/// The step rows: (label, control, small step, big step).
 pub(crate) const WB_ROWS: &[(&str, &str, f64, f64)] = &[("Temperature", "wb.temp", 100.0, 500.0), ("Tint", "wb.tint", 2.0, 10.0)];
 pub(crate) const TONE_ROWS: &[(&str, &str, f64, f64)] = &[
     ("Exposure", "light.exposure", 1.0 / 3.0, 1.0),
@@ -55,15 +49,12 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
         return;
     }
     ui.label(egui::RichText::new(crate::i18n::tr_format!("{n} selected", n = n)).size(11.5).color(t.text_dim));
-    // Saved Preset
-    // Only the rows in view are built: a collection imported whole is thousands of presets.
     let session = &app.session;
     if let Some(p) = choice_row(ui, "qd-preset", "Saved Preset", "Choose…", |ui| {
         crate::panels::presets::picker_rows(ui, "qd-preset", session, None).map(|id| json!({"preset": id}))
     }) {
         quick_set(app, ui, p);
     }
-    // Crop Ratio
     if let Some(p) = choice_row(ui, "qd-crop", "Crop Ratio", "Choose…", |ui| {
         let mut pick = None;
         for (v, label) in RATIOS {
@@ -75,7 +66,6 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
     }) {
         quick_set(app, ui, p);
     }
-    // Treatment
     if let Some(p) = choice_row(ui, "qd-treatment", "Treatment", "Choose…", |ui| {
         let mut pick = None;
         if ui.button(crate::i18n::tr("Color")).clicked() {
@@ -157,7 +147,6 @@ fn sub_header(ui: &mut egui::Ui, title: &str) {
     ui.label(egui::RichText::new(crate::i18n::tr(title)).size(11.5).strong().color(t.text_label));
 }
 
-/// A label and a menu button; the menu returns the `develop.quickSet` params of the choice.
 fn choice_row(
     ui: &mut egui::Ui,
     id: &str,
@@ -174,8 +163,6 @@ fn choice_row(
                 .min_size(egui::vec2((ui.available_width() - 1.0).max(40.0), 20.0)),
         );
         register(ui.ctx(), format!("button:{id}"), r.rect);
-        // (clicks inside keep it open: the preset picker's groups fold and its stars toggle; a
-        // choice closes it)
         egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
             if let Some(v) = menu(ui) {
                 out = Some(v);
@@ -186,7 +173,6 @@ fn choice_row(
     out
 }
 
-/// Rows of ◀◀ ◀ ▶ ▶▶ step buttons (`button:qd-<control>-<i>`, i = 0..3 from the left).
 fn steps(app: &mut LccApp, ui: &mut egui::Ui, rows: &[(&str, &str, f64, f64)]) {
     let t = Tokens::get(ui.ctx());
     for (label, ctl, small, big) in rows {

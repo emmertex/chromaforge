@@ -1,15 +1,14 @@
-//! The midtone curves of the Levels tool: one curve of the input (0 to 1, after the black and white points) for each of
-//! thirteen values of the signed midtone, measured from Capture One with a synthetic chart (a grey ramp), 257 samples each,
-//! with the slopes at both ends. Between the values the curves are interpolated ([`crate::levels_curve`]). Aggregate
-//! calibration numbers only; generated, not written by hand.
+//! Levels midtone curves: input 0..1 after the black and white points for each of thirteen signed midtone
+//! values, measured from Capture One on a synthetic grey ramp, 257 samples each, plus end slopes. Between
+//! values the curves are interpolated ([`crate::levels_curve`]); aggregate calibration numbers, generated.
 
-/// The signed midtone values the curves were measured at (0 is the identity).
+/// Measured signed midtone values, 0 the identity.
 pub(crate) const MIDTONE_M: [f64; 13] = [-1.0, -0.9, -0.7, -0.5, -0.3, -0.1, 0.0, 0.1, 0.3, 0.5, 0.7, 0.9, 1.0];
 
 /// Samples per curve (t = j / 256).
 pub(crate) const MIDTONE_KNOTS: usize = 257;
 
-/// The curves, in the order of [`MIDTONE_M`].
+/// Curves in [`MIDTONE_M`] order.
 pub(crate) const MIDTONE_CURVES: [[f32; 257]; 13] = [
     [
         0.000000, 0.000884, 0.001799, 0.002713, 0.003658, 0.004603, 0.005549, 0.006524, 0.007515, 0.008506, 0.009512, 0.010548, 0.011569, 0.012621,
@@ -286,6 +285,6 @@ pub(crate) const MIDTONE_CURVES: [[f32; 257]; 13] = [
     ],
 ];
 
-/// The slope of each curve at 0 and at 1 (the curve continues beyond with it).
+/// Slope of each curve at 0 and 1 (the curve continues beyond with it).
 pub(crate) const MIDTONE_S0: [f32; 13] = [0.2263, 0.2341, 0.2966, 0.4137, 0.6010, 0.8507, 1.0000, 1.6234, 2.6849, 3.4810, 4.0118, 4.2771, 4.3162];
 pub(crate) const MIDTONE_S1: [f32; 13] = [2.2322, 2.2166, 2.1152, 1.9200, 1.6234, 1.2332, 1.0000, 0.8898, 0.7181, 0.5854, 0.4995, 0.4527, 0.4527];

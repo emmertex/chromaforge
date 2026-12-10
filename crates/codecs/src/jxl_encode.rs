@@ -1,8 +1,3 @@
-//! JPEG XL encode via `jixel` (pure Rust, BSD-3-Clause OR Apache-2.0; native targets with the `jxl`
-//! feature: it spawns threads of its own). Lossy files are VarDCT in XYB, tagged with an enum colour
-//! encoding the decoder renders back to; lossless files are Modular and keep their samples as they
-//! are, tagged with the ICC profile when one is given (HDR ones with the PQ enum encoding, whatever profile is given).
-//! EXIF and XMP go in `Exif` / `xml ` boxes.
 
 use crate::encode::{EncodeImage, EncodeMeta};
 #[cfg(not(target_arch = "wasm32"))]
@@ -10,14 +5,11 @@ use crate::encode::{HDR_REFERENCE_WHITE_NITS, Samples, pq_encode};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-/// Encoder effort: time spent searching for a smaller file at the same quality. jixel's slowest
-/// search (about 20 % smaller again, five times slower) is not offered: its files are valid, but
-/// jxl-oxide, our decoder, renders blocks of them wrongly, so the app could not read back its own
-/// exports.
+/// Slowest jixel search omitted: jxl-oxide misrenders blocks of its output.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JxlEffort {
-    /// Plain 8×8 transforms only: quickest, largest (about a third larger than `Normal`).
+    /// 8x8 transforms only (~33% larger than `Normal`).
     Fast,
     #[default]
     Normal,
@@ -33,31 +25,25 @@ impl JxlEffort {
     }
 }
 
-/// The colour encoding a JPEG XL file declares. Integer samples are display-encoded with its curve.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum JxlColour {
     #[default]
     Srgb,
-    /// P3 primaries, D65, sRGB curve.
+    /// P3 primaries, D65, sRGB TRC.
     DisplayP3,
-    /// Rec. 2020 primaries with the BT.709 curve.
+    /// Rec. 2020 primaries, BT.709 TRC.
     Rec2020,
-    /// HDR: Rec. 2020 primaries with the PQ curve (SMPTE ST 2084). Float samples are linear light
-    /// with SDR white at 1.0 (written with SDR white at [`HDR_REFERENCE_WHITE_NITS`]); 16-bit
-    /// samples are already PQ-encoded.
+    /// Rec. 2020 primaries, PQ (ST 2084). Float: linear light, SDR white = 1.0 (`HDR_REFERENCE_WHITE_NITS`); u16: PQ-encoded.
     Rec2020Pq,
 }
 
-/// JPEG XL encoder settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JxlOptions {
-    /// 1..=100 on a libjpeg-like scale (90 ≈ visually lossless). Ignored when `lossless`.
+    /// 1..=100 (90 ≈ visually lossless). Ignored when `lossless`.
     pub quality: u8,
-    /// Mathematically lossless (Modular) instead of lossy (VarDCT).
     pub lossless: bool,
     pub effort: JxlEffort,
-    /// Lossy: two passes, a coarse image first; lossless: the Squeeze transform (a low-resolution
-    /// preview that refines to the exact image).
+    /// Lossy: 2-pass coarse-first; lossless: Squeeze transform.
     pub progressive: bool,
     pub colour: JxlColour,
 }
@@ -68,10 +54,6 @@ impl Default for JxlOptions {
     }
 }
 
-/// Encode JPEG XL from 8- or 16-bit samples (float samples only with [`JxlColour::Rec2020Pq`]).
-/// Gray is widened to RGB; alpha is kept only when some pixel is not opaque. The ICC profile in
-/// `meta` is embedded in lossless SDR files (lossy and HDR ones carry the enum encoding of `o.colour`); `ppi`
-/// has no place in the format. Returns [`Error::Encode`] on wasm32 or without the `jxl` feature.
 pub fn encode_jxl(img: &EncodeImage, o: &JxlOptions, meta: &EncodeMeta) -> Result<Vec<u8>> {
     img.validate()?;
     #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
@@ -88,18 +70,9 @@ pub fn encode_jxl(img: &EncodeImage, o: &JxlOptions, meta: &EncodeMeta) -> Resul
     }
 }
 
-/// Encode an ISO 21496-1 gain-map JPEG XL: `base` (8-bit SDR) is an ordinary JPEG XL codestream in
-/// a container, and a `jhgm` box next to it holds the gain map as libjxl defines the box
-/// (`JxlGainMapBundle`): `jhgm_version` (0), the size and bytes of the ISO 21496-1 metadata
-/// (without the URN that names the JPEG APP2 payload), the size and bytes of the colour encoding
-/// of the alternate (HDR) image, the size and bytes of its ICC profile (none here), then the gain
-/// map as a bare JPEG XL codestream (grayscale for a single-channel map). libjxl 0.13 reads and
-/// preserves the box (`jxlinfo` lists it; it does not render HDR from it yet). Readers without
-/// gain map support show the base.
-///
-/// The gain map is encoded by jixel at the same quality as the base, lossless when the base is.
-/// Returns [`Error::Encode`] for a 16-bit or float base, the HDR colour [`JxlColour::Rec2020Pq`],
-/// a map whose channel count disagrees with `m`, or unusable metadata.
+/// Encode ISO 21496-1 gain-map JPEG XL: 8-bit SDR `base` codestream + `jhgm` box (`JxlGainMapBundle`:
+/// version 0, ISO 21496-1 metadata, alt colour encoding, empty ICC, bare JXL gain-map codestream).
+/// Gain map uses `o.quality`/`o.lossless`. Errors on non-u8 base, `Rec2020Pq`, or mismatched `m`.
 pub fn encode_jxl_gain_map(
     base: &EncodeImage,
     gain: &crate::gainmap::GainImage,
@@ -129,7 +102,6 @@ pub fn encode_jxl_gain_map(
     }
 }
 
-/// jixel's description of the gain map.
 #[cfg(all(feature = "jxl", not(target_arch = "wasm32")))]
 fn jixel_gain_map(gain: &crate::gainmap::GainImage, m: &crate::gainmap::GainMapMeta, o: &JxlOptions) -> Result<jixel::GainMap> {
     use jixel::{ColorEncoding, GainMap, IsoGainMap, TransferFunction};

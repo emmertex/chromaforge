@@ -3022,7 +3022,6 @@ fn smart_look_refresh_for(format: &str) {
     assert_eq!((r["refreshed"].as_u64(), calls.load(Ordering::SeqCst)), (Some(0), 1), "{r}");
     assert!(std::fs::read(&file).unwrap() == rebuilt);
 
-    // Build Smart Previews refreshes a stale one the same way
     edit_smart_header(&file, |h| h["look_version"] = json!(0));
     s.media.file_loader = Some(plain);
     let r = s.execute("library.smartPreviews", &json!({})).unwrap();

@@ -1,7 +1,3 @@
-//! Crop guide overlays as polylines in crop-relative coordinates (`(u, v)` in `0..=1`, `u` across
-//! the crop's width, `v` down its height). The crop tool maps them onto the (rotated) frame.
-//! Composition guides are classic geometry: thirds, a grid, golden-section lines, 45° diagonals
-//! from the corners, the harmonic triangle and the golden spiral.
 
 use crate::state::CropOverlay;
 
@@ -33,7 +29,6 @@ pub fn paths(kind: CropOverlay, orient: u8, w: f32, h: f32) -> Vec<Vec<(f32, f32
                 false,
             )
         }
-        // the main diagonal and the perpendiculars to it from the other two corners
         CropOverlay::Triangle => {
             let foot = |px: f32, py: f32| {
                 let n = (w * w + h * h).sqrt();
@@ -53,16 +48,6 @@ pub fn paths(kind: CropOverlay, orient: u8, w: f32, h: f32) -> Vec<Vec<(f32, f32
     out.into_iter().map(|l| l.into_iter().map(flip).collect()).collect()
 }
 
-/// The golden spiral: squares carved off a golden-ratio rectangle (left, top, right, bottom, …), a
-/// quarter circle in each, joined into one curve; plus the square boundaries.
-///
-/// The squares come off a `PHI × 1` rectangle whatever the crop's shape is, and the normalisation
-/// at the end stretches the result to fit. Carving them off the crop itself made the guide depend
-/// on the crop: a square crop lost everything after the first arc, because the first subtraction
-/// left no rectangle to carve, and other ratios gave different numbers of arcs (#2393). Only a
-/// golden-ratio rectangle subdivides into squares forever, so it is the one shape that gives a
-/// complete spiral; stretching it distorts the curve on a crop of another ratio, which is the
-/// price of the guide staying complete and is what the report asks for.
 fn spiral(w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
     // A `PHI × 1` rectangle less a `1 × 1` square is `1 × 1/PHI`, the same shape again.
     const PHI: f32 = GOLDEN;
@@ -77,7 +62,6 @@ fn spiral(w: f32, h: f32) -> Vec<Vec<(f32, f32)>> {
         if s < rw.min(rh) * 0.01 {
             break;
         }
-        // square corner origin, arc centre, start angle (degrees, y down)
         let (sx, sy, cx, cy, a0) = match k % 4 {
             0 => (x, y, x + s, y + s, 180.0f32),
             1 => (x, y, x, y + s, 270.0),
@@ -138,17 +122,12 @@ mod tests {
         let t = paths(CropOverlay::Triangle, 0, w, h);
         for l in &t[1..] {
             let (a, b) = (l[0], l[1]);
-            // perpendicular to the main diagonal (w, h) in pixels
             let dot = (b.0 - a.0) * w * w + (b.1 - a.1) * h * h;
             assert!(dot.abs() < 1e-3, "{l:?}");
         }
-        // orientation mirrors the triangle
         assert_eq!(paths(CropOverlay::Triangle, 1, w, h)[0], vec![(1.0, 0.0), (0.0, 1.0)]);
     }
 
-    /// The spiral is the same complete guide at every crop shape. Carving the squares off the
-    /// crop itself made it depend on the crop: a square kept one arc of ten, 3:2 kept three and
-    /// 16:9 four, so changing the crop truncated the guide (#2393).
     #[test]
     fn the_spiral_is_complete_at_every_aspect_ratio() {
         let shapes = [(1.0f32, 1.0f32), (1.618, 1.0), (1.0, 1.618), (3.0, 2.0), (2.0, 3.0), (16.0, 9.0), (9.0, 16.0), (4.0, 5.0)];

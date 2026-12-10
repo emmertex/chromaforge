@@ -1,9 +1,5 @@
-//! The CLIP byte-pair-encoding tokenizer (lower-cased, `</w>` word ends), padded to the
-//! 32-token context SAM 3's text encoder takes (or the 16 tokens of OWLv2's, [`Tokenizer::encode_padded`]).
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
 //! the Python/PyTorch SAM 3 code of Hugging Face Transformers (the CLIP tokenizer used by `models/sam3`), Copyright The HuggingFace
-//! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -12,7 +8,7 @@ use crate::{Error, Result};
 
 pub const CONTEXT: usize = 32;
 const BOS: u32 = 49406;
-/// The end-of-text token (the largest id).
+
 pub const EOS: u32 = 49407;
 
 pub struct Tokenizer {
@@ -21,7 +17,6 @@ pub struct Tokenizer {
     byte_char: [char; 256],
 }
 
-/// GPT-2's reversible byte → printable character map.
 fn bytes_to_unicode() -> [char; 256] {
     let mut map = ['\0'; 256];
     let mut n = 0u32;
@@ -41,7 +36,7 @@ fn bytes_to_unicode() -> [char; 256] {
 }
 
 impl Tokenizer {
-    /// From `vocab.json` and `merges.txt` in `dir`.
+
     pub fn load(dir: &Path) -> Result<Self> {
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| Error::Model(format!("{name}: {e}")));
         let vocab: HashMap<String, u32> = serde_json::from_str(&read("vocab.json")?).map_err(|e| Error::Model(format!("vocab.json: {e}")))?;
@@ -60,13 +55,10 @@ impl Tokenizer {
         Self { vocab, ranks, byte_char: bytes_to_unicode() }
     }
 
-    /// Token ids (start, words, end, padding) and which positions are real tokens.
     pub fn encode(&self, text: &str) -> (Vec<u32>, Vec<bool>) {
         self.encode_padded(text, CONTEXT, EOS)
     }
 
-    /// [`Self::encode`] for a context of `context` tokens (at least 2), padded with `pad`
-    /// (OWLv2: 16 tokens, padded with `!`, id 0).
     pub fn encode_padded(&self, text: &str, context: usize, pad: u32) -> (Vec<u32>, Vec<bool>) {
         let context = context.max(2);
         let mut ids = vec![BOS];
@@ -101,7 +93,7 @@ impl Tokenizer {
             let Some((_, i)) = best else { break };
             let (Some(a), Some(b)) = (syms.get(i).cloned(), syms.get(i + 1).cloned()) else { break };
             let merged = a.clone() + &b;
-            // merge every occurrence of the pair, left to right
+
             let mut out = Vec::with_capacity(syms.len());
             let mut j = 0;
             while j < syms.len() {
@@ -122,8 +114,6 @@ impl Tokenizer {
     }
 }
 
-/// CLIP's pre-tokenizer: contractions, letter runs, single digits, and runs of other
-/// non-space characters.
 fn pre_tokenize(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
@@ -181,7 +171,7 @@ mod tests {
         assert_eq!(&ids[..3], &[BOS, 5, EOS]);
         assert_eq!(ids.len(), CONTEXT);
         assert_eq!(valid.iter().filter(|v| **v).count(), 3);
-        // OWLv2's context: 16 tokens padded with `!` (0); long text keeps its end token
+
         let (ids, valid) = t.encode_padded("cat", 16, 0);
         assert_eq!((&ids[..4], ids.len()), (&[BOS, 5, EOS, 0][..], 16));
         assert_eq!(valid.iter().filter(|v| **v).count(), 3);

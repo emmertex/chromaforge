@@ -1,14 +1,4 @@
-//! Previews: everything that makes a big library show up instantly.
-//!
-//! - [`hash`]: 128-bit content hashes (file bytes → duplicate detection and cache keys).
-//! - [`Lru`]: a cost-bounded memory LRU (decoded sources, rendered thumbnails).
-//! - [`DiskCache`]: rendered thumbnails as JPEG files keyed by `(content hash, settings hash,
-//!   size, renderer version)`, bounded in bytes (least recently used files are pruned).
-//! - [`PreviewCache`]: memory LRU in front of the disk cache; shared by render workers.
-//! - [`JobPool`]: worker threads with per-slot de-duplication and priorities (visible thumbnails
-//!   before off-screen prefetch); runs jobs inline on wasm.
-//!
-//! No UI dependencies (L3): the egui frontend, the CLI and the MCP server share it.
+//! Preview cache and worker pool (L3, no UI dependencies).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -28,31 +18,24 @@ use lcc_raster::Rgba8;
 pub use lru::{Lru, next_tick};
 pub use pool::JobPool;
 
-/// Images that deferred disk writes ([`PreviewCache::put_deferred`]) may hold waiting for the writer, in bytes. A
-/// write that would go past it is skipped (the image stays in memory; a later render writes it), so renders that
-/// arrive faster than the disk takes them can't pile up threads and memory (issue #1522).
+/// Max bytes queued for deferred disk writes; excess writes are skipped (issue #1522).
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_QUEUED_BYTES: usize = 128 << 20;
 
-/// A deferred disk write waiting for the cache's writer thread.
 #[cfg(not(target_arch = "wasm32"))]
 struct Write {
     generation: u64,
     key: Hash128,
     img: Arc<Rgba8>,
     cost: usize,
-    /// Writes of one series ([`PreviewCache::put_deferred_series`]) replace each other until the
-    /// series has been quiet for [`SERIES_QUIET`]: only the last is written.
+    /// Coalesces writes in a series until quiet for [`SERIES_QUIET`].
     series: Option<u64>,
 }
 
-/// How long a series of deferred writes must be quiet before its last image is written (a slider
-/// drag at full quality puts one per update).
 #[cfg(not(target_arch = "wasm32"))]
 const SERIES_QUIET: std::time::Duration = std::time::Duration::from_millis(400);
 
-/// Most photos whose latest picture ([`PreviewCache::put_latest`]) is remembered in memory by alias;
-/// past it the memory map starts again (the pictures stay on disk under their alias).
+/// Max photos tracked in memory by alias before the alias map resets (disk files remain).
 const MAX_ALIASES: usize = 1 << 16;
 
 /// Rendered-thumbnail cache: memory LRU over an optional disk cache.

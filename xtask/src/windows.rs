@@ -1,9 +1,4 @@
-//! `cargo xtask windows` (a step of `ci`): every window `crates/ui-egui/src` draws with
-//! `egui::Window::new` is on the list in `crates/ui-egui/windows.json`, as a modal (it takes the keyboard
-//! and the pointer while it is up) or as an exception with its reason, and every entry there still has its
-//! window. It reads the source only: a window is found by its file and the function it is drawn in.
-//!
-//! Own design.
+//! `cargo xtask windows`: verify every `egui::Window::new` in `crates/ui-egui/src` is registered in `crates/ui-egui/windows.json` (modal or reasoned exception).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -11,25 +6,19 @@ use std::path::Path;
 const CRATE: &str = "crates/ui-egui";
 const LIST: &str = "crates/ui-egui/windows.json";
 
-/// One `Window::new` in the source.
 #[derive(Debug, PartialEq)]
 pub struct Site {
-    /// Relative to the crate (`src/edit_in.rs`), as the list writes it.
     pub file: String,
     pub line: usize,
     pub function: Option<String>,
 }
 
-/// One entry of the list.
 #[derive(Debug, PartialEq)]
 pub struct Entry {
     pub name: String,
     pub file: String,
     pub function: String,
-    /// `Id::new` of the first, then `.with` of each other.
     pub id: Vec<String>,
-    /// How many `Window::new` the function has (`"count"`, 1 when left out), so a second window
-    /// added to a listed function is found too.
     pub count: usize,
 }
 
@@ -67,7 +56,6 @@ pub fn check(root: &Path) -> Result<(), String> {
     ))
 }
 
-/// The list's entries, checked for what each kind needs.
 pub fn parse_list(text: &str) -> Result<Vec<Entry>, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("windows: {LIST} isn't valid JSON: {e}"))?;
     let list = v.get("windows").and_then(serde_json::Value::as_array).ok_or_else(|| format!("windows: {LIST} has no \"windows\" array"))?;
@@ -109,8 +97,6 @@ pub fn parse_list(text: &str) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
-/// The windows in one file: each `Window::new` outside a comment, with the function it is drawn in
-/// (the last `fn` before it).
 pub fn scan(file: &str, text: &str) -> Vec<Site> {
     let mut function = None;
     let mut out = Vec::new();
@@ -126,7 +112,6 @@ pub fn scan(file: &str, text: &str) -> Vec<Site> {
     out
 }
 
-/// `foo` out of a line declaring `fn foo(` or `fn foo<`; not a function-pointer type (`fn(&mut Ui)`).
 fn fn_name(code: &str) -> Option<String> {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
     let mut rest = code;
@@ -146,8 +131,6 @@ fn fn_name(code: &str) -> Option<String> {
     None
 }
 
-/// What is wrong: windows not on the list, entries with no window or more windows than their count,
-/// ids the file doesn't spell.
 pub fn problems(sites: &[Site], entries: &[Entry], texts: &BTreeMap<String, String>) -> Vec<String> {
     let mut out = Vec::new();
     let listed: BTreeSet<(&str, &str)> = entries.iter().map(|e| (e.file.as_str(), e.function.as_str())).collect();
@@ -194,8 +177,6 @@ pub fn problems(sites: &[Site], entries: &[Entry], texts: &BTreeMap<String, Stri
     out
 }
 
-/// Every `.rs` file under `dir`, sorted, but the UI tests' files (`tests_*.rs`): a test may draw a
-/// window of its own.
 fn rust_files(dir: &Path) -> Result<Vec<std::path::PathBuf>, String> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -284,7 +265,6 @@ mod tests {
         }
     }
 
-    /// The list in the repo matches the source (what the `ci` step checks).
     #[test]
     fn the_repos_list_matches_the_ui_source() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");

@@ -81,7 +81,6 @@ impl PatchCache {
         read
     }
 
-    /// Forget `path` (it was just written).
     pub fn forget(&self, path: &Path) {
         self.map.lock().unwrap_or_else(PoisonError::into_inner).remove(path);
     }
@@ -291,7 +290,6 @@ impl GenfillState {
     }
 }
 
-// ------------------------------------------------------------------------------------------
 // Planning the crop
 
 /// The hole of a spot in source pixels and how it is sent.

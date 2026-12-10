@@ -40,18 +40,18 @@ struct Handle(*mut c_void);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        // SAFETY: `self.0` came from `lcc_libraw_open` (non-null, checked there) and is closed exactly once, here.
+    // SAFETY: `self.0` came from `lcc_libraw_open` (non-null) and is closed exactly once, here.
         unsafe { lcc_libraw_close(self.0) }
     }
 }
 
 pub(crate) fn version() -> String {
-    // SAFETY: LibRaw::version() returns a pointer to a static NUL-terminated string (or null, checked).
+    // SAFETY: a static NUL-terminated string, or null (checked).
     let p = unsafe { lcc_libraw_version() };
     if p.is_null() {
         return "LibRaw".into();
     }
-    // SAFETY: non-null, static and NUL-terminated (above); only read.
+    // SAFETY: non-null, static, NUL-terminated (above); read-only.
     let v = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
     format!("LibRaw {v}")
 }
@@ -81,12 +81,11 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Unpacked, String> {
         cam_xyz: [[0.0; 3]; 4],
     };
     let mut err = [0 as c_char; 256];
-    // SAFETY: `bytes` is valid for `bytes.len()` reads and outlives the call (LibRaw's buffer datastream reads it
-    // during open_buffer and unpack only, both inside this call); `info` and `err` are valid for writes of their
-    // sizes, which are passed; the shim writes a NUL-terminated message of at most `err.len()` bytes.
+    // SAFETY: `bytes` is valid and read only during open/unpack, both inside the call; `info`/`err` are valid
+    // writes of the passed sizes; `err` is NUL-terminated by the shim within `err.len()`.
     let handle = unsafe { lcc_libraw_open(bytes.as_ptr(), bytes.len(), &mut info, err.as_mut_ptr(), err.len()) };
     if handle.is_null() {
-        // SAFETY: `err` is NUL-terminated by the shim (snprintf), or still all zero.
+        // SAFETY: NUL-terminated by the shim, or all-zero.
         let why = unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy().into_owned();
         return Err(if why.is_empty() { "LibRaw could not read the file".into() } else { format!("LibRaw: {why}") });
     }
@@ -116,8 +115,7 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Unpacked, String> {
     let mut data = Vec::new();
     data.try_reserve_exact(n).map_err(|_| format!("no memory for {n} raw samples"))?;
     data.resize(n, 0u16);
-    // SAFETY: `handle.0` is open; `data` is valid for `n` u16 writes and the shim copies at most `n` samples (it
-    // checks `raw_width × raw_height` against the length passed).
+    // SAFETY: `handle.0` is open; `data` is valid for `n` writes (the shim caps at the passed length).
     let rc = unsafe { lcc_libraw_copy(handle.0, data.as_mut_ptr(), data.len()) };
     drop(handle);
     if rc != 0 {

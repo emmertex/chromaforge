@@ -67,7 +67,6 @@ impl PresetList {
         self.generation
     }
 
-    /// Mark the list as changed (bumps the generation).
     pub fn bump(&mut self) {
         self.generation = next_generation();
     }
@@ -550,7 +549,6 @@ pub fn builtin() -> Vec<Preset> {
             "Cinematic",
             json!({"treatment": "color", "curve": {"shadows": 20.0, "highlights": -10.0}, "grading": {"shadows": {"hue": 190.0, "sat": 25.0, "lum": 0.0}, "highlights": {"hue": 30.0, "sat": 18.0, "lum": 0.0}}, "light": {"contrast": 15.0}, "vignette": {"amount": -20.0}}),
         ),
-        // ---- Portrait
         p(
             "Portrait",
             "moody-portrait",
@@ -569,7 +567,6 @@ pub fn builtin() -> Vec<Preset> {
             "Clean Studio",
             json!({"treatment": "color", "light": {"contrast": 10.0, "whites": 15.0, "blacks": -8.0}, "effects": {"texture": -10.0}, "color": {"vibrance": 5.0}}),
         ),
-        // ---- Landscape
         p(
             "Landscape",
             "crisp-vista",
@@ -600,7 +597,6 @@ pub fn builtin() -> Vec<Preset> {
             "Misty Morning",
             json!({"treatment": "color", "effects": {"dehaze": -18.0, "clarity": -12.0}, "light": {"contrast": -18.0, "highlights": -10.0}, "grading": {"shadows": {"hue": 210.0, "sat": 10.0, "lum": 0.0}}, "color": {"saturation": -10.0}}),
         ),
-        // ---- Urban
         p(
             "Urban",
             "gritty-street",
@@ -625,7 +621,6 @@ pub fn builtin() -> Vec<Preset> {
             "Faded Urban",
             json!({"treatment": "color", "curve": {"shadows": 30.0}, "color": {"saturation": -22.0}, "light": {"contrast": -8.0}, "grain": {"amount": 12.0, "size": 25.0, "roughness": 45.0}}),
         ),
-        // ---- Food
         p(
             "Food",
             "fresh-bright",
@@ -644,7 +639,6 @@ pub fn builtin() -> Vec<Preset> {
             "Dark & Moody",
             json!({"treatment": "color", "light": {"exposure": -0.3, "contrast": 22.0, "highlights": -20.0, "blacks": -15.0}, "effects": {"texture": 18.0}, "vignette": {"amount": -22.0}}),
         ),
-        // ---- Seasons
         p(
             "Seasons",
             "autumn-gold",
@@ -669,7 +663,6 @@ pub fn builtin() -> Vec<Preset> {
             "Summer Haze",
             json!({"treatment": "color", "effects": {"dehaze": -12.0}, "curve": {"shadows": 18.0}, "grading": {"highlights": {"hue": 45.0, "sat": 14.0, "lum": 0.0}}, "light": {"contrast": -10.0}}),
         ),
-        // ---- Vintage
         p(
             "Vintage",
             "instant-70s",
@@ -688,7 +681,6 @@ pub fn builtin() -> Vec<Preset> {
             "Bleach Bypass",
             json!({"treatment": "color", "color": {"saturation": -40.0}, "light": {"contrast": 35.0, "highlights": -15.0}, "effects": {"clarity": 15.0}}),
         ),
-        // ---- B&W toners
         p(
             "B&W",
             "bw-sepia",
@@ -738,7 +730,6 @@ pub const PROFILES: &[ProfileInfo] = &[
     ProfileInfo { id: "lc.bw.sepia", name: "Sepia Tone", group: "B&W" },
 ];
 
-/// Profile groups in menu/browser order.
 pub fn profile_groups() -> Vec<&'static str> {
     let mut out: Vec<&'static str> = Vec::new();
     for p in PROFILES {
@@ -749,7 +740,6 @@ pub fn profile_groups() -> Vec<&'static str> {
     out
 }
 
-/// A profile by id.
 pub fn profile(id: &str) -> Option<&'static ProfileInfo> {
     PROFILES.iter().find(|p| p.id == id)
 }

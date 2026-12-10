@@ -539,7 +539,6 @@ mod tests {
         let f = frame_of(mosaic(Some(wb)), &|_, _| Some(own.clone()));
         assert_eq!(f.wb_multipliers, Some(wb));
         assert_eq!(f.color, FrameColor::Camera(Box::new(own)));
-        // a file that gives none gives none
         assert_eq!(frame_of(mosaic(None), &|_, _| None).wb_multipliers, None);
         assert_eq!(Frame::from_linear_rec2020(Rgb32f::new(2, 2), None).wb_multipliers, None);
     }
@@ -768,7 +767,6 @@ mod tests {
 
     #[test]
     fn the_consensus_is_the_median_of_the_voters() {
-        // one voter is its own median
         assert_eq!(consensus(&[Some([2.0, 1.0, 1.6])]), Some([2.0, 1.0, 1.6]));
         // an odd count takes the middle one of each ratio, whichever frame it came from, whatever the order
         let odd = [Some([2.4, 1.0, 1.4]), Some([1.8, 1.0, 1.9]), Some([2.0, 1.0, 1.6])];
@@ -776,7 +774,6 @@ mod tests {
         // an outlier doesn't pull it
         let outlier = [Some([2.0, 1.0, 1.6]), Some([2.1, 1.0, 1.5]), Some([1.9, 1.0, 1.7]), Some([5.0, 1.0, 0.7]), Some([2.0, 1.0, 1.6])];
         assert_eq!(consensus(&outlier), Some([2.0, 1.0, 1.6]));
-        // an even count takes the mean of the middle two
         let even = [Some([1.8, 1.0, 1.9]), Some([2.0, 1.0, 1.6]), Some([2.2, 1.0, 1.5]), Some([2.4, 1.0, 1.4])];
         assert!(close(consensus(&even).unwrap(), [2.1, 1.0, 1.55]), "{:?}", consensus(&even));
         let two = [Some([2.0, 1.0, 1.0]), Some([3.0, 1.0, 2.0])];
@@ -796,7 +793,6 @@ mod tests {
         assert_eq!(bad([f32::NAN, 1.0, 1.5]), None);
         assert_eq!(bad([2.0, f32::INFINITY, 1.5]), None);
         assert_eq!(bad([2.0, 1.0, f32::NEG_INFINITY]), None);
-        // mixed: the good ones decide, the missing and the unusable ones are not counted as anything
         let mixed = [None, Some([2.0, 1.0, 1.6]), Some([f32::NAN, 1.0, 1.0]), Some([2.2, 1.0, 1.4]), Some([0.0, 0.0, 0.0])];
         assert!(close(consensus(&mixed).unwrap(), [2.1, 1.0, 1.5]), "{:?}", consensus(&mixed));
         assert_eq!(consensus(&[None, Some([2.0, 1.0, 1.6]), None]), Some([2.0, 1.0, 1.6]));
@@ -812,14 +808,12 @@ mod tests {
         assert_eq!(c.as_shot_neutral, Some([0.5, 1.0, 1.0 / f64::from(1.6f32)]));
         assert_eq!(c.as_shot_white_xy, None, "a stale AsShotWhiteXY would be read before the neutral");
         assert_eq!(**c, ColorData { as_shot_neutral: c.as_shot_neutral, as_shot_white_xy: None, ..tagged.clone() }, "nothing else changes");
-        // multipliers that aren't usable change nothing
         for bad in [[0.0, 1.0, 1.0], [2.0, f32::NAN, 1.6], [2.0, 1.0, f32::INFINITY], [-2.0, 1.0, 1.6]] {
             let mut color = FrameColor::Camera(Box::new(ColorData { as_shot_white_xy: Some(D50), ..Default::default() }));
             let before = color.clone();
             color.set_as_shot_multipliers(bad);
             assert_eq!(color, before, "{bad:?}");
         }
-        // linear colour has no white balance to set
         let mut linear = Frame::from_linear_rec2020(Rgb32f::new(2, 2), None).color;
         let before = linear.clone();
         linear.set_as_shot_multipliers([2.0, 1.0, 1.6]);

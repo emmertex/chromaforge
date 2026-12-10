@@ -1,13 +1,7 @@
-//! PTP datasets: little-endian readers and writers, and the DeviceInfo, ObjectInfo and
-//! DevicePropDesc datasets (ISO 15740 §5.5). Every read is bounds-checked: a short or hostile
-//! dataset is a [`PtpError::Protocol`], never a panic.
-
 use super::{PtpError, dt};
 
-/// Arrays longer than this in a dataset are refused (no camera lists a million operations).
 const MAX_ARRAY: usize = 65_536;
 
-/// A cursor over dataset bytes.
 pub struct Reader<'a> {
     b: &'a [u8],
     at: usize,
@@ -48,7 +42,6 @@ impl<'a> Reader<'a> {
     pub fn u64(&mut self) -> Result<u64, PtpError> {
         Ok(u64::from_le_bytes(self.arr()?))
     }
-    /// A PTP string: a count of UCS-2 units (including the terminating zero), then the units.
     pub fn string(&mut self) -> Result<String, PtpError> {
         let n = usize::from(self.u8()?);
         let raw = self.take(n.saturating_mul(2))?;
@@ -69,7 +62,6 @@ impl<'a> Reader<'a> {
         }
         (0..n).map(|_| self.u32()).collect()
     }
-    /// A value of data type `ty`.
     pub fn value(&mut self, ty: u16) -> Result<PropValue, PtpError> {
         Ok(match ty {
             dt::INT8 => PropValue::Int(i64::from(self.u8()? as i8)),
@@ -85,7 +77,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Builds dataset bytes.
 #[derive(Default)]
 pub struct Writer(pub Vec<u8>);
 
@@ -106,7 +97,6 @@ impl Writer {
         self.0.extend_from_slice(&v.to_le_bytes());
         self
     }
-    /// A PTP string (at most 254 characters; longer text is cut).
     pub fn string(&mut self, s: &str) -> &mut Self {
         if s.is_empty() {
             return self.u8(0);
@@ -132,7 +122,6 @@ impl Writer {
         }
         self
     }
-    /// `v` encoded as data type `ty` (integers wrap to the type's width, as the wire does).
     pub fn value(&mut self, ty: u16, v: &PropValue) -> Result<&mut Self, PtpError> {
         match (ty, v) {
             (dt::INT8 | dt::UINT8, PropValue::Int(i)) => Ok(self.u8(*i as u8)),
@@ -145,7 +134,6 @@ impl Writer {
     }
 }
 
-/// A device property value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropValue {
     Int(i64),
@@ -161,7 +149,6 @@ impl PropValue {
     }
 }
 
-/// The DeviceInfo dataset (ISO 15740 §5.5.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub standard_version: u16,
@@ -212,7 +199,6 @@ impl DeviceInfo {
     pub fn supports(&self, op: u16) -> bool {
         self.operations.contains(&op)
     }
-    /// "Manufacturer Model", trimmed.
     pub fn name(&self) -> String {
         let m = self.model.trim();
         let mf = self.manufacturer.trim();
@@ -220,7 +206,6 @@ impl DeviceInfo {
     }
 }
 
-/// The ObjectInfo dataset (ISO 15740 §5.5.2), the fields tethering uses.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ObjectInfo {
     pub storage_id: u32,
@@ -240,7 +225,7 @@ impl ObjectInfo {
         let size = r.u32()?;
         let _thumb_format = r.u16()?;
         for _ in 0..6 {
-            r.u32()?; // thumb size, thumb w/h, image w/h, bit depth
+            r.u32()?;
         }
         let parent = r.u32()?;
         let _assoc_type = r.u16()?;
@@ -262,7 +247,6 @@ impl ObjectInfo {
     }
 }
 
-/// The allowed values of a property.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PropForm {
     None,
@@ -270,7 +254,6 @@ pub enum PropForm {
     Enum(Vec<PropValue>),
 }
 
-/// The DevicePropDesc dataset (ISO 15740 §5.5.3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PropDesc {
     pub code: u16,
@@ -326,7 +309,6 @@ impl PropDesc {
         }
         Ok(w.0)
     }
-    /// The allowed values, listed (a range is stepped, at most 256 values).
     pub fn choices(&self) -> Vec<PropValue> {
         match &self.form {
             PropForm::None => Vec::new(),

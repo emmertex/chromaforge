@@ -22,11 +22,7 @@ pub fn white_balance(img: &mut Rgb32f, info: &SourceInfo, s: &DevelopSettings) {
     wb_gain(img, info, s, 1.0);
 }
 
-/// The white-balance matrix (linear Rec.2020) for the settings, or `None` when the as-shot white
-/// is kept. A raw source with its camera colour model ([`crate::CameraColor`]) is re-developed for
-/// the new white in camera space, as Lightroom does (so a neutral under the chosen white renders
-/// neutral and saturated colours move as the camera's matrices say); other sources are adapted
-/// with Bradford, luminance-preserving.
+/// Linear Rec.2020 WB matrix, or `None` if as-shot. Raw with [`crate::CameraColor`] re-balances in camera space; others use luminance-preserving Bradford.
 pub fn wb_matrix_for(info: &SourceInfo, s: &DevelopSettings) -> Option<[[f32; 3]; 3]> {
     let (t, tint) = effective_wb(info, s);
     if (t - info.as_shot_temp).abs() < 1e-6 && (tint - info.as_shot_tint).abs() < 1e-6 {

@@ -1,5 +1,4 @@
-//! A whole count of every album (`AlbumTally::of`) keeps each smart album's photos for the pass, so an album testing
-//! another doesn't work its rules out again. The counts must be the ones each album gets counted alone.
+//! `AlbumTally::of` memoizes smart-album membership across a single pass and matches per-album evaluation.
 
 use serde_json::json;
 
@@ -47,8 +46,6 @@ fn path(op: &str, value: &str) -> serde_json::Value {
     json!({"field": "filePath", "op": op, "value": value})
 }
 
-/// Every album's count in `c`, each album counted alone (no pass, rules worked out per photo), but for the collection sets: the tally keeps no count for a set
-/// ([`AlbumTally`]: a set's count would go stale when a collection in it changes).
 fn counted_alone(c: &Catalog) -> Vec<(AlbumId, usize)> {
     let mut v: Vec<_> = c.albums().filter(|a| !a.folder).map(|a| (a.id, c.album_count(a.id))).collect();
     v.sort_unstable();
@@ -98,20 +95,19 @@ fn a_whole_count_equals_each_album_counted_alone() {
     });
     ops.push(Op::AddAlbum { album: smart(22, json!({"match": "all", "rules": [is_not(21), is(3)]})) });
     ops.push(Op::AddAlbum { album: smart(23, json!({"match": "any", "rules": [is(2), is(999), is(1)]})) });
-    // a loop saved anyway (30 ↔ 31), albums that test it from outside (32, 33), and one that tests both worlds
+    // loop (30 ↔ 31) + external dependents (32, 33) + self-ref (34)
     ops.push(Op::AddAlbum { album: smart(30, json!({"rules": []})) });
     ops.push(Op::AddAlbum { album: smart(31, json!({"rules": [is_not(30)]})) });
     ops.push(Op::AddAlbum { album: smart(32, json!({"rules": [is(31), {"field": "rating", "op": "gte", "value": 1}]})) });
     ops.push(Op::AddAlbum { album: smart(33, json!({"rules": [is_not(32), is(11)]})) });
     ops.push(Op::AddAlbum { album: smart(34, json!({"rules": [is(34)]})) });
-    // a chain deeper than the limit on how deep albums may test albums
+    // chain exceeding album-nesting depth limit
     ops.push(Op::AddAlbum { album: smart(100, json!({"rules": [{"field": "rating", "op": "gte", "value": 1}]})) });
     for k in 101..=140u64 {
         ops.push(Op::AddAlbum { album: smart(k, json!({"rules": [is(k - 1)]})) });
     }
     ops.push(Op::AddAlbum { album: smart(141, json!({"rules": [is(140), is_not(11)]})) });
-    // an album past the depth limit that also tests a memoized album directly: where the shared album is read from the
-    // pass near the top, the chain below must still find it answered as it always did (200 ← 231 … 201, height 32)
+    // depth-limit chain (200 ← 231 … 201, height 32) sharing memoized root 200
     ops.push(Op::AddAlbum { album: smart(200, json!({"rules": [{"field": "rating", "op": "gte", "value": 1}]})) });
     for k in 201..=230u64 {
         ops.push(Op::AddAlbum { album: smart(k, json!({"rules": [is(k + 1)]})) });
@@ -145,8 +141,6 @@ fn a_whole_count_equals_each_album_counted_alone() {
     assert_eq!(counted_together(&c), after);
 }
 
-/// The reason for the pass: with an album tested by many, its rules are worked out once per photo, not once per
-/// photo for each album that tests it.
 #[test]
 fn an_album_tested_by_many_is_worked_out_once_a_photo() {
     let mut c = Catalog::new();

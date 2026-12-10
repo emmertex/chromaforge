@@ -295,7 +295,6 @@ pub enum ResizeMode {
 pub struct Resize {
     pub mode: ResizeMode,
     pub value: f32,
-    /// Second dimension for [`ResizeMode::Dimensions`] and [`ResizeMode::WidthHeight`].
     pub height: u32,
     /// Never upscale past the photo's own (cropped) size.
     pub dont_enlarge: bool,
@@ -611,7 +610,6 @@ impl Default for Watermark {
 }
 
 impl Watermark {
-    /// `rotation` in clockwise quarter turns.
     fn quarter_turns(&self) -> u8 {
         match self.rotation {
             90 => 1,
@@ -1101,7 +1099,6 @@ pub struct ExportOptions {
     pub subfolder: String,
     /// When a file of the same name exists in the destination folder.
     pub conflict: Conflict,
-    /// TIFF compression.
     pub tiff_compression: TiffCompression,
     /// DNG export: how the raw data is stored.
     pub dng_compression: DngCompression,
@@ -2815,7 +2812,6 @@ fn original_embeds_xmp_location(bytes: &[u8], label: &str, is_location: fn(&str)
     Ok(found)
 }
 
-/// One exported file.
 pub struct Exported {
     pub file_name: String,
     pub bytes: Vec<u8>,
@@ -3327,7 +3323,6 @@ pub struct ExportPreview {
     /// The HDR rendition of an HDR file ([`ExportOptions::hdr_output`]): linear float in the output
     /// space, SDR white = 1, highlights above it, sharpened and watermarked like the file.
     pub hdr: Option<DeepImage>,
-    /// The output space of `sdr` ([`ExportOptions::effective_space`]).
     pub space: OutputSpace,
     /// What went wrong without failing the render (skipped plug-in filters and the like).
     pub warnings: Vec<String>,
@@ -4400,7 +4395,6 @@ fn card_turn_waiting(src_px: usize, out_px: usize, stop: &dyn Fn() -> bool) -> O
     }
 }
 
-/// Export lanes chosen by [`set_export_lanes`] (`0`: automatic).
 static LANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Render `lanes` photos side by side in exports from now on (`None`: the automatic number). The
@@ -4624,7 +4618,6 @@ struct Queue {
     lane: std::sync::Mutex<Lane>,
     cv: std::sync::Condvar,
     ahead: usize,
-    /// The batch's cancel flag ([`run_batch_cancellable`]).
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Lane threads started.
     lanes: std::sync::atomic::AtomicUsize,
@@ -4635,7 +4628,6 @@ struct Queue {
 
 struct Lane {
     items: Vec<Option<PreparedExport>>,
-    /// The next photo to start.
     next: usize,
     /// Photos handed to the placer so far.
     placed: usize,
@@ -4856,7 +4848,6 @@ struct Placer<'a> {
     stop_on_error: bool,
 }
 
-/// How a photo's result was placed by [`Placer::place`].
 enum Placed {
     /// Its file (path), the file and its sidecars' paths, and the sidecars written.
     Written(String, Vec<String>, Vec<String>),

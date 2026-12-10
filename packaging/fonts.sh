@@ -1,15 +1,13 @@
 # shellcheck shell=bash
-# Font setup for local packaging; sourced after packaging/env.sh.
 prepare_fonts() {
   local font_dir="${CRAFT_FONTS_DIR:-$ROOT/../craft-fonts}"
-  # Relative overrides are documented relative to the workspace, regardless of the caller's cwd.
   case "$font_dir" in
     /*) ;;
     *) font_dir="$ROOT/$font_dir" ;;
   esac
 
   if [[ -z "${CRAFT_FONTS_DIR:-}" ]] && [[ ! -e "$font_dir" ]]; then
-    # Same revision as release.yml. Never update or reset an existing checkout.
+    # Pinned to release.yml rev; never update existing checkout
     local revision=b4ce3ee090ea4b06791e9501ea2f8e6f746d5cd3
     echo "==> downloading craft-fonts ($revision) to $font_dir"
     if ! git clone --no-checkout https://github.com/storytold/craft-fonts "$font_dir" ||
@@ -25,7 +23,7 @@ prepare_fonts() {
   fi
   CRAFT_FONTS_DIR="$(cd "$font_dir" && pwd)" || return 1
   export CRAFT_FONTS_DIR
-  # Fail the build if required faces are missing, rather than ship empty glyph boxes.
+  # Fail if required faces missing
   export CRAFT_FONTS_REQUIRED=1
   echo "==> craft-fonts from $CRAFT_FONTS_DIR"
 }

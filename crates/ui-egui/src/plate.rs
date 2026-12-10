@@ -1,18 +1,13 @@
-//! The identity plate's graphic: an SVG (rasterised with resvg, pure Rust) or a PNG / JPEG file,
-//! fitted to the module bar's height. Loaded once per path and kept as a texture; a file that
-//! can't be read or decoded is an error the command reports, never a panic.
-
 use crate::popup_typeahead::PopupItems;
-/// The largest plate file read (a logo is kilobytes; this bounds a hostile choice).
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_FILE: u64 = 8 << 20;
-/// The plate's pixel height before display scaling (the bar is 44 px; 2× for sharp HiDPI).
+
 pub const PIXEL_HEIGHT: u32 = 64;
-/// The widest plate, in pixels (a banner logo is clipped to this).
+
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const MAX_WIDTH: u32 = 1024;
 
-/// Decode `path` into premultiplied RGBA pixels `PIXEL_HEIGHT` tall (or smaller), keeping its aspect.
 pub fn load(path: &str) -> Result<egui::ColorImage, String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -36,7 +31,6 @@ pub fn rasterise_svg(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     rasterise_svg_fit(bytes, MAX_WIDTH, PIXEL_HEIGHT, &resvg::usvg::Options::default())
 }
 
-/// `bytes` rasterised as large as fits `max_w × max_h` pixels, keeping its aspect.
 #[cfg(not(target_arch = "wasm32"))]
 fn rasterise_svg_fit(bytes: &[u8], max_w: u32, max_h: u32, options: &resvg::usvg::Options) -> Result<egui::ColorImage, String> {
     let tree = resvg::usvg::Tree::from_data(bytes, options).map_err(|e| format!("not a usable SVG: {e}"))?;
@@ -53,9 +47,6 @@ fn rasterise_svg_fit(bytes: &[u8], max_w: u32, max_h: u32, options: &resvg::usvg
     Ok(egui::ColorImage::from_rgba_premultiplied([pw as usize, ph as usize], pixmap.data()))
 }
 
-/// A plug-in's own picture (its manifest's icon or header SVG) rasterised to fit `max_w × max_h`:
-/// untrusted, so it draws only the shapes the document holds; an image it links to (a file on
-/// disk) is never read, and one it embeds (a `data:` URL) is not decoded either.
 pub fn rasterise_untrusted_svg(svg: &str, max_w: u32, max_h: u32) -> Result<egui::ColorImage, String> {
     #[cfg(target_arch = "wasm32")]
     {
@@ -75,7 +66,7 @@ pub fn rasterise_untrusted_svg(svg: &str, max_w: u32, max_h: u32) -> Result<egui
 
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_raster(bytes: &[u8]) -> Result<egui::ColorImage, String> {
-    // fitted into a box twice the plate's height wide-ish: a logo is short and wide
+
     let t = lcc_codecs::decode_thumbnail(bytes, MAX_WIDTH).map_err(|e| format!("not a usable image: {e}"))?;
     let img = t.image;
     if img.width == 0 || img.height == 0 || img.data.len() != img.width.saturating_mul(img.height) {
@@ -83,7 +74,7 @@ fn decode_raster(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     }
     let flat: Vec<u8> = img.data.iter().flatten().copied().collect();
     let full = egui::ColorImage::from_rgba_unmultiplied([img.width, img.height], &flat);
-    // scale to the plate's height (nearest: cheap, once per choice)
+
     let h = (PIXEL_HEIGHT as usize).min(img.height);
     let w = (img.width.saturating_mul(h) / img.height).clamp(1, MAX_WIDTH as usize);
     let mut pixels = Vec::with_capacity(w * h);
@@ -97,8 +88,6 @@ fn decode_raster(bytes: &[u8]) -> Result<egui::ColorImage, String> {
     Ok(egui::ColorImage { size: [w, h], source_size: egui::vec2(w as f32, h as f32), pixels })
 }
 
-/// The plate's texture for `path`, loaded on first use and cached in egui's memory by path.
-/// `None` when it can't be loaded (the command that chose it already said why).
 pub fn texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
     let key = egui::Id::new(("identity-plate-image", path.to_string()));
     if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
@@ -109,21 +98,16 @@ pub fn texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
     tex
 }
 
-/// The open Identity Plate Setup dialog (Edit ▸ Identity Plate Setup…). Its edits apply to the
-/// module bar as they are made; Cancel puts back the plate it opened with.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setup {
-    /// The plate when the dialog opened.
+
     pub before: Box<crate::module::IdentityPlate>,
-    /// "Personalized" is chosen (else the app's own plate).
+
     pub personalized: bool,
-    /// "Use a graphical identity plate" is chosen (possibly before any file is).
+
     pub graphic: bool,
 }
 
-/// `dialog.identityPlateSetup`: `{}` opens the dialog; `{"personalized": bool}` picks the app's
-/// plate (`false` resets it) or a personalised one; `{"close": "ok" | "cancel"}` closes it, Cancel
-/// restoring the plate it opened with.
 pub fn setup_command(app: &mut crate::LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::{Value, json};
     let close = p.get("close").map(|v| v.as_str().ok_or("dialog.identityPlateSetup: close is \"ok\" or \"cancel\"")).transpose()?;
@@ -158,7 +142,6 @@ pub fn setup_command(app: &mut crate::LccApp, p: &serde_json::Value) -> Result<s
     Ok(json!({"open": plate.setup.is_some(), "personalized": plate.setup.as_ref().map(|s| Value::Bool(s.personalized)), "plate": plate}))
 }
 
-/// Draws the Identity Plate Setup dialog while it is open.
 pub fn show_setup(app: &mut crate::LccApp, ctx: &egui::Context) {
     use serde_json::{Value, json};
     let plate = app.ui.identity_plate.clone();
@@ -226,7 +209,7 @@ pub fn show_setup(app: &mut crate::LccApp, ctx: &egui::Context) {
                             actions.push(("view.identityPlate", json!({"kind": "graphic"})));
                         }
                     });
-                    // the preview: the plate on the module bar's colour
+
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 64.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 2.0, t.chrome);
                     let shown = if graphic && plate.graphic().is_none() {
@@ -321,7 +304,7 @@ pub fn show_setup(app: &mut crate::LccApp, ctx: &egui::Context) {
             });
         });
     crate::dialog_frame::ModalLayout::finish(ctx, window_id, shown.as_ref().map(|w| w.response.rect));
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
+
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
@@ -359,7 +342,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn a_plugins_picture_draws_its_own_shapes_only() {
         use super::rasterise_untrusted_svg;
-        // a red square plus images from a file and from embedded data: the square is drawn, the images never are
+
         let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
         let svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 10 10">
@@ -371,7 +354,7 @@ mod tests {
         let img = rasterise_untrusted_svg(&svg, 64, 32).unwrap();
         assert!(img.size[0] <= 64 && img.size[1] <= 32 && img.size[0] == img.size[1], "fits the box, keeps the aspect: {:?}", img.size);
         assert!(img.pixels.iter().all(|p| p.r() > 200 && p.g() < 50 && p.b() < 50), "only the red square is drawn");
-        // hostile documents: an error, never a panic
+
         for bad in [
             "not svg",
             "<svg",
@@ -383,7 +366,7 @@ mod tests {
         ] {
             let _ = rasterise_untrusted_svg(bad, 64, 64);
         }
-        // a huge viewBox is only a scale: the picture still fits the box
+
         let huge = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1e9 5e8"><rect width="1e9" height="5e8" fill="#00f"/></svg>"##;
         if let Ok(img) = rasterise_untrusted_svg(huge, 64, 64) {
             assert!(img.size[0] <= 64 && img.size[1] <= 64, "{:?}", img.size);

@@ -1,6 +1,4 @@
-//! Album order: the children of a folder (or of the top level) are listed folders first, then
-//! alphabetically, until some of them are given a place of their own (`Album.order`); moving an
-//! album to another folder drops its place, and undoing the move brings it back.
+//! Album order: folders first, then alphabetical unless `Album.order` is set; moving drops `order`, undo restores.
 
 use crate::*;
 
@@ -18,8 +16,6 @@ fn place(c: &mut Catalog, id: AlbumId, order: Option<u32>) {
     c.apply(Op::SetAlbumOrder { id, order }).unwrap();
 }
 
-/// Given albums that were never ordered, when they are listed, then folders come first and each
-/// group is alphabetical regardless of case.
 #[test]
 fn children_are_folders_first_then_alphabetical() {
     let mut c = Catalog::new();
@@ -31,8 +27,6 @@ fn children_are_folders_first_then_alphabetical() {
     assert!(!c.album_children_are_ordered(None));
 }
 
-/// Given some children with a place of their own, then they follow it; the others come after, by
-/// name; folders stay ahead of albums.
 #[test]
 fn ordered_children_follow_their_order() {
     let mut c = Catalog::new();
@@ -45,10 +39,9 @@ fn ordered_children_follow_their_order() {
     place(&mut c, a, Some(1));
     assert_eq!(names(&c, None), ["F", "C", "A", "B", "D"]);
     assert!(c.album_children_are_ordered(None));
-    // equal places fall back to the name, so a damaged catalog still lists deterministically
+    // equal places fall back to name (damaged catalog determinism)
     place(&mut c, b, Some(1));
     assert_eq!(names(&c, None), ["F", "C", "A", "B", "D"]);
-    // another container is unaffected
     let inner = add(&mut c, "Z", Some(f), false);
     add(&mut c, "Y", Some(f), false);
     assert_eq!(names(&c, Some(f)), ["Y", "Z"]);
@@ -57,7 +50,6 @@ fn ordered_children_follow_their_order() {
     assert_eq!(names(&c, Some(f)), ["Z", "Y"]);
 }
 
-/// The one-pass map lists every folder's children exactly as `album_children` does.
 #[test]
 fn the_children_map_matches_the_children_of_each_folder() {
     let mut c = Catalog::new();
@@ -77,7 +69,6 @@ fn the_children_map_matches_the_children_of_each_folder() {
     assert!(!map.contains_key(&Some(AlbumId(999))));
 }
 
-/// A place is one undo step, and `None` puts the album back among the alphabetical ones.
 #[test]
 fn a_place_can_be_set_cleared_and_undone() {
     let mut c = Catalog::new();
@@ -90,8 +81,6 @@ fn a_place_can_be_set_cleared_and_undone() {
     assert!(c.apply(Op::SetAlbumOrder { id: AlbumId(999), order: Some(1) }).is_err(), "no such album");
 }
 
-/// Moving to another folder drops the album's place there (it belonged to the old neighbours),
-/// and undoing the move gives it back.
 #[test]
 fn moving_drops_the_place_and_undo_restores_it() {
     let mut c = Catalog::new();
@@ -103,12 +92,10 @@ fn moving_drops_the_place_and_undo_restores_it() {
     assert_eq!((c.album(a).unwrap().parent, c.album(a).unwrap().order), (Some(to), None));
     c.apply(inv).unwrap();
     assert_eq!((c.album(a).unwrap().parent, c.album(a).unwrap().order), (Some(from), Some(3)));
-    // "moving" to where it already is changes nothing
     c.apply(Op::MoveAlbum { id: a, parent: Some(from) }).unwrap();
     assert_eq!(c.album(a).unwrap().order, Some(3));
 }
 
-/// Catalogs written before albums had an order load as they were; an unset order is not written.
 #[test]
 fn albums_without_an_order_load_and_save_unchanged() {
     let old = r#"{"id":4,"name":"Old","parent":null,"folder":false,"photos":[],"cover":null}"#;

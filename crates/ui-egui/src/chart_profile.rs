@@ -1,11 +1,3 @@
-//! Photo ▸ Develop Settings ▸ Create Camera Profile from Color Chart… (LR-PROF-CREATE, LR-PROF-DUAL): the chart photo,
-//! developed and oriented as the app shows it, with the patch grid found on it (corners can be
-//! dragged, with a magnifier; the view zooms and pans), the light, what to match and the name, an
-//! optional second chart photo under another light (picked from the library) for a dual-illuminant
-//! profile, and after building, each light's per-patch ΔE report. Decoding, finding and fitting run on worker threads
-//! with a row in the activity stack ([`crate::tasks::spawn`]); the profile lands among the camera
-//! profiles through [`lcc_engine::chart_profiling::install`].
-
 use crate::popup_typeahead::PopupItems;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -18,41 +10,38 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use crate::state::Dialog;
 
-/// Activity-stack labels (translated by the stack).
 const PREPARING: &str = "Reading the color chart photo";
 const BUILDING: &str = "Creating camera profile";
 
-/// The dialog's choices (`Dialog::ChartProfile`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ChartProfileDialog {
-    /// Profile name: the camera and the light until edited.
+
     pub name: String,
-    /// The name was typed: it is no longer kept up to date with the camera and light.
+
     pub name_edited: bool,
-    /// Each photo's light: `D55` (Daylight / Flash) or `A` (Tungsten).
+
     pub lights: [String; 2],
     pub natural: bool,
-    /// Even out the light on the chart (falloff across the card, glare on the patches).
+
     pub even_light: bool,
-    /// Each photo's chart corners (normalised to its frame) and quarter turns, once known.
+
     pub corners: [Option<[[f64; 2]; 4]>; 2],
     pub turns: [u8; 2],
-    /// Each photo's chart, by key (found by its colours; the ColorChecker 24 until then).
+
     pub charts: [String; 2],
-    /// Which photo the picture shows (0 or 1).
+
     pub slot: usize,
-    /// Which light's report is shown (index into the report's calibrations).
+
     pub report_tab: usize,
 }
 
 impl ChartProfileDialog {
-    /// `slot`'s chart: its key looked up, the ColorChecker 24 when unknown.
+
     pub fn chart(&self, slot: usize) -> &'static camprof::reference::Chart {
         self.charts.get(slot).and_then(|k| camprof::reference::by_key(k)).unwrap_or_else(camprof::chart)
     }
 
-    /// Where `slot`'s chart was found (normalized corners, quarter turns, chart key); an unknown slot is ignored.
     fn set_located(&mut self, slot: usize, corners: [[f64; 2]; 4], turns: u8, chart: &str) {
         if let (Some(c), Some(t), Some(k)) = (self.corners.get_mut(slot), self.turns.get_mut(slot), self.charts.get_mut(slot)) {
             *c = Some(corners);
@@ -61,12 +50,10 @@ impl ChartProfileDialog {
         }
     }
 
-    /// `slot`'s corners, `None` for an unknown slot too.
     fn corners_at(&self, slot: usize) -> Option<[[f64; 2]; 4]> {
         self.corners.get(slot).copied().flatten()
     }
 
-    /// `slot`'s quarter turns, 0 for an unknown slot.
     fn turns_at(&self, slot: usize) -> u8 {
         self.turns.get(slot).copied().unwrap_or(0)
     }
@@ -89,11 +76,8 @@ impl Default for ChartProfileDialog {
     }
 }
 
-/// The dialog's id in what the dialogs remember (`dialog.remember`).
 const REMEMBER: &str = "cameraProfile";
 
-/// A fresh dialog with the lights and look chosen last time (client note 13); the defaults when
-/// nothing (or nothing readable) is remembered.
 fn remembered(app: &LccApp) -> ChartProfileDialog {
     let mut opts = ChartProfileDialog::default();
     let Some(r) = app.session.dialogs.other.get(REMEMBER) else { return opts };
@@ -110,7 +94,6 @@ fn remembered(app: &LccApp) -> ChartProfileDialog {
     opts
 }
 
-/// One chart photo in the dialog.
 pub struct Shot {
     pub photo: Option<PhotoId>,
     pub path: String,
@@ -119,31 +102,29 @@ pub struct Shot {
     pub error: Option<String>,
 }
 
-/// The dialog's photos and results (kept on the app; the choices live in the dialog).
 #[derive(Default)]
 pub struct ChartProfileState {
     pub shots: [Option<Shot>; 2],
-    /// The last profile built here: `profile.createFromChart`'s answer.
+
     pub report: Option<Value>,
     pub error: Option<String>,
-    /// The corner being dragged.
+
     drag: Option<usize>,
-    /// Each photo's zoom and pan.
+
     pub views: [View; 2],
-    /// The second-chart picker, while open.
+
     pub picker: Option<Picker>,
-    /// What the picker found in catalog photos (`None`: no chart).
+
     pub scans: HashMap<PhotoId, Option<cp::ChartScan>>,
-    /// A profile of the name asked for is there: the question shown.
+
     pub clash: Option<Clash>,
-    /// [`fingerprint`] of the last profile built.
+
     pub built: Option<String>,
-    /// The profile menus also list camera profiles made for other bodies of the model.
+
     pub other_bodies: bool,
-    /// "Adopt for This Body" also makes the profile the body's default.
+
     pub adopt_as_default: bool,
-    /// Photos whose body serial was read from their file (imported before serials were kept):
-    /// `true` while the read is under way.
+
     pub serial_reads: HashMap<PhotoId, bool>,
 }
 
@@ -151,7 +132,6 @@ fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
 }
 
-/// Decode a photo for `slot` on a worker thread; the dialog shows it when it is ready.
 fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> Result<Value, String> {
     let Some(entry) = app.chart_profile.shots.get_mut(slot) else { return Err("no such chart slot".into()) };
     *entry = Some(Shot { photo, path: path.clone(), prepared: None, texture: None, error: None });
@@ -168,7 +148,7 @@ fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> 
         move |app, ctx, result| {
             let Some(Some(shot)) = app.chart_profile.shots.get_mut(slot) else { return };
             if shot.path != path {
-                return; // replaced meanwhile
+                return;
             }
             match result {
                 Ok(prep) => {
@@ -182,7 +162,7 @@ fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> 
                     {
                         opts.set_located(slot, corners, turns, &chart.key);
                     }
-                    // the second chart is under the other light: tungsten beside daylight, else daylight
+
                     if slot == 1
                         && let Some(Dialog::ChartProfile { opts }) = &mut app.ui.dialog
                     {
@@ -196,8 +176,6 @@ fn load(app: &mut LccApp, slot: usize, photo: Option<PhotoId>, path: String) -> 
     Ok(json!({"slot": slot, "path": shown}))
 }
 
-/// Open the dialog on the active photo (a raw photo of a ColorChecker); with exactly two photos
-/// selected, the other becomes the second chart.
 pub fn open(app: &mut LccApp) -> Result<Value, String> {
     let mut ids = app.session.targets(&json!({})).map_err(|e| e.to_string())?;
     if let Some(active) = app.session.active()
@@ -214,7 +192,7 @@ pub fn open(app: &mut LccApp) -> Result<Value, String> {
     app.chart_profile = ChartProfileState::default();
     app.ui.dialog = Some(Dialog::ChartProfile { opts: remembered(app) });
     load(app, 0, Some(first), path)?;
-    // exactly two photos selected: the other is the second chart (another light)
+
     if ids.len() == 2
         && let Some(&second) = ids.get(1)
         && let Some(p) = path_of(app, second)
@@ -224,8 +202,6 @@ pub fn open(app: &mut LccApp) -> Result<Value, String> {
     Ok(json!({"photos": ids.len().min(2)}))
 }
 
-/// `cameraProfile.second {id? | path?}`: the second chart photo, under another light: a library
-/// photo, or a file used for the profile only (not imported). Without either, the picker opens.
 pub fn choose_second(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if !matches!(app.ui.dialog, Some(Dialog::ChartProfile { .. })) {
         return Err("the camera profile dialog isn't open".into());
@@ -249,13 +225,11 @@ pub fn choose_second(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     load(app, 1, photo, path)
 }
 
-/// Raw files the second-chart picker offers.
 const RAW_EXTENSIONS: &[&str] = &[
     "dng", "arw", "cr2", "cr3", "nef", "nrw", "raf", "rw2", "orf", "pef", "srw", "x3f", "3fr", "iiq", "erf", "kdc", "mos", "mef", "raw", "rwl",
     "srf", "sr2",
 ];
 
-/// `cameraProfile.removeSecond`: back to a single-light profile.
 pub fn remove_second(app: &mut LccApp) -> Result<Value, String> {
     app.chart_profile.shots[1] = None;
     app.chart_profile.report = None;
@@ -267,8 +241,6 @@ pub fn remove_second(app: &mut LccApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// `cameraProfile.find {slot?}`: look for the chart again; `cameraProfile.turn {slot?}`: patch A01
-/// a corner further round; `cameraProfile.align {slot?}`: move the corners onto the chart.
 pub fn adjust(app: &mut LccApp, command: &str, p: &Value) -> Result<Value, String> {
     let Some(Dialog::ChartProfile { opts }) = &mut app.ui.dialog else { return Err("the camera profile dialog isn't open".into()) };
     let slot = p.get("slot").and_then(Value::as_u64).map_or(opts.slot, |s| s.min(1) as usize);
@@ -299,31 +271,25 @@ fn adjust_in(state: &mut ChartProfileState, opts: &mut ChartProfileDialog, comma
     Ok(json!({"slot": slot, "corners": opts.corners_at(slot), "turns": opts.turns_at(slot), "chart": opts.charts.get(slot)}))
 }
 
-/// A profile of the name asked for is there: what the dialog asks before saving.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clash {
     pub id: String,
     pub name: String,
     pub used_by: usize,
-    /// The name "Keep both" saves under (editable).
+
     pub keep_name: String,
 }
 
-/// Everything that decides what Create Profile makes: while it is unchanged after a build, there
-/// is nothing to build again.
 pub fn fingerprint(app: &LccApp, opts: &ChartProfileDialog) -> String {
     let paths: Vec<Option<String>> = app.chart_profile.shots.iter().map(|s| s.as_ref().map(|s| s.path.clone())).collect();
     json!({"paths": paths, "corners": opts.corners, "turns": opts.turns, "lights": opts.lights, "natural": opts.natural, "name": opts.name.trim()})
         .to_string()
 }
 
-/// The profile Create Profile would make was just made (nothing changed since).
 pub fn is_built(app: &LccApp, opts: &ChartProfileDialog) -> bool {
     app.chart_profile.built.as_deref() == Some(fingerprint(app, opts).as_str())
 }
 
-/// The dialog's Create Profile: when a profile of that name is there for the camera, ask first
-/// ([`Clash`]); else fit on a worker thread, then file the profile and show the report.
 pub fn start_build(app: &mut LccApp, opts: &ChartProfileDialog) -> Result<Value, String> {
     if is_built(app, opts) {
         return Ok(json!({"built": true}));
@@ -331,7 +297,7 @@ pub fn start_build(app: &mut LccApp, opts: &ChartProfileDialog) -> Result<Value,
     if let Some(e) = same_light(app, opts) {
         return Err(e);
     }
-    // the lights and the look are asked the same way next time, in every library (client note 13)
+
     if let Err(e) = app.run("dialog.remember", json!({"dialog": REMEMBER, "choices": {"lights": opts.lights, "natural": opts.natural}})) {
         log::warn!("camera profile: remembering the choices: {e}");
     }
@@ -345,7 +311,6 @@ pub fn start_build(app: &mut LccApp, opts: &ChartProfileDialog) -> Result<Value,
     build_now(app, opts, cp::OnExists::Fail, None)
 }
 
-/// `cameraProfile.resolve {choice: replace | keepBoth | cancel, name?}`: answer the name clash.
 pub fn resolve_clash(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let Some(Dialog::ChartProfile { opts }) = app.ui.dialog.clone() else { return Err("the camera profile dialog isn't open".into()) };
     let Some(clash) = app.chart_profile.clash.take() else { return Err("nothing to decide".into()) };
@@ -392,7 +357,7 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
         even_light: opts.even_light,
     };
     let apply: Vec<PhotoId> = (0..2).filter_map(|i| shot(i).and_then(|s| s.photo)).collect();
-    // the chart photos' bodies start with the new profile
+
     let bodies: Vec<String> = {
         let mut b: Vec<String> = Vec::new();
         for k in apply.iter().filter_map(|id| app.session.catalog.photo(*id).and_then(|p| lcc_engine::profile_bodies::key_of(p))) {
@@ -440,7 +405,6 @@ fn build_now(app: &mut LccApp, opts: &ChartProfileDialog, on_exists: cp::OnExist
     Ok(json!({"started": true}))
 }
 
-/// Whether Create Profile can run now.
 pub fn can_build(app: &LccApp, opts: &ChartProfileDialog) -> bool {
     let ready =
         |i: usize| app.chart_profile.shots.get(i).and_then(|s| s.as_ref()).is_some_and(|s| s.prepared.is_some()) && opts.corners_at(i).is_some();
@@ -453,7 +417,6 @@ pub fn can_build(app: &LccApp, opts: &ChartProfileDialog) -> bool {
         && (app.chart_profile.shots[1].is_none() || ready(1))
 }
 
-/// The name clash, in the dialog: Replace, Keep Both (under an editable name) or Cancel.
 fn clash_panel(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let Some(mut clash) = app.chart_profile.clash.clone() else { return };
@@ -490,7 +453,6 @@ fn clash_panel(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// A Lab (D50) colour as display sRGB.
 fn swatch(lab: &Value) -> egui::Color32 {
     let v = |i: usize| lab.get(i).and_then(Value::as_f64).unwrap_or(0.0);
     let xyz = camprof::color::lab_to_xyz(camprof::Vec3::new(v(0), v(1), v(2)), camprof::color::D50);
@@ -500,22 +462,16 @@ fn swatch(lab: &Value) -> egui::Color32 {
     egui::Color32::from_rgb(e(rgb[0]), e(rgb[1]), e(rgb[2]))
 }
 
-/// The two lights the dialog offers (CLI and MCP take every standard illuminant): DNG's D55 for
-/// daylight and flash, Standard light A for tungsten; both have a definite colour temperature, which
-/// a dual-illuminant profile needs.
 const LIGHTS: &[(&str, &str)] = &[("D55", "Daylight / Flash"), ("A", "Tungsten")];
 
-/// A light as the dialog names it: Daylight / Flash, Tungsten, else its standard name.
 pub fn light_label(v: &str) -> String {
     crate::i18n::tr(LIGHTS.iter().find(|(k, _)| *k == v).map_or(v, |(_, l)| l)).to_string()
 }
 
-/// A profile's illuminant in a report: Daylight, Tungsten, else its standard name.
 fn light_word(v: &str) -> String {
     crate::i18n::tr(&cp::light_word(v)).to_string()
 }
 
-/// What `slot`'s chart's greys measure (information only), with its corners as they are now.
 pub fn estimate(app: &LccApp, opts: &ChartProfileDialog, slot: usize) -> Option<cp::LightEstimate> {
     let prep = app.chart_profile.shots.get(slot)?.as_ref()?.prepared.clone()?;
     let c = opts.corners.get(slot).copied().flatten().and_then(|c| cp::corners_from_normalized(&prep.frame, c))?;
@@ -525,12 +481,10 @@ pub fn estimate(app: &LccApp, opts: &ChartProfileDialog, slot: usize) -> Option<
     )
 }
 
-/// The light `slot` will be profiled for.
 fn resolved_light(_: &LccApp, opts: &ChartProfileDialog, slot: usize) -> Option<String> {
     opts.lights.get(slot).cloned()
 }
 
-/// The light menu: Daylight / Flash or Tungsten.
 fn light_combo(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
     let mut changed = false;
     if !LIGHTS.iter().any(|(k, _)| k == value) {
@@ -549,8 +503,6 @@ fn light_combo(ui: &mut egui::Ui, id: &str, value: &mut String) -> bool {
     changed
 }
 
-/// The chart view's zoom and pan: `zoom` 1 = the whole photo fits, `center` the point of the photo
-/// (0–1 across and down) at the middle of the view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct View {
     pub zoom: f32,
@@ -563,7 +515,6 @@ impl Default for View {
     }
 }
 
-/// How far the chart view zooms in past fitting the photo.
 pub const MAX_ZOOM: f32 = 32.0;
 
 impl View {
@@ -571,14 +522,12 @@ impl View {
         (area.width() / tex[0].max(1) as f32).min(area.height() / tex[1].max(1) as f32)
     }
 
-    /// Where the photo lies on screen.
     pub fn image_rect(&self, area: egui::Rect, tex: [usize; 2]) -> egui::Rect {
         let s = Self::fit_scale(area, tex) * self.zoom;
         let size = egui::vec2(tex[0] as f32 * s, tex[1] as f32 * s);
         egui::Rect::from_min_size(area.center() - egui::vec2(self.center[0] * size.x, self.center[1] * size.y), size)
     }
 
-    /// Keep the photo covering the view where it can (centred where it is smaller).
     fn clamp(&mut self, area: egui::Rect, tex: [usize; 2]) {
         let size = self.image_rect(area, tex).size();
         for (c, (view, img)) in self.center.iter_mut().zip([(area.width(), size.x), (area.height(), size.y)]) {
@@ -591,7 +540,6 @@ impl View {
         }
     }
 
-    /// Zoom by `factor`, keeping the photo point under `anchor` where it is.
     pub fn zoom_about(&mut self, area: egui::Rect, tex: [usize; 2], factor: f32, anchor: egui::Pos2) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
@@ -606,30 +554,24 @@ impl View {
         self.clamp(area, tex);
     }
 
-    /// Move the photo by `delta` screen points.
     pub fn pan(&mut self, area: egui::Rect, tex: [usize; 2], delta: egui::Vec2) {
         let size = self.image_rect(area, tex).size();
         self.center = [self.center[0] - delta.x / size.x.max(1.0), self.center[1] - delta.y / size.y.max(1.0)];
         self.clamp(area, tex);
     }
 
-    /// The zoom at which one pixel of the photo is one pixel of the screen.
     pub fn actual_zoom(&self, area: egui::Rect, tex: [usize; 2], pixels_per_point: f32) -> f32 {
         1.0 / (Self::fit_scale(area, tex) * pixels_per_point.max(0.1)).max(1e-6)
     }
 
-    /// 100 %, about the view's middle.
     pub fn set_actual(&mut self, area: egui::Rect, tex: [usize; 2], pixels_per_point: f32) {
         self.zoom = self.actual_zoom(area, tex, pixels_per_point).min(MAX_ZOOM);
         self.clamp(area, tex);
     }
 }
 
-/// The size of the chart view.
 const VIEW_SIZE: egui::Vec2 = egui::vec2(640.0, 430.0);
 
-/// `cameraProfile.zoom {mode: fit | actual | in | out, slot?}`: the chart view's zoom (in / out
-/// about the middle).
 pub fn zoom(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let Some(Dialog::ChartProfile { opts }) = &app.ui.dialog else { return Err("the camera profile dialog isn't open".into()) };
     let slot = p.get("slot").and_then(Value::as_u64).map_or(opts.slot, |s| s.min(1) as usize);
@@ -654,8 +596,6 @@ pub fn zoom(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"zoom": view.zoom, "center": view.center}))
 }
 
-/// The picture: the developed photo with the patch grid and draggable corners; wheel zooms, right
-/// / middle (or Space +) drag pans, double-click fits; a magnifier shows the corner being placed.
 fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let (area, response) = ui.allocate_exact_size(VIEW_SIZE, egui::Sense::click_and_drag());
@@ -670,7 +610,7 @@ fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
         return;
     };
     let size = tex.size();
-    // zoom and pan
+
     let Some(view) = app.chart_profile.views.get_mut(slot) else { return };
     if response.hovered() {
         let (pinch, smooth, at) = ui.input(|i| (i.zoom_delta(), i.smooth_scroll_delta.y, i.pointer.hover_pos()));
@@ -695,7 +635,7 @@ fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     }
     let img = view.image_rect(area, size);
     painter.image(tex.id(), img, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-    // frame (normalised) ↔ screen, through the photo's orientation
+
     let to_screen = |p: [f64; 2]| {
         let d = prep.to_display(p);
         egui::pos2(img.min.x + d[0] as f32 * img.width(), img.min.y + d[1] as f32 * img.height())
@@ -703,7 +643,7 @@ fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let from_screen = |q: egui::Pos2| {
         prep.from_display([f64::from((q.x - img.min.x) / img.width().max(1.0)), f64::from((q.y - img.min.y) / img.height().max(1.0))])
     };
-    // dragging a corner (left button, without Space)
+
     if response.drag_started_by(egui::PointerButton::Primary)
         && !space
         && let (Some(at), Some(c)) = (response.interact_pointer_pos(), opts.corners_at(slot))
@@ -737,7 +677,7 @@ fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
         );
         return;
     };
-    // the patch grid: the squares sampled, A01 marked
+
     let Some(px) = cp::corners_from_normalized(&prep.frame, corners) else { return };
     let chart = opts.chart(slot);
     let turns = opts.turns_at(slot) % 4;
@@ -761,14 +701,13 @@ fn picture(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
         painter.circle(p, 6.0, egui::Color32::from_black_alpha(140), egui::Stroke::new(2.0, egui::Color32::WHITE));
         crate::widgets::register(ui.ctx(), format!("chartProfile.corner{i}"), egui::Rect::from_center_size(p, egui::vec2(12.0, 12.0)));
     }
-    // the magnifier: the corner being dragged, else one the pointer rests on
+
     let hovered = ui.input(|i| i.pointer.hover_pos()).and_then(|at| ring.iter().position(|p| p.distance(at) < 10.0));
     if let Some(&at) = app.chart_profile.drag.or(hovered).and_then(|i| ring.get(i)) {
         magnifier(&painter, area, img, &tex, at, &t);
     }
 }
 
-/// A 4× close-up of the photo around `at`, in the view's corner away from it.
 fn magnifier(painter: &egui::Painter, area: egui::Rect, img: egui::Rect, tex: &egui::TextureHandle, at: egui::Pos2, t: &crate::theme::Tokens) {
     const SIDE: f32 = 150.0;
     const POWER: f32 = 4.0;
@@ -789,7 +728,6 @@ fn magnifier(painter: &egui::Painter, area: egui::Rect, img: egui::Rect, tex: &e
     crate::widgets::register(painter.ctx(), "chartProfile.magnifier", rect);
 }
 
-/// One light's per-patch report: the chart (reference above, profile below) and each patch's ΔE.
 fn report_grid(ui: &mut egui::Ui, cal: &Value) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let patches = cal["patches"].as_array().cloned().unwrap_or_default();
@@ -821,20 +759,16 @@ fn report_grid(ui: &mut egui::Ui, cal: &Value) {
     });
 }
 
-/// The in-dialog chooser of the second chart photo: catalog photos of the same camera (or all), the
-/// ones with a chart (found in the background) first.
 #[derive(Default)]
 pub struct Picker {
     pub all_cameras: bool,
     pub search: String,
 }
 
-/// Activity label of the background chart search.
 const SCANNING: &str = "Looking for color charts";
-/// At most this many photos are looked through for charts.
+
 const SCAN_LIMIT: usize = 300;
 
-/// A catalog photo the picker offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Candidate {
     pub id: PhotoId,
@@ -842,14 +776,10 @@ pub struct Candidate {
     pub file_name: String,
     pub captured: Option<String>,
     pub camera: String,
-    /// `None`: not looked at yet; `Some(None)`: no chart.
+
     pub scan: Option<Option<cp::ChartScan>>,
 }
 
-/// The photos the second-chart picker offers, best first: raw files (not the first chart), of the
-/// first chart's camera unless `all_cameras`, matching `search`; those with a chart first, among
-/// them those under another light than `first_light` (an illuminant name) first, then the ones not
-/// looked at yet, then those without a chart.
 pub fn candidates(app: &LccApp, all_cameras: bool, search: &str, first_light: Option<&str>) -> Vec<Candidate> {
     let first = app.chart_profile.shots[0].as_ref();
     let first_id = first.and_then(|s| s.photo);
@@ -884,7 +814,6 @@ pub fn candidates(app: &LccApp, all_cameras: bool, search: &str, first_light: Op
     out
 }
 
-/// Look for charts in the candidates not looked at yet, on a worker thread (one activity row).
 fn scan_candidates(app: &mut LccApp, list: &[Candidate]) {
     if app.tasks.is_running(SCANNING) {
         return;
@@ -911,7 +840,6 @@ fn scan_candidates(app: &mut LccApp, list: &[Candidate]) {
     );
 }
 
-/// Looks for a chart in each photo of `todo` in turn, until `stopped()` says so → what it looked at.
 fn scan_until(todo: Vec<(PhotoId, String)>, stopped: &dyn Fn() -> bool) -> Vec<(PhotoId, Option<cp::ChartScan>)> {
     let mut found = Vec::with_capacity(todo.len());
     for (id, path) in todo {
@@ -922,8 +850,6 @@ fn scan_until(todo: Vec<(PhotoId, String)>, stopped: &dyn Fn() -> bool) -> Vec<(
     }
     found
 }
-
-/// `cameraProfile.pickSecond`: open the picker (`{close: true}` closes it).
 pub fn pick_second(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if !matches!(app.ui.dialog, Some(Dialog::ChartProfile { .. })) {
         return Err("the camera profile dialog isn't open".into());
@@ -938,10 +864,9 @@ pub fn pick_second(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"candidates": list.len()}))
 }
 
-/// The picker, in place of the chart view.
 fn picker(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
-    // (as wide as the chart view it stands in for: the dialog keeps its size)
+
     ui.set_min_width(VIEW_SIZE.x);
     ui.set_max_width(VIEW_SIZE.x);
     let Some(state) = app.chart_profile.picker.as_mut() else { return };
@@ -977,7 +902,7 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let rescan = state.all_cameras != all;
     state.all_cameras = all;
     state.search = search.clone();
-    // (photos whose greys measure another light than the first chart's first)
+
     let first_light = estimate(app, opts, 0).map(|e| e.illuminant.to_string());
     let list = candidates(app, all, &search, first_light.as_deref());
     if rescan {
@@ -1049,7 +974,6 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     }
 }
 
-/// Browse for a second chart photo that isn't in the library (not imported).
 fn browse_second(app: &mut LccApp) -> Result<Value, String> {
     let request = crate::pick::PickRequest::file(crate::i18n::tr("Second Color Chart Photo"), crate::i18n::tr("Raw photos"), RAW_EXTENSIONS);
     match crate::pick::ask(app, "cameraProfile.second", &json!({}), "path", request, |svc| svc.pick_files.as_mut().map(|f| f())) {
@@ -1061,8 +985,6 @@ fn browse_second(app: &mut LccApp) -> Result<Value, String> {
     }
 }
 
-/// The profile name the dialog suggests ([`cp::default_name`]): the camera and body, the light(s),
-/// the mode and the first chart's date.
 fn suggested_name(app: &LccApp, opts: &ChartProfileDialog) -> Option<String> {
     let first = app.chart_profile.shots[0].as_ref()?.prepared.clone()?;
     let mut lights = vec![resolved_light(app, opts, 0)?];
@@ -1073,7 +995,6 @@ fn suggested_name(app: &LccApp, opts: &ChartProfileDialog) -> Option<String> {
     Some(cp::default_name(&first, &lights, opts.natural))
 }
 
-/// One photo's light: the menu, and a note when the camera doesn't say.
 fn light_row(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog, slot: usize) {
     let t = crate::theme::Tokens::get(ui.ctx());
     if !app.chart_profile.shots.get(slot).and_then(Option::as_ref).is_some_and(|s| s.prepared.is_some()) {
@@ -1083,7 +1004,7 @@ fn light_row(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog,
     if light_combo(ui, &format!("chartProfileLight{slot}"), light) {
         app.chart_profile.report = None;
     }
-    // what the greys measure, for information (never chosen from: a camera's colour isn't a light meter)
+
     if let Some(e) = estimate(app, opts, slot) {
         ui.label(
             egui::RichText::new(crate::i18n::tr_format!("The chart's greys measure about {cct:.0} K", cct = (e.cct / 100.0).round() * 100.0))
@@ -1092,7 +1013,6 @@ fn light_row(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog,
     }
 }
 
-/// Both charts set to the same light: the build would be refused.
 pub fn same_light(app: &LccApp, opts: &ChartProfileDialog) -> Option<String> {
     (app.chart_profile.shots[1].is_some() && opts.lights[0] == opts.lights[1]).then(|| {
         let other = LIGHTS.iter().find(|(k, _)| *k != opts.lights[0]).map_or("", |(k, _)| k);
@@ -1104,7 +1024,6 @@ pub fn same_light(app: &LccApp, opts: &ChartProfileDialog) -> Option<String> {
     })
 }
 
-/// The dialog body.
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut ChartProfileDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
     let has_second = app.chart_profile.shots[1].is_some();
@@ -1316,7 +1235,7 @@ mod view_tests {
         let r = v.image_rect(AREA, TEX);
         let q = (at - r.min) / r.size();
         assert!((p - q).length() < 1e-3, "{p:?} vs {q:?}");
-        // never past fitting, never past MAX_ZOOM, never NaN
+
         v.zoom_about(AREA, TEX, 1e-6, at);
         assert!(v.zoom <= 1.0 + 1e-4);
         v.zoom_about(AREA, TEX, 1e9, at);
@@ -1334,7 +1253,7 @@ mod view_tests {
         v.set_actual(AREA, TEX, 2.0);
         let r = v.image_rect(AREA, TEX);
         assert!((r.width() * 2.0 - TEX[0] as f32).abs() < 0.5, "{r:?}");
-        // a photo smaller than the view at fit is centred
+
         let mut small = View::default();
         small.pan(AREA, TEX, egui::vec2(50.0, 50.0));
         assert_eq!(small.center, [0.5, 0.5]);
@@ -1345,8 +1264,6 @@ mod view_tests {
 mod remember_tests {
     use super::*;
 
-    /// Client note 13: the camera profile creator opens with the lights and look chosen last time;
-    /// anything unreadable is the defaults.
     #[test]
     fn the_dialog_opens_with_the_last_choices() {
         let services = crate::Services { png: None, ..Default::default() };

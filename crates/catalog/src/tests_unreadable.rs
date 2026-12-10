@@ -1,7 +1,4 @@
-//! Records in `catalog.redb` that a load can't decode (a deserialization change in a build, a value written as
-//! `null`): the load skips them and opens the rest, and nothing that rewrites the store from what was loaded may
-//! delete them (Optimise, the full rewrite after another writer changed the store, the scheduled backup's
-//! optimise). They are counted, so the user can be told and the integrity test sees them.
+//! Unreadable `catalog.redb` records: skipped on open, counted, and preserved across rewrites.
 
 use std::path::Path;
 
@@ -17,14 +14,12 @@ const COLLECTIONS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::ne
 const STACKS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("stacks");
 const PREVIEWS: redb::TableDefinition<u64, &[u8]> = redb::TableDefinition::new("previews");
 
-/// What an unreadable record holds (cut-off JSON).
 const DAMAGED: &[u8] = b"{\"damaged\":";
 
 fn open(dir: &Path) -> (Journal, Catalog, LoadReport) {
     Journal::open(Box::new(FsStore::open(dir).unwrap())).unwrap()
 }
 
-/// A library of `n` photos (with an album, a stack and a preview entry), checkpointed and closed.
 fn library(tag: &str, n: u64) -> Scratch {
     let s = Scratch::new(tag);
     let (mut j, mut c, _) = open(s.path());
@@ -33,8 +28,7 @@ fn library(tag: &str, n: u64) -> Scratch {
     s
 }
 
-/// Replace the last record of `table` with bytes no build decodes; returns its key. (In a [`library`] of 6 photos
-/// or more, the last photo is in no album or stack.)
+/// Replace last record of `table` with `DAMAGED`; returns its key. (For `n >= 6`, last photo is in no album/stack.)
 fn damage(dir: &Path, table: redb::TableDefinition<u64, &[u8]>) -> u64 {
     let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
     let w = db.begin_write().unwrap();
@@ -48,7 +42,6 @@ fn damage(dir: &Path, table: redb::TableDefinition<u64, &[u8]>) -> u64 {
     key
 }
 
-/// The record `key` of `table` as it is on disk now.
 fn stored(dir: &Path, table: redb::TableDefinition<u64, &[u8]>, key: u64) -> Option<Vec<u8>> {
     let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
     let r = db.begin_read().unwrap();
@@ -90,8 +83,6 @@ fn a_readable_store_has_no_unreadable_records() {
     j.optimize(&c).expect("a store the load read whole is optimised as before");
 }
 
-/// Optimise rewrites the store from the catalog in memory: a record the load skipped would be deleted for good. It
-/// is refused, nothing is changed, and the library goes on saving as before.
 #[test]
 fn optimise_keeps_a_record_the_load_could_not_read() {
     let s = library("unreadable-optimise", 6);
@@ -115,10 +106,6 @@ fn optimise_keeps_a_record_the_load_could_not_read() {
     assert_eq!(r.unreadable, 1);
 }
 
-/// A checkpoint that finds the store changed by another writer since it was loaded rewrites it whole from memory. With
-/// a record the load skipped, that would delete it: the checkpoint is refused instead (the changes stay in the log).
-/// The open that upgrades a store an older build wrote keeps the count of what its load skipped, so Optimise is
-/// refused there too.
 #[test]
 fn optimise_after_an_upgrade_on_open_keeps_a_record_the_load_could_not_read() {
     let s = library("unreadable-upgrade", 6);
@@ -153,10 +140,6 @@ fn a_store_changed_by_another_writer_keeps_a_record_the_load_could_not_read() {
     assert_eq!(stored(s.path(), PHOTOS, key).as_deref(), Some(DAMAGED), "the record is still there, as it was");
 }
 
-/// The integrity report counts the records the load could not read, whatever their table, beside `ok()`. `ok()` is
-/// unchanged by them (the backup's integrity test goes by it, and
-/// `the_scheduled_backup_keeps_a_record_the_load_could_not_read` needs a library with an unreadable collection to be
-/// backed up): it fails for an unreadable photo only because the photo counts differ.
 #[test]
 fn the_integrity_report_counts_unreadable_records_of_every_table() {
     for (name, table, photo) in
@@ -175,8 +158,6 @@ fn the_integrity_report_counts_unreadable_records_of_every_table() {
     assert_eq!(j.check_integrity(&c).unwrap().unreadable_records, 0);
 }
 
-/// The exit-time backup with "optimise" on: the backup is made, the optimise that would delete the skipped record
-/// is left out (the backup's integrity test, `ok()`, only sees photo records, so an unreadable album gets past it).
 #[test]
 fn the_scheduled_backup_keeps_a_record_the_load_could_not_read() {
     let s = library("unreadable-backup", 6);
@@ -196,7 +177,6 @@ fn the_scheduled_backup_keeps_a_record_the_load_could_not_read() {
     assert_eq!(stored(s.path(), COLLECTIONS, key).as_deref(), Some(DAMAGED), "the record is still there, as it was");
 }
 
-/// Replace record `key` of `table` with bytes no build decodes.
 fn damage_key(dir: &Path, table: redb::TableDefinition<u64, &[u8]>, key: u64) {
     let db = redb::Database::open(dir.join(DB_FILE)).unwrap();
     let w = db.begin_write().unwrap();
@@ -210,7 +190,6 @@ fn damage_key(dir: &Path, table: redb::TableDefinition<u64, &[u8]>, key: u64) {
 
 const META: redb::TableDefinition<&str, &[u8]> = redb::TableDefinition::new("meta");
 
-/// Open, make an edit, save and reopen: the edit is written and what the unreadable record belongs to is not touched.
 fn edit_save_reopen(dir: &Path) -> (LoadReport, LoadReport) {
     let (mut j, mut c, first) = open(dir);
     let id = c.photos().next().unwrap().id;
@@ -223,9 +202,6 @@ fn edit_save_reopen(dir: &Path) -> (LoadReport, LoadReport) {
     (first, second)
 }
 
-/// A record the load could not read is not a record that is gone: the open prunes, cuts and renumbers nothing, so the
-/// stack a photo belonged to (one unreadable member), or the folder an album sits in (one unreadable folder), is exactly as
-/// stored after an edit, a save and a reopen. One record is enough: the commonest case of damage.
 #[test]
 fn one_unreadable_record_leaves_the_stack_and_the_folder_it_belonged_to_alone() {
     // an unreadable stack member
@@ -263,9 +239,6 @@ fn one_unreadable_record_leaves_the_stack_and_the_folder_it_belonged_to_alone() 
     assert_eq!(c.album(child).unwrap().parent, Some(folder));
 }
 
-/// The head record's id counters can lag behind the store (damage to it, or a store a foreign writer touched). An id
-/// that belongs to a record the load could not read is still in use: the counters are lifted past every key of the
-/// photos, collections and stacks tables, so the next ids are new and the next save doesn't write over those records.
 #[test]
 fn the_counters_lie_past_the_ids_of_records_that_could_not_be_read() {
     let s = library("unreadable-counters", 6);
@@ -313,8 +286,6 @@ fn the_counters_lie_past_the_ids_of_records_that_could_not_be_read() {
     }
 }
 
-/// A collection or stack filed under a key that is not its own id is left in the store, counted, and never put over the
-/// record of its real key (the later key used to win silently).
 #[test]
 fn a_misfiled_record_never_replaces_the_record_of_its_real_key() {
     let s = library("misfiled", 6);
@@ -353,8 +324,6 @@ fn a_misfiled_record_never_replaces_the_record_of_its_real_key() {
     assert!(String::from_utf8_lossy(&stored(s.path(), COLLECTIONS, album.0 + 8).unwrap()).contains("Impostor"), "the misfiled record is kept");
     assert_eq!(stored(s.path(), STACKS, stack.0), Some(real_stack));
 }
-/// What reading another native catalog could not read is kept in the report, next to the legacy-library counters: an import
-/// from a store with unreadable records brings less, and says so.
 #[test]
 fn reading_another_catalog_reports_the_records_it_could_not_read() {
     let s = library("unreadable-import", 6);

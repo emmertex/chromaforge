@@ -1,25 +1,6 @@
-//! The develop pipeline on the GPU (wgpu compute, WGSL kernels).
-//!
-//! The CPU pipeline (`lcc-pipeline`) is the reference: every kernel here is a port of a CPU
-//! stage, both read the same resolved parameters ([`lcc_pipeline::Plan`],
-//! [`lcc_pipeline::finish::FinishParams`]), and the equivalence tests (`tests/`) render the
-//! same settings on both and bound the difference in 8-bit sRGB. Stages without a kernel run on the
-//! CPU inside the same render (per-stage hybrid); see `docs/gpu-pipeline.md`.
-//!
-//! Which backends wgpu may load (DX12 only on Windows; `{ENV_PREFIX}_GPU_BACKEND`, `WGPU_BACKEND`) and
-//! the crash sentinel around device creation: [`backend`] (issue #136). Device creation has a time
-//! limit (`{ENV_PREFIX}_GPU_INIT_TIMEOUT`, issue #3068, see `init.rs`).
-//!
-//! Use [`render`]: it returns `None` when the GPU is unavailable, disabled (`{ENV_PREFIX}_GPU=0`,
-//! `{ENV_PREFIX}_GPU_BACKEND=off` or [`set_enabled`]), the render does not fit the device, or the device reported an error, ran out
-//! of memory or returned an incomplete image — callers then render on the CPU. [`try_render`] is
-//! the same call reporting why *this* render fell back ([`Fallback`]); [`unavailable_reason`] and
-//! [`last_fallback`] (the latest fallback in the process) feed the status displays (`ui.inspect` →
-//! `perf.gpuReason` / `perf.gpuFallback`).
-//! The browser build has no GPU path yet (WebGPU device creation is asynchronous): everything here
-//! compiles to the CPU fallback on wasm32.
-//!
-//! Before the process ends: [`begin_shutdown`], then [`wait_idle`] (issue #620, see `exit.rs`).
+//! GPU develop pipeline (wgpu compute, WGSL kernels); CPU (`lcc-pipeline`) is the reference, with per-stage hybrid fallback.
+//! Returns `None` on unavailable/disabled/error/OOM so callers fall back to CPU; wasm32 compiles to CPU fallback.
+//! Call [`begin_shutdown`] then [`wait_idle`] before process exit (#620).
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 

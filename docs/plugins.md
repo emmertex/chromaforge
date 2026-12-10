@@ -1,383 +1,100 @@
-# Plug-ins (plugins): SDK, ABI v1
+# Plug-ins: SDK, ABI v1
 
-The app runs plug-ins as WebAssembly modules in a sandbox: `wasmi`, a pure-Rust interpreter (crate
-`crates/plugins`, `lcc-plugins`). A plug-in can only do what the user grants it. Lightroom Lua
-plug-ins are not supported.
+Sandboxed WebAssembly modules executed via `wasmi` (`crates/plugins`, `lcc-plugins`). Lightroom Lua plug-ins are unsupported.
 
-## What a plug-in can add
+## Contributions & Manifest Capabilities
 
-| Contribution | Manifest | Request it receives |
+| Contribution | Manifest | Hook request / behaviour |
 |---|---|---|
-| Menu commands, optionally with a dialog | `commands: [{id, label, menu, dialog, prepare?, job?}]` (`job: true`: see [Jobs](#jobs-long-commands-with-progress)) | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` (`source`: see [Adding files to the library](#adding-files-to-the-library); see [Settings, remembered values and prepare steps](#settings-remembered-values-and-prepare-steps)) |
-| Quick settings bar buttons | `quickAction: true` on a command (at most 4 a plug-in; host feature `quickActions`) | the command's own `{"hook":"command",…}` request, exactly as from its menu item (see [Quick actions](#quick-actions)) |
-| Settings (the plug-in's page in the Plug-in Manager) | `settings: [{key, label, type, …, prepare?}]` | none, or `{"hook":"settings.prepare"}` when a field has `prepare: true`; the plug-in reads them with `settings.get` |
-| Export post-processing | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; the exported files are lent to the call for reading and writing |
-| Metadata and keyword suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
-| Import preparation (each file, before it is read) | `hooks.beforeImport: true` | `{"hook":"beforeImport","path","size","source"}`, with `importFiles` also `"mode"`, `"attended"`, `"tmpDir"`, `"original"?`, `"previous"?`; the reply may replace the file or skip it (see [Import hooks](#import-hooks)) |
-| Queued work (a job handler) | `hooks.job: true` (host feature `jobSpawn`) | `{"hook":"job","label","state"}` for each item queued with `job.spawn`, run as a job; a reply `{"continue": state}` calls it again (see [Queued work](#queued-work-jobspawn)) |
-| Watched folders (new files in a folder) | `hooks.watch: true` (host feature `watch`) | `{"hook":"watch","watch","path","files":[{path, size}]}` when files come in a folder a command started watching with `watch.start`; the files are lent for reading (see [Background work](#background-work-watch-and-timers)) |
-| Timers | `hooks.timer: true` (host feature `timers`) | `{"hook":"timer","timer","everySeconds"}` every interval of a timer a command started with `timer.start` (see [Background work](#background-work-watch-and-timers)) |
-| Imported batches | `hooks.afterImport: true` | `{"hook":"afterImport","photos":[photo.inspect JSON],"source"}`, each photo with `import {from, replacedFrom?, replacementFailed?, sidecars, companion}` (`importFiles`; see [Import hooks](#import-hooks)) |
-| A publish service (kind `plugin:<id>` in `publish.addService`) | `publish: {id, name}` | `{"hook":"publish.upload","service","item":{path, photo, title, caption, keywords, remoteId?}}` → `{remoteId, url?}`; `{"hook":"publish.delete","service","remoteId"}`; with `batch: true` (host feature `publishBatch`) also `{"hook":"publish.begin","service","counts"}` → `{context?}` before a run and `{"hook":"publish.end","service","results","cancelled"}` → `{url?}` after it (see [Whole runs](#whole-runs-publishbatch)) |
-| Export destinations ("Then send to" in the Export dialog) | `exportDestinations: [{id, name, dialog}]` | `{"hook":"export.destination","destination","args","files":[{path, photo}]}` after the files are written and the export hooks ran; the files are lent to the call; a `message` in the reply is shown |
-| Programs it starts (an installed tool, such as a raw converter) | `permissions.programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `{"hook":"program.end","run","program","status","code","tmpDir"}` when a run started with `program.start` ends; `program.run` waits for the run instead (see [Programs](#programs)) |
-| Custom metadata fields (Metadata panel ▸ Plug-in fields) | `metadataFields: [{key, label, type, …, readOnly?}]` | none: the values are the plug-in's namespace entries under each field's `key` (`ns.set {photo, key, value}`); the user edits them in the panel on every selected photo (`plugin.setField {ids}`; differing values read `< mixed >`), read-only ones only the plug-in sets. The plug-in's data stays the source; the app keeps an in-memory index of it (`Photo.plugin_fields`, never saved with the catalog, so its format is unchanged: rebuilt when a library opens and after every plug-in command and export hook): Library filter text search finds the values (`key:value` for one field), smart-album and filter rules test them as `plugin:<id>/<key>` (Rules ▸ Plug-in Fields; text operators, number fields compare as numbers: is ≥, is between, …), and XMP sidecars carry them as `lcpf:fields` (a bag of `{lcpf:plugin, lcpf:key, lcpf:value}`, namespace `<homepage>/ns/plugin-fields/1.0/`, from `homepage` in `brand.toml`) when metadata is saved, and give them back to the plug-in's data on import, Synchronize Folder and Read Metadata from File (installed, enabled plug-ins only; read-only fields included; values the field doesn't take are skipped) |
+| Menu commands | `commands: [{id, label, menu?, dialog?, prepare?, job?, quickAction?}]` | `{"hook":"command","command","args","selection","source"}`; with `prepare: true`, first `{"hook":"command.prepare","command","selection","source"}` |
+| Quick settings bar | `quickAction: true` (max 4/plug-in, `MAX_QUICK_ACTIONS`; feature `quickActions`) | Runs same `command` hook (`plugins.runItem {plugin, command}`); `view.quickSettings` lists `plugin:<id>/<command>`; dropped first if bar too narrow |
+| Settings | `settings: [{key, label, type, …, prepare?}]` (max 32; feature `settings`) | `{"hook":"settings.prepare"}` if `prepare: true`; read via `settings.get` |
+| Export hook | `hooks.export: true` | `{"hook":"export","files":[{path, photo}]}`; files lent read/write |
+| Metadata suggestions | `hooks.metadata: true` | `{"hook":"metadata","photos":[photo.inspect JSON]}` → `{"suggestions":[{photo, fields?, keywords?}]}` |
+| Import hooks | `hooks.beforeImport: true`, `hooks.afterImport: true` | See [Import hooks](#import-hooks) |
+| Queued work | `hooks.job: true` (feature `jobSpawn`) | `{"hook":"job","label","state"}`; reply `{"continue": state}` loops; see [Queued work](#queued-work-jobspawn) |
+| Folder watch / timers | `hooks.watch: true` (`watch`), `hooks.timer: true` (`timers`) | `{"hook":"watch","watch","path","files":[{path, size}]}` (lent read-only); `{"hook":"timer","timer","everySeconds"}` |
+| Publish service | `publish: {id, name, comments?, batch?}` | Kind `plugin:<id>` in `publish.addService`; `publish.upload`, `publish.delete`, optional `publish.comments` / `publish.begin` / `publish.end` |
+| Export destinations | `exportDestinations: [{id, name, dialog?}]` (max 16) | `{"hook":"export.destination","destination","args","files":[{path, photo}]}` (lent read/write; `message` shown) |
+| External programs | `permissions.programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `{"hook":"program.end","run","program","status","code","tmpDir"}` for `program.start` |
+| Custom metadata fields | `metadataFields: [{key, label, type, …, readOnly?}]` (max 32) | Backed by plug-in namespace (`ns.set {photo, key, value}`); UI edits via `plugin.setField {ids}` (`< mixed >` on conflict); in-memory `Photo.plugin_fields` index (rebuilt on open/command/export hook) supports `key:value` search & `plugin:<id>/<key>` rules; XMP sidecar `lcpf:fields` bag (`<homepage>/ns/plugin-fields/1.0/`) |
 
-**Its own pictures.** A plug-in's manifest may carry an `"icon"` and a `"header"`, as a pixel
-filter's does ([A filter's own pictures](#pixel-filters-photocraft-abi)): the icon, a square SVG,
-in place of the one the Plug-in Manager draws from the id; the header (`"<svg…>"`, or `{"dark":
-"<svg…>", "light": "<svg…>"}`) in place of the plug-in's name on its page in the Plug-in Manager,
-and above the title of its command dialogs. The same rules apply: at most 24 KiB each, within the
-manifest's 64 KiB, drawn as untrusted documents (their own shapes only), and a picture that isn't
-an SVG document is dropped, and named in a plug-in's log and in `plugin.inspectFile`'s `dropped` (`icon: not an SVG
-document of at most 24 KiB`, `header.light: …`). `plugin.list` shows `icon` and `header` as booleans, and
-`plugin.picture {id, picture?, theme?}` gives the SVG text of an installed one, for plug-ins and pixel filters alike.
-`plugin.inspectFile` gives a file's pictures before it is installed, as `manifest.icon` (the SVG text or `null`) and
-`manifest.header` (`{dark, light}`, each the SVG text or `null`; `null` for none).
-The host feature `pictures` names them (a plug-in may require it; one that just looks better with
-them needn't, as an older host ignores them).
+### Pictures & About Metadata
+- **Pictures (feature `pictures`):** Optional `"icon"` (square SVG) and `"header"` (`"<svg…>"` or `{"dark":…,"light":…}`) ≤ 24 KiB each within 64 KiB manifest; untrusted SVG (own shapes only, no linked/embedded images). Invalid SVGs dropped and logged (`plugin.inspectFile` `dropped`; `plugin.list` `icon`/`header` booleans; `plugin.picture {id, picture?, theme?}`).
+- **About (feature `about`):** Optional `"homepage"`, `"repository"`, `"changelog"` (`https://` plain host + optional port, no `@` userinfo, ≤ 2 KiB), `"license"` (SPDX text, ≤ 256 B); no control/invisible chars. GitHub `repository` adds `issues` (`/issues` link, *Report a Problem*). Invalid fields dropped (not install error) and listed in `dropped` / log; returned as `about: {homepage?, repository?, changelog?, license?, issues?}`.
+- **Commands:** Run via `plugin.run {plugin, command, args?, ids?, source?, wait?}`; listed via `plugin.commands`. Dialog field types: `text` (`default`), `number` (`min`, `max`, `default`), `bool` (`default`), `choice` (`options`, `default`). Host validates and clamps numbers.
 
-**Where it comes from.** A manifest may carry `"homepage"`, `"repository"` and `"changelog"`
-(`https://` links) and `"license"` (text, an SPDX expression such as `MIT OR Apache-2.0`), named as
-in `Cargo.toml`. The Plug-in Manager's About tab shows each one present: Homepage, Source Code and
-Changelog as links named by their host (`github.com`), so the user sees where a link goes before
-clicking (the whole link shows on hover), and Licence as text. A `repository` on
-`https://github.com/<owner>/<repo>`, or a page inside one (`…/tree/main/plugins/geo`), adds *Report
-a Problem*, the repository's `/issues` page; any other host doesn't. Nothing is fetched to show the
-tab: a link opens in the browser only when clicked, or through `plugins.openLink`. A value the host
-can't use is dropped, never an install error: one that isn't a string, has control or invisible
-characters (direction overrides, zero-width spaces), is over its cap (2 KiB a link, 256 bytes the
-licence), or a link that isn't `https://` with a plain host (letters, digits, dots and dashes, an
-optional port, no user name: `https://a.com@b.com/` is refused, as its real host is hidden). The
-plug-in's log names each one dropped and why (`manifest value dropped: homepage: not an https://
-link`), and so do the install dialog and `plugin.inspectFile` (`dropped`). `plugin.list` and
-`plugin.inspectFile` (`manifest.about`) give them as `about: {homepage?, repository?, changelog?,
-license?, issues?}`, `issues` being Report a Problem's page. The host feature `about` names them.
-The SDK can fill them from the plug-in crate's `Cargo.toml` ([Writing one in
-Rust](#2-declare-a-manifest-and-handle-requests)).
+## Settings, Remembered Values & Prepare Steps (`settings`)
 
-### Quick actions
+- **Settings:** App-global (`settings/<id>.json`). Max 32 fields (dialog types + `folder`, `host`, `secret`). `settings.get` returns all keys (defaults for unset/mismatched); `settings.set {key, value}` validates all-or-nothing (`null` resets to default). Engine: `plugin.settings {id}`, `plugin.setSettings {id, values}`.
+- **Remembered dialogs:** Command & destination dialog values persist per field on any run with args (`values` in `plugin.commands` / `plugin.exportDestinations`); `"remember": false` resets to default each open.
+- **Prepare (`prepare: true`):**
+  - `command.prepare` → exactly one of `{"dialog": {<key>: {options?, default?}}}`, `{"run": {<key>: value}}`, or `{"message": "…"}` (≤ 4096 chars).
+  - `settings.prepare` → `{"fields": {<key>: {options?, default?}}}`.
+  - Choice with `"options": []` valid only with `prepare: true`.
+  - **Read-only invariant:** Prepare steps fail with `"a prepare step can only read"` on: `metadata.setStandard`, `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `fs.mkdir`, `fs.rename`, `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `secrets.set`, `secrets.delete`, `program.start`, `program.run`, `convert.toDng`, `job.spawn`, `library.add`, `library.remove`, `library.import`, `develop.setCrop`, `photo.virtualCopy`, `http.request` (`saveTo` or non-`GET`/`HEAD`), `sftp.mkdir`/`rename`/`remove`/`upload`/`download`, `print.send`, `watch.start`/`stop`, `timer.start`/`stop`.
+  - Engine: `plugin.prepare {plugin, command, ids?}` → `{dialog, error}` | `{run}` | `{message}`. `plugin.run` re-runs prepare.
 
-A command with `"quickAction": true` also gets a button in the **quick settings bar**, the row of
-switches that fades in when the pointer is in the blank stretch of the module bar between the
-identity plate and the module names. Its buttons come after the app's own (info overlay,
-on-screen overlay, eye focus strip, …), in install order, drawn with the plug-in's icon (its
-`icon` picture, else the identicon the Plug-in Manager draws) and named by the command's `label`
-on hover. A click runs the command as its File ▸ Plug-in Extras item does (`plugins.runItem
-{plugin, command}`): a `prepare` step, a dialog and a job all work as from the menu. A plug-in
-may flag at most 4 commands (`lcc_plugins::MAX_QUICK_ACTIONS`); more is a manifest error. Only
-enabled plug-ins show; a bar too narrow for every button drops plug-ins' buttons first.
-`view.quickSettings` lists the bar's entries, plug-ins' included (`plugin:<id>/<command>`), and
-`plugin.commands` gives each command's `quickAction`.
+### Folder, Host & Secret Settings
 
-The field is additive (ABI v1 is unchanged): a host without the bar ignores it as an unknown field,
-and the command stays in the menu. A plug-in that needs the button to be useful says
-`"requires": ["quickActions"]`.
+Settings-only (no default, no `prepare`, ignored if schema type changes, user-only via Settings UI; `plugin.setSettings` / `settings.set` can only clear `folder`/`host` with `null` and refuse `secret`; control channel clicks cannot set; picker refuses non-dialog `plugins.chooseFolder`):
 
-```json
-{"id": "org.example.tools", "name": "Tools", "version": "1.0.0",
- "commands": [{"id": "stamp", "label": "Stamp Copyright", "quickAction": true}]}
-```
+| Type | Requires | Behaviour |
+|---|---|---|
+| `{"type": "folder", "write"?: true}` | `folderSettings` | User picks folder (validated: abs, no `..`, excludes app settings/plugins); `settings.get` returns path (`""` unset) and grants `fs` root (read or write as declared when picked) |
+| `{"type": "host"}` | `folderSettings` | User enters plain DNS name (lowercase, no wildcard/port/scheme); `settings.get` returns host (`""` unset) and grants `network` host |
+| `{"type": "secret"}` | `secrets` + `permissions.secrets: true` | Stored in system keychain / encrypted credentials file (`Settings ▸ Connections`) under `plugin:<id>`, never in `settings.get` or `settings/<id>.json`; read via `secrets.get {name}` |
 
-Commands appear under File ▸ Plug-ins and run as the engine command `plugin.run {plugin, command, args?, ids?, source?, wait?}`. The UI, CLI,
-control channel and MCP all use this command. `plugin.commands` lists the commands so front
-ends can build menus and dialogs. Dialog fields are `{key, label, type}`, where `type` is one of
-`text` (`default`), `number` (`min`, `max`, `default`), `bool` (`default`) or `choice`
-(`options`, `default`). The host checks the values against the fields and clamps numbers before
-the plug-in sees them. A dialog opens with the values it last ran with (see below).
+Chosen `folder`/`host` grants appear in `plugin.list` → `requests` (`setting: <key>`) and revoke via `plugin.revoke {id, group: "fs"|"network", value}` (which also clears the setting).
 
-## Settings, remembered values and prepare steps
+### Secrets (`secrets`)
 
-These need the host feature **`settings`**: a plug-in that uses any of them says
-`"requires": ["settings"]` (see [Compatibility](#compatibility-requires-and-version)).
+Requires `"secrets"` in `requires` and `"secrets": true` in `permissions`:
+- `secrets.get {name}` → string or `null`; `secrets.set {name, value}` (1 B–16 KiB UTF-8) → `null`; `secrets.delete {name}` → bool.
+- `name`: 1–64 chars `[A-Za-z0-9._-]`. All read/written/typed secret values are redacted as `[secret]` in logs and errors for the session.
+- Removing plug-in (without `keepData`) deletes all tracked secret names for `plugin:<id>` (if store locked, deferred until next store access for that id).
+- SDK: `host::secret`, `host::secret_set`, `host::secret_delete`, `host::chosen_folder`, `host::chosen_host`.
 
-- **Settings** (`settings: [{key, label, type, …}]`, at most 32, the same field types as dialogs,
-  plus `folder`, `host` and `secret`: [below](#folder-host-and-secret-settings))
-  are the plug-in's own options, kept for the whole app (not per library). The plug-in's page in
-  the Plug-in Manager has a Settings tab with the fields, *Save* and *Revert*; a save that fails
-  keeps the values typed and says why. The plug-in reads them with `settings.get` (every key; the default
-  for one never set or no longer fitting its field) and may change one with
-  `settings.set {key, value}` (checked against its field; `null` goes back to the default).
-  Engine commands: `plugin.settings {id}` and `plugin.setSettings {id, values}`. Saving is
-  all-or-nothing: an unknown key or a value that doesn't fit changes nothing.
-- **Remembered dialog values.** A command's or an export destination's dialog opens with the
-  values it last ran with (`values` in `plugin.commands` and `plugin.exportDestinations`). A field
-  with `"remember": false` always opens with its default (a "delete instead" switch, say). The
-  values are remembered whenever the command is run with arguments, from the UI or not, and stored
-  with the settings.
-- **Prepare steps.** A command with `"prepare": true` is asked first, with
-  `{"hook":"command.prepare","command","selection"}`, how to run on this selection. It answers
-  with exactly one of:
-  - `{"dialog": {<key>: {options?, default?}}}`: open the dialog with these options and defaults
-    (only the keys given change);
-  - `{"run": {<key>: value}}`: run at once with these arguments, no dialog (checked like dialog
-    values);
-  - `{"message": "…"}`: nothing to do; the text (at most 4096 characters) is shown and nothing
-    runs.
+## Permissions Model
 
-  A prepare step **can only read**, whatever the plug-in is granted: there, `metadata.setStandard`,
-  `ns.set`, `settings.set`, `fs.writeText`, `fs.writeBytes`, `fs.remove`, `fs.mkdir`, `fs.rename`,
-  `fs.writeBegin`, `fs.writeChunk`, `fs.writeEnd`, `fs.copy`, `secrets.set`, `secrets.delete`, `program.start`,
-  `program.run`, `convert.toDng`, `job.spawn` and any `http.request` other than `GET` or `HEAD` fail with "a prepare
-  step can only read". The command
-  itself may write as usual.
-
-  A `choice` field with no `options` (`"options": []`) gets its options only from the prepare
-  step; it is allowed only in a command with `prepare`. A settings field with `"prepare": true`
-  is prepared the same way when the page opens: `{"hook":"settings.prepare"}` → `{"fields":
-  {<key>: {options?, default?}}}`. A prepare step that fails (an error, a trap, a time-out, an
-  answer that doesn't fit) is logged and the dialog opens as declared, with the reason shown; when
-  a field's options can only come from it, the command doesn't run. At run time the command's
-  arguments are checked against the prepared fields again. Engine command:
-  `plugin.prepare {plugin, command, ids?}` → `{dialog: [field + value], error}` | `{run}` |
-  `{message}`; it runs nothing. `plugin.run` asks the prepare step too: on a `message` answer it
-  returns `{message, ran: false}` and runs nothing; on a `run` answer without `args` it runs with
-  the plug-in's arguments; when the prepare step failed, it refuses to run without `args`;
-  otherwise `args` are checked against the fields as prepared (as declared after a `run` answer).
-  The UI asks the prepare step once to decide what to show, and `plugin.run` asks it again, so a
-  prepare step should be cheap and give the same answer for the same selection.
-
-### Folder, host and secret settings
-
-Three more setting types let the user give a plug-in what its manifest can't name in advance: the
-folder it archives to, the server it talks to, the password or API key it signs in with. They are
-for `settings` only (never a command's or destination's dialog, nor a metadata field), have no
-default, can't be `prepare`d, and only the user sets them, on the plug-in's Settings tab, each with
-buttons of its own (Save and Revert leave them alone):
-
-| Type | Needs | The user | The plug-in gets |
-|---|---|---|---|
-| `{"type": "folder", "write"?: true}` | `"folderSettings"` in `requires` | picks a folder in the folder picker (*Choose…*, *Clear*); the row and the picker's title say whether choosing gives read or read and write access | `settings.get` → the folder's path (`""` while none is chosen); the folder is **granted** as an `fs` root (written to with `write`) while it is chosen |
-| `{"type": "host"}` | `"folderSettings"` in `requires` | types a host name and presses *Allow* (*Clear* takes it back) | `settings.get` → the host (`""` while none is set); the host is **granted** as a `network` host while it is set |
-| `{"type": "secret"}` | `"secrets"` in `requires` and `"secrets": true` in the permissions | types the secret and presses *Save* (*Remove* deletes it); the tab shows only whether one is kept | nothing in `settings.get`; `secrets.get {name: <key>}` gives the value ([Secrets](#secrets)) |
-
-What is chosen in a folder or host setting is the user's grant: the Permissions tab lists it after
-the manifest's requests, marked "chosen in Settings", with *Revoke* (which clears the setting), and
-`plugin.list` → `requests` gives it as `{group, value, write?, setting: <key>, state}`.
-`plugin.revoke {id, group: "fs" | "network", value}` clears it too. A chosen folder is checked like a
-manifest's root: absolute, no `..`, and never one holding the app's settings or plug-ins (refused
-with the reason). A host is a plain DNS name (letters, digits, `-` and `.`, folded to lower case):
-no wildcard, port or scheme. The folder is kept with the `write` its field had when it was picked:
-if a later version asks to write where an earlier one only read, it is granted for reading until
-the user picks it again. Neither the plug-in (`settings.set`) nor a command (`plugin.setSettings`,
-whoever calls it) can choose one: both may only clear a folder or host (`null`), and refuse a
-secret setting outright. The control channel's clicks on these buttons change nothing and say so,
-and a folder reaches the plug-in only as the answer of the folder picker the setting opened (a
-`path` sent with the window's internal `plugins.chooseFolder` from anywhere else is refused). A
-value kept for a setting of another kind (a `text` setting a later version turns into a `host`) is
-never taken for a choice: the user chooses again.
-
-### Secrets
-
-With `"secrets"` in `requires` and `"secrets": true` in the permissions (permission group
-`secrets`, asked for and allowed like any other), a plug-in keeps API keys, passwords and tokens in
-the app's secret store: the system keychain where there is one, else the encrypted credentials
-file (Settings ▸ Connections), under the service `plugin:<id>`. Secrets never go in the plug-in's
-settings file, its log, `settings.get` or `plugin.settings`.
-
-| Call | Returns |
-|---|---|
-| `secrets.get {name}` | the value, or `null` when none is kept |
-| `secrets.set {name, value}` | `null`; keeps `value` (1 byte to 16 KiB of text) under `name`, replacing one kept before |
-| `secrets.delete {name}` | whether one was kept |
-
-`name` is 1-64 characters of `A-Z a-z 0-9 . _ -`: a `secret` setting's key (what the user typed
-there) or a name of the plug-in's own (a refreshed token, say). A plug-in reaches only its own
-secrets. `secrets.set` and `secrets.delete` are writes, refused in a prepare step; all three work in
-jobs and hooks. A store that is locked or not set up fails the call with what to do ("the system
-keychain is locked; unlock it and try again", "unlock the encrypted key file with its passphrase
-(Settings → Connections)"). Every value a plug-in reads or keeps (and every value the user types for
-it) is hidden in its log as `[secret]` for the rest of the session, in the lines it logs and in the
-error a call ends with. The app lists the names a plug-in keeps secrets under (in the store, out
-of the plug-in's reach), so removing a plug-in with its data deletes every secret it kept: those
-of its `secret` settings and those under names of its own. `keepData` keeps them. When the store is
-locked at the removal, they are deleted the next time the store is used for that plug-in id, before
-a plug-in installed again with the id can read them.
-
-The SDK wraps them: `host::secret(name)` → `Option<String>`, `host::secret_set(name, value)`,
-`host::secret_delete(name)`; and `host::chosen_folder(key)` / `host::chosen_host(key)` read a
-folder or host setting (`None` while none is chosen).
-
-## Permissions
-
-A plug-in gets nothing it did not ask for in `permissions`, and nothing the user did not allow.
-The manifest lists everything a plug-in may ask for; installing grants none of it. The install
-dialog lists those requests for information, with nothing to tick. The first call that needs one
-asks the user:
-
-- **From a command the user started** (a menu item, a plug-in's dialog, the Plug-in Manager),
-  its prepare step included, the call fails, the command ends, and a prompt names the plug-in and
-  the permission: *Allow* grants it and runs the same command again, once (after a prepare step,
-  the command starts again as from its menu, so its dialog may open); *Deny* is remembered with
-  its date, and later calls that need it fail with "permission `X` not granted to this plug-in",
-  asking nothing. A command that does something before the call that fails does it twice when
-  the user allows: ask early (make the call that needs the permission first).
-- **With nobody to ask** (the command line, `mcp` without `--connect`, an agent's `plugin.run`, a
-  [job](#jobs-long-commands-with-progress) on a worker, and every hook: export hooks and
-  destinations, publish services, metadata providers, `program.end`, the import hooks
-  (`beforeImport`, `afterImport`), settings' prepare steps,
-  even after an export the user started) the call fails with "needs `X`, not granted to this
-  plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)", and nothing is
-  recorded as asked.
-
-The Plug-in Manager's Permissions tab leads each request with an *Allowed* / *Forbidden* pair: the side
-the state is in is raised (neither side while undecided; *Forbidden* shows the date it was denied
-on; both are off for a request refused, below), *Allowed* grants, and *Forbidden* records the user's no (an allowed
-permission is taken back first, `plugin.revoke`). Only the user allows: commands
-(`plugin.install {grant}`, `plugin.grant`), whoever calls them (MCP, the control channel, an
-action, the command line), may repeat or leave out what is granted, and refuse a grant that adds
-anything, changing nothing; `plugin.revoke {id, group, value?}` takes one permission (or one
-host, folder or program) away. The control channel's input requests (`ui.pointer`,
-`ui.clickWidget`, `ui.key`) can't allow: *Allow* in the prompt or on the Permissions tab ignores
-them and says so, and through them *Install* and *Go Back* act as `plugin.install` and
-`plugin.rollback`. Revoking, disabling and removing work from anywhere, and a change applies from
-the next call. An update or `plugin.rollback` keeps what was allowed for what the new version
-still asks for, never more, and keeps the denials. `plugins.json` from before this model loads
-unchanged, its grants as allowed.
-
-A folder (`fs`) root that contains the settings folder or the plug-ins folder, or lies inside the
-plug-ins folder, is never granted, by any path: the Permissions tab shows it as refused, with the
-reason. A plug-in with such a root would be able to rewrite its own grant or another plug-in.
+Nothing is granted at install. First call needing an ungranted permission:
+- **Interactive command (user-started, incl. prepare):** Fails & ends command, prompts user (*Allow* grants and retries command once; *Deny* persists with timestamp, future calls fail silently).
+- **Non-interactive (CLI, headless MCP, agent `plugin.run`, jobs, all hooks, settings prepare):** Fails with `"needs X, not granted to this plug-in; allow it in the Plug-in Manager (File ▸ Plug-ins ▸ Plug-in Manager…)"`; no prompt/record.
+- Only user grants (`plugin.install {grant}` and `plugin.grant` reject grants adding permissions; `ui.pointer`/`ui.clickWidget`/`ui.key` cannot click *Allow*). `plugin.revoke {id, group, value?}`, disable, and uninstall work from anywhere.
+- Updates / `plugin.rollback` intersect prior grants with new manifest permissions and preserve denials.
+- `fs` roots containing settings/plugins folders or inside plugins folder are permanently refused.
+- **Own namespace (`ns.get {photo}`, `ns.set {photo, key, value}`, `ns.photos`):** Always allowed, stored per library (`libraryId` in `catalog-settings.json`; in-memory libraries share unnamed slot) in `data/<id>.json`.
 
 | Permission | Allows |
 |---|---|
-| `catalog: true` | `catalog.query`, `photo.inspect`, `catalog.stats`, `keyword.list` (read-only) |
+| `catalog: true` | `catalog.query`, `photo.inspect`, `catalog.stats`, `keyword.list` |
 | `metadataWrite: true` | `metadata.setStandard {ids, title?, caption?, keywords?, addKeywords?, …}` |
-| `libraryAdd: true` | `library.add {path, from, stack?, album?}`: adds a file a tool made from a photo to the library, from that photo's folder only (see [Adding files to the library](#adding-files-to-the-library)). Requires `libraryAdd`. |
-| `libraryRemove: true` | `library.remove {ids}`: moves photos to Recently Deleted; the files on disk are never touched (see [Import hooks](#import-hooks)). Requires `libraryRemove`. |
-| `libraryImport: true` | `library.import {paths, mode?, album?}`: imports files or folders the plug-in may read (to move: write), as the user's own import does, without any plug-in's import hooks (see [Import hooks](#import-hooks)). Requires `libraryImport`. |
-| `pixels: true` | `photo.pixels {photo, longEdge?}`: a downsized copy of a photo, the whole uncropped frame (see [Pixels and crop](#pixels-and-crop)). Requires `pixels`. |
-| `virtualCopy: true` | `photo.virtualCopy {photo, name?}`: makes a virtual copy of a photo, stacked with it (see [Pixels and crop](#pixels-and-crop)). Requires `virtualCopy`. |
-| `crop: true` | `develop.setCrop {photo, rect, angle?}`: sets a photo's crop, one History step, editable afterwards like any crop (see [Pixels and crop](#pixels-and-crop)). Requires `crop`. |
-| `network: ["api.example.com", "*.example.org"]` | `http.request` to those hosts only. Redirects are not followed: the plug-in has to request the new URL itself, and that request is checked again. A binary body goes as `bodyBase64` (with `contentType`) instead of `body`. With the `httpFiles` host feature: files streamed up and down, forms, binary answers, response headers and a timeout ([Network](#network-httpfiles)); a server whose certificate no public authority vouches for is reached once the user trusts that certificate (permission group `certificate`, asked about when a request meets it; never in a manifest). |
-| `fs: [{path: "/abs/dir", write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` below each root, and `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only) below writable roots. Bytes travel as base64 (`{path}` → base64 text; `{path, base64}`). `..` is rejected, and symbolic links are resolved so a link cannot lead out of a root. Files lent to a call (an export hook's or destination's exported files, a publish upload's rendered file) can be read and rewritten without any root, never removed; the file a `beforeImport` hook is asked about is lent for reading only, and its `tmpDir` for reading and writing below it. A program run's folder is lent to its `program.end` call for reading. With the `fsFiles` host feature, the same roots also allow `fs.stat`, `fs.read`, `fs.freeSpace`, `fs.mkdir`, `fs.rename`, chunked writes and `fs.copy` ([Files](#files-fsfiles)). |
-| `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `program.start` and `program.run` of those programs, with the arguments the plug-in chooses on each run (see [Programs](#programs)); `program.list` needs nothing. Each program is allowed on its own, by the user, as any other permission; an entry with `hooks: true` (host feature `programRun`) may also run from hooks and jobs, and the permission row says so. |
-| `secrets: true` | `secrets.get {name}`, `secrets.set {name, value}`, `secrets.delete {name}`: the plug-in's own secrets in the app's secret store (see [Secrets](#secrets)). Requires `secrets`. |
-| `sftp: ["files.example.org", "*.example.net"]` | `sftp.hostKey`, `sftp.stat`, `sftp.list`, `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload`, `sftp.download` on servers at those hosts only (named as `network` hosts are; each allowed on its own), logging in with one of the plug-in's secrets, a key file it may read, or an upload server the user saved and lent to the plug-in (permission group `savedServer`, asked about by name when a call names it; never in a manifest; see [SFTP](#sftp-sftp)). A server is logged in to only once its host key is trusted: pinned for the saved server in the app, or trusted by the user for this plug-in (permission group `hostKey`, asked about when a call meets the key; never in a manifest). Requires `sftp`. |
-| `print: true` | `print.printers`, `print.info`, `print.send`, `print.status`: ready-made PDF and JPEG files the plug-in may read sent to IPP printers on the local network (at the IPP port 631), or on one of its `network` hosts (see [Printing](#printing-print)). An `ipps://` printer's certificate is trusted by the app's list (the Print module) or, once the user says so, for this plug-in (permission group `certificate`). Requires `print`. |
+| `libraryAdd: true` | `library.add {path, from, stack?, album?}` (requires `libraryAdd`) |
+| `libraryRemove: true` | `library.remove {ids}` (requires `libraryRemove`) |
+| `libraryImport: true` | `library.import {paths, mode?, album?}` (requires `libraryImport`) |
+| `pixels: true` | `photo.pixels {photo, longEdge?}` (requires `pixels`) |
+| `virtualCopy: true` | `photo.virtualCopy {photo, name?}` (requires `virtualCopy`) |
+| `crop: true` | `develop.setCrop {photo, rect, angle?}` (requires `crop`) |
+| `network: ["host", "*.dom"]` | `http.request` (no auto-redirects; `bodyBase64`+`contentType`; `httpFiles` adds streaming/forms/certs; runtime `certificate` permission) |
+| `fs: [{path, write?}]` | `fs.readText`, `fs.readBytes`, `fs.list`, `fs.exists` (base64 bytes, no `..`, symlinks resolved inside root); writable adds `fs.writeText`, `fs.writeBytes`, `fs.remove` (files only); `fsFiles` adds `stat`/`read`/`freeSpace`/`mkdir`/`rename`/chunked/`copy`. Lent files: export hook/dest/publish upload (read/write, no remove); `beforeImport` file & `watch` files (read-only); `beforeImport` `tmpDir` (r/w below dir); `program.end` / `program.run` `tmpDir` (read-only) |
+| `programs: [{id, name, macBundleIds?, windowsExe?, linuxExe?, hooks?}]` | `program.start` / `program.run` (`program.list` needs none; `hooks: true` + `programRun` allows hooks/jobs) |
+| `secrets: true` | `secrets.get`/`set`/`delete` (requires `secrets`) |
+| `sftp: ["host", "*.dom"]` | `sftp.*` (`sftp`); runtime `savedServer` & `hostKey` permissions |
+| `print: true` | `print.*` (`print`) on local network port 631 or `network` hosts; runtime `certificate` permission |
 
-Besides what the manifest asks for, a plug-in gets the folders and hosts the user chose in its
-`folder` and `host` settings ([Folder, host and secret settings](#folder-host-and-secret-settings)),
-for as long as they are chosen.
+## External Programs (`programs`, `programRun`)
 
-Every plug-in can always use its own **metadata namespace** (`ns.get {photo}`,
-`ns.set {photo, key, value}`, `ns.photos`). The namespace is stored next to the module, never in
-the catalog. Photo ids are only unique within one library, so the namespace is kept per library:
-a plug-in always sees the data of the library that is open (each library gets a stable
-`libraryId` in its `catalog-settings.json` the first time; a library without a folder, e.g. one
-held in memory, shares one unnamed namespace).
-
-## Programs
-
-A plug-in can hand photos to a program installed on the computer (a raw converter, a denoiser) and
-pick up what it made when it ends. It requires the host feature `programs` (`"requires":
-["programs"]`), and each program is an entry in `permissions.programs`:
-
-| Field | |
-|---|---|
-| `id` | the program's id in this plug-in (1–64 of `A-Z a-z 0-9 . _ -`) |
-| `name` | shown to the user (install dialog, Plug-in Manager, activity stack) |
-| `macBundleIds` | macOS: the app's bundle ids, newest version first (at most 8); each is a version the user may have installed |
-| `windowsExe` | Windows: the executable's file name, looked up under `App Paths` in the registry (per user, per machine, then the machine's 32-bit view), then in the absolute folders on `PATH` |
-| `linuxExe` | Linux and the BSDs: the executable's file name, looked up in the absolute folders on `PATH` |
-| `hooks` | `true`: the program may also run from hooks and jobs, with nobody there to choose it each time (host feature `programRun`, below) |
-
-An entry names at least one of the three, and at most 8 programs per plug-in. Executable names are
-plain file names that are valid on every system (no folder, none of `<>:"/\|?*`, no device name
-such as `CON` or `NUL.txt`, no trailing dot or space). On macOS the app finds each bundle id with
-Spotlight and reads its version from the app's `Info.plist`; elsewhere the version is not read.
-When Spotlight knows several copies, the one in `/Applications` or `~/Applications` is used, then
-one elsewhere on the startup disk, then one on another volume (a mounted disk image, an external
-drive); a copy in the Trash never is. A
-lookup that takes more than 3 seconds is stopped and finds nothing. The install dialog and the
-Plug-in Manager show each entry as a permission row with what it names on this system (the bundle
-ids, or the executable) and where it is installed ("not installed" if nowhere, "checking…" while
-the app looks; the dialog never waits for a lookup). An update keeps an allowed entry when
-it names no more than before: renaming it, reordering or removing bundle ids and dropping an
-executable keep it. An update that adds a bundle id or changes an executable, or adds `hooks: true`, drops the entry, with
-a line in the plug-in's log, until the user allows it again: the user allowed particular programs,
-not whatever the entry names later. An install from a command (`plugin.install`) whose module
-differs from the installed one keeps none of the plug-in's programs, with a line in its log: the
-user allowed them for the code they had. Installing the same module again keeps them.
-
-**What a grant covers:** the user allows a program, not a particular use of it. The plug-in chooses
-the arguments and the files it hands the program on every run (`program.start {args, files}`); the
-host checks only their names and sizes, never what they ask the program to do. So a grant gives the
-plug-in whatever that program can do with the arguments it accepts, and the install dialog and the
-Plug-in Manager show which program it is, not how the plug-in will use it.
-
-- **`program.list`** → `[{program, name, granted, installed: [{bundleId?, path?, version?}]}]` for
-  every declared program, in manifest order (on macOS, installs in the entry's order). It needs no
-  permission, so a plug-in can tell the user what to install or allow; `path`, where the program
-  is installed, comes only once the program is granted.
+- Manifest: max 8 entries in `permissions.programs` (`id`: 1–64 `[A-Za-z0-9._-]`, `name`, ≥ 1 of `macBundleIds` (≤ 8), `windowsExe` (`App Paths` registry + `PATH`), `linuxExe` (`PATH`), optional `hooks: true` requiring `programRun`). Executable names must be plain valid filenames (no paths/separators/device names/trailing dot or space). macOS uses Spotlight (3 s timeout; prioritizes `/Applications`, `~/Applications`, startup disk, external; ignores Trash) + `Info.plist` version.
+- Update keeps program grant only if new entry narrows/renames without adding bundle IDs, changing executables, or adding `hooks: true`; module change via `plugin.install` drops program grants.
+- **`program.list`** → `[{program, name, granted, installed: [{bundleId?, path?, version?}]}]` (`path` omitted until granted).
 - **`program.start {program, args?, files?, bundleId?}`** → `{run, tmpDir}`:
-  1. it checks everything first: the program is declared and granted; `files` (`{name: text}`, at
-     most 64 plain file names, 8 MiB in all) and `args` (at most 256 strings of 4 KiB) are valid;
-     `bundleId` (macOS only) is one of the entry's;
-  2. it makes a new folder for the run (private to the user) and writes `files` into it; every
-     `{tmpDir}` in `args` becomes that folder's path;
-  3. it starts the program with `args`, `TMPDIR` set to the folder (elsewhere `TEMP` and `TMP`
-     too) and its standard input and output discarded: on macOS the first installed bundle id in the entry's order (or `bundleId`),
-     as a new instance (`open -n -W -a`, with `--env` for `TMPDIR`); elsewhere the executable
-     directly (on Windows with no console window).
-
-  Nothing is written or started when a check fails, and a program that exits with an error at once
-  is reported as not started. One run per program and plug-in at a time: a second start while a
-  run is active is refused. A failed start adds a line to the plug-in's log (at most 20 per call).
-
-  Only a plug-in command (`plugin.run`, a menu item) starts programs: export hooks, export
-  destinations, metadata providers and `program.end` can list programs but get an error from
-  `program.start` ("start the program from a command"), and so do a command's and the settings'
-  prepare steps ("a prepare step can only read"), and `beforeImport` on an unattended import
-  (on one the user started, the hook may start programs, [Import hooks](#import-hooks)), unless
-  the program's entry says `hooks: true` (below). Publish services have neither (no
-  catalog, no programs). A command's lookups (at most 3 seconds per lookup) and the check that the
-  program didn't fail at once (300 ms) run on the thread that runs the command, in the app the UI
-  thread, so a start can hold the window that long.
-- **`program.run {program, args?, files?, bundleId?}`** → `{code, tmpDir}` (host feature
-  `programRun`): `program.start`'s checks, folder and start, then it waits for the program to
-  exit, on the thread that runs the call, and answers with its exit code (null when the app can't
-  tell, as on macOS, where `open` starts it) and the run's folder. The folder is lent for reading
-  until the call ends, then deleted: copy what you need out of it (`fs.copy`) in the same call.
-  There is no `program.end` for such a run and no row of its own: the call (a job's row, an
-  import's) is what the user sees. Where it may run:
-  - from a command, any granted program, as `program.start`;
-  - from any hook (`beforeImport`, attended import or not, `afterImport`, export hooks,
-    `program.end`) and from a [job](#jobs-long-commands-with-progress) (queued work included), only
-    a program whose entry says **`hooks: true`**. That is a standing grant: the user allows it
-    once, with a permission row that says the program also runs during imports and background jobs
-    without asking, and an update that adds `hooks` to an allowed entry drops it until the user
-    allows it again. `program.start` from those hooks works for such a program too.
-
-  The wait has the call's budget: in a job its time doesn't count against the wall-clock budget
-  ([Limits](#limits)) and a cancel stops it; elsewhere it stops when the budget runs out. A wait
-  that stops ends the call's `program.run` with an error and leaves the program running: its
-  folder stays until it exits, and the program can't be run again by the plug-in until then. One
-  run per program and plug-in at a time, as for `program.start`. A failed run adds a line to the
-  plug-in's log.
-- **`program.end`**: when the program exits, the plug-in gets `{"hook":"program.end","run",
-  "program","status","code","tmpDir"}` once, on a worker thread, with the run's folder lent for
-  reading (`status`: `exited`, `cancelled` (the user stopped waiting), `quit` (the app is quitting:
-  [Quitting](#quitting)) or `failed`; `code`: the program's exit code, or null on macOS, where
-  `open` starts it, after a cancel or a quit, and for a program ended by a signal). Its catalog
-  reads and writes are answered on the UI thread, as for export hooks; a session with no UI
-  (headless MCP, the CLI) refuses them. Once another library has been opened since the call began,
-  they are refused too ("the library this plug-in call started in has been closed"): photo ids are
-  per library. The same holds for jobs and export hooks. `program.list` works there; `program.start` doesn't (start
-  programs from a command, where the user is).
-- **The activity stack** shows each run, named after the program and the plug-in ("Waiting for
-  DxO PureRAW to finish (Edit in DxO PureRAW)", kind `pluginProgram`), with the detail "The results
-  come back when DxO PureRAW closes". A run has no ✕: stopping the wait throws its results away, so
-  the activity list (or the Modern layout's card) offers "Stop Waiting…", which asks first and says
-  that what the program makes from then on won't come back and that the program keeps running.
-  Confirming ends the run (`program.end` with `cancelled`) but leaves the program running: it
-  belongs to the user now. `activity.list` reports the run's `stopWarning`; `activity.cancel` stops
-  the wait without asking, and Quit Anyway with `quit` ([Quitting](#quitting)).
-- **The run's folder** is deleted once `program.end` has returned and the program has exited, also
-  when the hook fails. If the app quits first, the folder is left for the program; the next start
-  of the app removes run folders more than a day old, except those of runs another copy of the app
-  still watches (each run holds a lock file next to its folder).
-- The web build has no programs: `program.start` and `program.run` return an error there.
+  - `files` (`{name: text}`, ≤ 64 plain names, ≤ 8 MiB total), `args` (≤ 256 strings × 4 KiB; `{tmpDir}` substituted). Sets `TMPDIR` (+ `TEMP`/`TMP` off macOS); macOS launches via `open -n -W -a` (300 ms immediate-exit check). Max 1 concurrent run per program per plug-in. Allowed only from user commands (unless `hooks: true`).
+  - Activity row (`pluginProgram`, detail *"Stop Waiting…"* confirmation; `activity.cancel` sets `status: "cancelled"`, program keeps running).
+  - **`program.end` hook:** `{"hook":"program.end","run","program","status":"exited|cancelled|quit|failed","code":int|null,"tmpDir"}`. Worker thread; catalog calls relayed to UI thread (fail headless or if library closed). `tmpDir` lent read-only during hook, deleted after exit/hook (orphans > 24 h cleaned on next launch if lock file absent).
+- **`program.run {program, args?, files?, bundleId?}`** (`programRun`) → `{code, tmpDir}`:
+  - Synchronous wait; `tmpDir` lent read-only until call returns (use `fs.copy` inside call), then deleted. No `program.end` or separate activity row.
+  - Allowed from commands (any granted program) or hooks/jobs (`hooks: true` only). In jobs, wait excluded from wall-clock budget and cancellable; elsewhere bounded by call budget (timeout leaves program running + locked until exit).
+- Web build: `program.start` / `program.run` error.
 
 ## Quitting
 
@@ -390,7 +107,7 @@ work is named once, however many items it has. The prompt follows the work while
 that ends leaves it at once, with its normal end; with none left the prompt says so, and Quit still
 quits.
 
-On Quit Anyway:
+## Adding Files to Library (`libraryAdd`)
 
 - **The shutdown signal.** A job's `job.cancelled` turns `true` and `job.stopReason` answers
   `"shutdown"` (✕ gives `"user"`); its next host call fails with "shutting down". A program wait's
@@ -425,16 +142,18 @@ they fail. A background hook that sees a host call fail with "shutting down" ret
 it. Data the plug-in must not lose goes into its namespace between calls (saved after each
 `continue`), not into a long final call.
 
-## Adding files to the library
+- **Command jobs (`"job": true`, requires `jobs`):** Runs on worker with `pluginJob` activity row; `plugin.run` returns `{job, running: true, plugin, command}` immediately (use `wait: true` for headless CLI/MCP).
+  - Host calls (job-only): `job.progress {done, total, unit?: "count"|"bytes"|"percent"}`, `job.detail {text}` (≤ 200 chars), `job.itemDone`, `job.itemFailed {why}`, `job.cancelled` → bool, `job.stopReason` → `"user"|"shutdown"|null`.
+  - **Slices:** Return `{"continue": state}` (`job::continue_with(state)`) to respawn fresh instance with fresh budget + `"state": state` (≤ 16 MiB message; namespace saved between slices).
+  - **Held writes:** `metadata.setStandard` and `library.add` (`{held: true}`) buffer up to 10,000 items / 8 MiB params; committed atomically as 1 undo step on clean finish (skipping photos modified concurrently; returning `held: {applied, skipped, failed, note}` or `held: {discarded, note}`). `library.remove`, `library.import`, `develop.setCrop`, `photo.virtualCopy`, `program.start` are disallowed in jobs.
+  - While command job runs, other calls to same plug-in fail as busy.
+- **Queued work (`job.spawn`, requires `jobSpawn`, `hooks.job: true`):**
+  - `job.spawn {label, state?}` → `{job, queued}` (max 256 queued; `label` 1–128 chars, no newlines; disallowed in prepare). Runs FIFO on worker (`{"hook":"job","label","state"}`).
+  - Between `continue` slices, plug-in yields so incoming hooks wait (up to 10 min on worker, 15 s on session thread) instead of failing busy. Queue lost on app quit. Report carries `spawned: true`.
 
-A tool such as a raw converter or a noise reducer makes new files from the photos it is sent. A
-plug-in with the **`libraryAdd`** permission adds them to the library, stacked on the photo each
-came from or in the album the user sent them from. It requires the host feature `libraryAdd`
-(`"requires": ["libraryAdd"]`, see [Compatibility](#compatibility-requires-and-version)), which
-covers the permission, `library.add` and `source`.
+## Background Work: `watch` & `timers`
 
-- **`source`**: the `command` and `command.prepare` requests say where the command was started:
-  the Library source shown in the left panel, whatever search or filter is on top of it.
+Persisted in `plugins.json`, resume on app start (desktop app only; headless CLI/MCP skips), listed under *In the background* in Plug-in Manager (`plugin.stopBackground {id, kind: watch|timer, name}`). Disabled plug-in or revoked root pauses watches.
 
   | `source` | Started from |
   |---|---|
@@ -852,214 +571,111 @@ anything else (negative, fractional, text) fails the call.
 
 | Call | Needs | Returns |
 |---|---|---|
-| `fs.stat {path}` | readable | `{size, mtime, dir}` (`mtime` in seconds since 1970 UTC, null when unknown; `size` 0 for a folder), or `null` when nothing is there |
-| `fs.read {path, offset?, length?}` | readable | `{data, size, eof}`: at most `length` bytes (default and most 8 MiB) from byte `offset` (default 0) as base64, the whole file's `size`, and whether this chunk reaches its end. Past the end: no data. |
-| `fs.freeSpace {path}` | readable | bytes free for the user on the drive holding `path`, or `null` when the system can't tell |
-| `fs.mkdir {path}` | writable root | `null`; makes the missing folders above it too. A file at `path` is an error. |
-| `fs.rename {from, to, overwrite?}` | writable root, both | `null`; moves a file or folder. A file at `to` is replaced only with `overwrite: true`, a folder never; a granted folder itself can't be renamed, and a folder can't move into itself. Lent files can't be renamed. |
-| `fs.writeBegin {path, overwrite?}` | writable (or a file lent read/write) | `{handle}`: starts writing `path` in pieces. The bytes go to a temp file beside it. Without `overwrite`, a file already at `path` is an error. |
-| `fs.writeChunk {handle, base64}` | an open write | `{written}`: appends at most 8 MiB, the total so far. A failed chunk ends the write. |
-| `fs.writeEnd {handle}` | an open write | `{size}`: the temp file is synced and renamed over `path` (checked again for `overwrite`), so `path` is never half-written. |
-| `fs.copy {from, to, expectHash?, overwrite?}` | `from` readable, `to` writable (or lent read/write) | `{size}`: a verified copy made by the host, below |
+| `watch.start` | `{id, path, recursive?: false, patterns?: []}` | Command-only; `hooks.watch`; `path` under granted root; `id` 1–64 `[A-Za-z0-9._-]`; ≤ 32 patterns (1–128 chars, `*`/`?`, no `/`/`\`); max 16 watches |
+| `watch.stop` | `{id}` | Any call except prepare |
+| `watch.list` | `{}` | Returns `{watches, timers}` |
+| `timer.start` | `{id, everySeconds}` | Command-only; `hooks.timer`; `everySeconds` ∈ `(0, 604800]` rounded up, min 5 s; max 16 timers |
+| `timer.stop` | `{id}` | Any call except prepare |
 
-**Chunked writes** live only as long as the call that opened them: at most 16 open at once, and
-any write not ended when the call returns (a job's `{continue}` slice included) is dropped, its
-temp file removed and `path` untouched. A write that ends normally is as safe as `fs.writeText`:
-synced to disk, then put in place in one rename.
+- **Watch mechanics:** OS notifications + 60 s fallback poll (10 s on network/unreadable shares); 32-level recursion; ignores pre-existing files, empty files, `.` dotfiles, symlinks, non-UTF-8; 2 s size/mtime stability gate; caps scan at 50,000 files, batch at 1,000 files/call, queue at 10,000 pending. `pluginBackground` activity row; waits up to 10 min if plug-in busy.
+- SDK: `background::{watch, stop_watch, timer, stop_timer, list}`.
 
-**`fs.copy`** copies a file of any size without passing its bytes through the plug-in. The copy
-goes through the app's I/O scheduler with its own imports (a drive that stops responding fails the
-copy instead of hanging it), is synced, then read back and checked: against `expectHash` when
-given (a photo's `content_hash` from `photo.inspect`, 32 hex digits, so the copy is checked against
-the photo as it was imported), else against the source byte for byte. Without `overwrite` (the default) a file already
-at `to` fails the call and is never touched; with it, the copy is made beside `to` and renamed over
-it only once verified. A failed copy leaves nothing at `to`. A symbolic link swapped in after the
-paths were checked is never followed: the source is opened as the very file at `from`, and the
-copy (or the temp file renamed over `to`) must land in `to`'s own folder before anything is written
-or renamed. In a [job](#jobs-long-commands-with-progress) the time a copy takes does not count
-against the call's wall-clock budget ([Limits](#limits)), so one call can copy a large raw or a
-video; the copy shows its bytes on the job's row as it goes (`done` of the file's size, in bytes;
-set the row's own progress again afterwards) and stops within a moment of a cancel, its partial
-copy removed; the call then fails with "cancelled". Outside a job nothing can cancel it, so the
-copy counts against the budget and stops when it runs out (the call fails, saying to make the
-command a job). `fs.copy` is not available in the web build.
+## Import Hooks (`beforeImport`, `afterImport`, `importFiles`, `libraryRemove`, `libraryImport`)
 
-The SDK wraps each call: `host::stat`, `host::read`, `host::free_space`, `host::mkdir`,
-`host::rename`, `host::write_begin` / `write_chunk` / `write_end` (and `host::write_large`, which
-chunks a buffer for you), `host::copy`, and `host::list` for the basic `fs.list`.
+- **`beforeImport`:** Runs per file in install order before reading. Payload: `path`, `size`, `source`, `mode` (`add`|`copy`|`move`); with `importFiles` adds `attended` (bool), `tmpDir` (shared per import, r/w below dir, plain paths, deleted after `afterImport`), `original`, `previous` (`{plugin, replace?, temporary?, failed?}`).
+  - Reply: `{}` | `{"replace": "/abs/path", "temporary"?: bool}` | `{"skip": true}` (`library.import` reports `skippedByPlugin`).
+  - `temporary: true` or `tmpDir` replacements require `copy`/`move` mode. Failed/missing replacement falls back to original (`replacementFailed`, logged in Import Warnings). Sidecars & companion JPEGs stay paired with `original`. `program.start` allowed on attended imports (or `hooks: true` anywhere); `program.run` requires `hooks: true` in hooks. Errors never abort import. Plug-in imports (`library.add`/`library.import`) set `pluginHooks: false`.
+- **`afterImport`:** Runs per committed batch on session thread with `photos` (`photo.inspect` JSON + `import: {from, replacedFrom?, replacementFailed?, sidecars, companion}` under `importFiles`) and `source`. Returns `pluginResults: [{plugin, ok | error}]`.
+- **`library.remove {ids}`** (`libraryRemove`) → `{removed, skipped}`: Moves to Recently Deleted (1 undo step; disallowed in prepare/jobs).
+- **`library.import {paths, mode?, album?}`** (`libraryImport`) → `{imported, restored, duplicates: [{path, existing}], failed: [{path, error}]}`: Max 1000 readable paths (writable for `move`), `pluginHooks: false`, disallowed in prepare/jobs.
 
-### Converting to DNG: `convert.toDng`
+## Pixels, Crop & Virtual Copy (`pixels`, `crop`, `virtualCopy`)
 
-With the host feature **`convert`**, a plug-in can have the app's own DNG converter (the one behind
-Convert to DNG and an import's Copy as DNG) write a raw file as a lossless DNG:
+- **`photo.pixels {photo, longEdge?}`** → `{width, height, channels: 3, encoding: "srgb8", data}` (base64 interleaved RGB; post-lens/perspective, uncropped/unstraightened, linear raw w/ sRGB TRC; `longEdge` clamped `64..=1536`, default 1024). Allowed in prepare/jobs.
+- **`develop.setCrop {photo, rect, angle?}`** → `{rect, angle}`: Normalized `[x0, y0, x1, y1]` in `photo.pixels` frame (rotated by `angle`, clamped `±45°`), 1 History step; disallowed in prepare/jobs.
+- **`photo.virtualCopy {photo, name?}`** → `{photo}`: Stacks copy (max 256-char name, else `"Copy N"`), 1 History step; disallowed in prepare/jobs.
 
-- **`convert.toDng {path, out}`** → `{path, size}` (SDK `host::convert_to_dng(path, out)` → the
-  size): `path` is a raw file the plug-in may read (a granted root, or a file or folder lent to the
-  call, such as the file a `beforeImport` hook is asked about); `out` is a new file ending in
-  `.dng` where it may write (a writable root, or a `beforeImport` hook's `tmpDir`), in a folder
-  that exists. A file already at `out` is an error and is never touched.
-- The DNG is checked before the call answers: it must decode to the same raw data as the file it
-  was made from, and it is written beside `out`, synced, read back and only then given its name,
-  so `out` is never half-written. A file that isn't a raw the app reads, or is cut short, is an
-  error and leaves nothing behind. The raw is read as the very file at `path` (not through a link
-  swapped in after the check), and `out`'s folder must still be the folder that was checked.
-- No develop settings are embedded (the plug-in's file has none yet); the camera's colour is
-  written as Convert to DNG writes it.
-- The conversion waits for room under the app's memory budget (it needs several times the file's
-  size), as an import's Copy as DNG does; on the session's thread (a command, an `afterImport`
-  hook, the `library.import` command's `beforeImport`) it waits at most 3 seconds for that room,
-  then fails saying the app is busy (queue the conversion with `job.spawn`, which waits its
-  turn). It runs on the thread that made the call, so in a hook the import waits for it; in a [job](#jobs-long-commands-with-progress) its time doesn't count
-  against the call's wall-clock budget ([Limits](#limits)), elsewhere it does. A conversion can't be
-  stopped halfway. Not available in the web build.
+## Files (`fsFiles`)
 
-## Network: `httpFiles`
+Base `fs.*` caps inline payloads at 8 MiB. `fsFiles` adds (symlinks resolved, no `..`, non-negative integers):
+- `fs.stat {path}` → `{size, mtime, dir}` | `null`
+- `fs.read {path, offset?, length?}` → `{data, size, eof}` (base64, ≤ 8 MiB)
+- `fs.freeSpace {path}` → bytes | `null`
+- `fs.mkdir {path}` (recursive), `fs.rename {from, to, overwrite?}` (no overwriting folders, moving granted root, moving into self, or renaming lent files)
+- Chunked writes (max 16 open, abandoned on call/slice return): `fs.writeBegin {path, overwrite?}` → `{handle}`, `fs.writeChunk {handle, base64}` (≤ 8 MiB) → `{written}`, `fs.writeEnd {handle}` (atomic sync+rename) → `{size}`
+- `fs.copy {from, to, expectHash?, overwrite?}` → `{size}`: Uses app I/O scheduler, verifies `expectHash` (32 hex) or source bytes before atomic rename, prevents symlink swap races, excluded from job wall-clock budget + cancellable + byte progress (fails outside job if timeout; unavailable on web).
 
-The basic `http.request {url, method?, headers?, body? | bodyBase64?, contentType?}` sends at most
-8 MiB and gives the answer back as text (bytes that aren't UTF-8 are replaced). With `"httpFiles"`
-in `requires` (host feature `httpFiles`), a plug-in can upload and download real files, send
-forms, read binary answers and their headers, and reach a home server with a self-signed
-certificate. The URL's host must still be a granted `network` host (or one chosen in a `host`
-setting), and every file is checked as the [`fs` calls](#files-fsfiles) check it.
+### Converting to DNG (`convert`)
+- **`convert.toDng {path, out}`** → `{path, size}` (`host::convert_to_dng`): Lossless DNG written atomically and verified by decode-match; `out` must end in `.dng` and not exist. Waits ≤ 3 s for memory budget on session thread (spawn job for batch); excluded from job wall-clock budget; unavailable on web.
 
-| Parameter | What it does |
-|---|---|
-| `bodyFile: path` | sends that file as the body, streamed by the host (no size cap), `contentType` default `application/octet-stream`. A file the plug-in may read: below a root, or lent to the call (an exported file, the file a `beforeImport` hook is asked about). |
-| `multipart: [parts]` | sends a `multipart/form-data` form, at most 64 parts: `{name, text}` (a field), `{name, file: path, filename?, contentType?}` (a file streamed by the host, sent under its own name unless `filename` says otherwise) or `{name, base64, filename?, contentType?}` (a file from memory). The text and base64 parts together are at most 8 MiB; names, file names and content types at most 256 characters each. |
-| `saveTo: path, overwrite?` | streams a 2xx answer into that file (no size cap): written beside it, synced and put in place once whole, so `path` is never half-written. A file already there is replaced only with `overwrite: true`; the folder must exist. Any other status is not saved: its answer comes back in `body` as usual (the server's error message). Below a writable root, or in a folder lent read/write (a `beforeImport` hook's `tmpDir`). A request with `saveTo` counts as a write: a prepare step can't make one. |
-| `responseBase64: true` | the answer comes back as `bodyBase64`, byte for byte, instead of `body` |
-| `timeout: seconds` | how long the server may go without answering or moving data (connecting included), above 0 and at most 3600; default 30 (connecting: 10) |
+## Network (`httpFiles`)
 
-Only one of `body`, `bodyBase64`, `bodyFile` and `multipart` may be given. The answer is
-`{status, contentType, location, headers, body | bodyBase64}`, and with `saveTo` `{…, saved: the
-path (null when nothing was saved), size}` instead of the body. `headers` is an object of the
-response's headers: names in lower case, a repeated header's values joined by `, ` (`set-cookie`
-by line breaks), at most 128. An inline answer is at most 8 MiB; larger ones go to a file with
-`saveTo`. Everything is checked before anything is sent or written: a path outside the plug-in's
-folders, a missing file, a `saveTo` file already there or a folder that doesn't exist, two bodies,
-a bad `timeout` or `multipart` part fails the call, the server untouched.
+Base `http.request` caps body/response at 8 MiB. `httpFiles` adds (no web support):
+- `bodyFile: path` (streamed upload, default `application/octet-stream`), `multipart: [parts]` (≤ 64 parts `{name, text | file | base64}`, inline ≤ 8 MiB, names/types ≤ 256 chars), `saveTo: path, overwrite?` (atomic write on 2xx only; counts as write), `responseBase64: true`, `timeout: seconds` (`0 < t ≤ 3600`, default 30, connect 10).
+- Response: `{status, contentType, location, headers, body | bodyBase64 | saved, size}` (≤ 128 lowercase headers). In jobs: excluded from wall-clock budget, reports byte progress, cancellable.
+- **Self-signed certs (`certificate`):** Unknown/changed cert fails with SHA-256 fingerprint; interactive command prompts to trust `"<host> <fingerprint>"` in `plugins.json` (shared with `ipps://` in `print`). Revoke via `plugin.revoke {id, group: "certificate", value?}`.
 
-**Time and cancel.** In a [job](#jobs-long-commands-with-progress) the time a request takes does
-not count against the call's wall-clock budget ([Limits](#limits)), so one call can upload or
-download a large file; the transfer shows its bytes on the job's row (`done` of the file's size, in
-bytes; set the row's own progress again afterwards) and stops within a moment of a cancel, leaving
-nothing at `saveTo`; the call then fails with "cancelled". Outside a job the transfer counts against
-the budget and stops when it runs out.
+## SFTP (`sftp`)
 
-**Server certificates.** HTTPS requests trust the public certificate authorities. A server whose
-certificate none of them vouches for (a NAS or photo server at home with a self-signed
-certificate) fails the request with the certificate's SHA-256 fingerprint, and the user is asked:
+Pure-Rust SSH client (`sftp` feature + `sftp` host permission; no web support; optional `sftp` cargo feature):
+- `server`: saved Web upload server name (case-insensitive; requires `savedServer` runtime grant, pinned host key, stays inside server folder) OR `{host, port?: 22, user, path?, passwordSecret? | keyFile?, passphraseSecret?}` (`keyFile` OpenSSH/PEM ≤ 64 KiB).
+- Calls: `sftp.hostKey`, `sftp.stat`, `sftp.list` (≤ 10,000 entries, 60 s timeout), `sftp.mkdir {parents?}` (≤ 64 deep), `sftp.rename {overwrite?}` (non-atomic fallback move+delete), `sftp.remove`, `sftp.upload` (`.<name>.part-…` + rename), `sftp.download` (atomic local rename). Remote paths 1–4096 B, no NUL/newlines.
+- **Host keys (`hostKey`):** Saved servers accept only app-pinned key (`web.trustServer`); plug-in servers prompt interactive commands to trust `"<host>:<port> SHA256:<b64>"` (`plugin.revoke {id, group: "hostKey", value?}`).
+- Reuses up to 4 connections per call/slice (30 s connect, 60 s auth); excluded from job budget + byte progress + cancellable.
 
-- From a command the user started, the prompt names the plug-in, the host and the fingerprint
-  (*Trust the certificate of nas.local (SHA-256 AB:CD:…)*): *Allow* trusts that certificate for
-  that host and runs the command again, as any permission ([Permissions](#permissions)); *Deny* is
-  remembered and the request fails without asking.
-- With nobody to ask (a hook, a job, the command line) the request fails, naming the fingerprint
-  and saying the user is asked when a command they start meets it.
+## Printing (`print`)
 
-The trust is kept per plug-in and per host, in the plug-in's grant (`plugins.json`), as the
-`certificate` permission `"<host> <fingerprint>"`; the Permissions tab lists each trusted
-certificate with *Revoke*, and `plugin.revoke {id, group: "certificate", value?}` takes it back
-(the plug-in is asked about it again). Only the user trusts a certificate: a manifest can't ask
-for one, and a command's grant can't add one. A certificate the server changes (renewed,
-replaced) is a new one, asked about again; one trusted for a host stays trusted while the plug-in
-may reach that host. A certificate a public authority vouches for needs nothing. The same trust
-covers an `ipps://` printer's certificate for the `print.*` calls ([Printing](#printing-print)).
+Pure-Rust IPP/IPPS client (`print` feature + `print` permission; no web support):
+- Targets restricted to local port 631 (`localhost`, `.local`, `.home.arpa`, `.lan`, loopback/private/link-local IPs; no bare hostnames or hex IPs) or manifest `network` hosts. Windows spooler names unsupported. Self-signed `ipps://` uses `certificate` permission.
+- Calls (30 s timeout; excluded from job budget): `print.printers {server?}` (default `localhost:631`), `print.info {printer}`, `print.send {printer, file, format?: pdf|jpeg, copies?: 1..999, name?, options?}` (file ≤ 256 MiB, checks `%PDF-`/JPEG SOI; counts as write), `print.status {printer, job}`.
 
-The SDK wraps these: `host::http_request(params)` → `HttpResponse {status, content_type, location,
-headers, body, saved, size}` for any parameters, `host::http_send_file`, `host::http_download`,
-`host::http_get_bytes` and `host::http_form` with `form_text`, `form_file` and `form_bytes` parts.
-Not available in the web build.
+## Sandbox Limits & Compatibility
 
-## SFTP: `sftp`
+- **Per-call limits:** Fresh WASM instance, fuel budget, wall-clock budget (excluding job `fs.copy`/`program.run`/`convert.toDng`/`http.request` transfers/`sftp.*`/`print.*`), 256 MiB RAM, call depth, 16 MiB message, 10,000 host calls, no WASI.
+- **`requires` & `lcc_plugins::HOST_FEATURES` (`plugin.list` → `host: {abi, features}`):** `[A-Za-z0-9._-]{1,64}` (max 64). Current feature names: `programs`, `settings`, `libraryAdd`, `jobs`, `pixels`, `crop`, `virtualCopy`, `pictures`, `about`, `updates`, `quickActions`, `publishServices`, `libraryRemove`, `beforeImport`, `afterImport`, `importFiles`, `libraryImport`, `fsFiles`, `folderSettings`, `secrets`, `jobSpawn`, `programRun`, `convert`, `httpFiles`, `sftp`, `print`, `publishBatch`, `watch`, `timers`. Missing feature prevents install/load (preserves grants/data).
+- **`version`:** Required semver `MAJOR.MINOR.PATCH[-pre][+build]`. Downgrade requires `allowDowngrade: true`.
+- **Rollback:** Updates w/ changed code save `previous/<id>.wasm` & `previous/<id>.json` (`plugin.rollback {id}`).
+- **Collisions & caps:** Plug-ins and pixel filters cannot share `id`. Loads up to 256 modules (plug-ins+filters) for plug-ins and 1,000 for filters (`skipped` count in `plugin.list`). Unknown manifest fields logged in `unknownFields`.
 
-With `"sftp"` in `requires` (host feature `sftp`) and the server's host in the `sftp` permission,
-a plug-in can put files on an SFTP server and fetch them back: an archive on a NAS, a gallery on a
-web host, a print lab's drop folder. The host makes the connection (SSH with the app's own client,
-pure Rust), checks the server's host key before anything is sent, streams files of any size, and
-keeps one connection per server and login for the rest of the plug-in call.
+## ABI, Rust SDK & Examples
 
-Every call names its server in `server`, one of:
+- **WASM ABI v1:** UTF-8 JSON; `i64` packs `len << 32 | ptr`. Exports: `memory`, `lcc_abi_version() -> i32` (`1`), `lcc_manifest() -> i64`, `lcc_alloc(len: i32) -> i32`, `lcc_handle(ptr: i32, len: i32) -> i64` (`{"ok":…}` | `{"error":…}`). Imports (`host`): `call(ptr, len) -> i32`, `response(ptr)`, `log(ptr, len)`. Optional custom section `photo-plugin.manifest` must match `lcc_manifest` when present.
+- **Rust SDK (`sdk/plugin`, `lcc-plugin-sdk`):** `export_plugin!(MANIFEST, handle)` or `export_plugin!(package: MANIFEST, handle)` (fills `version`, `description`, `author`, `homepage`, `repository`, `license` from `Cargo.toml` via `package!()`/`with_package`).
+- **Examples (`sdk/examples/*`, tested by `crates/plugins/tests/example.rs` on `wasm32-unknown-unknown`):** `catalog-tools`, `batch-metadata`, `export-tools`, `publish-folder`, `program-tools`, `import-tools`, `keyword-picker`, `job-tools`, `archive-tools`, `convert-tools`, `transfer-tools`, `watch-tools`, `custom-fields`.
 
-- **an upload server the user saved** in the app (the Web module's upload servers, or `web.saveServer`): its
-  name, as a string (`"server": "Studio"`, names compare ignoring case). Its host, port, user,
-  folder, pinned host key and login (the password or key passphrase in the keychain, or its key
-  file) are the app's; the plug-in never sees them. Its host must be one of the plug-in's `sftp`
-  hosts (when it isn't, the error doesn't say what it is), and the user must lend that server to
-  the plug-in: the `savedServer` permission, by name, asked about like any permission when a
-  command they started names it (*Log in to the saved upload server Studio with its saved
-  password or key*, with a note that the plug-in can then read, change and delete what the account
-  reaches); *Revoke* on the Permissions tab or `plugin.revoke {id, group: "savedServer", value?}`
-  takes it back, and a manifest can't ask for one. Its login is read from the keychain only when a
-  call logs in (never for `sftp.hostKey`). With a folder saved for it, every path stays inside
-  that folder: a relative path starts there, an absolute one must be below it, and `..` is
-  refused; without one the plug-in reaches what the account reaches.
-- **`{host, port?, user, path?, passwordSecret? | keyFile?, passphraseSecret?}`**: `host` one of
-  the plug-in's `sftp` hosts, `port` 1-65535 (default 22), `user` at most 256 characters, `path`
-  the folder relative remote paths start from. The login is `passwordSecret`, the name of one of
-  the plug-in's own [secrets](#secrets) holding the password, or `keyFile`, a private key file
-  (OpenSSH or PEM, at most 64 KiB) the plug-in may read, with `passphraseSecret` naming the
-  secret that holds its passphrase if it has one. Reading a secret this way needs the `secrets`
-  permission; the value never comes back to the plug-in, and its log hides it.
-  `sftp.hostKey` needs only `host` (and `port`).
+## Publish Services (`publish`, `publishServices`, `publishBatch`)
 
-| Call | Answer |
-|---|---|
-| `sftp.hostKey {server}` | `{host, port, fingerprint: "SHA256:…", trusted}`: the server's host key as OpenSSH prints it, without logging in; `trusted` when it is pinned for the saved server or trusted for this plug-in |
-| `sftp.stat {server, path}` | `{size, mtime, dir}` (`mtime` in seconds since 1970, null when the server doesn't say), or null when nothing is there |
-| `sftp.list {server, path}` | `[{name, dir, size, mtime}]`, sorted by name, without `.` and `..`, at most 10 000: a folder with more is cut short after the first 10 000 the server sends (its order, so not the first by name); a listing that takes longer than a minute fails |
-| `sftp.mkdir {server, path, parents?}` | null; with `parents: true` each missing folder above it is made too, and a folder already there is fine (at most 64 deep) |
-| `sftp.rename {server, from, to, overwrite?}` | null; a file at `to` is replaced only with `overwrite: true` (in one step where the server offers it, otherwise moved aside and deleted once `from` is in its place, so neither is lost), a folder never |
-| `sftp.remove {server, path}` | null: deletes a file, or an empty folder; nothing there is an error |
-| `sftp.upload {server, from, to, overwrite?}` | `{size}`: local file `from` (a readable root or a lent file) streamed to remote `to`. It goes to a temporary name beside `to` (`.<name>.part-…`) and is renamed once whole, so `to` never holds half a file; a failed or stopped upload removes the temporary file. Something already at `to` is replaced only with `overwrite: true`, as `sftp.rename` replaces it. When the whole upload can't be put at `to`, it is kept at its temporary name, which the error gives. |
-| `sftp.download {server, from, to, overwrite?}` | `{size}`: remote file `from` streamed into local `to` (below a writable root, or in a folder lent read/write; its folder must exist), written beside it and put in place once whole; a file already at `to` is replaced only with `overwrite: true` |
+- `publish: {id, name, comments?, batch?}`: `publishServices` adds `account: {id, name, settings}` (≤ 64 KiB), `collection: {album, name, folder}`, and `item` `title`/`caption`/`keywords`. `comments: true` adds `publish.comments {remoteId}` → `{comments: [{author, text, date?}]}` (≤ 1000 comments, text/author ≤ 8 KiB).
+- `batch: true` (`publishBatch`) adds:
+  - `publish.begin` (`counts: {new, update, remove}`) → `{context?}` (≤ 64 KiB; failure aborts whole run).
+  - `publish.end` (`results` ≤ 10,000, `truncated`, `cancelled`, `context?`) → `{url?}` (1–2048 B; failure warns only).
+- `remoteId`: 1–1024 B, no control chars.
 
-Remote paths are the server's: absolute (`/srv/www/a.jpg`), or relative to `path` (a saved
-server's folder) or else to the folder the login starts in. A remote path is 1-4096 bytes without
-NUL or line breaks. `sftp.mkdir`, `sftp.rename`, `sftp.remove`, `sftp.upload` and
-`sftp.download` count as writes: a prepare step can't make them. Everything the call can check
-before connecting is checked first: a host the plug-in may not reach, a bad port or user, a
-missing secret, a local path outside its folders, a `to` already there or a folder that doesn't
-exist fails the call with nothing sent.
+## Stamping, Signing, Updates & Marketplace
 
-**Host keys.** The host logs in only when the server's host key is trusted. For a saved server
-that is the key pinned for it in the app (confirmed in the Web module, or *Trust Upload Server
-Host Key*, `web.trustServer`) and nothing else: any other key fails the call before the saved
-login is sent, naming the server's fingerprint, and only the app's own command can trust it (the
-user's login never goes to a key the app didn't pin, whatever the plug-in was trusted with). For
-a login the plug-in gives, it is a key the user trusted for this plug-in. Any other key, unknown
-or changed, fails the call before any credential is sent, naming the key's fingerprint (a changed
-one names the trusted ones too), and the user is asked:
+- **Stamp (`sdk/stamp`, `plugin-stamp`):** `plugin-stamp in.wasm -o out.wasm` embeds `photo-plugin.manifest`; `plugin-stamp --check` verifies stamp & signature (exit 1 on mismatch). Stamp after `wasm-opt`/strip, before signing.
+- **Sign:** `plugin-stamp keygen author.key`, `plugin-stamp sign --key author.key plugin.wasm` appends `photo-plugin.signature` (`{"v":1,"key","sig"}` ed25519 over preceding bytes, ≤ 1 KiB). First signed install pins `signer` in `plugins.json`; signer changes require `acceptSigner` / `acceptUnsigned: true`; invalid signatures always fail.
+- **Update feeds (`updateUrl`, feature `updates`):** Checked on Plug-in Manager open (at most 1×/day, opt-in) via HTTPS (≤ 1 MB, 5 min timeout) for stamped + signed-by-pinned-key plug-ins. Unsigned JSON feed `{<key>: {id, version, url, sha256, requires, permissions, changelog?, notes? (≤280 chars)}}`; download verified against `sha256`, `id`, `version`, `signer`, and undeclared permissions prompt user (`plugin.update {id, acceptUndeclared?}`).
+- **Marketplace (`plugins.marketplace` / `plugins.marketplace_index` in `brand.toml`, `CHROMAFORGE_MARKETPLACE` override):** Hourly unsigned JSON index with **Vetted** (maintainer-reviewed permission ceiling) and **Community** (automated checks, opt-in) tiers. Auto-update (opt-in, daily) applies only when `sha256`/id/kind/version match, no new permissions/roots/programs are requested, and signer matches pin (or both unsigned). Engine: `marketplace.{list, refresh, install, updateAll, setCommunity, setAutoUpdate, autoUpdate}`, UI: `plugins.{marketplace, marketplaceLink}`. Persisted in `marketplace.json`.
 
-- From a command the user started, the prompt names the plug-in, the server and the fingerprint
-  (*Trust the SSH host key of nas.local (SHA256:…)*), with a note to compare it with the one the
-  server's administrator gives: *Allow* trusts that key for that host and port and runs the
-  command again, as any permission ([Permissions](#permissions)); *Deny* is remembered and the call
-  fails without asking.
-- With nobody to ask (a hook, a job, the command line) the call fails, naming the fingerprint and
-  saying the user is asked when a command they start meets it.
+## Engine & UI Commands, Storage
 
-The trust is kept per plug-in in its grant (`plugins.json`), as the `hostKey` permission
-`"<host>:<port> SHA256:<base64>"`; the Permissions tab lists each with *Revoke*, and
-`plugin.revoke {id, group: "hostKey", value?}` takes it back. Only the user trusts a host key: a
-manifest can't ask for one and a command's grant can't add one. One trusted for a host stays
-trusted while the plug-in may reach that host over SFTP. A plug-in can show the key before it
-needs it with `sftp.hostKey`.
+- **Engine:** `plugin.list`, `plugin.inspectFile {path, verify?}` (`source: "section"|"export"`), `plugin.install`, `plugin.uninstall {id|file, keepData?}`, `plugin.rollback`, `plugin.enable`, `plugin.grant`, `plugin.revoke`, `plugin.stopBackground`, `plugin.log {id}` (≤ 500 lines), `plugin.commands`, `plugin.prepare`, `plugin.run`, `plugin.settings`, `plugin.setSettings`, `plugin.suggestMetadata`, `plugin.postExport`, `plugin.publishServices`, `plugin.exportDestinations`, `plugin.exportTo`, `plugin.metadataFields`, `plugin.setField`, `plugin.setUpdateCheck`, `plugin.checkUpdates`, `plugin.update`.
+- **UI (`plugins.*`):** `manager`, `install`, `page {id, tab?: settings|permissions|about|log, open?}`, `showFolder`, `openLink`, `runItem`.
+- **Export integration:** `app.export` and `export.runPresets` run enabled export hooks + optional `pluginDestination` (worker thread with `plugins` activity row on background exports).
+- **Storage (`Chromaforge/plugins` or `CHROMAFORGE_PLUGINS`):** `marketplace.json`, `<id>.wasm`, `plugins.json`, `data/<id>.json` (`format: 2`), `settings/<id>.json` (`format: 1`), `previous/<id>.{wasm,json}`.
 
-**One connection per call.** The first call naming a server and login connects (at most 30
-seconds to answer, 60 to log in); later `sftp.*` calls in the same plug-in call naming the same
-server and login reuse it, and it closes when the plug-in call ends (or a job's slice, with
-`{continue}`). A call keeps at most 4 connections; a fifth closes the oldest. A connection the
-server dropped is made again on the next call.
+## Pixel Filters (PhotoCraft ABI v1 + v1.1 proposals)
 
-**Time and cancel.** In a [job](#jobs-long-commands-with-progress) the time spent connecting and
-transferring does not count against the call's wall-clock budget ([Limits](#limits)); an upload or
-download shows its bytes on the job's row (`done` of the file's size, in bytes) and stops within a
-moment of a cancel, leaving nothing behind at `to`; the call then fails with "cancelled". Outside
-a job it counts against the budget, and a transfer stops when the budget runs out.
+Module with no imports exporting `memory`, `pc_abi_version`, `pc_manifest`, `pc_alloc`, `pc_filter` (`lcc-filters`, `crates/filters/README.md`). Stack commands: `develop.pluginFilter.{add, addTo, set, move, remove, list, analyze, applyTo}`. Always uses CPU pipeline; missing/failing filters skipped with warning.
+- **Stages:** `source` (post-geometry, pre-WB/tone, linear sRGB, `"encoding":"linear"`; cached per photo/frame/stack; if `overlap > 0`, runs once at native source res ≤ 100 MP / 24 MP web, else 0.5 MP drag proxy) and `display` (post-develop, pre-quantisation, `"encoding":"srgb"` or linear HDR; supports `mask: {id, invert?}`, sidecar `lcpx:mask`).
+- **`_image` payload:** `x`, `y`, `width`, `height`, `overlap`, `canvasWidth`, `canvasHeight`, `mode` (`"rgb"`), `depth` (`32`), `alpha` (`false`), `channels` (`3`), `draft`, `draftScale`/`nativeCanvasWidth`/`nativeCanvasHeight` (when `draft` on Source), `source: {origin, bitsPerSample, float?}`.
+- **ABI v1.1 extensions:**
+  - `pc_analyze(buf, len, w, h, ch, fmt, p, plen) -> i64`: whole-image analysis (1024 px long edge; `analyzeArea: "crop"|"frame"`, `"analyze": "auto"|"manual"`, `"analyzeParams": [...]`, `"_status"` ≤ 120 chars; passed back as `_analysis`).
+  - `pc_merge(buf, len, count, 0, 0, 0, p, plen) -> i64`: roll-wide merge (`roll: true`, ≤ 1024 photos / 16 MiB, sets `_roll`).
+  - `"bands": "tiles"|"rows"`, parameter `"groups"`, `"sections"` (≤ 16, `pluginFilterSection:<uid>:<label>`), `"shortcut"` (`pluginFilter.add:<id>`), `"remember": true` (`filter-remembered.json`), `"baseTone": "neutral"|"camera"`, `"icon"`/`"header"`, `"homepage"`/`"repository"`/`"changelog"`/`"license"`.
 
-A build of the app without SFTP (the engine's `sftp` cargo feature off) still knows the calls:
-each fails saying SFTP is not part of this build. Not available in the web build.
+## Known Gaps
 
 The SDK wraps these in `sftp`: `sftp::Server::saved(name)`, `Server::with_password(host, user,
 secret)`, `Server::with_key(host, user, key_file, passphrase_secret)` and `Server::at(host)` (for

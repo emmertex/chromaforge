@@ -1,11 +1,3 @@
-//! Settings ▸ Slideshow ▸ Titles (Lightroom Classic's Slideshow Titles panel): the intro and
-//! ending screens, each on or off, with a background colour and, centred on it, the identity plate
-//! of the Overlays section or a line of text, at a scale, for its own duration.
-//!
-//! Every control goes through `slideshow.titles` (validated there, saved with the library), like
-//! the Layout and Overlays sections beside it. Changing a screen's settings switches the live
-//! preview ([`super::slide_layout::preview`]) to that screen; its Photo / Intro / Ending buttons
-//! pick what it shows ([`preview_shows`]).
 
 use lcc_engine::slide_overlay::{PLATE_SIZE_MAX, SIZE_MIN};
 use lcc_engine::slide_title::{TitleContent, TitleScreen};
@@ -18,12 +10,10 @@ use crate::text_field::TextField;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Where the preview's choice lives (egui memory): `None` = the photo's slide.
 fn preview_key() -> egui::Id {
     egui::Id::new("settingsSlideshowPreviewShows")
 }
 
-/// What the Settings preview shows: a title screen, or (`None`) the active photo's slide.
 pub fn preview_shows(ctx: &egui::Context) -> Option<Title> {
     ctx.data(|d| d.get_temp::<Option<Title>>(preview_key())).flatten()
 }
@@ -32,7 +22,6 @@ pub fn set_preview_shows(ctx: &egui::Context, t: Option<Title>) {
     ctx.data_mut(|d| d.insert_temp(preview_key(), t));
 }
 
-/// The Photo / Intro / Ending buttons over the preview (`button:settingsSlideshowPreviewShows-{0,1,2}`).
 pub fn preview_choice(ui: &mut egui::Ui) {
     let mut v = preview_shows(ui.ctx());
     let opts = [(None, "Photo"), (Some(Title::Intro), "Intro"), (Some(Title::Ending), "Ending")];
@@ -43,13 +32,11 @@ pub fn preview_choice(ui: &mut egui::Ui) {
     });
 }
 
-/// Change `key` of screen `t` (and show that screen in the preview).
 fn set(app: &mut LccApp, ctx: &egui::Context, t: Title, key: &str, v: Value) {
     let _ = app.run("slideshow.titles", json!({ t.id(): { key: v } }));
     set_preview_shows(ctx, Some(t));
 }
 
-/// A slider (`slider:{id}`) for `key` of screen `t`; `k` scales the value for display.
 #[allow(clippy::too_many_arguments)]
 fn slider(
     app: &mut LccApp,
@@ -77,7 +64,6 @@ fn slider(
     }
 }
 
-/// A colour button (`button:{id}`) for `key` of screen `t`.
 fn colour(app: &mut LccApp, ui: &mut egui::Ui, id: &str, t: Title, key: &str, value: [u8; 3]) {
     let mut c = value;
     let r = egui::color_picker::color_edit_button_srgb(ui, &mut c);
@@ -87,7 +73,6 @@ fn colour(app: &mut LccApp, ui: &mut egui::Ui, id: &str, t: Title, key: &str, va
     }
 }
 
-/// The screen's text field (`field:{id}`), saved when the edit ends.
 fn text(app: &mut LccApp, ui: &mut egui::Ui, id: &str, t: Title, value: &str) {
     let mem = egui::Id::new(("slideshow-title-field", id));
     let mut s: String = ui.data(|d| d.get_temp(mem)).unwrap_or_else(|| value.to_string());
@@ -103,7 +88,6 @@ fn text(app: &mut LccApp, ui: &mut egui::Ui, id: &str, t: Title, value: &str) {
     }
 }
 
-/// One screen's controls; `name` prefixes the widget ids (`slideshowIntro…`).
 fn screen(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, title: Title, s: &TitleScreen) {
     let (name, content_id, label) = match title {
         Title::Intro => ("slideshowIntro", "settingsSlideshowIntroContent", "Intro screen"),
@@ -150,7 +134,6 @@ fn screen(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, title: Title, s: &Tit
     }
 }
 
-/// The Titles section.
 pub fn sections(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let s = app.session.slide_titles.clone();
     heading(ui, t, "Titles");

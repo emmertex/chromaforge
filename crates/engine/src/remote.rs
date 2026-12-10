@@ -466,7 +466,6 @@ impl crate::Session {
         self.remote.store = Some(store);
     }
 
-    /// The connected Immich accounts (loaded on first use).
     pub fn immich_accounts(&mut self) -> Result<&mut Accounts, String> {
         if self.remote.accounts.is_none() {
             let a = match &self.remote.connections_path {

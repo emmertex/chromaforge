@@ -1,8 +1,3 @@
-//! PTP over USB with `nusb` (pure Rust): finds still-image class interfaces (class 6, subclass 1,
-//! protocol 1), claims one and moves containers over its bulk endpoints; events come on the
-//! interrupt endpoint. Platform notes (udev rule, macOS `ptpcamerad`, Windows WinUSB) are in
-//! `docs/tethering.md`.
-
 use std::io::Read;
 use std::time::Duration;
 
@@ -14,16 +9,12 @@ use super::PtpError;
 use super::transport::{BulkPipe, Transport, UsbTransport};
 use super::vendor::Vendor;
 
-/// The still-image interface class (USB class codes).
 const CLASS_IMAGE: u8 = 6;
-/// Read size of one bulk IN transfer.
 const READ_SIZE: usize = 512 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(20);
 
-/// A camera on the USB bus.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct UsbCamera {
-    /// `usb:<bus>:<address>`.
     pub id: String,
     pub name: String,
     pub vendor_id: u16,
@@ -54,7 +45,6 @@ fn still_image_interface(d: &nusb::DeviceInfo) -> Option<u8> {
     d.interfaces().find(|i| i.class() == CLASS_IMAGE && i.subclass() == 1).map(|i| i.interface_number())
 }
 
-/// The PTP cameras connected over USB.
 pub fn list() -> Result<Vec<UsbCamera>, PtpError> {
     let devices = nusb::list_devices().wait().map_err(usb_err)?;
     Ok(devices
@@ -72,7 +62,6 @@ pub fn list() -> Result<Vec<UsbCamera>, PtpError> {
         .collect())
 }
 
-/// Open the camera `id` (`usb:<bus>:<address>`, or `usb` for the first one found).
 pub fn open(id: &str) -> Result<(Box<dyn Transport>, u16), PtpError> {
     let devices = nusb::list_devices().wait().map_err(usb_err)?;
     let mut found = None;
@@ -128,7 +117,6 @@ impl BulkPipe for NusbPipe {
         buf.extend_from_slice(b);
         self.out.transfer_blocking(buf, TIMEOUT).status.map_err(usb_err)?;
         if b.len().is_multiple_of(mps) {
-            // a transfer that fills whole packets ends with a zero-length packet
             self.out.transfer_blocking(Buffer::new(0), TIMEOUT).status.map_err(usb_err)?;
         }
         Ok(())

@@ -1,45 +1,33 @@
-//! A touch device's on-screen keyboard, as egui input.
-//!
-//! A host whose keyboard talks to the app through an input-method connection (Android) hands
-//! what it sends here as [`SoftInput`]s; [`SoftKeyboard::events`] turns them into egui events for
-//! the frame's raw input: typed text, the composition an input method is still working on
-//! (pre-edit, e.g. a word being predicted or kana being converted), and editing keys.
-//! [`SoftKeyboard::wanted`] says whether a text field has focus, so the host shows the keyboard.
-
 use egui::{Event, ImeEvent, Key, Modifiers};
 
-/// The most deletions one request turns into (an input method never asks for more in one go;
-/// a hostile count must not flood the frame).
 const MAX_DELETE: usize = 256;
 
-/// What the on-screen keyboard sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoftInput {
-    /// Final text, at the cursor (replaces the composition, if any).
+
     Commit(String),
-    /// The composition so far, shown at the cursor; empty clears it.
+
     Preedit(String),
-    /// Keep the composition as it is, as final text.
+
     FinishComposing,
-    /// Delete this many characters before and after the cursor.
+
     DeleteSurrounding {
         before: usize,
         after: usize,
     },
     Backspace,
-    /// Forward delete.
+
     Delete,
     Enter,
 }
 
-/// Turns [`SoftInput`] into egui events, remembering the composition in progress.
 #[derive(Debug, Default)]
 pub struct SoftKeyboard {
     preedit: String,
 }
 
 impl SoftKeyboard {
-    /// Appends the egui events for `input` to `out`.
+
     pub fn events(&mut self, input: SoftInput, out: &mut Vec<Event>) {
         match input {
             SoftInput::Commit(text) => {
@@ -65,7 +53,7 @@ impl SoftKeyboard {
                 }
             }
             SoftInput::DeleteSurrounding { before, after } => {
-                // the composition is the text the input method deletes into: settle it first
+
                 self.events(SoftInput::FinishComposing, out);
                 for _ in 0..before.min(MAX_DELETE) {
                     key(out, Key::Backspace);
@@ -78,7 +66,7 @@ impl SoftKeyboard {
                 if self.preedit.is_empty() {
                     key(out, Key::Backspace);
                 } else {
-                    // a backspace while composing shortens the composition
+
                     let mut text = std::mem::take(&mut self.preedit);
                     text.pop();
                     self.events(SoftInput::Preedit(text), out);
@@ -95,12 +83,10 @@ impl SoftKeyboard {
         }
     }
 
-    /// Forgets the composition (the keyboard went away, or focus moved).
     pub fn reset(&mut self) {
         self.preedit.clear();
     }
 
-    /// Whether a text field wants typing this frame (call after the frame's UI ran).
     pub fn wanted(ctx: &egui::Context) -> bool {
         ctx.output(|o| o.ime.is_some())
     }
@@ -116,8 +102,6 @@ fn key(out: &mut Vec<Event>, key: Key) {
 mod tests {
     use super::*;
 
-    /// Runs frames of a focused single-line text field fed by `inputs` (one frame each), and
-    /// returns its text and whether a keyboard was wanted in the last frame.
     fn type_into(start: &str, inputs: Vec<SoftInput>) -> (String, bool) {
         let ctx = egui::Context::default();
         let mut text = start.to_string();

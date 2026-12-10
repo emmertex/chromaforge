@@ -1,21 +1,12 @@
-//! Dependency layering rules (plan/architecture.md §3).
-//!
-//! The rule engine works on a small, metadata-independent model so it can be
-//! unit-tested; `from_metadata` builds that model from `cargo metadata`.
+//! Dependency layering rules (`plan/architecture.md` §3).
 
 use serde_json::Value;
 
-/// Where a workspace crate sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// Regular layered crate.
     Layer(u8),
-    /// Layer 0, and additionally may depend on no workspace crate at all.
     Standalone,
-    /// Test tooling: may depend on anything up to L5 (it sits at L6 for rule
-    /// purposes); other crates may use it only as a dev-dependency.
     Testkit,
-    /// Binaries and build tooling: exempt from the rules.
     Exempt,
 }
 
@@ -30,8 +21,6 @@ impl Class {
     }
 }
 
-/// The layering table. Names are package names without the `lcc-`
-/// prefix.
 pub const TABLE: &[(&str, Class)] = &[
     ("brand", Class::Layer(0)),
     ("geom", Class::Layer(0)),

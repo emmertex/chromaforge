@@ -12,8 +12,6 @@ fn active(s: &Session, c: &str) -> Result<PhotoId> {
     s.active().ok_or_else(|| bad(c, "no active photo"))
 }
 
-/// Modify the active photo's settings with `f` and commit (or preview during an interaction).
-/// Auto's tone and colour numbers onto a photo's settings.
 fn set_auto_tone(d: &mut DevelopSettings, a: &lcc_pipeline::auto::AutoTone) {
     d.light.exposure = a.exposure;
     d.light.contrast = a.contrast;
@@ -33,9 +31,7 @@ fn edit(s: &mut Session, c: &str, label: &str, f: impl FnOnce(&mut DevelopSettin
     ok()
 }
 
-/// `develop.profile` with a camera profile (OneSlips, LR-PROF-LAYERS `dcp_profiles::choose`): it becomes the photo's
-/// camera profile (`profile.camera`). One with a look of its own (tone curve, look table) comes with that look, "As
-/// profile": the look goes back to the default, so no look of the app's is stacked on it. One without keeps the look.
+/// `develop.profile` for camera profile: resets look to default only if the profile carries its own look.
 fn choose_camera_profile(s: &mut Session, id: &str) -> Result<Value> {
     const C: &str = "develop.profile";
     let profile = crate::camera_profiles::choice_profile(id);
@@ -52,10 +48,7 @@ fn choose_camera_profile(s: &mut Session, id: &str) -> Result<Value> {
     })
 }
 
-/// `d` (photo with source `info`, crop frame `dims`) with control `ctl` moved by `delta` from its
-/// own value: white balance on the photo's own scale (As Shot read as the file's white first),
-/// clamped to the control's range. Quick Develop and the live multi-photo edit use it, so every
-/// photo moves by the same amount whatever its starting point.
+/// Offset `ctl` by `delta` on `d` (WB uses photo's own scale, clamped to control range).
 fn nudge(info: &lcc_pipeline::SourceInfo, dims: (f64, f64), d: &DevelopSettings, ctl: &str, delta: f64, default: f64) -> DevelopSettings {
     let mut nd = d.clone();
     let wb = ctl == "wb.temp" || ctl == "wb.tint";
@@ -88,8 +81,6 @@ pub(super) fn groups_param(p: &Value, c: &str) -> Result<Option<Vec<SettingsGrou
     }
 }
 
-/// `groups` (whole groups) and `settings` (single settings of a group: `light.exposure`,
-/// `detail.sharpening`…; `develop.settingItems` lists them) as one pick; `None` when neither is given.
 fn pick_param(p: &Value, c: &str) -> Result<Option<SettingsPick>> {
     let groups = groups_param(p, c)?;
     let settings: Option<Vec<String>> = match p.get("settings") {
@@ -106,7 +97,6 @@ fn pick_param(p: &Value, c: &str) -> Result<Option<SettingsPick>> {
     Ok(Some(SettingsPick { groups: groups.unwrap_or_default(), settings }.normalized()))
 }
 
-/// `masks` (Copy: which of the photo's masks, by id); `None` when not given.
 fn mask_ids_param(p: &Value, c: &str) -> Result<Option<Vec<u32>>> {
     match p.get("masks") {
         None | Some(Value::Null) => Ok(None),
@@ -119,8 +109,7 @@ fn mask_ids_param(p: &Value, c: &str) -> Result<Option<Vec<u32>>> {
     }
 }
 
-/// A preset group named like `name` (trimmed, any case) that exists already, else `name` trimmed:
-/// typing "wedding " never makes a second "Wedding" group.
+/// Case-insensitive match against existing preset groups, else trimmed `name`.
 pub(crate) fn existing_preset_group(s: &Session, name: &str) -> String {
     let name = name.trim();
     let same = |g: &str| g.trim().eq_ignore_ascii_case(name);
@@ -133,17 +122,14 @@ pub(crate) fn existing_preset_group(s: &Session, name: &str) -> String {
         .unwrap_or_else(|| name.to_string())
 }
 
-/// Remember the dialogs' choices (saved with the store or the library; a failed save is logged,
-/// the command itself went through).
+/// Persist dialog choices (logs on failure; command still succeeds).
 fn remember_dialogs(s: &mut Session) {
     if let Err(e) = s.save_prefs() {
         log::error!("dialogs: remembering the choices: {e}");
     }
 }
 
-/// The leaves of `a` that differ from `b` (same shape), as a partial JSON object: `None` when they
-/// are equal. Used to store only what a batch-edit recipe names, so applying the saved preset
-/// later never overrides the settings the recipe doesn't name.
+/// Partial JSON of leaves in `a` differing from `b` (`None` if equal).
 fn partial_diff(a: &Value, b: &Value) -> Option<Value> {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
@@ -159,10 +145,7 @@ fn partial_diff(a: &Value, b: &Value) -> Option<Value> {
     }
 }
 
-/// The partial settings a batch-edit recipe names, with the values the import would give (clamped
-/// by the control specs). Each named control is compared with the same control at a value it is not
-/// set to, so a control the recipe sets to its default (a reset) is stored too, and nothing else is.
-/// `None` when the recipe names nothing that is stored, or a control that cannot be written.
+/// Partial JSON for a batch-edit recipe (clamped, includes explicit resets to default).
 fn recipe_partial(recipe: &[(String, f64)]) -> Option<Value> {
     let (mut named, mut other) = (DevelopSettings::default(), DevelopSettings::default());
     for (id, v) in recipe {
@@ -179,7 +162,6 @@ fn recipe_partial(recipe: &[(String, f64)]) -> Option<Value> {
     partial_diff(&named.to_json(), &other.to_json())
 }
 
-/// The longest name or group a saved recipe preset may have (characters).
 const MAX_PRESET_TEXT: usize = 100;
 
 pub(crate) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
@@ -189,17 +171,13 @@ pub(crate) fn crop_dims(s: &Session, id: PhotoId) -> (f64, f64) {
     if o.swaps_axes() { (h, w) } else { (w, h) }
 }
 
-/// Photo `id`'s frame as oriented with `orientation`; `None` when the catalog doesn't know its size.
 fn oriented_dims(s: &Session, id: PhotoId, orientation: lcc_geom::Orientation) -> Option<(f64, f64)> {
     let p = s.catalog.photo(id)?;
     let (w, h) = (p.width as f64, p.height as f64);
     (w > 0.0 && h > 0.0).then_some(if orientation.swaps_axes() { (h, w) } else { (w, h) })
 }
 
-/// Paste, Paste from Previous and Sync Settings: when `partial` carries a crop, photo `id`'s pasted settings take
-/// the crop `src` (made on a frame `from`) refitted to `id`'s frame as the paste orients it (the Crop group carries
-/// the orientation), as Auto Sync does ([`crate::sync_same::synced_crop`], upstream #3148). Without both frames the
-/// crop goes on as it is.
+/// Refit pasted crop `src` from `from` frame to `id`'s oriented frame (upstream #3148).
 fn refit_pasted_crop(s: &Session, partial: &Value, src: &lcc_develop::Crop, from: Option<(f64, f64)>, id: PhotoId, pasted: &mut DevelopSettings) {
     if partial.get("crop").is_none() {
         return;
@@ -209,10 +187,7 @@ fn refit_pasted_crop(s: &Session, partial: &Value, src: &lcc_develop::Crop, from
     }
 }
 
-/// Sets photo `id`'s crop as `crop.set` does (`c` names the command in errors): `rect` `[x0, y0,
-/// x1, y1]` normalized in the straightened frame (any order), `angle` in degrees (clamped to ±45°).
-/// A new angle alone turns the crop as Straighten does; a rect is fitted inside the photo. One
-/// History step ("Crop"). Returns the crop as set.
+/// Set `id`'s crop (`rect` normalized, `angle` clamped ±45°); records one "Crop" history step.
 pub(crate) fn set_crop_of(s: &mut Session, id: PhotoId, c: &str, rect: Option<[f64; 4]>, angle: Option<f64>) -> Result<CropGeometry> {
     if s.catalog.photo(id).is_none() {
         return Err(bad(c, format!("no photo {}", id.0)));
@@ -251,9 +226,7 @@ pub(crate) fn set_crop_of(s: &mut Session, id: PhotoId, c: &str, rect: Option<[f
     Ok(geometry)
 }
 
-/// After a generic control write (`develop.set`, `develop.adjust`, …) that touched `crop.angle`:
-/// refit the crop as `crop.straighten` does, from the crop it had `before`, so the box never takes in
-/// canvas outside the photo (issue #742).
+/// Refit crop after `crop.angle` write so box stays inside photo (#742).
 fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings, (w, h): (f64, f64)) {
     if touched {
         d.crop.geometry = if d.crop.extend {
@@ -266,17 +239,12 @@ fn refit_crop_angle(touched: bool, before: CropGeometry, d: &mut DevelopSettings
 
 const CROP_ANGLE: &str = "crop.angle";
 
-/// Whether a white balance mode renders its own white instead of the numbers stored on the photo: `As Shot`
-/// renders the source's as-shot white, and on a raw edited in Kelvin a named preset renders its own Kelvin / tint
-/// ([`WbMode::preset`]). Either way a number written into `temp` / `tint` is stored but read by nothing, so the
-/// panel shows the number while the render uses the mode's white. `Custom` reads its stored numbers, and so does
-/// `Auto` on such a raw: its white is resolved and stored when the mode is set (`develop.wb`), not at render time.
+/// True when `mode` ignores stored `temp`/`tint` (`As Shot`, or named preset on Kelvin raw).
 fn wb_mode_ignores_its_numbers(mode: WbMode, info: &lcc_pipeline::SourceInfo) -> bool {
     mode == WbMode::AsShot || (info.raw && !info.relative_wb && mode.preset().is_some())
 }
 
-/// Whether `partial`'s white balance names one of the two numbers, and not both or neither: the only partial
-/// [`prepare_photo_for_wb_partial`] prepares a photo for (so callers can skip reading the source's facts otherwise).
+/// True if `partial` names exactly one of `temp`/`tint` (needs `prepare_photo_for_wb_partial`).
 pub(crate) fn wb_partial_names_one_number(partial: &Value) -> bool {
     partial.get("wb").and_then(Value::as_object).is_some_and(|wb| wb.contains_key("temp") != wb.contains_key("tint"))
 }

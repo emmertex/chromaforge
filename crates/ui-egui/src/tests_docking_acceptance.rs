@@ -1,4 +1,3 @@
-//! Dock changes exercise the same real catalog and command handlers as the application.
 use crate::{LccApp, Services, docking::Panel, headless::Headless, state::RightPanel};
 use egui::{Event, Modifiers, PointerButton};
 use serde_json::json;
@@ -41,9 +40,7 @@ fn inactive_same_mode_commands_reveal_without_closing_or_editing() {
         assert_eq!(serde_json::to_value(h.app.session.catalog.photos().map(|photo| photo.as_ref()).collect::<Vec<_>>()).unwrap(), photos);
         h.step();
     }
-    // the presets are a panel of the Library column: their command exposes that column, and
-    // never opens a Presets dock panel
-    // they start unfolded and the command toggles them: fold first so the command shows them
+
     crate::panels::presets::set_shown(&mut h.app, false);
     h.app.run("panel.presets", json!({})).unwrap();
     let workspace = h.app.ui.docking.as_ref().unwrap();
@@ -84,10 +81,10 @@ fn crop_canvas_double_click_reveals_edit_in_actual_custom_workspace() {
 #[test]
 fn preset_hover_survives_dock_changes_without_mutating_photo() {
     let mut h = app();
-    // (preset groups start folded)
+
     let groups: Vec<String> = h.app.session.presets.iter().map(|p| format!("preset:{}", p.group)).collect();
     h.app.ui.group_open.extend(groups.into_iter().map(|g| (g, true)));
-    // they start unfolded and the command toggles them: fold first so the command shows them
+
     crate::panels::presets::set_shown(&mut h.app, false);
     h.app.run("panel.presets", json!({})).unwrap();
     dock(&mut h, json!({"operation":"float","panel":"tools","rect":[500,100,300,700]}));

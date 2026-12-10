@@ -1,53 +1,32 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit 4cb3c45, crates/engine/src/reference/uneven.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): the app's half-resolution RGB frame.
-//! Uneven light on a chart: falloff across the card and glare off its surface.
-//!
-//! A chart lit by a lamp close to one side is brighter at that side. Across a
-//! card that spans 20 % in light, the patches at the dim end read darker than
-//! they are, and a fit that reproduces the chart's lightness learns the falloff
-//! as the camera's tone. The card's own surface between the patches is one
-//! material, so its brightness maps the light: [`falloff`] fits a plane to it,
-//! and [`flatten`] divides it out of every patch.
-//!
-//! A lamp at a shallow angle also reflects off the patches' surface. That adds
-//! the same amount of the lamp's colour to every patch, so dark patches read
-//! lighter and every patch less saturated. It is not lens flare: the darkest
-//! parts of the scene stay dark. The chart's neutral patches show it: their
-//! camera values should be proportional to their reference luminance, and an
-//! offset common to all of them is the glare. [`glare`] measures that offset per
-//! channel and [`remove_glare`] subtracts it.
-//!
-//! Both are measured from the frame and the chart's own reference values; a
-//! chart lit evenly, without glare, comes out with a flat plane and no offset.
+//! Chart illumination correction: planar falloff across card gaps ([`falloff`]/[`flatten`]) and
+//! uniform veiling glare on neutral patches ([`glare`]/[`remove_glare`]); [`even_out`] commits only
+//! if neutral ramp linearity improves.
 
 use crate::frame::RawFrame;
 use crate::linalg::Vec3;
 use crate::reference::{ChartCorners, ChartMeasurement, Layout, lerp};
 
-/// The light over the chart as a gain `c0 + cu * u + cv * v`, where `u` runs
-/// across the frame's grid and `v` down it, both from 0 to 1. Normalised so the
-/// mean gain over the patch centres is 1.
+/// Planar gain `c0 + cu*u + cv*v` over normalized grid `(u, v)` in `0..=1`, mean 1 at patch centers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Falloff {
     /// `[c0, cu, cv]`.
     pub coefficients: [f64; 3],
-    /// How many points of the card's surface the plane was fitted to.
     pub samples: usize,
-    /// The largest gain over the grid divided by the smallest.
+    /// `max_gain / min_gain` across grid corners.
     pub range: f64,
 }
 
 impl Falloff {
-    /// The gain at grid position `(u, v)`.
     pub fn gain(&self, u: f64, v: f64) -> f64 {
         let [c0, cu, cv] = self.coefficients;
         c0 + cu * u + cv * v
     }
 }
 
-/// The frame's grid for a chart lying `turns` quarter turns: an odd number
-/// exchanges rows and columns, as in [`super::measure_rotated`].
+/// Frame grid dimensions for `turns` quarter-turns (odd swaps rows/cols, matching [`super::measure_rotated`]).
 pub fn frame_layout(chart_layout: Layout, turns: u8) -> Layout {
     if turns % 2 == 1 { Layout { columns: chart_layout.rows, rows: chart_layout.columns } } else { chart_layout }
 }
@@ -58,18 +37,13 @@ fn point(corners: &ChartCorners, u: f64, v: f64) -> [f64; 2] {
     lerp(top, bottom, v)
 }
 
-/// Fit the light's falloff from the card's surface between the patches.
-///
-/// `layout` is the frame's grid ([`frame_layout`]). The surface is sampled in
-/// the middle of every gap between two neighbouring patches, in a small box
-/// that stays clear of the patches. `None` when there are too few gaps, the
-/// samples are empty, or the fit is implausible (a gain at or below 0.2 of the
-/// mean anywhere on the grid).
+/// Fit planar falloff from inter-patch card gaps (`layout` in frame coords via [`frame_layout`]).
+/// Returns `None` if <6 valid gap samples or any corner gain `<= 0.2`.
 pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Option<Falloff> {
     let columns = layout.columns.max(1);
     let rows = layout.rows.max(1);
     let cell = corners.patch_extent(layout, 1.0);
-    // A tenth of a cell: inside the gap between patches on every chart here.
+    // 0.1 cell half-width stays inside inter-patch gaps.
     let half = [(cell[0] * 0.1).max(1.0), (cell[1] * 0.1).max(1.0)];
     let mut points: Vec<(f64, f64)> = Vec::new();
     for row in 0..rows {
@@ -105,8 +79,7 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
         return None;
     }
     let mut c = fit_plane(&samples)?;
-    // One pass of outlier rejection: a gap with a speck of dust or a patch
-    // edge in it should not tilt the plane.
+    // Single MAD outlier rejection pass.
     let residuals: Vec<f64> = samples.iter().map(|(u, v, s)| (s - (c[0] + c[1] * u + c[2] * v)).abs()).collect();
     let mad = median(&residuals)?;
     let limit = 3.0 * 1.4826 * mad + 1e-12;
@@ -114,7 +87,6 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
     if kept.len() >= 6 {
         c = fit_plane(&kept)?;
     }
-    // Normalise to the mean over the patch centres.
     let mut mean = 0.0;
     for row in 0..rows {
         for column in 0..columns {
@@ -138,8 +110,7 @@ pub fn falloff(frame: &RawFrame, corners: &ChartCorners, layout: Layout) -> Opti
     Some(Falloff { range: hi / lo, ..f })
 }
 
-/// Divide the falloff out of every patch. `layout` is the frame's grid the
-/// measurement was taken on, so patch `index` sits in frame cell `index`.
+/// Divide planar `falloff` out of each patch; `layout` is the frame grid.
 pub fn flatten(measurement: &mut ChartMeasurement, falloff: &Falloff, layout: Layout) {
     let columns = layout.columns.max(1);
     let rows = layout.rows.max(1);
@@ -153,13 +124,8 @@ pub fn flatten(measurement: &mut ChartMeasurement, falloff: &Falloff, layout: La
     }
 }
 
-/// The glare: per channel, the offset common to all neutral patches.
-///
-/// Each channel of the unclipped neutral patches (|a*|, |b*| under 4, below
-/// 95 % of the white level in every channel) is fitted as `slope * Y + offset`
-/// against the patches' reference luminance. `None` when fewer than four such
-/// patches remain. Negative offsets are returned as zero: a dark patch reading
-/// darker than its reference is noise or a fit artefact, not glare.
+/// Per-channel glare offset via `slope * Y + offset` fit on unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`).
+/// Negative offsets clamp to `0.0`; returns `None` if `< 4` neutrals or singular.
 pub fn glare(measurement: &ChartMeasurement) -> Option<Vec3> {
     let mut points: Vec<(f64, [f64; 3])> = Vec::new();
     for (index, rgb) in measurement.camera_rgb.iter().enumerate() {
@@ -193,7 +159,7 @@ pub fn glare(measurement: &ChartMeasurement) -> Option<Vec3> {
     Some(Vec3::new(offset[0], offset[1], offset[2]))
 }
 
-/// Subtract a glare offset from every patch, keeping each channel above zero.
+/// Subtract `offset` per channel, floored at `0.01 * value` to keep channels positive.
 pub fn remove_glare(measurement: &mut ChartMeasurement, offset: Vec3) {
     for rgb in measurement.camera_rgb.iter_mut() {
         let floor = |value: f64, o: f64| (value - o).max(value * 0.01);
@@ -201,12 +167,7 @@ pub fn remove_glare(measurement: &mut ChartMeasurement, offset: Vec3) {
     }
 }
 
-/// How far the neutral patches are from proportional to their reference
-/// luminance: the largest camera-green-over-Y ratio divided by the smallest,
-/// over unclipped neutrals. 1.0 is a perfectly linear ramp. Use it to check a
-/// correction: [`falloff`] and [`glare`] assume a plane of light and an even
-/// glare, and a lamp whose reflection moves across the card breaks both, so a
-/// correction that does not bring this closer to 1 should be discarded.
+/// `max(G / Y) / min(G / Y)` over unclipped neutrals (`|a*|, |b*| < 4`, `0 < rgb < 0.95`); `1.0` = linear, `None` if `< 4`.
 pub fn ramp_spread(measurement: &ChartMeasurement) -> Option<f64> {
     let mut lo = f64::INFINITY;
     let mut hi = 0.0f64;
@@ -228,27 +189,20 @@ pub fn ramp_spread(measurement: &ChartMeasurement) -> Option<f64> {
     (n >= 4 && lo > 0.0 && hi.is_finite()).then(|| hi / lo)
 }
 
-/// A corrected ramp must end within this of linear (see [`ramp_spread`]) for
-/// [`even_out`] to keep the correction.
+/// Max post-correction [`ramp_spread`] accepted by [`even_out`].
 pub const KEEP_SPREAD: f64 = 1.5;
 
-/// What [`even_out`] measured and whether it kept the correction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EvenOut {
-    /// The light's falloff over the card, when the card could be measured.
     pub falloff: Option<Falloff>,
-    /// The glare offset found on the neutral patches, as a fraction of the white level.
+    /// Glare offset (fraction of white level).
     pub glare: Option<Vec3>,
-    /// [`ramp_spread`] before and after the correction.
     pub before: Option<f64>,
-    /// See `before`.
     pub after: Option<f64>,
-    /// Whether the measurement now holds the corrected values.
     pub kept: bool,
 }
 
 impl EvenOut {
-    /// One line per step, for a log.
     pub fn describe(&self) -> Vec<String> {
         let mut lines = Vec::new();
         lines.push(match &self.falloff {
@@ -269,12 +223,7 @@ impl EvenOut {
     }
 }
 
-/// Correct uneven light on the chart: divide out the falloff measured on the
-/// card between the patches ([`falloff`], [`flatten`]), then subtract the
-/// glare the neutral patches show ([`glare`], [`remove_glare`]). The result
-/// replaces `measurement` only when it brings the neutral ramp closer to
-/// linear and within [`KEEP_SPREAD`] of it; a light that is not a plane, or
-/// glare that moves across the card, leaves the measurement as it was.
+/// Apply [`falloff`]+[`flatten`] then [`glare`]+[`remove_glare`]; commits only if `after < before && after <= KEEP_SPREAD`.
 pub fn even_out(frame: &RawFrame, corners: &ChartCorners, layout: Layout, measurement: &mut ChartMeasurement) -> EvenOut {
     let before = ramp_spread(measurement);
     let mut corrected = measurement.clone();
@@ -295,7 +244,6 @@ pub fn even_out(frame: &RawFrame, corners: &ChartCorners, layout: Layout, measur
 }
 
 fn fit_plane(samples: &[(f64, f64, f64)]) -> Option<[f64; 3]> {
-    // Normal equations for s = c0 + cu u + cv v.
     let mut a = [[0.0f64; 3]; 3];
     let mut b = [0.0f64; 3];
     for (u, v, s) in samples {
@@ -342,8 +290,6 @@ mod tests {
     use crate::color;
     use crate::reference::{self, Chart};
 
-    /// A chart painted under a light that falls off from left to right, with
-    /// glare: patch = (0.45 * Y + glare) * gain, card surface = 0.08 * gain.
     fn lit_frame(corners: &ChartCorners, chart: &Chart, falloff: f64, glare: f64) -> RawFrame {
         let max_x = corners.points().iter().map(|p| p[0]).fold(0.0f64, f64::max);
         let max_y = corners.points().iter().map(|p| p[1]).fold(0.0f64, f64::max);
@@ -381,7 +327,6 @@ mod tests {
     }
 
     fn ramp_spread(m: &ChartMeasurement) -> f64 {
-        // Camera green over reference Y across the neutral patches: 1.0 when linear.
         let ratios: Vec<f64> = (0..m.ids.len())
             .filter(|i| {
                 let lab = m.reference_lab(*i);
@@ -406,7 +351,6 @@ mod tests {
         assert!((f.range - 1.0 / 0.8).abs() < 0.05, "range {}", f.range);
         flatten(&mut m, &f, layout);
         let g = glare(&m).expect("the neutral patches give the glare");
-        // Glare is 0.015 of white per channel, scaled by the mean gain (about 0.9).
         for c in 0..3 {
             assert!((g.v[c] - 0.015 * 0.9).abs() < 0.003, "glare {:?}", g.v);
         }
@@ -437,7 +381,6 @@ mod tests {
         let out = even_out(&uneven, &corners, layout, &mut m);
         assert!(out.kept, "{:?}", out.describe());
         assert!(super::ramp_spread(&m).expect("neutrals") < 1.1);
-        // A frame without a chart: nothing measurable, the measurement stays.
         let blank = blank();
         let mut m = reference::measure_rotated(&blank, chart, &corners, 0.56, 0);
         let copy = m.clone();
