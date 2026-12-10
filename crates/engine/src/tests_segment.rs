@@ -555,6 +555,25 @@ fn object_clicks_follow_the_chosen_model() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Content-Aware's network is a setting: MI-GAN by default, LaMa on request, an unknown name refused; the status lists
+/// the choice and what is in use (smooth until a network is downloaded).
+#[test]
+fn the_content_aware_network_is_a_setting() {
+    let root = tmp("fillcmd");
+    let mut s = Session::with_demo();
+    s.segmenter.models_root = Some(root.clone());
+    let st = s.execute("ai.models.status", &json!({})).unwrap();
+    assert_eq!((st["fillModel"].as_str(), st["fillModelInUse"].as_str()), (Some("migan"), Some("smooth")), "{st}");
+    assert!(s.execute("ai.models.setFillModel", &json!({"model": "sd"})).is_err());
+    assert!(s.execute("ai.models.setFillModel", &json!({})).is_err());
+    let r = s.execute("ai.models.setFillModel", &json!({"model": "lama"})).unwrap();
+    assert_eq!(r["fillModel"], "lama", "{r}");
+    assert_eq!(s.execute("ai.models.status", &json!({})).unwrap()["fillModel"], "lama");
+    // put the process-wide choice back for the tests that follow
+    s.execute("ai.models.setFillModel", &json!({"model": "migan"})).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Installing or removing the Subject or scene model re-renders the photos whose AI masks use an
 /// automatic selection (their render key moves on), and only those.
 #[test]

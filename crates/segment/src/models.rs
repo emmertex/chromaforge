@@ -263,8 +263,61 @@ pub const FACE: ModelInfo = ModelInfo {
     credit: "",
 };
 
+/// MI-GAN 512, Places2 (`andraniksargsyan/migan`, the ONNX export of Picsart AI Research's `migan_512_places2`):
+/// the model behind Remove's Content-Aware fill. The file takes the picture and the mask and gives the filled picture.
+pub const MIGAN_FILES: &[FileSpec<'static>] = &[FileSpec {
+    name: "migan.onnx",
+    size: Some(29_546_882),
+    sha256: Some("593eba0b7e04730f1b61c0a3cbca68d97d8d6a7ff5c6a44a7b9d7fcd880fc5ae"),
+    max: 29_546_882,
+}];
+
+/// LaMa (big-lama, Places2 + Places Challenge; the ONNX export `Carve/LaMa-ONNX`, `lama_fp32.onnx`, fixed 512 × 512).
+pub const LAMA_FILES: &[FileSpec<'static>] = &[FileSpec {
+    name: "lama_fp32.onnx",
+    size: Some(208_044_816),
+    sha256: Some("1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6"),
+    max: 208_044_816,
+}];
+
+/// MI-GAN: code and weights are MIT (Picsart AI Research; `LICENSE` and `LICENSE-WEIGHTS` in the repository, checked
+/// 2026-12-09). Trained on Places2, a research dataset whose terms the maintainers should know before a release.
+pub const MIGAN: ModelInfo = ModelInfo {
+    key: "migan",
+    dir_name: "migan-512",
+    title: "MI-GAN",
+    purpose: "Content-Aware fill for Remove (small and fast; the default)",
+    files: MIGAN_FILES,
+    license_name: "MIT",
+    license_url: "https://github.com/Picsart-AI-Research/MI-GAN/blob/main/LICENSE-WEIGHTS",
+    page_url: "https://github.com/Picsart-AI-Research/MI-GAN",
+    default_mirrors: &["https://huggingface.co/andraniksargsyan/migan/resolve/406830d0fa60666da0071c342ad2fbc8f30c5c64"],
+    mirrors_env: "MIGAN_MIRRORS",
+    offered: true,
+    companions: &[],
+    credit: "Trained on Places2 (MIT CSAIL).",
+};
+
+/// LaMa: Apache-2.0 (Samsung Research; the `LICENSE` file of the repository and the Hugging Face model card, checked
+/// 2026-12-09).
+pub const LAMA: ModelInfo = ModelInfo {
+    key: "lama",
+    dir_name: "lama-512",
+    title: "LaMa",
+    purpose: "Content-Aware fill for Remove (large and slower; may fill big areas better)",
+    files: LAMA_FILES,
+    license_name: "Apache-2.0",
+    license_url: "https://github.com/advimman/lama/blob/main/LICENSE",
+    page_url: "https://github.com/advimman/lama",
+    default_mirrors: &["https://huggingface.co/Carve/LaMa-ONNX/resolve/c3c0c9e468934d62e79c329e35d82dd09ff8c444"],
+    mirrors_env: "LAMA_MIRRORS",
+    offered: true,
+    companions: &[],
+    credit: "Trained on Places2 (MIT CSAIL).",
+};
+
 /// Every model of this registry, in display order.
-pub const MODELS: &[&ModelInfo] = &[&PEOPLE, &FACE, &SAM2, &DESCRIBE, &SCENE, &DEPTH];
+pub const MODELS: &[&ModelInfo] = &[&PEOPLE, &FACE, &SAM2, &DESCRIBE, &SCENE, &DEPTH, &MIGAN, &LAMA];
 
 /// The model with command key `key`.
 pub fn by_key(key: &str) -> Option<&'static ModelInfo> {

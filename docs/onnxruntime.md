@@ -29,6 +29,11 @@ usually much faster than our own kernels (issue #491). This page describes how i
   (`card_is_faster`) and keeps getting tiles right; a wrong tile runs on the CPU. Settings ▸ AI Denoise shows the
   result as the adapter, e.g. "ONNX Runtime (WebGPU)" (with the version when the library's build info names it; Microsoft's PyPI builds don't).
 
+- **LaMa, the optional Content-Aware network** (`lcc_inpaint::ai`): ONNX Runtime's CPU provider, with the file's batch
+  dimension fixed at 1 (`Session::load_for_shape`; left free, loading it takes tens of seconds). A run takes about 2 s
+  against about 25 s in the pure-Rust interpreter, which takes over without the library or when a run fails, and gives
+  the same pixels.
+
 - **CLIP's vision tower** (semantic search, auto orient; `lcc_ml::onnx`): written as an ONNX graph in memory
   (`lcc_onnxrt::graph`, a small protobuf writer, opset 17) from the weights the CPU encoder already loaded from
   `model.safetensors`, so no `.onnx` file is downloaded and the one SHA-256 check covers it. It is the first GPU runner

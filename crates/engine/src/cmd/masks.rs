@@ -1135,6 +1135,8 @@ pub fn specs() -> Vec<CommandSpec> {
                     "objectModelInUse": g.object_model_in_use(),
                     "sceneModel": g.scene_model().key(),
                     "sceneModelInUse": g.scene_model_in_use(),
+                    "fillModel": g.fill_model().key(),
+                    "fillModelInUse": g.fill_model_in_use(),
                     "models": g.model_status(),
                 }))
             }
@@ -1144,7 +1146,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Download AI Model",
             [],
             None,
-            "{id: sam3|subject|sam2|scene|depth, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
+            "{id: sam3|subject|sam2|scene|depth|migan|lama, acknowledged: true}: download that model in the background (pinned size and SHA-256), only after the user agreed to its size and licence (ai.models.status lists both). Watch ai.models.status; ai.models.cancel stops it (it resumes later) → {started, installed, downloading}",
             super::always,
             |s, p| {
                 let c = "ai.models.download";
@@ -1210,6 +1212,21 @@ pub fn specs() -> Vec<CommandSpec> {
                 let activity = s.activity.clone();
                 s.segmenter.scene_sync(&activity);
                 Ok(json!({"sceneModel": m.key(), "sceneModelInUse": s.segmenter.scene_model_in_use()}))
+            }
+        ),
+        cmd!(
+            query "ai.models.setFillModel",
+            "Set Content-Aware Model",
+            [],
+            None,
+            "{model: migan|lama}: which network fills Remove's Content-Aware spots: MI-GAN (MIT; the default, fetched on first use, ai.models.download {\"id\": \"migan\"}) or LaMa (Apache-2.0, larger and slower; ai.models.download {\"id\": \"lama\"}). LaMa chosen but not installed: MI-GAN stands in. → {fillModel, fillModelInUse: migan|lama|smooth}",
+            super::always,
+            |s, p| {
+                let c = "ai.models.setFillModel";
+                let v = p.get("model").and_then(Value::as_str).ok_or_else(|| bad(c, "missing `model` (migan or lama)"))?;
+                let m = crate::segment::models::FillModel::parse(v).ok_or_else(|| bad(c, format!("unknown model `{v}` (migan or lama)")))?;
+                s.segmenter.set_fill_model(m).map_err(ai_err)?;
+                Ok(json!({"fillModel": m.key(), "fillModelInUse": s.segmenter.fill_model_in_use()}))
             }
         ),
         cmd!(

@@ -58,6 +58,12 @@ mod reg {
 
     pub const MODELS: &[&ModelInfo] = &[];
 
+    /// (no files: the Content-Aware networks are not offered without AI masks)
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const MIGAN_FILES: &[lcc_fetch::FileSpec<'static>] = &[];
+    #[cfg(not(target_arch = "wasm32"))]
+    pub const LAMA_FILES: &[lcc_fetch::FileSpec<'static>] = &[];
+
     pub fn by_key(_: &str) -> Option<&'static ModelInfo> {
         None
     }
@@ -121,12 +127,41 @@ impl SceneModel {
     }
 }
 
+/// Which network fills Content-Aware spots in Remove.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FillModel {
+    /// MI-GAN: small and fast; it comes with the app (fetched on first use).
+    #[default]
+    Migan,
+    /// LaMa, when it is installed (a download in Settings); MI-GAN otherwise.
+    Lama,
+}
+
+impl FillModel {
+    pub fn key(self) -> &'static str {
+        match self {
+            FillModel::Migan => "migan",
+            FillModel::Lama => "lama",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "migan" => Some(FillModel::Migan),
+            "lama" => Some(FillModel::Lama),
+            _ => None,
+        }
+    }
+}
+
 /// The persisted choices (`<models folder>/ai-models.json`).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct Prefs {
     object_model: ObjectModel,
     scene_model: SceneModel,
+    fill_model: FillModel,
 }
 
 /// One model, for `ai.models.status` and the model dialog.
@@ -237,10 +272,69 @@ impl Segmenter {
         self.require_open_model("depth", crate::AiModel::Depth)
     }
 
+    /// The user's choice of Content-Aware network.
+    pub fn fill_model(&self) -> FillModel {
+        self.fill_model
+    }
+
+    /// Set (and save) the Content-Aware network, and put it to use.
+    pub fn set_fill_model(&mut self, m: FillModel) -> Result<(), String> {
+        self.fill_model = m;
+        self.fill_sync();
+        self.save_prefs()
+    }
+
+    /// The network Content-Aware uses now: `"lama"` when chosen and installed, `"migan"` when it is installed, else
+    /// `"smooth"` (neither is there yet: spots are filled smoothly until MI-GAN is fetched).
+    pub fn fill_model_in_use(&self) -> &'static str {
+        let lama = self.fill_model == FillModel::Lama && self.open_model_installed("lama");
+        match (lama, self.open_model_installed("migan"), self.open_model_installed("lama")) {
+            (true, ..) => "lama",
+            (false, true, _) => "migan",
+            (false, false, true) => "lama",
+            _ => "smooth",
+        }
+    }
+
+    /// Tell the pipeline where the Content-Aware networks are and which one is chosen (idempotent, cheap; the files
+    /// are looked for when a fill runs, so a download that finishes later needs no call).
+    pub fn fill_sync(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use lcc_inpaint::ai;
+            let file = |key: &str, name: &str, size: u64| self.open_model_dir(key).map(|d| (d.join(name), size));
+            ai::set_model_file(ai::Kind::MiGan, file("migan", "migan.onnx", pinned_size(reg::MIGAN_FILES)));
+            ai::set_model_file(ai::Kind::Lama, file("lama", "lama_fp32.onnx", pinned_size(reg::LAMA_FILES)));
+            ai::set_choice(if self.fill_model == FillModel::Lama { ai::Choice::Lama } else { ai::Choice::MiGan });
+        }
+    }
+
+    /// A Content-Aware fill asked for a network while none was installed ([`lcc_inpaint::ai::take_wanted`]): fetch
+    /// MI-GAN, once per run, as an activity row. `Ok(false)` when nothing was started.
+    pub fn fetch_fill_model_if_wanted(&mut self, activity: &crate::activity::Activity) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !lcc_inpaint::ai::take_wanted() || self.fill_fetch_tried || self.open_model_installed("migan") || self.open_model_installed("lama") {
+                return false;
+            }
+            self.fill_fetch_tried = true;
+            self.start_model_download("migan", activity).unwrap_or_else(|e| {
+                log::warn!("MI-GAN could not be fetched: {e}");
+                false
+            })
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = activity;
+            false
+        }
+    }
+
     fn save_prefs(&self) -> Result<(), String> {
         let Some(root) = self.open_root() else { return Ok(()) };
         let text =
-            serde_json::to_string_pretty(&Prefs { object_model: self.object_model, scene_model: self.scene_model }).map_err(|e| e.to_string())?;
+            serde_json::to_string_pretty(&Prefs { object_model: self.object_model, scene_model: self.scene_model, fill_model: self.fill_model })
+                .map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&root).map_err(|e| format!("couldn't save the AI model choice: {e}"))?;
         std::fs::write(root.join(PREFS_FILE), text).map_err(|e| format!("couldn't save the AI model choice: {e}"))
     }
@@ -255,7 +349,9 @@ impl Segmenter {
         if let Some(p) = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Prefs>(&t).ok()) {
             self.object_model = p.object_model;
             self.scene_model = p.scene_model;
+            self.fill_model = p.fill_model;
         }
+        self.fill_sync();
     }
 
     /// The model Object clicks use now: `"sam3"` or `"sam2"`. Automatic is the open SAM 2.1, whose download is the one
@@ -484,6 +580,13 @@ pub enum DescribeModel {
     Open { detector: PathBuf, sam2: PathBuf },
 }
 
+/// The pinned size of a registry model's file (the pipeline reads a Content-Aware file only when it has exactly this
+/// size, so a half-finished download is never loaded).
+#[cfg(not(target_arch = "wasm32"))]
+fn pinned_size(files: &[lcc_fetch::FileSpec<'_>]) -> u64 {
+    files.first().and_then(|f| f.size).unwrap_or(u64::MAX)
+}
+
 /// The choices file in the models folder.
 const PREFS_FILE: &str = "ai-models.json";
 
@@ -555,6 +658,39 @@ mod tests {
         assert_eq!((k.object_model(), k.scene_model()), (ObjectModel::Sam3, SceneModel::Analysis));
         assert_eq!(SceneModel::parse("nope"), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_content_aware_choice_is_saved_and_defaults_to_mi_gan() {
+        let root = tmp("fill");
+        let mut g = Segmenter { models_root: Some(root.clone()), ..Segmenter::default() };
+        assert_eq!(g.fill_model(), FillModel::Migan);
+        assert_eq!(g.fill_model_in_use(), "smooth", "nothing is installed yet");
+        g.set_fill_model(FillModel::Lama).unwrap();
+        let mut h = Segmenter { models_root: Some(root.clone()), ..Segmenter::default() };
+        h.load_prefs();
+        assert_eq!(h.fill_model(), FillModel::Lama);
+        assert_eq!(h.fill_model_in_use(), "smooth", "LaMa is chosen but is not downloaded");
+        // a choices file from before this setting keeps MI-GAN
+        std::fs::write(root.join(PREFS_FILE), br#"{"object_model": "sam3"}"#).unwrap();
+        let mut k = Segmenter { models_root: Some(root.clone()), ..Segmenter::default() };
+        k.load_prefs();
+        assert_eq!(k.fill_model(), FillModel::Migan);
+        assert_eq!(FillModel::parse("nope"), None);
+        assert_eq!(FillModel::parse(FillModel::Lama.key()), Some(FillModel::Lama));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The two networks are pinned downloads: a size and a checksum each, so a damaged file is never run.
+    #[test]
+    #[cfg(feature = "sam")] // the registry exists only in a build with AI masks
+    fn both_content_aware_networks_are_pinned_downloads() {
+        for (key, files) in [("migan", reg::MIGAN_FILES), ("lama", reg::LAMA_FILES)] {
+            let m = reg::by_key(key).expect("registered");
+            assert!(m.offered, "{key} is offered in Settings");
+            assert!(pinned_size(files) < u64::MAX && pinned_size(files) > 1_000_000, "{key}");
+            assert!(files.iter().all(|f| f.sha256.is_some_and(|h| h.len() == 64)), "{key}");
+        }
     }
 
     #[test]

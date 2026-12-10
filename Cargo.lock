@@ -5256,6 +5256,10 @@ dependencies = [
 name = "lcc-inpaint"
 version = "26.50.1"
 dependencies = [
+ "candle-core",
+ "lcc-onnxrt",
+ "lcc-testkit",
+ "log",
  "png 0.18.1",
  "rayon",
 ]

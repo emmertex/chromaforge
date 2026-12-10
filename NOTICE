@@ -241,6 +241,14 @@ user asks for them. The model was trained on the COCO dataset (https://cocodatas
 annotations Copyright the COCO Consortium, licensed under the Creative Commons Attribution 4.0
 License (CC BY 4.0).
 
+crates/inpaint/src/nn (original code) is a small ONNX interpreter that runs the two Content-Aware
+networks. The networks are not part of this software; the app downloads them only when
+Content-Aware is used or the user asks for them: MI-GAN (andraniksargsyan/migan, Picsart AI
+Research, code and weights under the MIT License, https://github.com/Picsart-AI-Research/MI-GAN)
+and LaMa (the big-lama weights by Roman Suvorov et al., "Resolution-robust Large Mask Inpainting
+with Fourier Convolutions", Apache License 2.0, https://github.com/advimman/lama; the ONNX export
+Carve/LaMa-ONNX). Both were trained on Places2 (Zhou et al., MIT CSAIL).
+
 The lens profile database of the lensfun project (https://github.com/lensfun/lensfun, data/db,
 Copyright the lensfun contributors) is not part of this software and is never distributed with it.
 The desktop app downloads it once on its first run when no lens database is set up, and again when
