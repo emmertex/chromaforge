@@ -28,7 +28,13 @@ struct Geo {
 impl Geo {
     fn of(s: &Session, id: PhotoId) -> std::result::Result<Geo, String> {
         let p = s.catalog.photo(id).ok_or("no photo")?;
-        let frame = lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, p.embedded_lens.as_deref());
+        let frame = lcc_pipeline::geometry::Frame::with_lens(
+            p.width.max(1) as usize,
+            p.height.max(1) as usize,
+            &p.develop,
+            false,
+            p.embedded_lens.as_deref(),
+        );
         Ok(Geo { ow: frame.ow.max(1.0), oh: frame.oh.max(1.0) })
     }
 }
@@ -91,7 +97,8 @@ fn render_read(
     salt: &str,
 ) -> std::result::Result<(Vec<[u8; 3]>, usize, usize, lcc_geom::Affine), String> {
     let p = s.catalog.photo(id).ok_or("no photo")?;
-    let frame = lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, p.embedded_lens.as_deref());
+    let frame =
+        lcc_pipeline::geometry::Frame::with_lens(p.width.max(1) as usize, p.height.max(1) as usize, &p.develop, false, p.embedded_lens.as_deref());
     settings.spots.clear();
     let mut job = s.render_job(id, READ_EDGE, READ_EDGE, false, false).ok_or("no photo")?;
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -170,7 +177,11 @@ fn ai_shape_cells(s: &mut Session, id: PhotoId, shape_kind: &str, params: &Value
     s.segmenter.background = background;
     resolved?;
     let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-    d.masks = vec![Mask { id: 1, components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }], ..Default::default() }];
+    d.masks = vec![Mask {
+        id: 1,
+        components: vec![MaskComponent { anchor: None, name: None, op: MaskOp::Add, invert: false, shape }],
+        ..Default::default()
+    }];
     let overlay = Overlay::Mask { id: 1, view: MaskView::WhiteOnBlack, color: [255, 255, 255], opacity: 100 };
     let (px, w, h, to_out) = render_read(s, id, d, overlay, shape_kind).map_err(|e| bad(c, e))?;
     Ok(cells_where(&px, w, h, &to_out, |p| p[0] > 127))
@@ -235,7 +246,8 @@ pub(crate) fn compile(sel: &RemoveSelection) -> (Vec<Point>, f64) {
     let mut points = Vec::new();
     for y in (step / 2..n).step_by(step) {
         for x in (step / 2..n).step_by(step) {
-            let hit = (y.saturating_sub(step / 2)..(y + step / 2 + 1).min(n)).any(|yy| (x.saturating_sub(step / 2)..(x + step / 2 + 1).min(n)).any(|xx| cov.get(yy * n + xx).copied().unwrap_or(false)));
+            let hit = (y.saturating_sub(step / 2)..(y + step / 2 + 1).min(n))
+                .any(|yy| (x.saturating_sub(step / 2)..(x + step / 2 + 1).min(n)).any(|xx| cov.get(yy * n + xx).copied().unwrap_or(false)));
             if hit {
                 points.push(Point::new((x as f64 + 0.5) / n as f64, (y as f64 + 0.5) / n as f64));
             }
@@ -299,7 +311,9 @@ pub fn specs() -> Vec<CommandSpec> {
                         let pts: Vec<Point> = p
                             .get("points")
                             .and_then(Value::as_array)
-                            .map(|a| a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).take(MAX_BRUSH_POINTS).collect())
+                            .map(|a| {
+                                a.iter().filter_map(|q| Some(Point::new(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).take(MAX_BRUSH_POINTS).collect()
+                            })
                             .unwrap_or_default();
                         if pts.is_empty() {
                             return Err(bad(c, "a brush part needs `points`"));
@@ -348,52 +362,36 @@ pub fn specs() -> Vec<CommandSpec> {
                 write_back(s, id, d, index, "Remove Selection")
             }
         ),
-        cmd!(
-            "spot.selection.undo",
-            "Undo Remove Selection Step",
-            [],
-            None,
-            "{index?} → {index, parts, share, dabs}",
-            has_active,
-            |s, p| {
-                let c = "spot.selection.undo";
-                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-                let index = spot_target(s, p, c)?.ok_or_else(|| bad(c, "no spot selected (give `index`)"))?;
-                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-                let sp = d.spots.get_mut(index).ok_or_else(|| bad(c, "no such spot"))?;
-                let undone = sp.selection.as_mut().and_then(RemoveSelection::undo).is_some();
-                if !undone {
-                    return Err(bad(c, "the spot has no selection steps"));
-                }
-                write_back(s, id, d, index, "Undo Remove Selection Step")
+        cmd!("spot.selection.undo", "Undo Remove Selection Step", [], None, "{index?} → {index, parts, share, dabs}", has_active, |s, p| {
+            let c = "spot.selection.undo";
+            let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+            let index = spot_target(s, p, c)?.ok_or_else(|| bad(c, "no spot selected (give `index`)"))?;
+            let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+            let sp = d.spots.get_mut(index).ok_or_else(|| bad(c, "no such spot"))?;
+            let undone = sp.selection.as_mut().and_then(RemoveSelection::undo).is_some();
+            if !undone {
+                return Err(bad(c, "the spot has no selection steps"));
             }
-        ),
-        cmd!(
-            "spot.selection.clear",
-            "Clear the Remove Selection",
-            [],
-            None,
-            "{index?}",
-            has_active,
-            |s, p| {
-                let c = "spot.selection.clear";
-                let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
-                let index = spot_target(s, p, c)?.ok_or_else(|| bad(c, "no spot selected (give `index`)"))?;
-                let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
-                let keep = bool_or(p, "keepSpot", false);
-                let sp = d.spots.get_mut(index).ok_or_else(|| bad(c, "no such spot"))?;
-                sp.selection = None;
-                sp.points.clear();
-                if !keep {
-                    d.spots.remove(index);
-                    s.active_spot = None;
-                    s.set_develop(id, d, "Clear Remove Selection")?;
-                    return Ok(json!({"cleared": true}));
-                }
+            write_back(s, id, d, index, "Undo Remove Selection Step")
+        }),
+        cmd!("spot.selection.clear", "Clear the Remove Selection", [], None, "{index?}", has_active, |s, p| {
+            let c = "spot.selection.clear";
+            let id = s.active().ok_or_else(|| bad(c, "no active photo"))?;
+            let index = spot_target(s, p, c)?.ok_or_else(|| bad(c, "no spot selected (give `index`)"))?;
+            let mut d = (*s.develop_of(id).unwrap_or_default()).clone();
+            let keep = bool_or(p, "keepSpot", false);
+            let sp = d.spots.get_mut(index).ok_or_else(|| bad(c, "no such spot"))?;
+            sp.selection = None;
+            sp.points.clear();
+            if !keep {
+                d.spots.remove(index);
+                s.active_spot = None;
                 s.set_develop(id, d, "Clear Remove Selection")?;
-                Ok(json!({"cleared": true}))
+                return Ok(json!({"cleared": true}));
             }
-        ),
+            s.set_develop(id, d, "Clear Remove Selection")?;
+            Ok(json!({"cleared": true}))
+        }),
     ]
 }
 

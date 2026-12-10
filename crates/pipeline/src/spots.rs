@@ -579,14 +579,12 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bo
     // (`None`, with nothing to cancel it, means the exclusions leave no whole patch to copy from: the membrane then,
     // never an unguided completion, which would copy from the faces and the other spots they are there to keep out)
     let stop = fill_cancel();
-    let out = lcc_inpaint::complete_guided(bw, bh, 3, &flat, &hole, &guide, &params, &|| stop.load(std::sync::atomic::Ordering::Relaxed))
-        .ok()
-        .flatten();
+    let out =
+        lcc_inpaint::complete_guided(bw, bh, 3, &flat, &hole, &guide, &params, &|| stop.load(std::sync::atomic::Ordering::Relaxed)).ok().flatten();
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
         return false;
     }
-    let out = out
-        .unwrap_or_else(|| lcc_inpaint::membrane_fill(bw, bh, 3, &flat, &hole));
+    let out = out.unwrap_or_else(|| lcc_inpaint::membrane_fill(bw, bh, 3, &flat, &hole));
     let (pixels, _) = out.as_chunks::<3>();
     for (d, v) in src.iter_mut().zip(pixels) {
         *d = v.map(|c| c * c);

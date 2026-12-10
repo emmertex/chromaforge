@@ -128,7 +128,11 @@ mod tests {
     #[test]
     fn a_damaged_part_is_skipped_and_the_cap_holds() {
         let mut s = RemoveSelection::default();
-        s.parts.push(SelPart { op: SelOp::Add, label: "x".into(), seg: SegMask { side: RemoveSelection::SIDE as u32, data: "!!".into(), rect: None } });
+        s.parts.push(SelPart {
+            op: SelOp::Add,
+            label: "x".into(),
+            seg: SegMask { side: RemoveSelection::SIDE as u32, data: "!!".into(), rect: None },
+        });
         assert!(!s.any());
         for _ in 0..RemoveSelection::MAX_PARTS {
             s.parts.push(RemoveSelection::part(SelOp::Add, "Brush", &square(0, 0, 1, 1)));

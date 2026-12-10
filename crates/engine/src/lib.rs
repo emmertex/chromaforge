@@ -3265,8 +3265,6 @@ mod tests_genfill;
 #[cfg(test)]
 mod tests_gpu_text;
 #[cfg(test)]
-mod tests_remove_sel;
-#[cfg(test)]
 mod tests_history_cursor;
 #[cfg(test)]
 mod tests_history_groups;
@@ -3383,6 +3381,8 @@ mod tests_quality_scan;
 mod tests_recheck;
 #[cfg(test)]
 mod tests_reload_sha1;
+#[cfg(test)]
+mod tests_remove_sel;
 #[cfg(test)]
 mod tests_render_lens;
 #[cfg(test)]

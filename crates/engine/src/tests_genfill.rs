@@ -434,7 +434,11 @@ fn every_selected_area_is_generated_not_only_the_first() {
     assert!(e.contains("paid requests"), "two areas are confirmed first: {e}");
     s.execute("spot.generate", &json!({"provider": "stability", "index": 0, "all": true, "confirm": true})).unwrap();
     let d = s.develop_of(id).unwrap();
-    assert!(d.spots.iter().all(|sp| sp.shown_gen().is_some()), "both areas should show a generated fill: {:?}", d.spots.iter().map(|sp| sp.generated.is_some()).collect::<Vec<_>>());
+    assert!(
+        d.spots.iter().all(|sp| sp.shown_gen().is_some()),
+        "both areas should show a generated fill: {:?}",
+        d.spots.iter().map(|sp| sp.generated.is_some()).collect::<Vec<_>>()
+    );
     let sent = mock.seen().into_iter().filter(|x| x.path.starts_with("/v2beta/")).count();
     assert!(sent >= 2, "one request per area, saw {sent}");
 }
@@ -530,7 +534,10 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
         }
     }
     for c in 0..3 {
-        assert!((f32::from(after[c]) - mean[c]).abs() < 40.0, "channel {c}: patch {after:?} vs the request's surroundings {mean:?} (before {before:?})");
+        assert!(
+            (f32::from(after[c]) - mean[c]).abs() < 40.0,
+            "channel {c}: patch {after:?} vs the request's surroundings {mean:?} (before {before:?})"
+        );
     }
     assert!(after.iter().take(3).map(|v| u32::from(*v)).sum::<u32>() > 60, "a near-black patch: {after:?}");
     let _ = std::fs::remove_dir_all(dir);

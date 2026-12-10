@@ -1857,7 +1857,9 @@ fn remove_selection_section(app: &mut LccApp, ui: &mut egui::Ui, sel: Option<(us
     });
     // tools that wait for a stroke or a click on the photo
     ui.horizontal_wrapped(|ui| {
-        for (key, id, label) in [("brush", "removeSelBrush", "Brush"), ("object", "removeSelObject", "Object"), ("colour", "removeSelColour", "Colour key")] {
+        for (key, id, label) in
+            [("brush", "removeSelBrush", "Brush"), ("object", "removeSelObject", "Object"), ("colour", "removeSelColour", "Colour key")]
+        {
             let on = app.ui.remove_sel_tool.as_deref() == Some(key);
             if text_button(ui, id, crate::i18n::tr(label), on).clicked() {
                 app.ui.remove_sel_tool = if on { None } else { Some(key.to_string()) };
