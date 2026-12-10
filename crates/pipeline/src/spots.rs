@@ -601,6 +601,11 @@ mod model {
     pub fn context(img: &Rgb32f, rect: (usize, usize, usize, usize), hole: &[bool]) -> u128 {
         lcc_inpaint::ai::context_key(&img.data, (img.width, img.height), rect, hole)
     }
+
+    /// The model in use ([`lcc_inpaint::ai::active_id`]).
+    pub fn id() -> u64 {
+        lcc_inpaint::ai::active_id()
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -614,6 +619,35 @@ mod model {
     pub fn context(_: &Rgb32f, _: (usize, usize, usize, usize), _: &[bool]) -> u128 {
         0
     }
+
+    pub fn id() -> u64 {
+        0
+    }
+}
+
+/// Which network the Content-Aware spots among `spots` are filled with, as a stamp for render caches: `0` when no spot
+/// is filled by one. It changes when another model is chosen, or one arrives or goes, so a picture made without it is
+/// drawn again.
+pub fn fill_model_stamp(spots: &[Spot]) -> u64 {
+    // (Generate draws a stored patch, not a network fill)
+    if !spots.iter().any(|s| s.mode != SpotMode::Generate && synthesises(s)) {
+        return 0;
+    }
+    #[cfg(test)]
+    if let Some(id) = TEST_MODEL_ID.get() {
+        return stamp_of(id);
+    }
+    stamp_of(model::id())
+}
+
+fn stamp_of(id: u64) -> u64 {
+    id.wrapping_add(1).wrapping_mul(0x9fb2_1c65_1e98_df25)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The model a test on this thread pretends is in use (the real choice is process-wide).
+    pub(crate) static TEST_MODEL_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// How far Fill and Generate grow the painted area by themselves (to take in an object's soft
@@ -1016,6 +1050,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Switching the Content-Aware model (or its download finishing) has to draw the photo again: the settings are the
+    // same, so the render caches need the model in their keys.
+    #[test]
+    fn another_fill_model_is_another_picture_to_the_render_caches() {
+        let src = Rgb32f::from_fn(64, 48, |x, _| [x as f32 / 64.0; 3]);
+        let keys = |mode: SpotMode, model: u64| {
+            let mut s = lcc_develop::DevelopSettings::default();
+            let source_offset = (mode == SpotMode::Clone).then(|| Point::new(0.2, 0.0));
+            s.spots.push(Spot { mode, points: vec![Point::new(0.5, 0.5)], size: 0.1, source_offset, ..Default::default() });
+            super::TEST_MODEL_ID.set(Some(model));
+            let plan = crate::plan(&src, &crate::SourceInfo::default(), &s, &crate::RenderRequest::fit(64, 48));
+            let keys = [plan.lin_key, plan.frame_lin_key, plan.pre_nr_key, super::fill_model_stamp(&s.spots)];
+            super::TEST_MODEL_ID.set(None);
+            keys
+        };
+        let (smooth, migan, lama) = (keys(SpotMode::Fill, 0), keys(SpotMode::Fill, 1), keys(SpotMode::Fill, 2));
+        for i in 0..4 {
+            assert!(smooth[i] != migan[i] && migan[i] != lama[i] && smooth[i] != lama[i], "key {i}");
+        }
+        assert_eq!(keys(SpotMode::Fill, 1), migan, "the same model, the same keys");
+        // a photo with no network fill keeps its caches whatever the model
+        assert_eq!(keys(SpotMode::Clone, 1), keys(SpotMode::Clone, 2));
+        assert_eq!(keys(SpotMode::Clone, 1)[3], 0);
     }
 
     #[test]

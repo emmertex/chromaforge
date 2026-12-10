@@ -2660,7 +2660,8 @@ impl crate::Session {
         } else {
             0
         };
-        let salt = self.media.denoise_salt(id, &settings) ^ models;
+        // (and a Content-Aware spot when its network is switched, arrives or goes)
+        let salt = self.media.denoise_salt(id, &settings) ^ models ^ lcc_pipeline::spots::fill_model_stamp(&settings.spots);
         let key = settings_hash
             ^ ((max_w as u64) << 40)
             ^ ((max_h as u64) << 20)
