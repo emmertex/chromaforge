@@ -345,6 +345,37 @@ fn auto_hides_the_spots_while_the_pointer_is_on_the_remove_panel() {
 
 /// Spot pins are hidden until H shows them. Hidden, the spot under the pointer shows its pin.
 #[test]
+fn a_clones_source_and_destination_move_on_their_own() {
+    let mut h = detail("panel.remove");
+    h.app.ui.spot_pins = true;
+    exec(&mut h, "spot.add", json!({"mode": "clone", "points": [[0.3, 0.5]], "size": 0.04}));
+    exec(&mut h, "spot.update", json!({"index": 0, "source": [0.3, 0.0]}));
+    h.settle(Duration::from_secs(120));
+    let spot = |h: &Headless| {
+        let id = h.app.session.active().expect("active photo");
+        h.app.session.develop_of(id).unwrap_or_default().spots[0].clone()
+    };
+    let drag = |h: &mut Headless, from: (f64, f64), to: (f64, f64)| {
+        let mid = ((from.0 + to.0) / 2.0, (from.1 + to.1) / 2.0);
+        let r = h.request("ui.pointer", json!({"events": [{"kind": "down", "x": from.0, "y": from.1}, {"kind": "drag", "x": mid.0, "y": mid.1}, {"kind": "drag", "x": to.0, "y": to.1}, {"kind": "up", "x": to.0, "y": to.1}]}), T);
+        assert_eq!(r["ok"], true, "{r}");
+        h.settle(Duration::from_secs(120));
+    };
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+    let places = |h: &Headless| {
+        let s = spot(h);
+        let (p, o) = (s.points[0], s.source_offset.expect("a clone has a source"));
+        ((p.x, p.y), (p.x + o.x, p.y + o.y))
+    };
+    drag(&mut h, (0.3, 0.5), (0.3, 0.7));
+    let (target, source) = places(&h);
+    assert!(near(target, (0.3, 0.7)) && near(source, (0.6, 0.5)), "the destination moved alone: {target:?} {source:?}");
+    drag(&mut h, (0.6, 0.5), (0.7, 0.3));
+    let (target, source) = places(&h);
+    assert!(near(target, (0.3, 0.7)) && near(source, (0.7, 0.3)), "the source moved alone: {target:?} {source:?}");
+}
+
+#[test]
 fn spot_pins_are_hidden_until_h_and_show_under_the_pointer() {
     let mut h = detail("panel.remove");
     exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[0.25, 0.3]], "size": 0.03}));
