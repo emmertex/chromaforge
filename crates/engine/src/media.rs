@@ -1294,6 +1294,7 @@ impl MediaCache {
             max_edge: SourceLevel::Preview.max_edge(),
             loader: self.file_loader.clone(),
             fallback,
+            fallback_fit: self.phone_thumbs,
             denoise: self.denoise.get(p.id).map(|(spec, loader)| (spec.clone(), loader.clone())),
             options: LoadOptions::for_photo(p),
             reduced: None,
