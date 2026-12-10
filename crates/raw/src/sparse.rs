@@ -420,6 +420,11 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         let chunks: Vec<(u64, u64)> = match ifd.image() {
             // a preview's strips are read when the preview is wanted: only the raw image is skipped
             Ok(info) if preview && !matches!(info.photometric, t::photometric::CFA | t::photometric::LINEAR_RAW) => continue,
+            // a Hasselblad's uncompressed RGB strips are its only preview, which a header probe's caller shows as well
+            // (`embedded_preview` reads them for a plain CFA TIFF): never a hole, or the preview reads as zeros
+            Ok(info) if format == Some(RawFormat::CfaTiff) && info.photometric == t::photometric::RGB && info.compression == t::compression::NONE => {
+                continue;
+            }
             Ok(info) => {
                 // (a header probe that decodes sample data of this image; a preview reads none)
                 if !preview && let Some(why) = header_probe_reads_samples(format, Some(info.compression)) {
