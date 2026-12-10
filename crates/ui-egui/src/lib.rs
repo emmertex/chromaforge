@@ -490,6 +490,8 @@ mod tests_remote_render;
 #[cfg(test)]
 mod tests_remove_no_mask_buttons;
 #[cfg(test)]
+mod tests_remove_special;
+#[cfg(test)]
 mod tests_rename_person;
 #[cfg(test)]
 mod tests_render_storms;

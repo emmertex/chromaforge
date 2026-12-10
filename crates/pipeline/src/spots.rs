@@ -2619,6 +2619,7 @@ mod tests {
             opacity: 100.0,
             source_offset: None,
             generated: None,
+            selection: None,
             auto: None,
             selection: None,
         };
@@ -2656,6 +2657,7 @@ mod tests {
             opacity: 100.0,
             source_offset: Some(Point::new(0.123_456, 0.065_432)),
             generated: None,
+            selection: None,
             auto: None,
             selection: None,
         };
@@ -2682,6 +2684,7 @@ mod tests {
             opacity: 100.0,
             source_offset: None,
             generated: None,
+            selection: None,
             auto: None,
             selection: None,
         };

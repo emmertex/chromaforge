@@ -26,8 +26,8 @@ rebuilds the line from the photo's surroundings with its grain.
 
 No model/weights: nothing to license or download.
 
-Remove panel: **Special ▸ Cable Remover** runs detection; **Special ▸ Cable Brush** makes the brush snap (a stroke
-along a cable calls `spot.cableSnap` and becomes a Cable spot).
+Remove panel: **Special ▸ Cable Remover**: **Detect** runs detection; **Brush** makes the brush snap (a stroke along a
+cable calls `spot.cableSnap` and becomes a Cable spot).
 
 ## Commands
 
