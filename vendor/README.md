@@ -107,10 +107,22 @@ reachable from uniform / storage / immediate / task-payload globals (`explicit_l
 and only decorates those arrays. An array type shared by a buffer and a local would still carry
 the stride; none of our shaders has one. Marked `Patch (no ArrayStride outside buffers)`.
 
+Patch: no contraction (issue #1938). A shader compiler may fuse a multiply and an add into one
+multiply-add, and which products it picks differs by card: an RTX 5070 and an RTX 4070 SUPER on one
+driver render `a * b + c * d`, `dot` and matrix products to different bits, so the same photo
+exported on the other card had different pixels. WGSL has no `precise`. A module that declares a
+constant named `NO_CONTRACTION` now gets `NoContraction` on every float operation of its SPIR-V, and
+`dot`, `length` and `distance` of float vectors written as multiplies and adds in a fixed order.
+Modules without the constant are written as before (the AI models' kernels keep their fused speed).
+The develop kernels declare it (`crates/gpu/src/ctx.rs` `constants`); `lcc-gpu`'s
+`every_card_renders_the_same_bits` compares every card present. The HLSL and MSL writers are
+unchanged, so the promise is for Vulkan. Marked `Patch (no contraction)`.
+
 To upgrade wgpu: copy the matching naga release over `vendor/naga` (drop `.cargo-ok`,
-`.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`), re-apply the marked change, and run
+`.cargo_vcs_info.json`, `Cargo.lock`, `Cargo.toml.orig`), re-apply the marked changes, and run
 `WGPU_BACKEND=vulkan cargo test -p lcc-gpu --lib` with the Vulkan SDK's validation layer
-installed: no `VUID-StandaloneSpirv-None-10684`. Drop the patch once naga stops emitting it.
+installed: no `VUID-StandaloneSpirv-None-10684`. Drop that patch once naga stops emitting it. Then
+run `cargo test -p lcc-gpu --test it` on a computer with two graphics cards.
 
 ## candle-core 0.9.2 (MIT OR Apache-2.0, `vendor/candle-core`)
 

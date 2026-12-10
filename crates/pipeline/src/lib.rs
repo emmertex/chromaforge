@@ -107,6 +107,30 @@ pub struct SourceIdentity {
     pub size: [usize; 2],
 }
 
+/// Reads the picture a photo's per-photo analyses are made from ([`SourceInfo::analysis`]); `None` when it can't be
+/// read. Compared by identity (so [`SourceInfo`] stays `PartialEq`).
+#[derive(Clone)]
+pub struct AnalysisSource(pub Arc<dyn Fn() -> Option<Arc<Rgb32f>> + Send + Sync>);
+
+impl AnalysisSource {
+    /// The picture, read now.
+    pub fn read(&self) -> Option<Arc<Rgb32f>> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for AnalysisSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnalysisSource")
+    }
+}
+
+impl PartialEq for AnalysisSource {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// Facts about the source the settings are interpreted against.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SourceInfo {
@@ -180,10 +204,16 @@ pub struct SourceInfo {
     pub pixels: Option<PixelRepair>,
     /// The original's identity (its file and content), the same at every size it is decoded at:
     /// per-photo analyses that take seconds (the Subject and scene models' selections,
-    /// [`auto_mask::for_source`]) are kept by it, so the loupe's, a 1:1 window's and an export's
-    /// renders share one run. `None`: they are kept by the pixels (a source of another size
-    /// runs them again).
+    /// [`auto_mask::for_source`]) are kept by it, so the loupe's and a 1:1 window's renders share
+    /// one run. They are made from the photo's fixed analysis source ([`SourceInfo::analysis`]), never from whichever
+    /// render asked first; a render without one keeps its own (see `plan`). `None`: they are kept by the pixels (a
+    /// source of another size runs them again).
     pub identity: Option<SourceIdentity>,
+    /// The one picture of the photo its per-photo analyses are made from (the Subject, scene and depth models, the sky
+    /// analysis), read only when one has to be made: the session's preview-size decode of the original. Every render
+    /// that carries it reads the same masks, whatever its own source's size and whichever render asked first (issue
+    /// #1938). `None`: a render makes them from its own source and keeps them apart.
+    pub analysis: Option<AnalysisSource>,
     /// Raw sources: where the developed picture sits in the active area and on the sensor (the same placement the
     /// raw's gain table uses), for a flat-field map ([`vignetting_calibration::field_for`]). `None`: not a raw.
     pub placement: Option<lcc_raw::gaintable::SourcePlacement>,
@@ -253,6 +283,7 @@ impl Default for SourceInfo {
             avoid: None,
             pixels: None,
             identity: None,
+            analysis: None,
             placement: None,
             vignetting_maps: None,
             space_origin: None,
@@ -777,11 +808,28 @@ pub fn plan_warnings(plan: &Plan<'_>) -> Vec<String> {
     warnings
 }
 
+/// The source facts a render's per-photo analyses are keyed by ([`auto_mask::photo_key`]). A render that carries the
+/// photo's fixed analysis source ([`SourceInfo::analysis`]) keys them by the photo alone: they are made from that one
+/// picture whichever render asks first, so the loupe, a 1:1 window and an export share one run of the models and an
+/// export reads the same masks in every run of the app. A render without it keys them by the size of its own decode,
+/// so it never takes, or leaves behind, an analysis made from another render's picture: before this the first render
+/// to ask decided the masks for every later one, and the same photo exported in two runs of the app came out two ways
+/// (issue #1938: the loupe's 2560 px source or the export's own, 80 levels apart on 2 % of a masked photo). `None`:
+/// `info` as it is (a fixed analysis source, or no identity: the analyses are then keyed by the pixels).
+fn analysis_info(src: &Rgb32f, info: &SourceInfo) -> Option<SourceInfo> {
+    let id = info.identity.filter(|_| info.analysis.is_none())?;
+    let key = hash_of((id.key, "own source", src.width, src.height));
+    Some(SourceInfo { identity: Some(SourceIdentity { key, ..id }), ..info.clone() })
+}
+
 /// Long edge of the small render a windowed render estimates the whole frame's airlight from.
 const AIRLIGHT_PROXY_EDGE: usize = 384;
 
 /// Resolve `s` against `src` for `req` (see [`Plan`]).
 pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &RenderRequest) -> Plan<'a> {
+    // what the per-photo analyses (Subject, scene, depth, sky) are made from and kept by
+    let analysed = analysis_info(src, info);
+    let analysed = analysed.as_ref().unwrap_or(info);
     // the whole-photo helpers below read the photo as the Source plug-in filters turn it
     let aux_cell = std::cell::OnceCell::new();
     let aux = || -> &Rgb32f { aux_cell.get_or_init(|| source_stage::aux_source(src, info, s)).as_deref().unwrap_or(src) };
@@ -935,7 +983,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     ));
     let noise_key = colour_noise_key(info, s, &whole_frame, (full_w, full_h), detail_scale, &source_filters);
     // Lens Blur's distance grid (the depth model's, else from the Subject selection)
-    let lens_depth = lens_blur::resolve(aux(), info, s);
+    let lens_depth = lens_blur::resolve(aux(), analysed, s);
     let lens_key = lens_blur::key(s, lens_depth.as_deref(), mask_cap);
     let lin_key = match (skin::key(s), retouch::key(s), tone_eq::key(s), &lens_key) {
         (None, None, None, None) => nr_key,
@@ -958,7 +1006,7 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
     // AI masks without a model: analysed once per photo look on the whole frame (cached)
     let mattes = if auto_mask::needed(s) {
         let mut m = info.mattes.as_deref().cloned().unwrap_or_default();
-        m.auto = Some(auto_mask::for_source(aux(), info, s));
+        m.auto = Some(auto_mask::for_source(aux(), analysed, s));
         Some(Arc::new(m))
     } else {
         info.mattes.clone()

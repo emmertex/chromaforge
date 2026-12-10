@@ -5189,6 +5189,7 @@ dependencies = [
  "lcc-testkit",
  "lcc-tflite",
  "log",
+ "naga",
  "pollster 1.0.1",
  "wgpu",
 ]
