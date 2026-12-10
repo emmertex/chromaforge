@@ -44,8 +44,12 @@ limits a dry run; a real run builds every platform.
    red (`gh run list --workflow nightly.yml -L 3`); fix on `main`, dispatch Nightly, retry from a fresh
    `-to-release-2` branch.
 6. **Set notes while it builds:** once the draft exists,
-   `gh release edit v<ver> --notes-file docs/changelog/<ver>.md` (before the final job, which copies the notes into
-   `latest.json`). Set later, edit `latest.json`'s `notes` and `releases[0].notes` and re-upload with
+   `.github/scripts/release-contributors.sh v<ver> docs/changelog/<ver>.md > notes.md`, then
+   `gh release edit v<ver> --notes-file notes.md` (before the final job, which copies the notes into
+   `latest.json`). The script adds `## Contributors` with every PR author since the previous release, taken from
+   GitHub's generated notes (bots left out; a third argument names the previous tag): the release page's
+   Contributors row lists the people @mentioned in the notes, not the commit authors, and the changelog names
+   almost nobody. Set later, edit `latest.json`'s `notes` and `releases[0].notes` and re-upload with
    `gh release upload v<ver> latest.json --clobber` (not in `SHA256SUMS.txt`, so the signature holds).
 7. **Check the run:** the log's *Sign the checksums* step must say `SHA256SUMS.txt.sig verified`; a warning means
    the app will not install the release by itself. Each packaging job runs `cargo xtask package-size dist/release/*`,
@@ -119,6 +123,8 @@ macOS `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `KEYCHAIN_PASSWORD` (+ 
 
 ## Known problems
 
+- **`gh release …` says "release not found"** when the checkout has an `upstream` remote: `gh` picks it as the
+  default repository. Add `--repo` with `brand.toml`'s `repository`, or run `gh repo set-default` once.
 - **Full CI only runs on dispatch**, so a behaviour change merged without updating the tests that call it stays
   hidden until release day. A change to a command's semantics must run the tests that use it in the same PR.
 - **Vulkan validation text on stdout** (`VUID-StandaloneSpirv-None-10684`) failed the Windows CLI/MCP tests in
