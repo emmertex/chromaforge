@@ -3264,6 +3264,7 @@ mod tests_fuzz_lightroom;
 mod tests_genfill;
 #[cfg(test)]
 mod tests_gpu_text;
+#[cfg(test)]
 mod tests_remove_sel;
 #[cfg(test)]
 mod tests_history_cursor;
