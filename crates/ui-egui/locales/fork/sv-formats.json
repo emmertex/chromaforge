@@ -230,6 +230,7 @@
   "Saved creations not copied: {n}": "Sparade skapelser kopierades inte: {n}",
   "Search online for “{q}”…": "Sök efter ”{q}” online…",
   "Second graphics card not used: {why}": "Andra grafikkortet används inte: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "Markera området och klicka på Ta bort (radera eller följ din text) eller Generera (lägg till det din text säger). Ungefär ${usd} per variant.",
   "Select {n} look-alikes": "Markera {n} liknande",
   "Selected cell {n}": "Markerad cell {n}",
   "Sends this area to {name}, in {} pieces.": "Skickar detta område till {name} i {} delar.",

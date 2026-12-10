@@ -1964,6 +1964,8 @@ pub struct UiState {
     /// variations (each is a paid result; 1 unless changed). Remembered.
     pub genfill_provider: String,
     pub genfill_variations: u32,
+    /// Whether the last generation was Generate (Generative Fill) rather than Remove: what Retry repeats.
+    pub genfill_last_fill: bool,
     /// Selected Point Color sample.
     pub point_color: usize,
     /// Selected sample of the active mask's local Point Color.
@@ -2858,6 +2860,8 @@ pub enum Dialog {
         provider: String,
         index: usize,
         prompt: String,
+        /// Generative Fill (invent what the prompt says) rather than Remove.
+        fill: bool,
         variations: u32,
     },
     /// Stop a task whose stop throws work away (a plug-in's wait for a program: "Stop Waiting…" in the activity list).
@@ -3223,6 +3227,7 @@ impl Default for UiState {
             genfill: Default::default(),
             genfill_provider: String::new(),
             genfill_variations: 1,
+            genfill_last_fill: false,
             point_color: 0,
             mask_point_color: 0,
             mask_mixer_group: "hue".into(),

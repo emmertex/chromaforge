@@ -214,6 +214,7 @@
   "Saved creations not copied: {n}": "未复制已保存的作品:{n}",
   "Search online for “{q}”…": "在线搜索“{q}”…",
   "Second graphics card not used: {why}": "未使用第二块显卡：{why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "选择区域，然后点击“移除”（擦除，或按你的文字处理）或“生成”（添加文字所描述的内容）。每个变体约 ${usd}。",
   "Select {n} look-alikes": "选择 {n} 张相似面孔",
   "Selected cell {n}": "所选单元格 {n}",
   "Sent {n} page(s) to the printer (job {j})": "已向打印机发送 {n} 页（作业 {j}）",

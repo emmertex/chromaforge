@@ -214,6 +214,7 @@
   "Saved creations not copied: {n}": "Сохранённые проекты не скопированы: {n}",
   "Search online for “{q}”…": "Искать «{q}» в интернете…",
   "Second graphics card not used: {why}": "Вторая видеокарта не используется: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "Выберите область и нажмите «Удалить» (стереть или следовать тексту) либо «Создать» (добавить то, что говорит текст). Около ${usd} за вариант.",
   "Select {n} look-alikes": "Выбрать похожие ({n})",
   "Selected cell {n}": "Выбранная ячейка {n}",
   "Sent {n} page(s) to the printer (job {j})": "Отправлено страниц на принтер: {n} (задание {j})",

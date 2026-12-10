@@ -179,6 +179,7 @@ pub struct Resume {
     pub stroke: u64,
     pub provider: String,
     pub prompt: String,
+    pub intent: lcc_genfill::cloud::Intent,
     pub variations: u32,
     pub id: String,
     pub accepted: Arc<lcc_genfill::cloud::Accepted>,
@@ -667,6 +668,8 @@ pub struct Work {
     pub source: crate::media::SourceRef,
     pub header: lcc_pipeline::SourceInfo,
     pub prompt: String,
+    /// What the tool asked for (never worked out from the words in the prompt).
+    pub intent: lcc_genfill::cloud::Intent,
     pub variations: u32,
     pub dir: PathBuf,
     pub id: String,
@@ -699,7 +702,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
     let info = source.info_or(w.header.clone());
     let lim = Limits::for_provider(w.provider);
     let p = plan(&w.spot, &w.settings, info.lens.as_ref(), src.width, src.height, lim)?;
-    let remove = w.prompt.trim().is_empty();
+    let remove = w.intent == lcc_genfill::cloud::Intent::Erase;
     let n = w.variations.clamp(1, MAX_VARIATIONS);
     let total = p.requests(w.provider, n, remove);
     if total > MAX_REQUESTS {
@@ -722,6 +725,7 @@ pub fn run(w: &Work, cancel: &AtomicBool, cache: &PatchCache, progress: &dyn Fn(
         rgb: neutral.encode(&crop),
         mask: tile_mask(&p, &field, t),
         prompt: w.prompt.clone(),
+        intent: w.intent,
         variations: n,
         seed,
     };
@@ -879,9 +883,14 @@ impl crate::Session {
         index: usize,
         provider: lcc_genfill::cloud::Provider,
         prompt: &str,
+        fill: bool,
         variations: u32,
     ) -> Result<Option<Generated>, String> {
         use crate::activity::Cancel;
+        let intent = lcc_genfill::cloud::Intent::of(fill, prompt);
+        if intent == lcc_genfill::cloud::Intent::Fill && prompt.trim().is_empty() {
+            return Err("Generative Fill needs a prompt: write what to add inside the selection".into());
+        }
         let pid = provider.info().id;
         if self.genfill.running() {
             return Err("a generative fill is already running; wait for it or cancel it".into());
@@ -909,7 +918,14 @@ impl crate::Session {
             .genfill
             .resume
             .clone()
-            .filter(|r| r.photo == id && r.stroke == spot.stroke_key() && r.provider == pid && r.prompt == prompt.trim() && r.variations == n)
+            .filter(|r| {
+                r.photo == id
+                    && r.stroke == spot.stroke_key()
+                    && r.provider == pid
+                    && r.prompt == prompt.trim()
+                    && r.intent == intent
+                    && r.variations == n
+            })
             .filter(|r| r.at.elapsed() < RESUME_FOR);
         let (gen_id, accepted) = match &resume {
             Some(r) => (r.id.clone(), r.accepted.clone()),
@@ -927,6 +943,7 @@ impl crate::Session {
             source: self.media.source_ref_uncached(&p, crate::media::SourceLevel::Full),
             header: crate::media::source_info(&p),
             prompt: prompt.trim().to_string(),
+            intent,
             variations: n,
             dir: self.genfill_dir(id),
             id: gen_id.clone(),
@@ -947,6 +964,7 @@ impl crate::Session {
                 stroke: spot.stroke_key(),
                 provider: pid.to_string(),
                 prompt: prompt.trim().to_string(),
+                intent,
                 variations: n,
                 id: gen_id,
                 accepted,

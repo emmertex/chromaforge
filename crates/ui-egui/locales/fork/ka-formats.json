@@ -258,6 +258,7 @@
   "Saved {path}": "შენახულია: {path}",
   "Search online for “{q}”…": "„{q}“-ის ძიება ონლაინ…",
   "Second graphics card not used: {why}": "მეორე გრაფიკული ბარათი არ გამოიყენება: {why}",
+  "Select the area, then click Remove (erase, or follow your text) or Generate (add what your text says). About ${usd} per variation.": "აირჩიეთ არე და დააწკაპუნეთ მოშორებაზე (წაშლა ან თქვენი ტექსტის მიხედვით) ან გენერირებაზე (ტექსტში აღწერილის დამატება). დაახლოებით ${usd} ვარიანტზე.",
   "Select {n} look-alikes": "{n} მსგავსი სახის არჩევა",
   "Selected cell {n}": "მონიშნული უჯრა {n}",
   "Sends this area to {name}, in {} pieces.": "ეს არე გაეგზავნება {name}-ს {} ნაწილად.",

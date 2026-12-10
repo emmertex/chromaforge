@@ -25,7 +25,15 @@ The Remove panel has two ways to replace an area with something new instead of c
 
 - **Content-Aware** (Fill): Chromaforge's own patch synthesis, on this computer, no model.
 - **Generative**: a cloud image model you choose and pay for (your own API key). Off until you set
-  it up; nothing is sent until you click **Generate**.
+  it up; nothing is sent until you click **Remove** or **Generate**. The button decides what is asked,
+  never the words in the box:
+  - **Remove**, box empty: erases the selection and continues the background (the service's erase
+    model where it has one).
+  - **Remove**, with text: an instruction edit ("remove the red cup"), applied inside the selection
+    only. Services with no instruction edit (Stability, fal.ai) refuse in plain words; the text is
+    never sent to an inpainting model (on 6 Dec a removal with text went to FLUX.1 Fill and painted a red blob).
+  - **Generate** (Generative Fill): invents what the text says ("add a tree", "add a shadow", "add a
+    sunflare") inside the selection. It needs text. Only the pixels inside the selection are kept.
 
 Both start from a painted stroke, or from a mask: select something in Masking (an **Object** mask
 from a click with SAM 2.1, a brushed mask, a People mask…) and click **Fill Selected Mask** or
@@ -65,11 +73,11 @@ of the long edge) is unchanged.
 
 ### Providers
 
-| Provider | Model (fill / remove) | Mask | Native crop | About | Uploads used for training |
+| Provider | Model (Generate / Remove with text / Remove empty) | Mask | Native crop | About | Uploads used for training |
 |---|---|---|---|---|---|
-| **OpenAI** (default) | gpt-image-1.5 edits | yes | 1024², 1536 × 1024, 1024 × 1536 | $0.13–0.20 / image (high quality) + input tokens | no (API); 30-day abuse retention |
-| Stability AI | Inpaint / Erase | yes | up to 3072 px a side | $0.05 | **yes, unless you switch it off** in your account |
-| Black Forest Labs | FLUX.1 Fill [pro] / Erase | yes | up to 2048 px | $0.05 | **terms allow it**; no images of anyone under 18 |
+| **OpenAI** (default) | gpt-image-2.6-sunburst edits (all three) | yes | 1024², 1536 × 1024, 1024 × 1536 | about $0.05 / image at medium quality (1.5 MP crop, measured 9 Dec: 1,616 input + 1,132 output tokens at $8 / $30 per million) | no (API); 30-day abuse retention |
+| Stability AI | Inpaint / none (refuses text) / Erase | yes | up to 3072 px a side | $0.05 | **yes, unless you switch it off** in your account |
+| Black Forest Labs | FLUX.2 [pro] / FLUX.2 [pro] / FLUX Erase | none for FLUX.2: the crop is sent with the selection painted solid green | up to 2048 px | $0.03 first MP + $0.015 each further MP, for the output and again for the input picture: $0.075 for a 1.5 MP crop (measured 9 Dec) | **terms allow it**; no images of anyone under 18 |
 | fal.ai | FLUX Fill / object removal | yes | up to 2048 px | $0.05 / MP | not stated; Chromaforge asks fal not to store the request |
 
 **Provenance marks.** OpenAI says images from its API carry C2PA provenance metadata *and* an invisible
@@ -98,8 +106,8 @@ it adds. In short (2026-10-16):
   about $0.20. Does not train on API uploads.
 - **Stability AI (Erase / Inpaint)**: best at removing without a prompt and at large areas (3072
   px); follows prompts less well; trains on uploads unless switched off in the account. About $0.05.
-- **Black Forest Labs (FLUX Fill)**: photographic realism, textures, extending a scene (2048 px);
-  its terms allow training on uploads with no opt-out; not for photos of children. About $0.05.
+- **Black Forest Labs (FLUX.2 [pro] / Erase)**: photographic realism, textures, adding objects that fit the light (2048 px);
+  its terms allow training on uploads with no opt-out; not for photos of children. About $0.08 for a 1.5 MP crop.
 - **fal.ai**: FLUX Fill and object removal in one pay-as-you-go account (2048 px); does not say
   whether it trains on uploads. About $0.05–0.06.
 
@@ -275,10 +283,23 @@ loopback addresses are accepted there, so a key can't be sent elsewhere by mista
 | `genfill.providers` | `{}` | providers, key status (never the key), consent, policy, price |
 | `genfill.setKey` | `{provider, key \| null}` | stores or forgets your key |
 | `genfill.consent` | `{provider, accept}` | records or withdraws consent |
-| `genfill.plan` | `{index?, provider?, variations?, prompt?, previewPath?}` | requests, cost, the crop, scale, warnings; sends nothing; an error for an area too large for one request |
-| `spot.generate` | `{index?, provider?, variations?, prompt?}` | generates (background in the app, activity row with ✕) |
+| `genfill.plan` | `{index?, provider?, mode?: remove\|fill, variations?, prompt?, previewPath?}` | requests, cost, the crop, scale, warnings; sends nothing; an error for an area too large for one request |
+| `spot.generate` | `{index?, provider?, mode?: remove\|fill (remove), variations?, prompt?}` | generates (background in the app, activity row with ✕) |
 | `spot.variation` | `{index?, variant \| result \| delta}` | which result a spot shows (`result`, `delta`: across every generation kept) |
 | `spot.putBack` | `{index?}` | a moved or resized generated spot back where its fill was made |
 | `genfill.results` | `{}` | every generation in the library for the photo: id, service, prompt, when, the spot that keeps it |
 | `spot.restoreGenerated` | `{id}` | shows that generation again (its spot, or a new spot where it was made) |
 | `genfill.status`, `genfill.cancel` | `{}` | the running generation |
+
+### Model ids and prices (checked 9 Dec 2026 on the services' own pages)
+
+- **OpenAI**: `gpt-image-2.6-sunburst` (the edits endpoint's default and the one its docs describe for editing
+  precision; `…-flare` is the faster one). `gpt-image-2` is deprecated (shutdown 2027-02-10) and `gpt-image-1.5`
+  shut down on 2026-12-01. `input_fidelity` is not sent (the API refuses to change it for these models). The
+  mask's transparent pixels are the ones edited (confirmed with a live edit).
+- **Black Forest Labs**: there is no "FLUX.2 Fill" in its docs. FLUX.2 [pro] (`/v1/flux-2-pro`) edits from a text
+  instruction and has no mask field, so Remove with text and Generate send the crop with the selection painted
+  solid green plus an instruction, and Chromaforge keeps only the pixels inside the selection. In a side-by-side
+  live test the same prompt gave a full apple tree with FLUX.2 [pro] and OpenAI, and two small apples with
+  FLUX.1 Fill [pro], so FLUX.1 Fill is no longer used. Erase with no text stays on FLUX Erase
+  (`/v1/flux-tools/erase-v1`, built on FLUX.2 Klein 9B, which has a real mask).
