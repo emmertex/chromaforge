@@ -245,6 +245,7 @@
   "Remove {what} from the catalog for good?": "სამუდამოდ ამოიშალოს {what} კატალოგიდან?",
   "Removed {n} to Recently Deleted. Groups left: {left}": "{n} გადატანილია ბოლოს წაშლილებში. დარჩენილი ჯგუფები: {left}",
   "Removing dust from {n} photos": "მტვრის მოცილება {n} ფოტოდან",
+  "Removing {n} cable{}": "იშორება {n} კაბელი{:.0}",
   "Renames {n} face{} across the catalog. The files are not changed.": "სახეების ({n}){:.0} სახელის შეცვლა მთელ კატალოგში. ფაილები არ იცვლება.",
   "Rendered {ok} of {total} to DNG": "DNG-ში დარენდერდა {ok} / {total}",
   "Restore Built-in Looks ({n})": "ჩაშენებული იერსახეების აღდგენა ({n})",

@@ -1943,15 +1943,23 @@
    "class": "failure"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::remove::toast::Removing dust from {n} photos",
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing dust from {n} photos",
    "class": "progress"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::remove::toast::No dust spots found",
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::Removing {n} cable{}",
+   "class": "result"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast::No dust spots found",
    "class": "refusal"
   },
   {
-   "key": "crates/ui-egui/src/panels/right.rs::remove::toast_error::<e>",
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>",
+   "class": "failure"
+  },
+  {
+   "key": "crates/ui-egui/src/panels/right.rs::special_removers::toast_error::<e>#2",
    "class": "failure"
   },
   {
