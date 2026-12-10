@@ -310,5 +310,7 @@ fn a_grid_menu_command_that_fails_says_so_as_an_error_with_the_commands_text() {
     h.step();
     assert_eq!(only_toast(&h, "show alternatives"), ToastKind::Error);
     let text = h.app.ui.toast().map(|t| t.text.clone()).unwrap_or_default();
-    assert!(!text.is_empty() && want.contains(&text), "the command's own error text: {text:?} vs {want:?}");
+    // (the toast leaves out the command wrapper and starts the sentence with a capital)
+    assert!(!text.is_empty() && want.to_lowercase().contains(&text.to_lowercase()), "the command's own error text: {text:?} vs {want:?}");
+    assert!(!text.contains("photo.showAlternatives"), "{text}");
 }

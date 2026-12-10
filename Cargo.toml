@@ -6,7 +6,7 @@ members = ["crates/*", "apps/*", "xtask"]
 exclude = ["vendor", "sdk"]
 
 [workspace.package]
-version = "26.49.3"
+version = "26.50.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"

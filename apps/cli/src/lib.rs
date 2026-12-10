@@ -21,6 +21,7 @@
 //! <cli> camdb extract [--contributor NAME] NATIVE.dng…
 //! <cli> camdb show MAKE MODEL
 //! <cli> bench-cull FOLDER [--files K] [--n N] [--copy M] [--work DIR] [--json FILE]
+//! <cli> bench-tiers FOLDER --out DIR [--work DIR] [--files K]
 //! ```
 //!
 //! A library, so one program carries both: the desktop app's executable runs [`main_with`] when it
@@ -32,6 +33,7 @@
 
 mod alloc_release;
 mod bench_cull;
+mod bench_tiers;
 mod calibrate_chart;
 mod calibrate_lightroom;
 mod catalog_migrate;
@@ -245,6 +247,11 @@ USAGE:
       rating, and importing N files in place (default 2000) and copying M (default 200). --files K
       samples K files of a slow folder. Libraries are made under DIR (default: the temp folder);
       nothing is written next to the photos.
+  {cli} bench-tiers FOLDER --out DIR [--work DIR] [--files K]
+      Time the pictures culling shows of imported raws, small to sharp: the grid thumbnail
+      (whole decode against a C-RAW CR3's reduced decode), the loupe's second picture and its
+      sharp render, how far they differ in colour, brightness and framing, and whether a
+      revisit is served from the cache. Writes tiers.json and sample pictures under --out.
   {cli} --version | --help
 ";
 
@@ -383,6 +390,7 @@ fn run_with(args_os: impl IntoIterator<Item = std::ffi::OsString>) -> ExitCode {
         Some("render") => render(args.get(1..).unwrap_or_default()),
         Some("snapshot") => snapshot(args.get(1..).unwrap_or_default()),
         Some("bench-cull") => bench_cull::run(args.get(1..).unwrap_or_default()),
+        Some("bench-tiers") => bench_tiers::run(args.get(1..).unwrap_or_default()),
         Some("cull") => cull::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
         Some("quality-scan") => quality_scan::to_run_args(args.get(1..).unwrap_or_default()).and_then(|a| run(&a)),
         Some("commands") => commands(args.get(1..).unwrap_or_default()),

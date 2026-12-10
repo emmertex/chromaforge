@@ -70,23 +70,16 @@ fn pair_up(a: &mut Session, b: &mut Session) {
     b.execute("sync.clearPairing", &json!({})).unwrap();
 }
 
-/// A test that starts a sync session opens sockets on every interface, which macOS asks about for each
-/// rebuilt test binary: it must open with `lcc_testkit::lan_tests`, so one setting skips all of them.
+/// A test's session never opens a socket another machine can reach (the system's firewall asks about
+/// each rebuilt test binary that does): only `with_default_peers`, the app's, asks for the network.
 #[test]
-fn every_test_that_starts_the_service_checks_the_lan_opt_out() {
-    const STARTS: [&str; 7] = ["session(", "pair_up(", "\"sync.find\"", "\"sync.pair\"", "\"sync.setup\"", "\"sync.rename\"", "\"sync.answer\""];
-    let source = include_str!("tests.rs");
-    // each test: from its attribute to the closing brace at the start of a line, whatever sits between (doc
-    // comments, more attributes, `pub`/`async`)
-    let unchecked: Vec<&str> = source
-        .split(concat!("#[", "test]"))
-        .skip(1)
-        .map(|t| t.split("\n}\n").next().unwrap_or(t))
-        .filter(|t| !t.contains("fn every_test_that_starts_the_service_checks_the_lan_opt_out"))
-        .filter(|t| STARTS.iter().any(|s| t.contains(s)) && !t.contains("lan_tests("))
-        .filter_map(|t| t.split("fn ").nth(1)?.split('(').next())
-        .collect();
-    assert!(unchecked.is_empty(), "these tests start the service without `if !lcc_testkit::lan_tests(..) {{ return; }}`: {unchecked:?}");
+fn a_test_session_listens_on_127_0_0_1_only() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-loopback");
+    let mut s = session(&dir, "a", 22_999);
+    s.execute("sync.find", &json!({"on": true})).unwrap();
+    let bound = s.device_sync.service.as_ref().expect("sync.find starts the service").listening_on();
+    assert!(bound.iter().all(|a| a.ip().is_loopback()), "{bound:?}");
+    assert_eq!(Session::new().with_default_peers().device_sync.reach, lcc_peer::Reach::Lan, "the app still finds devices on the network");
 }
 
 fn collection<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
@@ -98,9 +91,6 @@ fn collection<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
 /// added there reaches the owner with its file; what the owner doesn't allow stays home.
 #[test]
 fn a_shared_collection_brings_photos_files_and_edits_both_ways() {
-    if !lcc_testkit::lan_tests(true) {
-        return;
-    }
     let dir = lcc_testkit::TempDir::new("lcc-engine-device-sync");
     std::fs::create_dir_all(dir.join("src")).unwrap();
     let (p1, p2, p3) = (dir.join("src/one.png"), dir.join("src/two.png"), dir.join("src/three.png"));
@@ -200,10 +190,6 @@ fn a_shared_collection_brings_photos_files_and_edits_both_ways() {
 /// Cancelling with no pairing under way (or no service at all) is harmless and answers the status.
 #[test]
 fn cancel_pairing_without_a_pairing_is_harmless() {
-    // `sync.find` starts the service
-    if !lcc_testkit::lan_tests(false) {
-        return;
-    }
     let dir = lcc_testkit::TempDir::new("lcc-engine-sync-cancel");
     let mut a = session(&dir, "a", 31000 + (std::process::id() % 2000) as u16);
     let v = a.execute("sync.cancelPairing", &json!({})).unwrap();

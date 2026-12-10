@@ -952,8 +952,8 @@ fn token_matches(p: &Photo, tok: &str, kept: Option<&[Box<str>]>) -> bool {
             "iso" => p.meta.iso.is_some_and(|i| cmp(i as f64, val)),
             "f" | "aperture" => p.meta.aperture.is_some_and(|a| cmp32(a, val)),
             "focal" => p.meta.focal_mm.is_some_and(|a| cmp32(a, val)),
-            "camera" => p.meta.camera.to_lowercase().contains(val),
-            "lens" => p.meta.lens.to_lowercase().contains(val),
+            "camera" => contains_folded(&p.meta.camera, val),
+            "lens" => contains_folded(&p.meta.lens, val),
             "keyword" | "kw" => p.meta.keywords.iter().any(|k| crate::keywords::is_under(k, val)),
             "person" | "who" => has_person(p, val),
             "faces" | "face" | "facecount" => matches_face_spec(p.face_count(), val),
@@ -965,13 +965,12 @@ fn token_matches(p: &Photo, tok: &str, kept: Option<&[Box<str>]>) -> bool {
                 crate::dates::capture_start(c).get(..val.len()).is_some_and(|head| head.eq_ignore_ascii_case(val))
             }),
             "copy" | "virtual" => boolean(val).is_some_and(|copy| copy == p.copy_of.is_some()),
-            "name" | "file" => p.file_name.to_lowercase().contains(val),
+            "name" | "file" => contains_folded(&p.file_name, val),
             // a plug-in metadata field by its key (`job:J-77`), whichever plug-in has it; and, as
             // it isn't a known field, a plain word with the colon in it ("10:30", "Re:")
             key => {
                 p.plugin_fields.iter().any(|(k, v)| {
-                    k.rsplit_once('/').is_some_and(|(_, f)| f.eq_ignore_ascii_case(key))
-                        && crate::rules::plugin_value_text(v).to_lowercase().contains(val)
+                    k.rsplit_once('/').is_some_and(|(_, f)| f.eq_ignore_ascii_case(key)) && contains_folded(&crate::rules::plugin_value_text(v), val)
                 }) || text_matches(p, &t, kept)
             }
         };
@@ -993,6 +992,18 @@ pub(crate) fn search_fields_of(p: &Photo) -> Box<[Box<str>]> {
         .collect()
 }
 
+/// Whether `hay`, lower-cased, contains `needle` (lower-cased already): `hay.to_lowercase().contains(needle)`, with no
+/// allocation when both are ASCII, which lower-cases byte for byte. Other text goes through the Unicode case tables
+/// (a letter's case can change its length, and a few non-ASCII letters fold to ASCII ones, as the Kelvin sign does to
+/// `k`). Searching a large library lower-cased every photo's fields on every pass. Idea from upstream #5018.
+pub(crate) fn contains_folded(hay: &str, needle: &str) -> bool {
+    if hay.is_ascii() && needle.is_ascii() {
+        let (h, n) = (hay.as_bytes(), needle.as_bytes());
+        return n.is_empty() || h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n));
+    }
+    hay.to_lowercase().contains(needle)
+}
+
 /// Whether the lower-cased word `t` is in the file name, title, caption, camera, lens, location,
 /// format, a keyword, a person's name or a plug-in field value of `p` (`kept`: those fields,
 /// lower-cased already by the catalog).
@@ -1001,10 +1012,10 @@ fn text_matches(p: &Photo, t: &str, kept: Option<&[Box<str>]>) -> bool {
         return t.is_empty() || fields.iter().any(|f| f.contains(t));
     }
     let hay = [&p.file_name, &p.meta.title, &p.meta.caption, &p.meta.camera, &p.meta.lens, &p.meta.location, &p.format];
-    hay.iter().any(|h| h.to_lowercase().contains(t))
-        || p.meta.keywords.iter().any(|k| k.to_lowercase().contains(t))
-        || p.people().iter().any(|n| n.to_lowercase().contains(t))
-        || p.plugin_fields.values().any(|v| crate::rules::plugin_value_text(v).to_lowercase().contains(t))
+    hay.iter().any(|h| contains_folded(h, t))
+        || p.meta.keywords.iter().any(|k| contains_folded(k, t))
+        || p.people().iter().any(|n| contains_folded(n, t))
+        || p.plugin_fields.values().any(|v| contains_folded(&crate::rules::plugin_value_text(v), t))
 }
 
 /// Whether `p` has a named face region called `name` (case-insensitive).
@@ -1474,7 +1485,7 @@ impl Filter {
             }
         }
         if let Some(l) = &self.lens
-            && !p.meta.lens.to_lowercase().contains(&l.to_lowercase())
+            && !contains_folded(&p.meta.lens, &l.to_lowercase())
         {
             return false;
         }
@@ -1530,7 +1541,7 @@ impl Filter {
         if !list_matches(&self.keywords, self.keyword_op, &|k| p.meta.keywords.iter().any(|x| crate::keywords::is_under(x, k)))
             || !list_matches(&self.people, self.person_op, &|n| has_person(p, n))
             || !list_matches(&self.cameras, MatchOp::Any, &|c| p.meta.camera.eq_ignore_ascii_case(c))
-            || !list_matches(&self.lenses, self.lens_op, &|l| p.meta.lens.to_lowercase().contains(&l.to_lowercase()))
+            || !list_matches(&self.lenses, self.lens_op, &|l| contains_folded(&p.meta.lens, &l.to_lowercase()))
         {
             return false;
         }

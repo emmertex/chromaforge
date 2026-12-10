@@ -169,7 +169,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
     }
     crate::dialog_frame::note(
         ui,
-        egui::RichText::new(crate::i18n::tr("Automatic uses SAM 3 when it is installed, otherwise SAM 2.1. Describe masks always use SAM 3."))
+        egui::RichText::new(crate::i18n::tr("Automatic uses SAM 2.1, and SAM 3 as well once you have installed it. Describe masks use SAM 3 when it is installed, otherwise the OWLv2 object finder with SAM 2.1."))
             .color(t.text_dim),
     );
     crate::dialog_frame::group_end(ui);
