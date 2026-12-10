@@ -204,8 +204,7 @@ pub static SPOT: Layout = Layout {
         // where the patch is read from, relative to the target
         ("OFFX", 1),
         ("OFFY", 1),
-        // Heal, Even Out
-        ("HEAL", 1),
+        // Even Out
         ("FLAT", 1),
     ],
 };
