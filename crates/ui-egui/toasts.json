@@ -1295,6 +1295,10 @@
    "class": "guidance"
   },
   {
+   "key": "crates/ui-egui/src/panels/genfill.rs::generate::toast::Describe what to paint, or use Remove to erase.",
+   "class": "refusal"
+  },
+  {
    "key": "crates/ui-egui/src/panels/genfill.rs::start::toast_error::Generative Fill failed: {e}",
    "class": "failure"
   },
