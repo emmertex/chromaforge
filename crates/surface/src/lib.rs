@@ -18,6 +18,9 @@
 //! - [`loupedeck`]: the Loupedeck+ console's controls, their defaults, and importing a Loupedeck
 //!   profile's layout.
 //! - [`midi`]: MIDI controllers: raw messages to input, how each control sends, which ports to use.
+//! - [`feedback`]: values sent back to MIDI controllers (motor faders, rings, lights).
+//! - [`midi_layouts`]: built-in layouts of MIDI controllers we know (Behringer X-Touch Mini).
+//! - [`pickup`]: faders and knobs with ends take over a value once they reach it.
 //! - [`tactilebridge`]: imports a TactileBridge `settings.json` and its Logi profiles (`.lp5`).
 //! - [`catalog`]: every action in categories (the editor's picker; plugins list them in their app).
 //! - [`protocol`]: pairing tokens and the message shapes of the surface protocol.
@@ -29,11 +32,14 @@ pub mod catalog;
 pub mod context;
 pub mod defaults;
 pub mod devices;
+pub mod feedback;
 pub mod icons;
 pub mod layout;
 pub mod loupedeck;
 pub mod midi;
+pub mod midi_layouts;
 pub mod motion;
+pub mod pickup;
 pub mod profile;
 pub mod protocol;
 pub mod runtime;

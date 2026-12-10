@@ -17,7 +17,7 @@
 //! Lightroom users (<https://github.com/rsjaffe/MIDI2LR>, GPL-3.0, read as a reference for
 //! behaviour; no code from it).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -210,6 +210,12 @@ pub struct MidiControl {
 pub struct MidiSettings {
     /// MIDI controllers drive the app (with control surfaces on). On by default.
     pub enabled: bool,
+    /// Faders and knobs with ends take over a value once they reach it ([`crate::pickup`]). On by
+    /// default.
+    pub pickup: bool,
+    /// Values go back to the controller: motor faders move, knob rings and button lights show
+    /// the photo's values ([`crate::feedback`]). On by default.
+    pub feedback: bool,
     /// Port name → use it. A port not listed is used when it is a controller with a built-in
     /// layout, and is left to other programs otherwise (Windows lets one program at a time
     /// open a MIDI port).
@@ -217,11 +223,15 @@ pub struct MidiSettings {
     /// Control id → its settings (how it sends, its name). Controls touched in Settings ▸ Controls
     /// are added with the mode guessed from what they sent.
     pub controls: BTreeMap<String, MidiControl>,
+    /// The built-in layouts already added to the profile ([`crate::midi_layouts`]): a layout is
+    /// added once, the first time its controller shows up.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub layouts: BTreeSet<String>,
 }
 
 impl Default for MidiSettings {
     fn default() -> Self {
-        MidiSettings { enabled: true, ports: BTreeMap::new(), controls: BTreeMap::new() }
+        MidiSettings { enabled: true, pickup: true, feedback: true, ports: BTreeMap::new(), controls: BTreeMap::new(), layouts: BTreeSet::new() }
     }
 }
 
@@ -253,6 +263,7 @@ impl MidiSettings {
                 break;
             }
         }
+        self.layouts.retain(|id| crate::midi_layouts::by_id(id).is_some());
     }
 
     /// The editor's name of a control: the user's, else its MIDI name.
@@ -265,9 +276,8 @@ impl MidiSettings {
 }
 
 /// A port name that belongs to a controller with a built-in layout (opened without asking).
-/// Empty for now: built-in layouts come with their own change.
-pub fn known_port(_port: &str) -> bool {
-    false
+pub fn known_port(port: &str) -> bool {
+    crate::midi_layouts::for_port(port).is_some()
 }
 
 /// How many recent values of a control are kept to guess its mode.

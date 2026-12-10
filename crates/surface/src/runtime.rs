@@ -73,6 +73,9 @@ pub enum Shown {
     Command { label: String, icon: Option<&'static str>, area: crate::settings::OsdArea },
     /// A surface notice (page or profile change, a toggle): English text.
     Notice { text: String },
+    /// A fader or knob with ends away from the value it's bound to: where it is (0…1); it takes
+    /// over once it reaches the value ([`crate::pickup`]).
+    Pickup { target: String, at: f64 },
 }
 
 /// The part of the app a command is about, from its id (not its label, which is a curated short name): develop,
@@ -91,7 +94,10 @@ pub fn shown_area(s: &Shown) -> crate::settings::OsdArea {
     match s {
         Shown::Value { target } if crate::targets::target_spec(target).is_some_and(|t| t.kind != crate::targets::TargetKind::Ui) => OsdArea::Develop,
         Shown::Command { area, .. } => *area,
-        Shown::Value { .. } | Shown::Notice { .. } => OsdArea::Elsewhere,
+        Shown::Pickup { target, .. } if crate::targets::target_spec(target).is_some_and(|t| t.kind != crate::targets::TargetKind::Ui) => {
+            OsdArea::Develop
+        }
+        Shown::Value { .. } | Shown::Pickup { .. } | Shown::Notice { .. } => OsdArea::Elsewhere,
     }
 }
 
@@ -262,8 +268,15 @@ impl Runtime {
             .then_some((s, *at))
     }
 
+    /// A fader bound to `target` is away from its value, at `at` (0…1): the readout says where
+    /// (the host decides, as it knows the value; see [`crate::pickup`]).
+    pub fn show_pickup(&mut self, target: &str, at: f64, now_ms: f64) {
+        let at = if at.is_finite() { at.clamp(0.0, 1.0) } else { 0.0 };
+        self.show(Shown::Pickup { target: target.to_string(), at }, now_ms);
+    }
+
     fn show(&mut self, s: Shown, now_ms: f64) {
-        let commands_ok = self.settings.osd.show_commands || matches!(s, Shown::Value { .. });
+        let commands_ok = self.settings.osd.show_commands || matches!(s, Shown::Value { .. } | Shown::Pickup { .. });
         if commands_ok {
             self.shown = Some((s, now_ms));
         }
@@ -1251,5 +1264,15 @@ mod tests {
         let e = r.perform("x", &Binding::Page { page: "Edit".into() }, 40.0);
         assert_eq!(e, [Effect::Changed { notice: Some("Edit".into()) }]);
         assert_eq!(r.pages()[&PageGroup::Keys], "Edit");
+    }
+
+    #[test]
+    fn a_fader_waiting_to_take_over_shows_where_it_is() {
+        let mut r = Runtime::new(SurfaceSettings::default());
+        r.show_pickup("light.exposure", 1.5, 10.0);
+        assert!(matches!(r.shown(20.0), Some((Shown::Pickup { at, .. }, _)) if *at == 1.0), "clamped to the range");
+        assert_eq!(shown_area(&Shown::Pickup { target: "light.exposure".into(), at: 0.0 }), crate::settings::OsdArea::Develop);
+        r.show_pickup("light.exposure", f64::NAN, 30.0);
+        assert!(matches!(r.shown(40.0), Some((Shown::Pickup { at, .. }, _)) if *at == 0.0));
     }
 }
