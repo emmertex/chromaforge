@@ -1066,6 +1066,22 @@ fn a_missing_tool_is_unusable_and_says_so() {
     assert!(unusable(&[]).is_none(), "no tools needed means none unusable");
 }
 
+/// The libavif (major, minor) version an `avifdec --version` / `avifenc --version` printout names (`Version: 1.4.2 (…)`).
+fn libavif_version(out: &str) -> Option<(u32, u32)> {
+    let rest = out.lines().find_map(|l| l.trim().strip_prefix("Version:"))?.trim();
+    let mut parts = rest.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
+
+#[test]
+fn libavif_versions_are_read_from_the_tools_printout() {
+    assert_eq!(libavif_version("Version: 1.4.2 (dav1d [dec]:1.5.1, aom [enc/dec]:v3.12.1)\nlibyuv : available"), Some((1, 4)));
+    assert_eq!(libavif_version("Version: 1.0.4 (dav1d [dec]:1.4.1)"), Some((1, 0)));
+    assert_eq!(libavif_version("Version: 10.12.0"), Some((10, 12)));
+    assert_eq!(libavif_version("something else"), None);
+    assert_eq!(libavif_version("Version: x"), None);
+}
+
 /// Run a tool and fail the test, naming the command and what it said, when it does not succeed.
 fn run(tool: &str, args: &[&str]) {
     let out = Command::new(tool).args(args).output().unwrap_or_else(|e| panic!("{tool}: {e}"));
@@ -1141,6 +1157,16 @@ fn live_variants_match_avifdec() {
     if let Some(why) = unusable(&[("avifenc", &["--version"]), ("avifdec", &["--version"])]) {
         lcc_testkit::skip!(System, "avifenc / avifdec (libavif) are not usable: {why}");
         return;
+    }
+    // avifdec applies the clean aperture, rotation and mirror to its PNG only from libavif 1.4.0 on: an older one's output
+    // is the stored picture, not the displayed one, and no oracle for the transformed variants below
+    let version = Command::new("avifdec").arg("--version").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+    match version.as_deref().and_then(libavif_version) {
+        Some(v) if v >= (1, 4) => {}
+        found => {
+            lcc_testkit::skip!(System, "avifdec older than libavif 1.4.0 (found {found:?}) writes its PNG without clap / irot / imir");
+            return;
+        }
     }
     let tmp = lcc_testkit::TempDir::new("avif-third-party-live");
     let dir = tmp.path();
