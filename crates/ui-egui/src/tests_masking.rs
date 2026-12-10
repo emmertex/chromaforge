@@ -756,7 +756,8 @@ fn remove_spots_by_pointer_and_keyboard() {
     h.request("ui.key", json!({"key": "/"}), T);
     assert_ne!(spots(&h)[0].source_offset, src);
     assert_eq!(h.app.ui.filmstrip, film);
-    // a second spot elsewhere; clicking the first one's pin selects it
+    // + New, then a second spot elsewhere; clicking the first one's pin selects it
+    h.app.run("spot.select", json!({"index": null})).unwrap();
     pointer(&mut h, json!([{"kind": "down", "x": 0.7, "y": 0.3}, {"kind": "up", "x": 0.7, "y": 0.3}]));
     assert_eq!((spots(&h).len(), h.app.session.active_spot), (2, Some(1)));
     pointer(&mut h, json!([{"kind": "down", "x": 0.3, "y": 0.6}, {"kind": "up", "x": 0.3, "y": 0.6}]));

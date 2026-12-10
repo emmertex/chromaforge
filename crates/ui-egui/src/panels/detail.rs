@@ -5825,15 +5825,25 @@ fn pins_live(app: &LccApp, resp: &egui::Response, map: &CanvasMap) -> bool {
         || crate::canvas_keys::has_focus(&resp.ctx)
 }
 
-/// The spot whose painted area or source is under `h` (the last drawn first, as it is on top).
+/// The spot whose painted area or source is under `h`. Where several are, the one whose pin is nearest, so that a
+/// spot's own centre is always its own, even under another spot's source; level, the last drawn (it is on top).
 fn spot_at(d: &DevelopSettings, map: &CanvasMap, long: f64, h: Pos2) -> Option<usize> {
-    d.spots.iter().enumerate().rev().find_map(|(i, s)| {
-        let r = ((s.size * long) as f32).max(4.0);
-        let src = s.source_offset.filter(|_| s.mode != lcc_develop::SpotMode::Fill);
-        let inside = s.points.iter().any(|q| map.screen(*q).distance(h) <= r)
-            || src.is_some_and(|o| s.points.iter().any(|q| map.screen(Point::new(q.x + o.x, q.y + o.y)).distance(h) <= r));
-        inside.then_some(i)
-    })
+    d.spots
+        .iter()
+        .enumerate()
+        .rev()
+        .flat_map(|(i, s)| {
+            let r = ((s.size * long) as f32).max(4.0);
+            let src = s.source_offset.filter(|_| s.mode != lcc_develop::SpotMode::Fill);
+            let n = s.points.len().max(1) as f64;
+            let (x, y) = s.points.iter().fold((0.0, 0.0), |a, q| (a.0 + q.x, a.1 + q.y));
+            [Some((0.0, 0.0)), src.map(|o| (o.x, o.y))].into_iter().flatten().filter_map(move |(dx, dy)| {
+                let inside = s.points.iter().any(|q| map.screen(Point::new(q.x + dx, q.y + dy)).distance(h) <= r);
+                inside.then(|| (i, map.screen(Point::new(x / n + dx, y / n + dy)).distance(h)))
+            })
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(i, _)| i)
 }
 
 fn pin(p: &egui::Painter, c: Pos2, sel: bool) {
@@ -6206,9 +6216,15 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
     let mut grips: Vec<(usize, bool, Pos2, f32)> = Vec::new();
     // the spot under the pointer (its painted area or its source) shows its outline and both pins
     let pins_on = app.ui.spot_pins;
-    let hot = resp
-        .hover_pos()
+    // (with the pins hidden, a drag keeps the spot it started on in hand once the pointer has left it)
+    let pressed_at = ui.input(|i| i.pointer.press_origin()).filter(|_| !pins_on);
+    // (a spot's own pin lies over the photo once it shows and takes the photo's hover: read the pointer itself, or the
+    // pin goes and comes every other frame and a click on it is lost)
+    let over =
+        resp.hover_pos().or_else(|| ui.input(|i| i.pointer.hover_pos()).filter(|q| resp.rect.contains(*q) && ui.rect_contains_pointer(resp.rect)));
+    let hot = over
         .filter(|_| !painting && (!pins_on || matches!(mode, ToolOverlay::Auto | ToolOverlay::Always)))
+        .map(|h| pressed_at.unwrap_or(h))
         .and_then(|h| spot_at(d, map, long, h));
     for (i, s) in d.spots.iter().enumerate() {
         let r = (s.size * long) as f32;

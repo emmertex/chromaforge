@@ -361,6 +361,7 @@ fn photo_for_remove() -> Headless {
     let r = h.request("ui.set", json!({"view": "detail", "moduleBar": false}), T);
     assert_eq!(r["ok"], true, "{r}");
     exec(&mut h, "panel.remove", json!({}));
+    h.app.ui.spot_pins = true;
     h.settle(SETTLE);
     h
 }

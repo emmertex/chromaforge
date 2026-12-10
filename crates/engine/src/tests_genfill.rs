@@ -519,14 +519,14 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
     let hole = mask.iter().filter(|m| **m >= 128).count();
     assert!(hole > 0 && hole < w * h / 2, "hole {hole} of {}", w * h);
     // no overlay colour in the image: the mask's red must not be baked into the crop
-    let red = rgb.chunks_exact(3).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
+    let red = rgb.as_chunks::<3>().0.iter().filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
     assert!(red * 200 < w * h, "{red} strongly red pixels in the request image");
     // the patch, applied: the filler returned the mean of the request image outside the hole, and the middle of the
     // hole shows that colour (display space)
     let after = pixel(&mut s, 0.5, 0.5);
     let outside = mask.iter().filter(|m| **m < 128).count().max(1) as f32;
     let mut mean = [0.0f32; 3];
-    for (px, m) in rgb.chunks_exact(3).zip(&mask) {
+    for (px, m) in rgb.as_chunks::<3>().0.iter().zip(&mask) {
         if *m < 128 {
             for c in 0..3 {
                 mean[c] += f32::from(px[c]) / outside;
