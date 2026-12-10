@@ -1766,7 +1766,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Spot",
             [],
             None,
-            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
+            "{index? (the selected spot), move?: [dx,dy] (the target, normalized; a spot with a generated fill moves too, and its fill then shows as stale: Put Back or Generate again), keepSource?: bool (with `move`: the source stays where it is on the photo), source?: [dx,dy] (offset from the target), moveSource?: [dx,dy], size?, feather?, opacity?, mode?: remove|heal|clone|fill|flat, repick?: bool (a Remove spot chooses its source again)}: moving or resizing a spot Remove Dust added makes it an ordinary spot",
             has_active,
             |s, p| {
                 let c = "spot.update";
@@ -1787,7 +1787,12 @@ pub fn specs() -> Vec<CommandSpec> {
                 }
                 if let Some(d) = point(p, "move") {
                     sp.points.iter_mut().for_each(|q| *q = Point::new(q.x + d.x, q.y + d.y));
-                    // the source moves along (its offset is relative to the target)
+                    // the source moves along (its offset is relative to the target) unless it is to stay put
+                    if bool_or(p, "keepSource", false)
+                        && let Some(o) = sp.source_offset
+                    {
+                        sp.source_offset = Some(Point::new(o.x - d.x, o.y - d.y));
+                    }
                 }
                 if let Some(o) = point(p, "source") {
                     sp.source_offset = Some(o);

@@ -6205,6 +6205,13 @@ fn draw_tinted_outline(p: &egui::Painter, loops: &[Vec<Pos2>], offset: egui::Vec
     }
 }
 
+/// Clone and Heal place the source and the destination each on their own: moving the destination leaves the source
+/// where it is. A Remove spot's source goes with it.
+fn keeps_source(d: &DevelopSettings, spot: usize) -> bool {
+    use lcc_develop::SpotMode;
+    d.spots.get(spot).is_some_and(|s| matches!(s.mode, SpotMode::Clone | SpotMode::Heal))
+}
+
 /// The selected spot, when it is one a selection works on (Remove, Content-Aware, Generative).
 fn selection_target(app: &LccApp, d: &DevelopSettings) -> Option<usize> {
     use lcc_develop::SpotMode;
@@ -6264,7 +6271,11 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
         let shift = match &app.gesture {
             Some(Gesture::SpotMove { spot, source, delta }) if *spot == i => {
                 let v = map.screen(Point::new(delta[0], delta[1])) - map.screen(Point::new(0.0, 0.0));
-                if *source { (egui::Vec2::ZERO, v) } else { (v, v) }
+                match (*source, keeps_source(d, i)) {
+                    (true, _) => (egui::Vec2::ZERO, v),
+                    (false, true) => (v, egui::Vec2::ZERO),
+                    (false, false) => (v, v),
+                }
             }
             _ => (egui::Vec2::ZERO, egui::Vec2::ZERO),
         };
@@ -6453,7 +6464,8 @@ fn remove_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, ma
             if delta != [0.0, 0.0] {
                 // (a spot showing a generated fill goes stale where it is put: Put Back or Generate again, never paid for on its own)
                 let had_fill = d.spots.get(spot).is_some_and(|s| s.shown_gen().is_some());
-                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta}));
+                let keep = keeps_source(d, spot);
+                let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: delta, "keepSource": keep}));
                 if had_fill && !source {
                     app.toast(
                         ui.ctx(),
@@ -6555,7 +6567,8 @@ fn spot_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, d: &DevelopSe
         }
         if let Some((dx, dy)) = keys.delta {
             let _ = app.run("develop.beginInteraction", json!({"label": "Edit Spot"}));
-            let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: [dx, dy]}));
+            let keep = keeps_source(d, spot);
+            let _ = app.run("spot.update", json!({"index": spot, if source { "moveSource" } else { "move" }: [dx, dy], "keepSource": keep}));
             let _ = app.run("develop.endInteraction", json!({}));
         }
     }

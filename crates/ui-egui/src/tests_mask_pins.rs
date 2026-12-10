@@ -396,7 +396,10 @@ fn dragging_a_remove_spots_pin_moves_its_area_and_only_its_area() {
     for (b, a) in before[0].points.iter().zip(&after[0].points) {
         assert!((a.x - b.x - 0.1).abs() < 0.03 && (a.y - b.y - 0.1).abs() < 0.03, "every point of the area moved by the drag: {b:?} -> {a:?}");
     }
-    assert_eq!(after[0].source_offset, before[0].source_offset, "the source keeps its offset");
+    // a Heal's source stays where it is on the photo
+    let source = |s: &lcc_develop::Spot| s.source_offset.zip(s.points.first()).map(|(o, p)| (p.x + o.x, p.y + o.y));
+    let (a, b) = (source(&after[0]), source(&before[0]));
+    assert!(a.zip(b).is_some_and(|(a, b)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9), "the source stays put: {b:?} -> {a:?}");
     exec(&mut h, "edit.undo", json!({}));
     assert_eq!(spots(&h), before, "one undo step takes the drag back");
 }
