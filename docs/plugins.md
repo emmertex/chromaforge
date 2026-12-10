@@ -1627,11 +1627,15 @@ separate from the app's own update check.
 ### The feed
 
 One JSON file with an entry per plug-in, so one author's file can serve several plug-ins, each
-released on its own. An entry is matched to a plug-in by its **`id` field** (the manifest `id`);
-its key is free, such as a folder name:
+released on its own. It must say **`"format": 1`** at the top level: a feed without it, or with
+another number, offers nothing, and the check says why ("update the app" for a later format). An
+entry is matched to a plug-in by its **`id` field** (the manifest `id`). Its key is only a label,
+such as a folder name: the app doesn't check it or match plug-ins by it, so any key other than
+`format` will do.
 
 ```json
 {
+  "format": 1,
   "geotag": {
     "id": "org.example.geotag",
     "version": "1.3.0",
