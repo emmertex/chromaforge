@@ -425,19 +425,6 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
             Ok(info) if format == Some(RawFormat::CfaTiff) && info.photometric == t::photometric::RGB && info.compression == t::compression::NONE => {
                 continue;
             }
-            // a rendered image coded as one JPEG / JPEG XL chunk is a preview `embedded_preview` may take, which a header
-            // probe's caller shows as well: never a hole (a Hasselblad L1D-20c DNG's 0.7 MB preview JPEG read as zeros past
-            // its first 64 KiB). Judged from the directory alone, so the plan is the same whatever the unloaded bytes hold.
-            Ok(info)
-                if !matches!(info.photometric, t::photometric::CFA | t::photometric::LINEAR_RAW)
-                    && matches!(
-                        info.compression,
-                        t::compression::OLD_JPEG | t::compression::JPEG | t::compression::LOSSY_JPEG | t::compression::JPEG_XL
-                    )
-                    && info.single_chunk(len).is_some() =>
-            {
-                continue;
-            }
             Ok(info) => {
                 // (a header probe that decodes sample data of this image; a preview reads none)
                 if !preview && let Some(why) = header_probe_reads_samples(format, Some(info.compression)) {

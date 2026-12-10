@@ -3,8 +3,8 @@
 //! corpus root). Skips cleanly when absent.
 //!
 //! For every file the plan reaches `Ready` on, observing the partly loaded buffer (`sparse_common::observe`: the header
-//! probe, the metadata, the embedded previews at several sizes, their colour space, the sensor window) must give exactly
-//! what observing the whole file gives — with the skipped bytes zero and again with them 0xFF, so a
+//! probe, the metadata, the sensor window; with the preview plan also the embedded previews at several sizes and their
+//! colour space) must give exactly what observing the whole file gives — with the skipped bytes zero and again with them 0xFF, so a
 //! reader that looked at skipped data would be caught. CR3 and DNG files must be described from a
 //! small part of the file (`cargo test -p lcc-raw --release --test it sparse_corpus:: -- --nocapture`
 //! prints what each format reads).
@@ -48,6 +48,12 @@ fn describe(bytes: &[u8]) -> crate::sparse_common::Seen {
     observe(bytes)
 }
 
+/// [`describe`] without the embedded previews: what a header plan's consumers learn. A header plan holds a preview over the
+/// bulk threshold back (a CR3's JPEG track, a big DNG preview): the preview plan, checked below, is the one that reads it.
+fn describe_header(bytes: &[u8]) -> crate::sparse_common::Seen {
+    crate::sparse_common::Seen { preview: None, covering: Vec::new(), color_space: None, ..observe(bytes) }
+}
+
 #[test]
 fn partial_reads_describe_raws_as_whole_files_do() {
     let dir = corpus_root().join("raw");
@@ -78,24 +84,17 @@ fn partial_reads_describe_raws_as_whole_files_do() {
             (HeaderPlan::Ready, zeros, loaded) => {
                 let (plan_ff, ones, loaded_ff) = run(&file, 0xff, false);
                 assert_eq!((plan_ff, &loaded_ff), (HeaderPlan::Ready, &loaded), "{name}: the plan read skipped bytes");
-                assert_eq!(describe(&zeros), whole, "{name}: differs from the whole file (skipped bytes 0)");
-                assert_eq!(describe(&ones), whole, "{name}: differs from the whole file (skipped bytes 0xFF)");
+                let whole_header = describe_header(&file);
+                assert_eq!(describe_header(&zeros), whole_header, "{name}: differs from the whole file (skipped bytes 0)");
+                assert_eq!(describe_header(&ones), whole_header, "{name}: differs from the whole file (skipped bytes 0xFF)");
                 entry.0 += 1;
                 entry.1 += loaded.total();
                 entry.2 += file.len() as u64;
                 if loaded.total() * 4 > file.len() as u64 {
                     eprintln!("{name}: read {:.0} %", loaded.total() as f64 * 100.0 / file.len() as f64);
                 }
-                // (past the embedded preview, which a header plan reads whole: a Sigma fp L DNG's is a 28 MB JPEG)
-                let preview_len = preview.as_ref().map_or(0, |p| p.len() as u64);
                 if matches!(format.as_str(), "Cr3" | "Dng") && file.len() > 8 << 20 {
-                    let past_preview = loaded.total().saturating_sub(preview_len);
-                    assert!(
-                        past_preview * 4 < file.len() as u64,
-                        "{name}: read {} of {} bytes ({preview_len} of them its preview)",
-                        loaded.total(),
-                        file.len()
-                    );
+                    assert!(loaded.total() * 4 < file.len() as u64, "{name}: read {} of {} bytes", loaded.total(), file.len());
                 }
                 true
             }
