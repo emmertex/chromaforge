@@ -1,15 +1,6 @@
-//! Reading a LightCraft library: File ▸ More Imports ▸ Import LightCraft Library… (test notes 2026-11-05, 19:33).
-//!
-//! LightCraft (the fork this app's photos may have been edited in first) keeps its library as a JSON snapshot plus
-//! an op log, like this app's v3 catalogs, under its own format name (`lightcraft-catalog`, v10 and older). Its
-//! records are this app's with a few differences, which are converted here:
-//! - the camera's serial number is `serial` (here `camera_serial`);
-//! - `setImportState` (the import state kept apart from the photo) is an op here only as part of the photo;
-//! - a mask whose shape this app doesn't know is left out, the rest of the photo's edits are kept; a photo whose
-//!   edits can't be read at all comes in unedited, with its rating, flag, label and metadata.
-//!
-//! The files are only read: nothing in the LightCraft library is changed, locked or upgraded. What comes out is a
-//! [`Catalog`] in memory, which Import from Another Catalog then plans and merges like any other ([`crate::transfer`]).
+//! Read-only importer for LightCraft libraries (`lightcraft-catalog`, v10 and older).
+//! Converts `serial` -> `camera_serial`, folds `setImportState` onto photos, and drops unknown
+//! mask shapes (or all edits if unreadable) while preserving rating/flag/label/metadata.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -20,74 +11,47 @@ use serde_json::Value;
 use crate::journal::{LOG, SNAPSHOT};
 use crate::{Catalog, CatalogError, Op, Photo, PhotoId, Result};
 
-/// The format name LightCraft writes in `catalog.snap`.
 pub const FORMAT: &str = "lightcraft-catalog";
-/// The newest LightCraft catalog format read here.
 pub const NEWEST: u32 = 10;
-/// Nesting deeper than this in a record is left as it is (a LightCraft record is a few levels deep).
 const MAX_DEPTH: usize = 64;
-/// Edits kept with a photo (develop settings, History, Versions, Before and the import state); without them it still
-/// comes in.
 const EDIT_FIELDS: [&str; 7] = ["develop", "history", "history_cursor", "versions", "before", "import_state", "import_look"];
 
-/// What reading a LightCraft library found.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyReport {
-    /// The library's catalog format version (`None`: a log without a snapshot).
+    /// Catalog format version (`None` if log-only).
     pub version: Option<u32>,
-    /// Photos in the catalog that came out (things).
     pub photos: usize,
-    /// Log records applied after the snapshot (events, one per record).
     pub replayed: usize,
-    /// Log records that couldn't be read or applied (damaged, or an op this app has no counterpart for): events, one per
-    /// record, a batch that fails whole counted once here and once per op in [`Self::skipped_batch_ops`].
+    /// Log records that failed to parse/apply (whole failed batch counts once here + per-op in `skipped_batch_ops`).
     pub skipped_records: usize,
-    /// Masks left out because this app doesn't know their shape (things; a mask in a logged op counts when the op is read).
     pub masks_left_out: usize,
-    /// Photos whose edits couldn't be read: they come in unedited.
     pub edits_unreadable: usize,
-    /// Photos that couldn't be read at all.
     pub photos_unreadable: usize,
-    /// Collections (and folders of collections) that couldn't be read and were left out, each on its own (things, one
-    /// per entry): a smart
-    /// collection whose filter has a field this app lacks, say. Collections under a folder left out come in at the
-    /// top level.
     pub albums_unreadable: usize,
-    /// Stacks that couldn't be read and were left out.
     pub stacks_unreadable: usize,
-    /// Entries of the keyword list that couldn't be read and were left out (the photos keep their keywords).
     pub keywords_unreadable: usize,
-    /// Records about the library's folders (colour label, rating, Custom Order…) that couldn't be read.
     pub folders_unreadable: usize,
-    /// Other entries that couldn't be read and were left out: colour label names, saved locations, links to remote
-    /// services, the previews index, flat-field maps, the browsed-folders list.
     pub other_unreadable: usize,
-    /// Ops inside a logged batch that didn't apply (events, one per op; a nested batch counts itself and its ops, as the
-    /// one that failed).
     pub skipped_batch_ops: usize,
-    /// Log records after a damaged one, which ends the replay as it does in LightCraft: none of them is applied (things,
-    /// one per record).
+    /// Records after the first damaged log record (replay stops on damage).
     pub records_after_damage: usize,
-    /// What the library needed put right to hold together once read (a stack member gone, a folder loop…): one per line
-    /// of [`crate::Catalog::repair`], so a stack that lost a member and then went counts twice (events, not things).
+    /// Repair lines from [`Catalog::repair`].
     pub repaired: usize,
 }
 
 impl LegacyReport {
-    /// Whether anything was left out or put right: what the user is told about.
     pub fn any_loss(&self) -> bool {
         let clean = LegacyReport { version: self.version, photos: self.photos, replayed: self.replayed, ..Default::default() };
         *self != clean
     }
 }
 
-/// Whether the library folder `dir` is a LightCraft library. Reads only the start of its snapshot.
 pub fn is_legacy(dir: &Path) -> bool {
     crate::library::foreign_format(dir).as_deref() == Some(FORMAT)
 }
 
-/// Read the LightCraft library in folder `dir` (or its `catalog.snap`) without changing it.
+/// Read-only load of a LightCraft library folder (or its `catalog.snap`).
 pub fn load(path: &Path) -> Result<(Catalog, LegacyReport)> {
     let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
     let read = |name: &str| match std::fs::read(dir.join(name)) {
@@ -134,7 +98,6 @@ pub fn load(path: &Path) -> Result<(Catalog, LegacyReport)> {
     Ok((cat, report))
 }
 
-/// The snapshot's catalog, converted: each photo on its own, so one this app can't read costs only itself.
 fn catalog_of(mut body: Value, report: &mut LegacyReport) -> Result<Catalog> {
     let Some(obj) = body.as_object_mut() else {
         return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: no catalog")));
@@ -162,7 +125,6 @@ fn catalog_of(mut body: Value, report: &mut LegacyReport) -> Result<Catalog> {
     }
 }
 
-/// The counter of [`LegacyReport`] that counts the unreadable entries of the catalog's list `section`.
 fn counter<'a>(report: &'a mut LegacyReport, section: &str) -> &'a mut usize {
     match section {
         "albums" => &mut report.albums_unreadable,
@@ -173,7 +135,6 @@ fn counter<'a>(report: &'a mut LegacyReport, section: &str) -> &'a mut usize {
     }
 }
 
-/// A catalog holding only `section` (and the photos' counters, which every catalog needs), as far as it reads.
 fn reads_alone(section: &str, value: &Value) -> bool {
     let mut one = serde_json::Map::new();
     for key in ["photos", "albums"] {
@@ -186,8 +147,6 @@ fn reads_alone(section: &str, value: &Value) -> bool {
     Catalog::deserialize(Value::Object(one)).is_ok()
 }
 
-/// The snapshot's catalog when it doesn't read whole: its photos (already converted one by one), then every other
-/// list on its own, keeping the entries that read.
 fn by_piece(body: Value, report: &mut LegacyReport) -> Result<Catalog> {
     let Value::Object(body) = body else { return Err(CatalogError::Corrupt(format!("{SNAPSHOT}: no catalog"))) };
     let mut kept = serde_json::Map::new();
@@ -236,7 +195,6 @@ fn by_piece(body: Value, report: &mut LegacyReport) -> Result<Catalog> {
     Catalog::deserialize(Value::Object(kept)).map_err(|e| CatalogError::Corrupt(format!("{SNAPSHOT}: {e}")))
 }
 
-/// One photo record converted, or `None` when even its identity can't be read.
 fn photo_value(p: &Value, report: &mut LegacyReport) -> Option<Value> {
     let mut fixed = p.clone();
     convert(&mut fixed, 0, report);

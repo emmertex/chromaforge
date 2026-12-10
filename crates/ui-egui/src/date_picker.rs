@@ -1,20 +1,9 @@
-//! A date picker: a calendar button that opens a popup to pick a year, a month or a day.
-//!
-//! Standalone: it edits a [`PickedDate`] (a year, optionally a month, optionally a day), so a value
-//! keeps its precision (`2026` means the whole year). Callers can limit the precisions offered and
-//! the dates allowed ([`DatePicker::min`] / [`DatePicker::max`]: a value is allowed when any of its
-//! days falls in range), and say what "today" is. Weekday and month names follow the UI language.
-//! Widget ids for tests and agents: `datePicker:<id>` (the button),
-//! `datePickerPrecision:<year|month|day>:<id>`, `datePickerPrev:<id>`, `datePickerNext:<id>` and
-//! `datePickerCell:<iso>:<id>`.
-
 use crate::popup_typeahead::PopupItems;
 use egui::{Response, RichText, Ui, vec2};
 
 use crate::icons::Icon;
 use crate::widgets::register;
 
-/// How much of a date a value names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Precision {
     Year,
@@ -42,7 +31,6 @@ impl Precision {
     }
 }
 
-/// A year, a month of it or a day of that: `2026`, `2026-08`, `2026-08-14`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PickedDate {
     pub year: i32,
@@ -55,8 +43,6 @@ impl PickedDate {
         PickedDate { year, month: None, day: None }
     }
 
-    /// Reads `2026`, `2026-08` or `2026-08-14` (anything after a day's `T` or space, such as a
-    /// time, is read past); `None` for anything else or a date that doesn't exist.
     pub fn parse(s: &str) -> Option<Self> {
         let s = s.trim();
         let num = |a: usize, b: usize| s.get(a..b).filter(|t| t.bytes().all(|c| c.is_ascii_digit())).and_then(|t| t.parse::<u32>().ok());
@@ -72,7 +58,7 @@ impl PickedDate {
             return Some(PickedDate { year, month: Some(month), day: None });
         }
         let day = u8::try_from(num(8, 10)?).ok().filter(|d| (1..=days_in_month(year, month)).contains(d))?;
-        // a time after the day (read past) must be one: T10, T10:00 or T10:00:00 (or a space for the T)
+
         let time_ok = match s.len() {
             10 => true,
             13 | 16 | 19 => {
@@ -84,7 +70,6 @@ impl PickedDate {
         (s.get(7..8) == Some("-") && time_ok).then_some(PickedDate { year, month: Some(month), day: Some(day) })
     }
 
-    /// `2026`, `2026-08` or `2026-08-14`.
     pub fn iso(&self) -> String {
         match (self.month, self.day) {
             (Some(m), Some(d)) => format!("{:04}-{m:02}-{d:02}", self.year),
@@ -101,25 +86,20 @@ impl PickedDate {
         }
     }
 
-    /// The first day the value covers: (year, month, day).
     pub fn first_day(&self) -> (i32, u8, u8) {
         (self.year, self.month.unwrap_or(1), self.day.unwrap_or(1))
     }
 
-    /// The last day the value covers.
     pub fn last_day(&self) -> (i32, u8, u8) {
         let month = self.month.unwrap_or(12);
         (self.year, month, self.day.unwrap_or_else(|| days_in_month(self.year, month)))
     }
 }
 
-/// Days in `month` (1–12) of `year` in the Gregorian calendar; 0 for a month that doesn't exist.
 pub fn days_in_month(year: i32, month: u8) -> u8 {
     u8::try_from(lcc_catalog::dates::days_in_month(year, u32::from(month))).unwrap_or(0)
 }
 
-/// The days of a month laid out in weeks from Monday: `None` before the 1st and after the last
-/// day, so the length is a multiple of 7.
 pub fn month_grid(year: i32, month: u8) -> Vec<Option<u8>> {
     use lcc_catalog::dates::{WEEKDAYS, weekday};
     let first = format!("{year:04}-{month:02}-01");
@@ -131,15 +111,12 @@ pub fn month_grid(year: i32, month: u8) -> Vec<Option<u8>> {
     cells
 }
 
-/// Whether any day of `date` lies between `min` and `max` (each optional, inclusive).
 pub fn in_bounds(date: &PickedDate, min: Option<&PickedDate>, max: Option<&PickedDate>) -> bool {
     min.is_none_or(|m| date.last_day() >= m.first_day()) && max.is_none_or(|m| date.first_day() <= m.last_day())
 }
 
-/// Weekday column headers, Monday first (messages for translation catalogs).
 pub const WEEKDAY_SHORT: [&str; 7] = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
 
-/// Where the open popup is: what it picks and which page it shows.
 #[derive(Clone, Copy, Debug)]
 struct View {
     precision: Precision,
@@ -148,15 +125,11 @@ struct View {
 }
 
 impl View {
-    /// The view opened on `at`: years kept to 0000–9999 and months to 1–12, whatever a caller's
-    /// value holds.
     fn open(at: PickedDate, precision: Precision) -> View {
         View { precision, year: at.year.clamp(0, 9999), month: at.month.unwrap_or(1).clamp(1, 12) }
     }
 }
 
-/// The page before (`forward` false) or after `v`: a month, a year or twelve years. Paging stops at
-/// years 0000 and 9999 rather than wrapping or leaving four-digit years.
 fn step(v: View, forward: bool) -> View {
     let (year, month) = match v.precision {
         Precision::Day => {
@@ -165,7 +138,6 @@ fn step(v: View, forward: bool) -> View {
         }
         Precision::Month => (v.year.saturating_add(if forward { 1 } else { -1 }), v.month),
         Precision::Year => {
-            // pages of twelve years (2016–2027); the first and last pages hold the ends
             let page = v.year.div_euclid(12).saturating_add(if forward { 1 } else { -1 });
             (page.saturating_mul(12), v.month)
         }
@@ -178,12 +150,10 @@ fn step(v: View, forward: bool) -> View {
     if fits { View { year, month, ..v } } else { v }
 }
 
-/// Whether picking `cell` would cover today: its day, its month or its year.
 fn holds_today(cell: &PickedDate, today: Option<PickedDate>) -> bool {
     today.is_some_and(|t| t.first_day() >= cell.first_day() && t.first_day() <= cell.last_day())
 }
 
-/// A calendar button that edits a [`PickedDate`]; see the module docs.
 pub struct DatePicker<'a> {
     id: String,
     value: &'a mut Option<PickedDate>,
@@ -194,15 +164,10 @@ pub struct DatePicker<'a> {
 }
 
 impl<'a> DatePicker<'a> {
-    /// `id` keeps pickers apart and names their widgets, so it must be unique among the pickers
-    /// on screen (two with the same id share their open page); `value` is what they edit (`None`:
-    /// no date yet, or one that couldn't be read).
     pub fn new(id: impl Into<String>, value: &'a mut Option<PickedDate>) -> Self {
         DatePicker { id: id.into(), value, precisions: &Precision::ALL, min: None, max: None, today: None }
     }
 
-    /// The precisions offered (all three by default), in the order shown. Without a value at one
-    /// of them, the picker opens on days when offered, else on the first.
     pub fn precisions(mut self, precisions: &'a [Precision]) -> Self {
         if !precisions.is_empty() {
             self.precisions = precisions;
@@ -210,32 +175,27 @@ impl<'a> DatePicker<'a> {
         self
     }
 
-    /// The earliest date that can be picked.
     pub fn min(mut self, min: Option<PickedDate>) -> Self {
         self.min = min;
         self
     }
 
-    /// The latest date that can be picked.
     pub fn max(mut self, max: Option<PickedDate>) -> Self {
         self.max = max;
         self
     }
 
-    /// Where the calendar opens when there is no value, and the day it marks.
     pub fn today(mut self, today: Option<PickedDate>) -> Self {
         self.today = today;
         self
     }
 
-    /// The button and, while open, the popup. The response is `changed()` when a date was picked.
     pub fn show(self, ui: &mut Ui) -> Response {
         let DatePicker { id, value, precisions, min, max, today } = self;
         let mut button = crate::widgets::icon_button(ui, &format!("datePicker:{id}"), Icon::Calendar, vec2(24.0, 22.0), false, true, "Pick a date");
         register(ui.ctx(), format!("datePicker:{id}"), button.rect);
         let state = egui::Id::new(("datePicker", id.as_str()));
         if button.clicked() {
-            // open on the value (or today), at its precision when it is one of those offered
             let at = value.or(today).unwrap_or(PickedDate::year(2026));
             let fallback = if precisions.contains(&Precision::Day) { Precision::Day } else { precisions.first().copied().unwrap_or(Precision::Day) };
             let precision = value.map(|v| v.precision()).filter(|p| precisions.contains(p)).unwrap_or(fallback);
@@ -244,10 +204,9 @@ impl<'a> DatePicker<'a> {
         let mut picked: Option<PickedDate> = None;
         let mut view = ui.data(|d| d.get_temp::<View>(state)).unwrap_or(View { precision: Precision::Day, year: 2026, month: 1 });
         egui::Popup::from_toggle_button_response(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            // as wide as a month of days, however much room the window has
             ui.set_min_width(220.0);
             ui.set_max_width(240.0);
-            // the precision tabs and the days change the calendar in place
+
             crate::popup_typeahead::stays_open(ui);
             if precisions.len() > 1 {
                 ui.horizontal(|ui| {
@@ -339,7 +298,7 @@ impl<'a> DatePicker<'a> {
                     }
                 }
             });
-            // Esc closes the calendar and stops there: the dialog around it keeps its edits
+
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 crate::widgets::take_escape(ui.ctx());
                 ui.close();
@@ -375,7 +334,7 @@ mod tests {
             assert_eq!(d(s).map(|p| p.iso()).as_deref(), Some(s));
         }
         assert_eq!(d("2026-08").map(|p| p.precision()), Some(Precision::Month));
-        // the first and last day a value covers, for bounds
+
         assert_eq!(d("2026-02").map(|p| (p.first_day(), p.last_day())), Some(((2026, 2, 1), (2026, 2, 28))));
         assert_eq!(d("2028").map(|p| (p.first_day(), p.last_day())), Some(((2028, 1, 1), (2028, 12, 31))));
     }
@@ -384,7 +343,7 @@ mod tests {
     fn month_lengths_and_grids() {
         assert_eq!((days_in_month(2026, 2), days_in_month(2028, 2), days_in_month(1900, 2), days_in_month(2000, 2)), (28, 29, 28, 29));
         assert_eq!((days_in_month(2026, 4), days_in_month(2026, 12), days_in_month(2026, 13)), (30, 31, 0));
-        // August 2026 starts on a Saturday: five blanks in a Monday-first week, then 1..=31
+
         let g = month_grid(2026, 8);
         assert_eq!(g.len() % 7, 0);
         assert_eq!(&g[..6], &[None, None, None, None, None, Some(1)]);
@@ -392,8 +351,6 @@ mod tests {
         assert_eq!(month_grid(2026, 6).first(), Some(&Some(1)), "June 2026 starts on a Monday");
     }
 
-    /// Paging stops at years 0000 and 9999 instead of wrapping (‹ on January 0000 stays there),
-    /// and a view opened on a year beyond them starts at the nearest end.
     #[test]
     fn paging_stops_at_the_ends() {
         let v = |precision, year, month| View { precision, year, month };
@@ -413,7 +370,6 @@ mod tests {
         assert_eq!(at(View::open(PickedDate { year: i32::MIN, month: Some(0), day: None }, Precision::Day)), (0, 1));
     }
 
-    /// The picker reads a date the way the rule check does: a time after it must be a time.
     #[test]
     fn a_trailing_time_must_be_a_time() {
         for ok in ["2026-08-14T10", "2026-08-14T10:00", "2026-08-14 10:00:00"] {
@@ -424,7 +380,6 @@ mod tests {
         }
     }
 
-    /// Today is marked in every view: its day, its month, its year.
     #[test]
     fn today_is_marked_at_every_precision() {
         let d = |s: &str| PickedDate::parse(s).unwrap();

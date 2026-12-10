@@ -1,6 +1,4 @@
-//! Just enough ZIP to read one file out of a GeoNames dump (`cities15000.zip`): the central
-//! directory, stored or deflated entries, sizes capped. Own design from the PKWARE APPNOTE
-//! (prose spec).
+//! Minimal ZIP reader (stored/deflate, size-capped) for GeoNames dumps. Own design from PKWARE APPNOTE.
 
 use std::io::Read;
 
@@ -23,10 +21,8 @@ fn bad(what: &str) -> GeoError {
     GeoError::Invalid(format!("not a readable ZIP archive ({what})"))
 }
 
-/// The contents of the entry whose name ends with `name`, at most `max` bytes.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn extract(zip: &[u8], name: &str, max: u64) -> Result<Vec<u8>, GeoError> {
-    // end of central directory: the last "PK\x05\x06" within the final 64 KiB + 22 bytes
     let from = zip.len().saturating_sub(65_557);
     let eocd = (from..zip.len().saturating_sub(21)).rev().find(|&i| zip.get(i..i + 4) == Some(b"PK\x05\x06")).ok_or_else(|| bad("no directory"))?;
     let count = u16_at(zip, eocd + 10).ok_or_else(|| bad("directory"))? as usize;
@@ -74,7 +70,6 @@ pub fn extract(zip: &[u8], name: &str, max: u64) -> Result<Vec<u8>, GeoError> {
     Err(GeoError::Invalid(format!("{name} is not in the archive")))
 }
 
-/// Build a one-file ZIP (deflated) — for tests.
 #[cfg(test)]
 pub fn make(name: &str, data: &[u8]) -> Vec<u8> {
     use std::io::Write;

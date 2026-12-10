@@ -1,9 +1,3 @@
-//! Safetensors weights read on demand.
-//!
-//! Tensors are read from the file when a module asks for them (positional reads, no memory
-//! map: `unsafe` stays in `lcc-sysmem`), so building only the point-prompt model never
-//! touches the text encoder's bytes.
-
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -16,15 +10,12 @@ use candle_nn::var_builder::SimpleBackend;
 use crate::{Error, Result};
 
 struct Entry {
-    /// `Err`: the header's name for a dtype the app doesn't read (Meta's original SAM 3 checkpoint
-    /// stores its RoPE tables as C64); the tensor is listed, and reading it fails
     dtype: std::result::Result<DType, String>,
     shape: Vec<usize>,
     start: u64,
     end: u64,
 }
 
-/// An open safetensors file: its header, and the file to read tensor bytes from.
 pub struct Weights {
     file: Mutex<File>,
     entries: HashMap<String, Entry>,
@@ -52,13 +43,11 @@ impl Weights {
             }
             let dtype = match v.get("dtype").and_then(|d| d.as_str()) {
                 Some("F32") => Ok(DType::F32),
-                // integer buffers (BiRefNet's relative position indices and batch-norm counters)
-                // are recomputed or unused: skipped, never read
+
                 Some("I64") => continue,
                 other => Err(format!("{other:?}")),
             };
-            // every dimension a non-negative integer that fits `usize`: one dropped or truncated
-            // would let a tensor pass the size check with a shape its bytes don't have
+
             let shape: Vec<usize> = v
                 .get("shape")
                 .and_then(|s| s.as_array())
@@ -67,14 +56,14 @@ impl Weights {
             let offsets: Vec<u64> =
                 v.get("data_offsets").and_then(|s| s.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
             let [start, end] = offsets[..] else { return Err(Error::Model(format!("{name}: bad data_offsets"))) };
-            // an unreadable tensor's size isn't checked: its bytes are never read
+
             if let Ok(dtype) = &dtype {
                 let want = shape.iter().try_fold(dtype.size_in_bytes(), |a, d| a.checked_mul(*d));
                 if end.checked_sub(start) != want.map(|w| w as u64) {
                     return Err(Error::Model(format!("{name}: size does not match its shape")));
                 }
             }
-            // the bytes must be in the file (a damaged or truncated download fails here, not later)
+
             if (8 + n).checked_add(end).is_none_or(|e| e > file_len) {
                 return Err(Error::Model(format!("{}: tensor {name} lies outside the file (incomplete or damaged download?)", path.display())));
             }
@@ -83,7 +72,6 @@ impl Weights {
         Ok(Arc::new(Self { file: Mutex::new(file), entries, data_start: 8 + n }))
     }
 
-    /// The shape of tensor `name`, if the file has it.
     pub fn shape(&self, name: &str) -> Option<&[usize]> {
         self.entries.get(name).map(|e| e.shape.as_slice())
     }
@@ -92,18 +80,16 @@ impl Weights {
         self.entries.contains_key(name)
     }
 
-    /// Whether any tensor's name starts with `prefix`.
     pub fn has_prefix(&self, prefix: &str) -> bool {
         self.entries.keys().any(|k| k.starts_with(prefix))
     }
 
-    /// Tensor `name` as stored, on the CPU.
     pub fn read(&self, name: &str) -> Result<Tensor> {
         let e = self.entries.get(name).ok_or_else(|| Error::Model(format!("missing tensor `{name}`")))?;
         if let Err(dtype) = &e.dtype {
             return Err(Error::Model(format!("{name}: unsupported dtype {dtype} (the checkpoints are F32)")));
         }
-        // checked against the file's length in `open`
+
         let len = usize::try_from(e.end.saturating_sub(e.start)).map_err(|_| Error::Model(format!("{name}: too large")))?;
         let mut bytes = vec![0u8; len];
         {
@@ -116,12 +102,10 @@ impl Weights {
     }
 }
 
-/// [`Weights`] as a candle `VarBuilder` backend.
 pub struct Backend(pub Arc<Weights>);
 
 impl SimpleBackend for Backend {
     fn get(&self, s: Shape, name: &str, _h: candle_nn::Init, dtype: DType, dev: &Device) -> candle_core::Result<Tensor> {
-        // compare against the header first, so a wrong-shaped tensor is never read or copied to the device
         if let Some(stored) = self.0.shape(name)
             && stored != s.dims()
         {
@@ -159,7 +143,7 @@ pub(crate) mod tests {
         let backend = Backend(Weights::open(&p).unwrap());
         let ok = backend.get(Shape::from((2, 2)), "a", candle_nn::Init::Const(0.0), DType::F32, &Device::Cpu).unwrap();
         assert_eq!(ok.dims(), &[2, 2]);
-        // cut the data off after opening: a read would now fail with an I/O error instead of a shape error
+
         std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(8).unwrap();
         let err = backend.get(Shape::from((3, 3)), "a", candle_nn::Init::Const(0.0), DType::F32, &Device::Cpu).unwrap_err().to_string();
         assert!(err.contains("shape mismatch"), "{err}");
@@ -168,7 +152,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_tensor_of_another_dtype_fails_when_read_not_when_opened() {
-        // Meta's original SAM 3 checkpoint stores RoPE tables as C64 next to its F32 weights
         let p = write(
             "c64",
             r#"{"freqs_cis":{"dtype":"C64","shape":[2],"data_offsets":[0,16]},"a":{"dtype":"F32","shape":[2],"data_offsets":[16,24]}}"#,
@@ -187,20 +170,19 @@ pub(crate) mod tests {
         let ok = write("ok", r#"{"a":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#, 16);
         let w = Weights::open(&ok).unwrap();
         assert_eq!(w.read("a").unwrap().dims(), &[2, 2]);
-        // a truncated download: the header promises bytes that aren't there
+
         let short = write("short", r#"{"a":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}"#, 8);
         assert!(Weights::open(&short).err().unwrap().to_string().contains("outside the file"));
-        // hostile offsets: huge, or beyond u64
+
         let huge = write("huge", r#"{"a":{"dtype":"F32","shape":[1073741824,1073741824],"data_offsets":[0,4611686018427387904]}}"#, 16);
         assert!(Weights::open(&huge).is_err());
         let wrap = write("wrap", r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[18446744073709551612,18446744073709551616]}}"#, 16);
         assert!(Weights::open(&wrap).is_err());
-        // a header longer than the file
+
         let p = std::env::temp_dir().join(format!("lc-weights-hdr-{}.safetensors", std::process::id()));
         std::fs::write(&p, 1000u64.to_le_bytes()).unwrap();
         assert!(Weights::open(&p).is_err());
-        // a dimension that is not a non-negative integer is a bad shape, not one dropped: [2, -2]
-        // read as [2] used to match the 8 bytes of these offsets
+
         let mut bad = Vec::new();
         for (k, shape) in ["[2,-2]", "[2,2.5]", "[2,\"2\"]", "null", "4"].into_iter().enumerate() {
             let f = write(&format!("dim{k}"), &format!(r#"{{"a":{{"dtype":"F32","shape":{shape},"data_offsets":[0,8]}}}}"#), 8);

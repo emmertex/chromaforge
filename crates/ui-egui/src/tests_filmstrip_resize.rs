@@ -1,8 +1,3 @@
-//! The filmstrip's height: its top edge (`filmstrip:resize`) drags it between
-//! [`crate::state::FILM_HEIGHT`]'s bounds, its cells grow with it, every view leaves it that room,
-//! and the height survives a restart (the ui.json round trip). And the shot info strip under the
-//! loupe's photo (`view.shotInfo`), which stays when zoomed in and steps aside for a tool.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -33,11 +28,10 @@ fn first_film_cell(h: &Headless) -> egui::Rect {
     h.app.widgets.iter().find(|(w, _)| w.starts_with("film:") && w[5..].parse::<u64>().is_ok()).map(|(_, r)| *r).expect("a filmstrip cell")
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn the_filmstrip_resizes_from_its_top_edge_and_the_shot_info_strip_stays_when_zoomed_in() {
     let mut h = loupe();
-    // dragging the filmstrips top edge resizes it and the height is kept
+
     {
         let edge = widget(&h, "filmstrip:resize").expect("the resize edge");
         let before = first_film_cell(&h);
@@ -52,18 +46,18 @@ fn the_filmstrip_resizes_from_its_top_edge_and_the_shot_info_strip_stays_when_zo
         assert!(after.width() > before.width() && after.height() > before.height(), "{before:?} → {after:?}");
         let canvas = h.app.canvas_rect.expect("the canvas");
         assert!(canvas.height() < canvas_before.height() - 60.0, "the photo leaves the strip its room");
-        // far past the top: capped; a hostile value from a file: clamped
+
         let edge = widget(&h, "filmstrip:resize").expect("the edge");
         h.request("ui.drag", json!({"x": x, "y": edge.center().y, "toX": x, "toY": 0.0, "steps": 8}), T);
         h.settle(T);
         assert!(h.app.ui.film_height() <= FILM_HEIGHT.max);
-        // kept across a restart
+
         let saved = serde_json::to_string(&h.app.ui).unwrap();
         let back = serde_json::from_str::<UiState>(&saved).unwrap().sanitized();
         assert_eq!(back.film_height(), h.app.ui.film_height());
         let odd: UiState = serde_json::from_str(r#"{"filmHeight": 1e9}"#).unwrap();
         assert_eq!(odd.sanitized().film_height, FILM_HEIGHT.max);
-        // a double click puts it back
+
         let edge = widget(&h, "filmstrip:resize").expect("the edge");
         let ask = json!({"x": edge.center().x, "y": edge.center().y, "count": 2});
         let r = h.request("ui.click", ask, T);
@@ -71,7 +65,7 @@ fn the_filmstrip_resizes_from_its_top_edge_and_the_shot_info_strip_stays_when_zo
         h.settle(T);
         assert_eq!(h.app.ui.film_height(), FILM_HEIGHT.default);
     }
-    // the shot info strip stays when zoomed in and hides for tools
+
     {
         assert_eq!(h.request("engine.execute", json!({"command": "view.shotInfo", "params": {"on": true}}), T)["ok"], true);
         h.settle(T);
@@ -85,7 +79,7 @@ fn the_filmstrip_resizes_from_its_top_edge_and_the_shot_info_strip_stays_when_zo
         assert!(img.height() > canvas.height(), "zoomed in: {img:?} in {canvas:?}");
         let strip = widget(&h, "loupe:shotInfo").expect("the strip is still there zoomed in");
         assert!(canvas.contains_rect(strip), "on screen: {strip:?} in {canvas:?}");
-        // a tool on the pixels: nothing over them
+
         h.app.ui.tool = "brush".into();
         h.app.ui.right = RightPanel::Masking;
         h.step();
@@ -96,7 +90,7 @@ fn the_filmstrip_resizes_from_its_top_edge_and_the_shot_info_strip_stays_when_zo
         h.step();
         h.step();
         assert!(widget(&h, "loupe:shotInfo").is_some(), "back once the tool is put away");
-        // View ▸ Shot Info turns it off
+
         assert_eq!(h.request("engine.execute", json!({"command": "view.shotInfo", "params": {}}), T)["result"]["on"], false);
         h.step();
         h.step();
@@ -120,9 +114,6 @@ fn shot_info_reads_the_metadata_in_order() {
     assert_eq!(shot_info(&hostile, [1, 1]), ["8s"]);
 }
 
-/// The lens's focal range (OneSlips PERF-CULL-7): a lens name that already says it (`RF24-70mm`) stays as it is, one
-/// that doesn't gets it in brackets, a file without a lens name shows the range alone; a prime has one number; hostile
-/// ranges are left out.
 #[test]
 fn shot_info_adds_the_lens_range_a_lens_name_lacks() {
     use crate::panels::detail::shot_info;
@@ -133,14 +124,14 @@ fn shot_info_adds_the_lens_range_a_lens_name_lacks() {
     assert_eq!(lens("RF24-70mm F2.8 L IS USM", Some((24.0, 70.0))), ["RF24-70mm F2.8 L IS USM"]);
     assert_eq!(lens("FE 85mm F1.4 GM", Some((85.0, 85.0))), ["FE 85mm F1.4 GM"]);
     assert_eq!(lens("Art", Some((24.0, 70.0))), ["Art (24–70 mm)"]);
-    // a 7 inside 70 is not the range's 7
+
     assert_eq!(lens("Lens 70", Some((7.0, 14.0))), ["Lens 70 (7–14 mm)"]);
     assert_eq!(lens("", Some((85.0, 85.0))), ["(85 mm)"]);
     assert_eq!(lens("", None), Vec::<String>::new());
     for bad in [(f32::NAN, 70.0), (0.0, 70.0), (70.0, 24.0), (24.0, f32::INFINITY), (-5.0, 1e30)] {
         assert_eq!(lens("Art", Some(bad)), ["Art"], "{bad:?}");
     }
-    // the catalog JSON leaves an unknown range out, so older catalogs read unchanged
+
     let json = serde_json::to_value(lcc_catalog::Meta::default()).expect("json");
     assert!(json.get("lens_range").is_none());
 }

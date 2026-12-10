@@ -1,7 +1,7 @@
-//! Provider clients against a scripted, misbehaving HTTP server on loopback (completion plan 2.13): error
-//! statuses, oversized and truncated replies, replies that are not PNG. Every case must end in a [`GenError`]
-//! the user can read, never a panic, a hang or a huge allocation. The friendly mock ([`super::mock`]) covers the
-//! happy paths; this one only answers what each test scripts.
+//! Provider clients against a scripted, misbehaving loopback HTTP server: error statuses, oversized
+//! and truncated replies, non-PNG bodies. Every case must end in a readable [`GenError`], never a
+//! panic, hang or huge allocation. Happy paths live in the friendly mock ([`super::mock`]); this
+//! server only answers what each test scripts.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -14,7 +14,7 @@ use super::*;
 
 const KEY: &str = "test-key-not-real-0002";
 
-/// What one connection gets back: raw bytes, or a streamed body of `n` zero bytes after `head`.
+/// What one connection gets back: raw bytes, or `head` then a streamed body of `n` zero bytes.
 enum Answer {
     Raw(Vec<u8>),
     Stream { head: Vec<u8>, n: usize },
@@ -26,7 +26,7 @@ fn http(status: &str, ctype: &str, body: &[u8]) -> Answer {
     Answer::Raw(v)
 }
 
-/// A loopback server answering each request with `script(method, path, base)`. Lives as long as the test.
+/// Loopback server answering each request with `script(method, path, base)`; lives as long as the test.
 fn serve(script: impl Fn(&str, &str, &str) -> Answer + Send + Sync + 'static) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://127.0.0.1:{}", l.local_addr().unwrap().port());
@@ -78,7 +78,7 @@ fn answer(mut s: TcpStream, script: &dyn Fn(&str, &str, &str) -> Answer, base: &
             while left > 0 {
                 let k = left.min(zeros.len());
                 if s.write_all(&zeros[..k]).is_err() {
-                    break; // the client stopped reading: expected
+                    break; // client stopped reading: expected
                 }
                 left -= k;
             }
@@ -91,7 +91,7 @@ fn request() -> Request {
     let (w, h) = (32, 32);
     let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i % 251) as u8).collect();
     let mask: Vec<u8> = (0..w * h).map(|i| if i % w > w / 2 { 255 } else { 0 }).collect();
-    Request { width: w, height: h, rgb, mask, prompt: String::new(), variations: 1, seed: 1 }
+    Request { width: w, height: h, rgb, mask, prompt: String::new(), intent: Intent::Erase, variations: 1, seed: 1 }
 }
 
 fn run(p: Provider, base: &str) -> Result<Vec<Image>, GenError> {
@@ -111,7 +111,7 @@ fn crc32(data: &[u8]) -> u32 {
     !c
 }
 
-/// A PNG signature, a valid IHDR claiming `w × h` RGB pixels and an empty IDAT: the header reads, the pixels don't.
+/// PNG signature, valid IHDR claiming `w × h` RGB pixels, empty IDAT: header reads, pixels don't.
 fn png_claiming(w: u32, h: u32) -> Vec<u8> {
     let mut chunk = b"IHDR".to_vec();
     chunk.extend_from_slice(&w.to_be_bytes());
@@ -146,7 +146,7 @@ fn error_statuses_map_to_what_the_user_can_do() {
         ("400 Bad Request", br#"{"errors":[{"msg":"blocked by moderation"}]}"#.to_vec(), |e| matches!(e, GenError::Refused(_))),
         ("500 Internal Server Error", b"<html>oops</html>".to_vec(), |e| matches!(e, GenError::Provider(m) if m.starts_with("500"))),
         ("503 Service Unavailable", Vec::new(), |e| matches!(e, GenError::Provider(m) if m.starts_with("503"))),
-        // a status line that is no status at all
+        // status line that is no status at all
         ("abc nonsense", Vec::new(), |e| matches!(e, GenError::Network(_) | GenError::Provider(_))),
     ];
     for (status, body, want) in cases {
@@ -188,14 +188,14 @@ fn replies_that_are_not_png_are_named() {
         let e = run(Provider::Stability, &base).unwrap_err();
         assert!(matches!(&e, GenError::Provider(m) if m.contains(want)), "case {i}: want {want:?}, got {e:?}");
     }
-    // a truncated real PNG
+    // truncated real PNG
     let png = png_encode(8, 8, 3, &[90; 8 * 8 * 3]).unwrap();
     let cut = png[..png.len() / 2].to_vec();
     let base = serve(move |_, _, _| stability_image(cut.clone()));
     assert!(matches!(run(Provider::Stability, &base), Err(GenError::Provider(_))));
 }
 
-/// Black Forest Labs downloads its result from an address it hands back: the raw bytes there are checked too.
+/// BFL downloads its result from an address it hands back: the raw bytes there are checked too.
 #[test]
 fn a_downloaded_result_that_is_not_png_or_missing_is_an_error() {
     for (sample, want) in [(http("200 OK", "image/jpeg", b"\xff\xd8\xff\xdb rest"), "JPEG"), (http("404 Not Found", "text/plain", b"expired"), "404")]
@@ -215,7 +215,7 @@ fn a_downloaded_result_that_is_not_png_or_missing_is_an_error() {
         let e = run(Provider::Bfl, &base).unwrap_err();
         assert!(matches!(&e, GenError::Provider(m) if m.contains(want)), "{want}: {e:?}");
     }
-    // a result address elsewhere is not followed
+    // result address elsewhere: not followed
     let base = serve(|method, _, _| match method {
         "POST" => http("200 OK", "application/json", br#"{"polling_url": "http://203.0.113.9/steal"}"#),
         _ => http("500 No", "text/plain", b"unexpected"),
@@ -223,7 +223,7 @@ fn a_downloaded_result_that_is_not_png_or_missing_is_an_error() {
     assert!(matches!(run(Provider::Bfl, &base), Err(GenError::Provider(m)) if m.contains("unexpected address")));
 }
 
-/// A reply over the read cap stops the read with an error, instead of buffering it all.
+/// A reply over the read cap stops the read with an error instead of buffering it all.
 #[test]
 fn an_oversized_reply_is_refused() {
     let n = MAX_RESPONSE + (4 << 20);
@@ -233,7 +233,7 @@ fn an_oversized_reply_is_refused() {
     });
     let e = run(Provider::Stability, &base).unwrap_err();
     assert!(matches!(&e, GenError::Network(m) if m.contains("MB")), "{e:?}");
-    // the same without a length (read to close)
+    // same without a length (read to close)
     let base =
         serve(move |_, _, _| Answer::Stream { head: b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n".to_vec(), n });
     assert!(matches!(run(Provider::Stability, &base), Err(GenError::Network(m)) if m.contains("MB")));
@@ -243,7 +243,7 @@ fn an_oversized_reply_is_refused() {
 fn a_truncated_or_silent_reply_is_a_network_error() {
     let base = serve(|_, _, _| Answer::Raw(b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n{\"image\":".to_vec()));
     assert!(matches!(run(Provider::Stability, &base), Err(GenError::Network(_))));
-    // the connection closes without a word
+    // connection closes without a word
     let base = serve(|_, _, _| Answer::Raw(Vec::new()));
     assert!(matches!(run(Provider::OpenAi, &base), Err(GenError::Network(_))));
 }

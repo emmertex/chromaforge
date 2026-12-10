@@ -1282,9 +1282,7 @@ mod tests {
         assert_eq!(m.category.as_deref(), Some("CAT"));
         assert_eq!(m.supplemental_categories, vec!["Sports".to_string(), "Nature".to_string()]);
         assert_eq!(m.subject_code, vec!["01001000".to_string(), "02002000".to_string()]);
-        // a packet without them keeps them empty
         assert_eq!(parse_xmp(&write_xmp(&Metadata::default(), None)).unwrap().metadata.supplemental_categories, Vec::<String>::new());
-        // written back into another packet and read again
         let back = parse_xmp(&write_xmp(&m, None)).unwrap().metadata;
         assert_eq!(back.headline, m.headline);
         assert_eq!(back.description_writer, m.description_writer);
@@ -1366,7 +1364,6 @@ mod tests {
         assert_eq!(read(r#"exif:ISOSpeedRatings="NaN""#), None);
         assert_eq!(read(r#"exif:ISOSpeedRatings="100.5" exifEX:PhotographicSensitivity="400""#), Some(400));
         assert_eq!(read(r#"exif:ISOSpeedRatings="200.0""#), Some(200));
-        // non positive iso is ignored
         // A zero or negative `exif:ISOSpeedRatings` is "no ISO" (as in the EXIF reader), not `Some(0)`, and
         // must not hide a valid `exifEX:PhotographicSensitivity`.
         {
@@ -1402,7 +1399,6 @@ mod tests {
         }
         assert_eq!(read(r#"tiff:ImageWidth="640.5" exif:PixelXDimension="800""#), Some(800));
         assert_eq!(read(r#"tiff:ImageWidth="640""#), Some(640));
-        // negative xmp pixel width is ignored
         {
             let read = |attrs: &str| {
                 let x = format!(
@@ -1452,7 +1448,6 @@ mod tests {
             assert_eq!(parsed.properties["tiff:Orientation"], vec![value.to_string()], "{value}");
             assert!(!write_xmp(&parsed.metadata, None).contains("tiff:Orientation"), "rejected {value} must not become a written orientation");
         }
-        // xmp orientation rejects out of range values
         {
             for value in ["0", "9", "-1", "nan", "inf"] {
                 let parsed = parse_xmp(&orientation_packet(value)).unwrap();
@@ -1554,7 +1549,6 @@ mod tests {
 
         assert_eq!(parse("95,0N", "7,0E").metadata.gps, None, "combined latitude range remains checked");
         assert_eq!(parse("45,0N", "200,0E").metadata.gps, None, "combined longitude range remains checked");
-        // xmp gps out of range rejected
         // Like the EXIF and GPX readers, XMP drops a position outside latitude ±90° / longitude ±180°.
         {
             let gps = |lat: &str, lon: &str| {

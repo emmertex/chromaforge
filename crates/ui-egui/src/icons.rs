@@ -1,12 +1,8 @@
-//! Vector icons drawn in code on a 20×20 design grid (1.5 px strokes, rounded caps).
 //! Most are our own work. The arms that call `lucide!` stroke path data adapted from Lucide
-//! (https://lucide.dev, ISC, `assets/licenses/ISC-Lucide.txt`), each commented with the Lucide icon name.
-//! See assets/ATTRIBUTION.md. Never trace icons from Adobe (or any non-permissive) products.
 
 use egui::epaint::{CubicBezierShape, QuadraticBezierShape};
 use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 
-/// Declares [`Icon`] and [`Icon::ALL`] from one list, so a new icon cannot be left out of `ALL`.
 macro_rules! icons {
     ($($(#[$doc:meta])* $name:ident,)*) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -15,7 +11,7 @@ macro_rules! icons {
         }
 
         impl Icon {
-            /// Every icon, in declaration order (contact sheets, tests).
+
             pub const ALL: &[Icon] = &[$(Icon::$name),*];
         }
     };
@@ -38,7 +34,7 @@ icons! {
     Eraser,
     Mask,
     Eye,
-    /// Eye with a slash (hidden).
+
     EyeOff,
     Presets,
     Versions,
@@ -56,20 +52,16 @@ icons! {
     StarFilled,
     Circle,
     FlagPick,
-    /// The Pick flag a photo carries: pennant filled, so a pick reads at a glance (#1013). The
-    /// outlined [`Icon::FlagPick`] stays for buttons and filters.
+
     FlagPickFilled,
     FlagReject,
-    /// The Compact cells' flag marks (OneSlips LR-FLAGS cff75fcf5): one shape for all three, a pole
-    /// and a notched banner, so pick and reject differ in shape, not only colour. Picked: the banner
-    /// solid.
+
     FlagMarkPick,
-    /// Rejected: the solid flag with a bold cross below its banner.
+
     FlagMarkReject,
-    /// Unflagged: the flag's outline.
+
     FlagMarkNone,
-    /// The mask overlay switch (OneSlips 0c58de7ad): a frame with a soft tinted area in it, so it isn't the
-    /// Masking tool's icon.
+
     MaskOverlay,
     Gear,
     Filmstrip,
@@ -85,7 +77,7 @@ icons! {
     SmartAlbum,
     Stack,
     Folder,
-    /// Edit (a pencil).
+
     Pencil,
     Photos,
     Clock,
@@ -96,142 +88,137 @@ icons! {
     Close,
     Check,
     Brush,
-    /// Three lines: the Modern layout's menu.
+
     Menu,
-    /// Dodge (lighten with a brush): the darkroom's dodging tool, a disc on a stick.
+
     Dodge,
-    /// Burn (darken with a brush): a flame.
+
     Burn,
-    /// A frame with a strip along its bottom: the dock at the bottom.
+
     PanelBottom,
     Linear,
     Radial,
     Sky,
     Subject,
     Picker,
-    /// A curved line with an arrow at both ends: drag to rotate, either way (the crop tool's pointer).
+
     RotateDrag,
-    /// Targeted adjustment: a reticle, a ring with four ticks and a centre dot (issue #1301; our own).
+
     Target,
-    /// Community chat : a speech bubble with three dots. Our own
-    /// generic drawing, not any service's logo.
+
     Chat,
-    /// Face boxes on/off: four corner brackets round a small face.
+
     FaceBox,
-    // saved creations (Collections panel)
+
     Printer,
     Book,
     Slideshow,
     Globe,
-    /// A photo with a GPS position: a map marker (Lucide `map-pin`).
+
     MapPin,
-    /// Colour grading, all three wheels: three small circles.
+
     GradeAll,
-    /// Colour grading, shadows wheel: a filled circle.
+
     GradeShadows,
-    /// Colour grading, midtones wheel: a half-filled circle.
+
     GradeMidtones,
-    /// Colour grading, highlights wheel: an open circle with rays.
+
     GradeHighlights,
-    /// Appearance Mode ▸ Auto (follow the system): a monitor on its stand.
+
     Monitor,
-    /// Appearance Mode ▸ Light: a sun (a disc with eight rays).
+
     Sun,
-    /// Appearance Mode ▸ Dark: a crescent moon.
+
     Moon,
-    /// Red Eye removal: an eye with a solid pupil (the plain [`Icon::Eye`] means "visible").
+
     RedEye,
-    /// Color Mixer: a painter's palette.
+
     Palette,
-    /// A mask's Color (tint): a paint bucket tipped to pour, with a drop (issue #1305; our own).
+
     Bucket,
-    /// Object mask: a pointer clicking into a dashed selection.
+
     Object,
-    /// Describe (text-prompt) mask: a speech bubble with lines of text.
+
     Describe,
-    /// Background mask: a person in front of a ridge, in a frame.
+
     Background,
-    /// People mask: two people.
+
     People,
-    /// Landscape mask: a snow-capped mountain.
+
     Landscape,
-    /// Luminance Range mask: a disc, half light and half dark.
+
     Luminance,
-    /// Depth Range mask: stacked layers, near to far.
+
     Depth,
-    /// Aspect ratio locked: a closed chain link (Lucide `link-2`).
+
     Link,
-    /// Aspect ratio free: a broken chain link (Lucide `link-2-off`).
+
     Unlink,
-    /// Rotate 90° anticlockwise (Lucide `rotate-ccw`).
+
     RotateLeft,
-    /// Rotate 90° clockwise (Lucide `rotate-cw`).
+
     RotateRight,
-    /// Mirror left to right: two triangles either side of a dashed vertical axis (Lucide `flip-horizontal-2`).
+
     FlipH,
-    /// Mirror top to bottom: two triangles either side of a dashed horizontal axis (Lucide `flip-vertical-2`).
+
     FlipV,
-    /// Swap the crop's aspect (landscape ↔ portrait): a wide and a tall frame with a turning arrow.
+
     SwapAspect,
-    /// Reset: an arrow curving back (Lucide `undo-2`).
+
     Reset,
-    /// The straighten tool: a ruler laid across (Lucide `ruler`).
+
     Straighten,
-    /// Guided Upright's tool (#1274, original): a photo frame with two guides drawn along its
-    /// converging verticals, each ending in a handle.
+
     GuidedUpright,
-    /// Automatic: a wand with sparkles (Lucide `wand-sparkles`).
+
     Auto,
-    /// Mask component: add (two squares united; Lucide `squares-unite`).
+
     MaskAdd,
-    /// Mask component: subtract (Lucide `squares-subtract`).
+
     MaskSubtract,
-    /// Mask component: intersect (Lucide `squares-intersect`).
+
     MaskIntersect,
-    /// Invert a mask: a frame, half filled (our own).
+
     MaskInvert,
-    /// A minus sign (the counterpart of [`Icon::Plus`]).
+
     Minus,
-    /// The intersect sign ∩ (a mask component that keeps only where it overlaps the rest), drawn so
-    /// it never depends on a font having the glyph.
+
     Intersect,
-    /// Crop overlay: rule of thirds, in a 3:2 frame (the guides `crop_overlay` draws, our own).
+
     OverlayThirds,
-    /// Crop overlay: a grid.
+
     OverlayGrid,
-    /// Crop overlay: golden-section lines.
+
     OverlayGolden,
-    /// Crop overlay: 45° diagonals from the corners.
+
     OverlayDiagonal,
-    /// Crop overlay: the harmonic triangle.
+
     OverlayTriangle,
-    /// Crop overlay: the golden spiral.
+
     OverlaySpiral,
-    /// Crop overlay: none (an empty frame).
+
     OverlayNone,
-    /// Video: play.
+
     Play,
-    /// Video: pause.
+
     Pause,
-    /// Video: one frame forward.
+
     StepForward,
-    /// Video: one frame back.
+
     StepBack,
-    /// Heal spot: a band-aid.
+
     Bandage,
-    /// Clone spot: a rubber stamp.
+
     Stamp,
-    /// Content-aware fill / remove: a sparkle.
+
     Sparkle,
 }
 
-/// The Compact flag marks' pole and notched banner ([`Icon::FlagMarkPick`]), the banner filled (`solid`) or outlined.
 fn flag_mark(pen: &Pen, color: Color32, solid: bool) {
     let pole = Stroke::new((1.9 * pen.k).max(1.2), color);
     pen.p.line_segment([pen.pt(4.5, 18.0), pen.pt(4.5, 2.2)], pole);
     let (a, b, n, c, d) = ((4.5, 2.5), (16.5, 2.5), (13.2, 6.4), (16.5, 10.3), (4.5, 10.3));
     if solid {
-        // concave: three convex triangles
         for tri in [[a, b, n], [a, n, d], [d, n, c]] {
             let v: Vec<Pos2> = tri.iter().map(|&(x, y)| pen.pt(x, y)).collect();
             pen.p.add(Shape::convex_polygon(v, color, Stroke::NONE));
@@ -246,7 +233,7 @@ struct Pen<'a> {
     r: Rect,
     s: Stroke,
     k: f32,
-    /// (cos, sin) of a turn about the grid's centre, clockwise on screen ([`paint_turned`]).
+
     turn: Option<(f32, f32)>,
 }
 
@@ -258,9 +245,7 @@ impl Pen<'_> {
         };
         pos2(self.r.min.x + x * self.k, self.r.min.y + y * self.k)
     }
-    /// An open polyline. egui ends strokes square; where a stroke is wide enough on screen for that to
-    /// show (2 px), its ends are rounded with a dot — opaque colours only, as a translucent dot would
-    /// darken where it overlaps the line.
+
     fn line(&self, pts: &[(f32, f32)]) {
         let v: Vec<Pos2> = pts.iter().map(|(x, y)| self.pt(*x, *y)).collect();
         if self.s.color.is_opaque() && self.s.width * self.p.pixels_per_point() >= 2.0 {
@@ -274,12 +259,12 @@ impl Pen<'_> {
         let v: Vec<Pos2> = pts.iter().map(|(x, y)| self.pt(*x, *y)).collect();
         self.p.add(Shape::closed_line(v, self.s));
     }
-    /// Fill a convex polygon (a non-convex one needs [`Self::fill_star_shaped`]).
+
     fn fill(&self, pts: &[(f32, f32)]) {
         let v: Vec<Pos2> = pts.iter().map(|(x, y)| self.pt(*x, *y)).collect();
         self.p.add(Shape::convex_polygon(v, self.s.color, Stroke::NONE));
     }
-    /// Fill the half of the disc at (`cx`, `cy`) that starts at `from_deg` and runs clockwise for 180°.
+
     fn half_disc(&self, cx: f32, cy: f32, r: f32, from_deg: f32) {
         let half: Vec<(f32, f32)> = (0..=16)
             .map(|i| {
@@ -301,19 +286,17 @@ impl Pen<'_> {
     fn rect_fill(&self, x0: f32, y0: f32, x1: f32, y1: f32, round: f32) {
         self.p.rect_filled(Rect::from_min_max(self.pt(x0, y0), self.pt(x1, y1)), round * self.k, self.s.color);
     }
-    /// Stroke subpaths from [`lucide_subpaths`] (see [`lucide!`]).
+
     fn subpaths(&self, subs: &[Sub]) {
         for sub in subs {
             match sub {
-                // a dot reads at the stroke's weight, a touch rounder than a bare cap
                 Sub::Dot(x, y) => self.dot(*x, *y, self.s.width / 2.0 / self.k * 1.15),
                 Sub::Open(pts) => self.line(pts),
                 Sub::Closed(pts) => self.closed(pts),
             }
         }
     }
-    /// Fill a polygon that is star-shaped about `centre` (every vertex visible from it) as one fan mesh, so no
-    /// anti-aliasing seams show between its triangles, then stroke the outline for a smooth edge.
+
     fn fill_star_shaped(&self, centre: (f32, f32), pts: &[(f32, f32)]) {
         let mut mesh = egui::Mesh::default();
         mesh.colored_vertex(self.pt(centre.0, centre.1), self.s.color);
@@ -327,7 +310,7 @@ impl Pen<'_> {
         self.p.add(Shape::mesh(mesh));
         self.closed(pts);
     }
-    /// A circle drawn as `dashes` equal dashes with equal gaps.
+
     fn dashed_circle(&self, cx: f32, cy: f32, r: f32, dashes: u32) {
         let step = 360.0 / dashes.max(1) as f32;
         for i in 0..dashes {
@@ -357,20 +340,17 @@ fn star_pts(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// Paint `icon` centred in `rect` (square area used) with `color`.
 pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
     paint_with(p, rect, icon, color, None);
 }
 
-/// [`paint`], turned `radians` clockwise about its centre. Only for icons drawn with lines, arcs
-/// and circles (rectangles stay square to the screen).
 pub fn paint_turned(p: &Painter, rect: Rect, icon: Icon, color: Color32, radians: f32) {
     paint_with(p, rect, icon, color, Some((radians.cos(), radians.sin())));
 }
 
 fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<(f32, f32)>) {
     let side = rect.width().min(rect.height());
-    // All disclosure and navigation chevrons share a 16-point size and stroke.
+
     let side = if matches!(
         icon,
         Icon::Back
@@ -417,7 +397,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Moon => {
-            // outer arc of the disc, then the inner arc of the bite, meeting at the horns
             pen.arc(10.0, 10.0, 6.5, 2.9, 263.8);
             pen.arc(13.4, 6.4, 5.0, 214.9, 51.8);
         }
@@ -427,7 +406,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         }
         Filter => pen.closed(&[(3.0, 4.0), (17.0, 4.0), (11.5, 10.5), (11.5, 16.0), (8.5, 14.5), (8.5, 10.5)]),
         Bell => {
-            // Lucide `bell`
             lucide!(pen, ["M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9", "M10.3 21a1.94 1.94 0 0 0 3.4 0"]);
         }
         Share => {
@@ -442,29 +420,22 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dot(10.0, 14.2, 0.9);
         }
         Cloud => {
-            // Lucide `cloud`
             lucide!(pen, ["M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"]);
         }
         Sliders => {
-            // Lucide `sliders-horizontal`: short ticks rather than round handles, so it weighs as the other line
-            // icons do (issue #208)
             lucide!(pen, ["M21 4h-7", "M10 4H3", "M21 12h-9", "M8 12H3", "M21 20h-5", "M12 20H3", "M14 2v4", "M8 10v4", "M16 18v4"]);
         }
         Crop => {
-            // Lucide `crop`
             lucide!(pen, ["M6 2v14a2 2 0 0 0 2 2h14", "M18 22V8a2 2 0 0 0-2-2H2"]);
         }
         Eraser => {
-            // Lucide `eraser`
             lucide!(pen, ["m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21", "M22 21H7", "m5 11 9 9"]);
         }
         Mask => {
-            // a solid region inside a dashed selection ring
             pen.dashed_circle(10.0, 10.0, 7.5, 10);
             pen.dot(10.0, 10.0, 3.6);
         }
         Eye | RedEye => {
-            // Lucide `eye`; Red Eye fills the pupil
             lucide!(pen, ["M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"]);
             if icon == RedEye {
                 pen.dot(10.0, 10.0, 3.0);
@@ -493,7 +464,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         EyeOff => {
-            // Lucide `eye-off`
             lucide!(
                 pen,
                 [
@@ -505,7 +475,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Presets => {
-            // a fan of swatches (Lucide `swatch-book`)
             lucide!(
                 pen,
                 [
@@ -517,11 +486,9 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Versions => {
-            // a card with older ones stacked behind (Lucide `gallery-vertical-end`)
             lucide!(pen, ["M7 2h10", "M5 6h14", "M5 10h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"]);
         }
         Activity => {
-            // History & Activity: a clock with a turn-back arrow (Lucide `history`)
             lucide!(pen, ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5", "M12 7v5l4 2"]);
         }
         More => {
@@ -570,24 +537,21 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         StarFilled => pen.fill_star_shaped((10.0, 10.5), &star_pts(10.0, 10.5, 7.5)),
         Circle => pen.circle(10.0, 10.0, 6.0),
         FlagPick => {
-            // Lucide `flag`
             lucide!(pen, ["M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z", "M4 22v-7"]);
         }
         FlagPickFilled => {
             pen.line(&[(5.0, 17.0), (5.0, 3.5)]);
-            // the notched pennant is concave: two convex halves meet at the notch, overlapping
-            // along the pole side so their anti-aliased edges leave no seam
+
             pen.fill(&[(5.0, 3.5), (15.0, 3.5), (12.5, 7.0), (5.0, 7.5)]);
             pen.fill(&[(5.0, 6.5), (12.5, 7.0), (15.0, 10.5), (5.0, 10.5)]);
             pen.closed(&[(5.0, 3.5), (15.0, 3.5), (12.5, 7.0), (15.0, 10.5), (5.0, 10.5)]);
         }
         FlagReject => {
-            // the flag struck through (Lucide `flag-off`)
             lucide!(pen, ["M8 2c3 0 5 2 8 2s4-1 4-1v11", "M4 22V4", "M4 15s1-1 4-1 5 2 8 2", "m2 2 20 20"]);
         }
         MaskOverlay => {
             pen.closed(&[(2.5, 3.5), (17.5, 3.5), (17.5, 16.5), (2.5, 16.5)]);
-            // the tinted area: a soft blob, filled faint, outlined
+
             let blob: Vec<(f32, f32)> = (0..20)
                 .map(|i| {
                     let a = (i as f32 / 20.0 * 360.0).to_radians();
@@ -607,7 +571,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.p.line_segment([pen.pt(16.3, 12.3), pen.pt(10.8, 17.8)], bold);
         }
         Gear => {
-            // a toothed cog (Lucide `settings`), so it no longer reads as a sun
             lucide!(
                 pen,
                 [
@@ -617,7 +580,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.circle(10.0, 10.0, 2.5);
         }
         Filmstrip => {
-            // Lucide `film`
             lucide!(
                 pen,
                 [
@@ -665,7 +627,7 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         SmartAlbum => {
             pen.rect(3.0, 5.0, 15.0, 17.0, 1.0);
             pen.line(&[(6.0, 2.5), (17.5, 2.5), (17.5, 14.0)]);
-            // a small funnel: the album is a saved filter
+
             pen.closed(&[(5.5, 8.5), (12.5, 8.5), (10.0, 11.5), (10.0, 14.5), (8.0, 13.5), (8.0, 11.5)]);
         }
         Folder => pen.closed(&[(2.5, 5.0), (8.0, 5.0), (9.5, 7.0), (17.5, 7.0), (17.5, 15.5), (2.5, 15.5)]),
@@ -683,7 +645,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(10.0, 5.5), (10.0, 10.0), (13.5, 11.5)]);
         }
         Calendar => {
-            // a page with a binding bar, two rings and a marked day
             pen.rect(3.0, 4.5, 17.0, 17.0, 1.5);
             pen.line(&[(3.0, 8.5), (17.0, 8.5)]);
             pen.line(&[(7.0, 2.5), (7.0, 6.0)]);
@@ -719,7 +680,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         }
         Check => pen.line(&[(4.0, 10.5), (8.5, 15.0), (16.0, 5.5)]),
         Brush => {
-            // Lucide `brush`
             lucide!(
                 pen,
                 [
@@ -734,12 +694,10 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Dodge => {
-            // the darkroom's dodging wand: a disc on a straight wire
             pen.circle(10.0, 6.5, 4.5);
             pen.line(&[(10.0, 11.0), (10.0, 18.0)]);
         }
         Burn => {
-            // Lucide `flame`
             lucide!(
                 pen,
                 [
@@ -752,7 +710,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(3.0, 12.0), (17.0, 12.0)]);
         }
         Linear => {
-            // the gradient's guides as drawn on the photo: start and end lines, a dashed centre line and its pin
             pen.line(&[(2.5, 4.0), (17.5, 4.0)]);
             pen.line(&[(2.5, 16.0), (17.5, 16.0)]);
             for (x0, x1) in [(2.5, 4.5), (6.0, 7.2), (12.8, 14.0), (15.5, 17.5)] {
@@ -761,13 +718,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.circle(10.0, 10.0, 1.6);
         }
         Radial => {
-            // the outer edge solid, the feathered inner edge dashed, and the centre pin
             pen.circle(10.0, 10.0, 7.5);
             pen.dashed_circle(10.0, 10.0, 4.3, 6);
             pen.dot(10.0, 10.0, 1.1);
         }
         Sky => {
-            // a cloud in front of the sun (Lucide `cloud-sun`)
             lucide!(
                 pen,
                 [
@@ -800,7 +755,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(7.0, 17.5), (13.0, 17.5)]);
         }
         MapPin => {
-            // Lucide `map-pin`
             lucide!(
                 pen,
                 [
@@ -823,20 +777,17 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.arc(10.0, 16.0, 4.5, 215.0, 325.0);
         }
         Picker => {
-            // an eyedropper (Lucide `pipette`)
             lucide!(
                 pen,
                 ["m2 22 1-1h3l9-9", "M3 21v-3l9-9", "m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z",]
             );
         }
         RotateDrag => {
-            // the upper arc of a circle, an arrowhead at each end pointing along it
             pen.arc(10.0, 14.0, 7.5, 200.0, 340.0);
             pen.line(&[(0.8, 9.6), (3.0, 11.9), (6.1, 11.0)]);
             pen.line(&[(19.2, 9.6), (17.0, 11.9), (13.9, 11.0)]);
         }
         Target => {
-            // a reticle: aim at a colour or tone on the photo, then drag there
             pen.circle(10.0, 10.0, 6.0);
             pen.line(&[(10.0, 1.5), (10.0, 6.0)]);
             pen.line(&[(10.0, 14.0), (10.0, 18.5)]);
@@ -845,7 +796,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dot(10.0, 10.0, 1.3);
         }
         Bucket => {
-            // a pail tipped to the right, half full, its handle over the top, a drop falling from its lip
             pen.closed(&[(2.5, 9.0), (9.0, 2.5), (15.5, 9.0), (9.0, 15.5)]);
             pen.fill(&[(4.0, 10.5), (14.0, 10.5), (9.0, 15.5)]);
             pen.arc(9.0, 9.0, 4.0, 200.0, 340.0);
@@ -853,7 +803,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dot(17.0, 15.0, 1.6);
         }
         Chat => {
-            // rounded bubble with a tail at the lower left
             pen.closed(&[
                 (4.5, 3.5),
                 (15.5, 3.5),
@@ -872,7 +821,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Object => {
-            // Lucide `square-dashed-mouse-pointer`
             lucide!(
                 pen,
                 [
@@ -890,11 +838,9 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Describe => {
-            // Lucide `message-square-text`
             lucide!(pen, ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z", "M13 8H7", "M17 12H7"]);
         }
         Background => {
-            // our own: the Subject frame with a ridge behind the person
             pen.rect(2.5, 2.5, 17.5, 17.5, 2.0);
             pen.line(&[(2.5, 11.5), (5.5, 8.0), (7.3, 10.0)]);
             pen.line(&[(12.7, 10.0), (14.5, 8.0), (17.5, 11.5)]);
@@ -902,7 +848,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.arc(10.0, 17.5, 4.8, 200.0, 340.0);
         }
         People => {
-            // Lucide `users`
             lucide!(
                 pen,
                 [
@@ -914,16 +859,13 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Landscape => {
-            // Lucide `mountain-snow`
             lucide!(pen, ["m8 3 4 8 5-5 5 15H2L8 3z", "M4.14 15.08c2.62-1.57 5.24-1.43 7.86.42 2.74 1.94 5.49 2 8.23.19"]);
         }
         Luminance => {
-            // a disc, its right half solid (as Lucide `contrast`, filled)
             pen.circle(10.0, 10.0, 7.5);
             pen.half_disc(10.0, 10.0, 5.0, -90.0);
         }
         Depth => {
-            // Lucide `layers`
             lucide!(
                 pen,
                 [
@@ -934,7 +876,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Palette => {
-            // Lucide `palette`
             lucide!(
                 pen,
                 [
@@ -947,38 +888,30 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Link => {
-            // Lucide `link-2`
             lucide!(pen, ["M9 17H7A5 5 0 0 1 7 7h2", "M15 7h2a5 5 0 1 1 0 10h-2", "M8 12h8"]);
         }
         Unlink => {
-            // Lucide `link-2-off`
             lucide!(pen, ["M9 17H7A5 5 0 0 1 7 7", "M15 7h2a5 5 0 0 1 4 8", "M8 12h4", "M2 2l20 20"]);
         }
         RotateLeft => {
-            // Lucide `rotate-ccw`
             lucide!(pen, ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5"]);
         }
         RotateRight => {
-            // Lucide `rotate-cw`
             lucide!(pen, ["M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8", "M21 3v5h-5"]);
         }
         FlipH => {
-            // Lucide `flip-horizontal-2`
             lucide!(pen, ["m3 7 5 5-5 5V7", "m21 7-5 5 5 5V7", "M12 20v2", "M12 14v2", "M12 8v2", "M12 2v2"]);
         }
         FlipV => {
-            // Lucide `flip-vertical-2`
             lucide!(pen, ["m17 3-5 5-5-5h10", "m17 21-5-5-5 5h10", "M4 12H2", "M10 12H8", "M16 12h-2", "M22 12h-2"]);
         }
         SwapAspect => {
-            // our own: a wide frame, a tall frame, and an arrow turning from one to the other
             pen.rect(2.0, 10.0, 12.0, 17.0, 1.0);
             pen.rect(13.0, 5.0, 18.0, 17.0, 1.0);
             pen.arc(10.0, 8.0, 5.0, 180.0, 270.0);
             pen.line(&[(8.0, 1.5), (10.0, 3.0), (8.0, 4.5)]);
         }
         Reset => {
-            // Lucide `undo-2`
             lucide!(pen, ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"]);
         }
         GuidedUpright => {
@@ -990,7 +923,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Straighten => {
-            // Lucide `ruler`
             lucide!(
                 pen,
                 [
@@ -1003,7 +935,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Auto => {
-            // Lucide `wand-sparkles`
             lucide!(
                 pen,
                 [
@@ -1019,7 +950,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         MaskAdd => {
-            // Lucide `squares-unite`
             lucide!(
                 pen,
                 [
@@ -1028,7 +958,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         MaskSubtract => {
-            // Lucide `squares-subtract`
             lucide!(
                 pen,
                 [
@@ -1042,7 +971,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         MaskIntersect => {
-            // Lucide `squares-intersect`
             lucide!(
                 pen,
                 [
@@ -1068,7 +996,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(4.0, 10.0), (16.0, 10.0)]);
         }
         Intersect => {
-            // ∩: two legs joined by a half circle over the top, open at the bottom (our own)
             let mut pts = vec![(5.0, 16.0)];
             pts.extend((0..=12).map(|i| {
                 let a = (180.0 + 180.0 * i as f32 / 12.0_f32).to_radians();
@@ -1078,42 +1005,36 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&pts);
         }
         Play => {
-            // Lucide `play`
             lucide!(pen, ["M6 3L20 12L6 21Z"]);
         }
         Pause => {
-            // Lucide `pause` (its two rounded rects as plain rectangles)
             lucide!(pen, ["M6 4h4v16H6Z", "M14 4h4v16h-4Z"]);
         }
         StepForward => {
-            // Lucide `skip-forward`
             lucide!(pen, ["M5 4L15 12L5 20Z", "M19 5v14"]);
         }
         StepBack => {
-            // Lucide `skip-back`
             lucide!(pen, ["M19 20L9 12L19 4Z", "M5 19V5"]);
         }
         Bandage => {
-            // A band-aid tilted at 45°
             pen.line(&[(4.0, 12.0), (12.0, 4.0)]);
             pen.arc(14.0, 6.0, 2.83, 225.0, 405.0);
             pen.line(&[(16.0, 8.0), (8.0, 16.0)]);
             pen.arc(6.0, 14.0, 2.83, 45.0, 225.0);
-            // Center pad lines
+
             pen.line(&[(7.0, 9.0), (11.0, 13.0)]);
             pen.line(&[(9.0, 7.0), (13.0, 11.0)]);
-            // Center pad dots
+
             pen.dot(10.0, 10.0, 0.7);
         }
         Stamp => {
-            // Top knob
             pen.circle(10.0, 4.5, 2.2);
-            // Shaft / neck
+
             pen.line(&[(9.2, 6.7), (9.2, 9.5), (5.5, 13.5)]);
             pen.line(&[(10.8, 6.7), (10.8, 9.5), (14.5, 13.5)]);
-            // Base plate
+
             pen.closed(&[(4.5, 13.5), (15.5, 13.5), (15.5, 15.5), (4.5, 15.5)]);
-            // Ink cushion line
+
             pen.line(&[(3.0, 17.5), (17.0, 17.5)]);
         }
         Sparkle => {
@@ -1126,7 +1047,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
     }
 }
 
-/// A crop overlay's own guides (the ones the crop tool draws) in a 3:2 frame, a thinner pen inside.
 fn overlay_icon(pen: &Pen, icon: Icon) {
     use crate::state::CropOverlay as O;
     let kind = match icon {
@@ -1142,7 +1062,6 @@ fn overlay_icon(pen: &Pen, icon: Icon) {
     pen.rect(x0, y0, x0 + w, y0 + h, 1.0);
     let thin = Pen { s: Stroke::new((pen.s.width * 0.7).max(1.0), pen.s.color), ..*pen };
     let guides = if kind == O::Grid {
-        // the tool's 8×8 grid is too dense for an icon: quarters read as "a grid"
         [0.25f32, 0.5, 0.75].iter().flat_map(|&f| [vec![(f, 0.0), (f, 1.0)], vec![(0.0, f), (1.0, f)]]).collect()
     } else {
         crate::panels::crop_overlay::paths(kind, 0, w, h)
@@ -1153,7 +1072,6 @@ fn overlay_icon(pen: &Pen, icon: Icon) {
     }
 }
 
-/// Stroke Lucide path data (24×24 grid), parsed once per call site and kept for the life of the app.
 macro_rules! lucide {
     ($pen:expr, [$($d:expr),* $(,)?]) => {{
         static PARSED: std::sync::OnceLock<Vec<Sub>> = std::sync::OnceLock::new();
@@ -1162,15 +1080,12 @@ macro_rules! lucide {
 }
 use lucide;
 
-/// One subpath of an icon, on our 20-unit grid.
 enum Sub {
-    /// A zero-length subpath (`M9 9h.01`): a round dot.
     Dot(f32, f32),
     Open(Vec<(f32, f32)>),
     Closed(Vec<(f32, f32)>),
 }
 
-/// Lucide path data, scaled from its 24-unit grid onto ours, closed subpaths without a repeated end point.
 fn lucide_subpaths(paths: &[&str]) -> Vec<Sub> {
     const K: f32 = 20.0 / 24.0;
     let mut out = Vec::new();
@@ -1191,8 +1106,6 @@ fn lucide_subpaths(paths: &[&str]) -> Vec<Sub> {
     out
 }
 
-/// A tiny SVG path-data reader: `M L H V C S Q T A Z` (absolute and relative), curves flattened to polylines.
-/// Returns each subpath's points and whether it was closed. Never panics; stops at the first malformed token.
 fn svg_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
     let mut r =
         PathReader { lex: Lex { b: d.as_bytes(), i: 0 }, out: Vec::new(), cur: Vec::new(), at: (0.0, 0.0), start: (0.0, 0.0), last_ctrl: None };
@@ -1207,7 +1120,6 @@ fn svg_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
         match r.step(cmd) {
             Some(next) => cmd = next,
             None => {
-                // drop the start point a failed command after `Z` opened, rather than leave a stray dot
                 if fresh {
                     r.cur.clear();
                 }
@@ -1221,25 +1133,23 @@ fn svg_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
     r.out
 }
 
-/// [`svg_subpaths`]' state between commands.
 struct PathReader<'a> {
     lex: Lex<'a>,
     out: Vec<(Vec<(f32, f32)>, bool)>,
     cur: Vec<(f32, f32)>,
-    /// The pen position, and where the current subpath started.
+
     at: (f32, f32),
     start: (f32, f32),
-    /// The previous curve's kind (`C` or `Q`) and last control point, which `S` / `T` reflect.
+
     last_ctrl: Option<(u8, (f32, f32))>,
 }
 
 impl PathReader<'_> {
-    /// Read a point; relative commands offset it from the pen.
     fn point(&mut self, rel: bool) -> Option<(f32, f32)> {
         let (ox, oy) = if rel { self.at } else { (0.0, 0.0) };
         Some((self.lex.num()? + ox, self.lex.num()? + oy))
     }
-    /// `S` / `T`'s first control point: the previous `kind` curve's last one mirrored through the pen.
+
     fn reflected(&self, kind: u8) -> (f32, f32) {
         match self.last_ctrl {
             Some((k, (cx, cy))) if k == kind => (2.0 * self.at.0 - cx, 2.0 * self.at.1 - cy),
@@ -1250,10 +1160,10 @@ impl PathReader<'_> {
         self.cur.push(p);
         self.at = p;
     }
-    /// A Bézier from the pen through `ctrl` to `end`, flattened by epaint.
+
     fn curve(&mut self, ctrl: &[(f32, f32)], end: (f32, f32)) {
         let p = |(x, y): (f32, f32)| pos2(x, y);
-        // in grid units: 0.05 of 24 is invisible at any icon size
+
         let flat = match *ctrl {
             [c1, c2] => CubicBezierShape::from_points_stroke([p(self.at), p(c1), p(c2), p(end)], false, Color32::TRANSPARENT, Stroke::NONE)
                 .flatten(Some(0.05)),
@@ -1265,12 +1175,11 @@ impl PathReader<'_> {
         self.cur.extend(flat.iter().skip(1).map(|q| (q.x, q.y)));
         self.to(end);
     }
-    /// Read one command's arguments and draw it. Returns the command an implicit repeat runs (a moveto's
-    /// extra pairs are linetos), or `None` on malformed data.
+
     fn step(&mut self, cmd: u8) -> Option<u8> {
         let rel = cmd.is_ascii_lowercase();
         let upper = cmd.to_ascii_uppercase();
-        // a drawing command right after `Z` starts a new subpath at the closed one's start
+
         if self.cur.is_empty() && upper != b'M' && upper != b'Z' {
             self.cur.push(self.at);
         }
@@ -1330,7 +1239,6 @@ impl PathReader<'_> {
     }
 }
 
-/// The path-data tokenizer behind [`svg_subpaths`].
 struct Lex<'a> {
     b: &'a [u8],
     i: usize,
@@ -1345,7 +1253,7 @@ impl Lex<'_> {
     fn cmd(&mut self) -> Option<u8> {
         self.skip();
         let c = *self.b.get(self.i)?;
-        // `e` / `E` only ever appear inside numbers, which `num` consumes whole
+
         c.is_ascii_alphabetic().then(|| {
             self.i += 1;
             c
@@ -1365,7 +1273,7 @@ impl Lex<'_> {
         while let Some(c) = self.b.get(self.i) {
             match c {
                 b'0'..=b'9' => {}
-                // a second `.`, or one in the exponent, starts the next number (`.4.4`, `1e2.5`)
+
                 b'.' if !dot && !exp => dot = true,
                 b'e' | b'E' if self.i > start && !exp => {
                     exp = true;
@@ -1381,7 +1289,7 @@ impl Lex<'_> {
         }
         std::str::from_utf8(self.b.get(start..self.i)?).ok()?.parse::<f32>().ok().filter(|v| v.is_finite())
     }
-    /// An arc flag: a single `0` or `1`, which may run straight into the next number (`a1 1 0 011 1`).
+
     fn flag(&mut self) -> Option<bool> {
         self.skip();
         let c = *self.b.get(self.i)?;
@@ -1394,7 +1302,6 @@ impl Lex<'_> {
     }
 }
 
-/// Append an SVG elliptical arc (endpoint parameterisation, SVG 1.1 §F.6.5) as a polyline.
 fn arc_to(out: &mut Vec<(f32, f32)>, p0: (f32, f32), r: (f32, f32), rot_deg: f32, large: bool, sweep: bool, p1: (f32, f32)) {
     let (mut rx, mut ry) = (r.0.abs(), r.1.abs());
     if rx < 1e-6 || ry < 1e-6 || (p0.0 - p1.0).hypot(p0.1 - p1.1) < 1e-6 {
@@ -1460,13 +1367,12 @@ mod tests {
 
     #[test]
     fn svg_path_reader_handles_arcs_packed_numbers_and_closes() {
-        // a full circle from two arcs, closed
         let subs = svg_subpaths("M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z");
         assert_eq!(subs.len(), 1);
         let (pts, closed) = &subs[0];
         assert!(*closed);
         assert!(pts.iter().all(|(x, y)| ((x - 12.0).hypot(y - 12.0) - 3.0).abs() < 0.01), "every point on the circle");
-        // packed relative numbers (`.4.4`), an implicit lineto after `m`, and a dot (`h.01`)
+
         let subs = svg_subpaths("m15 6 3.4-3.4l.4.4M7 17h.01");
         assert_eq!(subs.len(), 2);
         let (a, b) = (&subs[0].0, &subs[1].0);
@@ -1474,15 +1380,15 @@ mod tests {
         assert!((a[1].0 - 18.4).abs() < 1e-4 && (a[1].1 - 2.6).abs() < 1e-4);
         assert!((a[2].0 - 18.8).abs() < 1e-4 && (a[2].1 - 3.0).abs() < 1e-4);
         assert!((b[1].0 - 7.01).abs() < 1e-4);
-        // a subpath after `Z` restarts from the closed one's start
+
         let subs = svg_subpaths("M2 2h4v4zl1 1");
         assert_eq!(subs.len(), 2);
         assert_eq!(subs[1].0[0], (2.0, 2.0));
-        // a bad command after `Z` leaves no stray one-point subpath behind
+
         assert_eq!(svg_subpaths("M2 2h4v4zX").len(), 1);
-        // a `.` after an exponent starts the next number: `1e1.5` is 10 and 0.5
+
         assert_eq!(svg_subpaths("M1e1.5L3 4")[0].0[0], (10.0, 0.5));
-        // a cubic is flattened from the pen to its end point, with its control points honoured
+
         let (pts, _) = &svg_subpaths("M0 0C0 10 10 10 10 0")[0];
         assert!(pts.len() > 4);
         assert_eq!(pts.last(), Some(&(10.0, 0.0)));
@@ -1510,7 +1416,7 @@ mod tests {
         ] {
             let _ = svg_subpaths(d);
         }
-        // and garbage of every byte pattern
+
         let mut seed = 0x2545_f491_u32;
         for _ in 0..2000 {
             let s: String = (0..24)
@@ -1542,8 +1448,6 @@ mod tests {
         }
     }
 
-    /// `ICON_SHEET=out.png cargo test -p lcc-ui-egui icon_contact_sheet -- --ignored` writes every icon, labelled,
-    /// at 16 pt and 1×/2× plus 48 pt, light on dark, for reviewing the set by eye.
     #[test]
     #[ignore]
     fn icon_contact_sheet() {

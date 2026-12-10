@@ -23,12 +23,10 @@ mod macos {
         Bool::YES
     }
 
-    /// A view class that answers `acceptsFirstMouse:` itself, as winit's does, and a subclass that
-    /// only inherits the answer.
     fn view_classes() -> (&'static AnyClass, &'static AnyClass) {
         let object = AnyClass::get(c"NSObject").unwrap();
         let mut view = ClassBuilder::new(c"FirstClickTestView", object).unwrap();
-        // SAFETY: the function's signature matches the selector's (one object argument, a BOOL).
+        // SAFETY: signature matches `acceptsFirstMouse:`.
         unsafe { view.add_method(sel!(acceptsFirstMouse:), always_yes as extern "C-unwind" fn(_, _, _) -> _) };
         let view = view.register();
         let child = ClassBuilder::new(c"FirstClickTestChild", view).unwrap().register();
@@ -36,15 +34,13 @@ mod macos {
     }
 
     fn answer(class: &AnyClass) -> bool {
-        // SAFETY: `new` makes a plain instance of a registered NSObject subclass; the method takes
-        // a nullable event and returns a BOOL.
+        // SAFETY: `new` returns an NSObject subclass instance; `acceptsFirstMouse:` takes nullable event.
         unsafe {
             let obj: Retained<AnyObject> = msg_send![class, new];
             msg_send![&*obj, acceptsFirstMouse: std::ptr::null_mut::<AnyObject>()]
         }
     }
 
-    // one test: the choice is a process-wide flag
     #[test]
     fn the_replaced_method_answers_from_the_choice() {
         let _only = CHOICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -52,13 +48,11 @@ mod macos {
         assert_eq!(set_accept_background_clicks(true), Ok(()), "keeping the default replaces nothing, on any thread");
         assert!(!REPLACED.load(Ordering::Relaxed));
 
-        // AppKit is main-thread only: a test thread is refused rather than touching windows
         let off = std::thread::spawn(|| set_accept_background_clicks(false)).join().unwrap();
         assert_eq!(off, Err(Error::NotMainThread));
         assert!(ACCEPT.load(Ordering::Relaxed), "a refused call leaves the choice as it was");
 
         let (view, child) = view_classes();
-        // the view is found by name through a runtime subclass (as key-value observing makes)
         assert!(std::ptr::eq(mac::named_in(child, c"FirstClickTestView").unwrap(), view));
         assert!(mac::named_in(AnyClass::get(c"NSObject").unwrap(), c"FirstClickTestView").is_none());
         assert!(matches!(mac::replace_on(child), Err(Error::NoMethod(c)) if c == "FirstClickTestChild"));

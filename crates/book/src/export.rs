@@ -1,10 +1,9 @@
-//! Book export: one PDF (front cover, pages, back cover; spreads as single pages) or one JPEG
-//! per page, at the book's resolution, JPEG quality and output sharpening.
+//! Book export: one PDF (covers + pages, spreads as single pages) or one JPEG per page, at the
+//! book's resolution, JPEG quality and sharpening.
 //!
-//! PDF pages carry the bleed in the media box and the trim in the trim box. Each page's photos,
-//! backgrounds and graphics are one sRGB JPEG with the ICC profile attached; its text is vector
-//! text with the fonts embedded as subsets (searchable, sharp at any size), at the style's
-//! opacity, with manual kerning applied.
+//! PDF: bleed in the media box, trim in the trim box; each page's photos, backgrounds and
+//! graphics are one sRGB JPEG with the ICC profile attached; text is vector with fonts embedded
+//! as subsets, at the style's opacity, with manual kerning applied.
 
 use lcc_layout::render::PhotoSource;
 use lcc_raster::Rgba8;
@@ -16,7 +15,7 @@ use crate::{Book, BookError, PageRef, Result, Sharpening};
 /// Called before each page with (done, total); `false` cancels.
 pub type Progress<'a> = &'a mut dyn FnMut(usize, usize) -> bool;
 
-/// Unsharp mask tuned per level (radius scales with resolution).
+/// Unsharp mask per level; radius scales with resolution.
 pub fn sharpen(img: &mut Rgba8, level: Sharpening, ppi: u32) {
     let amount = match level {
         Sharpening::Off => return,
@@ -74,7 +73,7 @@ fn srgb_icc() -> Vec<u8> {
     lcc_codecs::icc::write_named(lcc_codecs::NamedSpace::Srgb)
 }
 
-/// The file name suffix of a page (`cover`, `001`, …, `back`).
+/// Page file-name suffix: `cover`, `001`…, `back`.
 pub fn page_suffix(r: PageRef) -> String {
     match r {
         PageRef::Front => "cover".into(),
@@ -92,7 +91,7 @@ fn check(book: &Book) -> Result<Vec<PageRef>> {
     Ok(pages)
 }
 
-/// One JPEG per page: `(file name suffix, bytes)`.
+/// One JPEG per page as `(suffix, bytes)`.
 pub fn export_jpegs(book: &Book, photos: &dyn PhotoSource, engine: &mut TextEngine, progress: Progress) -> Result<Vec<(String, Vec<u8>)>> {
     let pages = check(book)?;
     let s = &book.settings;
@@ -109,7 +108,6 @@ pub fn export_jpegs(book: &Book, photos: &dyn PhotoSource, engine: &mut TextEngi
     Ok(out)
 }
 
-/// The whole book as one PDF.
 pub fn export_pdf(book: &Book, photos: &dyn PhotoSource, engine: &mut TextEngine, progress: Progress) -> Result<Vec<u8>> {
     let pages = check(book)?;
     let s = &book.settings;

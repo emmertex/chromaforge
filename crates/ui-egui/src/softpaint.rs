@@ -1,26 +1,9 @@
-//! A CPU rasterizer for egui's tessellated output, so the exact UI can be drawn into an image
-//! without a window or a GPU (headless screenshots, CI, agents running while the display sleeps).
-//!
-//! It mirrors what egui's GPU backends do (`egui-wgpu`'s `fs_main_gamma_framebuffer`):
-//! - vertex colours are sRGB-encoded, premultiplied [`Color32`]s, interpolated in gamma space;
-//! - textures are sampled in gamma space (bilinear on texel centres, clamp to edge — like the
-//!   "predictable texture filtering" path), and multiplied with the vertex colour;
-//! - blending is premultiplied `src + dst·(1 − src.a)` into an 8-bit gamma framebuffer;
-//! - clip rects become integer scissor rects (`round(points · pixels_per_point)`).
-//!
-//! Triangles are rasterized at pixel centres with a consistent tie-break rule, so shared edges are
-//! covered exactly once (no double-blended seams in anti-aliasing fringes). Paint callbacks are
-//! skipped (the app draws everything — including photos — as textured meshes). Bands of rows are
-//! rasterized in parallel; each pixel is touched by one thread in primitive order, so the output is
-//! deterministic.
-
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::epaint::{ClippedPrimitive, Primitive};
 use egui::{Color32, ColorImage, ImageData, TextureFilter, TextureId, TexturesDelta};
 
-/// One texture's pixels (sRGB, premultiplied) and sampling filters.
 #[derive(Clone)]
 pub struct CpuTexture {
     pub image: Arc<ColorImage>,
@@ -34,22 +17,18 @@ impl CpuTexture {
     }
 }
 
-/// Looks up textures by id while painting.
 pub trait TextureSource: Sync {
     fn texture(&self, id: TextureId) -> Option<&CpuTexture>;
 }
 
-/// CPU mirror of a context's textures, kept up to date from [`TexturesDelta`]s.
 #[derive(Default)]
 pub struct TextureStore {
     map: HashMap<TextureId, CpuTexture>,
-    /// Frees from the last delta; applied before the next one (the frame using them may still be
-    /// painted until then).
+
     deferred_free: Vec<TextureId>,
 }
 
 impl TextureStore {
-    /// Apply a frame's texture updates (call once per frame, before painting that frame).
     pub fn apply(&mut self, mut delta: TexturesDelta) {
         for id in self.deferred_free.drain(..) {
             self.map.remove(&id);
@@ -101,8 +80,6 @@ impl TextureSource for TextureStore {
     }
 }
 
-/// Textures from `over` take precedence over `base` (e.g. the app's photo textures over an
-/// offscreen context's font atlas).
 pub struct Layered<'a> {
     pub over: &'a HashMap<TextureId, CpuTexture>,
     pub base: &'a TextureStore,
@@ -124,7 +101,6 @@ struct PVert {
 }
 
 struct Prepared<'a> {
-    /// Scissor rect in pixels: [x0, y0, x1, y1) .
     clip: [usize; 4],
     tex: Option<&'a CpuTexture>,
     verts: Vec<PVert>,
@@ -132,7 +108,7 @@ struct Prepared<'a> {
 }
 
 const BAND: usize = 32;
-/// Limits for CPU screenshots, shared with headless input validation.
+
 pub const MAX_IMAGE_EDGE: usize = 16_384;
 pub const MAX_IMAGE_PIXELS: usize = 64_000_000;
 
@@ -144,8 +120,6 @@ fn image_len(size: [usize; 2]) -> Option<usize> {
     w.checked_mul(h).filter(|n| *n <= MAX_IMAGE_PIXELS)
 }
 
-/// Rasterize `primitives` into a `size` (pixels) image cleared to `clear`. The result is opaque if
-/// `clear` is.
 pub fn paint(primitives: &[ClippedPrimitive], textures: &dyn TextureSource, size: [usize; 2], pixels_per_point: f32, clear: Color32) -> ColorImage {
     let Some(len) = image_len(size).filter(|_| pixels_per_point.is_finite() && pixels_per_point > 0.0) else {
         return ColorImage::new([0, 0], Vec::new());
@@ -243,8 +217,6 @@ fn paint_band(prepared: &[Prepared<'_>], band: &mut [Color32], y0: usize, w: usi
     }
 }
 
-/// Edge function `E(p) = A·x + B·y + C` of the directed edge a→b (positive on the inside of a
-/// counter-clockwise-normalized triangle), plus whether this edge owns pixels exactly on it.
 #[derive(Clone, Copy)]
 struct Edge {
     a: f64,
@@ -258,7 +230,7 @@ impl Edge {
         let a = p.y - q.y;
         let b = q.x - p.x;
         let c = -(a * p.x + b * p.y);
-        // Of two triangles sharing this edge, exactly one sees (A > 0) || (A == 0 && B > 0).
+
         Edge { a, b, c, owns_ties: a > 0.0 || (a == 0.0 && b > 0.0) }
     }
     #[inline]
@@ -290,7 +262,7 @@ fn raster_triangle(
         std::mem::swap(&mut v1, &mut v2);
     }
     let area = area.abs();
-    // Pixel-centre bounding box, clipped.
+
     let min_x = v0.x.min(v1.x).min(v2.x);
     let max_x = v0.x.max(v1.x).max(v2.x);
     let min_y = v0.y.min(v1.y).min(v2.y);
@@ -302,7 +274,7 @@ fn raster_triangle(
     if x0 >= x1 || y0 >= y1 {
         return;
     }
-    // Barycentric weight of v0 comes from the edge opposite it (v1→v2), etc.
+
     let e0 = Edge::new(&v1, &v2);
     let e1 = Edge::new(&v2, &v0);
     let e2 = Edge::new(&v0, &v1);
@@ -311,7 +283,7 @@ fn raster_triangle(
     let white = Color32::WHITE;
     let uniform_color = v0.c == v1.c && v1.c == v2.c;
     let uniform_uv = v0.u == v1.u && v1.u == v2.u && v0.v == v1.v && v1.v == v2.v;
-    // Texture filter: magnify if the triangle covers more pixels than texels.
+
     let filter = tex.map(|t| {
         if t.magnification == t.minification {
             return t.magnification;
@@ -378,7 +350,6 @@ fn mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0] * b[0], a[1] * b[1], a[2] * b[2], a[3] * b[3]]
 }
 
-/// Premultiplied "over" in gamma space, rounded to 8 bits (like a `Rgba8Unorm` framebuffer).
 #[inline]
 fn blend(dst: Color32, src: [f32; 4]) -> Color32 {
     let k = 1.0 - src[3].clamp(0.0, 1.0);
@@ -386,7 +357,6 @@ fn blend(dst: Color32, src: [f32; 4]) -> Color32 {
     Color32::from_rgba_premultiplied(r as u8, g as u8, b as u8, a as u8)
 }
 
-/// `f` of each pair of channels of `a` and `b`.
 #[inline]
 fn zip4(a: [f32; 4], b: [f32; 4], f: impl Fn(f32, f32) -> f32) -> [f32; 4] {
     let [a0, a1, a2, a3] = a;
@@ -446,7 +416,6 @@ mod tests {
 
     #[test]
     fn shared_diagonal_is_not_blended_twice() {
-        // half-transparent quad: every covered pixel gets exactly one blend
         let c = Color32::from_rgba_premultiplied(64, 64, 64, 128);
         let img = paint(&[quad(Rect::from_min_max(pos2(0.0, 0.0), pos2(8.0, 8.0)), c)], &white_tex(), [8, 8], 1.0, Color32::BLACK);
         let first = img.pixels[0];

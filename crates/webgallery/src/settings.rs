@@ -1,21 +1,20 @@
-//! The Web module's settings: one value per panel control. Everything has a default and every
-//! numeric field is clamped by [`GallerySettings::sanitized`], so a hand-edited saved gallery or an
-//! agent's arguments can't produce a broken site.
+//! The Web module's settings: one value per panel control. Everything defaults, and
+//! [`GallerySettings::sanitized`] clamps every number, so a hand-edited saved gallery or agent
+//! arguments can't produce a broken site.
 
 use serde::{Deserialize, Serialize};
 
-/// The gallery layouts.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Template {
-    /// Rows of thumbnails keeping their aspect ratio, a viewer on click.
+    /// Aspect-preserving thumbnail rows; click opens the viewer.
     #[default]
     Grid,
-    /// Square-cropped thumbnail cells in a fixed number of columns.
+    /// Square-cropped cells in a fixed column count.
     Square,
-    /// One horizontal filmstrip track with the large image above it.
+    /// Filmstrip below one large image.
     Track,
-    /// A single-image viewer: one page per photo with previous / next.
+    /// One photo per page with previous / next.
     Single,
 }
 
@@ -53,11 +52,11 @@ pub struct SiteInfo {
     pub collection_title: String,
     pub description: String,
     pub contact: String,
-    /// A web address (`https://…`) or a mail address (`mailto:` is added for bare addresses).
+    /// Web address (`https://…`) or mail address (`mailto:` added for a bare one).
     pub link: String,
 }
 
-/// Colour Palette panel: `#rrggbb` strings.
+/// Colour Palette panel (`#rrggbb` strings).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Palette {
@@ -85,7 +84,7 @@ impl Default for Palette {
 }
 
 impl Palette {
-    /// The palette with every colour that isn't `#rgb` / `#rrggbb` replaced by the default.
+    /// Every colour that isn't `#rgb`/`#rrggbb` replaced by the default.
     pub fn sanitized(&self) -> Palette {
         let d = Palette::default();
         let fix = |v: &str, def: &str| normalize_color(v).unwrap_or_else(|| def.to_string());
@@ -101,7 +100,7 @@ impl Palette {
     }
 }
 
-/// `#rgb` or `#rrggbb` (with or without `#`) as lower-case `#rrggbb`.
+/// `#rgb`/`#rrggbb` (a `#` is optional) as lower-case `#rrggbb`.
 pub fn normalize_color(s: &str) -> Option<String> {
     let h = s.trim().trim_start_matches('#');
     if !h.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -114,7 +113,7 @@ pub fn normalize_color(s: &str) -> Option<String> {
     }
 }
 
-/// `#rrggbb` as bytes (black for anything else).
+/// `#rrggbb` as bytes; black for anything else.
 pub fn color_rgb(s: &str) -> [u8; 3] {
     let Some(n) = normalize_color(s) else { return [0, 0, 0] };
     let byte = |i: usize| n.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).unwrap_or(0);
@@ -125,17 +124,17 @@ pub fn color_rgb(s: &str) -> [u8; 3] {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Appearance {
-    /// Columns of the Square grid; the target row count driver for Grid (2–10).
+    /// Square-grid columns (2–10).
     pub columns: u32,
-    /// Thumbnail edge in CSS pixels (80–400).
+    /// Thumbnail edge, CSS px (80–400).
     pub thumb_size: u32,
     pub cell_numbers: bool,
     pub photo_borders: bool,
-    /// Border width in CSS pixels (0–20).
+    /// Border width, CSS px (0–20).
     pub border_width: u32,
-    /// The longest edge of the image shown in the viewer, in CSS pixels (300–4096).
+    /// Viewer image long edge, CSS px (300–4096).
     pub image_page_size: u32,
-    /// Show the title / caption under thumbnails too.
+    /// Show title/caption under thumbnails too.
     pub thumb_captions: bool,
 }
 
@@ -180,12 +179,12 @@ pub enum MetadataMode {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Output {
-    /// The large image's longest edge in pixels (300–4096).
+    /// Large-image long edge, px (300–4096).
     pub large_size: u32,
-    /// JPEG quality 1–100.
+    /// JPEG quality (1–100).
     pub quality: u8,
     pub metadata: MetadataMode,
-    /// Watermark text drawn into the large images (empty = none).
+    /// Drawn into the large images; empty = none.
     pub watermark: String,
     /// Output sharpening for screen.
     pub sharpen: bool,
@@ -197,7 +196,7 @@ impl Default for Output {
     }
 }
 
-/// Everything one web gallery is made of (a saved gallery is this, serialised).
+/// Everything one gallery is; a saved gallery is this, serialised.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct GallerySettings {
@@ -210,7 +209,7 @@ pub struct GallerySettings {
 }
 
 impl GallerySettings {
-    /// A copy with numbers clamped and colours validated.
+    /// Numbers clamped, colours validated.
     pub fn sanitized(&self) -> GallerySettings {
         let mut s = self.clone();
         let a = &mut s.appearance;
@@ -224,12 +223,12 @@ impl GallerySettings {
         s
     }
 
-    /// Settings from JSON; unknown fields are ignored and missing ones take defaults.
+    /// Unknown fields are ignored; missing ones take defaults.
     pub fn from_json(v: &serde_json::Value) -> Result<GallerySettings, String> {
         serde_json::from_value::<GallerySettings>(v.clone()).map(|s| s.sanitized()).map_err(|e| format!("invalid web gallery settings: {e}"))
     }
 
-    /// Merges a partial JSON object into these settings (nested objects merge key by key).
+    /// Merges a partial JSON object in (nested objects merge key by key).
     pub fn merged(&self, patch: &serde_json::Value) -> Result<GallerySettings, String> {
         let mut base = serde_json::to_value(self).map_err(|e| e.to_string())?;
         merge(&mut base, patch, 0);
@@ -237,7 +236,7 @@ impl GallerySettings {
     }
 }
 
-/// An SFTP upload server preset (the password lives in the keychain, never here).
+/// An SFTP server preset; the password lives in the keychain, never here.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Server {
@@ -245,11 +244,11 @@ pub struct Server {
     pub host: String,
     pub port: u16,
     pub user: String,
-    /// The remote folder the site goes into (created when missing).
+    /// Remote folder the site goes into (created when missing).
     pub path: String,
-    /// A private key file; empty = password authentication.
+    /// Private key file; empty = password authentication.
     pub key_file: String,
-    /// The server's host key fingerprint (`SHA256:…`), filled on first connection.
+    /// Host key fingerprint (`SHA256:…`), pinned on first connection.
     pub known_fingerprint: String,
 }
 

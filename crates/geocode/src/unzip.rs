@@ -1,7 +1,4 @@
-//! Just enough ZIP to read one file out of a GeoNames dump (`cities15000.zip`): the central
-//! directory, stored or deflated entries, sizes capped.
-//!
-//! Sources: PKWARE APPNOTE (prose spec); own design.
+//! Minimal ZIP reader (stored/deflated, size-capped). Sources: PKWARE APPNOTE; own design.
 
 use crate::GeocodeError;
 
@@ -19,7 +16,7 @@ fn bad(what: &str) -> GeocodeError {
     GeocodeError::Invalid(format!("not a readable ZIP archive ({what})"))
 }
 
-/// The contents of the entry whose name ends with `name`, at most `max` bytes.
+/// Extract entry whose name ends with `name`, capped at `max` bytes.
 pub fn extract(zip: &[u8], name: &str, max: usize) -> Result<Vec<u8>, GeocodeError> {
     // end of central directory: the last "PK\x05\x06" within the final 64 KiB + 22 bytes
     let from = zip.len().saturating_sub(65_557);
@@ -74,7 +71,7 @@ pub fn extract(zip: &[u8], name: &str, max: usize) -> Result<Vec<u8>, GeocodeErr
     Err(GeocodeError::Invalid(format!("{name} is not in the archive")))
 }
 
-/// A one-file deflated ZIP (test fixtures: the engine's download test serves one).
+/// Build a single-file deflated ZIP (test fixture).
 #[doc(hidden)]
 pub fn make(name: &str, data: &[u8]) -> Vec<u8> {
     let c = miniz_oxide::deflate::compress_to_vec(data, 6);

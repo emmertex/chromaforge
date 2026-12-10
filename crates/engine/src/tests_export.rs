@@ -2004,7 +2004,6 @@ mod apple_photos {
             let (_out, files) = export_two(&mut s, "photos-hold");
             let out = after.run(&files, false).unwrap();
             assert_eq!((out["job"].as_u64(), out["imported"].as_u64(), out["album"].as_str()), (Some(1), Some(2), Some("Held")), "{out}");
-            // then the slot is free
             assert_eq!(s.execute("export.addToPhotos", &json!({"paths": other})).unwrap()["job"], 2);
             // an export that fails (its AfterExport dropped) frees it too
             drop(AfterExport::apple_photos(fake(usize::MAX).0, "", &s.apple_photos_imports).unwrap());

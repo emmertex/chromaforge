@@ -1,5 +1,3 @@
-//! Semantic search models in Settings ▸ AI Models (`ml.models.*`, `ml.status`, `ml.enable`).
-
 use crate::i18n::{tr, tr_format};
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -29,7 +27,6 @@ fn licence_line(m: &Value) -> String {
     }
 }
 
-/// How long a read of `ml.status`, `ml.models.list`, or `ml.models.downloads` is reused across frames.
 const REFRESH_SECS: f64 = 1.0;
 
 fn status_cache_id() -> egui::Id {
@@ -62,7 +59,6 @@ fn invalidate_ml_caches(ctx: &egui::Context) {
     });
 }
 
-/// The engine's `ml.status`, re-read at most every [`REFRESH_SECS`] or immediately after a device/enable change.
 pub fn cached_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
     let now = ctx.input(|i| i.time);
     let dev = app.ui.settings.ml_device.clone();
@@ -107,7 +103,6 @@ fn cached_downloads(app: &mut LccApp, ctx: &egui::Context) -> Vec<Value> {
     v
 }
 
-/// The AI Models dialog's Semantic search group.
 pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let list = cached_list(app, &ctx);
@@ -121,7 +116,6 @@ pub fn models_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let r = ui.label(tr(
         "Searches the catalog by description (for example “moody studio portraits”) using image-text embeddings computed in the background.",
     ));
-    // `app.settings {section: "semanticSearch"}` (the indexing row's gear) brings this group into view
     register(ui.ctx(), "section:semanticSearch", r.rect);
     if app.ui.settings_section.as_deref() == Some("semanticSearch") {
         r.scroll_to_me(Some(egui::Align::TOP));
@@ -170,9 +164,6 @@ fn cached_orientation_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
     ctx.data_mut(|d| d.insert_temp(orientation_status_cache_id(), (now, v.clone())));
     v
 }
-
-/// The AI Models dialog's Orientation classifier group (issue #1832): shows whether a classifier is fitted for the
-/// active CLIP model, lets the user fit or re-fit it asynchronously on the open library, or clear the fitted weights.
 pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let ctx = ui.ctx().clone();
     let list = cached_list(app, &ctx);
@@ -187,7 +178,6 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let origin = classifier.field("origin").as_str().unwrap_or("");
     let fitting = status.get("fitting").filter(|v| v.is_object());
     let orient_running = status.get("running").is_some_and(Value::is_object);
-
     crate::dialog_frame::group_begin_help(ui, Some("Orientation classifier"), Some("autoOrient"));
     let r = ui.label(tr(
         "Detects sideways or upside-down photos for Photo ▸ Rotate & Flip ▸ Auto Orient (AI) using the CLIP model above. Fit it once on a library whose photos stand upright; only the fitted numbers are kept.",
@@ -197,10 +187,8 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
         r.scroll_to_me(Some(egui::Align::TOP));
         app.ui.settings_section = None;
     }
-
     let ask_clear_id = egui::Id::new("orient-clear-confirm");
     let mut asking_clear: bool = ui.data(|d| d.get_temp(ask_clear_id)).unwrap_or(false);
-
     if let Some(fit) = fitting {
         asking_clear = false;
         let phase = fit.field("phase").as_str().unwrap_or("embedding");
@@ -353,8 +341,6 @@ pub fn orientation_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     ui.data_mut(|d| d.insert_temp(ask_clear_id, asking_clear));
     crate::dialog_frame::group_end(ui);
 }
-
-/// The hardware device selector dropdown and active device readout for AI embeddings.
 pub fn ml_device_selector(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, status: &Value) {
     let auto = tr("Automatic").to_string();
     let cpu = tr("CPU").to_string();

@@ -1,4 +1,4 @@
-# Keep the upstream licence texts intact, including the copyright notices above the OFL.
+# Preserve upstream licence text + copyright notices above OFL.
 function Write-FontLicences([string] $Destination, [string] $InterLicence, [string] $CraftFontsDir) {
   if ($env:CRAFT_FONTS_REQUIRED -and -not $CraftFontsDir) { throw 'CRAFT_FONTS_REQUIRED is set but CRAFT_FONTS_DIR is missing' }
   $parts = [Collections.Generic.List[string]]::new()

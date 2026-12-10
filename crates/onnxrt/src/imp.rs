@@ -97,8 +97,8 @@ fn absolute(path: &Path) -> PathBuf {
     if path.is_absolute() { path.to_path_buf() } else { std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()) }
 }
 
-/// "1.32.0", from the build-info string when it has one ("ORT Build Info: git-branch=rel-1.32.0, …"; Microsoft's
-/// PyPI builds say `git-branch=HEAD`).
+/// "1.32.0" from the build-info string when it has one ("ORT Build Info: git-branch=rel-1.32.0, …"; Microsoft's PyPI
+/// builds say `git-branch=HEAD`).
 fn version() -> Option<String> {
     let info = catch_unwind(ort::info).unwrap_or("");
     parse_version(info)
@@ -141,7 +141,6 @@ fn register_webgpu(env: &ort::environment::Environment, library: &Path) -> Resul
     Err(why.join("; "))
 }
 
-/// The devices the WebGPU plug-in offers.
 fn webgpu_devices(env: &ort::environment::Environment) -> impl Iterator<Item = ort::device::Device<'_>> {
     env.devices().filter(|d| matches!(d.ep(), Ok(WEBGPU_EP)))
 }
@@ -195,8 +194,8 @@ pub(crate) fn load(rt: &Runtime, bytes: &[u8], want: Want, shape: &[usize]) -> R
     }
 }
 
-/// The first input's named free dimensions and the sizes `shape` gives them. A name that two different sizes would
-/// claim is left free; a size the model fixes itself must match.
+/// The first input's named free dimensions and the sizes `shape` gives them. A name two different sizes would claim is
+/// left free; a size the model fixes itself must match.
 fn fixed_dimensions(env: &ort::environment::Environment, bytes: &[u8], shape: &[usize]) -> Result<Vec<(String, i64)>, Error> {
     let load = |e: ort::Error<_>| Error::Load(e.to_string());
     let probe = OrtSession::builder(env)

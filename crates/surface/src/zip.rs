@@ -1,12 +1,6 @@
-//! Just enough ZIP reading to take one file out of a Logi profile package (`.lp5`). Every offset
-//! and size comes from the file and is checked; inflated data is capped.
-
-/// Largest archive read.
 pub const MAX_ARCHIVE: usize = 16 * 1024 * 1024;
-/// Largest member inflated.
 pub const MAX_MEMBER: usize = 8 * 1024 * 1024;
 
-/// `len` bytes at `at`, if they are all there.
 fn bytes(b: &[u8], at: usize, len: usize) -> Option<&[u8]> {
     b.get(at..at.checked_add(len)?)
 }
@@ -21,12 +15,10 @@ fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes([*s.first()?, *s.get(1)?, *s.get(2)?, *s.get(3)?]))
 }
 
-/// The bytes of the member called `name` (exact match, `/` separators).
 pub fn read_member(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
     if archive.len() > MAX_ARCHIVE {
         return Err("the file is too large to be a Logi profile".into());
     }
-    // End of central directory: the last "PK\x05\x06" within the final 64 KiB + 22 bytes.
     let min_start = archive.len().saturating_sub(22 + 65_535);
     let eocd =
         (min_start..archive.len().saturating_sub(21)).rev().find(|&i| bytes(archive, i, 4) == Some(b"PK\x05\x06")).ok_or("not a ZIP archive")?;
@@ -72,7 +64,6 @@ pub fn read_member(archive: &[u8], name: &str) -> Result<Vec<u8>, String> {
 pub(crate) mod tests {
     use super::*;
 
-    /// A ZIP with stored (method 0) and deflated (method 8) members.
     pub(crate) fn make_zip(files: &[(&str, &[u8], bool)]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut cd = Vec::new();
@@ -84,7 +75,7 @@ pub(crate) mod tests {
             out.extend_from_slice(&20u16.to_le_bytes());
             out.extend_from_slice(&0u16.to_le_bytes());
             out.extend_from_slice(&method.to_le_bytes());
-            out.extend_from_slice(&[0; 8]); // time, date, crc
+            out.extend_from_slice(&[0; 8]);
             out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
             out.extend_from_slice(&(data.len() as u32).to_le_bytes());
             out.extend_from_slice(&(name.len() as u16).to_le_bytes());
@@ -98,7 +89,7 @@ pub(crate) mod tests {
             cd.extend_from_slice(&(packed.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&[0; 12]); // extra, comment, disk, int attr, ext attr (2+2+2+2+4)
+            cd.extend_from_slice(&[0; 12]);
             cd.extend_from_slice(&off.to_le_bytes());
             cd.extend_from_slice(name.as_bytes());
         }
@@ -132,7 +123,7 @@ pub(crate) mod tests {
         }
         let mut bad = z.clone();
         let n = bad.len();
-        bad[n - 6..n - 2].copy_from_slice(&u32::MAX.to_le_bytes()); // directory offset past the end
+        bad[n - 6..n - 2].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(read_member(&bad, "ProfileInfo.json").is_err());
         let mut flip = z;
         for i in 0..flip.len() {

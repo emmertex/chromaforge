@@ -1,46 +1,38 @@
 //! The Plug-in Manager window (File ▸ Plug-in Manager…, P4.3) and File ▸ Plug-in Extras.
 //!
-//! - The window lists what is installed on the left, plug-ins and pixel filters in sections of
-//!   their own, each with its icon ([`super::plugin_icon`]) and a mark: enabled, disabled or
-//!   didn't load. The selected one's page is on the right: a plug-in's has tabs (Settings, when it
-//!   declares any; Permissions; About; Log), a filter's shows what it is (it has no settings,
-//!   permissions or log), and a module that didn't load says why. Selecting one changes nothing,
-//!   so it is no command of its own: `plugins.page {id, tab?}` does it for agents.
-//! - Install: *Install from File…* opens the system file picker; a `.wasm` dropped on the app while
-//!   the window is open installs too ([`take_drop`]). The module is inspected first and every
-//!   permission it may ask for is listed, for information: nothing is granted at install (an
-//!   update keeps what the user allowed). One install waits at a time, and a module that is exactly
-//!   what is installed selects its entry instead of asking again.
-//! - Per plug-in: enable/disable, each requested permission with its state (the denied date, or why a
-//!   folder can't be granted) and the **Allowed** / **Forbidden** pair, remove,
-//!   read the log, edit its settings, run its commands (with their declarative dialogs, opening
-//!   with the values they last ran with, or as the plug-in's `prepare` step says).
-//! - A command the user starts that needs a permission they were never asked about ends with the
-//!   usual error, then a prompt names the plug-in and the permission: **Allow** grants it and runs
-//!   the command again, **Deny** remembers the answer ([`ask_ui`]).
-//! - After an export, enabled export hooks and the chosen export destination run on the written
-//!   files, on a worker with an activity row ([`after_export`], [`poll`]).
-//! - Updates: a plug-in that can have update checks (its manifest names a feed, and its file is
-//!   stamped and signed by its pinned key) has a *Check for updates* box on its page, off by
-//!   default. Opening the window checks the feeds of those turned on whose last check is a day old
-//!   (`plugin.checkUpdates {due: true}`), on a worker with an activity row; nothing checks while
-//!   it's closed. An update found shows on the plug-in's page with its versions, notes, changelog
-//!   and the permission groups its feed says it adds; **Update** downloads and installs it on a
-//!   worker, and asks first when the file wants permission groups the feed didn't say
-//!   ([`update_ask_ui`]).
+//! - Two tabs across the top: **Installed** (below) and **Marketplace** ([`super::marketplace`], draws into this
+//!   window). Every opening starts on Installed; `plugins.manager {tab}` and `plugins.marketplace` choose the tab,
+//!   `plugins.page` shows Installed.
+//! - Left: installed plug-ins and pixel filters in own sections, each with icon ([`super::plugin_icon`]) and mark
+//!   (enabled/disabled/didn't load). Right: selected page: a plug-in has tabs (Settings if it declares any;
+//!   Permissions; About; Log), a filter shows what it is (no settings/permissions/log), a failed module says why.
+//!   Selecting changes nothing so is no command: `plugins.page {id, tab?}` does it for agents.
+//! - Install: *Install from File…* opens the file picker; a `.wasm` dropped on the app while the window is open
+//!   installs too ([`take_drop`]). The module is inspected first and every permission it may ask for is listed (info
+//!   only: nothing granted at install; an update keeps what the user allowed). One install waits at a time; a module
+//!   identical to the installed one selects its entry instead of asking again.
+//! - Per plug-in: enable/disable, each requested permission with its state (denied date, or why a folder can't be
+//!   granted) and the **Allowed** / **Forbidden** pair, remove, log, settings, commands (declarative dialogs open with
+//!   the last-run values, or as the plug-in's `prepare` step says).
+//! - A user-started command needing a never-asked permission ends with the usual error, then a prompt names plug-in
+//!   and permission: **Allow** grants and reruns the command, **Deny** remembers ([`ask_ui`]).
+//! - After an export, enabled export hooks and the chosen destination run on the written files, on a worker with an
+//!   activity row ([`after_export`], [`poll`]).
+//! - Updates: a plug-in with update checks (manifest names a feed; file stamped and signed by its pinned key) has a
+//!   *Check for updates* box on its page, off by default. Opening the window checks feeds of those enabled whose last
+//!   check is a day old (`plugin.checkUpdates {due: true}`), on a worker with an activity row; nothing checks while
+//!   closed. A found update shows on the page with versions, notes, changelog and permission groups its feed says it
+//!   adds; **Update** downloads and installs on a worker, asking first when the file wants groups the feed didn't
+//!   declare ([`update_ask_ui`]).
 //!
-//! - Permissions are granted only here, by the user: the Allow buttons go through
-//!   [`lcc_engine::cmd::plugins::allow_by_user`], which no command reaches, and ignore a click in a
-//!   frame carrying the control channel's synthetic input (an agent's or a script's; it says so
-//!   instead). The install button and going back to the previous version
-//!   ([`lcc_engine::cmd::plugins::install_by_user`], [`lcc_engine::cmd::plugins::rollback_by_user`])
-//!   keep the programs granted when the code changes; clicked by an agent they act as the
-//!   `plugin.install` / `plugin.rollback` commands, which don't. A program's row shows where it is
-//!   installed.
+//! - Permissions are granted only here, by the user: Allow goes through [`lcc_engine::cmd::plugins::allow_by_user`]
+//!   (no command reaches it) and ignores a click in a frame carrying the control channel's synthetic input (agent or
+//!   script; it says so). The install button and rollback ([`lcc_engine::cmd::plugins::install_by_user`],
+//!   [`lcc_engine::cmd::plugins::rollback_by_user`]) keep programs granted when code changes; clicked by an agent they
+//!   act as the `plugin.install` / `plugin.rollback` commands, which don't. A program's row shows its install place.
 //!
-//! Every other action is an engine `plugin.*` command. State lives in a static here (no field on the
-//! app), so the shell only needs the calls in `run`, `show`, `menu_items`, `after_export` and
-//! [`take_drop`].
+//! Every other action is an engine `plugin.*` command. State lives in a static here (no app field); the shell only
+//! needs the calls in `run`, `show`, `menu_items`, `after_export` and [`take_drop`].
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -66,7 +58,18 @@ struct Asking {
     ask: lcc_engine::cmd::plugins::PluginAsk,
     /// What it allows, as the Permissions tab words it.
     label: String,
+    /// Time on screen, or the window last regaining focus while up (egui input time): **Allow** takes a press only
+    /// from [`ALLOW_AFTER`] seconds later.
+    shown_at: f64,
+    /// Window had focus in the last frame: a change to focused counts as focus returning even if the host's
+    /// `WindowFocused` event went missing.
+    was_focused: bool,
 }
+
+/// Seconds the permission prompt is on screen, in a focused window, before **Allow** takes a press: a click already on
+/// its way as the prompt appears (pointer resting where Allow comes up) or the click that brings the window back from
+/// another app does nothing, so permission is granted only by someone who could have read the prompt.
+const ALLOW_AFTER: f64 = 0.5;
 
 /// A command's dialog, as `plugin.prepare` gave it.
 #[derive(Clone)]
@@ -117,6 +120,36 @@ impl Tab {
     }
 }
 
+/// The window's two tabs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Outer {
+    #[default]
+    Installed,
+    Marketplace,
+}
+
+impl Outer {
+    const ALL: [Outer; 2] = [Outer::Installed, Outer::Marketplace];
+
+    fn key(self) -> &'static str {
+        match self {
+            Outer::Installed => "installed",
+            Outer::Marketplace => "marketplace",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Outer::Installed => "Installed",
+            Outer::Marketplace => "Marketplace",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Outer> {
+        Outer::ALL.into_iter().find(|t| t.key() == s)
+    }
+}
+
 /// The selected plug-in's Settings tab, as `plugin.settings` gave it.
 #[derive(Clone)]
 struct Page {
@@ -138,6 +171,8 @@ struct Page {
 #[derive(Clone, Default)]
 struct State {
     open: bool,
+    /// Tab showing: Installed whenever the window opens.
+    outer: Outer,
     pending: Option<Pending>,
     /// The command whose dialog is open.
     dialog: Option<Dialog>,
@@ -201,6 +236,10 @@ thread_local! {
 
 fn state(ctx: &egui::Context) -> State {
     let _ = ctx;
+    stored()
+}
+
+fn stored() -> State {
     #[cfg(not(test))]
     let s = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
     #[cfg(test)]
@@ -210,6 +249,10 @@ fn state(ctx: &egui::Context) -> State {
 
 fn set_state(ctx: &egui::Context, s: State) {
     let _ = ctx;
+    store(s);
+}
+
+fn store(s: State) {
     #[cfg(not(test))]
     {
         *STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(s);
@@ -246,6 +289,24 @@ pub(crate) fn modal_open(app: &LccApp) -> bool {
     shown || !app.session.plugin_asks.is_empty()
 }
 
+/// Whether the window is open on Marketplace.
+pub(crate) fn market_showing() -> bool {
+    let s = stored();
+    s.open && s.outer == Outer::Marketplace
+}
+
+/// `plugins.marketplace {open}`: opens the window on Marketplace, or closes it when it shows that tab.
+pub(crate) fn show_market(open: bool) {
+    let mut s = stored();
+    if open {
+        s.open = true;
+        s.outer = Outer::Marketplace;
+    } else if s.outer == Outer::Marketplace {
+        s.open = false;
+    }
+    store(s);
+}
+
 #[cfg(test)]
 pub(crate) fn app_context(app: &LccApp) -> egui::Context {
     app_ctx(app)
@@ -255,20 +316,30 @@ fn app_ctx(app: &LccApp) -> egui::Context {
     app.tasks.repaint.clone().unwrap_or_default()
 }
 
-/// UI commands: `plugins.manager {open?}` opens / closes the window; `plugins.install {path?}`
-/// inspects a module and opens the approval dialog (without `path`, the file picker asks for
-/// one; refused while another waits, and a module that is already installed selects its entry); `plugins.runItem {plugin, command}` runs a plug-in command from the menu (asking its
-/// dialog first, if it has one); `plugins.page {id, tab?, open?}` opens the window on a plug-in's
-/// page (`tab`: settings, permissions, about or log; `open: false` closes the window if it shows
-/// that page); `plugins.showFolder` opens the plug-ins folder in the system file manager;
-/// `plugins.openLink {id, link}` opens a link of a plug-in's About, or its update's changelog ([`open_link`]).
+/// UI commands: `plugins.manager {open?, tab?}` opens/closes the window, on `tab` (installed default, or marketplace);
+/// `plugins.install {path?}` inspects a module and opens the approval dialog (no `path`: file picker; refused while
+/// another waits; an already-installed module selects its entry); `plugins.runItem {plugin, command}` runs a plug-in
+/// command from the menu (its dialog first, if any); `plugins.page {id, tab?, open?}` opens a plug-in's page (`tab`:
+/// settings, permissions, about, log; `open: false` closes the window if it shows that page); `plugins.showFolder`
+/// opens the plug-ins folder in the file manager; `plugins.openLink {id, link}` opens a link of a plug-in's About or
+/// its update's changelog ([`open_link`]).
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     let ctx = app_ctx(app);
     let mut s = state(&ctx);
     let r = match id {
         "plugins.manager" => {
+            let tab = match p.get("tab").and_then(Value::as_str) {
+                Some(t) => match Outer::parse(t) {
+                    Some(t) => t,
+                    None => return Some(Err(format!("plugins.manager: no tab {t:?} (installed or marketplace)"))),
+                },
+                None => Outer::Installed,
+            };
             s.open = p.get("open").and_then(Value::as_bool).unwrap_or(!s.open);
-            Ok(json!({"open": s.open}))
+            if s.open {
+                s.outer = tab;
+            }
+            Ok(json!({"open": s.open, "tab": s.outer.key()}))
         }
         "plugins.install" => match p.get("path") {
             Some(path) => {
@@ -322,6 +393,7 @@ fn page_command(app: &mut LccApp, s: &mut State, p: &Value) -> Result<Value, Str
         None => None,
     };
     select(app, s, id, tab)?;
+    s.outer = Outer::Installed;
     Ok(json!({"open": true, "id": id, "tab": s.tab.key()}))
 }
 
@@ -1066,17 +1138,26 @@ fn exec(app: &mut LccApp, id: &str, p: Value, msg: &mut String) -> Option<Value>
     }
 }
 
-/// The list's width and the height of the list and the page.
+/// List width, and min height of list and page as the window shrinks.
 const LIST_W: f32 = 250.0;
-const BODY_H: f32 = 400.0;
+const MIN_BODY_H: f32 = 200.0;
 /// The narrowest a page gets (the window's edge stops there).
 const MIN_PAGE_W: f32 = 360.0;
+/// Room under list and page for the footer (separator, formats line, folder row) until the first frame measures it
+/// ([`body_height`]).
+const FOOTER_H: f32 = 62.0;
+/// Window size on open: the wider tab's (Marketplace), tall enough for its list; minimum is the larger of the two.
+const WINDOW_SIZE: egui::Vec2 = egui::vec2(super::marketplace::WIDTH, 640.0);
+const MIN_SIZE: egui::Vec2 = egui::vec2(super::marketplace::MIN_WIDTH, 420.0);
+const _: () = assert!(LIST_W + MIN_PAGE_W <= MIN_SIZE.x && LIST_W + 560.0 <= WINDOW_SIZE.x);
 
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     let mut s = state(ctx);
     ask_ui(app, ctx, &mut s);
     if !s.open {
         s.checked_open = false;
+        s.outer = Outer::Installed;
+        super::marketplace::closed();
     } else if !s.checked_open {
         // opening the window checks the feeds the user turned on, a day after the last check
         s.checked_open = true;
@@ -1114,20 +1195,30 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
         if let Some(e) = selected {
             refresh_page(app, &mut s, e);
         }
-        let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx);
+        let mut market = super::marketplace::begin(s.outer == Outer::Marketplace);
+        // Esc answers the Marketplace's signer question first (its Cancel); closes the window only with none up
+        let open = !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx) || super::marketplace::esc_answers(&mut market);
         let mut closed = false;
         let shown = egui::Window::new(tr("Plug-in Manager"))
             .id(key())
             .title_bar(false)
             .frame(crate::dialog_frame::card_frame(ctx))
             .collapsible(false)
-            .default_width(LIST_W + 560.0)
+            .resizable(true)
+            .default_size(WINDOW_SIZE)
             // nothing on a page sets the window's width: its text wraps instead
-            .min_width(LIST_W + MIN_PAGE_W)
+            .min_size(MIN_SIZE)
             .show(ctx, |ui| {
                 use crate::button::{Button, Kind};
                 if crate::dialog_frame::card_header(ui, tr("Plug-in Manager"), Some("plugin-manager:close")) {
                     closed = true;
+                }
+                if let Some(t) = outer_tabs(ui, s.outer) {
+                    actions.push(("plugins.manager", json!({"open": true, "tab": t.key()})));
+                }
+                if s.outer == Outer::Marketplace {
+                    super::marketplace::body_ui(ui, &mut market);
+                    return;
                 }
                 button_row(ui, |ui| {
                     if Button::new("Install from File…").kind(Kind::Primary).widget("button:pluginInstallFile").show(ui).clicked() {
@@ -1149,36 +1240,39 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                     );
                 }
                 ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(egui::vec2(LIST_W, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_min_size(egui::vec2(LIST_W, BODY_H));
+                // list and page take the window's height, down to the footer
+                let body_h = body_height(ui, "installed", FOOTER_H, MIN_BODY_H);
+                let body = ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(egui::vec2(LIST_W, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_size(egui::vec2(LIST_W, body_h));
                         egui::ScrollArea::vertical()
                             .id_salt("plugin-list")
                             .auto_shrink([false, false])
-                            .max_height(BODY_H - 28.0)
+                            .max_height(body_h - 28.0)
                             .show(ui, |ui| list_ui(ui, &entries, s.selected.as_deref(), &mut actions));
                         ui.weak(tr("Drop a .wasm file here to install it"));
                     });
                     // a line as tall as the list (a separator here would take the screen's height)
-                    let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, BODY_H), egui::Sense::hover());
+                    let (line, _) = ui.allocate_exact_size(egui::vec2(9.0, body_h), egui::Sense::hover());
                     ui.painter().vline(line.center().x, line.y_range(), ui.visuals().widgets.noninteractive.bg_stroke);
                     // the page takes the width the window has and never asks for more (a minimum
                     // width here would hold the window at its widest)
                     let w = ui.available_width();
-                    ui.allocate_ui_with_layout(egui::vec2(w, BODY_H), egui::Layout::top_down(egui::Align::Min), |ui| {
-                        ui.set_min_height(BODY_H);
+                    ui.allocate_ui_with_layout(egui::vec2(w, body_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.set_min_height(body_h);
                         ui.set_max_width(w);
                         if let Some(e) = selected {
-                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(BODY_H).show(ui, |ui| {
+                            egui::ScrollArea::vertical().id_salt("plugin-page").auto_shrink([false, false]).max_height(body_h).show(ui, |ui| {
                                 page_ui(ui, e, &mut s.tab, s.page.as_mut(), &mut s.removing, &installs, &mut actions);
                             });
                         }
                     });
                 });
                 ui.separator();
+                let footer_top = ui.cursor().top();
                 ui.weak(tr("Supports {app} plug-ins and PhotoCraft pixel filters (.wasm)."));
                 if let Some(dir) = list.field("dir").as_str() {
-                    // the button first, on the right: a long folder is shortened (whole on hover), never wider than the window
+                    // button first, on the right: a long folder is shortened (whole on hover), never wider than window
                     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 24.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if Button::new("Show Folder").small().widget("button:pluginShowFolder").show(ui).clicked() {
                             actions.push(("plugins.showFolder", Value::Null));
@@ -1189,12 +1283,28 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                         });
                     });
                 }
+                let footer = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), footer_top..=ui.min_rect().bottom());
+                crate::widgets::register(ui.ctx(), "pluginsFooter", footer);
+                measure_under(ui, "installed", body.response.rect.bottom());
             });
         // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
         if let Some(w) = &shown {
             ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
         }
         s.open = open && !closed;
+        // the signer question over the window, and what was clicked on Marketplace
+        match super::marketplace::finish(app, ctx, market) {
+            Some(super::marketplace::Then::OpenInstalled(id)) => match select(app, &mut s, &id, None) {
+                Ok(()) => s.outer = Outer::Installed,
+                Err(e) => {
+                    // not an installed id (no plug-in log): a notice says why
+                    s.message = e;
+                    s.message_plugin = None;
+                    deliver_message(app, &mut s);
+                }
+            },
+            None => {}
+        }
     }
     approval_ui(ctx, &mut s, &installs, &mut actions);
     dialog_ui(ctx, &mut s, &mut actions);
@@ -1212,6 +1322,8 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
                 Ok(None) => {}
                 Err(e) => s.message = e,
             },
+            // click on the tab strip
+            "plugins.manager" => s.outer = p.field("tab").as_str().and_then(Outer::parse).unwrap_or_default(),
             "plugins.select" => {
                 // the entry on screen keeps its page, and the values typed in it
                 let id = p.field("id").as_str().unwrap_or("");
@@ -1346,10 +1458,11 @@ pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     set_state(ctx, s);
 }
 
-/// The prompt for a permission a command the user started needs and they were never asked about
-/// ([`lcc_engine::Session::plugin_asks`]), one at a time: **Allow** grants it and runs the command
-/// again (through the same path, so it may ask for the next one), **Deny** remembers the answer.
-/// Allow ignores a click the control channel made.
+/// Prompt for a permission a user-started command needs and they were never asked about
+/// ([`lcc_engine::Session::plugin_asks`]), one at a time: **Allow** grants and reruns the command (same path, so it may
+/// ask for the next), **Deny** remembers. Allow ignores control-channel clicks and stays off for its first
+/// [`ALLOW_AFTER`] seconds on screen with the window focused (restarts on each focus return): a press then lands on a
+/// disabled button, so neither it nor its release counts (Deny is never held back: a no grants nothing).
 fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
     if s.asking.is_none() && !app.session.plugin_asks.is_empty() {
         let ask = app.session.plugin_asks.remove(0);
@@ -1371,9 +1484,28 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
             Some(r) => r.label(&Installs::new(), &ask.plugin),
             None => request_label(&want),
         };
-        s.asking = Some(Asking { ask, label });
+        s.asking = Some(Asking { ask, label, shown_at: ctx.input(|i| i.time), was_focused: true });
+    }
+    // in the background or just back: the half second restarts now (no frames run in the background, so the frame
+    // bringing it back counts too); the window asking too covers a missed host focus event (eframe on Android when
+    // focus precedes its window), which would leave Allow off for good
+    let (now, focused, refocused) = ctx.input(|i| {
+        let focused = i.focused || i.viewport().focused == Some(true);
+        (i.time, focused, i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(true))))
+    });
+    if let Some(a) = s.asking.as_mut() {
+        if !focused || refocused || !a.was_focused {
+            a.shown_at = now;
+        }
+        a.was_focused = focused;
     }
     let Some(asking) = s.asking.clone() else { return };
+    let waited = now - asking.shown_at;
+    let armed = focused && waited >= ALLOW_AFTER;
+    if focused && !armed {
+        // the frame that turns Allow on comes even if nothing moves (focus returning brings a frame)
+        ctx.request_repaint_after(std::time::Duration::try_from_secs_f64((ALLOW_AFTER - waited).clamp(0.0, ALLOW_AFTER)).unwrap_or_default());
+    }
     let window_id = key().with("ask");
     let mut answer = None;
     let shown = egui::Window::new(tr("Allow Permission"))
@@ -1410,7 +1542,7 @@ fn ask_ui(app: &mut LccApp, ctx: &egui::Context, s: &mut State) {
                 ui.separator();
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     use crate::button::{Button, Kind};
-                    if Button::new("Allow").kind(Kind::Primary).widget("button:pluginAskAllow").show(ui).clicked() {
+                    if Button::new("Allow").kind(Kind::Primary).enabled(armed).widget("button:pluginAskAllow").show(ui).clicked() {
                         answer = Some(true);
                     }
                     if Button::new("Deny").widget("button:pluginAskDeny").show(ui).clicked() {
@@ -1800,8 +1932,60 @@ fn dialog_ui(ctx: &egui::Context, s: &mut State, actions: &mut Vec<(&'static str
     }
 }
 
-/// A dialog's buttons, right-aligned on one row (a bare right-to-left layout takes the window's
-/// whole height and leaves the dialog tall and mostly empty).
+/// A dialog's buttons, right-aligned on one row (a bare right-to-left layout takes the window's full height, leaving
+/// the dialog tall and empty).
+/// Height of a tab's list and page: window remainder less what is under them (footer) as `tab` measured last frame
+/// ([`measure_under`]; `fallback` before), never under `min`. Measured, content fills the window exactly, so a
+/// resizable window never grows by itself (egui keeps a window as large as its content was).
+pub(crate) fn body_height(ui: &egui::Ui, tab: &str, fallback: f32, min: f32) -> f32 {
+    let under = ui.ctx().data(|d| d.get_temp::<f32>(key().with(("under", tab)))).unwrap_or(fallback);
+    (ui.available_height() - under).max(min)
+}
+
+/// Records how much of `tab` is under its list and page (ending at `body_bottom`): call last.
+pub(crate) fn measure_under(ui: &egui::Ui, tab: &str, body_bottom: f32) {
+    let under = (ui.min_rect().bottom() - body_bottom).max(0.0);
+    ui.ctx().data_mut(|d| d.insert_temp(key().with(("under", tab)), under));
+}
+
+/// Window tabs (`pluginsTab:<tab>`): strip across the card's full width, equal shares, chosen tab raised and underlined
+/// in accent; heavier than a plug-in page's own segmented tabs so levels read apart. Returns the clicked tab.
+fn outer_tabs(ui: &mut egui::Ui, on: Outer) -> Option<Outer> {
+    const H: f32 = 34.0;
+    let t = crate::theme::Tokens::get(ui.ctx());
+    let room = ui.available_width();
+    let (strip, _) = ui.allocate_exact_size(egui::vec2(room, H), egui::Sense::hover());
+    let painter = ui.painter_at(strip.expand2(egui::vec2(0.0, 1.0)));
+    painter.rect_filled(strip, t.radius(4.0), t.inset);
+    painter.hline(strip.x_range(), strip.bottom() - 0.5, egui::Stroke::new(1.0, t.divider));
+    let w = room / Outer::ALL.len() as f32;
+    let mut clicked = None;
+    for (i, tab) in Outer::ALL.into_iter().enumerate() {
+        let r = egui::Rect::from_min_size(egui::pos2(strip.left() + w * i as f32, strip.top()), egui::vec2(w, H));
+        let resp = ui.interact(r, key().with(("tab", tab.key())), egui::Sense::click());
+        let label = tr(tab.label());
+        crate::widgets::announce_selected(&resp, label.to_string(), tab == on);
+        crate::widgets::register(ui.ctx(), format!("pluginsTab:{}", tab.key()), r);
+        let cell = r.shrink2(egui::vec2(3.0, 3.0));
+        if tab == on {
+            painter.rect_filled(cell, t.radius(4.0), t.pressed);
+        } else if resp.hovered() {
+            painter.rect_filled(cell, t.radius(4.0), t.hover);
+        }
+        let color = if tab == on { t.text } else { t.text_dim };
+        painter.text(r.center(), egui::Align2::CENTER_CENTER, label, t.semibold(14.0), color);
+        if tab == on {
+            let line = egui::Rect::from_min_max(egui::pos2(r.left() + 10.0, r.bottom() - 3.0), egui::pos2(r.right() - 10.0, r.bottom()));
+            painter.rect_filled(line, 1.5, t.accent);
+        }
+        if resp.clicked() && tab != on {
+            clicked = Some(tab);
+        }
+    }
+    ui.add_space(4.0);
+    clicked
+}
+
 fn button_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), add);
 }
@@ -3036,7 +3220,10 @@ mod tests {
             ("the Plug-in Manager", State { open: true, ..State::default() }),
             ("an install to approve", State { pending: Some(Pending { path: "p.wasm".into(), info: json!({}) }), ..State::default() }),
             ("a plug-in's own dialog", State { dialog: Some(dialog), ..State::default() }),
-            ("a permission question", State { asking: Some(Asking { ask: ask(), label: "Catalog".into() }), ..State::default() }),
+            (
+                "a permission question",
+                State { asking: Some(Asking { ask: ask(), label: "Catalog".into(), shown_at: 0.0, was_focused: true }), ..State::default() },
+            ),
         ] {
             set_state(&ctx, s);
             assert!(modal_open(&app), "{name} takes the keyboard");
@@ -3045,6 +3232,71 @@ mod tests {
         }
         app.session.plugin_asks.push(ask());
         assert!(modal_open(&app), "a permission question waiting to be shown takes the keyboard");
+    }
+
+    /// Permission prompt's half second counts only while the window has focus: the click bringing the window back from
+    /// another app (however long the prompt was up), or on a prompt that came up meanwhile, allows nothing; once it has
+    /// had focus that long, Allow takes a click.
+    #[test]
+    fn allow_waits_half_a_second_after_the_window_gets_the_focus_back() {
+        let ask = |plugin: &str| lcc_engine::cmd::plugins::PluginAsk {
+            plugin: plugin.into(),
+            plugin_name: "P".into(),
+            request: lcc_plugins::Request { group: lcc_plugins::Group::Catalog, value: None },
+            rerun: json!({}),
+            prepare: false,
+        };
+        let app = LccApp::new(lcc_engine::Session::new(), crate::Services { png: None, ..Default::default() });
+        let mut h = crate::headless::Headless::new(app, [1200.0, 800.0], 1.0);
+        let wait = |h: &mut crate::headless::Headless| {
+            let until = h.time() + ALLOW_AFTER + 0.05;
+            while h.time() < until {
+                h.step();
+            }
+        };
+        let asking = |h: &crate::headless::Headless| state(&h.view.ctx).asking.map(|a| a.ask.plugin);
+        let click = |h: &mut crate::headless::Headless| {
+            assert!(h.press_as_user("button:pluginAskAllow", true) && h.press_as_user("button:pluginAskAllow", false), "Allow on screen");
+            for _ in 0..3 {
+                h.step();
+            }
+        };
+        // up and ready; user goes to another app, nothing drawn while away
+        h.app.session.plugin_asks.push(ask("a"));
+        h.step();
+        wait(&mut h);
+        h.window_focused = false;
+        h.step();
+        h.time += 10.0;
+        // click just after the window is back (egui takes no press in the very frame focus returns, so a few frames
+        // later: what a click bringing the window forward meets next)
+        h.window_focused = true;
+        let back = h.time();
+        for _ in 0..3 {
+            h.step();
+        }
+        click(&mut h);
+        assert!(h.time() - back < ALLOW_AFTER, "clicked {:.3} s after the focus came back", h.time() - back);
+        assert_eq!(asking(&h).as_deref(), Some("a"), "a click just after the window is back allows nothing");
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h), None, "once it has had the focus half a second, Allow answers");
+        // prompt comes up while the window is in the background and stays a while
+        h.window_focused = false;
+        h.app.session.plugin_asks.push(ask("b"));
+        wait(&mut h);
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h).as_deref(), Some("b"), "a click while the window is in the background allows nothing");
+        h.window_focused = true;
+        for _ in 0..3 {
+            h.step();
+        }
+        click(&mut h);
+        assert_eq!(asking(&h).as_deref(), Some("b"), "nor a click just after it is back");
+        wait(&mut h);
+        click(&mut h);
+        assert_eq!(asking(&h), None);
     }
 
     /// Under test every test has a Plug-in Manager of its own: one opened on another test's thread

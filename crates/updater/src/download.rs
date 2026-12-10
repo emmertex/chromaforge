@@ -1,10 +1,3 @@
-//! Fetching the update file: resumable, capped, and checked before it is given a real name.
-//!
-//! The transfer itself is [`lcc_net::Client::download`] (pure Rust, TLS-verified, `Range` resume
-//! from a `.part` file, size cap, SHA-256 check, delete on mismatch). This module only decides
-//! *where* it goes, *how big* it may be and *what* it must hash to, and names the file after the
-//! release so two versions never overwrite each other's parts.
-
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -16,27 +9,20 @@ use crate::check::Update;
 use crate::error::UpdateError;
 use crate::signature::UpdateKey;
 
-/// Progress: `(bytes so far, total when known)`.
 pub type Progress<'a> = &'a mut dyn FnMut(u64, Option<u64>);
 
-/// What arrived, and where.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Downloaded {
     pub path: PathBuf,
     pub bytes: u64,
-    /// Lower-case hex SHA-256 of the file as it was written.
     pub sha256: String,
-    /// The file name, as the release spelled it.
     pub name: String,
 }
 
-/// The default staging folder inside a cache root: `<cache>/updates`.
 pub fn stage_dir(cache_root: &Path) -> PathBuf {
     cache_root.join("updates")
 }
 
-/// A client for fetching update files: a long stall timeout (an installer is large) and a body cap
-/// that [`lcc_net::Client::download`] does not need but nothing else may exceed either way.
 pub fn client() -> Result<Client, UpdateError> {
     Client::new(lcc_net::ClientConfig {
         connect_timeout: std::time::Duration::from_secs(15),
@@ -47,41 +33,24 @@ pub fn client() -> Result<Client, UpdateError> {
     .map_err(|e| UpdateError::Net(e.to_string()))
 }
 
-/// `<name>.part`, the file a transfer resumes from (the net crate's own convention).
 pub fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(".part");
     dest.with_file_name(name)
 }
 
-/// The file name an asset may be saved under: its last path segment, and never `.`/`..`.
-///
-/// A feed is remote input: an asset name like `../../.ssh/authorized_keys` must not be able to
-/// write outside the staging folder.
 pub fn safe_file_name(name: &str) -> Result<String, UpdateError> {
     let trimmed = name.trim();
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or("");
     if base.is_empty() || base == "." || base == ".." || base.contains('\0') || base.chars().any(|c| c.is_control()) {
         return Err(UpdateError::Install(format!("the release names its file `{trimmed}`, which is not a usable file name")));
     }
-    // a conservative length: most file systems stop at 255 bytes
     if base.len() > 180 {
         return Err(UpdateError::Install("the release's file name is too long to save".into()));
     }
     Ok(base.to_string())
 }
 
-/// Download `update`'s file into `dir`, checking it against the release's signed checksum list.
-///
-/// First the release's `SHA256SUMS.txt` and its signature are fetched and checked against `key`
-/// (the build's pinned key, [`UpdateKey::pinned`]); the SHA-256 the verified list records for the
-/// file is the one the download must match, and the size must be what the feed states. The feed's
-/// own hash is not used. No key ([`UpdateError::NoKey`]), a list that cannot be fetched, a missing
-/// or wrong signature, or a file the list does not name stop it before the transfer, and whatever
-/// was staged under that name is deleted.
-///
-/// A file already there that still matches the signed SHA-256 is returned as it is (a second click
-/// starts no second transfer); a `.part` from an interrupted one is resumed.
 pub fn download(
     update: &Update,
     key: Option<&UpdateKey>,
@@ -94,23 +63,19 @@ pub fn download(
     let Some(key) = key else { return Err(UpdateError::NoKey) };
     std::fs::create_dir_all(dir).map_err(|e| UpdateError::Io(format!("could not create {}: {e}", dir.display())))?;
     let dest = dir.join(&name);
-    // where it must not escape to
     if dest.parent() != Some(dir) {
         return Err(UpdateError::Io(format!("refusing to write outside {}", dir.display())));
     }
-    // the hash comes from the signed list, and from nowhere else
     let hash_we_want = match crate::signature::signed_sha256(update, key, cancel.clone()) {
         Ok(sha) => sha,
         Err(e) => {
             if e != UpdateError::Cancelled {
-                // nothing the release no longer vouches for stays staged
                 remove_staged(&dest);
             }
             return Err(e);
         }
     };
     let size = (update.asset.size > 0).then_some(update.asset.size);
-    // the feed isn't signed: the size it states may lower the cap, never lift it past what an update may be
     if let Some(bytes) = size
         && bytes > MAX_DOWNLOAD_BYTES
     {
@@ -133,8 +98,6 @@ pub fn download(
         lcc_net::NetError::Io(why) => UpdateError::Io(why),
         other => UpdateError::Net(other.to_string()),
     })?;
-    // a resume that needed no transfer still has to hash what was already there; the net crate did
-    // that, so `got` is the whole file either way
     if let Some(size) = size
         && got.bytes != size
     {
@@ -144,7 +107,6 @@ pub fn download(
     Ok(Downloaded { path: dest, bytes: got.bytes, sha256: got.sha256, name })
 }
 
-/// Delete `dest` and its `.part`: a file that may not be installed is not kept.
 fn remove_staged(dest: &Path) {
     for path in [dest.to_path_buf(), part_path(dest)] {
         if let Err(e) = std::fs::remove_file(&path)
@@ -155,10 +117,6 @@ fn remove_staged(dest: &Path) {
     }
 }
 
-/// A file already staged from an earlier download that still checks out, if there is one.
-///
-/// The size and the hash are re-read from disk: the folder is on the user's machine, and trusting
-/// a file because of its name would be trusting whatever wrote it last.
 fn already_verified(dest: &Path, name: &str, size: Option<u64>, sha256: Option<&str>) -> Option<Downloaded> {
     let meta = std::fs::metadata(dest).ok()?;
     if !meta.is_file() {
@@ -173,16 +131,12 @@ fn already_verified(dest: &Path, name: &str, size: Option<u64>, sha256: Option<&
     let sha256 = sha256?;
     let got = hash_file(dest).ok()?;
     if !got.eq_ignore_ascii_case(sha256) {
-        // whatever it is, it is not what we are about to install
         let _ = std::fs::remove_file(dest);
         return None;
     }
     Some(Downloaded { path: dest.to_path_buf(), bytes, sha256: got, name: name.to_string() })
 }
 
-/// Hash a staged file again right before it is installed, against the SHA-256 the download step
-/// checked it with: the cache folder is on the user's machine, and a file swapped there after the
-/// check must not reach the installer. A mismatch (or a file that can't be read) deletes the file.
 pub fn recheck(staged: &Downloaded) -> Result<(), UpdateError> {
     let got = match hash_file(&staged.path) {
         Ok(got) => got,
@@ -204,7 +158,6 @@ pub fn recheck(staged: &Downloaded) -> Result<(), UpdateError> {
     Ok(())
 }
 
-/// Lower-case hex SHA-256 of a file, in chunks (an update can be hundreds of megabytes).
 pub fn hash_file(path: &Path) -> Result<String, std::io::Error> {
     use sha2::{Digest, Sha256};
     use std::io::Read as _;
@@ -244,7 +197,6 @@ mod tests {
         }
     }
 
-    /// A throwaway signing key for these tests (never a release key) and its public half.
     fn test_key(seed: u8) -> (SigningKey, UpdateKey) {
         let signing = SigningKey::from_bytes(&[seed; 32]);
         let text = base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().as_bytes());
@@ -267,24 +219,18 @@ mod tests {
         assert!(safe_file_name(&"x".repeat(200)).is_err(), "an absurdly long name is refused");
     }
 
-    /// What the local release serves: the file, its `SHA256SUMS.txt` and the list's signature
-    /// (`None`: a 404, as on a release that was never signed).
     struct Served {
         file: Vec<u8>,
         sums: Option<Vec<u8>>,
         sig: Option<Vec<u8>>,
     }
 
-    /// A release whose list names `name` with the file's real hash, signed by `key`.
     fn signed(file: Vec<u8>, name: &str, key: &SigningKey) -> Served {
         let sums = format!("{}  {name}\n", sha256_hex(&file)).into_bytes();
         let sig = sign(key, &sums);
         Served { file, sums: Some(sums), sig: Some(sig) }
     }
 
-    /// A local release folder: `<base>/SHA256SUMS.txt`, `<base>/SHA256SUMS.txt.sig`, and the file
-    /// at any other path (with `Range` resume). Returns the folder's URL and how many times the file
-    /// itself was asked for.
     fn serve(served: Served) -> (String, Arc<AtomicUsize>) {
         use std::io::{BufRead, BufReader, Write};
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
@@ -391,7 +337,6 @@ mod tests {
         let (signing, key) = test_key(1);
         let bytes: Vec<u8> = (0..50_000u32).map(|i| (i % 251) as u8).collect();
         let (url, _) = serve(signed(bytes.clone(), "app-2.0.0-windows-x64.msi", &signing));
-        // the feed states no hash: the signed list is where it comes from
         let u = update(&format!("{url}/app-2.0.0-windows-x64.msi"), "app-2.0.0-windows-x64.msi", bytes.len() as u64, None);
         let mut seen = 0u64;
         let got = download(&u, Some(&key), &client(), &dir, None, Some(&mut |done, _| seen = done)).expect("download");
@@ -402,8 +347,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Someone who can change the release swaps the file and gives the feed its hash: the signed
-    /// list still names the genuine file, so the swapped one is thrown away.
     #[test]
     fn a_tampered_file_is_thrown_away_whatever_the_feed_says() {
         let dir = scratch("bad");
@@ -421,8 +364,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Each way the list can fail to vouch for the file stops the update before the transfer, with
-    /// a message naming why, and deletes what an earlier download staged under that name.
     #[test]
     fn a_list_that_does_not_vouch_for_the_file_stops_the_update() {
         let (signing, key) = test_key(1);
@@ -431,7 +372,6 @@ mod tests {
         let genuine = signed(file.clone(), "app-2.0.0-windows-x64.msi", &signing);
         let sums = genuine.sums.clone().expect("sums");
         let mut changed = sums.clone();
-        // the list says another hash (the attacker's file), the signature is the genuine one
         changed[0] = if changed[0] == b'0' { b'1' } else { b'0' };
         let cases: Vec<(&str, Served, &str)> = vec![
             ("a tampered list", Served { file: file.clone(), sums: Some(changed), sig: genuine.sig.clone() }, "not signed by this app's update key"),
@@ -459,7 +399,6 @@ mod tests {
         ];
         for (what, served, says) in cases {
             let dir = scratch("unvouched");
-            // what an earlier download left: it must not stay staged
             std::fs::write(dir.join("app-2.0.0-windows-x64.msi"), &file).expect("staged");
             std::fs::write(dir.join("app-2.0.0-windows-x64.msi.part"), &file[..100]).expect("part");
             let (url, file_hits) = serve(served);
@@ -474,9 +413,6 @@ mod tests {
         }
     }
 
-    /// AC-8: an older release's genuine signed list and file, served under a newer tag, are not
-    /// installed as the newer version: the file must carry the offered version in its name, as a
-    /// whole `-<version>-<os>-` token (a prefix of another version doesn't count).
     #[test]
     fn an_older_releases_signed_files_are_not_offered_as_a_newer_one() {
         let (signing, key) = test_key(1);
@@ -503,7 +439,6 @@ mod tests {
             assert_eq!(std::fs::read_dir(&dir).expect("dir").count(), 0, "{what}: nothing stays staged");
             let _ = std::fs::remove_dir_all(&dir);
         }
-        // the matching names still install, prereleases and every platform's file included
         for (offered, name) in [
             ("1.2.0-rc.1", "app-1.2.0-rc.1-windows-x64.msi"),
             ("1.1.0", "lightweight-app-1.1.0-macos-universal.dmg"),
@@ -533,8 +468,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The feed is not signed: a size it states above what an update may be is refused before the file is asked for,
-    /// rather than becoming the download's cap (a changed feed could otherwise fill the disk before the hash fails).
     #[test]
     fn a_feed_size_past_the_limit_never_lifts_the_cap() {
         let dir = scratch("feed-size");
@@ -547,7 +480,6 @@ mod tests {
         assert!(matches!(err, UpdateError::Verify(_)) && err.to_string().contains("more than an update may be"), "{err}");
         assert_eq!(hits.load(Ordering::SeqCst), 0, "the file was never asked for");
         assert!(!dir.join("app-2.0.0-windows-x64.msi.part").exists());
-        // at the limit it is the cap (here the real file is smaller, so the size check refuses it after the transfer)
         let u = update(&file, "app-2.0.0-windows-x64.msi", MAX_DOWNLOAD_BYTES, None);
         let err = download(&u, Some(&key), &client(), &dir, None, None).expect_err("wrong size");
         assert!(!err.to_string().contains("more than an update may be"), "{err}");
@@ -555,7 +487,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// No key, no download: the build cannot tell a genuine release from a swapped one.
     #[test]
     fn without_a_key_nothing_is_downloaded() {
         let dir = scratch("nokey");
@@ -577,7 +508,6 @@ mod tests {
         let (signing, key) = test_key(1);
         let bytes = vec![1u8; 5_000];
         let (url, _) = serve(signed(bytes, "app-2.0.0-windows-x64.msi", &signing));
-        // the release says 9 000 bytes; the server sends 5 000
         let u = update(&format!("{url}/app-2.0.0-windows-x64.msi"), "app-2.0.0-windows-x64.msi", 9_000, None);
         let err = download(&u, Some(&key), &client(), &dir, None, None).expect_err("must fail");
         assert!(matches!(err, UpdateError::Verify(_)), "{err}");
@@ -593,7 +523,6 @@ mod tests {
         let (url, file_hits) = serve(signed(bytes.clone(), "app-2.0.0-windows-x64.msi", &signing));
         let u = update(&format!("{url}/app-2.0.0-windows-x64.msi"), "app-2.0.0-windows-x64.msi", bytes.len() as u64, None);
         let first = download(&u, Some(&key), &client(), &dir, None, None).expect("first");
-        // the list is read again, the file is not: the verified copy is used as it is
         let again = download(&u, Some(&key), &client(), &dir, None, None).expect("second");
         assert_eq!(first, again);
         assert_eq!(file_hits.load(Ordering::SeqCst), 1, "one transfer");
@@ -606,7 +535,6 @@ mod tests {
         let dir = scratch("stale");
         let (signing, key) = test_key(1);
         let bytes: Vec<u8> = (0..9_000u32).map(|i| (i % 97) as u8).collect();
-        // what an earlier, different build left under the same name
         std::fs::write(dir.join("app-2.0.0-windows-x64.msi"), vec![0u8; bytes.len()]).expect("stale");
         let (url, _) = serve(signed(bytes.clone(), "app-2.0.0-windows-x64.msi", &signing));
         let u = update(&format!("{url}/app-2.0.0-windows-x64.msi"), "app-2.0.0-windows-x64.msi", bytes.len() as u64, None);
@@ -621,7 +549,6 @@ mod tests {
         let (signing, key) = test_key(1);
         let bytes: Vec<u8> = (0..20_000u32).map(|i| (i % 241) as u8).collect();
         let half = bytes.len() / 2;
-        // what an interrupted transfer left behind
         std::fs::write(dir.join("app-2.0.0-windows-x64.msi.part"), &bytes[..half]).expect("part");
         let (url, _) = serve(signed(bytes.clone(), "app-2.0.0-windows-x64.msi", &signing));
         let u = update(&format!("{url}/app-2.0.0-windows-x64.msi"), "app-2.0.0-windows-x64.msi", bytes.len() as u64, None);

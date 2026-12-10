@@ -1,10 +1,8 @@
-//! A catalog on disk (native): one folder with an entry-point file, the v4 store, the op log and
-//! the catalog's own settings; plus the catalog-level operations around it: new / open / recent,
-//! the v3 → v4 migration, backups, the integrity test and optimise.
+//! Native catalog directory layout: entry point, v4 `redb` store, op log, settings, backups, and v3->v4 migration.
 //!
 //! ```text
 //! My Catalog/
-//!   My Catalog.<catalog_ext>   entry point (what File → Libraries → Open Library… picks; JSON, see EntryFile)
+//!   My Catalog.<catalog_ext>   entry point (what File → Open Catalog… picks; JSON, see EntryFile)
 //!   catalog.redb               the v4 store (crate::db)
 //!   catalog.log                op log: undo journal, change feed, crash safety (crate::journal)
 //!   catalog.snap               a stub that makes builds before v4 refuse the folder, untouched
@@ -23,22 +21,18 @@ use crate::progress::{MigrationKind, MigrationPhase};
 use crate::store::FsStore;
 use crate::{Catalog, CatalogError, Journal, LoadReport, Result, Store};
 
-/// The catalog's own settings file, beside the entry point.
 pub const SETTINGS_FILE: &str = "catalog-settings.json";
-/// The default backup folder (inside the catalog folder).
 pub const BACKUPS_DIR: &str = "backups";
 
 fn ioe(e: std::io::Error) -> CatalogError {
     CatalogError::Io(e.to_string())
 }
 
-/// The entry-point file's content.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EntryFile {
-    /// [`lcc_brand::CATALOG_MAGIC`]: stable across product renames.
+    /// `lcc_brand::CATALOG_MAGIC`, stable across product renames.
     pub magic: String,
     pub version: u32,
-    /// The store file, relative to the folder.
     pub store: String,
 }
 
@@ -48,13 +42,11 @@ impl Default for EntryFile {
     }
 }
 
-/// The entry-point file of the catalog in `dir`: `<dir name>.<catalog_ext>`.
 pub fn entry_path(dir: &Path) -> PathBuf {
     let name = dir.file_name().map(|n| n.to_string_lossy().into_owned()).filter(|n| !n.is_empty()).unwrap_or_else(|| "catalog".into());
     dir.join(format!("{name}.{}", lcc_brand::CATALOG_EXT))
 }
 
-/// An entry-point file in `dir` (any name with a current or legacy catalog extension).
 pub fn find_entry(dir: &Path) -> Option<PathBuf> {
     let preferred = entry_path(dir);
     if preferred.is_file() {
@@ -65,8 +57,7 @@ pub fn find_entry(dir: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file() && p.extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x))))
 }
 
-/// The catalog folder for a path the user picked: the entry-point file or the folder itself.
-/// A folder must hold an entry point or catalog files.
+/// Resolve entry-point file or catalog directory to the catalog directory.
 pub fn resolve(path: &Path) -> Result<PathBuf> {
     if path.is_file() {
         let ext_ok = path.extension().and_then(|x| x.to_str()).is_some_and(|x| lcc_brand::catalog_exts().any(|c| c.eq_ignore_ascii_case(x)));
@@ -93,10 +84,8 @@ pub fn resolve(path: &Path) -> Result<PathBuf> {
     Err(CatalogError::Io(format!("{} not found", path.display())))
 }
 
-/// The largest entry-point file read: it holds a few short fields, so anything bigger is not one.
 pub(crate) const MAX_ENTRY_FILE: u64 = 64 << 10;
 
-/// The entry-point file's bytes, refused (not read whole) when larger than [`MAX_ENTRY_FILE`].
 fn read_entry_file(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     let file = std::fs::File::open(path).map_err(ioe)?;
@@ -108,8 +97,6 @@ fn read_entry_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Create a new, empty catalog: the folder `parent/name` (must not exist or be empty) with its
-/// entry point and store. Returns the entry-point path.
 pub fn create(parent: &Path, name: &str) -> Result<PathBuf> {
     let dir = create_folder(parent, name)?;
     let (j, _, _) = Journal::open(Box::new(FsStore::open(&dir).map_err(ioe)?))?;
@@ -117,8 +104,6 @@ pub fn create(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(entry_path(&dir))
 }
 
-/// The folder of a new catalog, `parent/name` (must not exist or be empty), created empty: opening
-/// it as a library then creates the catalog (with the demo photos, when asked for). Returns it.
 pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf> {
     let name = name.trim();
     if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
@@ -132,10 +117,7 @@ pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Whether opening the library folder `dir` will first migrate it from v3 (the JSON snapshot and
-/// log) to the v4 store: a one-time step that takes tens of seconds for a large library, which
-/// frontends run with a progress display ([`crate::progress::migration`]). Reads only the start
-/// of the snapshot.
+/// True if `dir` holds a v3 JSON catalog needing migration to v4 (reads only snapshot header).
 pub fn needs_migration(dir: &Path) -> bool {
     use std::io::Read;
     if dir.join(DB_FILE).exists() {
@@ -144,30 +126,24 @@ pub fn needs_migration(dir: &Path) -> bool {
     let mut head = [0u8; 64];
     let snap = std::fs::File::open(dir.join(SNAPSHOT)).ok().and_then(|mut f| f.read(&mut head).ok()).map(|n| head.get(..n).unwrap_or(&[]).to_vec());
     match snap {
-        // another app's catalog is never upgraded (in place) as if it were this app's
+        // Never upgrade another app's catalog in place.
         Some(start) => !start.starts_with(STUB.trim_end().as_bytes()) && foreign_format(dir).is_none(),
         None => std::fs::metadata(dir.join(LOG)).is_ok_and(|m| m.len() > 0),
     }
 }
 
-/// The catalog format named by the library folder `dir`, when it is not one this app reads:
-/// a catalog made by another app, e.g. the upstream app this one was forked from (`None` for
-/// this app's own catalogs, an empty or missing folder, or a snapshot without a readable header).
-/// Reads only the start of the snapshot; never modifies anything.
+/// Returns foreign `"format"` string if `catalog.snap` belongs to another app; `None` otherwise.
 pub fn foreign_format(dir: &Path) -> Option<String> {
     use std::io::Read;
     let mut head = vec![0u8; 512];
     let n = std::fs::File::open(dir.join(SNAPSHOT)).ok()?.read(&mut head).ok()?;
     let head = String::from_utf8_lossy(head.get(..n)?).into_owned();
-    // `{"format":"…"` starts every snapshot this app or its ancestors wrote
     let rest = head.split_once("\"format\"")?.1.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
     let format = rest.split_once('"')?.0;
     (format != crate::journal::FORMAT && format != crate::journal::V4_FORMAT).then(|| format.to_string())
 }
 
-/// Migrate the library folder `dir` from v3 to the v4 store if it needs it ([`needs_migration`]),
-/// without loading it: `Ok(true)` when it was migrated. Progress shows in
-/// [`crate::progress::migration`] meanwhile. Opening the folder afterwards is a plain v4 open.
+/// Migrate v3 -> v4 if needed; returns `Ok(true)` if migrated.
 pub fn migrate(dir: &Path) -> Result<bool> {
     if !needs_migration(dir) {
         return Ok(false);
@@ -177,16 +153,7 @@ pub fn migrate(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Bring the v4 store of the library in `dir` up to this build's format version without opening
-/// the library — the step [`Journal::open_v4`] otherwise does while it opens one: a log a newer
-/// build wrote to is refused first, then the store, its log and the stub are copied and verified
-/// to `backups/before-v<N> <time>/` ([`crate::upgrade_backup`]) and only then is the store marked
-/// with this version, so the build that made it can still open the copy. Split out so a frontend
-/// can run it on a worker thread and show [`crate::progress::migration`] (the copy is nearly all
-/// of the wait after an update, byte for byte over a store that can be gigabytes) while the
-/// opening that follows — in the session, on the interface's thread — finds the current version
-/// and is quick. `Ok(false)`: nothing to do (no store, or already this version). The library
-/// must be locked by the caller ([`crate::lock`]).
+/// Upgrade v4 store to current `VERSION` with pre-upgrade backup; caller must hold `crate::lock`.
 pub fn prepare_upgrade(dir: &Path) -> Result<bool> {
     prepare_upgrade_inner(dir).map_err(|e| match e {
         CatalogError::Corrupt(m) => CatalogError::Corrupt(format!("{m}. {}", backup_hint(dir))),
@@ -211,9 +178,7 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
         crate::journal::refuse_newer_records_in(std::io::BufReader::new(file))?;
     }
     let _running = crate::progress::Running::start(MigrationKind::FormatBump, dir.display().to_string());
-    // copy first: the store, its log and stub as the older build left them, checked, before
-    // anything of the library is written (the store is closed meanwhile, so the copy is the file
-    // as it is on disk)
+    // Close db before copying so on-disk file is quiescent.
     drop(db);
     crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &[DB_FILE, LOG, SNAPSHOT])?;
     db = CatalogDb::open(&db_path)?;
@@ -231,7 +196,6 @@ fn prepare_upgrade_inner(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Open the catalog at `path` (entry point or folder): migrating a v3 library on the way.
 pub fn open(path: &Path) -> Result<(Journal, Catalog, LoadReport)> {
     let dir = resolve(path)?;
     Journal::open(Box::new(FsStore::open(&dir).map_err(ioe)?))
@@ -247,19 +211,11 @@ fn write_entry_if_missing(dir: &Path) {
     }
 }
 
-/// The stub `catalog.snap` of a v4 folder: builds before v4 read its header, see a format they
-/// don't know and refuse the folder without touching it.
+/// Stub `catalog.snap` in v4 folders to make pre-v4 builds refuse the directory.
 const STUB: &str = "{\"format\":\"lcc-catalog-db\",\"version\":4,\"store\":\"catalog.redb\"}\n";
 
 impl Journal {
-    /// Open the library in `dir` with the v4 store, creating it, or migrating a v3 library
-    /// (JSON snapshot + log) first: its files are copied and verified to `backups/before-v<N> <time>/`
-    /// ([`crate::upgrade_backup`]), the
-    /// store is built in a temporary file and renamed into place only once complete, so a crash
-    /// at any point leaves either the v3 library (migrated again next time) or the v4 one.
-    ///
-    /// A damaged store is a [`CatalogError::Corrupt`] that names where this catalog's backups are
-    /// (the newest one, when there is one), so the user can restore it.
+    /// Open or create v4 store in `dir` (migrating v3 if needed); attaches backup hint to `Corrupt` errors.
     pub fn open_v4(store: Box<dyn Store>, dir: &Path) -> Result<(Journal, Catalog, LoadReport)> {
         Self::open_v4_inner(store, dir).map_err(|e| match e {
             CatalogError::Corrupt(m) => CatalogError::Corrupt(format!("{m}. {}", backup_hint(dir))),
@@ -313,21 +269,10 @@ impl Journal {
             log::warn!("{}: {}", db_path.display(), r.message);
         }
         let log = store.read(LOG).map_err(ioe)?;
-        // An older build wrote the store: mark it with this build's format before anything is
-        // appended to the log, as the JSON snapshot is upgraded, so the older build refuses the
-        // library from then on instead of dropping what it doesn't know. Refused when that fails:
-        // opened anyway, the log could gain records the older build then drops. A log a newer
-        // build wrote to is refused first, untouched, as the replay would refuse it.
         let stored = db.version();
         if stored < crate::journal::VERSION {
             crate::journal::refuse_newer_records(log.as_deref().unwrap_or_default())?;
-            // copy first: the store, its log and stub as the older build left them, checked, before
-            // anything of the library is written (`CatalogDb` holds the file open only for each
-            // operation, so the copy is the file as it is on disk). The loaded `db` is kept, not
-            // reopened: its baseline is what the first checkpoint compares against (a reopened one
-            // has none, so nothing deleted from now on would be removed from the store), and it
-            // knows which records the load skipped. A store changed meanwhile is still caught: its
-            // generation no longer matches, and the next checkpoint treats it as changed.
+            // Backup before bumping version; keep loaded `db` so checkpoint retains its baseline.
             let kept = crate::upgrade_backup::keep_copy(dir, stored, crate::journal::VERSION, &[DB_FILE, LOG, SNAPSHOT])?;
             report.upgrade_backup = Some(kept);
             db.mark_version().map_err(|e| match e {
@@ -350,10 +295,6 @@ impl Journal {
     }
 }
 
-/// The newest backup of the library in `dir`, by name (backup folders are named by their sortable
-/// UTC time): one of its scheduled backups ([`BackupFolder::Scheduled`], the test pruning uses), or
-/// a copy kept before an upgrade when the backup root is the library's own `backups` folder (where
-/// those copies are made).
 pub fn latest_backup(dir: &Path) -> Option<PathBuf> {
     let settings = CatalogSettings::load(dir);
     let root = settings.backup_root(dir);
@@ -371,27 +312,17 @@ pub fn latest_backup(dir: &Path) -> Option<PathBuf> {
         .max_by(|a, b| a.file_name().cmp(&b.file_name()))
 }
 
-/// Folders looked at in a backup root, at most.
 const MAX_BACKUP_SCAN: usize = 100_000;
 
-/// What a folder in a backup root is to one library ([`backup_folder`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackupFolder {
-    /// One of its scheduled backups ([`Journal::backup`]): pruned to the newest `keep`.
+    /// Scheduled backup (`<stamp>[-N]`); pruned to `keep`.
     Scheduled,
-    /// A copy kept before an upgrade (`before-v<N> <time>`, `crate::upgrade_backup`): never pruned.
+    /// Pre-upgrade backup (`before-v<N> <stamp>`); never pruned.
     BeforeUpgrade,
 }
 
-/// Whether `folder` is a backup of the library whose id is `id`, and which kind. A scheduled backup
-/// is a real folder (not a link) named by [`stamp`] (with a `-<n>` suffix when two were made in one
-/// second), holding a store or a v3 snapshot, whose copy of the catalog settings names the library
-/// `id`. One that names no library at all (made before backups recorded it) counts only in the
-/// library's own `backups` folder (`own_root`), where no other library writes. A copy kept before an
-/// upgrade has no settings of its own: it is recognised by its name and contents only, and callers
-/// decide whether its folder makes it this library's. Anything else (another library kept in the
-/// folder, another library's backups in a shared folder, any other folder) is `None`: never pruned,
-/// never offered to restore.
+/// Classify `folder` as a backup of library `id` (`None` if foreign, symlink, or invalid).
 pub(crate) fn backup_folder(folder: &Path, id: Option<&str>, own_root: bool) -> Option<BackupFolder> {
     let meta = std::fs::symlink_metadata(folder).ok()?;
     if !meta.is_dir() || !(folder.join(DB_FILE).is_file() || folder.join(SNAPSHOT).is_file()) {
@@ -413,7 +344,6 @@ pub(crate) fn backup_folder(folder: &Path, id: Option<&str>, own_root: bool) -> 
     }
 }
 
-/// `name` is a time as [`stamp`] writes it (`2026-10-10 153005`), optionally followed by `-<n>`.
 pub(crate) fn is_stamp(name: &str) -> bool {
     const LEN: usize = "2026-10-10 153005".len();
     let (Some(time), Some(rest)) = (name.get(..LEN), name.get(LEN..)) else { return false };
@@ -421,8 +351,6 @@ pub(crate) fn is_stamp(name: &str) -> bool {
     suffix_ok && chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H%M%S").is_ok()
 }
 
-/// A [`stamp`] name's time and number (`2026-10-10 153005` is 1, `2026-10-10 153005-2` is 2), the order
-/// backups of one library were made in; `None` for any other name.
 pub(crate) fn stamp_order(name: &str) -> Option<(&str, u32)> {
     const LEN: usize = "2026-10-10 153005".len();
     if !is_stamp(name) {
@@ -433,8 +361,6 @@ pub(crate) fn stamp_order(name: &str) -> Option<(&str, u32)> {
     Some((time, n))
 }
 
-/// The library id a backup folder's copy of the catalog settings names (`None`: none, or the file is
-/// missing, too large to be ours, or unreadable).
 fn backup_library_id(folder: &Path) -> Option<String> {
     #[derive(Deserialize)]
     struct Named {
@@ -450,8 +376,7 @@ fn backup_library_id(folder: &Path) -> Option<String> {
     named.library_id.filter(|id| !id.is_empty())
 }
 
-/// The library in `dir`'s stable id (its catalog settings' `libraryId`), made and saved the first
-/// time; an error when it has none and it can't be saved.
+/// Return or generate+persist `libraryId` in `catalog-settings.json`.
 pub fn ensure_library_id(dir: &Path) -> Result<String> {
     use std::hash::{Hash, Hasher};
     let mut settings = CatalogSettings::load(dir);
@@ -468,7 +393,6 @@ pub fn ensure_library_id(dir: &Path) -> Result<String> {
     Ok(id)
 }
 
-/// Where to restore the library in `dir` from, for an error message.
 pub fn backup_hint(dir: &Path) -> String {
     match latest_backup(dir) {
         Some(b) => format!("The newest backup of this catalog is in {}", b.display()),
@@ -476,18 +400,12 @@ pub fn backup_hint(dir: &Path) -> String {
     }
 }
 
-/// What was wrong with a settings file, to tell the user (the host words it).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsProblem {
-    /// It didn't parse and was moved aside to the file named `kept`; the defaults stand in.
     SetAside { kept: String },
-    /// It couldn't be read, or didn't parse and couldn't be moved aside (`reason`): the defaults
-    /// stand in for now, and the file is never overwritten while it is there.
     Unreadable { reason: String },
 }
 
-/// A JSON settings file: `Ok(None)` when there is none, `Err` with the reason when it is there but
-/// can't be read or doesn't parse (nothing is changed on disk).
 fn read_settings<T: serde::de::DeserializeOwned>(file: &Path) -> std::result::Result<Option<T>, (bool, String)> {
     let bytes = match std::fs::read(file) {
         Ok(b) => b,
@@ -511,9 +429,7 @@ fn load_settings<T: serde::de::DeserializeOwned>(file: &Path) -> (Option<T>, Opt
     }
 }
 
-/// Writes a settings file, unless one is there that can't be read or doesn't parse: that is the
-/// user's, not to be replaced by defaults that only stood in for it. "Parses" means as `T`, the
-/// file's own shape: well-formed JSON of another shape (`{"keepBackups":"lots"}`) is refused too.
+/// Writes settings; refuses if existing file is unreadable/unparseable (never overwrites user data with defaults).
 fn save_settings<T: serde::de::DeserializeOwned>(file: &Path, body: &[u8]) -> Result<()> {
     if let Err((_, why)) = read_settings::<T>(file) {
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -522,8 +438,6 @@ fn save_settings<T: serde::de::DeserializeOwned>(file: &Path, body: &[u8]) -> Re
     crate::safe_file::write_atomic(file, body).map_err(ioe)
 }
 
-/// Renames the damaged `file` to `<name>.corrupt-<unix time>` (a free name: `-2`, `-3`, … when
-/// that is taken) next to it; the new path.
 fn set_aside(file: &Path) -> std::io::Result<PathBuf> {
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let base = format!("{name}.corrupt-{}", now_secs());
@@ -537,19 +451,16 @@ fn set_aside(file: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "too many damaged copies already kept"))
 }
 
-/// Seconds since the Unix epoch (0 if the clock is before it).
 pub fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// `2026-10-10 153005` (UTC): sortable, valid in file names on every platform.
 pub(crate) fn stamp(secs: i64) -> String {
     crate::dates::civil(secs).replace('T', " ").replace(':', "")
 }
 
-/// v3 → v4: back up, load the JSON library, write the store, put the stub in place.
+/// Migrate v3 JSON snapshot+log -> v4 `redb` store with backup.
 fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, CatalogDb, u32, PathBuf)> {
-    // another app's catalog: refused before anything (the backup folder included) is written
     if let Some(f) = foreign_format(dir) {
         return Err(CatalogError::Foreign(format!("{SNAPSHOT}: format {f:?}")));
     }
@@ -586,7 +497,7 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
         t.elapsed().as_secs_f64() * 1e3,
         backup.display()
     );
-    // the store holds every op up to `seq`: the log's records are stale now
+    // Store holds all ops up to `seq`; clear v3 log and write v4 stub.
     store.write_atomic(SNAPSHOT, STUB.as_bytes()).map_err(ioe)?;
     store.write_atomic(LOG, b"").map_err(ioe)?;
     Ok((store, CatalogDb::open(&dir.join(DB_FILE))?, from, backup))
@@ -594,29 +505,22 @@ fn migrate_v3(store: Box<dyn Store>, dir: &Path) -> Result<(Box<dyn Store>, Cata
 
 // ---- recent catalogs
 
-/// The recent list of older versions (most recent first, in `recent-catalogs.json`): read once, to
-/// carry its libraries over into the app's one recent list (issue #871).
+/// Legacy `recent-catalogs.json` (issue #871).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecentCatalogs {
     pub paths: Vec<PathBuf>,
-    /// The catalog older versions opened at startup instead of the last one (not carried over).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<PathBuf>,
-    /// Older versions showed their catalog chooser at startup (carried over as At launch: Ask me).
     #[serde(default)]
     pub prompt_at_startup: bool,
 }
 
-/// Entries kept in the list.
 pub const RECENT_MAX: usize = 10;
 
 impl RecentCatalogs {
-    /// `recent-catalogs.json` in the settings folder `settings` (the host resolves it, e.g.
-    /// `lcc_engine::config::recent_catalogs_file`, so `<PREFIX>_CONFIG_DIR` and portable mode apply).
     pub fn file_in(settings: &Path) -> PathBuf {
         settings.join("recent-catalogs.json")
     }
-    /// The list in `file` (empty if missing or unusable: never an error; the problem is logged).
     pub fn load(file: &Path) -> RecentCatalogs {
         let (r, problem) = RecentCatalogs::load_checked(file);
         if let Some(p) = problem {
@@ -624,14 +528,10 @@ impl RecentCatalogs {
         }
         r
     }
-    /// The list in `file`, and what was wrong with it: one that doesn't parse is moved aside to
-    /// `recent-catalogs.json.corrupt-<unix time>`; one that can't be read is left alone (and
-    /// [`RecentCatalogs::save`] then refuses to overwrite it).
     pub fn load_checked(file: &Path) -> (RecentCatalogs, Option<SettingsProblem>) {
         let (r, problem) = load_settings(file);
         (r.unwrap_or_default(), problem)
     }
-    /// Writes the list; refused while `file` is there but can't be read or doesn't parse.
     pub fn save(&self, file: &Path) -> Result<()> {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent).map_err(ioe)?;
@@ -639,7 +539,6 @@ impl RecentCatalogs {
         let body = serde_json::to_vec_pretty(self).map_err(|e| CatalogError::Io(e.to_string()))?;
         save_settings::<RecentCatalogs>(file, &body)
     }
-    /// Move `path` (an entry point) to the top.
     pub fn touch(&mut self, path: &Path) {
         self.paths.retain(|p| p != path);
         self.paths.insert(0, path.to_path_buf());
@@ -648,11 +547,9 @@ impl RecentCatalogs {
     pub fn remove(&mut self, path: &Path) {
         self.paths.retain(|p| p != path);
     }
-    /// The entries that still exist.
     pub fn existing(&self) -> Vec<PathBuf> {
         self.paths.iter().filter(|p| p.exists()).cloned().collect()
     }
-    /// What to open at startup: `None` = show the chooser (asked for, Alt held, or nothing to open).
     pub fn startup(&self, alt_held: bool) -> Option<PathBuf> {
         if alt_held || self.prompt_at_startup {
             return None;
@@ -687,51 +584,41 @@ impl BackupSchedule {
     }
 }
 
-/// The catalog's own settings (`catalog-settings.json`).
+/// `catalog-settings.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CatalogSettings {
     pub backup: BackupSchedule,
-    /// Where backups go; `None`: `backups/` in the catalog folder.
     pub backup_dir: Option<PathBuf>,
-    /// Backups kept (older ones are deleted); 0 = keep all.
+    /// 0 = keep all.
     pub keep_backups: usize,
-    /// When the last backup finished (seconds since the Unix epoch).
     pub last_backup: Option<i64>,
-    /// What the catalog was at the last backup ([`Journal::backup_mark`]): an exit with nothing
-    /// changed since needs no backup, and isn't asked for one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup_mark: Option<String>,
-    /// Test integrity before a backup.
     pub test_integrity: bool,
-    /// Optimise after a backup.
     pub optimize: bool,
-    /// Treat JPEGs next to raw files as companions of the raw (issue #1692): at import, a JPEG
-    /// with a raw's name beside it is not a photo of its own but the raw's companion (one
-    /// thumbnail, one face scan, one set of metadata). Unchecked, JPEGs import as separate
-    /// photos. As Lightroom Classic's default (its option is phrased the other way round).
+    /// Treat sidecar JPEGs as raw companions rather than separate photos (issue #1692; default true).
     pub raw_jpeg_companions: bool,
-    /// The preview store's settings (standard size, 1:1 discard, previews at import). Owned by
-    /// the engine (`library.previewSettings`); kept opaque here so the catalog needn't know them.
+    /// Opaque preview settings owned by `lcc_engine`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previews: Option<serde_json::Value>,
-    /// A stable id of this library, made when first needed: what keeps data held outside it, by
-    /// photo id (plug-in data), apart from other libraries' (photo ids are only unique within one).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library_id: Option<String>,
+    /// How this catalog's windows were last left (Primary and Secondary Display size, place, screen mode), to reopen
+    /// them so. Interface-owned, kept opaque (any JSON reads, so a value of another shape never costs other settings).
+    /// Here, not in the library's `prefs.json` that [`Journal::backup_mark`] reads: a moved window is not a change to
+    /// back up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<serde_json::Value>,
 }
 
 impl Default for CatalogSettings {
-    /// The defaults a library without a settings file (or without a field in it, via the serde
-    /// `default` on the container) stands in with. `raw_jpeg_companions` is on: JPEGs beside
-    /// raws are companions of the raw (issue #1692), as Lightroom Classic defaults to.
     fn default() -> Self {
         CatalogSettings { raw_jpeg_companions: true, ..CatalogSettings::empty() }
     }
 }
 
 impl CatalogSettings {
-    /// Every setting off/absent ([`Default`] turns the ones on that should be).
     fn empty() -> Self {
         CatalogSettings {
             backup: BackupSchedule::default(),
@@ -744,13 +631,10 @@ impl CatalogSettings {
             previews: None,
             library_id: None,
             raw_jpeg_companions: false,
+            windows: None,
         }
     }
 
-    /// The settings in `dir`; [`CatalogSettings::new_library`] when there are none or the file
-    /// can't be used (logged). Changes nothing on disk: opening the library
-    /// ([`CatalogSettings::load_checked`]) is what moves a damaged file aside and tells the user,
-    /// and [`CatalogSettings::save`] never overwrites a file it couldn't read.
     pub fn load(dir: &Path) -> CatalogSettings {
         match read_settings(&dir.join(SETTINGS_FILE)) {
             Ok(s) => s.unwrap_or_else(CatalogSettings::new_library),
@@ -761,27 +645,18 @@ impl CatalogSettings {
         }
     }
 
-    /// The settings a new library starts with: backups kept (10) and tested.
     pub fn new_library() -> CatalogSettings {
         CatalogSettings { keep_backups: 10, test_integrity: true, raw_jpeg_companions: true, ..CatalogSettings::default() }
     }
 
-    /// The settings in `dir`, and what was wrong with its file, to tell the user. A missing file
-    /// gives [`CatalogSettings::new_library`] and no problem. A file that doesn't parse is moved
-    /// aside to `catalog-settings.json.corrupt-<unix time>` (so the next load doesn't report it
-    /// again) and the new-library defaults are used; so are they when the file can't be read: it
-    /// is left where it is, and [`CatalogSettings::save`] refuses to overwrite it.
     pub fn load_checked(dir: &Path) -> (CatalogSettings, Option<SettingsProblem>) {
         let (s, problem) = load_settings(&dir.join(SETTINGS_FILE));
         (s.unwrap_or_else(CatalogSettings::new_library), problem)
     }
-    /// Writes the settings; refused while the file is there but can't be read or doesn't parse
-    /// (the defaults that stood in for it never replace the user's settings).
     pub fn save(&self, dir: &Path) -> Result<()> {
         let body = serde_json::to_vec_pretty(self).map_err(|e| CatalogError::Io(e.to_string()))?;
         save_settings::<CatalogSettings>(&dir.join(SETTINGS_FILE), &body)
     }
-    /// A backup is due on exit at `now`.
     pub fn backup_due(&self, now: i64) -> bool {
         match (self.backup.interval_secs(), self.last_backup) {
             (None, _) => false,
@@ -789,8 +664,6 @@ impl CatalogSettings {
             (Some(every), Some(last)) => now.saturating_sub(last) >= every,
         }
     }
-    /// A backup is due on exit at `now` and the catalog changed since the last one: `mark` is what
-    /// it is now ([`Journal::backup_mark`]; `None`, unknown: changed).
     pub fn backup_wanted(&self, now: i64, mark: Option<&str>) -> bool {
         self.backup_due(now) && (mark.is_none() || self.backup_mark.as_deref() != mark)
     }
@@ -802,8 +675,7 @@ impl CatalogSettings {
 /// prefs.json larger than this counts by its size in [`Journal::backup_mark`] (ours are far smaller).
 const MAX_MARKED_FILE: u64 = 256 << 20;
 
-/// FNV-1a, 64-bit: a hash that stays the same across builds and platforms (std's `DefaultHasher`
-/// may change between Rust releases), for [`Journal::backup_mark`].
+/// Stable 64-bit FNV-1a hash for `Journal::backup_mark`.
 struct Fnv(u64);
 
 impl Default for Fnv {
@@ -820,16 +692,12 @@ impl Fnv {
     }
 }
 
-/// What [`Journal::check_integrity`] found.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IntegrityReport {
-    /// The store's pages all check out.
     pub store_ok: bool,
-    /// Photos in the store vs in memory (after a checkpoint they must match).
     pub stored_photos: u64,
     pub photos: u64,
-    /// Album / stack references to photos that don't exist.
     pub dangling_refs: usize,
     /// Records of the store the load could not read (of any kind: photos, collections, stacks, previews), as counted
     /// when the library opened. They are left out of what the library shows and kept as they are in the store.
@@ -845,7 +713,6 @@ impl IntegrityReport {
     }
 }
 
-/// What optimise did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OptimizeReport {
@@ -899,9 +766,7 @@ impl Journal {
         Ok(OptimizeReport { bytes_before: before, bytes_after: file_len(&path), ms: t.elapsed().as_secs_f64() * 1e3 })
     }
 
-    /// What the catalog is now, for telling whether anything changed since its last backup: the
-    /// position of its last op and the contents of the library's prefs.json (its presets and
-    /// habits, which a backup copies too). Equal marks: nothing to back up.
+    /// Stable mark of `(seq, prefs.json)` to detect changes since last backup.
     pub fn backup_mark(&self) -> Result<String> {
         let dir = self.db_dir()?;
         let mut h = Fnv::default();
@@ -916,11 +781,7 @@ impl Journal {
         Ok(format!("{}:{:016x}", self.seq(), h.0))
     }
 
-    /// Back up the catalog into `root/<time>/` (a checkpoint first, so the copy holds every op;
-    /// the copy is then opened and integrity-tested). The copy of the catalog settings names the
-    /// library (its id is made first if it has none), which is what tells this library's backups
-    /// from anything else in `root`. Keeps the newest `keep` of this library's backups (0 = all).
-    /// Returns the backup folder (a new one: `<time>-2`, … when `<time>` is taken).
+    /// Backup catalog to `root/<stamp>[-N]/`, verify integrity, and prune to `keep` (0 = keep all).
     pub fn backup(&mut self, catalog: &Catalog, root: &Path, keep: usize) -> Result<PathBuf> {
         self.snapshot(catalog)?;
         let dir = self.db_dir()?;
@@ -960,9 +821,6 @@ impl Journal {
         Ok(dest)
     }
 
-    /// The exit-time step: back up if the schedule says so and the catalog changed since the last
-    /// backup (with the integrity test and optimise when set). `Ok(None)`: not due, or nothing
-    /// changed.
     pub fn backup_if_due(&mut self, catalog: &Catalog) -> Result<Option<PathBuf>> {
         let dir = self.db_dir()?;
         let s = CatalogSettings::load(&dir);
@@ -988,10 +846,7 @@ impl Journal {
     }
 }
 
-/// A new folder `root/<time>` (or `<time>-2`, … when taken: two libraries can share a backup
-/// folder, and one library can be backed up twice in a second). Never an existing folder.
-/// Past every name already used for `time` (another library's, or one pruned and named again), so a
-/// newer backup never takes a name that sorts before an older one's ([`stamp_order`]).
+/// Create unique `root/<time>[-N]` folder sorting after all existing backups for `time`.
 fn new_backup_folder(root: &Path, time: &str) -> Result<PathBuf> {
     let first = std::fs::read_dir(root)
         .ok()
@@ -1012,10 +867,7 @@ fn new_backup_folder(root: &Path, time: &str) -> Result<PathBuf> {
     Err(CatalogError::Io(format!("no free backup folder name for {time} in {}", root.display())))
 }
 
-/// Delete all but the newest `keep` of the scheduled backups in `root` of the library whose id is
-/// `id` ([`backup_folder`]; `own_root`: `root` is the library's own `backups` folder). Nothing else
-/// in `root` is touched: a copy kept before an upgrade (what an older version opens), another
-/// library's backups, a library or any other folder kept there.
+/// Delete oldest scheduled backups of `id` beyond `keep`; leaves pre-upgrade and foreign backups untouched.
 fn prune_backups(root: &Path, keep: usize, id: &str, own_root: bool) {
     let Ok(rd) = std::fs::read_dir(root) else { return };
     let mut dirs: Vec<PathBuf> = rd

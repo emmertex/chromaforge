@@ -9,6 +9,7 @@ mod activity;
 pub mod alternatives;
 mod before;
 pub(crate) mod browse;
+mod cable;
 pub mod camera_looks;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod catalog;
@@ -319,6 +320,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
     SPECS.get_or_init(|| {
         let mut v = Vec::new();
         v.extend(edit::specs());
+        v.extend(cable::specs());
         v.extend(library::specs());
         v.extend(alternatives::specs());
         v.extend(collections::specs());
@@ -482,6 +484,20 @@ pub(crate) fn photo_id(p: &Value, cmd: &str) -> Result<Option<lcc_catalog::Photo
     }
 }
 
+/// Undo steps added since [`Session::undo_mark`] was `mark` (as many as the undo history still holds).
+pub(crate) fn steps_since(s: &Session, mark: u64) -> usize {
+    usize::try_from(s.undo_mark().wrapping_sub(mark)).unwrap_or(usize::MAX).min(s.undo.len())
+}
+
+/// Undoes the last `steps` undo steps, leaving no redo.
+pub(crate) fn take_back_steps(s: &mut Session, steps: usize) -> std::result::Result<(), String> {
+    for _ in 0..steps {
+        s.undo_step().map_err(|e| e.to_string())?;
+        s.redo.pop();
+    }
+    Ok(())
+}
+
 pub(crate) fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.into(), msg: msg.into() }
 }
@@ -528,6 +544,121 @@ pub(crate) fn f64_or(p: &Value, key: &str, d: f64) -> f64 {
 pub(crate) fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
     p.get(key).and_then(Value::as_str)
 }
+/// Text parameter: absent/null is `None`; a supplied non-text is an error, never "absent" (`{"name": 5}` isn't missing).
+pub(crate) fn str_opt<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(v) => Err(bad(cmd, format!("`{key}` must be text, got {v}"))),
+    }
+}
+/// Like [`str_opt`], but absent/null is an error too.
+pub(crate) fn str_req<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<&'a str> {
+    str_opt(p, key, cmd)?.ok_or_else(|| bad(cmd, format!("missing `{key}`")))
+}
+/// List of texts from `p[key]` (absent/null: `None`); anything else, including a non-text entry, is an error, not
+/// skipped.
+pub(crate) fn str_list_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<Vec<String>>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, format!("`{key}` must be a list of texts, not {v}"))))
+            .collect::<Result<Vec<_>>>()
+            .map(Some),
+        Some(other) => Err(bad(cmd, format!("`{key}` must be a list of texts, not {other}"))),
+    }
+}
+/// Files a command names: `paths` (list of texts) and/or `path` (text), in that order. Neither given is an error, as is
+/// a wrong-type `path`/`paths` or non-text list entry: nothing is skipped.
+pub(crate) fn paths_param(p: &Value, cmd: &str) -> Result<Vec<String>> {
+    let mut paths = str_list_opt(p, "paths", cmd)?.unwrap_or_default();
+    match p.get("path") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(x)) => paths.push(x.clone()),
+        Some(other) => return Err(bad(cmd, format!("`path` must be a file path, not {other}"))),
+    }
+    if paths.is_empty() {
+        return Err(bad(cmd, "missing `path` / `paths`"));
+    }
+    Ok(paths)
+}
+/// Reads the regular file at `path`, at most `cap` bytes (pipe/device refused, not read; see [`crate::bounded_read`]);
+/// the error names the file kind (`what`: "curve preset") and reports an over-cap file in MB.
+pub(crate) fn read_file_capped(path: &str, cap: u64, what: &str) -> std::result::Result<Vec<u8>, String> {
+    crate::bounded_read::read_bounded(std::path::Path::new(path), cap).map_err(|e| match e {
+        crate::bounded_read::ReadError::TooLarge(len) => format!("too large for a {what} file ({} MB)", len >> 20),
+        e => e.to_string(),
+    })
+}
+
+// ---------- the user's named lists (saved crop ratios, point-curve presets): one rule for "the same name"
+
+/// Max entries of a user's named list in prefs.json (saved ratios, point-curve presets): one number so lists can't
+/// drift apart. (Remembered objects keep their own: `concepts_store::MAX_CONCEPTS`.)
+pub(crate) const MAX_USER_LIST_ENTRIES: usize = 500;
+
+/// `name` as the named lists compare names: Unicode lower-cased (`É` = `é`); the standard library has no full case
+/// folding (`ß` stays distinct from `ss`). Trim first (see [`name_param`]).
+pub(crate) fn name_key(name: &str) -> String {
+    name.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Whether `a` and `b` are the same name for a named list ([`name_key`]).
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    name_key(a) == name_key(b)
+}
+
+/// Why a (trimmed) name can't be used for a named list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NameFault {
+    Empty,
+    /// Over the list's limit, in characters.
+    TooLong,
+    /// Newline, tab or other control character.
+    ControlCharacters,
+}
+
+/// Faults of `name` (already trimmed) for a list with names of at most `max_chars` characters: empty, too long (in
+/// characters; `max_chars` itself is fine), control character. Not a built-in's name: that is each list's own set.
+pub(crate) fn name_fault(name: &str, max_chars: usize) -> Option<NameFault> {
+    if name.is_empty() {
+        Some(NameFault::Empty)
+    } else if name.chars().count() > max_chars {
+        Some(NameFault::TooLong)
+    } else if name.chars().any(char::is_control) {
+        Some(NameFault::ControlCharacters)
+    } else {
+        None
+    }
+}
+
+/// `name` parameter of a named-list command: a trimmed non-empty text. Absent, null or blank is "missing `name`"; a
+/// non-text says so (`{"name": 5}`).
+pub(crate) fn name_param(p: &Value, cmd: &str) -> Result<String> {
+    let name = str_req(p, "name", cmd)?.trim();
+    if name.is_empty() {
+        return Err(bad(cmd, "missing `name`"));
+    }
+    Ok(name.to_string())
+}
+
+/// Writes prefs.json after `field` of the session changed, or restores `before` if the write fails: the menu's list is
+/// the list the write was asked to save. One mechanism for user lists in prefs.json (saved ratios, point-curve presets)
+/// so they fail alike.
+///
+/// Limits: `save_prefs` writes the app store, then prefs.json, and says only that something failed; when the first
+/// write landed and the second didn't, the list is restored in memory while shared.json already holds the new one (a
+/// later save overwrites it with the restored list). prefs.json lists not routed through here (filter presets, mask
+/// effects, metadata/export presets, LUT profiles, `library.holdView`) keep a change in memory when the write fails.
+pub(crate) fn save_prefs_or_restore<T>(s: &mut Session, field: fn(&mut Session) -> &mut T, before: T) -> Result<()> {
+    if let Err(e) = s.save_prefs() {
+        *field(s) = before;
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub(crate) fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
 }

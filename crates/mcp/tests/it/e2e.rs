@@ -139,7 +139,6 @@ fn headless_set_exposure_and_render() {
 fn import_render_export_real_file() {
     let dir = std::env::temp_dir().join(format!("lcc-mcp-e2e-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("sub")).unwrap();
-    // A synthetic gradient PNG to import.
     let img = lcc_raster::Rgba8::from_fn(96, 64, |x, y| [(x * 2) as u8, (y * 3) as u8, 128, 255]);
     lcc_mcp::write_image(&dir.join("sub/gradient.png"), &img, 90).unwrap();
     let out = dir.join("out.jpg");

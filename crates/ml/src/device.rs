@@ -3,7 +3,6 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-/// What the user asked for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Preference {
     /// The GPU when there is a usable one, else the CPU.
@@ -31,7 +30,6 @@ impl Preference {
     }
 }
 
-/// The kind of device a job runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Gpu,
@@ -47,7 +45,6 @@ impl Kind {
     }
 }
 
-/// The device the queue runs its jobs on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {
     pub kind: Kind,

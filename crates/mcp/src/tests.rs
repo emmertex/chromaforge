@@ -138,7 +138,6 @@ fn path_writes_never_replace_an_original() {
     let e = b.call("app.export", json!({"ids": [id], "path": path})).unwrap_err();
     assert!(e.contains("never writes over an original"), "{e}");
     assert_eq!(std::fs::read(&orig).unwrap(), png, "the original is untouched");
-    // another path still works
     let r = call_tool(&mut b, "render_photo", &json!({"id": id, "path": base.join("render.png").to_string_lossy()}));
     assert!(!r.is_error, "{r:?}");
     let _ = std::fs::remove_dir_all(&base);
@@ -290,13 +289,10 @@ fn export_adds_to_apple_photos_where_there_is_photos() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Review of #236: a one-shot process (`lcc-cli run`, an MCP server reaching EOF) must not
-/// end in the middle of an Apple Photos import, abandoning osascript and the result. The test runs
-/// itself as a child process (`LC_PHOTOS_CHILD`): the child adds a file with a fake runner that
-/// takes a while and then leaves a marker, prints the reply and ends as the CLI does (dropping
-/// its backend). The parent checks the import had finished: by default the call waited for
-/// Photos, and with `wait: false` the backend waited before the process ended. Never osascript:
-/// the child's session has no file-system hooks and only the fake runner.
+/// Review of #236: a one-shot process must not end mid-Apple-Photos-import, abandoning osascript.
+/// The test runs itself as a child (`LC_PHOTOS_CHILD`): the child adds a file with a slow fake
+/// runner, leaves a marker and ends as the CLI does; the parent checks the import finished
+/// (waited by default, or via `wait: false`). Never osascript: the child has only the fake runner.
 #[test]
 fn a_one_shot_process_never_ends_during_a_photos_import() {
     use std::sync::Arc;

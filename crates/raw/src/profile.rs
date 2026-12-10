@@ -45,9 +45,8 @@ pub struct HsvTable {
 }
 
 impl HsvTable {
-    /// A table from its `…Dims` (hue, saturation, value divisions), data floats and encoding.
-    /// `None` when the dimensions are out of range, the data length doesn't match or a value is
-    /// not finite.
+    /// From its `…Dims` (hue, sat, value divisions), data floats and encoding; `None` when a
+    /// dimension is out of range, the data length mismatches or a value isn't finite.
     pub fn from_tags(dims: &[u64], data: &[f64], encoding: u64) -> Option<HsvTable> {
         let [h, s, v] = <[u64; 3]>::try_from(dims).ok()?;
         let (h, s, v) = (usize::try_from(h).ok()?, usize::try_from(s).ok()?, usize::try_from(v).ok()?);
@@ -186,7 +185,6 @@ impl HsvTable {
                 v2[l] = if max[l] <= 1.0 { srgb_to_linear((v_index[l] * vs[l]).min(1.0)) } else { max[l] * srgb_to_linear(vs[l].min(1.0)).min(1.0) };
             }
         }
-        // hsv_to_rgb
         let hue = wrap_lanes(std::array::from_fn(|l| hue[l] + shift[l]), 360.0, active);
         let mut out = rgb;
         for l in 0..N {

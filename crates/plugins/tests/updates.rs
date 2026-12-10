@@ -86,7 +86,7 @@ fn sha(bytes: &[u8]) -> String {
 
 /// A feed offering `file` as version `version`, declaring `permissions`.
 fn feed(version: &str, file: &[u8], permissions: Value) -> Vec<u8> {
-    json!({"updates-plugin": {"id": ID, "version": version, "url": "https://feed.test/updates.wasm", "sha256": sha(file),
+    json!({"format": 1, "updates-plugin": {"id": ID, "version": version, "url": "https://feed.test/updates.wasm", "sha256": sha(file),
         "permissions": permissions, "changelog": "https://feed.test/CHANGELOG.md", "notes": "Faster."}})
     .to_string()
     .into_bytes()

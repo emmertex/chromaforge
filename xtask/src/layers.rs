@@ -1,21 +1,12 @@
-//! Dependency layering rules (plan/architecture.md §3).
-//!
-//! The rule engine works on a small, metadata-independent model so it can be
-//! unit-tested; `from_metadata` builds that model from `cargo metadata`.
+//! Dependency layering rules (`plan/architecture.md` §3).
 
 use serde_json::Value;
 
-/// Where a workspace crate sits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
-    /// Regular layered crate.
     Layer(u8),
-    /// Layer 0, and additionally may depend on no workspace crate at all.
     Standalone,
-    /// Test tooling: may depend on anything up to L5 (it sits at L6 for rule
-    /// purposes); other crates may use it only as a dev-dependency.
     Testkit,
-    /// Binaries and build tooling: exempt from the rules.
     Exempt,
 }
 
@@ -30,8 +21,6 @@ impl Class {
     }
 }
 
-/// The layering table. Names are package names without the `lcc-`
-/// prefix.
 pub const TABLE: &[(&str, Class)] = &[
     ("brand", Class::Layer(0)),
     ("geom", Class::Layer(0)),
@@ -81,6 +70,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("develop", Class::Layer(1)),
     ("lensdb", Class::Layer(2)),
     ("inpaint", Class::Layer(1)),
+    ("cable", Class::Layer(1)),
     ("genfill", Class::Layer(1)),
     ("faces", Class::Layer(1)),
     // the pure-Rust TFLite interpreter and MediaPipe pre/post-processing (People masks, Faces)
@@ -153,6 +143,8 @@ pub const INTRA_LAYER_ORDER: &[&[&str]] = &[
     &["geom", "color", "raster"],
     &["tiff", "raster"],
     &["denoise-core", "denoise"],
+    // the cable remover rebuilds a line with the content-aware fill's membrane and dilation helpers
+    &["inpaint", "cable"],
     // the MediaPipe models run on the face models' device program and accelerator (the GPU)
     &["faces", "tflite"],
     &["meta", "raw"],

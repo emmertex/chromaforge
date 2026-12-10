@@ -25,7 +25,7 @@ mod proto {
         out.extend_from_slice(v);
     }
 
-    /// A float32 tensor value-info named `name` whose dimensions are all dynamic.
+    /// A float32 value-info for `name`, every dimension dynamic.
     fn value_info(name: &str, rank: usize) -> Vec<u8> {
         let mut shape = Vec::new();
         for i in 0..rank {

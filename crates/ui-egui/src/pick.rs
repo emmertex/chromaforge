@@ -1,44 +1,28 @@
-//! Native file dialogs for commands, off the UI thread (#191). A synchronous dialog blocks the
-//! thread that shows it, and on the desktop that was the UI thread: the window stopped answering
-//! the compositor (GNOME marked the app "not responding" and offered to kill it), the menu the
-//! command came from stayed drawn, and the control channel went quiet until the dialog closed.
-//!
-//! A host that can run a dialog elsewhere installs a [`Picker`] in `Services`: it starts the
-//! dialog and answers through a channel. A command that needs a path the caller didn't give
-//! [`ask`]s for one and returns at once; when the dialog closes, [`poll`] runs the command again
-//! with the answer filled in under the parameter it was missing. Hosts without a `Picker` (the
-//! web, where browser pickers are asynchronous already; tests) answer through the synchronous
-//! services as before.
-
 use crate::{LccApp, Services};
 use serde_json::{Value, json};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-/// What a dialog chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickKind {
-    /// Any number of files.
     Files,
-    /// One file.
+
     File,
-    /// One folder.
+
     Folder,
-    /// Where to save one file.
+
     Save,
 }
 
-/// A dialog to show. Texts are translated already.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickRequest {
     pub kind: PickKind,
-    /// The dialog's title; the host's default when `None`.
+
     pub title: Option<String>,
-    /// One file-type filter: its name and the extensions it admits (without dots).
+
     pub filter: Option<(String, &'static [&'static str])>,
-    /// Narrower file-type filters offered after `filter`, in order ([`PickRequest::with_filter`]); a host
-    /// that offers one filter only (Android) shows `filter`, so it admits every extension these do.
+
     pub more_filters: Vec<(String, &'static [&'static str])>,
-    /// [`PickKind::Save`]: the suggested file name.
+
     pub file_name: Option<String>,
 }
 
@@ -61,13 +45,11 @@ impl PickRequest {
         PickRequest { kind: PickKind::Folder, title: Some(title.into()), filter: None, file_name: None, more_filters: Vec::new() }
     }
 
-    /// Offer one more file-type filter after the ones already there.
     pub fn with_filter(mut self, filter: impl Into<String>, extensions: &'static [&'static str]) -> Self {
         self.more_filters.push((filter.into(), extensions));
         self
     }
 
-    /// Every file-type filter, `filter` first.
     pub fn filters(&self) -> impl Iterator<Item = &(String, &'static [&'static str])> {
         self.filter.iter().chain(self.more_filters.iter())
     }
@@ -83,45 +65,32 @@ impl PickRequest {
     }
 }
 
-/// What File ▸ Import Profiles & Presets… opens.
 pub const PRESET_EXTENSIONS: &[&str] =
     &["lcpreset", "xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack", "cube", "dcp", "lceffect", "lcmeta", "lcexport"];
-/// What Import Point Curve Presets… opens.
+
 pub const CURVE_PRESET_EXTENSIONS: &[&str] = &["lccurve", "json"];
 
-/// The chosen paths, an empty successful answer for cancellation, or a dialog failure.
 pub type PickResult = Result<Vec<String>, String>;
 
-/// The host's dialog starter: shows the request without blocking and answers through the
-/// channel. The outer `Err` means no dialog could be started; the channel can report failures
-/// that happen after it starts.
 pub type Picker = Box<dyn FnMut(PickRequest) -> Result<Receiver<PickResult>, String>>;
 
-/// A command's pending dialog response, including a failed start. A successful choice runs the
-/// command again with the answer under `key`.
 pub struct Pending {
     pub command: String,
     params: Value,
     key: &'static str,
     kind: PickKind,
-    // A failed start is reported on the next UI frame, just like a failed worker response.
+
     rx: Result<Receiver<PickResult>, String>,
 }
 
-/// How a command's request for a path was answered.
 pub enum Picked {
-    /// A synchronous dialog answered (an empty list: cancelled).
     Now(Vec<String>),
-    /// The request is pending (or was already); polling runs the command again if paths are chosen.
+
     Later,
-    /// This host has no such dialog.
+
     Unavailable,
 }
 
-/// Ask for a path for `command`, which was run with `params` but without `key`. With a [`Picker`]
-/// the dialog runs off the UI thread and the command comes back through [`poll`] with `key` filled
-/// in; a dialog already up for the command is not opened twice. Without one, `now` asks the
-/// synchronous service.
 pub fn ask(
     app: &mut LccApp,
     command: &str,
@@ -137,7 +106,7 @@ pub fn ask(
         let kind = request.kind;
         let rx = start(request);
         app.pending_picks.push(Pending { command: command.to_string(), params: params.clone(), key, kind, rx });
-        // A failure must never retry the same native dialog synchronously (#1996).
+
         return Picked::Later;
     }
     match now(&mut app.services) {
@@ -146,8 +115,6 @@ pub fn ask(
     }
 }
 
-/// `params` with the dialog's answer under `key`: the whole list for a `paths` key, the first
-/// path otherwise.
 pub fn with_answer(params: &Value, key: &str, kind: PickKind, paths: &[String]) -> Value {
     let mut p = params.as_object().cloned().unwrap_or_default();
     let answer = match kind {
@@ -170,8 +137,6 @@ fn failed(app: &mut LccApp, ctx: &egui::Context, error: &str) {
     );
 }
 
-/// Each frame: run the commands whose dialogs have closed with something chosen; forget the
-/// cancelled ones and report failures without retrying or changing the session.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     let errors: Vec<_> = app.services.dialog_errors.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
     for error in errors {
@@ -199,7 +164,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     if !waiting.is_empty() {
-        // the host repaints when a dialog closes; this is the net under it
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
     app.pending_picks = waiting;
@@ -212,11 +176,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// A dialog's answer that arrived after the app was restarted (a phone or tablet stops apps in
-/// the background to free memory, and the system picker puts the app in the background): the
-/// command that asked is gone. Photos are imported as Add Photos would have; anything else can't
-/// be finished, and the user is told to choose again. `paths` is `Err` when the host could not get
-/// the chosen files.
 pub fn answer_after_restart(app: &mut LccApp, ctx: &egui::Context, kind: PickKind, paths: Result<Vec<String>, String>) {
     let paths = match paths {
         Ok(p) => p,
@@ -253,9 +212,6 @@ mod tests {
 
     type Asked = Arc<Mutex<Vec<(PickRequest, Sender<PickResult>)>>>;
 
-    /// A windowless app whose host shows dialogs "elsewhere": each request is recorded with the
-    /// sender that answers it. Frames run through the headless harness, so [`poll`] and the import
-    /// scan happen as in the app.
     fn app_with_picker() -> (Headless, Asked) {
         let mut app = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         let asked: Asked = Default::default();
@@ -279,8 +235,6 @@ mod tests {
         path.to_string_lossy().to_string()
     }
 
-    /// The import review's sources once frames have run (the review opens after a background
-    /// scan of the chosen paths).
     fn import_sources(h: &mut Headless) -> Option<Vec<String>> {
         h.settle(SETTLE);
         match &h.app.ui.dialog {
@@ -294,7 +248,7 @@ mod tests {
         let dir = lcc_testkit::TempDir::new("lc-pick");
         let photo = photo_in(&dir);
         let (mut h, asked) = app_with_picker();
-        // the command returns at once: no review of its own yet, the native dialog is up
+
         assert_eq!(h.app.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         assert!(import_sources(&mut h).is_none());
         assert_eq!(h.app.pending_picks.len(), 1);
@@ -304,12 +258,12 @@ mod tests {
             assert_eq!(asked[0].0.kind, PickKind::Files);
             assert_eq!(asked[0].0.filter.as_ref().map(|f| f.1), Some(lcc_engine::import::EXTENSIONS));
         }
-        // asking again while it is up opens no second dialog
+
         assert_eq!(h.app.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         h.settle(SETTLE);
         assert_eq!(asked.lock().unwrap().len(), 1);
         assert_eq!(h.app.pending_picks.len(), 1, "still waiting");
-        // the user chooses a photo: the command runs again with it and opens the import review
+
         asked.lock().unwrap()[0].1.send(Ok(vec![photo.clone()])).unwrap();
         assert_eq!(import_sources(&mut h), Some(vec![photo]));
         assert!(h.app.pending_picks.is_empty());
@@ -340,8 +294,6 @@ mod tests {
         assert!(import_sources(&mut h).is_none());
     }
 
-    /// The Export dialog's Choose… never shows a modal chooser inside the frame (it crashed the
-    /// macOS app the moment a folder was picked); the answer fills the dialog's Folder field.
     #[test]
     fn export_dialog_choose_fills_the_folder_off_the_ui_thread() {
         let (mut h, asked) = app_with_picker();
@@ -386,14 +338,14 @@ mod tests {
         assert!(import_sources(&mut h).is_none(), "cancelled: no import review");
         assert!(h.app.pending_picks.is_empty());
         assert!(h.app.ui.toast().is_none(), "cancellation is not an error");
-        // the dialog thread ends without answering (the host dropped the sender)
+
         assert!(h.app.ui.toast().is_none(), "cancelled: nothing to say");
         h.app.run("file.addFolder", json!({})).unwrap();
         assert_eq!(h.app.pending_picks.len(), 1);
         asked.lock().unwrap().pop();
         assert!(import_sources(&mut h).is_none());
         assert!(h.app.pending_picks.is_empty());
-        // the user chose something that never arrived: they are told
+
         assert!(h.app.ui.toast().is_some(), "a dialog that ended without an answer is reported");
     }
 
@@ -402,15 +354,14 @@ mod tests {
         let dir = lcc_testkit::TempDir::new("lc-pick-folder");
         let _photo = photo_in(&dir);
         let (mut h, asked) = app_with_picker();
-        // a host with only background dialogs (Android has no synchronous folder picker) still
-        // offers File ▸ Import from Folder…
+
         assert!(h.app.services.pick_folder.is_none());
         assert!(crate::menus::ui_enabled(&h.app, "file.addFolder"), "Import from Folder… is enabled with a background picker");
         h.app.run("file.addFolder", json!({})).unwrap();
         assert_eq!(asked.lock().unwrap()[0].0.kind, PickKind::Folder);
         asked.lock().unwrap()[0].1.send(Ok(vec![dir.to_string_lossy().to_string()])).unwrap();
         assert_eq!(import_sources(&mut h), Some(vec![dir.to_string_lossy().to_string()]));
-        // a save dialog carries the suggested name; the command's other parameters survive
+
         h.app.run("file.exportPresets", json!({"group": "Mine"})).unwrap();
         let req = asked.lock().unwrap().last().map(|(r, _)| r.clone()).unwrap();
         assert_eq!(req.kind, PickKind::Save);
@@ -502,7 +453,7 @@ mod tests {
         h.app.run("file.addPhotos", json!({})).unwrap();
         assert!(h.app.pending_picks.is_empty());
         assert_eq!(import_sources(&mut h), Some(vec![photo]));
-        // and a host with neither shows nothing, as before
+
         let mut bare = LccApp::new(lcc_engine::Session::with_demo(), Default::default());
         assert_eq!(bare.run("file.addPhotos", json!({})).unwrap(), Value::Null);
         assert!(bare.run("file.importPresets", json!({})).is_err(), "no dialog on this platform");

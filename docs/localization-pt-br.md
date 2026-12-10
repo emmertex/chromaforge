@@ -2,40 +2,17 @@
 
 > `CHROMAFORGE`, `chromaforge-cli`, `chromaforge`: [`brand.toml`](../brand.toml).
 
-O aplicativo pode ser exibido em inglês, chinês simplificado, chinês tradicional (Taiwan), japonês e
-português do Brasil. A preferência de idioma é gravada em `language` no `ui.json`.
+- **Ativação:** **Editar → Idioma** ou **Configurações → Geral → Idioma** (`language` em `ui.json`).
+- **Cobertura:** menus, edição de fotos, máscaras, recorte, configurações, importação, exportação e progresso. Erros técnicos, info complementar e notas de versão ficam em inglês; IDs de comando, nomes de arquivo e metadados do usuário não mudam.
+- **Fontes:** Inter (regular/semibold) para texto geral; nomes de idiomas CJK (ex. `日本語`) usam [storytold/craft-fonts](https://github.com/storytold/craft-fonts).
+- **Relacionados:** [`localization-zh-hans.md`](localization-zh-hans.md), [`localization-ja.md`](localization-ja.md), [`localization.md`](localization.md).
 
-- Troque em **Editar → Idioma** ou em **Configurações → Geral → Idioma**. A escolha é mantida nas
-  próximas inicializações.
-- Traduzimos menus, edição de fotos, máscaras, recorte, configurações, importação, exportação e as
-  principais mensagens de progresso.
-- Menus, telas e o texto com valores variáveis usam as fontes Inter (regular e semibold). Texto em
-  chinês e japonês exibido nos nomes de idioma (por exemplo, 日本語) continua dependendo do repositório
-  de fontes [storytold/craft-fonts](https://github.com/storytold/craft-fonts).
-- A tradução fica na camada de apresentação. IDs de comandos, nomes de arquivos de fotos e metadados
-  digitados pelo usuário nunca são alterados.
-- Erros técnicos, informações complementares e notas de versão não traduzidos aparecem em inglês.
-- A tradução para chinês está em [`localization-zh-hans.md`](localization-zh-hans.md); para japonês,
-  em [`localization-ja.md`](localization-ja.md). Como adicionar outro idioma está em
-  [`localization.md`](localization.md).
+## Manutenção e testes
 
-## Manutenção da tradução
-
-Os textos fixos ficam em `crates/ui-egui/locales/pt-br.json` e os textos com valores variáveis em
-`crates/ui-egui/locales/pt-br-formats.json`. O inglês é usado como chave.
-O nome do produto nunca aparece nas traduções: use `{app}` (nome de exibição em `brand.toml`), `{cli}`
-(programa de linha de comando) e `{env}` (prefixo das variáveis de ambiente), sem traduzir, por exemplo
-`About {app}` → `Sobre o {app}`.
-
-Toda tradução de formato é verificada por `format!` do Rust no build. Referencie os valores por nome
-(`{n}`) ou por posição (`{0}`, `{1}`) e use as mesmas especificações de formato do inglês
-(`{:.1}`, `{d:+}`, `{:.0}%`). Quando o plural inglês (`"s"` / `""`) não for necessário em português,
-consuma o argumento correspondente com `{:.0}` — um texto com precisão 0 não imprime nada.
-
-Aparência, fontes, troca de idioma, persistência da preferência e estabilidade dos IDs de comando são
-verificadas por `cargo test -p lcc-ui-egui i18n::tests` (a checagem de glifos só roda com
-`CRAFT_FONTS_DIR`). Para visualizar o idioma, renderize sem interface gráfica:
+- **Catálogos:** `crates/ui-egui/locales/pt-br.json` (fixos), `pt-br-formats.json` (formatos, validados por `format!` do Rust no build). Chaves em inglês fixas.
+- **Placeholders:** `{app}`, `{cli}`, `{env}` (`brand.toml`) não são traduzidos (`About {app}` → `Sobre o {app}`). Manter `{n}` / `{0}` e especificadores (`{:.1}`, `{d:+}`, `{:.0}%`); ocultar plural inglês (`"s"` / `""`) com `{:.0}`.
 
 ```sh
+cargo test -p lcc-ui-egui i18n::tests # checagem de glifos só roda com CRAFT_FONTS_DIR
 CHROMAFORGE_LANGUAGE=pt-br chromaforge-cli snapshot --demo --script tour.jsonl -o out.png --size 1600x1000
 ```

@@ -1,60 +1,36 @@
 # Converting contributed code to GPL-3.0-or-later
 
-Core Chromaforge code is `GPL-3.0-or-later` only (2026-11-30). Code that predates
-that change may still be offered under the terms it was contributed under,
-usually `MIT OR Apache-2.0`. The copyright holder can convert their own work;
-nobody else can. This page is for that pull request. It is not legal advice.
+Core Chromaforge code is `GPL-3.0-or-later` only (2026-11-30). Older contributions may still be under `MIT OR Apache-2.0`. Only the copyright holder can convert their own work. Not legal advice.
 
-## Who can convert what
+## Scope & eligibility
 
-- Only the copyright holder (or someone with their written permission) may
-  relicense a contribution. The contributor is normally the holder, unless an
-  employer owns the work.
-- Convert only the contributor's own original code, data and assets.
-- Leave adopted third-party code, vendored dependencies and anything owned by
-  another copyright holder untouched. They keep their original licence and
-  `NOTICE` / `assets/ATTRIBUTION.md` entry.
-- If ownership is unclear, stop and ask. Do not guess.
+- Relicense only with copyright holder's consent (or written permission; check employer ownership).
+- Convert only the contributor's original code, data, and assets.
+- Leave adopted third-party code, vendored deps, and other holders' work untouched (`NOTICE`, `assets/ATTRIBUTION.md`, original licences stay).
+- Unclear ownership → stop and ask.
 
-## What the PR changes
+## PR steps
 
-1. Confirm that the contributor asked for the conversion and owns the code.
-   Link the issue or comment in the PR's **Permission** section.
-2. Find the work: `git log --author`, SPDX/file headers, `Cargo.toml` `license`
-   fields, `NOTICE`, `assets/ATTRIBUTION.md`, and translation rows.
-3. Set the licence to `GPL-3.0-or-later` (or the crate's existing GPL-compatible
-   expression) everywhere that names it for the converted work: crate manifest,
-   SPDX/file header, `NOTICE`, `assets/ATTRIBUTION.md`, README or licence
-   statement, translation table.
-4. Leave every other copyright holder's notice in place.
-5. Update [`docs/license-status.md`](license-status.md) in the same PR: the
-   inventory row, any ambiguity the conversion clears, and the "Next" list. A
-   conversion PR is not finished while that page still describes the old
-   licence.
-6. Check:
-   - `git grep -n -i 'MIT\|Apache-2.0' -- <converted paths>`; every remaining hit
-     must be adopted code that correctly keeps its licence.
-   - `cargo xtask brand check`, `cargo xtask docs --check`, `cargo xtask assets`.
-   - `cargo deny check licenses` when a manifest changed.
-7. Open the PR with [the licence-conversion
-   template](../.github/PULL_REQUEST_TEMPLATE/licence-conversion.md) (add
-   `?template=licence-conversion.md` to the compare URL), or copy it by hand.
+1. Confirm contributor requested conversion and owns the code; link issue/comment in PR **Permission** section.
+2. Locate work: `git log --author`, SPDX/file headers, `Cargo.toml` `license`, `NOTICE`, `assets/ATTRIBUTION.md`, translation rows.
+3. Set licence to `GPL-3.0-or-later` (or crate's existing GPL-compatible expression) in crate manifest, SPDX/file header, `NOTICE`, `assets/ATTRIBUTION.md`, README/licence statement, translation table.
+4. Keep other copyright holders' notices intact.
+5. Update [`docs/license-status.md`](license-status.md) in the same PR (inventory row, cleared ambiguities, "Next" list).
+6. Verify:
+   - `git grep -n -i 'MIT\|Apache-2.0' -- <converted paths>` (remaining hits must be adopted code)
+   - `cargo xtask brand check`, `cargo xtask docs --check`, `cargo xtask assets`
+   - `cargo deny check licenses` (if any manifest changed)
+7. Open PR using [`.github/PULL_REQUEST_TEMPLATE/licence-conversion.md`](../.github/PULL_REQUEST_TEMPLATE/licence-conversion.md) (`?template=licence-conversion.md`).
 
-## If you are an agent
+## Agent rules
 
-The person you are working with is the author. Before editing:
+- Ask author once whether the code is theirs and should convert to `GPL-3.0-or-later`; stop if not holder.
+- Never convert adopted third-party code or remove its notices.
+- Do not invent permission or give legal advice.
+- Update `docs/license-status.md` in the same PR.
+- Quote author's permission verbatim in the PR; commit as them.
 
-- Ask once whether the code is theirs and whether they want it converted to
-  `GPL-3.0-or-later`. If they are not the copyright holder, stop.
-- Do not convert adopted third-party code, and do not remove its notices.
-- Do not invent permission, and do not give legal advice.
-- Update `docs/license-status.md` in the same PR; the conversion is incomplete
-  without it.
-- Put the person's own words for the permission in the PR, and commit as them.
+## Invariants
 
-## Notes
-
-- The MIT text stays in `LICENSE` for adopted MIT modules even after a
-  contributor's own code is GPL-only. Do not delete it.
-- A crate that also carries adopted Apache-2.0 code keeps its dual expression
-  until that code is separated. See `docs/license-status.md` → "Ambiguities".
+- Retain MIT text in `LICENSE` for adopted MIT modules.
+- Crates with adopted Apache-2.0 code keep dual expression until separated (`docs/license-status.md` → Ambiguities).

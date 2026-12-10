@@ -1,7 +1,3 @@
-//! The slideshow in the app (View ▸ Slideshow): playback with the library's settings, slides
-//! prepared ahead off the UI thread, transitions only between ready slides, keys and controls.
-//! Simulated time: every headless frame is 1/60 s, so nothing here sleeps.
-
 use std::time::Duration;
 
 use lcc_catalog::PhotoId;
@@ -42,7 +38,6 @@ fn has_slide(h: &Headless, item: impl Into<Item>) -> bool {
     }
 }
 
-/// The photo up now (none while a title screen is).
 fn photo_up(h: &Headless) -> PhotoId {
     play(h).current_photo().expect("a photo is up")
 }
@@ -59,7 +54,7 @@ fn slideshow_advances_pauses_ends_and_follows_the_arrow_keys() {
     assert!(h.app.ui.fullscreen && h.app.ui.slideshow.is_some());
     assert_eq!(h.app.session.active(), Some(first), "starts at the first photo in view");
     assert!(h.step_until(SETTLE, |h| h.app.session.active() != Some(first)), "the next photo comes up and is selected");
-    // Space pauses: nothing moves
+
     let r = h.request("ui.key", json!({"key": "space"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(play(&h).is_paused(), "paused");
@@ -68,14 +63,14 @@ fn slideshow_advances_pauses_ends_and_follows_the_arrow_keys() {
         h.step();
     }
     assert_eq!(h.app.session.active(), held);
-    // Esc ends it, and the slides are let go
+
     let r = h.request("ui.key", json!({"key": "escape"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!(!h.app.ui.fullscreen && h.app.ui.slideshow.is_none());
     assert_eq!(slides_held(&h), 0, "slide textures freed");
     h.settle(SETTLE);
-    // the arrow keys cut; without repeat the show ends past the last slide
+
     let photos = h.app.session.visible_cloned();
     run(&mut h, "library.select", json!({"ids": [photos[0].0]}));
     run(&mut h, "view.slideshow", json!({"interval": 60, "fadeDuration": 2, "repeat": false}));
@@ -99,17 +94,13 @@ fn slideshow_advances_pauses_ends_and_follows_the_arrow_keys() {
 #[test]
 fn next_slides_are_prepared_before_they_are_due() {
     let mut h = grid();
-    // A long slide: anything rendered for the next ones is rendered ahead of time. Simulated time
-    // runs one frame per loop turn whatever the renders cost, so on a loaded machine a render that
-    // takes seconds spans thousands of frames, and the slide would come due while it waits (the
-    // engine caps a slide at two minutes). Pausing keeps the slide up however many frames pass;
-    // the slides ahead are prepared while paused all the same.
+
     run(&mut h, "view.slideshow", json!({"interval": 60, "fadeDuration": 1, "preparePreviews": true, "seed": 7}));
     run(&mut h, "slideshow.togglePause", json!({}));
     assert!(play(&h).is_paused());
     let ahead = play(&h).upcoming(crate::panels::slideshow::AHEAD);
     assert_eq!(ahead.len(), 2);
-    // the slide up and the next two; their renders can finish in any order
+
     let current = photo_up(&h);
     assert!(
         h.step_until(SETTLE, |h| has_slide(h, current) && ahead.iter().all(|id| has_slide(h, *id))),
@@ -118,7 +109,6 @@ fn next_slides_are_prepared_before_they_are_due() {
     assert_eq!(photo_up(&h), current, "still on the first slide");
     h.settle(SETTLE);
 
-    // off: only the slide up is rendered until the next one is due
     let mut h = grid();
     run(&mut h, "view.slideshow", json!({"interval": 60, "preparePreviews": false}));
     let next = play(&h).upcoming(1)[0];
@@ -134,7 +124,7 @@ fn next_slides_are_prepared_before_they_are_due() {
 #[test]
 fn a_fade_only_runs_between_rendered_slides() {
     let mut h = grid();
-    // without previews prepared, each slide renders when it is due: the transition must wait
+
     run(&mut h, "view.slideshow", json!({"interval": 0.5, "fadeDuration": 0.4, "preparePreviews": false}));
     let mut fades = 0;
     let t0 = std::time::Instant::now();
@@ -155,12 +145,11 @@ fn a_fade_only_runs_between_rendered_slides() {
 fn a_manual_slideshow_waits_for_the_arrow_keys() {
     let mut h = grid();
     let photos = h.app.session.visible_cloned();
-    // the library setting, as the Settings checkbox sets it
+
     run(&mut h, "slideshow.playback", json!({"manual": true}));
     let r = run(&mut h, "view.slideshow", json!({"interval": 0.5, "fadeDuration": 0}));
     assert_eq!(r["settings"]["manual"], true, "{r}");
-    // once the first two slides are rendered, and far longer than the slide duration: the first
-    // photo stays up
+
     assert!(h.step_until(SETTLE, |h| has_slide(h, photos[0]) && has_slide(h, photos[1])), "the slides are rendered");
     for _ in 0..120 {
         h.step();
@@ -174,13 +163,13 @@ fn a_manual_slideshow_waits_for_the_arrow_keys() {
     assert_eq!((s["manual"].clone(), s["remaining"].clone()), (json!(true), json!(null)), "{s}");
     run(&mut h, "slideshow.end", json!({}));
     assert!(h.app.ui.slideshow.is_none());
-    // off again: it advances by itself
+
     run(&mut h, "slideshow.playback", json!({"manual": false}));
     run(&mut h, "view.slideshow", json!({"interval": 0.5, "fadeDuration": 0}));
     let up = photo_up(&h);
     assert!(h.step_until(SETTLE, |h| h.app.ui.slideshow.as_ref().is_some_and(|r| r.play.current_photo() != Some(up))));
     run(&mut h, "slideshow.end", json!({}));
-    // the Settings checkbox turns it on
+
     run(&mut h, "view.slideshowOptions", json!({}));
     h.step();
     reveal(&mut h, "check:settings.slideshowManual");
@@ -234,7 +223,7 @@ fn playback_controls_show_on_pointer_movement_and_hide() {
     let r = h.request("ui.clickWidget", json!({"id": "icon:slideshowPlayPause"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(play(&h).is_paused(), "the play / pause button pauses");
-    // the pointer rests away from the bar: gone after a few seconds
+
     let r = h.request("ui.hoverWidget", json!({"id": "slideshow:canvas", "fx": 0.5, "fy": 0.2}), T);
     assert_eq!(r["ok"], true, "{r}");
     for _ in 0..(60.0 * (crate::panels::slideshow::CONTROLS_SECS + 0.5)) as usize {
@@ -263,21 +252,21 @@ fn playback_settings_drive_the_slideshow_and_bad_ones_are_refused() {
     let r = run(&mut h, "view.slideshow", json!({}));
     assert_eq!(r["settings"]["slideDuration"], 9.0);
     assert_eq!(r["settings"]["repeat"], false);
-    // `interval` (the older parameter) is this run's slide duration; the saved one stays
+
     run(&mut h, "slideshow.end", json!({}));
     let r = run(&mut h, "view.slideshow", json!({"interval": 2}));
     assert_eq!(r["settings"]["slideDuration"], 2.0);
     assert_eq!(h.app.session.slideshow.slide_duration, 9.0);
-    // the options open in Settings
+
     run(&mut h, "slideshow.end", json!({}));
     run(&mut h, "view.slideshowOptions", json!({}));
     h.step();
     assert!(h.app.widgets.iter().any(|(w, _)| w == "check:settings.slideshowRandom"));
-    // (below the Templates at the top of the tab)
+
     reveal(&mut h, "check:settings.slideshowRandom");
     let r = h.request("ui.clickWidget", json!({"id": "check:settings.slideshowRandom"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    // (waits for it: one frame isn't always enough on a loaded machine)
+
     assert!(h.step_until(T, |h| h.app.session.slideshow.random_order), "the checkbox goes through slideshow.playback");
     h.settle(SETTLE);
 }
@@ -287,7 +276,7 @@ fn a_photo_deleted_while_it_plays_does_not_stall_the_slideshow() {
     let mut h = grid();
     let photos = h.app.session.visible_cloned();
     run(&mut h, "view.slideshow", json!({"interval": 0.5, "fadeDuration": 0, "preparePreviews": false}));
-    // the next slide goes away before it is due
+
     let next = play(&h).upcoming(1)[0];
     let next = next.photo().unwrap();
     run(&mut h, "photo.delete", json!({"ids": [next.0]}));
@@ -298,8 +287,6 @@ fn a_photo_deleted_while_it_plays_does_not_stall_the_slideshow() {
     h.settle(SETTLE);
 }
 
-/// Scroll the Settings ▸ Slideshow column until widget `id` is in view (near its top): the
-/// sections are taller than the dialog.
 fn reveal(h: &mut Headless, id: &str) {
     let find = |h: &Headless, w: &str| h.app.widgets.iter().find(|(i, _)| i == w).map(|(_, r)| *r);
     for _ in 0..40 {
@@ -310,7 +297,7 @@ fn reveal(h: &mut Headless, id: &str) {
             Some(w) => (col.top() + 80.0 - w.center().y).clamp(-500.0, 500.0),
             None => -300.0,
         };
-        // (the pointer over the settings column, left of the preview)
+
         let r = h.request("ui.hoverWidget", json!({"id": "slideshow:preview", "fx": -1.0, "fy": 0.5}), T);
         assert_eq!(r["ok"], true, "{r}");
         let r = h.request("ui.scroll", json!({"dy": dy}), T);
@@ -335,7 +322,7 @@ fn playback_shows_the_plain_the_overlaid_and_the_composed_slide() {
     let current = photo_up(&h);
     assert!(h.step_until(SETTLE, |h| has_slide(h, current)));
     h.step();
-    // the photo's own render (its aspect, not the screen's), fitted on black, as before
+
     let tex = h.app.renderer.textures.get(&Slot::Slide(current.into())).unwrap();
     let aspect = h.app.session.slide_photo_aspect(current).unwrap();
     let tex_aspect = tex.size[0] as f64 / tex.size[1] as f64;
@@ -351,7 +338,7 @@ fn playback_shows_the_plain_the_overlaid_and_the_composed_slide() {
     }
     run(&mut h, "slideshow.end", json!({}));
     assert!(h.app.session.slides_plain());
-    // the default layout with an identity plate: playback composes the slide to draw it
+
     run(
         &mut h,
         "slideshow.overlays",
@@ -364,13 +351,13 @@ fn playback_shows_the_plain_the_overlaid_and_the_composed_slide() {
     h.step();
     assert_eq!(h.app.renderer.textures.get(&Slot::Slide(current.into())).unwrap().size, [1000, 700]);
     let img = h.paint();
-    // the plate's box: 14 px in from the top-left corner, 84 px high
+
     let green = (14..98).flat_map(|y| (14..120).map(move |x| (x, y))).filter(|&(x, y)| {
         let c = painted(&img, x, y);
         c[1] > 200 && c[0] < 80 && c[2] < 80
     });
     assert!(green.count() > 200, "the identity plate is on the slide");
-    // margins and a backdrop: the slide is composed at the screen's size
+
     run(&mut h, "slideshow.end", json!({}));
     let r = run(&mut h, "slideshow.layout", json!({"margins": 0.1, "backdropColor": "#ff0000"}));
     assert_eq!(r["marginTop"], 0.1);
@@ -382,13 +369,13 @@ fn playback_shows_the_plain_the_overlaid_and_the_composed_slide() {
     assert_eq!(tex.size, [1000, 700], "a composed slide fills the screen");
     let img = h.paint();
     assert_eq!(img.size, [1000, 700]);
-    // 10 % of the 700 px short side = 70 px of red backdrop around the image cell
+
     for (x, y) in [(5, 5), (995, 5), (500, 30), (500, 690), (30, 350), (985, 350)] {
         assert_eq!(painted(&img, x, y), [255, 0, 0], "margin at ({x}, {y})");
     }
     let mid = painted(&img, 500, 350);
     assert_ne!(mid, [255, 0, 0], "the photo in the cell");
-    // the next slide is composed too, and stepping shows it
+
     let next = play(&h).upcoming(1)[0];
     assert!(h.step_until(SETTLE, |h| has_slide(h, next)));
     run(&mut h, "slideshow.next", json!({}));
@@ -416,16 +403,16 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
     ] {
         assert!(has(&h, w), "{w}");
     }
-    // the preview is the composed slide, rendered off the UI thread
+
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).is_some_and(|t| t.photo == first)));
-    // a checkbox goes through slideshow.layout, and its controls appear (scrolled into view)
+
     reveal(&mut h, "check:settings.slideshowShadow");
     let r = h.request("ui.clickWidget", json!({"id": "check:settings.slideshowShadow"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!(h.app.session.slide_layout.cast_shadow);
     assert!(has(&h, "slider:slideshowShadowAngle"));
-    // a changed layout renders the preview again (once it has settled)
+
     let before = h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key);
     run(&mut h, "slideshow.layout", json!({"margins": 0.2, "backdropColor": "#00ff00"}));
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key) != before));
@@ -434,7 +421,7 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
     let img = h.paint();
     let c = painted(&img, (rect.left() + 3.0) as usize, (rect.center().y) as usize);
     assert!(c[1] > 200 && c[0] < 60, "the green backdrop in the preview margin: {c:?}");
-    // scroll down to the Overlays section
+
     reveal(&mut h, "button:slideshowAddText");
     for w in ["check:settings.slideshowPlate", "check:settings.slideshowStars", "button:slideshowAddText", "check:settings.slideshowWatermark"] {
         assert!(has(&h, w), "{w}");
@@ -445,14 +432,14 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
     assert_eq!(h.app.session.slide_overlays.texts.len(), 1);
     h.step();
     assert!(has(&h, "field:slideshowText0"), "the text overlay's template field");
-    // its rows are below the fold: scroll on down
+
     reveal(&mut h, "button:slideshowText0Anchor-0");
     assert!(has(&h, "button:slideshowText0Anchor-4"), "its anchor grid");
     let r = h.request("ui.clickWidget", json!({"id": "button:slideshowText0Anchor-0"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert_eq!(h.app.session.slide_overlays.texts[0].place.anchor, lcc_engine::export::Anchor::TopLeft, "picked in the grid");
-    // removed from its row the text overlay from its row
+
     reveal(&mut h, "button:slideshowText0Remove");
     let r = h.request("ui.clickWidget", json!({"id": "button:slideshowText0Remove"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -464,7 +451,7 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!(h.app.session.slide_overlays.identity_plate.enabled);
-    // the preview is rendered again with the overlays
+
     let before = h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key);
     run(&mut h, "slideshow.overlays", json!({"identityPlate": {"text": "Studio", "color": "#ff00ff"}}));
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).map(|t| t.key) != before));
@@ -472,7 +459,7 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
     for w in ["button:settingsSlideshowPreviewShows-0", "button:settingsSlideshowPreviewShows-1", "button:settingsSlideshowPreviewShows-2"] {
         assert!(has(&h, w), "{w}");
     }
-    // scroll down to the Titles section, at the end
+
     reveal(&mut h, "check:settings.slideshowIntro");
     assert!(has(&h, "check:settings.slideshowEnding"));
     let r = h.request("ui.clickWidget", json!({"id": "check:settings.slideshowIntro"}), T);
@@ -488,7 +475,7 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
     ] {
         assert!(has(&h, w), "{w}");
     }
-    // the preview switched to the intro screen
+
     assert_eq!(crate::panels::slide_titles::preview_shows(&h.view.ctx), Some(lcc_engine::slideshow::Title::Intro));
     run(&mut h, "slideshow.titles", json!({"intro": {"color": "#ff8000", "content": "none"}}));
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).is_some_and(|t| t.photo == PhotoId(0))));
@@ -497,7 +484,7 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
         let img = h.paint();
         painted(&img, rect.center().x as usize, rect.center().y as usize) == [255, 128, 0]
     }));
-    // Text: its field shows
+
     reveal(&mut h, "button:settingsSlideshowIntroContent-1");
     let r = h.request("ui.clickWidget", json!({"id": "button:settingsSlideshowIntroContent-1"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -505,14 +492,13 @@ fn settings_shows_the_layout_the_overlays_and_the_titles_with_a_live_preview() {
     assert_eq!(h.app.session.slide_titles.intro.content, lcc_engine::slide_title::TitleContent::Text);
     h.step();
     assert!(has(&h, "field:slideshowIntroText"));
-    // back to the photo's slide
+
     let r = h.request("ui.clickWidget", json!({"id": "button:settingsSlideshowPreviewShows-0"}), T);
     assert_eq!(r["ok"], true, "{r}");
     assert!(h.step_until(SETTLE, |h| h.app.renderer.textures.get(&Slot::SlidePreview).is_some_and(|t| t.photo == first)));
     h.settle(SETTLE);
 }
 
-/// Shows the playback controls (the pointer moves over the canvas).
 fn show_controls(h: &mut Headless) {
     for fx in [0.3, 0.6] {
         let r = h.request("ui.hoverWidget", json!({"id": "slideshow:canvas", "fx": fx, "fy": 0.3}), T);
@@ -544,7 +530,7 @@ fn the_intro_plays_before_the_first_photo_and_the_ending_closes_the_show() {
         "{st}"
     );
     run(&mut h, "slideshow.togglePause", json!({}));
-    // the intro screen is composed off the UI thread at the screen's size, then shown
+
     assert!(h.step_until(SETTLE, |h| has_slide(h, Item::INTRO)), "the intro is composed");
     assert_eq!(h.app.renderer.textures.get(&Slot::Slide(Item::INTRO)).unwrap().size, [1000, 700]);
     h.step();
@@ -559,7 +545,7 @@ fn the_intro_plays_before_the_first_photo_and_the_ending_closes_the_show() {
     let label = h.painted_text();
     assert!(label.iter().any(|t| t == "Intro"), "the controls say Intro, not a photo number: {label:?}");
     assert!(!label.iter().any(|t| t.contains(&format!("0 / {n}"))));
-    // after its own 0.5 s, the first photo (plain layout: the photo on black)
+
     assert!(h.step_until(SETTLE, |h| play(h).current_photo() == Some(photos[0]) && has_slide(h, photos[0])), "the first photo follows");
     h.step();
     let img = h.paint();
@@ -568,7 +554,7 @@ fn the_intro_plays_before_the_first_photo_and_the_ending_closes_the_show() {
     }
     show_controls(&mut h);
     assert!(h.painted_text().iter().any(|t| t == &format!("1 / {n}")), "titles aren't counted: photo 1 of {n}");
-    // to the last photo, then the ending
+
     for _ in 1..n {
         run(&mut h, "slideshow.next", json!({}));
     }
@@ -580,7 +566,7 @@ fn the_intro_plays_before_the_first_photo_and_the_ending_closes_the_show() {
     assert_eq!(painted(&h.paint(), 500, 350), [0, 255, 255], "the ending's colour alone");
     show_controls(&mut h);
     assert!(h.painted_text().iter().any(|t| t == "End"));
-    // ← goes back to the last photo, → past the ending ends the show
+
     let st = run(&mut h, "slideshow.previous", json!({}));
     assert_eq!(st["current"].as_u64(), Some(photos[n - 1].0));
     run(&mut h, "slideshow.next", json!({}));
@@ -600,7 +586,7 @@ fn titles_survive_deleting_the_only_photo_and_need_photos_to_start() {
     run(&mut h, "slideshow.overlays", json!({"identityPlate": {"image": "/no/such/plate.png"}}));
     run(&mut h, "view.slideshow", json!({"interval": 0.5, "fadeDuration": 0.2, "repeat": false}));
     assert_eq!(play(&h).current(), Item::INTRO);
-    // the only photo goes away while the intro is up
+
     assert_eq!(h.app.session.active(), Some(photos[0]));
     run(&mut h, "photo.deletePermanently", json!({"ids": [photos[0].0]}));
     assert!(h.app.session.catalog.photo(photos[0]).is_none());
@@ -614,7 +600,7 @@ fn titles_survive_deleting_the_only_photo_and_need_photos_to_start() {
         h.step();
     }
     assert_eq!(seen, vec![Item::INTRO, Item::Photo(photos[0]), Item::ENDING], "intro, the (gone) photo, ending");
-    // no photos in view: nothing to show, titles or not (as before)
+
     let r = h.request("engine.execute", json!({"command": "view.slideshow", "params": {}}), T);
     assert_ne!(r["ok"], true, "{r}");
     assert!(r.to_string().contains("no photos to show"), "{r}");
@@ -622,9 +608,6 @@ fn titles_survive_deleting_the_only_photo_and_need_photos_to_start() {
     h.settle(SETTLE);
 }
 
-/// Settings ▸ Slideshow ▸ Templates: built-ins listed, hover previews on the selected photo
-/// without changing anything, a click applies, and the user's own templates are saved, updated,
-/// renamed and deleted from the browser.
 #[test]
 fn template_browser_previews_on_hover_applies_and_manages_user_templates() {
     use lcc_engine::slide_template::SlideLook;
@@ -649,7 +632,7 @@ fn template_browser_previews_on_hover_applies_and_manages_user_templates() {
     ] {
         assert!(has(&h, w), "{w}");
     }
-    // hover: the preview shows Gallery Wall (its light grey wall in the margin), nothing changes
+
     let before = SlideLook::of(&h.app.session);
     let r = h.request("ui.hoverWidget", json!({"id": "template:builtin:gallery-wall"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -664,13 +647,13 @@ fn template_browser_previews_on_hover_applies_and_manages_user_templates() {
     assert!(h.step_until(SETTLE, grey), "the hovered template on the selected photo");
     assert_eq!(SlideLook::of(&h.app.session), before, "hovering changes nothing");
     assert!(h.app.session.slide_templates_previous.is_none());
-    // a click applies it
+
     let r = h.request("ui.clickWidget", json!({"id": "template:builtin:gallery-wall"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!(h.app.session.slide_overlays.rating_stars.enabled && h.app.session.slide_layout.stroke_border);
     assert!(has(&h, "template:previous"), "Previous settings appear");
-    // save as a template of our own
+
     let r = h.request("ui.clickWidget", json!({"id": "field:slideshowTemplateName"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let r = h.request("ui.text", json!({"text": "Holiday / 2026"}), T);
@@ -681,7 +664,7 @@ fn template_browser_previews_on_hover_applies_and_manages_user_templates() {
     assert!(dir.join("Holiday _ 2026.json").exists(), "the separator never makes a folder");
     h.step();
     assert!(has(&h, "template:user:Holiday _ 2026"));
-    // update it from its menu with changed settings
+
     run(&mut h, "slideshow.layout", json!({"backdropColor": "#123456"}));
     let r = h.request("ui.clickWidget", json!({"id": "template:user:Holiday _ 2026", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -694,7 +677,7 @@ fn template_browser_previews_on_hover_applies_and_manages_user_templates() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert_eq!(h.app.session.slide_template("user:Holiday _ 2026").unwrap().look.layout.backdrop_color, [0x12, 0x34, 0x56]);
-    // rename it in place
+
     let r = h.request("ui.clickWidget", json!({"id": "template:user:Holiday _ 2026", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -712,7 +695,7 @@ fn template_browser_previews_on_hover_applies_and_manages_user_templates() {
     h.step();
     h.step();
     assert!(has(&h, "template:user:Summer"), "{:?}", h.app.session.slide_templates().templates.iter().map(|t| t.id.clone()).collect::<Vec<_>>());
-    // delete it (after confirming)
+
     let r = h.request("ui.clickWidget", json!({"id": "template:user:Summer", "button": "right"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -725,7 +708,7 @@ fn template_browser_previews_on_hover_applies_and_manages_user_templates() {
     assert_eq!(r["ok"], true, "{r}");
     h.step();
     assert!(!dir.join("Summer.json").exists());
-    // back to the settings before Gallery Wall
+
     let r = h.request("ui.clickWidget", json!({"id": "template:previous"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();

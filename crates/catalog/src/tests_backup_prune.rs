@@ -1,6 +1,4 @@
-//! Pruning scheduled backups (`Journal::backup` with `keep`) and the "restore from" hint (`library::latest_backup`)
-//! touch only this library's backups: never another library's backups in a shared backup folder, a library or any
-//! other folder kept there, or a copy kept before an upgrade.
+//! Scheduled backup pruning (`Journal::backup`) and `library::latest_backup`: only prune/report this library's own backups, never foreign folders or pre-upgrade copies.
 
 use std::path::{Path, PathBuf};
 
@@ -13,7 +11,6 @@ fn open(dir: &Path) -> (Journal, Catalog, LoadReport) {
     Journal::open(Box::new(FsStore::open(dir).unwrap())).unwrap()
 }
 
-/// A library of a few photos in `dir`.
 fn library(dir: &Path) -> (Journal, Catalog) {
     std::fs::create_dir_all(dir).unwrap();
     let (mut j, mut c, _) = open(dir);
@@ -21,15 +18,12 @@ fn library(dir: &Path) -> (Journal, Catalog) {
     (j, c)
 }
 
-/// The folders in `root`, sorted.
 fn folders(root: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_dir()).collect();
     v.sort();
     v
 }
 
-/// A folder `root/name` that looks like a catalog (a store file) with a file of its own; `library_id` written into its
-/// catalog settings when given.
 fn foreign(root: &Path, name: &str, library_id: Option<&str>) -> PathBuf {
     let d = root.join(name);
     std::fs::create_dir_all(&d).unwrap();
@@ -45,19 +39,15 @@ fn id_of(dir: &Path) -> String {
     CatalogSettings::load(dir).library_id.expect("a backup gives the library an id")
 }
 
-/// The review's case: a library kept in the backup folder ("2000 Wedding" sorts before every backup's time) was
-/// deleted whole by the first backup with `keep = 1`.
 #[test]
 fn a_folder_in_the_backup_root_that_is_not_a_backup_is_never_pruned() {
     let s = Scratch::new("prune-foreign");
     let (mut j, c) = library(&s.path().join("lib"));
     let root = s.path().join("backups");
     let wedding = foreign(&root, "2000 Wedding", None);
-    // named like a backup, but of another library, or of none (in a folder that isn't this library's own)
     let theirs = foreign(&root, "1999-01-01 000000", Some("another-library"));
     let unnamed = foreign(&root, "1998-01-01 000000", None);
     let a = j.backup(&c, &root, 1).unwrap();
-    // a copy of this very library kept there by hand: its settings name this library, but its name is no backup's
     let by_hand = foreign(&root, "0 copy of my library", Some(&id_of(&s.path().join("lib"))));
     let b = j.backup(&c, &root, 1).unwrap();
     for kept in [&wedding, &theirs, &unnamed, &by_hand] {
@@ -66,8 +56,6 @@ fn a_folder_in_the_backup_root_that_is_not_a_backup_is_never_pruned() {
     assert!(!a.exists() && b.exists(), "this library's older backup is pruned, its newest kept");
 }
 
-/// Two libraries backing up into one folder (a supported setting) each keep their own newest `keep` and never prune
-/// the other's; two backups in the same second get folders of their own.
 #[test]
 fn two_libraries_sharing_a_backup_folder_keep_each_others_backups() {
     let s = Scratch::new("prune-shared");
@@ -90,8 +78,6 @@ fn two_libraries_sharing_a_backup_folder_keep_each_others_backups() {
     }
 }
 
-/// A copy kept before an upgrade (what an older version opens) is never pruned and never takes one of the scheduled
-/// backups' places (review mutant M11: the guard against it was untested).
 #[test]
 fn a_copy_kept_before_an_upgrade_is_never_pruned() {
     let s = older_store("prune-upgrade", Some("11"));
@@ -104,8 +90,6 @@ fn a_copy_kept_before_an_upgrade_is_never_pruned() {
     assert_eq!(folders(&root), want, "the copy kept before the upgrade and the 2 newest scheduled backups");
 }
 
-/// Backups made before they recorded their library are this library's when they are in its own `backups` folder (no
-/// other library writes there), and are left alone anywhere else.
 #[test]
 fn older_backups_without_a_library_id_are_pruned_only_in_the_librarys_own_folder() {
     let s = Scratch::new("prune-unnamed");
@@ -123,8 +107,6 @@ fn older_backups_without_a_library_id_are_pruned_only_in_the_librarys_own_folder
     assert_eq!(folders(&elsewhere), vec![old_elsewhere, b]);
 }
 
-/// The "restore from" hint names this library's newest backup, not another library's newer one in a shared folder or
-/// a folder that only looks like a catalog.
 #[test]
 fn the_restore_hint_names_this_librarys_newest_backup() {
     let s = Scratch::new("hint-shared");
@@ -142,7 +124,6 @@ fn the_restore_hint_names_this_librarys_newest_backup() {
     assert_eq!(library::latest_backup(&a_dir), Some(mine));
 }
 
-/// What counts as a backup's time in its folder name: [`library::stamp`]'s, with an optional `-<n>`.
 #[test]
 fn a_backup_name_is_a_stamp_with_an_optional_number() {
     assert!(is_stamp(&library::stamp(library::now_secs())), "what backups are named");
@@ -167,9 +148,6 @@ fn a_backup_name_is_a_stamp_with_an_optional_number() {
     }
 }
 
-/// A scheduled backup is on disk whole (each file flushed and read back, then its folder) before older ones are pruned
-/// on its strength: one whose copy can't be flushed fails, is removed, and leaves the older backup, the restore hint
-/// and the "changed since the last backup" mark as they were.
 #[test]
 fn a_backup_that_cannot_be_flushed_never_prunes_the_older_ones() {
     use crate::upgrade_backup::{FAULT, Fault};
@@ -197,8 +175,6 @@ fn a_backup_that_cannot_be_flushed_never_prunes_the_older_ones() {
     assert_eq!(folders(&root), vec![second]);
 }
 
-/// Backups made in one second are ordered by their number, not their name: `-10` comes after `-9`, and the bare
-/// name is the first.
 #[test]
 fn backups_of_one_second_are_ordered_by_their_number() {
     let t = "2026-11-29 121649";

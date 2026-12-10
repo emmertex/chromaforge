@@ -36,7 +36,6 @@ struct Kept {
     _anchors: Anchors,
 }
 
-/// See [`Kept::_anchors`].
 pub(crate) type Anchors = Vec<Box<dyn std::any::Any + Send + Sync>>;
 
 impl Kept {

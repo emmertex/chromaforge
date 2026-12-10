@@ -1,17 +1,16 @@
-//! A generated patch in the photo's own pixels, its file format, and compositing it into a render.
+//! A generated patch in the photo's own pixels: its `.lcpatch` file format and compositing.
 //!
-//! The patch covers a rectangle of the EXIF-oriented source in normalized coordinates (so it is
-//! the same at every resolution), at the source's native pixel size. It holds scene-linear
-//! as-shot Rec.2020 RGB (already matched to the photo, see [`crate::matching`]) and a blend weight
-//! (1 over the hole, feathered to 0 at its edge and 0 in an outer ring of original pixels that
-//! renders measure sensor noise in, see [`crate::noise`]).
+//! The patch covers a rectangle of the EXIF-oriented source in normalized coordinates (same at
+//! every resolution), at the source's native pixel size: scene-linear as-shot Rec.2020 RGB already
+//! matched to the photo ([`crate::matching`]), plus a blend weight — 1 over the hole, feathered to
+//! 0 at its edge, 0 in an outer ring where renders measure sensor noise ([`crate::noise`]).
 //!
 //! # File format (`.lcpatch`)
 //!
-//! `LCGPATCH` (8 bytes), a little-endian `u32` version (1), a `u32` header length, the header
-//! as JSON ([`PatchInfo`]), then a zlib stream of `width × height` little-endian `f32` triples (RGB)
-//! followed by `width × height` `f32` weights. Readers check every size against the header and
-//! the caps below before allocating; a damaged file is an error, never a panic.
+//! `LCGPATCH` (8 bytes), LE `u32` version (1), LE `u32` header length, JSON header ([`PatchInfo`]),
+//! then zlib of `width × height` LE `f32` RGB triples followed by `width × height` `f32` weights.
+//! Readers validate every size against the header and the caps below before allocating; a damaged
+//! file is an error, never a panic.
 
 use std::sync::OnceLock;
 
@@ -22,16 +21,16 @@ pub const MAGIC: [u8; 8] = *b"LCGPATCH";
 pub const VERSION: u32 = 1;
 /// Longest patch side accepted.
 pub const MAX_SIDE: u32 = 16_384;
-/// Most pixels in one patch (a 200 MP photo's worth of hole is not a patch).
+/// Most pixels in one patch.
 pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 const MAX_HEADER: u32 = 64 * 1024;
 
 /// Why a patch could not be made or read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchError {
-    /// Not a patch file, a newer version, or damaged.
+    /// Not a patch file, newer version, or damaged.
     Format(String),
-    /// Sizes that don't fit together or exceed the caps.
+    /// Sizes that don't fit or exceed the caps.
     Size(String),
 }
 
@@ -52,15 +51,14 @@ impl std::error::Error for PatchError {}
 pub struct PatchInfo {
     pub width: u32,
     pub height: u32,
-    /// `[x0, y0, x1, y1]`: where the patch sits, normalized to the EXIF-oriented source.
+    /// `[x0, y0, x1, y1]`, normalized to the EXIF-oriented source.
     pub rect: [f64; 4],
-    /// The source's size (px) the patch was cut from: its native pixels.
+    /// Source size (px) the patch was cut from (native pixels).
     pub source_w: u32,
     pub source_h: u32,
-    /// Generation resolution relative to native (1 = native; below 1 the model saw a downscaled
-    /// crop and the patch is softer than the photo).
+    /// Generation resolution / native (<1: the model saw a downscaled crop, patch is softer).
     pub scale: f64,
-    /// Who generated it (provider id) and the transform the crop was sent with.
+    /// Generating provider id; `neutral` is the transform the crop was sent with.
     pub provider: String,
     pub neutral: crate::Neutral,
 }
@@ -94,18 +92,18 @@ impl PatchInfo {
     }
 }
 
-/// One level of a patch's pyramid (level 0 = the patch itself).
+/// One pyramid level (level 0 = the patch itself).
 struct Level {
     rgb: Rgb32f,
     alpha: Plane,
 }
 
-/// A generated patch (see the module docs).
+/// A generated patch (module docs).
 pub struct PatchLayer {
     pub info: PatchInfo,
     pub rgb: Rgb32f,
     pub alpha: Plane,
-    /// Box-filtered halvings for renders far below native size, made on first use.
+    /// Box-filtered halvings for renders far below native size, built on first use.
     mips: OnceLock<Vec<Level>>,
 }
 
@@ -116,8 +114,8 @@ impl std::fmt::Debug for PatchLayer {
 }
 
 impl PatchLayer {
-    /// A patch of `rgb` blended by `alpha` (same size as `info` says). Non-finite values become 0,
-    /// weights are clamped to 0..1.
+    /// Patch of `rgb` blended by `alpha` (sized as `info` says). Non-finite → 0; weights clamped
+    /// 0..1.
     pub fn new(mut info: PatchInfo, mut rgb: Rgb32f, mut alpha: Plane) -> Result<PatchLayer, PatchError> {
         info.width = u32::try_from(rgb.width).map_err(|_| PatchError::Size("too wide".into()))?;
         info.height = u32::try_from(rgb.height).map_err(|_| PatchError::Size("too tall".into()))?;
@@ -130,12 +128,12 @@ impl PatchLayer {
         Ok(PatchLayer { info, rgb, alpha, mips: OnceLock::new() })
     }
 
-    /// Bytes held in memory (for cache accounting).
+    /// In-memory bytes (cache accounting).
     pub fn bytes(&self) -> usize {
         self.rgb.data.len() * 16 * 4 / 3
     }
 
-    /// The file's bytes.
+    /// Serialise to file bytes (module docs).
     pub fn to_bytes(&self) -> Vec<u8> {
         let header = serde_json::to_vec(&self.info).unwrap_or_default();
         let mut raw = Vec::with_capacity(self.rgb.data.len() * 16);
@@ -157,7 +155,7 @@ impl PatchLayer {
         out
     }
 
-    /// Read a patch file's bytes (see the module docs).
+    /// Parse file bytes (module docs).
     pub fn from_bytes(b: &[u8]) -> Result<PatchLayer, PatchError> {
         let bad = |e: &str| PatchError::Format(e.to_string());
         let u32_at = |i: usize| b.get(i..i + 4).and_then(|s| s.try_into().ok()).map(u32::from_le_bytes);
@@ -231,8 +229,8 @@ impl PatchLayer {
         })
     }
 
-    /// The patch's colour and weight at normalized source position `(nx, ny)`, read from the level
-    /// whose pixels are about `footprint` patch pixels wide (bilinear; outside: weight 0).
+    /// Patch colour/weight at normalized source position `(nx, ny)`, from the level whose pixels
+    /// are about `footprint` patch pixels wide (bilinear; outside: weight 0).
     pub fn sample(&self, nx: f64, ny: f64, footprint: f64) -> ([f32; 3], f32) {
         let [x0, y0, x1, y1] = self.info.rect;
         let (u, v) = ((nx - x0) / (x1 - x0), (ny - y0) / (y1 - y0));
@@ -249,7 +247,7 @@ impl PatchLayer {
     }
 }
 
-/// Bilinear sample of a plane (pixel centres at `i + 0.5`, edges extended).
+/// Bilinear sample of a plane (centres at `i + 0.5`, edges extended).
 pub fn sample_plane(p: &Plane, x: f32, y: f32) -> f32 {
     if p.width == 0 || p.height == 0 {
         return 0.0;
@@ -264,28 +262,27 @@ pub fn sample_plane(p: &Plane, x: f32, y: f32) -> f32 {
     top + (bot - top) * ty
 }
 
-/// Where an output pixel's centre falls in the source, for [`composite`].
+/// Where an output pixel's centre falls in the source (for [`composite`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SourcePos {
     /// Normalized EXIF-oriented source coordinates.
     pub nx: f64,
     pub ny: f64,
-    /// The render's own gain at that position (lens vignetting correction): the patch, being source
-    /// pixels, gets it too.
+    /// The render's gain there (vignetting correction); the patch, being source pixels, gets it too.
     pub gain: f32,
 }
 
-/// What [`composite`] did: the output pixels it changed (index, weight) and the original pixels
-/// around them inside the patch rectangle (the ring renders measure noise in).
+/// What [`composite`] did: changed output pixels (index, weight) and the original pixels around
+/// them inside the patch rect (the ring renders measure noise in).
 #[derive(Debug, Default)]
 pub struct Composited {
     pub changed: Vec<(usize, f32)>,
     pub ring: Vec<usize>,
 }
 
-/// Composite `layer` into `img` (an output image whose pixels map to the source through `map`;
-/// `None` = canvas outside the image). `block` lists candidate pixel indices (the caller narrows
-/// them to the patch's neighbourhood); `footprint` is the size of one output pixel in patch pixels.
+/// Composite `layer` into `img` (output pixels map to the source via `candidates`; `None` position
+/// = canvas outside the image). `candidates` lists pixel indices (caller narrows them to the
+/// patch's neighbourhood); `footprint` = one output pixel's size in patch pixels.
 pub fn composite(img: &mut Rgb32f, layer: &PatchLayer, candidates: impl Iterator<Item = (usize, SourcePos)>, footprint: f64) -> Composited {
     let mut out = Composited::default();
     for (i, pos) in candidates {
@@ -334,7 +331,7 @@ mod tests {
         let mut wrong = b.clone();
         wrong[8] = 9;
         assert!(PatchLayer::from_bytes(&wrong).is_err());
-        // a header that claims a huge patch is refused before anything is allocated
+        // header claiming a huge patch: refused before allocating
         let info = PatchInfo { width: 100_000, height: 100_000, ..Default::default() };
         let h = serde_json::to_vec(&info).unwrap();
         let mut forged = MAGIC.to_vec();
@@ -342,7 +339,7 @@ mod tests {
         forged.extend_from_slice(&(h.len() as u32).to_le_bytes());
         forged.extend_from_slice(&h);
         assert!(matches!(PatchLayer::from_bytes(&forged), Err(PatchError::Size(_))));
-        // the pixels of a smaller patch under a larger header are cut short
+        // smaller patch's pixels under a larger header: cut short
         let mut lie = layer(40, 30).info.clone();
         lie.width = 41;
         let h = serde_json::to_vec(&lie).unwrap();
@@ -364,11 +361,11 @@ mod tests {
             (0..100 * 100usize).map(|i| (i, SourcePos { nx: (i % 100) as f64 / 100.0 + 0.005, ny: (i / 100) as f64 / 100.0 + 0.005, gain: 1.0 }));
         let c = composite(&mut img, &p, cands, 0.4);
         assert!(!c.changed.is_empty() && !c.ring.is_empty());
-        // left half of the rectangle is the patch, right half untouched
+        // left half of the rect: patch; right half untouched
         assert!((img.get(30, 50)[2] - 0.25).abs() < 1e-3);
         assert_eq!(img.get(70, 50), [1.0; 3]);
         assert_eq!(img.get(10, 10), [1.0; 3]);
-        // a far smaller render reads a coarser level and stays finite
+        // far smaller render: coarser level, stays finite
         let mut small = Rgb32f::from_fn(10, 10, |_, _| [1.0; 3]);
         let cands = (0..100usize).map(|i| (i, SourcePos { nx: (i % 10) as f64 / 10.0 + 0.05, ny: (i / 10) as f64 / 10.0 + 0.05, gain: 2.0 }));
         composite(&mut small, &p, cands, 4.0);

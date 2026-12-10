@@ -1,22 +1,6 @@
 #!/usr/bin/env bash
-# Build and package the app for Linux (<arch> is x86_64 or aarch64, or riscv64 when cross-compiling; <binary> and every other name
-# come from brand.toml):
-#
-#   $DIST/<binary>-<version>-linux-<arch>.AppImage  any distro with glibc >= the build host's
-#   $DIST/<binary>-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)
-#   $DIST/<binary>-<version>-linux-<arch>.deb       Debian, Ubuntu, Mint, Pop!_OS, ...
-#   $DIST/<binary>-<version>-linux-<arch>.rpm       Fedora, openSUSE, RHEL, ...
-#   $DIST/<binary>-<version>-linux-<arch>.tar.gz    plain FHS-style tree (bin/, share/)
-#
-# Usage: packaging/linux/package.sh [--skip-build] [--formats "appimage deb rpm tar"]
-# Fonts: use CRAFT_FONTS_DIR or ../craft-fonts; download the pinned checkout if absent.
-#
-# Needs: cargo; nfpm for deb/rpm (https://nfpm.goreleaser.com); appimagetool for the AppImage
-# (downloaded into $CARGO_TARGET_DIR if missing). Build on an old distro (CI: Ubuntu 22.04,
-# glibc 2.35) so the binaries run on newer ones. Optional: desktop-file-validate, appstreamcli,
-# zsyncmake (the zsync package) for the AppImage's .zsync.
-# Cross-compiling (CI: riscv64, tar only): set CROSS_ARCH, CROSS_TARGET (the Rust target),
-# CROSS_COMPILE (binutils prefix, for strip) and optionally EMULATOR (runs the CLI smoke test).
+# Build/package Linux (AppImage, deb, rpm, tar.gz). Usage: packaging/linux/package.sh [--skip-build] [--formats "appimage deb rpm tar"]
+# Cross-compile: CROSS_ARCH, CROSS_TARGET, CROSS_COMPILE, [EMULATOR]. Build on old glibc (e.g. Ubuntu 22.04).
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -60,12 +44,9 @@ WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
 
-# ---- stage an FHS tree (shared by every format) -------------------------------------------------
-# The cargo binary has a neutral name (app); packages carry the brand's, and the CLI is a link to it.
 stage_binaries "$BIN" "$STAGE/usr/bin"
 "${CROSS_COMPILE:-}strip" "$STAGE/usr/bin/$APP" 2>/dev/null || true
-# ONNX Runtime and its WebGPU plug-in (pinned Microsoft builds) for the AI features on the graphics card; the app finds
-# them in ../lib/<binary>/ and runs its own runners without them (docs/onnxruntime.md). None is pinned for riscv64.
+# ONNX Runtime + WebGPU plugin in ../lib/<binary>/ (none pinned for riscv64)
 mkdir -p "$STAGE/usr/lib/$APP"
 (cd "$ROOT" && cargo xtask onnxruntime fetch --dest "$STAGE/usr/lib/$APP" --platform "linux-$ARCH")
 brand_render "$HERE/{app_id}.desktop.in" "$STAGE/usr/share/applications/$APP_ID.desktop"
@@ -89,7 +70,6 @@ has() {
   case " $FORMATS " in *" $format "*) return 0 ;; *) return 1 ;; esac
 }
 
-# ---- .tar.gz ------------------------------------------------------------------------------------
 if has tar; then
   mkdir -p "$WORK/tar"
   cp -R "$STAGE/usr" "$WORK/tar/$BASENAME"
@@ -102,7 +82,7 @@ if has deb || has rpm; then
   command -v nfpm >/dev/null || { echo "error: nfpm not found (https://nfpm.goreleaser.com/install/)" >&2; exit 1; }
   export VERSION
   export NFPM_ARCH="$DEB_ARCH"
-  # nfpm expands env vars in fields like `version` and `arch`, but not in `contents[].src`.
+  # nfpm expands env vars in fields, not contents[].src
   brand_render "$HERE/nfpm.yaml.in" "$WORK/nfpm.brand.yaml"
   sed "s|\${STAGE}|$STAGE|g" "$WORK/nfpm.brand.yaml" >"$WORK/nfpm.yaml"
   for fmt in deb rpm; do
@@ -110,7 +90,6 @@ if has deb || has rpm; then
   done
 fi
 
-# ---- AppImage -----------------------------------------------------------------------------------
 if has appimage; then
   APPIMAGETOOL_VERSION=1.9.1
   case "$ARCH" in
@@ -118,8 +97,7 @@ if has appimage; then
     aarch64) APPIMAGETOOL_SHA256=f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158 ;;
     *) APPIMAGETOOL_SHA256='' ;;
   esac
-  # The runtime appimagetool embeds in every AppImage; unpinned, it would fetch type2-runtime's
-  # moving `continuous` build and embed it unchecked.
+  # Pinned runtime; unpinned fetches moving `continuous` build
   RUNTIME_VERSION=20251108
   case "$ARCH" in
     x86_64) RUNTIME_SHA256=2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d ;;
@@ -188,28 +166,19 @@ if has appimage; then
     mv "$download" "$RUNTIME"
   fi
   printf '%s  %s\n' "$RUNTIME_SHA256" "$RUNTIME" | sha256sum -c -
-  # Absolute, because appimagetool runs in $DIST below (CARGO_TARGET_DIR or APPIMAGETOOL may be
-  # relative).
+  # Absolute paths: appimagetool runs in $DIST
   OUT="$(cd "$DIST" && pwd)/$BASENAME.AppImage"
   APPDIR="$(cd "$APPDIR" && pwd)"
   TOOL="$(cd "$(dirname "$TOOL")" && pwd)/$(basename "$TOOL")"
   RUNTIME="$(cd "$(dirname "$RUNTIME")" && pwd)/$(basename "$RUNTIME")"
-  # A .zsync left by an earlier run would hide a missing zsyncmake and describe another file.
   rm -f "$OUT.zsync"
-  # Update information: AppImageUpdate, AppImageLauncher and the like read it from the file and
-  # fetch only the blocks that changed in a newer release, through the .zsync published next to
-  # each AppImage on GitHub Releases. `latest` is the newest published release that is not a
-  # pre-release. Builds point at the releases of GITHUB_REPOSITORY, else of brand.toml's
-  # repository when that is on GitHub; with neither, the AppImage has no update information.
   REPO="${GITHUB_REPOSITORY:-}"
   case "$BRAND_REPOSITORY" in https://github.com/*/*) REPO="${REPO:-${BRAND_REPOSITORY#https://github.com/}}" ;; esac
   UPDATE_ARGS=()
   if [[ -n "$REPO" ]]; then
     UPDATE_ARGS=(-u "gh-releases-zsync|${REPO%%/*}|${REPO#*/}|latest|$APP-*-linux-$ARCH.AppImage.zsync")
   fi
-  # Extract-and-run: works without FUSE (containers, CI). The output embeds the static runtime,
-  # so users don't need libfuse2 either. With zsyncmake on the host (CI installs the zsync
-  # package) appimagetool also writes the .zsync, into its working directory, hence the cd.
+  # APPIMAGE_EXTRACT_AND_RUN=1: no FUSE in containers/CI; cd $DIST so .zsync lands there
   (cd "$DIST" && ARCH="$ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream --runtime-file "$RUNTIME" ${UPDATE_ARGS[@]+"${UPDATE_ARGS[@]}"} "$APPDIR" "$OUT")
   echo "wrote $OUT"
   if [[ -s "$OUT.zsync" ]]; then

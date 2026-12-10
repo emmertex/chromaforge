@@ -1,7 +1,5 @@
-//! Offline reverse geocoding: a GPS position → Sublocation / City / State / Country, from the
-//! GeoNames dump (CC-BY 4.0, "GeoNames, geonames.org"). See README.md.
-//!
-//! Sources: GeoNames dump readme (prose); haversine (textbook); cell index own design.
+//! Offline reverse geocoding via GeoNames dump (CC-BY 4.0).
+//! Sources: GeoNames dump readme; haversine; cell index own design.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -12,25 +10,18 @@ use std::path::Path;
 
 use serde::Serialize;
 
-/// Lookups farther than this from any place find nothing.
 pub const MAX_KM: f64 = 50.0;
-/// The files the engine downloads (the first comes zipped as `cities15000.zip`).
 pub const GEONAMES_FILES: [&str; 3] = ["cities15000.txt", "admin1CodesASCII.txt", "countryInfo.txt"];
-/// The zip holding [`GEONAMES_FILES`]`[0]`.
 pub const GEONAMES_ZIP: &str = "cities15000.zip";
 pub const GEONAMES_BASE: &str = "https://download.geonames.org/export/dump/";
 pub const GEONAMES_ATTRIBUTION: &str = "Place names: GeoNames (geonames.org), CC-BY 4.0";
-/// Places kept from a dataset (cities15000 has ~33 000; cities500 ~200 000).
 const MAX_PLACES: usize = 2_000_000;
-/// Largest name kept (GeoNames names are short; anything longer is junk).
 const MAX_NAME: usize = 200;
 const EARTH_RADIUS_M: f64 = 6_371_008.8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GeocodeError {
-    /// The place names aren't there (not downloaded yet) or can't be read.
     Missing(String),
-    /// The data is not what it should be.
     Invalid(String),
 }
 
@@ -44,7 +35,7 @@ impl std::fmt::Display for GeocodeError {
 
 impl std::error::Error for GeocodeError {}
 
-/// A position in degrees.
+/// Position in degrees.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LatLon {
     pub lat: f64,
@@ -56,13 +47,12 @@ impl LatLon {
         LatLon { lat, lon }
     }
 
-    /// Finite and on the globe.
     pub fn is_valid(self) -> bool {
         self.lat.is_finite() && self.lon.is_finite() && self.lat.abs() <= 90.0 && self.lon.abs() <= 180.0
     }
 }
 
-/// Great-circle distance in metres (haversine). NaN in, NaN out.
+/// Great-circle distance in metres (haversine).
 pub fn distance_m(a: LatLon, b: LatLon) -> f64 {
     let (p1, p2) = (a.lat.to_radians(), b.lat.to_radians());
     let dp = p2 - p1;
@@ -71,17 +61,16 @@ pub fn distance_m(a: LatLon, b: LatLon) -> f64 {
     2.0 * EARTH_RADIUS_M * h.clamp(0.0, 1.0).sqrt().asin()
 }
 
-/// What a lookup fills in (empty strings: unknown).
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Place {
-    /// Below city level. GeoNames' city list has none, so offline lookups leave it empty.
+    /// Empty for offline GeoNames lookups.
     pub sublocation: String,
     pub city: String,
     pub state: String,
     pub country: String,
-    /// ISO 3166-1 alpha-2, upper case.
+    /// ISO 3166-1 alpha-2, uppercase.
     pub iso: String,
-    /// Metres from the position to the place.
+    /// Distance in metres.
     pub distance: f64,
 }
 
@@ -93,7 +82,7 @@ struct City {
     admin1: String,
 }
 
-/// An offline GeoNames index: places bucketed by 1° cells.
+/// Offline GeoNames index bucketed by 1° cells.
 #[derive(Clone, Debug, Default)]
 pub struct GeoNames {
     cities: Vec<City>,
@@ -102,10 +91,8 @@ pub struct GeoNames {
     countries: HashMap<String, String>,
 }
 
-/// Most bytes of one dump file read into memory (the extracted `cities*.txt` is far below this).
 const MAX_FILE_BYTES: u64 = 256 << 20;
 
-/// A regular file's text, at most [`MAX_FILE_BYTES`] of it (the opened file is checked, never its pathname).
 fn read_text(path: &Path) -> std::io::Result<String> {
     use std::io::Read;
     let file = std::fs::File::open(path)?;
@@ -121,8 +108,7 @@ fn read_text(path: &Path) -> std::io::Result<String> {
 }
 
 fn cell(p: LatLon) -> (i32, i32) {
-    // valid positions only: |lat| ≤ 90, |lon| ≤ 180, so the casts are in range
-    // longitude 180 is the same meridian as -180: key it as column -180, the wrap `reverse` probes
+    // Wrap lon +180 -> -180 to match `reverse` cell probing.
     (p.lat.floor() as i32, (p.lon.floor() as i32 + 180).rem_euclid(360) - 180)
 }
 
@@ -131,8 +117,7 @@ fn short(s: &str) -> String {
 }
 
 impl GeoNames {
-    /// From the dump's text: `cities` (tab-separated, the `cities*.txt` layout), and optionally
-    /// `admin1CodesASCII.txt` and `countryInfo.txt`. Bad lines are skipped.
+    /// Parse tab-separated GeoNames dump; skips malformed lines.
     pub fn parse(cities: &str, admin1: Option<&str>, countries: Option<&str>) -> GeoNames {
         let mut g = GeoNames::default();
         for line in cities.lines() {
@@ -168,8 +153,7 @@ impl GeoNames {
         g
     }
 
-    /// Load from a folder holding [`GEONAMES_FILES`] (the last two are optional: without them
-    /// states stay blank and countries are ISO codes).
+    /// Load [`GEONAMES_FILES`] from `dir` (admin1 and countryInfo are optional).
     pub fn load(dir: &Path) -> Result<GeoNames, GeocodeError> {
         let read = |n: &str| read_text(&dir.join(n));
         let cities = read(GEONAMES_FILES[0]).map_err(|e| GeocodeError::Missing(format!("the place names aren't downloaded ({e})")))?;
@@ -195,9 +179,7 @@ impl GeoNames {
         }
         let (cy, _) = cell(p);
         let mut best: Option<(f64, &City)> = None;
-        // ±1° of latitude covers 50 km everywhere. Longitude degrees shrink with latitude: a point
-        // 50 km away differs by at most asin(sin(50 km / R) / cos(lat)) degrees of longitude
-        // (every longitude once the circle of latitude is that small).
+        // ±1° lat covers 50 km; lon span widens with 1/cos(lat) up to full globe near poles.
         let reach = (MAX_KM * 1000.0 / EARTH_RADIUS_M).sin();
         let scale = p.lat.to_radians().cos();
         let (x0, x1) = if scale <= reach {

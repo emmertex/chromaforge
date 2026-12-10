@@ -1,6 +1,3 @@
-//! The shared album picker in smart rules and the import review: sidebar hierarchy, path search,
-//! keyboard choices, and only valid destinations. Import also retains None and New album.
-
 use std::time::Duration;
 
 use lcc_catalog::Rule;
@@ -12,31 +9,26 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// Dispatch a public command and return its successful engine result.
 fn exec(h: &mut Headless, command: &str, params: serde_json::Value) -> serde_json::Value {
     let r = h.request("engine.execute", json!({"command": command, "params": params}), T);
     assert_eq!(r["ok"], true, "{command}: {r}");
     r["result"].clone()
 }
 
-/// Read the album ID returned by a successful creation command.
 fn id(v: serde_json::Value) -> u64 {
     v["id"].as_u64().expect("an id")
 }
 
-/// Click a registered widget through the public control channel and let frames settle.
 fn click(h: &mut Headless, id: &str) {
     let r = h.request("ui.clickWidget", json!({"id": id}), T);
     assert_eq!(r["ok"], true, "{id}: {r}");
     h.settle(SETTLE);
 }
 
-/// Check the current frame registry for an exact widget ID.
 fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
-/// Read the Album rule value from the active smart-rule editor.
 fn value(h: &Headless) -> serde_json::Value {
     let Some(crate::state::Dialog::SmartRules { rules, .. }) = &h.app.ui.dialog else { panic!("no rule editor") };
     let Some(Rule::Field { value, .. }) = rules.rules.first() else { panic!("no rule") };
@@ -51,8 +43,6 @@ struct Library {
     trip: u64,
 }
 
-/// [UTILS] > Excluded (smart), Uncurated (smart); Trip; and the rule editor on a new album with one
-/// Album rule.
 fn library() -> Library {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
@@ -67,10 +57,6 @@ fn library() -> Library {
     Library { h, utils, excluded, uncurated, trip }
 }
 
-/// The rule editor's picker, in one session. With nothing typed it shows the sidebar's tree: folders start closed and
-/// open on click. After opening a folder, typing still goes to the search (the box keeps the keyboard) and narrows the
-/// albums to those whose path holds every word; Enter picks the first, the arrow keys move through them; picking
-/// closes it, and it opens again on the chosen album's folder.
 #[test]
 fn the_tree_opens_folder_by_folder_and_typing_finds_and_keys_pick() {
     let Library { mut h, utils, excluded, uncurated, trip } = library();
@@ -102,15 +88,13 @@ fn the_tree_opens_folder_by_folder_and_typing_finds_and_keys_pick() {
     key(&mut h, "ArrowDown");
     key(&mut h, "Enter");
     assert_eq!(value(&h), json!(uncurated), "the second match");
-    // it opens again on the chosen album's folder, and a click picks
+
     click(&mut h, "albumPicker:rules-0");
     assert!(has(&h, &item(excluded)), "open on the chosen album's folder");
     click(&mut h, &item(excluded));
     assert_eq!(value(&h), json!(excluded), "a click picks");
 }
 
-/// Albums that can't be picked (the one being edited, one that would loop) are shown greyed, not
-/// hidden, and clicking them does nothing.
 #[test]
 fn albums_that_would_loop_are_greyed() {
     let Library { mut h, excluded, .. } = library();
@@ -126,7 +110,6 @@ fn albums_that_would_loop_are_greyed() {
     assert_eq!(value(&h), json!(null), "but not picked");
 }
 
-/// The import review reuses the same tree, while accepting only regular album destinations.
 mod import_review {
     use super::*;
 
@@ -139,12 +122,10 @@ mod import_review {
         smart: u64,
     }
 
-    /// Open the standard import review fixture with nested and same-named albums.
     fn review() -> Review {
         review_at([1300.0, 950.0], 1.0)
     }
 
-    /// Build the import review fixture at the requested logical size and display density.
     fn review_at(size: [f32; 2], density: f32) -> Review {
         let app = LccApp::new(lcc_engine::Session::with_demo().with_fs(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, size, density);
@@ -153,20 +134,18 @@ mod import_review {
         let album = id(exec(&mut h, "album.create", json!({"name": "Favorites", "parent": nested, "addSelected": false})));
         let other = id(exec(&mut h, "album.create", json!({"name": "Favorites", "addSelected": false})));
         let smart = id(exec(&mut h, "album.createSmart", json!({"name": "Smart travel", "parent": folder, "rules": {"rating": 4}})));
-        // (one file to import: with none, the fork's dialog shows its file chooser instead of the review)
+
         let file = lcc_engine::import::ImportCandidate { path: "/photos/new.jpg".into(), ..Default::default() };
         h.app.ui.dialog = Some(crate::state::Dialog::Import { opts: Box::new(crate::import::ImportDialog::new(vec![file])) });
         h.settle(SETTLE);
         Review { h, folder, nested, album, other, smart }
     }
 
-    /// Read the active import review without accepting a silently closed dialog.
     fn destination(h: &Headless) -> &crate::import::ImportDialog {
         let Some(crate::state::Dialog::Import { opts }) = &h.app.ui.dialog else { panic!("import review remains open") };
         opts
     }
 
-    /// #2362: the actual import dialog browses nested folders and remembers the chosen full path.
     #[test]
     fn import_album_picker_preserves_the_sidebar_hierarchy() {
         let Review { mut h, folder, nested, album, other, smart } = review();
@@ -190,21 +169,18 @@ mod import_review {
         assert!(has(&h, &format!("albumPickerItem:{album}:import-album")), "selected album's ancestors reopen");
     }
 
-    /// Type through the public control channel and wait for the search or field to update.
     fn text(h: &mut Headless, value: &str) {
         let r = h.request("ui.text", json!({"text": value}), T);
         assert_eq!(r["ok"], true, "{r}");
         assert!(h.settle(SETTLE));
     }
 
-    /// Send a public keyboard event and wait for its resulting UI state.
     fn key(h: &mut Headless, key: &str) {
         let r = h.request("ui.key", json!({"key": key}), T);
         assert_eq!(r["ok"], true, "{r}");
         assert!(h.settle(SETTLE));
     }
 
-    /// Replace the pending new album name using normal field selection and typing.
     fn replace_name(h: &mut Headless, name: &str) {
         click(h, "field:importAlbumName");
         let r = h.request("ui.key", json!({"key": "a", "cmd": true}), T);
@@ -212,7 +188,6 @@ mod import_review {
         text(h, name);
     }
 
-    /// None, New and an existing album replace each other without retaining a stale pending name.
     #[test]
     fn import_album_picker_retains_none_new_and_existing_transitions() {
         let Review { mut h, folder, album, .. } = review();
@@ -240,7 +215,7 @@ mod import_review {
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:none");
         assert!(destination(&h).new_album.is_empty(), "None clears a pending name too");
-        // path search is case-insensitive and Escape preserves review edits and user-provided names
+
         let unicode = id(exec(&mut h, "album.create", json!({"name": "La fête 東京", "parent": folder, "addSelected": false})));
         click(&mut h, "albumPicker:import-album");
         click(&mut h, "importAlbum:new");
@@ -262,8 +237,6 @@ mod import_review {
         assert!(h.painted_text().iter().any(|t| t == "Travel / La fête 東京"), "user names are kept verbatim");
     }
 
-    /// The picker must leave room for a usable name field; a full-width button followed by an
-    /// inline name field made the resizable dialog grow on every frame, off the native window.
     #[test]
     fn import_album_picker_keeps_the_new_name_inside_the_dialog() {
         let Review { mut h, .. } = review();
@@ -287,13 +260,11 @@ mod import_review {
         );
     }
 
-    /// Match painted text inside the specified control instead of anywhere in the frame.
     fn button_text(h: &Headless, id: &str, expected: &str) -> bool {
         let rect = h.app.widgets.iter().find(|(w, _)| w == id).unwrap().1;
         h.view.painted_shapes().iter().any(|shape| matches!(shape, egui::Shape::Text(t) if t.galley.job.text == expected && rect.contains(t.pos)))
     }
 
-    /// Long paths and editable names remain usable across themes, viewport sizes and display densities.
     #[test]
     fn import_album_picker_fits_long_names_across_themes_sizes_and_densities() {
         for (size, density) in [([960.0, 760.0], 1.0), ([960.0, 760.0], 2.25)] {
@@ -331,12 +302,11 @@ mod import_review {
         }
     }
 
-    /// An empty catalog still offers None and New without inventing an existing destination.
     #[test]
     fn import_album_picker_handles_an_empty_catalog() {
         let app = LccApp::new(lcc_engine::Session::new(), Services { png: None, ..Default::default() });
         let mut h = Headless::new(app, [1000.0, 800.0], 1.0);
-        // (one file to import: with none, the fork's dialog shows its file chooser instead of the review)
+
         let file = lcc_engine::import::ImportCandidate { path: "/photos/new.jpg".into(), ..Default::default() };
         h.app.ui.dialog = Some(crate::state::Dialog::Import { opts: Box::new(crate::import::ImportDialog::new(vec![file])) });
         assert!(h.settle(SETTLE));
@@ -352,13 +322,11 @@ mod import_review {
     struct Fixture(std::path::PathBuf);
 
     impl Drop for Fixture {
-        /// Remove only the uniquely owned fixture directory after the test session releases it.
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    /// Write an original procedural PNG in a unique temporary directory for a real import.
     fn fixture() -> Fixture {
         let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let path = std::env::temp_dir().join(format!("lc-import-tree-{}-{unique}", std::process::id()));
@@ -370,9 +338,6 @@ mod import_review {
         Fixture(path)
     }
 
-    /// A real file scan, the real picker, and the real import worker: the intended album receives
-    /// the photo, duplicate names never redirect it, and the import is still one undo step.
-    /// A destination deleted while the review is open falls back to no album before confirmation.
     #[test]
     fn import_album_picker_delivers_to_the_chosen_destination_and_undoes() {
         use lcc_catalog::PhotoId;

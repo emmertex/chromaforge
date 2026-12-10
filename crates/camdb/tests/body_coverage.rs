@@ -1,10 +1,5 @@
-//! Every widely used raw body has measured, spectral or dcraw colour matrices, so none renders through the neutral
-//! fallback matrix (gap 1, completion plan 3.1). The list stands in for "top bodies by use": no usage telemetry
-//! exists, so it is the most common interchangeable-lens bodies in public raw sample sets (raw.pixls.us) and the
-//! bodies named in issues. A body added here that fails needs a row from the dcraw / LibRaw / colormatrices tables
-//! (AGENTS.md source ranking) or a chart measurement (`docs/chart-calibration.md`).
+//! Verifies top and supported bodies have non-fallback colour matrices (dcraw 9.28, LibRaw 2ab6323, or chart).
 
-/// Exif make and model of the top bodies.
 const TOP_BODIES: &[(&str, &str)] = &[
     ("SONY", "ILCE-7M3"),
     ("SONY", "ILCE-7M4"),
@@ -38,7 +33,7 @@ fn no_top_body_falls_back_to_the_neutral_matrix() {
     assert!(missing.is_empty(), "bodies on the neutral fallback matrix: {missing:?}");
 }
 
-/// Report (not a failure): each top body's colour source. Bodies without a `Chart` source still need a chart shot.
+/// Report only: each top body's colour source.
 #[test]
 fn colour_source_of_top_bodies() {
     for (make, model) in TOP_BODIES {
@@ -47,8 +42,7 @@ fn colour_source_of_top_bodies() {
     }
 }
 
-/// Bodies in `supported_bodies.tsv` that no allowed table (dcraw 9.28, LibRaw 2ab6323) has a matrix for. They need a
-/// chart shot (`docs/chart-calibration.md`) or a new allowed source; until then they render through the neutral matrix.
+/// Bodies in `supported_bodies.tsv` lacking an allowed matrix source.
 const NO_SOURCE_YET: &[(&str, &str)] = &[("Leica", "D-Lux 7"), ("Nikon", "Coolpix P1100"), ("Canon", "EOS 4000D"), ("Canon", "EOS 2000D")];
 
 fn has_matrix(maker: &str, model: &str) -> bool {
@@ -57,8 +51,7 @@ fn has_matrix(maker: &str, model: &str) -> bool {
         .is_some_and(|e| lcc_raw::color::has_matrix(&e.color_data()))
 }
 
-/// Every body we decode from a pinned sample (`supported_bodies.tsv`) has colour matrices, apart from the listed
-/// bodies with no allowed source; a listed body that gains one must leave the list.
+/// Every body in `supported_bodies.tsv` has a matrix unless listed in `NO_SOURCE_YET`.
 #[test]
 fn no_supported_body_falls_back_to_the_neutral_matrix() {
     let bodies: Vec<(&str, &str)> = include_str!("supported_bodies.tsv")

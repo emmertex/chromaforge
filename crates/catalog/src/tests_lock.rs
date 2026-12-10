@@ -5,11 +5,7 @@ use std::path::PathBuf;
 use crate::lock::{LOCK, OWNER};
 use crate::*;
 
-/// Taken by every test here that holds a lock in this process. On Unix, spawning the child of
-/// [`lock_held_by_another_process_is_released_when_it_dies`] briefly copies this process's file
-/// descriptors, close-on-exec lock files included, until the child's exec closes them. A lock
-/// another test drops in that moment stays held by the copy, so acquiring it again could fail with
-/// "in use".
+/// Serializes in-process lock tests so fork/exec in `lock_held_by_another_process_is_released_when_it_dies` doesn't briefly hold another test's FD.
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -50,7 +46,6 @@ fn second_opener_is_refused_until_the_first_lets_go() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Files left behind by a crash (lock file + owner note) don't lock anyone out.
 #[test]
 fn leftover_lock_files_are_not_a_lock() {
     let _serial = serial();
@@ -65,9 +60,7 @@ fn leftover_lock_files_are_not_a_lock() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A link planted at the owner note's name (`catalog.lock.owner`) in a library folder someone else
-/// prepared is removed, never written through: the file it points to keeps its bytes, and the note
-/// still lands in the library (as for the catalog's staging files, issue #1502).
+/// #1502: replace symlink at `catalog.lock.owner` rather than writing through it.
 #[cfg(unix)]
 #[test]
 fn a_link_at_the_owner_note_is_never_written_through() {
@@ -87,7 +80,6 @@ fn a_link_at_the_owner_note_is_never_written_through() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Another process holds the lock; when it is killed (a crash), the OS releases it.
 #[test]
 fn lock_held_by_another_process_is_released_when_it_dies() {
     let _serial = serial();
@@ -120,8 +112,7 @@ fn lock_held_by_another_process_is_released_when_it_dies() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Run by [`lock_held_by_another_process_is_released_when_it_dies`] in a child process: take the
-/// lock, say so, and wait to be killed.
+/// Child helper for `lock_held_by_another_process_is_released_when_it_dies`.
 #[test]
 #[ignore = "helper process for lock_held_by_another_process_is_released_when_it_dies"]
 fn lock_holder_child() {
@@ -131,11 +122,7 @@ fn lock_holder_child() {
     std::thread::sleep(std::time::Duration::from_secs(120));
 }
 
-/// Issue #680: a process spawned by any thread holds a copy of every descriptor until it execs
-/// (close-on-exec only closes them then), and `flock` lasts while any copy of the descriptor is
-/// open. Dropping the `LibraryLock` must still free the library, so it releases explicitly rather
-/// than relying on its handle closing. A `try_clone` of the descriptor stands in for the child's
-/// copy: it refers to the same open file description, which is exactly what the child gets.
+/// #680: `Drop` must explicitly unlock `flock` so forked-but-not-yet-execed child FD copies don't hold the lock.
 #[cfg(unix)]
 #[test]
 fn the_library_is_free_once_dropped_even_if_a_child_holds_a_copy() {
@@ -149,11 +136,7 @@ fn the_library_is_free_once_dropped_even_if_a_child_holds_a_copy() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Issue #680, as it happens in practice: one thread spawns cheap children while another acquires,
-/// drops and re-acquires the lock on its own directory. Every acquire must succeed (before the fix
-/// a few per cent were refused with `InUse(None)`). Bounded: about a third of a second of cycles (thousands of them), and on a
-/// slow or loaded machine (the FreeBSD CI VM, where a spawn can take longer than that) until a few
-/// children have been spawned during them, at most a minute.
+/// #680 stress test: concurrent process spawning vs rapid lock/unlock cycles.
 #[cfg(unix)]
 #[test]
 fn dropping_the_lock_frees_the_library_while_another_thread_spawns_processes() {
@@ -203,9 +186,7 @@ fn dropping_the_lock_frees_the_library_while_another_thread_spawns_processes() {
     );
 }
 
-/// Issue #2552: a `catalog.lock` planted as a link is never created or locked through. The library
-/// opens unprotected (with a warning), the file the link points to keeps its bytes and its lock,
-/// and a dangling link makes nothing at its target.
+/// #2552: never lock through or create target via symlinked `catalog.lock`.
 #[cfg(unix)]
 #[test]
 fn a_link_at_the_lock_file_is_never_created_or_locked_through() {
@@ -231,10 +212,7 @@ fn a_link_at_the_lock_file_is_never_created_or_locked_through() {
     }
 }
 
-/// A library folder that was moved away while open, with another library put at its path (a share
-/// mounted over the mount point), keeps that library's owner note when the lock is dropped: the note
-/// names another holder, so it isn't ours to remove (issue #3240). Unix only: Windows refuses to
-/// rename a folder while the lock file inside it is open, so the swap can't happen there.
+/// #3240: Unix-only (Windows blocks renaming open lock dir); don't remove another holder's owner note if dir was swapped.
 #[cfg(unix)]
 #[test]
 fn dropping_the_lock_keeps_an_owner_note_that_names_someone_else() {

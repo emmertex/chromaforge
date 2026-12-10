@@ -1,12 +1,6 @@
 #!/usr/bin/env bash
-# CI only: import the Developer ID certificate into a temporary keychain so codesign can use it.
-#
-# Inputs (env): APPLE_CERTIFICATE (base64 .p12), APPLE_CERTIFICATE_PASSWORD, KEYCHAIN_PASSWORD
-# (optional; random if unset), RUNNER_TEMP (or TMPDIR).
-# Outputs: MACOS_SIGN_IDENTITY (SHA-1 of the identity) and MACOS_KEYCHAIN, appended to
-# $GITHUB_ENV when running in Actions, otherwise printed.
-#
-# Missing certificate: prints a warning and exits 0, so package.sh falls back to ad-hoc signing.
+# CI: import APPLE_CERTIFICATE (.p12 b64) into temp keychain; sets MACOS_SIGN_IDENTITY, MACOS_KEYCHAIN.
+# Exits 0 if APPLE_CERTIFICATE unset (ad-hoc fallback).
 set -euo pipefail
 umask 077
 # shellcheck source=../env.sh
@@ -18,9 +12,7 @@ if [[ -z "${APPLE_CERTIFICATE:-}" ]]; then
 fi
 
 TMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-# A private directory (mktemp -d): a predictable name in a shared TMPDIR can be precreated by another
-# local account, and a plain redirect would then receive the private key archive (CWE-377). Encoded
-# signing material is written only inside the 0700 directory.
+# 0700 dir prevents CWE-377 in shared TMPDIR
 CERTDIR="$(mktemp -d "$TMP/app-signing.XXXXXX")"
 KEYCHAIN="$CERTDIR/app-signing.keychain-db"
 CERT="$CERTDIR/app-signing.p12"
@@ -33,9 +25,9 @@ security set-keychain-settings -lut 21600 "$KEYCHAIN"
 security unlock-keychain -p "$KC_PASS" "$KEYCHAIN"
 security import "$CERT" -P "${APPLE_CERTIFICATE_PASSWORD:-}" -T /usr/bin/codesign -T /usr/bin/security -t cert -f pkcs12 -k "$KEYCHAIN"
 rm -f "$CERT"
-# Let codesign use the key without a UI prompt.
+# Allow codesign without UI prompt
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN" >/dev/null
-# Put it on the search list (keeping the login keychain) so codesign and notarytool find it.
+# Keep login keychain on search list for codesign/notarytool
 # shellcheck disable=SC2046
 security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
 

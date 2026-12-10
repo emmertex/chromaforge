@@ -1,12 +1,3 @@
-//! Photo Merge in the UI: the HDR / Panorama / HDR Panorama / Focus Stack dialog (options + live preview) and
-//! the background merge jobs.
-//!
-//! Previews and the final merge run [`lcc_engine::merge::MergeJob`]s on worker threads with
-//! progress and cancellation; the window stays responsive. Changing an option cancels the running
-//! preview and starts a new one. The final merge keeps running after the dialog closes (progress
-//! in the activity stack); when it finishes, the result is written, imported and selected
-//! ([`lcc_engine::Session::finish_merge`]).
-
 use crate::json_ext::JsonExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
@@ -20,30 +11,28 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 
-/// The dialog's options (also the parameters of the `merge.*` commands).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MergeDialog {
-    /// "merge.hdr" | "merge.panorama" | "merge.hdrPanorama" | "merge.focusStack".
     pub command: String,
     pub align: bool,
-    /// none | low | medium | high
+
     pub deghost: String,
     pub show_overlay: bool,
     pub auto_settings: bool,
     pub stack: bool,
-    /// auto | spherical | cylindrical | perspective
+
     pub projection: String,
     pub boundary_warp: f64,
     pub auto_crop: bool,
     pub fill_edges: bool,
-    /// HDR panorama: photos per bracket (0 = from EXIF).
+
     pub bracket: u32,
-    /// HDR: also write the aligned frames as a layered PSD (Merge to Layers).
+
     pub layers: bool,
-    /// With `layers`: the merged result as the bottom layer.
+
     pub include_merged: bool,
-    /// Pixel Shift: `registered` (the frames' positions measured, the default) or `plain` (the camera's own pattern).
+
     pub method: String,
 }
 
@@ -88,7 +77,7 @@ impl MergeDialog {
     }
     pub fn params(&self) -> Value {
         let mut v = serde_json::to_value(self).unwrap_or_default();
-        // Merge to Layers is for HDR merges only
+
         if self.command != "merge.hdr"
             && let Some(o) = v.as_object_mut()
         {
@@ -98,43 +87,39 @@ impl MergeDialog {
     }
 }
 
-/// A merge running on a worker thread.
 pub struct MergeTask {
     pub preview: bool,
     pub job: MergeJob,
-    /// The dialog options it was started with.
+
     pub options: MergeDialog,
     pub progress: Arc<Mutex<(f32, String)>>,
     pub cancel: Arc<AtomicBool>,
     rx: Receiver<Result<MergeOutput, String>>,
-    /// The final merge's row in the activity stack (previews have none).
+
     guard: Option<TaskGuard>,
 }
 
-/// Merge state of the app.
 #[derive(Default)]
 pub struct MergeState {
     pub preview_task: Option<MergeTask>,
     pub final_task: Option<MergeTask>,
-    /// The latest preview (texture, size, its options, stats) and the latest error.
+
     pub preview: Option<(egui::TextureHandle, [usize; 2], MergeDialog, Value)>,
     pub preview_pixels: Option<Arc<egui::ColorImage>>,
     pub error: Option<String>,
-    /// Options whose preview failed (not retried until they change).
+
     pub failed_options: Option<MergeDialog>,
-    /// The preview zoomed in by a click: the point of it (0..1 across and down) at the middle of
-    /// the box. `None` fits it in the box. Kept while the options change, to compare them there.
+
     pub zoom: Option<(f32, f32)>,
-    /// The last finished merge (`{id, path, …}`).
+
     pub last_result: Option<Value>,
-    /// Photos the dialog merges (the selection when it opened).
+
     pub ids: Vec<PhotoId>,
-    /// HDR for Each Bracket Set: the sets still to merge after the running one.
+
     pub batch: std::collections::VecDeque<Vec<PhotoId>>,
 }
 
 impl MergeState {
-    /// A preview or a merge is running.
     pub fn busy(&self) -> bool {
         self.preview_task.is_some() || self.final_task.is_some()
     }
@@ -156,7 +141,7 @@ fn spawn(app: &LccApp, options: &MergeDialog, ids: &[PhotoId], preview: bool) ->
                 !c.load(Ordering::Relaxed)
             })
         };
-        // a panicking merge reports an error instead of leaving "Merging…" up forever
+
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).unwrap_or_else(|_| Err("the merge failed unexpectedly".into()));
         let _ = tx.send(r);
     };
@@ -167,22 +152,17 @@ fn spawn(app: &LccApp, options: &MergeDialog, ids: &[PhotoId], preview: bool) ->
     Ok(MergeTask { preview, job, options: options.clone(), progress, cancel, rx, guard: None })
 }
 
-/// The options of the last merge of kind `command` started (kept in the library preferences), or
-/// the defaults the first time. Fields missing from an older or hand-edited prefs.json take their
-/// defaults; options that don't parse at all fall back to the defaults.
 pub fn last_options(app: &LccApp, command: &str) -> MergeDialog {
     let saved = app.session.last_merge.get(command).and_then(|v| serde_json::from_value::<MergeDialog>(v.clone()).ok());
     MergeDialog { command: command.into(), ..saved.unwrap_or_default() }
 }
 
-/// Open the merge dialog for the selection, with the options of the last merge of this kind.
 pub fn open(app: &mut LccApp, command: &str) -> Result<Value, String> {
     let ids = app.session.selected_with_stacks();
     if ids.len() < 2 {
         return Err("select at least 2 photos to merge".into());
     }
-    // exactly one complete pixel-shift series: its frames are not exposures, views or focus positions of anything
-    // else, so the person is asked whether to merge them as what they are
+
     if command != "merge.pixelShift" && is_pixel_shift_series(app, &ids) {
         app.merge.ids = ids;
         app.ui.dialog = Some(crate::state::Dialog::PixelShiftOffer { command: command.into() });
@@ -191,18 +171,15 @@ pub fn open(app: &mut LccApp, command: &str) -> Result<Value, String> {
     open_dialog(app, command, ids)
 }
 
-/// What the person chose in the question a complete pixel-shift series raises for another kind of merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferChoice {
-    /// Merge it as Pixel Shift, with that merge's own defaults.
     PixelShift,
-    /// Go on with the kind of merge that was chosen, exactly as without the question.
+
     Continue,
-    /// Do nothing.
+
     Cancel,
 }
 
-/// The answer to the pixel-shift question that [`open`] raised for `command`.
 pub fn answer_offer(app: &mut LccApp, command: &str, choice: OfferChoice) -> Result<Value, String> {
     app.ui.dialog = None;
     let ids = app.session.selected_with_stacks();
@@ -216,8 +193,6 @@ pub fn answer_offer(app: &mut LccApp, command: &str, choice: OfferChoice) -> Res
     }
 }
 
-/// A refusal or failure to start a merge is said in a message on the window: an error returned by a menu command
-/// reaches only the status line, which nobody reads.
 pub fn reported(app: &mut LccApp, r: Result<Value, String>) -> Result<Value, String> {
     if let Err(e) = &r {
         say(app, crate::i18n::tr(e).to_string());
@@ -225,14 +200,11 @@ pub fn reported(app: &mut LccApp, r: Result<Value, String>) -> Result<Value, Str
     r
 }
 
-/// A message on the window (the time of the frame it is said in is not known inside a command).
 fn say(app: &mut LccApp, text: String) {
     let now = app.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(app.last_time);
     app.ui.show_toast(crate::Toast::new(crate::ToastKind::Error, text, now));
 }
 
-/// Photo ▸ Photo Merge ▸ Delete Merge Sources: the other frames of the merged pixel-shift photo go to Recently Deleted,
-/// after the confirmation "Confirm before deleting" asks for.
 pub fn ask_delete_sources(app: &mut LccApp) -> Result<Value, String> {
     let id = app.session.active().ok_or_else(|| crate::i18n::tr("This photo is not a pixel-shift merge").to_string())?;
     let Some((present, _)) = app.session.merge_sources_to_delete(id) else {
@@ -248,7 +220,6 @@ pub fn ask_delete_sources(app: &mut LccApp) -> Result<Value, String> {
     delete_sources(app, id.0)
 }
 
-/// Delete the other frames of the merged photo `id` and say how many went (and how many were already gone).
 pub fn delete_sources(app: &mut LccApp, id: u64) -> Result<Value, String> {
     let r = app.run("merge.deleteSources", json!({"id": id}))?;
     let (n, missing) = (r.field("deleted").as_u64().unwrap_or(0), r.field("missing").as_u64().unwrap_or(0));
@@ -263,7 +234,6 @@ pub fn delete_sources(app: &mut LccApp, id: u64) -> Result<Value, String> {
     Ok(r)
 }
 
-/// The refusal in the person's language.
 fn refusal_text(r: &lcc_engine::merge::PixelShiftRefusal) -> String {
     use lcc_engine::merge::PixelShiftRefusal as R;
     use lcc_raw::pixel_shift::{HeaderError as H, SeriesError as S};
@@ -318,7 +288,6 @@ fn open_dialog(app: &mut LccApp, command: &str, ids: Vec<PhotoId>) -> Result<Val
     Ok(json!({"photos": app.merge.ids.len()}))
 }
 
-/// Whether `ids` are one complete Nikon pixel-shift series (their headers are read, not their pixels).
 fn is_pixel_shift_series(app: &LccApp, ids: &[PhotoId]) -> bool {
     if !(4..=32).contains(&ids.len()) {
         return false;
@@ -333,7 +302,6 @@ fn is_pixel_shift_series(app: &LccApp, ids: &[PhotoId]) -> bool {
     sources.len() == ids.len() && app.session.plan_pixel_shift(&sources).is_ok()
 }
 
-/// Start the full-resolution merge (the dialog's Merge button / `ui.dialog.confirm`).
 pub fn start_final(app: &mut LccApp, opts: &MergeDialog) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
@@ -342,7 +310,7 @@ pub fn start_final(app: &mut LccApp, opts: &MergeDialog) -> Result<Value, String
         t.cancel.store(true, Ordering::Relaxed);
     }
     let ids = app.merge.ids.clone();
-    // a pixel-shift merge is refused with its reason before anything is decoded
+
     if opts.command == "merge.pixelShift" {
         app.session.pixel_shift_check(&ids).map_err(|r| refusal_text(&r))?;
     }
@@ -352,7 +320,7 @@ pub fn start_final(app: &mut LccApp, opts: &MergeDialog) -> Result<Value, String
     guard.progress(0, 1000);
     task.guard = Some(guard);
     app.merge.final_task = Some(task);
-    // the plain merge is a choice of the moment: what is remembered is the registered merge's
+
     app.session.last_merge.insert(opts.command.clone(), MergeDialog { method: "registered".into(), ..opts.clone() }.params());
     if opts.command == "merge.pixelShift" && opts.method != "plain" {
         iso_hint(app, &ids);
@@ -363,15 +331,11 @@ pub fn start_final(app: &mut LccApp, opts: &MergeDialog) -> Result<Value, String
     Ok(json!({"started": true, "photos": ids.len()}))
 }
 
-/// From this ISO on a pixel-shift series gets a hint with its registered merge: the plain merge is the safer choice
-/// at high ISO, where the measured positions rest on noisier data (no series between ISO 64 and 3200 was measured).
 pub const HIGH_ISO: u32 = 1600;
 
-/// The hint a registered pixel-shift merge of high-ISO frames starts with; it blocks nothing.
 fn iso_hint(app: &mut LccApp, ids: &[PhotoId]) {
     let iso = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).filter_map(|p| p.meta.iso).max();
     if let Some(iso) = iso.filter(|iso| *iso >= HIGH_ISO) {
-        // a hint, not a failure: the message kind, not the error one the refusals use
         let now = app.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(app.last_time);
         let text = crate::i18n::tr_format!(
             "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.",
@@ -381,8 +345,6 @@ fn iso_hint(app: &mut LccApp, ids: &[PhotoId]) {
     }
 }
 
-/// Merge the selection without the dialog, with the options last used for `command` (the
-/// defaults the first time).
 pub fn start_last(app: &mut LccApp, command: &str) -> Result<Value, String> {
     let ids = app.session.selected_with_stacks();
     if ids.len() < 2 {
@@ -394,16 +356,13 @@ pub fn start_last(app: &mut LccApp, command: &str) -> Result<Value, String> {
     }
     app.merge.ids = ids;
     let mut opts = last_options(app, command);
-    // a pixel-shift merge is registered unless the plain one is asked for (Photo Merge ▸ Pixel Shift, Plain Merge): the
-    // choice of an earlier merge is not remembered
+
     if command == "merge.pixelShift" {
         opts.method = "registered".into();
     }
     start_final(app, &opts)
 }
 
-/// Photo ▸ Photo Merge ▸ Pixel Shift, Plain Merge: the series placed on the camera's own pattern (no measurement, no
-/// reconstruction), as the merge was made before registration.
 pub fn start_pixel_shift_plain(app: &mut LccApp) -> Result<Value, String> {
     let ids = app.session.selected_with_stacks();
     if ids.len() < 2 {
@@ -415,8 +374,6 @@ pub fn start_pixel_shift_plain(app: &mut LccApp) -> Result<Value, String> {
     start_final(app, &opts)
 }
 
-/// HDR for Each Bracket Set (`merge.hdrBatch`): merge each bracket set among the photos in the background, one after
-/// the other, with the options last used for HDR (the defaults the first time).
 pub fn start_batch(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if app.merge.final_task.is_some() {
         return Err("a merge is already running".into());
@@ -432,7 +389,6 @@ pub fn start_batch(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"started": true, "sets": n}))
 }
 
-/// Start the next bracket set of a batch, if any.
 fn next_in_batch(app: &mut LccApp) -> Result<(), String> {
     let Some(ids) = app.merge.batch.pop_front() else { return Ok(()) };
     app.merge.ids = ids;
@@ -440,9 +396,7 @@ fn next_in_batch(app: &mut LccApp) -> Result<(), String> {
     start_final(app, &opts).map(|_| ())
 }
 
-/// Per frame: keep the preview in sync with the dialog's options, collect finished jobs.
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
-    // preview for the open dialog
     let dialog_opts = match &app.ui.dialog {
         Some(crate::state::Dialog::Merge { opts }) => Some(opts.clone()),
         _ => None,
@@ -479,7 +433,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             Ok(Ok(out)) => {
                 let Some(t) = app.merge.preview_task.take() else { return };
                 if let Some(mut img) = out.preview {
-                    // shown through the monitor profile like every other preview
                     if let Some(d) = app.renderer.display()
                         && let Err(e) = d.profile.from_srgb(&mut img)
                     {
@@ -501,7 +454,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             Err(_) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
         }
     }
-    // the final merge
+
     if let Some(t) = &app.merge.final_task {
         match t.rx.try_recv() {
             Ok(r) => {
@@ -520,7 +473,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         app.toast(ctx, message);
                     }
                     Err(_) if t.cancel.load(Ordering::Relaxed) => {
-                        // cancelling one merge of a batch stops the batch
                         app.merge.batch.clear();
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what))
                     }
@@ -529,7 +481,7 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         app.toast_error(ctx, crate::i18n::tr_format!("{what} merge failed: {e}", e = e, what = what));
                     }
                 }
-                // a failed set doesn't stop the others
+
                 while !app.merge.batch.is_empty() {
                     match next_in_batch(app) {
                         Ok(()) => break,
@@ -550,9 +502,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// What the window says when a merge has finished: that it was added; and for a pixel-shift merge that was asked to be
-/// registered and was not, also why, in plain words (a long message stays longer: `toast::stay_seconds`). A registered merge
-/// that went as asked gets no word about how it was made.
 pub(crate) fn finished_message(what: &str, info: &Value) -> String {
     match info.get("fallback").and_then(|f| f.get("message")).and_then(Value::as_str) {
         Some(reason) => crate::i18n::tr_format!("{what} merge added, but not registered: {reason}", what = what, reason = reason_text(reason)),
@@ -560,7 +509,6 @@ pub(crate) fn finished_message(what: &str, info: &Value) -> String {
     }
 }
 
-/// The reason a pixel-shift merge was not registered, in the person's language (the engine says it in English).
 fn reason_text(message: &str) -> String {
     match message {
         "not enough texture to measure the frame positions" => crate::i18n::tr("not enough texture to measure the frame positions").to_string(),
@@ -575,7 +523,6 @@ fn reason_text(message: &str) -> String {
     }
 }
 
-/// The stage a merge reports (the engine says it in English), in the person's language.
 fn stage_text(stage: &str) -> String {
     match stage {
         "Reading frames" => crate::i18n::tr("Reading frames").to_string(),
@@ -586,8 +533,6 @@ fn stage_text(stage: &str) -> String {
     }
 }
 
-/// The message for a finished merge (`what`: "Panorama", …; `info`: its result): a panorama
-/// smaller than its photos' resolution says why (issue #1455).
 fn added_message(what: &str, info: &Value) -> String {
     let size = |k: &str| info[k].as_f64().map(|mp| format!("{mp:.0} MP"));
     match (info["limit"].as_str(), size("megapixels"), size("nativeMegapixels")) {
@@ -607,9 +552,6 @@ fn added_message(what: &str, info: &Value) -> String {
     }
 }
 
-/// The focus-stack preview's info line. `alignment` has one entry per photo: "reference" and "similarity" were used,
-/// "failed" was left out (its id in `skipped`), and the entries are "none" when Auto Align is off (the reference may
-/// still say "reference").
 fn focus_stack_line(info: &Value) -> String {
     let models: Vec<&str> = info["alignment"].as_array().map(|a| a.iter().map(|a| a["model"].as_str().unwrap_or("")).collect()).unwrap_or_default();
     let skipped = info["skipped"].as_array().map_or(0, Vec::len);
@@ -628,9 +570,6 @@ fn last_failed_matches(app: &LccApp, opts: &MergeDialog) -> bool {
     app.merge.failed_options.as_ref() == Some(opts)
 }
 
-/// Where a preview of `size` pixels is drawn in `area`: fitted, or zoomed in on the point `zoom`
-/// to one preview pixel per screen pixel (at least twice the fitted size), kept over the box
-/// where it covers it. Returns the rectangle and the point actually at the middle.
 pub(crate) fn preview_rect(area: egui::Rect, size: [usize; 2], ppp: f32, zoom: Option<(f32, f32)>) -> (egui::Rect, Option<(f32, f32)>) {
     let (w, h) = (size[0].max(1) as f32, size[1].max(1) as f32);
     let fit = (area.width() / w).min(area.height() / h);
@@ -639,7 +578,7 @@ pub(crate) fn preview_rect(area: egui::Rect, size: [usize; 2], ppp: f32, zoom: O
     };
     let s = (1.0 / ppp.max(0.1)).max(fit * 2.0);
     let img = egui::vec2(w * s, h * s);
-    // the point clicked to the middle, but no gap at an edge where the image covers the box
+
     let axis = |t: f32, len: f32, lo: f32, centre: f32, span: f32| -> (f32, f32) {
         if len <= span {
             return (centre - len / 2.0, 0.5);
@@ -652,7 +591,6 @@ pub(crate) fn preview_rect(area: egui::Rect, size: [usize; 2], ppp: f32, zoom: O
     (egui::Rect::from_min_size(egui::pos2(x, y), img), Some((u, v)))
 }
 
-/// Click on the preview: zoom in on the point clicked, or back out; drag pans while zoomed in.
 fn preview_input(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, img: egui::Rect) {
     let zoomed = app.merge.zoom.is_some();
     if resp.hovered() {
@@ -678,11 +616,9 @@ fn preview_input(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, img: eg
     }
 }
 
-/// The dialog body (options on the left, preview on the right).
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.horizontal_top(|ui| {
-        // preview
         ui.vertical(|ui| {
             let box_size = egui::vec2(520.0, 360.0);
             let (rect, resp) = ui.allocate_exact_size(box_size, egui::Sense::click_and_drag());
@@ -732,7 +668,7 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
             }
         });
         ui.add_space(12.0);
-        // options
+
         ui.vertical(|ui| {
             ui.set_width(220.0);
             if opts.is_pano() {
@@ -868,22 +804,19 @@ mod tests {
         assert!((r.width() - 520.0).abs() < 0.5 && r.height() < 360.0 && (r.center() - area().center()).length() < 0.5, "{r:?}");
     }
 
-    /// Like Lightroom's: a click zooms in to one preview pixel per screen pixel on the point clicked.
     #[test]
     fn a_click_zooms_in_on_the_point_clicked() {
-        // a panorama preview, wide enough that one pixel per pixel is more than twice the fitted size
         let (r, zoom) = preview_rect(area(), [1600, 1000], 1.0, Some((0.4, 0.55)));
         assert_eq!(r.size(), egui::vec2(1600.0, 1000.0));
         let (u, v) = zoom.unwrap();
         assert!((u - 0.4).abs() < 1e-4 && (v - 0.55).abs() < 1e-4, "{u} {v}");
         let at = r.min + egui::vec2(r.width() * 0.4, r.height() * 0.55);
         assert!((at - area().center()).length() < 0.5, "the point clicked is in the middle: {at:?}");
-        // on a Retina screen, one preview pixel per physical pixel, but always at least twice the fitted size
+
         let (r, _) = preview_rect(area(), [1024, 683], 2.0, Some((0.5, 0.5)));
         assert!((r.width() - 1040.0).abs() < 0.5, "{r:?}");
     }
 
-    /// Zoomed in near a corner (or panned past it), the image still covers the box.
     #[test]
     fn a_zoomed_preview_stays_over_the_box() {
         for p in [(0.0, 0.0), (1.0, 1.0), (-3.0, 7.0)] {
@@ -892,12 +825,11 @@ mod tests {
             let (u, v) = zoom.unwrap();
             assert!((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v), "{p:?}: {u} {v}");
         }
-        // a wide panorama is shorter than the box: centred up and down
+
         let (r, _) = preview_rect(area(), [1024, 120], 1.0, Some((0.9, 0.0)));
         assert!((r.center().y - area().center().y).abs() < 0.5 && r.left() < area().left() && r.right() >= area().right(), "{r:?}");
     }
 
-    /// Issue #1455: a panorama held to the computer's memory, or to the largest size, says so.
     #[test]
     fn a_smaller_panorama_says_why() {
         let added = |info: Value| added_message("Panorama", &info);

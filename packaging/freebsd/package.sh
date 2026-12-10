@@ -1,17 +1,5 @@
 #!/usr/bin/env bash
-# Build and package the app for FreeBSD (<binary> and the other names come from brand.toml):
-#
-#   $DIST/<binary>-<version>-freebsd-x86_64.tar.gz   a /usr/local-style tree:
-#       <binary>-<version>-freebsd-x86_64/{bin, share/applications, share/icons, share/mime,
-#       share/metainfo, share/doc/<binary>}
-#
-# Install by copying the tree's contents into /usr/local:
-#   tar -xzf <binary>-<version>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
-#
-# Usage: packaging/freebsd/package.sh [--skip-build] [--dry-run]
-#   --dry-run   stage the tree from stub binaries and list it, without building (works on any OS)
-#
-# Needs: bash, cargo, and the packages installed in .github/workflows/freebsd.yml.
+# Build/package FreeBSD .tar.gz (/usr/local tree). Usage: packaging/freebsd/package.sh [--skip-build] [--dry-run]
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
@@ -31,7 +19,7 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# FreeBSD's uname says amd64; release file names use x86_64 like the Linux and Windows ones.
+# FreeBSD uname=amd64; release names use x86_64
 MACHINE="$(uname -m)"
 case "$MACHINE" in
   amd64 | x86_64) ARCH=x86_64 ;;
@@ -46,7 +34,7 @@ BASENAME="$APP-$VERSION-freebsd-$ARCH"
 
 echo "==> $BRAND_DISPLAY_NAME $VERSION for FreeBSD $ARCH"
 
-# The release VM has 12 GB; full parallelism on the biggest crates runs it out of memory.
+# 12 GB VM; cap jobs to avoid OOM
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 if [[ "$SKIP_BUILD" = 0 ]]; then
   (cd "$ROOT" && cargo build --profile "$PACKAGE_PROFILE" --locked -p lcc-app --features lcc-app/heif)
@@ -59,23 +47,19 @@ mkdir -p "$WORK"
 BIN="$CARGO_TARGET_DIR/$PACKAGE_PROFILE"
 OUT_DIR="$DIST"
 if [[ "$DRY_RUN" = 1 ]]; then
-  # Stub binaries, and the tarball stays in the work dir so dist/ only ever holds real builds.
   BIN="$WORK/stub-bin"
   OUT_DIR="$WORK"
   mkdir -p "$BIN"
-  # a stub under the neutral cargo name, staged under the brand names like a real build
   printf '#!/bin/sh\necho "app %s (dry-run stub)"\n' "$VERSION" >"$BIN/app"
   chmod 755 "$BIN/app"
 fi
 
-# ---- stage a /usr/local-style tree --------------------------------------------------------------
-# FreeBSD's install(1) has no -D: create the directories first.
+# FreeBSD install(1) has no -D
 mkdir -p "$STAGE/bin" "$STAGE/share/applications" "$STAGE/share/mime/packages" \
   "$STAGE/share/metainfo" "$STAGE/share/icons" "$STAGE/share/doc/$APP"
 stage_binaries "$BIN" "$STAGE/bin"
 chmod 755 "$STAGE/bin/$APP"
 strip "$STAGE/bin/$APP" 2>/dev/null || true
-# The desktop entry, MIME type, metainfo and icons are the freedesktop files Linux ships.
 brand_render "$LINUX/{app_id}.desktop.in" "$STAGE/share/applications/$APP_ID.desktop"
 brand_render "$LINUX/{app_id}.mime.xml.in" "$STAGE/share/mime/packages/$APP_ID.xml"
 brand_render "$LINUX/{app_id}.metainfo.xml.in" "$STAGE/share/metainfo/$APP_ID.metainfo.xml"
@@ -89,7 +73,6 @@ for f in "bin/$APP" "bin/$CLI" "share/applications/$APP_ID.desktop" \
   if [[ ! -e "$STAGE/$f" ]]; then echo "error: $f is missing from the package" >&2; exit 1; fi
 done
 
-# ---- .tar.gz ------------------------------------------------------------------------------------
 mkdir -p "$OUT_DIR"
 tar -C "$WORK" -czf "$OUT_DIR/$BASENAME.tar.gz" "$BASENAME"
 echo "wrote $OUT_DIR/$BASENAME.tar.gz"

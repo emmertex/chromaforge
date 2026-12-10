@@ -1,8 +1,3 @@
-//! The Edit panel's Plug-in Filters section: the active photo's pixel-filter plug-in stack, one row
-//! per entry (enable, name, stage, reorder, remove) with controls generated from the plug-in's
-//! manifest parameters. Every edit goes through the `develop.pluginFilter.*` commands; a slider drag
-//! is wrapped in `develop.beginInteraction` / `endInteraction`, so it is one History step.
-
 use crate::popup_typeahead::PopupItems;
 use egui::{Color32, RichText};
 use lcc_develop::controls::{ControlSpec, Section, Track};
@@ -13,26 +8,19 @@ use crate::LccApp;
 use crate::i18n::tr;
 use crate::widgets::register;
 
-/// An installed filter plug-in as `plugin.list` describes it (missing keys: no controls).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct FilterPlugin {
     pub id: String,
     pub name: String,
     pub module_hash: String,
-    /// The manifest's parameter schema (`{key: {type, label?, …}}`), or `None` when not given.
     pub params: Option<Map<String, Value>>,
-    /// Parameter names in the manifest's order (`paramOrder`); keys of `params` it misses follow.
     pub order: Vec<String>,
     pub analyze: bool,
-    /// The plug-in can make one measurement of a roll (`pc_merge`).
     pub merge: bool,
-    /// The manifest has a header picture (`plugin.picture` gives it).
     pub header: bool,
-    /// The manifest's `sections`: headings and the parameters under each.
     pub sections: Vec<ParamSection>,
 }
 
-/// A heading of a plug-in's controls as `plugin.list` gives it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ParamSection {
     pub label: String,
@@ -41,7 +29,6 @@ pub(crate) struct ParamSection {
 }
 
 impl FilterPlugin {
-    /// The parameter schema in the manifest's order.
     pub(crate) fn ordered_params(&self) -> Vec<(&str, &Value)> {
         let Some(schema) = &self.params else { return Vec::new() };
         let mut out: Vec<(&str, &Value)> = self.order.iter().filter_map(|k| schema.get_key_value(k)).map(|(k, v)| (k.as_str(), v)).collect();
@@ -54,7 +41,6 @@ impl FilterPlugin {
     }
 }
 
-/// Installed filter plug-ins from a `plugin.list` reply; entries without an id or module hash are skipped.
 pub(crate) fn filter_plugins(list: &Value) -> Vec<FilterPlugin> {
     let Some(all) = list.get("plugins").and_then(Value::as_array) else { return Vec::new() };
     all.iter()
@@ -93,7 +79,6 @@ pub(crate) fn filter_plugins(list: &Value) -> Vec<FilterPlugin> {
         .collect()
 }
 
-/// Defaults from a manifest parameter schema (what a new entry starts with).
 fn defaults(schema: &Map<String, Value>) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, s) in schema {
@@ -113,7 +98,6 @@ fn defaults(schema: &Map<String, Value>) -> Map<String, Value> {
     out
 }
 
-/// What a row asks for this frame.
 enum Action {
     Run(&'static str, Value),
     Begin(String),
@@ -124,7 +108,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
     super::edit::section(app, ui, d, PLUGIN_FILTERS_SECTION, "Plug-in Filters", body);
 }
 
-/// Every frame: stores finished measurements and keeps polling while one runs.
 pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if app.session.plugin_analyze_pump() {
         ctx.request_repaint();
@@ -136,13 +119,9 @@ pub(crate) fn pump(app: &mut LccApp, ctx: &egui::Context) {
 
 const WARN: Color32 = Color32::from_rgb(0xe0, 0xa0, 0x30);
 
-/// The box a header picture is rasterised into (pixels: twice the panel's width and the height
-/// it's shown at, for sharp HiDPI) and its height on screen (points).
 const HEADER_PIXELS: (u32, u32) = (640, 96);
 const HEADER_HEIGHT: f32 = 40.0;
 
-/// The header picture of `plugin` for the interface theme (dark or light), asked once per module
-/// and theme and kept as a texture; `None` when it has none, or it can't be drawn.
 fn header_texture(app: &mut LccApp, ctx: &egui::Context, plugin: &FilterPlugin, dark: bool) -> Option<egui::TextureHandle> {
     if !plugin.header {
         return None;
@@ -162,12 +141,10 @@ fn header_texture(app: &mut LccApp, ctx: &egui::Context, plugin: &FilterPlugin, 
     tex
 }
 
-/// The inset of everything in the section that isn't a slider (sliders inset themselves).
 fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::NONE.inner_margin(egui::Margin { left: 12, right: 16, top: 2, bottom: 2 }).show(ui, add).inner
 }
 
-/// What a row needs from the session besides the entry.
 struct RowState<'a> {
     plugin: Option<&'a FilterPlugin>,
     can_measure: bool,
@@ -175,20 +152,16 @@ struct RowState<'a> {
     measure_error: Option<String>,
     warnings: Vec<&'a str>,
     header: Option<egui::TextureHandle>,
-    /// This photo, then the others selected with it (what a batch acts on); empty when alone.
     selected: Vec<u64>,
-    /// The photo's masks a filter can be limited to, as (id, name).
     masks: Vec<(u32, String)>,
 }
 
 fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
-    // `plugin.list` is only asked while the section is open
     let list = app.session.execute("plugin.list", &json!({})).unwrap_or(Value::Null);
     let installed = filter_plugins(&list);
     let can_measure = lcc_engine::find_command("develop.pluginFilter.analyze").is_some();
     let mut actions: Vec<Action> = Vec::new();
     let photo = app.session.active();
-    // the loupe's latest render of this photo: its warnings (a filter skipped or failed)
     let warnings: Vec<String> = photo
         .and_then(|p| app.renderer.textures.get(&crate::render::Slot::Main).filter(|t| t.photo == p))
         .map(|t| t.warnings.clone())
@@ -226,7 +199,6 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         inset(ui, |ui| ui.separator());
     }
     inset(ui, |ui| {
-        // render-level warnings (not about one entry) stay under the stack
         for (w, _) in warnings.iter().zip(&claimed).filter(|(_, c)| !**c) {
             ui.label(RichText::new(format!("⚠ {w}")).color(WARN));
         }
@@ -240,7 +212,6 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
                 register(ui.ctx(), format!("pluginFilterAdd:{}", p.id), r.rect);
                 if r.clicked() {
                     let params = p.params.as_ref().map(defaults).unwrap_or_default();
-                    // no stage: the plug-in's own (its manifest, or the engine's hint for it)
                     actions.push(Action::Run(
                         "develop.pluginFilter.add",
                         json!({"plugin": p.id, "module_hash": p.module_hash, "name": p.name, "params": params}),
@@ -252,8 +223,6 @@ fn body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings) {
         register(ui.ctx(), "pluginFilterAddMenu", r.response.rect);
     });
     for a in actions {
-        // a refused request says why (a batch naming a photo that can't be measured, say); nothing
-        // here can corrupt the stack
         let r = match a {
             Action::Run(id, p) => app.run(id, p),
             Action::Begin(label) => app.run("develop.beginInteraction", json!({"label": label})),
@@ -270,8 +239,6 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
     let plugin = st.plugin;
     let t = crate::theme::Tokens::get(ui.ctx());
     inset(ui, |ui| {
-        // the title line: on/off, the plug-in's header picture (or its name), and at the right the
-        // stack's order and removal
         ui.horizontal(|ui| {
             let mut on = f.enabled;
             let r = ui.checkbox(&mut on, "");
@@ -290,7 +257,6 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
                     out.push(Action::Run("develop.pluginFilter.move", json!({"uid": uid, "index": i.saturating_sub(1)})));
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match &st.header {
-                    // the plug-in's own header picture stands for its name
                     Some(tex) => {
                         let r = ui.add(egui::Image::new(tex).max_height(HEADER_HEIGHT).max_width(ui.available_width())).on_hover_text(&f.name);
                         crate::access::label(&r, &f.name);
@@ -305,8 +271,6 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
             ui.label(RichText::new(format!("⚠ {}", tr("not installed"))).color(WARN))
                 .on_hover_text(tr("This filter's plug-in is not installed: it is skipped and its settings are kept."));
         }
-        // the tool line: measuring (this photo; with several selected, a menu: each of them, or all
-        // of them as a roll), and the entry's copy to the selection
         ui.horizontal(|ui| {
             let measures = st.can_measure && plugin.is_some_and(|p| p.analyze);
             let others = st.selected.len().saturating_sub(1);
@@ -366,7 +330,6 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
                 }
             }
         });
-        // the measurement's state, and what went wrong
         if st.can_measure && plugin.is_some_and(|p| p.analyze) {
             let mut status = match f.analysis.as_ref() {
                 None => tr("Not measured yet").to_string(),
@@ -375,7 +338,6 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
                     None => tr("Measured").to_string(),
                 },
             };
-            // what the filter found, in its own words (`_status`, ABI v1.1, #1398)
             if let Some(line) = f.analysis.as_ref().and_then(lcc_engine::plugin_analysis_status) {
                 status = format!("{status} · {line}");
             }
@@ -406,7 +368,6 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
             "Source: on the decoded raw, before white balance and tone (e.g. negative conversion). Display: after the develop adjustments.",
         ));
     });
-    // where it applies (#1397): the whole photo, or one of its masks (Display stage: the masks come after the source)
     if f.stage == FilterStage::Display && (f.mask.is_some() || !st.masks.is_empty()) {
         control_row(ui, tr("Mask"), |ui| {
             let mask_name = |id: u32| {
@@ -443,7 +404,6 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
         });
     }
     let Some(p) = plugin.filter(|p| p.params.is_some()) else {
-        // no plug-in or no schema: values shown read-only
         inset(ui, |ui| {
             for (k, v) in &f.params {
                 ui.label(RichText::new(format!("{}: {v}", lcc_filters_label(k, None))).weak());
@@ -474,14 +434,11 @@ fn row(ui: &mut egui::Ui, f: &PluginFilter, i: usize, n: usize, st: &RowState, o
     }
 }
 
-/// A heading of a plug-in's controls (a manifest `sections` entry): its name with a fold
-/// arrow, over a thin line. True when clicked.
 fn section_heading(ui: &mut egui::Ui, uid: u32, label: &str, open: bool) -> bool {
     let t = crate::theme::Tokens::get(ui.ctx());
     let (pad, font) = crate::widgets::name_columns(ui).map_or((12.0, egui::FontId::proportional(11.5)), |(pad, _, _, font)| (pad, font));
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, 22.0), egui::Sense::click());
-    // the fold arrow, drawn (the UI font has no small triangles): right when folded, down when open
     let (ax, ay, r) = (rect.left() + pad + 4.0, rect.center().y, 3.5);
     let tri = if open {
         vec![egui::pos2(ax - r, ay - r * 0.6), egui::pos2(ax + r, ay - r * 0.6), egui::pos2(ax, ay + r * 0.8)]
@@ -499,7 +456,6 @@ fn section_heading(ui: &mut egui::Ui, uid: u32, label: &str, open: bool) -> bool
     resp.clicked()
 }
 
-/// A parameter's label: the manifest's `label` (as `plugin.list` gives it), else the key humanised.
 fn lcc_filters_label(key: &str, spec: Option<&Value>) -> String {
     match spec.and_then(|s| s.get("label")).and_then(Value::as_str).filter(|l| !l.trim().is_empty()) {
         Some(l) => l.to_string(),
@@ -507,7 +463,6 @@ fn lcc_filters_label(key: &str, spec: Option<&Value>) -> String {
     }
 }
 
-/// `dynamic_range` / `dynamicRange` → "Dynamic range".
 pub(crate) fn humanise(key: &str) -> String {
     let mut words: Vec<String> = Vec::new();
     let mut cur = String::new();
@@ -547,8 +502,6 @@ pub(crate) fn humanise(key: &str) -> String {
     if out.is_empty() { key.to_string() } else { out }
 }
 
-/// A `'static` control id for a plug-in parameter slider (the develop slider widget keys its state and
-/// its control-channel name on it). Interned once per name, at most [`MAX_IDS`] of them.
 fn slider_id(uid: u32, key: &str) -> &'static str {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock, PoisonError};
@@ -567,7 +520,6 @@ fn slider_id(uid: u32, key: &str) -> &'static str {
     id
 }
 
-/// The develop control spec a numeric parameter's slider uses.
 fn slider_spec(uid: u32, key: &str, lo: f64, hi: f64, def: f64, int: bool) -> ControlSpec {
     let span = hi - lo;
     let decimals: u8 = if int {
@@ -601,7 +553,6 @@ fn param(ui: &mut egui::Ui, uid: u32, name: &str, key: &str, s: &Value, cur: Opt
             let int = t == "int";
             let (lo, hi) = match (s.get("min").and_then(Value::as_f64), s.get("max").and_then(Value::as_f64)) {
                 (Some(lo), Some(hi)) => (lo, hi),
-                // ints default to a wide range, as the manifest does
                 _ if int => (-1_000_000.0, 1_000_000.0),
                 _ => return,
             };
@@ -636,45 +587,39 @@ fn param(ui: &mut egui::Ui, uid: u32, name: &str, key: &str, s: &Value, cur: Opt
             let Some(opts) = s.get("options").and_then(Value::as_array) else { return };
             let now = cur.and_then(Value::as_str).or_else(|| s.get("default").and_then(Value::as_str)).unwrap_or("");
             control_row(ui, &label, |ui| {
-                {
-                    let width = (ui.available_width() - 4.0).max(60.0);
-                    let r = egui::ComboBox::from_id_salt(("choice", key)).width(width).selected_text(now).show_ui(ui, |ui| {
-                        let mut pick = |ui: &mut egui::Ui, o: &str| {
-                            if ui.pick_label(o == now, o).clicked() && o != now {
-                                out.push(set(json!(o)));
-                            }
-                        };
-                        let opts: Vec<&str> = opts.iter().filter_map(Value::as_str).collect();
-                        // the manifest's `groups`: one collapsible section per group, in order of first
-                        // appearance; the one holding the current choice starts open
-                        match choice_groups(s, &opts) {
-                            None => opts.iter().for_each(|o| pick(ui, o)),
-                            Some(groups) => {
-                                let mut shown: Vec<&str> = Vec::new();
-                                for (o, g) in opts.iter().zip(&groups) {
-                                    if g.is_empty() {
-                                        pick(ui, o);
-                                    } else if !shown.contains(g) {
-                                        shown.push(g);
-                                        let open = opts.iter().zip(&groups).any(|(o, h)| h == g && *o == now);
-                                        egui::CollapsingHeader::new(*g).id_salt(("choice-group", key, *g)).default_open(open).show(ui, |ui| {
-                                            opts.iter().zip(&groups).filter(|(_, h)| *h == g).for_each(|(o, _)| pick(ui, o));
-                                        });
-                                    }
+                let width = (ui.available_width() - 4.0).max(60.0);
+                let r = egui::ComboBox::from_id_salt(("choice", key)).width(width).selected_text(now).show_ui(ui, |ui| {
+                    let mut pick = |ui: &mut egui::Ui, o: &str| {
+                        if ui.pick_label(o == now, o).clicked() && o != now {
+                            out.push(set(json!(o)));
+                        }
+                    };
+                    let opts: Vec<&str> = opts.iter().filter_map(Value::as_str).collect();
+                    match choice_groups(s, &opts) {
+                        None => opts.iter().for_each(|o| pick(ui, o)),
+                        Some(groups) => {
+                            let mut shown: Vec<&str> = Vec::new();
+                            for (o, g) in opts.iter().zip(&groups) {
+                                if g.is_empty() {
+                                    pick(ui, o);
+                                } else if !shown.contains(g) {
+                                    shown.push(g);
+                                    let open = opts.iter().zip(&groups).any(|(o, h)| h == g && *o == now);
+                                    egui::CollapsingHeader::new(*g).id_salt(("choice-group", key, *g)).default_open(open).show(ui, |ui| {
+                                        opts.iter().zip(&groups).filter(|(_, h)| *h == g).for_each(|(o, _)| pick(ui, o));
+                                    });
                                 }
                             }
                         }
-                    });
-                    register(ui.ctx(), format!("pluginFilterChoice:{uid}:{key}"), r.response.rect);
-                }
+                    }
+                });
+                register(ui.ctx(), format!("pluginFilterChoice:{uid}:{key}"), r.response.rect);
             });
         }
         _ => {}
     }
 }
 
-/// A control row that isn't a slider: its name in the sliders' name column (right-aligned, as
-/// theirs), the control after it; with two-row sliders, name then control on one line.
 fn control_row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::Ui)) {
     let t = crate::theme::Tokens::get(ui.ctx());
     match crate::widgets::name_columns(ui) {
@@ -698,8 +643,6 @@ fn control_row(ui: &mut egui::Ui, label: &str, control: impl FnOnce(&mut egui::U
     }
 }
 
-/// The menu group of each of `opts` from a choice spec's `groups` (as `plugin.list` gives them),
-/// when there is one per option and at least one isn't empty.
 fn choice_groups<'a>(spec: &'a Value, opts: &[&str]) -> Option<Vec<&'a str>> {
     let g: Vec<&str> = spec.get("groups")?.as_array()?.iter().map(Value::as_str).collect::<Option<_>>()?;
     (g.len() == opts.len() && g.iter().any(|x| !x.is_empty())).then_some(g)
@@ -744,7 +687,6 @@ mod tests {
         assert_eq!(d.get("mode"), Some(&json!("c41")));
         assert!(d.get("flip").is_none(), "no default given: the plug-in's own applies");
         assert!(filter_plugins(&Value::Null).is_empty());
-        // no paramOrder: every key still shows
         assert_eq!(f[0].ordered_params().len(), 3);
         assert!(filter_plugins(&json!({"plugins": 3})).is_empty());
     }

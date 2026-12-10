@@ -1,31 +1,7 @@
-//! Film grain: particles rendered on the spot, a stochastic Boolean model filtered by the output
-//! pixel.
-//!
-//! Implemented from the published model of Newson, Delon & Galerne, "Realistic Film Grain
-//! Rendering" (IPOL 2017), extended to clumps of irregular grains:
-//!
-//! - **Particles.** A *clump* is one to eleven grains around a centre; the clump centres form a
-//!   Poisson process. Each grain has its own size (log-normal spread: Size Variation), shape (an
-//!   ellipse of random orientation and elongation with an irregular, lobed outline: Shape),
-//!   optical density and position in the clump (Clumping). Every value comes from hashes of the
-//!   seed and the grain's cell, so a seed is a pattern and the same grains are drawn whatever the
-//!   render size or region.
-//! - **Density follows tone.** The clump density is set so that a point is covered with the
-//!   expected coverage `p` of its tone: `λ·E[∫a_clump] = −ln(1 − p)`.
-//! - **Exact statistics.** Each grain is softened by the output pixel's footprint, and the union
-//!   is evaluated exactly as `1 − Π(1 − aᵢ)`. The Poisson generating functional then gives the
-//!   mean (`p` at any scale) and the variance `(1 − p)²·(exp(λ·E[∫a_clump²]) − 1)` in closed form.
-//!   The two clump integrals are measured once per setting by rasterising sample clumps
-//!   ([`clump_moments`], cached).
-//!
-//! Resolution independence: grain geometry lives in normalized frame coordinates (a fraction of the
-//! uncropped frame's long edge, like a grain on a 35 mm negative) and only the softening — one
-//! output pixel — depends on the render size. A small render therefore shows what the export
-//! shows downscaled: the same mean, the same (lower) variance. Once clumps are much smaller than a
-//! pixel (grid thumbnails, fit-to-window previews of fine grain) the field is replaced by per-pixel
-//! Gaussian noise with that exact variance, cross-faded over a band so the switch never shows.
-//!
-//! Shared with the GPU kernel (`crates/gpu/src/wgsl/finish.wgsl`): keep both in step.
+//! Film grain: stochastic Boolean model of irregular grain clumps (Newson, Delon & Galerne, IPOL 2017).
+//! Density `λ·E[∫a_clump] = −ln(1 − p)`; union `1 − Π(1 − aᵢ)` gives exact mean `p` and variance `(1 − p)²·(exp(λ·E[∫a_clump²]) − 1)`.
+//! Coords are normalized to uncropped frame long edge; sub-pixel clumps cross-fade to variance-matched Gaussian noise.
+//! Shared with `crates/gpu/src/wgsl/finish.wgsl`: keep both in step.
 
 use std::f32::consts::FRAC_1_SQRT_2;
 use std::sync::{Mutex, PoisonError};

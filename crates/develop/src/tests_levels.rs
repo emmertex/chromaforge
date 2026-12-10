@@ -1,5 +1,4 @@
-//! Levels settings: neutral serialisation, the signed midtone and its marker position, and the
-//! degenerate cases (black and white close together or inverted, a midtone out of range, inverted output levels).
+//! Levels: neutral serialisation, the signed midtone and marker position, inverted ranges and out-of-range values.
 
 use super::*;
 use crate::levels_curve;
@@ -19,7 +18,6 @@ fn default_levels_leave_the_json_and_hash_unchanged() {
     let s = DevelopSettings::default();
     assert!(s.to_json().get("levels").is_none(), "no levels key while neutral");
     assert!(Levels::default().is_default());
-    // a levels object spelled out at its defaults reads back as the same settings, same JSON, same hash
     let s = DevelopSettings::from_json(&json!({})).unwrap();
     let spelled = DevelopSettings::from_json(
         &json!({"levels": {"master": {"black": 0.0, "midtone": 0.0, "white": 255.0, "out_black": 0.0, "out_white": 255.0}}}),
@@ -28,7 +26,6 @@ fn default_levels_leave_the_json_and_hash_unchanged() {
     assert_eq!(spelled, s);
     assert_eq!(spelled.hash64(), s.hash64());
     assert_eq!(serde_json::to_string(&spelled).unwrap(), serde_json::to_string(&s).unwrap());
-    // settings from before Levels existed (no key at all) are untouched
     let old = DevelopSettings::from_json(&json!({"light": {"exposure": 0.5}})).unwrap();
     assert!(old.levels.is_default());
     assert!(old.to_json().get("levels").is_none());
@@ -50,13 +47,12 @@ fn only_edited_channels_are_written_and_round_trip() {
 #[test]
 fn the_midtone_marker_round_trips() {
     let mut c = ChannelLevels::default();
-    // neutral sits halfway; the box shows it as 128, and typing 128 gives exactly 0
+    // neutral sits halfway; the box shows 128 and typing 128 gives midtone 0
     assert!((c.midtone_position() - 127.5).abs() < 1e-9);
     c.set_midtone_position(128.0);
     assert_eq!(c.midtone, 0.0);
     assert!(c.is_default());
-    // the marker reaches about a quarter to seven tenths of the range (of the 0..255 scale: 65 to 183);
-    // every whole level in that reach comes back as itself
+    // marker reach ≈0.24..0.74 (65..183 of 0..255); whole levels there round-trip
     let (lo, hi) = (levels_curve::marker(1.0), levels_curve::marker(-1.0));
     assert!((0.24..0.27).contains(&lo) && (0.70..0.74).contains(&hi), "{lo} {hi}");
     for typed in 66..=182 {
@@ -65,19 +61,19 @@ fn the_midtone_marker_round_trips() {
         assert_eq!(c.midtone_position().round(), f64::from(typed), "typed {typed}, midtone {}", c.midtone);
         assert!((-1.0..=1.0).contains(&c.midtone));
     }
-    // inside a narrower range, relative to its black and white points
+    // relative to the channel's black and white points
     let mut c = ChannelLevels { black: 40.0, white: 200.0, ..Default::default() };
     assert!((c.midtone_position() - 120.0).abs() < 1e-9);
     for typed in 82..=154 {
         c.set_midtone_position(f64::from(typed));
         assert_eq!(c.midtone_position().round(), f64::from(typed), "typed {typed}");
     }
-    // left of the centre (toward the shadows) brightens: a positive midtone; right of it darkens
+    // toward the shadows brightens (positive midtone); toward the highlights darkens
     c.set_midtone_position(90.0);
     assert!(c.midtone > 0.0);
     c.set_midtone_position(150.0);
     assert!(c.midtone < 0.0);
-    // the other way round: a value to a position and back (to a thousandth, away from the flat ends)
+    // value→position→value within 2e-3, away from the flat ends
     for m in [-0.8, -0.5, -0.2, 0.1, 0.4, 0.7] {
         let c = ChannelLevels { midtone: m, ..Default::default() };
         let mut back = ChannelLevels::default();
@@ -116,12 +112,12 @@ fn black_and_white_keep_a_minimum_distance_either_way_round() {
         assert!((0.0..=255.0).contains(&s.black) && (0.0..=255.0).contains(&s.white), "({black}, {white}) -> ({}, {})", s.black, s.white);
         assert!((s.white - s.black).abs() >= LEVELS_MIN_GAP - 1e-9, "({black}, {white}) -> ({}, {})", s.black, s.white);
     }
-    // an inverted range (black above white) is valid and kept as it is
+    // an inverted range (black above white) is valid and kept
     for (black, white) in [(215.0, 40.0), (255.0, 0.0), (200.0, 198.0), (3.0, 1.0)] {
         let c = ChannelLevels { black, white, ..Default::default() };
         assert_eq!(c.sanitized(), c, "({black}, {white}) is inverted and valid");
     }
-    // too close: the white point gives way, on the side it was on (a tie goes up, or down at the top of the scale)
+    // too close: the white point gives way on its side (a tie goes up, or down at the top)
     let at = |black: f64, white: f64| {
         let s = ChannelLevels { black, white, ..Default::default() }.sanitized();
         (s.black, s.white)
@@ -131,7 +127,7 @@ fn black_and_white_keep_a_minimum_distance_either_way_round() {
     assert_eq!(at(100.0, 100.0), (100.0, 102.0));
     assert_eq!(at(255.0, 255.0), (255.0, 253.0));
     assert_eq!(at(1.0, 0.0), (1.0, 3.0), "it goes the other way when its own side has no room");
-    // the editing helpers: the point just set wins and the other gives way, on the side it was on
+    // the point just set wins; the other gives way on its side
     let mut c = ChannelLevels { white: 100.0, ..Default::default() };
     c.black = 99.0;
     c.after_black_set();
@@ -145,7 +141,7 @@ fn black_and_white_keep_a_minimum_distance_either_way_round() {
     let mut c = ChannelLevels { white: 0.0, ..Default::default() };
     c.after_white_set();
     assert_eq!((c.black, c.white), (2.0, 0.0), "a tie goes up");
-    // settings arriving from outside (a preset, a sidecar) are brought in range the same way
+    // outside settings (preset, sidecar) are brought in range the same way
     let m = DevelopSettings::default().merged(&json!({"levels": {"green": {"black": 180.0, "white": 90.0, "midtone": 50.0}}})).unwrap();
     let g = m.levels.green;
     assert_eq!((g.black, g.white), (180.0, 90.0), "an inverted range survives a merge");
@@ -154,22 +150,22 @@ fn black_and_white_keep_a_minimum_distance_either_way_round() {
 
 #[test]
 fn the_midtone_marker_works_on_an_inverted_range() {
-    // black 215, white 40: the range runs from right to left; halfway is 127.5
+    // black 215, white 40: the range runs right to left; halfway is 127.5
     let mut c = ChannelLevels { black: 215.0, white: 40.0, ..Default::default() };
     assert!((c.midtone_position() - 127.5).abs() < 1e-9);
     c.set_midtone_position(128.0);
     assert!(c.midtone == 0.0, "the rounded centre is the neutral midtone");
-    // a marker nearer the black point (here the right one, 215) brightens the midtones as on a normal range: positive
+    // nearer the black point (right, 215) brightens: positive
     c.set_midtone_position(170.0);
     assert!(c.midtone > 0.0, "{}", c.midtone);
     c.set_midtone_position(100.0);
     assert!(c.midtone < 0.0, "{}", c.midtone);
-    // every whole level in the marker's reach (about 90 to 170 here) comes back as itself
+    // reach 92..168 round-trips
     for typed in 92..=168 {
         c.set_midtone_position(f64::from(typed));
         assert_eq!(c.midtone_position().round(), f64::from(typed), "typed {typed}, midtone {}", c.midtone);
     }
-    // the same midtone puts the marker at the mirrored place on the mirrored range
+    // the same midtone sits mirrored on the mirrored range
     let (a, b) = (
         ChannelLevels { black: 40.0, white: 215.0, midtone: 0.5, ..Default::default() },
         ChannelLevels { black: 215.0, white: 40.0, midtone: 0.5, ..Default::default() },
@@ -187,7 +183,6 @@ fn inverted_output_levels_are_kept_and_valid() {
     assert_eq!((s.levels.master.out_black, s.levels.master.out_white), (200.0, 30.0));
     let back = DevelopSettings::from_json(&s.to_json()).unwrap();
     assert_eq!(back.levels, s.levels);
-    // equal output points (a flat channel) are valid too
     let flat = ChannelLevels { out_black: 90.0, out_white: 90.0, ..Default::default() };
     assert_eq!(flat.sanitized(), flat);
 }
@@ -205,7 +200,6 @@ fn every_levels_control_addresses_its_field() {
             assert_eq!(controls::get(&s, &id), Some(v), "{id}");
         }
     }
-    // reset puts everything back, and the section's eye switches it off
     s.reset_section(Section::Levels);
     assert!(s.levels.is_default());
     let mut e = edited();
@@ -220,12 +214,11 @@ fn levels_copy_paste_and_presets_follow_the_other_tone_groups() {
     assert_eq!(g.keys(), &["levels"]);
     assert_eq!(g.id(), "levels");
     assert!(SettingsGroup::ALL.contains(&g));
-    // in the same copy and preset sets as the Tone Curve and the Primaries
+    // same copy/preset sets as Tone Curve and Primaries
     for other in [SettingsGroup::ToneCurve, SettingsGroup::Primaries] {
         assert_eq!(SettingsGroup::default_copy().contains(&g), SettingsGroup::default_copy().contains(&other));
         assert_eq!(SettingsGroup::default_preset().contains(&g), SettingsGroup::default_preset().contains(&other));
     }
-    // pasting the group carries the channels; the photo's other settings stay
     let src = edited();
     let mut dst = DevelopSettings::default();
     dst.light.exposure = 0.3;
@@ -233,7 +226,7 @@ fn levels_copy_paste_and_presets_follow_the_other_tone_groups() {
     let out = apply_partial(&dst, &partial, 1.0);
     assert_eq!(out.levels, src.levels);
     assert_eq!(out.light.exposure, 0.3);
-    // a preset made from it applies at half strength: the midtone and the points blend from neutral
+    // at half strength the midtone and points blend from neutral
     let half = apply_partial(&DevelopSettings::default(), &partial, 0.5);
     assert!(half.levels.master.black > 0.0 && half.levels.master.black < src.levels.master.black, "{:?}", half.levels.master);
 }

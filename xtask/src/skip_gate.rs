@@ -1,14 +1,4 @@
-//! `cargo xtask skips check|write`: the nightly skip gate (docs/ci.md → Nightly).
-//!
-//! A full `cargo xtask ci` run lists the tests that skipped for want of hardware or data in
-//! `target/ci/report.json` (`ci_report.rs`). The nightly corpus job brings the corpus, craft-fonts
-//! and the photocraft-corpus, so most of those skips should vanish; this gate fails the job when
-//! the skips of any need (`gpu`, `corpus`, `fonts`, …) exceed the caps in `ci/skip-allowlist.toml`,
-//! so a test that quietly started skipping (a renamed corpus file, a font the build lost) turns the
-//! nightly red instead of passing unseen. A need missing from the allow-list allows none.
-//!
-//! `write` sets every cap to the report's counts: run it on a green nightly's report (the job
-//! uploads `target/ci`) to tighten the caps, never to make a red run pass without reading why.
+//! `cargo xtask skips check|write`: nightly skip gate against `ci/skip-allowlist.toml` (docs/ci.md).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,7 +7,6 @@ use serde_json::Value;
 
 use crate::ci_report;
 
-/// The allow-list, relative to the workspace root.
 pub const FILE: &str = "ci/skip-allowlist.toml";
 
 const USAGE: &str = "usage: cargo xtask skips check|write [--report FILE] [--allow FILE]";
@@ -60,8 +49,6 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// Skips per need in `report`; an error when the test step did not run (no skips would then
-/// mean nothing).
 pub fn counts(report: &Value) -> Result<BTreeMap<String, usize>, String> {
     let ran = report["steps"].as_array().into_iter().flatten().any(|s| s["name"] == "test" && s["status"] != "not run");
     if !ran {
@@ -79,7 +66,6 @@ pub fn counts(report: &Value) -> Result<BTreeMap<String, usize>, String> {
     Ok(ci_report::counts_by_need(&skips).into_iter().collect())
 }
 
-/// The `[max]` table: need → skips allowed.
 pub fn parse_caps(text: &str) -> Result<BTreeMap<String, usize>, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("{e}"))?;
     let Some(max) = table.get("max") else { return Ok(BTreeMap::new()) };
@@ -92,13 +78,9 @@ pub fn parse_caps(text: &str) -> Result<BTreeMap<String, usize>, String> {
     Ok(caps)
 }
 
-/// Needs the gate never counts: a `probe` skip is an opt-in timing probe or benchmark
-/// (`lcc_testkit::probe`) that runs only with `<PREFIX>_PROBES=1`, not a test that lost its data or
-/// hardware, so how many there are says nothing about the corpus run.
+/// Ignored by gate: `probe` skips are opt-in benchmarks (`<PREFIX>_PROBES=1`), not missing data/hardware.
 pub const UNGATED: &[&str] = &["probe"];
 
-/// The needs whose skips exceed their cap: (need, skips, cap). A need without a cap allows none;
-/// [`UNGATED`] needs are ignored.
 pub fn over_caps(counts: &BTreeMap<String, usize>, caps: &BTreeMap<String, usize>) -> Vec<(String, usize, usize)> {
     counts
         .iter()

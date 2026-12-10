@@ -28,6 +28,10 @@ bytemuck = { workspace = true }
 half = { workspace = true }
 lcc-gpumem = { workspace = true }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# the develop kernels' SPIR-V, checked without a graphics card (`vendor/naga`'s no-contraction patch)
+naga = { version = "30.0.1", features = ["wgsl-in", "spv-out"] }
+
 [features]
 default = []
 denoise = ["dep:lcc-denoise", "lcc-denoise/runtime"]

@@ -1,5 +1,3 @@
-//! Adjustment quality is independent of interaction scheduling and the preview size limit.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -21,9 +19,9 @@ const TIMEOUT: Duration = Duration::from_secs(120);
 struct Work {
     asked: Vec<(Slot, RenderJob)>,
     running: Vec<(Slot, RenderJob)>,
-    /// The run time (ms) every render reports: a slow machine without waiting for one.
+
     ms: f64,
-    /// …and the HDR view renders, when set.
+
     hdr_ms: Option<f64>,
 }
 
@@ -50,7 +48,7 @@ fn detail(native: [u32; 2], ppp: f32) -> (Headless, Rc<RefCell<Work>>) {
     session.media.file_loader = Some(Arc::new(move |_, _, _| {
         let (w, h) = (native[0] as usize, native[1] as usize);
         let mut image = lcc_raster::Rgb32f::new(w, h);
-        // Fine stripes, edges, colour and noise expose resampling and draft NR shortcuts.
+
         for (i, pixel) in image.data.iter_mut().enumerate() {
             let (x, y) = (i % w, i / w);
             let stripe = if (x / 2 + y / 3) % 2 == 0 { 0.12 } else { 0.72 };
@@ -96,7 +94,7 @@ fn high_quality_adjustments_match_settled_pixels_at_every_display_scale() {
     for native in [[1024, 768], [1200, 800]] {
         for ppp in [1.0, 1.25, 1.5, 2.0] {
             let (mut h, work) = detail(native, ppp);
-            // Also exercise an explicitly capped preview and a CPU-only proofed view.
+
             h.app.ui.settings.preview_limit = 1600;
             h.app.ui.soft_proof = ppp == 1.25;
             assert!(h.settle(TIMEOUT));
@@ -173,15 +171,14 @@ fn high_quality_adjustment_hdr_jobs_keep_full_quality_and_extended_values() {
 fn high_quality_adjustments_can_switch_during_a_drag_and_ignore_slow_verdicts() {
     let (mut h, work) = detail([1024, 768], 1.0);
     h.app.drag_scale.remember_slow(PhotoId(1), "Exposure");
-    // (the drag's drafts, not the refine of a still photo, are what this test looks at)
+
     h.app.still_refine.never = true;
     h.app.session.begin_interaction("Exposure").unwrap();
     for high in [false, true, false, true] {
         let reply = h.request("ui.set", json!({"settings": {"highQualityAdjustmentPreviews": high}}), TIMEOUT);
         assert_eq!(reply["ok"], true, "{reply}");
         assert!(h.settle(TIMEOUT));
-        // the job behind the picture shown (switching back to full quality may show the full
-        // render kept from before, with the same edit, instead of asking for it again)
+
         let shown = h.app.renderer.textures.get(&Slot::Main).map(|t| t.key).expect("a loupe picture");
         let job = work
             .borrow()
@@ -240,7 +237,6 @@ fn high_quality_adjustments_use_one_native_window_per_pane_instead_of_tiles() {
     }
 }
 
-/// The Main jobs asked for since `from` (an index into `asked`).
 fn main_jobs_since(work: &Rc<RefCell<Work>>, from: usize) -> Vec<RenderJob> {
     work.borrow().asked.iter().skip(from).filter(|(s, _)| *s == Slot::Main).map(|(_, j)| j.clone()).collect()
 }
@@ -250,9 +246,6 @@ fn adjust_quality(h: &mut Headless) -> String {
     reply["result"]["perf"]["adjustQuality"].as_str().unwrap_or_default().to_string()
 }
 
-// Given high quality adjustment previews on a machine too slow for them (every update takes
-// 400 ms), a drag falls back: drafts while the slider moves, the settled render as soon as it
-// holds still with the mouse still down, and the next drag of that slider starts drafting
 #[test]
 fn slow_high_quality_adjustments_fall_back_to_drafts_while_moving() {
     let (mut h, work) = detail([1024, 768], 1.0);
@@ -271,7 +264,7 @@ fn slow_high_quality_adjustments_fall_back_to_drafts_while_moving() {
     assert_eq!(last.request.quality, Quality::Draft, "too slow: the moving slider drafts");
     assert!(last.display_fit.is_none());
     assert!(h.app.session.interaction.is_some());
-    // the slider holds still: the settled render, while the drag is still running
+
     let from = work.borrow().asked.len();
     let t0 = h.time();
     assert!(h.step_until(TIMEOUT, |_| main_jobs_since(&work, from).iter().any(|j| j.request.quality == Quality::Full)));
@@ -282,7 +275,7 @@ fn slow_high_quality_adjustments_fall_back_to_drafts_while_moving() {
     assert_eq!(settled.display_fit, still.display_fit);
     assert!(h.app.session.interaction.is_some(), "settling does not end the drag");
     assert_eq!(adjust_quality(&mut h), "settled");
-    // moving again drafts again
+
     h.app.session.execute("develop.set", &json!({"values": {"light.exposure": 1.0}})).unwrap();
     h.step();
     assert_eq!(latest(&work, Slot::Main).request.quality, Quality::Draft);
@@ -291,7 +284,7 @@ fn slow_high_quality_adjustments_fall_back_to_drafts_while_moving() {
     assert!(h.settle(TIMEOUT));
     assert_eq!(latest(&work, Slot::Main).request.quality, Quality::Full);
     assert_eq!(adjust_quality(&mut h), "idle");
-    // the next drag of the same slider starts in the fallback: no frozen updates to find out again
+
     h.app.session.begin_interaction("Exposure").unwrap();
     h.app.session.execute("develop.set", &json!({"values": {"light.exposure": 1.2}})).unwrap();
     h.step();
@@ -299,7 +292,6 @@ fn slow_high_quality_adjustments_fall_back_to_drafts_while_moving() {
     h.app.session.end_interaction().unwrap();
 }
 
-// Given high quality adjustment previews that keep up, a drag never falls back
 #[test]
 fn fast_high_quality_adjustments_never_fall_back() {
     let (mut h, work) = detail([1024, 768], 1.0);
@@ -316,8 +308,6 @@ fn fast_high_quality_adjustments_never_fall_back() {
     h.app.session.end_interaction().unwrap();
 }
 
-// Given a zoomed view (100 %) too slow at full quality, the zoomed window falls back like the
-// whole frame: it is what shows the drag, so it is what is timed, drafted and settled
 #[test]
 fn slow_high_quality_zoom_windows_fall_back_and_settle() {
     let (mut h, work) = detail([1600, 1200], 1.0);
@@ -337,8 +327,6 @@ fn slow_high_quality_zoom_windows_fall_back_and_settle() {
     assert!(h.settle(TIMEOUT));
 }
 
-// Given an HDR edit on an HDR display, what shows the drag is the float HDR render: a drag whose
-// 8-bit renders keep up but whose HDR renders don't still falls back, HDR drafts included
 #[test]
 fn slow_hdr_renders_make_a_high_quality_drag_fall_back() {
     struct Hdr;
@@ -368,14 +356,14 @@ fn slow_hdr_renders_make_a_high_quality_drag_fall_back() {
         h.step();
         h.step();
     }
-    // (the HDR texture is what shows the drag: no full-quality 8-bit render is asked under it)
+
     assert!(main_jobs_since(&work, from).iter().all(|j| j.request.quality == Quality::Draft));
     assert_eq!(latest(&work, Slot::HdrView(crate::render::HDR_LOUPE)).request.quality, Quality::Draft);
     h.app.session.end_interaction().unwrap();
     assert!(h.settle(TIMEOUT));
     assert_eq!(latest(&work, Slot::HdrView(crate::render::HDR_LOUPE)).request.quality, Quality::Full);
 }
-/// The Histogram panel's luminance shape (a share of the pixels per bin; empty when it shows none).
+
 fn shape(h: &Option<lcc_raster::Histogram>) -> Vec<f64> {
     h.as_ref().map(|h| h.luma.iter().map(|v| f64::from(*v) / f64::from(h.total.max(1))).collect()).unwrap_or_default()
 }
@@ -384,8 +372,6 @@ fn same_shape(a: &[f64], b: &[f64]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
 }
 
-/// What the Histogram panel shows over an exposure drag and its release: before the drag, at its
-/// last update, every frame after the release, and once everything has settled.
 struct HistogramTrace {
     before: Vec<f64>,
     last: Vec<f64>,
@@ -396,7 +382,7 @@ struct HistogramTrace {
 fn trace_histogram_over_a_drag(h: &mut Headless) -> HistogramTrace {
     let ctx = h.view.ctx.clone();
     let shown = |h: &mut Headless| shape(&crate::panels::edit::shown_histogram(&mut h.app, &ctx, PhotoId(1), lcc_raster::HistogramMode::RgbOverlap));
-    // (the panel draws every frame: each step asks it for what it shows)
+
     let frames = |h: &mut Headless, n: usize| {
         let mut seen = Vec::new();
         for _ in 0..n {
@@ -435,9 +421,6 @@ impl crate::HdrOutput for FakeHdrDisplay {
     }
 }
 
-// Given high quality adjustment previews, an SDR edit or an HDR edit shown in SDR: the histogram a
-// drag ends on is the one the released view keeps (each update is the render at rest, HDR bins
-// included), so letting go of the slider does not change it
 #[test]
 fn high_quality_drags_keep_their_histogram_when_the_slider_is_let_go() {
     for hdr_edit in [false, true] {
@@ -452,8 +435,6 @@ fn high_quality_drags_keep_their_histogram_when_the_slider_is_let_go() {
     }
 }
 
-// Given an HDR edit shown in HDR (its drag renders no 8-bit frames), the release goes from the
-// drag's live histogram to the released render's, never back to the one from before the drag
 #[test]
 fn an_hdr_view_drag_never_shows_its_histogram_from_before_on_release() {
     for hq in [false, true] {
@@ -471,9 +452,6 @@ fn an_hdr_view_drag_never_shows_its_histogram_from_before_on_release() {
     }
 }
 
-// Given a slider let go at 1:1 (high quality adjustment previews off or on), the part on screen
-// is one full-quality window of the final look, the pixels a full-size render has there, instead
-// of a render per tile on screen; only the ring of tiles around it is prepared
 #[test]
 fn a_release_at_one_to_one_shows_one_full_quality_window_instead_of_the_tiles_on_screen() {
     for hq in [false, true] {
@@ -504,11 +482,10 @@ fn a_release_at_one_to_one_shows_one_full_quality_window_instead_of_the_tiles_on
         assert!(!work.borrow().asked.iter().skip(from).any(|(s, _)| on_screen(s)), "hq {hq}: no tile on screen rendered");
         let (tex, g) = h.app.renderer.window_texture(PANE_AFTER).expect("the window on screen");
         assert!(g.full_quality && g.look == h.app.session.develop_of(PhotoId(1)).unwrap().hash64(), "hq {hq}: the final look at full quality");
-        // its pixels are the full-size render's there
+
         let full = h.app.session.render_job(PhotoId(1), g.full.0, g.full.1, false, true).unwrap().run().rendered.unwrap().image;
         let px = tex.pixels.as_ref().expect("kept pixels");
-        // the window's outermost pixels have no context past them (the colour NR median reads one pixel further)
-        // and are margin, never on screen; a side on the frame's own edge clamps like the full render does
+
         let bare = |i: usize, start: usize, len: usize, full: usize| (start > 0 && i < 2) || (start + len < full && i + 2 > len);
         let mut max = 0u8;
         for y in 0..g.window.h {
@@ -525,14 +502,11 @@ fn a_release_at_one_to_one_shows_one_full_quality_window_instead_of_the_tiles_on
     }
 }
 
-// Given a photo larger than the preview level shown whole for a moment, its full-resolution
-// source is decoded in the background, so a zoom to 1:1 then renders from it with no decode;
-// a photo just stepped onto is not decoded at once
 #[test]
 fn a_short_look_prepares_the_full_resolution_source_for_a_zoom() {
     let (mut h, work) = detail([3000, 2000], 1.0);
     let id = PhotoId(1);
-    // (from when the whole photo was first shown: not at once, after the look)
+
     let since = h.app.whole_since.filter(|(p, _)| *p == id).map(|(_, t)| t).expect("the photo is shown whole");
     assert!(h.step_until(TIMEOUT, |h| h.app.session.media.has_source(id, lcc_engine::SourceLevel::Full)), "decoded after a look");
     let asked = h.time();

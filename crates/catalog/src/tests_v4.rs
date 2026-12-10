@@ -1123,3 +1123,33 @@ fn exit_backup_skips_a_catalog_unchanged_since_the_last() {
     // unknown: changed
     assert!(CatalogSettings::load(s.path()).backup_wanted(library::now_secs(), None));
 }
+
+/// Saving windows in the settings of a backed-up catalog needs no new backup; a later backup keeps the windows.
+#[test]
+fn saving_the_windows_is_no_change_to_back_up() {
+    let s = Scratch::new("bk-windows");
+    let (mut j, c, _) = open(s.path());
+    CatalogSettings { backup: BackupSchedule::EveryExit, ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
+    assert!(j.backup_if_due(&c).unwrap().is_some(), "the first one");
+    let mark = j.backup_mark().unwrap();
+    let windows = serde_json::json!({"primary": {"size": [1200.0, 800.0], "position": [40.0, 60.0]}});
+    CatalogSettings { windows: Some(windows.clone()), ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
+    assert_eq!(j.backup_mark().unwrap(), mark, "the windows are not part of what a backup is for");
+    assert!(j.backup_if_due(&c).unwrap().is_none(), "no backup for a window moved");
+    // a later backup (re-saves settings) keeps them
+    CatalogSettings { backup: BackupSchedule::EveryExit, backup_mark: None, ..CatalogSettings::load(s.path()) }.save(s.path()).unwrap();
+    assert!(j.backup_if_due(&c).unwrap().is_some());
+    assert_eq!(CatalogSettings::load(s.path()).windows, Some(windows), "the backup's settings save kept the windows");
+}
+
+/// Windows of an unwritable shape never cost the other settings on read (windows are the UI's to judge).
+#[test]
+fn odd_windows_never_cost_the_catalog_settings() {
+    let s = Scratch::new("odd-windows");
+    for odd in [r#""lots""#, "[1, 2]", "1e300", r#"{"primary": {"size": "huge"}}"#, "null"] {
+        std::fs::write(s.path().join(library::SETTINGS_FILE), format!(r#"{{"keepBackups": 7, "windows": {odd}}}"#)).unwrap();
+        let (cs, problem) = CatalogSettings::load_checked(s.path());
+        assert!(problem.is_none(), "{odd}: {problem:?}");
+        assert_eq!(cs.keep_backups, 7, "{odd}");
+    }
+}

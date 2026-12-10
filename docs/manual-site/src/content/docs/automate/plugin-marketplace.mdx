@@ -1,6 +1,6 @@
 ---
 title: Plug-in Marketplace
-description: Find, install and update plug-ins and pixel filters from inside the app.
+description: Find, install and update plug-ins and pixel filters on the Plug-in Manager's Marketplace tab.
 sidebar:
   order: 8
 ---
@@ -9,14 +9,14 @@ import Shot from '../../../components/Shot.astro';
 import NeedsImage from '../../../components/NeedsImage.astro';
 import { Aside } from '@astrojs/starlight/components';
 
-<Shot name="plugin-marketplace" alt="The Plug-in Marketplace with an entry's page" menu="File ▸ Plug-ins ▸ Plug-in Marketplace…" />
+<Shot name="plugin-marketplace" alt="The Plug-in Manager's Marketplace tab with an entry's page" menu="File ▸ Plug-ins ▸ Plug-in Marketplace…" />
 
-- **Open it**: **File ▸ Plug-ins ▸ Plug-in Marketplace…**.
-- **Always the newest**: the list is fetched each time the window opens, and on **Refresh**. It shows each plug-in's newest release; a new plug-in or version appears without updating Chromaforge.
+- **Open it**: **File ▸ Plug-ins ▸ Plug-in Marketplace…** opens the [Plug-in Manager](../plugins/) on its **Marketplace** tab. In the Plug-in Manager, click **Marketplace** at the top; **Installed** goes back.
+- **Always the newest**: the list is fetched the first time you show the Marketplace tab each time the Plug-in Manager opens, and on **Refresh**. It shows each plug-in's newest release; a new plug-in or version appears without updating Chromaforge.
 - **Search**: type in **Search plug-ins**. It looks in names, authors, descriptions and tags.
-- **Install**: select an entry, then **Install**. Installing allows nothing: a plug-in asks the first time it needs a permission ([Plug-ins](../plugins/)).
+- **Install**: select an entry, then **Install**. Installing allows nothing: a plug-in asks the first time it needs a permission ([Plug-ins](../plugins/)). Once it is installed, the Plug-in Manager shows it on the **Installed** tab, its page open.
 - **Update**: an entry with a newer version says **Update** in the list. **Update** on its page installs it; **Update All** installs every one.
-- **Remove**: **Remove** asks first, and removes the plug-in with its data and settings. To keep those, use **Open in Plug-in Manager** and remove it there.
+- **Installed plug-ins**: an installed entry's page has **Open installed plug-in**, which shows it on the **Installed** tab. Its version, **Remove** and its settings are there.
 
 ## Vetted and community
 
@@ -46,13 +46,13 @@ Everything here is shown before anything is downloaded.
 - With it on, Chromaforge looks for updates when it starts and once a day.
 - An update installs by itself only when it asks for nothing new (no new permission, host, folder or program) and is signed as the version you have.
 - Anything else waits: the entry's page says **Not updated automatically** and why, and **Update** installs it when you choose.
-- With it off, the marketplace is contacted only while its window is open.
+- With it off, the marketplace is contacted only after you show the Marketplace tab.
 
 ## Safety checks
 
 - A download is installed only when it is exactly the file the list names. Otherwise nothing is installed and the window says why.
-- **A different signer**: when an update is signed by another key than the version you have, the window names both and asks. **Install Anyway** is your yes; **Cancel** or **Esc** keeps the version you have.
-- While the window is open, keys and clicks don't reach the photos behind it. **Esc** closes it (in the search field, the first **Esc** leaves the field).
+- **A different signer**: when an update is signed by another key than the version you have, the window names both and asks. **Install Anyway** is your yes (a plug-in that wasn't installed yet then shows on the Installed tab); **Cancel** or **Esc** keeps the version you have.
+- While the Plug-in Manager is open, keys and clicks don't reach the photos behind it. **Esc** closes it (in the search field, the first **Esc** leaves the field).
 
 <NeedsImage what="The 'A different signer' question (needs a plug-in update signed by another key)" />
 
@@ -71,7 +71,7 @@ Everything here is shown before anything is downloaded.
 | `marketplace.updateAll` | Installs every update |
 | `marketplace.setCommunity` | Shows or hides community entries |
 | `marketplace.setAutoUpdate` | Turns automatic updates on or off, for all or one |
-| `plugins.marketplace` | Opens the window |
+| `plugins.marketplace` | Opens the Plug-in Manager on its Marketplace tab |
 
 ```sh
 chromaforge-cli run --demo marketplace.refresh marketplace.install id=io.github.nwh212.chromagate

@@ -60,7 +60,6 @@ fn readouts_and_settings() {
         let r = c.readouts();
         assert_eq!(r[1].label, "f/8");
         assert_eq!(r[3].label, "Daylight");
-        // reset for the next transport
         c.set_readout("shutter", "1/250").unwrap();
     }
 }
@@ -98,7 +97,6 @@ fn camera_errors_are_errors() {
     let e = c.capture().unwrap_err();
     assert_eq!(e, PtpError::Response(rc::DEVICE_BUSY));
     assert!(e.to_string().contains("camera busy"));
-    // a second session open is tolerated
     assert!(Camera::open(cam.transport(), None).is_ok());
 }
 
@@ -123,7 +121,6 @@ fn datasets_round_trip() {
 
 #[test]
 fn hostile_bytes_never_panic() {
-    // truncated datasets and containers at every length
     let d = DeviceInfo { model: "M".into(), operations: vec![1; 10], ..Default::default() }.encode();
     for n in 0..d.len() {
         assert!(DeviceInfo::parse(&d[..n]).is_err());
@@ -132,7 +129,6 @@ fn hostile_bytes_never_panic() {
     for n in 0..c.len() {
         assert!(Container::decode(&c[..n]).is_err());
     }
-    // absurd lengths
     let mut huge = c.clone();
     huge[..4].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(Container::decode(&huge).is_err());

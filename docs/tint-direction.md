@@ -1,27 +1,24 @@
 # Global Tint direction
 
-Negative (left) Tint adds green; positive (right) adds magenta, as the slider's track shows and as in Lightroom and the DNG specification (issue #188). It is a global white-balance change, not a Nikon-specific decoder fix.
+Negative (left) Tint adds green; positive (right) adds magenta, matching `Track::Tint` (`crates/develop/src/controls.rs`), the slider track endpoints (`crates/ui-egui/src/widgets.rs`), local mask tint (`crates/pipeline/src/finish.rs`), Lightroom, and the DNG spec (issue #188). Applies to global WB across all file types.
 
-## Reproducible evidence
+## Math & pipeline
 
-The existing UI already declares `Track::Tint` as green → magenta (`crates/develop/src/controls.rs`) and paints a green left endpoint and purple right endpoint (`crates/ui-egui/src/widgets.rs`). Local mask tint also implements the correction direction: positive tint reduces green (`crates/pipeline/src/finish.rs`). The old global conversion contradicts both.
+- `temp_tint_to_xy` defines the **source illuminant** removed by Bradford adaptation: adding magenta to output requires a greener source illuminant (positive Duv).
+- Forward: `Duv = +tint / TINT_SCALE`; inverse: `tint = +Duv * TINT_SCALE`.
+- `wb_matrix_for` feeds both CPU and GPU; RAW white-point inference, auto WB, and WB picker use the inverse conversion. Local mask tint and calibration shadow tint are unchanged. Render-cache version bumped to invalidate stale cache entries.
 
-The synthetic `tint_negative_is_green_and_positive_is_magenta` regression renders an 18% neutral patch. Before the fix, setting global Tint to -50 produces sRGB `[129, 113, 128]`: red and blue exceed green, so the result is magenta. The test asserts the output direction for rendered sources, relative-WB RAW, and calibrated RAW with a nonzero As Shot reference. The complementary auto/picker test checks that correcting a green patch returns positive Tint and neutralises the patch.
+## Verification
 
-Run the evidence without private samples:
+- `tint_negative_is_green_and_positive_is_magenta` (18% neutral patch): previously Tint `-50` produced magenta sRGB `[129, 113, 128]` (`R, B > G`). Asserts output direction for rendered sources, relative-WB RAW, and calibrated RAW with nonzero As Shot; auto/picker test verifies correcting a green patch returns positive Tint.
+- Commands (no private samples required):
+  ```sh
+  cargo test -p lcc-pipeline tint_ -- --nocapture
+  cargo test -p lcc-gpu --test it equivalence::tint_directions -- --nocapture
+  cargo test -p lcc-color cct
+  ```
 
-```sh
-cargo test -p lcc-pipeline tint_ -- --nocapture
-cargo test -p lcc-gpu --test it equivalence::tint_directions -- --nocapture
-cargo test -p lcc-color cct
-```
+## Existing edits compatibility
 
-## Why the sign changes
-
-`temp_tint_to_xy` describes the **source illuminant** removed by Bradford adaptation. To add magenta to the output, the source white must be greener (positive Duv), not more magenta. Therefore the correction convention requires `Duv = +tint / TINT_SCALE`, and the inverse conversion must return `tint = +Duv * TINT_SCALE`.
-
-The CPU and GPU consume the same `wb_matrix_for` result. RAW white-point inference, auto WB and the picker use the inverse conversion. Both directions change together; local mask tint and calibration shadow tint are unchanged. The render-cache version increases to invalidate stale output.
-
-## Existing edits
-
-Before this change the sign was the other way round, so a saved non-zero custom Tint (a catalog edit, a preset, history) now renders with the opposite green/magenta shift; As Shot, Auto and the presets that compute their values are unaffected, and re-running Auto or the picker gives values in the new convention. Tint values imported from Lightroom XMP (`crs:Tint`) were rendered the wrong way round before and now render as in Lightroom. No saved values are rewritten.
+- Pre-fix saved non-zero custom Tint values (catalog, presets, history) render with inverted green/magenta shift (no migration rewrite).
+- As Shot, Auto, and computed presets are unaffected; Lightroom XMP `crs:Tint` values now render with Lightroom's sign.

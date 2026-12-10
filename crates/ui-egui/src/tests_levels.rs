@@ -1,5 +1,3 @@
-//! The Levels section: its channel tabs, markers, number boxes, pickers and the section's eye (demo scene only).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -65,7 +63,7 @@ fn another_tab_shows_its_own_boxes_and_no_pickers() {
     h.step();
     assert!(has(&h, "levels:red.black") && !has(&h, "levels:master.black"));
     assert!(!has(&h, "icon:levelsBlack") && !has(&h, "icon:levelsWhite"), "the pickers belong to the RGB tab");
-    // an armed picker is put away by a tab change
+
     let r = h.request("ui.clickWidget", json!({"id": "button:levelsTab-master"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -81,7 +79,7 @@ fn another_tab_shows_its_own_boxes_and_no_pickers() {
 fn dragging_the_midtone_marker_is_one_undo_step() {
     let mut h = demo();
     assert_eq!(levels(&h).master.midtone, 0.0);
-    // the neutral midtone marker sits at the middle of the strip
+
     let r = h.request("ui.dragWidget", json!({"id": "levels:strip", "dx": 40.0, "dy": 0.0, "steps": 6}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -157,7 +155,6 @@ fn the_midtone_dot_and_markers_share_the_plot_width() {
 
 #[test]
 fn settings_saved_by_main_show_and_open_the_levels_section() {
-    // a tool profile and open sections as an earlier version saved them: Levels isn't named anywhere
     let saved = json!({"active": "mine", "user": [{"id": "mine", "name": "Mine", "groupsOff": ["detail", "retouch"], "hidden": [], "custom": [], "witchcraft": false}]});
     let mut h = demo();
     h.app.ui.settings.tool_profiles = crate::tool_profiles::ToolProfiles::from_value(&saved);
@@ -203,7 +200,7 @@ fn a_levels_picker_stays_armed_and_each_click_is_one_undo_step() {
     click_photo(&mut h);
     assert_eq!(h.app.ui.tool, "levelsBlack", "still armed after a click");
     let first = levels(&h).master.black;
-    // a different place gives a different reading, set by a second click
+
     let img = h.app.image_rect.unwrap();
     let pos = img.left_top() + egui::vec2(img.width() * 0.5, img.height() * 0.08);
     h.app.synthetic.push(egui::Event::PointerMoved(pos));
@@ -212,7 +209,7 @@ fn a_levels_picker_stays_armed_and_each_click_is_one_undo_step() {
     h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
     h.settle(SETTLE);
     assert_eq!(h.app.ui.tool, "levelsBlack");
-    // each click undoes on its own
+
     run(&mut h, "edit.undo", json!({}));
     assert_eq!(levels(&h).master.black, first, "one undo takes back the last click only");
 }
@@ -227,7 +224,7 @@ fn a_levels_picker_ends_on_esc_a_second_click_the_other_picker_or_leaving_the_se
     };
     click(&mut h, "icon:levelsBlack");
     assert_eq!(h.app.ui.tool, "levelsBlack");
-    // using the section's own controls does not end it
+
     run(&mut h, "develop.levels", json!({"midtone": 0.2}));
     h.app.ui.put_away_picker();
     assert_eq!(h.app.ui.tool, "levelsBlack");
@@ -257,7 +254,7 @@ fn click_photo_hover(h: &mut Headless) {
 fn the_markers_use_the_left_right_cursor_on_hover_and_while_dragging() {
     let mut h = demo();
     let strip = h.app.widgets.iter().find(|(w, _)| w == "levels:strip").map(|(_, r)| *r).expect("the strip");
-    // the midtone marker is at the strip's middle while neutral
+
     h.app.synthetic.push(egui::Event::PointerMoved(strip.center()));
     h.settle(SETTLE);
     assert_eq!(h.last_cursor, egui::CursorIcon::ResizeHorizontal, "hover");

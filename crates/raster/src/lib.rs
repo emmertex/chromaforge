@@ -149,7 +149,6 @@ pub fn try_vec<T: Copy>(n: usize, v: T, width: usize, height: usize) -> Result<V
     Ok(data)
 }
 
-/// Interleaved row-major image.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image<T> {
     pub width: usize,
@@ -327,7 +326,6 @@ impl<T: Copy + Default> Image<T> {
         self.data.truncate(w * h);
         Self { width: w, height: h, data: self.data }
     }
-    /// Rotate 90° clockwise.
     pub fn rotate_cw(&self) -> Self {
         let (w, h) = (self.width, self.height);
         Image::from_fn(h, w, |x, y| self.get(y, h - 1 - x))

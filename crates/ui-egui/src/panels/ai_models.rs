@@ -1,20 +1,12 @@
-//! The AI Models dialog (`dialog.aiModels`): every AI mask model with its size, licence and
-//! download, and which model computes Object masks (`ai.models.setObjectModel`). Each Download
-//! button sits next to the size and licence it agrees to; nothing downloads by itself. The
-//! downloadable AI Denoise models are listed too (`denoise::ai_models_section`).
-
 use serde_json::json;
 
 use crate::LccApp;
 use crate::theme::Tokens;
 
-/// The Object model choices: (command value, label).
 const OBJECT_MODELS: &[(&str, &str)] = &[("auto", "Automatic"), ("sam3", "SAM 3"), ("sam2", "SAM 2.1")];
 
-/// The Sky / Landscape / People model choices: (command value, label).
 const SCENE_MODELS: &[(&str, &str)] = &[("analysis", "Photo analysis"), ("eomt", "EoMT")];
 
-/// Settings ▸ AI Models: every AI model in one place, with its download, and where SAM 3 is kept.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let key = egui::Id::new("ai-models-error");
     let mut error: Option<String> = ui.data(|d| d.get_temp(key)).unwrap_or_default();
@@ -26,7 +18,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::denoise::other_models_section(app, ui, t);
 }
 
-/// `app.sam3Folder {dir?}`: keep the SAM 3 model in `dir` (empty: the default folder); without it, a folder dialog.
 pub fn sam3_folder_command(app: &mut LccApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let dir = match p.get("dir").and_then(serde_json::Value::as_str) {
         Some(d) => d.trim().to_string(),
@@ -46,7 +37,6 @@ pub fn sam3_folder_command(app: &mut LccApp, p: &serde_json::Value) -> Result<se
     Ok(json!({"dir": dir}))
 }
 
-/// Where the SAM 3 model is kept: the folder it downloads to, or is installed by hand into.
 fn sam3_folder(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "SAM 3 model folder", "sam3");
     let current = app.session.segmenter.dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
@@ -149,7 +139,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
                     egui::RichText::new(format!("{} {e}", crate::i18n::tr("The download didn't work:"))).color(egui::Color32::from_rgb(230, 90, 80)),
                 );
             }
-            // the button agrees to the size and licence shown right above it
             if crate::button::Button::new("Download").widget(format!("button:aiModelDownload-{}", m.id)).show(ui).clicked() {
                 *error = app.run("ai.models.download", json!({"id": m.id, "acknowledged": true})).err();
             }
@@ -198,8 +187,6 @@ pub fn body(app: &mut LccApp, ui: &mut egui::Ui, error: &mut Option<String>) {
     }
 }
 
-/// The model choices side by side, each sharing the row; in the Classic Settings window the row is
-/// no wider than its help text, so two or three buttons don't stretch across a wide window.
 fn choice_row(ui: &mut egui::Ui, id: &str, items: &[(&str, &str)], active: Option<usize>) -> Option<usize> {
     ui.scope(|ui| {
         if crate::dialog_frame::plain(ui) {

@@ -348,7 +348,6 @@ mod tests {
         let w = white_from_data(&d, 14);
         assert!((14900.0..=15000.0).contains(&w), "{w}");
         assert_eq!(white_from_data(&[], 12), 4095.0);
-        // white plateau with strays above
         {
             let mut d: Vec<u16> = (0..100_000).map(|i| (2048 + i % 10000) as u16).collect();
             d.extend(std::iter::repeat_n(13583u16, 5000));

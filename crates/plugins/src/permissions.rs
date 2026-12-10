@@ -1,8 +1,5 @@
-//! Capabilities: what a plug-in asks for (in its manifest) and what the user granted.
-//!
-//! A plug-in gets nothing by default. The effective set for a call is the grant intersected with
-//! the request ([`Permissions::intersect`]), so a grant can never widen what the manifest asked
-//! for, and revoking a capability takes effect on the next call.
+//! Plug-in capability requests (manifest) and user grants.
+//! Effective permissions = `grant.intersect(request)` so grants never widen manifest requests.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -10,99 +7,59 @@ use serde::{Deserialize, Serialize};
 
 use crate::programs::ProgramDecl;
 
-/// Most network hosts / filesystem roots one plug-in may name.
 pub const MAX_HOSTS: usize = 32;
 pub const MAX_ROOTS: usize = 16;
 
-/// A capability set.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Permissions {
-    /// Read the catalog (`catalog.query`, `photo.inspect`, `catalog.stats`, `keyword.list`).
     #[serde(default)]
     pub catalog: bool,
-    /// Write standard metadata fields (title, caption, keywords, …) of photos.
     #[serde(default)]
     pub metadata_write: bool,
-    /// Add files to the library (`library.add`): a tool's output, from the folder of the photo it
-    /// was made from, stacked on it or put in an album that holds it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub library_add: bool,
-    /// Remove photos from the library (`library.remove`): soft-delete into Recently Deleted.
-    /// The files on disk are never touched.
+    /// Soft-delete into Recently Deleted; files on disk untouched.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub library_remove: bool,
-    /// Import files into the library (`library.import`): files or folders the plug-in may read,
-    /// added, copied or moved as the user's own imports are. The plug-in's own import hooks are
-    /// not asked about them.
+    /// Import files/folders; plug-in's own import hooks are skipped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub library_import: bool,
-    /// Read a downsized copy of a photo's pixels (`photo.pixels`): the whole uncropped frame, as
-    /// the crop tool shows it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pixels: bool,
-    /// Set a photo's crop (`develop.setCrop`): one History step per photo, editable afterwards in
-    /// the crop tool like any crop.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub crop: bool,
-    /// Make a virtual copy of a photo (`photo.virtualCopy`): a new catalog entry sharing the
-    /// photo's file, with its own settings, stacked with it. One History step.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub virtual_copy: bool,
-    /// Read and keep the plug-in's own secrets (`secrets.get`, `secrets.set`, `secrets.delete`):
-    /// API keys, passwords and tokens in the app's secret store (the system keychain or the
-    /// encrypted credentials file), never in its settings file.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub secrets: bool,
-    /// Hosts the plug-in may send HTTP(S) requests to: `api.example.com`, or `*.example.com` for
-    /// any sub-domain (not the bare domain).
+    /// HTTP(S) hosts: `api.example.com` or `*.example.com` (subdomains only).
     #[serde(default)]
     pub network: Vec<String>,
-    /// Folders the plug-in may read (and, with `write`, write) below.
     #[serde(default)]
     pub fs: Vec<FsRoot>,
-    /// Programs the plug-in may start (`program.start`). Granted only by the user, in the Plugin
-    /// Manager ([`crate::Manager::set_grant_by_user`]); never through a command.
+    /// Granted only by user in Plugin Manager ([`crate::Manager::set_grant_by_user`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub programs: Vec<ProgramDecl>,
-    /// Server certificates the user trusted for `http.request` (host feature `httpFiles`), each
-    /// `"<host> <SHA-256 fingerprint>"` ([`cert_value`]): a server whose certificate no public
-    /// authority vouches for (a self-signed home server) is reached when its certificate is one of
-    /// these; an `ipps://` printer's too (`print.*`). Only in a grant: the user trusts one when a
-    /// call meets it ([`Group::Certificate`]); a manifest can't ask for one. Kept while the host is
-    /// one the manifest may reach ([`Permissions::may_trust_certificate`]).
+    /// Grant-only trusted server certs: `"<host> <SHA-256 fingerprint>"` ([`cert_value`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub certificates: Vec<String>,
-    /// Hosts the plug-in may reach over SFTP (`sftp.*`, host feature `sftp`): `files.example.com`,
-    /// or `*.example.com` for any sub-domain (not the bare domain), as `network` names them.
+    /// SFTP hosts: `files.example.com` or `*.example.com` (subdomains only).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sftp: Vec<String>,
-    /// SSH host keys the user trusted for `sftp.*`, each `"<host>:<port> SHA256:<base64>"`
-    /// ([`host_key_value`]): a server is logged in to only when its key is one of these (or the
-    /// one pinned for a saved upload server). Only in a grant: the user trusts one when a call
-    /// meets it ([`Group::HostKey`]); a manifest can't ask for one. Kept while the host is one the
-    /// manifest may reach over SFTP.
+    /// Grant-only trusted SSH host keys: `"<host>:<port> SHA256:<base64>"` ([`host_key_value`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub host_keys: Vec<String>,
-    /// Upload servers the user saved (`web.saveServer`) that the plug-in may log in to with their
-    /// saved password or key (`sftp.*` naming the server), each by its name, lower-case
-    /// ([`saved_server_value`]). Only in a grant: the user lends one when a call meets it
-    /// ([`Group::SavedServer`]); a manifest can't ask for one. Kept while the manifest asks for
-    /// `sftp` hosts.
+    /// Grant-only saved upload server names, lower-case ([`saved_server_value`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_servers: Vec<String>,
-    /// Send ready-made PDF and JPEG files to IPP printers on the local network (or on a host in
-    /// `network`) and ask them about themselves and their jobs (`print.*`, host feature `print`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub print: bool,
 }
 
-/// Whether `host` (lower-case, an IPv6 address without brackets) is on the local network, where a
-/// printer may be reached with the `print` permission alone: `localhost`, a `.local` (mDNS),
-/// `.home.arpa` or `.lan` name, or a loopback, private or link-local address (IPv4 10/8,
-/// 172.16/12, 192.168/16, 169.254/16; IPv6 ::1, fc00::/7, fe80::/10). A name without dots is not
-/// (the resolver's search domains may take it anywhere), and neither is any other way of writing
-/// an IPv4 address that the system resolver reads as one (`0x7f000001`, `010.1`).
+/// True if `host` (lower-case, IPv6 without brackets) is local-network: `localhost`, `.localhost`,
+/// `.local`, `.home.arpa`, `.lan`, or loopback/private/link-local IP. Rejects bare single-label
+/// names and non-canonical IPv4 forms (`0x7f000001`, `010.1`).
 pub fn local_network_host(host: &str) -> bool {
     let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
     let v4_local = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_private() || ip.is_link_local();

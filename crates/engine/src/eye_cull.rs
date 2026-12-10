@@ -20,7 +20,6 @@ const C: &str = "photo.rejectEyes";
 /// What makes a photo a reject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EyeRules {
-    /// A main subject's eyes are closed.
     pub closed: bool,
     /// A main subject's eyes are blurry (the strip's red).
     pub blurry: bool,

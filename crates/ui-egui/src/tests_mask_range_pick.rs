@@ -1,5 +1,3 @@
-//! Headless tests of the mask and Remove tools on the photo: the Colour / Luminance Range pickers, spot outlines and pins.
-
 use std::time::Duration;
 
 use lcc_develop::MaskShape;
@@ -43,7 +41,6 @@ fn pointer(h: &mut Headless, events: serde_json::Value) {
     h.step();
 }
 
-/// Pointer events with modifier `key` (`shift`, `alt`) held.
 fn pointer_with(h: &mut Headless, events: serde_json::Value, key: &str) {
     let r = h.request("ui.pointer", json!({"events": events, key: true}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -55,13 +52,12 @@ fn widgets(h: &Headless, prefix: &str) -> Vec<String> {
     v.dedup();
     v
 }
-/// Colour Range: a click replaces, ⇧-click adds, a drag samples an area (one pin for it), ⌥-click
-/// removes a pin, a pin dragged samples elsewhere; the panel shows the colours as swatches.
+
 #[test]
 fn colour_range_picks_add_remove_and_move() {
     let mut h = detail("panel.masking");
     click(&mut h, "maskNew:colorRange");
-    // it arms like the other tools: no mask until the first click on the photo
+
     h.step();
     assert!(develop(&h).masks.is_empty(), "armed: no mask yet");
     assert_eq!(h.app.session.active_mask, None);
@@ -76,7 +72,7 @@ fn colour_range_picks_add_remove_and_move() {
     assert_eq!(samples(&h), (1, 1), "a second click replaces it");
     pointer_with(&mut h, json!([{"kind": "down", "x": 0.2, "y": 0.8}, {"kind": "up", "x": 0.2, "y": 0.8}]), "shift");
     assert_eq!(samples(&h), (2, 2), "⇧-click adds");
-    // a drag over an area: up to three of its colours, one pin
+
     pointer_with(
         &mut h,
         json!([{"kind": "down", "x": 0.05, "y": 0.05}, {"kind": "drag", "x": 0.3, "y": 0.2},
@@ -89,20 +85,18 @@ fn colour_range_picks_add_remove_and_move() {
     h.step();
     assert_eq!(widgets(&h, "colorPin:").len(), 3, "a pin per picked place on the photo");
     assert_eq!(widgets(&h, "colorSwatch:0:").len(), n, "a swatch per colour in the panel");
-    // ⌥-click on the first pin removes it
+
     pointer_with(&mut h, json!([{"kind": "down", "x": 0.7, "y": 0.6}, {"kind": "up", "x": 0.7, "y": 0.6}]), "alt");
     assert_eq!(samples(&h).1, 2);
-    // the command moves a pin and samples there again
+
     let r = exec(&mut h, "mask.colorPin", json!({"index": 0, "x": 0.4, "y": 0.4}));
     assert_eq!(r["pins"], 2, "{r}");
-    // hostile arguments are errors, never a panic
+
     assert!(h.app.run("mask.colorPin", json!({"index": 99, "remove": true})).is_err());
     assert!(h.app.run("mask.sampleColor", json!({"rect": [0.1, 0.1]})).is_err());
     assert!(h.app.run("mask.sampleColor", json!({"x": f64::MAX, "y": 0.5})).is_err());
 }
 
-/// Luminance Range: a click picks a band round the tone there, a drag the tones of the area, ⇧
-/// widens what is there.
 #[test]
 fn luminance_range_picks_from_the_photo() {
     let mut h = detail("panel.masking");
@@ -126,14 +120,13 @@ fn luminance_range_picks_from_the_photo() {
     assert!(r["lo"].as_f64().unwrap() <= lo2 + 1e-9 && r["hi"].as_f64().unwrap() >= hi2 - 1e-9, "⇧ only widens: {r}");
 }
 
-/// A Remove spot under the pointer shows its outline and both pins, so either can be moved.
 #[test]
 fn a_hovered_spot_shows_both_pins() {
     let mut h = detail("panel.remove");
     let path: Vec<[f64; 2]> = (0..60).map(|i| [0.2 + i as f64 * 0.005, 0.5]).collect();
     exec(&mut h, "spot.add", json!({"mode": "heal", "points": path, "size": 0.02}));
     exec(&mut h, "spot.add", json!({"mode": "heal", "points": [[0.8, 0.2]], "size": 0.02}));
-    // the other spot is selected: only its source shows until the pointer is over the first
+
     exec(&mut h, "spot.select", json!({"index": 1}));
     pointer(&mut h, json!([{"kind": "move", "x": 0.8, "y": 0.2}]));
     assert!(!widgets(&h, "spotSource:").contains(&"spotSource:0".to_string()));
@@ -141,8 +134,6 @@ fn a_hovered_spot_shows_both_pins() {
     assert!(widgets(&h, "spotSource:").contains(&"spotSource:0".to_string()), "the hovered spot's source pin, to move it");
 }
 
-/// Object, with SAM 2.1 installed (`<PREFIX>_SAM2_DIR` = its folder): armed until the first
-/// click on the photo, which makes the mask and selects what was clicked.
 #[test]
 fn object_is_armed_until_the_first_click_and_selects_there() {
     let Some(dir) = lcc_brand::env_os("SAM2_DIR").map(std::path::PathBuf::from) else {

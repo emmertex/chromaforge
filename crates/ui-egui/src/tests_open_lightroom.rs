@@ -1,7 +1,3 @@
-//! Issue #891: File ▸ Open Library… given a Lightroom Classic catalog folder doesn't make a
-//! library of the app inside it. The library open now stays, and a dialog offers Import Lightroom
-//! Catalog… with the catalog found, which asks where that `.lrcat` goes (#2672), then imports it.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -52,7 +48,6 @@ fn open_library_on_a_lightroom_catalog_offers_its_import() {
     let mut h = Headless::new(LccApp::new(session, services), [1200.0, 800.0], 1.0);
     h.step();
 
-    // File ▸ Open Library…, the Lightroom folder chosen in the folder dialog
     let r = h.app.run("app.openLibrary", json!({})).unwrap();
     assert_eq!(r["opened"], false, "{r}");
     assert_eq!(r["lightroomCatalog"], json!(lrcat.to_string_lossy()), "{r}");
@@ -64,7 +59,7 @@ fn open_library_on_a_lightroom_catalog_offers_its_import() {
         h.app.ui.dialog
     );
     assert!(has(&h, "button:dialogOk") && has(&h, "button:dialogCancel"));
-    // the library open before is still open, and nothing was made in Lightroom's folder
+
     assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.clone()), Some(lib.clone()));
     assert_eq!(h.app.session.catalog.len(), photos);
     assert_eq!(names(&lr), before);
@@ -73,19 +68,16 @@ fn open_library_on_a_lightroom_catalog_offers_its_import() {
         assert_eq!(r["ok"], true, "{r}");
     }
 
-    // Cancel: nothing happens
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogCancel"}), T)["ok"], true);
     h.step();
     assert!(h.app.ui.dialog.is_none());
     assert!(h.app.lightroom.is_none() && h.app.lightroom_last.is_none());
 
-    // a previews folder given by path (control channel, agents): the same offer
     let r = h.app.run("app.openLibrary", json!({"path": lr.join("Lightroom Catalog Previews.lrdata").to_string_lossy()})).unwrap();
     assert_eq!(r["lightroomCatalog"], json!(lrcat.to_string_lossy()), "{r}");
     h.step();
     h.step();
-    // Import Lightroom Catalog…: no file dialog, the window that asks where that catalog goes
-    // (#2672) takes its place, as File ▸ Import Lightroom or Capture One Catalog… does
+
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T)["ok"], true);
     h.step();
     assert!(
@@ -93,13 +85,12 @@ fn open_library_on_a_lightroom_catalog_offers_its_import() {
         "{:?}",
         h.app.ui.dialog
     );
-    // Merge: the import of that catalog starts, into the library open now. (This fake catalog
-    // then fails to read: only its path matters here.)
+
     assert_eq!(h.request("ui.clickWidget", json!({"id": "radio:lightroomDestination-open"}), T)["ok"], true);
     h.step();
     assert_eq!(h.request("ui.clickWidget", json!({"id": "button:dialogOk"}), T)["ok"], true);
     h.step();
-    // A fast read failure can already have replaced the offer with its lasting result.
+
     assert!(!matches!(h.app.ui.dialog, Some(Dialog::LightroomCatalog { .. } | Dialog::LightroomDestination { .. })));
     assert!(h.step_until(T, |h| h.app.lightroom.is_none()));
     assert!(matches!(&h.app.ui.dialog, Some(Dialog::LightroomResult { summary, first: None, .. }) if summary.contains("failed")));
@@ -107,8 +98,7 @@ fn open_library_on_a_lightroom_catalog_offers_its_import() {
     assert_eq!(last["path"], json!(lrcat), "{last}");
     assert_eq!(h.app.session.library.as_ref().map(|l| l.dir.clone()), Some(lib.clone()));
     assert_eq!(names(&lr), before, "the catalog is only read");
-    // the app's background work (thumbnails, cache records) writes into the library: let it end
-    // before the library goes
+
     crate::tests_lightroom_destination::wait_for_background(&mut h);
     drop(h);
     lcc_testkit::remove_dir_settled(&dir);

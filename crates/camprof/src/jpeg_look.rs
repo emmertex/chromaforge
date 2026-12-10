@@ -1,48 +1,30 @@
-//! Camera-matching looks: fit the camera's own JPEG rendering from a person's raw + JPEG pairs.
-//!
-//! Each pair gives colour samples: the app's render of the raw (display-encoded RGB, 0..1) and the
-//! camera's JPEG of the same frame at the same place. [`fit`] turns them into a 3D look table that,
-//! applied after the app's render, brings it to the camera's tone and colour:
-//!
-//! 1. a monotone tone curve per channel (binned means, made monotone by pooling adjacent
-//!    violators), which carries the camera's contrast and white balance shift;
-//! 2. a residual 3D grid for the colour the curves can't carry (hue twists, saturation),
-//!    accumulated with trilinear weights, shrunk towards zero where samples are few and spread
-//!    into the empty nodes from their neighbours, so the table stays smooth.
-//!
-//! Nothing here is derived from another app: the samples come from the person's own photos at run
-//! time and nothing of them is kept besides the fitted table.
-//!
-//! Sources: own design (pool-adjacent-violators: Ayer et al. 1955; the `.cube` layout: the Cube
-//! LUT specification 1.0, red fastest).
+//! Camera-matching 3D LUT from runtime `(render, JPEG)` pairs (display RGB `0..=1`):
+//! per-channel PAV monotone curves + trilinear residual grid (shrunk/diffused in sparse nodes).
+//! Sources: own design (PAV: Ayer et al. 1955; `.cube` 1.0 layout, red-fastest).
 
-/// Grid points per axis of the fitted table.
+/// LUT nodes per axis.
 pub const GRID: usize = 17;
 
-/// Tone-curve bins per channel.
 const BINS: usize = 64;
 
-/// Most samples used; more are thinned evenly.
+/// Max samples used; excess thinned evenly.
 pub const MAX_SAMPLES: usize = 2_000_000;
 
-/// Fewest usable samples a fit accepts.
+/// Minimum usable samples required by [`fit`].
 pub const MIN_SAMPLES: usize = 64;
 
-/// A fitted camera look.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CameraLook {
-    /// `GRID³` output colours, red changing fastest (the `.cube` order).
+    /// `GRID³` RGB outputs (`0..=1`), red-fastest (`.cube` order).
     pub table: Vec<[f32; 3]>,
-    /// Mean absolute RGB difference (0..255) between render and JPEG before the look.
+    /// Mean absolute RGB error (`0..=255`) before applying the look.
     pub error_before: f32,
-    /// The same after the look.
+    /// Mean absolute RGB error (`0..=255`) after applying the look.
     pub error_after: f32,
-    /// Samples the fit used.
     pub samples: usize,
 }
 
 impl CameraLook {
-    /// The look as `.cube` text titled `title`.
     pub fn to_cube(&self, title: &str) -> String {
         let mut s = String::new();
         if let Some(t) = lcc_color::cube::title_text(title) {
@@ -55,7 +37,7 @@ impl CameraLook {
         s
     }
 
-    /// Apply the look to one display-encoded colour (trilinear).
+    /// Trilinear lookup; input/output in `0..=1`.
     pub fn apply(&self, c: [f32; 3]) -> [f32; 3] {
         apply_table(&self.table, c)
     }
@@ -97,7 +79,7 @@ fn apply_table(t: &[[f32; 3]], c: [f32; 3]) -> [f32; 3] {
     out
 }
 
-/// A monotone curve on 0..1, `BINS + 1` points.
+/// Monotone PAV curve on `0..=1` (`BINS + 1` samples).
 fn fit_curve(samples: &[([f32; 3], [f32; 3])], ch: usize) -> Vec<f32> {
     let mut sum = vec![0.0f64; BINS + 1];
     let mut cnt = vec![0.0f64; BINS + 1];
@@ -109,8 +91,7 @@ fn fit_curve(samples: &[([f32; 3], [f32; 3])], ch: usize) -> Vec<f32> {
             *b += 1.0;
         }
     }
-    // pool adjacent violators over the filled bins
-    let mut blocks: Vec<(f64, f64, usize, usize)> = Vec::new(); // (mean, weight, first, last)
+    let mut blocks: Vec<(f64, f64, usize, usize)> = Vec::new(); // (mean, weight, first_bin, last_bin)
     for i in 0..=BINS {
         let (Some(&s), Some(&w)) = (sum.get(i), cnt.get(i)) else { continue };
         if w <= 0.0 {
@@ -127,7 +108,7 @@ fn fit_curve(samples: &[([f32; 3], [f32; 3])], ch: usize) -> Vec<f32> {
             blocks.push(((a.0 * a.1 + b.0 * b.1) / w, w, a.2, b.3));
         }
     }
-    // knots at each block's centre; identity ends unless the samples reach them
+    // Block-center knots; extrapolate toward identity if 0/1 endpoints lack samples.
     let mut knots: Vec<(f64, f64)> = blocks.iter().map(|b| ((b.2 + b.3) as f64 / 2.0 / BINS as f64, b.0)).collect();
     if knots.first().is_none_or(|k| k.0 > 0.0) {
         let y = knots.first().map_or(0.0, |k| k.1.min(0.0_f64.max(k.1 - k.0)));
@@ -158,7 +139,7 @@ fn eval_curve(c: &[f32], v: f32) -> f32 {
     a + (b - a) * f
 }
 
-/// Fit a look from `(render, camera JPEG)` colour samples (display-encoded, 0..1).
+/// Fit look from `(render, JPEG)` pairs (display-encoded RGB `0..=1`).
 pub fn fit(samples: &[([f32; 3], [f32; 3])]) -> Result<CameraLook, crate::CamprofError> {
     let usable: Vec<([f32; 3], [f32; 3])> = {
         let step = samples.len().div_ceil(MAX_SAMPLES).max(1);
@@ -169,7 +150,6 @@ pub fn fit(samples: &[([f32; 3], [f32; 3])]) -> Result<CameraLook, crate::Campro
     }
     let curves: [Vec<f32>; 3] = [fit_curve(&usable, 0), fit_curve(&usable, 1), fit_curve(&usable, 2)];
     let curve = |c: [f32; 3]| [eval_curve(&curves[0], c[0]), eval_curve(&curves[1], c[1]), eval_curve(&curves[2], c[2])];
-    // residual grid
     let n3 = GRID * GRID * GRID;
     let mut acc = vec![[0.0f64; 3]; n3];
     let mut wsum = vec![0.0f64; n3];
@@ -198,11 +178,9 @@ pub fn fit(samples: &[([f32; 3], [f32; 3])]) -> Result<CameraLook, crate::Campro
             }
         }
     }
-    // shrink towards zero where samples are few
     const SHRINK: f64 = 4.0;
     let mut res: Vec<[f32; 3]> = acc.iter().zip(&wsum).map(|(a, &w)| a.map(|v| (v / (w + SHRINK)) as f32)).collect();
     let mut conf: Vec<f32> = wsum.iter().map(|&w| (w / (w + SHRINK)) as f32).collect();
-    // spread into weak nodes from their neighbours, then smooth lightly
     for _ in 0..GRID * 2 {
         let (prev, prev_c) = (res.clone(), conf.clone());
         for k in 0..GRID {
@@ -266,9 +244,8 @@ pub fn fit(samples: &[([f32; 3], [f32; 3])]) -> Result<CameraLook, crate::Campro
     Ok(CameraLook { table, error_before, error_after, samples: usable.len() })
 }
 
-/// Colour samples from one pair of 8-bit RGBA images (render `a`, camera JPEG `b`) of the same frame,
-/// matched by position (the sizes may differ, e.g. by a pixel of rounding), skipping clipped pixels;
-/// `None` when a size is zero or a buffer is shorter than its size says.
+/// Pair `a` (render) and `b` (JPEG) RGBA8 pixels by normalized position, skipping clipped (`255`) pixels.
+/// Returns `None` on zero dims, overflow, or truncated buffers.
 pub fn samples_from_images(a: &[[u8; 4]], aw: usize, ah: usize, b: &[[u8; 4]], bw: usize, bh: usize) -> Option<Vec<([f32; 3], [f32; 3])>> {
     let (na, nb) = (aw.checked_mul(ah)?, bw.checked_mul(bh)?);
     if na == 0 || nb == 0 || a.len() < na || b.len() < nb {
@@ -282,7 +259,6 @@ pub fn samples_from_images(a: &[[u8; 4]], aw: usize, ah: usize, b: &[[u8; 4]], b
         let bx = ((x as f64 + 0.5) / aw as f64 * bw as f64) as usize;
         let by = ((y as f64 + 0.5) / ah as f64 * bh as f64) as usize;
         let (Some(pa), Some(pb)) = (a.get(i), b.get(by.min(bh - 1) * bw + bx.min(bw - 1))) else { continue };
-        // clipped pixels say nothing about the curve
         if pa[..3].contains(&255) || pb[..3].contains(&255) {
             continue;
         }
@@ -295,7 +271,6 @@ pub fn samples_from_images(a: &[[u8; 4]], aw: usize, ah: usize, b: &[[u8; 4]], b
 mod tests {
     use super::*;
 
-    /// A made-up "camera rendering": contrastier, warmer, with a hue twist in the greens.
     fn camera(c: [f32; 3]) -> [f32; 3] {
         let s = |v: f32| (v * v * (3.0 - 2.0 * v)) * 0.7 + v * 0.3;
         let (r, g, b) = (s(c[0]), s(c[1]), s(c[2]));
@@ -321,7 +296,6 @@ mod tests {
         let look = fit(&synthetic(60_000)).unwrap();
         assert!(look.error_before > 5.0, "{look:?}");
         assert!(look.error_after < look.error_before * 0.2, "before {} after {}", look.error_before, look.error_after);
-        // held-out colours
         let mut worst = 0.0f32;
         for i in 0..500 {
             let s = [pseudo(i * 7 + 100_001), pseudo(i * 7 + 100_002), pseudo(i * 7 + 100_003)];
@@ -342,7 +316,6 @@ mod tests {
 
     #[test]
     fn a_narrow_sample_set_still_gives_a_smooth_full_table() {
-        // only dark greys: the rest of the cube must stay finite, in range and ordered
         let s: Vec<_> = (0..5_000).map(|i| pseudo(i) * 0.3).map(|v| ([v, v, v], [v * 0.8, v * 0.8, v * 0.8])).collect();
         let look = fit(&s).unwrap();
         assert!(look.table.iter().flatten().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
@@ -365,7 +338,6 @@ mod tests {
         assert!(samples_from_images(&[[0; 4]; 2], 2, 2, &[[0; 4]; 4], 2, 2).is_none());
         assert!(samples_from_images(&[], 0, 0, &[], 0, 0).is_none());
         assert!(samples_from_images(&[], usize::MAX, 3, &[[0; 4]], 1, 1).is_none());
-        // a JPEG a pixel off in size still pairs every render pixel
         let got = samples_from_images(&[[10, 20, 30, 255]; 12], 4, 3, &[[11, 21, 31, 255]; 15], 5, 3).unwrap();
         assert_eq!(got.len(), 12);
     }

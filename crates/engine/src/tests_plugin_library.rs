@@ -446,7 +446,7 @@ fn a_failed_library_add_takes_back_what_it_did() {
     let new = PhotoId(r["imported"][0].as_u64().unwrap());
     f.s.execute("album.addPhotos", &json!({"id": f.trip.0, "ids": [new.0]})).unwrap();
     let steps = f.s.undo.len() - undo;
-    crate::cmd::plugin_library::take_back(&mut f.s, steps).unwrap();
+    crate::cmd::take_back_steps(&mut f.s, steps).unwrap();
     assert_eq!(f.s.catalog.photos().filter(|p| p.in_library()).count(), photos, "the import is undone");
     assert!(!f.s.catalog.album(f.trip).unwrap().photos.contains(&new), "the album is as it was");
     assert_eq!((f.s.undo.len(), f.s.redo.len()), (undo, 0), "no step left to undo or redo");

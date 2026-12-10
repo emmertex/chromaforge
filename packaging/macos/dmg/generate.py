@@ -1,13 +1,6 @@
 #!/usr/bin/env python3
-"""Regenerate background.tiff and dmg-layout.DS_Store for the macOS DMG window (see README.md here).
-
-Needs resvg on PATH and:
-    pip install 'pillow>=12' ds_store==1.3.3 mac_alias==2.2.3
-
-Runs on any OS, no Mac needed. Both outputs come from this script alone, so they carry nothing
-from the machine that made them: no local paths, user or disk names, dates or volume UUIDs.
-
-    python3 packaging/macos/dmg/generate.py
+"""Regenerate background.tiff and dmg-layout.DS_Store (reproducible, no host metadata).
+Deps: resvg on PATH; pip install 'pillow>=12' ds_store==1.3.3 mac_alias==2.2.3
 """
 
 import datetime
@@ -23,24 +16,19 @@ from PIL import Image, ImageCms
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
-# The volume and app names are brand.toml's display_name (package.sh uses the same); rerun this
-# script after changing it, since dmg-layout.DS_Store records both.
+# Rerun after changing brand.toml display_name (recorded in dmg-layout.DS_Store)
 import tomllib
 
 with open(os.path.join(HERE, "../../../brand.toml"), "rb") as _f:
     VOLUME = tomllib.load(_f)["product"]["display_name"]
-WIDTH, HEIGHT = 660, 400  # window content, pt; the background's 1x size
+WIDTH, HEIGHT = 660, 400
 TITLE_BAR = 32
 ICON_SIZE = 128
 ICONS = {f"{VOLUME}.app": (326, 205), "Applications": (574, 205)}
-# A fixed date for the alias and the colour profile. Finder never matches it against the image
-# (each build is a new volume): it finds the background by volume name and path.
 FIXED_DATE = datetime.datetime(2026, 10, 8, tzinfo=datetime.timezone.utc)
 
 
 def render(svg, width, out):
-    # The SVG's text is already outlined and no fonts are loaded, so every machine draws the
-    # same pixels.
     subprocess.run(
         ["resvg", "--skip-system-fonts", "-w", str(width), svg, out],
         check=True,
@@ -50,7 +38,6 @@ def render(svg, width, out):
 
 
 def srgb_profile():
-    # LittleCMS's built-in sRGB ("No copyright, use freely"), with its creation date fixed.
     icc = bytearray(ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes())
     d = FIXED_DATE
     icc[24:36] = b"".join(v.to_bytes(2, "big") for v in (d.year, d.month, d.day, 0, 0, 0))
@@ -60,11 +47,11 @@ def srgb_profile():
 
 
 def write_tiff(svg, out):
-    """1x (72 dpi) and 2x (144 dpi) in one TIFF, as `tiffutil -cathidpicheck` writes them."""
+    """1x (72 dpi) + 2x (144 dpi) HiDPI TIFF."""
     with tempfile.TemporaryDirectory() as tmp:
         one, two = (render(svg, WIDTH * s, os.path.join(tmp, f"{s}x.png")) for s in (1, 2))
-    two.encoderinfo = {"dpi": (144, 144)}  # the rest as the first page
-    # Opaque RGB, Deflate without a predictor: the paper grain is noise, which a predictor inflates.
+    two.encoderinfo = {"dpi": (144, 144)}
+    # No predictor: paper grain is noise, which a predictor inflates
     one.save(
         out,
         "TIFF",
@@ -82,9 +69,7 @@ def write_tiff(svg, out):
         for page in (0, 1):
             im.seek(page)
             strips += zip(im.tag_v2[273], im.tag_v2[279])  # StripOffsets, StripByteCounts
-    # TIFF keeps directories and tag data on even offsets. When a strip ends on an odd one, libtiff
-    # leaves the padding byte after it uninitialised, so the file changed from run to run with
-    # identical pixels. Zero it: nothing refers to that byte.
+    # Zero uninitialised libtiff even-offset padding bytes for determinism
     starts = {o for o, _ in strips}
     with open(out, "r+b") as f:
         for o, n in strips:

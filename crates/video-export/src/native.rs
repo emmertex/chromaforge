@@ -14,28 +14,26 @@ use lcc_video::FrameReader;
 
 /// Largest output side (H.264 level 6.2 tops out at 8192×4320).
 pub const MAX_SIDE: u32 = 8192;
-/// Most frames one export writes (24 h at 60 fps): guards against a hostile duration.
+/// Most frames one export writes (24 h at 60 fps); guards against a hostile duration.
 pub const MAX_FRAMES: i64 = 24 * 3600 * 60;
 
-/// The frame type the grade callback receives: [`lcc_raster::Rgb32f`] as `lcc_video` decodes it,
-/// **linear light, Rec.709 primaries, D65, display-referred** (1.0 = the source's SDR peak white).
-/// The grade may write any value; afterwards values are clamped to 0..=1 and re-encoded with the
-/// sRGB curve (the inverse of the decode), so an identity grade round-trips. The grade must not
-/// change the frame size.
+/// Frame type the grade callback receives: [`lcc_raster::Rgb32f`] as `lcc_video` decodes it —
+/// linear light, Rec.709 primaries, D65, display-referred (1.0 = the source's SDR peak white).
+/// Afterwards values are clamped to 0..=1 and re-encoded with the sRGB curve, so an identity
+/// grade round-trips. The grade must not change the frame size.
 pub type GradeFrame = Rgb32f;
 
 /// Output format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClipFormat {
-    /// MPEG-4: H.264 High 8-bit 4:2:0 + AAC-LC.
+    /// H.264 High 8-bit 4:2:0 + AAC-LC (MP4).
     #[default]
     H264Mp4,
-    /// QuickTime: ProRes 422 (HQ at quality ≥ 80, Standard ≥ 50, else LT) 10-bit + 16-bit PCM.
+    /// ProRes 422 (HQ at quality ≥ 80, Standard ≥ 50, else LT) 10-bit + PCM (MOV).
     ProResMov,
 }
 
 impl ClipFormat {
-    /// The file extension (without the dot).
     pub fn extension(self) -> &'static str {
         match self {
             ClipFormat::H264Mp4 => "mp4",
@@ -44,20 +42,17 @@ impl ClipFormat {
     }
 }
 
-/// Export options.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipExportOptions {
     pub format: ClipFormat,
-    /// 1–100 (clamped): maps to H.264 CRF 40…14 or the ProRes flavour.
+    /// 1–100 (clamped): H.264 CRF 40…14, or the ProRes flavour.
     pub quality: u8,
-    /// Longest output side in pixels (`None` = source size). The other side keeps the aspect;
-    /// both are rounded down to even. Never upscales.
+    /// Longest output side (`None` = source size). Aspect kept, rounded down to even; never upscales.
     pub max_side: Option<u32>,
-    /// Destination file. Overwritten on success; untouched on failure.
+    /// Overwritten on success; untouched on failure.
     pub out: PathBuf,
 }
 
-/// What an export wrote.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipReport {
     pub frames: u64,
@@ -100,18 +95,17 @@ pub(crate) fn enc(e: impl std::fmt::Display) -> ExportClipError {
     ExportClipError::Encode(e.to_string())
 }
 
-/// A geometric step before the grade (crop, straighten, flips): `sample(frame, w, h)` draws the
-/// decoded source frame into a `w × h` output. `size` is that output's size at the source's own
-/// resolution, which sets the export's aspect and (with `max_side`) its pixel size.
+/// Geometric step before the grade (crop, straighten, flips): `sample(frame, w, h)` draws the
+/// decoded frame into a `w × h` output. `size` is that output's size at the source's resolution;
+/// it sets the export's aspect and (with `max_side`) its pixel size.
 pub struct Reframe<'a> {
     pub size: (f64, f64),
     pub sample: &'a (dyn Fn(&Rgb32f, usize, usize) -> Rgb32f + Sync),
 }
 
 /// Export `src` from `trim.0` to `trim.1` (seconds; `None` = end of clip) to `opts.out`.
-///
-/// `grade` runs on every output frame, on several frames at once on worker threads (decode, grade
-/// and encode are pipelined; frames are encoded in order). `progress` receives 0..=1. Setting `cancel` stops within one frame with
+/// `grade` runs on every output frame, possibly several at once on worker threads (frames are
+/// encoded in order). `progress` receives 0..=1. `cancel` stops within one frame with
 /// [`ExportClipError::Cancelled`] and removes the partial file.
 pub fn export_clip(
     src: &Path,
@@ -124,7 +118,7 @@ pub fn export_clip(
     export_clip_framed(src, trim, None, grade, opts, cancel, progress)
 }
 
-/// [`export_clip`] with an optional [`Reframe`] (crop) applied to every frame before the grade.
+/// [`export_clip`] with an optional [`Reframe`] applied to every frame before the grade.
 pub fn export_clip_framed(
     src: &Path,
     trim: (f64, Option<f64>),
@@ -160,9 +154,9 @@ pub(crate) fn partial_path(out: &Path) -> Result<PathBuf> {
     Ok(out.with_file_name(n))
 }
 
-/// The frames to export: indices `[k0, k1)` into the clip's presentation-ordered frame times. The
-/// first is the frame displayed at `trim.0` (which may sit mid-GOP: the reader decodes from the
-/// previous sync sample); the last is the final frame that starts before the out point.
+/// Frames `[k0, k1)` in presentation-ordered frame times: first = frame displayed at `trim.0`
+/// (may sit mid-GOP; the reader decodes from the previous sync sample), last = final frame
+/// starting before the out point.
 fn select_frames(times: &[f64], duration: f64, trim: (f64, Option<f64>)) -> Result<(usize, usize)> {
     let (tin, tout) = (trim.0, trim.1.unwrap_or(duration));
     if !tin.is_finite() || !tout.is_finite() || !duration.is_finite() || tin < 0.0 {
@@ -184,10 +178,9 @@ fn select_frames(times: &[f64], duration: f64, trim: (f64, Option<f64>)) -> Resu
     Ok((k0, k1))
 }
 
-/// Source frame times to write, one per output frame on the constant-rate grid `fden / fnum`.
-/// The span runs from the first selected frame to the next frame's start (or `duration`), so a
-/// variable-frame-rate source keeps its real timing (frames are held or dropped to fill the grid)
-/// and the audio, cut by time, stays in sync. A constant-rate source maps one-to-one.
+/// Source frame times on the constant-rate grid `fden / fnum`. Span runs from the first selected
+/// frame to the next frame's start (or `duration`), so a VFR source keeps its real timing (frames
+/// held or dropped to fill the grid) and the time-cut audio stays in sync.
 fn cfr_schedule(times: &[f64], (k0, k1): (usize, usize), duration: f64, fnum: u32, fden: u32) -> Result<Vec<f64>> {
     const EPS: f64 = 1e-6;
     let t0 = times.get(k0).copied().unwrap_or(0.0);
@@ -211,7 +204,6 @@ fn cfr_schedule(times: &[f64], (k0, k1): (usize, usize), duration: f64, fnum: u3
         .collect())
 }
 
-/// Output size: fit the longest side in `max_side`, keep the aspect, round down to even.
 fn output_size(w: u32, h: u32, max_side: Option<u32>) -> Result<(u32, u32)> {
     if w < 2 || h < 2 {
         return Err(ExportClipError::Decode(format!("frame size {w}×{h} is too small")));
@@ -254,18 +246,18 @@ fn run(
     let times = reader.frame_times();
     let (k0, k1) = select_frames(&times, info.duration, trim)?;
     let t0 = times.get(k0).copied().unwrap_or(0.0);
-    // resample onto the output's constant rate by real time, so the video spans what the audio does
+    // constant output rate by real time, so video spans what audio does
     let schedule = cfr_schedule(&times, (k0, k1), info.duration, fnum, fden)?;
     let total = schedule.len();
     let (w, h) = match reframe {
-        // a crop's own size, never above the source's pixels
+        // crop's own size; never upscaled
         Some(r) if r.size.0.is_finite() && r.size.1.is_finite() && r.size.0 >= 2.0 && r.size.1 >= 2.0 => {
             output_size(r.size.0.min(f64::from(MAX_SIDE)).round() as u32, r.size.1.min(f64::from(MAX_SIDE)).round() as u32, opts.max_side)?
         }
         Some(_) => return Err(ExportClipError::BadOptions("the crop is empty".into())),
         None => output_size(info.width, info.height, opts.max_side)?,
     };
-    // a reframed export samples the frame at the source's size (the crop picks a part of it)
+    // reframed export decodes at the source's size (the crop picks part of it)
     let decode_long = if reframe.is_some() { info.width.max(info.height) } else { w.max(h) };
     let quality = opts.quality.clamp(1, 100);
 
@@ -285,8 +277,8 @@ fn run(
     };
 
     let threads = grade_threads();
-    // Decode, grade and encode run on separate threads joined by bounded queues; grading may run
-    // on several frames at once, and the encoder takes the frames back in order.
+    // decode, grade, encode on separate threads joined by bounded queues; grading may run several
+    // frames at once; the encoder takes frames back in order
     let stop = AtomicBool::new(false);
     let halted = || cancel.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed);
     let (dtx, drx) = std::sync::mpsc::sync_channel::<Result<(usize, Rgb32f)>>(QUEUE);
@@ -322,8 +314,8 @@ fn run(
             let gtx = gtx.clone();
             handles.push(sc.spawn(move || {
                 loop {
-                    // ends when the decoder has stopped; once halted, frames are drained (so a
-                    // decoder blocked on a full queue sees the halt) and dropped
+                    // ends when the decoder stops; once halted, frames are drained (so a decoder
+                    // blocked on a full queue sees the halt) and dropped
                     let next = drx.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
                     let Ok(item) = next else { return };
                     if halted() {
@@ -341,9 +333,9 @@ fn run(
                         Stages::add(&stages.convert, at);
                         Ok((i, p?))
                     });
-                    // The encoder has gone (it stops the pipeline before dropping its end): keep
-                    // draining, not leaving, until the decoder stops. A grader that left here
-                    // could strand the decoder on a full queue, and the scope then never joins.
+                    // encoder gone (it stops the pipeline before dropping its end): keep draining,
+                    // not leaving, until the decoder stops — leaving here could strand the decoder
+                    // on a full queue and the scope never joins
                     let _ = gtx.send(item);
                 }
             }));
@@ -385,7 +377,7 @@ fn run(
             }
             Ok(())
         })();
-        // stop the other stages, then wait for them (their queues are drained by dropping them)
+        // stop the other stages, then wait for them (queues drained by dropping)
         stop.store(true, Ordering::Relaxed);
         drop(grx);
         let mut joined = Ok(());
@@ -424,16 +416,16 @@ fn run(
     })
 }
 
-/// Per-stage busy time (nanoseconds, summed over threads), printed under `{ENV_PREFIX}_PROFILE`.
+/// Per-stage busy time (ns, summed over threads), printed under `{ENV_PREFIX}_PROFILE`.
 #[derive(Default)]
 struct Stages {
     decode: AtomicU64,
     grade: AtomicU64,
-    /// Y'CbCr conversion + plane packing (+ the ProRes encode, which runs on the workers).
+    /// Y'CbCr conversion + plane packing (+ ProRes encode, on the workers).
     convert: AtomicU64,
-    /// H.264 encode + mux on the calling thread.
+    /// H.264 encode + mux, calling thread.
     encode: AtomicU64,
-    /// The calling thread waiting for the next frame.
+    /// Calling thread waiting for the next frame.
     wait: AtomicU64,
 }
 
@@ -458,7 +450,7 @@ impl Stages {
     }
 }
 
-/// Frames waiting between two stages.
+/// Frames queued between two stages.
 const QUEUE: usize = 4;
 
 /// Frames graded at once: a few, as the grade itself is parallel inside.
@@ -466,7 +458,7 @@ fn grade_threads() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get()).div_ceil(8).clamp(1, 4)
 }
 
-/// Resample to exactly `w × h` (bilinear; a copy when the size already matches).
+/// Resample to exactly `w × h` (bilinear; copy when sizes match).
 fn fit(img: &Rgb32f, w: usize, h: usize) -> Rgb32f {
     if img.width == w && img.height == h {
         return img.clone();
@@ -480,7 +472,7 @@ fn ycbcr(frame: &Rgb32f) -> Vec<[f32; 3]> {
     ycbcr_with(frame, true)
 }
 
-/// Per pixel Y'CbCr; `linear` = the frame is linear light (else already encoded R'G'B').
+/// Per pixel Y'CbCr; `linear` = frame is linear light (else already encoded R'G'B').
 pub(crate) fn ycbcr_with(frame: &Rgb32f, linear: bool) -> Vec<[f32; 3]> {
     frame
         .data
@@ -495,7 +487,7 @@ pub(crate) fn ycbcr_with(frame: &Rgb32f, linear: bool) -> Vec<[f32; 3]> {
         .collect()
 }
 
-/// Limited-range code value of a normalised luma / chroma sample at `bits`.
+/// Limited-range code value of a normalised luma/chroma sample at `bits`.
 fn code_y(v: f32, bits: u32) -> u16 {
     let s = (1u32 << (bits - 8)) as f32;
     let max = ((1u32 << bits) - 1) as f32;
@@ -508,9 +500,8 @@ fn code_c(v: f32, bits: u32) -> u16 {
 }
 
 /// Turns a graded frame into encoder input. H.264 is stateful (references, rate control) and
-/// stays on one thread; ProRes frames are intra-only and its encoder keeps no state between
-/// frames, so whole frames are encoded here, in parallel, and muxed in order (same bytes as a
-/// sequential encode).
+/// stays on one thread; ProRes frames are intra-only and stateless, so whole frames are encoded
+/// here in parallel and muxed in order (same bytes as a sequential encode).
 enum Prep {
     H264 { w: usize, h: usize },
     ProRes { enc: filmcraft_prores::Encoder, w: usize, h: usize },
@@ -572,7 +563,7 @@ impl Prep {
                         }
                     }
                 }
-                // a clone per frame: the encoder is a config, and `encode` needs `&mut`
+                // clone per frame: the encoder is a config, `encode` needs `&mut`
                 let data = enc.clone().encode(&fr).map_err(enc_err)?;
                 Ok(Prepared::Coded(Packet { data, key: true, cto: 0 }))
             }
@@ -641,7 +632,7 @@ impl VideoOut {
         }
     }
 
-    /// The per-frame work that can run on the grade workers.
+    /// Per-frame work that can run on the grade workers.
     fn prep(&self) -> Prep {
         match self {
             VideoOut::H264 { w, h, .. } => Prep::H264 { w: *w as usize, h: *h as usize },
@@ -649,7 +640,7 @@ impl VideoOut {
         }
     }
 
-    /// Encode one frame given as normalised Y'CbCr (the sequential path, used by the sequence writer).
+    /// Encode one frame given as normalised Y'CbCr (sequential path, used by the sequence writer).
     pub(crate) fn encode_ycbcr(&mut self, yc: &[[f32; 3]], index: i64) -> Result<Vec<Packet>> {
         let p = self.prep().prepare_ycbcr(yc)?;
         self.encode(p, index)

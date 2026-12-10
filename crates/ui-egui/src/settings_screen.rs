@@ -1,26 +1,3 @@
-//! Settings (fork-owned). In the Classic and Compact layouts on a window at least [`ROOMY`] points
-//! wide it is a window of normal size showing one category's settings at a time (OneSlips,
-//! LR-PREF-WINDOW), its categories listed as Settings ▸ General ▸ Settings Categories says
-//! ([`categories`]): down its left side (Classic's default) or in one row of tabs along its top
-//! (Compact's default, [`crate::panels::settings::body`]). In the Modern layout and on a narrow
-//! window it is a full-window sheet with an icon rail of sections down its left side and the open
-//! section's rows beside it:
-//!
-//! - With room (a window at least [`ROOMY`] points wide: desktops, tablets) the rail always shows
-//!   each section's name and a search field; Back (the ‹ button, Esc, Android's Back) closes
-//!   Settings.
-//! - On a narrow window the rail is icons only while a section is open. Back widens it to show the
-//!   names (and the search field); Back again closes Settings. A tap on an icon switches section.
-//!
-//! The rail's sections are the Settings window's own tabs ([`crate::panels::settings::TABS`]:
-//! General, Import, Folders, Performance, Display, Interface, Slideshow, Faces, Profiles, AI
-//! Denoise, AI Models, Generative Fill, Shortcuts, Controls, Connections, Sync), one section per
-//! tab, in the same order, so both presentations of Settings read the same (PR #830). Slideshow
-//! only shows in the Classic layout, which has that module. Each section shows its tab's own rows
-//! ([`crate::panels::settings::tab_body`]), so every setting keeps its control and its command.
-//!
-//! Own design.
-
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 
 use crate::LccApp;
@@ -29,27 +6,22 @@ use crate::state::{Dialog, SettingsCategories};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// The screen's layer id (`Order::Middle`), which is the modal layer while Settings is open, so the
-/// dialogs' barrier (`dialogs::prepare`) keeps the popups opened from its rows.
 pub const LAYER: &str = "settings-screen";
 
-/// From this width (points) the rail always shows the sections' names.
 pub const ROOMY: f32 = 640.0;
 const HEADER_H: f32 = 56.0;
 const RAIL_WIDE: f32 = 220.0;
 const RAIL_NARROW: f32 = 60.0;
 const ITEM_H: f32 = 44.0;
-/// The category list's width in the Settings window (Settings Categories: Left).
+
 const LIST_W: f32 = 190.0;
-/// A category's height in that list: a mouse's, not a finger's.
+
 const LIST_ITEM_H: f32 = 28.0;
-/// The Settings window's margin inside its frame.
+
 const WINDOW_PAD: f32 = 16.0;
-/// The rows' widest, so a large window doesn't stretch them.
+
 const CONTENT_MAX: f32 = 820.0;
 
-/// A section: its key, name, icon and the tab whose rows it shows.
-/// The keys and labels are [`crate::panels::settings::TABS`]'s, in its order.
 struct Section {
     key: &'static str,
     label: &'static str,
@@ -79,21 +51,15 @@ const SECTIONS: &[Section] = &[
     Section { key: "sync", label: "Sync", icon: Icon::Cloud, tabs: &["sync"] },
 ];
 
-/// How Settings is drawn ([`presentation`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Presentation {
-    /// Over the whole window, the sections down its left side, finger-sized: the Modern layout,
-    /// and every layout on a window narrower than [`ROOMY`].
     Sheet,
-    /// A window of normal size with its categories in a list down its left side.
+
     WindowLeft,
-    /// A window of normal size with its categories in one row of tabs along its top.
+
     WindowTop,
 }
 
-/// Where the Settings window lists its categories in the layout drawn now (Settings ▸ General ▸
-/// Settings Categories): by default down the left in Classic, along the top in Compact. `None` in
-/// the Modern layout, which always lists them down the left of its full-window sheet.
 pub fn categories(app: &LccApp) -> Option<SettingsCategories> {
     if crate::modern::on(app) {
         return None;
@@ -106,8 +72,6 @@ pub fn categories(app: &LccApp) -> Option<SettingsCategories> {
     })
 }
 
-/// Keep `c` as where the Settings window lists its categories in the layout drawn now (Classic or
-/// Compact each keep their own); nothing in the Modern layout, which has no choice.
 pub fn set_categories(app: &mut LccApp, c: SettingsCategories) {
     if crate::modern::on(app) {
         return;
@@ -119,7 +83,6 @@ pub fn set_categories(app: &mut LccApp, c: SettingsCategories) {
     }
 }
 
-/// How Settings is drawn on a window `width` points wide in the layout drawn now.
 pub fn presentation(app: &LccApp, width: f32) -> Presentation {
     match categories(app) {
         Some(_) if width < ROOMY => Presentation::Sheet,
@@ -129,29 +92,23 @@ pub fn presentation(app: &LccApp, width: f32) -> Presentation {
     }
 }
 
-/// Settings' own state between frames (kept in `LccApp::modern_sheets`).
 #[derive(Default)]
 pub struct SettingsScreen {
-    /// Narrow window: the rail shows the sections' names (Back widened it).
     pub wide: bool,
-    /// The search field's text.
+
     pub search: String,
-    /// The tab asked for (`app.settings {tab}`) that was last brought into view, and for how many
-    /// frames (a floating area's first frame is an invisible sizing pass that drops the scroll).
+
     scrolled_to: (String, u8),
 }
 
 fn shown(app: &LccApp, s: &Section) -> bool {
-    // the browser has no sync, no control surfaces and no connections (the pages the tab row hides too)
     if cfg!(target_arch = "wasm32") && matches!(s.key, "sync" | "controls" | "connections") {
         return false;
     }
-    // Slideshow is a Classic module: its settings are Classic's
+
     s.key != "slideshow" || !crate::modern::on(app)
 }
 
-/// A section name of an older build (a saved `ui.json` may still say `library` or `editing`)
-/// becomes the tab that took its rows over.
 fn legacy(tab: &str) -> &str {
     match tab {
         "library" => "folders",
@@ -160,22 +117,16 @@ fn legacy(tab: &str) -> &str {
     }
 }
 
-/// The section a tab (or a section's own key) belongs to: a tab name (`app.settings
-/// {tab: "performance"}`) opens its section. An older build's section name opens the tab that
-/// took its rows over.
 pub fn section_of(tab: &str) -> &'static str {
     let asked = legacy(tab);
     SECTIONS.iter().find(|s| s.key == asked || s.tabs.contains(&asked)).map_or("general", |s| s.key)
 }
 
-/// Whether `tab` names a section, one of the Settings window's tabs, or an older build's
-/// section name.
 pub fn known(tab: &str) -> bool {
     let asked = legacy(tab);
     SECTIONS.iter().any(|s| s.key == asked || s.tabs.contains(&asked))
 }
 
-/// The section after (`step` 1) or before (-1) `open` among those shown, wrapping around.
 fn step_section(app: &LccApp, open: &str, step: isize) -> Option<&'static str> {
     let keys: Vec<&'static str> = SECTIONS.iter().filter(|s| shown(app, s)).map(|s| s.key).collect();
     let n = keys.len() as isize;
@@ -186,8 +137,6 @@ fn step_section(app: &LccApp, open: &str, step: isize) -> Option<&'static str> {
     keys.get((at + step).rem_euclid(n) as usize).copied()
 }
 
-/// Consume a press of `key` with Ctrl held (and Shift as `shift` says, no Alt): the Control key
-/// itself on every platform (on macOS ⌘Tab is the system's), whatever egui reads as Command.
 fn ctrl_key(ctx: &egui::Context, key: egui::Key, shift: bool) -> bool {
     ctx.input_mut(|i| {
         let hit = |e: &egui::Event| matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && m.ctrl && m.shift == shift && !m.alt);
@@ -199,8 +148,6 @@ fn ctrl_key(ctx: &egui::Context, key: egui::Key, shift: bool) -> bool {
     })
 }
 
-/// Back on Settings: on a narrow window from a section to the widened rail (`Some`), else `None`
-/// (the caller closes Settings, as Esc does).
 pub(crate) fn back(app: &mut LccApp, ctx: &egui::Context) -> Option<&'static str> {
     if !matches!(app.ui.dialog, Some(Dialog::Settings { .. })) {
         return None;
@@ -218,12 +165,10 @@ fn close(app: &mut LccApp) {
     app.modern_sheets.settings = SettingsScreen::default();
 }
 
-/// Draws Settings over the whole window (every layout).
 pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(Dialog::Settings { tab }) = app.ui.dialog.clone() else { return };
     let screen = ctx.content_rect();
-    // the Classic and Compact layouts with room: a window, its categories down its left side or
-    // in one row of tabs along its top (OneSlips, LR-PREF-WINDOW)
+
     match presentation(app, screen.width()) {
         Presentation::WindowLeft => return window(app, ctx, &tab, true),
         Presentation::WindowTop => return window(app, ctx, &tab, false),
@@ -236,20 +181,19 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
     let wide = roomy || app.modern_sheets.settings.wide;
     let mut go_back = false;
-    // Esc: Back (a popup or a text field being edited takes it first)
+
     if crate::dialog_frame::esc_closes(false, app.text_focus, ctx) {
         go_back = true;
     }
     let t = Tokens::get(ctx);
     let mut picked: Option<&'static str> = None;
-    // Ctrl+Tab / Ctrl+Page Down: the next section; Ctrl+Shift+Tab / Ctrl+Page Up: the one before (LR-PREF-WINDOW)
+
     let back_key = ctrl_key(ctx, egui::Key::Tab, true) || ctrl_key(ctx, egui::Key::PageUp, false);
     let next_key = !back_key && (ctrl_key(ctx, egui::Key::Tab, false) || ctrl_key(ctx, egui::Key::PageDown, false));
     if back_key || next_key {
         picked = step_section(app, &open, if back_key { -1 } else { 1 });
     }
-    // over the layout's floating chrome (also `Middle`), under popups (dropdowns, context menus:
-    // `Foreground`), which open from its rows
+
     let layer = egui::LayerId::new(egui::Order::Middle, Id::new(LAYER));
     ctx.move_to_top(layer);
     ctx.memory_mut(|m| m.set_modal_layer(layer));
@@ -257,11 +201,9 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     egui::Area::new(Id::new(LAYER)).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         let (bg, _) = ui.allocate_exact_size(screen.size(), Sense::click());
         ui.painter().rect_filled(bg, 0.0, t.chrome);
-        // the header: ‹ (Back), the title, what Back does
+
         let header = Rect::from_min_size(bg.min, vec2(bg.width(), HEADER_H));
-        // macOS draws the traffic lights over the header's top-left corner: clear them like the
-        // top bar does (`panels::topbar`, the same 78 the sidebar button starts at); in full
-        // screen they are gone, and the room comes back (issue #793).
+
         let traffic = if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 };
         let b = Rect::from_min_size(pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), Vec2::splat(36.0));
         let resp = ui.interact(b, ui.id().with("settings-back"), Sense::click());
@@ -287,9 +229,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
         }
         ui.painter().hline(bg.x_range(), header.bottom(), Stroke::new(1.0, t.divider));
         let body = Rect::from_min_max(pos2(bg.left(), header.bottom() + 1.0), bg.max);
-        // narrow and widened: the rail is the whole page (the list of sections)
-        // a section wider than the room beside the full rail (Slideshow's settings and preview)
-        // takes the names' room: the rail shows icons
+
         let cramped = open == "slideshow" && body.width() - RAIL_WIDE < crate::panels::settings::SLIDESHOW_W + 80.0;
         let names = wide && !(roomy && cramped);
         let rail_w = if wide && !roomy {
@@ -307,10 +247,10 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             rows(app, ui, content, &open, &tab);
         }
     });
-    // (the tab stays as it was asked for, e.g. `denoise`, until another section is picked)
+
     let picked_any = picked.is_some();
     let picked = picked.filter(|p| *p != open);
-    // a custom thumbnail cache size still being typed is saved on the way out of its section
+
     if go_back || picked.is_some() {
         crate::panels::settings::save_pending_cache_size(app, ctx);
     }
@@ -321,13 +261,12 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     if let Some(p) = picked {
-        // the rows may have closed Settings or opened another dialog (e.g. a folder picker's)
         if let Some(Dialog::Settings { tab: now }) = &mut app.ui.dialog {
             *now = p.to_string();
         }
         app.ui.settings_section = None;
     }
-    // Settings… opens on the section shown last
+
     if let Some(Dialog::Settings { tab: now }) = &app.ui.dialog
         && app.ui.settings.settings_tab != *now
     {
@@ -338,24 +277,17 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Settings as a window (the Classic and Compact layouts on a window at least [`ROOMY`] wide;
-/// OneSlips, LR-PREF-WINDOW): the categories in a list down its left side (`left`) or in one row
-/// of tabs, a category's settings in a page that scrolls inside the window, and Close
-/// (`settings:back`). It opens at the size it was left at (`settingsSize` in `ui.json`) and on the
-/// category shown last, can be resized from its edges, and keeps its size and place whatever the
-/// category. Esc closes it.
 fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
     let t = Tokens::get(ctx);
     let screen = ctx.content_rect();
     let mut tab = crate::panels::settings::window_tab(asked).to_string();
-    // Esc: Close (a popup or a text field being edited takes it first)
+
     let mut closing = crate::dialog_frame::esc_closes(false, app.text_focus, ctx);
-    // the backdrop: an area below the window
+
     egui::Area::new(Id::new("settings-dim")).order(egui::Order::Middle).fixed_pos(screen.min).interactable(false).show(ctx, |ui| {
         ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha(140));
     });
-    // (the sizes are the content's, inside the frame's margin)
-    // (at least as wide as the row of tabs, so none is under More until the user narrows it)
+
     let tabs_w = if left { 0.0 } else { crate::panels::settings::tab_row_width(ctx) };
     let size = crate::panels::settings::window_size(screen.shrink(WINDOW_PAD), app.ui.settings.settings_size, tabs_w);
     let frame = egui::Frame::window(&ctx.global_style())
@@ -363,8 +295,7 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
         .corner_radius(egui::CornerRadius::same(16))
         .stroke(Stroke::new(1.0, Color32::from_white_alpha(26)))
         .shadow(egui::epaint::Shadow { offset: [0, 10], blur: 32, spread: 0, color: Color32::from_black_alpha(110) });
-    // near the top; a window as tall as the screen allows sits in the middle of it instead, so its
-    // bottom (and Close) stays on screen
+
     let room = (screen.height() - size.default.y - 2.0 * WINDOW_PAD) / 2.0;
     let top = (screen.height() * 0.08).clamp(crate::dialog_frame::SCREEN_MARGIN, 96.0).min(room.max(0.0));
     let shown = egui::Window::new(crate::i18n::tr("Settings"))
@@ -381,12 +312,12 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
         .constrain(true)
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 8.0;
-            // the title centred over the tabs
+
             ui.vertical_centered(|ui| {
                 let h = ui.label(egui::RichText::new(crate::i18n::tr("Settings")).font(t.semibold(16.0)).color(t.text));
                 register(ui.ctx(), "dialog:title", h.rect);
             });
-            // under the page: a gap and the Close button's row
+
             let footer = 2.0 * ui.spacing().item_spacing.y + ui.spacing().interact_size.y + 6.0;
             if left {
                 listed_body(app, ui, &mut tab, footer);
@@ -410,42 +341,34 @@ fn window(app: &mut LccApp, ctx: &egui::Context, asked: &str, left: bool) {
         close(app);
         return;
     }
-    // the rows may have closed Settings or opened another dialog (e.g. a folder picker's)
+
     if let Some(Dialog::Settings { tab: now }) = &mut app.ui.dialog
         && *now != tab
     {
         if crate::panels::settings::window_tab(now) != tab {
-            // another tab was picked: a section asked for (`app.settings {section}`) was the old tab's
             app.ui.settings_section = None;
         }
         *now = tab.clone();
     }
-    // Settings… opens on the tab shown last
+
     if matches!(app.ui.dialog, Some(Dialog::Settings { .. })) && app.ui.settings.settings_tab != tab {
         app.ui.settings.settings_tab = tab;
     }
 }
 
-/// The Settings window's body with its categories listed down the left (Settings Categories:
-/// Left): the list (and its search field) beside the open category's page, which scrolls inside
-/// the window (`settings:rows`). The list's buttons answer to the tab row's ids too
-/// (`button:settingsTab-{id}`). Ctrl+Tab / Ctrl+Page Down: the next category; Ctrl+Shift+Tab /
-/// Ctrl+Page Up: the one before. `footer` is the room to leave under it for the Close button.
 fn listed_body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f32) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
     let full = ui.available_size();
     let rect = Rect::from_min_size(ui.cursor().min, vec2(full.x.max(1.0), (full.y - footer).max(80.0)));
-    // the list and the page draw in children of exactly this size: what they hold can't widen or
-    // heighten the window
+
     ui.advance_cursor_after_rect(rect);
     let before = tab.clone();
     let open = section_of(tab);
     let back_key = ctrl_key(&ctx, egui::Key::Tab, true) || ctrl_key(&ctx, egui::Key::PageUp, false);
     let next_key = !back_key && (ctrl_key(&ctx, egui::Key::Tab, false) || ctrl_key(&ctx, egui::Key::PageDown, false));
     let mut picked = if back_key || next_key { step_section(app, open, if back_key { -1 } else { 1 }) } else { None };
-    // a category wider than the room beside the named list (Slideshow's settings and preview)
-    // takes the names' room: the list shows icons
+
     let cramped = open == "slideshow" && rect.width() - LIST_W < crate::panels::settings::SLIDESHOW_W + 80.0;
     let list_w = if cramped { LIST_ITEM_H + 8.0 } else { LIST_W.min(rect.width() * 0.4) };
     let list = Rect::from_min_size(rect.min, vec2(list_w, rect.height()));
@@ -461,13 +384,12 @@ fn listed_body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f3
     let mut frame =
         ui.new_child(egui::UiBuilder::new().id_salt("settingsListedPage").max_rect(page).layout(egui::Layout::top_down(egui::Align::Min)));
     frame.set_clip_rect(page.intersect(ui.clip_rect()));
-    // (the page's room: where a pointer scrolls it)
+
     register(&ctx, "settings:rows", page);
-    // a page that goes on below shows its scroll handle all the time (as the tabbed window's)
+
     frame.spacing_mut().scroll.dormant_handle_opacity = 0.6;
     let shown = section_of(tab);
     egui::ScrollArea::both().id_salt(("settingsTab", shown)).auto_shrink([false, false]).show(&mut frame, |ui| {
-        // room for the vertical scroll bar, so it never covers a control
         ui.set_max_width((ui.available_width() - 12.0).max(120.0));
         crate::dialog_frame::plain_form(ui, crate::panels::settings::LABEL_W, |ui| {
             crate::dialog_frame::group_begin(ui, None);
@@ -478,9 +400,6 @@ fn listed_body(app: &mut LccApp, ui: &mut egui::Ui, tab: &mut String, footer: f3
     });
 }
 
-/// The rail: the search field (when wide) and a button per section. Returns the one picked.
-/// `dense`: the Settings window's list (mouse-sized rows in the theme's colours), not the
-/// full-window sheet's finger-sized rail.
 fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bool, dense: bool) -> Option<&'static str> {
     let t = Tokens::get(ui.ctx());
     let mut picked = None;
@@ -502,7 +421,6 @@ fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bo
             ui.add_space(8.0);
         }
         for s in SECTIONS.iter().filter(|s| shown(app, s)) {
-            // (a page not read yet stays listed until it has been)
             let matches = words.is_empty() || crate::settings_search::matches(ui.ctx(), s.key, crate::i18n::tr(s.label), &words).unwrap_or(true);
             if wide && !matches {
                 continue;
@@ -512,7 +430,7 @@ fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bo
             let on = s.key == open;
             resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, name));
             register(ui.ctx(), format!("settings:section:{}", s.key), r);
-            // the old dialog's tab ids reach the section that holds them
+
             for tab in s.tabs {
                 register(ui.ctx(), format!("button:settingsTab-{tab}"), r);
             }
@@ -546,20 +464,16 @@ fn rail_ui(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, open: &str, wide: bo
     picked
 }
 
-/// The open section's rows: its old tabs' own, one after another, finger-sized; labels above their
-/// controls when narrow.
-/// `asked`: the tab Settings was opened on; when it is a later part of the section, the rows scroll
-/// to it once.
 fn rows(app: &mut LccApp, ui: &mut egui::Ui, area: Rect, open: &str, asked: &str) {
     let t = Tokens::get(ui.ctx());
     let Some(section) = SECTIONS.iter().find(|s| s.key == open) else { return };
     let stacked = area.width() < 520.0;
-    // (Slideshow: its settings and their live preview side by side)
+
     let max = if open == "slideshow" { crate::panels::settings::SLIDESHOW_W + 2.0 * crate::dialog_frame::GROUP_PAD + 40.0 } else { CONTENT_MAX };
     let w = area.width().min(max + 32.0);
     let column = Rect::from_min_size(pos2(area.left() + ((area.width() - w) / 2.0).max(0.0), area.top()), vec2(w, area.height()));
     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(column.shrink2(vec2(16.0, 0.0))));
-    // (the scrolling column: where a pointer scrolls the rows)
+
     register(ui.ctx(), "settings:rows", column);
     let was = crate::dialog_frame::set_finger_sized(ui.ctx(), true);
     egui::ScrollArea::vertical().id_salt(("settings-rows", open)).auto_shrink([false, false]).show(&mut inner, |ui| {
@@ -611,8 +525,6 @@ fn rows(app: &mut LccApp, ui: &mut egui::Ui, area: Rect, open: &str, asked: &str
     crate::dialog_frame::set_finger_sized(ui.ctx(), was);
 }
 
-/// Tests: scrolls Settings' rows until widget `id` is in view (the sections are taller than a small
-/// window), as a person scrolling to it would.
 #[cfg(test)]
 pub(crate) fn reveal(h: &mut crate::headless::Headless, id: &str) {
     use std::time::Duration;
@@ -623,8 +535,6 @@ pub(crate) fn reveal(h: &mut crate::headless::Headless, id: &str) {
         let Some(rows) = find(h, "settings:rows") else { panic!("Settings' rows are not on screen") };
         let dy = match find(h, id) {
             Some(w) if w.top() >= rows.top() + 4.0 && w.bottom() <= rows.bottom() - 4.0 => {
-                // in view; wait for a scroll's glide to stop (a layout may keep nudging it by a
-                // pixel or two, so "stopped" allows that), then it must still be in view
                 let mut last = w;
                 for _ in 0..30 {
                     for _ in 0..3 {
@@ -658,8 +568,7 @@ pub(crate) fn reveal(h: &mut crate::headless::Headless, id: &str) {
 
 #[cfg(test)]
 mod tests {
-    /// Both presentations of Settings show the same categories, in the same order: the rail's
-    /// sections are the Settings window's tabs ([`crate::panels::settings::TABS`], PR #830).
+
     #[test]
     fn sections_match_the_settings_window_s_tabs() {
         let tabs = crate::panels::settings::TABS;

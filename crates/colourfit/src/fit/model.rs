@@ -1,10 +1,9 @@
-//! The decode as the app does it with a camera profile (`Dcp::apply` → `camera_transform_of` → profile tables),
-//! staged so the fit can read the colour going into each table.
+//! Staged DCP decode (`Dcp::apply` -> `camera_transform_of` -> profile tables) for reading table inputs.
 use lcc_color::{D50, D65, Mat3, PROPHOTO, REC2020, bradford};
 use lcc_raw::ColorData;
 use lcc_raw::profile::{HsvTable, ProfileLook};
 
-/// Linear Rec.2020 D65 → linear ProPhoto (D50), as `ProfileTables`.
+/// Linear Rec.2020 D65 -> linear ProPhoto (D50), as `ProfileTables`.
 pub fn to_prophoto() -> Mat3 {
     PROPHOTO.from_xyz().mul(&bradford(D65, D50)).mul(&REC2020.to_xyz())
 }
@@ -13,10 +12,10 @@ pub fn to_prophoto() -> Mat3 {
 #[derive(Clone, Debug)]
 pub struct Model {
     pub cm: [Mat3; 2],
-    /// `None`: the colour matrices alone (what a file without forward matrices decodes with).
+    /// `None`: colour matrices only (when forward matrices are absent).
     pub fm: Option<[Mat3; 2]>,
     pub hsm: Option<[HsvTable; 2]>,
-    /// EV added to a raw without colour tags of its own (`ColorData::raw_baseline_exposure`, issue #1485).
+    /// EV added to raws without colour tags (`ColorData::raw_baseline_exposure`, #1485).
     pub raw_baseline: f64,
 }
 
@@ -30,7 +29,7 @@ pub struct LookModel {
 /// One photo's decode, resolved for its white.
 #[derive(Clone, Debug)]
 pub struct PhotoDecode {
-    /// White-balanced camera RGB → linear Rec.2020 (white balance folded in: `m · (wb ⊙ camera)`).
+    /// White-balanced camera RGB -> linear Rec.2020 (`m · (wb ⊙ camera)`).
     m: [[f64; 3]; 3],
     wb: [f64; 3],
     gain: f32,
@@ -113,7 +112,7 @@ impl PhotoDecode {
         self.stages(camera).scene
     }
 
-    /// ProPhoto (pre-gain) of a scene-linear Rec.2020 colour: the inverse of the last steps without the look table.
+    /// Scene-linear Rec.2020 -> pre-gain ProPhoto (inverse of last steps, without look table).
     pub fn gain(&self) -> f32 {
         self.gain
     }

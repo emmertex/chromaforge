@@ -1,13 +1,3 @@
-//! The Classic-style module help (P6.3): ⌘/ in the Classic keymap lays a translucent sheet over the
-//! window listing the current module's shortcuts, as Lightroom Classic does per module. Every
-//! module binds the key in its [`crate::module::Module::keymap`] (module keys win over the global
-//! keymap in the Classic set), and the sheet lists that module's own keys first, then the global
-//! shortcuts that matter in it ([`crate::panels::keymap::in_module`]). Any click or key closes it;
-//! "All Shortcuts…" opens the editable Help ▸ Keyboard Shortcuts dialog (`app.shortcuts`), which
-//! stays on ⌘/ in the Alternative set.
-//!
-//! `module.help {"show": bool?}` toggles (or sets) it and reports what it lists.
-
 use egui::{Align2, Color32, RichText, Sense, vec2};
 use serde_json::{Value, json};
 
@@ -17,23 +7,19 @@ use crate::module::{ModuleId, ModuleKey};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// The command that shows the sheet.
 pub const COMMAND: &str = "module.help";
-/// Its key in every module (Classic set).
+
 pub const KEY: ModuleKey = ("Cmd+/", COMMAND, "{}");
 
-/// Whether the sheet is up.
 #[derive(Debug, Default)]
 pub struct HelpOverlay {
     pub open: bool,
-    /// Opened this frame: the key or click that opened it doesn't close it.
+
     fresh: bool,
 }
 
-/// A shortcut line: (keys as the menus show them, what they do).
 pub type Row = (String, String);
 
-/// The module's own keys (without the help key itself), then the global shortcuts in effect there.
 pub fn rows(app: &LccApp, module: ModuleId, mac: bool) -> (Vec<Row>, Vec<Row>) {
     let label = |id: &str| -> String {
         let source = match id {
@@ -49,7 +35,7 @@ pub fn rows(app: &LccApp, module: ModuleId, mac: bool) -> (Vec<Row>, Vec<Row>) {
         .filter(|(_, id, _)| *id != COMMAND)
         .map(|(sc, id, _)| (crate::menubar::shortcut_text(sc, mac), label(id)))
         .collect();
-    // Develop's speed-edit keys: hold one and drag or scroll on the photo
+
     if module == ModuleId::Develop {
         for (key, _, control) in crate::speed_edit::rows(&app.ui.settings.speed_keys) {
             own.push((crate::i18n::tr_format!("Hold {} and drag or scroll", crate::menubar::shortcut_text(&key, mac)), tr(control).to_string()));
@@ -63,7 +49,6 @@ pub fn rows(app: &LccApp, module: ModuleId, mac: bool) -> (Vec<Row>, Vec<Row>) {
             crate::shortcuts::binding(&app.ui.settings.keymap, b.id, b.default())
                 .map(|sc| (crate::menubar::shortcut_text(sc, mac), tr(b.label).to_string()))
         })
-        // a module key wins over the global binding of the same key
         .filter(|(sc, _)| !taken.contains(sc))
         .collect();
     global.sort_by_cached_key(|r| r.1.to_lowercase());
@@ -71,7 +56,6 @@ pub fn rows(app: &LccApp, module: ModuleId, mac: bool) -> (Vec<Row>, Vec<Row>) {
     (own, global)
 }
 
-/// `module.help`.
 pub fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let show = p.get("show").and_then(Value::as_bool).unwrap_or(!app.help.open);
     app.help.open = show;
@@ -80,7 +64,6 @@ pub fn run(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"open": show, "module": app.ui.module.key(), "moduleKeys": own.len(), "globalKeys": global.len()}))
 }
 
-/// Draw the sheet when it is up; a click or key press (after the frame that opened it) closes it.
 pub fn show(app: &mut LccApp, ctx: &egui::Context) {
     if !app.help.open {
         return;

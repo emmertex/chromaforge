@@ -200,7 +200,6 @@ pub(crate) const PIXEL_SHIFT_PACKING: lcc_merge::pixelshift::DngPacking = lcc_me
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MergeFinish {
-    /// Run Auto Settings on the result.
     pub auto_settings: bool,
     /// Stack the result on top of its sources (collapsed); the result's caption also lists them.
     pub stack: bool,
@@ -298,7 +297,6 @@ pub struct MergeJob {
 pub struct MergeOutput {
     /// The DNG (also for previews, at preview size).
     pub dng: Vec<u8>,
-    /// Rendered preview (previews only).
     pub preview: Option<Rgba8>,
     /// Auto-crop rectangle (normalised x, y, w, h) for panoramas.
     pub crop: Option<[f64; 4]>,

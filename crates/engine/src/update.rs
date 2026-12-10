@@ -42,7 +42,6 @@ pub fn disabled_by_value(value: Option<&str>) -> bool {
     value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
 }
 
-/// Settings file in the app's settings folder.
 const SETTINGS_FILE: &str = "updates.json";
 /// Schema version of that file; a file from a newer build is left alone.
 const SETTINGS_VERSION: u32 = 1;
@@ -55,7 +54,6 @@ pub struct Prefs {
     /// Ask the release feed once when the app starts. Off until the user turns it on: a file
     /// that doesn't mention it (or no file) means off; a saved choice is kept as it is.
     pub check_at_startup: bool,
-    /// Treat prereleases (`1.2.0-rc.1`) as updates.
     pub prerelease: bool,
     /// The last version the user answered about, so a start-up check does not ask twice.
     pub seen_version: Option<SeenVersion>,
@@ -133,7 +131,6 @@ pub struct Available {
     pub size: u64,
     /// One line on what installing it will do on this machine.
     pub action: String,
-    /// The install kind.
     pub kind: Kind,
     /// Whether installing the download starts the install (and the app relaunches), as against
     /// opening the file's folder so the person installs it by hand.
@@ -258,7 +255,6 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The updater's state in one session.
 pub struct Updater {
     prefs: Prefs,
     /// Where `updates.json` lives (`None`: an in-memory session; the settings are not written).
@@ -277,7 +273,6 @@ pub struct Updater {
     /// ([`lcc_updater::UpdateKey::pinned`]). `None`: this build checks for updates but downloads and
     /// installs none. Only tests change it (`Updater::trust_test_key`).
     key: Option<lcc_updater::UpdateKey>,
-    /// Where downloads are staged.
     stage: PathBuf,
     cache: lcc_updater::Cache,
     check: Check,
@@ -287,7 +282,6 @@ pub struct Updater {
     checked_at: Option<String>,
     /// When the last check finished, in Unix seconds ([`Updater::clock`]'s), for `lastCheckedAgo`.
     checked_secs: Option<u64>,
-    /// Unix seconds now; tests replace it ([`Updater::set_test_clock`]).
     clock: Box<dyn Fn() -> u64 + Send>,
     /// How a running check reports back.
     worker: Option<Receiver<lcc_updater::Checked>>,
@@ -355,8 +349,6 @@ impl Updater {
         self.dir.is_some()
     }
 
-    // ---------- settings
-
     pub fn prefs(&self) -> &Prefs {
         &self.prefs
     }
@@ -416,8 +408,6 @@ impl Updater {
         })
     }
 
-    // ---------- state
-
     pub fn check(&self) -> &Check {
         &self.check
     }
@@ -461,7 +451,6 @@ impl Updater {
         }
     }
 
-    /// Everything about updates a frontend shows (`update.status`).
     pub fn status(&self) -> Value {
         let mut v = json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -517,8 +506,6 @@ impl Updater {
         }
         v
     }
-
-    // ---------- checking
 
     /// The options a check runs with (the user's prerelease choice included, and the feed override
     /// when one is set).
@@ -711,8 +698,6 @@ impl Updater {
             self.progress = Progress::Idle;
         }
     }
-
-    // ---------- downloading
 
     /// Start fetching the offered release. `Err` says why it cannot start.
     pub fn start_download(&mut self, activity: &Activity) -> Result<(), String> {
