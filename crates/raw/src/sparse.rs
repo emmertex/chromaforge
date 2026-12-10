@@ -420,6 +420,11 @@ fn tiff_plan(bytes: &[u8], loaded: &Ranges, preview: bool) -> HeaderPlan {
         let chunks: Vec<(u64, u64)> = match ifd.image() {
             // a preview's strips are read when the preview is wanted: only the raw image is skipped
             Ok(info) if preview && !matches!(info.photometric, t::photometric::CFA | t::photometric::LINEAR_RAW) => continue,
+            // a Hasselblad's uncompressed RGB strips are its only preview, which a header probe's caller shows as well
+            // (`embedded_preview` reads them for a plain CFA TIFF): never a hole, or the preview reads as zeros
+            Ok(info) if format == Some(RawFormat::CfaTiff) && info.photometric == t::photometric::RGB && info.compression == t::compression::NONE => {
+                continue;
+            }
             Ok(info) => {
                 // (a header probe that decodes sample data of this image; a preview reads none)
                 if !preview && let Some(why) = header_probe_reads_samples(format, Some(info.compression)) {
@@ -508,11 +513,35 @@ fn previews_cut_by(tiff: &Tiff, bytes: &[u8], loaded: &Ranges, holes: &Ranges, f
         let end = end.min(len);
         unread.extend(loaded.gaps(start, end).spans().iter().copied());
     };
-    for &(start, end) in &found.reads {
-        if holes.overlaps(start, end) {
+    // The reads are listed in the order the reader makes them: the maker note's bytes (their extent is the Exif entry's, judged
+    // from loaded bytes), then where the note's parse went from them, a directory's table before its values and its children.
+    // Where one of the later reads is not loaded yet, its extent and the reads after it may have been judged from the skipped
+    // bytes (a directory's count, or the entries its table runs into: a Pixel 4a DNG's note read over 0xFF ran into the raw
+    // strips, over zeros it did not). So the plan asks for a fixed window at the first byte it lacks, whatever the read's
+    // extent, and judges the rest with it in the next round: the same plan whatever the skipped bytes hold.
+    const READ_WINDOW: u64 = 4 * 1024;
+    for (i, &(start, end)) in found.reads.iter().enumerate() {
+        let end = end.min(len);
+        let gaps = loaded.gaps(start, end);
+        let Some(&(first, _)) = gaps.spans().first() else {
+            if holes.overlaps(start, end) {
+                return Err("a preview source found in sample data");
+            }
+            continue;
+        };
+        if i == 0 {
+            if holes.overlaps(start, end) {
+                return Err("a preview source found in sample data");
+            }
+            cut.unread = gaps;
+            return Ok(cut);
+        }
+        let window = loaded.gaps(first, first.saturating_add(READ_WINDOW).min(len)).minus(holes);
+        if window.is_empty() {
             return Err("a preview source found in sample data");
         }
-        consult(start, end, &mut unread);
+        cut.unread = window;
+        return Ok(cut);
     }
     for source in &found.sources {
         let (start, end) = (source.start, source.end);
