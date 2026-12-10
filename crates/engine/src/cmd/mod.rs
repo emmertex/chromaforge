@@ -44,7 +44,6 @@ mod focus;
 pub mod folder_metadata;
 pub mod folders;
 pub(crate) mod genfill;
-pub(crate) mod remove_sel;
 pub mod geocode;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod immich;
@@ -70,6 +69,7 @@ pub(crate) mod organize;
 mod people_recognize;
 mod people_roles;
 pub mod profile_manager;
+pub(crate) mod remove_sel;
 pub(crate) mod retouch;
 mod source_colour;
 pub mod vignetting_calibration;

@@ -308,7 +308,11 @@ fn handle(mut s: TcpStream, st: &State) {
             seen.fields = v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
             let Some((w, h, rgb)) = v.get("input_image").and_then(Value::as_str).and_then(b64_decode).and_then(|i| png_decode_rgb(&i).ok()) else {
                 record(seen);
-                return reply_json(&mut s, 422, &json!({"detail": [{"loc": ["body", "input_image"], "msg": "invalid image", "type": "value_error"}]}));
+                return reply_json(
+                    &mut s,
+                    422,
+                    &json!({"detail": [{"loc": ["body", "input_image"], "msg": "invalid image", "type": "value_error"}]}),
+                );
             };
             seen.image = Some((w, h));
             record(seen);

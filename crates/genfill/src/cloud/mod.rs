@@ -583,11 +583,14 @@ fn model_unavailable(e: &GenError) -> bool {
     let lower = t.to_ascii_lowercase();
     (lower.starts_with("400") || lower.starts_with("404"))
         && lower.contains("model")
-        && ["does not exist", "not found", "no access", "do not have access", "not available", "shut down", "deprecated"].iter().any(|w| lower.contains(w))
+        && ["does not exist", "not found", "no access", "do not have access", "not available", "shut down", "deprecated"]
+            .iter()
+            .any(|w| lower.contains(w))
 }
 
 fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Result<Vec<Image>, GenError> {
-    let mut models: Vec<String> = lcc_brand::env("GENFILL_OPENAI_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).into_iter().collect();
+    let mut models: Vec<String> =
+        lcc_brand::env("GENFILL_OPENAI_MODEL").map(|m| m.trim().to_string()).filter(|m| !m.is_empty()).into_iter().collect();
     models.extend(OPENAI_MODELS.iter().map(|m| (*m).to_string()));
     models.dedup();
     let mut skipped: Vec<String> = Vec::new();

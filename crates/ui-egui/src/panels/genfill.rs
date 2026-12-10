@@ -479,11 +479,12 @@ pub fn start(app: &mut LccApp, ctx: &egui::Context, provider: &str, index: usize
 /// Remove panel's Retry.
 pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, variations: u32) -> Result<Value, String> {
     app.session.genfill.last = None;
-    app.run("spot.generate", json!({"index": index, "provider": provider, "prompt": prompt, "variations": variations, "confirm": true, "all": true})).map_err(|e| {
-        let e = e.to_string();
-        app.session.genfill.last = Some(Err(e.clone()));
-        e
-    })
+    app.run("spot.generate", json!({"index": index, "provider": provider, "prompt": prompt, "variations": variations, "confirm": true, "all": true}))
+        .map_err(|e| {
+            let e = e.to_string();
+            app.session.genfill.last = Some(Err(e.clone()));
+            e
+        })
 }
 
 /// The consent dialog's body, short and calm: the crop that is sent, its size and the cost. The
