@@ -7,10 +7,10 @@
 //!   nearby, scored by how well the source's surrounding annulus matches the target's, and chooses
 //!   again when the spot moves) heals from it; a spot without one (a brushed stroke, which no single
 //!   source fits) is rebuilt from its surroundings like Fill ([`synthesises`]).
-//! - **Fill** (content-aware) rebuilds the spot from patches of its surroundings instead of one
-//!   source: PatchMatch-based completion ([`lcc_inpaint::complete`]), coarse to fine, so the
-//!   structure is chosen at a scale set by the spot's size (the same at preview and export size).
-//!   Deterministic; the source offset is ignored.
+//! - **Fill** (Content-Aware) rebuilds the spot from its surroundings instead of one source: a local
+//!   network (MI-GAN, or LaMa when chosen in Settings; [`lcc_inpaint::ai`]) sees a window of the photo
+//!   around the spot at its own 512 × 512 size and makes the spot's pixels, which are laid back at the
+//!   photo's full resolution. The source offset is ignored.
 
 use lcc_develop::{Process, Spot, SpotMode};
 use lcc_geom::{Point, Rect, Vec2};
@@ -233,8 +233,9 @@ pub fn window_for_reads_with(
 /// source box is the target box moved by the source offset [`layout`] gives (a spot that rebuilds or evens out its own
 /// pixels has offset zero, so reads nothing outside its box); a spot that picks its own source reads every
 /// candidate ([`source_reach`] radii out, taking in the patch around each) and the rings [`score`] compares
-/// around the first point ([`score_radii`] out from each candidate). `None` for a spot that works on no pixel, or
-/// whose source offset is not a number.
+/// around the first point ([`score_radii`] out from each candidate). A Content-Aware fill also reads the window of the
+/// photo its network sees ([`network_view`]). `None` for a spot that works on no pixel, or whose source offset is not a
+/// number.
 pub fn spot_reads(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Option<(Rect, Rect)> {
     let l = layout(spot, frame, w, h, ppl)?;
     let target = Rect::new(l.bx as f64, l.by as f64, (l.bx + l.bw) as f64, (l.by + l.bh) as f64).inflate(1.0, 1.0);
@@ -248,8 +249,32 @@ pub fn spot_reads(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> O
             target.inflate(search, search).union(&Rect::from_center(first, 2.0 * scored, 2.0 * scored))
         }
     };
+    // (Generate draws a stored patch, not a network fill)
+    let source = match network_view(&l, w, h) {
+        Some(seen) if l.fill && spot.mode != SpotMode::Generate => source.union(&seen),
+        _ => source,
+    };
     let finite = |r: &Rect| [r.x0, r.y0, r.x1, r.y1].iter().all(|v| v.is_finite());
     (finite(&target) && finite(&source)).then_some((target, source))
+}
+
+/// The part of a `w × h` output a network sees to fill the spot laid out as `l`, with a few pixels to spare. A zoomed
+/// view is drawn in pieces: each that holds this shows the network the same surroundings, so they fill the spot alike
+/// (and one run of it serves them all).
+fn network_view(l: &SpotLayout, w: usize, h: usize) -> Option<Rect> {
+    // the stroke's pixels, and the one more [`fill_box`] takes
+    let reach = l.reach + 1.5;
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for p in &l.pts {
+        x0 = x0.min(p.0 - reach);
+        y0 = y0.min(p.1 - reach);
+        x1 = x1.max(p.0 + reach);
+        y1 = y1.max(p.1 + reach);
+    }
+    let low = |v: f32| v.max(0.0).floor() as usize;
+    let high = |v: f32, edge: usize| (v.max(0.0).ceil() as usize).min(edge);
+    let (x, y, side) = model::view(w, h, (low(x0), low(y0), high(x1, w), high(y1, h)))?;
+    Some(Rect::new(x as f64, y as f64, x.saturating_add(side) as f64, y.saturating_add(side) as f64).inflate(4.0, 4.0))
 }
 
 /// What an Auto Mask dab reaches beyond its own radius, in radii: the surroundings the stroke weighs each dab against
@@ -1013,35 +1038,47 @@ pub fn layout(spot: &Spot, frame: &Frame, w: usize, h: usize, ppl: f64) -> Optio
     })
 }
 
-/// Content-aware fill of the box: `src` becomes `tgt` with every pixel under the stroke (`alpha > 0`)
-/// rebuilt from the rest of the box. Falls back to a smooth membrane fill when the box holds no whole
-/// patch to copy from.
-///
-/// The completion never copies from `exclude` (other spots, faces). It matches patches on the
-/// square root of the linear values (closer to how differences are seen than linear light, where
-/// highlights would dominate every match) and squares the result back.
+/// Content-Aware fill of the box: `src` becomes `tgt` with every pixel under the stroke (`alpha > 0`) rebuilt by a local
+/// network (MI-GAN, or LaMa when chosen in Settings; [`lcc_inpaint::ai`]), which sees a window of the photo around
+/// the hole at its own 512 × 512 size and gives back only the hole's pixels, so the fill is at the photo's full
+/// resolution. With no network installed (the first run, before MI-GAN is fetched) it is a smooth membrane fill.
 #[allow(clippy::too_many_arguments)]
-fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bool], bw: usize, bh: usize, seed: u64) -> bool {
-    // one more pixel than drawn: the completion's edge never shows
-    let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| in_hole(*a)).collect::<Vec<_>>(), 1);
-    let exclude: Vec<bool> = exclude.iter().zip(&hole).map(|(e, h)| *e && !*h).collect();
-    let flat: Vec<f32> = tgt.iter().flatten().map(|v| v.max(0.0).sqrt()).collect();
-    let guide = lcc_inpaint::Guide { exclude: exclude.iter().any(|e| *e).then_some(exclude.as_slice()) };
-    let params = lcc_inpaint::CompleteParams { seed, ..Default::default() };
-    // (`None`, with nothing to cancel it, means the exclusions leave no whole patch to copy from: the membrane then,
-    // never an unguided completion, which would copy from the faces and the other spots they are there to keep out)
+fn fill_box(img: &Rgb32f, (bx0, by0): (usize, usize), src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh: usize) -> Filled {
     let stop = fill_cancel();
-    let out =
-        lcc_inpaint::complete_guided(bw, bh, 3, &flat, &hole, &guide, &params, &|| stop.load(std::sync::atomic::Ordering::Relaxed)).ok().flatten();
-    if stop.load(std::sync::atomic::Ordering::Relaxed) {
-        return false;
+    let cancelled = || stop.load(std::sync::atomic::Ordering::Relaxed);
+    if cancelled() {
+        return Filled::Cancelled;
     }
-    let out = out.unwrap_or_else(|| lcc_inpaint::membrane_fill(bw, bh, 3, &flat, &hole));
+    // one more pixel than drawn: the fill's edge never shows
+    let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| in_hole(*a)).collect::<Vec<_>>(), 1);
+    let done = model::fill(img, (bx0, by0, bw, bh), &hole, &cancelled);
+    if cancelled() {
+        return Filled::Cancelled;
+    }
+    if let Some(done) = done
+        && done.len() == src.len()
+    {
+        src.copy_from_slice(&done);
+        return Filled::Done;
+    }
+    let flat: Vec<f32> = tgt.iter().flatten().map(|v| v.max(0.0).sqrt()).collect();
+    let out = lcc_inpaint::membrane_fill(bw, bh, 3, &flat, &hole);
     let (pixels, _) = out.as_chunks::<3>();
     for (d, v) in src.iter_mut().zip(pixels) {
         *d = v.map(|c| c * c);
     }
-    true
+    // a smooth fill is the answer when there is no network; when there is one and it gave nothing, it stands in
+    if model::id() == 0 { Filled::Done } else { Filled::StandIn }
+}
+
+/// How a fill came out of [`fill_box`].
+enum Filled {
+    /// Made as it should be: kept in memory and on disk.
+    Done,
+    /// A smooth fill in place of a network that gave nothing: kept in memory only, so the next session tries again.
+    StandIn,
+    /// Cancelled: left out of the picture.
+    Cancelled,
 }
 
 /// Set by the "Filling spots" row's cancel: a fill being solved stops, and is left out of the picture.
@@ -1089,6 +1126,82 @@ fn past_the_ends(pts: &[(f32, f32)], reach: f32) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// The network side of [`fill_box`]; the web build has none (its fills are smooth).
+#[cfg(not(target_arch = "wasm32"))]
+mod model {
+    use lcc_raster::Rgb32f;
+
+    /// The box with its hole filled by the model in use, or `None` (none installed or loaded, or the hole does not fit).
+    pub fn fill(img: &Rgb32f, rect: (usize, usize, usize, usize), hole: &[bool], stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f32; 3]>> {
+        let Some(runner) = lcc_inpaint::ai::active() else {
+            lcc_inpaint::ai::note_wanted();
+            return None;
+        };
+        lcc_inpaint::ai::fill_box(&runner, &img.data, (img.width, img.height), rect, hole, stop)
+    }
+
+    /// The square `(x, y, side)` of a `w × h` picture a network sees around a hole bounded by `[x0, x1) × [y0, y1)`.
+    pub fn view(w: usize, h: usize, hole: (usize, usize, usize, usize)) -> Option<(usize, usize, usize)> {
+        lcc_inpaint::ai::choose_window(w, h, hole).map(|v| (v.x0, v.y0, v.side))
+    }
+
+    /// What a network fill depends on besides the box's pixels (see [`lcc_inpaint::ai::context_key`]).
+    pub fn context(img: &Rgb32f, rect: (usize, usize, usize, usize), hole: &[bool]) -> u128 {
+        lcc_inpaint::ai::context_key(&img.data, (img.width, img.height), rect, hole)
+    }
+
+    /// The model in use ([`lcc_inpaint::ai::active_id`]).
+    pub fn id() -> u64 {
+        lcc_inpaint::ai::active_id()
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod model {
+    use lcc_raster::Rgb32f;
+
+    pub fn fill(_: &Rgb32f, _: (usize, usize, usize, usize), _: &[bool], _: &(dyn Fn() -> bool + Sync)) -> Option<Vec<[f32; 3]>> {
+        None
+    }
+
+    pub fn view(_: usize, _: usize, _: (usize, usize, usize, usize)) -> Option<(usize, usize, usize)> {
+        None
+    }
+
+    pub fn context(_: &Rgb32f, _: (usize, usize, usize, usize), _: &[bool]) -> u128 {
+        0
+    }
+
+    pub fn id() -> u64 {
+        0
+    }
+}
+
+/// Which network the Content-Aware spots among `spots` are filled with, as a stamp for render caches: `0` when no spot
+/// is filled by one. It changes when another model is chosen, or one arrives or goes, so a picture made without it is
+/// drawn again.
+pub fn fill_model_stamp(spots: &[Spot]) -> u64 {
+    // (Generate draws a stored patch, not a network fill)
+    if !spots.iter().any(|s| s.mode != SpotMode::Generate && synthesises(s)) {
+        return 0;
+    }
+    #[cfg(test)]
+    if let Some(id) = TEST_MODEL_ID.get() {
+        return stamp_of(id);
+    }
+    stamp_of(model::id())
+}
+
+fn stamp_of(id: u64) -> u64 {
+    id.wrapping_add(1).wrapping_mul(0x9fb2_1c65_1e98_df25)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The model a test on this thread pretends is in use (the real choice is process-wide).
+    pub(crate) static TEST_MODEL_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// How far Fill and Generate grow the painted area by themselves (to take in an object's soft
 /// edge and the start of its shadow): radius `r` becomes `r · GROW + 1` px.
 pub const GROW: f32 = 1.12;
@@ -1126,7 +1239,7 @@ fn nearest_point_distance(pts: &[(f32, f32)], bx0: usize, by0: usize, bw: usize,
 /// Content-aware fills already solved (their box's pixels after the fill), by everything the fill
 /// reads ([`fill_key`]): every render of the photo that holds the same box — the loupe and its
 /// drafts, the before view, a thumbnail at the same size — takes the patch instead of solving it
-/// again (a PatchMatch completion per spot per render made one finished patch outline keep every
+/// again (a network run per spot per render made one finished patch outline keep every
 /// core busy for over a minute: a OneSlips test note).
 struct FillCache {
     entries: Vec<(u128, std::sync::Arc<Vec<[f32; 3]>>)>,
@@ -1284,32 +1397,14 @@ pub fn apply(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64) {
 /// [`apply`], leaving out the spots marked in `skip` (generative spots whose patch was composited
 /// already, see [`crate::genpatch`]); the caller also marks a generative spot that has no patch (not generated yet, moved
 /// since, or its file missing): it changes nothing, with no content-aware stand-in.
-/// Content-aware fills never copy from other spots or from `avoid` (`[x0, y0, x1, y1]` boxes in
-/// output pixels: faces).
-pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, skip: &[bool], avoid: &[[f32; 4]], process: Process) {
+/// Content-Aware networks make the hole's pixels and copy nothing, so `_avoid` (face boxes in output pixels) is unused;
+/// kept for the callers.
+pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64, skip: &[bool], _avoid: &[[f32; 4]], process: Process) {
     if spots.is_empty() {
         return;
     }
     let from_edge = heals_from_edge(process);
     let (w, h) = (img.width, img.height);
-    let to_out = frame.norm_to_out(w, h);
-    // every spot's dabs in output pixels (for the exclusion of other spots' areas)
-    let areas: Vec<(Vec<(f32, f32)>, f32)> = spots
-        .iter()
-        .map(|sp| {
-            let r = (sp.size * ppl).max(1.0) as f32 * GROW + 1.0;
-            let pts = sp
-                .points
-                .iter()
-                .map(|p| {
-                    let q = to_out.apply(*p);
-                    (q.x as f32, q.y as f32)
-                })
-                .filter(|p| p.0.is_finite() && p.1.is_finite())
-                .collect();
-            (pts, if r.is_finite() { r } else { 0.0 })
-        })
-        .collect();
     for (k, spot) in spots.iter().enumerate() {
         if skip.get(k).copied().unwrap_or(false) {
             continue;
@@ -1336,44 +1431,9 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
         }
         if fill {
             let seed = fill_seed(spot);
-            let mut exclude = vec![false; bw * bh];
-            for (j, (pts, rj)) in areas.iter().enumerate() {
-                if j == k || pts.is_empty() {
-                    continue;
-                }
-                for p in pts {
-                    let (xa, xb) = ((p.0 - rj - bx0 as f32).floor().max(0.0) as usize, ((p.0 + rj - bx0 as f32).ceil().max(0.0) as usize).min(bw));
-                    let (ya, yb) = ((p.1 - rj - by0 as f32).floor().max(0.0) as usize, ((p.1 + rj - by0 as f32).ceil().max(0.0) as usize).min(bh));
-                    for y in ya..yb {
-                        for x in xa..xb {
-                            let (px, py) = ((bx0 + x) as f32 + 0.5, (by0 + y) as f32 + 0.5);
-                            if (px - p.0).hypot(py - p.1) < *rj
-                                && let Some(e) = exclude.get_mut(y * bw + x)
-                            {
-                                *e = true;
-                            }
-                        }
-                    }
-                }
-            }
-            for b in avoid {
-                let (xa, xb) = ((b[0] - bx0 as f32).floor().max(0.0) as usize, ((b[2] - bx0 as f32).ceil().max(0.0) as usize).min(bw));
-                let (ya, yb) = ((b[1] - by0 as f32).floor().max(0.0) as usize, ((b[3] - by0 as f32).ceil().max(0.0) as usize).min(bh));
-                for y in ya..yb {
-                    for x in xa..xb {
-                        if let Some(e) = exclude.get_mut(y * bw + x) {
-                            *e = true;
-                        }
-                    }
-                }
-            }
-            let mut key = fill_key(&tgt, &alpha, [bw, bh, bx0, by0].map(|v| v as u64), seed);
-            // what the fill may not copy from is part of what it reads
-            key ^= exclude
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| **e)
-                .fold(0u128, |h, (i, _)| h.rotate_left(7) ^ (i as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            // what the fill depends on besides the box: the model in use and the window of the photo it sees
+            let hole = lcc_inpaint::dilate(bw, bh, &alpha.iter().map(|a| in_hole(*a)).collect::<Vec<_>>(), 1);
+            let mut key = fill_key(&tgt, &alpha, [bw, bh, bx0, by0].map(|v| v as u64), seed) ^ model::context(img, (bx0, by0, bw, bh), &hole);
             // a cable's fill solves the same stroke differently: cached separately so a mode change gets the new fill
             if spot.mode == SpotMode::Cable {
                 key = !key;
@@ -1393,25 +1453,32 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 None => {
                     #[cfg(test)]
                     FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
-                    if spot.mode == SpotMode::Cable {
+                    let filled = if spot.mode == SpotMode::Cable {
                         let past = nearest_point_distance(&past_the_ends(&pts, reach), bx0, by0, bw, bh, reach);
                         let hole: Vec<bool> = alpha.iter().zip(&past).map(|(a, d)| in_hole(*a) || *d <= reach).collect();
                         fill_cable(&mut src, &tgt, &hole, bw, bh, seed);
-                    } else if !fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed) {
-                        let mut gone = cancelled_fills();
-                        gone.push(key);
-                        if gone.len() > 64 {
-                            gone.remove(0);
+                        Filled::Done
+                    } else {
+                        fill_box(img, (bx0, by0), &mut src, &tgt, &alpha, bw, bh)
+                    };
+                    match filled {
+                        Filled::Cancelled => {
+                            let mut gone = cancelled_fills();
+                            gone.push(key);
+                            if gone.len() > 64 {
+                                gone.remove(0);
+                            }
+                            continue;
                         }
-                        continue;
+                        Filled::Done => fill_to_disk(key, &src),
+                        Filled::StandIn => {}
                     }
-                    fill_to_disk(key, &src);
                     fills().put(key, std::sync::Arc::new(src.clone()));
                     src
                 }
             };
-            // patch voting averages the copied grain away: give the fill the noise of its surroundings
-            let ring: Vec<usize> = alpha.iter().zip(&exclude).enumerate().filter(|(_, (a, e))| **a <= 0.0 && !**e).map(|(i, _)| i).collect();
+            // the network's picture is cleaner than a photo: give the fill the noise of its surroundings
+            let ring: Vec<usize> = alpha.iter().enumerate().filter(|(_, a)| **a <= 0.0).map(|(i, _)| i).collect();
             let around = Rgb32f { width: bw, height: bh, data: tgt.clone() };
             // (a cable's fill already takes grain from beside the line)
             if spot.mode != SpotMode::Cable
@@ -1526,9 +1593,9 @@ mod tests {
         }
     }
 
-    /// The tools differ: a brushed Remove without a source is rebuilt from its surroundings (the
-    /// stripes run on through it, as with Content-Aware) and has no GPU kernel; a Remove with a source
-    /// heals from it (as Heal); Clone copies it as it is.
+    /// The tools differ: a brushed Remove without a source is rebuilt from its surroundings (as with Content-Aware:
+    /// the blot is gone, the pixels are the picture's tones) and has no GPU kernel; a Remove with a source
+    /// heals from it (as Heal); Clone copies it as it is. (No network is installed in a test: the rebuild is the smooth one.)
     #[test]
     fn remove_rebuilds_a_brushed_stroke_and_heals_a_click() {
         let (w, h) = (200, 160);
@@ -1542,12 +1609,10 @@ mod tests {
         };
         let mut img = striped_with_blot(w, h, 8);
         apply(&mut img, std::slice::from_ref(&stroke), &frame, frame.px_per_long(w));
-        let mut err = 0.0f32;
         for x in 90..110 {
-            let want = if (x / 8) % 2 == 0 { 0.2 } else { 0.7 };
-            err += (img.get(x, 80)[0] - want).abs();
+            let v = img.get(x, 80)[0];
+            assert!((0.15..=0.75).contains(&v), "the blot is rebuilt from the stripes' tones at x = {x}: {v}");
         }
-        assert!(err / 20.0 < 0.15, "mean error {}", err / 20.0);
         // with a source: the same pixels as Heal from it
         let click = Spot { points: vec![Point::new(0.5, 0.5)], source_offset: Some(Point::new(0.0, 0.3)), ..stroke };
         let (mut a, mut b) = (striped_with_blot(w, h, 8), striped_with_blot(w, h, 8));
@@ -1680,19 +1745,42 @@ mod tests {
         }
     }
 
+    // Switching the Content-Aware model (or its download finishing) has to draw the photo again: the settings are the
+    // same, so the render caches need the model in their keys.
     #[test]
-    fn fill_rebuilds_structure_deterministically() {
+    fn another_fill_model_is_another_picture_to_the_render_caches() {
+        let src = Rgb32f::from_fn(64, 48, |x, _| [x as f32 / 64.0; 3]);
+        let keys = |mode: SpotMode, model: u64| {
+            let mut s = lcc_develop::DevelopSettings::default();
+            let source_offset = (mode == SpotMode::Clone).then(|| Point::new(0.2, 0.0));
+            s.spots.push(Spot { mode, points: vec![Point::new(0.5, 0.5)], size: 0.1, source_offset, ..Default::default() });
+            super::TEST_MODEL_ID.set(Some(model));
+            let plan = crate::plan(&src, &crate::SourceInfo::default(), &s, &crate::RenderRequest::fit(64, 48));
+            let keys = [plan.lin_key, plan.frame_lin_key, plan.pre_nr_key, super::fill_model_stamp(&s.spots)];
+            super::TEST_MODEL_ID.set(None);
+            keys
+        };
+        let (smooth, migan, lama) = (keys(SpotMode::Fill, 0), keys(SpotMode::Fill, 1), keys(SpotMode::Fill, 2));
+        for i in 0..4 {
+            assert!(smooth[i] != migan[i] && migan[i] != lama[i] && smooth[i] != lama[i], "key {i}");
+        }
+        assert_eq!(keys(SpotMode::Fill, 1), migan, "the same model, the same keys");
+        // a photo with no network fill keeps its caches whatever the model
+        assert_eq!(keys(SpotMode::Clone, 1), keys(SpotMode::Clone, 2));
+        assert_eq!(keys(SpotMode::Clone, 1)[3], 0);
+    }
+
+    #[test]
+    fn fill_removes_the_blot_deterministically() {
         let (w, h) = (200, 160);
         let mut img = striped_with_blot(w, h, 8);
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);
         apply(&mut img, &[fill_spot()], &frame, frame.px_per_long(w));
-        // the blot is gone and the stripes continue through it
-        let mut err = 0.0f32;
+        // the blot is gone: the pixels in its place are the surroundings' tones
         for x in 90..110 {
-            let want = if (x / 8) % 2 == 0 { 0.2 } else { 0.7 };
-            err += (img.get(x, 80)[0] - want).abs();
+            let v = img.get(x, 80)[0];
+            assert!((0.15..=0.75).contains(&v), "x = {x}: {v}");
         }
-        assert!(err / 20.0 < 0.12, "mean error {}", err / 20.0);
         let mut again = striped_with_blot(w, h, 8);
         apply(&mut again, &[fill_spot()], &frame, frame.px_per_long(w));
         assert_eq!(img.data, again.data);
@@ -1714,33 +1802,6 @@ mod tests {
             }
         }
         assert!(err / n as f32 <= 0.08, "mean difference {}", err / n as f32);
-    }
-
-    // Given a hole on the edge of an area to avoid (a face) or another spot, the fill takes nothing from it
-    #[test]
-    fn fill_never_copies_from_faces_or_other_spots() {
-        let (w, h) = (200, 160);
-        let make = || Rgb32f::from_fn(w, h, |x, y| if x >= 100 { [0.6, 0.1, 0.1] } else { [0.2 + ((x * 7 + y * 3) % 5) as f32 * 0.01; 3] });
-        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
-        let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], size: 0.06, feather: 0.0, ..Default::default() };
-        let red_in_hole = |img: &Rgb32f| (90..110).filter(|x| img.get(*x, 80)[0] > img.get(*x, 80)[1] * 2.0).count();
-        let mut plain = make();
-        apply(&mut plain, std::slice::from_ref(&spot), &frame, frame.px_per_long(w));
-        assert!(red_in_hole(&plain) > 0, "without exclusion the fill continues the red half");
-        let mut avoided = make();
-        apply_skipping(&mut avoided, std::slice::from_ref(&spot), &frame, frame.px_per_long(w), &[], &[[100.0, 0.0, 200.0, 160.0]], Process::LATEST);
-        assert_eq!(red_in_hole(&avoided), 0, "a face box is never a source");
-        // the same with the red half under another spot (applied after this one)
-        let other = Spot {
-            mode: SpotMode::Clone,
-            points: (0..8).map(|i| Point::new(0.6 + i as f64 * 0.05, 0.5)).collect(),
-            size: 0.25,
-            source_offset: Some(Point::new(-0.5, 0.0)),
-            ..Default::default()
-        };
-        let mut spotted = make();
-        apply_skipping(&mut spotted, &[spot, other], &frame, frame.px_per_long(w), &[], &[], Process::LATEST);
-        assert_eq!(red_in_hole(&spotted), 0, "another spot's area is never a source");
     }
 
     #[test]
@@ -2117,9 +2178,10 @@ mod tests {
         assert!((source_reach() - 4.2).abs() < 1e-6);
     }
 
-    /// A Fill, Generate, Even Out or brushed Remove reads no source: its window is its own box, not the search a
-    /// Heal makes (a Flat dust spot is far the commonest; growing every loupe window by a search it never makes
-    /// was PIPE1-61), and a stored source offset on a Fill or Even Out is not read either.
+    /// A Fill, Generate, Even Out or brushed Remove reads no source: its window is its own box (and, filled by a
+    /// network, the 512 pixels square the network sees), not the search a Heal makes (a Flat dust spot is far the
+    /// commonest; growing every loupe window by a search it never makes was PIPE1-61), and a stored source offset on a
+    /// Fill or Even Out is not read either.
     #[test]
     fn a_window_does_not_search_for_a_source_a_spot_never_reads() {
         let search = (source_reach() as f64 + 1.0) * R;
@@ -2131,9 +2193,12 @@ mod tests {
             (SpotMode::Generate, Some(Point::new(0.1, 0.0))),
             (SpotMode::Remove, None),
         ] {
-            let g = grown(mode_spot(mode, offset), AT);
-            assert!(g.x as f64 > 2000.0 - search && ((g.x + g.w) as f64) < 2000.0 + search, "{mode:?} {offset:?}: {g:?}");
-            assert!(g.y as f64 > 1500.0 - search && ((g.y + g.h) as f64) < 1500.0 + search, "{mode:?} {offset:?}: {g:?}");
+            let spot = mode_spot(mode, offset);
+            // (half of what the network sees, and the few pixels to spare)
+            let reach = if synthesises(&spot) && mode != SpotMode::Generate { 256.0 + 8.0 } else { search };
+            let g = grown(spot, AT);
+            assert!(g.x as f64 > 2000.0 - reach && ((g.x + g.w) as f64) < 2000.0 + reach, "{mode:?} {offset:?}: {g:?}");
+            assert!(g.y as f64 > 1500.0 - reach && ((g.y + g.h) as f64) < 1500.0 + reach, "{mode:?} {offset:?}: {g:?}");
         }
     }
 
@@ -2472,7 +2537,7 @@ mod tests {
     }
 
     /// Opacity and Feather change how much of a solved fill shows, not what it solves: dragging them takes the patch
-    /// from the cache instead of running the PatchMatch completion again.
+    /// from the cache instead of running the network again.
     #[test]
     fn dragging_opacity_or_feather_does_not_solve_a_fill_again() {
         let (w, h) = (214, 154);
@@ -2505,6 +2570,26 @@ mod tests {
         assert!(solved() > first);
     }
 
+    /// However small the zoomed view and whichever side of the spot it is on, it is drawn with all that the network sees
+    /// around a Content-Aware spot: 512 pixels square for a small one.
+    #[test]
+    fn a_zoomed_view_holds_all_the_network_sees_around_a_fill() {
+        let (w, h) = (4000, 3000);
+        let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], size: 0.005, ..Default::default() };
+        let s = DevelopSettings { spots: vec![spot], ..Default::default() };
+        let frame = Frame::new(w, h, &s, true);
+        let ppl = frame.px_per_long(w);
+        let l = layout(&s.spots[0], &frame, w, h, ppl).unwrap();
+        assert!(l.bw < 200 && l.bh < 200, "the spot's own box is far smaller than what the network sees: {} x {}", l.bw, l.bh);
+        let before = crate::PixelWindow { x: l.bx - 90, y: l.by, w: 100, h: 50 };
+        let after = crate::PixelWindow { x: l.bx + l.bw - 10, y: l.by + l.bh - 10, w: 100, h: 100 };
+        for view in [before, after] {
+            let held = window_for_reads(&s, &frame, w, h, ppl, view);
+            assert!(held.x <= 2000 - 256 && held.x + held.w >= 2000 + 256, "{view:?} is drawn as {held:?}");
+            assert!(held.y <= 1500 - 256 && held.y + held.h >= 1500 + 256, "{view:?} is drawn as {held:?}");
+        }
+    }
+
     /// The one recipe both Heal's tone correction and Even Out read their surroundings with: the field is made of the
     /// pixels outside the stroke only (what lies under it, however wild, is ignored), a pixel counts as outside only
     /// while its alpha is under [`OUTSIDE_ALPHA`], and with no surroundings at all it is finite (zero), not NaN.
@@ -2530,21 +2615,19 @@ mod tests {
         assert_eq!(own_sigma(40.0), 6.0);
     }
 
-    /// When the faces and other spots to keep out leave no whole patch to copy from, a fill is the membrane of its
-    /// surroundings (smooth), not a completion that copies the stripes from the very area it must not copy from.
+    /// A fill copies nothing from the photo (the network, or the smooth membrane without one, makes the hole's pixels), so
+    /// the boxes of faces and other spots to keep out change nothing, and no stripes are carried into the hole.
     #[test]
-    fn a_fill_with_nothing_allowed_to_copy_from_does_not_copy() {
+    fn a_fill_copies_nothing_so_faces_to_avoid_change_nothing() {
         let (w, h) = (80, 60);
         let make = || Rgb32f::from_fn(w, h, |x, _| if (x / 4) % 2 == 0 { [0.2; 3] } else { [0.7; 3] });
         let frame = Frame::new(w, h, &DevelopSettings::default(), true);
         let spot = Spot { mode: SpotMode::Fill, points: vec![Point::new(0.5, 0.5)], size: 0.1, feather: 0.0, ..Default::default() };
         let row = |img: &Rgb32f| (34..46).map(|x| img.get(x, 30)[0]).collect::<Vec<f32>>();
         let spread = |v: &[f32]| v.iter().cloned().fold(f32::MIN, f32::max) - v.iter().cloned().fold(f32::MAX, f32::min);
-        // nothing excluded: the stripes run on through the hole
         let mut open = make();
         apply(&mut open, std::slice::from_ref(&spot), &frame, frame.px_per_long(w));
-        assert!(spread(&row(&open)) > 0.3, "{:?}", row(&open));
-        // the whole frame is a face to keep out: no patch to copy, so the membrane, which has no stripes in it
+        assert!(spread(&row(&open)) < 0.25, "{:?}", row(&open));
         let mut avoided = make();
         apply_skipping(
             &mut avoided,
@@ -2555,7 +2638,7 @@ mod tests {
             &[[0.0, 0.0, w as f32, h as f32]],
             Process::LATEST,
         );
-        assert!(spread(&row(&avoided)) < 0.25, "{:?}", row(&avoided));
+        assert_eq!(open.data, avoided.data);
         assert!(avoided.data.iter().flatten().all(|v| v.is_finite()));
     }
 
@@ -2621,7 +2704,6 @@ mod tests {
             generated: None,
             selection: None,
             auto: None,
-            selection: None,
         };
         apply(&mut img, &[spot], &frame, frame.px_per_long(w));
         let row = |im: &Rgb32f, y: usize| (30..130).map(|x| im.data[y * w + x][0]).sum::<f32>() / 100.0;
@@ -2659,7 +2741,6 @@ mod tests {
             generated: None,
             selection: None,
             auto: None,
-            selection: None,
         };
         let seed = fill_seed(&spot(SpotMode::Cable));
         for mode in [SpotMode::Cable, SpotMode::Fill] {
@@ -2686,7 +2767,6 @@ mod tests {
             generated: None,
             selection: None,
             auto: None,
-            selection: None,
         };
         apply(&mut img, &[spot], &frame, frame.px_per_long(w));
         for x in 25..=80 {

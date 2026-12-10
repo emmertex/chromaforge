@@ -1963,6 +1963,10 @@
    "class": "failure"
   },
   {
+   "key": "crates/ui-egui/src/panels/right.rs::fill_model_section::toast_error::<e>",
+   "class": "failure"
+  },
+  {
    "key": "crates/ui-egui/src/panels/right.rs::film_dust_mask::toast_error::<e>",
    "class": "failure"
   },

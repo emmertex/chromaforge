@@ -413,3 +413,31 @@ fn a_stroke_adds_to_the_selected_remove_until_a_new_one_is_started() {
     h.settle(Duration::from_secs(120));
     assert_eq!(h.app.ui.tool, "fill");
 }
+
+/// Content-Aware offers its model (MI-GAN or LaMa) in the Remove panel, and it is the Settings ▸ AI Models choice.
+#[test]
+fn content_aware_offers_its_model_in_the_remove_panel() {
+    let mut h = detail("panel.remove");
+    h.step();
+    let shown = |h: &Headless, id: &str| h.app.widgets.iter().any(|(w, _)| w == id);
+    assert!(!shown(&h, "button:removeFillModel-lama"), "the Remove tool has no model choice");
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeMode-fill"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(shown(&h, "button:removeFillModel-migan") && shown(&h, "button:removeFillModel-lama"));
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeFillModel-lama"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    h.step();
+    assert_eq!(h.app.session.segmenter.fill_model().key(), "lama");
+    assert!(shown(&h, "button:removeGetLama"), "LaMa is not downloaded here: the panel says where to get it");
+    // the other way round: a choice made in Settings is the one the panel shows
+    exec(&mut h, "ai.models.setFillModel", json!({"model": "migan"}));
+    h.step();
+    h.step();
+    assert!(!shown(&h, "button:removeGetLama"));
+    let r = h.request("ui.clickWidget", json!({"id": "button:removeMode-heal"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.step();
+    assert!(!shown(&h, "button:removeFillModel-lama"), "Heal has no model choice");
+}

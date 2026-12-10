@@ -18,7 +18,7 @@ Assessment of UI/UX vs Lightroom Classic / Lightroom desktop. Menu/shortcut rows
 | Develop panels & sliders | Light, Color, Effects, Detail, Optics, Geometry, Lens Blur, Calibration | all global sliders; scrub, double-click reset, Alt-drag previews | 80% | Lens Blur, Calibration depth; slider feel/Shift-drag unmeasured |
 | Crop, Upright, handles | handles, aspect lock, angle, overlays (`O`/`⇧O`), guided Upright | all implemented; overlay cycle on `⇧O` | 85% | crop cutout opacity (15.5) |
 | Masking tools | brush (A/B, flow, density, auto mask, pressure), linear/radial, range, AI, pins | brush, linear, radial, colour/luma range, add/subtract/intersect/invert, masks panel, pins | 65% | no pen pressure, depth range, AI masks |
-| Remove / heal | content-aware, heal, clone, visualize spots | heal, clone, auto source, visualize spots, red/pet eye | 65% | patch-synthesis remove, generative remove, detect distractions |
+| Remove / heal | content-aware, heal, clone, visualize spots | heal, clone, auto source, visualize spots, red/pet eye | 65% | generative remove, detect distractions |
 | Zoom & navigation | Fit/Fill/1:1..11:1, Navigator, Space pan | Fit–800%, pinch, pan, Navigator-like, Space-held hand | 90% | `LR-VIEW-ZOOM` tiled zoom windows everywhere; diagnostic overlays (Visualize Spots, Point Color range, HDR range) still render whole frame |
 | Library culling & metadata | ratings, flags, labels, painter, keywording, metadata, filter bar | ratings/flags/labels + advance, keyword list/sets/box, metadata, smart albums, filter bar | 85% | painter tool, quick collection, some Classic keys |
 | Shortcuts | Lightroom desktop & Classic keymaps | desktop keymap + Classic additions, editable | 85% | deliberate conflicts below; no Classic keymap layer |

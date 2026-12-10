@@ -900,7 +900,10 @@ pub fn plan<'a>(src: &Rgb32f, info: &SourceInfo, s: &'a DevelopSettings, req: &R
         // (with the recipe Heal renders by)
         (format!("{:?}", info.avoid), spots::heals_from_edge(s.process.process())),
     ));
-    let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid)));
+    // and the network that fills a Content-Aware spot: another model draws another picture from the same settings
+    let fill_model = spots::fill_model_stamp(&s.spots);
+    let frame_lin_key = hash_of((frame_lin_key, fill_model));
+    let pre_nr_key = hash_of((pre_nr_key, shown, edge_fill_key, format!("{:?}", info.avoid), fill_model));
     // a draft's colour NR may take the half-resolution blur: its result is never a final render's
     // (the joint colour NR of V8 has no draft form)
     // (the process's filter, not whether it runs at this size: the key moves with the process even where nothing is drawn)
