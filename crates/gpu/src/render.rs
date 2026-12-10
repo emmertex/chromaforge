@@ -406,9 +406,14 @@ pub(crate) fn rgb_words(img: &Rgb32f) -> &[f32] {
 const CHUNK: usize = 16;
 
 /// One box pass of radius `r` (clamped edges) over a `w × h` image of `nc` interleaved channels,
-/// `src → dst`: horizontal or vertical.
-fn box_pass(cx: &mut Cx<'_>, horizontal: bool, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize, r: usize) {
-    let plan = box_plan(horizontal, r);
+/// `src → dst`: horizontal or vertical. `own_sums`: a vertical pass sums every pixel's own window
+/// (see [`gaussian_own_sums`]).
+fn box_pass(cx: &mut Cx<'_>, horizontal: bool, src: &Buf, dst: &Buf, (w, h): (usize, usize), nc: usize, r: usize, own_sums: bool) {
+    let mut plan = box_plan(horizontal, r);
+    if own_sums && !horizontal {
+        // (a run of one row: the thread sums the window and slides nowhere)
+        plan.chunk = 1;
+    }
     let p = [w as u32, h as u32, nc as u32, r as u32, plan.chunk as u32];
     let groups = match plan.kernel {
         "box_h" => groups2(w, h, [64, 4]),
@@ -449,6 +454,18 @@ fn box_plan(horizontal: bool, r: usize) -> BoxPlan {
 /// Gaussian blur of a `w × h` image of `nc` interleaved channels: three box passes each way
 /// (`lcc_raster::blur::gaussian`).
 pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
+    gaussian_with(cx, src, w, h, nc, sigma, false)
+}
+
+/// [`gaussian`] whose pixels each sum their own window, in both directions, for a small `sigma` (a few
+/// reads a pixel). A running sum slid down runs of rows counted from the buffer's top rounds its last bits
+/// by where the run began, so a band of an image cut at another row came out slightly different
+/// (issue #1938). Summed per pixel, every band gives the whole image's bits.
+fn gaussian_own_sums(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32) -> Buf {
+    gaussian_with(cx, src, w, h, nc, sigma, true)
+}
+
+fn gaussian_with(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize, sigma: f32, own_sums: bool) -> Buf {
     let Some(radii) = lcc_raster::blur::radii_for(sigma, w, h) else {
         return cx.copy(src);
     };
@@ -460,7 +477,7 @@ pub(crate) fn gaussian(cx: &mut Cx<'_>, src: &Buf, w: usize, h: usize, nc: usize
     let mut bufs = [cx.gpu.buffer(w * h * nc), cx.gpu.buffer(w * h * nc)];
     for (i, (horizontal, r)) in passes.iter().enumerate() {
         let (out, prev) = (&bufs[i % 2], &bufs[(i + 1) % 2]);
-        box_pass(cx, *horizontal, if i == 0 { src } else { prev }, out, (w, h), nc, *r);
+        box_pass(cx, *horizontal, if i == 0 { src } else { prev }, out, (w, h), nc, *r, own_sums);
     }
     let last = (passes.len() - 1) % 2;
     let [a, b] = std::mem::replace(&mut bufs, [cx.gpu.buffer(0), cx.gpu.buffer(0)]);
@@ -1767,6 +1784,13 @@ fn capped_band_rows(planned: usize, capped: usize, halo: usize) -> usize {
     planned.min(capped.max(2 * halo + 64))
 }
 
+/// Rows per band of an export's render: the `planned` ones, but never under the narrowest band that holds its halo
+/// (`limit`: the most the device's largest buffer takes). With little memory free an export stays on the card: a
+/// band's size changes only the time it takes, while the processor rounds the last bits its own way (issue #1938).
+fn export_band_rows(planned: usize, halo: usize, limit: usize) -> usize {
+    planned.max((2 * halo + 64).min(limit))
+}
+
 /// Held while a noise reduction plans its bands and runs them: two plans made at once from the same
 /// memory would together ask for more than there is.
 static BANDS: Bands = Bands::new();
@@ -1960,6 +1984,8 @@ fn color_nr_joint(
         0 => rows,
         cap => capped_band_rows(rows, cap / per_row.max(1), halo),
     };
+    // (a pinned budget is taken as it is)
+    let rows = if fixed.is_none() && crate::gate::is_batch() { export_band_rows(rows, halo, limit_rows) } else { rows };
     let core = if rows >= h {
         h
     } else if rows > 2 * halo {
@@ -2010,7 +2036,7 @@ fn joint_band(
         nrcj(cx, "nrcj_speck", n, &sp, &yuv, None, &despecked);
         yuv = despecked;
     }
-    let blurred = gaussian(cx, &yuv, w, bh, 3, 0.8);
+    let blurred = gaussian_own_sums(cx, &yuv, w, bh, 3, 0.8);
     let guide = cx.gpu.buffer(3 * n);
     nrcj(cx, "nrcj_pilot", n, &np, &yuv, Some(&blurred), &guide);
     drop(blurred);
@@ -3248,6 +3274,14 @@ mod tests {
         assert_eq!(band_budget_from(vram, 0, 1 << 40, 1), (4000usize << 20) - VRAM_RESERVE as usize, "more pooled than allocated");
     }
 
+    /// An export short of memory takes the narrowest band that holds its halo, not the processor.
+    #[test]
+    fn an_export_short_of_memory_still_gets_a_band() {
+        assert_eq!(export_band_rows(0, 168, 100_000), 400);
+        assert_eq!(export_band_rows(1700, 168, 100_000), 1700, "memory enough: as planned");
+        assert_eq!(export_band_rows(0, 168, 300), 300, "never past the device's largest buffer");
+    }
+
     /// An interactive render never waits for the bands a batch render holds (that one may be waiting for
     /// the interface to go quiet: both would hang); it runs the step on the CPU instead. It does wait
     /// for another interactive render's, and a batch render waits for any.
@@ -3344,10 +3378,14 @@ mod tests {
         let whole = run(1 << 30).expect("one piece fits 1 GB");
         // (the halo at Color 100 is 168 rows: a band of 420 rows holds 84 of its own, so 9 bands)
         let banded = run(12 * w * h + 48 * w * 420).expect("bands of 420 rows fit");
+        // (narrow bands that start at odd rows)
+        let narrow = run(12 * w * h + 48 * w * 359).expect("bands of 359 rows fit");
         assert!(run(12 * w * h + 48 * w * 8).is_none(), "8 rows can't hold a band and its halo");
         let worst =
             |a: &Rgb32f, b: &Rgb32f| a.data.iter().zip(&b.data).flat_map(|(p, q)| (0..3).map(move |c| (p[c] - q[c]).abs())).fold(0.0f32, f32::max);
-        assert!(worst(&whole, &banded) < 1e-3, "bands vs one piece: {}", worst(&whole, &banded));
+        // to the bit: how much memory was free must not show in an export
+        assert_eq!(worst(&whole, &banded), 0.0, "bands vs one piece");
+        assert_eq!(worst(&whole, &narrow), 0.0, "narrow bands vs one piece");
         assert!(worst(&whole, &cpu) < 1e-3, "GPU vs CPU: {}", worst(&whole, &cpu));
         // where a loupe tile falls back to the CPU (`Bands::take`) it sits beside GPU tiles: no visible seam,
         // at most one 8-bit level apart once encoded
