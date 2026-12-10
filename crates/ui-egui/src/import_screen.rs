@@ -33,7 +33,6 @@ fn filter_id() -> Id {
 }
 
 fn is_dup(d: &ImportDialog, i: usize) -> bool {
-
     d.candidates.get(i).is_some_and(|c| c.duplicate.is_some()) || d.is_trashed(i) || (d.copy && d.is_browsed(i))
 }
 
@@ -118,7 +117,6 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(opts.shrink2(vec2(12.0, 12.0))));
             go |= options_column(app, &mut c, &mut d, true);
         } else {
-
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rest.shrink(12.0)));
             egui::ScrollArea::vertical().id_salt("import-screen-narrow").auto_shrink([false, false]).show(&mut c, |ui| {
                 photos(app, ui, &mut d, Some((rest.height() * 0.45).max(CELL + 40.0)));
@@ -204,7 +202,6 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, d: &mut ImportDialog
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, name.clone()));
         register(child.ctx(), format!("import:source:{}", src.key), r);
         if src.path.is_none() {
-
             register(child.ctx(), format!("button:importSource:{}", src.key), r);
         }
         let resp = if roomy { resp } else { resp.on_hover_text(name.clone()) };
@@ -241,7 +238,6 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, d: &mut ImportDialog
             crate::panels::connections::open_source(app, None);
         }
         (_, Some(path)) => {
-
             d.immich = false;
             if let Err(e) = crate::import::open(app, vec![path]) {
                 app.toast_error(ui.ctx(), e);
@@ -599,7 +595,6 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
     let comp = crate::dialog_frame::checkbox(ui, &mut d.companions, crate::i18n::tr("Treat JPEGs next to raw files as companions"));
     register(ui.ctx(), "check:importCompanions", comp.rect);
     if comp.changed() {
-
         for (i, c) in d.candidates.iter().enumerate() {
             if c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some() {
                 let importable = d.importable(i);
@@ -698,7 +693,6 @@ fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bo
                 let r = ui.add(egui::TextEdit::singleline(&mut d.new_album).desired_width(f32::INFINITY));
                 register(ui.ctx(), "field:importAlbumName", r.rect);
                 if extra == Some(true) {
-
                     r.scroll_to_me(None);
                 }
             }

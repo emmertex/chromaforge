@@ -27,7 +27,6 @@ pub enum Action {
 }
 
 pub struct Ids<'a> {
-
     pub template: &'a str,
 
     pub folder: &'a str,

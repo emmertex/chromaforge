@@ -116,10 +116,8 @@ impl Conv {
             return Err(err("input smaller than a kernel"));
         }
         let y = if s == 1 && (kh, kw) != (1, 1) && x.device().is_cpu() {
-
             sampled_conv(x, &self.w, self.pad, None)?
         } else if c == h && c == wd && (kh, kw) != (1, 1) {
-
             let wo = (wd + 2 * self.pad - kw) / s + 1;
             x.pad_with_zeros(3, 0, s)?.conv2d(&self.w, self.pad, s, 1, 1)?.narrow(3, 0, wo)?
         } else {
@@ -326,7 +324,6 @@ struct PatchMerging {
 }
 
 impl PatchMerging {
-
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let (_, h, w, c) = x.dims4()?;
         let x = x.pad_with_zeros(1, 0, h % 2)?.pad_with_zeros(2, 0, w % 2)?;
@@ -715,7 +712,6 @@ pub struct Matte {
 }
 
 impl BiRefNet {
-
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_on(dir, crate::best_device())
     }

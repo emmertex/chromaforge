@@ -30,7 +30,6 @@ fn open(h: &mut Headless, command: &str) {
 fn assert_fits(h: &Headless, what: &str) {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, h.size);
     if matches!(h.app.ui.dialog, Some(crate::state::Dialog::Settings { .. })) {
-
         for id in ["settings:back", "settings:rows"] {
             let r = rect(h, id);
             assert!(screen.contains_rect(r), "{what}: {id} {r:?} runs off the {screen:?} window");
@@ -133,7 +132,6 @@ fn gpu_status_never_moves_the_performance_controls() {
     assert_eq!(r["ok"], true, "{r}");
     let mut seen = vec![];
     for gpu in [true, false, true] {
-
         h.app.ui.settings.gpu = gpu;
         h.step();
         h.step();

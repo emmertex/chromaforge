@@ -36,7 +36,6 @@ fn bytes_to_unicode() -> [char; 256] {
 }
 
 impl Tokenizer {
-
     pub fn load(dir: &Path) -> Result<Self> {
         let read = |name: &str| std::fs::read_to_string(dir.join(name)).map_err(|e| Error::Model(format!("{name}: {e}")));
         let vocab: HashMap<String, u32> = serde_json::from_str(&read("vocab.json")?).map_err(|e| Error::Model(format!("vocab.json: {e}")))?;

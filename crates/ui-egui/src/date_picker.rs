@@ -125,7 +125,6 @@ struct View {
 }
 
 impl View {
-
     fn open(at: PickedDate, precision: Precision) -> View {
         View { precision, year: at.year.clamp(0, 9999), month: at.month.unwrap_or(1).clamp(1, 12) }
     }
@@ -139,7 +138,6 @@ fn step(v: View, forward: bool) -> View {
         }
         Precision::Month => (v.year.saturating_add(if forward { 1 } else { -1 }), v.month),
         Precision::Year => {
-
             let page = v.year.div_euclid(12).saturating_add(if forward { 1 } else { -1 });
             (page.saturating_mul(12), v.month)
         }
@@ -166,7 +164,6 @@ pub struct DatePicker<'a> {
 }
 
 impl<'a> DatePicker<'a> {
-
     pub fn new(id: impl Into<String>, value: &'a mut Option<PickedDate>) -> Self {
         DatePicker { id: id.into(), value, precisions: &Precision::ALL, min: None, max: None, today: None }
     }
@@ -199,7 +196,6 @@ impl<'a> DatePicker<'a> {
         register(ui.ctx(), format!("datePicker:{id}"), button.rect);
         let state = egui::Id::new(("datePicker", id.as_str()));
         if button.clicked() {
-
             let at = value.or(today).unwrap_or(PickedDate::year(2026));
             let fallback = if precisions.contains(&Precision::Day) { Precision::Day } else { precisions.first().copied().unwrap_or(Precision::Day) };
             let precision = value.map(|v| v.precision()).filter(|p| precisions.contains(p)).unwrap_or(fallback);
@@ -208,7 +204,6 @@ impl<'a> DatePicker<'a> {
         let mut picked: Option<PickedDate> = None;
         let mut view = ui.data(|d| d.get_temp::<View>(state)).unwrap_or(View { precision: Precision::Day, year: 2026, month: 1 });
         egui::Popup::from_toggle_button_response(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-
             ui.set_min_width(220.0);
             ui.set_max_width(240.0);
 

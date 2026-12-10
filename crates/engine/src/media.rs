@@ -454,6 +454,7 @@ impl DecodedSource {
                 generated: header.generated,
                 avoid: header.avoid,
                 identity: header.identity.or(info.identity),
+                analysis: header.analysis,
                 // (the catalog's maps, as the session knows them: the decoder doesn't)
                 vignetting_maps: header.vignetting_maps,
                 ..info.clone()
@@ -1268,6 +1269,37 @@ impl MediaCache {
                 reduced: None,
             },
         }
+    }
+
+    /// Picture photo `p`'s per-photo analyses (Subject, scene, depth models, sky) are made from
+    /// ([`SourceInfo::analysis`]): its preview-level decode, same as the loupe's (shared while the loupe holds it,
+    /// `decode_share`), read only when an analysis is needed. Every render then reads the same masks regardless of
+    /// its source size or which render asked first (issue #1938). `None` for non-file stills (demo scene, clip).
+    pub fn analysis_source(&self, p: &Photo) -> Option<lcc_pipeline::AnalysisSource> {
+        let Source::File { path } = &p.source else { return None };
+        if p.kind == MediaKind::Video {
+            return None;
+        }
+        // (the smart preview stands in when the original is unreadable, as for the loupe's decode)
+        #[cfg(not(target_arch = "wasm32"))]
+        let fallback = self.smart_dir.as_ref().map(|dir| {
+            let sharded = crate::smart::sharded_file_path(dir, p);
+            if self.availability.exists(&sharded.to_string_lossy()) == Some(true) { sharded } else { dir.join(crate::smart::file_name(p)) }
+        });
+        #[cfg(target_arch = "wasm32")]
+        let fallback = None;
+        let source = SourceRef::File {
+            path: path.clone(),
+            max_edge: SourceLevel::Preview.max_edge(),
+            loader: self.file_loader.clone(),
+            fallback,
+            fallback_fit: self.phone_thumbs,
+            denoise: self.denoise.get(p.id).map(|(spec, loader)| (spec.clone(), loader.clone())),
+            options: LoadOptions::for_photo(p),
+            reduced: None,
+        };
+        let content = Hasher128::new().str(&pixels_key(p)).finish();
+        Some(lcc_pipeline::AnalysisSource(Arc::new(move || source.load_source_of(Some(content)).ok().map(|d| d.image))))
     }
 }
 
@@ -2575,10 +2607,15 @@ fn header_info(p: &Photo) -> SourceInfo {
 }
 
 impl crate::Session {
-    /// What a render of `p` is interpreted against: [`source_info`], the photo's generated patches and the catalog's
-    /// flat-field maps its settings use.
+    /// What a render of `p` is interpreted against: [`source_info`], generated patches, the catalog's flat-field maps
+    /// its settings use, and the analysis source picture ([`Media::analysis_source`]).
     pub fn job_info(&self, p: &Photo) -> SourceInfo {
-        SourceInfo { generated: self.genfill_store(p), vignetting_maps: self.vignetting_calibration_store(p), ..source_info(p) }
+        SourceInfo {
+            generated: self.genfill_store(p),
+            vignetting_maps: self.vignetting_calibration_store(p),
+            analysis: self.media.analysis_source(p),
+            ..source_info(p)
+        }
     }
 
     /// The catalog's flat-field maps photo `p` uses (its settings, History steps, Versions, Before), for its renders;

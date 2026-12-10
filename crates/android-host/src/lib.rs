@@ -187,10 +187,7 @@ pub enum ImeEvent {
     Commit(String),
     Preedit(String),
     FinishComposing,
-    DeleteSurrounding {
-        before: usize,
-        after: usize,
-    },
+    DeleteSurrounding { before: usize, after: usize },
     Backspace,
     Delete,
     Enter,

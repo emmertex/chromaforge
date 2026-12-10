@@ -1,4 +1,3 @@
-
 pub const GREY: f32 = 0.18;
 /// Tone LUT spans `LUT_MIN_EV..LUT_MAX_EV` around grey in `LUT_N` steps.
 pub const LUT_MIN_EV: f32 = -14.0;

@@ -1,4 +1,3 @@
-
 use egui::{Color32, Rect, Response, Sense, Ui, vec2};
 
 pub const CELLS: usize = 5;

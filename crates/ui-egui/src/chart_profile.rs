@@ -16,7 +16,6 @@ const BUILDING: &str = "Creating camera profile";
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct ChartProfileDialog {
-
     pub name: String,
 
     pub name_edited: bool,
@@ -37,7 +36,6 @@ pub struct ChartProfileDialog {
 }
 
 impl ChartProfileDialog {
-
     pub fn chart(&self, slot: usize) -> &'static camprof::reference::Chart {
         self.charts.get(slot).and_then(|k| camprof::reference::by_key(k)).unwrap_or_else(camprof::chart)
     }

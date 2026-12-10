@@ -9,10 +9,8 @@ use crate::json_ext::JsonExt as _;
 use crate::pick::{PickRequest, Picked};
 use crate::state::Dialog;
 
-pub const COMMANDS: &[crate::menus::UiCommand] = &[
-    ("dialog.runPresets", "Export with Several Presets…", None, "File>More Exports"),
-    ("app.runPresets", "Export with Several Presets", None, ""),
-];
+pub const COMMANDS: &[crate::menus::UiCommand] =
+    &[("dialog.runPresets", "Export with Several Presets…", None, "File>More Exports"), ("app.runPresets", "Export with Several Presets", None, "")];
 
 /// Why the web build doesn't run several presets (FX-227): the run writes every file with the native file writer
 /// (`lcc_engine::export::write_file`), which the web build doesn't have, so each file would fail. Greyed out there, as

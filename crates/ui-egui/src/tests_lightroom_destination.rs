@@ -10,7 +10,6 @@ use crate::{LccApp, Services, UiState};
 const T: Duration = Duration::from_secs(20);
 
 struct Fixture {
-
     root: PathBuf,
 
     lib: PathBuf,
@@ -19,7 +18,6 @@ struct Fixture {
 }
 
 impl Fixture {
-
     fn new(tag: &str) -> Fixture {
         let root = std::env::temp_dir().join(format!("lc-ui-lrdest-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -54,9 +52,7 @@ impl Fixture {
 }
 
 impl Drop for Fixture {
-
     fn drop(&mut self) {
-
         lcc_testkit::remove_dir_settled(&self.root);
     }
 }

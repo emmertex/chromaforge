@@ -32,7 +32,6 @@ fn the_edit_panel_is_lightroom_classics_develop_panels_and_every_header_folds() 
     let mut h = develop();
 
     {
-
         for id in h.app.ui.open_sections.clone() {
             h.app.ui.toggle_section(&id);
         }

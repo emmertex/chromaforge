@@ -8,7 +8,10 @@ pub const MAX_PIXELS: usize = 120_000_000;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameError {
     Empty,
-    Size { expected: usize, got: usize },
+    Size {
+        expected: usize,
+        got: usize,
+    },
     /// Exceeds [`MAX_PIXELS`].
     TooLarge,
 }

@@ -21,7 +21,6 @@ pub struct ViewState {
 }
 
 impl ViewState {
-
     fn remember(&mut self, photo: PhotoId, zoom: Zoom, pan: (f32, f32)) {
         self.memory.retain(|(p, ..)| *p != photo);
         self.memory.push_back((photo, zoom, pan));
@@ -182,7 +181,6 @@ fn flip(shape: &mut Shape, mid: f32) {
         Shape::Mesh(m) => {
             let m = std::sync::Arc::make_mut(m);
             m.vertices.iter_mut().for_each(|v| flip_pt(&mut v.pos, mid));
-
         }
         Shape::QuadraticBezier(b) => b.points.iter_mut().for_each(|p| flip_pt(p, mid)),
         Shape::CubicBezier(b) => b.points.iter_mut().for_each(|p| flip_pt(p, mid)),

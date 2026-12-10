@@ -33,7 +33,6 @@ pub struct SpeedEdit {
 }
 
 fn key_of(name: &str) -> Option<Key> {
-
     let name = if name.chars().count() == 1 { name.to_uppercase() } else { name.to_string() };
     let (m, k) = crate::shortcuts::parse(&name)?;
     (m == Modifiers::NONE && !crate::shortcuts::is_modifier(k)).then_some(k)
@@ -159,7 +158,6 @@ pub(crate) fn wheel(app: &mut LccApp, ui: &egui::Ui) -> bool {
             if let egui::Event::MouseWheel { unit, delta, .. } = e
                 && delta.is_finite()
             {
-
                 let d = if delta.y != 0.0 { delta.y } else { delta.x };
                 match unit {
                     egui::MouseWheelUnit::Point => points += d,

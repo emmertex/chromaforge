@@ -104,7 +104,6 @@ fn untranslated(h: &mut Headless, language: Locale) -> BTreeMap<String, Vec<Stri
     let mut found: BTreeMap<String, Vec<String>> = BTreeMap::new();
     h.app.ui.language = language;
     for (screen, steps) in screens() {
-
         h.app.ui.dialog = None;
         h.request("ui.key", json!({"key": "Escape"}), T);
         h.app.ui.left_panel = true;

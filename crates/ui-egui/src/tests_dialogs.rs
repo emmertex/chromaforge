@@ -246,8 +246,8 @@ fn alternatives_bar_shows_and_goes_back() {
 fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
     use crate::keyboard::{MenuChoice, Owner, menu_choice, owner};
     type Step = fn(&mut Headless);
-
-    let rows: [(&str, Step, Step); 28] = [
+    // (the ⌘/ shortcuts overlay closes on any key: `tests_module_help` checks that key runs nothing)
+    let rows: [(&str, Step, Step); 27] = [
         ("the quit question", |h| h.app.quit_prompt = Some(crate::QuitPrompt::Unsaved("changes not saved".into())), |h| h.app.quit_prompt = None),
         ("the settings-file notice", |h| h.app.notices.push("settings file unreadable".into()), |h| h.app.notices.clear()),
         (
@@ -297,18 +297,16 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
             |h| click(h, "button:cameraRollNotNow"),
         ),
         ("Plug-in Manager", |h| drop(h.app.run("plugins.manager", json!({"open": true})).unwrap()), |h| click(h, "plugin-manager:close")),
-        ("Plug-in Marketplace", |h| drop(h.app.run("plugins.marketplace", json!({"open": true})).unwrap()), |h| click(h, "plugin-marketplace:close")),
         (
             "the Marketplace's signer question",
             |h| {
                 h.app.run("plugins.marketplace", json!({"open": true})).unwrap();
                 crate::panels::marketplace::ask_signer();
             },
-
             |h| {
                 let (open, asking, _) = crate::panels::marketplace::showing();
                 assert!(open && !asking, "Esc answers the signer question and leaves the Marketplace open");
-                click(h, "plugin-marketplace:close");
+                click(h, "plugin-manager:close");
             },
         ),
         ("Install Plug-in", |h| crate::panels::plugins::show_for_test(&h.view.ctx, "approve"), |h| click(h, "button:pluginInstallCancel")),
@@ -377,8 +375,7 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         "the catalog chooser over the open library",
         "the Export sheet",
         "Plug-in Manager",
-        "Plug-in Marketplace",
-
+        // (Esc closes the manager under it, and the question with it)
         "a plug-in update's question",
         "Getting Started",
         "Edit In Presets",
@@ -408,7 +405,6 @@ fn every_window_that_waits_over_the_app_keeps_the_keys_from_the_photos() {
         );
     }
     for &(name, open, close) in &rows {
-
         let (mut h, active) = fresh();
         h.app.session.execute("photo.rate", &json!({"ids": [active.0], "rating": 0})).unwrap();
         h.app.session.execute("photo.flag", &json!({"ids": [active.0], "flag": "reject"})).unwrap();
@@ -657,7 +653,7 @@ fn the_marketplace_keeps_its_own_controls() {
     h.settle(T);
 
     let top = h.view.ctx.memory(|m| m.top_modal_layer()).map(|l| l.id);
-    assert_eq!(top, Some(egui::Id::new("plugin-marketplace").with("signer")), "the signer question holds the modal layer");
+    assert_eq!(top, Some(egui::Id::new("plugin-manager").with("signer")), "the signer question holds the modal layer");
     click(&mut h, "button:marketplaceSignerCancel");
     let (open, asking, _) = showing();
     assert!(open && !asking, "Cancel answers the question and leaves the Marketplace open");
@@ -713,7 +709,7 @@ fn holding_backslash_peeks_at_before_only_when_the_window_has_the_keys() {
         ("Find Duplicates", |h| drop(h.app.run("library.findDuplicates", json!({})).unwrap()), |h| h.app.duplicates = None),
         ("a Dialog", |h| drop(h.app.run("dialog.copySettings", json!({})).unwrap()), |h| h.app.ui.dialog = None),
         (
-            "Plug-in Marketplace",
+            "the Plug-in Manager's Marketplace tab",
             |h| drop(h.app.run("plugins.marketplace", json!({"open": true})).unwrap()),
             |h| drop(h.app.run("plugins.marketplace", json!({"open": false})).unwrap()),
         ),

@@ -6,7 +6,6 @@ use lcc_fetch::FileSpec;
 
 #[derive(Debug)]
 pub struct ModelInfo {
-
     pub key: &'static str,
 
     pub dir_name: &'static str,
@@ -38,7 +37,6 @@ pub struct Companion {
 }
 
 impl ModelInfo {
-
     pub fn size(&self) -> u64 {
         self.files.iter().chain(self.companions.iter().map(|c| &c.file)).filter_map(|f| f.size).sum()
     }
@@ -99,8 +97,8 @@ pub const DESCRIBE_FILES: &[FileSpec<'static>] = &[
     },
 ];
 
-/// OWLv2 (Apache-2.0 code and weights, by Google): finds boxes around what a Describe mask names,
-
+/// OWLv2 (Apache-2.0 code + weights, Google): boxes what a Describe mask names, SAM 2.1 segments them, so Describe
+/// works without SAM 3 (ported from OneSlips' fork, MASK-DESCRIBE). Trained on WebLI pseudo-labels; on-request download.
 pub const DESCRIBE: ModelInfo = ModelInfo {
     key: "describe",
     dir_name: "owlv2-base-patch16-ensemble",
@@ -169,8 +167,8 @@ pub const SCENE_FILES: &[FileSpec<'static>] = &[
     },
 ];
 
-/// EoMT-S (MIT code and weights, by the TU/e Mobile Perception Systems lab), trained on COCO
-
+/// EoMT-S (MIT code + weights, TU/e Mobile Perception Systems lab), trained on COCO panoptic (annotations CC BY 4.0,
+/// credited with the model; maintainer decision 2026-11-03: on-request download).
 pub const SCENE: ModelInfo = ModelInfo {
     key: "scene",
     dir_name: "eomt-s-coco",

@@ -76,7 +76,6 @@ fn rect_of(h: &Headless, id: &str) -> Option<egui::Rect> {
 
 #[test]
 fn calibrated_camera_colour_stays_while_the_photo_is_decoded_again() {
-
     let (mut h, _) = edit_panel(true);
     assert!(shown(&h));
     let below = rect_of(&h, "slider:light.exposure").expect("the Exposure slider");
@@ -109,7 +108,6 @@ fn contrast_mode_segmented_switch_toggles_between_luminance_and_rgb() {
 
 #[test]
 fn calibrated_camera_colour_row_is_kept_pending_on_a_photo_of_the_same_camera_not_yet_decoded() {
-
     let mut session = lcc_engine::Session::new();
     for (n, name) in [(1u64, "DSC_0001.NEF"), (2, "DSC_0002.NEF")] {
         let mut p = Photo::new(PhotoId(n), Source::File { path: format!("/photos/{name}") }, name, "NEF", 6048, 4032, "2026-10-18");

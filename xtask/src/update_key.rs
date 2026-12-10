@@ -312,7 +312,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-/// Shared test vector with `crates/updater/src/signature.rs`.
+    /// Shared test vector with `crates/updater/src/signature.rs`.
     #[test]
     fn the_shared_test_vector_matches_the_app() {
         // throwaway test key: seed [42; 32], never a release key

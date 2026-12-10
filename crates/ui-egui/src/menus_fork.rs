@@ -30,6 +30,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::quick_bar::COMMANDS)
         .chain(crate::help_link::COMMANDS)
         .chain(crate::onboarding::COMMANDS)
+        .chain(crate::video_ui::COMMANDS)
         .chain(crate::lrc_menus::SOON_COMMANDS.iter())
 }
 
@@ -52,7 +53,6 @@ const EDIT_SECTIONS: &[UiCommand] = &[
 
 #[cfg(not(target_arch = "wasm32"))]
 const PLUGIN_COMMANDS: &[UiCommand] = &[
-
     ("plugins.manager", "Plug-in Manager…", Some("Cmd+Alt+Shift+,"), "File>Plug-ins"),
     ("plugins.marketplace", "Plug-in Marketplace…", None, "File>Plug-ins"),
     ("plugins.marketplaceLink", "Open Marketplace Link", None, ""),
@@ -66,7 +66,6 @@ const PLUGIN_COMMANDS: &[UiCommand] = &[
 const PLUGIN_COMMANDS: &[UiCommand] = &[];
 
 pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
-
     if let Some(c) = crate::lrc_menus::coming_soon(id) {
         return Some(Err(format!("{} is coming soon", c.label)));
     }
@@ -136,12 +135,14 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
     if let Some(r) = crate::onboarding::run(app, id, p) {
         return Some(r);
     }
+    if let Some(r) = crate::video_ui::run(app, id, p) {
+        return Some(r);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(r) = crate::panels::tether_bar::run(app, id, p) {
         return Some(r);
     }
     Some(match id {
-
         "section.levels"
         | "section.toneEq"
         | "section.lensBlur"
@@ -184,7 +185,6 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"on": app.ui.settings.masks_detached}))
         }
         "view.gradingMode" => {
-
             let mode = match p.get("mode") {
                 None | Some(Value::Null) => app.ui.settings.grading_mode.next(),
                 Some(v) => match v.as_str().and_then(crate::state::GradingMode::parse) {
@@ -196,7 +196,6 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"mode": mode.id()}))
         }
         "view.colorReadout" | "view.colorReadoutRgb" | "view.colorReadoutHsl" | "view.colorReadoutLab" => {
-
             use crate::color_readout::ColorReadout;
             let format = match (id, p.get("format")) {
                 ("view.colorReadoutRgb", _) => ColorReadout::Rgb,
@@ -212,7 +211,6 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
             Ok(json!({"format": format.id()}))
         }
         "view.zoomLevel" => {
-
             const LEVELS: &str = "fit, fill, 1:4, 1:3, 1:2, 1:1, 2:1, 3:1, 4:1, 8:1 or 11:1";
             let Some(level) = p.get("level").and_then(Value::as_str) else {
                 return Some(Err(format!("view.zoomLevel: level is required ({LEVELS})")));
@@ -270,7 +268,10 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
                         lcc_develop::SpotMode::Remove => "heal",
                         lcc_develop::SpotMode::Heal => "clone",
                         lcc_develop::SpotMode::Clone => "fill",
-                        lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate | lcc_develop::SpotMode::Flat => "remove",
+                        lcc_develop::SpotMode::Fill
+                        | lcc_develop::SpotMode::Generate
+                        | lcc_develop::SpotMode::Flat
+                        | lcc_develop::SpotMode::Cable => "remove",
                     };
                     app.run("spot.update", json!({"index": i, "mode": next})).map(|_| json!({"mode": next}))
                 }
@@ -344,6 +345,7 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         .or_else(|| crate::duplicates_ui::enabled(app, id))
         .or_else(|| crate::comments_ui::enabled(app, id))
         .or_else(|| crate::face_menu::enabled(app, id))
-
+        .or_else(|| crate::video_ui::enabled(app, id))
+        // the choice exists only on macOS
         .or_else(|| (id == "app.backgroundClicks").then_some(cfg!(target_os = "macos")))
 }

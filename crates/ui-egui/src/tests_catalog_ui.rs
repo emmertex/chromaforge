@@ -73,6 +73,7 @@ fn new_open_and_open_recent_switch_libraries_and_keep_the_list() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Issue #871 (AC-1): however a library is opened, it heads File ▸ Open Recent and `app.recentLibraries`.
 #[test]
 fn every_way_of_opening_a_library_puts_it_first_in_file_libraries() {
     let root = temp("one-list");
@@ -185,19 +186,26 @@ fn choose_library_opens_the_launch_list() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Command ids of File's catalog items (Open Recent's and Catalog's included).
 fn file_libraries_ids(app: &LccApp) -> Vec<String> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(app);
     let file = &bar.iter().find(|(t, _)| t == "File").unwrap().1;
-
-    let recent = file.iter().find_map(|n| match n {
-        MenuNode::Submenu { label, children } if label == "Open Recent" => Some(children.clone()),
-        _ => None,
-    });
-    let Some(recent) = recent else { panic!("no Open Recent submenu in {file:?}") };
-    file.iter().chain(&recent).filter_map(|n| if let MenuNode::Item { id, .. } = n { Some(id.clone()) } else { None }).collect()
+    // File's catalog group: its items, plus the Open Recent and Catalog submenus'
+    let sub = |name: &str| {
+        let children = file.iter().find_map(|n| match n {
+            MenuNode::Submenu { label, children } if label == name => Some(children.clone()),
+            _ => None,
+        });
+        let Some(children) = children else { panic!("no {name} submenu in {file:?}") };
+        children
+    };
+    let (recent, catalog) = (sub("Open Recent"), sub("Catalog"));
+    file.iter().chain(&recent).chain(&catalog).filter_map(|n| if let MenuNode::Item { id, .. } = n { Some(id.clone()) } else { None }).collect()
 }
 
+/// Issue #871 (AC-5): the desktop's File ▸ Catalog backs the library up (into its backup folder) and says where; a
+/// host with its own backup (web build) shows only that one.
 #[test]
 fn file_libraries_backs_up_the_library_on_the_desktop() {
     let root = temp("backup");
@@ -325,4 +333,61 @@ fn refine_photos_asks_before_changing_flags() {
     assert_eq!(app.session.catalog.photo(first).unwrap().flag, lcc_catalog::Flag::Pick, "nothing changed yet");
     app.run("library.refine", json!({"confirmed": true})).unwrap();
     assert_eq!(app.session.catalog.photo(first).unwrap().flag, lcc_catalog::Flag::None);
+}
+
+/// File's catalog group in either layout: New and Open, Open Recent (only recent catalogs plus the list's own Remove /
+/// Clear), then Catalog (everything acting on the open one).
+#[test]
+fn file_splits_recent_catalogs_from_the_actions_on_the_open_catalog() {
+    use crate::menubar::MenuNode;
+    let root = temp("file-split");
+    let mut app = app_in(&root.join("First"));
+    let mut groups = Vec::new();
+    for modern in [false, true] {
+        app.ui.modern.enabled = modern;
+        let bar = crate::menubar::menu_bar(&app);
+        let file = &bar.iter().find(|(t, _)| t == "File").expect("File menu").1;
+        let heads: Vec<String> = file
+            .iter()
+            .filter(|n| !matches!(n, MenuNode::Separator))
+            .take(4)
+            .map(|n| match n {
+                MenuNode::Item { id, .. } => id.clone(),
+                MenuNode::Submenu { label, .. } => format!("{label} ▸"),
+                MenuNode::Separator => String::new(),
+            })
+            .collect();
+        assert_eq!(
+            heads,
+            ["app.newLibrary", "app.openLibrary", "Open Recent ▸", "Catalog ▸"],
+            "File starts with the catalog group (modern: {modern})"
+        );
+        let ids = |label: &str| -> Vec<String> {
+            let Some(MenuNode::Submenu { children, .. }) = file.iter().find(|n| matches!(n, MenuNode::Submenu { label: l, .. } if l == label)) else {
+                panic!("no {label} submenu (modern: {modern})");
+            };
+            children
+                .iter()
+                .filter_map(|n| match n {
+                    MenuNode::Item { id, .. } => Some(id.clone()),
+                    MenuNode::Submenu { label, .. } => Some(format!("{label} ▸")),
+                    MenuNode::Separator => None,
+                })
+                .collect()
+        };
+        let recent = ids("Open Recent");
+        for id in &recent {
+            assert!(
+                ["app.openLibrary", "app.recentLibraries", "app.clearRecentLibraries", "Remove from List ▸"].contains(&id.as_str()),
+                "Open Recent holds only recent catalogs and the list's own items, found {id} (modern: {modern})"
+            );
+        }
+        let catalog = ids("Catalog");
+        for id in ["dialog.exportCatalog", "catalog.backup", "catalog.checkIntegrity", "library.compact", "app.renameLibrary"] {
+            assert!(catalog.iter().any(|c| c == id), "Catalog ▸ lists {id} (modern: {modern}): {catalog:?}");
+        }
+        assert!(!file.iter().any(|n| matches!(n, MenuNode::Submenu { label, .. } if label == "Libraries")), "no Libraries submenu is left");
+        groups.push((heads, recent, catalog));
+    }
+    assert_eq!(groups[0], groups[1], "the Modern and Classic layouts share one File catalog group");
 }

@@ -8,14 +8,12 @@ pub(crate) const TAP: f64 = 0.4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpaceHand {
-
     since: f64,
 
     used: bool,
 }
 
 pub(crate) fn tool_owns_pointer(app: &LccApp) -> bool {
-
     let panel = !app.ui.fullscreen && matches!(app.ui.right, RightPanel::Masking | RightPanel::Remove | RightPanel::RedEye);
     let picker =
         matches!(app.ui.tool.as_str(), "wbPicker" | "fringe" | "colorRange" | "pointColor" | "maskPointColor" | "maskRecolor" | "maskRecolorFrom")

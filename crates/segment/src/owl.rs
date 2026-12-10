@@ -292,7 +292,6 @@ fn attention(qkv: &[f32], n: usize, hidden: usize, heads: usize, causal: bool) -
 }
 
 pub struct Owl {
-
     patch: Dense,
     class_embedding: Vec<f32>,
     positions: Vec<f32>,
@@ -316,7 +315,6 @@ pub struct Owl {
 }
 
 pub struct OwlEncoded {
-
     class_embeds: Vec<f32>,
     shift: Vec<f32>,
     scale: Vec<f32>,
@@ -325,7 +323,6 @@ pub struct OwlEncoded {
 }
 
 impl OwlEncoded {
-
     pub fn len(&self) -> usize {
         self.boxes.len()
     }
@@ -344,7 +341,6 @@ impl OwlEncoded {
 }
 
 impl Owl {
-
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_inner(dir).map_err(|e| match e {
             Error::Model(m) => Error::Message(format!("OWLv2 model: {m}")),
@@ -547,7 +543,6 @@ mod tests {
 
     #[test]
     fn boxes_come_back_to_the_unpadded_image() {
-
         let r = unpad_box([0.5, 0.25, 0.5, 0.5], 200, 100, 200);
         assert_eq!(r, [0.25, 0.0, 0.75, 1.0]);
 
@@ -576,7 +571,6 @@ mod tests {
 
     #[test]
     fn preprocessing_pads_and_normalizes() {
-
         let rgb = vec![255u8; 64 * 32 * 3];
         let (px, side) = preprocess(&rgb, 64, 32).unwrap();
         assert_eq!((px.len(), side), (3 * OWL_INPUT * OWL_INPUT, 64));
@@ -599,7 +593,6 @@ mod tests {
 
     #[test]
     fn causal_attention_sees_only_earlier_tokens() {
-
         let (n, hidden) = (3, 2);
         let mut qkv = vec![0f32; n * 3 * hidden];
         for t in 0..n {

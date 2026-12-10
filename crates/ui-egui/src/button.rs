@@ -5,7 +5,6 @@ use crate::theme::Tokens;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kind {
-
     Primary,
 
     #[default]
@@ -18,7 +17,6 @@ pub enum Kind {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Size {
-
     Small,
 
     #[default]
@@ -172,7 +170,6 @@ pub struct Button<'a> {
 }
 
 impl<'a> Button<'a> {
-
     pub fn new(text: &'a str) -> Self {
         Button {
             text: Some(text),
@@ -263,7 +260,6 @@ impl<'a> Button<'a> {
     }
 
     fn font(&self, t: &Tokens) -> egui::FontId {
-
         match self.kind {
             Kind::Primary | Kind::Danger => t.semibold(self.size.text()),
             Kind::Secondary | Kind::Ghost => t.font(self.size.text()),
@@ -279,7 +275,6 @@ impl<'a> Button<'a> {
         let h = self.size.height();
         let text_w = self.galley(ui).map_or(0.0, |g| g.size().x);
         let w = match (self.icon.is_some(), text_w > 0.0) {
-
             (true, false) => h,
             (true, true) => self.size.padding() * 2.0 + self.size.icon() + self.size.gap() + text_w,
             (false, _) => self.size.padding() * 2.0 + text_w,
@@ -312,7 +307,6 @@ impl<'a> Button<'a> {
             if !enabled {
                 Sense::hover()
             } else if self.busy {
-
                 Sense::focusable_noninteractive()
             } else {
                 Sense::click()

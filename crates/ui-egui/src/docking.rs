@@ -44,7 +44,6 @@ impl Panel {
 }
 
 fn permissions(panel: &Panel) -> Permissions {
-
     if *panel == Panel::Canvas { Permissions { accepts_splits: true, ..Permissions::PROTECTED } } else { Permissions::default() }
 }
 
@@ -136,7 +135,6 @@ fn reveal(workspace: &mut Workspace, panel: Panel) -> Result<(), String> {
     set_visible(workspace, panel, true)?;
     apply(workspace, Action::Activate { panel })?;
     if workspace.layout.panel_state(&panel) != PanelState::Front {
-
         let _ = apply(workspace, Action::SetMinimized { panel, minimized: false });
     }
     Ok(())
@@ -213,7 +211,6 @@ pub(crate) fn exposed(app: &crate::LccApp, panel: Panel) -> bool {
 
 pub(crate) fn reveal_command(app: &mut crate::LccApp, id: &str) -> Result<(), String> {
     let panel = if id == "app.showInFolders" || id == "panel.presets" && crate::panels::presets::shown(app) {
-
         Some(Panel::Library)
     } else if (id.starts_with("panel.") && id != "panel.close" && id != "panel.presets"
         || id.starts_with("section.")

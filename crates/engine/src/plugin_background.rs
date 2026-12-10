@@ -467,7 +467,9 @@ fn serve() {
             planned = Some((generation, now));
             service.plan(&background_plan(), now);
         }
-        let due = service.due(now);
+        // while quitting nothing new starts (due work stays due, unrun)
+        let quitting = TO.lock().unwrap_or_else(PoisonError::into_inner).as_ref().is_some_and(BackgroundTo::quitting);
+        let due = if quitting { Vec::new() } else { service.due(now) };
         if !due.is_empty() {
             let to = TO.lock().unwrap_or_else(PoisonError::into_inner).clone();
             for d in due {

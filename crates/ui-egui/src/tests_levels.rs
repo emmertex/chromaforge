@@ -155,7 +155,6 @@ fn the_midtone_dot_and_markers_share_the_plot_width() {
 
 #[test]
 fn settings_saved_by_main_show_and_open_the_levels_section() {
-
     let saved = json!({"active": "mine", "user": [{"id": "mine", "name": "Mine", "groupsOff": ["detail", "retouch"], "hidden": [], "custom": [], "witchcraft": false}]});
     let mut h = demo();
     h.app.ui.settings.tool_profiles = crate::tool_profiles::ToolProfiles::from_value(&saved);

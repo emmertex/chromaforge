@@ -198,10 +198,7 @@ pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
             ),
             &["crop"],
         ),
-        (
-            masks_page(),
-            &["masking"],
-        ),
+        (masks_page(), &["masking"]),
         (
             Page::new(
                 "Brush",

@@ -63,7 +63,6 @@ pub enum Shown {
 }
 
 impl EyeStrip {
-
     pub fn report(&self, key: u64) -> Option<Arc<EyeReport>> {
         self.results.get(&key).and_then(|(r, _)| r.as_ref().ok()).cloned()
     }
@@ -368,7 +367,6 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
     let band_h = rows_shown as f32 * row_h + gap * 0.5;
     let band = Rect::from_min_size(pos2(canvas.center().x - band_w / 2.0, message_top(canvas, app.activity_bottom) + 6.0), vec2(band_w, band_h));
     if scrollable {
-
         let wheel = ui.input(|i| {
             if i.pointer.hover_pos().is_some_and(|p| band.contains(p)) {
                 i.events.iter().map(|e| if let egui::Event::MouseWheel { delta, .. } = e { delta.y } else { 0.0 }).sum::<f32>()
@@ -407,7 +405,6 @@ fn thumbs(app: &mut LccApp, ui: &mut egui::Ui, canvas: Rect, key: u64) {
     p.rect_filled(band, 8.0, Color32::from_black_alpha(175));
     register(ui.ctx(), "eyes:strip", band);
     if scrollable {
-
         let track = scroll_track(band);
         let a = track.top() + track.height() * first_row as f32 / rows_all as f32;
         let b = (a + track.height() * rows_shown as f32 / rows_all as f32).min(track.bottom());

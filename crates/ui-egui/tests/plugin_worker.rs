@@ -24,7 +24,6 @@ fn slow_hook(id: &str, spins: u32) -> Vec<u8> {
 
 #[test]
 fn export_hooks_run_off_the_ui_thread_with_an_activity_row() {
-
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let dir = lcc_testkit::TempDir::new("plugin-worker");
     std::fs::create_dir_all(&dir).unwrap();

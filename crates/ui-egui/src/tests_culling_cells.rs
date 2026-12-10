@@ -53,7 +53,6 @@ fn compact_grid_cells_and_the_compact_filmstrip_carry_their_marks_in_a_strip() {
             assert!(marks.bottom() >= cell.bottom() - 2.0, "{view:?}: at its bottom");
             assert!(marks.height() >= 12.0, "{view:?}: tall enough to read: {marks:?}");
             if view == ViewMode::PhotoGrid {
-
                 assert!((cell.width() - classic.width()).abs() < 1.0 || cell.height() > classic.height(), "{classic:?} → {cell:?}");
             }
             run(&mut h, "view.compactLayout", json!({"on": false}));

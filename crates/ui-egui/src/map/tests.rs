@@ -1,4 +1,3 @@
-
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::time::Duration;
@@ -834,4 +833,98 @@ fn saved_location_names_that_would_overlap_are_left_out_until_there_is_room() {
     run(&mut h, "map.view", json!({"lat": 40.656, "lon": -4.70, "zoom": 13}));
     h.settle(SETTLE);
     assert!(shown(&h, "Small place here") && !shown(&h, "Big place here"));
+}
+
+/// The Map module on fake tiles with the left edge switched on.
+fn map_with_left_column() -> Headless {
+    let mut h = map_on_fake_tiles();
+    run(&mut h, "panel.toggle", json!({"edge": "left", "show": true}));
+    h.settle(SETTLE);
+    h
+}
+
+#[test]
+fn the_left_column_shows_catalog_folders_and_collections_and_follows_the_edge_switch() {
+    let mut h = map_with_left_column();
+    let canvas_with = |h: &Headless| widget(h, "map:canvas").unwrap();
+    let col = widget(&h, "map:left").expect("Map draws a left column");
+    for p in ["catalog", "folders", "collections"] {
+        assert!(widget(&h, &format!("classicPanel:{p}")).is_some(), "{p} is in the column");
+    }
+    assert!(widget(&h, "classicPanel:navigator").is_none(), "no Navigator yet");
+    assert!(widget(&h, "button:leftBar-import").is_none() && widget(&h, "button:leftBar-export").is_none(), "no Import / Export bar");
+    assert!(canvas_with(&h).left() >= col.right() - 0.5, "the map starts right of the column");
+    run(&mut h, "panel.toggle", json!({"edge": "left", "show": false}));
+    assert!(widget(&h, "map:left").is_none(), "hiding the left edge hides the column");
+    assert!(canvas_with(&h).left() < col.right(), "the map takes the room back");
+    run(&mut h, "panel.toggle", json!({"edge": "left", "show": true}));
+    assert!(widget(&h, "map:left").is_some(), "showing it brings the column back");
+}
+
+#[test]
+fn choosing_a_source_in_the_column_changes_the_photos_on_the_map() {
+    let mut h = map_with_left_column();
+    let all = h.app.session.visible_cloned().len();
+    let r = h.request("ui.clickWidget", json!({"id": "source:picks"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let picks = h.app.session.visible_cloned().len();
+    assert!(picks < all, "Picks shows fewer photos than All Photographs ({picks} vs {all})");
+    let r = h.request("ui.clickWidget", json!({"id": "source:all"}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    assert_eq!(h.app.session.visible_cloned().len(), all);
+}
+
+#[test]
+fn a_pin_still_drags_with_the_left_column_open() {
+    let mut h = map_with_left_column();
+    assert!(widget(&h, "map:left").is_some());
+    let id = h.app.session.visible_cloned()[0].0;
+    let canvas = widget(&h, "map:canvas").unwrap();
+    let to = canvas.center();
+    run(&mut h, "map.geotagAt", json!({"ids": [id], "x": to.x, "y": to.y}));
+    h.settle(SETTLE);
+    let gps = h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().meta.gps.expect("geotagged");
+    let r = h.request("ui.dragWidget", json!({"id": format!("map:pin:{id}"), "dx": 100.0, "dy": 0.0, "steps": 12}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let moved = h.app.session.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().meta.gps.unwrap();
+    assert!(moved.1 > gps.1 + 0.005, "the pin dragged east: {gps:?} → {moved:?}");
+}
+
+#[test]
+fn choosing_a_collection_in_the_column_changes_the_photos_on_the_map() {
+    let mut h = map_with_left_column();
+    let all = h.app.session.visible_cloned().len();
+    let row =
+        h.app.widgets.iter().map(|(w, _)| w.clone()).find(|w| w.starts_with("source:album:")).expect("the demo has a collection row in the column");
+    let r = h.request("ui.clickWidget", json!({"id": row}), T);
+    assert_eq!(r["ok"], true, "{r}");
+    h.settle(SETTLE);
+    let shown = h.app.session.visible_cloned().len();
+    assert!(shown > 0 && shown < all, "a collection shows its own photos ({shown} of {all})");
+}
+
+/// Column header hiding mode sets the left edge: column hidden + Auto Hide: a click at the window's left edge
+/// reveals it; leaving hides it again.
+#[test]
+fn auto_hide_brings_the_maps_left_column_back_on_a_click_at_the_edge() {
+    let mut h = map_with_left_column();
+    run(&mut h, "panel.toggle", json!({"edge": "left", "show": false}));
+    run(&mut h, "panel.autoHide", json!({"edge": "left", "on": true}));
+    assert!(h.app.ui.auto_hide.left && !h.app.ui.auto_hide.right, "Auto Hide is set on the left edge only");
+    assert!(widget(&h, "map:left").is_none(), "hidden: no column");
+    h.request("ui.move", json!({"x": 1.0, "y": 450.0}), T);
+    h.step();
+    h.step();
+    assert!(widget(&h, "map:left").is_none(), "hovering does not bring it back");
+    h.request("ui.click", json!({"x": 1.0, "y": 450.0}), T);
+    h.step();
+    h.step();
+    assert!(widget(&h, "map:left").is_some(), "a click at the left edge shows Map's column");
+    h.request("ui.move", json!({"x": 900.0, "y": 450.0}), T);
+    h.step();
+    h.step();
+    assert!(widget(&h, "map:left").is_none(), "leaving it hides the column again");
 }

@@ -33,7 +33,6 @@ fn rect(h: &Headless, id: &str) -> egui::Rect {
 
 #[test]
 fn settings_rows_keep_their_controls_in_line_and_a_short_path_has_no_tooltip() {
-
     let mut h = demo([1600.0, 1000.0]);
 
     {
@@ -44,7 +43,6 @@ fn settings_rows_keep_their_controls_in_line_and_a_short_path_has_no_tooltip() {
     }
 
     {
-
         show(&mut h, "general");
         assert!(h.painted_text().iter().any(|text| text == "In memory (nothing is saved)"), "it is all there");
         let before = h.painted_text().len();

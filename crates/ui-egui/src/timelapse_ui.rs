@@ -10,11 +10,8 @@ use crate::pick::{PickRequest, Picked};
 use crate::state::Dialog;
 
 #[cfg(not(target_arch = "wasm32"))]
-pub const COMMANDS: &[crate::menus::UiCommand] = &[
-    ("dialog.timelapse", "Timelapse Video…", None, "File>More Exports"),
-
-    ("app.timelapse", "Export Timelapse Video", None, ""),
-];
+pub const COMMANDS: &[crate::menus::UiCommand] =
+    &[("dialog.timelapse", "Timelapse Video…", None, "File>More Exports"), ("app.timelapse", "Export Timelapse Video", None, "")];
 #[cfg(target_arch = "wasm32")]
 pub const COMMANDS: &[crate::menus::UiCommand] = &[];
 

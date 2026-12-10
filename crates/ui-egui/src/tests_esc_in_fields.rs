@@ -49,7 +49,6 @@ fn settings_tab(modern: bool, page: &str) -> Headless {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum First {
-
     LeavesTheField,
 
     ClosesTheDialog,

@@ -1,4 +1,3 @@
-
 use egui::{Color32, Pos2, Rect, Sense, pos2, vec2};
 use lcc_sync::pill::{Depth, Location, Pill, Status};
 

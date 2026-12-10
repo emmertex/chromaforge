@@ -49,7 +49,24 @@ let photo = batch.child("denoise", "AI Denoise"); // or Activity::start_child(pa
 - `firstFailure` shown on hover; `etaMs` computed from per-item time after first item finishes (excludes startup/model load).
 - Dropping batch emits `BatchSummary` (`activity.list` → `finished`) shown once unless `reports_itself()`.
 
-## Scheduler priority (`crates/engine/src/sched.rs`)
+## Per-photo analyses queue behind one row (`analysis_pool`)
+
+Imports/presets ask for one analysis per photo (Smooth Skin's skin finder, Retouch's teeth finder). No thread + row
+each: `Session::segment_skin_later` / `segment_parts_later` submit to `crates/engine/src/analysis_pool.rs`, ≤2 workers
+per analysis, **one** activity row ("Finding skin · 120 of 748"; not cancellable: writes nothing, the UI thread applies
+results). The on-screen photo jumps the queue; workers and row go when the queue empties. A per-photo analysis that can
+be asked for hundreds of photos uses a `Pool`, not `std::thread::spawn` + `activity.start`.
+
+## Stop all
+
+The activity stack ends with **Stop all** (`activity.cancel {all: true}`, `Session::stop_background`): forgets the
+import finish (memory + `import-finishing.json`, so a restart doesn't resume it), drops every queued analysis, pauses
+scans that keep their queue (faces, search indexing; Resume continues), asks every other cancellable row to stop.
+Only sets flags/empties queues, so the window never waits. A row that can't be stopped says why
+(`Cancel::MustFinish` / `Cancel::Drop`) and has no ✕. A finish also counts as stopped when ✕ is pressed on one of its
+rows (previews', AI masks', skin queue's).
+
+## Who goes first
 
 1. **On-screen**: selected photo & neighbors (loupe, grid, filmstrip).
 2. **User batches** (`sched::USER_BATCH_KINDS`, e.g. export, import, merge, AI Denoise) & user-requested preview builds (start from active photo, wait on export, yield ≤0.6 s per photo to rank 1).

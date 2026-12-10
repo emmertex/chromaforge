@@ -121,17 +121,10 @@ enum Kind {
     Unary(Unary),
     Pad(Pad),
     Transpose(Transpose),
-    Softmax {
-        inner: usize,
-        beta: f32,
-    },
+    Softmax { inner: usize, beta: f32 },
     Sum(Sum),
     Resize(Resize),
-    Concat {
-        outer: usize,
-        inners: Vec<usize>,
-        post: Post,
-    },
+    Concat { outer: usize, inners: Vec<usize>, post: Post },
     Copy,
 }
 

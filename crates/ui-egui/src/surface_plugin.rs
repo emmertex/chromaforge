@@ -11,7 +11,6 @@ use lcc_surface as ls;
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginStatus {
-
     pub host: Option<String>,
 
     pub installed: Option<String>,
@@ -22,7 +21,6 @@ pub struct PluginStatus {
 }
 
 impl PluginStatus {
-
     pub fn can_install(&self) -> bool {
         self.host.is_some() && self.package.is_some()
     }
@@ -40,7 +38,6 @@ fn version_key(v: &str) -> Vec<u64> {
 }
 
 pub trait PluginInstaller: Send + Sync {
-
     fn name(&self) -> String;
     fn status(&self) -> PluginStatus;
 

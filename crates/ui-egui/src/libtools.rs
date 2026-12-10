@@ -10,7 +10,6 @@ use crate::LccApp;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PaintKind {
-
     Keywords,
 
     Label,
@@ -79,7 +78,6 @@ pub struct Painter {
 }
 
 impl Painter {
-
     pub fn new(kind: PaintKind, value: &str) -> Result<Painter, String> {
         let value = value.trim();
         let ok = match kind {
@@ -159,7 +157,6 @@ fn keywords(value: &str) -> Vec<String> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CellStyle {
-
     #[default]
     Compact,
 
@@ -169,7 +166,6 @@ pub enum CellStyle {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct LibTools {
-
     pub metadata_preset: String,
     pub cell_style: CellStyle,
 
@@ -217,7 +213,6 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     Some(match id {
         "tool.painter" => painter_command(app, p),
         "tool.keywordPainter" => {
-
             let k = p.get("keyword").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty());
             painter_command(app, &json!({"kind": "keywords", "value": k, "stop": k.is_none()}))
         }
@@ -434,7 +429,6 @@ fn value_editor(app: &mut LccApp, ui: &mut egui::Ui, painter: &Painter, next: &m
             }
         }
         PaintKind::Settings => {
-
             let presets = &app.session.presets;
             let current = presets.iter().find(|m| m.id == painter.value).map(|m| m.name.clone()).unwrap_or_else(|| painter.value.clone());
             let r = egui::ComboBox::from_id_salt("painter-value")

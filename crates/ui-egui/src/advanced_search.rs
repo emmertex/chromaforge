@@ -113,8 +113,8 @@ fn draft_group(
     Ok(q)
 }
 
-/// Where a category's open/closed state lives: a global id, not one derived from the parent
-
+/// Category open/closed state id: global, not parent-derived. The body switches scope↔scroll area as its height crosses
+/// the room left (`ModalLayout::body`), changing every parent-derived id, so `CollapsingHeader` state was lost.
 fn section_state_id(id: &str) -> egui::Id {
     egui::Id::new(("advanced-search-section", id))
 }
@@ -456,7 +456,6 @@ pub struct Choices {
 }
 
 impl Choices {
-
     pub fn of(catalog: &lcc_catalog::Catalog) -> Self {
         let fields = ["camera", "lens", "format", "keyword", "person"];
         let mut seen: [std::collections::BTreeMap<String, String>; 5] = Default::default();

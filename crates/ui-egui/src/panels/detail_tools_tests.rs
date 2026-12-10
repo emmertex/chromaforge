@@ -1,4 +1,3 @@
-
 use egui::{Rect, pos2, vec2};
 use lcc_develop::{DevelopSettings, MaskShape};
 use lcc_geom::Point;

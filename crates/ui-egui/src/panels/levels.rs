@@ -1,4 +1,3 @@
-
 use std::hash::{Hash, Hasher};
 
 use egui::{Align, Color32, Layout, Pos2, Rect, Sense, Stroke, UiBuilder, pos2, vec2};

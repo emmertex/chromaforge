@@ -37,7 +37,6 @@ fn check_bar_clear(h: &Headless, id: &str, what: &str) {
 
 #[test]
 fn no_menu_or_submenu_covers_the_menu_bar() {
-
     let sizes = [[1280.0, 703.0], [1160.0, 560.0]];
     let mut submenus = 0;
     for size in sizes {

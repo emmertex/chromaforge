@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Rect, Sense, pos2, vec2};
@@ -840,6 +839,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     lcc_develop::SpotMode::Fill => "Content-Aware",
                     lcc_develop::SpotMode::Generate => "Generative",
                     lcc_develop::SpotMode::Flat => "Even Out",
+                    lcc_develop::SpotMode::Cable => "Cable",
                 };
                 super::edit::sub_title(
                     ui,
@@ -864,6 +864,7 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 lcc_develop::SpotMode::Clone => "clone",
                 lcc_develop::SpotMode::Generate => "generate",
                 lcc_develop::SpotMode::Flat => "flat",
+                lcc_develop::SpotMode::Cable => "cable",
             };
             if let Some(new_mode) = mode_segmented_bar(ui, "selSpotMode", cur_mode) {
                 let _ = app.run("spot.update", json!({"index": i, "mode": new_mode}));
@@ -875,7 +876,10 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                 ui.spacing_mut().item_spacing.x = 8.0;
 
                 if sp.source_offset.is_some()
-                    && !matches!(sp.mode, lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate | lcc_develop::SpotMode::Flat)
+                    && !matches!(
+                        sp.mode,
+                        lcc_develop::SpotMode::Fill | lcc_develop::SpotMode::Generate | lcc_develop::SpotMode::Flat | lcc_develop::SpotMode::Cable
+                    )
                 {
                     let tip_ref = crate::widgets::command_tooltip(ui, "Refresh Source", Some("/"));
                     let r_ref = crate::widgets::icon_button_named(
@@ -932,6 +936,32 @@ fn remove(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
             });
         });
     }
+    // Special: one click selects the wires, cables and cords as editable Cable spots
+    padded(ui, |ui| {
+        super::edit::sub_title(ui, crate::i18n::tr("Special"));
+        if text_button(ui, "cableRemover", crate::i18n::tr("Cable Remover"), false)
+            .on_hover_text(crate::i18n::tr(
+                "Find the wires, cables and cords in the photo and rebuild each line from its surroundings, with the photo's own grain",
+            ))
+            .clicked()
+        {
+            match app.run("spot.cableDetect", json!({})) {
+                Ok(r) => {
+                    let n = r.field("found").as_u64().unwrap_or(0);
+                    app.toast(ui.ctx(), crate::i18n::tr_format!("Removing {n} cable{}", if n == 1 { "" } else { "s" }, n = n));
+                }
+                Err(e) => app.toast_error(ui.ctx(), e),
+            }
+        }
+        let on = app.ui.tool == "cable";
+        if text_button(ui, "cableBrush", crate::i18n::tr("Cable Brush"), on)
+            .on_hover_text(crate::i18n::tr("Brush along a cable: the stroke snaps onto the line and rebuilds it"))
+            .clicked()
+        {
+            app.ui.tool = if on { String::new() } else { "cable".into() };
+        }
+    });
+    // Visualize Spots (A): black/white high-pass view making dust and specks stand out
     padded(ui, |ui| {
         let mut v = app.ui.visualize_spots;
         if ui.checkbox(&mut v, crate::i18n::tr("Visualize Spots (A)")).changed() {
@@ -1468,7 +1498,7 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     crate::panels::dialogs::prompt(app, "Rename Version", "Version name", &v.name, "version.rename", json!({"index": i}), "name");
                 }
                 if ui.button(crate::i18n::tr("Set as Before")).clicked() {
-                    let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "name": v.name}));
+                    let _ = app.run("beforeAfter.setBefore", set_before_version_params(i));
                 }
                 ui.separator();
                 if ui.button(crate::i18n::tr("Delete")).clicked() {
@@ -1621,6 +1651,12 @@ fn history_row_ui(ui: &mut egui::Ui, t: &Tokens, text: &str, icon: Icon, row: Hi
     (r, resp)
 }
 
+/// "Set as Before" on version `i`: by its position, which is unique (version names are not).
+fn set_before_version_params(i: usize) -> serde_json::Value {
+    json!({"source": "version", "index": i})
+}
+
+/// The context menu of History step `i` (labelled `label`).
 fn step_menu(app: &mut LccApp, resp: &egui::Response, label: &str, i: usize) {
     crate::widgets::context_menu(resp, |ui| {
         if ui.button(crate::i18n::tr("Copy History Step Settings to Before")).clicked() {
@@ -1647,6 +1683,25 @@ pub(crate) fn cmd_icon(app: &LccApp, ui: &mut egui::Ui, id: &str, icon: Icon, la
 
 #[cfg(test)]
 mod tests {
+    /// "Set as Before" picks the version that was clicked even when another has the same name.
+    #[test]
+    fn set_as_before_addresses_the_clicked_version_by_index() {
+        let mut s = lcc_engine::Session::with_demo();
+        s.execute("develop.set", &serde_json::json!({"values": {"light.exposure": 1.0}})).unwrap();
+        s.execute("version.create", &serde_json::json!({"name": "Snap"})).unwrap();
+        s.execute("develop.set", &serde_json::json!({"values": {"light.exposure": -1.0}})).unwrap();
+        s.execute("version.create", &serde_json::json!({"name": "Snap"})).unwrap();
+        let exposure = |s: &lcc_engine::Session| {
+            let p = s.catalog.photo(s.active().unwrap()).unwrap();
+            s.before_settings(p).light.exposure
+        };
+        for (i, expect) in [(1, -1.0), (0, 1.0)] {
+            s.execute("beforeAfter.setBefore", &super::set_before_version_params(i)).unwrap();
+            assert_eq!(exposure(&s), expect, "version {i}");
+        }
+    }
+
+    // Feature: the History panel greys out the steps after the cursor
     #[test]
     fn history_rows_after_the_cursor_are_greyed() {
         use super::{HistoryRow, history_row};

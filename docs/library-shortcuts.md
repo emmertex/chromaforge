@@ -19,7 +19,7 @@ Shortcuts for Photo Grid and Square Grid (public Lightroom Classic reference beh
 | `Home` / `End` | Select first / last photo | Grid only; listed under Fixed keys |
 | `Shift` / `Ctrl+Shift` + arrows | Extend selection to prev/next cell or row above/below | Grid only; never deselects; stops at top/bottom row |
 
-## Behavior Rules
+Enter opens the active photo without changing the selection. Text fields, dialogs and open popups keep the key; a custom Enter binding takes precedence. In Detail, Enter is a tool's Done (Crop, Remove, Red Eye, Masking); on a video clip with no tool open it gives the clip's playback controls Space and the arrow keys, and takes them back ([video.md](video.md)).
 
 - **Scope & modifiers:** Grid keys act on all selected photos (1 Undo/Redo step); Compare & Survey act on active photo. Auto Advance advances once (even with `Shift` held) and stops on last photo. Shifted number keys use physical digit key (`!` → `Shift+1`); letters follow layout. Text fields, dialogs, and popups consume input first; custom bindings in **Help → Keyboard Shortcuts** take precedence.
 - **Colour labels:** Overlay notification (*Settings → Notifications → Image and Library edits*) reports label/custom name (no toast). Shown on square-grid surround, photo-grid footer, and Detail filmstrip surround (keeps white active outline).

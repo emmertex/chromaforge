@@ -13,7 +13,6 @@ pub const BATCH: usize = 500;
 
 #[derive(Clone, Debug, Default)]
 pub struct OriginalsState {
-
     library: Option<u64>,
 
     tried: HashSet<PhotoId>,
@@ -83,7 +82,6 @@ pub fn tick(app: &mut LccApp) {
     }
     let state = &mut app.ui.originals;
     if state.total == 0 {
-
         let unread = read_originals::count_unread(&app.session.catalog);
         let tried_unread = state.tried.iter().filter(|id| app.session.catalog.photo(**id).is_some_and(|p| read_originals::is_unread(p))).count();
         state.total = unread.saturating_sub(tried_unread).max(batch.len()) as u64;

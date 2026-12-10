@@ -366,14 +366,19 @@ pub fn window_for_reads_checked_with(
 /// fill reads the spot's surroundings (2 radii); clone, heal and remove read their tone ring (1.5 radii).
 /// [`layout`] adds it to the box, and [`spot_reads`] (so the window growth of [`window_for_reads_checked_with`]) takes the box from there.
 fn box_pad(spot: &Spot) -> f32 {
-    if synthesises(spot) { 2.0 } else { 1.5 }
+    match spot.mode {
+        // a cable is thin: the fill reads grain from beside it, well off
+        SpotMode::Cable => 12.0,
+        _ if synthesises(spot) => 2.0,
+        _ => 1.5,
+    }
 }
 
 /// Whether `spot` is rebuilt from its surroundings (content-aware synthesis) rather than copied from
 /// one source: Fill, Generate and a Remove spot without a source. (A Generate spot is laid out as a fill, which is what
 /// [`apply`] would draw; the render skips one whose patch is not there, so it changes nothing until it is.)
 pub fn synthesises(spot: &Spot) -> bool {
-    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate) || (spot.mode == SpotMode::Remove && stored_source(spot).is_none())
+    matches!(spot.mode, SpotMode::Fill | SpotMode::Generate | SpotMode::Cable) || (spot.mode == SpotMode::Remove && stored_source(spot).is_none())
 }
 
 /// Whether `spot` copies its pixels from a source patch: Clone, Heal and a Remove with a source. Fill and Generate
@@ -586,6 +591,37 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bo
     for (d, v) in src.iter_mut().zip(pixels) {
         *d = v.map(|c| c * c);
     }
+}
+
+/// Cable spot fill (`lcc_cable::fill`): thin `hole` rebuilt smooth across the line with its sides' grain. `src` ends
+/// up holding the whole box (pixels outside the hole unchanged).
+fn fill_cable(src: &mut [[f32; 3]], tgt: &[[f32; 3]], hole: &[bool], bw: usize, bh: usize, seed: u64) {
+    let flat: Vec<f32> = tgt.iter().flatten().copied().collect();
+    let out = lcc_cable::fill(bw, bh, &flat, hole, seed);
+    let (pixels, _) = out.as_chunks::<3>();
+    for (d, v) in src.iter_mut().zip(pixels) {
+        *d = *v;
+    }
+}
+
+/// Dabs extending a cable's stroke three radii past both ends along its direction. A stroke often stops partway along
+/// a cable; reading the cable just past it as surroundings smeared its colour into the end. Only widens what the fill
+/// solves: the stroke's alpha still decides which pixels change.
+fn past_the_ends(pts: &[(f32, f32)], reach: f32) -> Vec<(f32, f32)> {
+    let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return Vec::new() };
+    // end direction: from the nearest dab two radii back along the stroke
+    let far = |end: (f32, f32), q: &(f32, f32)| (q.0 - end.0).hypot(q.1 - end.1) >= 2.0 * reach;
+    let ends = [(first, pts.iter().find(|q| far(first, q))), (last, pts.iter().rev().find(|q| far(last, q)))];
+    ends.into_iter()
+        .filter_map(|(end, back)| back.map(|b| (end, (end.0 - b.0, end.1 - b.1))))
+        .flat_map(|(end, (dx, dy))| {
+            let len = dx.hypot(dy);
+            (1..=6u8).map(move |k| {
+                let t = f32::from(k) * 0.5 * reach / len;
+                (end.0 + dx * t, end.1 + dy * t)
+            })
+        })
+        .collect()
 }
 
 /// How far Fill and Generate grow the painted area by themselves (to take in an object's soft
@@ -802,13 +838,23 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 .enumerate()
                 .filter(|(_, e)| **e)
                 .fold(0u128, |h, (i, _)| h.rotate_left(7) ^ (i as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            // a cable's fill solves the same stroke differently: cached separately so a mode change gets the new fill
+            if spot.mode == SpotMode::Cable {
+                key = !key;
+            }
             let cached = fills().get(key);
             src = match cached {
                 Some(done) => done.as_ref().clone(),
                 None => {
                     #[cfg(test)]
                     FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
-                    fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
+                    if spot.mode == SpotMode::Cable {
+                        let past = nearest_point_distance(&past_the_ends(&pts, reach), bx0, by0, bw, bh, reach);
+                        let hole: Vec<bool> = alpha.iter().zip(&past).map(|(a, d)| in_hole(*a) || *d <= reach).collect();
+                        fill_cable(&mut src, &tgt, &hole, bw, bh, seed);
+                    } else {
+                        fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
+                    }
                     fills().put(key, std::sync::Arc::new(src.clone()));
                     src
                 }
@@ -816,7 +862,10 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
             // patch voting averages the copied grain away: give the fill the noise of its surroundings
             let ring: Vec<usize> = alpha.iter().zip(&exclude).enumerate().filter(|(_, (a, e))| **a <= 0.0 && !**e).map(|(i, _)| i).collect();
             let around = Rgb32f { width: bw, height: bh, data: tgt.clone() };
-            if let Some(photo) = lcc_genfill::noise::estimate(&around, &ring) {
+            // (a cable's fill already takes grain from beside the line)
+            if spot.mode != SpotMode::Cable
+                && let Some(photo) = lcc_genfill::noise::estimate(&around, &ring)
+            {
                 let mut filled = Rgb32f { width: bw, height: bh, data: std::mem::take(&mut src) };
                 let inner: Vec<usize> = alpha.iter().enumerate().filter(|(_, a)| **a >= 0.99 * opacity.max(1e-3)).map(|(i, _)| i).collect();
                 let own = lcc_genfill::noise::estimate(&filled, &inner);
@@ -1823,5 +1872,96 @@ mod tests {
         let short = settings(2);
         assert!(dabs_of(&short) < MAX_DABS_CONSIDERED, "{} dabs", dabs_of(&short));
         assert!(window_for_reads_checked(&short, &frame, fw, fh, ppl, win).is_some());
+    }
+
+    /// A Cable spot rebuilds a thin bright line from its sides (grain included), leaving the rest alone.
+    #[test]
+    fn a_cable_spot_removes_a_thin_line_and_touches_nothing_else() {
+        let (w, h) = (160usize, 120usize);
+        let noise = |x: usize, y: usize| ((x * 7919 + y * 104_729) % 97) as f32 / 97.0 - 0.5;
+        let original = Rgb32f::from_fn(w, h, |x, y| {
+            let line = if (59..=61).contains(&y) && (20..140).contains(&x) { 0.5 } else { 0.0 };
+            let v = 0.3 + 0.1 * y as f32 / h as f32 + 0.03 * noise(x, y) + line;
+            [v, v, v]
+        });
+        let mut img = original.clone();
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = Spot {
+            mode: SpotMode::Cable,
+            points: (20..140).step_by(2).map(|x| Point::new((x as f64 + 0.5) / w as f64, 60.5 / h as f64)).collect(),
+            size: 3.5 / w as f64,
+            feather: 20.0,
+            opacity: 100.0,
+            source_offset: None,
+            generated: None,
+            auto: None,
+        };
+        apply(&mut img, &[spot], &frame, frame.px_per_long(w));
+        let row = |im: &Rgb32f, y: usize| (30..130).map(|x| im.data[y * w + x][0]).sum::<f32>() / 100.0;
+        assert!(row(&original, 60) > row(&original, 40) + 0.3, "the line is there to begin with");
+        assert!(
+            (row(&img, 60) - row(&original, 40) - 0.1 * 20.0 / h as f32).abs() < 0.04,
+            "line row {} vs neighbours {}",
+            row(&img, 60),
+            row(&original, 40)
+        );
+        // far from the line nothing changed; grain inside not flattened
+        for y in (0..40).chain(80..h) {
+            for x in 0..w {
+                assert_eq!(img.data[y * w + x], original.data[y * w + x]);
+            }
+        }
+        let mean = row(&img, 60);
+        let var = (30..130).map(|x| (img.data[60 * w + x][0] - mean).powi(2)).sum::<f32>() / 100.0;
+        assert!(var > 1e-6, "the rebuilt line keeps grain");
+    }
+
+    #[test]
+    fn a_spot_switched_between_cable_and_content_aware_is_filled_afresh() {
+        let (w, h) = (96usize, 72usize);
+        let original = Rgb32f::from_fn(w, h, |x, y| [0.2 + 0.002 * ((x * 13 + y * 29) % 31) as f32; 3]);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        // (offset unique to this test: the fill's seed derives from it, so its solves can be counted)
+        let spot = |mode| Spot {
+            mode,
+            points: (20..60).step_by(2).map(|x| Point::new((x as f64 + 0.5) / w as f64, 36.5 / h as f64)).collect(),
+            size: 3.0 / w as f64,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.123_456, 0.065_432)),
+            generated: None,
+            auto: None,
+        };
+        let seed = fill_seed(&spot(SpotMode::Cable));
+        for mode in [SpotMode::Cable, SpotMode::Fill] {
+            apply(&mut original.clone(), &[spot(mode)], &frame, frame.px_per_long(w));
+        }
+        let solved = FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|(_, s)| *s == seed).count();
+        assert_eq!(solved, 2, "the content-aware spot took the cable's fill");
+    }
+
+    #[test]
+    fn a_stroke_that_stops_partway_along_a_cable_leaves_no_smear_at_its_end() {
+        let (w, h) = (160usize, 120usize);
+        // a dark line across the whole width of a bright, plain background
+        let original = Rgb32f::from_fn(w, h, |_, y| if (59..=61).contains(&y) { [0.05; 3] } else { [0.6; 3] });
+        let mut img = original.clone();
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = Spot {
+            mode: SpotMode::Cable,
+            points: (20..=80).step_by(2).map(|x| Point::new((x as f64 + 0.5) / w as f64, 60.5 / h as f64)).collect(),
+            size: 3.5 / w as f64,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: None,
+            generated: None,
+            auto: None,
+        };
+        apply(&mut img, &[spot], &frame, frame.px_per_long(w));
+        for x in 25..=80 {
+            assert!(img.data[60 * w + x][0] > 0.55, "the line still shows at x {x}: {}", img.data[60 * w + x][0]);
+        }
+        // past the stroke the line is as it was
+        assert_eq!(img.data[60 * w + 100], original.data[60 * w + 100]);
     }
 }

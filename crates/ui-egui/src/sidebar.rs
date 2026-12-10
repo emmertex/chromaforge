@@ -11,7 +11,6 @@ pub enum SidebarSection {
 }
 
 impl SidebarSection {
-
     pub const ALL: [SidebarSection; 5] =
         [SidebarSection::Albums, SidebarSection::Local, SidebarSection::ByDate, SidebarSection::Folders, SidebarSection::Keywords];
 
@@ -92,7 +91,6 @@ impl From<serde_json::Value> for SidebarLayout {
         let entries = saved.as_array().map(Vec::as_slice).unwrap_or_default();
         let flag = |entry: &serde_json::Value, key: &str| entry.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
         let read = entries.iter().filter_map(|entry| {
-
             let id = entry.as_str().or_else(|| entry.get("id").and_then(serde_json::Value::as_str))?;
             Some(SectionState { id: SidebarSection::from_id(id)?, hidden: flag(entry, "hidden"), collapsed: flag(entry, "collapsed") })
         });
@@ -101,7 +99,6 @@ impl From<serde_json::Value> for SidebarLayout {
 }
 
 impl SidebarLayout {
-
     pub fn parse(asked: &serde_json::Value) -> Result<Self, String> {
         let entries = asked.as_array().ok_or_else(|| format!("`sidebar` must be a list of sections ({}), not {asked}", SidebarSection::ids()))?;
         let mut states: Vec<SectionState> = Vec::new();

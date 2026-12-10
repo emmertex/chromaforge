@@ -26,7 +26,6 @@ pub struct Imported {
 /// Extensions of files read as presets (beyond our own `.lcpreset`).
 pub const PRESET_EXTS: &[&str] = &["xmp", "lrtemplate", "zip", "dng", "lmp", "mplumpack"];
 
-
 /// The most a preset zip entry may hold unpacked (a "DNG preset" photo is the largest kind, tens
 /// of MB): its stated size is the file's word, so a small archive could otherwise ask for 8 GB.
 pub const MAX_ZIP_ENTRY: usize = 256 << 20;
@@ -119,7 +118,6 @@ pub(crate) fn read_zip_spending(bytes: &[u8], max_entry: usize, max_total: usize
     }
     Ok(out)
 }
-
 
 /// A value of a Lua table literal (what `.lrtemplate` files contain).
 #[derive(Clone, Debug, PartialEq)]
@@ -497,7 +495,6 @@ pub(crate) fn lua_settings_props(settings: &Lua) -> Result<(Props, crate::crs_ma
     Ok((props, values))
 }
 
-
 /// The XMP packet embedded in a file of any container (DNG, JPEG, TIFF…): the text from
 /// `<x:xmpmeta` to `</x:xmpmeta>`.
 pub fn embedded_xmp(bytes: &[u8]) -> Option<String> {
@@ -505,7 +502,6 @@ pub fn embedded_xmp(bytes: &[u8]) -> Option<String> {
     let end = bytes[start..].windows(12).position(|w| w == b"</x:xmpmeta>")? + start + 12;
     Some(String::from_utf8_lossy(&bytes[start..end]).to_string())
 }
-
 
 /// A preset group named after the innermost folder of `dir` (a path inside the imported folder or
 /// bundle) that isn't a container named for an app or a format (`Lightroom Classic`, `XMP`,

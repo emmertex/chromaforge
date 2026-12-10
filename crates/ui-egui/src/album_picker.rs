@@ -62,7 +62,6 @@ fn ancestors_in(entries: &[AlbumEntry], by_id: &std::collections::HashMap<u64, u
     let mut out = Vec::new();
     let mut at = by_id.get(&id).and_then(|&i| entries.get(i)).and_then(|e| e.parent);
     while let Some(p) = at {
-
         if out.contains(&p) || out.len() > 64 {
             break;
         }
@@ -151,7 +150,6 @@ pub struct AlbumPicker<'a> {
 }
 
 impl<'a> AlbumPicker<'a> {
-
     pub fn new(id: impl Into<String>, value: &'a mut Option<u64>, entries: &'a [AlbumEntry]) -> Self {
         AlbumPicker { id: id.into(), value, entries, width: 180.0, empty_text: None }
     }
@@ -183,7 +181,6 @@ impl<'a> AlbumPicker<'a> {
         register(ui.ctx(), format!("albumPicker:{id}"), button.rect);
         let key = egui::Id::new(("albumPicker", id.as_str()));
         if button.clicked() {
-
             let open = chosen.map(|c| ancestors(entries, c)).unwrap_or_default();
             ui.data_mut(|d| d.insert_temp(key, State { open, focus: true, ..Default::default() }));
         }
@@ -239,7 +236,6 @@ impl<'a> AlbumPicker<'a> {
                         let Some(e) = entries.get(i) else { continue };
                         let indent = e.depth as f32 * 16.0;
                         if e.folder {
-
                             let open = state.open.contains(&e.id);
                             let height = ui.spacing().interact_size.y;
                             let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::click());
@@ -262,7 +258,6 @@ impl<'a> AlbumPicker<'a> {
                             let name = e.name.clone();
                             r.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::CollapsingHeader, true, open, &name));
                             if r.clicked() {
-
                                 state.focus = true;
                                 if open {
                                     state.open.retain(|o| *o != e.id);
@@ -271,7 +266,6 @@ impl<'a> AlbumPicker<'a> {
                                 }
                             }
                         } else {
-
                             row(ui, e, &e.name, indent + 14.0, false, false, &mut picked);
                         }
                     }

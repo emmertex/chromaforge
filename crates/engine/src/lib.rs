@@ -16,6 +16,8 @@
 extern crate lcc_denoise_core as lcc_denoise;
 
 pub mod activity;
+#[cfg(any(feature = "sam", test))]
+mod analysis_pool;
 pub mod app_store;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_photos;
@@ -1356,24 +1358,30 @@ impl Session {
         true
     }
 
-    /// A background save of `presets.json` failed since the last call (its reason, once).
-    pub(crate) fn presets_save_failed(&self) -> Option<String> {
-        self.presets_saver.as_ref().and_then(presets_save::Saver::take_error)
+    /// Outcome of background `presets.json` saves since the last call (once): failure reason, or the newest save
+    /// landing ([`presets_save::Saver::take_outcome`]).
+    pub(crate) fn presets_save_outcome(&self) -> Option<presets_save::Outcome> {
+        self.presets_saver.as_ref().and_then(presets_save::Saver::take_outcome)
     }
 
-    /// Wait (bounded) for a background `presets.json` save in progress.
-    pub(crate) fn flush_presets(&self) {
-        if let Some(s) = &self.presets_saver
-            && !s.flush(std::time::Duration::from_secs(20))
-        {
+    /// [`Session::presets_save_outcome`] has something to report (cheap).
+    pub(crate) fn presets_save_outcome_ready(&self) -> bool {
+        self.presets_saver.as_ref().is_some_and(presets_save::Saver::outcome_ready)
+    }
+
+    /// Wait (bounded) for a background `presets.json` save; true when none still runs (always without a saver).
+    pub(crate) fn flush_presets(&self) -> bool {
+        let Some(s) = &self.presets_saver else { return true };
+        let done = s.flush(presets_save::flush_wait());
+        if !done {
             log::warn!("presets: the background save is taking long; not waiting for it");
         }
+        done
     }
 
     pub fn commands(&self) -> Vec<CommandInfo> {
         command_specs().iter().map(|c| c.info(self)).collect()
     }
-
 
     /// Apply an op as one undoable step. A new edit: one that would make a smart album include
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
@@ -1899,7 +1907,6 @@ impl Session {
     pub fn drain_log(&mut self) -> Vec<Op> {
         std::mem::take(&mut self.pending_log)
     }
-
 
     pub fn active(&self) -> Option<PhotoId> {
         self.selection.active.filter(|id| self.catalog.photo(*id).is_some())
@@ -2442,7 +2449,6 @@ impl Session {
         }
         Ok(())
     }
-
 
     /// Shows just `photos` in the grid (none for an empty list), as Find Similar does: a filter put
     /// aside by Enable Filters is forgotten, as for any filter set while it is off.

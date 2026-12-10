@@ -38,7 +38,6 @@ fn wb_selector_picks_the_same_point_in_the_before_view() {
         (h.app.image_rect.expect("After view on screen"), h.app.canvas_rect.expect("canvas"))
     };
     for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom] {
-
         let (img, canvas) = arm(&mut h, mode, Zoom::Fit);
         let shift = match mode {
             BeforeAfter::SideBySide => egui::vec2(img.left() + img.right() - 2.0 * canvas.center().x, 0.0),
@@ -266,12 +265,10 @@ fn zoomed_in_the_after_side_shows_the_edits() {
             };
             let (a, b) = (mean_around(&s, after), mean_around(&s, before));
             if matches!(mode, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
-
                 let (e, o) = (mean_around(&edited, after), mean_around(&original, before));
                 assert!((luma(a) - luma(e)).abs() < 6.0, "{mode:?} {zoom:?}: the After side {a:?} is the edited photo {e:?}");
                 assert!((luma(b) - luma(o)).abs() < 6.0, "{mode:?} {zoom:?}: the Before side {b:?} is the original {o:?}");
             } else {
-
                 assert!(luma(a) > luma(b) + 30.0, "{mode:?} {zoom:?}: the After {a:?} is the edited photo, brighter than the Before {b:?}");
             }
         }

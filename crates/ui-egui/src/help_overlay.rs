@@ -49,7 +49,6 @@ pub fn rows(app: &LccApp, module: ModuleId, mac: bool) -> (Vec<Row>, Vec<Row>) {
             crate::shortcuts::binding(&app.ui.settings.keymap, b.id, b.default())
                 .map(|sc| (crate::menubar::shortcut_text(sc, mac), tr(b.label).to_string()))
         })
-
         .filter(|(sc, _)| !taken.contains(sc))
         .collect();
     global.sort_by_cached_key(|r| r.1.to_lowercase());

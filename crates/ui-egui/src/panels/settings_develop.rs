@@ -1,4 +1,3 @@
-
 use crate::popup_typeahead::PopupItems;
 use serde_json::{Value, json};
 

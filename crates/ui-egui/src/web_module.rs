@@ -198,7 +198,6 @@ fn preview(ui: &mut egui::Ui, app: &mut LccApp, s: &GallerySettings, rect: Rect)
     let border_c = c32(&s.palette.border);
     let mut cells: Vec<Rect> = Vec::new();
     if s.template == Template::Track || s.template == Template::Single {
-
         let stage_h = (rect.bottom() - y - pad - 90.0).max(60.0);
         let stage = Rect::from_min_size(pos2(rect.left() + pad, y), vec2(inner_w, stage_h));
         cells.push(stage);

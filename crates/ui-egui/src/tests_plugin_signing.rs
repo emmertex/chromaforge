@@ -72,7 +72,6 @@ fn installed(id: &str) -> Option<(String, Option<String>)> {
 
 #[test]
 fn the_install_dialog_names_the_signer_and_asks_when_it_changes() {
-
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let (v1, fp1) = signed(&module("1.0.0"), 1);
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().install_bytes(&v1, None, false).unwrap();

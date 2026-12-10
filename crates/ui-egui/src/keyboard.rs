@@ -2,7 +2,6 @@ use crate::LccApp;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
-
     Recorder,
 
     Modal,
@@ -17,7 +16,6 @@ pub enum Owner {
 pub const PASS_THROUGH: &[&str] = &["app.quit"];
 
 pub fn modal_open(app: &LccApp) -> bool {
-
     answer_waiting(app) || !app.ui.fullscreen && tool_window_open(app)
 }
 
@@ -66,7 +64,6 @@ fn catalog_dialog_modal(_: &LccApp) -> bool {
 }
 
 fn library_problem_modal(app: &LccApp) -> bool {
-
     app.library_problem.as_ref().is_some_and(|p| p.opening || p.upgrading || (!p.dismissed && p.chooser.as_ref().is_some_and(|c| c.over.is_some())))
 }
 
@@ -80,6 +77,8 @@ fn native_window_open(_: &LccApp) -> bool {
     false
 }
 
+/// Plug-in Manager (with Marketplace tab), a plug-in window ([`crate::panels::plugins::modal_open`]), or the
+/// Marketplace signer question ([`crate::panels::marketplace::modal_open`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn plugin_window_open(app: &LccApp) -> bool {
     crate::panels::plugins::modal_open(app) || crate::panels::marketplace::modal_open()
@@ -131,7 +130,6 @@ pub fn owner(app: &LccApp, ctx: &egui::Context) -> Owner {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuChoice {
-
     Run,
 
     Drop,

@@ -14,7 +14,6 @@ use crate::LccApp;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct MergeDialog {
-
     pub command: String,
     pub align: bool,
 
@@ -121,7 +120,6 @@ pub struct MergeState {
 }
 
 impl MergeState {
-
     pub fn busy(&self) -> bool {
         self.preview_task.is_some() || self.final_task.is_some()
     }
@@ -175,7 +173,6 @@ pub fn open(app: &mut LccApp, command: &str) -> Result<Value, String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OfferChoice {
-
     PixelShift,
 
     Continue,
@@ -339,7 +336,6 @@ pub const HIGH_ISO: u32 = 1600;
 fn iso_hint(app: &mut LccApp, ids: &[PhotoId]) {
     let iso = ids.iter().filter_map(|id| app.session.catalog.photo(*id)).filter_map(|p| p.meta.iso).max();
     if let Some(iso) = iso.filter(|iso| *iso >= HIGH_ISO) {
-
         let now = app.tasks.repaint.as_ref().map(|ctx| ctx.input(|i| i.time)).unwrap_or(app.last_time);
         let text = crate::i18n::tr_format!(
             "ISO {iso}: a registered merge can look noisier than the plain one. Pixel Shift, Plain Merge gives the camera's own pattern.",
@@ -401,7 +397,6 @@ fn next_in_batch(app: &mut LccApp) -> Result<(), String> {
 }
 
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
-
     let dialog_opts = match &app.ui.dialog {
         Some(crate::state::Dialog::Merge { opts }) => Some(opts.clone()),
         _ => None,
@@ -438,7 +433,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
             Ok(Ok(out)) => {
                 let Some(t) = app.merge.preview_task.take() else { return };
                 if let Some(mut img) = out.preview {
-
                     if let Some(d) = app.renderer.display()
                         && let Err(e) = d.profile.from_srgb(&mut img)
                     {
@@ -479,7 +473,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
                         app.toast(ctx, message);
                     }
                     Err(_) if t.cancel.load(Ordering::Relaxed) => {
-
                         app.merge.batch.clear();
                         app.toast(ctx, crate::i18n::tr_format!("{what} merge cancelled", what = what))
                     }
@@ -626,7 +619,6 @@ fn preview_input(app: &mut LccApp, ui: &egui::Ui, resp: &egui::Response, img: eg
 pub fn body(app: &mut LccApp, ui: &mut egui::Ui, opts: &mut MergeDialog) {
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.horizontal_top(|ui| {
-
         ui.vertical(|ui| {
             let box_size = egui::vec2(520.0, 360.0);
             let (rect, resp) = ui.allocate_exact_size(box_size, egui::Sense::click_and_drag());
@@ -814,7 +806,6 @@ mod tests {
 
     #[test]
     fn a_click_zooms_in_on_the_point_clicked() {
-
         let (r, zoom) = preview_rect(area(), [1600, 1000], 1.0, Some((0.4, 0.55)));
         assert_eq!(r.size(), egui::vec2(1600.0, 1000.0));
         let (u, v) = zoom.unwrap();

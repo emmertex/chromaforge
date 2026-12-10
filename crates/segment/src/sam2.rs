@@ -60,7 +60,6 @@ pub struct Sam2Encoded {
 }
 
 impl Sam2 {
-
     pub fn load(dir: &Path) -> Result<Self> {
         Self::load_on(dir, crate::best_device())
     }
@@ -159,7 +158,6 @@ impl Sam2 {
 }
 
 impl Sam2Encoded {
-
     pub fn features(&self) -> (&Tensor, &Tensor, &Tensor) {
         (&self.features.image, &self.features.s0, &self.features.s1)
     }

@@ -28,7 +28,6 @@ impl EventSink {
 }
 
 pub trait SurfaceStore {
-
     fn load(&self) -> Result<Option<String>, String>;
     fn save(&self, text: &str) -> Result<(), String>;
 }
@@ -47,7 +46,6 @@ pub const MAX_WATCH: usize = 128;
 
 #[derive(Clone, Debug, Default)]
 pub struct EditorState {
-
     pub page: Option<String>,
 
     pub control: Option<String>,
@@ -219,7 +217,6 @@ pub fn value(app: &LccApp, target: &str) -> Option<f64> {
             serde_json::to_value(adjust).ok()?.get(field)?.as_f64()
         }
         TargetKind::Ui => Some(match target {
-
             "ui.brushSize" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).size),
             "ui.brushFeather" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).feather),
             "ui.brushFlow" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).flow),
@@ -309,7 +306,6 @@ fn begin(app: &mut LccApp, target: &str) {
 
 fn end(app: &mut LccApp, _apply_to_selected: bool) {
     if ours(app) {
-
         let _ = app.run("develop.endInteraction", json!({}));
     }
     app.surface.gesture = None;
@@ -321,7 +317,6 @@ fn adjust(app: &mut LccApp, target: &str, delta: f64) {
         return;
     }
     if spec.kind != TargetKind::Ui && !ours(app) {
-
         begin(app, target);
     }
     match spec.kind {
@@ -389,7 +384,6 @@ pub fn run_effects(app: &mut LccApp, effects: Vec<Effect>) {
 }
 
 pub fn context_key(app: &LccApp) -> String {
-
     let controls_open = matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "controls");
     let dialog = if controls_open || !app.surface.settings().dialog_pages {
         None
@@ -611,11 +605,9 @@ fn load(app: &mut LccApp) {
     match store.load() {
         Ok(Some(text)) => match ls::SurfaceSettings::from_json(&text) {
             Ok(s) => {
-
                 let merged = s.merged_mask_pages.clone();
                 app.surface.runtime.replace_settings(s);
                 if !merged.is_empty() {
-
                     app.surface.info = Some(crate::i18n::tr("Console: Masking and Mask are now one Masks page").to_string());
                     app.surface.changed();
                 }
@@ -850,7 +842,6 @@ fn pair(app: &mut LccApp, req: &ControlRequest) -> Outcome {
     let name = p.get("name").and_then(Value::as_str).unwrap_or(client);
     match app.surface.pairing.ask(client, name, now) {
         Ok(r) => {
-
             let text = crate::i18n::tr_format!("{name} asks to control {app}: see Settings, Controls", name = r.name.clone());
             app.ui.show_toast(crate::Toast::sticky(pairing_key(client), text));
             ok(json!({"status": "pending", "request": r.request, "code": r.code}))
@@ -1019,7 +1010,6 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
         "surface.import" => import(app, p),
         "surface.export" => export(app, p),
         "surface.forget" => match p.get("client").and_then(Value::as_str) {
-
             Some(c) if app.surface.settings().paired.iter().any(|x| x.client == c) => {
                 let c = c.to_string();
                 app.surface.unpair(&c);
@@ -1029,7 +1019,6 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
             None => Err("surface.forget: give `client`".into()),
         },
         "surface.settings" => match p.get("settings") {
-
             Some(v) => match ls::SurfaceSettings::from_json(&v.to_string()) {
                 Ok(mut s) => {
                     s.paired = app.surface.settings().paired.clone();
@@ -1042,7 +1031,6 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
             None => Ok(serde_json::to_value(app.surface.settings()).unwrap_or_default()),
         },
         "surface.input" => match parse_events(p) {
-
             Ok(events) => {
                 for e in events {
                     run_event(app, e, now_ms);

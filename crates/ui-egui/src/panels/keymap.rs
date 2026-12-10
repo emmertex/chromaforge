@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use egui::RichText;
 
@@ -279,6 +278,17 @@ fn fixed_keys(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, mac: bool, needle: &s
         ("Shift+Up", "Grid: add the photos up to the row above to the selection"),
         ("Shift+Down", "Grid: add the photos down to the row below to the selection"),
         ("Ctrl+Shift+Left", "Grid: Ctrl+Shift+arrows extend the selection like Shift+arrows"),
+    ] {
+        fixed.push((sc.to_string(), label));
+    }
+    // a clip in the loupe (`video_ui::handle_keys`): its playback controls take Space and the arrows
+    // only once given the keys (a click in the frame or on the scrubber, or Return)
+    for (sc, label) in [
+        ("Enter", "Video: the playback controls take the keys, or give them back"),
+        ("Escape", "Video: the playback controls give the keys back"),
+        ("Space", "Video, controls with the keys: play / pause"),
+        ("Left", "Video, controls with the keys: previous frame"),
+        ("Right", "Video, controls with the keys: next frame"),
     ] {
         fixed.push((sc.to_string(), label));
     }

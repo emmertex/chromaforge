@@ -19,7 +19,6 @@ pub fn has_focus(ctx: &egui::Context) -> bool {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct HandleKeys {
-
     pub delta: Option<(f64, f64)>,
 
     pub activated: bool,

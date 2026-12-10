@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
 use std::hash::{Hash, Hasher};
@@ -49,16 +48,9 @@ struct Group {
 
 #[derive(Clone, Debug)]
 enum Row {
-    Group {
-        g: usize,
-        open: bool,
-    },
+    Group { g: usize, open: bool },
     Confirm(usize),
-    Item {
-        g: usize,
-        i: usize,
-        n: usize,
-    },
+    Item { g: usize, i: usize, n: usize },
 }
 
 #[derive(Default)]

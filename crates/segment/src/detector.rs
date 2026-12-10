@@ -17,7 +17,6 @@ const QUERIES: usize = 200;
 const LAYERS: usize = 6;
 
 pub struct Features {
-
     levels: Vec<Tensor>,
 
     flat: Tensor,
@@ -26,7 +25,6 @@ pub struct Features {
 }
 
 pub struct Output {
-
     pub masks: Tensor,
 
     pub logits: Vec<f32>,
@@ -93,7 +91,6 @@ pub struct Detector {
 }
 
 impl Detector {
-
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let e = vb.pp("detr_encoder");
         let mut encoder = Vec::with_capacity(LAYERS);
@@ -318,7 +315,6 @@ mod tests {
 
     #[test]
     fn instances_share_the_semantic_mask() {
-
         let a = vec![2.0, 2.5, 1.0, -0.5, -3.0, -5.0, -6.0, -3.5, -9.0, -9.0];
         let b = vec![-6.0, -5.0, -3.0, -1.0, 1.0, 2.5, 2.0, -3.0, -9.0, -9.0];
         let mut inst = vec![a, b];
@@ -341,7 +337,6 @@ mod tests {
 
     #[test]
     fn describe_merges_the_shares_of_what_it_found() {
-
         let masks = [[2.0f32, 1.0, -0.5, -3.0, -6.0], [-6.0, -3.0, -1.0, 1.0, 2.0], [-9.0, -9.0, -9.0, -9.0, 3.0]];
         let output = |logits: [f32; 3], semantic: &[f32]| Output {
             masks: Tensor::from_vec(masks.concat(), (3, 1, 5), &Device::Cpu).unwrap(),

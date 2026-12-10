@@ -3,7 +3,6 @@ use crate::{Prediction, Result, Sam2, Sam2Encoded};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Params {
-
     pub threshold: f32,
 
     pub relative: f32,

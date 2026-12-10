@@ -1,4 +1,3 @@
-
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use lcc_develop::DevelopSettings;
 use serde_json::json;

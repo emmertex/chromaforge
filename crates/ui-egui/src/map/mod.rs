@@ -1,4 +1,3 @@
-
 mod info;
 mod side;
 #[cfg(test)]
@@ -319,7 +318,6 @@ impl MapUi {
     }
 }
 
-
 pub fn reveal_selection(app: &mut LccApp, force: bool) -> bool {
     let mut sel: Vec<u64> = app.session.selection.ids.iter().map(|p| p.0).collect();
     sel.sort_unstable();
@@ -395,7 +393,6 @@ pub fn glide_step(m: &mut MapUi, now: f64) -> bool {
     true
 }
 
-
 pub struct MapModule;
 pub static MAP: MapModule = MapModule;
 
@@ -404,7 +401,11 @@ impl Module for MapModule {
         ModuleId::Map
     }
     fn left_panels(&self) -> &'static [PanelId] {
-        &[]
+        crate::module::MAP_LEFT
+    }
+    // the window's shared columns stay away: `view::center` draws both sides
+    fn own_sides(&self) -> bool {
+        true
     }
     fn right_panels(&self) -> &'static [PanelId] {
         &[]
@@ -423,7 +424,6 @@ impl Module for MapModule {
 
 const MAP_KEYS: &[ModuleKey] =
     &[("Cmd+F", "map.focusSearch", "{}"), ("=", "map.view", r#"{"zoomBy": 1}"#), ("-", "map.view", r#"{"zoomBy": -1}"#), crate::help_overlay::KEY];
-
 
 pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("map.view", "Map View", None, ""),
@@ -450,7 +450,6 @@ pub const COMMANDS: &[crate::menus::UiCommand] = &[
     ("map.editLocation", "Edit Saved Location", None, ""),
     ("map.locationEditor", "Edit Location Panel", None, ""),
 ];
-
 
 fn location_key(name: &str) -> String {
     name.trim().to_lowercase()

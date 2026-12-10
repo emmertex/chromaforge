@@ -1,8 +1,7 @@
-//! The app-wide store: develop presets (and their At Import / hidden marks), imported LUT
-//! profiles, local adjustment (mask effect) presets, import develop defaults and the user's way of
-//! working ([`Habits`]: export presets, print templates, metadata / filter / curve / label /
-//! keyword-set presets, slideshow settings, the last export), shared by every library on this
-//! computer, like the other app's presets folder (LR-PREF-SHARED, LR-PREF-HABITS).
+//! The app-wide store: develop presets (with At Import / hidden marks), imported LUT profiles, local adjustment (mask
+//! effect) presets, import develop defaults and the user's way of working ([`Habits`]: export presets, print
+//! templates, metadata / filter / curve / label / keyword-set presets, slideshow settings, last export), shared by
+//! every library on this computer (LR-PREF-SHARED, LR-PREF-HABITS).
 //!
 //! ```text
 //! <settings folder>/Library Store/
@@ -11,25 +10,23 @@
 //!   Profiles/      (the LUT profiles' .cube files)
 //! ```
 //!
-//! A host turns it on ([`Session::with_default_app_store`]: the desktop app, and the CLI when it
-//! opens a library or runs with `--shared-settings`); a bare [`Session`] keeps everything with its
-//! library, so tests stay hermetic. A library can still keep its own (`store.useLibrary
-//! {keep: true}`, `storeWithLibrary` in its `prefs.json`).
+//! A host turns it on ([`Session::with_default_app_store`]: desktop app; CLI when it opens a library or runs with
+//! `--shared-settings`); a bare [`Session`] keeps everything with its library (hermetic tests). A library can keep its
+//! own (`store.useLibrary {keep: true}`, `storeWithLibrary` in its `prefs.json`).
 //!
-//! **Migration.** Each library is merged into the store once: when it is opened, and on request
-//! for any library folder (`store.mergeLibraries`). Its profile files are copied into `Profiles/`,
-//! its presets, effects and named habits are added (the same one twice is kept once, the same name
-//! with other content as "name 2"), its At Import / hidden marks join the store's (the marks lived
-//! in each library's `presets.json` before), and nothing in the library is written. A profile or
-//! preset id the store already uses for something else gets a new id; the library's photos follow a
-//! profile's new id when it is opened ([`Merged::remap`]).
+//! **Migration.** Each library is merged once: on open, and on request for any library folder
+//! (`store.mergeLibraries`). Profile files are copied into `Profiles/`; presets, effects and named habits are added
+//! (same one twice kept once, same name with other content as "name 2"); At Import / hidden marks join the store's
+//! (they lived in each library's `presets.json` before); nothing in the library is written. A profile or preset id the
+//! store already uses for something else gets a new id; the library's photos follow a profile's new id on open
+//! ([`Merged::remap`]).
 //!
-//! While a library uses the store its own copies stay as they were read: `prefs.json` keeps those
-//! keys unchanged (for older builds) and `presets.json` is not written.
+//! While a library uses the store its own copies stay as read: `prefs.json` keeps those keys unchanged (older builds)
+//! and `presets.json` is not written.
 //!
-//! **Never a crash.** A store file that doesn't parse is kept as `<name>.corrupt-<time>` and the
-//! defaults are used, with a warning that names the file; one that can't be read is never
-//! overwritten this session. Every write is atomic ([`Store::write_atomic`]).
+//! **Never a crash.** A store file that doesn't parse is kept as `<name>.corrupt-<time>` and defaults are used, with a
+//! warning naming the file; one that can't be read is never overwritten this session. Every write is atomic
+//! ([`Store::write_atomic`]).
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -63,10 +60,10 @@ const MAX_PROFILE_FILE: u64 = 64 << 20;
 const MAX_BACKUPS: usize = 200;
 const SHARED_VERSION: u32 = 1;
 
-/// The user's way of working beyond develop presets and profiles: the same in every library. In a
-/// library's `prefs.json` under the same keys, where older builds and libraries that keep their own
-/// have them. What belongs to a library's photos and disk (XMP writing, cache size, smart-preview
-/// folder, recent keywords, auto import, folder watching…) stays with the library.
+/// The user's way of working beyond develop presets and profiles: same in every library. Also in a library's
+/// `prefs.json` under the same keys (older builds, libraries keeping their own). What belongs to a library's photos
+/// and disk (XMP writing, cache size, smart-preview folder, recent keywords, auto import, folder watching…) stays with
+/// the library.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Habits {
@@ -93,8 +90,8 @@ pub struct Habits {
     /// The grid's sort (while the store is in use; a library keeping its own has it in view.json).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub grid_sort: Option<lcc_catalog::Sort>,
-    /// What Copy Settings, Sync and New Preset tick, New Preset's group, and the other dialogs'
-    /// last answers (LR-PRE-CREATE).
+    /// What Copy Settings, Sync and New Preset tick, New Preset's group, and the other dialogs' last answers
+    /// (LR-PRE-CREATE).
     #[serde(skip_serializing_if = "DialogMemory::is_default", deserialize_with = "lenient_dialogs")]
     pub dialogs: DialogMemory,
 }
@@ -189,7 +186,7 @@ impl DialogMemory {
 }
 
 /// The `prefs.json` keys the store holds while a library uses it (kept there as read).
-pub(crate) const SHARED_PREFS_KEYS: [&str; 21] = [
+pub(crate) const SHARED_PREFS_KEYS: [&str; 22] = [
     "gridSort",
     "dialogs",
     "lutProfiles",
@@ -200,6 +197,7 @@ pub(crate) const SHARED_PREFS_KEYS: [&str; 21] = [
     "lastExport",
     "lastMerge",
     "printTemplates",
+    "printTemplateFolders",
     "metadataPresets",
     "filterPresets",
     "curvePresets",
@@ -256,8 +254,8 @@ pub struct Merged {
     /// The remap was applied to the library's photos.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub remapped: bool,
-    /// An older install's camera profiles installed (`None`: not taken, merged by a build that
-    /// didn't take them: the next import takes them, once).
+    /// An older install's camera profiles installed (`None`: not taken, or merged by a build that didn't take them:
+    /// the next import takes them, once).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub camera_profiles: Option<usize>,
 }
@@ -311,6 +309,11 @@ pub(crate) struct Content {
     pub favorites: Vec<String>,
     pub profile_favorites: Vec<String>,
     pub profile_recent: Vec<String>,
+    /// The Profile Manager's lists (hidden profiles, renames and regroupings, each camera body's profile): written to
+    /// presets.json with the other profile lists, so read back with them.
+    pub profile_hidden: Vec<String>,
+    pub profile_edits: crate::profile_edits::ProfileEdits,
+    pub body_profiles: BTreeMap<String, String>,
 }
 
 impl Content {
@@ -328,6 +331,9 @@ impl Content {
             favorites: p.favorites,
             profile_favorites: p.profile_favorites,
             profile_recent: p.profile_recent,
+            profile_hidden: p.profile_hidden,
+            profile_edits: p.profile_edits,
+            body_profiles: p.body_profiles,
         }
     }
 }
@@ -407,9 +413,13 @@ impl AppStore {
         self.merged.iter().any(|m| m.camera_profiles.is_some() && same_path(Path::new(&m.library), store))
     }
 
-    /// A store file, parsed; `None` when missing or damaged. A damaged file is kept as
-    /// `<name>.corrupt-<time>`; one that can't be read is never written this session.
-    fn read<T: DeserializeOwned>(&mut self, name: &'static str) -> Option<T> {
+    /// A store file, parsed; `None` when missing or unusable. One that doesn't parse whole is kept as
+    /// `<name>.corrupt-<time>` and read again part by part with `by_parts` (what can't be taken is left out and named
+    /// in the warning); one that can't be read is never written this session.
+    fn read<T>(&mut self, name: &'static str, by_parts: impl FnOnce(Value, &mut Vec<String>) -> T) -> Option<T>
+    where
+        T: DeserializeOwned,
+    {
         let bytes = match self.files.read(name) {
             Ok(b) => b?,
             Err(e) => {
@@ -426,7 +436,18 @@ impl AppStore {
             Ok(v) => Some(v),
             Err(err) => {
                 let keep = format!("{name}.corrupt-{}", unix_secs());
+                // (valid JSON that doesn't fit: the parts that do are used; not JSON at all: the defaults)
+                let mut problems = Vec::new();
+                let partial = serde_json::from_slice::<Value>(&bytes).ok().filter(Value::is_object).map(|v| by_parts(v, &mut problems));
                 match self.files.write_atomic(&keep, &bytes) {
+                    Ok(()) if partial.is_some() => {
+                        self.warnings.push(format!(
+                            "The shared {name} in {} is damaged ({err}). It was kept as {keep}; the parts that could be read are used ({}).",
+                            self.dir.display(),
+                            if problems.is_empty() { "nothing was left out".to_string() } else { problems.join("; ") }
+                        ));
+                        return partial;
+                    }
                     Ok(()) => self.warnings.push(format!(
                         "The shared {name} in {} is damaged ({err}). It was kept as {keep} and the defaults are used.",
                         self.dir.display()
@@ -447,7 +468,7 @@ impl AppStore {
     fn write(&mut self, name: &'static str, bytes: &[u8]) -> Result<()> {
         if self.blocked.contains(&name) {
             return Err(EngineError::Other(format!(
-                "the shared {name} in {} couldn't be read when the app started, so it isn't overwritten",
+                "the shared {name} in {} couldn't be used when the app started (damaged, unreadable or from a newer version), so it isn't overwritten",
                 self.dir.display()
             )));
         }
@@ -462,9 +483,9 @@ impl AppStore {
     }
 }
 
-/// The folders that may hold backups of the library in `dir` (each backup a folder of its own):
-/// `Backups/` and `backups/` in it, and the backup folder its catalog settings name, which may be
-/// elsewhere (another drive) and may keep each library's backups under the library's name.
+/// Folders that may hold backups of the library in `dir` (each backup its own folder): `Backups/` and `backups/` in
+/// it, and the backup folder its catalog settings name (maybe another drive, maybe keeping each library's backups
+/// under the library's name).
 fn backup_roots(dir: &Path) -> Vec<PathBuf> {
     #[allow(unused_mut)]
     let mut roots = vec![dir.join("Backups"), dir.join("backups")];
@@ -586,6 +607,43 @@ fn json_file(path: &Path, max: u64, problems: &mut Vec<String>) -> Value {
     }
 }
 
+/// A `presets.json` as far as it reads: a key it can't take, or a preset that doesn't read, is left out and named in
+/// `problems`, so one entry another build wrote differently costs only itself.
+fn presets_file_lenient(v: Value, problems: &mut Vec<String>) -> PresetsFile {
+    let Value::Object(mut o) = v else {
+        problems.push(format!("{PRESETS}: not an object; left out"));
+        return PresetsFile::default();
+    };
+    let user = o.remove("user");
+    let mut file: PresetsFile = lenient(&Value::Object(o), PRESETS, problems);
+    let items = match user {
+        Some(Value::Array(a)) => a,
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => {
+            problems.push(format!("{PRESETS}: user is not a list; left out"));
+            Vec::new()
+        }
+    };
+    let mut unread: Vec<String> = Vec::new();
+    let mut unread_count = 0usize;
+    for item in items {
+        match Preset::deserialize(&item) {
+            Ok(p) => file.user.push(p),
+            Err(_) => {
+                unread_count += 1;
+                if unread.len() < 5 {
+                    let text = |k: &str| item.get(k).and_then(Value::as_str).unwrap_or("?").to_string();
+                    unread.push(format!("{:?} ({})", text("name"), text("id")));
+                }
+            }
+        }
+    }
+    if unread_count > 0 {
+        problems.push(format!("{PRESETS}: {unread_count} preset(s) couldn't be read; left out: {}", unread.join(", ")));
+    }
+    file
+}
+
 /// The Presets Manager's choices as an older install's store keeps them (`presetState` in its
 /// `shared.json`).
 #[derive(Default, Deserialize)]
@@ -597,37 +655,15 @@ struct OlderPresetState {
     for_import: Vec<String>,
 }
 
-/// An older install's store folder `dir`, read only: its develop presets with their favourites and
-/// At Import / hidden marks, local adjustment presets, LUT profiles, import defaults and habits. What
-/// can't be read is left out and named in `problems` (a preset that doesn't read costs only itself).
+/// An older install's store folder `dir`, read only: develop presets with favourites and At Import / hidden marks,
+/// local adjustment presets, LUT profiles, import defaults and habits. What can't be read is left out and named in
+/// `problems` (a preset that doesn't read costs only itself).
 pub(crate) fn read_store_folder(dir: &Path, problems: &mut Vec<String>) -> Content {
     let shared = json_file(&dir.join(SHARED), MAX_PREFS_FILE, problems);
     let prefs: LibraryPrefs = lenient(&shared, SHARED, problems);
     let mut presets = match json_file(&dir.join(PRESETS), MAX_PRESETS_FILE, problems) {
-        Value::Object(mut o) => {
-            let user = o.remove("user");
-            let mut file: PresetsFile = lenient(&Value::Object(o), PRESETS, problems);
-            let mut unread = 0usize;
-            let items = match user {
-                Some(Value::Array(a)) => a,
-                _ => Vec::new(),
-            };
-            for item in items {
-                match serde_json::from_value::<Preset>(item) {
-                    Ok(p) => file.user.push(p),
-                    Err(_) => unread += 1,
-                }
-            }
-            if unread > 0 {
-                problems.push(format!("{PRESETS}: {unread} preset(s) couldn't be read; left out"));
-            }
-            file
-        }
         Value::Null => PresetsFile::default(),
-        _ => {
-            problems.push(format!("{PRESETS}: not an object; left out"));
-            PresetsFile::default()
-        }
+        v => presets_file_lenient(v, problems),
     };
     // the marks: in `presetMarks` (this app's store), or in `presetState` (an older install's Presets Manager)
     let marks: PresetMarks = shared.get("presetMarks").map(|v| lenient(v, "presetMarks", problems)).unwrap_or_default();
@@ -673,9 +709,8 @@ fn free_name(base: &str, taken: impl Fn(&str) -> bool) -> String {
     name
 }
 
-/// Add `theirs` to `mine` by their `name`: the same item twice is kept once; the same name with other
-/// content is kept as "name 2" (nothing lost). Items are compared as JSON, so no type needs
-/// `PartialEq`. → how many were added.
+/// Add `theirs` to `mine` by `name`: the same item twice is kept once; the same name with other content is kept as
+/// "name 2" (nothing lost). Items compared as JSON, so no type needs `PartialEq`. → how many were added.
 fn merge_named<T: Serialize + DeserializeOwned>(mine: &mut Vec<T>, theirs: Vec<T>) -> usize {
     let mut have: Vec<Value> = mine.iter().filter_map(|t| serde_json::to_value(t).ok()).collect();
     let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -733,8 +768,8 @@ impl Habits {
         n
     }
 
-    /// Add what a library's `other` has: named presets by name; a single setting (the last export,
-    /// the slideshow's…) only where this has none of its own → presets added.
+    /// Add what a library's `other` has: named presets by name; a single setting (last export, slideshow's…) only where
+    /// this has none of its own → presets added.
     fn merge(&mut self, other: Habits) -> usize {
         let d = Habits::default();
         let same = |a: &dyn erased::Json, b: &dyn erased::Json| a.json() == b.json();
@@ -832,8 +867,10 @@ pub(crate) fn merge_content(
         if let (Some(b), Some(d)) = (&bytes, profiles_dir) {
             let stem = crate::presets::slug(id.trim_start_matches("lut:"));
             let stem = if stem.is_empty() { "profile".to_string() } else { stem };
-            let name = free_name(&stem, |c| d.join(format!("{c}.cube")).exists());
-            let to = d.join(format!("{name}.cube").replace(' ', "-"));
+            // (the probe checks the file name that is written: "stem 2" is the file "stem-2.cube")
+            let file_of = |name: &str| d.join(format!("{name}.cube").replace(' ', "-"));
+            let name = free_name(&stem, |c| file_of(c).exists());
+            let to = file_of(&name);
             match lcc_catalog::safe_file::write_atomic(&to, b) {
                 Ok(()) => l.file = to.to_string_lossy().to_string(),
                 Err(e) => report.problems.push(format!("{}: {e}; the library's copy is used", to.display())),
@@ -918,13 +955,28 @@ pub(crate) fn merge_content(
     union(&mut recent, theirs.profile_recent, &remap);
     recent.truncate(crate::presets::RECENT_PROFILES);
     mine.profile_recent = recent;
+    // the Profile Manager's lists: hidden profiles and each body's profile join (the store's own entry wins a clash);
+    // renames, regroupings, order and removed looks join the same way
+    union(&mut mine.profile_hidden, theirs.profile_hidden, &remap);
+    for (body, id) in theirs.body_profiles {
+        mine.body_profiles.entry(body).or_insert_with(|| remap.get(&id).cloned().unwrap_or(id));
+    }
+    let (m, t) = (&mut mine.profile_edits, theirs.profile_edits);
+    for (id, n) in t.names {
+        m.names.entry(remap.get(&id).cloned().unwrap_or(id)).or_insert(n);
+    }
+    for (id, g) in t.groups {
+        m.groups.entry(remap.get(&id).cloned().unwrap_or(id)).or_insert(g);
+    }
+    union(&mut m.order, t.order, &remap);
+    union(&mut m.removed, t.removed, &remap);
+    union(&mut m.group_order, t.group_order, &BTreeMap::new());
     (report, remap)
 }
 
 impl Session {
-    /// Keep presets, profiles and habits in the settings folder (`<settings>/Library Store`),
-    /// shared by every library. Not with `<PREFIX>_NO_PREFS` (tests, scripts) or without a
-    /// settings folder.
+    /// Keep presets, profiles and habits in the settings folder (`<settings>/Library Store`), shared by every
+    /// library. Not with `<PREFIX>_NO_PREFS` (tests, scripts) or without a settings folder.
     pub fn with_default_app_store(self) -> Self {
         if lcc_brand::env_is_set("NO_PREFS") {
             return self;
@@ -972,8 +1024,18 @@ impl Session {
     /// The store's content as on disk (defaults for a missing or damaged file).
     pub(crate) fn read_store(&mut self) -> Content {
         let Some(st) = self.app_store.as_mut() else { return Content::default() };
-        let shared: SharedFile = st.read(SHARED).unwrap_or_default();
-        let presets: PresetsFile = st.read(PRESETS).unwrap_or_default();
+        let shared: SharedFile = st.read(SHARED, |v, problems| lenient(&v, SHARED, problems)).unwrap_or_default();
+        let presets: PresetsFile = st.read(PRESETS, presets_file_lenient).unwrap_or_default();
+        if shared.version > SHARED_VERSION && !st.blocked.contains(&SHARED) {
+            // written by a newer build: read as far as this one knows it, never written over (would lose what the
+            // newer one added), like a newer concepts.json
+            st.blocked.push(SHARED);
+            st.warnings.push(format!(
+                "The shared {SHARED} in {} was written by a newer version (format {}, this one reads {SHARED_VERSION}); it isn't overwritten this session.",
+                st.dir.display(),
+                shared.version
+            ));
+        }
         st.merged = shared.merged;
         st.gathered = shared.gathered;
         // (the app-wide background preparation settings: the session's own, not a library's content)
@@ -990,6 +1052,12 @@ impl Session {
                 marks.hidden.push(id.clone());
             }
         }
+        for (id, n) in &presets.builtin_names {
+            marks.names.entry(id.clone()).or_insert_with(|| n.clone());
+        }
+        for (id, g) in &presets.builtin_groups {
+            marks.groups.entry(id.clone()).or_insert_with(|| g.clone());
+        }
         Content {
             lut_profiles: shared.lut_profiles,
             mask_effects: shared.mask_effects,
@@ -1002,6 +1070,9 @@ impl Session {
             favorites: presets.favorites,
             profile_favorites: presets.profile_favorites,
             profile_recent: presets.profile_recent,
+            profile_hidden: presets.profile_hidden,
+            profile_edits: presets.profile_edits,
+            body_profiles: presets.body_profiles,
         }
     }
 
@@ -1021,6 +1092,9 @@ impl Session {
             favorites: self.presets.iter().filter(|p| p.builtin && p.favorite).map(|p| p.id.clone()).collect(),
             profile_favorites: self.profile_favorites.clone(),
             profile_recent: self.profile_recent.clone(),
+            profile_hidden: self.profile_hidden.clone(),
+            profile_edits: self.profile_edits.clone(),
+            body_profiles: self.body_profiles.clone(),
         }
     }
 
@@ -1070,7 +1144,22 @@ impl Session {
         crate::template_folders::tidy_folders(&mut self.print_template_folders, &mut self.print_templates);
         self.metadata_presets = h.metadata_presets;
         self.filter_presets = h.filter_presets;
-        self.curve_presets = h.curve_presets;
+        // as the commands could have made them (same rules as a library's own prefs.json); what's left out is said
+        // once, like the store's other load problems
+        let curves = crate::cmd::curves::sanitize_presets(h.curve_presets);
+        if !curves.dropped.is_empty() || curves.adjusted > 0 {
+            let first = curves.dropped.iter().take(5).map(|d| format!("#{} {:?}: {}", d.index, d.name, d.reason)).collect::<Vec<_>>().join("; ");
+            log::warn!("store: {SHARED}: {} curve preset(s) left out, {} adjusted: {first}", curves.dropped.len(), curves.adjusted);
+            if let Some(st) = self.app_store.as_mut() {
+                st.warnings.push(format!(
+                    "The shared {SHARED} in {} held curve presets the app could not have made: {} left out, {} adjusted ({first}). The next save writes the list without them.",
+                    st.dir.display(),
+                    curves.dropped.len(),
+                    curves.adjusted
+                ));
+            }
+        }
+        self.curve_presets = curves.presets;
         self.label_sets = h.label_sets;
         self.keyword_sets = h.keyword_sets;
         self.keyword_set = h.keyword_set;
@@ -1113,13 +1202,35 @@ impl Session {
         let recent: Vec<String> = c.profile_recent.into_iter().filter(|id| known(self, id)).take(crate::presets::RECENT_PROFILES).collect();
         self.profile_favorites = favs;
         self.profile_recent = recent;
+        // (a hidden id this build doesn't know is kept: a LUT folder may come back)
+        let (hidden, bodies) = (c.profile_hidden.len(), c.body_profiles.len());
+        self.profile_hidden = c.profile_hidden.into_iter().take(crate::profile_edits::MAX_ENTRIES).collect();
+        self.body_profiles = c.body_profiles.into_iter().take(crate::profile_edits::MAX_ENTRIES).collect();
+        let edits = c.profile_edits.clone().bounded();
+        let mut cut = Vec::new();
+        for (what, read, kept) in [("profileHidden", hidden, self.profile_hidden.len()), ("bodyProfiles", bodies, self.body_profiles.len())] {
+            if read > kept {
+                cut.push(format!("{what} lists {read} entries; only the first {kept} are kept"));
+            }
+        }
+        if edits != c.profile_edits {
+            cut.push("profileEdits held entries past its limits or without a name; they were dropped".into());
+        }
+        self.profile_edits = edits;
+        if let Some(st) = self.app_store.as_mut() {
+            for what in cut {
+                log::warn!("store: {PRESETS}: {what}");
+                st.warnings.push(format!("The shared {PRESETS} in {}: {what}.", st.dir.display()));
+            }
+        }
         self.refresh_view();
     }
 
-    fn shared_json(&self) -> Vec<u8> {
+    /// shared.json's bytes. An error is a file not to write (never an empty one in its place).
+    fn shared_json(&self) -> Result<Vec<u8>> {
         let (merged, gathered) = self.app_store.as_ref().map(|s| (s.merged.clone(), s.gathered.clone())).unwrap_or_default();
-        // only what shared.json holds: never `content()`, which copies every preset (it runs after
-        // every command; 250 ms each with a ten-thousand-preset collection)
+        // only what shared.json holds: never `content()`, which copies every preset (runs after every command; 250 ms
+        // each with a ten-thousand-preset collection)
         let f = SharedFile {
             version: SHARED_VERSION,
             lut_profiles: self.lut_profiles.clone(),
@@ -1132,12 +1243,16 @@ impl Session {
             gathered,
             prep: self.prep.app,
         };
-        serde_json::to_vec_pretty(&f).unwrap_or_default()
+        serde_json::to_vec_pretty(&f).map_err(|e| EngineError::Other(format!("{SHARED} could not be serialized: {e}")))
     }
 
     /// What the session holds now counts as on disk (just read).
     fn mark_store_saved(&mut self) {
-        let shared = self.shared_json();
+        // (a file that can't be serialized counts as unknown on disk: the next save tries it again and reports)
+        let shared = self.shared_json().unwrap_or_else(|e| {
+            log::error!("store: {e}");
+            Vec::new()
+        });
         let state = PresetsSaved::state_of(self);
         if let Some(st) = self.app_store.as_mut() {
             st.shared_written = shared;
@@ -1151,20 +1266,25 @@ impl Session {
         if !self.uses_app_store() {
             return Ok(());
         }
-        let shared = self.shared_json();
+        let shared = self.shared_json()?;
         let presets_due = self.app_store.as_ref().is_some_and(|st| st.presets_saved.differs(self));
-        let presets = presets_due.then(|| {
+        let presets = if presets_due {
             // the marks live in shared.json
-            let mut json = crate::library::presets_json(self);
+            let mut json = crate::library::presets_json(self)?;
             if let Ok(Value::Object(mut o)) = serde_json::from_str::<Value>(&json) {
                 o.remove("atImport");
                 o.remove("hidden");
                 o.remove("builtinNames");
                 o.remove("builtinGroups");
-                json = serde_json::to_string_pretty(&o).unwrap_or(json);
+                // (the marks stay in this file when it can't be rewritten without them: shared.json holds them too)
+                if let Ok(without) = serde_json::to_string_pretty(&o) {
+                    json = without;
+                }
             }
-            (json, PresetsSaved::state_of(self))
-        });
+            Some((json, PresetsSaved::state_of(self)))
+        } else {
+            None
+        };
         let Some(st) = self.app_store.as_mut() else { return Ok(()) };
         if shared != st.shared_written {
             st.write(SHARED, &shared)?;
@@ -1189,6 +1309,12 @@ impl Session {
             r.library = dir.display().to_string();
             self.record_merge(dir, &r, remap);
             log::info!("store: {} merged: {} presets, {} profiles, {} effects", dir.display(), r.presets, r.profiles, r.effects);
+            // (this merge has no reply to carry them, and runs once: said here, with the store's other notices)
+            if let Some(st) = self.app_store.as_mut() {
+                for p in &r.problems {
+                    st.warnings.push(format!("Merging {} into the shared store: {p}", dir.display()));
+                }
+            }
         }
         self.set_content(mine);
         // what the library holds of the store was read into the session first: keep it as on disk
@@ -1261,12 +1387,12 @@ impl Session {
         Ok(out)
     }
 
-    /// `store.importOlderInstalls`: the presets of older installs' stores (`dirs`; none given: every one
-    /// on this computer, [`older_install_stores`]) join the shared store, each folder once unless
-    /// `force`: develop presets with their favourites and At Import / hidden marks, local adjustment
-    /// presets, LUT profiles, import defaults and habits, and the camera profiles (`.dcp`) of their
-    /// `Profiles/` with the bodies they were bound to ([`crate::cmd::dcp_profiles::import_older`]).
-    /// The same preset or camera profile twice is kept once. Reads the folders only; saves the store.
+    /// `store.importOlderInstalls`: presets of older installs' stores (`dirs`; none given: every one on this computer,
+    /// [`older_install_stores`]) join the shared store, each folder once unless `force`: develop presets with
+    /// favourites and At Import / hidden marks, local adjustment presets, LUT profiles, import defaults and habits, and
+    /// camera profiles (`.dcp`) of their `Profiles/` with the bodies they were bound to
+    /// ([`crate::cmd::dcp_profiles::import_older`]). Same preset or camera profile twice kept once. Reads the folders
+    /// only; saves the store.
     pub fn merge_older_installs(&mut self, dirs: &[PathBuf], force: bool) -> Result<Vec<MergeReport>> {
         self.merge_older_installs_in(dirs, force, None)
     }
@@ -1323,6 +1449,10 @@ impl Session {
             }
             out.push(r);
         }
+        // the bodies the camera profiles were just bound to are in the session, not in `mine` (taken before): keep them
+        for (body, id) in std::mem::take(&mut self.body_profiles) {
+            mine.body_profiles.entry(body).or_insert(id);
+        }
         self.set_content(mine);
         crate::profile_refs::refresh(self);
         self.save_app_store()?;
@@ -1330,6 +1460,9 @@ impl Session {
             && let Err(e) = self.save_prefs()
         {
             log::error!("store: the camera bodies' profiles weren't saved: {e}");
+            if let Some(r) = out.iter_mut().rev().find(|r| r.camera_bodies > 0) {
+                r.problems.push(format!("the camera bodies' profiles weren't saved: {e}"));
+            }
         }
         Ok(out)
     }
@@ -1346,11 +1479,10 @@ impl Session {
         Ok(())
     }
 
-    /// `store.gatherPresets`: the named presets (export presets, print templates, filter /
-    /// metadata / curve / label / keyword-set presets) of library folders `dirs`, the open one and
-    /// every one merged before, read from each library's `prefs.json` and its backups'
-    /// (`Backups/*/prefs.json`), join the store, once per library (`force`: again). Nothing in the
-    /// libraries is written.
+    /// `store.gatherPresets`: named presets (export presets, print templates, filter / metadata / curve / label /
+    /// keyword-set presets) of library folders `dirs` (the open one and every one merged before), read from each
+    /// library's `prefs.json` and its backups' (`Backups/*/prefs.json`), join the store, once per library (`force`:
+    /// again). Nothing in the libraries is written.
     pub fn gather_presets(&mut self, dirs: &[PathBuf], force: bool) -> Result<Value> {
         self.check_store()?;
         let mut all: Vec<PathBuf> = dirs.to_vec();
@@ -1382,11 +1514,37 @@ impl Session {
             }
             libraries += 1;
             let mut sources = vec![dir.join("prefs.json")];
+            // a source that failed to read keeps the library from counting as gathered (the next run tries it again)
+            let mut complete = true;
             for root in backup_roots(&dir) {
-                if let Ok(rd) = std::fs::read_dir(&root) {
-                    let mut b: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path().join("prefs.json")).collect();
-                    b.sort();
-                    sources.extend(b.into_iter().rev().take(MAX_BACKUPS));
+                // (most of the candidate roots don't exist: only another failure is a problem)
+                match std::fs::read_dir(&root) {
+                    Ok(rd) => {
+                        let mut b: Vec<PathBuf> = Vec::new();
+                        for e in rd {
+                            match e {
+                                Ok(e) => b.push(e.path().join("prefs.json")),
+                                Err(err) => {
+                                    problems.push(format!("{}: {err}", root.display()));
+                                    complete = false;
+                                }
+                            }
+                        }
+                        b.sort();
+                        if b.len() > MAX_BACKUPS {
+                            problems.push(format!(
+                                "{}: {} older backup(s) past the newest {MAX_BACKUPS} were not read",
+                                root.display(),
+                                b.len() - MAX_BACKUPS
+                            ));
+                        }
+                        sources.extend(b.into_iter().rev().take(MAX_BACKUPS));
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        problems.push(format!("{}: {e}", root.display()));
+                        complete = false;
+                    }
                 }
             }
             sources.dedup();
@@ -1397,10 +1555,15 @@ impl Session {
                         count += habits.merge_named_presets(p.habits);
                     }
                     Ok(None) => {}
-                    Err(e) => problems.push(e),
+                    Err(e) => {
+                        problems.push(e);
+                        complete = false;
+                    }
                 }
             }
-            gathered.push(dir.display().to_string());
+            if complete {
+                gathered.push(dir.display().to_string());
+            }
         }
         let mut c = self.content();
         c.habits = habits;
@@ -1441,10 +1604,16 @@ impl Session {
                 })
             })
             .collect();
+        let mut failed = 0usize;
         for op in changes {
             if let Err(e) = self.apply_unrecorded(op) {
                 log::error!("store: moving a photo to its profile's new id: {e}");
+                failed += 1;
             }
+        }
+        if failed > 0 {
+            // (not recorded as done: the photos that kept the old id are moved the next time the library opens)
+            return;
         }
         if let Some(rec) = self.app_store.as_mut().and_then(|s| s.merged.iter_mut().find(|r| same_path(Path::new(&r.library), &dir))) {
             rec.remapped = true;
@@ -1476,8 +1645,10 @@ impl Session {
                     let Some(name) = Path::new(&p.file).file_name().map(|n| n.to_os_string()) else { continue };
                     let Some(src) = from.as_ref().map(|d| d.join(&name)) else { continue };
                     let dst = to.join(&name);
-                    match read_capped(&src, MAX_PROFILE_FILE).map_err(|e| e.to_string()).and_then(|b| {
-                        b.map_or(Ok(()), |b| lcc_catalog::safe_file::write_atomic(&dst, &b).map_err(|e| format!("{}: {e}", dst.display())))
+                    // (a file that was not copied leaves the profile pointing where it was, and is named in the reply)
+                    match read_capped(&src, MAX_PROFILE_FILE).and_then(|b| match b {
+                        Some(b) => lcc_catalog::safe_file::write_atomic(&dst, &b).map_err(|e| format!("{}: {e}", dst.display())),
+                        None => Err(format!("{}: the profile file is missing; not copied", src.display())),
                     }) {
                         Ok(()) => p.file = dst.to_string_lossy().to_string(),
                         Err(e) => problems.push(e),
@@ -1491,9 +1662,16 @@ impl Session {
             }
             self.save_prefs()?;
             self.persist()?;
-            for p in problems {
+            for p in &problems {
                 log::warn!("store: {p}");
             }
+            let mut info = self.store_info();
+            if !problems.is_empty()
+                && let Some(o) = info.as_object_mut()
+            {
+                o.insert("problems".into(), serde_json::json!(problems));
+            }
+            return Ok(info);
         } else {
             if let Some(lib) = self.library.as_mut() {
                 lib.own_store = false;
@@ -1540,4 +1718,243 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn content_copies() -> usize {
     CONTENT_COPIES.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Keys shared.json holds that are not `prefs.json` keys the store freezes (merge record, marks that live in
+    /// presets.json too, format version, prep settings kept per app): the one list to extend when shared.json grows a
+    /// key that must NOT be frozen. Every other key is in [`SHARED_PREFS_KEYS`].
+    const NOT_FROZEN: [&str; 5] = ["version", "presetMarks", "merged", "gathered", "prep"];
+
+    /// `SHARED_PREFS_KEYS` decides which `prefs.json` keys a library keeps as read while the store holds them. Checked
+    /// against what shared.json really serializes (every `Habits` field and other shared sections, optional ones on),
+    /// so a field added to `Habits` or `SharedFile` and left out of the list fails here unless named in [`NOT_FROZEN`].
+    #[test]
+    fn every_key_the_store_holds_is_frozen_in_a_libraries_prefs_or_named_as_excluded() {
+        let habits = Habits {
+            grid_sort: Some(lcc_catalog::Sort::default()),
+            dialogs: DialogMemory { preset_group: "x".into(), ..DialogMemory::default() },
+            ..Habits::default()
+        };
+        let f = SharedFile { habits, ..SharedFile::default() };
+        let Value::Object(map) = serde_json::to_value(&f).unwrap() else { panic!("shared.json is not an object") };
+        let held: std::collections::BTreeSet<&str> = map.keys().map(String::as_str).filter(|k| !NOT_FROZEN.contains(k)).collect();
+        let frozen: std::collections::BTreeSet<&str> = SHARED_PREFS_KEYS.iter().copied().collect();
+        assert_eq!(frozen.len(), SHARED_PREFS_KEYS.len(), "a key listed twice");
+        assert_eq!(
+            held.difference(&frozen).collect::<Vec<_>>(),
+            Vec::<&&str>::new(),
+            "held by the store but not frozen in a library's prefs.json: add to SHARED_PREFS_KEYS, or to NOT_FROZEN if deliberate"
+        );
+        assert_eq!(frozen.difference(&held).collect::<Vec<_>>(), Vec::<&&str>::new(), "frozen but no longer held by the store");
+        for k in NOT_FROZEN {
+            assert!(map.contains_key(k), "{k} is named as excluded but shared.json has no such key");
+        }
+    }
+
+    fn temp(tag: &str) -> lcc_testkit::TempDir {
+        lcc_testkit::TempDir::new(&format!("lc-engine-store-q2-{tag}"))
+    }
+
+    /// A preset with `points` points on the master channel (a bend, not the identity: those are stored as empty).
+    fn curve(name: &str, points: usize) -> serde_json::Value {
+        let n = points.max(2) - 1;
+        let pts: Vec<[f64; 2]> = (0..points).map(|i| [i as f64 / n as f64, (i as f64 / n as f64).powi(2)]).collect();
+        let bend = [[0.0, 0.0], [0.5, 0.25], [1.0, 1.0]];
+        serde_json::json!({"name": name, "master": pts, "red": bend, "green": bend, "blue": bend})
+    }
+
+    /// The store's curve presets are cut to what the commands could have made, like a library's own prefs.json
+    /// ones: over the cap, a built-in's name, a duplicate, a channel with too many points; and the warning names it.
+    #[test]
+    fn a_store_with_hand_edited_curve_presets_loads_only_what_the_commands_could_have_made() {
+        use crate::cmd::curves::{MAX_POINTS_PER_CURVE, MAX_USER_PRESETS};
+        let root = temp("curves");
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let mut list: Vec<serde_json::Value> = vec![curve("Linear", 2), curve("Mine", 2), curve("mine", 2), curve("Huge", MAX_POINTS_PER_CURVE + 1)];
+        list.extend((0..MAX_USER_PRESETS + 20).map(|i| curve(&format!("P{i}"), 2)));
+        std::fs::write(store.join(SHARED), serde_json::to_vec(&serde_json::json!({"version": 1, "curvePresets": list})).unwrap()).unwrap();
+        let mut s = Session::new().with_app_store(&store);
+        assert!(s.curve_presets.len() <= MAX_USER_PRESETS, "{} presets loaded", s.curve_presets.len());
+        let names: Vec<&str> = s.curve_presets.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"Mine") && !names.contains(&"mine"), "duplicate kept: {names:?}");
+        assert!(!names.contains(&"Linear") && !names.contains(&"Huge"), "{names:?}");
+        let warnings = s.take_store_warnings().join("\n");
+        assert!(warnings.contains("curve preset"), "no warning about the left-out presets: {warnings:?}");
+        // a clean list loads whole and says nothing
+        let clean: Vec<serde_json::Value> = (0..3).map(|i| curve(&format!("Ok{i}"), 3)).collect();
+        std::fs::write(store.join(SHARED), serde_json::to_vec(&serde_json::json!({"version": 1, "curvePresets": clean})).unwrap()).unwrap();
+        let mut s = Session::new().with_app_store(&store);
+        assert_eq!(s.curve_presets.len(), 3);
+        let quiet = s.take_store_warnings();
+        assert!(quiet.is_empty(), "{quiet:?}");
+    }
+
+    /// The Profile Manager's hidden profiles, renames and camera-body bindings are written to the store's
+    /// presets.json while the store holds them, so a new session on the same store has to read them back.
+    #[test]
+    fn profile_manager_lists_saved_in_the_store_are_read_back_by_the_next_session() {
+        let root = temp("profile-lists");
+        let (store, lib) = (root.join("store"), root.join("lib"));
+        let mut s = Session::new().with_app_store(&store);
+        s.open_library(&lib, false).unwrap();
+        assert!(s.uses_app_store());
+        s.profile_hidden = vec!["lut:hide-me".into()];
+        s.profile_edits.names.insert("lut:look".into(), "My look".into());
+        s.profile_edits.removed.push("builtin.removed".into());
+        s.body_profiles.insert("Canon EOS R5|123".into(), "lut:look".into());
+        s.persist().unwrap();
+        drop(s);
+        let mut s = Session::new().with_app_store(&store);
+        s.open_library(&lib, false).unwrap();
+        assert_eq!(s.profile_hidden, vec!["lut:hide-me".to_string()]);
+        assert_eq!(s.profile_edits.names.get("lut:look").map(String::as_str), Some("My look"));
+        assert_eq!(s.profile_edits.removed, vec!["builtin.removed".to_string()]);
+        assert_eq!(s.body_profiles.get("Canon EOS R5|123").map(String::as_str), Some("lut:look"));
+        // a second library sees the same lists (they are per machine, like the store's other profile lists)
+        drop(s);
+        let mut s = Session::new().with_app_store(&store);
+        s.open_library(root.join("other"), false).unwrap();
+        assert_eq!(s.profile_hidden, vec!["lut:hide-me".to_string()]);
+        assert_eq!(s.body_profiles.len(), 1);
+    }
+
+    fn lut(id: &str, file: &Path) -> LutProfile {
+        LutProfile { id: id.into(), name: "Warm".into(), group: "G".into(), file: file.to_string_lossy().into() }
+    }
+
+    /// A free file name is probed under the name it is written as ("warm 2" is the file `warm-2.cube`), so a
+    /// profile file already there is never replaced.
+    #[test]
+    fn merging_a_profile_never_overwrites_a_store_file_with_the_next_free_name() {
+        let root = temp("free-name");
+        let (their, store) = (root.join("their"), root.join("store"));
+        std::fs::create_dir_all(&their).unwrap();
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(their.join("warm.cube"), "THEIRS").unwrap();
+        std::fs::write(store.join("warm.cube"), "STORE-1").unwrap();
+        std::fs::write(store.join("warm-2.cube"), "STORE-2").unwrap();
+        let theirs = Content { lut_profiles: vec![lut("lut:warm", &their.join("warm.cube"))], ..Content::default() };
+        let mut mine = Content::default();
+        let (report, _) = merge_content(&mut mine, theirs, Some(&their), Some(&store));
+        assert_eq!(report.profiles, 1, "{:?}", report.problems);
+        assert_eq!(std::fs::read_to_string(store.join("warm.cube")).unwrap(), "STORE-1");
+        assert_eq!(std::fs::read_to_string(store.join("warm-2.cube")).unwrap(), "STORE-2");
+        let landed = mine.lut_profiles.first().map(|p| p.file.clone()).unwrap_or_default();
+        assert_eq!(std::fs::read_to_string(&landed).unwrap(), "THEIRS", "{landed}");
+    }
+
+    /// `store.useLibrary` keep: a profile file that could not be copied is named in the reply and the profile keeps
+    /// pointing where it was (not at a file that was never written).
+    #[test]
+    fn keeping_a_copy_names_a_profile_file_that_was_not_copied() {
+        let root = temp("keep-copy");
+        let (store, lib) = (root.join("store"), root.join("lib"));
+        let mut s = Session::new().with_app_store(&store);
+        s.open_library(&lib, false).unwrap();
+        let there = store.join(PROFILES_DIR).join("here.cube");
+        let gone = store.join(PROFILES_DIR).join("gone.cube");
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::write(&there, "LUT_3D_SIZE 2\n").unwrap();
+        s.lut_profiles.push(lut("lut:here", &there));
+        s.lut_profiles.push(lut("lut:gone", &gone));
+        let reply = s.store_use_library(true).unwrap();
+        let problems = reply.get("problems").and_then(Value::as_array).cloned().unwrap_or_default();
+        assert_eq!(problems.len(), 1, "{reply}");
+        assert!(problems[0].as_str().unwrap_or_default().contains("gone.cube"), "{reply}");
+        let file_of = |id: &str| s.lut_profiles.iter().find(|p| p.id == id).map(|p| p.file.clone()).unwrap_or_default();
+        assert_eq!(file_of("lut:gone"), gone.to_string_lossy(), "a file that was not written is not pointed at");
+        assert!(Path::new(&file_of("lut:here")).starts_with(&lib), "the copied file is the library's: {}", file_of("lut:here"));
+        assert!(Path::new(&file_of("lut:here")).is_file());
+    }
+
+    /// One entry or key this version can't read costs only itself (the file is kept aside and named), not every LUT
+    /// profile, preset and habit in the store.
+    #[test]
+    fn one_unreadable_entry_in_the_store_files_leaves_out_only_that_entry() {
+        let root = temp("partial");
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let good = serde_json::json!({"id": "user.good", "name": "Good", "group": "Mine", "settings": {}});
+        let bad = serde_json::json!({"id": "user.bad", "name": "Bad", "group": "Mine", "settings": {}, "favorite": "yes"});
+        std::fs::write(store.join(PRESETS), serde_json::to_vec(&serde_json::json!({"user": [good, bad]})).unwrap()).unwrap();
+        let export = serde_json::json!({"name": "Web", "params": {"quality": 80}});
+        std::fs::write(
+            store.join(SHARED),
+            serde_json::to_vec(&serde_json::json!({"version": 1, "exportPresets": [export], "holdView": "yes"})).unwrap(),
+        )
+        .unwrap();
+        let mut s = Session::new().with_app_store(&store);
+        assert!(s.presets.iter().any(|p| p.id == "user.good"));
+        assert!(!s.presets.iter().any(|p| p.id == "user.bad"));
+        assert!(s.export_presets.iter().any(|p| p.name == "Web"), "the readable key is used");
+        let warnings = s.take_store_warnings().join("\n");
+        assert!(warnings.contains("user.bad") && warnings.contains("holdView"), "{warnings}");
+        let kept =
+            std::fs::read_dir(&store).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).count();
+        assert_eq!(kept, 2, "both files kept aside whole");
+    }
+
+    /// A shared.json from a newer format is read as far as it goes and never written over.
+    #[test]
+    fn a_shared_file_from_a_newer_format_is_not_overwritten() {
+        let root = temp("newer");
+        let (store, lib) = (root.join("store"), root.join("lib"));
+        std::fs::create_dir_all(&store).unwrap();
+        let export = serde_json::json!({"name": "Web", "params": {"quality": 80}});
+        let body =
+            serde_json::to_vec(&serde_json::json!({"version": SHARED_VERSION + 1, "exportPresets": [export], "somethingNew": [1, 2, 3]})).unwrap();
+        std::fs::write(store.join(SHARED), &body).unwrap();
+        let mut s = Session::new().with_app_store(&store);
+        s.open_library(&lib, false).unwrap();
+        assert!(s.export_presets.iter().any(|p| p.name == "Web"));
+        s.export_presets.push(serde_json::from_value(serde_json::json!({"name": "Print", "params": {}})).unwrap());
+        s.persist().unwrap();
+        assert_eq!(std::fs::read(store.join(SHARED)).unwrap(), body, "the newer file is untouched");
+        let warnings = s.take_store_warnings().join("\n");
+        assert!(warnings.contains("newer version"), "{warnings}");
+    }
+
+    /// Built-in names and groups a presets.json still carries join the marks like its At Import and hidden lists.
+    #[test]
+    fn a_store_presets_file_carrying_builtin_names_and_groups_keeps_them() {
+        let root = temp("legacy-marks");
+        let store = root.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let id = crate::presets::builtin().first().map(|p| p.id.clone()).unwrap_or_default();
+        let json = serde_json::json!({"builtinNames": {id.clone(): "Renamed"}, "builtinGroups": {id.clone(): "Moved"}});
+        std::fs::write(store.join(PRESETS), serde_json::to_vec(&json).unwrap()).unwrap();
+        let s = Session::new().with_app_store(&store);
+        assert_eq!(s.preset_builtin_names.get(&id).map(String::as_str), Some("Renamed"));
+        assert_eq!(s.preset_builtin_groups.get(&id).map(String::as_str), Some("Moved"));
+    }
+
+    /// `store.gatherPresets`: a library whose sources did not all read is not recorded as gathered (the next run tries
+    /// again), and backups past the limit are counted in the reply.
+    #[test]
+    fn gathering_reports_what_it_skipped_and_retries_a_library_that_did_not_read() {
+        let root = temp("gather");
+        let (store, lib, other) = (root.join("store"), root.join("lib"), root.join("other"));
+        let mut s = Session::new().with_app_store(&store);
+        s.open_library(&lib, false).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("prefs.json"), "{not json").unwrap();
+        for i in 0..MAX_BACKUPS + 3 {
+            std::fs::create_dir_all(other.join("Backups").join(format!("b{i:04}"))).unwrap();
+        }
+        let r = s.gather_presets(std::slice::from_ref(&other), false).unwrap();
+        let problems = r["problems"].to_string();
+        assert!(problems.contains("older backup(s)") && problems.contains("3 older"), "{problems}");
+        let again = s.gather_presets(std::slice::from_ref(&other), false).unwrap();
+        assert_eq!(again["libraries"], 1, "a library with an unreadable source is tried again: {again}");
+        // one whose sources all read is recorded, and skipped the next time
+        std::fs::write(other.join("prefs.json"), "{}").unwrap();
+        s.gather_presets(std::slice::from_ref(&other), false).unwrap();
+        let third = s.gather_presets(std::slice::from_ref(&other), false).unwrap();
+        assert_eq!(third["libraries"], 0, "one whose sources all read is not read again: {third}");
+    }
 }

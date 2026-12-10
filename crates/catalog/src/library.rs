@@ -1,7 +1,15 @@
 //! Native catalog directory layout: entry point, v4 `redb` store, op log, settings, backups, and v3->v4 migration.
 //!
-//! Layout: `<name>.<ext>` (entry JSON), `catalog.redb` (v4 store), `catalog.log` (op journal),
-//! `catalog.snap` (v4 stub blocking pre-v4 builds), `catalog-settings.json`, `backups/`.
+//! ```text
+//! My Catalog/
+//!   My Catalog.<catalog_ext>   entry point (what File → Open Catalog… picks; JSON, see EntryFile)
+//!   catalog.redb               the v4 store (crate::db)
+//!   catalog.log                op log: undo journal, change feed, crash safety (crate::journal)
+//!   catalog.snap               a stub that makes builds before v4 refuse the folder, untouched
+//!   catalog-settings.json      backup schedule, backup folder, last backup
+//!   backups/                   default backup folder; `before-v<N> <time>/` keeps the library as it was
+//!                              before an upgrade to format N (crate::upgrade_backup)
+//! ```
 
 use std::path::{Path, PathBuf};
 
@@ -596,6 +604,12 @@ pub struct CatalogSettings {
     pub previews: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub library_id: Option<String>,
+    /// How this catalog's windows were last left (Primary and Secondary Display size, place, screen mode), to reopen
+    /// them so. Interface-owned, kept opaque (any JSON reads, so a value of another shape never costs other settings).
+    /// Here, not in the library's `prefs.json` that [`Journal::backup_mark`] reads: a moved window is not a change to
+    /// back up.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<serde_json::Value>,
 }
 
 impl Default for CatalogSettings {
@@ -617,6 +631,7 @@ impl CatalogSettings {
             previews: None,
             library_id: None,
             raw_jpeg_companions: false,
+            windows: None,
         }
     }
 

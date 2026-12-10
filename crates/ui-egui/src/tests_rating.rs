@@ -97,7 +97,6 @@ fn filled_stars(rating: u8, hover: Option<u8>) -> usize {
 
 #[test]
 fn hovering_a_star_paints_the_rating_a_click_would_set() {
-
     assert_eq!(filled_stars(2, None), 2);
     assert_eq!(filled_stars(2, Some(4)), 4);
     assert_eq!(filled_stars(2, Some(1)), 1, "hovering a lower star previews the lower rating");
@@ -115,7 +114,6 @@ fn a_screen_reader_hears_every_star_with_its_state() {
 
 #[test]
 fn the_arrow_keys_step_the_rating_of_a_focused_star() {
-
     let (got, _) = drive(None, &[egui::Key::Tab, egui::Key::ArrowRight], |ui| row(3).show(ui));
     assert_eq!(got, vec![4], "{got:?}");
     let (got, _) = drive(None, &[egui::Key::Tab, egui::Key::ArrowLeft], |ui| row(3).show(ui));
@@ -198,7 +196,6 @@ fn a_rating_changed_from_outside_moves_the_focus_to_the_tab_stop() {
     let rating = std::cell::Cell::new(2u8);
     let mut stars_focused = Vec::new();
     for frame in 0..5 {
-
         if frame == 2 {
             rating.set(5);
         }

@@ -91,7 +91,6 @@ pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
         return;
     }
     if task.guard.is_cancelled() {
-
         cancel(app);
         app.ui.dialog = None;
         return;
@@ -184,7 +183,6 @@ pub fn body(app: &LccApp, ui: &mut egui::Ui, dlg: &mut Dialog) {
         }
     };
     if c.up_to_date() {
-
         ui.label(crate::i18n::tr("The catalog is up to date with this folder."));
         skipped(ui, c.duplicates);
         return;
@@ -263,7 +261,6 @@ pub fn confirm(app: &mut LccApp, dlg: &Dialog) -> Result<Value, String> {
     let (work, commit) = match started {
         Ok(halves) => halves,
         Err(e) => {
-
             if open(app, path, name, *disk).is_ok()
                 && let Some(Dialog::SynchronizeFolder {
                     import_new: i,
@@ -289,7 +286,6 @@ pub(crate) fn start_run(app: &mut LccApp, name: String, work: lcc_engine::sync::
     let (tx, rx) = std::sync::mpsc::channel();
     let (p, c) = (progress.clone(), crashed.clone());
     let job = move || {
-
         if lcc_engine::guard::catch("synchronize", || work.run(&p, |step| tx.send(step).is_ok())).is_err() {
             c.store(true, Ordering::Relaxed);
         }
@@ -327,7 +323,6 @@ pub struct SyncRun {
 }
 
 impl SyncRun {
-
     pub fn counts(&self) -> (usize, usize) {
         self.progress.counts()
     }
@@ -339,7 +334,6 @@ impl SyncRun {
 }
 
 impl Drop for SyncRun {
-
     fn drop(&mut self) {
         self.progress.files.cancel.store(true, Ordering::Relaxed);
     }
@@ -386,7 +380,6 @@ pub fn poll_run(app: &mut LccApp, ctx: &egui::Context) {
     let Some(mut commit) = run.commit.take() else { return };
     let mut not_saved = Vec::new();
     for step in steps {
-
         if let Err(e) = app.session.execute_fn("folder.synchronize", |s| {
             commit.apply(s, step);
             Ok(Value::Null)

@@ -343,7 +343,6 @@ fn square_grid_keys_take_or_add_one_column_per_press_up_to_the_limits() {
         let before = h.app.ui.thumb_size;
         press(&mut h, "=", false, false);
         if h.app.ui.thumb_size == before {
-
             assert_eq!(cols_at(&h, THUMB_SIZE_MAX), c, "{before} px: a column fewer is within the limit");
             break;
         }

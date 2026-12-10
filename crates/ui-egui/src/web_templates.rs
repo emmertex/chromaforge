@@ -34,7 +34,6 @@ impl Foldered for UserTemplate {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WebState {
-
     pub templates: Vec<UserTemplate>,
 
     pub template_folders: Vec<String>,
@@ -141,7 +140,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let given = crate::template_browser::folder_param(&app.ui.web.template_folders, p)?;
             let list = &mut app.ui.web.templates;
             let stored = match list.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&name)) {
-
                 Some(t) => {
                     t.settings = settings;
                     if let Some(f) = given {

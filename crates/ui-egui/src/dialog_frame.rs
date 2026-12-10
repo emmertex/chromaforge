@@ -20,7 +20,6 @@ pub struct ModalLayout {
 }
 
 impl ModalLayout {
-
     pub fn begin(ui: &Ui, id: Id) -> Self {
         Self::begin_with_max(ui, id, max_window_height(ui.ctx()))
     }
@@ -53,7 +52,6 @@ impl ModalLayout {
                 .id_salt(self.id.with("dialog-body"))
                 .max_height(max)
                 .min_scrolled_height(max)
-
                 .auto_shrink([false, false])
                 .show(ui, |ui| ui.scope_builder(content, add).inner);
             (out.inner, out.content_size.y)
@@ -88,14 +86,12 @@ impl ModalLayout {
 }
 
 pub struct TwoColumns {
-
     pub left: Rect,
     right: Rect,
     id: Id,
 }
 
 impl TwoColumns {
-
     pub fn begin(ui: &mut Ui, id: Id, left_w: f32, gap: f32, min_h: f32, max_h: f32) -> Self {
         let content = ui.ctx().data(|d| d.get_temp::<f32>(id.with("two-columns-content"))).unwrap_or(max_h);
         let h = content.max(min_h).min(max_h).max(MIN_BODY);
@@ -218,7 +214,6 @@ pub fn form_row<R>(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui) -> R) -> 
                 ui.allocate_ui_with_layout(vec2(label_w, h), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(label_w);
                     if !label.is_empty() {
-
                         ui.add_space(4.0 + (h - ROW_H) / 2.0);
                         ui.add(egui::Label::new(RichText::new(crate::i18n::tr(label)).color(t.text_label)).wrap());
                     }
@@ -268,7 +263,6 @@ pub fn in_control_column<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     ui.horizontal_top(|ui| {
         ui.add_space(indent);
         ui.vertical(|ui| {
-
             ui.set_max_width(ui.available_width());
             add(ui)
         })
@@ -341,7 +335,6 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
     group_end(ui);
     let t = Tokens::get(ui.ctx());
     if in_form(ui) && plain(ui) {
-
         let first = ui.cursor().top() - ui.max_rect().top() <= 2.0;
         match title.filter(|s| !s.is_empty()) {
             Some(title) => {
@@ -371,7 +364,6 @@ pub fn group_begin_help(ui: &mut Ui, title: Option<&str>, help: Option<&str>) {
         return;
     }
     if t.dense {
-
         ui.add_space(2.0);
         if let Some(title) = title.filter(|s| !s.is_empty()) {
             let r = band(ui, title);
@@ -465,7 +457,6 @@ pub fn group_end(ui: &mut Ui) {
     let bottom = ui.cursor().top() - ui.spacing().item_spacing.y + 2.0;
     let rect = Rect::from_min_max(egui::pos2(open.left, open.top), egui::pos2(open.right, bottom.max(open.top)));
     if t.dense {
-
         ui.add_space(2.0);
         return;
     }

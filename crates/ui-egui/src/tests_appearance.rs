@@ -211,7 +211,6 @@ fn the_top_bar_button_and_settings_cards_drive_the_mode() {
 
 #[test]
 fn interface_settings_fit_small_windows_and_stack_theme_choices() {
-
     for size in [[900.0, 560.0], [640.0, 480.0]] {
         let mut h = Headless::new(app(), size, 1.0);
         h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "interface".into() });

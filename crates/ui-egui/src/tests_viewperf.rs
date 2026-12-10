@@ -41,7 +41,6 @@ fn press(h: &mut Headless, pos: egui::Pos2, pressed: bool) {
 
 #[test]
 fn a_slider_follows_a_slow_drag_from_its_first_move() {
-
     {
         let n = 3usize;
         let mut h = detail();

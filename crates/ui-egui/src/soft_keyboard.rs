@@ -4,17 +4,13 @@ const MAX_DELETE: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SoftInput {
-
     Commit(String),
 
     Preedit(String),
 
     FinishComposing,
 
-    DeleteSurrounding {
-        before: usize,
-        after: usize,
-    },
+    DeleteSurrounding { before: usize, after: usize },
     Backspace,
 
     Delete,
@@ -27,7 +23,6 @@ pub struct SoftKeyboard {
 }
 
 impl SoftKeyboard {
-
     pub fn events(&mut self, input: SoftInput, out: &mut Vec<Event>) {
         match input {
             SoftInput::Commit(text) => {
@@ -53,7 +48,6 @@ impl SoftKeyboard {
                 }
             }
             SoftInput::DeleteSurrounding { before, after } => {
-
                 self.events(SoftInput::FinishComposing, out);
                 for _ in 0..before.min(MAX_DELETE) {
                     key(out, Key::Backspace);
@@ -66,7 +60,6 @@ impl SoftKeyboard {
                 if self.preedit.is_empty() {
                     key(out, Key::Backspace);
                 } else {
-
                     let mut text = std::mem::take(&mut self.preedit);
                     text.pop();
                     self.events(SoftInput::Preedit(text), out);

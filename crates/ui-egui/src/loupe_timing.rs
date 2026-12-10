@@ -56,7 +56,6 @@ fn full_size(source: &str) -> bool {
 }
 
 impl LoupeTiming {
-
     pub fn observe(&mut self, photo: PhotoId, source: &'static str, now: f64) {
         if self.current.as_ref().is_none_or(|(_, t)| t.photo != photo) {
             self.finish(now);
@@ -84,7 +83,6 @@ impl LoupeTiming {
 
     pub fn settling(&self, photo: PhotoId, now: f64) -> bool {
         let (since, prev_dwell) = match &self.current {
-
             Some((since, t)) if t.photo != photo => (now, (now - since) * 1000.0),
             Some((since, _)) => (*since, self.done.back().map(|t| t.dwell_ms).unwrap_or(f64::INFINITY)),
             None => return false,

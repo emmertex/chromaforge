@@ -769,7 +769,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             return Err("printing is not available in the browser".into());
         }
         "printui.driver" => {
-
             let mut d = app.print.settings.job.driver.clone();
             let keyword = |k: &str| -> Result<Option<Option<String>>, String> {
                 match p.get(k) {
@@ -828,7 +827,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             apply_trust(&app.print);
         }
         "printui.profile" => {
-
             let path = match p.get("path") {
                 Some(Value::Null) => None,
                 Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
@@ -1899,7 +1897,6 @@ fn canvas(ui: &mut egui::Ui, app: &mut LccApp, area: Rect) {
                 let c = tc.style.color;
                 let size = (tc.style.size * k).max(1.0);
                 if size < 3.0 {
-
                     p.rect_filled(
                         Rect::from_center_size(r.center(), vec2((s.chars().count() as f32 * size * 0.5).min(r.width()), size)),
                         0.0,

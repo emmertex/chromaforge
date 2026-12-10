@@ -1,4 +1,3 @@
-
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
 use lcc_develop::{DevelopSettings, MaskShape};
 use lcc_geom::Point;

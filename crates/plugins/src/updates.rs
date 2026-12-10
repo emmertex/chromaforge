@@ -1,5 +1,18 @@
-//! Update feeds (`updateUrl`): unsigned JSON index; downloaded `.wasm` is verified against sha256,
-//! its stamped manifest, and the pinned signer ([`crate::Manager::install_update`]).
+//! Plug-in updates (host feature `updates`): the feed a manifest's `updateUrl` names and the update it offers
+//! ([`read_feed`]). The feed isn't signed: it only says what to show before anything is downloaded. What installs is
+//! the downloaded file, checked against the feed's SHA-256, its own stamped manifest and the author key pinned for the
+//! plug-in ([`crate::Manager::install_update`]).
+//!
+//! A feed is one JSON object: top-level `"format": 1` ([`FORMAT`]; without it the feed offers nothing) and an entry per
+//! plug-in under any key (folder name; not read by the app), matched by the entry's `id`:
+//!
+//! ```json
+//! {"format": 1,
+//!  "geotag": {"id": "org.example.geotag", "version": "1.3.0",
+//!             "url": "https://example.org/geotag-1.3.0.wasm", "sha256": "<64 hex digits>",
+//!             "requires": ["settings"], "permissions": ["catalog", "network"],
+//!             "changelog": "https://example.org/geotag/CHANGELOG.md", "notes": "Faster lookups."}}
+//! ```
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,6 +21,9 @@ use crate::about::{hidden, link_field};
 use crate::manifest::{MAX_REQUIRES, parse_version, valid_id};
 use crate::permissions::{Group, Permissions, Request};
 
+/// Feed format this version reads: a feed's top-level `format` must equal it.
+pub const FORMAT: u64 = 1;
+/// Largest feed the host reads.
 pub const MAX_FEED_BYTES: u64 = 1024 * 1024;
 pub const MAX_NOTES_CHARS: usize = 280;
 pub const CHECK_INTERVAL_SECS: i64 = 24 * 60 * 60;
@@ -42,13 +58,21 @@ impl Offer {
     }
 }
 
-/// Returns `Ok(None)` if no newer version is offered; invalid/duplicate entries are logged and ignored.
+/// The update `feed` offers plug-in `id` over its `installed` version: `Ok(None)` if nothing newer. An unusable entry
+/// (unparsable version, unusable field, or two entries with the id) offers nothing, with a line pushed onto `log`
+/// saying why; a feed that isn't a JSON object of entries, or whose top-level `format` isn't [`FORMAT`], is an error.
 pub fn read_feed(feed: &[u8], id: &str, installed: &str, log: &mut Vec<String>) -> Result<Option<Offer>, String> {
     if feed.len() as u64 > MAX_FEED_BYTES {
         return Err(format!("the update feed is {} bytes (limit {MAX_FEED_BYTES})", feed.len()));
     }
     let v: Value = serde_json::from_slice(feed).map_err(|e| format!("the update feed isn't JSON: {e}"))?;
     let Value::Object(entries) = v else { return Err("the update feed isn't a JSON object of entries".into()) };
+    match entries.get("format").map(Value::as_u64) {
+        Some(Some(FORMAT)) => {}
+        Some(Some(f)) => return Err(format!("the update feed is format {f}; this version of the app reads format {FORMAT}: update the app")),
+        Some(None) => return Err(format!("the update feed's `format` isn't a format number (it must be {FORMAT})")),
+        None => return Err(format!("the update feed has no `format` (it must be {FORMAT})")),
+    }
     let mut mine = entries.values().filter(|e| e.get("id").and_then(Value::as_str) == Some(id));
     let Some(entry) = mine.next() else { return Ok(None) };
     if mine.next().is_some() {
@@ -217,9 +241,31 @@ mod tests {
         json!({"id": "org.x.geo", "version": version, "url": "https://example.org/geo.wasm", "sha256": SHA})
     }
 
+    /// Reads `feed` as plug-in `org.x.geo` would, adding top-level `"format": 1` when the feed is an object without it
+    /// (the format tests call [`read_feed`] themselves).
     fn read(feed: &Value, installed: &str) -> (Result<Option<Offer>, String>, Vec<String>) {
+        let mut feed = feed.clone();
+        if let Some(o) = feed.as_object_mut() {
+            o.entry("format").or_insert(json!(1));
+        }
         let mut log = Vec::new();
         (read_feed(feed.to_string().as_bytes(), "org.x.geo", installed, &mut log), log)
+    }
+
+    /// A feed without top-level `"format": 1` offers nothing, with the reason, even with a newer entry for the plug-in.
+    #[test]
+    fn a_feed_without_format_1_offers_nothing_and_says_why() {
+        let raw = |feed: &Value| read_feed(feed.to_string().as_bytes(), "org.x.geo", "1.0.0", &mut Vec::new());
+        let missing = raw(&json!({"a": entry("2.0.0")}));
+        assert!(missing.as_ref().is_err_and(|e| e.contains("no `format`")), "a feed without format: {missing:?}");
+        let later = raw(&json!({"format": 2, "a": entry("2.0.0")}));
+        assert!(later.as_ref().is_err_and(|e| e.contains("format 2") && e.contains("update the app")), "format 2: {later:?}");
+        for odd in [json!("1"), json!(1.5), json!(-1), json!(null), json!([1])] {
+            let r = raw(&json!({"format": odd, "a": entry("2.0.0")}));
+            assert!(r.as_ref().is_err_and(|e| e.contains("isn't a format number")), "format {odd}: {r:?}");
+        }
+        let ok = raw(&json!({"format": 1, "a": entry("2.0.0")}));
+        assert!(ok.is_ok_and(|o| o.is_some()), "format 1 is read");
     }
 
     #[test]

@@ -11,7 +11,6 @@ pub struct NotificationSettings {
 }
 
 impl NotificationSettings {
-
     pub fn read(app: &mut LccApp) -> Self {
         crate::surface::ensure_loaded(app);
         Self { pill: app.surface.settings().osd.clone(), messages: app.ui.settings.messages.clone() }
@@ -20,7 +19,6 @@ impl NotificationSettings {
     pub fn write(self, app: &mut LccApp) {
         let mut pill = self.pill;
         if lcc_surface::settings::rgb(&pill.background).is_none() {
-
             app.surface.runtime.settings_mut().osd.background = pill.background;
         } else if app.surface.settings().osd != pill {
             pill = OsdSettings { background: lcc_surface::settings::hex_color(&pill.background, "#202020"), ..pill };

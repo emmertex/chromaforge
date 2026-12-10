@@ -331,7 +331,6 @@ fn a_cancelled_reload_reports_only_what_it_did() {
     let ctx = egui::Context::default();
     let native = app.session.media.file_probe.clone().unwrap();
     for read in [false, true] {
-
         let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
         let worker_gate = gate.clone();
         let native = native.clone();

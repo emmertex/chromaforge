@@ -49,6 +49,7 @@ lcc-faces = { workspace = true }
 lcc-ml = { workspace = true }
 miniz_oxide = { workspace = true }
 lcc-merge = { workspace = true }
+lcc-cable = { workspace = true }
 lcc-genfill = { workspace = true }
 # Crop ▸ Fill Edges: content-aware fill of a crop's area past the photo
 lcc-inpaint = { workspace = true }

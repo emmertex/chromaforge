@@ -2,7 +2,6 @@ use egui::ViewportCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gesture {
-
     DragStarted,
 
     DoubleClicked,
@@ -10,7 +9,6 @@ pub enum Gesture {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowState {
-
     pub maximized: bool,
 
     pub fullscreen: bool,

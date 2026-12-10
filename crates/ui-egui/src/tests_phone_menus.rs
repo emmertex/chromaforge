@@ -40,7 +40,6 @@ fn check_every_menu(size: [f32; 2]) {
     let titles = crate::modern_menu::menu_titles(&h.app);
     assert!(titles.len() > 5, "{titles:?}");
     for title in &titles {
-
         h.app.ui.modern.menu = Some(title.clone());
         h.settle(Duration::from_secs(5));
 

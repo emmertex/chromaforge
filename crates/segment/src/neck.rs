@@ -10,7 +10,6 @@ use crate::{Result, cpu};
 pub const FPN: usize = 256;
 
 enum Scale {
-
     Up4(ConvTranspose2d, ConvTranspose2d),
     Up2(ConvTranspose2d),
     Same,
@@ -29,7 +28,6 @@ pub struct Neck {
 }
 
 impl Neck {
-
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let up = ConvTranspose2dConfig { stride: 2, ..Default::default() };
         let mut levels = Vec::new();

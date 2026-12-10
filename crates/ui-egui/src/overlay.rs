@@ -12,7 +12,6 @@ pub enum Corner {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Symbol {
-
     Disc { fill: Color32, label: Option<&'static str> },
 
     Line { color: Color32 },

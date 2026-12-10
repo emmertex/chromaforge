@@ -1,4 +1,3 @@
-
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
@@ -40,7 +39,26 @@ pub fn center(ui: &mut egui::Ui, app: &mut LccApp) {
     app.canvas_rect = Some(area);
     register(ui.ctx(), "view:module:map", area);
     super::side::poll_jobs(app, ui.ctx());
-    let (side, side_max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, 0.0);
+    // the right column leaves the left its minimum
+    let has_left = edge_visible(app, Edge::Left);
+    let left_min = if has_left { crate::state::LEFT_WIDTH.min } else { 0.0 };
+    let (side, side_max) = crate::panels::side_rect(&mut area, false, app.ui.right_width, crate::state::RIGHT_WIDTH, left_min);
+    if has_left {
+        let (left, max) = crate::panels::side_rect(&mut area, true, app.ui.left_width, crate::state::LEFT_WIDTH, 0.0);
+        register(ui.ctx(), "map:left", left);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+            ui.set_clip_rect(left.intersect(ui.clip_rect()));
+            // Catalog, Folders, Collections only: no Navigator, no Import… / Export… bar
+            let t = Tokens::get(ui.ctx());
+            egui::Frame::NONE.fill(t.chrome).stroke(Stroke::new(1.0, t.divider)).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                crate::panels::left::classic::show(app, ui, crate::module::MAP_LEFT, None);
+            });
+        });
+        if let Some(d) = crate::panels::side_handle(ui, left, true, "map:left", crate::state::LEFT_WIDTH, max) {
+            app.ui.set_side_width(true, d);
+        }
+    }
     let bar = Rect::from_min_max(area.min, pos2(side.left(), area.top() + BAR_H));
     let map = Rect::from_min_max(pos2(area.left(), bar.bottom()), pos2(side.left(), area.bottom()));
     super::side::bar(app, ui, bar);
@@ -310,7 +328,6 @@ fn canvas(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
 
     location_editor(app, &ctx, r);
 }
-
 
 struct Circle {
     name: Option<String>,

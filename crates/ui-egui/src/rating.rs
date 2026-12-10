@@ -8,7 +8,6 @@ const STARS: u8 = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RatingSize {
-
     Small,
 
     Medium,
@@ -17,7 +16,6 @@ pub enum RatingSize {
 }
 
 impl RatingSize {
-
     pub fn icon(self) -> f32 {
         match self {
             Self::Small => 8.0,
@@ -76,7 +74,6 @@ pub struct Rating {
 }
 
 impl Rating {
-
     pub fn new(id: impl Into<String>, rating: u8) -> Self {
         Self { id: id.into(), rating: rating.min(STARS), ids_prefix: None }
     }
@@ -134,16 +131,13 @@ impl Rating {
         if focused && out.is_none() {
             let (left, right) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowLeft), i.consume_key(Modifiers::NONE, Key::ArrowRight)));
             if left || right {
-
                 ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
             }
             out = nudged_rating(self.rating, left, right);
             if let Some(n) = out {
-
                 let to = self.star_id(ui, n.max(1) - 1);
                 ui.memory_mut(|m| m.request_focus(to));
             } else if focused_at != Some(stop) {
-
                 let to = self.star_id(ui, stop);
                 ui.memory_mut(|m| m.request_focus(to));
             }

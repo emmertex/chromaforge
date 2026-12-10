@@ -162,7 +162,12 @@ pub struct ParagraphRun {
 pub enum TextShape {
     #[default]
     Point,
-    Box { x: f32, y: f32, width: f32, height: f32 },
+    Box {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

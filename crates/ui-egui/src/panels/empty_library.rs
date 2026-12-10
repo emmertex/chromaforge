@@ -1,4 +1,3 @@
-
 use egui::Rect;
 use serde_json::json;
 
@@ -25,19 +24,25 @@ pub fn open_on_empty_library(app: &mut LccApp) {
     }
 }
 
+/// Command the Import Photos… button runs and whose shortcut the hint shows: one constant, so the hint never names
+/// another command's key (File ▸ Import…, `dialog.import`, differs: it opens the Import tab/dialog, not a photo ask).
+const IMPORT_PHOTOS_COMMAND: &str = "file.addPhotos";
+
+/// Line under the buttons: dropping works anywhere in the window; the shortcut is the Import Photos… command's current
+/// binding (none unless the user set one), written as menus write it.
 pub fn hint(keymap: &Keymap, mac: bool) -> String {
     let drop = if cfg!(target_arch = "wasm32") {
         crate::i18n::tr("or drop photos into this window")
     } else {
         crate::i18n::tr("or drop photos and folders into this window")
     };
-    match crate::shortcuts::shortcut_of(keymap, "dialog.import").or_else(|| crate::shortcuts::shortcut_of(keymap, "file.addPhotos")) {
+    match crate::shortcuts::shortcut_of(keymap, IMPORT_PHOTOS_COMMAND) {
         Some(sc) => format!("{drop} · {}", crate::menubar::shortcut_text(sc, mac)),
         None => drop.to_string(),
     }
 }
 
-const IMPORT_PHOTOS: EmptyAction = EmptyAction { command: "file.addPhotos", label: "Import Photos…", widget: "button:emptyImportPhotos" };
+const IMPORT_PHOTOS: EmptyAction = EmptyAction { command: IMPORT_PHOTOS_COMMAND, label: "Import Photos…", widget: "button:emptyImportPhotos" };
 const IMPORT_LIGHTROOM: EmptyAction =
     EmptyAction { command: "file.importLightroom", label: "Import Lightroom or Capture One Catalog…", widget: "button:emptyImportLightroom" };
 

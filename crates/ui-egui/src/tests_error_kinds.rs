@@ -43,7 +43,6 @@ fn run_typed_keeps_the_kind_and_run_the_message() {
     if Segmenter::AVAILABLE {
         assert_eq!(typed.kind, ErrorKind::ModelMissing(AiModel::FaceDetector), "{typed}");
     } else {
-
         assert_ne!(typed.kind, ErrorKind::ModelMissing(AiModel::FaceDetector), "{typed}");
     }
     h.app.ui.dialog = None;

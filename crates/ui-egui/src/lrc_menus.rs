@@ -55,14 +55,9 @@ pub fn sub_layout(title: &str, label: &str) -> Option<&'static [&'static str]> {
 const FILE: &[&str] = &[
     "app.newLibrary=New Catalog…",
     "app.openLibrary=Open Catalog…",
-    "@Open Recent=Libraries",
-    "library.compact=Optimize Catalog",
-    "app.renameLibrary=Rename Catalog…",
-
-    "catalog.backup=Back Up Catalog",
-    "file.backupLibrary=Back Up Catalog…",
-    "file.restoreLibrary=Restore Catalog from Backup…",
-    "catalog.checkIntegrity=Test Catalog Integrity",
+    // the recent catalogs only; every action on the current catalog is under Catalog
+    "@Open Recent",
+    "@Catalog",
     "---",
     "dialog.import=Import Photos and Video…",
     "dialog.importCatalog=Import from Another Catalog…",
@@ -78,7 +73,6 @@ const FILE: &[&str] = &[
     "file.export",
     "app.exportPrevious",
     "@Export with Preset",
-    "dialog.exportCatalog=Export as Catalog…",
     "@More Exports",
     "---",
     "dialog.emailPhoto",
@@ -453,7 +447,6 @@ const TOOLS: &[&str] = &[
     "@Crop Guide Overlay",
     "@Mask Overlay",
     "---",
-
     "@Brush=Window>Tools",
 ];
 
@@ -652,7 +645,6 @@ const SUB: &[(&str, &str, &[&str])] = &[
             "develop.matchExposure",
             "develop.matchLook",
             "---",
-
             "develop.copy=Copy All Settings",
             "dialog.pasteSettings",
             "version.create",
@@ -733,9 +725,7 @@ const fn soon(id: &'static str, label: &'static str, hint: Option<&'static str>,
     ComingSoon { id, label, hint, size, wire, what }
 }
 
-pub const COMING_SOON: &[ComingSoon] = &[
-
-];
+pub const COMING_SOON: &[ComingSoon] = &[];
 
 pub fn coming_soon(id: &str) -> Option<&'static ComingSoon> {
     COMING_SOON.iter().find(|s| s.id == id)

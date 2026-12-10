@@ -98,9 +98,15 @@ Nothing is granted at install. First call needing an ungranted permission:
 
 ## Quitting
 
-Quit prompt lists active `pluginJob` and `pluginProgram` rows. On *Quit Anyway*:
-- `job.cancelled` → `true`, `job.stopReason` → `"shutdown"`, subsequent host calls fail with `"shutting down"`. `program.end` receives `status: "quit"`.
-- 2 s grace window (`PLUGIN_QUIT_WINDOW`): jobs returning final reply without `continue`/error commit held writes as one undo step; `program.end` catalog requests answered. After 2 s, held writes discarded, catalog requests refused, app exits (launched programs keep running). Logged to `logs/`.
+Quit prompt names each plug-in and its work (job, queued work, background hook, program wait: "Go Far (Job Tools)", "queued work of Job Tools" (named once however many items), "Running a timer (Watch Tools)", "Waiting for DxO PureRAW to finish (Edit in DxO PureRAW)"); says quitting signals shutdown and gives a few seconds, queued work not yet started is lost, programs a plug-in opened keep running. Follows the work while open (ended work leaves at once; none left: prompt says so, Quit still quits). *Quit Anyway*:
+- **Signal:** job `job.cancelled` → `true`, `job.stopReason` → `"shutdown"` (✕ gives `"user"`); next host call fails `"shutting down"`. `program.end` gets `status: "quit"` (✕: `cancelled`). Work that ended on its own gets its normal end.
+- **Queued work (`job.spawn`):** running item gets job's signal + window; still-queued items dropped unrun, plug-in's log names each.
+- **Background hooks (`watch`, `timer`):** no `job.*` calls; signal = next host call fails `"shutting down"`, and a waiting `program.run`/`fs.copy`/transfer ends; same window as jobs. Hook still waiting for its plug-in doesn't run; no new hook/timer call starts once quitting begins.
+- **`program.run`** (job, queued work, background hook): wait ends at once; program keeps running + keeps run folder until exit.
+- **Window** (`PLUGIN_QUIT_WINDOW`, 2 s, < the app's 5 s task wait): job/queued item replying in time (no `continue`/error) commits held writes as one undo step before the library closes; `program.end` hook's catalog requests made in time are answered.
+- **After the window** the app stops waiting: held writes of jobs/queued items dropped (also if the reply comes later); `program.end`/background hook catalog requests refused (`"shutting down"`; one sent as the window ends may be answered); `program.end` hook still waiting for its plug-in never runs; app exits mid-call. Never ends a program a plug-in started.
+- **Log:** each outcome (replied/stopped in window, didn't reply, left program running, queued items dropped) goes to the plug-in's log and the app log (`plug-in <id>: quit: …`, `logs/` in the settings folder; the plug-in's log dies with the app).
+- **Plug-in side:** check `job.cancelled`/`job.stopReason` between steps; on `"shutdown"` stop at once, reply with what is safe to keep, start no host calls. Background hook: return when a host call fails `"shutting down"`. `program.end` with `quit`: read only finished output. Keep must-not-lose data in the namespace between calls (saved after each `continue`), not in a long final call.
 
 ## Adding Files to Library (`libraryAdd`)
 
@@ -118,7 +124,7 @@ Quit prompt lists active `pluginJob` and `pluginProgram` rows. On *Quit Anyway*:
   - While command job runs, other calls to same plug-in fail as busy.
 - **Queued work (`job.spawn`, requires `jobSpawn`, `hooks.job: true`):**
   - `job.spawn {label, state?}` → `{job, queued}` (max 256 queued; `label` 1–128 chars, no newlines; disallowed in prepare). Runs FIFO on worker (`{"hook":"job","label","state"}`).
-  - Between `continue` slices, plug-in yields so incoming hooks wait (up to 10 min on worker, 15 s on session thread) instead of failing busy. Queue lost on app quit. Report carries `spawned: true`.
+  - Between `continue` slices, plug-in yields so incoming hooks wait (up to 10 min on worker, 15 s on session thread; after Quit Anyway only until the app gives up on it) instead of failing busy. Report carries `spawned: true` (no `command`). Quit Anyway stops the running item like a job and drops still-queued items unrun ([Quitting](#quitting)); plug-ins that must not lose them keep their own list (namespace/file) and re-queue on next call.
 
 ## Background Work: `watch` & `timers`
 
@@ -132,7 +138,7 @@ Persisted in `plugins.json`, resume on app start (desktop app only; headless CLI
 | `timer.start` | `{id, everySeconds}` | Command-only; `hooks.timer`; `everySeconds` ∈ `(0, 604800]` rounded up, min 5 s; max 16 timers |
 | `timer.stop` | `{id}` | Any call except prepare |
 
-- **Watch mechanics:** OS notifications + 60 s fallback poll (10 s on network/unreadable shares); 32-level recursion; ignores pre-existing files, empty files, `.` dotfiles, symlinks, non-UTF-8; 2 s size/mtime stability gate; caps scan at 50,000 files, batch at 1,000 files/call, queue at 10,000 pending. `pluginBackground` activity row; waits up to 10 min if plug-in busy.
+- **Watch mechanics:** OS notifications + 60 s fallback poll (10 s on network/unreadable shares); 32-level recursion; ignores pre-existing files, empty files, `.` dotfiles, symlinks, non-UTF-8; 2 s size/mtime stability gate; caps scan at 50,000 files, batch at 1,000 files/call, queue at 10,000 pending. `pluginBackground` activity row (✕ stops a call still waiting for its plug-in; once running no ✕, but Quit Anyway reaches it); waits up to 10 min if plug-in busy (after Quit Anyway only until the app gives up). `program.end` hook waiting for a queued slice is dropped likewise.
 - SDK: `background::{watch, stop_watch, timer, stop_timer, list}`.
 
 ## Import Hooks (`beforeImport`, `afterImport`, `importFiles`, `libraryRemove`, `libraryImport`)
@@ -210,13 +216,13 @@ Pure-Rust IPP/IPPS client (`print` feature + `print` permission; no web support)
 
 - **Stamp (`sdk/stamp`, `plugin-stamp`):** `plugin-stamp in.wasm -o out.wasm` embeds `photo-plugin.manifest`; `plugin-stamp --check` verifies stamp & signature (exit 1 on mismatch). Stamp after `wasm-opt`/strip, before signing.
 - **Sign:** `plugin-stamp keygen author.key`, `plugin-stamp sign --key author.key plugin.wasm` appends `photo-plugin.signature` (`{"v":1,"key","sig"}` ed25519 over preceding bytes, ≤ 1 KiB). First signed install pins `signer` in `plugins.json`; signer changes require `acceptSigner` / `acceptUnsigned: true`; invalid signatures always fail.
-- **Update feeds (`updateUrl`, feature `updates`):** Checked on Plug-in Manager open (at most 1×/day, opt-in) via HTTPS (≤ 1 MB, 5 min timeout) for stamped + signed-by-pinned-key plug-ins. Unsigned JSON feed `{<key>: {id, version, url, sha256, requires, permissions, changelog?, notes? (≤280 chars)}}`; download verified against `sha256`, `id`, `version`, `signer`, and undeclared permissions prompt user (`plugin.update {id, acceptUndeclared?}`).
-- **Marketplace (`plugins.marketplace` / `plugins.marketplace_index` in `brand.toml`, `CHROMAFORGE_MARKETPLACE` override):** Hourly unsigned JSON index with **Vetted** (maintainer-reviewed permission ceiling) and **Community** (automated checks, opt-in) tiers. Auto-update (opt-in, daily) applies only when `sha256`/id/kind/version match, no new permissions/roots/programs are requested, and signer matches pin (or both unsigned). Engine: `marketplace.{list, refresh, install, updateAll, setCommunity, setAutoUpdate, autoUpdate}`, UI: `plugins.{marketplace, marketplaceLink}`. Persisted in `marketplace.json`.
+- **Update feeds (`updateUrl`, feature `updates`):** Checked on Plug-in Manager open (at most 1×/day, opt-in) via HTTPS (≤ 1 MB, 5 min timeout) for stamped + signed-by-pinned-key plug-ins. Unsigned JSON feed, top-level **`"format": 1`** required (missing/other number offers nothing; check says why, "update the app" for a later format); entries matched by `id` field, other keys are labels: `{"format": 1, <key>: {id, version, url, sha256, requires, permissions, changelog?, notes? (≤280 chars)}}`; download verified against `sha256`, `id`, `version`, `signer`, and undeclared permissions prompt user (`plugin.update {id, acceptUndeclared?}`).
+- **Marketplace (`plugins.marketplace` / `plugins.marketplace_index` in `brand.toml`, `CHROMAFORGE_MARKETPLACE` override):** Hourly unsigned JSON index with **Vetted** (maintainer-reviewed permission ceiling) and **Community** (automated checks, opt-in) tiers. Auto-update (opt-in, daily) applies only when `sha256`/id/kind/version match, no new permissions/roots/programs are requested, and signer matches pin (or both unsigned). Shown as the Plug-in Manager's Marketplace tab (window opens on Installed; list fetched on first Marketplace view per opening); Install / Install Anyway (signer question) then opens the plug-in's page on the Installed tab (updates leave the tab); Remove, version and settings live there; `plugin.uninstall` removes. Engine: `marketplace.{list, refresh, install, updateAll, setCommunity, setAutoUpdate, autoUpdate}`, UI: `plugins.marketplace {open?, query?, id?}` (opens Manager on Marketplace tab, closes if showing; optional search/entry), `plugins.marketplaceLink {id?, link}` (entry `homepage`/`repository`/`changelog`, or marketplace page). Persisted in `marketplace.json`.
 
 ## Engine & UI Commands, Storage
 
 - **Engine:** `plugin.list`, `plugin.inspectFile {path, verify?}` (`source: "section"|"export"`), `plugin.install`, `plugin.uninstall {id|file, keepData?}`, `plugin.rollback`, `plugin.enable`, `plugin.grant`, `plugin.revoke`, `plugin.stopBackground`, `plugin.log {id}` (≤ 500 lines), `plugin.commands`, `plugin.prepare`, `plugin.run`, `plugin.settings`, `plugin.setSettings`, `plugin.suggestMetadata`, `plugin.postExport`, `plugin.publishServices`, `plugin.exportDestinations`, `plugin.exportTo`, `plugin.metadataFields`, `plugin.setField`, `plugin.setUpdateCheck`, `plugin.checkUpdates`, `plugin.update`.
-- **UI (`plugins.*`):** `manager`, `install`, `page {id, tab?: settings|permissions|about|log, open?}`, `showFolder`, `openLink`, `runItem`.
+- **UI (`plugins.*`):** `manager {open?, tab?: installed|marketplace}`, `install`, `page {id, tab?: settings|permissions|about|log, open?}`, `showFolder`, `openLink`, `runItem`.
 - **Export integration:** `app.export` and `export.runPresets` run enabled export hooks + optional `pluginDestination` (worker thread with `plugins` activity row on background exports).
 - **Storage (`Chromaforge/plugins` or `CHROMAFORGE_PLUGINS`):** `marketplace.json`, `<id>.wasm`, `plugins.json`, `data/<id>.json` (`format: 2`), `settings/<id>.json` (`format: 1`), `previous/<id>.{wasm,json}`.
 
@@ -233,9 +239,9 @@ Module with no imports exporting `memory`, `pc_abi_version`, `pc_manifest`, `pc_
 ## Known Gaps
 
 - Jobs cannot call `library.remove`/`develop.setCrop`/`photo.virtualCopy`; `job.progress` does not drive export/program rows; `continue` slices uncapped.
-- `program.end` waits ≤ 10 min for busy job; Quit Anyway waits ≤ 2 s only for active call (not `job.spawn`, background hooks, or `program.run`).
-- Active WASM calls cannot be interrupted mid-execution (except job `fs.copy` and `program.run` wait); overlapping exports skip hooks.
-- Background `watch`/`timer` inactive in headless CLI/MCP and misses offline events; `job.spawn` queue lost on quit.
+- `program.end` waits ≤ 10 min for busy job; Quit Anyway waits ≤ 2 s per active call; background hooks learn of quit only via failing host calls (no `job.stopReason` outside jobs).
+- Active WASM calls cannot be interrupted mid-execution (except job `fs.copy` and `program.run` wait, and background hooks' at Quit Anyway); overlapping exports skip hooks.
+- Background `watch`/`timer` inactive in headless CLI/MCP and misses offline events; `job.spawn` queued items dropped unrun at quit.
 - `fs.writeBegin` cannot span `{continue}` slices; `sftp.*` connections close between slices; `sftp.upload` overwrite is non-atomic; `host` settings exclude `sftp`/ports/wildcards.
 - `print.send` cannot cancel sent jobs or use Windows spooler names.
 - Only `secret`-setting keys are cleaned on uninstall (custom secret names remain under `plugin:<id>`).

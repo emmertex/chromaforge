@@ -1,4 +1,3 @@
-
 use crate::json_ext::JsonExt as _;
 use egui::{RichText, Sense, Stroke, vec2};
 use lcc_engine::slide_template::{PREVIOUS, SlideLook, Template};

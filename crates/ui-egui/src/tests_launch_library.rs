@@ -427,7 +427,7 @@ fn one_click_on_a_catalog_in_the_window_opens_it() {
     let _ = std::fs::remove_dir_all(&dir2);
 }
 
-/// File ▸ Libraries' items (the recent libraries; upstream's Open Recent Library).
+/// File ▸ Open Recent's items (the recent libraries).
 fn open_recent(app: &LccApp) -> Vec<crate::menubar::MenuNode> {
     use crate::menubar::MenuNode;
     let bar = crate::menubar::menu_bar(app);

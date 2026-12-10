@@ -32,7 +32,6 @@ pub struct PeopleMap {
 }
 
 impl PeopleMap {
-
     pub fn at(&self, classes: &[usize], u: f32, v: f32) -> f32 {
         let n = mediapipe::SELFIE_CLASSES.len();
         let s = self.side;
@@ -472,7 +471,6 @@ impl FaceModel {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PeopleRequest {
-
     pub person: u32,
 
     pub classes: Vec<usize>,
@@ -480,7 +478,6 @@ pub struct PeopleRequest {
 }
 
 impl PeopleRequest {
-
     pub fn parse(person: u32, parts: &[String]) -> Option<PeopleRequest> {
         let mut r = PeopleRequest { person, ..Default::default() };
         let whole = [1, 2, 3, 4, 5];
@@ -539,7 +536,6 @@ pub struct MaskGrid {
 fn refine(grid: &Grid, cov: &mut Vec<f32>, rgb: &[u8], fill: bool) {
     let side = grid.side;
     if fill {
-
         matte::fill_small_holes(cov, side, (side * side / 2000).max(4));
     }
     if rgb.len() < grid.w.saturating_mul(grid.h).saturating_mul(3) || grid.w == 0 || grid.h == 0 {
@@ -671,7 +667,6 @@ pub fn is_surface(label: &str) -> bool {
 }
 
 impl Surfaces {
-
     pub fn from_scene(scene: &crate::scene::Scene) -> Surfaces {
         let surface_ids = crate::scene::class_ids(is_surface);
         let surf = scene.class_probability(&surface_ids);
@@ -799,7 +794,6 @@ fn skin_in_garment(side: usize, cov: &[f32], guide: &[f32], skin: &[f32], cloth:
                 (s, g)
             };
             let model = |(mut s, mut g): (Vec<[f32; 3]>, Vec<[f32; 3]>)| -> Option<([f32; 3], [f32; 3])> {
-
                 if s.len() < 12 || g.len() < 12 {
                     return None;
                 }
@@ -905,7 +899,6 @@ pub struct Instances {
 }
 
 impl Instances {
-
     pub fn new(side: usize, people: Vec<Vec<f32>>, seeds: &[[f32; 2]]) -> Instances {
         let s = side.max(1);
         let mut owners: Vec<u16> = (0..side * side)
@@ -977,7 +970,6 @@ impl Instances {
                     if p.iter().all(|l| *l <= floor) {
                         p.clone_from(f);
                     } else {
-
                         for (a, b) in p.iter_mut().zip(f.iter()) {
                             *a = a.min(*b + 4.0);
                         }
@@ -1216,10 +1208,8 @@ pub fn people_mask_with(
     let whole = req.is_whole_person();
     let skin = !whole && req.classes.iter().any(|c| SKIN.contains(c));
     if req.needs_people() {
-
         side = 1024;
     } else {
-
         let boxes: Vec<&Detection> = chosen.iter().filter_map(|i| faces.get(*i)).map(|f| &f.detection).collect();
         if boxes.is_empty() {
             return None;
@@ -1280,7 +1270,6 @@ pub fn people_mask_with(
                         _ => theirs(owner(u, v)),
                     }
                 } else {
-
                     whole || figures.as_ref().is_none_or(|f| !f.nobody(cell))
                 };
                 if !allowed {
@@ -1319,13 +1308,11 @@ pub fn people_mask_with(
             refine(&grid, &mut cov, rgb, whole || req.classes.contains(&4));
         }
         if !whole && req.classes == [4] {
-
             clean_garment(&grid, &mut cov, rgb, map, true, surfaces);
 
             cut_faces(&grid, &mut cov, faces);
         }
         if skin {
-
             for (k, f) in faces.iter().enumerate() {
                 if req.person > 0 && !chosen.contains(&k) {
                     continue;
@@ -1373,7 +1360,6 @@ mod tests {
 
     #[test]
     fn overlapping_people_go_to_the_strongest_silhouette() {
-
         let side = 4;
         let left: Vec<f32> = (0..16).map(|i| if i % 4 < 3 { 2.0 } else { -5.0 }).collect();
         let right: Vec<f32> = (0..16).map(|i| if i % 4 >= 2 { 6.0 } else { -5.0 }).collect();
@@ -1591,7 +1577,6 @@ mod tests {
                 let c = if y < 118 && in_head(x as f32, y as f32) {
                     [45, 32, 25]
                 } else if in_head(x as f32, y as f32) {
-
                     let n = ((x * 7 + y * 13) % 5) as u8;
                     [205 - n, 150, 125]
                 } else {
@@ -1658,7 +1643,6 @@ mod tests {
 
         let ls = 256;
         let edge = |x: f32, y: f32| -> f32 {
-
             if y < 200.0 {
                 return 200.0 - y;
             }
@@ -1711,10 +1695,8 @@ mod tests {
             for x in 0..1000 {
                 let i = (y * 1000 + x) * 3;
                 let v = if (700..880).contains(&y) && (380..620).contains(&x) {
-
                     if (x * 7 + y * 13) % 3 == 0 { 20 } else { 75 }
                 } else if (600..700).contains(&y) && (250..330).contains(&x) {
-
                     70
                 } else {
                     150
@@ -2132,11 +2114,9 @@ mod tests {
         for c in 0..n {
             let (x, y) = ((c % sw) * 200 / sw, (c / sw) * 200 / sh);
             if y >= 172 {
-
                 set(id("floor-wood"), c, 1.0);
                 set(id("boat"), c, 0.35);
             } else if y >= 60 && (40..160).contains(&x) {
-
                 set(id("boat"), c, 0.47);
                 set(id("water-other"), c, 0.37);
                 set(id("building-other-merged"), c, 0.14);

@@ -19,7 +19,11 @@ pub const PLAY_MAX_SIDE: u32 = 960;
 pub enum FramePixels {
     Graded(Arc<Rgba8>),
     /// Ungraded linear RGB + LUT (`key` identifies the baked LUT).
-    Linear { image: Arc<Rgb32f>, lut: Arc<GradeLut>, key: u64 },
+    Linear {
+        image: Arc<Rgb32f>,
+        lut: Arc<GradeLut>,
+        key: u64,
+    },
 }
 
 impl FramePixels {

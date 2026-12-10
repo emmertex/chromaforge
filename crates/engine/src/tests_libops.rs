@@ -747,7 +747,6 @@ fn tracklog_auto_tag_rejects_malformed_capture_time_without_history_changes() {
     assert_eq!(s.catalog.photo(lcc_catalog::PhotoId(id)).unwrap().meta.gps, None);
 }
 
-
 #[test]
 fn random_sort_is_stable_until_reshuffled() {
     use lcc_catalog::SortKey;

@@ -60,7 +60,6 @@ pub const STEP_FINISH: usize = STEP_TOUR + TOUR.len();
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AiRow {
-
     pub key: &'static str,
 
     pub size: Option<u64>,
@@ -215,7 +214,6 @@ fn rows(app: &mut LccApp, ram_gb: Option<f64>, real_gpu: bool) -> Vec<AiRow> {
     }
     if let Ok(list) = app.session.execute("ml.models.list", &json!({}))
         && list.get("runtime").and_then(Value::as_bool) == Some(true)
-
         && let Some(m) = models(&list).into_iter().find(|m| str_of(m, "role") == "embedder")
     {
         let installed = m.get("installed").and_then(Value::as_bool).unwrap_or(false);

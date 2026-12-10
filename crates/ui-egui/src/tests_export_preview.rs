@@ -49,7 +49,6 @@ fn wait(h: &mut Headless, done: impl Fn(&Headless) -> bool) -> bool {
 }
 
 fn settled(h: &mut Headless) -> Info {
-
     h.step();
     assert!(wait(h, |h| info(h).is_some_and(|i| !i.running && i.shown.is_some_and(|s| s.current))), "the preview settles: {:?}", info(h));
     for _ in 0..4 {

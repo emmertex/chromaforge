@@ -5,9 +5,9 @@ Milestone M14 (`plan/video-filmcraft.md`, [gaps.md](gaps.md) row 18, `LR-VID-*`)
 ## User features & CLI
 
 - **Import / Search**: MP4, MOV, MKV, WebM, MPEG-TS, MXF. Grid shows poster; Info panel shows duration, fps, codec, resolution, audio, trim. Filter via `video:yes`.
-- **Playback**: `Space` play/pause, `←`/`→` step 1 frame, drag playhead to scrub. Audio plays on Linux/BSD (PulseAudio/PipeWire) in all builds, and on macOS/Windows via `cpal` (or `audio-out` elsewhere).
+- **Playback**: Play button or drag playhead to scrub. Keys reach a clip only once its controls have focus (click in frame/bar, `Return`, or `video.focus`; ring around the bar): then `Space` play/pause, `←`/`→` step 1 frame while paused; `Esc`/`Return`, click outside or another photo returns the keys (until then they zoom/change photo). Audio plays on Linux/BSD (PulseAudio/PipeWire) in all builds, on macOS/Windows via `cpal` (or `audio-out` elsewhere; see [Audio](#audio)).
 - **Trim / Poster / Capture**: trim handles = 1 undo step (`Reset Trim` resets); `Set Poster Frame` updates grid thumbnail; `Capture Frame` writes graded JPEG next to clip and stacks it.
-- **Edit / Export**: Light, Color, Tone Curve, Color Mixer, Color Grading supported; Masks, Remove, Red Eye, Optics, Detail, Crop disabled. Export encodes H.264 (MP4) or ProRes (MOV) preserving trim, grade, and audio.
+- **Edit / Export**: Light, Color, Tone Curve, Color Mixer, Color Grading supported; Presets apply only those; Masks, Remove, Red Eye, Optics, Detail, Crop greyed out ("Not available for video"). Export encodes H.264 (MP4) or ProRes (MOV) preserving trim, grade, and audio.
 - **CLI**: `chromaforge-cli render clip.mov -o out.mp4 --trim 2,8` (`--trim 2,` = to end). MCP uses `video.*` and `export`.
 
 ## `crates/video` (`lcc-video`, L3, native; wasm returns `Unsupported`)

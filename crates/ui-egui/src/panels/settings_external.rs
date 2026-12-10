@@ -1,4 +1,3 @@
-
 use egui::RichText;
 use serde_json::json;
 

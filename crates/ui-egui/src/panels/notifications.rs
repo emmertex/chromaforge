@@ -1,4 +1,3 @@
-
 use serde_json::json;
 
 use super::settings::{check, choices, heading_help, hint, row};

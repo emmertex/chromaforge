@@ -48,7 +48,6 @@ pub struct Dense {
 }
 
 impl Dense {
-
     pub fn from_out_in(w: &[f32], out: usize, inp: usize, b: Option<Vec<f32>>, dev: &Device) -> Result<Self> {
         if Some(w.len()) != out.checked_mul(inp) || b.as_ref().is_some_and(|b| b.len() != out) {
             return Err(Error::Model(format!("dense layer: {} weights for {out} × {inp}", w.len())));

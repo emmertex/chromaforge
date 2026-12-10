@@ -92,7 +92,6 @@ fn add_folder_asks_for_its_folder_and_scans_it_off_the_ui_thread() {
 
 #[test]
 fn add_folder_is_offered_with_only_the_background_picker() {
-
     let dir = TempFolder::new("android");
     let (mut h, answers) = app_with_picker(Services { png: None, ..Default::default() });
     assert!(h.app.services.pick_folder.is_none());

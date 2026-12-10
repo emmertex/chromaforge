@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_SIZE: [f32; 2] = [1600.0, 1000.0];
 
 pub const MIN_SIZE: [f32; 2] = [900.0, 560.0];
-
+/// Smallest the Secondary Display's window gets.
+pub const SECOND_MIN_SIZE: [f32; 2] = [480.0, 320.0];
+/// Maximum window width/height; a larger settings number is not a size.
 const MAX_SIDE: f32 = 16_384.0;
 
 const SETTLED_SECONDS: f64 = 0.5;
@@ -21,7 +23,6 @@ const AFTER_FULL_SCREEN_SECONDS: f64 = 1.0;
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowPlace {
-
     pub size: [f32; 2],
 
     #[serde(default)]
@@ -35,8 +36,10 @@ fn size_is_one(size: [f32; 2]) -> bool {
     size.iter().all(|s| s.is_finite() && (1.0..=MAX_SIDE).contains(s))
 }
 
-fn at_least_min(size: [f32; 2]) -> [f32; 2] {
-    [size[0].max(MIN_SIZE[0]), size[1].max(MIN_SIZE[1])]
+/// `size`, or the minimum where smaller (WM ignoring the minimum, a script): the remembered size is always one the
+/// window opens at.
+fn at_least(size: [f32; 2], min: [f32; 2]) -> [f32; 2] {
+    [size[0].max(min[0]), size[1].max(min[1])]
 }
 
 fn position_is_one(pos: [f32; 2]) -> bool {
@@ -56,10 +59,14 @@ fn covers(size: [f32; 2], screen: [f32; 2]) -> bool {
 }
 
 impl WindowPlace {
-
     pub fn checked(self) -> Option<WindowPlace> {
+        self.checked_at_least(MIN_SIZE)
+    }
+
+    /// As [`WindowPlace::checked`] for a window whose minimum is `min` (Secondary Display).
+    pub fn checked_at_least(self, min: [f32; 2]) -> Option<WindowPlace> {
         size_is_one(self.size).then(|| WindowPlace {
-            size: at_least_min(self.size),
+            size: at_least(self.size, min),
             zoomed: self.zoomed,
             position: self.position.filter(|p| position_is_one(*p)),
         })
@@ -69,11 +76,16 @@ impl WindowPlace {
         let value = serde_json::Value::deserialize(d)?;
         Ok(serde_json::from_value::<Option<WindowPlace>>(value).ok().flatten().and_then(WindowPlace::checked))
     }
+
+    /// [`WindowPlace::lenient`] for the Secondary Display's window, which may be smaller.
+    pub fn lenient_second<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WindowPlace>, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        Ok(serde_json::from_value::<Option<WindowPlace>>(value).ok().flatten().and_then(|p| p.checked_at_least(SECOND_MIN_SIZE)))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Seen {
-
     pub size: Option<[f32; 2]>,
 
     pub screen: Option<[f32; 2]>,
@@ -83,10 +95,12 @@ pub struct Seen {
     pub zoomed: bool,
     pub full_screen: bool,
     pub minimized: bool,
+    /// Off screen though not minimized: app hidden (⌘H) or window wholly covered. Nothing seen then is taken (a system
+    /// may report a hidden window somewhere it is not).
+    pub hidden: bool,
 }
 
 impl Seen {
-
     pub fn of(info: &egui::ViewportInfo, content: egui::Rect, zoom: f32) -> Seen {
         let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
         let scaled = |v: egui::Vec2| [v.x * zoom, v.y * zoom];
@@ -97,13 +111,13 @@ impl Seen {
             zoomed: info.maximized == Some(true),
             full_screen: info.fullscreen == Some(true),
             minimized: info.minimized == Some(true),
+            hidden: info.occluded == Some(true),
         }
     }
 }
 
 #[derive(Debug)]
 pub struct WindowWatch {
-
     resting: Option<(WindowPlace, f64)>,
 
     told_live: bool,
@@ -113,24 +127,31 @@ pub struct WindowWatch {
     full_screen: bool,
 
     back_from_full_screen: Option<f64>,
+    /// Minimum size: a smaller size seen is remembered as this.
+    min: [f32; 2],
 }
 
 #[derive(Debug, Default)]
 struct Unsaid {
-
     said: bool,
     taken: Taken,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 enum Taken {
-
     #[default]
     Unseen,
 
-    Window { size: [f32; 2] },
+    Window {
+        size: [f32; 2],
+    },
 
-    Zoomed { size: [f32; 2], since: f64, screen: Option<[f32; 2]>, rested: bool },
+    Zoomed {
+        size: [f32; 2],
+        since: f64,
+        screen: Option<[f32; 2]>,
+        rested: bool,
+    },
 }
 
 impl Default for WindowWatch {
@@ -140,11 +161,18 @@ impl Default for WindowWatch {
 }
 
 impl WindowWatch {
-
     pub fn told_live(told_live: bool) -> WindowWatch {
-        WindowWatch { resting: None, told_live, unsaid: Unsaid::default(), full_screen: false, back_from_full_screen: None }
+        WindowWatch { resting: None, told_live, unsaid: Unsaid::default(), full_screen: false, back_from_full_screen: None, min: MIN_SIZE }
     }
 
+    /// Watch for a window whose minimum is `min` (Secondary Display).
+    pub fn at_least(self, min: [f32; 2]) -> WindowWatch {
+        WindowWatch { min, ..self }
+    }
+
+    /// Window `seen` at `now` (seconds), `remembered` = what settings hold: returns what they should hold. Zoom is
+    /// taken at once; a size only after resting briefly. Minimized, hidden, full-screen (or just left full screen)
+    /// changes nothing.
     pub fn note(&mut self, remembered: Option<WindowPlace>, seen: &Seen, now: f64) -> Option<WindowPlace> {
         if seen.full_screen {
             self.full_screen = true;
@@ -155,7 +183,7 @@ impl WindowWatch {
         if std::mem::take(&mut self.full_screen) {
             self.back_from_full_screen = Some(now + AFTER_FULL_SCREEN_SECONDS);
         }
-        if seen.minimized {
+        if seen.minimized || seen.hidden {
             self.back_from_full_screen = None;
             self.let_go();
             return remembered;
@@ -167,7 +195,6 @@ impl WindowWatch {
         self.back_from_full_screen = None;
         let zoomed = if self.told_live { seen.zoomed } else { self.taken_for_zoomed(seen, now) };
         if zoomed {
-
             self.resting = None;
             return Some(WindowPlace {
                 size: remembered.map_or(DEFAULT_SIZE, |r| r.size),
@@ -180,13 +207,12 @@ impl WindowWatch {
             return remembered;
         };
         if seen.screen.is_some_and(|screen| covers(size, screen)) {
-
             self.resting = None;
             return remembered;
         }
 
         let position = seen.position.or_else(|| remembered.and_then(|r| r.position));
-        let place = WindowPlace { size: at_least_min(size), zoomed: false, position };
+        let place = WindowPlace { size: at_least(size, self.min), zoomed: false, position };
         if Some(place) == remembered {
             self.resting = None;
             return remembered;
@@ -213,7 +239,6 @@ impl WindowWatch {
 
     fn taken_for_zoomed(&mut self, seen: &Seen, now: f64) -> bool {
         let Some(size) = seen.size else {
-
             self.let_go();
             return match self.unsaid.taken {
                 Taken::Unseen => seen.zoomed,
@@ -226,24 +251,18 @@ impl WindowWatch {
             if seen.zoomed { zoomed_now } else { Taken::Window { size } }
         } else {
             match self.unsaid.taken {
-
                 Taken::Window { size: was } if fills_its_screen(size) && !fills_its_screen(was) => zoomed_now,
                 Taken::Window { .. } | Taken::Unseen => Taken::Window { size },
                 Taken::Zoomed { size: at, since, screen, rested } => {
-
                     let rested = rested || now - since >= SETTLED_SECONDS;
                     let other_screen = seen.screen.is_some() && screen != seen.screen;
                     if same(at, size) && (!other_screen || fills_its_screen(size)) {
-
                         Taken::Zoomed { size: at, since, screen, rested }
                     } else if !rested && !other_screen && size[0] >= at[0] - SAME_WITHIN && size[1] >= at[1] - SAME_WITHIN {
-
                         Taken::Zoomed { size: [size[0].max(at[0]), size[1].max(at[1])], since: now, screen, rested: false }
                     } else if rested && other_screen && fills_its_screen(size) {
-
                         zoomed_now
                     } else {
-
                         Taken::Window { size }
                     }
                 }
@@ -284,7 +303,6 @@ const PLACE_WITHIN_SECONDS: f64 = 5.0;
 
 #[derive(Debug)]
 pub struct StartPlace {
-
     maximize: bool,
 
     asked: Option<f64>,
@@ -296,7 +314,6 @@ pub struct StartPlace {
 }
 
 impl StartPlace {
-
     pub fn new(maximize_after: bool) -> StartPlace {
         StartPlace { maximize: maximize_after, asked: None, retried: false, shown: None, first_step: None, done: false }
     }
@@ -344,7 +361,6 @@ impl StartPlace {
                 Vec::new()
             }
             Some(_) if !self.retried => {
-
                 self.retried = true;
                 self.asked = Some(now);
                 vec![egui::ViewportCommand::Maximized(false), egui::ViewportCommand::Maximized(true)]
@@ -359,6 +375,25 @@ impl StartPlace {
     pub fn waits(&self) -> Option<std::time::Duration> {
         (!self.done).then(|| std::time::Duration::from_millis(100))
     }
+}
+
+/// What moves a window to `place` (system points; commands in interface points, scaled by `zoom`): un-zoom, then
+/// place, then size, then zoom if the place is zoomed (so it keeps a frame to go back to).
+pub fn moved_to(place: WindowPlace, zoomed_now: bool, zoom: f32) -> Vec<egui::ViewportCommand> {
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    let mut out = Vec::new();
+    // (a zoomed window takes no frame: un-zoom first, re-zoom from the given frame, which it goes back to)
+    if zoomed_now {
+        out.push(egui::ViewportCommand::Maximized(false));
+    }
+    if let Some([x, y]) = place.position {
+        out.push(egui::ViewportCommand::OuterPosition(egui::pos2(x / zoom, y / zoom)));
+    }
+    out.push(egui::ViewportCommand::InnerSize(egui::vec2(place.size[0] / zoom, place.size[1] / zoom)));
+    if place.zoomed {
+        out.push(egui::ViewportCommand::Maximized(true));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -569,7 +604,6 @@ mod tests {
             let mut watch = WindowWatch::told_live(false);
             let mut remembered = watch.note(Some(rest), &on([2560.0, 1440.0], [1240.0, 820.0]), 0.0);
             if said {
-
                 remembered = watch.note(remembered, &Seen { zoomed: false, ..on([2560.0, 1440.0], [1240.0, 820.0]) }, 0.0);
             }
             for now in [1.0, 2.0] {
@@ -775,7 +809,6 @@ mod tests {
             let mut watch = WindowWatch::told_live(live);
             watch.note(Some(rest), &window([1300.0, 800.0]), 0.0);
             for now in [1.0, 1.6, 2.2, 60.0] {
-
                 assert_eq!(watch.note(Some(rest), &window(SCREEN), now).map(|p| p.size), Some(rest.size), "covering its screen at {now}");
             }
             assert!(watch.waits(60.0).is_none());
@@ -865,7 +898,15 @@ mod tests {
         let seen = Seen::of(&info, content, 2.0);
         assert_eq!(
             seen,
-            Seen { size: Some([1300.0, 800.0]), screen: Some([2560.0, 1440.0]), position: None, zoomed: true, full_screen: false, minimized: false }
+            Seen {
+                size: Some([1300.0, 800.0]),
+                screen: Some([2560.0, 1440.0]),
+                position: None,
+                zoomed: true,
+                full_screen: false,
+                minimized: false,
+                hidden: false
+            }
         );
 
         let placed = ViewportInfo { outer_rect: Some(Rect::from_min_size(pos2(-600.0, 50.0), vec2(650.0, 430.0))), ..info.clone() };
@@ -978,5 +1019,52 @@ mod tests {
 
         let mut s = StartPlace::new(false);
         assert_eq!(s.step(&big, 0.0, 2.0), vec![C::InnerSize(egui::vec2(864.0, 486.0))]);
+    }
+
+    /// A window sent to another catalog's frame goes place first, then size (interface points); a zoomed window
+    /// un-zooms first, a zoomed frame zooms last, so the given frame is the one it goes back to.
+    #[test]
+    fn a_window_is_moved_place_first_and_zoomed_last() {
+        use egui::ViewportCommand as C;
+        let frame = |zoomed| WindowPlace { size: [1200.0, 800.0], zoomed, position: Some([300.0, 60.0]) };
+        let moved = |zoomed| [C::OuterPosition(egui::pos2(200.0, 40.0)), C::InnerSize(egui::vec2(800.0, 800.0 / 1.5))].map(|c| (c, zoomed));
+        let [(place, _), (size, _)] = moved(false);
+        assert_eq!(moved_to(frame(false), false, 1.5), vec![place.clone(), size.clone()], "a window to a window");
+        assert_eq!(moved_to(frame(false), true, 1.5), vec![C::Maximized(false), place.clone(), size.clone()], "out of its zoom first");
+        assert_eq!(moved_to(frame(true), false, 1.5), vec![place.clone(), size.clone(), C::Maximized(true)], "zoomed last");
+        assert_eq!(
+            moved_to(frame(true), true, 1.5),
+            vec![C::Maximized(false), place, size, C::Maximized(true)],
+            "a zoomed window to a zoomed frame takes that frame to go back to"
+        );
+        assert_eq!(moved_to(frame(false), false, f32::NAN).len(), 2, "a zoom that is not one is taken as none");
+    }
+
+    /// A window at rest, app hidden (or window minimized) while the system reports another frame: none of that is
+    /// remembered; remembering resumes once it is back.
+    #[test]
+    fn a_hidden_or_minimized_window_is_not_remembered() {
+        for (hidden, minimized) in [(true, false), (false, true)] {
+            let mut watch = WindowWatch::told_live(true);
+            let rest = Some(WindowPlace { size: [1200.0, 800.0], zoomed: false, position: Some([10.0, 10.0]) });
+            let away = Seen {
+                size: Some([1000.0, 700.0]),
+                screen: Some(SCREEN),
+                position: Some([-32000.0, -32000.0]),
+                hidden,
+                minimized,
+                ..Default::default()
+            };
+            let mut remembered = rest;
+            for i in 0..20 {
+                remembered = watch.note(remembered, &away, f64::from(i) * 0.1);
+            }
+            assert_eq!(remembered, rest, "hidden {hidden}, minimized {minimized}");
+            assert!(watch.waits(2.0).is_none(), "nothing waits to be remembered");
+            let back = Seen { size: Some([1000.0, 700.0]), screen: Some(SCREEN), position: Some([50.0, 60.0]), ..Default::default() };
+            remembered = watch.note(remembered, &back, 3.0);
+            remembered = watch.note(remembered, &back, 3.6);
+            assert_eq!(remembered.map(|r| r.size), Some([1000.0, 700.0]), "seen again once back");
+        }
     }
 }

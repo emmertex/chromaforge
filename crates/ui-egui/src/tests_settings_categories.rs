@@ -132,7 +132,6 @@ fn slider_rows(layout: Layout, chosen: SliderLayout) -> (bool, bool, bool) {
 
 #[test]
 fn only_the_slider_settings_that_apply_show() {
-
     assert_eq!(slider_rows(Layout::Classic, SliderLayout::OneRow), (true, true, true));
     assert_eq!(slider_rows(Layout::Classic, SliderLayout::TwoRows), (true, true, true));
     assert_eq!(slider_rows(Layout::Classic, SliderLayout::Pill), (true, true, false));

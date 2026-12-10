@@ -66,7 +66,6 @@ pub fn rasterise_untrusted_svg(svg: &str, max_w: u32, max_h: u32) -> Result<egui
 
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_raster(bytes: &[u8]) -> Result<egui::ColorImage, String> {
-
     let t = lcc_codecs::decode_thumbnail(bytes, MAX_WIDTH).map_err(|e| format!("not a usable image: {e}"))?;
     let img = t.image;
     if img.width == 0 || img.height == 0 || img.data.len() != img.width.saturating_mul(img.height) {
@@ -100,7 +99,6 @@ pub fn texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Setup {
-
     pub before: Box<crate::module::IdentityPlate>,
 
     pub personalized: bool,

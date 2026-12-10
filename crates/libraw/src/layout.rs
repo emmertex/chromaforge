@@ -27,8 +27,8 @@ pub struct Facts {
     pub cam_xyz: [[f32; 3]; 4],
 }
 
-    /// A colour filter pattern: `width × height` colour indices (0 red, 1 green, 2 blue), row-major, anchored
-    /// at the data's sample (0, 0).
+/// A colour filter pattern: `width × height` colour indices (0 red, 1 green, 2 blue), row-major, anchored
+/// at the data's sample (0, 0).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pattern {
     pub width: usize,
@@ -67,7 +67,7 @@ pub struct Unpacked {
     pub decoder: String,
 }
 
-    /// The most samples read from LibRaw: 600 MP, above any sensor.
+/// The most samples read from LibRaw: 600 MP, above any sensor.
 pub const MAX_SAMPLES: usize = 600_000_000;
 /// The largest repeat (rows or columns) of a pattern or black grid.
 const MAX_REPEAT: usize = 16;
@@ -161,7 +161,7 @@ impl Facts {
     }
 }
 
-    /// Smallest repeat (1–16) of `colour` over the 48 × 48 sample, down the rows (`rows`) or across.
+/// Smallest repeat (1–16) of `colour` over the 48 × 48 sample, down the rows (`rows`) or across.
 fn period(colour: impl Fn(usize, usize) -> u8, rows: bool) -> Result<usize, String> {
     (1..=MAX_REPEAT)
         .find(|&p| (0..48 - p).all(|a| (0..48).all(|b| if rows { colour(a, b) == colour(a + p, b) } else { colour(b, a) == colour(b, a + p) })))
@@ -176,8 +176,8 @@ fn lcm(a: usize, b: usize) -> usize {
     a / gcd(a, b).max(1) * b
 }
 
-    /// Black level per image-area pixel: `black` + `cblack[colour]` + the `cblack[4] × cblack[5]` pattern from
-    /// `cblack[6]` (LibRaw's model), one grid over colour and black patterns together.
+/// Black level per image-area pixel: `black` + `cblack[colour]` + the `cblack[4] × cblack[5]` pattern from
+/// `cblack[6]` (LibRaw's model), one grid over colour and black patterns together.
 fn black_grid(f: &Facts, mono: bool, colour: &impl Fn(usize, usize) -> u8) -> Result<BlackGrid, String> {
     let cb = |i: usize| f.cblack.get(i).copied().unwrap_or(0);
     let (br, bc) = (cb(4) as usize, cb(5) as usize);

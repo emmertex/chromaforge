@@ -6,7 +6,7 @@
 //! |---|---|
 //! | OpenAI | `POST /v1/images/edits` (multipart) → `{data: [{b64_json}]}` |
 //! | Stability | `POST /v2beta/stable-image/edit/{inpaint,erase}` (multipart, `Accept: application/json`) → `{image, finish_reason, seed}` |
-//! | BFL | `POST /v1/flux-pro-1.0-fill`, `/v1/flux-tools/erase-v1` (JSON) → `{id, polling_url}`; `GET /v1/get_result?id=` → `{status: "Ready", result: {sample}}`; `GET /mock/sample/<id>.png` |
+//! | BFL | `POST /v1/flux-pro-1.0-fill`, `/v1/flux-tools/erase-v1` (JSON; `/v1/flux-2-pro` takes no mask: the selection is the solid green in `input_image`) → `{id, polling_url}`; `GET /v1/get_result?id=` → `{status: "Ready", result: {sample}}`; `GET /mock/sample/<id>.png` |
 //! | fal | `POST /fal-ai/flux-pro/v1/fill`, `/fal-ai/object-removal/mask` (JSON, data URIs) → `{request_id, status_url, response_url}`; `GET …/requests/<id>/status`, `GET …/requests/<id>` → `{images: [{url}]}` |
 //!
 //! Each request must carry the provider's auth header with the expected key (when set), else the
@@ -36,6 +36,10 @@ pub struct Seen {
     /// Received image size.
     pub image: Option<(usize, usize)>,
     pub store_io: Option<String>,
+    /// The prompt it received, where it was sent as text.
+    pub prompt: Option<String>,
+    /// The model field it received (OpenAI).
+    pub model: Option<String>,
 }
 
 struct State {
@@ -240,6 +244,9 @@ fn handle(mut s: TcpStream, st: &State) {
             let boundary = header("content-type").and_then(|c| c.split("boundary=").nth(1).map(str::to_string)).unwrap_or_default();
             let form = parse_multipart(&body, &boundary);
             seen.fields = form.iter().map(|p| p.name.clone()).collect();
+            let text = |n: &str| form.iter().find(|p| p.name == n).and_then(|p| String::from_utf8(p.data.clone()).ok());
+            seen.prompt = text("prompt");
+            seen.model = text("model");
             let get = |n: &str| form.iter().find(|p| p.name == n || p.name == format!("{n}[]")).map(|p| p.data.clone());
             let openai = path == "/v1/images/edits";
             let Some((w, h, rgb, m)) = get("image").zip(get("mask")).and_then(|(i, m)| pair(&i, &m, openai)) else {
@@ -264,12 +271,23 @@ fn handle(mut s: TcpStream, st: &State) {
                 )
             }
         }
-        ("POST", "/v1/flux-pro-1.0-fill") | ("POST", "/v1/flux-tools/erase-v1") => {
+        ("POST", "/v1/flux-pro-1.0-fill") | ("POST", "/v1/flux-tools/erase-v1") | ("POST", "/v1/flux-2-pro") => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             seen.fields = v.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default();
-            let img = v.get("image").and_then(Value::as_str).and_then(b64_decode);
-            let mask = v.get("mask").and_then(Value::as_str).and_then(b64_decode);
-            let Some((w, h, rgb, m)) = img.zip(mask).and_then(|(i, m)| pair(&i, &m, false)) else {
+            seen.prompt = v.get("prompt").and_then(Value::as_str).map(str::to_string);
+            // FLUX.2 [pro] has no mask: the selection is the solid green the app painted into `input_image`
+            let flux2 = path == "/v1/flux-2-pro";
+            let decoded = if flux2 {
+                v.get("input_image").and_then(Value::as_str).and_then(b64_decode).and_then(|i| png_decode_rgb(&i).ok()).map(|(w, h, rgb)| {
+                    let m: Vec<u8> = rgb.as_chunks::<3>().0.iter().map(|p| if *p == [0, 255, 0] { 255 } else { 0 }).collect();
+                    (w, h, rgb, m)
+                })
+            } else {
+                let img = v.get("image").and_then(Value::as_str).and_then(b64_decode);
+                let mask = v.get("mask").and_then(Value::as_str).and_then(b64_decode);
+                img.zip(mask).and_then(|(i, m)| pair(&i, &m, false))
+            };
+            let Some((w, h, rgb, m)) = decoded else {
                 record(seen);
                 return reply_json(
                     &mut s,

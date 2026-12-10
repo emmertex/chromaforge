@@ -256,15 +256,16 @@ pub fn normalized(ps: &PatchSet, neutral: Option<usize>) -> PatchSet {
         p.cam = p.cam / max_xyz;
         p.xyz = p.xyz / max_xyz;
     }
-    if let Some(w) = neutral {
-        if w < out.len() {
-            let cmax = out.patches[w].cam.max();
-            let rmax = out.patches[w].xyz.max();
-            if cmax > 0.0 {
-                let k = rmax / cmax;
-                for p in &mut out.patches {
-                    p.cam = p.cam * k;
-                }
+    // neutral patch defines capture white: scale camera side to reference level (= raw WB; chromaticity unchanged)
+    if let Some(w) = neutral
+        && w < out.len()
+    {
+        let cmax = out.patches[w].cam.max();
+        let rmax = out.patches[w].xyz.max();
+        if cmax > 0.0 {
+            let k = rmax / cmax;
+            for p in &mut out.patches {
+                p.cam = p.cam * k;
             }
         }
     }

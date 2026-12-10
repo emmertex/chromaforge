@@ -11,7 +11,6 @@ use crate::{Error, Result, nn};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HieraConfig {
-
     pub embed: usize,
     pub blocks_per_stage: Vec<usize>,
     pub dims: Vec<usize>,
@@ -30,7 +29,6 @@ pub struct HieraConfig {
 }
 
 impl HieraConfig {
-
     pub fn tiny() -> Self {
         Self {
             embed: 96,
@@ -269,7 +267,6 @@ pub struct Hiera {
 }
 
 impl Hiera {
-
     pub fn new(cfg: &HieraConfig, vb: VarBuilder) -> Result<Self> {
         let e = cfg.embed;
         let patch = candle_nn::conv2d(3, e, 7, Conv2dConfig { stride: 4, padding: 3, ..Default::default() }, vb.pp("patch_embed.projection"))?;
@@ -346,7 +343,6 @@ impl Hiera {
 }
 
 pub struct FpnNeck {
-
     lateral: Vec<Linear>,
     top_down: Vec<usize>,
 }
@@ -354,9 +350,7 @@ pub struct FpnNeck {
 pub const FPN: usize = 256;
 
 impl FpnNeck {
-
     pub fn new(cfg: &HieraConfig, vb: VarBuilder) -> Result<Self> {
-
         let n = cfg.dims.len();
         let mut lateral = Vec::with_capacity(n);
         for (i, &c) in cfg.dims.iter().enumerate() {

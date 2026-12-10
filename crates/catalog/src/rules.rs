@@ -26,7 +26,9 @@ pub struct RuleSet {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Rule {
-    Group { group: RuleSet },
+    Group {
+        group: RuleSet,
+    },
     Field {
         field: String,
         op: String,
@@ -122,6 +124,7 @@ pub fn remove_modes(p: &Photo) -> Vec<&'static str> {
             M::Fill => "fill",
             M::Flat => "flat",
             M::Generate => "generate",
+            M::Cable => "cable",
         };
         if !out.contains(&m) {
             out.push(m);

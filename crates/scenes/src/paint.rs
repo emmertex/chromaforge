@@ -146,8 +146,7 @@ fn terrain(l: &Layer, x: f32, v: f32, top: f32, sun_x: f32, sun_col: C, haze_col
     let xs = x + fbm(x * 7.0, v * 7.0, l.seed ^ 31, 2) * 0.03 + depth * 0.15 * (sun_x - x).signum();
     let slope = (layer_h_lo(l, xs + e) - layer_h_lo(l, xs - e)) / (2.0 * e);
     let dir = ((sun_x - x) * 10.0).tanh();
-    let face = (slope * dir * 1.6).clamp(-1.0, 1.0) * (1.0 - smooth(0.0, 0.6, depth) * 0.5)
-        * (1.0 - l.haze * 1.6).max(0.15);
+    let face = (slope * dir * 1.6).clamp(-1.0, 1.0) * (1.0 - smooth(0.0, 0.6, depth) * 0.5) * (1.0 - l.haze * 1.6).max(0.15);
     let tex = fbm(x * 38.0, v * 38.0, l.seed ^ 77, 4) * 0.12;
     let light = (0.62 + 0.38 * face + tex).max(0.05);
     let mut c = mul(l.col, light * (1.0 - (depth * 2.5).min(0.45)));

@@ -3,7 +3,6 @@ use serde_json::{Map, Value};
 static NULL: Value = Value::Null;
 
 pub(crate) trait JsonExt {
-
     fn field(&self, key: &str) -> &Value;
 
     fn field_mut(&mut self, key: &str) -> &mut Value;

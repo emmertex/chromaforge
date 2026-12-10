@@ -609,6 +609,21 @@ fn cancelling_the_question_after_the_wait_forgets_that_the_wait_ran_out() {
     assert!(h.app.quit_wait_timed_out.is_none(), "and forgets the wait");
 }
 
+/// Quit Anyway, then Cancel at a later question (unsaved changes / backup): app stays open and plug-in background
+/// work is no longer held back as if quitting.
+#[test]
+fn cancelling_a_later_question_after_quit_anyway_lets_background_work_start_again() {
+    for prompt in [crate::QuitPrompt::Unsaved("changes not saved".into()), crate::QuitPrompt::Backup("back up?".into())] {
+        let mut h = demo();
+        h.app.session.activity.cancel_all_for(lcc_engine::activity::StopReason::Shutdown);
+        assert!(h.app.session.activity.shutting_down());
+        h.app.quit_prompt = Some(prompt);
+        click(&mut h, "button:quitCancel");
+        assert!(h.app.quit_prompt.is_none() && !h.quit_requested(), "Cancel keeps the app open");
+        assert!(!h.app.session.activity.shutting_down(), "and the app is no longer quitting");
+    }
+}
+
 /// Both kinds at once: the prompt names the task quitting stops and the one it may cut off, each with its own words;
 /// a task that loses nothing when cut off is in neither.
 #[test]
@@ -1684,4 +1699,19 @@ fn a_system_quit_before_the_first_frame_is_handled() {
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     assert_eq!(sq(&mut h, true), SystemQuit::Terminate);
     h.settle(T);
+}
+
+/// "Stop all" under the activity rows cancels every cancellable task at once.
+#[test]
+fn stop_all_stops_every_cancellable_task() {
+    let mut h = demo();
+    let a = h.app.session.activity.start("export", "Task A", Cancel::Yes);
+    let b = h.app.session.activity.start("faces", "Task B", Cancel::Yes);
+    let keep = h.app.session.activity.start("read", "A read", Cancel::Drop("writes nothing"));
+    wait_visible(&mut h);
+    open_list(&mut h);
+    assert!(has(&h, "activity:stopAll"), "the link shows under the rows");
+    click(&mut h, "activity:stopAll");
+    assert!(a.is_cancelled() && b.is_cancelled(), "every task that can be stopped was asked to");
+    assert!(!keep.is_cancelled(), "a task that can't be stopped is left alone");
 }

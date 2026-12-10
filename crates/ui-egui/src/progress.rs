@@ -43,7 +43,6 @@ pub struct Progress {
 }
 
 impl Progress {
-
     pub fn new(fraction: Option<f32>) -> Self {
         Progress { fraction: fraction.map(clamp_fraction), label: None, widget: None, width: None, height: None, dimmed: false }
     }
@@ -105,7 +104,6 @@ impl Progress {
         let fill = match self.fraction {
             Some(f) => Rect::from_min_size(inner.min, vec2(inner.width() * f, inner.height())),
             None => {
-
                 let phase = (ui.input(|i| i.time) / SWEEP_SECONDS).fract() as f32;
                 let eased = 0.5 - 0.5 * (phase * TAU).cos();
                 let len = inner.width() * 0.3;
@@ -118,7 +116,6 @@ impl Progress {
             p.with_clip_rect(inner).rect_filled(fill, (radius - 1.0).max(0.0), if self.dimmed { t.text_dim } else { t.accent });
         }
         if let Some(l) = label {
-
             let font = t.font(11.5);
             let on_track = p.layout_no_wrap(l.to_string(), font.clone(), t.text);
             let on_fill = p.layout_no_wrap(l.to_string(), font, Color32::WHITE);

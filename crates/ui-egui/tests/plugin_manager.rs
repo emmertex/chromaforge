@@ -15,7 +15,6 @@ fn turn() -> MutexGuard<'static, ()> {
 }
 
 fn app() -> Headless {
-
     lcc_engine::cmd::plugins::use_in_memory_manager();
     let services = Services { png: None, ..Default::default() };
     lcc_engine::scene_disk::use_build_dir();

@@ -1,4 +1,3 @@
-
 use crate::encode::{EncodeImage, EncodeMeta};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::encode::{HDR_REFERENCE_WHITE_NITS, Samples, pq_encode};

@@ -80,7 +80,6 @@ fn ui_text_is_in_every_catalog() {
     for l in translated() {
         let (plain, formats) = (catalog(l.code(), false), catalog(l.code(), true));
         for (text, files) in &texts {
-
             let text = crate::i18n::contextual(text).map_or(text.as_str(), |(_, plain)| plain);
             if !plain.contains_key(text) && !formats.contains_key(text) {
                 let files: Vec<&str> = files.iter().map(String::as_str).collect();
@@ -149,7 +148,6 @@ fn every_contextual_lookup_is_asked_for_in_the_code() {
     for source in &sources {
         let code = source.code.as_str();
         for (at, _) in code.match_indices('"') {
-
             let rest = code.get(at + 1..).unwrap_or_default();
             let Some((context, english)) = rest.split_once('|') else { continue };
             let context_shaped =
@@ -217,7 +215,6 @@ fn string_literals(code: &str) -> Vec<&str> {
             out.push(&rest[1..j.min(rest.len())]);
             i += j + 1;
         } else if let Some(after) = rest.strip_prefix('\'') {
-
             i += match after.chars().next() {
                 Some('\\') => after.get(2..).and_then(|r| r.find('\'')).map_or(1, |e| e + 4),
                 Some(c) if after[c.len_utf8()..].starts_with('\'') => 2 + c.len_utf8(),

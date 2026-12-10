@@ -911,7 +911,6 @@ fn a_filter_plugins_declared_key_adds_it_to_the_selection() {
 
     let mut h = demo();
     if !mac {
-
         let r = h.app.run("app.setShortcut", json!({"id": id, "shortcut": "Ctrl+Alt+N"})).unwrap();
         assert!(r["removedFrom"].as_array().is_some_and(|l| l.iter().any(|c| c == "dialog.newSmartAlbum")), "{r}");
     }

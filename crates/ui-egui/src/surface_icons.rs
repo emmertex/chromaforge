@@ -13,7 +13,6 @@ fn cache(ctx: &egui::Context) -> Cache {
 
 #[cfg(target_arch = "wasm32")]
 pub fn rasterize(_svg: &str, _px: u32) -> Option<egui::ColorImage> {
-
     None
 }
 

@@ -219,7 +219,6 @@ fn flag_mark(pen: &Pen, color: Color32, solid: bool) {
     pen.p.line_segment([pen.pt(4.5, 18.0), pen.pt(4.5, 2.2)], pole);
     let (a, b, n, c, d) = ((4.5, 2.5), (16.5, 2.5), (13.2, 6.4), (16.5, 10.3), (4.5, 10.3));
     if solid {
-
         for tri in [[a, b, n], [a, n, d], [d, n, c]] {
             let v: Vec<Pos2> = tri.iter().map(|&(x, y)| pen.pt(x, y)).collect();
             pen.p.add(Shape::convex_polygon(v, color, Stroke::NONE));
@@ -291,7 +290,6 @@ impl Pen<'_> {
     fn subpaths(&self, subs: &[Sub]) {
         for sub in subs {
             match sub {
-
                 Sub::Dot(x, y) => self.dot(*x, *y, self.s.width / 2.0 / self.k * 1.15),
                 Sub::Open(pts) => self.line(pts),
                 Sub::Closed(pts) => self.closed(pts),
@@ -399,7 +397,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Moon => {
-
             pen.arc(10.0, 10.0, 6.5, 2.9, 263.8);
             pen.arc(13.4, 6.4, 5.0, 214.9, 51.8);
         }
@@ -409,7 +406,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         }
         Filter => pen.closed(&[(3.0, 4.0), (17.0, 4.0), (11.5, 10.5), (11.5, 16.0), (8.5, 14.5), (8.5, 10.5)]),
         Bell => {
-
             lucide!(pen, ["M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9", "M10.3 21a1.94 1.94 0 0 0 3.4 0"]);
         }
         Share => {
@@ -424,28 +420,22 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dot(10.0, 14.2, 0.9);
         }
         Cloud => {
-
             lucide!(pen, ["M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"]);
         }
         Sliders => {
-
             lucide!(pen, ["M21 4h-7", "M10 4H3", "M21 12h-9", "M8 12H3", "M21 20h-5", "M12 20H3", "M14 2v4", "M8 10v4", "M16 18v4"]);
         }
         Crop => {
-
             lucide!(pen, ["M6 2v14a2 2 0 0 0 2 2h14", "M18 22V8a2 2 0 0 0-2-2H2"]);
         }
         Eraser => {
-
             lucide!(pen, ["m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21", "M22 21H7", "m5 11 9 9"]);
         }
         Mask => {
-
             pen.dashed_circle(10.0, 10.0, 7.5, 10);
             pen.dot(10.0, 10.0, 3.6);
         }
         Eye | RedEye => {
-
             lucide!(pen, ["M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"]);
             if icon == RedEye {
                 pen.dot(10.0, 10.0, 3.0);
@@ -474,7 +464,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         EyeOff => {
-
             lucide!(
                 pen,
                 [
@@ -486,7 +475,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Presets => {
-
             lucide!(
                 pen,
                 [
@@ -498,11 +486,9 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Versions => {
-
             lucide!(pen, ["M7 2h10", "M5 6h14", "M5 10h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z"]);
         }
         Activity => {
-
             lucide!(pen, ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5", "M12 7v5l4 2"]);
         }
         More => {
@@ -551,7 +537,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         StarFilled => pen.fill_star_shaped((10.0, 10.5), &star_pts(10.0, 10.5, 7.5)),
         Circle => pen.circle(10.0, 10.0, 6.0),
         FlagPick => {
-
             lucide!(pen, ["M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z", "M4 22v-7"]);
         }
         FlagPickFilled => {
@@ -562,7 +547,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.closed(&[(5.0, 3.5), (15.0, 3.5), (12.5, 7.0), (15.0, 10.5), (5.0, 10.5)]);
         }
         FlagReject => {
-
             lucide!(pen, ["M8 2c3 0 5 2 8 2s4-1 4-1v11", "M4 22V4", "M4 15s1-1 4-1 5 2 8 2", "m2 2 20 20"]);
         }
         MaskOverlay => {
@@ -587,7 +571,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.p.line_segment([pen.pt(16.3, 12.3), pen.pt(10.8, 17.8)], bold);
         }
         Gear => {
-
             lucide!(
                 pen,
                 [
@@ -597,7 +580,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.circle(10.0, 10.0, 2.5);
         }
         Filmstrip => {
-
             lucide!(
                 pen,
                 [
@@ -663,7 +645,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(10.0, 5.5), (10.0, 10.0), (13.5, 11.5)]);
         }
         Calendar => {
-
             pen.rect(3.0, 4.5, 17.0, 17.0, 1.5);
             pen.line(&[(3.0, 8.5), (17.0, 8.5)]);
             pen.line(&[(7.0, 2.5), (7.0, 6.0)]);
@@ -699,7 +680,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
         }
         Check => pen.line(&[(4.0, 10.5), (8.5, 15.0), (16.0, 5.5)]),
         Brush => {
-
             lucide!(
                 pen,
                 [
@@ -714,12 +694,10 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Dodge => {
-
             pen.circle(10.0, 6.5, 4.5);
             pen.line(&[(10.0, 11.0), (10.0, 18.0)]);
         }
         Burn => {
-
             lucide!(
                 pen,
                 [
@@ -732,7 +710,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(3.0, 12.0), (17.0, 12.0)]);
         }
         Linear => {
-
             pen.line(&[(2.5, 4.0), (17.5, 4.0)]);
             pen.line(&[(2.5, 16.0), (17.5, 16.0)]);
             for (x0, x1) in [(2.5, 4.5), (6.0, 7.2), (12.8, 14.0), (15.5, 17.5)] {
@@ -741,13 +718,11 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.circle(10.0, 10.0, 1.6);
         }
         Radial => {
-
             pen.circle(10.0, 10.0, 7.5);
             pen.dashed_circle(10.0, 10.0, 4.3, 6);
             pen.dot(10.0, 10.0, 1.1);
         }
         Sky => {
-
             lucide!(
                 pen,
                 [
@@ -780,7 +755,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(7.0, 17.5), (13.0, 17.5)]);
         }
         MapPin => {
-
             lucide!(
                 pen,
                 [
@@ -803,20 +777,17 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.arc(10.0, 16.0, 4.5, 215.0, 325.0);
         }
         Picker => {
-
             lucide!(
                 pen,
                 ["m2 22 1-1h3l9-9", "M3 21v-3l9-9", "m15 6 3.4-3.4a2.1 2.1 0 1 1 3 3L18 9l.4.4a2.1 2.1 0 1 1-3 3l-3.8-3.8a2.1 2.1 0 1 1 3-3l.4.4Z",]
             );
         }
         RotateDrag => {
-
             pen.arc(10.0, 14.0, 7.5, 200.0, 340.0);
             pen.line(&[(0.8, 9.6), (3.0, 11.9), (6.1, 11.0)]);
             pen.line(&[(19.2, 9.6), (17.0, 11.9), (13.9, 11.0)]);
         }
         Target => {
-
             pen.circle(10.0, 10.0, 6.0);
             pen.line(&[(10.0, 1.5), (10.0, 6.0)]);
             pen.line(&[(10.0, 14.0), (10.0, 18.5)]);
@@ -825,7 +796,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dot(10.0, 10.0, 1.3);
         }
         Bucket => {
-
             pen.closed(&[(2.5, 9.0), (9.0, 2.5), (15.5, 9.0), (9.0, 15.5)]);
             pen.fill(&[(4.0, 10.5), (14.0, 10.5), (9.0, 15.5)]);
             pen.arc(9.0, 9.0, 4.0, 200.0, 340.0);
@@ -833,7 +803,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dot(17.0, 15.0, 1.6);
         }
         Chat => {
-
             pen.closed(&[
                 (4.5, 3.5),
                 (15.5, 3.5),
@@ -852,7 +821,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Object => {
-
             lucide!(
                 pen,
                 [
@@ -870,11 +838,9 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Describe => {
-
             lucide!(pen, ["M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z", "M13 8H7", "M17 12H7"]);
         }
         Background => {
-
             pen.rect(2.5, 2.5, 17.5, 17.5, 2.0);
             pen.line(&[(2.5, 11.5), (5.5, 8.0), (7.3, 10.0)]);
             pen.line(&[(12.7, 10.0), (14.5, 8.0), (17.5, 11.5)]);
@@ -882,7 +848,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.arc(10.0, 17.5, 4.8, 200.0, 340.0);
         }
         People => {
-
             lucide!(
                 pen,
                 [
@@ -894,16 +859,13 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Landscape => {
-
             lucide!(pen, ["m8 3 4 8 5-5 5 15H2L8 3z", "M4.14 15.08c2.62-1.57 5.24-1.43 7.86.42 2.74 1.94 5.49 2 8.23.19"]);
         }
         Luminance => {
-
             pen.circle(10.0, 10.0, 7.5);
             pen.half_disc(10.0, 10.0, 5.0, -90.0);
         }
         Depth => {
-
             lucide!(
                 pen,
                 [
@@ -914,7 +876,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Palette => {
-
             lucide!(
                 pen,
                 [
@@ -927,38 +888,30 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Link => {
-
             lucide!(pen, ["M9 17H7A5 5 0 0 1 7 7h2", "M15 7h2a5 5 0 1 1 0 10h-2", "M8 12h8"]);
         }
         Unlink => {
-
             lucide!(pen, ["M9 17H7A5 5 0 0 1 7 7", "M15 7h2a5 5 0 0 1 4 8", "M8 12h4", "M2 2l20 20"]);
         }
         RotateLeft => {
-
             lucide!(pen, ["M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8", "M3 3v5h5"]);
         }
         RotateRight => {
-
             lucide!(pen, ["M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8", "M21 3v5h-5"]);
         }
         FlipH => {
-
             lucide!(pen, ["m3 7 5 5-5 5V7", "m21 7-5 5 5 5V7", "M12 20v2", "M12 14v2", "M12 8v2", "M12 2v2"]);
         }
         FlipV => {
-
             lucide!(pen, ["m17 3-5 5-5-5h10", "m17 21-5-5-5 5h10", "M4 12H2", "M10 12H8", "M16 12h-2", "M22 12h-2"]);
         }
         SwapAspect => {
-
             pen.rect(2.0, 10.0, 12.0, 17.0, 1.0);
             pen.rect(13.0, 5.0, 18.0, 17.0, 1.0);
             pen.arc(10.0, 8.0, 5.0, 180.0, 270.0);
             pen.line(&[(8.0, 1.5), (10.0, 3.0), (8.0, 4.5)]);
         }
         Reset => {
-
             lucide!(pen, ["M9 14 4 9l5-5", "M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"]);
         }
         GuidedUpright => {
@@ -970,7 +923,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             }
         }
         Straighten => {
-
             lucide!(
                 pen,
                 [
@@ -983,7 +935,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         Auto => {
-
             lucide!(
                 pen,
                 [
@@ -999,7 +950,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         MaskAdd => {
-
             lucide!(
                 pen,
                 [
@@ -1008,7 +958,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         MaskSubtract => {
-
             lucide!(
                 pen,
                 [
@@ -1022,7 +971,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             );
         }
         MaskIntersect => {
-
             lucide!(
                 pen,
                 [
@@ -1048,7 +996,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&[(4.0, 10.0), (16.0, 10.0)]);
         }
         Intersect => {
-
             let mut pts = vec![(5.0, 16.0)];
             pts.extend((0..=12).map(|i| {
                 let a = (180.0 + 180.0 * i as f32 / 12.0_f32).to_radians();
@@ -1058,23 +1005,18 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.line(&pts);
         }
         Play => {
-
             lucide!(pen, ["M6 3L20 12L6 21Z"]);
         }
         Pause => {
-
             lucide!(pen, ["M6 4h4v16H6Z", "M14 4h4v16h-4Z"]);
         }
         StepForward => {
-
             lucide!(pen, ["M5 4L15 12L5 20Z", "M19 5v14"]);
         }
         StepBack => {
-
             lucide!(pen, ["M19 20L9 12L19 4Z", "M5 19V5"]);
         }
         Bandage => {
-
             pen.line(&[(4.0, 12.0), (12.0, 4.0)]);
             pen.arc(14.0, 6.0, 2.83, 225.0, 405.0);
             pen.line(&[(16.0, 8.0), (8.0, 16.0)]);
@@ -1086,7 +1028,6 @@ fn paint_with(p: &Painter, rect: Rect, icon: Icon, color: Color32, turn: Option<
             pen.dot(10.0, 10.0, 0.7);
         }
         Stamp => {
-
             pen.circle(10.0, 4.5, 2.2);
 
             pen.line(&[(9.2, 6.7), (9.2, 9.5), (5.5, 13.5)]);
@@ -1121,7 +1062,6 @@ fn overlay_icon(pen: &Pen, icon: Icon) {
     pen.rect(x0, y0, x0 + w, y0 + h, 1.0);
     let thin = Pen { s: Stroke::new((pen.s.width * 0.7).max(1.0), pen.s.color), ..*pen };
     let guides = if kind == O::Grid {
-
         [0.25f32, 0.5, 0.75].iter().flat_map(|&f| [vec![(f, 0.0), (f, 1.0)], vec![(0.0, f), (1.0, f)]]).collect()
     } else {
         crate::panels::crop_overlay::paths(kind, 0, w, h)
@@ -1141,7 +1081,6 @@ macro_rules! lucide {
 use lucide;
 
 enum Sub {
-
     Dot(f32, f32),
     Open(Vec<(f32, f32)>),
     Closed(Vec<(f32, f32)>),
@@ -1181,7 +1120,6 @@ fn svg_subpaths(d: &str) -> Vec<(Vec<(f32, f32)>, bool)> {
         match r.step(cmd) {
             Some(next) => cmd = next,
             None => {
-
                 if fresh {
                     r.cur.clear();
                 }
@@ -1207,7 +1145,6 @@ struct PathReader<'a> {
 }
 
 impl PathReader<'_> {
-
     fn point(&mut self, rel: bool) -> Option<(f32, f32)> {
         let (ox, oy) = if rel { self.at } else { (0.0, 0.0) };
         Some((self.lex.num()? + ox, self.lex.num()? + oy))
@@ -1430,7 +1367,6 @@ mod tests {
 
     #[test]
     fn svg_path_reader_handles_arcs_packed_numbers_and_closes() {
-
         let subs = svg_subpaths("M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0Z");
         assert_eq!(subs.len(), 1);
         let (pts, closed) = &subs[0];

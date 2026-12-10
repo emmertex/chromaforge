@@ -1,6 +1,6 @@
-//! Plug-ins' background work end to end: a command starts a watch or a timer, the service
-//! ([`crate::plugin_background::Service`]) finds what is due, and the plug-in's hook runs with a row
-//! in the activity stack, its catalog requests answered on the session's thread.
+//! Plug-ins' background work end to end: a command starts a watch or timer, the service
+//! ([`crate::plugin_background::Service`]) finds what is due, and the plug-in's hook runs with an activity-stack row,
+//! its catalog requests answered on the session's thread.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -18,8 +18,7 @@ fn temp_dir(tag: &str) -> PathBuf {
     d.canonicalize().unwrap()
 }
 
-/// A module that logs each request it gets, then sends `requests` to the host in turn and answers
-/// with the last reply.
+/// A module that logs each request it gets, then sends `requests` to the host in turn and answers with the last reply.
 fn calls_module(manifest: &Value, requests: &[Value]) -> Vec<u8> {
     let manifest = manifest.to_string();
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
@@ -84,8 +83,8 @@ fn files(due: &[crate::plugin_background::Due]) -> Vec<String> {
         .collect()
 }
 
-/// A command starts a watch; a file written into the folder reaches the plug-in's `watch` hook
-/// once it has settled, and the user's Stop ends the watch. The hook can't start more.
+/// A command starts a watch; a file written into the folder reaches the plug-in's `watch` hook once settled; the
+/// user's Stop ends the watch. The hook can't start more.
 #[test]
 fn a_watched_folder_hands_its_new_files_to_the_plugin() {
     let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -139,8 +138,7 @@ fn a_watched_folder_hands_its_new_files_to_the_plugin() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A timer's hook shows a row in the activity stack while it runs, and its catalog requests are
-/// answered on the session's thread.
+/// A timer's hook shows an activity-stack row while it runs; its catalog requests are answered on the session's thread.
 #[test]
 fn a_timer_hook_runs_with_an_activity_row() {
     let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -232,8 +230,8 @@ fn a_hook_waiting_for_a_busy_plugin_stops_when_its_row_is_cancelled() {
     s.execute("plugin.uninstall", &json!({"id": "t.held"})).unwrap();
 }
 
-/// A ✕ that lands as the plug-in becomes free, before the row loses its ✕, still stops the hook: it never runs, and
-/// the plug-in is free for the next one.
+/// A ✕ landing as the plug-in becomes free, before the row loses its ✕, still stops the hook: it never runs and the
+/// plug-in is free for the next one.
 #[test]
 fn a_hook_stopped_as_its_call_begins_never_runs() {
     let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -249,15 +247,19 @@ fn a_hook_stopped_as_its_call_begins_never_runs() {
     let event = Event::Timer { id: "tick".into() };
     // the ✕ comes in just before the row is locked
     let stopped = std::sync::atomic::AtomicBool::new(false);
-    let r = to.deliver_now("t.late", &event, &|| stopped.load(std::sync::atomic::Ordering::SeqCst), &|| {
-        stopped.store(true, std::sync::atomic::Ordering::SeqCst)
-    });
+    let r = to.deliver_now(
+        "t.late",
+        &event,
+        &|| stopped.load(std::sync::atomic::Ordering::SeqCst),
+        &|| stopped.store(true, std::sync::atomic::Ordering::SeqCst),
+        None,
+    );
     let err = r.unwrap_err();
     assert!(err.contains(crate::cmd::plugin_programs::HOOK_STOPPED), "{err}");
     let log = log_of(&mut s, "t.late");
     assert!(!log.contains(r#""hook":"timer""#), "the stopped hook never ran: {log}");
     // (the module's `timer.start` is refused inside a hook: the call fails, but it ran)
-    let _ = to.deliver_now("t.late", &event, &|| false, &|| {});
+    let _ = to.deliver_now("t.late", &event, &|| false, &|| {}, None);
     let log = log_of(&mut s, "t.late");
     assert!(log.contains(r#""hook":"timer""#), "the plug-in was left free, and the next hook runs: {log}");
     s.execute("plugin.uninstall", &json!({"id": "t.late"})).unwrap();
@@ -281,4 +283,220 @@ fn a_revoked_folder_stops_its_watch() {
     assert!(plan_of("t.revoke").is_empty());
     s.execute("plugin.uninstall", &json!({"id": "t.revoke"})).unwrap();
     let _ = std::fs::remove_dir_all(Path::new(&dir));
+}
+
+/// The plug-in's log lines that start with `quit:`.
+fn quit_lines(s: &mut Session, id: &str) -> Vec<String> {
+    log_of(s, id).lines().filter(|l| l.starts_with("quit:")).map(str::to_string).collect()
+}
+
+/// A timer plug-in `id` whose hook makes two catalog reads (the first waits for the session: the test's hold on the
+/// hook while it runs). Started by its command: timer `tick`.
+fn reading_timer(s: &mut Session, id: &str) {
+    let manifest = json!({"id": id, "name": "Ticker", "version": "1.0.0", "requires": ["timers"], "hooks": {"timer": true},
+        "permissions": {"catalog": true}, "commands": [{"id": "go", "label": "Go"}]});
+    let calls = [
+        json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 10}}),
+        json!({"method": "catalog.stats", "params": {}}),
+        json!({"method": "catalog.stats", "params": {}}),
+    ];
+    install(&calls_module(&manifest, &calls), json!({"catalog": true}));
+    s.execute("plugin.run", &json!({"plugin": id, "command": "go"})).unwrap();
+}
+
+/// Delivers plug-in `id`'s timer hook on a worker and waits until it runs (its row has lost its ✕): the worker and row.
+fn running_hook(s: &mut Session, id: &str) -> (std::thread::JoinHandle<Result<(), String>>, crate::activity::TaskInfo) {
+    // the session answers relayed requests from now on (the app does, every frame)
+    answer_requests(s);
+    let to = BackgroundTo::of(s);
+    let id = id.to_string();
+    let worker = std::thread::spawn(move || to.deliver(&id, "Ticker", &Event::Timer { id: "tick".into() }));
+    let until = Instant::now() + Duration::from_secs(30);
+    let row = loop {
+        if let Some(t) = s.activity.list().into_iter().find(|t| t.kind == "pluginBackground" && !t.cancellable) {
+            break t;
+        }
+        assert!(Instant::now() < until, "the hook runs");
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    (worker, row)
+}
+
+/// Answers the hook's requests until its worker ends: what it returned.
+fn finish(s: &mut Session, worker: std::thread::JoinHandle<Result<(), String>>) -> Result<(), String> {
+    let until = Instant::now() + Duration::from_secs(30);
+    while !worker.is_finished() {
+        assert!(Instant::now() < until, "the hook ends");
+        answer_requests(s);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker.join().unwrap()
+}
+
+/// A running background hook can't be stopped by the user, but Quit Anyway reaches it: the prompt counts it as
+/// stoppable plug-in work, its next host call fails with "shutting down", it is waited for, and its log says it ended
+/// within its window.
+#[test]
+fn quit_anyway_reaches_a_running_background_hook_and_its_calls_fail() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let mut s = Session::new();
+    s.activity.set_plugin_window(Duration::from_secs(60));
+    reading_timer(&mut s, "t.quithook");
+    let (worker, row) = running_hook(&mut s, "t.quithook");
+    assert!(s.activity.cancel(row.id).is_err(), "no ✕ while it runs");
+    assert!(s.activity.running_cancellable().iter().any(|t| t.id == row.id), "Quit counts it as work it can stop");
+    assert!(!s.activity.running_must_finish().iter().any(|t| t.id == row.id), "not as one that can't be stopped");
+    assert!(s.activity.cancel_all_for(crate::activity::StopReason::Shutdown) >= 1);
+    assert!(s.activity.quit_waits_for().iter().any(|t| t.id == row.id), "Quit Anyway waits for it");
+    let e = finish(&mut s, worker).unwrap_err();
+    assert!(e.contains("shutting down"), "its next host call failed: {e}");
+    let lines = quit_lines(&mut s, "t.quithook");
+    assert!(lines.iter().any(|l| l == "quit: the timer hook (tick) ended within its window"), "{lines:?}");
+    assert!(s.activity.list().iter().all(|t| t.kind != "pluginBackground"));
+    forget_answered();
+    s.execute("plugin.uninstall", &json!({"id": "t.quithook"})).unwrap();
+}
+
+/// A background hook still running when its window after Quit Anyway lapses is given up on: Quit Anyway stops waiting,
+/// and its log says so at once and again when it ends.
+#[test]
+fn a_background_hook_past_its_window_after_quit_anyway_is_given_up_on() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let mut s = Session::new();
+    s.activity.set_plugin_window(Duration::from_millis(50));
+    reading_timer(&mut s, "t.latehook");
+    let (worker, row) = running_hook(&mut s, "t.latehook");
+    s.activity.cancel_all_for(crate::activity::StopReason::Shutdown);
+    let until = Instant::now() + Duration::from_secs(10);
+    let mut given_up = Vec::new();
+    while !given_up.contains(&row.id) {
+        assert!(Instant::now() < until, "the window lapses");
+        given_up.extend(s.activity.abandon_lapsed().into_iter().map(|t| t.id));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!s.activity.quit_waits_for().iter().any(|t| t.id == row.id), "Quit Anyway no longer waits for it");
+    let lines = quit_lines(&mut s, "t.latehook");
+    assert!(lines.iter().any(|l| l.contains("timer hook (tick) didn't end within")), "{lines:?}");
+    let _ = finish(&mut s, worker);
+    assert!(quit_lines(&mut s, "t.latehook").iter().any(|l| l.contains("ended after its window")), "{:?}", quit_lines(&mut s, "t.latehook"));
+    forget_answered();
+    s.execute("plugin.uninstall", &json!({"id": "t.latehook"})).unwrap();
+}
+
+/// Once the app is quitting, no background hook starts: no row, and the plug-in never hears of it.
+#[test]
+fn no_background_hook_starts_once_the_app_is_quitting() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let mut s = Session::new();
+    reading_timer(&mut s, "t.nohook");
+    let to = BackgroundTo::of(&s);
+    assert!(!to.quitting());
+    s.activity.cancel_all_for(crate::activity::StopReason::Shutdown);
+    assert!(to.quitting(), "the service sees the quit");
+    let e = to.deliver("t.nohook", "Ticker", &Event::Timer { id: "tick".into() }).unwrap_err();
+    assert_eq!(e, crate::cmd::plugin_programs::HOOK_QUITTING);
+    assert!(s.activity.list().iter().all(|t| t.kind != "pluginBackground"), "no row");
+    let log = log_of(&mut s, "t.nohook");
+    assert!(!log.contains(r#""hook":"timer""#), "the hook never ran: {log}");
+    s.execute("plugin.uninstall", &json!({"id": "t.nohook"})).unwrap();
+}
+
+/// A timer plug-in whose command starts timer `tick` and whose hook runs program `bg` (`hooks: true`), replying with
+/// what came back. (The hook's request is the one starting `{"e`: `{"everySeconds": …, "hook": "timer"}`.)
+fn running_program_module(id: &str) -> Vec<u8> {
+    let manifest = json!({"id": id, "name": "Runner", "version": "1.0.0", "requires": ["timers", "programs", "programRun"],
+        "hooks": {"timer": true}, "permissions": {"programs": [program_bg()]}, "commands": [{"id": "go", "label": "Go"}]})
+    .to_string();
+    let start = json!({"method": "timer.start", "params": {"id": "tick", "everySeconds": 10}}).to_string();
+    let run = json!({"method": "program.run", "params": {"program": "bg"}}).to_string();
+    let ok = r#"{"ok":{"message":"timer on"}}"#;
+    let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
+    let src = format!(
+        r#"(module
+  (import "host" "call" (func $call (param i32 i32) (result i32)))
+  (import "host" "response" (func $response (param i32)))
+  (import "host" "log" (func $log (param i32 i32)))
+  (memory (export "memory") 2)
+  (data (i32.const 16) "{m}") (data (i32.const 8192) "{start}") (data (i32.const 9216) "{run}") (data (i32.const 10240) "{ok}")
+  (func (export "lcc_abi_version") (result i32) (i32.const 1))
+  (func (export "lcc_manifest") (result i64) (i64.or (i64.shl (i64.const {ml}) (i64.const 32)) (i64.const 16)))
+  (func (export "lcc_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "lcc_handle") (param $ptr i32) (param $len i32) (result i64) (local $n i32)
+    (call $log (local.get $ptr) (local.get $len))
+    (if (i32.eq (i32.load8_u (i32.add (local.get $ptr) (i32.const 2))) (i32.const 101)) (then
+      (local.set $n (call $call (i32.const 9216) (i32.const {rl})))
+      (call $response (i32.const 32768))
+      (return (i64.or (i64.shl (i64.extend_i32_u (local.get $n)) (i64.const 32)) (i64.const 32768)))))
+    (drop (call $call (i32.const 8192) (i32.const {sl})))
+    (i64.or (i64.shl (i64.const {ol}) (i64.const 32)) (i64.const 10240))))"#,
+        m = esc(&manifest),
+        ml = manifest.len(),
+        start = esc(&start),
+        sl = start.len(),
+        run = esc(&run),
+        rl = run.len(),
+        ok = esc(ok),
+        ol = ok.len(),
+    );
+    wat::parse_str(&src).unwrap()
+}
+
+fn program_bg() -> Value {
+    json!({"id": "bg", "name": "Background", "macBundleIds": ["org.example.bg"], "windowsExe": "bg.exe", "linuxExe": "bg", "hooks": true})
+}
+
+/// A `program.run` wait in a background hook at Quit Anyway ends through its stop: the hook ends (window not spent
+/// waiting for the program); the run folder stays with the program until it exits.
+#[test]
+fn quit_anyway_ends_a_program_run_wait_in_a_background_hook_and_leaves_the_folder_to_the_program() {
+    let _guard = crate::cmd::plugins::TEST_PLUGINS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _turn = crate::cmd::plugins::tests::turn();
+    crate::cmd::plugins::use_in_memory_manager();
+    let root = temp_dir("runs");
+    crate::cmd::plugins::manager().get_or_insert_with(lcc_plugins::Manager::in_memory).set_runs_root(Some(root.clone()));
+    let desktop = std::sync::Arc::new(crate::desktop::Recorder::default());
+    let mut s = Session::new();
+    s.desktop = desktop.clone();
+    s.activity.set_plugin_window(Duration::from_secs(60));
+    install(&running_program_module("t.runhook"), json!({"programs": [program_bg()]}));
+    s.execute("plugin.run", &json!({"plugin": "t.runhook", "command": "go"})).unwrap();
+    answer_requests(&mut s);
+    let to = BackgroundTo::of(&s);
+    let worker = std::thread::spawn(move || to.deliver("t.runhook", "Runner", &Event::Timer { id: "tick".into() }));
+    let until = Instant::now() + Duration::from_secs(30);
+    let tmp = loop {
+        let started = desktop.requests().into_iter().find_map(|r| match r {
+            crate::desktop::Request::StartProgram { tmp, .. } => Some(tmp),
+            _ => None,
+        });
+        if let Some(tmp) = started {
+            break tmp;
+        }
+        assert!(Instant::now() < until && !worker.is_finished(), "the hook starts the program: {}", log_of(&mut s, "t.runhook"));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!worker.is_finished(), "the hook waits for the program");
+    s.activity.cancel_all_for(crate::activity::StopReason::Shutdown);
+    let e = finish(&mut s, worker).unwrap_err();
+    assert!(e.contains("shutting down"), "the wait ended with the quit: {e}");
+    assert!(tmp.exists(), "the run folder stays while the program runs");
+    let lines = quit_lines(&mut s, "t.runhook");
+    assert!(lines.iter().any(|l| l == "quit: the timer hook (tick) ended within its window"), "{lines:?}");
+    desktop.finish_programs();
+    let until = Instant::now() + Duration::from_secs(10);
+    while tmp.exists() {
+        assert!(Instant::now() < until, "the folder goes once the program exits");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    forget_answered();
+    crate::cmd::plugins::manager().get_or_insert_with(lcc_plugins::Manager::in_memory).set_runs_root(None);
+    s.execute("plugin.uninstall", &json!({"id": "t.runhook"})).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
 }

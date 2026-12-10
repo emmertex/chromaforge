@@ -1,4 +1,3 @@
-
 use lcc_engine::slide_overlay::{PLATE_SIZE_MAX, SIZE_MIN};
 use lcc_engine::slide_title::{TitleContent, TitleScreen};
 use lcc_engine::slideshow::{SLIDE_MAX, SLIDE_MIN, Title};

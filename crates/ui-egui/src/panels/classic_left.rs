@@ -1,4 +1,3 @@
-
 use egui::{Rect, pos2, vec2};
 use lcc_catalog::AlbumId;
 use lcc_engine::LibrarySource;
@@ -9,7 +8,17 @@ use crate::icons::Icon;
 use crate::module::PanelId;
 use crate::widgets::icon_button;
 
-pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
+/// The two buttons of the bar under a column: (widget id, label, command).
+pub(crate) type Bar = [(&'static str, &'static str, &'static str); 2];
+
+/// A module's Classic left column, in parts: the panels of `side` in the user's order, each under its collapsible
+/// header, in a scroll area as wide as its widest row; the Navigator pinned above them only when `side` lists it; the
+/// `bar` of buttons under them only when the module has one. A module takes the parts it wants: nothing is drawn
+/// because another module's column has it.
+pub(crate) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId], bar: Option<Bar>) {
+    // Photo ▸ Show in Folders: the Folders panel opens, and so do the folders above the one shown
+    // (`reveal_chosen` unfolds them again once its memory of the last reveal is cleared)
+    // …and the column scrolls to its row (cleared once the panels are drawn)
     if side.contains(&PanelId::Folders)
         && let Some(path) = app.ui.reveal_folder.take()
     {
@@ -21,33 +30,37 @@ pub(super) fn show(app: &mut LccApp, ui: &mut egui::Ui, side: &[PanelId]) {
     }
     let counts = app.caches.counts(&app.session.catalog);
     let (total, picks, deleted) = (counts.total, counts.picks, counts.deleted);
-    if !app.ui.hidden_panels.contains(&PanelId::Navigator) {
+    // The Navigator stays at the top and the panels scroll under it, as in Lightroom Classic (issue #76): the loupe's
+    // level and the way back are always in reach. Not a panel of the scroll: `columns` skips it.
+    if side.contains(&PanelId::Navigator) && !app.ui.hidden_panels.contains(&PanelId::Navigator) {
         pinned_navigator(app, ui);
     }
     let full = ui.available_rect_before_wrap();
-    let bar = Rect::from_min_max(pos2(full.left(), full.bottom() - BOTTOM_BAR_H), full.max);
-    ui.scope_builder(egui::UiBuilder::new().max_rect(bar), |ui| bottom_bar(app, ui, bar));
-    let body = Rect::from_min_max(full.min, pos2(full.right(), bar.top()));
+    let mut body = full;
+    if let Some(buttons) = bar {
+        let r = Rect::from_min_max(pos2(full.left(), full.bottom() - BOTTOM_BAR_H), full.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| bottom_bar(app, ui, r, buttons));
+        body.max.y = r.top();
+    }
     ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| scrolled_columns(app, ui, side, total, picks, deleted));
 }
 
 const BOTTOM_BAR_H: f32 = 46.0;
 
-pub(crate) fn bottom_bar_buttons(module: crate::module::ModuleId) -> [(&'static str, &'static str, &'static str); 2] {
-    match module {
-        crate::module::ModuleId::Develop => [("leftBar-copy", "Copy…", "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")],
-        _ => [("leftBar-import", "Import…", "dialog.import"), ("leftBar-export", "Export…", "file.export")],
-    }
-}
+/// Library's bar: Import… / Export….
+pub(crate) const LIBRARY_BAR: Bar = [("leftBar-import", "Import…", "dialog.import"), ("leftBar-export", "Export…", "file.export")];
+/// Develop's bar: Copy… / Paste.
+pub(crate) const DEVELOP_BAR: Bar = [("leftBar-copy", "Copy…", "dialog.copySettings"), ("leftBar-paste", "Paste", "develop.paste")];
 
-fn bottom_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect) {
+/// Lightroom Classic's bar under the left column: two buttons sharing its width.
+fn bottom_bar(app: &mut LccApp, ui: &mut egui::Ui, r: Rect, buttons: Bar) {
     let t = crate::theme::Tokens::get(ui.ctx());
     ui.painter().rect_filled(r, 0.0, t.chrome);
     ui.painter().hline(r.x_range(), r.top() + 0.5, egui::Stroke::new(1.0, t.divider));
     let inner = r.shrink2(vec2(10.0, 11.0));
     let gap = 8.0;
     let w = ((inner.width() - gap) / 2.0).max(0.0);
-    for (i, (id, label, cmd)) in bottom_bar_buttons(app.ui.module).into_iter().enumerate() {
+    for (i, (id, label, cmd)) in buttons.into_iter().enumerate() {
         let x = inner.left() + i as f32 * (w + gap);
         let br = Rect::from_min_size(pos2(x, inner.top()), vec2(w, inner.height()));
         let enabled = match cmd {

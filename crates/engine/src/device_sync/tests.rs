@@ -15,7 +15,7 @@ fn session(dir: &std::path::Path, name: &str, port: u16) -> Session {
 
 fn write_png(path: &std::path::Path, seed: usize) {
     let (w, h) = (16usize, 12usize);
-    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9 + seed) as u8, (i / w * 13) as u8, 7, 255]).collect();
+    let data: Vec<[u8; 4]> = (0..w * h).map(|i| [(i % w * 9 + seed) as u8, (i / w * 13) as u8, 7 + (seed >> 8) as u8, 255]).collect();
     let img = lcc_raster::Rgba8 { width: w, height: h, data };
     let bytes = lcc_codecs::encode_png(&lcc_codecs::EncodeImage::rgba8(&img), &lcc_codecs::EncodeMeta::default()).unwrap();
     std::fs::write(path, bytes).unwrap();
@@ -881,4 +881,136 @@ fn read_originals_and_reload_key_photos_by_the_sha1_they_compute() {
     assert!(lib.replica.photos.contains_key(&content_key), "what the replica holds for it moved back");
     assert!(!lib.replica.photos.contains_key(&format!("sha1:{want_c}")), "nothing is left under the SHA-1 key");
     assert_eq!(super::catalog::local_key(lib, &format!("sha1:{want_c}")), content_key, "another device's SHA-1 key still finds it");
+}
+
+/// The leading device (lower id, e.g. a phone) joins a keeper whose collection is several batches long, all queued to
+/// send again after the take: one exchange moves every batch. (The leader once never acked a batch whose `upto` hadn't
+/// moved, so the keeper resent the first batch and each exchange moved one.)
+#[test]
+fn one_exchange_moves_a_queue_of_resent_items_longer_than_a_batch() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-resend-queue");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let count = lcc_sync::proto::MAX_ITEMS + 50;
+    let paths: Vec<String> = (0..count)
+        .map(|i| {
+            let p = dir.join(format!("src/p{i}.png"));
+            write_png(&p, i);
+            p.to_string_lossy().into_owned()
+        })
+        .collect();
+    let port = 23000 + (std::process::id() % 8000) as u16;
+    let (mut x, mut y) = (session(&dir, "x", port), session(&dir, "y", port));
+    pair_up(&mut x, &mut y);
+    // (the lower id starts the exchanges and leads their rounds)
+    let (mut keeper, mut phone) = if device_id(&mut x) < device_id(&mut y) { (y, x) } else { (x, y) };
+    let ids: Vec<u64> = keeper.execute("library.import", &json!({"paths": paths})).unwrap()["imported"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    assert_eq!(ids.len(), count);
+    let trip = keeper.execute("album.create", &json!({"name": "Trip"})).unwrap()["id"].as_u64().unwrap();
+    keeper.selection = crate::Selection::single(lcc_catalog::PhotoId(ids[0]));
+    keeper.execute("album.addPhotos", &json!({"id": trip, "ids": ids})).unwrap();
+    let (keeper_id, phone_id) = (device_id(&mut keeper), device_id(&mut phone));
+    keeper.execute("sync.setup", &json!({"device": phone_id, "mode": "collections"})).unwrap();
+    keeper.execute("sync.allow", &json!({"album": trip, "allow": "sync"})).unwrap();
+    tick_until(&mut [&mut keeper, &mut phone], "the invitation", |all| status(all[1])["offers"].as_array().is_some_and(|o| !o.is_empty()));
+    phone.execute("sync.answer", &json!({"device": keeper_id, "accept": true})).unwrap();
+    tick_until(&mut [&mut keeper, &mut phone], "the phone to see Trip", |all| collection(&status(all[1]), "Trip").is_some());
+    let cid = collection(&status(&mut phone), "Trip").unwrap()["id"].clone();
+    phone.execute("sync.take", &json!({"collection": cid, "take": "previews"})).unwrap();
+
+    // the most records the phone took in one exchange, as the status shows it once the exchange ends
+    let most = std::cell::Cell::new(0u64);
+    tick_until(&mut [&mut keeper, &mut phone], "every photo at the phone", |all| {
+        let link = status(all[1])["links"][&keeper_id].clone();
+        most.set(most.get().max(link["received"].as_u64().unwrap_or(0)));
+        all[1].catalog.photos().count() == count && link["running"] == false
+    });
+    assert!(most.get() > lcc_sync::proto::MAX_ITEMS as u64, "one exchange took only {} records: more than a batch's worth is queued", most.get());
+}
+
+/// A photo from another device is named by its file name when free, else with part of its key: also when a photo
+/// adopted earlier in the same batch, or an existing file, took the name.
+#[test]
+fn synced_names_avoid_files_taken_by_earlier_photos_of_the_batch_and_by_files_there() {
+    let dir = lcc_testkit::TempDir::new("lcc-engine-sync-synced-names");
+    let (s, _) = offline(&dir, "a");
+    let lib = s.device_sync.lib.as_ref().unwrap();
+    let mut listed = None;
+    let first = super::catalog::synced_path(&s, lib, &mut listed, "IMG.jpg", "sha1:aaaa-bbbb");
+    assert_eq!(first, lib.dir.join("Synced").join("IMG.jpg"));
+    // (adopting it lists its path, as `adopt` does once the photo is in the catalogue)
+    listed.get_or_insert_with(Default::default).insert(first.clone());
+    let second = super::catalog::synced_path(&s, lib, &mut listed, "IMG.jpg", "sha1:aaaa-bbbb");
+    assert_eq!(second, lib.dir.join("Synced").join("IMG-sha1aaaa.jpg"));
+    // a file already there
+    std::fs::create_dir_all(lib.dir.join("Synced")).unwrap();
+    std::fs::write(lib.dir.join("Synced").join("other"), b"x").unwrap();
+    let third = super::catalog::synced_path(&s, lib, &mut listed, "other", "key1");
+    assert_eq!(third, lib.dir.join("Synced").join("other-key1"));
+}
+
+fn hub(waker: Option<super::Waker>) -> super::Hub {
+    super::Hub::new("me".into(), crate::activity::Activity::default(), waker)
+}
+
+/// A job queued from an exchange thread calls the app's waker and marks jobs pending until the tick takes them; with
+/// no waker (headless) it only marks.
+#[test]
+fn a_queued_job_wakes_the_app_and_stays_pending_until_the_tick() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc::channel};
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    let h = Arc::new(hub(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    }))));
+    assert!(!h.pending.load(Ordering::SeqCst));
+    let h2 = h.clone();
+    std::thread::spawn(move || {
+        let (tx, _rx) = channel();
+        h2.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    })
+    .join()
+    .unwrap();
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert!(h.pending.load(Ordering::SeqCst));
+    assert_eq!(super::lock(&h.jobs).len(), 1);
+
+    // no waker: the old behaviour (the job waits for the tick), and nothing panics
+    let quiet = hub(None);
+    let (tx, _rx) = channel();
+    quiet.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert!(quiet.pending.load(Ordering::SeqCst));
+    assert_eq!(super::lock(&quiet.jobs).len(), 1);
+}
+
+/// The waker registered on the state reaches a hub started later; `jobs_pending` follows the hub; `sync.tick` (no
+/// service) leaves a hubless state not pending.
+#[test]
+fn the_state_hands_its_waker_to_the_hub_and_reports_pending_jobs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc::channel};
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    let mut st = super::State::default();
+    assert!(!st.jobs_pending());
+    st.set_waker(Some(Arc::new(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    })));
+    let h = Arc::new(super::Hub::new("me".into(), crate::activity::Activity::default(), st.waker.clone()));
+    st.hub = Some(h.clone());
+    assert!(!st.jobs_pending());
+    let (tx, _rx) = channel();
+    h.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
+    assert!(st.jobs_pending());
+    // replaced on a running hub
+    st.set_waker(None);
+    let (tx, _rx) = channel();
+    h.ask(super::Job::Hello { peer: "p".into(), reply: tx });
+    assert_eq!(woken.load(Ordering::SeqCst), 1, "a removed waker is not called");
 }

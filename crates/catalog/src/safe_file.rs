@@ -22,6 +22,7 @@ thread_local! {
     static SYNCS: Cell<u64> = const { Cell::new(0) };
     static PLAIN_FSYNCS: Cell<u64> = const { Cell::new(0) };
     static SPOIL: Cell<bool> = const { Cell::new(false) };
+    static FAIL_DIR_SYNC: Cell<bool> = const { Cell::new(false) };
 }
 
 #[doc(hidden)]
@@ -122,6 +123,25 @@ impl Drop for SpoilGuard {
     }
 }
 
+/// Test fault injection (any crate): while the guard lives, every folder sync here ([`sync_dir`], [`try_sync_dir`])
+/// **on the calling thread** fails as an I/O error from directory `fsync` would (write and rename went through).
+#[doc(hidden)]
+pub fn fail_dir_syncs() -> DirSyncFaultGuard {
+    FAIL_DIR_SYNC.with(|c| c.set(true));
+    DirSyncFaultGuard(())
+}
+
+/// Ends a [`fail_dir_syncs`] when dropped.
+#[doc(hidden)]
+pub struct DirSyncFaultGuard(());
+
+impl Drop for DirSyncFaultGuard {
+    fn drop(&mut self) {
+        FAIL_DIR_SYNC.with(|c| c.set(false));
+    }
+}
+
+/// Under [`spoil_written_files`]: change the first byte of the file at `path`.
 fn spoil(path: &Path) -> io::Result<()> {
     use std::io::{Read, Seek, SeekFrom};
     if !SPOIL.with(Cell::get) {
@@ -167,10 +187,52 @@ fn parent_of(path: &Path) -> &Path {
     path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// Sync directory on POSIX (no-op on Windows where NTFS journals renames).
+/// Make a rename/new name in `dir` durable (POSIX); failure ignored: [`try_sync_dir`] with its result dropped, for
+/// writes that don't report durability (policy lives in [`try_sync_dir`]). Writes that do (the catalog's
+/// [`crate::Store`]) use [`try_sync_dir`].
 pub fn sync_dir(dir: &Path) {
-    if let Ok(d) = File::open(dir) {
-        let _ = counted_sync(&d);
+    let _ = try_sync_dir(dir);
+}
+
+/// The two folder-durability steps; which one failed decides what failure means ([`dir_sync_outcome`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirSyncStep {
+    /// Opening the folder.
+    Open,
+    /// The flush (`fsync`, with [`sync_file`]'s plain-`fsync` fallback).
+    Flush,
+}
+
+/// The single rule for which folder-sync failures are errors ([`try_sync_dir`], [`sync_dir`]):
+/// - `Open` fails `PermissionDenied` (folder writable/enterable but unreadable, mode `0o300`): can't be flushed or
+///   verified, as on Windows. Not an error.
+/// - `Flush` fails `Unsupported`/`InvalidInput` (ENOTSUP/EINVAL: volume can't flush folders; [`sync_file`]'s fallback
+///   couldn't either): nothing to verify. Not an error.
+/// - Anything else (folder gone, EIO, dropped share, ...) is an error: the rename may not survive a power cut and a
+///   caller reporting durability must not claim it.
+///
+/// Untested against a real SMB share/external volume (only the kinds above injected, and a removed folder).
+fn dir_sync_outcome(step: DirSyncStep, r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if step == DirSyncStep::Open && e.kind() == io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) if step == DirSyncStep::Flush && matches!(e.kind(), io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput) => Ok(()),
+        r => r,
+    }
+}
+
+/// [`sync_dir`] that reports failure, for writes that report their own durability ([`crate::Store::write_atomic`]): a
+/// rename that may be lost in a power cut is not a success. "Failure" per [`dir_sync_outcome`]; Windows opens no
+/// directory (NTFS journals the rename), so nothing is checked there.
+pub fn try_sync_dir(dir: &Path) -> io::Result<()> {
+    if FAIL_DIR_SYNC.with(Cell::get) {
+        return Err(io::Error::other("the folder could not be flushed (injected fault)"));
+    }
+    if cfg!(windows) {
+        return Ok(());
+    }
+    match File::open(dir) {
+        Ok(d) => dir_sync_outcome(DirSyncStep::Flush, counted_sync(&d)),
+        Err(e) => dir_sync_outcome(DirSyncStep::Open, Err(e)),
     }
 }
 
@@ -383,7 +445,7 @@ pub fn write_new_unique_progress(candidates: &mut dyn Iterator<Item = PathBuf>, 
         if !same_content(&tmp, data, progress)? {
             return Err(io::Error::other("the written file reads back different (failing drive or connection?)"));
         }
-        for path in candidates.by_ref().take(100_000) {
+        for path in candidates.by_ref().take(NUMBERED_NAME_TRIES as usize) {
             match publish_new(&tmp, &path) {
                 Ok(()) => {
                     sync_dir(parent_of(&path));
@@ -658,6 +720,82 @@ mod tests {
         let mut v: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
         v.sort();
         v
+    }
+
+    /// Exemptions (open refused by permission, volume can't flush folders) are Ok; everything else, and the same
+    /// kinds at the other step, is an error passed through untouched. Covers both sides of each match arm.
+    #[test]
+    fn a_folder_sync_failure_is_an_error_except_for_the_documented_exemptions() {
+        use io::ErrorKind::*;
+        let fail = |k: io::ErrorKind| Err(io::Error::new(k, "x"));
+        for step in [DirSyncStep::Open, DirSyncStep::Flush] {
+            assert!(dir_sync_outcome(step, Ok(())).is_ok());
+        }
+        // exempt: open refused by permission; flush unsupported / invalid
+        assert!(dir_sync_outcome(DirSyncStep::Open, fail(PermissionDenied)).is_ok());
+        assert!(dir_sync_outcome(DirSyncStep::Flush, fail(Unsupported)).is_ok());
+        assert!(dir_sync_outcome(DirSyncStep::Flush, fail(InvalidInput)).is_ok());
+        // not exempt: same kinds at the other step, every other kind at either
+        assert_eq!(dir_sync_outcome(DirSyncStep::Flush, fail(PermissionDenied)).unwrap_err().kind(), PermissionDenied);
+        assert_eq!(dir_sync_outcome(DirSyncStep::Open, fail(Unsupported)).unwrap_err().kind(), Unsupported);
+        assert_eq!(dir_sync_outcome(DirSyncStep::Open, fail(InvalidInput)).unwrap_err().kind(), InvalidInput);
+        for step in [DirSyncStep::Open, DirSyncStep::Flush] {
+            for k in [NotFound, Other, TimedOut, BrokenPipe, UnexpectedEof, WriteZero] {
+                let e = dir_sync_outcome(step, fail(k)).unwrap_err();
+                assert_eq!((e.kind(), e.to_string().as_str()), (k, "x"), "{step:?}");
+            }
+        }
+    }
+
+    /// The rule on real folders: gone = error (not found), present = synced; void [`sync_dir`] is the same with the
+    /// answer dropped, so an injected failure fails [`try_sync_dir`] only.
+    #[test]
+    fn try_sync_dir_reports_a_missing_folder_and_the_injected_fault() {
+        let d = temp("try-sync-dir");
+        try_sync_dir(&d).unwrap();
+        {
+            let _fault = fail_dir_syncs();
+            assert!(try_sync_dir(&d).is_err());
+            sync_dir(&d);
+        }
+        try_sync_dir(&d).unwrap();
+        fs::remove_dir_all(&d).unwrap();
+        if cfg!(unix) {
+            assert_eq!(try_sync_dir(&d).unwrap_err().kind(), io::ErrorKind::NotFound);
+        }
+    }
+
+    /// A folder we can enter/write but not read can't be flushed: not an error (unverifiable; old `sync_dir` swallowed
+    /// it too). Skipped where permission bits don't bind (root).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_opened_for_lack_of_read_permission_is_not_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = temp("write-only-dir");
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o300)).unwrap();
+        let opens = File::open(&d).is_ok();
+        let r = try_sync_dir(&d);
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&d);
+        if opens {
+            return; // root: the mode doesn't bind
+        }
+        r.unwrap();
+    }
+
+    /// [`NUMBERED_NAME_TRIES`] is the sole limit on clashing names tried: the name past the old hidden 100,000 cap is
+    /// found.
+    #[test]
+    fn write_new_unique_tries_past_a_hundred_thousand_taken_names() {
+        let d = temp("many-taken");
+        let taken = d.join("a.bin");
+        fs::write(&taken, b"x").unwrap();
+        let free = d.join("b.bin");
+        let mut c = std::iter::repeat_n(taken.clone(), 100_000).chain(std::iter::once(free.clone()));
+        assert_eq!(write_new_unique(&mut c, b"new").unwrap(), free);
+        assert_eq!(fs::read(&free).unwrap(), b"new");
+        assert_eq!(fs::read(&taken).unwrap(), b"x");
+        let _ = fs::remove_dir_all(&d);
     }
 
     /// A sidecar or a DNG on an SMB share mounted by macOS (issue #1407), where the full flush

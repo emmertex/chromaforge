@@ -28,7 +28,6 @@ impl SurfaceStore for MemStore {
 
 fn demo_with(store: MemStore, enabled: bool) -> Headless {
     if enabled {
-
         let motion = lcc_surface::settings::MotionSettings { speed: 1.0, acceleration: 1.0, ..Default::default() };
         let s = lcc_surface::SurfaceSettings { enabled: true, motion, tuning: Default::default(), ..Default::default() };
         store.save(&s.to_json()).unwrap();
@@ -405,7 +404,6 @@ impl crate::surface_plugin::PluginInstaller for FakeLogi {
 
 #[test]
 fn an_installed_logi_plugin_works_with_no_setup_and_settings_show_the_edited_page() {
-
     let store = MemStore::default();
     let logi = Arc::new(FakeLogi::default());
     let services = Services { png: None, surface_store: Some(Box::new(store.clone())), surface_plugin: Some(logi.clone()), ..Default::default() };
@@ -453,7 +451,6 @@ fn an_installed_logi_plugin_works_with_no_setup_and_settings_show_the_edited_pag
 
 #[test]
 fn white_balance_on_several_photos_moves_each_from_its_own_value() {
-
     let mut h = demo();
     open_photo(&mut h);
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();

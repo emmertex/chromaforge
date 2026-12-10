@@ -1,4 +1,3 @@
-
 use crate::popup_typeahead::PopupItems;
 use egui::{Color32, RichText};
 use lcc_develop::controls::{ControlSpec, Section, Track};
@@ -588,35 +587,33 @@ fn param(ui: &mut egui::Ui, uid: u32, name: &str, key: &str, s: &Value, cur: Opt
             let Some(opts) = s.get("options").and_then(Value::as_array) else { return };
             let now = cur.and_then(Value::as_str).or_else(|| s.get("default").and_then(Value::as_str)).unwrap_or("");
             control_row(ui, &label, |ui| {
-                {
-                    let width = (ui.available_width() - 4.0).max(60.0);
-                    let r = egui::ComboBox::from_id_salt(("choice", key)).width(width).selected_text(now).show_ui(ui, |ui| {
-                        let mut pick = |ui: &mut egui::Ui, o: &str| {
-                            if ui.pick_label(o == now, o).clicked() && o != now {
-                                out.push(set(json!(o)));
-                            }
-                        };
-                        let opts: Vec<&str> = opts.iter().filter_map(Value::as_str).collect();
-                        match choice_groups(s, &opts) {
-                            None => opts.iter().for_each(|o| pick(ui, o)),
-                            Some(groups) => {
-                                let mut shown: Vec<&str> = Vec::new();
-                                for (o, g) in opts.iter().zip(&groups) {
-                                    if g.is_empty() {
-                                        pick(ui, o);
-                                    } else if !shown.contains(g) {
-                                        shown.push(g);
-                                        let open = opts.iter().zip(&groups).any(|(o, h)| h == g && *o == now);
-                                        egui::CollapsingHeader::new(*g).id_salt(("choice-group", key, *g)).default_open(open).show(ui, |ui| {
-                                            opts.iter().zip(&groups).filter(|(_, h)| *h == g).for_each(|(o, _)| pick(ui, o));
-                                        });
-                                    }
+                let width = (ui.available_width() - 4.0).max(60.0);
+                let r = egui::ComboBox::from_id_salt(("choice", key)).width(width).selected_text(now).show_ui(ui, |ui| {
+                    let mut pick = |ui: &mut egui::Ui, o: &str| {
+                        if ui.pick_label(o == now, o).clicked() && o != now {
+                            out.push(set(json!(o)));
+                        }
+                    };
+                    let opts: Vec<&str> = opts.iter().filter_map(Value::as_str).collect();
+                    match choice_groups(s, &opts) {
+                        None => opts.iter().for_each(|o| pick(ui, o)),
+                        Some(groups) => {
+                            let mut shown: Vec<&str> = Vec::new();
+                            for (o, g) in opts.iter().zip(&groups) {
+                                if g.is_empty() {
+                                    pick(ui, o);
+                                } else if !shown.contains(g) {
+                                    shown.push(g);
+                                    let open = opts.iter().zip(&groups).any(|(o, h)| h == g && *o == now);
+                                    egui::CollapsingHeader::new(*g).id_salt(("choice-group", key, *g)).default_open(open).show(ui, |ui| {
+                                        opts.iter().zip(&groups).filter(|(_, h)| *h == g).for_each(|(o, _)| pick(ui, o));
+                                    });
                                 }
                             }
                         }
-                    });
-                    register(ui.ctx(), format!("pluginFilterChoice:{uid}:{key}"), r.response.rect);
-                }
+                    }
+                });
+                register(ui.ctx(), format!("pluginFilterChoice:{uid}:{key}"), r.response.rect);
             });
         }
         _ => {}

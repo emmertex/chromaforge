@@ -84,7 +84,6 @@ fn a_disabled_button_cannot_be_clicked() {
 
 #[test]
 fn buttons_in_one_place_with_the_same_text_are_told_apart() {
-
     let (found, _) = frames(Vec::new(), |ui| {
         let a = Button::icon_only(Icon::Trash, "Delete mask").show_at(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(30.0, 30.0)));
         let b = Button::icon_only(Icon::Trash, "Delete mask").show_at(ui, Rect::from_min_size(pos2(40.0, 0.0), vec2(30.0, 30.0)));
@@ -95,7 +94,6 @@ fn buttons_in_one_place_with_the_same_text_are_told_apart() {
 
 #[test]
 fn a_button_in_a_disabled_part_of_the_window_says_it_is_disabled() {
-
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
     ctx.enable_accesskit();

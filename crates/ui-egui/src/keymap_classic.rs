@@ -6,7 +6,6 @@ use super::{Bindable, Keymap, assign, bindable, binding, matches, parse};
 use crate::LccApp;
 
 impl Bindable {
-
     pub fn default(&self) -> Option<&'static str> {
         default_in(active_set(), self)
     }
@@ -52,10 +51,8 @@ pub fn default_in(set: KeymapSet, b: &Bindable) -> Option<&'static str> {
 }
 
 pub const CLASSIC: &[(&str, Option<&str>)] = &[
-
     ("view.loupe", Some("E")),
     ("panel.edit", None),
-
     ("module.develop", Some("Cmd+Alt+2")),
     ("view.detail", None),
     ("view.compare", Some("C")),
@@ -67,7 +64,6 @@ pub const CLASSIC: &[(&str, Option<&str>)] = &[
     ("module.web", Some("Cmd+Alt+7")),
     ("module.export", Some("Cmd+Alt+8")),
     ("module.previous", Some("Cmd+Alt+Up")),
-
     ("panel.sides", Some("Tab")),
     ("panel.all", Some("Shift+Tab")),
     ("panel.top", Some("F5")),
@@ -79,7 +75,6 @@ pub const CLASSIC: &[(&str, Option<&str>)] = &[
     ("view.screenMode", Some("Shift+F")),
     ("view.screenModeNormal", Some("Cmd+Alt+F")),
     ("view.filterBar", None),
-
     ("panel.crop", Some("R")),
     ("panel.remove", Some("Q")),
     ("panel.masking", Some("Shift+W")),
@@ -92,7 +87,6 @@ pub const CLASSIC: &[(&str, Option<&str>)] = &[
     ("tool.luminanceRange", Some("Shift+Q")),
     ("tool.pointColor", Some("Cmd+Alt+P")),
     ("panel.keywords", Some("Cmd+K")),
-
     ("photo.flagToggle", Some("`")),
     ("photo.cycleFlag", None),
     ("album.toggleTarget", Some("B")),
@@ -101,18 +95,15 @@ pub const CLASSIC: &[(&str, Option<&str>)] = &[
     ("album.saveQuick", Some("Cmd+Alt+B")),
     ("photo.copyMetadata", Some("Cmd+Alt+Shift+C")),
     ("photo.pasteMetadata", Some("Cmd+Alt+Shift+V")),
-
     ("second.grid", Some("Shift+G")),
     ("second.loupe", Some("Shift+E")),
     ("second.compare", Some("Shift+C")),
     ("second.survey", Some("Shift+N")),
     ("second.slideshow", Some("Cmd+Alt+Shift+Enter")),
     ("second.locked", Some("Cmd+Shift+Enter")),
-
     ("file.export", Some("Cmd+Shift+E")),
     ("photo.editInPhotoCraft", Some("Cmd+E")),
     ("dialog.newFolder", None),
-
     ("dialog.newDiskFolder", Some("Cmd+Shift+N")),
     ("dialog.pageSetup", Some("Cmd+Shift+P")),
     ("album.setTarget", Some("Cmd+Alt+Shift+B")),
@@ -122,7 +113,6 @@ pub const CLASSIC: &[(&str, Option<&str>)] = &[
     ("library.selectNone", Some("Cmd+D")),
     ("edit.redo", Some(if cfg!(target_os = "macos") { "Cmd+Shift+Z" } else { "Cmd+Y" })),
     ("develop.auto", Some("Cmd+U")),
-
     ("crop.sameAspect", Some("Shift+A")),
     ("develop.copy", None),
     ("develop.paste", Some("Cmd+Shift+V")),

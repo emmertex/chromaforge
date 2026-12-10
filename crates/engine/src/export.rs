@@ -840,11 +840,45 @@ pub(crate) fn check_watermark_graphic(o: &ExportOptions) -> Result<(), String> {
 /// watermark logo, the loupe's layout image. Applies EXIF orientation before either consumer sizes it.
 /// The error says why it couldn't be read or decoded.
 pub fn read_graphic(path: &str) -> Result<Rgba8, String> {
-    let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), 256 << 20).map_err(|e| format!("can't read {path}: {e}"))?;
-    // a graphic is a logo or a layout image, not a photo: held to 8192 x 8192 pixels, not the general gigapixel cap
-    let opts = lcc_codecs::DecodeOptions { max_pixels: 1 << 26, ..Default::default() };
-    let decoded = lcc_codecs::decode(&bytes, opts).map_err(|e| format!("can't decode {path}: {e}"))?;
-    Ok(decoded.to_srgb8().into_oriented(lcc_geom::Orientation::from_exif(decoded.orientation)))
+    read_graphic_within(path, GRAPHIC_MAX_PIXELS, GRAPHIC_MAX_BYTES)
+}
+
+/// Most pixels a graphic (logo, layout image; not a photo) may have: 8192 x 8192, not the general gigapixel cap.
+const GRAPHIC_MAX_PIXELS: u64 = 1 << 26;
+
+/// Most storage the decoder may take for its first output buffer, in the file's own sample layout:
+/// [`GRAPHIC_MAX_PIXELS`] at 8 bytes/pixel (RGBA 16-bit), so every PNG or TIFF within the pixel limit reads and a
+/// header asking for more (a few-KB file making the decoder allocate gigabytes: the general 4 GiB default) is refused
+/// first. EXR is counted at 16 bytes/pixel, so held to half the pixels (2^25, ~33 MP; larger EXRs were read before this
+/// limit and are refused now).
+///
+/// Bounds that one buffer, not the whole decode: the float colour/alpha and the 8-bit copy come on top, so the peak at
+/// the pixel limit is a few times this (over a gigabyte for a 16-bit RGBA PNG, transient, in the reading thread).
+const GRAPHIC_MAX_BYTES: u64 = GRAPHIC_MAX_PIXELS * 8;
+
+/// Largest graphic file read (its own size, before any decode).
+const GRAPHIC_MAX_FILE_BYTES: u64 = 256 << 20;
+
+/// [`read_graphic`] with its two limits given.
+fn read_graphic_within(path: &str, max_pixels: u64, max_bytes: u64) -> Result<Rgba8, String> {
+    let bytes = crate::bounded_read::read_bounded(std::path::Path::new(path), GRAPHIC_MAX_FILE_BYTES).map_err(|e| match e {
+        // the limit is named, so the person can tell why a file that opens elsewhere is refused
+        crate::bounded_read::ReadError::TooLarge(n) => {
+            format!("can't read {path}: {n} bytes is over the {} MB limit for a graphic", GRAPHIC_MAX_FILE_BYTES >> 20)
+        }
+        e => format!("can't read {path}: {e}"),
+    })?;
+    let opts = lcc_codecs::DecodeOptions { max_pixels, max_bytes, ..Default::default() };
+    guarded_decode(path, || {
+        let decoded = lcc_codecs::decode(&bytes, opts).map_err(|e| format!("can't decode {path}: {e}"))?;
+        Ok(decoded.to_srgb8().into_oriented(lcc_geom::Orientation::from_exif(decoded.orientation)))
+    })
+}
+
+/// Runs a graphic's decode so a decoder that panics on a hostile file is an error for the asker (layout image,
+/// watermark logo: both via [`read_graphic`]), not an unwind. Where panics abort (web build) there is nothing to catch.
+fn guarded_decode<T>(path: &str, decode: impl FnOnce() -> Result<T, String> + std::panic::UnwindSafe) -> Result<T, String> {
+    std::panic::catch_unwind(decode).unwrap_or_else(|_| Err(format!("can't decode {path}: the decoder failed on this file")))
 }
 
 /// The scaled logos [`scaled_logo`] keeps: the most it holds, and the most pixels one of them may have (16 MB each, 64 MB in all).
@@ -8070,5 +8104,75 @@ mod tests {
         assert_eq!(render_weight(1000 * 500, 1000, SourceLevel::Preview, 0), 1000 * 500 * 12);
         assert_eq!(render_weight(0, 0, SourceLevel::Full, 0), 0);
         assert!(render_weight(usize::MAX, 1, SourceLevel::Full, usize::MAX) > 0, "no overflow");
+    }
+}
+
+#[cfg(test)]
+mod graphic_limit_tests {
+    use super::*;
+
+    /// A graphic's decode has its own byte limit: a file needing more is refused (reads at the limit, not one byte
+    /// under), and the production limit keeps every graphic within the pixel limit readable.
+    #[test]
+    fn a_graphic_is_held_to_its_own_decode_byte_limit() {
+        // an EXR counts 16 bytes a pixel in the decode, whatever the file holds
+        let (w, h) = (20u32, 10u32);
+        let data = vec![0.5f32; (w * h * 4) as usize];
+        let exr = lcc_codecs::encode_exr(w, h, 4, &data, &lcc_codecs::ExrOptions { half: false, primaries: lcc_codecs::ACESCG })
+            .unwrap_or_else(|e| panic!("{e}"));
+        let dir = lcc_testkit::TempDir::new("graphic-byte-limit");
+        let path = dir.path().join("g.exr");
+        std::fs::write(&path, exr).unwrap_or_else(|e| panic!("{e}"));
+        let path = path.to_string_lossy().to_string();
+        let need = u64::from(w * h) * 16;
+        let at = read_graphic_within(&path, 1 << 26, need);
+        assert!(at.is_ok(), "{at:?}");
+        let under = read_graphic_within(&path, 1 << 26, need - 1);
+        assert!(under.is_err(), "one byte under the need is refused");
+        // production limit vs pixel limit at the widest PNG layout (16-bit RGBA, 8 bytes/pixel): a real PNG of that
+        // layout reads at exactly its share and is refused one byte under it
+        let per_pixel = GRAPHIC_MAX_BYTES / GRAPHIC_MAX_PIXELS;
+        let (pw, ph) = (64usize, 32usize);
+        let samples = vec![0x1234u16; pw * ph * 4];
+        let png = lcc_codecs::encode_png(
+            &lcc_codecs::EncodeImage::new(pw as u32, ph as u32, 4, lcc_codecs::Samples::U16(&samples)),
+            &lcc_codecs::EncodeMeta::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let png_path = dir.path().join("g16.png");
+        std::fs::write(&png_path, png).unwrap_or_else(|e| panic!("{e}"));
+        let png_path = png_path.to_string_lossy().to_string();
+        let share = (pw * ph) as u64 * per_pixel;
+        assert!(read_graphic_within(&png_path, 1 << 26, share).is_ok(), "a 16-bit RGBA PNG fits its share of the limit");
+        assert!(read_graphic_within(&png_path, 1 << 26, share - 1).is_err(), "one byte under its share is refused");
+        // and the production limit is well under the general default it replaced
+        const { assert!(GRAPHIC_MAX_BYTES < lcc_codecs::DEFAULT_MAX_BYTES) };
+        assert!(read_graphic(&path).is_ok(), "a small graphic reads");
+    }
+
+    /// A panicking decoder on a hostile file is the error the caller shows, path named; a decode that answers (either
+    /// way) passes through untouched.
+    #[test]
+    fn a_decoder_that_panics_is_an_error_naming_the_file() {
+        let why = guarded_decode::<()>("/x/hostile.png", || panic!("the decoder broke")).err().unwrap_or_default();
+        assert!(why.contains("/x/hostile.png") && why.contains("decoder failed"), "{why}");
+        assert_eq!(guarded_decode("p", || Ok(7)), Ok(7));
+        assert_eq!(guarded_decode::<u8>("p", || Err("no".into())), Err("no".into()));
+    }
+
+    /// A graphic file over the file limit is refused with the limit named (a sparse file stands in for a huge one: size
+    /// is checked before reading); at the limit size is no longer the reason.
+    #[test]
+    fn a_graphic_file_over_the_size_limit_names_the_limit() {
+        let dir = lcc_testkit::TempDir::new("graphic-file-limit");
+        let path = dir.path().join("big.png");
+        let f = std::fs::File::create(&path).unwrap_or_else(|e| panic!("{e}"));
+        f.set_len(GRAPHIC_MAX_FILE_BYTES + 1).unwrap_or_else(|e| panic!("{e}"));
+        let why = read_graphic(&path.to_string_lossy()).err().unwrap_or_default();
+        assert!(why.contains("can't read") && why.contains("256 MB limit"), "{why}");
+        // at the limit the file is read (and is then not a picture, which is a decode error, not a size one)
+        f.set_len(GRAPHIC_MAX_FILE_BYTES).unwrap_or_else(|e| panic!("{e}"));
+        let why = read_graphic(&path.to_string_lossy()).err().unwrap_or_default();
+        assert!(!why.contains("MB limit for a graphic"), "{why}");
     }
 }

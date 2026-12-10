@@ -5,7 +5,6 @@ pub struct WindowState {
 }
 
 impl WindowState {
-
     pub fn of(ctx: &egui::Context) -> Self {
         ctx.input(|i| WindowState { focused: i.focused, visible: i.viewport().visible().unwrap_or(true) })
     }
@@ -37,7 +36,6 @@ pub fn change(before: WindowState, now: WindowState) -> Option<&'static str> {
 }
 
 impl FocusWatch {
-
     pub fn observe(&mut self, now: WindowState, host_prev_ms: Option<f64>) -> Option<&'static str> {
         if let (Some(what), Some(ms)) = (self.follow.take(), host_prev_ms.filter(|m| m.is_finite())) {
             log::debug!("{what}: {ms:.1} ms host frame (painting and presenting included)");

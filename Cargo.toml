@@ -79,6 +79,7 @@ lcc-segment = { path = "crates/segment" }
 lcc-tflite = { path = "crates/tflite" }
 lcc-text = { path = "crates/text" }
 lcc-inpaint = { path = "crates/inpaint" }
+lcc-cable = { path = "crates/cable" }
 lcc-genfill = { path = "crates/genfill", default-features = false }
 lcc-pdf = { path = "crates/pdf" }
 lcc-print = { path = "crates/print" }
@@ -226,4 +227,7 @@ miniz_oxide = { opt-level = 3 }
 [patch.crates-io]
 candle-core = { path = "vendor/candle-core" }
 egui-wgpu = { path = "vendor/egui-wgpu" }
+# naga 30.0.1 without ArrayStride on Function/Private/Workgroup arrays, which Vulkan validation
+# rejects (VUID-StandaloneSpirv-None-10684); and with an opt-in for unfused float math, so every
+# graphics card renders the same pixels (#1938): see vendor/README.md
 naga = { path = "vendor/naga" }
