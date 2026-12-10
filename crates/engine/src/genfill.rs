@@ -1106,9 +1106,8 @@ impl crate::Session {
             self.genfill.failed.push((job.stroke, e.clone()));
         }
         while let Some(q) = self.genfill.queue.pop_front() {
-            let index = self
-                .develop_of(q.photo)
-                .and_then(|d| d.spots.iter().position(|s| s.stroke_key() == q.stroke && s.mode == SpotMode::Generate));
+            let index =
+                self.develop_of(q.photo).and_then(|d| d.spots.iter().position(|s| s.stroke_key() == q.stroke && s.mode == SpotMode::Generate));
             let Some(index) = index else { continue };
             match self.genfill_start(q.photo, index, q.provider, &q.prompt, q.variations) {
                 Ok(_) => return,
