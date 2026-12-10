@@ -28,6 +28,29 @@ to `on_surface_status` and requests a surface recreate), and a `Lost` surface te
 `commands_submitted` so the guard skips its empty submit. Three hunks, each marked
 `Patch (no panic on a lost queue submit)`.
 
+Patch: device recovery. A window whose device ran out of memory or was lost drew nothing again for
+the life of the process (egui-wgpu skipped every frame; a 748-photo import left the window blank with
+~1,000 "Dropped frame" lines). New file `src/recover.rs` and marked hunks (`Patch (device recovery)`):
+
+- `Renderer` keeps a CPU copy of every managed texture (`mirror`, at most `MIRROR_MAX_BYTES` = 256 MiB;
+  a texture past the budget is left out and reported as lost, so the app makes it again) and `Renderer::rebuilt_on(old, device, queue, format)` makes a
+  renderer on a new device with all of them uploaded again, returning the ids that did not come back
+  (native textures the app registered itself). `update_buffers` sets a flag when it gets no staging
+  buffer (`take_frame_failed`). A partial update of a texture the renderer doesn't hold is skipped
+  where it used to `expect`-panic.
+- `FailureWatch` (in `recover.rs`) counts failed frames: `FAILED_FRAMES` (5) in a row over
+  `FAILED_FOR` (1.5 s). `Painter::paint_and_update_textures` counts a frame as failed when the buffers
+  could not be staged, the surface could not be configured, the surface texture came back `Lost` or
+  `Validation`, or the submit panicked; occluded, outdated and timed-out frames are not the device's
+  fault. After a run it calls `RenderState::replace_device`: a new device and queue on the same adapter
+  (features and limits of the old one), the shared renderer rebuilt on it, every surface recreated and
+  the capture state dropped; at most `MAX_REPLACEMENTS` (3) in 5 minutes, `REPLACE_EVERY` (10 s) apart.
+- `WgpuConfiguration::{replace_device, on_device_replaced}`: the hook that makes the device (default
+  `request_device` with a logging error handler) and the one that tells the app (`DeviceReplaced`:
+  the new render state, the ids not given back, how many devices so far).
+
+Tests: `cargo test -p egui-wgpu` (`recover::tests`, which need an adapter and say so when there is none).
+
 Patch: unconfigured surface. wgpu attaches the device's error sink to a surface only when a
 `Surface::configure` succeeds, and `get_current_texture` on a surface without one panics ("Surface
 is not configured for presentation"); inside winit's callbacks that panic can't unwind, so the app
