@@ -1,6 +1,6 @@
 # Control surfaces
 
-> **Last updated:** 2026-12-04 · **Change:** minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
+> **Last updated:** 2026-12-05 · **Change:** minor (feedback: values go back to MIDI controllers, motor faders move and button lights show toggles, `surface.midiFeedback`); previously minor (pickup: MIDI faders and knobs with ends take over a value once they reach it, the readout marks where they are, `surface.midiPickup`); previously minor (MIDI controllers in Settings ▸ Controls: ports, learn with the way each control sends guessed, faders and knobs with ends set values by position, `surface.midi*` commands); previously patch (the previous name's `control-surfaces.json` is copied in when there is none); previously minor (one Masks page for the Masks panel, settings format 4 merges the old Masking / Mask pair; with no mask selected the mask values set the next mask's; the editor's preview ends when Settings closes; before: a preset on a key through the shared preset picker, labelled with its name, a preset icon with an AI mark, unused parameters flagged; before: the overlay reports every change, from any source, with mode and size settings; the Dialpad drawn as the device; the Actions Ring set up in Chromaforge with drag and drop; Touch to find; the Loupedeck+ drawn by zones and set up with no driver steps); previously minor (Erase while held; destructive keys need a hold; no Delete on built-in layouts; lit keys say why they are lit) · **Target:** Adobe Lightroom Classic 15.5 / Lightroom 9.6
 
 Hardware dials, keys and buttons that drive Chromaforge: the **Logitech MX Creative Console** (Keypad + Dialpad), the
 **Loupedeck+** and **MIDI controllers**; Tangent panels later. Chromaforge owns the whole engine — layouts, what each control does, dial
@@ -336,11 +336,28 @@ input, how each control sends, which ports), `crates/ui-egui/src/surface_midi.rs
 - **Absolute controls** (a fader, a knob with ends, pitch bend) put the value at the same place in its range
   (`Input::Position` → `Effect::Set`; the frame's last position wins, the move is one gesture and one undo step).
   Relative ones turn it by ticks, like a dial. Buttons run their binding.
+- **Pickup** (`midi.pickup`, on by default; `lcc_surface::pickup`). A fader stands wherever it was left, and the
+  photo's value may be elsewhere (another photo, an undo, a mouse drag). The fader takes over the value once it comes
+  within 3 % of its range of it, or moves past it in one step; until then the photo keeps its value and the readout
+  shows the value with a white mark where the fader is, and *Move to the value to take over*. A fader
+  moved within the last half second keeps the value; after a rest it takes over again at once when it still stands at
+  the value. The moves before it takes over add no undo step. Off: the value jumps to wherever the fader is.
+  Behaviour as MIDI2LR's pickup mode (read as a reference).
+- **Feedback** (`midi.feedback`, on by default; `lcc_surface::feedback`). The app sends values back to the controller,
+  so it shows the photo: a fader or knob with ends bound to a value gets its place (a control change 0–127, pitch bend
+  14 bits: motor faders move there), a note or button control gets its light (127 on, 0 off) when its binding has an
+  on state (Auto Sync, a tool, Before/After, a rating…). Endless knobs get nothing here, as each controller takes ring
+  values its own way: built-in layouts drive their rings. Only what changed goes out, at most 25 times a second, so
+  moving to another photo or page sends every control that differs. A control moved in the last 300 ms gets nothing
+  (its own echo would fight the hand); once it rests it gets the value it set. Feedback goes back to the port the
+  control last sent from (else to every port in use), through the controller's output port of the same name (or one
+  whose name holds it, as Windows sometimes names them `MIDIOUT2 (…)`); a port that opens again gets everything again.
 - **Learn.** Touch to find takes MIDI controls like any other: the control touched is selected (the device bar
   switches to MIDI controllers) and added to the list with its guessed mode; the photo doesn't change meanwhile.
 - **`midi.toml`** ([midi.md](midi.md)) still works: the ports it names are opened too, and a message it binds does what
   the map says and never reaches the surface.
-- **Commands**: `surface.midi` (ports, controls, the last control touched), `surface.midiPort {port, use}`,
+- **Commands**: `surface.midi` (ports, controls, pickup, feedback, the last control touched), `surface.midiPort {port, use}`,
+  `surface.midiPickup {on}`, `surface.midiFeedback {on}`,
   `surface.midiControl {control, mode?, name?, forget?}`, `surface.midiInput {port?, bytes: [status, data1, data2]}` (one
   raw message as if a controller sent it: scripts and tests drive MIDI surfaces without hardware). Junk bytes are
   refused or ignored, never acted on; at most 512 controls and 64 ports are remembered.
@@ -350,6 +367,8 @@ Settings file:
 ```jsonc
 "midi": {
   "enabled": true,
+  "pickup": true,
+  "feedback": true,
   "ports": {"X-TOUCH MINI": true},
   "controls": {"midi.cc.1.1": {"mode": "twosComplement", "name": "Knob 1"}}
 }

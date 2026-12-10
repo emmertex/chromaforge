@@ -84,6 +84,8 @@ fn a_fader_a_knob_and_a_button_drive_the_photo() {
     p.base.insert("midi.cc.1.16".into(), Binding::value("light.contrast"));
     p.base.insert("midi.note.1.46".into(), Binding::command("library.next"));
     s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: "Knob 1".into() });
+    // the fader sets the value from wherever it stands (pickup has its own test below)
+    s.midi.pickup = false;
     let mut h = demo(s);
     open_photo(&mut h);
     // a fader to the top: Exposure to its top
@@ -125,6 +127,132 @@ fn a_fader_a_knob_and_a_button_drive_the_photo() {
     assert_eq!((r["ok"].clone(), r["result"]["effects"].clone()), (json!(true), json!(0)));
 }
 
+/// Pitch bend at `p` (0…1) on channel 1.
+fn bend(p: f64) -> [u8; 3] {
+    let v = (p * 16383.0).round() as u16;
+    [0xE0, (v & 0x7F) as u8, (v >> 7) as u8]
+}
+
+fn exposure(h: &Headless) -> f64 {
+    develop(h).light.exposure
+}
+
+#[test]
+fn a_fader_takes_over_exposure_once_it_reaches_the_value() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    s.profiles.iter_mut().find(|p| p.name == profile).unwrap().base.insert("midi.pb.1".into(), Binding::value("light.exposure"));
+    let mut h = demo(s);
+    open_photo(&mut h);
+    assert!(h.app.surface.settings().midi.pickup, "on by default");
+    // Exposure 0 sits in the middle; the fader stands at the bottom: the photo keeps its value
+    // and the readout shows where the fader is
+    midi(&mut h, &bend(0.0));
+    h.step();
+    assert_eq!(exposure(&h), 0.0);
+    let state = h.request("engine.execute", json!({"command": "surface.state"}), T);
+    assert_eq!(state["result"]["osd"]["pickup"], "light.exposure", "{state}");
+    assert_eq!(state["result"]["osd"]["at"], 0.0, "{state}");
+    midi(&mut h, &bend(0.3));
+    h.step();
+    assert_eq!(exposure(&h), 0.0, "still below the value");
+    // it reaches the value: from there it moves Exposure
+    midi(&mut h, &bend(0.49));
+    h.step();
+    midi(&mut h, &bend(0.7));
+    h.step();
+    rest(&mut h);
+    let up = exposure(&h);
+    assert!(up > 0.5, "the fader took over: {up}");
+    // the moves before it took over left no undo step of their own
+    assert_eq!(h.request("engine.execute", json!({"command": "edit.undo"}), T)["ok"], true);
+    h.settle(T);
+    assert_eq!(exposure(&h), 0.0, "one undo puts the photo back");
+    // a quick move from above the value to below it takes over in one step
+    midi(&mut h, &bend(0.2));
+    h.step();
+    rest(&mut h);
+    assert!(exposure(&h) < -0.5, "{}", exposure(&h));
+    // off: the fader sets the value from wherever it is
+    let r = h.request("engine.execute", json!({"command": "surface.midiPickup", "params": {"on": false}}), T);
+    assert_eq!(r["result"]["pickup"], false, "{r}");
+    midi(&mut h, &bend(1.0));
+    h.step();
+    rest(&mut h);
+    let top = lcc_develop::controls::find("light.exposure").unwrap().max;
+    assert!((exposure(&h) - top).abs() < 1e-6, "{}", exposure(&h));
+    let r = h.request("engine.execute", json!({"command": "surface.midiPickup", "params": {}}), T);
+    assert_eq!(r["ok"], false, "{r}");
+}
+
+/// Everything sent to the controllers since the last call: (port, bytes).
+fn sent(rx: &std::sync::mpsc::Receiver<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    rx.try_iter().collect()
+}
+
+fn frames(h: &mut Headless, n: usize) {
+    for _ in 0..n {
+        h.step();
+    }
+}
+
+#[test]
+fn values_and_lights_go_back_to_the_controller() {
+    let mut s = settings();
+    let profile = s.profile.clone();
+    let p = s.profiles.iter_mut().find(|p| p.name == profile).unwrap();
+    p.base.insert("midi.pb.1".into(), Binding::value("light.exposure"));
+    p.base.insert("midi.cc.1.7".into(), Binding::value("light.contrast"));
+    p.base.insert("midi.cc.1.16".into(), Binding::value("effects.clarity"));
+    p.base.insert("midi.note.1.10".into(), Binding::command("develop.autoSync"));
+    s.midi.controls.insert("midi.cc.1.7".into(), MidiControl { mode: CcMode::Absolute, name: String::new() });
+    s.midi.controls.insert("midi.cc.1.16".into(), MidiControl { mode: CcMode::SignMagnitude, name: String::new() });
+    s.midi.ports.insert("X-TOUCH MINI".into(), true);
+    s.midi.pickup = false;
+    let mut h = demo(s);
+    *h.app.surface.midi.ports.found.write().unwrap() = vec![PortInfo { name: "X-TOUCH MINI".into(), open: true, error: None }];
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.surface.midi.out = Some(tx);
+    open_photo(&mut h);
+    frames(&mut h, 5);
+    let first = sent(&rx);
+    let port = |b: &[u8]| ("X-TOUCH MINI".to_string(), b.to_vec());
+    // the fader and the knob with ends go to the middle (0 sits there), the Auto Sync light is off;
+    // the endless knob gets nothing (built-in layouts drive rings)
+    assert!(first.contains(&port(&[0xE0, 0, 64])), "{first:?}");
+    assert!(first.contains(&port(&[0xB0, 7, 64])), "{first:?}");
+    assert!(first.contains(&port(&[0x90, 10, 0])), "{first:?}");
+    assert!(!first.iter().any(|(_, b)| b.get(1) == Some(&16)), "{first:?}");
+    frames(&mut h, 10);
+    assert!(sent(&rx).is_empty(), "nothing changed: nothing sent");
+    // Auto Sync on: the button lights
+    assert_eq!(h.request("engine.execute", json!({"command": "develop.autoSync"}), T)["ok"], true);
+    frames(&mut h, 5);
+    assert_eq!(sent(&rx), vec![port(&[0x90, 10, 127])]);
+    // the photo's contrast changes elsewhere (a slider): the knob's place follows
+    let id = h.app.session.active().unwrap().0;
+    h.request("engine.execute", json!({"command": "develop.set", "params": {"ids": [id], "values": {"light.contrast": 100}}}), T);
+    frames(&mut h, 5);
+    assert_eq!(sent(&rx), vec![port(&[0xB0, 7, 127])]);
+    // a fader in the hand gets no echo; once it rests it gets the value it set
+    midi(&mut h, &bend(0.9));
+    frames(&mut h, 3);
+    assert!(sent(&rx).iter().all(|(_, b)| b[0] != 0xE0), "no echo to the fader being moved");
+    rest(&mut h);
+    let back = sent(&rx);
+    let pb: Vec<_> = back.iter().filter(|(_, b)| b[0] == 0xE0).collect();
+    assert_eq!(pb.len(), 1, "{back:?}");
+    let v = u16::from(pb[0].1[1]) | (u16::from(pb[0].1[2]) << 7);
+    assert!((f64::from(v) / 16383.0 - 0.9).abs() < 0.02, "the value's place, where the fader stands: {v}");
+    // off: nothing goes out
+    let r = h.request("engine.execute", json!({"command": "surface.midiFeedback", "params": {"on": false}}), T);
+    assert_eq!(r["result"]["feedback"], false, "{r}");
+    h.request("engine.execute", json!({"command": "develop.autoSync"}), T);
+    frames(&mut h, 5);
+    assert!(sent(&rx).is_empty());
+    assert_eq!(h.request("engine.execute", json!({"command": "surface.midiFeedback", "params": {}}), T)["ok"], false);
+}
+
 #[test]
 fn settings_lists_the_ports_and_learns_a_knob_with_how_it_sends() {
     let mut h = demo(settings());
@@ -157,6 +285,7 @@ fn settings_lists_the_ports_and_learns_a_knob_with_how_it_sends() {
     // a knob lists values first: put Exposure on it
     h.app.surface.editor.filter = "Exposure".into();
     h.settle(T);
+    crate::settings_screen::reveal(&mut h, "item:surfaceAction-v.light.exposure");
     assert_eq!(h.request("ui.clickWidget", json!({"id": "item:surfaceAction-v.light.exposure"}), T)["ok"], true);
     h.settle(T);
     let p = h.app.surface.settings().active_profile().unwrap().clone();
