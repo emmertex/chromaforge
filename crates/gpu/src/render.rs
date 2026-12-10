@@ -1696,7 +1696,8 @@ fn denoise_lum_of(cx: &mut Cx<'_>, img: &Buf, plan: &Plan<'_>) -> Option<Buf> {
     map(cx, "log_lum_k", n, &[], [Some(img), None, None], &l);
     let f = guided(cx, &l, w, h, nr.sigma, nr.eps);
     let out = cx.gpu.buffer(n * 3);
-    map(cx, "nr_lum", n, &[nr.k.to_bits()], [Some(img), Some(&l), Some(&f)], &out);
+    let knee = local::nr_contrast_knee(nr.contrast);
+    map(cx, "nr_lum", n, &[nr.k.to_bits(), knee.to_bits()], [Some(img), Some(&l), Some(&f)], &out);
     Some(out)
 }
 
