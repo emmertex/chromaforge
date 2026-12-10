@@ -838,6 +838,11 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                 .enumerate()
                 .filter(|(_, e)| **e)
                 .fold(0u128, |h, (i, _)| h.rotate_left(7) ^ (i as u128 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            // a cable's fill solves the same stroke its own way: it is cached apart, so a spot whose mode changes gets
+            // its new fill
+            if spot.mode == SpotMode::Cable {
+                key = !key;
+            }
             let cached = fills().get(key);
             src = match cached {
                 Some(done) => done.as_ref().clone(),
@@ -1910,6 +1915,30 @@ mod tests {
         let mean = row(&img, 60);
         let var = (30..130).map(|x| (img.data[60 * w + x][0] - mean).powi(2)).sum::<f32>() / 100.0;
         assert!(var > 1e-6, "the rebuilt line keeps grain");
+    }
+
+    #[test]
+    fn a_spot_switched_between_cable_and_content_aware_is_filled_afresh() {
+        let (w, h) = (96usize, 72usize);
+        let original = Rgb32f::from_fn(w, h, |x, y| [0.2 + 0.002 * ((x * 13 + y * 29) % 31) as f32; 3]);
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        // (an offset no other test uses: the fill's seed comes from it, so its solves can be counted)
+        let spot = |mode| Spot {
+            mode,
+            points: (20..60).step_by(2).map(|x| Point::new((x as f64 + 0.5) / w as f64, 36.5 / h as f64)).collect(),
+            size: 3.0 / w as f64,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: Some(Point::new(0.123_456, 0.065_432)),
+            generated: None,
+            auto: None,
+        };
+        let seed = fill_seed(&spot(SpotMode::Cable));
+        for mode in [SpotMode::Cable, SpotMode::Fill] {
+            apply(&mut original.clone(), &[spot(mode)], &frame, frame.px_per_long(w));
+        }
+        let solved = FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().filter(|(_, s)| *s == seed).count();
+        assert_eq!(solved, 2, "the content-aware spot took the cable's fill");
     }
 
     #[test]
