@@ -35,6 +35,7 @@ pub(super) fn commands() -> impl Iterator<Item = &'static UiCommand> {
         .chain(crate::quick_bar::COMMANDS)
         .chain(crate::help_link::COMMANDS)
         .chain(crate::onboarding::COMMANDS)
+        .chain(crate::video_ui::COMMANDS)
         .chain(crate::lrc_menus::SOON_COMMANDS.iter())
 }
 
@@ -153,6 +154,9 @@ pub(super) fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value,
         return Some(r);
     }
     if let Some(r) = crate::onboarding::run(app, id, p) {
+        return Some(r);
+    }
+    if let Some(r) = crate::video_ui::run(app, id, p) {
         return Some(r);
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -365,6 +369,7 @@ pub(super) fn enabled(app: &LccApp, id: &str) -> Option<bool> {
         .or_else(|| crate::duplicates_ui::enabled(app, id))
         .or_else(|| crate::comments_ui::enabled(app, id))
         .or_else(|| crate::face_menu::enabled(app, id))
+        .or_else(|| crate::video_ui::enabled(app, id))
         // the choice exists only on macOS
         .or_else(|| (id == "app.backgroundClicks").then_some(cfg!(target_os = "macos")))
 }

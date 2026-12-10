@@ -6,13 +6,20 @@
 //! requests by id (`video.togglePlay`, `video.seek`, `video.setTrim`, `video.stepFrame`,
 //! `video.setPoster`), which [`show_bar`] sends through [`LccApp::run`] like every other control.
 //! Photos never reach any of this: everything is gated on the catalog kind being video.
+//!
+//! The clip's keys ([`VideoFocus`]): Space and ← / → act on the clip only once the user gives its
+//! playback controls the keys (a click in the frame or on the scrubber, Return, `video.focus`).
+//! Until then they act as on a photo (zoom, previous / next photo). Esc, Return, a click outside the
+//! frame and the bar, or another photo shown takes them back. The bar draws a ring around the
+//! scrubber while the clip holds them.
 
-use egui::{Color32, Rect, Sense, Stroke, Ui, pos2, vec2};
+use egui::{Color32, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use lcc_catalog::{MediaKind, Photo, PhotoId};
 use serde_json::{Value, json};
 
 use crate::LccApp;
 use crate::icons::{Icon, paint};
+use crate::menus::UiCommand;
 use crate::theme::Tokens;
 use crate::widgets::{command_tooltip, icon_button_named, register};
 
@@ -35,11 +42,13 @@ pub struct VideoUiState {
     pub poster: Option<f64>,
     /// Frames per second (for display; frame steps are the engine's).
     pub fps: f64,
+    /// The playback controls hold Space and the arrow keys ([`VideoFocus`]): the bar rings the scrubber.
+    pub focused: bool,
 }
 
 impl Default for VideoUiState {
     fn default() -> Self {
-        VideoUiState { duration: 0.0, current: 0.0, playing: false, trim_in: 0.0, trim_out: None, poster: None, fps: 30.0 }
+        VideoUiState { duration: 0.0, current: 0.0, playing: false, trim_in: 0.0, trim_out: None, poster: None, fps: 30.0, focused: false }
     }
 }
 
@@ -78,6 +87,7 @@ impl VideoUiState {
             trim_out: opt(&["trimOut", "trim_out"], fallback.trim_out),
             poster: opt(&["poster", "posterTime", "poster_time"], fallback.poster),
             fps: num(&["fps"]).filter(|f| *f > 0.0).unwrap_or(fallback.fps),
+            focused: fallback.focused,
         }
     }
 }
@@ -105,7 +115,8 @@ pub fn format_time(t: f64) -> String {
 /// The bar's state for a video: `video.get` when the engine has it, else the catalog record.
 pub fn state_of(app: &mut LccApp, id: PhotoId) -> Option<VideoUiState> {
     let photo = app.session.catalog.photo(id).filter(|p| is_video(p))?;
-    let fallback = VideoUiState { duration: photo.duration.unwrap_or(0.0), ..Default::default() };
+    let fallback =
+        VideoUiState { duration: photo.duration.unwrap_or(0.0), focused: focused(app) && app.video_focus.clip == Some(id), ..Default::default() };
     if !has_command("video.get") {
         return Some(fallback);
     }
@@ -177,16 +188,18 @@ pub fn control_bar(ui: &mut Ui, s: &VideoUiState) -> BarOutput {
         ui.scope_builder(egui::UiBuilder::new().max_rect(r), |ui| icon_button_named(ui, key, icon, btn, false, true, &name_t, &tip)).inner.clicked()
     };
     let r = place(30.0);
-    if button(ui, r, "video.stepBack", Icon::StepBack, "Previous Frame", Some("Left")) {
+    // the keys work only while the clip holds them, so the tooltips name them only then
+    let keys = |k: &'static str| s.focused.then_some(k);
+    if button(ui, r, "video.stepBack", Icon::StepBack, "Previous Frame", keys("Left")) {
         requests.push(("video.stepFrame", json!({"delta": -1})));
     }
     let r = place(30.0);
     let (icon, name) = if s.playing { (Icon::Pause, "Pause") } else { (Icon::Play, "Play") };
-    if button(ui, r, "video.togglePlay", icon, name, Some("Space")) {
+    if button(ui, r, "video.togglePlay", icon, name, keys("Space")) {
         requests.push(("video.togglePlay", json!({})));
     }
     let r = place(30.0);
-    if button(ui, r, "video.stepForward", Icon::StepForward, "Next Frame", Some("Right")) {
+    if button(ui, r, "video.stepForward", Icon::StepForward, "Next Frame", keys("Right")) {
         requests.push(("video.stepFrame", json!({"delta": 1})));
     }
     let time_text = format!("{} / {}", format_time(s.current), format_time(s.len()));
@@ -205,16 +218,25 @@ pub fn control_bar(ui: &mut Ui, s: &VideoUiState) -> BarOutput {
     register(ui.ctx(), "video:track", track);
     let p = ui.painter().clone();
     p.rect_filled(track, 3.0, Color32::from_gray(70));
+    // the clip holds the keys: a ring in the accent around the track
+    if s.focused {
+        let ring = track.expand2(vec2(4.0, 5.0));
+        p.rect_stroke(ring, 6.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
+        register(ui.ctx(), "video:focus", ring);
+    }
     // a trim handle being dragged: drawn where it is, committed (one undo step) on release
     let preview_id = egui::Id::new("video-trim-preview");
     let preview: Option<(f64, f64)> = ui.ctx().data(|d| d.get_temp(preview_id));
     let (a, b) = preview.unwrap_or_else(|| s.trim());
     let (xa, xb) = (time_x(track, s, a), time_x(track, s, b));
     p.rect_filled(Rect::from_min_max(pos2(xa, track.top()), pos2(xb, track.bottom())), 3.0, Color32::from_gray(150));
-    // the scrub area: a click or drag seeks
+    // the scrub area: a click or drag seeks, and gives the clip the keys
     let hit = track.expand2(vec2(0.0, 10.0));
     let scrub = ui.interact(hit, egui::Id::new("video-scrub"), Sense::click_and_drag());
     crate::access::named(&scrub, egui::WidgetType::Slider, crate::i18n::tr("Playhead"));
+    if !s.focused && (scrub.clicked() || scrub.drag_started()) {
+        requests.push(("video.focus", json!({"on": true})));
+    }
     if (scrub.clicked() || scrub.dragged())
         && let Some(pos) = scrub.interact_pointer_pos()
     {
@@ -262,24 +284,122 @@ pub fn control_bar(ui: &mut Ui, s: &VideoUiState) -> BarOutput {
     BarOutput { requests, track }
 }
 
-/// Space plays / pauses the active video and ←/→ step a frame while it's paused, in the loupe only.
-/// Consumes the keys it uses, so they don't also reach their usual commands. Photos are untouched.
-pub fn handle_keys(app: &mut LccApp, ctx: &egui::Context) {
-    if app.ui.view != crate::state::ViewMode::Detail {
+/// Who holds Space and the arrow keys in the loupe: the clip's playback controls, or (by default)
+/// the photo's usual commands. Tied to the clip it was given on, so another photo shown takes it
+/// back ([`sync_focus`]) and a clip shown again starts without it.
+#[derive(Clone, Debug, Default)]
+pub struct VideoFocus {
+    /// The clip holding the keys.
+    pub clip: Option<PhotoId>,
+    /// Just given: the next frame takes egui's keyboard focus off whatever widget had it (a
+    /// selected slider keeps ↑ / ↓ otherwise), so the last click wins.
+    claim: bool,
+}
+
+/// The loupe's clip, if a clip is what the loupe shows. Slideshow, Print, Book and Web keep the
+/// Detail view of the module they were opened from, and a running slideshow covers the loupe:
+/// their keys (Return plays the slideshow, ← / → turn pages) are theirs.
+fn loupe_clip(app: &LccApp) -> Option<PhotoId> {
+    if app.ui.view != crate::state::ViewMode::Detail || app.ui.module.is_placeholder() || app.ui.slideshow.is_some() {
+        return None;
+    }
+    app.session.active().filter(|id| photo_is_video(app, *id))
+}
+
+/// Whether the loupe's clip holds the keys.
+pub fn focused(app: &LccApp) -> bool {
+    app.video_focus.clip.is_some() && app.video_focus.clip == loupe_clip(app)
+}
+
+/// Give the loupe's clip the keys (`on`), or take them back. Giving them with no clip in the loupe
+/// is an error.
+pub fn set_focus(app: &mut LccApp, on: bool) -> Result<(), String> {
+    if !on {
+        app.video_focus = VideoFocus::default();
+        return Ok(());
+    }
+    let Some(clip) = loupe_clip(app) else {
+        return Err("video.focus: there's no video clip in the loupe".into());
+    };
+    if app.video_focus.clip != Some(clip) {
+        app.video_focus = VideoFocus { clip: Some(clip), claim: true };
+    }
+    Ok(())
+}
+
+/// Once a frame, before the shortcuts: the keys go back when the clip is no longer in the loupe or
+/// a press lands outside the frame and the control bar; keys just given take egui's focus off
+/// the widget that had it.
+pub fn sync_focus(app: &mut LccApp, ctx: &egui::Context) {
+    let Some(clip) = app.video_focus.clip else { return };
+    if loupe_clip(app) != Some(clip) {
+        app.video_focus = VideoFocus::default();
         return;
     }
-    let Some(id) = app.session.active() else { return };
-    if !photo_is_video(app, id) {
+    // (the canvas and the bar as the last frame drew them; the press is this frame's)
+    let bar = app.widgets.iter().find(|(w, _)| w == "video:bar").map(|(_, r)| *r);
+    let canvas = app.canvas_rect;
+    let outside = ctx.input(|i| {
+        i.pointer.any_pressed()
+            && i.pointer.press_origin().is_some_and(|q| !canvas.is_some_and(|r| r.contains(q)) && !bar.is_some_and(|r| r.contains(q)))
+    });
+    if outside {
+        app.video_focus = VideoFocus::default();
+        return;
+    }
+    if std::mem::take(&mut app.video_focus.claim)
+        && let Some(widget) = ctx.memory(|m| m.focused())
+    {
+        ctx.memory_mut(|m| m.surrender_focus(widget));
+    }
+}
+
+/// A click or drag in the frame of a clip in the loupe, where a photo's click would zoom: the
+/// first click gives the clip the keys, a click while it holds them does nothing (as in Lightroom
+/// Classic), and a drag pans a zoomed frame. `false`: not a clip, the photo's handling applies.
+pub fn frame_pointer(app: &mut LccApp, resp: &egui::Response, zoomed: bool, pan: impl FnOnce(&mut LccApp, egui::Vec2)) -> bool {
+    if loupe_clip(app).is_none() {
+        return false;
+    }
+    if (resp.clicked() || resp.double_clicked()) && !focused(app) {
+        let _ = set_focus(app, true);
+    }
+    if zoomed && resp.dragged() {
+        pan(app, resp.drag_delta());
+    }
+    true
+}
+
+/// The loupe's keys for a clip. Without the clip's focus only Return acts here (it gives the clip
+/// the keys, when `enter_free`: no tool panel takes it and no other command has it). With it, Space
+/// plays / pauses, ← / → step a frame while paused (and do nothing while playing), ↑ / ↓ do
+/// nothing, and Esc or
+/// Return gives the keys back. Consumes the keys it uses, so they don't also reach their usual
+/// commands. Photos are untouched.
+pub fn handle_keys(app: &mut LccApp, ctx: &egui::Context, enter_free: bool) {
+    let Some(id) = loupe_clip(app) else { return };
+    let none = egui::Modifiers::NONE;
+    if !focused(app) {
+        if enter_free && ctx.input_mut(|i| i.consume_key(none, egui::Key::Enter)) {
+            let _ = set_focus(app, true);
+        }
         return;
     }
     let playing = state_of(app, id).is_some_and(|s| s.playing);
-    let none = egui::Modifiers::NONE;
-    let (space, left, right) = ctx.input_mut(|i| {
+    let (release, space, left, right) = ctx.input_mut(|i| {
+        let release = i.consume_key(none, egui::Key::Escape) | (enter_free && i.consume_key(none, egui::Key::Enter));
         let space = i.consume_key(none, egui::Key::Space);
-        let left = !playing && i.consume_key(none, egui::Key::ArrowLeft);
-        let right = !playing && i.consume_key(none, egui::Key::ArrowRight);
-        (space, left, right)
+        // consumed while playing too: the arrows never change the photo while the clip holds them
+        // (↑ / ↓ browse in the loupe, and nudge a selected slider: the clip takes them and does nothing)
+        let left = i.consume_key(none, egui::Key::ArrowLeft) && !playing;
+        let right = i.consume_key(none, egui::Key::ArrowRight) && !playing;
+        let _ = i.consume_key(none, egui::Key::ArrowUp) | i.consume_key(none, egui::Key::ArrowDown);
+        (release, space, left, right)
     });
+    if release {
+        let _ = set_focus(app, false);
+        return;
+    }
     let mut run = |cmd: &str, params: Value| {
         let result = app.run(cmd, params);
         app.report(ctx, result);
@@ -293,6 +413,28 @@ pub fn handle_keys(app: &mut LccApp, ctx: &egui::Context) {
     if right {
         run("video.stepFrame", json!({"delta": 1}));
     }
+}
+
+/// The clip's UI command: `video.focus` gives the loupe's clip the keys (`{on: true}`), takes them
+/// back (`{on: false}`), or switches without `on`; it answers `{on}`.
+pub const COMMANDS: &[UiCommand] = &[("video.focus", "Video Playback Keys", None, "")];
+
+/// Runs `video.focus`; `None` for other ids.
+pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id != "video.focus" {
+        return None;
+    }
+    let on = match p.get("on") {
+        None | Some(Value::Null) => !focused(app),
+        Some(Value::Bool(on)) => *on,
+        Some(v) => return Some(Err(format!("video.focus: on must be true or false, not {v}"))),
+    };
+    Some(set_focus(app, on).map(|()| json!({"on": focused(app)})))
+}
+
+/// `video.focus` is enabled with a clip in the loupe.
+pub fn enabled(app: &LccApp, id: &str) -> Option<bool> {
+    (id == "video.focus").then(|| loupe_clip(app).is_some())
 }
 
 /// The grid's video badge: a film icon and the clip's length, at the image's top left.

@@ -1215,6 +1215,8 @@ pub struct LccApp {
     pub prep_module: module::ModuleId,
     /// The loupe's video frames (playback worker, paused still).
     pub video_view: video_view::VideoView,
+    /// The clip in the loupe whose playback controls hold Space and the arrow keys (`video.focus`), if any.
+    pub video_focus: video_ui::VideoFocus,
     /// The zoomed view the loupe asked tiles for last (see [`region`]): the frame, the part its
     /// on-screen tiles cover and their look; for drawing while a pinch runs, and the inspector.
     pub region_view: Option<region::RegionView>,
@@ -1609,6 +1611,7 @@ impl LccApp {
             prep_backward: false,
             prep_module: module::ModuleId::Library,
             video_view: Default::default(),
+            video_focus: Default::default(),
             region_view: None,
             region_before_view: None,
             size_hold: Default::default(),
@@ -3024,6 +3027,7 @@ impl LccApp {
         self.collect_screenshots(ctx);
         self.issue_screenshots(ctx);
         edit_in::show(self, ctx);
+        video_ui::sync_focus(self, ctx);
         if self.fonts_ready {
             shortcuts::handle(self, ctx);
         }

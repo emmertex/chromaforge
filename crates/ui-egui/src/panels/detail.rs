@@ -2032,7 +2032,7 @@ pub fn show(app: &mut LccApp, ui: &mut egui::Ui) {
                     draw_face_overlay(app, ui, &p, &resp, &map, d.orientation, id);
                 } else if browsing {
                     // no Develop picker works on a browsed photo: a click only zooms, as in Library
-                    click_zoom_and_pan(app, &resp, img, pane);
+                    frame_click(app, &resp, img, pane);
                 } else {
                     general_interaction(app, ui, &resp, &map, img, pane, native, aspect)
                 }
@@ -3615,8 +3615,17 @@ fn general_interaction(
         }
         return;
     }
-    click_zoom_and_pan(app, resp, img, canvas);
+    frame_click(app, resp, img, canvas);
     let _ = (native, aspect);
+}
+
+/// A click or drag on the frame with no tool armed: a photo zooms and pans; a clip takes the click
+/// as its playback controls' focus instead ([`crate::video_ui::frame_pointer`]) and only pans.
+fn frame_click(app: &mut LccApp, resp: &egui::Response, img: Rect, canvas: Rect) {
+    let pan = |app: &mut LccApp, delta: egui::Vec2| pan_image(app, canvas, img, delta);
+    if !crate::video_ui::frame_pointer(app, resp, zoomed(img, canvas), pan) {
+        click_zoom_and_pan(app, resp, img, canvas);
+    }
 }
 
 /// The White Balance Selector's sample sizes (side of the averaged square, preview pixels).

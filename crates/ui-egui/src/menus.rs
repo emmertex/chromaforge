@@ -2217,22 +2217,18 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
         "tool.done" => {
             // Return commits a tool panel (crop, remove, red eye, masking): back to Edit
             use RightPanel::*;
-            let no_dialog = app.ui.dialog.is_none();
-            if no_dialog && matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+            if tool_done_acts(app) {
                 app.end_midi_interaction();
                 let _ = app.session.end_interaction();
                 app.ui.tool.clear();
-                if app.ui.right == RightPanel::Masking {
+                if app.ui.right == Masking {
                     crate::panels::masking::disarm(app);
                 }
-                // back to the panel shown before the tool (hidden if it was)
-                app.ui.right = app.ui.leave_tool();
-            } else if no_dialog && app.ui.right == Edit && app.ui.tool == "guidedUpright" {
-                // armed from the Edit panel's Transform section (issue #1684): Done only puts the tool
-                // down, the section stays where it is
-                app.end_midi_interaction();
-                let _ = app.session.end_interaction();
-                app.ui.tool.clear();
+                // back to the panel shown before the tool (hidden if it was); Guided Upright, armed
+                // from the Edit panel's Transform section (issue #1684), only puts the tool down
+                if matches!(app.ui.right, Crop | Remove | RedEye | Masking) {
+                    app.ui.right = app.ui.leave_tool();
+                }
             }
             Ok(Value::Null)
         }
@@ -3957,6 +3953,13 @@ fn thumb_size_view(app: &LccApp) -> bool {
 /// The grid a loupe returns to: the grid shown last (View ▸ Grid, the loupe toggle), else Photo Grid.
 fn grid_to_return_to(app: &LccApp) -> ViewMode {
     if app.ui.grid_style.is_grid() { app.ui.grid_style } else { ViewMode::PhotoGrid }
+}
+/// Whether `tool.done` (Return) has a tool to commit: a tool panel is open (Crop, Remove, Red Eye,
+/// Masking) or the Transform section's Guided Upright is armed, with no dialog. Return is free
+/// otherwise (a clip in the loupe takes it: `video_ui::handle_keys`).
+pub(crate) fn tool_done_acts(app: &LccApp) -> bool {
+    use RightPanel::*;
+    app.ui.dialog.is_none() && (matches!(app.ui.right, Crop | Remove | RedEye | Masking) || (app.ui.right == Edit && app.ui.tool == "guidedUpright"))
 }
 
 pub fn ui_enabled(app: &LccApp, id: &str) -> bool {

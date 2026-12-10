@@ -244,6 +244,8 @@ Hold the key and drag sideways or scroll on the photo; a tap runs the key's shor
 | `Ctrl+Shift+H` | Develop | Always show the tool overlay |
 | `O` | Library | People view |
 | `Enter` | Detail, Slideshow | Done with a tool; play slideshow |
+| `Enter` / `Escape` | Detail, a video clip | Give the clip's playback controls the keys / give them back ([Video](../../output/video/)) |
+| `Space` / `Left` / `Right` | Detail, a video clip with the keys | Play / pause; previous / next frame while paused |
 | `Ctrl+Shift+B` | Book | Add page |
 | `Left` / `Right` | Print | Previous / next preview page |
 | `Ctrl+R` / `Ctrl+Alt+P` | Web | Reload / preview in browser |
