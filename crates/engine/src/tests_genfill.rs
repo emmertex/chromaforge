@@ -466,18 +466,20 @@ fn a_returned_patch_is_applied_as_returned_and_the_request_holds_no_overlay() {
     // no overlay colour in the image: the mask's red must not be baked into the crop
     let red = rgb.chunks_exact(3).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
     assert!(red * 200 < w * h, "{red} strongly red pixels in the request image");
-    // the patch, applied: the middle of the hole sits at its surroundings' brightness and colour (display space)
+    // the patch, applied: the filler returned the mean of the request image outside the hole, and the middle of the
+    // hole shows that colour (display space)
     let after = pixel(&mut s, 0.5, 0.5);
-    let mut ring = [0.0f32; 3];
-    let dirs = [(0.08, 0.0), (-0.08, 0.0), (0.0, 0.08), (0.0, -0.08), (0.057, 0.057), (-0.057, 0.057), (0.057, -0.057), (-0.057, -0.057)];
-    for (dx, dy) in dirs {
-        let p = pixel(&mut s, 0.5 + dx, 0.5 + dy);
-        for c in 0..3 {
-            ring[c] += f32::from(p[c]) / dirs.len() as f32;
+    let outside = mask.iter().filter(|m| **m < 128).count().max(1) as f32;
+    let mut mean = [0.0f32; 3];
+    for (px, m) in rgb.chunks_exact(3).zip(&mask) {
+        if *m < 128 {
+            for c in 0..3 {
+                mean[c] += f32::from(px[c]) / outside;
+            }
         }
     }
     for c in 0..3 {
-        assert!((f32::from(after[c]) - ring[c]).abs() < 40.0, "channel {c}: patch {after:?} vs surroundings {ring:?} (before {before:?})");
+        assert!((f32::from(after[c]) - mean[c]).abs() < 40.0, "channel {c}: patch {after:?} vs the request's surroundings {mean:?} (before {before:?})");
     }
     assert!(after.iter().take(3).map(|v| u32::from(*v)).sum::<u32>() > 60, "a near-black patch: {after:?}");
     let _ = std::fs::remove_dir_all(dir);
