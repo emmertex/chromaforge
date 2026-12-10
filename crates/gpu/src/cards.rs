@@ -1,40 +1,20 @@
-//! The graphics cards the app can render on, and which one renders what (Settings ▸ Performance
-//! ▸ Graphics card for editing / Second graphics card).
-//!
-//! A card is named by an [`AdapterKey`], saved in the settings as text
-//! (`dx12:10de:2f04:NVIDIA GeForce RTX 5070#1`): the backend, PCI vendor and device ids, the name
-//! the driver gives it, and `#n` to tell identical cards apart (wgpu's `device_pci_bus_id` isn't
-//! unique on DX12). Everything here is plain data and rules, without a GPU: listing the cards
-//! ([`entries_from`]), choosing the editing card ([`resolve_card`]) and the helper
-//! ([`resolve_helper`]). `backend.rs` applies them to wgpu's adapters.
-//!
-//! The editing card, in order: `<PREFIX>_GPU_ADAPTER` (part of a name, for tests and diagnosis),
-//! the card saved in the settings, the card that drives the screen, wgpu's high-performance pick. A
-//! saved card that isn't there (taken out, driver gone) falls back to Automatic for this session
-//! and the choice is kept (decision 4, 31 Oct 2026).
+//! GPU adapter selection (`AdapterKey`: `backend:vendor:device:name#n`) for editing and helper cards.
+//! Editing order: `<PREFIX>_GPU_ADAPTER` -> saved setting -> display adapter -> wgpu high-performance.
 
 use std::fmt;
 use std::sync::Mutex;
 
-/// A graphics card's identity (see the module doc). Parsed leniently: text that isn't a key is no
-/// key (the setting then means Automatic).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AdapterKey {
-    /// wgpu's backend in lower case (`dx12`, `vulkan`, `metal`, `gl`).
     pub backend: String,
-    /// PCI vendor id (`10de` NVIDIA, `1002` AMD, `8086` Intel).
     pub vendor: u32,
-    /// PCI device id.
     pub device: u32,
-    /// The driver's name for it.
     pub name: String,
-    /// 1 for the first card of this model in wgpu's order, 2 for an identical second one, …
+    /// 1-based disambiguator for identical cards (`device_pci_bus_id` isn't unique on DX12).
     pub index: u32,
 }
 
 impl AdapterKey {
-    /// Parse `backend:vendor:device:name#n` (hex ids). `None` for anything else (an empty
-    /// setting, `auto`, a name alone).
     pub fn parse(s: &str) -> Option<AdapterKey> {
         let s = s.trim();
         let (backend, rest) = s.split_once(':')?;

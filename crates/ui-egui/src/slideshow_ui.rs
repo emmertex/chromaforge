@@ -1,12 +1,3 @@
-//! The Classic Slideshow module: the Template Browser and saved slideshows on the left, the slide
-//! preview in the centre, Options / Layout / Overlays / Backdrop / Titles / Playback / Music on the
-//! right, and the play / preview / export buttons in the toolbar. The look, timing and export come
-//! from `lcc-classic-slideshow`; the preview and the show are painted with egui using the same geometry, the
-//! JPEG-sequence export composes on the CPU.
-//!
-//! Every action is a `slideshow.*` command (listed in `module::SHELL_COMMANDS`). View ▸ Slideshow
-//! (the impromptu slideshow) is unchanged.
-
 use crate::popup_typeahead::PopupItems;
 use std::cell::RefCell;
 
@@ -24,19 +15,16 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// Which photos the slideshow shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UsePhotos {
-    /// Every photo in the filmstrip.
+
     #[default]
     All,
     Selected,
     Flagged,
 }
 
-/// The backdrop image's texture for `path`, decoded on first use and cached in egui's memory by
-/// path; `None` when the path is empty or the file can't be read (the export reports why).
 fn backdrop_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHandle> {
     let path = path.trim();
     if path.is_empty() {
@@ -56,62 +44,57 @@ fn backdrop_texture(ctx: &egui::Context, path: &str) -> Option<egui::TextureHand
     tex
 }
 
-/// A show in progress (not saved).
 #[derive(Clone, Debug)]
 pub struct Playing {
     pub plan: Plan,
     pub photos: Vec<PhotoId>,
-    /// egui time the show started (shifted on pause / resume / steps).
+
     pub start: f64,
     pub paused_at: Option<f64>,
-    /// Full screen, else in the preview area.
+
     pub full: bool,
 }
 
-/// The module's state (saved with `ui.json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SlideshowState {
     pub settings: Settings,
-    /// The user's templates (the built-in ones come from `lcc-classic-slideshow`).
+
     pub templates: Vec<Template>,
-    /// The Template Browser's folders besides "User Templates" (empty ones too), sorted by name.
+
     pub template_folders: Vec<String>,
-    /// Saved slideshows as older builds kept them here; they move into the catalog as saved
-    /// creations (collections of kind `slideshow`) the first time a slideshow command runs.
+
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub saved: Vec<SavedSlideshow>,
-    /// The template last applied or saved.
+
     pub template: String,
     pub use_photos: UsePhotos,
-    /// The name of the saved slideshow open (its photos are the show), if any.
+
     pub open: Option<String>,
-    /// Its collection (saved creation).
+
     pub open_id: Option<u64>,
     #[serde(skip)]
     pub playing: Option<Playing>,
-    /// The last export's result, for the toolbar.
+
     #[serde(skip)]
     pub export_status: Option<String>,
-    /// An export is running on a worker thread.
+
     #[serde(skip)]
     pub export_busy: bool,
-    /// The last export's command result (or `{error}`).
+
     #[serde(skip)]
     pub export_last: Option<Value>,
 }
 
 thread_local! {
-    /// The music player of the running show (UI thread only; dropping it stops the sound).
+
     static PLAYER: RefCell<Option<lcc_classic_slideshow::music::Player>> = const { RefCell::new(None) };
 }
 
-/// The commands of the module (`module::SHELL_COMMANDS` lists them for menus and parity).
 pub fn is_command(id: &str) -> bool {
     id.starts_with("slideshow.")
 }
 
-/// The photos the show uses.
 pub fn photos(app: &mut LccApp) -> Vec<PhotoId> {
     if let Some(id) = app.ui.slides.open_id
         && let Some(a) = app.session.catalog.album(lcc_catalog::AlbumId(id)).filter(|a| a.creation.is_some())
@@ -136,7 +119,6 @@ fn plate_text(app: &LccApp) -> String {
     if t.is_empty() { lcc_brand::DISPLAY_NAME.to_string() } else { t.to_string() }
 }
 
-/// Makes the folders read from `ui.json` agree with the templates (see `tidy_folders`).
 fn tidy_folders(app: &mut LccApp) {
     let s = &mut app.ui.slides;
     lcc_engine::template_folders::tidy_folders(&mut s.template_folders, &mut s.templates);
@@ -162,12 +144,10 @@ fn name_param(p: &Value) -> Result<String, String> {
     Ok(n.chars().take(80).collect())
 }
 
-/// The saved slideshows: saved creations of kind `slideshow` in the catalog.
 fn saved_list(app: &LccApp) -> Vec<lcc_engine::creations::SavedCreation> {
     lcc_engine::creations::creations_of(&app.session, Some(lcc_layout::CreationKind::Slideshow))
 }
 
-/// Moves saved slideshows an older build kept in `ui.json` into the catalog (once).
 fn migrate_saved(app: &mut LccApp) {
     if app.ui.slides.saved.is_empty() {
         return;
@@ -184,8 +164,6 @@ fn migrate_saved(app: &mut LccApp) {
     }
 }
 
-/// Opens a saved slideshow (`id`: its collection; else by `name`): its settings, and its photos
-/// are the show.
 fn open_saved(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let list = saved_list(app);
     let found = match p.get("id").and_then(Value::as_u64) {
@@ -278,7 +256,6 @@ fn play(app: &mut LccApp, full: bool) -> Result<Value, String> {
     Ok(json!({"slides": n, "full": full, "music": warning}))
 }
 
-/// Move the show by `delta` segments (manual playback, arrow keys).
 fn step(app: &mut LccApp, delta: i64) -> Result<Value, String> {
     let t = now(app);
     let p = app.ui.slides.playing.as_mut().ok_or("no slideshow is playing")?;
@@ -291,7 +268,6 @@ fn step(app: &mut LccApp, delta: i64) -> Result<Value, String> {
     Ok(json!({"slide": to}))
 }
 
-/// Run a `slideshow.*` command; `None`: not one.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if !is_command(id) {
         return None;
@@ -305,7 +281,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     match id {
         "slideshow.get" => Ok(state_json(app)),
         "slideshow.set" => {
-            // {settings patch…, usePhotos?}
+
             if let Some(u) = p.get("usePhotos") {
                 app.ui.slides.use_photos = serde_json::from_value(u.clone()).map_err(|_| "usePhotos: all|selected|flagged")?;
             }
@@ -342,7 +318,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let given = crate::template_browser::folder_param(&app.ui.slides.template_folders, p)?;
             let list = &mut app.ui.slides.templates;
             match list.iter_mut().find(|t| t.name == name) {
-                // a template saved over its own name stays in its folder unless the call names another
+
                 Some(t) => {
                     t.settings = settings;
                     if let Some(f) = given {
@@ -374,13 +350,13 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             Ok(state_json(app))
         }
         "slideshow.saveSlideshow" => {
-            // a saved slideshow: the settings and the photos in use now
+
             let name = name_param(p)?;
             let ids: Vec<u64> = photos(app).into_iter().map(|i| i.0).collect();
             if ids.is_empty() {
                 return Err("no photos to save in the slideshow".into());
             }
-            // a saved creation in the catalog: replaces the one of the same name
+
             let settings = serde_json::to_value(&app.ui.slides.settings).map_err(|e| e.to_string())?;
             let existing = lcc_engine::creations::find_creation(&app.session, lcc_layout::CreationKind::Slideshow, &name);
             let cid = match existing {
@@ -459,7 +435,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
 }
 
-/// What a slideshow export writes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Out {
     Jpeg,
@@ -467,11 +442,6 @@ enum Out {
     Video,
 }
 
-/// `slideshow.exportJpeg {dir, width?, height?, quality?, name?}`: the JPEG sequence;
-/// `slideshow.exportVideo {…, fps?, format?: "h264"|"prores"}`: one movie with the music;
-/// `slideshow.exportPdf {…}`: one PDF, a page per slide. The slides are set up here and rendered,
-/// composed and written on a worker thread (Activity "export"); the result lands in
-/// `export_status` / `export_last`. Returns `{background: true, frames}`.
 fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
     let id = match out {
         Out::Jpeg => "slideshow.exportJpeg",
@@ -555,8 +525,6 @@ fn export(app: &mut LccApp, p: &Value, out: Out) -> Result<Value, String> {
     Ok(json!({"background": true, "frames": frames, "music": warning}))
 }
 
-// ---------------------------------------------------------------- painting
-
 fn c32(c: [u8; 3], a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c[0], c[1], c[2], (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
@@ -603,7 +571,7 @@ fn anchored_text(p: &egui::Painter, area: Rect, a: Anchor, inset: f32, text: &st
 }
 
 fn star_shape(c: Pos2, r: f32, col: Color32) -> Vec<egui::Shape> {
-    // a star as five triangles around a pentagon (convex pieces for egui)
+
     let pt = |i: usize, rr: f32| {
         let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
         pos2(c.x + rr * a.cos(), c.y + rr * a.sin())
@@ -617,7 +585,6 @@ fn star_shape(c: Pos2, r: f32, col: Color32) -> Vec<egui::Shape> {
     v
 }
 
-/// Paint one slide (or title) into `frame` at opacity `alpha`.
 fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, photos: &[PhotoId], progress: f32, alpha: f32, guides: bool) {
     let s = app.ui.slides.settings.clone();
     let p = ui.painter().with_clip_rect(frame);
@@ -651,13 +618,13 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
     let cell = to_rect(g.cell, at);
     let photo = to_rect(g.photo, at);
     let visible = photo.intersect(cell);
-    // backdrop
+
     let b = &s.backdrop;
     p.rect_filled(slide, 0.0, c32(b.color, alpha));
     if b.image_opacity > 0.0
         && let Some(bg) = backdrop_texture(ui.ctx(), &b.image)
     {
-        // cover the slide with the image, centred (as the export does)
+
         let [bw, bh] = bg.size().map(|v| v.max(1) as f32);
         let k = (slide.width() / bw).max(slide.height() / bh).max(1e-6);
         let (u, v) = ((slide.width() / k / bw).min(1.0), (slide.height() / k / bh).min(1.0));
@@ -700,7 +667,7 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
     match tex {
         Some((tid, _)) => {
             let (zoom, cx, cy) = if s.playback.pan_zoom { pan_zoom(i, progress, s.playback.pan_zoom_amount) } else { (1.0, 0.5, 0.5) };
-            // the visible part of the photo, in UV, after pan and zoom
+
             let uv_of = |q: Pos2| {
                 let u = (q.x - photo.left()) / photo.width().max(1e-3);
                 let v = (q.y - photo.top()) / photo.height().max(1e-3);
@@ -713,7 +680,7 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
             p.rect_filled(visible, 0.0, Color32::from_gray(60).gamma_multiply(alpha));
         }
     }
-    // overlays
+
     let info = app.session.catalog.photo(id).map(|ph| SlideInfo::from_photo(ph, i + 1, photos.len())).unwrap_or_default();
     let v = &s.overlays;
     if v.identity_plate {
@@ -762,7 +729,6 @@ fn paint_segment(app: &mut LccApp, ui: &egui::Ui, frame: Rect, seg: Segment, pho
     }
 }
 
-/// Paint the show at its current time into `frame`; returns false when it is over.
 fn paint_show(app: &mut LccApp, ui: &egui::Ui, frame: Rect) -> bool {
     let t = ui.ctx().input(|i| i.time);
     let Some(pl) = app.ui.slides.playing.clone() else { return false };
@@ -784,7 +750,7 @@ fn paint_show(app: &mut LccApp, ui: &egui::Ui, frame: Rect) -> bool {
             paint_segment(app, ui, frame, next, &pl.photos, 0.0, k, false);
         }
     }
-    // manual playback holds each slide until a key moves on
+
     if s.playback.manual
         && pl.paused_at.is_none()
         && f.next.is_some()
@@ -801,7 +767,6 @@ fn paint_show(app: &mut LccApp, ui: &egui::Ui, frame: Rect) -> bool {
     true
 }
 
-/// Keys while a show plays: Esc ends, Space pauses, ← / → step.
 fn play_keys(app: &mut LccApp, ctx: &egui::Context) {
     let (esc, space, left, right) = ctx.input_mut(|i| {
         (
@@ -822,7 +787,6 @@ fn play_keys(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// The full-screen show over everything (when playing full screen).
 fn full_screen_show(app: &mut LccApp, ctx: &egui::Context) {
     let screen = ctx.content_rect();
     egui::Area::new(egui::Id::new("slideshow-full")).order(egui::Order::Foreground).fixed_pos(screen.min).show(ctx, |ui| {
@@ -835,9 +799,6 @@ fn full_screen_show(app: &mut LccApp, ctx: &egui::Context) {
     });
 }
 
-// ---------------------------------------------------------------- the module
-
-/// The module's toolbar: photo use, play and preview, export.
 pub fn toolbar(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     egui::Panel::bottom("slideshow-toolbar")
@@ -915,7 +876,6 @@ fn run_reporting(app: &mut LccApp, ctx: &egui::Context, id: &str) {
     }
 }
 
-/// The centre: the side columns (when their edges are shown) and the slide preview.
 pub fn center(app: &mut LccApp, ui: &mut egui::Ui) {
     let t = Tokens::get(ui.ctx());
     let ctx = ui.ctx().clone();
@@ -956,7 +916,7 @@ pub fn center(app: &mut LccApp, ui: &mut egui::Ui) {
     ui.allocate_rect(area, Sense::hover());
     register(ui.ctx(), "view:module:slideshow".to_string(), area);
     ui.painter().rect_filled(area, 0.0, t.canvas);
-    // the slide: the layout aspect (Screen = the window's) fitted in the canvas
+
     let aspect = app.ui.slides.settings.layout.aspect.ratio().unwrap_or_else(|| {
         let s = ctx.content_rect();
         s.width() / s.height().max(1.0)
@@ -1002,7 +962,7 @@ fn left_column(app: &mut LccApp, ui: &mut egui::Ui) {
     ui.label(egui::RichText::new(crate::i18n::tr("Template Browser")).strong());
     let current = app.ui.slides.template.clone();
     tidy_folders(app);
-    // built-in templates show in the UI language, the user's own as named
+
     let mut rows: Vec<crate::template_browser::Row> = builtin_templates()
         .into_iter()
         .map(|t| crate::template_browser::Row { shown: crate::i18n::tr(&t.name).to_string(), name: t.name, builtin: true, folder: None })
@@ -1101,8 +1061,6 @@ fn anchor_combo(ui: &mut egui::Ui, id: impl std::hash::Hash + std::fmt::Debug, a
     changed
 }
 
-/// Options, Layout, Overlays, Backdrop, Titles, Playback, Music — edited on a copy, applied with
-/// `slideshow.set` when anything changed (so the control channel sees the same path).
 fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
     let before = app.ui.slides.settings.clone();
     let mut s = before.clone();
@@ -1301,7 +1259,7 @@ fn right_column(app: &mut LccApp, ui: &mut egui::Ui) {
             ch = true;
         }
     }
-    // addMusic changed the settings under us: keep its tracks
+
     if app.ui.slides.settings.music.tracks != before.music.tracks {
         s.music.tracks = app.ui.slides.settings.music.tracks.clone();
         s.music.enabled = app.ui.slides.settings.music.enabled;
@@ -1363,8 +1321,6 @@ mod tests {
         h.app.widgets.iter().any(|(w, _)| w == id)
     }
 
-    /// New Template Folder asks for a name, a template moves into the folder and out again, the
-    /// folders (empty ones too) survive `ui.json`, and a folder's templates survive its deletion.
     #[test]
     fn template_folders_group_templates_and_survive_ui_json() {
         let mut h = demo();
@@ -1372,7 +1328,7 @@ mod tests {
         h.app.ui.left_panel = true;
         let wait = Duration::from_secs(120);
         assert!(h.step_until(wait, |h| has_widget(h, "slideshowTemplate:Default")));
-        // the menu item asks for the name; confirming makes the folder (empty folders are kept)
+
         ok(
             &mut h,
             "ui.prompt",
@@ -1384,14 +1340,14 @@ mod tests {
         let r = h.request("ui.dialog.confirm", json!({}), T);
         assert_eq!(r["ok"], true, "{r}");
         assert!(h.step_until(wait, |h| has_widget(h, "slideshowTemplateFolder:Weddings")), "the empty folder is listed");
-        // a template saved into it, then moved out and in again; a built-in never moves
+
         let r = ok(&mut h, "slideshow.saveTemplate", json!({"name": "Mine", "folder": "weddings"}));
         assert_eq!(r["templateFolders"]["templates"][0], json!({"name": "Mine", "folder": "Weddings"}));
         let r = ok(&mut h, "slideshow.moveTemplate", json!({"name": "mine", "folder": "User Templates"}));
         assert_eq!((r["moved"].as_bool(), r["templates"][0]["folder"].as_str()), (Some(true), Some("User Templates")));
         let r = ok(&mut h, "slideshow.moveTemplate", json!({"name": "Mine", "folder": "Weddings"}));
         assert_eq!(r["moved"], true);
-        // saving over its name keeps the folder
+
         ok(&mut h, "slideshow.saveTemplate", json!({"name": "Mine"}));
         assert_eq!(h.app.ui.slides.templates[0].folder.as_deref(), Some("Weddings"));
         for (id, p) in [
@@ -1406,7 +1362,7 @@ mod tests {
         ] {
             assert_eq!(exec(&mut h, id, p.clone())["ok"], false, "{id} {p}");
         }
-        // folders and the template's place survive ui.json, a hostile one is tidied
+
         ok(&mut h, "slideshow.createTemplateFolder", json!({"name": "Empty"}));
         let mut v = serde_json::to_value(&h.app.ui).unwrap();
         v["slides"]["templateFolders"] = json!(["Weddings", "", "empty", "User Templates", "Empty"]);
@@ -1414,7 +1370,7 @@ mod tests {
         lcc_engine::template_folders::tidy_folders(&mut saved.slides.template_folders, &mut saved.slides.templates);
         assert_eq!(saved.slides.template_folders, ["empty", "Weddings"]);
         assert_eq!(saved.slides.templates[0].folder.as_deref(), Some("Weddings"));
-        // renaming takes the template along; deleting the folder keeps the template
+
         let r = ok(&mut h, "slideshow.renameTemplateFolder", json!({"name": "WEDDINGS", "to": "Proofs"}));
         assert_eq!(r["templates"][0]["folder"], "Proofs");
         let r = ok(&mut h, "slideshow.deleteTemplateFolder", json!({"name": "proofs"}));
@@ -1427,21 +1383,20 @@ mod tests {
         let dir = lcc_testkit::TempDir::new("lcc-slideshow-ui");
         let mut h = demo();
         ok(&mut h, "module.slideshow", json!({}));
-        // (wait for what is checked, not a fixed settle: a loaded machine renders slowly)
+
         let wait = Duration::from_secs(120);
         assert!(h.step_until(wait, |h| has_widget(h, "view:module:slideshow") && has_widget(h, "view:slideshow:preview")));
         assert!(has_widget(&h, "button:slideshow.play"));
         assert!(!has_widget(&h, "panel:left_panel"), "the Library sources stay away");
-        // the module's own side panels follow the edge toggles (it declares no shell panels, so it
-        // asks module_edge): the Template Browser shows with the left edge
+
         h.app.ui.left_panel = true;
         assert!(h.step_until(wait, |h| has_widget(h, "slideshowTemplate:Default")), "the Template Browser is not on screen");
-        // settings: a partial patch, clamped; bad values are errors
+
         let r = ok(&mut h, "slideshow.set", json!({"options": {"zoomToFill": true}, "playback": {"slideSecs": 9999}}));
         assert_eq!(r["settings"]["options"]["zoomToFill"], true);
         assert_eq!(r["settings"]["playback"]["slideSecs"], 600.0);
         assert_eq!(exec(&mut h, "slideshow.set", json!({"layout": {"margins": "wide"}}))["ok"], false);
-        // templates
+
         ok(&mut h, "slideshow.applyTemplate", json!({"name": "Exif Metadata"}));
         assert_eq!(h.app.ui.slides.settings.overlays.texts.len(), 3);
         ok(&mut h, "slideshow.saveTemplate", json!({"name": "Mine"}));
@@ -1449,22 +1404,22 @@ mod tests {
         assert_eq!(exec(&mut h, "slideshow.applyTemplate", json!({"name": "Nope"}))["ok"], false);
         h.step();
         assert!(h.app.ui.slides.templates.iter().any(|t| t.name == "Mine"));
-        // a saved slideshow keeps its photos
+
         let n = ok(&mut h, "slideshow.get", json!({}))["photos"].as_u64().unwrap();
         assert!(n > 0);
         ok(&mut h, "slideshow.saveSlideshow", json!({"name": "Trip"}));
         ok(&mut h, "slideshow.closeSaved", json!({}));
         let r = ok(&mut h, "slideshow.openSaved", json!({"name": "Trip"}));
         assert_eq!(r["photos"].as_u64(), Some(n));
-        // the state survives ui.json
+
         let saved: crate::state::UiState = serde_json::from_value(serde_json::to_value(&h.app.ui).unwrap()).unwrap();
         assert_eq!(saved.slides.templates.len(), 1);
-        // the saved slideshow is a saved creation in the catalog, not ui.json
+
         assert!(saved.slides.saved.is_empty());
         let list = ok(&mut h, "creation.list", json!({"kind": "slideshow"}));
         assert_eq!(list["creations"][0]["name"], "Trip", "{list}");
         assert_eq!(list["creations"][0]["photos"].as_u64(), Some(n));
-        // play full screen, step, pause, stop
+
         let r = ok(&mut h, "slideshow.play", json!({}));
         assert!(r["slides"].as_u64().unwrap() > 0);
         assert!(h.step_until(wait, |h| has_widget(h, "view:slideshow:play")));
@@ -1473,14 +1428,14 @@ mod tests {
         ok(&mut h, "slideshow.stop", json!({}));
         assert!(h.app.ui.slides.playing.is_none());
         assert_eq!(exec(&mut h, "slideshow.next", json!({}))["ok"], false);
-        // preview in place
+
         ok(&mut h, "slideshow.preview", json!({}));
         assert!(h.app.ui.slides.playing.as_ref().is_some_and(|p| !p.full));
         ok(&mut h, "slideshow.stop", json!({}));
-        // music: unknown formats are errors, not tracks
+
         assert_eq!(exec(&mut h, "slideshow.addMusic", json!({"path": "/no/such/song.mp3"}))["ok"], false);
         assert!(h.app.ui.slides.settings.music.tracks.is_empty());
-        // JPEG sequence
+
         ok(&mut h, "slideshow.closeSaved", json!({}));
         ok(&mut h, "slideshow.set", json!({"usePhotos": "selected"}));
         let first = h.app.session.visible_cloned()[0].0;
@@ -1489,9 +1444,7 @@ mod tests {
         assert_eq!(r["background"], true, "{r}");
         let r = wait_export(&mut h);
         assert_eq!(r["files"].as_array().map(Vec::len), Some(1), "{r}");
-        // PDF: one file, a page per slide; and one export at a time. The PDF starts from the command's
-        // function, not a request: an export's result lands on a frame and none runs before the second
-        // export, so the PDF is still running then (a request runs frames, and a small export can finish)
+
         let pdf = json!({"dir": dir.display().to_string(), "width": 320, "height": 200, "name": "Show"});
         assert_eq!(super::export(&mut h.app, &pdf, super::Out::Pdf).unwrap()["background"], true);
         assert!(super::export(&mut h.app, &json!({"dir": dir.display().to_string()}), super::Out::Jpeg).is_err(), "one export at a time");
@@ -1499,7 +1452,7 @@ mod tests {
         let pdf = r["files"][0].as_str().unwrap_or_default().to_string();
         assert!(pdf.ends_with("Show.pdf"), "{r}");
         assert!(std::fs::read(&pdf).unwrap().starts_with(b"%PDF-"));
-        // video: one movie
+
         ok(&mut h, "slideshow.set", json!({"playback": {"slideSecs": 1.0, "fadeSecs": 0.5}}));
         ok(&mut h, "slideshow.exportVideo", json!({"dir": dir.display().to_string(), "width": 160, "height": 90, "fps": 4, "name": "Show"}));
         let r = wait_export(&mut h);

@@ -1,5 +1,3 @@
-//! Keep recent zoomed HDR views (Settings ▸ Display & Speed): used only where the GPU has room.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -9,7 +7,6 @@ use crate::{LccApp, Services};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// An HDR display whose GPU has `memory` bytes.
 struct Output {
     memory: Option<u64>,
 }
@@ -41,15 +38,13 @@ fn kept(h: &mut Headless) -> u64 {
 }
 
 fn click(h: &mut Headless) {
-    // (found again before each click: the section can still shift as the demo library loads)
+
     crate::settings_screen::reveal(h, "check:settings.hdrZoomCache");
     let reply = h.request("ui.clickWidget", json!({"id": "check:settings.hdrZoomCache"}), TIMEOUT);
     assert_eq!(reply["ok"], true, "{reply}");
     h.step();
 }
 
-// Given a GPU with room for the windows, the setting is on by default and turns the cache off
-// and on again
 #[test]
 fn with_room_on_the_gpu_the_setting_turns_the_hdr_zoom_cache_off_and_on() {
     for memory in [Some(16 << 30), None] {
@@ -65,8 +60,6 @@ fn with_room_on_the_gpu_the_setting_turns_the_hdr_zoom_cache_off_and_on() {
     }
 }
 
-// Given a GPU without room for them, the setting can't turn the cache on, from the dialog or
-// the control channel: zoomed views keep only the window they show
 #[test]
 fn without_room_on_the_gpu_the_hdr_zoom_cache_stays_off() {
     let mut h = app(Some(256 << 20));

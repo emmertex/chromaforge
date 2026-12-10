@@ -1,25 +1,5 @@
-//! The menu bar as Lightroom Classic lays it out (fork-owned): File, Edit, Window and Help in every
-//! module, and between them the module's own menus (Library: Library · Photo · Metadata · View;
-//! Develop: Develop · Photo · Settings · Tools · View; and so on), with Classic's item names and
-//! order. The job file is the **Catalog** (File's first group), so "Library" only ever names the
-//! module and its menu.
-//!
-//! [`crate::menubar::menu_bar`] reads these tables. A slot is one of:
-//! - `---`: a separator;
-//! - `@Label` or `@Label=Path`: a submenu shown as `Label` that gathers the registry's items whose
-//!   menu path is `<menu>>Path` (`Other>Path` for another menu's), plus the generated rows of
-//!   [`crate::menubar::expanded`] for `Path`; [`sub_layout`] orders it;
-//! - `id`, `id=Label`, `id{json}=Label`: a command (wherever its own menu path points), shown under
-//!   Classic's name, run with the JSON parameters when given;
-//! - `soon.*`: a Classic item the app doesn't have yet ([`COMING_SOON`]): drawn greyed out
-//!   with "Coming soon" on hover, never run. `docs/lrc-menu-gaps.md` lists them (a test keeps it
-//!   in step).
-//!
-//! Own layout, from observing Lightroom Classic's menus (names and order only; nothing copied).
-
 use crate::module::ModuleId;
 
-/// The menus between Edit and Window, per module (Export, the app's own module, shows Library's).
 pub fn titles(module: ModuleId) -> &'static [&'static str] {
     match module {
         ModuleId::Library | ModuleId::Export => &["File", "Edit", "Library", "Photo", "Metadata", "View", "Window", "Help"],
@@ -32,14 +12,10 @@ pub fn titles(module: ModuleId) -> &'static [&'static str] {
     }
 }
 
-/// Whether a menu lists only its slots. The shared menus (File, Edit, Window, Help) and Library's
-/// own also take every other command whose menu path names them (the app's own items, after
-/// Classic's); a module's own Photo / View / Settings… show Classic's rows only.
 pub fn strict(module: ModuleId, title: &str) -> bool {
     !matches!(module, ModuleId::Library | ModuleId::Export) && !matches!(title, "File" | "Edit" | "Window" | "Help" | "Slideshow" | "Web")
 }
 
-/// A menu's slots in `module`.
 pub fn layout(module: ModuleId, title: &str) -> &'static [&'static str] {
     use ModuleId::*;
     match (module, title) {
@@ -72,8 +48,6 @@ pub fn layout(module: ModuleId, title: &str) -> &'static [&'static str] {
     }
 }
 
-/// Order inside a Classic submenu, by (menu, submenu label as shown). Submenus not listed here keep
-/// `menubar`'s own order for their path.
 pub fn sub_layout(title: &str, label: &str) -> Option<&'static [&'static str]> {
     SUB.iter().find(|(t, l, _)| *t == title && *l == label).map(|(_, _, s)| *s)
 }
@@ -84,7 +58,7 @@ const FILE: &[&str] = &[
     "@Open Recent=Libraries",
     "library.compact=Optimize Catalog",
     "app.renameLibrary=Rename Catalog…",
-    // The app's own catalog care, beside Classic's
+
     "catalog.backup=Back Up Catalog",
     "file.backupLibrary=Back Up Catalog…",
     "file.restoreLibrary=Restore Catalog from Backup…",
@@ -479,7 +453,7 @@ const TOOLS: &[&str] = &[
     "@Crop Guide Overlay",
     "@Mask Overlay",
     "---",
-    // The app's brush keys
+
     "@Brush=Window>Tools",
 ];
 
@@ -622,7 +596,6 @@ const WEB: &[&str] = &[
 
 const WEB_VIEW: &[&str] = &["panel.toolbar", "webui.guides=Show Guides"];
 
-/// Classic's submenus: (menu, submenu label, slots).
 const SUB: &[(&str, &str, &[&str])] = &[
     ("File", "Auto Import", &["app.autoImportToggle", r#"app.settings{"section":"autoImport"}=Auto Import Settings…"#]),
     (
@@ -679,7 +652,7 @@ const SUB: &[(&str, &str, &[&str])] = &[
             "develop.matchExposure",
             "develop.matchLook",
             "---",
-            // The app's own
+
             "develop.copy=Copy All Settings",
             "dialog.pasteSettings",
             "version.create",
@@ -744,63 +717,42 @@ const SUB: &[(&str, &str, &[&str])] = &[
     ("Edit", "Keymap", &["app.shortcuts=Keyboard Shortcuts…", "---"]),
 ];
 
-/// A Classic menu item the app doesn't have yet. `wire` items are features the app has (in a
-/// panel or a dialog) whose menu entry still needs a way to run without the panel (a dialog for
-/// a name, a picker); the rest are new features.
 pub struct ComingSoon {
     pub id: &'static str,
     pub label: &'static str,
-    /// Classic's key, shown greyed beside the item while no other command has it.
+
     pub hint: Option<&'static str>,
-    /// Rough size of the work: S (an afternoon), M (a few days), L (a week or more).
+
     pub size: char,
     pub wire: bool,
     pub what: &'static str,
 }
 
-// (every item is built; kept for the next one a menu table adds)
 #[allow(dead_code)]
 const fn soon(id: &'static str, label: &'static str, hint: Option<&'static str>, size: char, wire: bool, what: &'static str) -> ComingSoon {
     ComingSoon { id, label, hint, size, wire, what }
 }
 
-/// Every greyed "Coming soon" item.
 pub const COMING_SOON: &[ComingSoon] = &[
-    // File
-    // Edit
-    // Library
-    // Photo
-    // Metadata
-    // View
-    // Window
-    // Develop
-    // Map
-    // Book
-    // Slideshow
-    // Print
-    // Web
+
 ];
 
-/// The "Coming soon" item `id`.
 pub fn coming_soon(id: &str) -> Option<&'static ComingSoon> {
     COMING_SOON.iter().find(|s| s.id == id)
 }
 
-/// Whether `id` is a "Coming soon" item.
 pub fn is_coming_soon(id: &str) -> bool {
     id.starts_with("soon.")
 }
 
-/// The hover text of a "Coming soon" item.
 pub const COMING_SOON_HINT: &str = "Coming soon";
 
-/// One parsed layout slot.
 #[derive(Debug, PartialEq)]
 pub enum Slot<'a> {
     Separator,
-    /// (label shown, menu the path is under — `None`: this one —, path)
+
     Submenu(&'a str, Option<&'a str>, &'a str),
-    /// (id, JSON parameters, label shown)
+
     Item(&'a str, Option<&'a str>, Option<&'a str>),
 }
 
@@ -815,7 +767,7 @@ pub fn parse(slot: &str) -> Slot<'_> {
             None => Slot::Submenu(label, None, path),
         };
     }
-    // the JSON may hold `=` only inside strings we never write; the label follows the last `}`
+
     let (head, label) = match slot.rfind('}') {
         Some(end) => match slot.get(end + 1..).and_then(|r| r.strip_prefix('=')) {
             Some(label) => (slot.get(..=end).unwrap_or(slot), Some(label)),
@@ -832,7 +784,6 @@ pub fn parse(slot: &str) -> Slot<'_> {
     }
 }
 
-/// Every layout's slots, for the checks and the gaps list: (module, menu, submenu, slots).
 pub fn all_layouts() -> Vec<(ModuleId, &'static str, Option<&'static str>, &'static [&'static str])> {
     let mut out = Vec::new();
     for module in ModuleId::ALL {
@@ -854,8 +805,6 @@ pub fn all_layouts() -> Vec<(ModuleId, &'static str, Option<&'static str>, &'sta
     out
 }
 
-/// `docs/lrc-menu-gaps.md`: every "Coming soon" item, grouped by module and menu (a shared menu
-/// once, under "Every module").
 pub fn gaps_doc() -> String {
     let mut s = String::from(
         "# Lightroom Classic menu items still to build\n\n\
@@ -914,8 +863,6 @@ pub fn gaps_doc() -> String {
     s
 }
 
-/// The "Coming soon" items as UI commands (no menu path: the layouts place them): `enabled()` is
-/// false and running one is an error, so a key, the control channel or MCP can't run them either.
 #[allow(clippy::indexing_slicing, reason = "const evaluation: i is bounded by the loop; an out-of-range index fails the build, not the app")]
 pub const SOON_COMMANDS: [crate::menus::UiCommand; COMING_SOON.len()] = {
     let mut out: [crate::menus::UiCommand; COMING_SOON.len()] = [("", "", None, ""); COMING_SOON.len()];

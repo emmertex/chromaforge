@@ -1,7 +1,3 @@
-//! A background indexer's status and controls in Settings: the face scan (Settings ▸ Faces) and semantic search
-//! indexing (Settings ▸ AI Models ▸ Semantic search). A status line (off, not started, indexing, paused, complete, with
-//! how many photos are done) and Pause / Resume, Clear… and Restart…, each the indexer's own engine command. Clear and
-//! Restart throw the index away, so each asks first, in place under the buttons.
 
 use serde_json::{Value, json};
 
@@ -10,20 +6,16 @@ use crate::i18n::{tr, tr_format};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// One indexer: the prefix of its widget ids (`button:{key}Pause`…), its commands, and its two questions.
 pub struct Indexer {
     pub key: &'static str,
     pub pause: &'static str,
     pub resume: &'static str,
     pub clear: &'static str,
     pub restart: &'static str,
-    /// What Clear… asks before it deletes the index.
     pub clear_question: &'static str,
-    /// What Restart… asks.
     pub restart_question: &'static str,
 }
 
-/// The state the engine reports (`state`), as the status line words it.
 pub fn state_text(state: &str) -> &'static str {
     match state {
         "off" => "Off",
@@ -34,15 +26,12 @@ pub fn state_text(state: &str) -> &'static str {
     }
 }
 
-/// Which question is open under the buttons.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Asking {
     Clear,
     Restart,
 }
 
-/// The status line and the buttons. `status` is what the indexer's status command returned (`state`, `done`,
-/// `total`, `paused`). Returns whether a command ran (the caller re-reads its cached state).
 pub fn show(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, ix: &Indexer, status: &Value) -> bool {
     let state = status["state"].as_str().unwrap_or("idle");
     let (done, total) = (status["done"].as_u64().unwrap_or(0), status["total"].as_u64().unwrap_or(0));

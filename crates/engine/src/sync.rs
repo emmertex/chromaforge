@@ -543,7 +543,6 @@ impl Listing {
         (folder.sure && plain_name(name) && !folder.lower.contains(&name.to_ascii_lowercase())).then_some(None)
     }
 
-    /// `Path::exists`, where the listing can say.
     pub(crate) fn exists(&self, path: &Path) -> Option<bool> {
         match self.kind(path)? {
             Some(crate::walk::EntryKind::Other) => None,
@@ -622,7 +621,6 @@ fn check_photos(photos: &[(Arc<Photo>, SidecarNaming)], labels: &Catalog, listin
     photos.iter().map(|(p, naming)| if cancel.load(Relaxed) { Check::Nothing } else { check(p, *naming) }).collect()
 }
 
-/// [`scan_with`] on the calling thread.
 pub fn scan(s: &mut Session, path: &str, disk: bool) -> Result<FolderChanges> {
     let input = SyncInput::new(s, path, disk)?;
     let changes = scan_with(input, &SyncProgress::default());

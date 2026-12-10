@@ -275,9 +275,7 @@ pub struct Polled {
     pub stamps: Stamps,
     /// Folders whose listing changed since the last poll.
     pub changed: Vec<String>,
-    /// Folders listed.
     pub listed: usize,
-    /// Folders that couldn't be listed (offline).
     pub offline: usize,
     /// For a changed [`WatchKind::Parent`]: its subfolders that are new since the last poll. Only
     /// new files inside them (or inside another changed folder) count from the parent's scan, so

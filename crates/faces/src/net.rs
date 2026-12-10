@@ -1,11 +1,5 @@
-//! A small CPU interpreter for the convolutional networks the app bundles (the YuNet face detector).
-//!
-//! It runs checked convolution, affine/activation, broadcast, pooling, matrix and shape operators on
-//! float32 tensors. Unsupported semantics fail at load time. Dense convolutions use bounded im2col and
-//! single-thread GEMM; depthwise convolutions use row-wise Rust loops. Every file-derived shape is checked.
-//!
-//! The same checked float32 engine runs YuNet and installed SFace/AuraFace recognisers.
-//! Unknown operators, attributes and shapes are rejected before recognition starts.
+//! Checked single-thread float32 CPU interpreter for ONNX conv/affine/pool/shape ops (used by YuNet and SFace/AuraFace).
+//! Rejects unsupported ops, attributes, and shapes at load time.
 
 use std::collections::HashMap;
 use std::rc::Rc;

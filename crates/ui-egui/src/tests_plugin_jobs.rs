@@ -1,7 +1,3 @@
-//! Plug-in jobs in the window: a job started from its menu item returns at once, shows a row in the
-//! activity stack with its progress, the row's ✕ stops it, and how it ended comes as a toast. Quit names a running job,
-//! follows it as it ends, and Quit Anyway gives it a short window before it stops waiting.
-
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -11,7 +7,6 @@ use crate::{LccApp, Services};
 
 const T: Duration = Duration::from_secs(60);
 
-/// A job `go` ("Go Far") of plug-in `id` that sends each of `requests`, then replies `reply`.
 fn job_module(id: &str, requests: &[&str], reply: &str) -> Vec<u8> {
     spinning_job(id, requests, 0, reply)
 }
@@ -46,7 +41,7 @@ fn spinning_job(id: &str, requests: &[&str], spin: u32, reply: &str) -> Vec<u8> 
 }
 
 fn demo_with(module: &[u8]) -> Headless {
-    // install into memory, never into the real user's settings folder
+
     lcc_engine::cmd::plugins::use_in_memory_manager();
     lcc_engine::cmd::plugins::manager().as_mut().unwrap().install_bytes(module, None, false).unwrap();
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -59,14 +54,12 @@ fn has(h: &Headless, id: &str) -> bool {
     h.app.widgets.iter().any(|(w, _)| w == id)
 }
 
-/// Runs the plug-in's job from its menu item: its activity id.
 fn start(h: &mut Headless, plugin: &str) -> u64 {
     let r = h.request("engine.execute", json!({"command": "plugins.runItem", "params": {"plugin": plugin, "command": "go"}}), T);
     assert_eq!(r["ok"], true, "{r}");
     r["result"]["job"].as_u64().unwrap_or_else(|| panic!("the menu item returns at once with the job's id: {r}"))
 }
 
-/// Steps frames until `f` holds (at most 20 s).
 fn until(h: &mut Headless, what: &str, mut f: impl FnMut(&mut Headless) -> bool) {
     let t = Instant::now();
     while !f(h) {
@@ -83,7 +76,7 @@ fn row(h: &mut Headless, id: u64) -> Option<Value> {
 
 #[test]
 fn a_job_shows_its_progress_and_its_cross_stops_it() {
-    // reports progress, then asks to go on: it runs until it is stopped
+
     let mut h = demo_with(&job_module(
         "test.uijob",
         &[r#"{"method":"job.progress","params":{"done":1,"total":3}}"#, r#"{"method":"job.detail","params":{"text":"a.jpg"}}"#],
@@ -94,7 +87,7 @@ fn a_job_shows_its_progress_and_its_cross_stops_it() {
     let r = row(&mut h, id).unwrap();
     assert_eq!(r["label"], "Go Far (Job Test)", "{r}");
     assert_eq!((r["done"].as_u64(), r["total"].as_u64()), (Some(1), Some(3)), "{r}");
-    // the window keeps drawing frames while the job runs, and shows the row with its ✕
+
     let cross = format!("activity:cancel:{id}");
     until(&mut h, "the row's ✕", |h| has(h, &cross));
     assert_eq!(h.request("ui.clickWidget", json!({"id": cross}), T)["ok"], true);

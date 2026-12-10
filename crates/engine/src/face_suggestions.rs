@@ -28,7 +28,6 @@ pub(crate) struct Scan {
     /// last one gave rather than from nothing, so naming a face does not empty the Suggested faces while the library is
     /// looked at again.
     pub gallery: u64,
-    /// Every face judged with these.
     pub judged: HashSet<Key>,
     /// The faces that look like a named person enough to be suggested as them.
     pub suggestions: HashMap<Key, (String, f32)>,

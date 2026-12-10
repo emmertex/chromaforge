@@ -1,5 +1,4 @@
-//! The kept search text ([`crate::index`]: free-text search fields and a Text rule's text) gives
-//! the answers reading each photo's own fields gives, through edits, inverses, adds and removes.
+//! Indexed search text (`crate::index`) matches direct field scans across edits, undos, adds, removes.
 
 use proptest::prelude::*;
 
@@ -21,7 +20,6 @@ fn library(n: u64) -> Catalog {
     c
 }
 
-/// Every answer worked out on a copy (which keeps no text) and on the catalog itself.
 fn answers(c: &Catalog) -> Vec<(Vec<PhotoId>, Vec<PhotoId>)> {
     let fresh = c.clone();
     let queries = ["ocean", "STRASSE", "straße", "i̇stanbul", "σοφος", "img_1", "name:img", "x:y", "\"ocean alps\"", ""];
@@ -52,7 +50,7 @@ proptest! {
         let mut undo = Vec::new();
         for (kind, id, w1, w2) in steps {
             let id = PhotoId(id);
-            // a query first, so the kept text exists while the ops change what it holds
+            // warm index before ops mutate it
             for (kept, read) in answers(&c) {
                 prop_assert_eq!(kept, read);
             }
@@ -89,7 +87,6 @@ proptest! {
     }
 }
 
-/// A photo that is not the catalog's own (a copy with another title) is read from its own fields.
 #[test]
 fn a_copy_of_a_photo_is_read_from_its_own_fields() {
     let c = library(3);

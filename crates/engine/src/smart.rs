@@ -515,7 +515,6 @@ pub fn mark_look_checked(dir: &Path) -> Result<(), String> {
     lcc_catalog::safe_file::write_atomic(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Load the proxy at `path`.
 pub fn load(path: &Path) -> Result<crate::media::DecodedSource, String> {
     load_fit(path, None)
 }

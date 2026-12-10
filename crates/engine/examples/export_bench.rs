@@ -1,17 +1,5 @@
-//! A wedding-style export benchmark: full-size HDR gain-map JPEGs of the raws given, each edited
-//! like a real wedding photo (tone, clarity, noise reduction, sharpening, a sky gradient, a subject radial and a
-//! vignetting radial), as the Export dialog runs them (several
-//! photos side by side). Prints photos per minute.
-//!
-//! `cargo run --release -p lcc-engine --example export_bench -- [--cpu] [--sdr] [--plain]
-//! [--lanes N] [--runs N] [--gpu-jobs N] [--gpu-mb MB] [--long-edge PX] [--limit-kb KB] FILES…`
-//!
-//! - `--cpu`: no GPU (as after a device failure); `--mix`: photos the busy GPU has no turn for
-//!   render on the processor; `--sdr`: plain JPEGs, no gain map; `--plain`:
-//!   no masks; `--lanes N`: photos side by side (default: the app's choice);
-//!   `--gpu-jobs N`, `--gpu-mb MB`: the batch limits at the GPU; `--long-edge PX`, `--limit-kb KB`:
-//!   resize and "Limit file size" as in the Export dialog.
-//! - `<PREFIX>_PROFILE=1` prints each render's stages on stderr.
+//! Wedding-style HDR gain-map JPEG export benchmark; prints photos/min.
+//! Usage: `cargo run --release -p lcc-engine --example export_bench -- [--cpu] [--sdr] [--plain] [--lanes N] [--runs N] [--gpu-jobs N] [--gpu-mb MB] [--long-edge PX] [--limit-kb KB] FILES...`
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::time::Instant;

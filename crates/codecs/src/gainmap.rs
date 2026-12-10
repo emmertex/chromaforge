@@ -1,20 +1,11 @@
-//! Gain map HDR images (ISO 21496-1): an SDR base image plus a gain map that a decoder uses to
-//! rebuild the HDR rendition, so the file looks right everywhere and lights up on HDR displays.
+//! ISO 21496-1 HDR gain maps: SDR base + log2 gain map -> HDR rendition.
 //!
-//! - [`compute`] measures a gain map from an SDR and an HDR rendition of the same picture (linear
-//!   light, same primaries). Measure it against the base *as written* (decoded from its 8-bit
-//!   codes), so quantisation in the base is handed back by the gain map.
-//! - [`apply`] rebuilds the HDR rendition from a base and its gain map.
-//! - [`encode_jpeg`] writes a gain map JPEG: the base with an MPF index (CIPA DC-007), the ISO
-//!   21496-1 marker and Adobe/Google container XMP, followed by the gain map JPEG carrying the ISO
-//!   21496-1 metadata, the Adobe `hdrgm` XMP (Android, Chrome) and Apple's description of the same
-//!   map (what survives an iMessage send).
-//! - [`read_jpeg`] finds and decodes the gain map of a gain map JPEG (ours, cameras, Lightroom),
-//!   from its ISO 21496-1 metadata or, failing that, its `hdrgm` XMP.
+//! - [`compute`]: measures log2 gain from linear SDR/HDR (measure against decoded 8-bit base to absorb quantisation).
+//! - [`apply`]: reconstructs HDR from base + gain map at display headroom weight in 0..1.
+//! - [`encode_jpeg`]: base (MPF + ISO 21496-1 + `hdrgm` Container XMP) + gain map JPEG (ISO + `hdrgm` + Apple XMP).
+//! - [`read_jpeg`]: decodes gain map via ISO 21496-1 or `hdrgm` XMP.
 //!
-//! All gains are log2. A decoder recovers `log2(hdr + offset_hdr) − log2(sdr + offset_sdr)` as
-//! `min + (max − min) · (code / 255)^(1 / gamma)`, scaled by a weight in 0..1 that depends on how
-//! much headroom the display has between `base_headroom` and `alternate_headroom`.
+//! Gain formula: `log2(hdr + offset_hdr) - log2(sdr + offset_sdr) = min + (max - min) * (code / 255)^(1 / gamma)`.
 
 /// Legacy Apple gain-map reconstruction (separate from ISO / Ultra HDR).
 pub mod apple;
@@ -118,9 +109,8 @@ impl GainMapMeta {
         p
     }
 
-    /// Parse an ISO 21496-1 payload (the bytes after [`ISO_URN`]). `None` for the versions-only
-    /// marker a primary image carries, unknown versions, a base that is the HDR rendition, or
-    /// values no decoder could use.
+    /// Parse ISO 21496-1 payload (bytes after [`ISO_URN`]). Returns `None` for versions-only primary
+    /// markers, unknown versions, HDR base renditions, or invalid values.
     pub fn from_iso(p: &[u8]) -> Option<GainMapMeta> {
         let mut r = Reader { b: p, at: 0 };
         let min_version = r.u16()?;
@@ -172,8 +162,7 @@ impl GainMapMeta {
         }
     }
 
-    /// The gain parameters from Adobe `hdrgm` XMP (the gain map image's packet), for files
-    /// without ISO 21496-1 metadata (the first Ultra HDR files). Attributes or `rdf:Seq` lists.
+    /// Parse Adobe `hdrgm` XMP (attributes or `rdf:Seq` lists) for legacy Ultra HDR files without ISO 21496-1.
     pub fn from_hdrgm_xmp(xmp: &str) -> Option<GainMapMeta> {
         if !xmp.contains("hdrgm:") {
             return None;
@@ -216,8 +205,7 @@ impl GainMapMeta {
         m.is_valid().then_some(m)
     }
 
-    /// The gain map image's XMP: the Adobe `hdrgm` parameters (read by Android and Chrome, which
-    /// ignore the ISO payload) and Apple's description of the same map (what iMessage keeps).
+    /// Gain map XMP: Adobe `hdrgm` (Android/Chrome) + Apple description (survives iMessage).
     pub fn to_gain_map_xmp(&self) -> String {
         let names = ["GainMapMin", "GainMapMax", "Gamma", "OffsetSDR", "OffsetHDR"];
         let values = [&self.min, &self.max, &self.gamma, &self.base_offset, &self.alternate_offset];
@@ -494,9 +482,7 @@ pub fn compute(
     Ok((GainImage { width: gw, height: gh, channels: ch, data }, m))
 }
 
-/// Rebuild the HDR rendition in place: `base` (`width × height` linear RGB) is replaced by the
-/// rendition at `weight` (0 = the base, 1 = the full alternate rendition; a display with headroom
-/// `H` uses `(H − base_headroom) / (alternate_headroom − base_headroom)`, clamped).
+/// Reconstruct HDR rendition in place at `weight` in 0..1 (`(H - base_headroom) / (alternate_headroom - base_headroom)`).
 pub fn apply(base: &mut [[f32; 3]], width: usize, height: usize, gain: &GainImage, m: &GainMapMeta, weight: f32) -> Result<()> {
     let n = width.checked_mul(height).ok_or_else(|| Error::Encode("gain map: image too large".into()))?;
     if base.len() < n || gain.width == 0 || gain.height == 0 || !matches!(gain.channels, 1 | 3) || !gain.has_samples() {

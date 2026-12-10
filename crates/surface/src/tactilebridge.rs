@@ -1,12 +1,3 @@
-//! Bring a TactileBridge setup over: its `settings.json` (dial feel, OSD, colours, tool contexts,
-//! Auto Sync) and its Logi profiles (`.lp5`), with every TactileBridge action mapped to a
-//! the app binding or reported as having no the app counterpart.
-//!
-//! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT: the action keys, groups,
-//! default tool contexts and curated layouts are TactileBridge's. Capture One's own control ids
-//! and anything learnt from its files are not used: actions are mapped by their TactileBridge
-//! names only.
-
 use std::collections::BTreeMap;
 
 use serde::Serialize;
@@ -17,7 +8,6 @@ use crate::devices::PageGroup;
 use crate::profile::{Page, Profile};
 use crate::settings::{OsdPosition, SurfaceSettings, Tuning, hex_color};
 
-/// Is it a dial value or a key action in TactileBridge?
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TbKind {
@@ -25,16 +15,12 @@ pub enum TbKind {
     Command,
 }
 
-/// Where a TactileBridge action goes in the app.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mapped {
-    /// The the app binding, with a note when the match is not exact.
     To(Binding, Option<&'static str>),
-    /// No the app counterpart, and why.
     Dropped(&'static str),
 }
 
-/// TactileBridge's dial values (its `KnownAdjustmentGroups`, plus the Color Editor values).
 pub const ADJUSTMENTS: &[&str] = &[
     "Kelvin",
     "Tint",
@@ -125,7 +111,6 @@ pub const ADJUSTMENTS: &[&str] = &[
     "CEMagentaLight",
 ];
 
-/// TactileBridge's key actions (its `KnownCommandGroups`).
 pub const COMMANDS: &[&str] = &[
     "ClearRating",
     "Rate1Star",
@@ -355,9 +340,7 @@ fn label_of(tag: &str) -> Option<&'static str> {
     })
 }
 
-/// Where a TactileBridge action key goes in the app.
 pub fn map_key(key: &str) -> Mapped {
-    // ratings, labels, filters and selections come in families
     if let Some(n) = key.strip_prefix("Rate").and_then(|r| r.chars().next()).and_then(|d| d.to_digit(10)) {
         return cp("photo.rate", json!({"rating": n}));
     }
@@ -384,7 +367,6 @@ pub fn map_key(key: &str) -> Mapped {
         return m;
     }
     match key {
-        // ---- dial values
         "Kelvin" => v("wb.temp"),
         "Tint" => v("wb.tint"),
         "Exposure" => v("light.exposure"),
@@ -445,7 +427,6 @@ pub fn map_key(key: &str) -> Mapped {
         "Zoom" => v("ui.zoom"),
         "OverlayOpacity" | "OverlayScale" | "OverlayHorizontal" | "OverlayVertical" | "OverlayTool" => Mapped::Dropped(C1_ONLY),
         "PenSize" => Mapped::Dropped(ANNOTATE),
-        // ---- keys
         "ClearRating" => cp("photo.rate", json!({"rating": 0})),
         "PreviousImage" => c("library.previous"),
         "NextImage" => c("library.next"),
@@ -547,7 +528,6 @@ pub fn map_key(key: &str) -> Mapped {
     }
 }
 
-/// Color Editor values (`CERedHue`, …) → the colour mixer.
 fn map_mixer(key: &str) -> Option<Mapped> {
     let rest = key.strip_prefix("CE")?;
     let (band, field) =
@@ -567,7 +547,6 @@ fn map_mixer(key: &str) -> Option<Mapped> {
     })
 }
 
-/// The kind of a known TactileBridge key.
 pub fn kind_of(key: &str) -> Option<TbKind> {
     if ADJUSTMENTS.contains(&key) {
         Some(TbKind::Adjustment)
@@ -578,7 +557,6 @@ pub fn kind_of(key: &str) -> Option<TbKind> {
     }
 }
 
-/// The binding of a key, if it has one.
 pub fn binding_of(key: &str) -> Option<Binding> {
     match map_key(key) {
         Mapped::To(b, _) => Some(b),
@@ -586,7 +564,6 @@ pub fn binding_of(key: &str) -> Option<Binding> {
     }
 }
 
-/// TactileBridge tool contexts → the app contexts.
 pub fn context_of(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "default" => "default",
@@ -601,18 +578,13 @@ pub fn context_of(tool: &str) -> Option<&'static str> {
     })
 }
 
-/// One line of an import report.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ReportLine {
-    /// What it was in TactileBridge.
     pub from: String,
-    /// What it is now (empty when dropped).
     pub to: String,
-    /// Why it was dropped or how it differs.
     pub note: String,
 }
 
-/// What an import did.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub mapped: Vec<ReportLine>,
@@ -643,7 +615,6 @@ fn int(v: &Value, k: &str) -> Option<u32> {
 fn boolean(v: &Value, k: &str) -> Option<bool> {
     v.get(k).and_then(Value::as_bool)
 }
-/// TactileBridge wrote camelCase; older hand-edited files may use PascalCase.
 fn field<'a>(v: &'a Value, camel: &str) -> Option<&'a Value> {
     v.get(camel).or_else(|| {
         let mut c = camel.chars();
@@ -652,9 +623,6 @@ fn field<'a>(v: &'a Value, camel: &str) -> Option<&'a Value> {
     })
 }
 
-/// Apply a TactileBridge `settings.json` to `s`: dial feel, OSD, colours, Auto Sync, automatic
-/// switching, and its tool contexts as pages of a "TactileBridge" profile (made active). Returns
-/// what was brought over and what was left behind.
 pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, String> {
     let root: Value = serde_json::from_str(text).map_err(|e| format!("not a TactileBridge settings file: {e}"))?;
     if !root.is_object() {
@@ -696,7 +664,6 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
                     invert: boolean(t, "invertDirection").unwrap_or(false),
                 }
                 .sanitized();
-                // an untouched (default) tuning carries nothing to bring over
                 if tuning == Tuning::default() {
                     continue;
                 }
@@ -789,8 +756,6 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
         let mut p = crate::defaults::profiles().into_iter().find(|p| p.name == "Default").unwrap_or_default();
         p.name = unique_name(s, "TactileBridge");
         p.description = "Imported from TactileBridge".into();
-        // TactileBridge's tool layouts take the contexts they cover; the app's own tool pages stay
-        // for the rest (a selected mask, Masking without a tool, …)
         let mut taken: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for (tool, m) in ctx {
             let Some(context) = context_of(tool) else {
@@ -805,7 +770,6 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
                 }
             }
             let encoders = field(m, "encoders").and_then(Value::as_array).cloned().unwrap_or_default();
-            // the Dialpad's encoder 0 is its roller, 1 its big dial
             let slots = ["roller", "dial", "knob.3", "knob.4"];
             for (slot, k) in slots.iter().zip(encoders.iter().filter_map(Value::as_str)) {
                 if let Some(b) = r.note(format!("{tool}: {slot} ({k})"), k) {
@@ -813,9 +777,6 @@ pub fn import_settings(s: &mut SurfaceSettings, text: &str) -> Result<Report, St
                 }
             }
             let name = if tool == "default" { "Tool: Default".to_string() } else { format!("Tool: {tool}") };
-            // TactileBridge's default and Select layouts were its everyday ones (Select is Capture
-            // One's normal cursor): ordinary pages, first, so the Keypad's own page 1 shows them; the
-            // other tools' layouts are tool pages shown by their context
             let everyday = tool == "default" || tool == "Select";
             let page = Page { name: name.clone(), groups: Vec::new(), bindings, auto: !everyday };
             if everyday {
@@ -851,9 +812,6 @@ fn unique_name(s: &SurfaceSettings, base: &str) -> String {
     name
 }
 
-/// Read a Logi profile package (`.lp5`) TactileBridge shipped or the user saved: its pages, with
-/// TactileBridge actions mapped. Keypad profiles (`Loupedeck70`) give key pages, Dialpad profiles
-/// (`Loupedeck71`) dial pages and base buttons; Actions Ring profiles (`Loupedeck72`) both.
 pub fn import_lp5(bytes: &[u8]) -> Result<(Profile, Report), String> {
     let info = crate::zip::read_member(bytes, "ProfileInfo.json")?;
     let text = String::from_utf8_lossy(&info);
@@ -872,10 +830,8 @@ pub fn import_lp5(bytes: &[u8]) -> Result<(Profile, Report), String> {
                     for ctl in page.get("controls").and_then(Value::as_array).into_iter().flatten().take(64) {
                         let Some(id) = ctl.get("controlId").and_then(Value::as_u64) else { continue };
                         let action = ctl.get(if rotate { "rotateAction" } else { "pressAction" }).and_then(Value::as_str).unwrap_or("");
-                        // "$<Plugin>___<Action class>___<key>"
                         let Some(key) = action.rsplit("___").next().filter(|k| !k.is_empty() && *k != action) else { continue };
                         let slot = match (rotate, device, id) {
-                            // Logi's encoder 0 on the Dialpad is the roller, 1 the big dial
                             (true, _, 0) => "roller".to_string(),
                             (true, _, 1) => "dial".to_string(),
                             (true, _, n) => format!("knob.{}", n + 1),
@@ -888,7 +844,6 @@ pub fn import_lp5(bytes: &[u8]) -> Result<(Profile, Report), String> {
                     }
                     let is_pads = !rotate && device == "Loupedeck71";
                     if is_pads {
-                        // the Dialpad's buttons stay put while its dial pages change
                         profile.base.extend(bindings);
                     } else {
                         let group = if rotate { PageGroup::Dials } else { PageGroup::Keys };
@@ -905,7 +860,6 @@ pub fn import_lp5(bytes: &[u8]) -> Result<(Profile, Report), String> {
     Ok((profile, report))
 }
 
-/// The table of every TactileBridge action and where it went (docs, the import dialog).
 pub fn mapping_table() -> Vec<(TbKind, &'static str, Mapped)> {
     ADJUSTMENTS.iter().map(|k| (TbKind::Adjustment, *k, map_key(k))).chain(COMMANDS.iter().map(|k| (TbKind::Command, *k, map_key(k)))).collect()
 }
@@ -984,7 +938,6 @@ mod tests {
         assert!(r.dropped.iter().any(|l| l.from.contains("Draw Annotations")));
         assert!(r.dropped.iter().any(|l| l.from == "Tuning: PenSize"));
         assert!(r.dropped.iter().any(|l| l.from.contains("idleReconcileDelayMs")));
-        // importing twice makes a second profile, it doesn't overwrite the first
         import_settings(&mut s, tb).unwrap();
         assert!(s.profiles.iter().any(|p| p.name == "TactileBridge 2"));
     }
@@ -1038,7 +991,6 @@ mod tests {
         let hdr = p.page("HDR").unwrap();
         assert_eq!(
             (hdr.groups.as_slice(), &hdr.bindings["dial"], &hdr.bindings["roller"]),
-            // encoder 0 (Highlight) is the roller, encoder 1 (Shadow) the big dial
             ([PageGroup::Dials].as_slice(), &Binding::value("light.shadows"), &Binding::value("light.highlights"))
         );
         assert!(import_lp5(b"not a zip").is_err());

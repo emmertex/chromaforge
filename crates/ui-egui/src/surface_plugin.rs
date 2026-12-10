@@ -1,12 +1,3 @@
-//! Installing a surface's plugin into its maker's app from Settings ▸ Controls (the the app
-//! plugin for Logi Options+), and taking it out again.
-//!
-//! The host app supplies a [`PluginInstaller`] (`Services::surface_plugin`; desktop only): it
-//! knows where the maker's app keeps plugins, where the app's copy of the plugin package is,
-//! and how to hand it to the maker's installer. Installing runs off the UI thread with a row in
-//! the activity stack. Commands: `surface.plugin` (status), `surface.installPlugin`,
-//! `surface.uninstallPlugin`.
-
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -17,22 +8,21 @@ use serde_json::{Value, json};
 use crate::LccApp;
 use lcc_surface as ls;
 
-/// Where a surface plugin stands.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginStatus {
-    /// The maker's app, by name ("Logi Options+"), when it is installed on this computer.
+
     pub host: Option<String>,
-    /// The version of the plugin installed there.
+
     pub installed: Option<String>,
-    /// The version of the plugin package that comes with the app (none: this build has none).
+
     pub package: Option<String>,
-    /// Where that package is.
+
     pub package_path: Option<String>,
 }
 
 impl PluginStatus {
-    /// The package is newer than what is installed (or nothing is).
+
     pub fn can_install(&self) -> bool {
         self.host.is_some() && self.package.is_some()
     }
@@ -49,34 +39,25 @@ fn version_key(v: &str) -> Vec<u64> {
     v.split(['.', '-', '+']).map(|p| p.parse::<u64>().unwrap_or(0)).collect()
 }
 
-/// The host app's side: finds and installs a surface plugin. Calls may block (they run on a
-/// worker thread, except `status`, which only looks at files).
 pub trait PluginInstaller: Send + Sync {
-    /// The plugin's name for messages ("the app plugin for Logi Options+").
+
     fn name(&self) -> String;
     fn status(&self) -> PluginStatus;
-    /// Install (or update) the plugin; it connects to the app on `port`. The text says what
-    /// happens next ("Click Continue in Logi Options+…").
+
     fn install(&self, port: u16) -> Result<String, String>;
     fn uninstall(&self) -> Result<String, String>;
-    /// The trust token the installed plugin reads (its data folder), if there is one.
+
     fn plugin_token(&self) -> Option<String> {
         None
     }
-    /// Hand the installed plugin a trust token (`Some`) and the port the app listens on, in
-    /// its data folder, which only this user can read. Only what differs is written.
+
     fn provision(&self, _token: Option<&str>, _port: u16) -> Result<(), String> {
         Ok(())
     }
 }
 
-/// The client id of the the app plugin for Logi Options+.
 pub const LOGI_CLIENT: &str = "logi-plugin";
 
-/// Zero setup for the plugin the app knows how to install: when it is installed for this
-/// user, control surfaces turn on by themselves (unless the user turned them off) and the plugin
-/// is trusted at once, through a token in its data folder (no pairing code to compare). Runs
-/// when the settings load, before the surface listener starts, and after an install.
 pub fn auto_setup(app: &mut LccApp) {
     let Some(i) = installer(app) else { return };
     let status = i.status();
@@ -111,21 +92,19 @@ pub fn auto_setup(app: &mut LccApp) {
     }
 }
 
-/// An install or uninstall on its way.
 pub struct PluginJob {
     rx: Receiver<Result<String, String>>,
     _guard: TaskGuard,
     pub installing: bool,
 }
 
-/// What Settings ▸ Controls shows about the plugin.
 #[derive(Default)]
 pub struct PluginState {
     pub status: Option<PluginStatus>,
-    /// egui time of the last status check (s).
+
     checked_at: f64,
     pub job: Option<PluginJob>,
-    /// The last install / uninstall result.
+
     pub message: Option<Result<String, String>>,
 }
 
@@ -133,7 +112,6 @@ fn installer(app: &LccApp) -> Option<Arc<dyn PluginInstaller>> {
     app.services.surface_plugin.clone()
 }
 
-/// Look at the plugin again (at most every 3 s unless `force`).
 pub fn refresh(app: &mut LccApp, force: bool) {
     let now = app.surface.now();
     if !force && app.surface.plugin.status.is_some() && now - app.surface.plugin.checked_at < 3.0 {
@@ -144,7 +122,6 @@ pub fn refresh(app: &mut LccApp, force: bool) {
     app.surface.plugin.checked_at = now;
 }
 
-/// Start installing (`install`) or removing the plugin on a worker thread.
 pub fn start(app: &mut LccApp, install: bool) -> Result<Value, String> {
     let Some(i) = installer(app) else { return Err(lcc_brand::fill("this {app} can't install surface plugins (desktop only)")) };
     if app.surface.plugin.job.is_some() {
@@ -178,7 +155,6 @@ pub fn start(app: &mut LccApp, install: bool) -> Result<Value, String> {
     Ok(json!({"started": true}))
 }
 
-/// Once per frame: pick up a finished job.
 pub fn poll(app: &mut LccApp) {
     let Some(job) = &app.surface.plugin.job else { return };
     let r = match job.rx.try_recv() {
@@ -195,7 +171,6 @@ pub fn poll(app: &mut LccApp) {
     }
 }
 
-/// `surface.plugin*` commands; `None` for other ids.
 pub fn command(app: &mut LccApp, id: &str) -> Option<Result<Value, String>> {
     Some(match id {
         "surface.plugin" => {

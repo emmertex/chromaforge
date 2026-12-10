@@ -1,21 +1,17 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/observer.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! CIE standard observers and the conversion from spectra to tristimulus.
-//!
-//! An observer bundles the three colour-matching functions. The engine works
-//! with any of the five observers the original tooling supported, because the
-//! choice measurably changes the resulting profile for narrow-band sources.
+//! CIE standard observers and spectral-to-tristimulus integration.
 
 use crate::color::ColorError;
 use crate::data::cmf;
 use crate::linalg::Vec3;
 use crate::spectrum::Spectrum;
 
-/// Canonical observer names, in the order the UI lists them.
+/// Canonical observer names in UI order.
 pub const OBSERVER_NAMES: [&str; 1] = ["1931_2"];
 
-/// The variables `k` in the tristimulus equations, aligned with an observer.
+/// CIE colour-matching functions (`xbar`, `ybar`, `zbar`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Observer {
     name: String,
@@ -25,11 +21,7 @@ pub struct Observer {
 }
 
 impl Observer {
-    /// Build an observer from the standard tables.
-    ///
-    /// Accepts the canonical names plus the historical aliases
-    /// `judd_vos_1978_2` / `juddvos_1978_2`. Names are matched case
-    /// insensitively and `-` is accepted where `_` is used.
+    /// Load observer from `cmf` tables (case-insensitive, `-` -> `_`, optional `cie_` prefix).
     pub fn by_name(name: &str) -> Result<Self, ColorError> {
         let normalized = name.trim().to_ascii_lowercase().replace('-', "_");
         let normalized = normalized.strip_prefix("cie_").unwrap_or(&normalized).to_string();
@@ -58,36 +50,25 @@ impl Observer {
         })
     }
 
-    /// The canonical name this observer was built from.
     pub fn name(&self) -> &str {
         &self.name
     }
 
-    /// The three colour-matching functions, in order.
     pub fn bars(&self) -> [&Spectrum; 3] {
         [&self.xbar, &self.ybar, &self.zbar]
     }
 
-    /// The luminance function.
     pub fn ybar(&self) -> &Spectrum {
         &self.ybar
     }
 
-    /// Scale factor that normalises a reflecting measurement to `Y = 1`.
-    ///
-    /// The engine keeps illuminant spectra on a 0..100 scale, so the reciprocal
-    /// of the luminous integral is what turns raw integrals into tristimulus
-    /// values relative to the illuminant.
+    /// `1 / integral(ybar * illuminant)` (`0.0` if integral is `0.0`).
     pub fn weight(&self, illuminant: &Spectrum) -> f64 {
         let y = self.ybar.multiply_and_integrate(illuminant, -1.0, -1.0);
         if y == 0.0 { 0.0 } else { 1.0 / y }
     }
 
-    /// Tristimulus of a reflecting sample under `illuminant`.
-    ///
-    /// `weight` comes from [`Observer::weight`]; the fixed 0.01 factor keeps
-    /// the result on the engine's internal scale, where an illuminant of 100
-    /// at its peak yields a white with `Y = 1`.
+    /// Reflectance XYZ under `illuminant` with `weight` from [`Observer::weight`] (`0.01` engine scale).
     pub fn spec_to_xyz_ill(&self, sample: &Spectrum, illuminant: &Spectrum, weight: f64) -> Vec3 {
         let reflected = sample.multiplied(illuminant);
         Vec3::new(
@@ -97,7 +78,7 @@ impl Observer {
         )
     }
 
-    /// Tristimulus of a self-luminous spectrum, i.e. an illuminant.
+    /// Self-luminous XYZ at `0.01` engine scale.
     pub fn spec_to_xyz(&self, sample: &Spectrum) -> Vec3 {
         Vec3::new(
             sample.multiply_and_integrate(&self.xbar, -1.0, -1.0) * 0.01,
@@ -107,10 +88,7 @@ impl Observer {
     }
 }
 
-/// A luminous sample measured directly rather than as a reflectance.
-///
-/// Used for emissive targets and for illuminant spectra that were measured in
-/// absolute units.
+/// Normalized emissive XYZ (unit max component, or zero).
 pub fn spec_to_xyz_normalised(observer: &Observer, sample: &Spectrum) -> Vec3 {
     let xyz = observer.spec_to_xyz(sample);
     if xyz.max() == 0.0 { xyz } else { xyz.normalized() }
@@ -126,7 +104,6 @@ mod tests {
             let o = Observer::by_name(n).unwrap_or_else(|e| panic!("{n}: {e}"));
             assert_eq!(o.name(), n);
         }
-        // aliases and case are accepted
         {
             assert!(Observer::by_name("CIE_1931_2").is_ok());
             assert!(Observer::by_name(" 1931-2 ").is_ok());
@@ -142,7 +119,6 @@ mod tests {
             let xyz = o.spec_to_xyz(&e);
             assert!(xyz.is_finite() && xyz.max() > 0.0, "{n}");
             let xy = crate::color::xyz_to_xy(xyz);
-            // Equal-energy white sits at x = y = 1/3 for any reasonable observer.
             assert!((xy[0] - 1.0 / 3.0).abs() < 0.02, "{n}: x={}", xy[0]);
             assert!((xy[1] - 1.0 / 3.0).abs() < 0.02, "{n}: y={}", xy[1]);
         }
@@ -153,7 +129,6 @@ mod tests {
         let o = Observer::by_name("1931_2").unwrap();
         let e = Spectrum::from_uniform(&[1.0; 95], 360.0, 830.0, 5.0);
         let xyz = o.spec_to_xyz(&e);
-        // Tristimulus values carry the engine's fixed 0.01 scale.
         let y = e.multiply_and_integrate(o.ybar(), -1.0, -1.0) * 0.01;
         assert!((xyz[1] - y).abs() < 1.0e-12);
     }
@@ -161,14 +136,11 @@ mod tests {
     #[test]
     fn observer_dependent_weight_normalises_illuminant() {
         let o = Observer::by_name("1931_2").unwrap();
-        // A flat illuminant on the engine's 0..100 scale.
         let e = Spectrum::from_uniform(&[100.0; 95], 360.0, 830.0, 5.0);
         let w = o.weight(&e);
         let sample = Spectrum::from_uniform(&[1.0; 95], 360.0, 830.0, 5.0);
         let xyz = o.spec_to_xyz_ill(&sample, &e, w);
         assert!(xyz.is_finite());
-        // A perfect reflector reproduces the illuminant, and the weight leaves
-        // it at the engine's 0.01 reference scale.
         assert!((xyz[1] - 0.01).abs() < 1.0e-12, "{xyz:?}");
     }
 }

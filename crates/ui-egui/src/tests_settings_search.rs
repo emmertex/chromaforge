@@ -1,7 +1,3 @@
-//! Settings ▸ search: the field over the list of sections finds a section by any text its page
-//! shows (headings, labels, options, hints), in the app's language, and by the id of a control's
-//! command; the open page stays open and marks the matches.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -28,7 +24,6 @@ fn steps(h: &mut Headless, n: usize) {
     }
 }
 
-/// Types `query` into the search field and lets the pages be read.
 fn search(h: &mut Headless, query: &str) {
     h.app.modern_sheets.settings.search = query.to_string();
     steps(h, 12);
@@ -172,7 +167,7 @@ fn reading_the_controls_page_takes_nothing_from_the_device() {
     );
     h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "general"}}), T);
     steps(&mut h, 6);
-    // (the frame that reads the pages: the next one's tick would drop what was armed)
+
     h.app.modern_sheets.settings.search = "memory for caches".into();
     h.step();
     assert!(h.app.surface.editor.touch_find.is_none(), "reading Controls' page didn't arm touch-to-find");
@@ -181,7 +176,7 @@ fn reading_the_controls_page_takes_nothing_from_the_device() {
 #[test]
 fn a_word_without_a_dot_never_finds_a_command_id() {
     let mut h = open("general");
-    // `settings.hdrDisplay` is a control's id on Performance; its page never writes the word as one
+
     search(&mut h, "hdrdisplay");
     assert!(!listed(&h, "performance"), "a word of an id alone finds nothing");
     search(&mut h, "settings.hdrDisplay");

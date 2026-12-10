@@ -1,19 +1,4 @@
-//! Downloading a model's files, only when the user asked for it: from an ordered list of mirrors
-//! (the next one when a mirror fails), resuming partial files, with connect and stall timeouts,
-//! a size cap, progress and cancellation, and checked (exact size, SHA-256 where pinned) before
-//! each file is moved into the model folder. Runs on whatever thread calls [`download`] (the
-//! engine uses a background thread; the UI thread never waits for the network). Pure Rust: the
-//! HTTPS client is rustls with the RustCrypto provider (see [`http`]).
-//!
-//! Files are written to `<name>.part` next to their final place and renamed when verified, so a
-//! model folder never holds a half-written file under a real name, and an interrupted download
-//! resumes from where it stopped. A file that fails its check is deleted, never kept.
-//!
-//! What to download and where from belongs to the caller: it passes the [`FileSpec`]s and the
-//! default mirrors (see [`mirrors`]). `lcc-segment` does so for the SAM 3 weights, which
-//! are never part of the app (SAM License, see docs/ai-masks.md).
-//!
-//! Native only: on wasm32 this crate is empty (the web build downloads no models).
+//! Resumable, SHA-256-verified model downloader over HTTP(S) (native only; empty on wasm32).
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
@@ -31,27 +16,22 @@ use sha2::{Digest, Sha256};
 
 use http::{HttpError, Limits, Url};
 
-/// One file of the model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileSpec<'a> {
     pub name: &'a str,
-    /// Exact size in bytes, when pinned (then the download resumes and is checked against it).
+    /// Pinned byte size (enables resume + size check).
     pub size: Option<u64>,
-    /// SHA-256 (lower-case hex), when pinned.
+    /// Pinned lowercase hex SHA-256.
     pub sha256: Option<&'a str>,
-    /// Largest size accepted when `size` is not pinned.
+    /// Max bytes when `size` is None.
     pub max: u64,
 }
 
-/// Most mirrors used (a hostile list can't make a download loop forever).
 const MAX_MIRRORS: usize = 16;
-/// Redirects followed per request.
 const MAX_REDIRECTS: usize = 8;
 
-/// The mirrors to try, in order: `env`'s (base URLs separated by commas, spaces or newlines), then
-/// the mirrors file's (one base URL per line, `#` comments), then `defaults`; duplicates and
-/// unusable URLs dropped, at most 16. A mirror can be `http(s)://`, `file://<absolute path>` or an
-/// absolute folder path: files from a local folder are copied (then checked like a download).
+/// Ordered, deduplicated mirrors (max 16): `env`, then `file` (`#` comments, <64 KiB), then `defaults`.
+/// Accepts `http(s)://`, `file://<abs>`, or abs dir path.
 pub fn mirrors(env: Option<&str>, file: Option<&Path>, defaults: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut add = |s: &str| {
@@ -75,21 +55,15 @@ pub fn mirrors(env: Option<&str>, file: Option<&Path>, defaults: &[&str]) -> Vec
     out
 }
 
-/// Download settings.
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Longest wait to connect to a mirror.
     pub connect_timeout: Duration,
-    /// Longest wait for the next bytes once connected.
     pub stall_timeout: Duration,
-    /// Tries per mirror and file (each resumes where the last one stopped).
+    /// Retries per mirror/file (resumes).
     pub attempts: u32,
-    /// The environment variable (name after the app prefix, read with `lcc_brand::env`) holding a bearer token, sent to each configured mirror's own host (only over https,
-    /// never to a host a redirect leads to), so list only mirrors that may see it. `None`: nothing is ever sent, so one model's token cannot leak to another's server.
+    /// Env suffix (`lcc_brand::env`) for bearer token; sent only to configured HTTPS mirrors, never across redirects.
     pub token_env: Option<&'static str>,
-    /// Longest time the whole download (every file, mirror and retry) may take; past it the download stops with
-    /// [`DownloadError::TimedOut`], so a server trickling bytes just fast enough to dodge the stall timeout can't
-    /// hold the download forever. `None`: no overall limit.
+    /// Overall deadline across all files/mirrors/retries.
     pub deadline: Option<Duration>,
 }
 
@@ -116,19 +90,13 @@ pub struct Progress {
     pub mirror: String,
 }
 
-/// Why a download failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DownloadError {
-    /// No mirror is configured.
     NoMirrors,
-    /// Invalid filename, size, hash or aggregate bound supplied by the caller.
     Invalid(String),
     Cancelled,
-    /// The download took longer than [`Options::deadline`].
     TimedOut,
-    /// A local file problem (folder not writable, disk full…).
     Disk(String),
-    /// Every mirror failed for `file`; the reason for each.
     AllMirrorsFailed {
         file: String,
         errors: Vec<String>,
@@ -148,7 +116,7 @@ impl std::fmt::Display for DownloadError {
     }
 }
 
-/// One mirror's failure for one file; `Retry` resumes on the same mirror.
+/// `Retry` resumes on the same mirror.
 enum Fail {
     Retry(String),
     NextMirror(String),
@@ -157,8 +125,7 @@ enum Fail {
     Disk(String),
 }
 
-/// Fetch a single file from its exact URL, preserving any query string. The local filename
-/// remains `file.name`; it never comes from redirects or response headers.
+/// Fetch `file` from exact `url` (preserving query string) into `dir/<file.name>`.
 pub fn download_url(
     file: &FileSpec<'_>,
     url: &str,
@@ -170,8 +137,7 @@ pub fn download_url(
     download_source(std::slice::from_ref(file), &[url.to_string()], dir, opts, cancel, progress, true)
 }
 
-/// Download `files` into `dir` from `mirrors` (in order; see [`mirrors`]). Verified files
-/// are kept. `progress` is called as bytes arrive (often: throttle in it).
+/// Download and verify `files` into `dir` from `mirrors` in order. `progress` fires per chunk.
 pub fn download(
     files: &[FileSpec<'_>],
     mirrors: &[String],

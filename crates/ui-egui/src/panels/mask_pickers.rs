@@ -1,8 +1,3 @@
-//! The People and Remembered pickers under Create New Mask's tiles, and Remember as… on a mask:
-//! who a People mask is for (everyone, or one of the faces found on the photo, by name when it
-//! has one) and which parts; a remembered object (`concepts.*`) to select on this photo.
-//!
-//! Behaviour ported from OneSlips' fork (`smart_people.rs`), drawn in the app's own widgets.
 
 use crate::popup_typeahead::PopupItems;
 use lcc_catalog::PhotoId;
@@ -12,11 +7,9 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
 
-/// The People parts offered, in Lightroom's order (none ticked: Entire Person).
 pub(crate) const PEOPLE_PARTS: [&str; 10] =
     ["Entire Person", "Face Skin", "Body Skin", "Hair", "Clothes", "Eyebrows", "Eye Sclera", "Iris and Pupil", "Lips", "Teeth"];
 
-/// The name of the photo's Face region over the face `rect` (normalized), if it has one.
 fn name_at(app: &LccApp, photo: PhotoId, rect: [f64; 4]) -> Option<String> {
     let (cx, cy) = ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0);
     let p = app.session.catalog.photo(photo)?;
@@ -29,9 +22,6 @@ fn name_at(app: &LccApp, photo: PhotoId, rect: [f64; 4]) -> Option<String> {
         .filter(|n| !n.trim().is_empty())
 }
 
-/// The People picker (the People tile was clicked): Everyone or one of the faces on the photo
-/// (left to right, with their names), the parts, and Create Mask. Without the face model it
-/// offers Person 1–4, counted from the left.
 pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     let Some((mut person, mut parts)) = app.ui.people_pick.clone() else { return };
     // "Person 2" on the photo it was picked on is somebody else (or nobody) on another one
@@ -43,12 +33,9 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     let tr = crate::i18n::tr;
     ui.add_space(6.0);
     ui.label(egui::RichText::new(tr("People")).font(t.semibold(12.5)).color(t.text_label));
-    // the faces: known, or asked for once (the AI worker finds them; the panel repaints)
     let asked = app.ui.people_asked.filter(|(p, _)| *p == photo).map(|(_, at)| at.elapsed());
     let faces = match app.session.known_appearance(photo) {
         Some(f) => Some(Ok(f)),
-        // asked and still not there after a while (the worker failed: its message was shown):
-        // people counted from the left
         None if asked.is_some_and(|a| a > std::time::Duration::from_secs(20)) => Some(Err(String::new())),
         None if asked.is_some() => None,
         None => {
@@ -69,7 +56,6 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
         }
         let count = match &faces {
             Some(Ok(f)) => f.len(),
-            // no face model: people counted from the left
             Some(Err(_)) => 4,
             None => 0,
         };
@@ -137,7 +123,6 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
         }
         if create.clicked() {
             let mut p = json!({"kind": "people", "person": person, "parts": parts});
-            // a named face: by name, so a preset made from this mask finds them on other photos
             if let Some(name) = person.checked_sub(1).and_then(|i| names.get(i as usize).cloned().flatten()) {
                 crate::json_set(&mut p, "who", json!({"name": name}));
                 crate::json_set(&mut p, "person", json!(0));
@@ -152,7 +137,6 @@ pub fn people_picker(app: &mut LccApp, ui: &mut egui::Ui, photo: PhotoId) {
     });
 }
 
-/// The Remembered picker: each remembered object, selected on this photo with a click.
 pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     if !app.ui.concept_pick {
         return;
@@ -189,8 +173,6 @@ pub fn concept_picker(app: &mut LccApp, ui: &mut egui::Ui) {
     }
 }
 
-/// A picker's mask: a new one, or (opened from Add / Subtract / Intersect, OneSlips 1138a5edd) a component the
-/// selected mask combines by that op.
 fn add_picked(app: &mut LccApp, mut p: serde_json::Value) -> Result<serde_json::Value, String> {
     match app.mask_pick_op.take().filter(|_| app.session.active_mask.is_some()) {
         Some(op) => {
@@ -201,7 +183,6 @@ fn add_picked(app: &mut LccApp, mut p: serde_json::Value) -> Result<serde_json::
     }
 }
 
-/// Remember as… in a mask's menu: name what the mask selects (`concepts.teach`).
 pub fn remember_item(app: &mut LccApp, ui: &mut egui::Ui, mask: u32) {
     let b = ui.button(crate::i18n::tr("Remember as…"));
     register(ui.ctx(), format!("maskMenu:remember:{mask}"), b.rect);

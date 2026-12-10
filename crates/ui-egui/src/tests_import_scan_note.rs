@@ -1,10 +1,3 @@
-//! The import review says what its scan left out: one line, and only when it left something out.
-//!
-//! * Files in the folder that are not photos (a text file beside the pictures): the review lists
-//!   the pictures and says how many files were skipped.
-//! * A folder tree deeper than a scan goes: the review says that there may be more photos.
-//! * A folder of pictures only: no line at all.
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -20,7 +13,6 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 const STOPPED: &str = "Stopped at the scan limit: there may be more photos";
 
-/// A scratch folder that goes away with the test, however it ends.
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -52,7 +44,6 @@ fn headless() -> Headless {
     Headless::new(app, [1300.0, 900.0], 1.0)
 }
 
-/// File → Import from Folder… for `dir`, and wait for the review to open.
 fn open_review(h: &mut Headless, dir: &Scratch) {
     let r = h.request("engine.execute", json!({"command": "file.addFolder", "params": {"path": dir.0.to_string_lossy()}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -65,12 +56,10 @@ fn review(h: &mut Headless) -> &mut ImportDialog {
     opts
 }
 
-/// The review painted a text that is exactly `line`.
 fn shows(h: &Headless, line: &str) -> bool {
     h.painted_text().iter().any(|t| t == line)
 }
 
-/// The review painted any of the scan's notes.
 fn shows_any_note(h: &Headless) -> bool {
     h.painted_text().iter().any(|t| t.contains(STOPPED) || t.contains("could not be read") || t.contains("skipped (not a supported photo type)"))
 }
@@ -79,7 +68,6 @@ fn has_note_widget(h: &mut Headless) -> bool {
     h.request("ui.widgets", json!({}), T).to_string().contains("label:importScanNote")
 }
 
-/// A text file beside the pictures: the review lists the pictures, and says one file was skipped.
 #[test]
 fn the_review_says_how_many_files_were_skipped() {
     let dir = Scratch::new("skipped");
@@ -96,8 +84,6 @@ fn the_review_says_how_many_files_were_skipped() {
     assert!(has_note_widget(&mut h), "the line is a registered widget");
 }
 
-/// XMP sidecars beside the pictures are read with them, so they are not "skipped": no note for
-/// them, but a text file in the same folder still gets its line.
 #[test]
 fn xmp_sidecars_do_not_make_the_review_say_files_were_skipped() {
     let dir = Scratch::new("sidecars");
@@ -120,7 +106,6 @@ fn xmp_sidecars_do_not_make_the_review_say_files_were_skipped() {
     assert!(shows(&h, "1 file skipped (not a supported photo type)"), "{:?}", h.painted_text());
 }
 
-/// A tree deeper than a scan goes: the review says that there may be more photos.
 #[test]
 fn the_review_says_when_the_scan_stopped_at_its_limit() {
     let dir = Scratch::new("deep");
@@ -138,7 +123,6 @@ fn the_review_says_when_the_scan_stopped_at_its_limit() {
     assert!(shows(&h, STOPPED), "{:?}", h.painted_text());
 }
 
-/// The wording, one part per thing left out, joined into one line; singular and plural.
 #[test]
 fn the_note_names_each_thing_that_was_left_out() {
     let note = |scan_limited, unreadable, unsupported| scan_note(&ImportDialog { scan_limited, unreadable, unsupported, ..Default::default() });

@@ -1,7 +1,3 @@
-//! Portrait retouching (ported from OneSlips): the Edit panel's **Retouch** section, one
-//! sub-section per part of a person (Skin, Blemishes, Teeth), each with its own eye for a
-//! before/after. They run `skin.*`, `spot.findBlemishes` and `retouch.*`; the open MediaPipe models they need are offered in
-//! the AI Models dialog when missing (nothing is downloaded without the person's go-ahead).
 
 use egui::{Align2, RichText, Sense, pos2, vec2};
 use lcc_catalog::PhotoId;
@@ -14,10 +10,8 @@ use crate::icons::{Icon, paint};
 use crate::theme::Tokens;
 use crate::widgets::{register, segmented, text_button};
 
-/// The open models Retouch needs.
 const MODELS: [&str; 2] = ["people", "face"];
 
-/// The Retouch section's body: its sub-sections, folded or open.
 pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
     if sub_header(app, ui, d, "skin", "Skin", d.skin.active(), true) {
         smooth_skin(app, ui, d, id);
@@ -38,12 +32,9 @@ pub fn panel(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: Photo
     ui.add_space(4.0);
 }
 
-/// The sections beyond Skin and Blemishes: (key, title, what it does, what to say when its part
-/// isn't in the photo).
 const PARTS: &[(&str, &str, &str, &str)] =
     &[("teeth", "Teeth", "Whiter, brighter teeth: the yellow is taken out gently.", "No teeth were found in this photo.")];
 
-/// Where a section stands on this photo, in words (`None`: its parts were found, or it is off).
 fn part_status(app: &LccApp, d: &DevelopSettings, id: PhotoId, key: &str, missing: &str) -> Option<String> {
     if !d.retouch.section_active(key) {
         return None;
@@ -69,7 +60,6 @@ fn part_status(app: &LccApp, d: &DevelopSettings, id: PhotoId, key: &str, missin
     })
 }
 
-/// A part's sub-section body: what it does or where it stands, its sliders, the person, Turn Off.
 fn part_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId, key: &str, intro: &str, missing: &str) {
     let status = part_status(app, d, id, key, missing);
     let pending = app.session.retouch_pending(id);
@@ -101,7 +91,6 @@ fn part_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: Photo
         }
         let before = d.retouch.section_active(key);
         super::edit::control(app, ui, d, control, true);
-        // the first move of a slider needs the models: offer them when they are missing
         let now = app.session.develop_of(id).is_some_and(|n| n.retouch.section_active(key));
         if !before && now && lcc_engine::segment::Segmenter::AVAILABLE && missing_model(app).is_some() {
             offer_models(app);
@@ -131,20 +120,16 @@ fn part_body(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: Photo
     ui.add_space(6.0);
 }
 
-/// The first open model Retouch needs that is not installed.
 fn missing_model(app: &LccApp) -> Option<&'static str> {
     MODELS.into_iter().find(|m| !app.session.segmenter.open_model_installed(m))
 }
 
-/// Offer the missing models (the AI Models dialog, which names their size and licence).
 fn offer_models(app: &mut LccApp) {
     if app.ui.dialog.is_none() {
         app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "ai".into() });
     }
 }
 
-/// A sub-section's header: a chevron, its title, a dot while it changes the photo, and (`eye`) its
-/// eye, which switches it off for a before/after. Returns whether it is open.
 fn sub_header(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, key: &str, title: &str, active: bool, eye: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let flyout = format!("retouch.{key}");
@@ -159,7 +144,6 @@ fn sub_header(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, key: &st
     let galley = p.text(pos2(r.left() + 30.0, r.center().y), Align2::LEFT_CENTER, title, t.semibold(12.0), t.text);
     let on = d.section_enabled(key);
     if active {
-        // a dot: this part is being retouched
         p.circle_filled(pos2(galley.right() + 8.0, r.center().y), 3.0, if on { t.accent } else { t.text_disabled });
     }
     if eye && (active || !on) {
@@ -187,8 +171,6 @@ fn note(ui: &mut egui::Ui, text: &str) {
     ui.add(egui::Label::new(RichText::new(tr(text)).size(11.0).color(t.text_dim)).wrap());
 }
 
-/// A command's error, or the `error` its reply carries: when an open model is missing, the dialog
-/// that offers it; otherwise a toast.
 fn report(app: &mut LccApp, ctx: &egui::Context, r: Result<Value, crate::CommandError>) {
     let e = match r {
         Ok(v) => match v.get("error").and_then(Value::as_str) {
@@ -205,7 +187,6 @@ fn report(app: &mut LccApp, ctx: &egui::Context, r: Result<Value, crate::Command
     }
 }
 
-/// Where Smooth Skin stands on this photo, in words (`None`: it is working on the skin found).
 fn status(app: &LccApp, d: &DevelopSettings, id: PhotoId) -> Option<String> {
     let found = d.skin_analysis.as_ref().filter(|a| a.is_for(&d.skin, d.orientation));
     match found {
@@ -219,7 +200,6 @@ fn status(app: &LccApp, d: &DevelopSettings, id: PhotoId) -> Option<String> {
     }
 }
 
-/// The Skin sub-section's body (Smooth Skin and Reduce Shine).
 pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id: PhotoId) {
     let k = d.skin;
     if !k.active() {
@@ -268,7 +248,6 @@ pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id:
         report(app, ui.ctx(), r);
     }
     super::edit::sub_title(ui, "Person");
-    // (All, not Everyone: the longer word overflowed its segment)
     let people = [("All", "0"), ("1", "1"), ("2", "2"), ("3", "3"), ("4", "4")];
     let mut chosen = None;
     padded(ui, |ui| chosen = segmented(ui, "skinPerson", &people, Some(k.person.min(SkinSmoothing::MAX_PERSON) as usize), 5));
@@ -289,7 +268,6 @@ pub fn smooth_skin(app: &mut LccApp, ui: &mut egui::Ui, d: &DevelopSettings, id:
     ui.add_space(6.0);
 }
 
-/// Find Blemishes (in Retouch, next to Smooth Skin): the button and its "Include body skin" option.
 pub fn find_blemishes(app: &mut LccApp, ui: &mut egui::Ui) {
     if text_button(ui, "findBlemishes", "Find Blemishes", false)
         .on_hover_text(tr("Heal the small dark or red spots on the faces' skin; eyes, brows, nostrils and lips are left alone"))

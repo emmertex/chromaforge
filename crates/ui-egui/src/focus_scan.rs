@@ -1,17 +1,11 @@
-//! Keeps the engine's focus-point reader (`focus.pump`), source-colour reader (`sourceColour.pump`) and shared ML indexer (`ml.pump`, which also finishes Auto
-//! Orient runs) going at the pace the face scan uses (nothing new while the user drags, types or scrolls). Their
-//! progress is their rows in the activity stack.
-
 use crate::i18n::{tr, tr_format};
 use crate::json_ext::JsonExt as _;
 use serde_json::{Value, json};
 
 use crate::LccApp;
 
-/// How often a running reader is asked for what it has read (its batches commit from here).
 const BUSY_SECS: f64 = 0.25;
 
-/// Called every frame. Idle, it costs a comparison and wakes nothing; reading, it asks again every [`BUSY_SECS`].
 pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     let pace = crate::panels::faces::background_pace(app, ctx, now);
@@ -32,7 +26,7 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if now >= app.caches.ml_next_pump
         && let Ok(v) = app.session.execute("ml.pump", &json!({"pace": pace}))
     {
-        // (an Auto Orient run turns its photos from here when the last answer is in)
+
         let busy = v.field("orientBusy") == true
             || (v.field("active") == true && (v.field("pendingPhotos").as_u64().unwrap_or(0) > 0 || v.field("inFlight").as_u64().unwrap_or(0) > 0));
         app.caches.ml_next_pump = now + if busy { 0.05 } else { 1.0 };

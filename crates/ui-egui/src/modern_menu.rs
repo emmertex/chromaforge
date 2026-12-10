@@ -1,11 +1,3 @@
-//! The Modern layout's menu (fork-owned): the ☰ button in the top left opens the whole menu bar
-//! across the top, with Shortcuts (Import, Export, Settings) open first and then every menu Classic has (File,
-//! Edit, Library, Photo, Metadata, View, Window, Help), built from the same model
-//! ([`crate::menubar::menu_bar`]) and run the same way. A tap outside, Back or Esc closes it. On a
-//! narrow window the bar scrolls sideways.
-//!
-//! Own design.
-
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
@@ -14,13 +6,10 @@ use crate::modern_dock::glass;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// The first menu, open when the bar opens: the actions people reach for most.
 pub const SHORTCUTS: &str = "Shortcuts";
-/// Shortcuts' items: (key, label).
+
 const SHORTCUT_ITEMS: [(&str, &str); 3] = [("import", "Import…"), ("export", "Export…"), ("settings", "Settings…")];
 
-/// A shortcut's command: Export is the save-and-share sheet where the host keeps a gallery
-/// (Android), else the Export dialog.
 fn shortcut_command(app: &LccApp, key: &str) -> (&'static str, Value) {
     match key {
         "export" if app.services.write_shared.is_some() => ("modern.exportSheet", json!({"on": true})),
@@ -33,16 +22,13 @@ fn shortcut_command(app: &LccApp, key: &str) -> (&'static str, Value) {
 
 const BAR_H: f32 = 40.0;
 
-/// Opens the menu bar on Shortcuts, or closes it.
 pub(crate) fn toggle(app: &mut LccApp) {
     app.ui.modern.menu = if app.ui.modern.menu.is_some() { None } else { Some(SHORTCUTS.to_string()) };
 }
 
-/// Draws the open menu bar from `left` (right of the ☰ button) across the top of `area`.
 pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect, left: f32, top: f32) {
     let Some(open) = app.ui.modern.menu.clone() else { return };
-    // the bar scrolls the open menu's title into view when the open menu changes — not every
-    // frame, which would pull the bar back under a finger that scrolls it away from that title
+
     let fresh = app.ui.modern.menu_scrolled.as_deref() != Some(open.as_str());
     if fresh {
         app.ui.modern.menu_scrolled = Some(open.clone());
@@ -101,22 +87,22 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect, left: f32, top: 
         app.ui.modern.menu = Some(p);
         return;
     }
-    // the open menu's items, under its title
+
     let under = title_rect.map_or(rect.left_bottom(), |r| pos2(r.left(), rect.bottom() + 6.0));
-    // on a phone the menu never grows past the screen (#1288): rows wrap within it instead
+
     let room = (area.width() - 24.0).max(120.0);
     let narrow = room < 440.0;
     let x = under.x.min(area.right() - 12.0 - room.min(260.0)).max(area.left() + 12.0);
     let mut clicked: Option<(String, Value)> = None;
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let drop = egui::Area::new(Id::new("modern-menu-drop")).fixed_pos(pos2(x, rect.bottom() + 6.0)).order(egui::Order::Foreground).show(&ctx, |ui| {
-        // as a menu: rows without button frames, on one line each
+
         ui.style_mut().visuals.button_frame = false;
         ui.style_mut().wrap_mode = Some(if narrow { egui::TextWrapMode::Wrap } else { egui::TextWrapMode::Extend });
         if narrow {
             ui.set_max_width((area.right() - 12.0 - x).max(120.0));
         }
-        // its submenus (popups of their own) take the same glass
+
         let v = &mut ui.style_mut().visuals;
         v.window_fill = t.chrome.gamma_multiply(0.94);
         v.window_stroke = Stroke::new(1.0, Color32::from_white_alpha(28));
@@ -128,7 +114,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect, left: f32, top: 
             .corner_radius(14.0)
             .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
-                // (scrolls, with arrows, when it doesn't fit under the bar)
+
                 crate::menu_level::level(ui, 1, Some(rect.bottom() + 6.0), |ui| {
                     if open == SHORTCUTS {
                         shortcuts(app, ui, &t, &mut clicked);
@@ -146,7 +132,7 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, area: Rect, left: f32, top: 
         }
         return;
     }
-    // a tap anywhere else closes it (a submenu's popup counts as inside)
+
     let tapped_away = ctx.input(|i| i.pointer.any_click())
         && !egui::Popup::is_any_open(&ctx)
         && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|p| !rect.contains(p) && !drop.response.rect.contains(p) && !over_button(app, p));
@@ -159,13 +145,12 @@ fn over_button(app: &LccApp, p: egui::Pos2) -> bool {
     app.widgets.iter().any(|(w, r)| w == "modern:menu" && r.contains(p))
 }
 
-/// Shortcuts first, then the menu bar's titles.
 pub(crate) fn menu_titles(app: &LccApp) -> Vec<String> {
     std::iter::once(SHORTCUTS.to_string()).chain(crate::menubar::menu_bar(app).into_iter().map(|(title, _)| title)).collect()
 }
 
 fn shortcuts(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, clicked: &mut Option<(String, Value)>) {
-    // while the histogram is hidden in Develop, the way back is here too
+
     let hidden = app.ui.module != crate::module::ModuleId::Library && !crate::modern::histogram_shown(app);
     let extra = hidden.then_some(("histogram", "Show Histogram"));
     for (key, label) in SHORTCUT_ITEMS.into_iter().chain(extra) {

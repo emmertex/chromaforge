@@ -1,5 +1,4 @@
 //! The Compact bottom bar's own controls (ported from OneSlips): the Auto Sync switch at its right
-//! end. Classic keeps its bar as it was.
 
 use serde_json::json;
 
@@ -30,10 +29,6 @@ fn click(h: &mut Headless, id: &str) {
     h.step();
 }
 
-/// Compact: the bottom bar carries an Auto Sync switch in the grid and in Detail, with its name whenever the name
-/// fits next to the bar's other items (it needed a 1600-point bar before, the window less its side panels, so it
-/// never showed); a click turns Auto Sync on and off, the same switch as Edit ▸ Auto Sync. Classic keeps its bottom
-/// bar: Auto Sync stays under the Edit panel only.
 #[test]
 fn the_compact_bottom_bar_auto_sync_switch_shows_its_name_and_turns_it_on_and_off() {
     let bare = 22.0 + 14.0;

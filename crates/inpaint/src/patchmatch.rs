@@ -1,29 +1,22 @@
 //! Hole filling for Spot Healing: patch-based completion, proximity match and texture synthesis.
 //!
-//! * [`complete`], content-aware fill: the multi-scale "space-time completion" EM scheme of
-//!   Y. Wexler, E. Shechtman, M. Irani, *Space-Time Completion of Video*, IEEE TPAMI 2007, with the
-//!   nearest-neighbour field computed by C. Barnes, E. Shechtman, A. Finkelstein, D. B. Goldman,
-//!   *PatchMatch: A Randomized Correspondence Algorithm for Structural Image Editing*, SIGGRAPH 2009
-//!   (random init, propagation, exponentially shrinking random search). Each EM iteration finds, for
-//!   every patch overlapping the hole, its most similar fully-known patch, then re-estimates hole
-//!   pixels by a similarity-weighted vote of the overlapping matches. Coarse-to-fine over an image
-//!   pyramid (the coarsest level is initialised by membrane interpolation), so large holes stay cheap.
-//!   With [`CompleteParams::structure`] on, lines crossing the hole ([`crate::structure`]) add guide
-//!   channels to the patch distance and line-continuation candidates to PatchMatch at every level.
-//!   [`Guide::exclude`] keeps chosen pixels out of every source patch (exclusion is propagated to
-//!   coarser levels conservatively).
-//! * `best_offset` (PhotoCraft only), proximity match: the single displacement whose surrounding ring best matches the
-//!   ring around the hole (sum of squared differences), i.e. an automatic Healing Brush source.
-//! * `synthesize` (PhotoCraft only), create texture: patch-based texture synthesis in the style of A. Efros,
-//!   W. Freeman, *Image Quilting for Texture Synthesis and Transfer*, SIGGRAPH 2001 (blocks picked from
-//!   random candidates by overlap error, feathered overlap instead of a min-cut seam).
+//! * [`complete`]: multi-scale EM completion (Wexler, Shechtman, Irani, *Space-Time Completion of
+//!   Video*, TPAMI 2007), nearest-neighbour field via PatchMatch (Barnes et al., SIGGRAPH 2009:
+//!   random init, propagation, shrinking random search). Each EM iteration matches every
+//!   hole-overlapping patch to its best fully-known patch and re-estimates hole pixels by a
+//!   similarity-weighted vote; coarse-to-fine over a pyramid (membrane init at the coarsest).
+//!   [`CompleteParams::structure`] adds line guide channels and candidates ([`crate::structure`]);
+//!   [`Guide::exclude`] keeps pixels out of every source patch (propagated conservatively).
+//! * `best_offset` (PhotoCraft only): proximity match — the displacement whose surrounding ring
+//!   best matches the ring around the hole (automatic Healing Brush source).
+//! * `synthesize` (PhotoCraft only): Efros/Freeman *Image Quilting*, SIGGRAPH 2001.
 //!
 //! Ported from PhotoCraft's `algo::inpaint` (MIT OR Apache-2.0); its proximity match and texture
 //! synthesis are left out.
 //!
-//! All functions take interleaved `w × h × ch` normalised floats (any colour model/depth) and a
-//! `w × h` hole mask, and return a full buffer equal to the input outside the hole. They are
-//! deterministic (fixed-seed hash RNG, results independent of thread count).
+//! Interleaved `w × h × ch` normalised floats (any colour model/depth) plus a `w × h` hole mask;
+//! the output equals the input outside the hole. Deterministic (fixed-seed hash RNG,
+//! thread-count independent).
 
 use crate::Cancelled;
 use crate::membrane::membrane_fill;
@@ -90,9 +83,8 @@ impl Default for CompleteParams {
 /// Extra inputs for [`complete_guided`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Guide<'a> {
-    /// `w × h` pixels that must never be copied from (other removed areas, faces, …). They are not
-    /// filled: they come back unchanged, and they are not used as context for matching either. No
-    /// source patch, at any pyramid level, contains an excluded pixel.
+    /// `w × h` pixels never copied from (other removed areas, faces, …): not filled, not matching
+    /// context, and no source patch at any level contains one.
     pub exclude: Option<&'a [bool]>,
 }
 
@@ -509,9 +501,9 @@ fn complete_inner(
         exts.push(ext);
     }
     let nlev = levels.len();
-    // Structure pass: straight lines crossing the hole, found once, on the finest level where the
-    // hole spans at most `DETECT_EXTENT` pixels (big holes: a coarser level, much cheaper, and the
-    // line's long support keeps the fit precise), in full-resolution coordinates.
+    // Structure pass: lines crossing the hole, found once on the finest level whose hole spans at
+    // most `DETECT_EXTENT` px (coarser for big holes: cheaper, and long support keeps the fit
+    // precise), in full-resolution coordinates.
     let lines = if p.structure > 0.0 && p.structure.is_finite() {
         let ld = exts.iter().position(|e| *e <= DETECT_EXTENT).unwrap_or(nlev - 1);
         match levels.get(ld) {
@@ -695,13 +687,12 @@ fn complete_inner(
     Ok(prev.map(|(_, _, img)| img))
 }
 
-/// Seamless edges (in the spirit of P. Pérez, M. Gangnet, A. Blake, *Poisson Image Editing*,
-/// SIGGRAPH 2003, applied as a membrane correction). `out` was completed over `wide` (the hole and a
-/// ring of known pixels around it), so on that ring it can be compared with the photo: the
-/// mismatch (smoothed along the ring, so the photo's grain is not copied in) is spread smoothly over
-/// the hole and added, and the ring gets the photo's pixels back. A copied block whose far end did not
-/// match the photo (a band continued from one side of a long hole) then meets it without a hard,
-/// straight seam, while a fill that already matches (the mismatch is zero) is left as it is.
+/// Seamless edges, in the spirit of Poisson image editing (Pérez, Gangnet, Blake, SIGGRAPH 2003)
+/// as a membrane correction. `out` was completed over `wide` (hole + a ring of known pixels), so
+/// the ring exposes the fill's mismatch with the photo; that mismatch (smoothed along the ring so
+/// grain is not copied in) is spread over the hole by membrane interpolation and added, and the
+/// ring is restored to the photo. Bands continued across a long hole then meet without a hard
+/// straight seam; a fill that already matches is unchanged.
 pub fn seam_blend(w: usize, h: usize, ch: usize, orig: &[f32], out: &mut [f32], hole: &[bool], wide: &[bool]) {
     let n = w * h;
     if hole.len() != n || wide.len() != n || orig.len() != n * ch || out.len() != n * ch || ch == 0 {

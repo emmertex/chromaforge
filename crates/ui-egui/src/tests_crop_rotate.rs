@@ -1,6 +1,3 @@
-//! Rotating in the crop tool (issue #534): outside the crop box the pointer shows that a drag
-//! rotates, a drag shows the angle as it changes, and the Straighten value takes an exact angle.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -13,7 +10,7 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 fn crop_tool() -> Headless {
     let mut session = lcc_engine::Session::with_demo();
-    // newest first, the newest photo open: written around it
+
     session.execute("library.sort", &json!({"ascending": false})).unwrap();
     session.selection = lcc_engine::Selection::single(session.visible_cloned()[0]);
     let app = LccApp::new(session, Services { png: None, ..Default::default() });
@@ -26,7 +23,6 @@ fn crop_tool() -> Headless {
     h
 }
 
-/// Issue #297: a double-click on the photo finishes Guided Upright, as it finishes the crop tool.
 #[test]
 fn double_click_finishes_guided_upright() {
     let mut h = crop_tool();
@@ -52,8 +48,6 @@ fn angle(h: &Headless) -> f64 {
     h.app.session.catalog.photo(id).expect("the photo").develop.crop.geometry.angle
 }
 
-/// The crop box lies inside the rotated photo (issue #742: a typed or slid angle shrinks it to fit,
-/// as the rotate handle does).
 fn crop_fits(h: &Headless) -> bool {
     let id = h.app.session.active().expect("a photo");
     let p = h.app.session.catalog.photo(id).expect("the photo");
@@ -69,10 +63,6 @@ fn hover(h: &mut Headless, p: egui::Pos2) {
     h.settle(SETTLE);
 }
 
-/// The pointer in the crop tool, in one session. Outside the crop box, where a drag rotates, it is a curved double
-/// arrow drawn at the pointer (no system cursor has one); inside it is the move cursor. A drag outside rotates and
-/// shows the angle next to the pointer until released; closing the tool mid-rotation (Return) leaves nothing
-/// behind; with ⌘ held a drag draws a level line, so the pointer is the crosshair.
 #[test]
 fn the_pointer_shows_rotation_outside_the_box_and_the_angle_while_rotating() {
     let mut h = crop_tool();
@@ -96,7 +86,6 @@ fn the_pointer_shows_rotation_outside_the_box_and_the_angle_while_rotating() {
     h.settle(SETTLE);
     assert!(!has(&h, "cropAngleReadout"), "and gone once released");
 
-    // a rotation cut short: reopened, the box shows the move pointer and no angle
     let r = h.request("ui.pointer", rotate, T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -123,7 +112,6 @@ fn the_pointer_shows_rotation_outside_the_box_and_the_angle_while_rotating() {
     assert!(!has(&h, "cropRotateCursor"), "no rotation glyph with ⌘ held");
 }
 
-/// Click the Angle value, clear what is there and type `text` (not yet applied).
 fn type_angle(h: &mut Headless, text: &[&str]) {
     let r = h.request("ui.clickWidget", json!({"id": "sliderValue:crop.angle"}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -146,10 +134,6 @@ fn key(h: &mut Headless, key: &str) {
     h.settle(SETTLE);
 }
 
-/// The Crop panel's Angle value, in one session: it takes an exact angle as people type it (a decimal comma, a
-/// degree sign, past ±45° held at the limit) and shrinks the crop to fit (issue #742); typing applies once, on
-/// Return or on leaving the field, as one undo step, and Esc gives it up; it writes a sign on a turned angle; a
-/// drag on it is one undo step.
 #[test]
 fn the_angle_field_takes_typed_angles_and_applies_them_once() {
     let mut h = crop_tool();
@@ -159,7 +143,7 @@ fn the_angle_field_takes_typed_angles_and_applies_them_once() {
         assert!((angle(&h) - want).abs() < 1e-9, "{typed:?}: want {want}, got {}", angle(&h));
         assert!(crop_fits(&h), "{typed:?}: the Angle field shrinks the crop to fit the photo");
     }
-    // one key at a time: no undo step or render per keystroke, no half-typed angles (-3° on the way to -3.25°)
+
     type_angle(&mut h, &[]);
     let (before, undo) = (angle(&h), h.app.session.undo.len());
     for ch in ["-", "3", ".", "2", "5"] {
@@ -171,26 +155,26 @@ fn the_angle_field_takes_typed_angles_and_applies_them_once() {
     key(&mut h, "Enter");
     assert!((angle(&h) + 3.25).abs() < 1e-9, "applied on Return: {}", angle(&h));
     assert_eq!(h.app.session.undo.len(), undo + 1, "as one undo step");
-    // Esc gives up the typed angle and only leaves the field
+
     type_angle(&mut h, &["7"]);
     let (before, undo) = (angle(&h), h.app.session.undo.len());
     key(&mut h, "Escape");
     assert_eq!((angle(&h), h.app.session.undo.len()), (before, undo), "Esc applied nothing");
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Crop, "and only left the field");
-    // leaving another way (Tab) applies, as Return does
+
     type_angle(&mut h, &["4.5"]);
     let undo = h.app.session.undo.len();
     key(&mut h, "Tab");
     assert!((angle(&h) - 4.5).abs() < 1e-9, "applied on leaving: {}", angle(&h));
     assert_eq!(h.app.session.undo.len(), undo + 1, "leaving is one undo step");
-    // the field writes the angle as the readout does: its number follows its label (its "°" is painted on its own)
+
     let r = h.request("engine.execute", json!({"command": "crop.straighten", "params": {"angle": 2.5}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     let texts = h.painted_text();
     let field = texts.iter().position(|t| t == "Angle").and_then(|i| texts.get(i + 1));
     assert_eq!(field.map(String::as_str), Some("+2.50"), "{texts:?}");
-    // a drag on the value is one undo step, like the slider
+
     let undo = h.app.session.undo.len();
     let r = h.request("ui.dragWidget", json!({"id": "sliderValue:crop.angle", "dx": 40.0, "dy": 0.0, "steps": 6}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -199,7 +183,6 @@ fn the_angle_field_takes_typed_angles_and_applies_them_once() {
     assert_eq!(h.app.session.undo.len(), undo + 1, "one step for the whole drag");
 }
 
-/// The angle next to the pointer reads like the Straighten value, in degrees.
 #[test]
 fn the_angle_reads_like_the_straighten_value() {
     use crate::panels::detail::crop_angle_label;
@@ -209,8 +192,6 @@ fn the_angle_reads_like_the_straighten_value() {
     assert_eq!(crop_angle_label(-0.001), "0.00°", "no minus zero, and every zero the same");
 }
 
-/// Rotating with the pointer at the canvas's corner keeps the angle readout on the canvas (and so
-/// on screen), rather than spilling past its edge.
 #[test]
 fn the_readout_stays_on_the_canvas() {
     let mut h = crop_tool();
@@ -229,8 +210,6 @@ fn the_readout_stays_on_the_canvas() {
     assert!(canvas.contains_rect(readout), "{readout:?} in {canvas:?}");
 }
 
-/// Rotating in the margin beside a narrow photo keeps the readout next to the pointer: it is kept
-/// on the canvas, not pinned to the photo's edge.
 #[test]
 fn the_readout_follows_the_pointer_in_the_margin() {
     let mut h = crop_tool();
@@ -250,7 +229,6 @@ fn the_readout_follows_the_pointer_in_the_margin() {
     assert!(readout.distance_to_pos(at) < 60.0, "{readout:?} near {at:?}");
 }
 
-/// Placing the readout never panics, whatever the bounds (a NaN or an empty rect).
 #[test]
 fn placing_the_readout_never_panics() {
     use crate::panels::detail::readout_rect;
@@ -263,8 +241,6 @@ fn placing_the_readout_never_panics() {
     assert_eq!(r.size(), size);
 }
 
-/// A move or resize drag keeps its own pointer when it runs past the box (the box stops at the
-/// photo's edge): the rotation glyph would say the drag rotates.
 #[test]
 fn moving_the_box_never_shows_rotation() {
     let mut h = crop_tool();
@@ -280,9 +256,6 @@ fn moving_the_box_never_shows_rotation() {
     assert_eq!(angle(&h), 0.0, "nothing rotated");
 }
 
-/// The crop tool is Lightroom Classic's Crop & Straighten drawer: Aspect and its lock, Angle with
-/// the straighten tool and Auto, Constrain to Image, Reset and Close, plus rotate and flip buttons
-/// (issue #705; also in the Photo menu). The guide overlays stay in the View menu.
 #[test]
 fn the_crop_tool_is_lightroom_classics_drawer() {
     let mut h = crop_tool();
@@ -299,7 +272,7 @@ fn the_crop_tool_is_lightroom_classics_drawer() {
     assert_ne!(flipped(&h), before, "the drawer's Flip Horizontal flips the photo");
     let r = h.request("engine.execute", json!({"command": "view.cropOverlay"}), T);
     assert_eq!(r["ok"], true, "{r}");
-    // Close leaves the crop tool for the Edit panel
+
     let r = h.request("ui.clickWidget", json!({"id": "button:cropClose"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -311,8 +284,6 @@ fn crop_rect(h: &Headless) -> lcc_geom::Rect {
     h.app.session.catalog.photo(id).expect("the photo").develop.crop.geometry.rect
 }
 
-/// Press where the pointer shows the resize cursor for the left edge handle, `dx` px from the
-/// edge, and drag on by `step` px per event: the drag must resize, as the cursor said (issue #1930).
 fn drag_left_handle(dx: f32, step: f32) -> Headless {
     let mut h = crop_tool();
     let img = h.app.image_rect.expect("the photo on screen");
@@ -328,7 +299,6 @@ fn drag_left_handle(dx: f32, step: f32) -> Headless {
     h
 }
 
-/// Just outside the box, inside the handle's reach: the drag resizes, it does not rotate.
 #[test]
 fn a_drag_from_just_outside_a_handle_resizes_not_rotates() {
     let h = drag_left_handle(-8.0, -3.0);
@@ -336,7 +306,6 @@ fn a_drag_from_just_outside_a_handle_resizes_not_rotates() {
     assert!(!has(&h, "cropAngleReadout"), "no rotation under way");
 }
 
-/// Just inside the box, inside the handle's reach: the drag moves the left edge, not the box.
 #[test]
 fn a_drag_from_just_inside_a_handle_resizes_not_moves() {
     let h = drag_left_handle(8.0, 3.0);
@@ -345,25 +314,22 @@ fn a_drag_from_just_inside_a_handle_resizes_not_moves() {
     assert!((r.x1 - 1.0).abs() < 1e-6, "the right edge stays: {r:?}");
 }
 
-/// Upright and the transform sliders are the Edit panel's Transform section, as Lightroom Classic's
-/// Transform panel, after the lens corrections: `section.geometry` opens it, and an Upright mode
-/// set there applies.
 #[test]
 fn transform_is_a_section_of_the_edit_panel() {
     let mut h = crop_tool();
     assert!(!has(&h, "button:upright-auto"), "not in the crop tool");
-    // (⌥-click's solo: only Transform open, so its rows are on screen)
+
     let r = h.request("engine.execute", json!({"command": "section.geometry", "params": {"solo": true}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Edit);
-    // the section's rows can sit below the fold (more sections above it): scroll the panel to them
+
     if let Some((_, panel)) = h.app.widgets.iter().find(|(w, _)| w == "panel:right_panel").cloned() {
         h.request("ui.move", json!({"x": panel.center().x, "y": panel.center().y}), T);
         h.request("ui.scroll", json!({"dy": -300.0}), T);
         h.settle(SETTLE);
     }
-    // (Guided: the other modes analyse the photo's pixels, which this harness doesn't decode)
+
     let r = h.request("ui.clickWidget", json!({"id": "button:upright-guided"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
@@ -371,8 +337,6 @@ fn transform_is_a_section_of_the_edit_panel() {
     assert_eq!(h.app.session.develop_of(id).map(|d| d.geometry.upright), Some(lcc_develop::Upright::Guided));
 }
 
-/// Auto on a photo without a horizon or plumb lines says so, instead of leaving the photo as it is
-/// without a word.
 #[test]
 fn auto_straighten_says_when_it_finds_nothing() {
     let dir = lcc_testkit::TempDir::new("lc-ui-auto-straighten");
@@ -399,9 +363,6 @@ fn auto_straighten_says_when_it_finds_nothing() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// Note 5 of 2026-10-31: every C (Crop on / off) rendered the loupe again, though the edit did
-/// not change. The renderer keeps the last full-quality whole-frame renders: C off → on → off with
-/// the edit unchanged shows them at once and asks for no render; an edit renders again.
 #[test]
 fn crop_on_and_off_with_an_unchanged_edit_renders_nothing_again() {
     use crate::render::Slot;
@@ -431,8 +392,6 @@ fn crop_on_and_off_with_an_unchanged_edit_renders_nothing_again() {
     assert!(h.app.renderer.main_requested > before, "an edit renders");
 }
 
-/// Issue #861: the drawer's Extend Past the Edge lets the crop reach past the photo, and Fill Edges ▸ Content-Aware
-/// fills it in the background, landing on the photo as one undo step; Clear Fill takes it away.
 #[test]
 fn the_drawer_extends_the_crop_and_fills_its_edges() {
     let mut h = crop_tool();
@@ -450,7 +409,7 @@ fn the_drawer_extends_the_crop_and_fills_its_edges() {
     let r = h.request("ui.clickWidget", json!({"id": "button:fillEdgesContentAware"}), T);
     assert_eq!(r["ok"], true, "{r}");
     let filled = |h: &Headless| h.app.session.catalog.photo(id).is_some_and(|p| p.develop.edge_fill.is_some());
-    // (the fill runs on its own thread: slow on a loaded machine)
+
     let t0 = std::time::Instant::now();
     while t0.elapsed() < SETTLE {
         if filled(&h) {
@@ -459,7 +418,7 @@ fn the_drawer_extends_the_crop_and_fills_its_edges() {
         h.settle(Duration::from_millis(200));
     }
     assert!(filled(&h), "the fill landed on the photo");
-    // (said as it lands, never as a failure; how long the toast stays depends on the machine's speed)
+
     assert!(!h.app.ui.toasts.iter().any(|t| t.text.contains("failed")), "{:?}", h.app.ui.toasts);
     h.settle(SETTLE);
     let r = h.request("ui.clickWidget", json!({"id": "button:fillEdgesClear"}), T);

@@ -429,7 +429,6 @@ pub(crate) struct CameraColourModel<'a> {
     pub wb: [f32; 3],
     /// White-balanced camera RGB → linear Rec.2020: the camera matrix, or a look fitted to the camera's JPEG on top.
     pub matrix: lcc_color::Mat3,
-    /// Baseline exposure, as a gain.
     pub gain: f32,
     /// A DNG profile's hue/saturation map and look table.
     pub tables: Option<&'a lcc_raw::profile::ProfileTables>,
@@ -1575,7 +1574,6 @@ pub fn fs_preview_loader() -> PreviewLoader {
 /// What [`preview_window`] read from a file, so a caller can see what a preview cost.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PreviewRead {
-    /// Bytes read.
     pub read: u64,
     /// The file's size.
     pub total: u64,

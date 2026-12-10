@@ -1,23 +1,5 @@
-//! The 45 MP export benchmark of issue #1377 (`cargo xtask bench`'s `export45` probe): a batch of 45 MP raws exported
-//! as the Export dialog runs them (JPEG quality 90, sRGB, photos side by side), at a 2048 px long edge and at full
-//! size, on the CPU and (when there is an adapter) the GPU. For each it prints, per photo:
-//!
-//! - wall time and process CPU time,
-//! - peak memory (the process's peak resident set; macOS and Linux),
-//! - GPU busy: the share of the wall time the GPU had work in flight (`lcc_gpu::busy`, an upper bound on the time
-//!   the device itself worked),
-//! - per-stage time (`lcc_pipeline::meter`): each stage's time summed over every lane, per photo, so the stages of
-//!   photos side by side add up (stage-seconds, not wall time). `export decode` is the whole source load (file read,
-//!   raw decode, both repair passes, starting colour, binning or demosaic, colour finish), the `raw …` rows split it.
-//!
-//! `cargo run --release -p lcc-engine --example export45_bench -- [--photos N] [--lanes N] [--sizes 2048,full]
-//! [--cpu-only] [--dir DIR | FILES…]`
-//!
-//! Without files it writes `N` (default 6) synthetic 45 MP (8256 × 5504) Bayer DNGs, lossless-JPEG compressed, with
-//! fine detail, noise and some hot photosites, to `target/bench/export45/` (kept for the next run). Those decode far
-//! faster than a Nikon HE\* NEF (no JPEG XS): pass real raws (`--dir` or files) to measure a camera's decode.
-//! Each scenario runs in a child process of its own, so peak memory is that scenario's; one photo is exported first,
-//! untimed, to start the GPU and compile its kernels.
+//! 45 MP export benchmark (`cargo xtask bench` `export45` probe): CPU vs GPU at 2048px and full size.
+//! Usage: `cargo run --release -p lcc-engine --example export45_bench -- [--photos N] [--lanes N] [--sizes 2048,full] [--cpu-only] [--dir DIR | FILES...]`
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};

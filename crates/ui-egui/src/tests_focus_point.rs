@@ -1,6 +1,4 @@
-//! Headless tests of the camera's focus point (#1480): View ▸ Focus Point draws the box where the
-//! camera focused, through the user's rotation and crop; Toggle Zoom (Z) centres on it; the Info panel
-//! names the focus mode.
+//! Headless tests of focus point overlay, zoom-to-focus, and Info row (#1480).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,7 +23,6 @@ fn focus(x0: f64, y0: f64, x1: f64, y1: f64) -> FocusPoint {
     }
 }
 
-/// The demo library in Detail with the Info panel, its first photo active and given `f` as its focus point.
 fn detail_with_focus(f: Option<FocusPoint>) -> (Headless, PhotoId) {
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     app.ui.settings.gpu = false;
@@ -53,20 +50,17 @@ fn run(h: &mut Headless, cmd: &str, params: serde_json::Value) -> serde_json::Va
     r["result"].clone()
 }
 
-/// Where `(x, y)` (fractions of the drawn photo) is on screen.
+/// Screen pos for normalized photo coords `(x, y)`.
 fn on_image(h: &Headless, x: f32, y: f32) -> egui::Pos2 {
     let img = h.app.image_rect.expect("the photo is drawn");
     egui::pos2(img.left() + x * img.width(), img.top() + y * img.height())
 }
 
-/// One session, several steps; each step was a test of its own and says what it checks.
 #[test]
 fn the_overlay_draws_on_the_focus_point_follows_rotation_and_shows_in_compare_and_survey() {
     let (mut h, id) = detail_with_focus(Some(focus(0.20, 0.30, 0.26, 0.36)));
-    // the overlay draws on the focus point and follows rotation
     {
         assert!(widget(&h, "canvas:focusPoint").is_none(), "off by default");
-        // the Info panel names how the camera focused
         assert!(widget(&h, "info:focus").is_some(), "no Focus row in the Info panel");
         assert_eq!(run(&mut h, "view.focusPoint", json!({}))["on"], true);
         let b = widget(&h, "canvas:focusPoint").expect("the focus box is drawn");
@@ -74,16 +68,14 @@ fn the_overlay_draws_on_the_focus_point_follows_rotation_and_shows_in_compare_an
         assert!((b.center() - want).length() < 1.5, "box at {:?}, want {want:?}", b.center());
         let img = h.app.image_rect.unwrap();
         assert!((b.width() - 0.06 * img.width()).abs() < 1.5, "{b:?} in {img:?}");
-        // Rotate Right turns the photo 90° clockwise: the upright point (x, y) is drawn at (1 − y, x)
+        // 90° CW: (x, y) -> (1 - y, x)
         run(&mut h, "photo.rotateRight", json!({}));
         let b = widget(&h, "canvas:focusPoint").expect("still drawn after rotating");
         let want = on_image(&h, 0.67, 0.23);
         assert!((b.center() - want).length() < 1.5, "rotated box at {:?}, want {want:?}", b.center());
-        // and the command turns it off again
         assert_eq!(run(&mut h, "view.focusPoint", json!({"on": false}))["on"], false);
         assert!(widget(&h, "canvas:focusPoint").is_none());
     }
-    // compare and survey draw each photos focus point
     {
         let other = h.app.session.visible_cloned().get(1).copied().expect("a second photo");
         run(&mut h, "view.focusPoint", json!({"on": true}));
@@ -106,14 +98,11 @@ fn toggle_zoom_centres_on_the_focus_point() {
     assert!(matches!(h.app.ui.zoom, Zoom::Percent(_)), "{:?}", h.app.ui.zoom);
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.72).abs() < 1e-3 && (v - 0.23).abs() < 1e-3, "pan {u} {v}");
-    // the zoomed view is centred on it (the canvas centre shows the focus point)
     let canvas = h.app.canvas_rect.expect("canvas");
     let at = on_image(&h, 0.72, 0.23);
     let img = h.app.image_rect.unwrap();
-    // (unless the photo's edge stops the pan: here the point is well inside, so it is centred)
     assert!(img.width() > canvas.width(), "zoomed in");
     assert!((at.x - canvas.center().x).abs() < 3.0, "{at:?} vs {:?}", canvas.center());
-    // Z again: back to Fit; with Zoom to Focus Point off, Z keeps the current pan
     run(&mut h, "view.zoomToggle", json!({}));
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     assert_eq!(run(&mut h, "view.zoomToFocus", json!({}))["on"], false);
@@ -134,24 +123,20 @@ fn without_a_focus_point_zoom_and_info_are_unchanged() {
     assert_eq!(h.app.ui.pan, (0.4, 0.6), "no focus point: Z zooms where it did before");
 }
 
-/// The box maps through the crop (and a point cropped away gives no box, so Z zooms as before).
 #[test]
 fn focus_box_follows_the_crop_and_drops_a_point_cropped_away() {
     let mut p = Photo::new(PhotoId(1), Source::Demo { scene: 1 }, "a.jpg", "JPEG", 6000, 4000, "2026-10-13T00:00:00");
     p.meta.focus = Some(focus(0.70, 0.45, 0.80, 0.55));
     let b = crate::panels::detail::focus_box(&p).expect("box");
     assert!((b.x0 - 0.70).abs() < 1e-9 && (b.y1 - 0.55).abs() < 1e-9, "{b:?}");
-    // keep the right half: x 0.5..1 becomes 0..1
     let mut d = (*p.develop).clone();
     d.crop.geometry.rect = lcc_geom::Rect { x0: 0.5, y0: 0.0, x1: 1.0, y1: 1.0 };
     p.develop = Arc::new(d.clone());
     let b = crate::panels::detail::focus_box(&p).expect("box");
     assert!((b.x0 - 0.40).abs() < 1e-6 && (b.x1 - 0.60).abs() < 1e-6, "{b:?}");
-    // keep the left half: the point is gone
     d.crop.geometry.rect = lcc_geom::Rect { x0: 0.0, y0: 0.0, x1: 0.5, y1: 1.0 };
     p.develop = Arc::new(d);
     assert!(crate::panels::detail::focus_box(&p).is_none());
-    // a zero-size photo or a garbage box never panics
     let mut z = Photo::new(PhotoId(2), Source::Demo { scene: 1 }, "z.jpg", "JPEG", 0, 0, "2026-10-13T00:00:00");
     z.meta.focus = Some(focus(f64::NAN, 0.0, f64::INFINITY, 1.0));
     assert!(crate::panels::detail::focus_box(&z).is_none());
@@ -159,13 +144,9 @@ fn focus_box_follows_the_crop_and_drops_a_point_cropped_away() {
     assert!(crate::panels::detail::focus_box(&z).is_some());
 }
 
-/// The focus box is placed through the frame the render uses: a raw shown from its embedded preview has no lens warp (a
-/// rendered JPEG carries none), so a lens stored for it moves nothing; a raw developed from its sensor data does apply it.
-/// (The overlays of the loupe, compare view and slideshow build their frame through the same `render_lens` rule.)
+/// Embedded-preview raws skip lens warp; sensor-developed raws apply it (shared `render_lens` rule).
 #[test]
 fn the_focus_box_uses_the_lens_the_render_applies() {
-    // (a lens correction pulls the crop in about its centre where it would show blank past the photo's edge: which sign of
-    // the warp does that is not the test's business, so both are tried)
     let lens = |k: f64| lcc_develop::EmbeddedLens {
         warp: Some(lcc_develop::EmbeddedWarp { planes: [[1.0, k, 0.0, 0.0, 0.0, 0.0]; 3], center: lcc_geom::Point::new(0.5, 0.5), radius: 0.6 }),
         ..Default::default()
@@ -190,8 +171,6 @@ fn the_focus_box_uses_the_lens_the_render_applies() {
     assert!(developed_moves, "a raw developed from its sensor data applies its lens: the box moves for one sign of the warp");
 }
 
-/// A photo imported before focus points were read gets its point from the background reader the frame loop drives
-/// (`focus.pump`, started by itself once the library is open), and Photo ▸ Read Focus Points runs it on demand.
 #[test]
 fn the_frame_loop_reads_focus_points_for_photos_imported_earlier() {
     let dir = lcc_testkit::TempDir::new("lc-ui-focus-scan");
@@ -211,7 +190,6 @@ fn the_frame_loop_reads_focus_points_for_photos_imported_earlier() {
     let has_point = |h: &Headless, id: u64| h.app.session.catalog.photo(PhotoId(id)).is_some_and(|p| p.meta.focus.is_some());
     assert!(h.step_until(SETTLE, |h| has_point(h, 9001)), "read by itself");
     assert!(h.step_until(T, |h| h.app.session.activity.list().iter().all(|t| t.kind != "focus")), "its row goes when it is done");
-    // a photo added later is read when asked (the menu item runs the command)
     add(&mut h.app, 9002, "later.ARW");
     let spec = h.app.session.commands().into_iter().find(|c| c.id == "photo.readFocusPoints").expect("the command");
     assert_eq!(spec.menu, vec!["Metadata"]);

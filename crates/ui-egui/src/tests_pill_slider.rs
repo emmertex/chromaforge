@@ -1,6 +1,3 @@
-//! The pill slider (fork-owned, the Modern layout's): a tap leaves the value alone, a drag anywhere on
-//! the bar moves it by the drag's travel over the bar, a double-click resets it.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -53,14 +50,14 @@ fn a_tap_leaves_the_value_a_drag_moves_it_by_its_travel_and_a_double_click_reset
     let r = pill(&h);
     assert!(r.height() >= 36.0, "finger-sized: {r:?}");
     let before = shadows(&h);
-    // a tap near the right end: no jump
+
     let near_end = egui::pos2(r.right() - 90.0, r.center().y);
     send(&mut h, egui::Event::PointerMoved(near_end));
     send(&mut h, button(near_end, true));
     send(&mut h, button(near_end, false));
     h.settle(SETTLE);
     assert_eq!(shadows(&h), before, "a tap doesn't change it");
-    // a drag from the left part, a quarter of the bar to the right: a quarter of the range up
+
     let start = egui::pos2(r.left() + 30.0, r.center().y);
     let end = start + egui::vec2(r.width() * 0.25, 0.0);
     send(&mut h, egui::Event::PointerMoved(start));
@@ -71,7 +68,7 @@ fn a_tap_leaves_the_value_a_drag_moves_it_by_its_travel_and_a_double_click_reset
     let spec = lcc_develop::controls::find(ID).expect("Shadows");
     let want = (before + (spec.max - spec.min) * 0.25).min(spec.max);
     assert!((shadows(&h) - want).abs() <= 3.0, "moved by the drag: {} (want about {want})", shadows(&h));
-    // a double-click resets it
+
     assert_ne!(shadows(&h), 0.0);
     let at = pill(&h).center();
     send(&mut h, egui::Event::PointerMoved(at));

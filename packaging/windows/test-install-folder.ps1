@@ -1,9 +1,5 @@
-<#
-  Exercise the install-folder searches and actions from app.wxs.in (rendered with brand.toml) with real MSI AppSearch.
-  Requires Windows and WiX 5.0.2. No application binaries, administrator rights, or real
-  installation of the app is needed: a per-user probe writes only to a unique test registry key.
-  Run: pwsh packaging/windows/test-install-folder.ps1 [-Arch x86|x64|arm64] [-Wix path/to/wix.exe]
-#>
+# Test app.wxs.in install-folder AppSearch via isolated per-user HKCU probe (Windows + WiX 5.0.2).
+# Run: pwsh packaging/windows/test-install-folder.ps1 [-Arch x86|x64|arm64] [-Wix path/to/wix.exe]
 param(
   [ValidateSet('x86', 'x64', 'arm64')][string] $Arch = 'x64',
   [string] $Wix = 'wix'
@@ -42,8 +38,7 @@ try {
   [xml] $source = Get-Content $rendered -Raw
   $ns = [Xml.XmlNamespaceManager]::new($source.NameTable)
   $ns.AddNamespace('w', 'http://wixtoolset.org/schemas/v4/wxs')
-  # Copy the real search/action authoring, changing only registry roots/keys for isolation.
-  # Do not reimplement folder resolution here: removing the fallback must fail the legacy case.
+  # Clone real search/action authoring; rewrite roots/keys to HKCU for isolation
   $nodes = $source.SelectNodes('/w:Wix/w:Package/w:Property[w:RegistrySearch] | /w:Wix/w:Package/w:SetProperty[@Id="INSTALLFOLDER"]', $ns)
   $authoring = foreach ($node in $nodes) {
     $copy = $node.CloneNode($true)
@@ -85,7 +80,6 @@ try {
   $cases = @(
     @{ Name = 'fresh'; Expected = (Join-Path $programFiles $Brand.display_name) },
     @{ Name = 'legacy-app-paths'; Legacy = $legacyExe; Expected = $legacy },
-    # A stale unquoted path with a space used to resolve to the parent of the text before the space.
     @{ Name = 'legacy-folder-deleted'; Legacy = (Join-Path $root "deleted app\$exeName"); Expected = (Join-Path $programFiles $Brand.display_name) },
     @{ Name = 'legacy-exe-deleted'; Legacy = (Join-Path $emptied $exeName); Expected = (Join-Path $programFiles $Brand.display_name) },
     @{ Name = 'remembered-folder'; Modern = $true; Expected = $modern },

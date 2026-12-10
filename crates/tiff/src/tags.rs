@@ -1,6 +1,3 @@
-//! Tag numbers (TIFF 6.0, TIFF/EP, Exif 2.32, GPS, DNG 1.7). Public specification constants.
-
-// --- TIFF baseline / extensions
 pub const NEW_SUBFILE_TYPE: u16 = 254;
 pub const SUBFILE_TYPE: u16 = 255;
 pub const IMAGE_WIDTH: u16 = 256;
@@ -51,7 +48,6 @@ pub const ICC_PROFILE: u16 = 34675;
 pub const GPS_IFD: u16 = 34853;
 pub const INTEROP_IFD: u16 = 40965;
 
-// --- Exif private IFD
 pub const EXPOSURE_TIME: u16 = 33434;
 pub const F_NUMBER: u16 = 33437;
 pub const EXPOSURE_PROGRAM: u16 = 34850;
@@ -91,7 +87,6 @@ pub const LENS_MAKE: u16 = 42035;
 pub const LENS_MODEL: u16 = 42036;
 pub const LENS_SERIAL_NUMBER: u16 = 42037;
 
-// --- GPS IFD
 pub const GPS_VERSION_ID: u16 = 0;
 pub const GPS_LATITUDE_REF: u16 = 1;
 pub const GPS_LATITUDE: u16 = 2;
@@ -104,7 +99,6 @@ pub const GPS_IMG_DIRECTION_REF: u16 = 16;
 pub const GPS_IMG_DIRECTION: u16 = 17;
 pub const GPS_DATE_STAMP: u16 = 29;
 
-// --- DNG
 pub const DNG_VERSION: u16 = 50706;
 pub const DNG_BACKWARD_VERSION: u16 = 50707;
 pub const UNIQUE_CAMERA_MODEL: u16 = 50708;
@@ -175,10 +169,7 @@ pub const OPCODE_LIST_3: u16 = 51022;
 pub const NOISE_PROFILE: u16 = 51041;
 pub const DEFAULT_USER_CROP: u16 = 51125;
 pub const PROFILE_GAIN_TABLE_MAP: u16 = 52525;
-/// DNG 1.7 row interleave: the stored raster holds this many interleaved row groups (each group is
-/// every `n`-th row of the image), so it must be un-interleaved before the data is a mosaic.
 pub const ROW_INTERLEAVE_FACTOR: u16 = 50975;
-/// DNG 1.7 column interleave, the column-wise counterpart of [`ROW_INTERLEAVE_FACTOR`].
 pub const COLUMN_INTERLEAVE_FACTOR: u16 = 52547;
 pub const CALIBRATION_ILLUMINANT_3: u16 = 52529;
 pub const CAMERA_CALIBRATION_3: u16 = 52530;
@@ -187,15 +178,12 @@ pub const FORWARD_MATRIX_3: u16 = 52532;
 pub const ILLUMINANT_DATA_1: u16 = 52533;
 pub const ILLUMINANT_DATA_2: u16 = 52534;
 pub const ILLUMINANT_DATA_3: u16 = 52535;
-// DNG 1.6 semantic masks (spec chapter 4, "Semantic Masks")
 pub const SEMANTIC_NAME: u16 = 52526;
 pub const SEMANTIC_INSTANCE_ID: u16 = 52528;
 pub const MASK_SUB_AREA: u16 = 52536;
-/// NewSubFileType of a semantic mask IFD.
 pub const SUBFILE_SEMANTIC_MASK: u32 = 0x10004;
 pub const PROFILE_GAIN_TABLE_MAP_2: u16 = 52544;
 
-// --- Compression codes (TIFF 6.0, DNG, and widely used registrations)
 pub mod compression {
     pub const NONE: u16 = 1;
     pub const LZW: u16 = 5;
@@ -204,18 +192,13 @@ pub mod compression {
     pub const ADOBE_DEFLATE: u16 = 8;
     pub const DEFLATE: u16 = 32946;
     pub const PACKBITS: u16 = 32773;
-    /// DNG lossy JPEG (baseline DCT, 8-bit).
     pub const LOSSY_JPEG: u16 = 34892;
     pub const JPEG_XL: u16 = 52546;
-    /// SMPTE ST 2073 (VC-5) as written by GoPro's GPR files (the value measured in them).
     pub const VC5: u16 = 9;
-    /// Nikon NEF Huffman compression.
     pub const NIKON: u16 = 34713;
-    /// Sony ARW compressed (the value used by ARW files).
     pub const SONY_ARW: u16 = 32767;
 }
 
-// --- PhotometricInterpretation
 pub mod photometric {
     pub const WHITE_IS_ZERO: u16 = 0;
     pub const BLACK_IS_ZERO: u16 = 1;
@@ -223,6 +206,5 @@ pub mod photometric {
     pub const YCBCR: u16 = 6;
     pub const CFA: u16 = 32803;
     pub const LINEAR_RAW: u16 = 34892;
-    /// DNG 1.6 semantic mask.
     pub const MASK: u16 = 52527;
 }

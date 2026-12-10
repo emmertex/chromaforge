@@ -1,25 +1,3 @@
-//! Synchronize Folder in the app (see `lcc_engine::sync`).
-//!
-//! Scenarios, in the words of someone whose folder changed outside the app:
-//!
-//! * Right-click a folder in the sidebar's Folders section ▸ Synchronize Folder…: a dialog opens
-//!   at once and scans the folder without holding up the app, then says how many photos are new,
-//!   missing, or have metadata updates.
-//! * Right-click a folder in the sidebar's Local section: Synchronize Folder… works when the
-//!   folder holds library photos (or has a folder with some inside), and is grayed out when it
-//!   holds none.
-//! * Synchronize with the defaults imports the new photos and leaves missing ones alone.
-//! * Ticking "Remove missing photos" also moves those to Recently Deleted.
-//! * Cancel leaves the library as it was.
-//! * A folder that has nothing to bring in only says so: the dialog has one Close and no
-//!   choices, and closing it starts nothing.
-//! * Synchronize hands the work to the background at once: the dialog closes, the app keeps
-//!   answering, and the photos arrive over the next frames under a row in the activity stack, as one undo
-//!   step.
-//! * While the folder is listed (minutes, on a network share), the scan's row says how many
-//!   folders and files it has listed, with a bar that moves on its own, not "0 of 64085"; then it
-//!   counts the files and photos checked.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -31,7 +9,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// A scratch folder that goes away with the test, however it ends.
 struct Scratch(std::path::PathBuf);
 
 impl Scratch {
@@ -41,7 +18,7 @@ impl Scratch {
         std::fs::create_dir_all(&dir).unwrap();
         Scratch(dir)
     }
-    /// The path as the folder tree writes it (forward slashes; widget ids carry it).
+
     fn path(&self, rel: &str) -> String {
         self.0.join(rel).to_string_lossy().replace('\\', "/")
     }
@@ -62,8 +39,6 @@ fn write_png(path: &str, seed: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
-/// The app with `trip/a.png` and `trip/b.png` imported, then `c.png` added and `b.png` deleted
-/// on disk behind its back.
 fn changed_folder(dir: &Scratch) -> Headless {
     imported_folder(dir, || {
         write_png(&dir.path("trip/c.png"), 3);
@@ -71,7 +46,6 @@ fn changed_folder(dir: &Scratch) -> Headless {
     })
 }
 
-/// The app with `trip/a.png` and `trip/b.png` imported, and `then` done on disk after.
 fn imported_folder(dir: &Scratch, then: impl FnOnce()) -> Headless {
     write_png(&dir.path("trip/a.png"), 1);
     write_png(&dir.path("trip/b.png"), 2);
@@ -92,14 +66,13 @@ fn in_library(h: &Headless) -> Vec<String> {
     v
 }
 
-/// Open the dialog from the folder's menu and wait for the scan.
 fn open_and_scan(h: &mut Headless, folder: &str) {
-    // the rows above it hold one folder each and open by themselves
+
     let row = format!("source:libfolder:{folder}");
     assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == row)), "no row {row}");
     let before = h.app.widgets.iter().find(|(w, _)| *w == row).map(|(_, r)| *r).unwrap_or_else(|| panic!("no row {row}"));
     let panel = h.app.widgets.iter().find(|(w, _)| w == "panel:left_panel").map(|(_, r)| *r).expect("left panel");
-    // Off-screen rows are registered too. Preserve the default layout when this row is already visible.
+
     let before_visible = before.intersect(panel);
     let before_drawn = h.app.widgets.iter().any(|(w, _)| *w == format!("label:libfolder:{folder}"));
     if !before_drawn || !before_visible.is_positive() || before_visible.height() < before.height() - 0.5 {
@@ -127,11 +100,9 @@ fn open_and_scan(h: &mut Headless, folder: &str) {
     assert!(scanned, "the scan finished: {:?}", h.app.ui.dialog);
 }
 
-/// Synchronize: the dialog closes and the work goes to the background at once (nothing has
-/// changed yet when the confirm returns); then wait for it.
 fn synchronize(h: &mut Headless) {
     let before = in_library(h);
-    // the dialog's confirm itself, between frames: it only hands the work over
+
     let dlg = h.app.ui.dialog.take().expect("the dialog is open");
     let r = crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg);
     assert!(r.is_ok(), "{r:?}");
@@ -140,9 +111,6 @@ fn synchronize(h: &mut Headless) {
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "the work finishes");
 }
 
-/// Tick "Remove missing photos" and wait until the click has landed. A click is queued input:
-/// on a loaded machine the dialog can still be settling into place when it arrives, so it is
-/// clicked again (at the box's current place) until it lands.
 fn tick_remove_missing(h: &mut Headless) {
     let ticked = |h: &Headless| matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { remove_missing: true, .. }));
     for _ in 0..5 {
@@ -173,9 +141,6 @@ fn the_dialog_says_what_changed_in_the_folder() {
     assert_eq!(in_library(&h), vec!["a.png", "b.png"], "scanning changed nothing");
 }
 
-/// A file with the bytes of a library photo, under another name: "Don't import files already in
-/// the library" is ticked at first, and the file is skipped. Unticked, Synchronize brings it in as a
-/// photo of its own, and the library keeps the choice: the next dialog opens unticked.
 #[test]
 fn unticking_dont_import_files_already_in_the_library_brings_the_copies_in_and_is_remembered() {
     let dir = Scratch::new("copies");
@@ -199,7 +164,7 @@ fn unticking_dont_import_files_already_in_the_library_brings_the_copies_in_and_i
     synchronize(&mut h);
     assert_eq!(in_library(&h), vec!["a again.png", "a.png", "b.png", "c.png"], "the copy came in beside c");
     assert!(h.app.session.import_defaults.import_duplicates, "the library keeps the choice");
-    // the next dialog opens as it was left
+
     std::fs::copy(dir.path("trip/c.png"), dir.path("trip/c again.png")).unwrap();
     open_and_scan(&mut h, &dir.path("trip"));
     assert!(unticked(&h), "{:?}", h.app.ui.dialog);
@@ -276,9 +241,6 @@ fn confirming_a_folder_with_nothing_to_bring_in_starts_nothing() {
     assert!(h.app.session.folder_changes.is_none(), "the scan is let go");
 }
 
-/// A folder whose only news is a copy of a library photo keeps the box "Don't import files already
-/// in the library" and Cancel, so the copy can be brought in; but with the box ticked, confirming
-/// has nothing to do and starts no job; unticked, it imports the copy.
 #[test]
 fn a_folder_whose_only_news_is_a_copy_offers_the_box_and_starts_nothing_while_it_is_ticked() {
     let dir = Scratch::new("copies-only");
@@ -294,7 +256,7 @@ fn a_folder_whose_only_news_is_a_copy_offers_the_box_and_starts_nothing_while_it
     assert_eq!(r["result"]["upToDate"], true, "{r}");
     assert!(h.app.sync_run.is_none() && h.app.session.activity.list().is_empty(), "no job that does nothing");
     assert_eq!(in_library(&h), vec!["a.png", "b.png"]);
-    // unticked, the same dialog brings the copy in
+
     open_and_scan(&mut h, &dir.path("trip"));
     let unticked = |h: &Headless| matches!(h.app.ui.dialog, Some(Dialog::SynchronizeFolder { import_duplicates: true, .. }));
     let mut landed = false;
@@ -312,8 +274,6 @@ fn a_folder_whose_only_news_is_a_copy_offers_the_box_and_starts_nothing_while_it
     assert_eq!(in_library(&h), vec!["a again.png", "a.png", "b.png"]);
 }
 
-/// With "Import new photos" unticked, the copies the box under it would bring in are not imported
-/// either: a copies-only folder with that box unticked and Import new photos off starts no job.
 #[test]
 fn a_copies_only_folder_with_import_new_off_starts_nothing_even_with_the_box_unticked() {
     let dir = Scratch::new("copies-no-new");
@@ -350,7 +310,7 @@ fn a_scan_gone_stale_in_the_dialog_is_made_again_in_the_background() {
     let mut h = changed_folder(&dir);
     open_and_scan(&mut h, &dir.path("trip"));
     tick_remove_missing(&mut h);
-    // a photo of the folder goes to Recently Deleted while the dialog is open (a rating would not stale the scan)
+
     let a = h.app.session.catalog.photos().find(|p| p.file_name == "a.png").unwrap().id;
     let r = h.request("engine.execute", json!({"command": "photo.delete", "params": {"ids": [a.0]}}), T);
     assert_eq!(r["ok"], true, "{r}");
@@ -365,10 +325,6 @@ fn a_scan_gone_stale_in_the_dialog_is_made_again_in_the_background() {
     assert_eq!(in_library(&h), vec!["c.png"], "c came in, the missing b went, the deleted a stayed out");
 }
 
-/// Scan the changed folder and confirm the synchronize with its worker held where it reads the new
-/// file (it grew after the scan, so the work reads it again): the worker can't get past that until
-/// the returned gate is opened, so a Cancel made first is always seen before the file is done.
-/// (The gate gives up after 30 s so a failing test can't hang.)
 fn confirm_with_worker_held_at_its_file(h: &mut Headless, dir: &Scratch) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     use std::sync::atomic::Ordering::Relaxed;
     open_and_scan(h, &dir.path("trip"));
@@ -394,7 +350,7 @@ fn a_stopped_synchronize_says_it_was_stopped_and_stays_at_most_one_step() {
     let mut h = changed_folder(&dir);
     let steps = h.app.session.undo.len();
     let gate = confirm_with_worker_held_at_its_file(&mut h, &dir);
-    // Cancel (what the row's X does) while the worker is still reading the new file
+
     h.app.sync_run.as_mut().expect("running").cancel();
     gate.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
@@ -403,8 +359,6 @@ fn a_stopped_synchronize_says_it_was_stopped_and_stays_at_most_one_step() {
     assert!(h.app.session.undo.len() <= steps + 1, "what was done by then is at most one step");
 }
 
-/// A synchronize whose worker did `counts` of its work and ended: what its toast says when the
-/// row's X was pressed first (`cancel`) or not.
 fn toast_of_run_that_ended(h: &mut Headless, counts: (usize, usize), cancel: bool) -> String {
     let worker = crate::sync::ending_run(&mut h.app, "trip", counts);
     if cancel {
@@ -442,11 +396,11 @@ fn a_synchronize_and_an_import_never_run_at_once() {
     open_and_scan(&mut h, &dir.path("trip"));
     let dlg = h.app.ui.dialog.take().expect("the dialog is open");
     assert!(crate::panels::dialogs::confirm_dialog(&mut h.app, &dlg).is_ok());
-    // dropping the same folder on the window while the run works would add its files twice
+
     let r = crate::import::start_paths(&mut h.app, vec![dir.path("trip")]);
     assert!(r.is_err(), "no import while synchronizing: {r:?}");
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()));
-    // and the other way round: an import is running (no frame has run since it started)
+
     let r = crate::import::start_paths(&mut h.app, vec![dir.path("trip/a.png")]);
     assert!(r.is_ok(), "{r:?}");
     assert!(h.app.import.is_some());
@@ -475,7 +429,7 @@ fn a_synchronize_shows_a_row_and_its_cross_stops_it() {
     assert_eq!((rows[0].kind, rows[0].label.as_str()), ("sync", "Synchronizing folder"));
     assert!(rows[0].detail.ends_with("trip"), "the folder as the dialog named it: {:?}", rows[0].detail);
     assert!(rows[0].cancellable);
-    // the row's ✕ (as `activity.cancel`): what was done stays, and the end says it was stopped
+
     h.app.session.activity.cancel(rows[0].id).unwrap();
     gate.store(true, std::sync::atomic::Ordering::Relaxed);
     assert!(h.step_until(T, |h| h.app.sync_run.is_none()), "it ends");
@@ -488,11 +442,11 @@ fn a_synchronize_shows_a_row_and_its_cross_stops_it() {
 fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
     let dir = Scratch::new("scanrow");
     let mut h = changed_folder(&dir);
-    // a scan that can't finish until the test lets it: reading the new file waits on a flag
+
     let gate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let g = gate.clone();
     h.app.session.media.file_probe = Some(std::sync::Arc::new(move |_: &str| {
-        // bounded, so a test that fails before opening the gate doesn't leave the scan spinning
+
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !g.load(std::sync::atomic::Ordering::Relaxed) && std::time::Instant::now() < end {
             std::thread::sleep(Duration::from_millis(5));
@@ -514,8 +468,6 @@ fn the_folders_scan_shows_a_row_and_its_cross_closes_the_dialog() {
     assert!(h.app.ui.dialog.is_none(), "a stopped scan opens nothing later");
 }
 
-/// Right-click the Local row of `folder` and click its Synchronize Folder… row (it is always
-/// listed); whether its dialog opened.
 fn local_menu_synchronizes(h: &mut Headless, folder: &str) -> bool {
     let row = format!("source:local:{folder}");
     assert!(h.step_until(T, |h| h.app.widgets.iter().any(|(w, _)| *w == row)), "no row {row}");
@@ -557,7 +509,7 @@ fn a_local_folder_with_library_photos_offers_synchronize() {
     let dir = Scratch::new("local-menu");
     let mut h = changed_folder(&dir);
     std::fs::create_dir_all(dir.path("empty")).unwrap();
-    // Local writes paths the way the OS does
+
     let native = |f: &str| dir.0.join(f).to_string_lossy().to_string();
     for f in ["trip", "empty"] {
         let r = h.request("engine.execute", json!({"command": "local.addRoot", "params": {"path": native(f)}}), T);
@@ -565,7 +517,7 @@ fn a_local_folder_with_library_photos_offers_synchronize() {
     }
     h.step();
     assert!(!local_menu_synchronizes(&mut h, &native("empty")), "no library photos in it: grayed out, nothing to synchronize");
-    // close that menu, then open the other folder's
+
     let r = h.request("ui.key", json!({"key": "Escape"}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.step();
@@ -584,7 +536,7 @@ fn while_the_folder_is_listed_its_row_says_what_was_listed_and_its_bar_moves_on_
     let (done, total, detail) = crate::sync::scan_row(&p, "photos/Various");
     assert_eq!((done, total), (0, 0), "a bar that moves on its own, not 0 of 64085");
     assert_eq!(detail, "Listing folders (folders: 312, files: 18402) · photos/Various");
-    // the listing is over: the files and photos checked, of how many
+
     p.listed.store(true, Relaxed);
     p.checked.store(10, Relaxed);
     assert_eq!(crate::sync::scan_row(&p, "photos/Various"), (10, 64085, "photos/Various".to_string()));

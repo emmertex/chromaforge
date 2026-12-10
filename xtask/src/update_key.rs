@@ -1,17 +1,4 @@
-//! `cargo xtask update-key`: the key a release's `SHA256SUMS.txt` is signed with, so the in-app
-//! updater (`crates/updater`, `signature.rs`) installs only what the maintainers released.
-//!
-//! - `new --out FILE` makes a key pair on the maintainer's machine: the private key goes to FILE
-//!   (outside the repository, a new file, readable by its owner only) and the public key is printed
-//!   for `brand.toml` (`[updates] public_keys`).
-//! - `sign FOLDER [--key-file FILE]` writes `FOLDER/SHA256SUMS.txt.sig`: the ed25519 signature of the
-//!   exact bytes of `FOLDER/SHA256SUMS.txt`, base64. The key comes from FILE or from the environment
-//!   variable `UPDATE_SIGNING_KEY` (the release workflow's secret: the private key file's contents).
-//! - `verify FOLDER` checks `SHA256SUMS.txt.sig` against the keys in `brand.toml` (`$BRAND_FILE` if
-//!   set; any of them, as the app does), and every file the list names that is in FOLDER against its
-//!   SHA-256.
-//!
-//! The format is the app's: the shared test vector below is also checked in `crates/updater`.
+//! `cargo xtask update-key new|sign|verify`: ed25519 signing for `SHA256SUMS.txt` (`crates/updater/src/signature.rs`).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -325,7 +312,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The same vector is checked in `crates/updater/src/signature.rs`: the tool and the app agree.
+/// Shared test vector with `crates/updater/src/signature.rs`.
     #[test]
     fn the_shared_test_vector_matches_the_app() {
         // throwaway test key: seed [42; 32], never a release key

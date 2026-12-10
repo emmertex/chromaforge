@@ -1,8 +1,3 @@
-//! Headless tests of the photo grid on a larger synthetic library (issue #35): unchanged frames
-//! reuse the view's date runs, layout and stack index and visit only the rows near the screen,
-//! while date headers, scrolling to the active photo, keyboard navigation, stacks and
-//! crop/orientation changes keep working.
-
 use std::time::Duration;
 
 use lcc_catalog::{Op, Photo, PhotoId, Source, Stack, StackId};
@@ -18,15 +13,13 @@ const T: Duration = Duration::from_secs(30);
 const SETTLE: Duration = Duration::from_secs(120);
 const N: u64 = 3000;
 
-/// `N` photos (missing files: thumbnails fail fast), 40 per capture day, landscape except every
-/// fifth; a three-photo stack every 100 photos.
 fn library() -> Session {
     library_of(N)
 }
 
 pub(crate) fn library_of(n: u64) -> Session {
     let mut s = Session::new();
-    // newest first: the tests here were written around the newest day heading the grid
+
     s.sort.ascending = false;
     for i in 0..n {
         let (w, h) = if i % 5 == 4 { (4000, 6000) } else { (6000, 4000) };
@@ -48,7 +41,7 @@ pub(crate) fn library_of(n: u64) -> Session {
 fn grid(view: ViewMode) -> Headless {
     let app = LccApp::new(library(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
-    // grouped by date (a new library starts ungrouped, as Lightroom Classic's Grid): these tests cover the headers
+
     h.app.session.execute("library.sort", &json!({"group": "auto"})).unwrap();
     h.app.ui.view = view;
     h.app.ui.thumb_size = 160.0;
@@ -66,13 +59,11 @@ fn select(h: &mut Headless, id: PhotoId) {
     h.settle(SETTLE);
 }
 
-/// The photo's cell is drawn inside the grid's canvas.
 fn on_screen(h: &Headless, id: PhotoId) -> bool {
     let canvas = h.app.canvas_rect.expect("grid drawn");
     widget(h, &format!("thumb:{}", id.0)).is_some_and(|r| canvas.contains_rect(r))
 }
 
-/// Unchanged frames build nothing and look only at the cells near the screen.
 fn assert_cheap_frames(h: &mut Headless) {
     let before = h.app.caches.grid_stats.clone();
     let frames = 10;
@@ -95,7 +86,7 @@ fn unchanged_grid_frames_reuse_the_view_and_visit_only_nearby_rows() {
         assert_eq!(h.app.caches.grid_stats.view_builds, 1, "{view:?}");
         assert_eq!(h.app.caches.grid_stats.stack_index_builds, 1, "{view:?}");
         assert_cheap_frames(&mut h);
-        // far down the grid too
+
         let far = h.app.session.visible()[2500];
         select(&mut h, far);
         assert_cheap_frames(&mut h);
@@ -106,29 +97,29 @@ fn unchanged_grid_frames_reuse_the_view_and_visit_only_nearby_rows() {
 fn grid_headers_selection_scrolling_stacks_and_shape_changes() {
     let mut h = grid(ViewMode::PhotoGrid);
     let vis = h.app.session.visible().to_vec();
-    // the newest day's header heads the grid
+
     assert!(widget(&h, "group:2026-12-28").is_some(), "{:?}", h.app.widgets.iter().filter(|(w, _)| w.starts_with("group:")).collect::<Vec<_>>());
     assert_eq!(h.app.grid_scroll, Some(0.0));
-    // selecting a photo far down scrolls the grid to it; its day's header is drawn (pinned or not)
-    let target = PhotoId(2001); // the top of a stack, captured on day 50
+
+    let target = PhotoId(2001);
     let i = vis.iter().position(|x| *x == target).unwrap();
     select(&mut h, target);
     assert!(h.app.grid_scroll.unwrap() > 1000.0, "{:?}", h.app.grid_scroll);
     assert!(on_screen(&h, target), "the active photo is scrolled into view");
-    // stacks: the badge on the stack's top and members
+
     assert!(widget(&h, &format!("stack:{}", target.0)).is_some(), "stack badge drawn");
     assert!(widget(&h, "stack:2002").is_some(), "stack member badge drawn");
-    // keyboard: the next photo becomes active and stays in view
+
     h.request("ui.key", json!({"key": "right"}), T);
     h.settle(SETTLE);
     let next = vis[i + 1];
     assert_eq!(h.app.session.selection.active, Some(next));
     assert!(on_screen(&h, next));
-    // the user's scroll position is kept on unchanged frames
+
     let y = h.app.grid_scroll;
     assert_cheap_frames(&mut h);
     assert_eq!(h.app.grid_scroll, y);
-    // rotating a landscape photo re-lays the grid with its new (portrait) shape
+
     let landscape = vis[i + 2];
     let before = widget(&h, &format!("thumb:{}", landscape.0)).unwrap();
     assert!(before.width() > before.height(), "{before:?}");
@@ -142,10 +133,6 @@ fn grid_headers_selection_scrolling_stacks_and_shape_changes() {
     assert_cheap_frames(&mut h);
 }
 
-/// Selected photos whose thumbnails have not loaded (or can't) are still marked selected in the
-/// justified grid (issue #298), in a light theme too (a white ring vanished on the light grid):
-/// the ring of the active photo is heavier than the others' and both are the theme's colours, not
-/// fixed white and grey.
 #[test]
 fn unloaded_thumbnails_show_their_selection() {
     use egui::epaint::Shape;
@@ -159,7 +146,7 @@ fn unloaded_thumbnails_show_their_selection() {
     let active = h.app.session.selection.active.expect("active");
     let canvas = h.app.canvas_rect.expect("grid drawn");
     let shapes = h.view.painted_shapes();
-    // the strokes drawn around a photo's cell in paint order (the widest first): (width, colour)
+
     let ring = |r: egui::Rect| -> Vec<(f32, egui::Color32)> {
         shapes
             .iter()
@@ -195,28 +182,18 @@ fn unloaded_thumbnails_show_their_selection() {
     assert!(saw_active, "the active photo (top left) was checked");
 }
 
-/// A folder of unedited raws on a slow share: the grid must not decode every raw to draw a 512 px
-/// thumbnail the embedded camera JPEG already covers. Measured on a 56 MB Fuji RAF over a 1.2 MB/s
-/// share, that decode is 45 s a photo, and 149 of them queued in front of the render the user asked
-/// for. The embedded JPEG stays a *stand-in* — replaced by a real render — whenever it is not the
-/// picture the photo should show.
 #[test]
 fn an_unedited_raws_thumbnail_skips_the_sensor_decode() {
     use crate::panels::grid::skips_the_real_render;
-    // unedited raw, embedded camera JPEG on screen: nothing behind it to render
+
     assert!(skips_the_real_render(true, true));
-    // a cached render of the file was the stand-in, even for an unedited raw: the real one follows
+
     assert!(!skips_the_real_render(true, false));
-    // edited photo, or a raw with no embedded JPEG: render it
+
     assert!(!skips_the_real_render(false, true));
     assert!(!skips_the_real_render(false, false));
 }
 
-/// Performance at scale (gap 26; opt-in, run with
-/// `<PREFIX>_PROBES=1 cargo test --release -p lcc-ui-egui scale_100k_grid -- --nocapture`): the grid on a
-/// 100k-photo library. Times the first frame, unchanged frames, wheel scrolling, a far jump, a
-/// filter change and a sort change, and checks the per-frame work stays bounded. Ceilings are
-/// loose (shared, loaded machines): compare numbers from the same run.
 #[test]
 fn scale_100k_grid_frames() {
     if !lcc_testkit::probe("scale_100k_grid_frames") {
@@ -253,15 +230,14 @@ fn scale_100k_grid_frames() {
         h.step();
         in_grid += h.app.caches.grid_stats.last_show;
     }
-    // (a control request runs several frames and may sleep between them: `wheel_scroll_100k_frame` in
-    // tests_viewperf.rs times single frames against the 16 ms budget)
+
     rows.push(("wheel-scroll request (several frames)", ms(t) / 30.0));
     rows.push(("  grid panel, last frame of each", in_grid.as_secs_f64() * 1e3 / 30.0));
     let s = &h.app.caches.grid_stats;
     let per = (s.cells_visited - before.cells_visited) / (s.frames - before.frames).max(1);
     assert!(per < 400, "scrolling visited {per} cells per frame");
     assert_eq!(s.layout_builds, before.layout_builds, "scrolling rebuilt the layout");
-    // let the wheel glide finish first: egui drops a scroll-to that starts while it still runs
+
     h.settle(SETTLE);
     let far = h.app.session.visible()[90_000];
     let t = Instant::now();
@@ -284,7 +260,7 @@ fn scale_100k_grid_frames() {
     for (what, v) in &rows {
         eprintln!("grid 100k | {what}: {v:.1} ms wall");
     }
-    // ceilings an order of magnitude over the budgets, so only a real regression fails
+
     for (what, v) in &rows {
         let budget = if what.ends_with("frame") && !what.starts_with("first")
             || what.contains("frame after")
@@ -299,9 +275,6 @@ fn scale_100k_grid_frames() {
     }
 }
 
-/// Issue #538 (opt-in, run with `<PREFIX>_PROBES=1 cargo test --release -p lcc-ui-egui scale_filter_bar -- --nocapture`):
-/// wheel-scroll frames on a 68k-photo library with cameras, lenses and keywords, with the Library Filter bar shown
-/// and hidden: on a still catalog, while a rating changes every frame, and while a photo's title does.
 #[test]
 fn scale_filter_bar_scroll() {
     if !lcc_testkit::probe("scale_filter_bar_scroll") {
@@ -353,7 +326,7 @@ fn scale_filter_bar_scroll() {
     for (bar, churn, v) in &rows {
         eprintln!("filter bar {} | {churn:<6} changes | wheel-scroll frame: {v:.1} ms wall", if *bar { "shown " } else { "hidden" });
     }
-    // what opening a metadata picker costs after a metadata change: the cameras, lenses and keywords listed again
+
     let t = Instant::now();
     let values = h.app.caches.filter_values(&h.app.session.catalog);
     eprintln!(
@@ -365,8 +338,6 @@ fn scale_filter_bar_scroll() {
     );
 }
 
-/// Issue #144: a double-click opens the loupe in Library by default (as in Lightroom Classic) and
-/// Develop when the preference is on; the setting survives a save/load of the settings.
 #[test]
 fn double_click_opens_the_loupe_or_develop_per_preference() {
     use crate::module::ModuleId;
@@ -390,8 +361,6 @@ fn double_click_opens_the_loupe_or_develop_per_preference() {
     assert!(!old.double_click_develop);
 }
 
-/// Press and release the primary button at `at`, one frame apart from the next click (as a real
-/// double-click comes in: one click per frame).
 fn click_at(h: &mut Headless, at: egui::Pos2) {
     h.events.push(egui::Event::PointerMoved(at));
     h.events.push(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
@@ -400,8 +369,6 @@ fn click_at(h: &mut Headless, at: egui::Pos2) {
     h.step();
 }
 
-/// Double-clicking a stack badge expands or collapses the stack, as in Lightroom (issue #2233): its
-/// second click used to undo the first, and the stack stayed as it was. A single click still toggles it.
 #[test]
 fn double_clicking_a_stack_badge_toggles_the_stack_once() {
     let mut h = grid(ViewMode::PhotoGrid);
@@ -416,15 +383,14 @@ fn double_clicking_a_stack_badge_toggles_the_stack_once() {
     for want in [false, true] {
         let badge = widget(&h, &format!("stack:{}", top.0)).expect("stack badge drawn").center();
         click_at(&mut h, badge);
-        // the first click re-lays the grid; the second must still land on this badge, or the test
-        // would pass without the fix (a missed second click toggles nothing)
+
         let moved = widget(&h, &format!("stack:{}", top.0)).expect("stack badge drawn");
         assert!(moved.contains(badge), "the badge moved from under the pointer: {moved:?}");
         click_at(&mut h, badge);
         h.settle(SETTLE);
         assert_eq!(collapsed(&h), want, "a double-click toggles the stack once");
         assert_eq!(h.app.ui.view, ViewMode::PhotoGrid, "a double-click on the badge doesn't open the photo");
-        // the next double-click is apart from this one
+
         for _ in 0..60 {
             h.step();
         }
@@ -438,7 +404,7 @@ fn double_clicking_a_stack_badge_toggles_the_stack_once() {
 #[test]
 fn grid_stack_badge_toggles_a_stack_that_is_not_selected() {
     let mut h = grid(ViewMode::PhotoGrid);
-    // a stack on screen, and a loose photo as the active one
+
     let top = PhotoId(2001);
     select(&mut h, top);
     let vis = h.app.session.visible().to_vec();
@@ -454,19 +420,17 @@ fn grid_stack_badge_toggles_a_stack_that_is_not_selected() {
     assert_eq!((h.app.session.selection.ids.clone(), h.app.session.selection.active), (vec![loose], Some(loose)), "and leaves the selection alone");
 }
 
-/// What the grid shows (its date runs, and each cell's shape) is what a grid made afresh for the
-/// same list shows.
 fn assert_as_made_afresh(h: &mut Headless, what: &str) {
     let vis = h.app.session.visible().to_vec();
     if vis.is_empty() {
-        // (no photo matches: the grid says so and draws none)
+
         return;
     }
     let (runs, shapes) = h.app.caches.grid.runs_and_shapes().expect("the grid was drawn");
     let cat = &h.app.session.catalog;
     let by = crate::panels::grid::resolve_group(h.app.session.sort.group, h.app.ui.thumb_size);
     assert_eq!(*runs, cat.date_runs(&vis, h.app.session.sort.key, by), "date runs {what}");
-    // (the square grid's cells are all alike: it reads no shape)
+
     let fresh: Vec<f32> =
         if h.app.ui.view == ViewMode::SquareGrid { Vec::new() } else { vis.iter().map(|id| crate::panels::grid::shape_of(cat, *id)).collect() };
     assert_eq!(shapes, fresh, "cell shapes {what}");
@@ -488,15 +452,12 @@ fn photo(h: &mut Headless, n: u64, captured: &str) -> Op {
     Op::AddPhoto { photo: Box::new(p) }
 }
 
-/// An import lands its photos a batch at a time: the grid reads the batch's photos, not the
-/// whole list again (at 180,000 photos that was most of a 100 ms frame per batch). An edit to a
-/// photo's date or shape reads that photo.
 #[test]
 fn a_batch_of_new_photos_or_an_edit_to_one_is_read_photo_by_photo() {
     let mut h = grid(ViewMode::PhotoGrid);
     let read = h.app.caches.grid_stats.photos_read;
     assert_eq!(read, N, "the first frame reads every photo");
-    // sixteen photos, on days already shown, a new day, and with no date at all
+
     let ops: Vec<Op> = (0..16)
         .map(|k| {
             let day = ["2026-12-28T09:30:00", "2026-11-03T10:00:00", "2027-01-05T12:00:00", "nope"][k as usize % 4];
@@ -508,7 +469,7 @@ fn a_batch_of_new_photos_or_an_edit_to_one_is_read_photo_by_photo() {
     assert_eq!(h.app.caches.grid_stats.photos_read - read, 16, "only the batch's photos are read");
     assert!(widget(&h, "group:2027-01-05").is_some(), "the new day heads the grid");
     assert_as_made_afresh(&mut h, "after the batch");
-    // a photo taken on another day: it moves there, and only it is read
+
     let read = h.app.caches.grid_stats.photos_read;
     h.app.session.commit("Capture time", Op::SetCaptured { id: PhotoId(500), captured: Some("2027-02-01T08:00:00".into()) }).unwrap();
     h.step();
@@ -517,8 +478,6 @@ fn a_batch_of_new_photos_or_an_edit_to_one_is_read_photo_by_photo() {
     assert_as_made_afresh(&mut h, "after a capture time");
 }
 
-/// Whatever the edit, the grid shows what a grid made afresh would: followed photo by photo when
-/// the list changed by the photos the edit touched, else read whole.
 #[test]
 fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
     for seed in [11u64, 12, 13, 14, 15] {
@@ -531,7 +490,7 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
         for step in 0..120 {
             let vis = h.app.session.visible().to_vec();
             if vis.is_empty() {
-                // (no picks shown: back to every photo)
+
                 h.app.session.filter.flag = None;
                 continue;
             }
@@ -573,7 +532,7 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
                     assert!(r.is_ok(), "{r:?}");
                 }
                 7 => {
-                    // a stack: an edit to more than its photos, read whole
+
                     let other = vis[n as usize % vis.len()].0;
                     let _ = h.app.session.execute("stack.group", &json!({"ids": [id, other], "top": id, "collapsed": n.is_multiple_of(2)}));
                 }
@@ -581,7 +540,7 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
                     let _ = h.app.session.execute("edit.undo", &json!({}));
                 }
                 9 => {
-                    // picks, for the filter below to show some
+
                     for k in 0..1 + n % 40 {
                         let p = vis[(n as usize * 7 + k as usize * 13) % vis.len()];
                         h.app.session.commit("Flag", Op::SetFlag { id: p, flag: lcc_catalog::Flag::Pick }).unwrap();
@@ -596,18 +555,16 @@ fn a_grid_followed_through_edits_shows_what_a_grid_made_afresh_shows() {
     }
 }
 
-/// Widening a side panel in small steps, or turning the filter off and on, leaves the selected
-/// photo where it is on screen instead of scrolling the grid.
 #[test]
 fn panel_resizes_and_filter_toggles_keep_the_selected_photo_in_place() {
     let mut h = grid(ViewMode::PhotoGrid);
     h.request("ui.set", json!({"leftPanel": true, "leftWidth": 220.0}), T);
     h.settle(SETTLE);
-    let target = PhotoId(1500); // rating 5: kept by the filter below
+    let target = PhotoId(1500);
     select(&mut h, target);
-    // scroll so the photo sits mid-screen, then let the anchor see the user's position
+
     let canvas = h.app.canvas_rect.expect("grid drawn");
-    // measured from the top of the scrolling area (filter chips above it may change its height)
+
     let y = |h: &Headless| Some(widget(h, &format!("thumb:{}", target.0))?.top() - widget(h, "grid:scroll")?.top());
     let start = y(&h).unwrap();
     let (mut w, mut steps) = (220.0f32, Vec::new());
@@ -635,7 +592,7 @@ fn panel_resizes_and_filter_toggles_keep_the_selected_photo_in_place() {
     h.settle(SETTLE);
     let now = y(&h).unwrap_or_else(|| panic!("filter back on: photo scrolled away, grid at {:?}", h.app.grid_scroll));
     assert!((now - before).abs() < 2.0, "filter back on: moved from {before} to {now}");
-    // the filter bar shown and hidden again
+
     for _ in 0..2 {
         h.request("ui.key", json!({"key": "backslash"}), T);
         h.settle(SETTLE);
@@ -644,8 +601,6 @@ fn panel_resizes_and_filter_toggles_keep_the_selected_photo_in_place() {
     }
 }
 
-/// Shift+↑ / Shift+↓ in the top or bottom row extend the selection toward the ends of the view, the way
-/// Shift+← / Shift+→ do; away from those rows they still run to the cell above / below.
 #[test]
 fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     let mut h = grid(ViewMode::PhotoGrid);
@@ -653,18 +608,17 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     let lay = h.app.caches.grid.laid_out().expect("grid laid out").clone();
     let rows = lay.rows.clone();
     assert!(rows.len() >= 3, "a grid of {N} photos has more than two rows, got {}", rows.len());
-    let top = rows[0].end - 1; // the last photo of the top row
-    let bottom = rows[rows.len() - 1].start; // the first photo of the bottom row
+    let top = rows[0].end - 1;
+    let bottom = rows[rows.len() - 1].start;
     assert!(top >= 1 && bottom + 1 < vis.len(), "the top row has a photo before {top}, the bottom row one after {bottom}");
     let shift = |h: &mut Headless, k: &str, cmd: bool| {
         let r = h.request("ui.key", json!({"key": k, "shift": true, "cmd": cmd}), T);
         assert_eq!(r["ok"], true, "{k}: {r}");
         h.settle(SETTLE);
     };
-    // the selected photos and the active one, as a set
+
     let sel = |h: &Headless| (h.app.session.selection.ids.clone(), h.app.session.selection.active);
 
-    // AC-1 (and AC-5 with Cmd): the top row, not the first photo: Shift+↑ adds the previous photo and makes it active
     for cmd in [false, true] {
         select(&mut h, vis[top]);
         shift(&mut h, "ArrowUp", cmd);
@@ -673,7 +627,6 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
         assert!(ids.len() == 2 && ids.contains(&vis[top]) && ids.contains(&vis[top - 1]), "Shift+↑ adds it (cmd {cmd}): {ids:?}");
     }
 
-    // AC-2 (and AC-5 with Cmd): the bottom row, not the last photo: Shift+↓ adds the next photo and makes it active
     for cmd in [false, true] {
         select(&mut h, vis[bottom]);
         shift(&mut h, "ArrowDown", cmd);
@@ -682,8 +635,6 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
         assert!(ids.len() == 2 && ids.contains(&vis[bottom]) && ids.contains(&vis[bottom + 1]), "Shift+↓ adds it (cmd {cmd}): {ids:?}");
     }
 
-    // AC-5, Ctrl: the binding is Cmd+Shift on macOS and Ctrl+Shift elsewhere (egui's `command`), so Ctrl+Shift+↑
-    // extends the selection off macOS and does nothing on it
     let mac = cfg!(target_os = "macos");
     select(&mut h, vis[top]);
     let r = h.request("ui.key", json!({"key": "ArrowUp", "shift": true, "ctrl": true, "cmd": !mac}), T);
@@ -704,7 +655,6 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
         assert_eq!(sel(&h).1, Some(vis[bottom + 1]), "Ctrl+Shift+↓ in the bottom row extends like Cmd+Shift+↓");
     }
 
-    // AC-3: at the first photo Shift+↑ does nothing, and at the last photo Shift+↓ does nothing
     select(&mut h, vis[0]);
     shift(&mut h, "ArrowUp", false);
     assert_eq!(sel(&h), (vec![vis[0]], Some(vis[0])), "Shift+↑ at the first photo of the view");
@@ -712,7 +662,6 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     shift(&mut h, "ArrowDown", false);
     assert_eq!(sel(&h), (vec![*vis.last().expect("photos")], vis.last().copied()), "Shift+↓ at the last photo of the view");
 
-    // AC-4: away from the top and bottom rows, every photo up to the cell above / below joins the selection
     let mid = rows[1].start;
     let below = vertical_neighbor(&lay, mid, true).expect("a row below");
     select(&mut h, vis[mid]);
@@ -728,8 +677,6 @@ fn shift_arrows_in_the_top_or_bottom_row_extend_toward_the_ends_of_the_view() {
     assert_eq!(ids.len(), mid - above + 1, "Shift+↑ selects every photo up to the cell above: {ids:?}");
 }
 
-/// With no photo active, ↑ selects the view's first photo and ↓ its last, each made active;
-/// with a photo selected the arrows step from it. Cmd+D leaves no active photo, so that state is set here.
 #[test]
 fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
     let mut h = grid(ViewMode::PhotoGrid);
@@ -742,19 +689,16 @@ fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
         h.settle(SETTLE);
     };
 
-    // AC-1: nothing selected, ↑ selects the first photo of the view and makes it active
     nothing(&mut h);
     key(&mut h, "ArrowUp");
     assert_eq!(h.app.session.selection.active, Some(first), "↑ with no photo: the first");
     assert_eq!(h.app.session.selection.ids, vec![first]);
 
-    // AC-2: nothing selected, ↓ selects the last photo of the view and makes it active
     nothing(&mut h);
     key(&mut h, "ArrowDown");
     assert_eq!(h.app.session.selection.active, Some(last), "↓ with no photo: the last");
     assert_eq!(h.app.session.selection.ids, vec![last]);
 
-    // AC-4: several photos selected but none active (the state Cmd+D leaves) acts the same
     h.app.session.selection = lcc_engine::Selection { ids: vec![vis[5], vis[6]], active: None };
     key(&mut h, "ArrowDown");
     assert_eq!(h.app.session.selection.active, Some(last), "↓ with no active photo: the last");
@@ -762,7 +706,6 @@ fn arrows_with_no_photo_active_take_the_first_or_last_of_the_view() {
     key(&mut h, "ArrowUp");
     assert_eq!(h.app.session.selection.active, Some(first), "↑ with no active photo: the first");
 
-    // AC-3: with a photo selected, ↓ moves from it to the cell below, not to an edge
     select(&mut h, vis[10]);
     key(&mut h, "ArrowDown");
     let below = h.app.session.selection.active.expect("active");

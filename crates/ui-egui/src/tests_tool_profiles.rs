@@ -1,7 +1,3 @@
-//! Develop tool profiles (fork-owned): the Edit panel shows the groups and sliders of the profile in use, picked from
-//! the row at its head; Settings ▸ Develop makes the user's own; the built-ins never change. Also the panel's head
-//! (Browse Profiles in the tool row, Auto · B&W | HDR inside Basic) in the Classic, Compact and Modern layouts.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -38,7 +34,6 @@ fn count(h: &Headless, id: &str) -> usize {
     h.app.widgets.iter().filter(|(w, _)| w == id).count()
 }
 
-/// The Edit panel's sections top to bottom.
 fn sections(h: &Headless) -> Vec<String> {
     let mut rows: Vec<(f32, String)> =
         h.app.widgets.iter().filter_map(|(w, r)| w.strip_prefix("section:").map(|id| (r.top(), id.to_string()))).collect();
@@ -46,7 +41,6 @@ fn sections(h: &Headless) -> Vec<String> {
     rows.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Develop on the demo library's first photo, Eboda grading mode, every section folded but Basic.
 fn develop() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1300.0, 1600.0], 1.0);
@@ -82,7 +76,7 @@ fn the_default_profile_shows_every_group_and_the_panel_head_has_no_edit_line() {
         ],
         "every group, as the panel always had them"
     );
-    // the head: the tool profile row, no profile row, Auto · B&W | HDR inside Basic, Browse Profiles in the tool row
+
     let menu = rect(&h, "dropdown:toolProfile").expect("the tool profile row");
     let basic = rect(&h, "section:light").expect("Basic");
     assert!(menu.bottom() <= basic.top() + 0.5, "the tool profile row {menu:?} is above Basic {basic:?}");
@@ -92,7 +86,7 @@ fn the_default_profile_shows_every_group_and_the_panel_head_has_no_edit_line() {
     let browse = rect(&h, "icon:profileBrowser").expect("Browse Profiles");
     let crop = rect(&h, "icon:crop").expect("Crop");
     assert!((browse.center().y - crop.center().y).abs() < 1.0, "Browse Profiles {browse:?} is in the tool row with Crop {crop:?}");
-    // Browse Profiles opens the browser and a second click puts it away
+
     click(&mut h, "icon:profileBrowser");
     assert_eq!(h.app.ui.right, crate::state::RightPanel::Profiles);
     click(&mut h, "icon:profileBrowser");
@@ -105,19 +99,19 @@ fn a_profile_hides_groups_sliders_and_options_and_its_custom_group_comes_first_i
     let r = ok(&mut h, "view.toolProfileEdit", json!({"op": "new", "name": "Mine"}));
     let id = r["active"].as_str().unwrap().to_string();
     assert!(!crate::tool_profiles::is_builtin(&id), "{r}");
-    // a new profile shows everything
+
     assert!(sections(&h).contains(&"curve".to_string()));
     assert!(rect(&h, "slider:light.exposure").is_some());
-    // a group switched off
+
     ok(&mut h, "view.toolProfileEdit", json!({"op": "group", "group": "curve", "on": false}));
     assert!(!sections(&h).contains(&"curve".to_string()), "{:?}", sections(&h));
-    // a slider and an option hidden in their group
+
     ok(&mut h, "view.toolProfileEdit", json!({"op": "item", "item": "light.highlights", "on": false}));
     ok(&mut h, "view.toolProfileEdit", json!({"op": "item", "item": "option:treatment", "on": false}));
     assert!(rect(&h, "slider:light.highlights").is_none(), "Highlights hidden");
     assert!(rect(&h, "button:auto").is_none(), "Auto · B&W | HDR hidden");
     assert!(rect(&h, "slider:light.shadows").is_some(), "the rest of Basic stays");
-    // the Custom group: the chosen sliders in the chosen order, first, and not drawn twice
+
     ok(&mut h, "view.toolProfileEdit", json!({"op": "custom", "items": ["detail.sharpenAmount", "light.exposure"]}));
     ok(&mut h, "view.toolProfileEdit", json!({"op": "custom", "add": "vignette.amount"}));
     ok(&mut h, "view.toolProfileEdit", json!({"op": "custom", "up": "vignette.amount"}));
@@ -132,14 +126,14 @@ fn a_profile_hides_groups_sliders_and_options_and_its_custom_group_comes_first_i
     let basic = rect(&h, "section:light").unwrap();
     assert!(tops.iter().all(|t| *t < basic.top()), "above Basic");
     assert_eq!(count(&h, "slider:light.exposure"), 1, "Exposure moved to the Custom group, not drawn twice");
-    // bad ids are refused, never stored
+
     assert_ne!(exec(&mut h, "view.toolProfileEdit", json!({"op": "custom", "add": "no.slider"}))["ok"], true);
     assert_ne!(exec(&mut h, "view.toolProfileEdit", json!({"op": "group", "group": "nope", "on": false}))["ok"], true);
-    // back to Default: everything again
+
     ok(&mut h, "view.toolProfile", json!({"id": "default"}));
     assert!(sections(&h).contains(&"curve".to_string()) && !sections(&h).contains(&"custom".to_string()));
     assert!(rect(&h, "slider:light.highlights").is_some() && rect(&h, "button:auto").is_some());
-    // the profile is kept, and deleting it falls back to Default
+
     ok(&mut h, "view.toolProfile", json!({"id": id}));
     ok(&mut h, "view.toolProfileEdit", json!({"op": "delete"}));
     assert_eq!(h.app.ui.settings.tool_profiles.active().id, "default");
@@ -155,7 +149,7 @@ fn the_witchcraft_profile_hides_ebodas_colour_grading_and_brings_the_palettes() 
     assert!(!s.contains(&"grading".to_string()), "no Color Grading: {s:?}");
     assert!(s.contains(&"primaries".to_string()) && s.contains(&"hsl".to_string()), "the Witchcraft palettes, in Eboda mode too: {s:?}");
     assert!(s.contains(&"mixer".to_string()) && s.contains(&"curve".to_string()), "the other groups stay: {s:?}");
-    // the panel's row picks it too
+
     click(&mut h, "dropdown:toolProfile");
     click(&mut h, "toolProfileMenu:default");
     assert_eq!(h.app.ui.settings.tool_profiles.active().id, "default");
@@ -181,7 +175,7 @@ fn built_in_profiles_never_change() {
     let p = &h.app.ui.settings.tool_profiles;
     assert!(p.user.is_empty());
     assert_eq!(p.find("witchcraft").map(|w| w.groups_off.clone()), Some(vec!["grading".to_string()]));
-    // duplicating a built-in makes a profile of the user's that can change
+
     let r = ok(&mut h, "view.toolProfileEdit", json!({"op": "duplicate", "id": "witchcraft"}));
     let copy = r["active"].as_str().unwrap().to_string();
     assert!(!crate::tool_profiles::is_builtin(&copy));
@@ -210,7 +204,7 @@ fn stored_profiles_with_unknown_ids_load_and_draw() {
     h.app.ui.settings.tool_profiles = settings.tool_profiles;
     h.settle(SETTLE);
     assert!(rect(&h, "section:custom").is_some() && rect(&h, "section:curve").is_none() && rect(&h, "slider:light.blacks").is_none());
-    // garbage instead of profiles reads as Default
+
     let settings: crate::state::AppSettings = serde_json::from_value(json!({"toolProfiles": "garbage"})).expect("settings load");
     assert_eq!(settings.tool_profiles.active().id, "default");
 }
@@ -223,7 +217,7 @@ fn the_gear_opens_settings_at_develop_where_profiles_are_made() {
         Some(crate::state::Dialog::Settings { tab }) => assert_eq!(tab, "develop"),
         other => panic!("Settings ▸ Develop isn't open: {other:?}"),
     }
-    // the page: a new profile, then a group switched off from its checkbox
+
     click(&mut h, "button:toolProfileNew");
     let active = h.app.ui.settings.tool_profiles.active().clone();
     assert!(!active.builtin(), "the new profile is in use");
@@ -255,18 +249,18 @@ fn alchemy_is_built_in_shows_the_base_curve_and_drops_the_tone_equalizer() {
     let mut h = develop();
     let p = &h.app.ui.settings.tool_profiles;
     assert_eq!(p.all().take(3).map(|q| q.id.as_str()).collect::<Vec<_>>(), ["default", "witchcraft", "alchemy"], "the built-ins, in order");
-    // the Base curve row is away in Default and Witchcraft and on in Alchemy
+
     for id in ["default", "witchcraft"] {
         assert!(!p.find(id).expect("built-in").shows_item("option:baseCurve"), "{id} hides the Base curve row");
     }
     let a = p.find("alchemy").expect("Alchemy");
     assert!(a.builtin() && a.shows_item("option:baseCurve") && a.hidden.is_empty());
-    // the Tone Equalizer is away; Color Grading and the tone tools stay; the palettes follow the grading mode, not the profile
+
     assert_eq!(a.groups_off, ["toneEq"]);
     assert!(a.shows_group("grading") && a.shows_group("levels") && a.shows_group("curve") && a.shows_group("light"));
     assert!(!a.witchcraft);
     assert_eq!(p.find("alchemy").map(|q| q.label()), Some("Alchemy".to_string()));
-    // in use: the sections follow
+
     ok(&mut h, "view.toolProfile", json!({"id": "alchemy"}));
     let s = sections(&h);
     assert!(!s.contains(&"toneEq".to_string()), "{s:?}");
@@ -276,14 +270,14 @@ fn alchemy_is_built_in_shows_the_base_curve_and_drops_the_tone_equalizer() {
     assert!(!crate::tool_profiles::group_shown(&h.app, "primaries"), "the palettes need the Witchcraft mode");
     ok(&mut h, "view.gradingMode", json!({"mode": "witchcraft"}));
     assert!(crate::tool_profiles::group_shown(&h.app, "primaries") && crate::tool_profiles::group_shown(&h.app, "hsl"));
-    // the option is a known item a user's profile can hide
+
     assert!(crate::tool_profiles::is_item("option:baseCurve"));
 }
 
 #[test]
 fn a_curve_set_on_the_photo_keeps_the_base_curve_row_visible_whatever_the_profile_says() {
     use crate::panels::edit::base_curve_row_shown as shown;
-    // (the profile lets it, a curve is set, curves listed)
+
     assert!(shown(true, false, 2), "a profile that shows it, curves to pick from");
     assert!(!shown(false, false, 2), "Default and Witchcraft hide it while no curve is set");
     assert!(shown(false, true, 2), "a curve is set: shown although the profile hides it");

@@ -1,11 +1,5 @@
-//! A plug-in's settings and the values its dialogs were last run with, kept for the whole app (not
-//! per library, unlike its namespace) in `<plugins>/settings/<id>.json`:
-//! `{"format": 1, "settings": {key: value}, "dialogs": {"command/<id>" | "destination/<id>": {key: value}}}`.
-//!
-//! Values are checked against the manifest's fields when they are written and again when they are
-//! read: a value a field no longer takes (the plug-in was updated) reads as the field's default. A
-//! damaged file reads as empty (the caller logs why) and is moved aside to `<id>.json.bad` by the
-//! first save, so nothing replaces it unseen.
+//! App-wide plug-in settings and remembered dialog values (`<plugins>/settings/<id>.json`).
+//! Coerced against manifest fields on read/write; damaged files read as empty and are moved aside to `.bad` on first save.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,10 +10,8 @@ use crate::manifest::{Field, FieldKind, Manifest};
 use crate::permissions::{FsRoot, Permissions};
 use crate::{Error, Result};
 
-/// Largest settings file (serialized) a plug-in may keep.
 pub const MAX_SETTINGS_BYTES: usize = 1 << 20;
 
-/// The on-disk format version written.
 const FORMAT: u64 = 1;
 
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -31,50 +23,41 @@ struct File {
     dialogs: BTreeMap<String, Map<String, Value>>,
 }
 
-/// One plug-in's settings and remembered dialog values.
 #[derive(Debug, Default)]
 pub struct SettingsStore {
     path: Option<PathBuf>,
     settings: Map<String, Value>,
     dialogs: BTreeMap<String, Map<String, Value>>,
-    /// The file couldn't be read: moved aside before the first save.
+    /// Moved aside to `.bad` before first save.
     damaged: bool,
     dirty: bool,
-    /// Counts changes to the settings (not the dialogs' values), so a page showing them can tell
-    /// it's out of date.
+    /// Bumped on settings changes (not dialog values).
     revision: u64,
 }
 
-/// Where a dialog's remembered values are kept: `command/<id>`.
 pub fn command_scope(command: &str) -> String {
     format!("command/{command}")
 }
 
-/// Where a dialog's remembered values are kept: `destination/<id>`.
 pub fn destination_scope(destination: &str) -> String {
     format!("destination/{destination}")
 }
 
 impl SettingsStore {
-    /// An empty store kept in memory only.
     pub fn in_memory() -> SettingsStore {
         SettingsStore::default()
     }
 
-    /// Forgets the file (the plug-in is being removed): from now on the store lives in memory, so a
-    /// call of the plug-in still running can't write the file back after it was deleted.
+    /// Detaches from disk so an in-flight call cannot recreate a removed plug-in's settings file.
     pub fn forget(&mut self) {
         self.path = None;
     }
 
-    /// The file plug-in `id`'s settings live in, below the plug-in folder `dir`.
     pub fn path_in(dir: &Path, id: &str) -> PathBuf {
         dir.join("settings").join(format!("{id}.json"))
     }
 
-    /// Loads the store at `path`; missing is empty. A file that can't be read or understood is
-    /// empty too, with the reason as the second value (the file is kept until the first save
-    /// moves it aside).
+    /// Missing = empty; damaged = `(empty, Some(reason))` and moved aside on first save.
     pub fn open(path: PathBuf) -> (SettingsStore, Option<String>) {
         let mut store = SettingsStore { path: Some(path.clone()), ..SettingsStore::default() };
         let read = match crate::safe_io::read_capped(&path, MAX_SETTINGS_BYTES as u64) {

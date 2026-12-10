@@ -33,7 +33,6 @@ pub enum ChangeKind {
 pub struct ChangeReport {
     /// Goes up with every report (the overlay shows a report once).
     pub seq: u64,
-    /// The command's id.
     pub command: String,
     /// Its parameters.
     pub params: Value,

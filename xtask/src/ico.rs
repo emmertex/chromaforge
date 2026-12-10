@@ -1,11 +1,7 @@
-//! `cargo xtask ico <out.ico> <in.png>…`: pack PNG images into a Windows `.ico`.
-//!
-//! Vista and later read PNG-compressed icon entries, so each PNG is stored as is. The size comes
-//! from the PNG's IHDR chunk; 256 px is written as 0, per the ICO format.
+//! Pack PNGs into Windows `.ico` (Vista+ PNG entries; 256 px encoded as 0).
 
 use std::path::Path;
 
-/// Width and height from a PNG's IHDR chunk.
 pub fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
     const SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
     if png.len() < 24 || &png[..8] != SIG || &png[12..16] != b"IHDR" {
@@ -16,7 +12,6 @@ pub fn png_size(png: &[u8]) -> Result<(u32, u32), String> {
     Ok((w, h))
 }
 
-/// An ICO file holding `pngs`, which must be square and at most 256 px.
 pub fn pack(pngs: &[Vec<u8>]) -> Result<Vec<u8>, String> {
     if pngs.is_empty() || pngs.len() > u16::MAX as usize {
         return Err("need at least one PNG".into());
@@ -70,23 +65,19 @@ mod tests {
 
     #[test]
     fn packs_icons_and_rejects_bad_input() {
-        // packs directory and payloads
         {
             let a = fake_png(16);
             let b = fake_png(256);
             let ico = pack(&[a.clone(), b.clone()]).unwrap();
             assert_eq!(&ico[..6], &[0, 0, 1, 0, 2, 0]);
-            // Entry 0: 16 px at offset 6 + 32.
             assert_eq!(&ico[6..8], &[16, 16]);
             assert_eq!(u32::from_le_bytes(ico[14..18].try_into().unwrap()), a.len() as u32);
             assert_eq!(u32::from_le_bytes(ico[18..22].try_into().unwrap()), 38);
-            // Entry 1: 256 px stored as 0, right after the first payload.
             assert_eq!(&ico[22..24], &[0, 0]);
             assert_eq!(u32::from_le_bytes(ico[34..38].try_into().unwrap()), 38 + a.len() as u32);
             assert_eq!(&ico[38..38 + a.len()], &a[..]);
             assert_eq!(&ico[38 + a.len()..], &b[..]);
         }
-        // rejects bad input
         {
             assert!(pack(&[]).is_err());
             assert!(pack(&[fake_png(512)]).is_err());

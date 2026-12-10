@@ -1,30 +1,3 @@
-//! The running peer service: mDNS adverts out, adverts in, connections in, and the pairing in progress.
-//!
-//! Where it listens is the caller's [`Reach`]: the app asks for [`Reach::Lan`]; everything else
-//! gets [`Reach::Loopback`], which never opens a socket another machine could reach.
-//!
-//! Discovery is multicast DNS service discovery (RFC 6762 / RFC 6763, see [`crate::beacon`]):
-//! while looking for devices or when paired devices exist, one thread announces this device every
-//! couple of seconds (and a goodbye when it stops), and browses for the service type; one thread
-//! reads the multicast group (answers, and queries it answers by announcing); one accepts
-//! connections, and each connection gets its own short-lived thread. Every loop checks the stop flag at least twice a second, so dropping the [`Service`]
-//! ends them promptly. Nothing here panics on what the network sends.
-//!
-//! The multicast group is joined again every half minute and when a send or a read fails, on
-//! every interface that can do multicast: a network that came up late, changed or woke from sleep
-//! is heard again without a restart.
-//!
-//! What an unpaired host on the network can and can't do:
-//! - Adverts are not authenticated. They only say where a device might be: a name is stored, a
-//!   device is trusted, only after the handshake proved its key ([`crate::secure`]). Flooding the
-//!   list of found devices pushes out the oldest unpaired entries (a few per sender), never a
-//!   paired device.
-//! - A connection must finish its handshake and say what it wants within a few seconds; half of
-//!   the connection slots are kept for the addresses of paired devices.
-//! - A pairing request shows up only after its handshake. The person can dismiss it at once
-//!   ([`Service::cancel_pairing`]), and choosing a device to pair with replaces a request nobody
-//!   answered. After many unfinished handshakes pairing requests are refused for a while: that is
-//!   what trying connection after connection for a matching pairing code looks like.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};

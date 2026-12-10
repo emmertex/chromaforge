@@ -1,13 +1,3 @@
-//! The Modern layout's dock (fork-owned): one translucent bar of icon segments along the bottom of
-//! Develop, or down its side as a rail. The adjustment groups (Presets, Light, Colour, Tone, Detail,
-//! Optics, Effects) come first; after a divider the tools (Crop, Masks, Heal, Dodge, Burn) stand out
-//! in their own colour; the last button moves the dock between the bottom and the side. A tap on a
-//! group opens its card over the photo, next to the dock: pill sliders for the adjustment groups, the
-//! tool's panel for the tools. A second tap, Back or Esc puts it away. When the window is too narrow
-//! (or short) for every button, the dock scrolls by drag or wheel.
-//!
-//! Own design (the dock, icon-segment and card patterns of touch drawing apps; no assets taken).
-
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use lcc_develop::{ControlSpec, controls};
 use serde::{Deserialize, Serialize};
@@ -20,7 +10,6 @@ use crate::state::RightPanel;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// A dock button: a group of adjustments, or a tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Group {
@@ -39,9 +28,9 @@ pub enum Group {
 }
 
 impl Group {
-    /// The adjustment groups, in the dock's order.
+
     pub const ADJUST: [Group; 7] = [Group::Presets, Group::Light, Group::Colour, Group::Tone, Group::Detail, Group::Optics, Group::Effects];
-    /// The tools, after the divider.
+
     pub const TOOLS: [Group; 5] = [Group::Crop, Group::Masks, Group::Heal, Group::Dodge, Group::Burn];
 
     pub fn label(self) -> &'static str {
@@ -82,12 +71,10 @@ impl Group {
         Group::TOOLS.contains(&self)
     }
 
-    /// The control-channel id of its dock button.
     pub fn widget_id(self) -> String {
         format!("modern:group:{}", self.label().to_ascii_lowercase())
     }
 
-    /// A group by its name, any case; the touch layout's names (`basic`, `color`, `remove`) still work.
     pub fn parse(s: &str) -> Option<Group> {
         match s.to_ascii_lowercase().as_str() {
             "basic" => Some(Group::Light),
@@ -97,8 +84,6 @@ impl Group {
         }
     }
 
-    /// The Edit panel's sections the group opens in full (its "more" buttons): together they hold
-    /// every develop setting.
     pub fn sections(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Group::Light => &[("light", "Basic"), ("profile", "Profile & Treatment")],
@@ -111,7 +96,6 @@ impl Group {
         }
     }
 
-    /// The pill sliders of an adjustment group, in order (none for Presets and the tools).
     fn control_ids(self) -> &'static [&'static str] {
         match self {
             Group::Light => {
@@ -136,7 +120,6 @@ impl Group {
     }
 }
 
-/// The section a long press (or right-click) on a slider opens: the one with its other settings.
 fn section_of(control: &str) -> Option<&'static str> {
     let prefix = control.split('.').next().unwrap_or("");
     Some(match (prefix, control) {
@@ -152,22 +135,18 @@ fn section_of(control: &str) -> Option<&'static str> {
     })
 }
 
-/// The tools' colour on the dock: amber, so they stand apart from the adjustment groups.
 const TOOL_COLOUR: Color32 = Color32::from_rgb(246, 192, 111);
-/// A dock button at the bottom (icon over its name) and on the side rail (icon only).
+
 const ITEM: Vec2 = vec2(58.0, 54.0);
 const RAIL_ITEM: Vec2 = vec2(48.0, 46.0);
 const PAD: f32 = 5.0;
-/// From the window's edge.
+
 const MARGIN: f32 = 12.0;
-/// The floating top row's height from the window's top (☰, the menu bar, undo, redo), with a gap:
-/// the side dock starts below it.
+
 const TOP_ROW: f32 = MARGIN + 48.0 + 12.0;
-/// A tool's card (Crop, Masks, Heal…), at the right edge.
+
 const TOOL_CARD_W: f32 = 340.0;
 
-/// While a tool is open, the room the photo leaves for the chrome so the tool's overlay (a crop
-/// frame and its handles, a brush) is never under it: (left, right, bottom) in points.
 pub(crate) fn tool_room(app: &LccApp, area: Rect) -> (f32, f32, f32) {
     if !app.ui.modern.chrome || !app.ui.modern.group.is_some_and(Group::is_tool) {
         return (0.0, 0.0, 0.0);
@@ -176,9 +155,6 @@ pub(crate) fn tool_room(app: &LccApp, area: Rect) -> (f32, f32, f32) {
     if app.ui.modern.dock_side { (RAIL_ITEM.x + 2.0 * PAD + 2.0 * MARGIN, right, MARGIN) } else { (MARGIN, right, ITEM.y + 2.0 * PAD + 2.0 * MARGIN) }
 }
 
-/// The height the floating dock takes from the bottom of the photo's room, when the chrome shows
-/// (0 when it doesn't; a rail down the side takes only its margin). Whatever else floats over the
-/// photo's bottom edge — the loupe's shot-info strip — keeps clear of this.
 pub(crate) fn bottom_clearance(app: &LccApp) -> f32 {
     if !app.ui.modern.chrome {
         return 0.0;
@@ -186,12 +162,10 @@ pub(crate) fn bottom_clearance(app: &LccApp) -> f32 {
     if app.ui.modern.dock_side { MARGIN } else { ITEM.y + 2.0 * PAD + 2.0 * MARGIN }
 }
 
-/// The group's controls this photo has. White balance is on the photo's own scale, as the Edit
-/// panel shows it: Kelvin for raw files, relative (−100..100) for rendered ones.
 pub(crate) fn specs(app: &LccApp, g: Group) -> Vec<&'static ControlSpec> {
     let active = app.session.active().and_then(|id| app.session.catalog.photo(id));
     let kelvin = active.is_some_and(|p| p.develops_raw() && !p.relative_wb());
-    // the flat field's Amount only while the photo has a map (the rest is in Lens Corrections, which the group opens)
+
     let vignetting_calibration = active.is_some_and(|p| p.develop.optics.vignetting_calibration.is_some());
     g.control_ids()
         .iter()
@@ -204,7 +178,6 @@ pub(crate) fn specs(app: &LccApp, g: Group) -> Vec<&'static ControlSpec> {
         .collect()
 }
 
-/// The develop control and value a slider's value sets (relative white balance → Kelvin and tint).
 fn develop_value(spec: &ControlSpec, v: f64) -> (&'static str, f64) {
     match spec.id {
         "wb.tempRel" => ("wb.temp", edit::rel_to_k(v)),
@@ -213,7 +186,6 @@ fn develop_value(spec: &ControlSpec, v: f64) -> (&'static str, f64) {
     }
 }
 
-/// A control's value on the active photo (the white balance in effect, as the Edit panel shows it).
 pub(crate) fn value_of(app: &LccApp, spec: &ControlSpec) -> Option<f64> {
     let id = app.session.active()?;
     let d = app.session.develop_of(id).unwrap_or_default();
@@ -230,8 +202,6 @@ pub(crate) fn value_of(app: &LccApp, spec: &ControlSpec) -> Option<f64> {
     Some(controls::get(&d, spec.id).unwrap_or(spec.default))
 }
 
-/// Opens a group's card (a second tap on the open one closes it). A tool opens its panel; Dodge and
-/// Burn start a brush mask that lightens or darkens.
 pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
     if app.ui.modern.group == Some(g) {
         close(app);
@@ -270,7 +240,6 @@ pub(crate) fn open(app: &mut LccApp, g: Group) -> Result<(), String> {
     Ok(())
 }
 
-/// Puts the open card away; a tool's panel goes back to Edit, so its overlay leaves the photo.
 pub(crate) fn close(app: &mut LccApp) {
     app.ui.modern.more = None;
     if app.ui.modern.group.take().is_some_and(Group::is_tool) && app.ui.right.is_edit_tool() {
@@ -278,8 +247,6 @@ pub(crate) fn close(app: &mut LccApp) {
     }
 }
 
-/// The glass behind the Modern layout's floating cards: the chrome's colour, partly see-through,
-/// with a faint light edge.
 pub(crate) fn glass(p: &egui::Painter, r: Rect, radius: f32, t: &Tokens) {
     p.rect_filled(r, radius, t.chrome.gamma_multiply(0.86));
     p.rect_stroke(r, radius, Stroke::new(1.0, Color32::from_white_alpha(28)), egui::StrokeKind::Inside);
@@ -291,7 +258,6 @@ enum Slot {
     Switch,
 }
 
-/// Draws the dock in `area` (the photo's room) and returns its rectangle.
 pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
     let t = Tokens::get(ui.ctx());
     let side = app.ui.modern.dock_side;
@@ -311,8 +277,7 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
     };
     let full: f32 = slots.iter().map(along).sum::<f32>() + 2.0 * PAD;
     let rect = if side {
-        // below the top row (☰ and the menu bar, undo, redo): centred in the room left under it, and
-        // scrolling when that is too short
+
         let top = area.top() + TOP_ROW;
         let room = (area.bottom() - MARGIN - top).max(item.y + 2.0 * PAD);
         let h = full.min(room).max(item.y + 2.0 * PAD);
@@ -324,7 +289,7 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
     let mut chosen: Option<Slot> = None;
     egui::Area::new(Id::new("modern-dock")).fixed_pos(rect.min).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let (bg, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
-        // the scroller's strip: a swipe along it scrolls the dock (`modern::after_input`)
+
         register(ui.ctx(), "modern:strip", bg);
         register(ui.ctx(), "modern:dock", bg);
         glass(ui.painter(), bg, 18.0, &t);
@@ -384,8 +349,6 @@ pub(crate) fn dock(app: &mut LccApp, ui: &egui::Ui, area: Rect) -> Rect {
     rect
 }
 
-/// An icon segment: the icon, with its name under it when `labelled`; the open one sits on a soft
-/// highlight. Tools draw in their own colour.
 #[allow(clippy::too_many_arguments)]
 fn segment(ui: &mut egui::Ui, size: Vec2, id: &str, icon: Icon, label: &str, on: bool, tool: bool, labelled: bool) -> egui::Response {
     let t = Tokens::get(ui.ctx());
@@ -421,13 +384,11 @@ fn segment(ui: &mut egui::Ui, size: Vec2, id: &str, icon: Icon, label: &str, on:
     resp
 }
 
-/// The open group's card, next to the dock: pill sliders (two columns when wide), the presets, or the
-/// tool's panel.
 pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
     let Some(g) = app.ui.modern.group else { return };
     let t = Tokens::get(ui.ctx());
     let side = app.ui.modern.dock_side;
-    // a section of the group opened in full (Tone Curve, Color Grading, all of Effects…)
+
     let more = app.ui.modern.more.clone().filter(|k| g.sections().iter().any(|(s, _)| s == k));
     let sliders = !g.control_ids().is_empty() && more.is_none();
     let width: f32 = if more.is_some() {
@@ -438,12 +399,11 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
         340.0
     };
     let gap = 10.0;
-    // a tool's card sits at the right edge, clear of the photo its overlay is on (the photo makes
-    // room for it: `tool_room`)
+
     let tool = g.is_tool();
     let (min, max_w, max_h) = if tool {
         let w = TOOL_CARD_W.min(area.width() - 2.0 * MARGIN).max(120.0);
-        // under the histogram when it sits in that corner (last frame's place)
+
         let left = area.right() - MARGIN - w;
         let hist = app.widgets.iter().rev().find(|(id, _)| id == "modern:histogram").map(|(_, r)| *r);
         let top = hist.filter(|h| h.right() > left && h.top() < area.top() + 200.0).map_or(area.top() + 64.0, |h| h.bottom() + gap);
@@ -459,12 +419,11 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
     };
     let columns = sliders && max_w >= 520.0;
     let id = Id::new("modern-card");
-    // the card's height last frame places it above the dock (it grows upwards)
+
     let last_h: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(200.0);
     let min = if side || tool { min } else { pos2(min.x, dock.top() - gap - last_h.min(max_h)) };
     egui::Area::new(id).fixed_pos(min).order(egui::Order::Middle).show(ui.ctx(), |ui| {
-        // an area lays out in the size it had last frame, and a scroll area would never grow past
-        // it: give it all the room it may take (auto-shrink then fits it to the sliders)
+
         ui.set_max_height(max_h);
         let frame = egui::Frame::NONE
             .inner_margin(egui::Margin::same(12))
@@ -475,7 +434,7 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
             ui.set_width(max_w - 24.0);
             ui.horizontal(|ui| {
                 if let Some(key) = &more {
-                    // ‹ back to the group's sliders
+
                     let name = g.sections().iter().find(|(k, _)| k == key).map_or("", |(_, l)| *l);
                     let b = crate::button::Button::new(name).icon(Icon::ChevronLeft).kind(crate::button::Kind::Ghost).widget("modern:moreBack");
                     if b.show(ui).clicked() {
@@ -490,13 +449,11 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
             egui::ScrollArea::vertical().id_salt(("modern-card-scroll", g.label(), side, more.clone())).max_height(max_h - 60.0).show(ui, |ui| {
                 ui.set_width(max_w - 24.0);
                 if let (Some(key), Some(photo)) = (&more, photo) {
-                    // the Colour Grading card matches the grading mode (Settings ▸ General):
-                    // Witchcraft shows the colourist's own Primaries palette and HSL curves where
-                    // Eboda shows the 3-way wheels
+
                     if *key == "grading" && app.ui.settings.grading_mode == crate::state::GradingMode::Witchcraft {
                         edit::show_section(app, ui, photo, "primaries");
                         ui.add_space(10.0);
-                        // a black-and-white photo has no HSL curves (the B&W mix has its own card)
+
                         if !crate::is_bw(&app.session.develop_of(photo).unwrap_or_default()) {
                             edit::show_section(app, ui, photo, "hsl");
                         }
@@ -524,7 +481,7 @@ pub(crate) fn card(app: &mut LccApp, ui: &egui::Ui, area: Rect, dock: Rect) {
                 } else {
                     crate::panels::right::tool_only(app, ui);
                 }
-                // the group's full sections: every setting the Edit panel has is a tap away
+
                 if more.is_none() && !g.sections().is_empty() {
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {

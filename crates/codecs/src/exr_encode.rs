@@ -1,30 +1,22 @@
-//! OpenEXR export: scene-linear RGB as 16-bit half or 32-bit float, lossless ZIP compression, the
-//! file's primaries and white point in the standard `chromaticities` header attribute (so readers
-//! such as Nuke, Resolve or Blender know whether it is linear Rec. 2020 or ACEScg). Written with the
-//! pure-Rust `exr` crate (BSD-3-Clause, no unsafe code). Own code, no port; the ACEScg primaries are
-//! the published ACES AP1 numbers.
+//! OpenEXR export (scene-linear RGB(A), f16/f32, lossless ZIP, `chromaticities` header) via `exr`.
 
 use crate::{Error, Result, checked_samples};
 use exr::meta::attribute::Chromaticities;
 use exr::prelude::{Encoding, Image, ImageAttributes, Layer, LayerAttributes, SpecificChannels, Text, Vec2, WritableImage, f16};
 use lcc_color::{RgbSpace, Xy};
 
-/// The ACES AP1 primaries with the ACES white point (SMPTE ST 2065-1 / Academy S-2014-004): the
-/// working space called ACEScg.
+/// ACES AP1 primaries + ACES white point (SMPTE ST 2065-1 / Academy S-2014-004): ACEScg.
 pub const ACESCG: RgbSpace =
     RgbSpace { name: "ACEScg", r: Xy::new(0.713, 0.293), g: Xy::new(0.165, 0.830), b: Xy::new(0.128, 0.044), white: Xy::new(0.32168, 0.33767) };
 
-/// How [`encode_exr`] writes its samples.
 #[derive(Clone, Copy, Debug)]
 pub struct ExrOptions {
-    /// 16-bit half floats (`true`) or 32-bit floats.
     pub half: bool,
-    /// The primaries and white of the (linear) samples, written as the `chromaticities` attribute.
+    /// Primaries and white point written to `chromaticities`.
     pub primaries: RgbSpace,
 }
 
-/// A sample the file can hold: NaN becomes 0 (it would poison compositing downstream), and in
-/// half precision anything past the largest finite half is clamped to it rather than becoming inf.
+/// Maps NaN → 0 and clamps half-float inputs to ±65504 to avoid inf.
 fn sanitize(v: f32, half: bool) -> f32 {
     if v.is_nan() {
         0.0
@@ -35,8 +27,7 @@ fn sanitize(v: f32, half: bool) -> f32 {
     }
 }
 
-/// Encode `data` (`width × height` pixels, `channels` = 3 RGB or 4 RGBA interleaved, linear light
-/// in `opts.primaries`; alpha is premultiplied, as EXR expects) as an OpenEXR file.
+/// Encodes interleaved linear RGB(A) (premultiplied alpha) as OpenEXR.
 pub fn encode_exr(width: u32, height: u32, channels: usize, data: &[f32], opts: &ExrOptions) -> Result<Vec<u8>> {
     let (w, h) = (width as usize, height as usize);
     if w == 0 || h == 0 {
@@ -98,7 +89,6 @@ pub fn encode_exr(width: u32, height: u32, channels: usize, data: &[f32], opts: 
 mod tests {
     use super::*;
 
-    /// Read an EXR back: (width, height, RGBA samples, chromaticities, half?).
     fn read(bytes: &[u8]) -> (usize, usize, Vec<[f32; 4]>, Option<Chromaticities>, bool) {
         use exr::prelude::*;
         let img = read()

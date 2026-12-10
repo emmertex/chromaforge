@@ -1,16 +1,9 @@
-//! View ▸ Export Slideshow…: the dialog's choices go to `app.slideshowExport`, which asks where
-//! to write (a PDF or video file, or the folder of a JPEG sequence) and starts the engine's
-//! `slideshow.export` in the background. The export's row in the activity stack shows its
-//! progress and ✕ (the engine owns the row); [`poll`] tells the user how it ended.
-
 use crate::json_ext::JsonExt as _;
 use serde_json::{Value, json};
 
 use crate::LccApp;
 use crate::pick::{PickKind, PickRequest, Picked};
 
-/// `app.slideshowExport {format, size?, quality?, fps?, container?, fullScreen?, speed?, path?}`:
-/// without a path, a save dialog asks for one first.
 pub fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     if app.session.slideshow_export.as_ref().is_some_and(|r| r.running()) {
         return Err("a slideshow export is already running".into());
@@ -44,7 +37,6 @@ pub fn start(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     Ok(r)
 }
 
-/// Each frame: when the export has ended, say how (once).
 pub fn poll(app: &mut LccApp, ctx: &egui::Context) {
     if app.slideshow_export_reported {
         return;
@@ -85,7 +77,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    /// The app with a picker that answers `answer` and remembers what it was asked.
     fn app_answering(answer: String) -> (LccApp, Arc<Mutex<Vec<PickRequest>>>) {
         let asked = Arc::new(Mutex::new(Vec::<PickRequest>::new()));
         let requests = asked.clone();
@@ -100,7 +91,7 @@ mod tests {
         };
         let mut s = lcc_engine::Session::with_demo();
         s.execute("slideshow.playback", &json!({"slideDuration": 1, "fadeDuration": 0.5})).unwrap();
-        // three slides show everything the whole demo library would, in a fraction of the encode time
+
         s.filter.only = s.visible_cloned().into_iter().take(3).collect();
         (LccApp::new(s, services), asked)
     }
@@ -166,7 +157,7 @@ mod tests {
         assert_eq!((r["codec"].as_str(), r["height"].as_u64()), (Some("av1"), Some(64)));
         assert!(r["sawRow"].as_bool().unwrap(), "the export showed in the activity stack");
         assert!(std::path::Path::new(&path).is_file());
-        // JPEG: a save dialog names the folder (no file type)
+
         let (mut app, asked) = app_answering(dir.join("Frames").to_string_lossy().to_string());
         app.run("app.slideshowExport", json!({"format": "jpeg", "size": 64})).unwrap();
         assert!(asked.lock().unwrap()[0].filter.is_none());

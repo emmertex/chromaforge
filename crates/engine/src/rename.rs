@@ -1993,7 +1993,6 @@ pub(crate) mod tests {
                 if self.ci { folded_path(&f) == folded_path(&p) } else { f == p }
             })
         }
-        /// The listing: (exact path, contents), sorted.
         pub fn listing(&self) -> Vec<(String, String)> {
             let mut v: Vec<_> = self.files.borrow().iter().map(|(p, c)| (p.replace('\\', "/"), String::from_utf8_lossy(c).to_string())).collect();
             v.sort();

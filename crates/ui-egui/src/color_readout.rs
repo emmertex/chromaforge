@@ -1,25 +1,14 @@
-//! Colour value readouts: the colour under the pointer in the loupe (shown under the histogram,
-//! as Lightroom shows R / G / B %) and the values beside the colour pickers, as RGB, HSL or
-//! CIE L*a*b* (D50).
-//!
-//! The values are those of the sRGB image on screen, the one the histogram counts (a render for
-//! a display profile is converted back to sRGB first): RGB and HSL are sRGB-encoded percentages,
-//! Lab is that sRGB colour converted to XYZ and Bradford-adapted to D50
-//! ([`lcc_color::lab::srgb8_to_lab`]). Lab does not depend on the RGB space it came from, so it
-//! reads the same as in an editor that shows Lab from a wider working space.
-
 use serde::{Deserialize, Serialize};
 
-/// The format of the colour readout under the histogram (`view.colorReadout`; persisted).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ColorReadout {
-    /// R / G / B in percent (Lightroom's default).
+
     #[default]
     Rgb,
-    /// Hue in degrees, saturation and lightness in percent.
+
     Hsl,
-    /// CIE L*a*b*, D50.
+
     Lab,
 }
 
@@ -38,7 +27,6 @@ impl ColorReadout {
         Self::ALL.into_iter().find(|f| f.id().eq_ignore_ascii_case(s))
     }
 
-    /// The next format (RGB → HSL → Lab → RGB).
     pub fn next(self) -> ColorReadout {
         match self {
             ColorReadout::Rgb => ColorReadout::Hsl,
@@ -47,7 +35,6 @@ impl ColorReadout {
         }
     }
 
-    /// The command that picks this format.
     pub fn command(self) -> &'static str {
         match self {
             ColorReadout::Rgb => "view.colorReadoutRgb",
@@ -56,7 +43,6 @@ impl ColorReadout {
         }
     }
 
-    /// `rgb` (8-bit sRGB) in this format, on one line.
     pub fn format(self, rgb: [u8; 3]) -> String {
         match self {
             ColorReadout::Rgb => {
@@ -77,18 +63,14 @@ impl ColorReadout {
     }
 }
 
-/// `rgb` in all three formats, one per line (colour pickers' hover text).
 pub fn all_formats(rgb: [u8; 3]) -> String {
     ColorReadout::ALL.map(|f| f.format(rgb)).join("\n")
 }
 
-/// [`all_formats`] as a hover text on a colour picker button.
 pub fn on_picker(resp: egui::Response, rgb: [u8; 3]) -> egui::Response {
     resp.on_hover_text(all_formats(rgb))
 }
 
-/// The colour of a loupe pixel as the histogram counts it: `pixels` hold the `Main` render, in
-/// the display profile's values when one is in use (then converted back to sRGB).
 pub fn srgb_at(pixels: &egui::ColorImage, u: f32, v: f32, display: Option<&lcc_engine::display::Display>) -> Option<[u8; 3]> {
     if !(u.is_finite() && v.is_finite()) || !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
         return None;

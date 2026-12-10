@@ -129,7 +129,6 @@ fn one_to_one_pixels_equal_export_pixels_on_corpus_raws() {
     eprintln!("1:1 equals export on {} corpus raws", ids.len());
 }
 
-// Given 1:1 previews built, they are kept apart from the standard ones and discarded on their own
 #[test]
 fn one_to_one_previews_are_discarded_on_their_own() {
     let _keys = crate::sensor_maps::keep_generation();
@@ -151,7 +150,6 @@ fn one_to_one_previews_are_discarded_on_their_own() {
     assert_eq!(r["removed"], 0, "nothing left to discard");
 }
 
-// Given the preview settings, they are validated, applied and reported
 #[test]
 fn preview_settings_are_validated_and_applied() {
     let mut s = Session::with_demo();
@@ -202,7 +200,6 @@ fn preview_build_makes_the_thumbnail_from_the_views_source() {
     assert!(run_photo(jobs), "the thumbnail rendered from the view's decoded source");
 }
 
-// Given many photos, a standard preview build renders them side by side and counts every one
 #[test]
 fn preview_build_of_many_photos_counts_each_once() {
     let (mut s, ids) = decoded_photos(6, 600, 400, crate::media::SourceLevel::Thumb);
@@ -221,7 +218,6 @@ fn preview_build_of_many_photos_counts_each_once() {
     assert_eq!(r["failed"], json!(0));
 }
 
-// ---- a build asked for while another runs waits for its turn (the preview queue)
 
 /// Wait (at most 30 s) until build `b` is over.
 fn wait_done(b: &crate::cmd::previews::PreviewBuild) -> bool {
@@ -342,7 +338,6 @@ fn stop_drops_the_waiting_builds_and_cancels_the_running_one() {
     assert!(std::sync::Arc::ptr_eq(&running, &s.preview_build.clone().unwrap()), "no build took its place");
 }
 
-// Given a plain build running, a smart previews request waits for its turn and then runs
 #[test]
 fn a_smart_previews_request_waits_for_the_running_build() {
     let _keys = crate::sensor_maps::keep_generation();

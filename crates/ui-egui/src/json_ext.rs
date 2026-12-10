@@ -1,22 +1,11 @@
-//! Checked `serde_json::Value` field access for the UI (docs/gaps.md gap 40).
-//!
-//! `value["key"]` never panics on a read (a missing key or a non-object gives `Null`), but the
-//! `indexing_slicing` lint can't tell that apart from slice indexing, and `value["key"] = x`
-//! *does* panic when `value` is neither an object nor `Null`. [`JsonExt::field`] is the read
-//! with the same `Null` default; [`JsonExt::field_mut`] is the write, which turns a non-object
-//! into an empty object instead of panicking.
-
 use serde_json::{Map, Value};
 
 static NULL: Value = Value::Null;
 
-/// Field access on JSON values that never panics.
 pub(crate) trait JsonExt {
-    /// The value under `key`, or `Null` when it is missing or `self` isn't an object
-    /// (what `self[key]` returns).
+
     fn field(&self, key: &str) -> &Value;
-    /// The value under `key`, inserted as `Null` when missing; a `self` that isn't an object
-    /// becomes an empty object first (where `self[key]` on a non-object would panic).
+
     fn field_mut(&mut self, key: &str) -> &mut Value;
 }
 

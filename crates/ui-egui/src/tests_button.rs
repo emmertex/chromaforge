@@ -1,14 +1,9 @@
-//! The button component: its sizes, its looks in every theme and state, what screen readers hear,
-//! and that a disabled one can't be clicked.
-
 use egui::{Pos2, Rect, pos2, vec2};
 
 use crate::button::{Button, Kind, State, contrast, look};
 use crate::icons::Icon;
 use crate::theme::{ThemeKind, Tokens};
 
-/// Run frames of `draw` (with pointer `events` in the second), returning the AccessKit nodes'
-/// (role, name) and what `draw` reported.
 fn frames<T: Default>(events: Vec<egui::Event>, mut draw: impl FnMut(&mut egui::Ui) -> T) -> (Vec<(String, String)>, T) {
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
@@ -55,7 +50,7 @@ fn text_on_a_fill_reads_at_aa_in_every_theme_and_state() {
                 assert!(c >= 4.5, "{kind:?} {k:?} {state:?}: {c:.2}:1");
             }
         }
-        // a ghost's text on the surfaces it sits on
+
         let ghost = look(&t, Kind::Ghost, State::Idle);
         assert!(ghost.fill.is_none());
         assert!(contrast(ghost.content, t.chrome) >= 4.5, "{kind:?} ghost on chrome");
@@ -89,7 +84,7 @@ fn a_disabled_button_cannot_be_clicked() {
 
 #[test]
 fn buttons_in_one_place_with_the_same_text_are_told_apart() {
-    // two "Delete mask" buttons side by side, placed by the caller: two widgets, not one
+
     let (found, _) = frames(Vec::new(), |ui| {
         let a = Button::icon_only(Icon::Trash, "Delete mask").show_at(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(30.0, 30.0)));
         let b = Button::icon_only(Icon::Trash, "Delete mask").show_at(ui, Rect::from_min_size(pos2(40.0, 0.0), vec2(30.0, 30.0)));
@@ -100,7 +95,7 @@ fn buttons_in_one_place_with_the_same_text_are_told_apart() {
 
 #[test]
 fn a_button_in_a_disabled_part_of_the_window_says_it_is_disabled() {
-    // (egui refuses the click there anyway: what the button adds is looking and reading disabled)
+
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
     ctx.enable_accesskit();
@@ -110,7 +105,7 @@ fn a_button_in_a_disabled_part_of_the_window_says_it_is_disabled() {
         let mut out = ctx.run_ui(raw, |ui| {
             ui.add_enabled_ui(false, |ui| {
                 let resp = Button::new("Delete").show_at(ui, Rect::from_min_size(Pos2::ZERO, vec2(120.0, 30.0)));
-                // drawn as disabled: it asks for hover only, as a button turned off does
+
                 assert!(!resp.sense.senses_click(), "drawn as a button that can be clicked");
             });
         });

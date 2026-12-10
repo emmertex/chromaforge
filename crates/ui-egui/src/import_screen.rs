@@ -1,18 +1,3 @@
-//! Import (fork-owned), the one import review of every layout: a full-window sheet.
-//!
-//! - The header: ‹ Back (Back, Esc and Android's Back cancel), the title, and where the photos come from.
-//! - Left, a rail of sources: Files & folders (the files scanned), Immich (each server connected).
-//!   Icons only on a narrow window.
-//! - The middle: All / New / Duplicates, Check All / Uncheck All, a toggle per file type, then the
-//!   photos found.
-//! - Right (under the photos on a narrow window): the options in cards. How (Copy / Move / Add in
-//!   place; the copy-only rows show only for a copy), what to apply (preset, metadata, keywords,
-//!   album), and one big "Import N photos".
-//!
-//! Every [`ImportDialog`] field keeps its control and its widget id from the dialog this replaces.
-//!
-//! Own design.
-
 use crate::popup_typeahead::PopupItems;
 use egui::{Align2, Color32, Id, Rect, Sense, Stroke, Vec2, pos2, vec2};
 use serde_json::json;
@@ -29,13 +14,12 @@ const HEADER_H: f32 = 56.0;
 const RAIL_WIDE: f32 = 200.0;
 const RAIL_NARROW: f32 = 60.0;
 const OPTIONS_W: f32 = 340.0;
-/// The photos' narrowest beside the options column (else the options go under them).
+
 const GRID_MIN: f32 = 280.0;
-/// From this width the rail shows the sources' names.
+
 const ROOMY: f32 = 640.0;
 const CELL: f32 = 116.0;
 
-/// Which photos the grid shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Filter {
     #[default]
@@ -48,13 +32,11 @@ fn filter_id() -> Id {
     Id::new("import-screen-filter")
 }
 
-/// A candidate already in the library, a copy of another in this import, or in Recently Deleted.
 fn is_dup(d: &ImportDialog, i: usize) -> bool {
-    // (a browsed photo isn't offered while copying: it counts as already there)
+
     d.candidates.get(i).is_some_and(|c| c.duplicate.is_some()) || d.is_trashed(i) || (d.copy && d.is_browsed(i))
 }
 
-/// How many photos the button imports.
 fn count(app: &LccApp, d: &ImportDialog) -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     if d.immich {
@@ -64,8 +46,6 @@ fn count(app: &LccApp, d: &ImportDialog) -> usize {
     d.selected_paths().len()
 }
 
-/// Registers the rect registered this frame as `from` under `to` too (a segment under the id
-/// its button had in the dialog).
 fn alias(ctx: &egui::Context, from: &str, to: &str) {
     let r = ctx
         .data(|d| d.get_temp::<crate::widgets::Registry>(Id::new("lc-registry")))
@@ -75,7 +55,6 @@ fn alias(ctx: &egui::Context, from: &str, to: &str) {
     }
 }
 
-/// Draws Import over the whole window (every layout) while the review is open.
 pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     let Some(Dialog::Import { opts }) = app.ui.dialog.clone() else { return };
     let mut d = *opts;
@@ -86,15 +65,13 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
         cancel = true;
     }
     let t = Tokens::get(ctx);
-    // the dialog's own modal layer (`panels::dialogs::prepare` keeps popups opened on it, e.g. the
-    // album picker, and blocks the panels under it)
+
     let shown = egui::Area::new(Id::new("app-import-dialog")).movable(false).order(egui::Order::Middle).fixed_pos(screen.min).show(ctx, |ui| {
         let (bg, _) = ui.allocate_exact_size(screen.size(), Sense::hover());
         ui.painter().rect_filled(bg, 0.0, t.chrome);
-        // header
+
         let header = Rect::from_min_size(bg.min, vec2(bg.width(), HEADER_H));
-        // macOS draws the traffic lights over the header's top-left corner: clear them like
-        // Settings does (issue #1083, as #793); full screen hides them and gives the room back.
+
         let traffic = if app.integrated_titlebar && !app.window_is_fullscreen { 68.0 } else { 0.0 };
         let b = Rect::from_min_size(pos2(header.left() + 10.0 + traffic, header.center().y - 18.0), Vec2::splat(36.0));
         let resp = ui.interact(b, ui.id().with("import-back"), Sense::click());
@@ -106,7 +83,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             cancel = true;
         }
         ui.painter().text(pos2(b.right() + 12.0, header.center().y), Align2::LEFT_CENTER, crate::i18n::tr("Import"), t.semibold(17.0), t.text);
-        // where the photos come from: "Source" and the summary (both translated), right-aligned
+
         let from =
             if d.immich { crate::i18n::tr("Immich").to_string() } else { crate::import::source_summary_with_subfolders(&d.sources, d.subfolders) };
         if header.width() > 520.0 && !from.is_empty() {
@@ -120,7 +97,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
                 ui.interact(tip, ui.id().with("import-source-paths"), Sense::hover()).on_hover_text(d.sources.join("\n"));
             }
         }
-        // (the dialog's source line's id)
+
         if !d.sources.is_empty() {
             register(ui.ctx(), "label:importSource", Rect::from_min_max(pos2(header.center().x, header.top()), header.max));
         }
@@ -141,7 +118,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(opts.shrink2(vec2(12.0, 12.0))));
             go |= options_column(app, &mut c, &mut d, true);
         } else {
-            // one column: the photos (a few rows), then the options, scrolling together
+
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(rest.shrink(12.0)));
             egui::ScrollArea::vertical().id_salt("import-screen-narrow").auto_shrink([false, false]).show(&mut c, |ui| {
                 photos(app, ui, &mut d, Some((rest.height() * 0.45).max(CELL + 40.0)));
@@ -157,7 +134,7 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
         app.ui.dialog = None;
         return;
     }
-    // the rows may have closed the review (Choose Files…) or opened another dialog
+
     let still = matches!(app.ui.dialog, Some(Dialog::Import { .. }));
     if still {
         app.ui.dialog = Some(Dialog::Import { opts: Box::new(d.clone()) });
@@ -165,14 +142,12 @@ pub(crate) fn show(app: &mut LccApp, ctx: &egui::Context) {
     if go && still {
         match crate::import::start(app, &d) {
             Ok(_) => app.ui.dialog = None,
-            // (an unusable folder template, nothing selected: the review stays open)
+
             Err(e) => app.toast_error(ctx, e),
         }
     }
 }
 
-/// A rail entry: key (for its widget id), name, icon, the path picking it scans (none: Files &
-/// folders and Immich, which switch the source instead).
 struct Source {
     key: String,
     name: String,
@@ -180,12 +155,9 @@ struct Source {
     path: Option<String>,
 }
 
-/// Tests: cards to list in place of the mounted ones, as (name, path).
 #[cfg(test)]
 pub(crate) const TEST_DEVICES: &str = "import-test-devices";
 
-/// The cards and cameras mounted now (their names and paths come from the system: untrusted, only
-/// shown and scanned). From the background scan; none until it has run once.
 pub(crate) fn devices(ctx: &egui::Context) -> Vec<(String, String)> {
     #[cfg(test)]
     if let Some(v) = ctx.data(|d| d.get_temp::<Vec<(String, String)>>(egui::Id::new(TEST_DEVICES))) {
@@ -200,8 +172,6 @@ pub(crate) fn devices(ctx: &egui::Context) -> Vec<(String, String)> {
     Vec::new()
 }
 
-/// The source rail: Files & folders, Immich, each card or camera mounted, the watched folder.
-/// Picking a card or the watched folder scans it into the review (absent when there is none).
 fn sources(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, d: &mut ImportDialog, roomy: bool) {
     let t = Tokens::get(ui.ctx());
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rail.shrink2(vec2(8.0, 10.0))));
@@ -218,7 +188,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, d: &mut ImportDialog
     if let Some(folder) = app.session.import_defaults.auto_folder.clone().filter(|f| !f.trim().is_empty()) {
         items.push(Source { key: "watched".into(), name: crate::i18n::tr("Watched folder").to_string(), icon: Icon::Clock, path: Some(folder) });
     }
-    // the entry the review shows: a card or the watched folder when its path is the one scanned
+
     let scanned = |p: &str| d.sources.len() == 1 && d.sources.first().is_some_and(|s| s == p);
     let lit = items.iter().find(|s| s.path.as_deref().is_some_and(scanned)).map(|s| s.key.clone());
     let mut pick: Option<Source> = None;
@@ -234,7 +204,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, d: &mut ImportDialog
         resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, on, name.clone()));
         register(child.ctx(), format!("import:source:{}", src.key), r);
         if src.path.is_none() {
-            // (the dialog's Files / Immich buttons' ids)
+
             register(child.ctx(), format!("button:importSource:{}", src.key), r);
         }
         let resp = if roomy { resp } else { resp.on_hover_text(name.clone()) };
@@ -271,7 +241,7 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, d: &mut ImportDialog
             crate::panels::connections::open_source(app, None);
         }
         (_, Some(path)) => {
-            // scan it; the review shows what it finds when the scan ends
+
             d.immich = false;
             if let Err(e) = crate::import::open(app, vec![path]) {
                 app.toast_error(ui.ctx(), e);
@@ -281,7 +251,6 @@ fn sources(app: &mut LccApp, ui: &mut egui::Ui, rail: Rect, d: &mut ImportDialog
     }
 }
 
-/// The toolbar and the photos found (or Immich's browser, or the way to choose files).
 fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Option<f32>) {
     let t = Tokens::get(ui.ctx());
     #[cfg(not(target_arch = "wasm32"))]
@@ -388,7 +357,7 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Opti
             let _ = app.run("file.addPhotos", json!({}));
         }
     });
-    // what the scan left out, when it left something out
+
     if let Some(note) = crate::import::scan_note(d) {
         let r = ui.label(egui::RichText::new(note).color(t.caution).small());
         crate::widgets::register(ui.ctx(), "label:importScanNote", r.rect);
@@ -432,18 +401,15 @@ fn photos(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, max_h: Opti
     });
 }
 
-/// The options in cards and the Import button; true when it was clicked.
 fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, beside: bool) -> bool {
     let n = count(app, d);
-    // (the column's width, before any row could widen the ui)
+
     let column_w = ui.available_width();
     let mut go = false;
     let button_h = 48.0;
     let body = |app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog| {
         let was = crate::dialog_frame::set_finger_sized(ui.ctx(), true);
-        // (inset: the group cards reach a little past the rows on each side)
-        // labels above their controls: the column is narrow (inset: the group cards reach a
-        // little past the rows on each side)
+
         let w = ui.available_width();
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 0)).show(ui, |ui| {
             ui.set_max_width(w - 20.0);
@@ -466,13 +432,11 @@ fn options_column(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, bes
     if crate::button::Button::new(&label).primary().large().enabled(n > 0).widget("import:go").show_at(ui, r).clicked() {
         go = true;
     }
-    // (the dialog's OK button's id, for scripts and tests)
+
     register(ui.ctx(), "button:dialogOk", r);
     go
 }
 
-/// The camera roll's review: keep adding the photos taken later (the same switch as Settings ▸
-/// Folders ▸ Camera roll ▸ Watch for new photos), and where they go.
 fn camera_roll_watch(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let mut on = app.ui.camera_roll_watch;
     let c = ui.checkbox(&mut on, crate::i18n::tr("Keep adding new photos from the camera roll"));
@@ -480,7 +444,7 @@ fn camera_roll_watch(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     if c.changed() {
         crate::camera_roll::set_watch(app, on);
     }
-    // (device sync isn't in the web build)
+
     #[cfg(not(target_arch = "wasm32"))]
     let syncing = crate::panels::peer_sync::catalog_syncs(app);
     #[cfg(target_arch = "wasm32")]
@@ -496,18 +460,15 @@ fn camera_roll_watch(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     register(ui.ctx(), "label:importWatchCameraRollHelp", r.rect);
 }
 
-/// The option rows (in a dialog form, so their groups are cards).
 fn options(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog) {
     options_for(app, ui, d, false);
 }
 
-/// [`options`]; `tab`: the Import tab's settings, which have no scanned files (no duplicates or
-/// Recently Deleted rows) and no recipe (a browsed photo keeps its own adjustments).
 pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bool) {
     let t = Tokens::get(ui.ctx());
     use crate::dialog_frame::{form_row, group_begin, help};
     group_begin(ui, Some("How"));
-    // the camera roll is added where it is (the camera keeps writing there; a copy would double it)
+
     let can_copy = !d.camera_roll && (app.session.library.as_ref().is_some_and(|l| l.on_disk) || app.services.pick_folder.is_some());
     form_row(ui, "Transfer", |ui| {
         let labels: Vec<&str> = if can_copy { vec!["Copy", "Move", "Add in place"] } else { vec!["Add in place"] };
@@ -518,7 +479,7 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
             (false, _, _) => 2,
         };
         let pick = crate::widgets::segments(ui, "importHow", &labels, Some(chosen));
-        // the dialog's buttons' ids
+
         for (i, id) in if can_copy { ["importCopy", "importMove", "importAdd"].as_slice() } else { ["importAdd"].as_slice() }.iter().enumerate() {
             alias(ui.ctx(), &format!("button:importHow-{i}"), &format!("button:{id}"));
         }
@@ -630,8 +591,7 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
             register(ui.ctx(), "check:importDng", r.rect);
         }
     }
-    // companions (issue #1692): JPEGs beside raws stay attached to their raw, one photo per pair.
-    // The library's setting is the starting point (once per session: the tab's options persist).
+
     if !d.companions_touched {
         d.companions = app.session.raw_jpeg_companions();
         d.companions_touched = true;
@@ -639,7 +599,7 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
     let comp = crate::dialog_frame::checkbox(ui, &mut d.companions, crate::i18n::tr("Treat JPEGs next to raw files as companions"));
     register(ui.ctx(), "check:importCompanions", comp.rect);
     if comp.changed() {
-        // only the companions' checks follow the switch: the rest of the selection stays
+
         for (i, c) in d.candidates.iter().enumerate() {
             if c.error.is_none() && c.duplicate.is_none() && c.companion_of.is_some() {
                 let importable = d.importable(i);
@@ -675,14 +635,12 @@ pub(crate) fn options_for(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDia
     apply_rows(app, ui, d, tab);
 }
 
-/// The Apply card: the preset stack, camera profiles, metadata, keywords, recipe (not in the Import
-/// tab), album.
 fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bool) {
     use crate::dialog_frame::{form_row, group_begin};
     group_begin(ui, Some("Apply"));
     crate::import::preset_stack_section(app, ui, d, true);
     crate::import::camera_profile_section(app, ui, d, true);
-    // (always there: New Preset… makes one when there are none)
+
     form_row(ui, "Metadata", |ui| crate::import::metadata_preset_picker(app, ui, d));
     form_row(ui, "Keywords", |ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut d.keywords).hint_text(crate::i18n::tr("comma, separated")).desired_width(f32::INFINITY));
@@ -740,7 +698,7 @@ fn apply_rows(app: &mut LccApp, ui: &mut egui::Ui, d: &mut ImportDialog, tab: bo
                 let r = ui.add(egui::TextEdit::singleline(&mut d.new_album).desired_width(f32::INFINITY));
                 register(ui.ctx(), "field:importAlbumName", r.rect);
                 if extra == Some(true) {
-                    // just asked for: in view, where its name is typed
+
                     r.scroll_to_me(None);
                 }
             }

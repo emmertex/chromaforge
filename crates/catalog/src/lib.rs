@@ -1,15 +1,5 @@
-//! The library (catalog).
-//!
-//! State changes only through [`Op`]s. [`Catalog::apply`] returns the inverse op, which gives:
-//! - **persistence**: ops are appended to a log (JSON lines) and replayed on load after the last
-//!   snapshot — crash-safe and diff-friendly (see [`journal`]);
-//! - **undo/redo**: the engine keeps inverse ops;
-//! - **determinism**: replaying the log reproduces the state exactly (property-tested).
-//!
-//! **Catalog format version** ([`journal::VERSION`], see [`journal`] → *Format versions*): adding
-//! an [`Op`] variant or a serialized field means bumping it. Newer builds read every older format
-//! (and upgrade it on open); older builds refuse a newer library with [`CatalogError::Newer`]
-//! instead of reading part of it.
+//! State changes only via [`Op`]s; [`Catalog::apply`] returns the inverse op (undo/redo, JSON-lines op log, deterministic replay).
+//! Format version: [`journal::VERSION`]. Bump on any new [`Op`] or serialized field; newer builds upgrade on open, older builds return [`CatalogError::Newer`].
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -85,29 +75,25 @@ pub enum CatalogError {
     NoStack(StackId),
     #[error("invalid: {0}")]
     Invalid(String),
-    /// A keyword of that name is there already: moving or renaming onto it would merge the two.
+    /// Keyword already exists; moving/renaming onto it would merge.
     #[error("there is a keyword “{0}” already")]
     KeywordExists(String),
     #[error("corrupt catalog data: {0}")]
     Corrupt(String),
     #[error("catalog storage: {0}")]
     Io(String),
-    /// The library was written by a newer version of the app (a newer catalog format, or a change this
-    /// version doesn't know). Nothing was read into the session and nothing was modified.
+    /// Written by a newer app version; nothing read or modified.
     #[error("this catalog was written by a newer version of the app ({0}); update the app to open it. The catalog was left unchanged.")]
     Newer(String),
-    /// The folder holds a catalog of another app (e.g. the upstream app this one was forked from):
-    /// a format this app doesn't read. Nothing was read and nothing was modified.
+    /// Written by another app; nothing read or modified.
     #[error("this catalog was made by another app ({0}); it can't be opened here. It was left unchanged.")]
     Foreign(String),
 }
 
 pub type Result<T> = std::result::Result<T, CatalogError>;
 
-/// Maximum History entries kept per photo.
 pub const HISTORY_LIMIT: usize = 200;
 
-/// Every catalog mutation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
 pub enum Op {
@@ -143,7 +129,7 @@ pub enum Op {
         id: PhotoId,
         deleted: bool,
     },
-    /// Browsed-only (`true`) or part of the library.
+    /// Browsed-only (`true`) or in library.
     SetLocal {
         id: PhotoId,
         local: bool,
@@ -156,42 +142,36 @@ pub enum Op {
         id: PhotoId,
         history: Vec<HistoryStep>,
     },
-    /// Append one History entry (dropping the oldest beyond [`HISTORY_LIMIT`]). Logged instead of
-    /// a full `SetHistory` so each edit costs one step in the op log.
+    /// Append one History entry (drops oldest beyond [`HISTORY_LIMIT`]); cheaper than `SetHistory` in op log.
     PushHistory {
         id: PhotoId,
         step: HistoryStep,
     },
-    /// What the Before view shows (see [`Photo::before`]; `None`: the import state). Format
-    /// version 16.
+    /// Before-view settings (`None` = import state). Format v16.
     SetBefore {
         id: PhotoId,
         #[serde(default)]
         before: Option<Arc<DevelopSettings>>,
     },
-    /// When the photo was last exported (see [`Photo::exported`]; `None`: never, or reset). Format
-    /// version 17.
+    /// Last export timestamp (`None` = never/reset). Format v17.
     SetExported {
         id: PhotoId,
         #[serde(default)]
         exported: Option<String>,
     },
-    /// Where a pixel-shift merge came from (see [`Photo::merge_sources`]; `None`: not a merge, or cleared). Format
-    /// version 19.
+    /// Pixel-shift merge sources (`None` = not a merge/cleared). Format v19.
     SetMergeSources {
         id: PhotoId,
         #[serde(default)]
         sources: Option<Box<MergeSources>>,
     },
-    /// Which JPEG file is the raw's companion (see [`Photo::companion_jpeg`]; `None`: none, or
-    /// cleared). Set by an import that found the pair, and by a rename that took the companion
-    /// along. Format version 23.
+    /// Companion JPEG path for raw (`None` = none/cleared). Format v23.
     SetCompanion {
         id: PhotoId,
         #[serde(default)]
         companion: Option<String>,
     },
-    /// Move the History cursor (see [`Photo::history_cursor`]) without changing the steps.
+    /// Move History cursor without changing steps.
     SetHistoryCursor {
         id: PhotoId,
         #[serde(default)]
@@ -216,7 +196,7 @@ pub enum Op {
         id: AlbumId,
         parent: Option<AlbumId>,
     },
-    /// Where the album stands among its siblings (`None`: by name). Format version 3.
+    /// Sibling order (`None` = by name). Format v3.
     SetAlbumOrder {
         id: AlbumId,
         order: Option<u32>,
@@ -225,8 +205,7 @@ pub enum Op {
         id: AlbumId,
         photos: Vec<PhotoId>,
     },
-    /// The album's Custom Order ([`Album::photo_order`]; empty clears it). Ids that aren't members
-    /// and repeats are dropped. Format version 9.
+    /// Custom Order (`empty` clears; non-members/dupes dropped). Format v9.
     SetAlbumPhotoOrder {
         id: AlbumId,
         order: Vec<PhotoId>,
@@ -235,12 +214,11 @@ pub enum Op {
         id: AlbumId,
         cover: Option<PhotoId>,
     },
-    /// Attach, replace or remove an album's saved-creation layout. Format version 7.
+    /// Saved-creation layout. Format v7.
     SetAlbumCreation {
         id: AlbumId,
         creation: Option<Creation>,
     },
-    /// Replace a smart album's rules.
     SetAlbumRules {
         id: AlbumId,
         rules: Box<Filter>,
@@ -251,45 +229,40 @@ pub enum Op {
     RemoveStack {
         id: StackId,
     },
-    /// Replace a stack's members (first = top) and collapsed state.
+    /// `photos[0]` = top.
     SetStack {
         id: StackId,
         photos: Vec<PhotoId>,
         collapsed: bool,
     },
-    /// Set a photo's capture time (ISO 8601 local time; `None` = unknown).
+    /// ISO 8601 local time (`None` = unknown).
     SetCaptured {
         id: PhotoId,
         captured: Option<String>,
     },
-    /// Assisted culling scores.
     SetAnalysis {
         id: PhotoId,
         analysis: Option<crate::Analysis>,
     },
-    /// Detailed Assisted Culling report (Catalog format 26, issue #1996).
     SetCullReport {
         id: PhotoId,
         report: Option<Box<crate::CullReport>>,
     },
-    /// Rename a photo: its file name and the source it points to. Applying the op never touches
-    /// the disk — the engine moves the file before it commits (and on undo/redo).
     SetFile {
         id: PhotoId,
         file_name: String,
         source: Source,
     },
-    /// Point a photo at its file's new location (a moved or renamed original found again). Unlike
-    /// [`Op::SetFile`], undo and redo never move files.
+    /// Point photo at moved/renamed file; undo/redo never move files.
     Relink {
         id: PhotoId,
         file_name: String,
         source: Source,
-        /// The file's format when it changes too (Convert to DNG).
+        /// Set when format also changes (Convert to DNG).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         format: Option<String>,
     },
-    /// What a photo's file is now (after it changed on disk: Reload).
+    /// Update file metadata after Reload.
     SetContent {
         id: PhotoId,
         width: u32,
@@ -297,116 +270,101 @@ pub enum Op {
         file_size: u64,
         #[serde(default)]
         content_hash: Option<String>,
-        /// Why the file can only be shown from its embedded preview (see [`Photo::preview_only`]);
-        /// `None` = its raw data decodes (or it isn't a raw).
+        /// Embedded-preview-only reason (`None` = decodes).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         preview_only: Option<String>,
-        /// The app version that decided `preview_only` (see [`Photo::preview_checked`]); empty
-        /// when it is `None`. Format version 12.
+        /// App version that decided `preview_only`. Format v12.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         preview_checked: String,
     },
-    /// The lens data a photo's file carries (what Reload finds when it was read after import).
     SetEmbeddedLens {
         id: PhotoId,
         lens: Option<Box<lcc_develop::EmbeddedLens>>,
     },
-    /// A raw's as-shot white balance (Kelvin, tint) as its file reads now: what a decode or Reload finds when the
-    /// camera's colour matrices give the file a Kelvin scale it was imported without (upstream issue #730).
-    /// Bookkeeping, not an edit: the look does not change, only the As Shot readout.
+    /// Raw as-shot WB (Kelvin, tint) from decode/Reload; bookkeeping only.
     SetAsShotWb {
         id: PhotoId,
         wb: Option<(f64, f64)>,
     },
-    /// A video clip's probed facts, trim and poster (`None` = not a probed clip). Catalog format 10.
+    /// Probed video facts, trim, poster. Format v10.
     SetVideoMeta {
         id: PhotoId,
         meta: Option<VideoMeta>,
     },
-    /// A video clip's trim (seconds; `trim_out: None` = the end). The photo needs [`Photo::video`]. Format 10.
+    /// Video trim in seconds (`trim_out: None` = end); requires [`Photo::video`]. Format v10.
     SetVideoTrim {
         id: PhotoId,
         trim_in: f64,
         trim_out: Option<f64>,
     },
-    /// A video clip's poster frame time (`None` = the default, 10 % in). Format 10.
+    /// Video poster time (`None` = 10% in). Format v10.
     SetVideoPoster {
         id: PhotoId,
         time: Option<f64>,
     },
-    /// The name shown for a colour label (`None` = its colour's name).
+    /// Colour label display name (`None` = default).
     SetLabelName {
         label: ColorLabel,
         name: Option<String>,
     },
-    /// When a Local folder was last browsed (ISO 8601; `None` = forget the time). Not an undo
-    /// step: it drives forgetting untouched Local records (see [`local`]).
+    /// Last-browsed ISO 8601 time for Local folder (`None` = forget); not an undo step.
     SetBrowsed {
         folder: String,
         at: Option<String>,
     },
-    /// What kind of file the photo is and its format, when the file behind it changed kind (a
-    /// link-only Immich photo whose raw original arrived). Format version 4.
+    /// Update media kind/format when backing file changes (e.g. Immich link -> raw). Format v4.
     SetKind {
         id: PhotoId,
         kind: MediaKind,
         format: String,
     },
-    /// The original file's SHA-1 (40 hex digits; `None` = unknown). Format version 4.
+    /// Original file SHA-1 (40 hex digits). Format v4.
     SetSha1 {
         id: PhotoId,
         sha1: Option<String>,
     },
-    /// The state at the last XMP read/write (see [`xmp_state`]). Format version 4.
+    /// Last XMP read/write state. Format v4.
     SetXmpStamp {
         id: PhotoId,
         stamp: Option<xmp_state::XmpStamp>,
     },
-    /// Link a photo to a remote asset (`record: Some`, replacing its link on that account) or
-    /// unlink it (`None`). Format version 4.
+    /// Link/unlink remote asset (`record: Some` replaces account link). Format v4.
     SetRemote {
         photo: PhotoId,
         service: String,
         account_id: String,
         record: Option<Box<RemoteIdentity>>,
     },
-    /// The previews index entry of a photo (`None`: no preview). Not an undo step. Format version 4.
+    /// Preview index entry (`None` = no preview); not an undo step. Format v4.
     SetPreview {
         id: PhotoId,
         entry: Option<PreviewEntry>,
     },
-    /// List a keyword in the library's keyword list with these attributes, or take it off the list
-    /// (`None`; photos that carry it keep it). Format version 5.
+    /// Add/update/remove keyword in library list (`None` removes from list; photos keep it). Format v5.
     SetKeyword {
         path: String,
         info: Option<keywords::KeywordInfo>,
     },
-    /// What the library keeps about one of its folders (see [`folders::FolderRecord`]), under
-    /// its identity ([`query::folder_key`]); `None` or an empty record = keep nothing.
+    /// Folder metadata under [`query::folder_key`] (`None` or empty = clear).
     SetFolderRecord {
         folder: String,
         record: Option<FolderRecord>,
     },
-    /// A saved location of the Map module, by name (case-insensitive); `None` = delete it.
-    /// Format version 6.
+    /// Map saved location by name (case-insensitive; `None` = delete). Format v6.
     SetSavedLocation {
         name: String,
         location: Option<lcc_geo::SavedLocation>,
     },
-    /// Several ops as one step (undo applies the inverses in reverse).
+    /// Undo applies inverses in reverse.
     Batch {
         ops: Vec<Op>,
     },
-    /// Store a vignetting map under its id ([`vignetting_maps`]): kept as it is when the id is already there; refused
-    /// when the map isn't valid or isn't the id's. The table only grows: the inverse is an empty batch, so undo never
-    /// takes a map away from a photo. Format version 18.
+    /// Append-only vignetting map; no-op if id exists, inverse is empty batch. Format v18.
     AddVignettingMap {
         id: lcc_develop::VignettingMapId,
         record: Box<VignettingMapRecord>,
     },
-    /// Withdraw a vignetting map as a reference, or put it in use again ([`vignetting_maps`]): Apply doesn't pick a
-    /// withdrawn one; the photos that use it keep it. The inverse restores the state before; on a map the catalog
-    /// doesn't hold it does nothing. Format version 18.
+    /// Withdraw/restore vignetting map reference (existing users keep it). Format v18.
     SetVignettingMapState {
         id: lcc_develop::VignettingMapId,
         withdrawn: bool,
@@ -1803,9 +1761,7 @@ impl Catalog {
         Op::Batch { ops }
     }
 
-    /// [`Self::delete_permanently_ops`] for several photos at once. One op list built against the
-    /// catalog as it is now: albums lose all of them in one write each, and stacks are shortened
-    /// (or dissolved) once, however many of their photos go.
+    /// Batch [`Self::delete_permanently_ops`] for multiple photos.
     pub fn delete_photos_permanently_ops(&self, ids: &[PhotoId]) -> Op {
         let gone: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
         let mut ops: Vec<Op> = self
@@ -1840,14 +1796,7 @@ impl Catalog {
         Ok(c)
     }
 
-    /// Make a catalog read from a snapshot hold together where a damaged or hand-edited file left
-    /// it inconsistent, so nothing that relies on it can fail (code indexes stacks by the ids it
-    /// finds in them, and walks folders up to the top): every photo, album and stack carries the
-    /// id it is filed under; the id counters lie past every id in use; a stack keeps only photos
-    /// in the catalog, once each, and goes when fewer than two are left; an album whose parent is
-    /// missing, not a folder or inside itself moves to the top level; a photo keeps its newest
-    /// [`HISTORY_LIMIT`] History steps. Returns what was changed (nothing, for a catalog this build
-    /// wrote).
+    /// Repair snapshot invariants: map keys match struct ids, id counters > max used, stacks deduped/trimmed (>=2 members), invalid album parents moved to root, history <= [`HISTORY_LIMIT`].
     pub fn repair(&mut self) -> Vec<String> {
         self.repair_inner(true).into_iter().map(|n| n.message).collect()
     }

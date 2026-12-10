@@ -1,8 +1,3 @@
-//! The quick settings bar: it fades in while the pointer is in the module bar's blank stretch and
-//! out when it leaves, dismisses the status line's message on arrival, runs its entries' commands,
-//! flashes the eye entry alone when the eye focus strip is hidden from its ✕, and carries plug-ins'
-//! quick actions.
-
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -29,7 +24,6 @@ fn frames(h: &mut Headless, n: usize) {
     }
 }
 
-/// A point in the blank stretch: past the identity plate, before the module names.
 fn blank_spot(h: &Headless) -> egui::Pos2 {
     let bar = widget(h, "region:moduleBar").expect("the module bar");
     let plate = widget(h, "region:identityPlate").map_or(bar.left() + 200.0, |r| r.right());
@@ -48,8 +42,6 @@ fn move_to(h: &mut Headless, p: egui::Pos2) {
     h.request("ui.move", json!({"x": p.x, "y": p.y}), T);
 }
 
-// Scenario: the bar fades in over the blank stretch, right of the plate's room for progress bars,
-// and fades out again when the pointer leaves
 #[test]
 fn the_bar_shows_while_the_pointer_is_in_the_blank_stretch() {
     let mut h = demo();
@@ -67,14 +59,13 @@ fn the_bar_shows_while_the_pointer_is_in_the_blank_stretch() {
     let picker = h.app.widgets.iter().filter(|(w, _)| w.starts_with("module:")).map(|(_, r)| r.left()).fold(f32::INFINITY, f32::min);
     assert!(bar.right() < picker && bar.left() > plate.right() + 120.0, "at the right of the stretch: {bar:?}");
     assert_eq!(quick(&mut h)["shown"], true);
-    // off the stretch (over the photos)
+
     move_to(&mut h, egui::pos2(700.0, 450.0));
     frames(&mut h, 30);
     assert!(widget(&h, "quick:info").is_none(), "faded out when the pointer left");
     assert_eq!(quick(&mut h)["shown"], false);
 }
 
-// Scenario: a status-line message is dismissed the moment the pointer arrives in the stretch
 #[test]
 fn hovering_the_stretch_dismisses_the_status_message() {
     let mut h = demo();
@@ -88,7 +79,6 @@ fn hovering_the_stretch_dismisses_the_status_message() {
     assert!(widget(&h, "status:message").is_none());
 }
 
-// Scenario: a click on an entry runs its command; the state follows
 #[test]
 fn entries_run_their_commands() {
     let mut h = demo();
@@ -109,8 +99,6 @@ fn entries_run_their_commands() {
     assert!(widget(&h, "region:quickBar").is_some(), "still shown while the pointer stays");
 }
 
-// Scenario: hiding the eye focus strip from its ✕ turns it off and flashes only the eye entry of the
-// otherwise hidden bar, a couple of times, then nothing
 #[test]
 fn dismissing_the_eye_strip_flashes_its_entry_alone() {
     let mut h = demo();
@@ -127,7 +115,7 @@ fn dismissing_the_eye_strip_flashes_its_entry_alone() {
     frames(&mut h, (crate::quick_bar::FLASH_SECS * 60.0) as usize + 10);
     assert!(widget(&h, "quick:eyes").is_none(), "and stops");
     assert_eq!(quick(&mut h)["flashing"], Value::Null);
-    // the bar's eye entry turns it back on
+
     let spot = blank_spot(&h);
     move_to(&mut h, spot);
     frames(&mut h, 20);
@@ -149,7 +137,6 @@ fn a_bad_flash_or_eye_request_is_an_error() {
     assert_eq!(r["ok"], false, "{r}");
 }
 
-/// A plug-in `id` whose command `go` ("Go Quick") is a quick action and replies `{message: "ran"}`.
 fn quick_module(id: &str) -> Vec<u8> {
     let manifest = format!(
         r#"{{"id":"{id}","name":"Quick Test","version":"1.0.0","requires":["quickActions"],"commands":[{{"id":"go","label":"Go Quick","quickAction":true}}]}}"#
@@ -171,7 +158,6 @@ fn quick_module(id: &str) -> Vec<u8> {
     wat::parse_str(&src).unwrap()
 }
 
-// Scenario: a plug-in's quick action is a button in the bar, and a click runs its command
 #[test]
 fn a_plugin_adds_a_button_that_runs_its_command() {
     lcc_engine::cmd::plugins::use_in_memory_manager();

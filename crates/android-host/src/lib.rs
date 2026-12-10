@@ -1,32 +1,18 @@
-//! The Android app's calls into its activity, over JNI, and the activity's answers.
+//! JNI bridge to `packaging/android` (`NativeActivity` subclass) for SAF pickers, links, and IME.
 //!
-//! The app runs as a native library inside a small Java activity (`packaging/android`, a
-//! `NativeActivity` subclass). What only Java can do goes through it: the system pickers (the
-//! Storage Access Framework, which hands out `content://` documents rather than paths) and opening
-//! links, and the on-screen keyboard (`nativeIme`, queued for the next frame: [`take_ime`]). The activity copies picked documents into the app's own folders, so the app only ever
-//! sees file paths, and watches a saved file to copy it to the document the user chose. A folder
-//! or file on the device's own storage that the app may read (with "All files access") is answered
-//! with its real path instead, so nothing is copied. Copies that remain report through
-//! [`CopyProgress`], so the app can show them in its activity stack and stop them.
-//!
-//! A picker answers asynchronously: [`Host::pick`] returns a channel at once, and the activity
-//! calls back into native code (`nativePicked`, registered at start-up, so no symbol depends on
-//! the package name) when the user is done. The registered waker then asks the UI for a frame.
-//!
-//! This is one of the crates allowed `unsafe`: the `jvm` module adopts the JVM and activity
-//! handles android-activity gives the app. Its API is safe. Every JNI failure, a Java exception
-//! included, comes back as an [`Error`]; nothing here panics, and the native callback never lets a
-//! panic cross into Java.
+//! - Picked `content://` docs are copied into app folders (or returned as real paths under All Files Access);
+//!   saves are watched and copied back. Long copies report via [`CopyProgress`].
+//! - [`Host::pick`] is async: returns a channel, Java calls `nativePicked` (dynamically registered so no symbol
+//!   depends on package name), and the waker requests a UI frame.
+//! - `unsafe` is confined to `jvm` adopting `android-activity` handles; all JNI errors return [`Error`] and
+//!   native callbacks catch panics before returning to Java.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 use std::fmt;
 
-/// What a picker chooses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickKind {
-    /// Any number of files.
     Files,
-    /// One file.
     File,
     /// One folder: its files are copied in (the app gets the copy's folder).
     Folder,
@@ -36,7 +22,6 @@ pub enum PickKind {
 }
 
 impl PickKind {
-    /// The number the activity's `startPick` takes.
     pub fn code(self) -> i32 {
         match self {
             PickKind::Files => 0,
@@ -46,7 +31,6 @@ impl PickKind {
         }
     }
 
-    /// The kind for a code from the activity.
     pub fn from_code(code: i64) -> Option<PickKind> {
         Some(match code {
             0 => PickKind::Files,
@@ -64,7 +48,6 @@ impl PickKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unclaimed {
     pub kind: PickKind,
-    /// The paths of the copies, or why there are none.
     pub paths: Result<Vec<String>, String>,
 }
 
@@ -76,18 +59,15 @@ pub struct Answers {
     unclaimed: Vec<Unclaimed>,
 }
 
-/// Why the activity's answer has no paths when it reports a failure.
 pub const PICK_FAILED: &str = "the chosen files could not be copied into the app (see the log)";
 
 impl Answers {
-    /// A new request with `id`: its answer comes through the returned channel.
     pub fn wait(&mut self, id: i64) -> std::sync::mpsc::Receiver<Vec<String>> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.waiting.insert(id, tx);
         rx
     }
 
-    /// Forgets a request whose picker never opened.
     pub fn forget(&mut self, id: i64) {
         self.waiting.remove(&id);
     }
@@ -117,13 +97,11 @@ impl Answers {
         self.unclaimed.push(Unclaimed { kind, paths: paths.ok_or_else(|| PICK_FAILED.to_string()) });
     }
 
-    /// The unclaimed answers so far, oldest first.
     pub fn take_unclaimed(&mut self) -> Vec<Unclaimed> {
         std::mem::take(&mut self.unclaimed)
     }
 }
 
-/// The camera roll's answer: the photos' paths, or why there are none.
 pub type CameraRoll = Result<Vec<String>, String>;
 
 /// Answers waiting for the activity by request id: camera-roll listings (`nativeCameraRoll`) and
@@ -134,14 +112,12 @@ pub struct RollAnswers {
 }
 
 impl RollAnswers {
-    /// A new listing with `id`: its answer comes through the returned channel.
     pub fn wait(&mut self, id: i64) -> std::sync::mpsc::Receiver<CameraRoll> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.waiting.insert(id, tx);
         rx
     }
 
-    /// Forgets a listing that never started.
     pub fn forget(&mut self, id: i64) {
         self.waiting.remove(&id);
     }
@@ -164,7 +140,6 @@ impl RollAnswers {
     }
 }
 
-/// A picker to show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickRequest {
     pub kind: PickKind,
@@ -207,22 +182,16 @@ fn mime_for(ext: &str) -> Option<&'static str> {
     })
 }
 
-/// What the on-screen keyboard sent (the activity's input connection, `nativeIme`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImeEvent {
-    /// Final text at the cursor.
     Commit(String),
-    /// The composition so far (empty clears it).
     Preedit(String),
-    /// Keep the composition as final text.
     FinishComposing,
-    /// Delete characters before and after the cursor.
     DeleteSurrounding {
         before: usize,
         after: usize,
     },
     Backspace,
-    /// Forward delete.
     Delete,
     Enter,
 }
@@ -263,7 +232,6 @@ pub fn push_ime(event: ImeEvent) -> bool {
     true
 }
 
-/// Takes the keyboard input that arrived since the last call.
 pub fn take_ime() -> Vec<ImeEvent> {
     std::mem::take(&mut *IME_QUEUE.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
 }
@@ -271,18 +239,14 @@ pub fn take_ime() -> Vec<ImeEvent> {
 /// Back presses (the key, the gesture, predictive back on Android 13+) the activity reported
 /// (`nativeBack`) that the app's next frame has not taken yet.
 static BACKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-/// Most presses kept waiting: a flood can't build up a queue of Backs.
 const BACKS_MAX: u32 = 16;
 
-/// Counts a Back press for the next frame.
 pub fn push_back() {
-    // (a press past the bound is dropped: the count never wraps)
     if BACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= BACKS_MAX {
         BACKS.store(BACKS_MAX, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-/// The Back presses since the last call.
 pub fn take_back() -> u32 {
     BACKS.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
@@ -339,12 +303,10 @@ fn trim_requested(level: i32) {
 /// right, bottom), as the activity last reported them (`nativeInsets`); `None` before the first.
 static INSETS: std::sync::Mutex<Option<[i32; 4]>> = std::sync::Mutex::new(None);
 
-/// Records the window's insets (negative values are zero).
 pub fn set_insets(px: [i32; 4]) {
     *INSETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(px.map(|v| v.max(0)));
 }
 
-/// The window's insets in pixels (left, top, right, bottom), once the activity has reported them.
 pub fn insets() -> Option<[i32; 4]> {
     *INSETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -363,7 +325,6 @@ pub trait CopyProgress: Send + Sync {
     fn ended(&self, task: i64);
 }
 
-/// A failed call into the activity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error(pub String);
 
@@ -375,7 +336,6 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// The running activity, as android-activity (and so winit / eframe) know it.
 #[cfg(target_os = "android")]
 pub use android_activity::AndroidApp;
 #[cfg(target_os = "android")]
@@ -401,23 +361,17 @@ mod imp {
 
     use super::{Answers, CopyProgress, Error, PickRequest, RollAnswers, Unclaimed};
 
-    /// Pickers that are up, by the id the activity answers with, and answers nothing waits for.
     static PENDING: Mutex<Option<Answers>> = Mutex::new(None);
     static NEXT_ID: AtomicI64 = AtomicI64::new(1);
-    /// Camera-roll listings that are running.
     static ROLLS: Mutex<Option<RollAnswers>> = Mutex::new(None);
-    /// Saves to Pictures (and shares) that are running; answered like camera-roll listings.
     static GALLERY: Mutex<Option<RollAnswers>> = Mutex::new(None);
-    /// Asks the UI for a frame (set by the app: an answer must not wait for the next touch).
     static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-    /// Where copies report (set by the app once its session exists).
     static COPIES: Mutex<Option<std::sync::Arc<dyn CopyProgress>>> = Mutex::new(None);
 
     fn jni_error(what: &str, e: jni::errors::Error) -> Error {
         Error(format!("{what}: {e}"))
     }
 
-    /// The app's handle on its activity.
     pub struct Host {
         vm: JavaVM,
         activity: GlobalRef,
@@ -473,7 +427,6 @@ mod imp {
             Ok(host)
         }
 
-        /// Picker answers no request was waiting for (see [`Unclaimed`]).
         pub fn take_unclaimed(&self) -> Vec<Unclaimed> {
             pending(Answers::take_unclaimed)
         }
@@ -489,7 +442,6 @@ mod imp {
             let _ = WAKER.set(wake);
         }
 
-        /// Shows a picker; the channel answers with the chosen paths (none = cancelled).
         pub fn pick(&self, req: &PickRequest) -> Result<Receiver<Vec<String>>, Error> {
             let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
             let rx = pending(|p| p.wait(id));
@@ -557,7 +509,6 @@ mod imp {
             Ok(rx)
         }
 
-        /// Sets where the activity's copies of picked documents report their progress.
         pub fn set_copy_progress(&self, sink: std::sync::Arc<dyn CopyProgress>) {
             *COPIES.lock().unwrap_or_else(PoisonError::into_inner) = Some(sink);
         }
@@ -603,7 +554,6 @@ mod imp {
             })
         }
 
-        /// Opens a web link in the browser.
         pub fn open_url(&self, url: &str) -> Result<(), Error> {
             self.call("openUrl", |env, activity| {
                 let url = env.new_string(url)?;
@@ -645,7 +595,6 @@ mod imp {
         }
     }
 
-    /// Asks the UI for a frame, when the app has set a waker.
     pub(crate) fn wake() {
         if let Some(wake) = WAKER.get() {
             wake();
@@ -667,10 +616,7 @@ mod imp {
         f(guard.get_or_insert_with(RollAnswers::default))
     }
 
-    /// `void nativeGallerySaved(long id, String[] uris, String error)`: the answer to
-    /// [`Host::save_to_gallery`].
     extern "system" fn native_gallery_saved<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, id: jlong, uris: JObjectArray<'l>, error: JString<'l>) {
-        // a panic must never unwind into the JVM
         let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let list = read_strings(&mut env, &uris).unwrap_or_else(|e| {
                 log::error!("save to Pictures: answer unreadable: {e}");
@@ -685,10 +631,7 @@ mod imp {
         }
     }
 
-    /// `void nativeCameraRoll(long id, String[] paths, String error)`: the answer to
-    /// [`Host::camera_roll`].
     extern "system" fn native_camera_roll<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, id: jlong, paths: JObjectArray<'l>, error: JString<'l>) {
-        // a panic must never unwind into the JVM
         let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let list = read_strings(&mut env, &paths).unwrap_or_else(|e| {
                 log::error!("camera roll answer unreadable: {e}");
@@ -733,9 +676,7 @@ mod imp {
         Ok(Some(out))
     }
 
-    /// `void nativePicked(long id, String[] paths)`: the activity's answer to [`Host::pick`].
     extern "system" fn native_picked<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, id: jlong, paths: JObjectArray<'l>) {
-        // a panic must never unwind into the JVM
         let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let list = read_strings(&mut env, &paths).unwrap_or_else(|e| {
                 log::error!("picker answer unreadable: {e}");
@@ -751,7 +692,6 @@ mod imp {
         }
     }
 
-    /// `void nativeBack()`: Back was pressed (key, gesture or the predictive-back callback).
     extern "system" fn native_back<'l>(_env: JNIEnv<'l>, _this: JObject<'l>) {
         let done = std::panic::catch_unwind(|| {
             super::push_back();
@@ -762,7 +702,6 @@ mod imp {
         }
     }
 
-    /// `void nativeTrim(int level)`: the system wants memory back (`onTrimMemory`, `onLowMemory`).
     extern "system" fn native_trim<'l>(_env: JNIEnv<'l>, _this: JObject<'l>, level: jni::sys::jint) {
         let done = std::panic::catch_unwind(|| {
             super::trim_requested(level);
@@ -772,9 +711,6 @@ mod imp {
             log::error!("trim: a panic was caught");
         }
     }
-
-    /// `void nativeInsets(int left, int top, int right, int bottom)`: the window's edges hidden by
-    /// the display cutout and the system bars, in pixels, whenever they change.
     extern "system" fn native_insets<'l>(
         _env: JNIEnv<'l>,
         _this: JObject<'l>,
@@ -796,8 +732,6 @@ mod imp {
         COPIES.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
-    /// `boolean nativeCopyProgress(long task, long done, long total, String detail)`: a copy's
-    /// progress; answers whether it should stop.
     extern "system" fn native_copy_progress<'l>(
         mut env: JNIEnv<'l>,
         _this: JObject<'l>,
@@ -822,7 +756,6 @@ mod imp {
         }
     }
 
-    /// `void nativeCopyEnded(long task)`.
     extern "system" fn native_copy_ended<'l>(_env: JNIEnv<'l>, _this: JObject<'l>, task: jlong) {
         let ended = std::panic::catch_unwind(|| {
             if let Some(c) = copies() {
@@ -844,7 +777,6 @@ mod opened {
     use jni::objects::{JObject, JObjectArray};
     use jni::{JNIEnv, NativeMethod};
 
-    /// Most paths that can wait: a runaway sender can't grow this without bound.
     const MAX_WAITING: usize = 10_000;
 
     static QUEUE: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -857,9 +789,7 @@ mod opened {
         std::mem::take(&mut *QUEUE.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// `void nativeOpened(String[] paths)`.
     extern "system" fn native_opened<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, paths: JObjectArray<'l>) {
-        // a panic must never unwind into the JVM
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let list = match super::imp::read_strings(&mut env, &paths) {
                 Ok(l) => l.unwrap_or_default(),
@@ -905,10 +835,7 @@ mod ime {
         }
     }
 
-    /// `void nativeIme(int kind, String text, int a, int b)`: queued for the next frame, which the
-    /// waker asks for.
     extern "system" fn native_ime<'l>(mut env: JNIEnv<'l>, _this: JObject<'l>, kind: jint, text: JString<'l>, a: jint, b: jint) {
-        // a panic must never unwind into the JVM
         let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let text = if text.is_null() {
                 None
@@ -946,7 +873,6 @@ mod jvm {
 
     use super::Error;
 
-    /// The process's Java VM.
     pub fn vm(app: &AndroidApp) -> Result<JavaVM, Error> {
         let ptr = app.vm_as_ptr();
         if ptr.is_null() {
@@ -957,7 +883,6 @@ mod jvm {
         unsafe { JavaVM::from_raw(ptr.cast()) }.map_err(|e| Error(format!("adopt the Java VM: {e}")))
     }
 
-    /// The activity object, as a reference that is only used to make a global reference at once.
     pub fn activity(app: &AndroidApp) -> Result<JObject<'static>, Error> {
         let ptr = app.activity_as_ptr();
         if ptr.is_null() {
@@ -981,16 +906,13 @@ mod tests {
 
     #[test]
     fn all_files_access_is_offered_only_when_the_manifest_declares_it() {
-        // the GitHub build
         assert!(offers_all_files_access(Ok(true)));
-        // the Play build, and an activity that couldn't answer: never ask
         assert!(!offers_all_files_access(Ok(false)));
         assert!(!offers_all_files_access(Err(Error("no activity".into()))));
     }
 
     #[test]
     fn an_unknown_extension_offers_every_file() {
-        // a raw or preset file must never be greyed out
         assert!(PickRequest::mime_types_for(&["jpg", "cr3"]).is_empty());
         assert!(PickRequest::mime_types_for(&["lcpreset"]).is_empty());
     }
@@ -1063,7 +985,6 @@ mod tests {
         r.answer(1, Some(vec!["/storage/emulated/0/DCIM/Camera/IMG_1.jpg".into()]), None);
         r.answer(2, None, Some("access to photos was refused".into()));
         r.answer(3, None, None);
-        // an answer for a listing that is gone is dropped, not a panic
         r.answer(99, Some(vec![]), None);
         assert_eq!(ok.try_recv().unwrap(), Ok(vec!["/storage/emulated/0/DCIM/Camera/IMG_1.jpg".to_string()]));
         assert_eq!(denied.try_recv().unwrap(), Err("access to photos was refused".to_string()));

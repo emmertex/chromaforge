@@ -1,42 +1,37 @@
-//! JPEG: marker parsing (EXIF/XMP/ICC/Adobe/MPF), full decode via `zune-jpeg`, DCT-scaled and
-//! CMYK/YCCK decode via `jpeg-decoder`, embedded-preview thumbnails.
+//! JPEG: marker parsing, full decode (`zune-jpeg`), DCT-scaled & CMYK/YCCK (`jpeg-decoder`),
+//! embedded-preview thumbnails.
 
 use crate::convert::{Buf, Meta, Model, Raw, check_size, finish};
 use crate::{DecodeOptions, Decoded, Error, Format, Result, Thumbnail, ThumbnailSource, exif};
 
 const F: Format = Format::Jpeg;
 
-/// What we learn from walking the marker segments before the first scan.
 #[derive(Default, Debug)]
 pub(crate) struct Markers {
     pub width: u32,
     pub height: u32,
     pub components: u8,
     pub precision: u8,
-    /// SOFn marker byte (0xC0 baseline, 0xC1 extended, 0xC2 progressive, …).
+    /// SOFn marker byte (0xC0 baseline, 0xC1 extended, 0xC2 progressive, ...).
     pub sof: u8,
-    /// Number of components in the first scan (< `components` for non-interleaved sequential files).
+    /// Components in first scan (< `components` for non-interleaved sequential).
     pub first_scan_components: u8,
-    /// Number of APP1 segments: capped before the allocating decoders walk them again.
+    /// APP1 count; capped before allocating decoders re-walk them.
     pub app1: u32,
     pub exif: Option<Vec<u8>>,
-    /// Offset of the EXIF TIFF header within the file.
     pub exif_offset: usize,
     pub xmp: Option<String>,
     pub icc: Option<Vec<u8>>,
-    /// An ICC_PROFILE APP2 segment was present but its sequence was invalid.
     pub icc_invalid: bool,
     pub adobe_transform: Option<u8>,
-    /// Offset of the MPF TIFF header within the file and its bytes.
+    /// (file offset, MPF TIFF bytes).
     pub mpf: Option<(usize, Vec<u8>)>,
-    /// The ISO 21496-1 APP2 payload after its URN: 4 bytes (versions only) on a primary image
-    /// that has a gain map, the full metadata on the gain map image itself.
+    /// ISO 21496-1 APP2 payload after URN: 4 bytes on primary, full metadata on gain map.
     pub iso_gainmap: Option<Vec<u8>>,
 }
 
 impl Markers {
-    /// This image is a gain map (ISO 21496-1 metadata or Adobe `hdrgm` gain parameters), not a
-    /// picture: never a preview, never the image to show.
+    /// True if gain map (ISO 21496-1 or Adobe `hdrgm`), never a displayable image/preview.
     pub fn is_gain_map(&self) -> bool {
         self.iso_gainmap.as_ref().is_some_and(|p| p.len() > 4) || self.xmp.as_deref().is_some_and(|x| x.contains("hdrgm:GainMapMax"))
     }
@@ -174,10 +169,8 @@ pub(crate) fn decode(bytes: &[u8], opts: &DecodeOptions) -> Result<Decoded> {
 
 const MAX_APP1: u32 = 128;
 
-/// Stored dimensions and EXIF orientation from the markers, without decoding the scan data. The
-/// file is refused, as a decode would refuse it, when it has no frame header, an unsupported frame
-/// type or component count, or when its markers don't run to an end-of-image marker after the
-/// image data (a truncated file). Damage *inside* the entropy-coded data can't be seen this way.
+/// Dimensions and EXIF orientation from markers (no scan decode). Rejects missing frame header,
+/// unsupported SOF/components, or missing EOI (truncated).
 pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     let bytes = &*without_sef_trailer(bytes);
     let m = parse_markers(bytes).ok_or_else(|| Error::Malformed(F, "missing SOI".into()))?;
@@ -198,10 +191,7 @@ pub(crate) fn header(bytes: &[u8]) -> Result<(u32, u32, u16)> {
     Ok((m.width, m.height, orientation))
 }
 
-/// Whether the markers after SOI, followed through every segment and scan, reach an EOI marker
-/// (the first one: the primary image's, ahead of any MPF images appended to the file). Segments
-/// are skipped by their length; in scan data `FF 00` (stuffing), `FF FF` (fill) and RSTn are not
-/// markers that end it.
+/// True if markers after SOI reach an EOI (first image, before any MPF).
 fn reaches_eoi(b: &[u8]) -> bool {
     let mut p = 2usize;
     loop {
@@ -226,9 +216,7 @@ fn reaches_eoi(b: &[u8]) -> bool {
     }
 }
 
-/// A Samsung panorama whose scan runs straight into its SEF trailer, with no EOI marker (issue
-/// #3350), as the file it stands for: the bytes before the trailer's earliest data block plus an
-/// EOI. Every other file, a genuinely truncated one included, is borrowed unchanged.
+/// Samsung panorama whose scan runs into SEF trailer without EOI (#3350): slice before trailer + EOI.
 fn without_sef_trailer(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     use std::borrow::Cow;
     // The trailer is checked first: it reads only the file's last bytes, not the scan data.
@@ -245,12 +233,7 @@ fn without_sef_trailer(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     if in_scan { Cow::Owned(fixed) } else { Cow::Borrowed(bytes) }
 }
 
-/// Where the image ends in a file carrying a Samsung SEF trailer: the start of its earliest data
-/// block. The trailer is the file's last bytes: `SEFH`, a u32 LE version and entry count, 12-byte
-/// entries (u16 padding, u16 type, u32 LE offset of the block back from `SEFH`, u32 LE length),
-/// then the u32 LE length of that directory and `SEFT`. Each block starts with the same padding
-/// and type as its entry. `None` unless every entry's block is nonempty, starts with its entry's
-/// type and lies inside the file, before `SEFH`.
+/// Start of earliest SEF trailer data block (`SEFH`..`SEFT`), if all entries validate.
 fn sef_image_end(b: &[u8]) -> Option<usize> {
     let le32 = |at: usize| b.get(at..at.checked_add(4)?)?.try_into().ok().map(|v| u32::from_le_bytes(v) as usize);
     let tail = b.len().checked_sub(8)?;
@@ -370,16 +353,13 @@ fn decode_jpeg_decoder(bytes: &[u8], m: &Markers, scale_to: Option<(u32, u32)>, 
     Ok(Raw { width: w, height: h, model, alpha: false, premultiplied: false, buf, bit_depth: depth })
 }
 
-/// jpeg-decoder's lossless samples: one native-endian `u16` per sample holding the raw
-/// `precision`-bit value. Left-justify it into the 16-bit range the rest of the pipeline reads,
-/// as every 16-bit decoder feeding [`Buf::U16`] does.
+/// Left-justify `precision`-bit native-endian lossless `u16` samples into 16-bit range.
 fn lossless_samples(px: &[u8], precision: u8) -> Vec<u16> {
     let shift = 16u8.saturating_sub(precision);
     px.as_chunks::<2>().0.iter().map(|c| u16::from_ne_bytes([c[0], c[1]]) << shift).collect()
 }
 
-/// The first `0xFF` byte, eight bytes at a time (scan data has one every few hundred bytes: this
-/// is most of [`header`]'s time).
+/// First `0xFF` byte, 8 bytes at a time (hot path for [`header`]).
 fn find_ff(b: &[u8]) -> Option<usize> {
     const ONES: u64 = 0x0101_0101_0101_0101;
     let (words, tail) = b.as_chunks::<8>();
@@ -393,8 +373,7 @@ fn find_ff(b: &[u8]) -> Option<usize> {
     tail.iter().position(|&v| v == 0xFF).map(|j| words.len() * 8 + j)
 }
 
-/// The box to request from `jpeg-decoder::scale` so the decoded image still covers `mw × mh` once
-/// fitted with the source aspect ratio.
+/// Target box for `jpeg-decoder::scale` so decoded image covers `mw × mh` with source aspect.
 fn scaled_request(w: u32, h: u32, mw: u32, mh: u32) -> (u16, u16) {
     let s = (mw as f64 / w as f64).min(mh as f64 / h as f64).min(1.0);
     let tw = ((w as f64 * s).ceil() as u32).clamp(1, u16::MAX as u32);
@@ -402,8 +381,7 @@ fn scaled_request(w: u32, h: u32, mw: u32, mh: u32) -> (u16, u16) {
     (tw as u16, th as u16)
 }
 
-/// Fast path: an embedded JPEG preview (EXIF IFD1 thumbnail, or the largest MPF preview) whose long
-/// edge is ≥ `max_edge`, decoded with DCT scaling and fitted.
+/// Fast path: embedded JPEG preview (EXIF IFD1 or largest MPF) with long edge ≥ `max_edge`.
 pub(crate) fn embedded_thumbnail(bytes: &[u8], max_edge: u32, min_edge: u32) -> Option<Thumbnail> {
     let m = parse_markers(bytes)?;
     let summary = m.exif.as_deref().map(exif::summarize).unwrap_or_default();
@@ -449,7 +427,7 @@ pub(crate) fn embedded_thumbnail(bytes: &[u8], max_edge: u32, min_edge: u32) -> 
     Some(Thumbnail { image: d.to_srgb8(), orientation, source, source_width: m.width, source_height: m.height })
 }
 
-/// MP type code of a gain map image (CIPA DC-007 entry attribute, low 24 bits).
+/// MP type code of a gain map (CIPA DC-007 low 24 bits).
 pub(crate) const MPF_GAIN_MAP: u32 = 0x05_0000;
 
 /// An MPF-listed image other than the primary.
@@ -487,8 +465,7 @@ pub(crate) fn mpf_images(m: &Markers) -> Vec<MpfEntry> {
     out
 }
 
-/// Decode to the file's 8-bit samples as stored (no colour management): 1 channel for greyscale
-/// files, else 3 (RGB). For data images such as gain maps, whose values are codes, not colours.
+/// Decode raw 8-bit samples (no colour management): 1ch gray, else 3ch RGB (e.g. gain maps).
 pub(crate) fn decode_codes8(bytes: &[u8]) -> Result<(usize, usize, usize, Vec<u8>)> {
     let m = parse_markers(bytes).ok_or_else(|| Error::Malformed(F, "missing SOI".into()))?;
     if m.components == 0 {

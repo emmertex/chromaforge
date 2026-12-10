@@ -1,10 +1,3 @@
-//! The Web module's template store: the four built-in layouts plus the user's own templates
-//! (`GallerySettings` saved under a name, in folders), the Template Browser that lists them and the
-//! `webui.*Template*` commands behind Web ▸ New Template and New Template Folder. The user's
-//! templates, their folders and the Show Guides switch are saved with `ui.json`.
-//!
-//! Folders are [`lcc_engine::template_folders`] (labels in a preferences file, never paths).
-
 use lcc_engine::template_folders::{self as folders, Foldered};
 use lcc_webgallery::{GallerySettings, Template};
 use serde::{Deserialize, Serialize};
@@ -12,17 +5,15 @@ use serde_json::{Value, json};
 
 use crate::LccApp;
 
-/// Most user templates kept.
 const MAX_TEMPLATES: usize = 500;
-/// Longest template name, characters.
+
 const MAX_NAME: usize = 80;
 
-/// A saved web template.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct UserTemplate {
     pub name: String,
-    /// The folder the template is listed in; `None`: "User Templates".
+
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
     pub settings: GallerySettings,
@@ -40,17 +31,16 @@ impl Foldered for UserTemplate {
     }
 }
 
-/// What the Web module keeps in `ui.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct WebState {
-    /// The user's templates (the built-in ones are the layouts).
+
     pub templates: Vec<UserTemplate>,
-    /// The Template Browser's folders besides "User Templates" (empty ones too), sorted by name.
+
     pub template_folders: Vec<String>,
-    /// The template last applied or saved ("" until one is).
+
     pub template: String,
-    /// View ▸ Show Guides: cell and margin outlines on the preview.
+
     pub show_guides: bool,
 }
 
@@ -63,7 +53,6 @@ const CMDS: crate::template_browser::Cmds = crate::template_browser::Cmds {
     delete_folder: "webui.deleteTemplateFolder",
 };
 
-/// The commands of this file.
 pub fn is_command(id: &str) -> bool {
     matches!(
         id,
@@ -102,7 +91,6 @@ fn state_json(app: &LccApp) -> Value {
     })
 }
 
-/// Runs a command of this file; `None` if `id` is not one.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if !is_command(id) {
         return None;
@@ -145,7 +133,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             if builtin(&name).is_some() {
                 return Err(format!("{name} is a built-in template; choose another name"));
             }
-            // the settings shown, unless the call brings its own
+
             let settings = match p.get("settings") {
                 None | Some(Value::Null) => crate::web_module::shown_settings(),
                 Some(v) => GallerySettings::from_json(v)?,
@@ -153,7 +141,7 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
             let given = crate::template_browser::folder_param(&app.ui.web.template_folders, p)?;
             let list = &mut app.ui.web.templates;
             let stored = match list.iter_mut().find(|t| t.name.eq_ignore_ascii_case(&name)) {
-                // a template saved over its own name stays in its folder unless the call names another
+
                 Some(t) => {
                     t.settings = settings;
                     if let Some(f) = given {
@@ -195,8 +183,6 @@ fn run_inner(app: &mut LccApp, id: &str, p: &Value) -> Result<Value, String> {
     }
 }
 
-/// The Template Browser: the built-in layouts, the user's templates and folders, and a button that
-/// asks for a name and saves the settings shown as a template.
 pub fn browser(ui: &mut egui::Ui, app: &mut LccApp) {
     let w = &app.ui.web;
     let mut rows: Vec<crate::template_browser::Row> = Template::ALL
@@ -261,22 +247,20 @@ mod tests {
         crate::web_module::state(&h.view.ctx).settings
     }
 
-    /// New Template asks for a name and stores the settings shown, applying it brings them back,
-    /// folders group templates, a hostile saved list is tidied, and nonsense is refused.
     #[test]
     fn web_templates_save_apply_group_and_tidy() {
         let mut h = demo();
         ok(&mut h, "module.web", json!({}));
         let wait = Duration::from_secs(120);
         assert!(h.step_until(wait, |h| h.app.widgets.iter().any(|(w, _)| w == "webTemplate:Grid")), "the browser lists the built-ins");
-        // the menu item asks for the name
+
         ok(&mut h, "ui.prompt", json!({"title": "New Template", "hint": "Template name", "command": "webui.saveTemplate", "key": "name"}));
         let Some(crate::state::Dialog::TextPrompt { value, .. }) = &mut h.app.ui.dialog else { panic!("{:?}", h.app.ui.dialog) };
         *value = " Mine ".into();
         assert_eq!(h.request("ui.dialog.confirm", json!({}), T)["ok"], true);
         assert_eq!(h.app.ui.web.templates.len(), 1);
         assert_eq!(h.app.ui.web.templates[0].name, "Mine");
-        // a template stores the settings it was saved with and applying shows them
+
         let custom = json!({"site": {"title": "Wedding"}, "template": "track"});
         ok(&mut h, "webui.saveTemplate", json!({"name": "Wedding", "settings": custom}));
         ok(&mut h, "webui.applyTemplate", json!({"name": "Mine"}));
@@ -286,17 +270,17 @@ mod tests {
         h.step();
         let s = shown(&h);
         assert_eq!((s.site.title.as_str(), s.template), ("Wedding", lcc_webgallery::Template::Track));
-        // a built-in applies only its layout
+
         ok(&mut h, "webui.applyTemplate", json!({"name": "Square grid"}));
         h.step();
         let s = shown(&h);
         assert_eq!((s.site.title.as_str(), s.template), ("Wedding", lcc_webgallery::Template::Square));
-        // folders
+
         ok(&mut h, "webui.createTemplateFolder", json!({"name": "Weddings"}));
         assert!(h.step_until(wait, |h| h.app.widgets.iter().any(|(w, _)| w == "webTemplateFolder:Weddings")), "the empty folder is listed");
         let r = ok(&mut h, "webui.moveTemplate", json!({"name": "Wedding", "folder": "weddings"}));
         assert_eq!(r["moved"], true);
-        // saving over a name keeps the folder
+
         ok(&mut h, "webui.saveTemplate", json!({"name": "wedding"}));
         let folder = h.app.ui.web.templates.iter().find(|t| t.name == "Wedding").and_then(|t| t.folder.clone());
         assert_eq!(folder.as_deref(), Some("Weddings"));
@@ -316,23 +300,22 @@ mod tests {
         ] {
             assert_eq!(exec(&mut h, id, p.clone())["ok"], false, "{id} {p}");
         }
-        // a hostile saved list is tidied when a command runs
+
         h.app.ui.web.template_folders = vec!["Weddings".into(), String::new(), "weddings".into(), "User Templates".into()];
         h.app.ui.web.templates[0].folder = Some("No\u{1}where".into());
         let r = ok(&mut h, "webui.templates", json!({}));
         assert_eq!(h.app.ui.web.template_folders, ["Weddings"]);
         assert_eq!(h.app.ui.web.templates[0].folder, None, "{r}");
-        // deleting a folder keeps its templates; deleting a template removes it
+
         let r = ok(&mut h, "webui.deleteTemplateFolder", json!({"name": "Weddings"}));
         assert_eq!(r["moved"], 1);
         ok(&mut h, "webui.deleteTemplate", json!({"name": "mine"}));
         assert_eq!(h.app.ui.web.templates.len(), 1);
-        // the store round-trips through JSON (ui.json)
+
         let back: super::WebState = serde_json::from_value(serde_json::to_value(&h.app.ui.web).unwrap()).unwrap();
         assert_eq!(back.templates, h.app.ui.web.templates);
     }
 
-    /// Show Guides is a checked toggle.
     #[test]
     fn show_guides_is_a_checked_toggle() {
         let mut h = demo();
@@ -342,7 +325,7 @@ mod tests {
         let r = ok(&mut h, "webui.guides", json!({}));
         assert_eq!(r["showGuides"], true);
         assert_eq!(crate::menubar::checked(&h.app, "webui.guides"), Some(true));
-        // the preview draws with the guides on
+
         h.settle(Duration::from_secs(60));
         let r = ok(&mut h, "webui.guides", json!({"show": false}));
         assert_eq!(r["showGuides"], false);

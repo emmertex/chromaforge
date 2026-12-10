@@ -202,7 +202,6 @@ fn folders() -> (Session, Vec<u64>, u64) {
     (s, trip, home)
 }
 
-/// Show the library folder `path`.
 fn show(s: &mut Session, path: &str) {
     s.execute("library.source", &json!({"kind": "libraryFolder", "path": path})).unwrap();
 }

@@ -1,27 +1,5 @@
-//! The built-in profiles: TactileBridge's curated layouts (Default, Wedding, Portrait, Fashion,
-//! Landscape, Real Estate) for the MX Creative Keypad and Dialpad, with every action mapped to
-//! the app, plus the pages that follow the app's tools.
-//!
-//! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT: the profile names, pages and
-//! their key and dial layouts are TactileBridge's (`tools/GenerateProfiles.cs`); its tool-context
-//! layouts (`TactileBridgeSettings.CreateDefaultToolContexts`) shaped the tool pages.
-//!
-//! Each TactileBridge profile came in three Logi device variants: `…70` for the Keypad (key
-//! pages), `…71` for the Dialpad (four buttons and dial pages) and `…72` for the Actions Ring
-//! (a copy of the Keypad's first pages and the Dialpad's dial pages). Here the three are one
-//! profile: key pages from `70`, dial pages and buttons from `71` (`72` adds nothing new).
-//! One change: the Dialpad's fourth button turns the dial pages (TactileBridge left that to Logi
-//! Options+); the action it had is on a key page too.
-//!
-//! The profiles that ship are the TactileBridge author's own working layouts
-//! (`data/default-profiles.json`, by RAD Films - Roman Alurkoff, MIT): the same six profiles,
-//! tuned through daily use on weddings, with a Loupedeck+ layout on every profile. Keys that applied the
-//! author's own presets were left out. [`tactilebridge_profiles`] builds the original layouts in
-//! code; it serves if the file can't be read.
-
 use serde_json::json;
 
-/// The shipped profiles (see the module docs).
 const DEFAULT_PROFILES: &str = include_str!("../data/default-profiles.json");
 
 use crate::binding::{Binding, Modifier};
@@ -29,7 +7,6 @@ use crate::devices::PageGroup;
 use crate::profile::{Page, Profile};
 use crate::tactilebridge::binding_of;
 
-/// A key page from TactileBridge action keys (key 1 … key 9).
 fn keys(name: &str, tb: [&str; 9]) -> Page {
     let mut p = Page { name: name.to_string(), groups: vec![PageGroup::Keys], ..Default::default() };
     for (i, k) in tb.iter().enumerate() {
@@ -40,9 +17,6 @@ fn keys(name: &str, tb: [&str; 9]) -> Page {
     p
 }
 
-/// A dial page from TactileBridge dial values in its order: encoder 0 (the roller), then
-/// encoder 1 (the big dial) — TactileBridge's Wedding layout keeps Exposure on the roller and
-/// Kelvin on the dial.
 fn dials(name: &str, roller: &str, dial: &str) -> Page {
     let mut p = Page { name: name.to_string(), groups: vec![PageGroup::Dials], ..Default::default() };
     for (slot, k) in [("roller", roller), ("dial", dial)] {
@@ -53,12 +27,10 @@ fn dials(name: &str, roller: &str, dial: &str) -> Page {
     p
 }
 
-/// A dial page from the app targets.
 fn lc_dials(name: &str, dial: &str, roller: &str) -> Page {
     Page::new(name, &[PageGroup::Dials], [("dial", Binding::value(dial)), ("roller", Binding::value(roller))])
 }
 
-/// The Dialpad's buttons: three TactileBridge actions and the dial-page switch.
 fn pads(p: &mut Profile, tb: [&str; 3]) {
     for (i, k) in tb.iter().enumerate() {
         if let Some(b) = binding_of(k) {
@@ -78,9 +50,6 @@ fn val(t: &str) -> Binding {
     Binding::value(t)
 }
 
-/// The Masks panel's page: the mask tools on the first keys, the mask's sliders on the next (press one to put it on
-/// the dial), the overlay on key 7 (decision 2026-10-25, item 14; it was Temp), its exposure on the dial and its
-/// amount on the roller. A layout saved with Temp there keeps it.
 pub fn masks_page() -> Page {
     Page::new(
         MASKS,
@@ -101,11 +70,8 @@ pub fn masks_page() -> Page {
     )
 }
 
-/// The Masks panel's page name.
 pub const MASKS: &str = "Masks";
 
-/// The two pages format 3 had for the Masks panel, as built in: "Masking" (no mask selected) and "Mask" (a mask
-/// selected), to tell a user's own changes from the defaults when they are merged (format 4).
 fn old_mask_pages() -> (Page, Page) {
     let masking = Page::new(
         "Masking",
@@ -143,20 +109,12 @@ fn old_mask_pages() -> (Page, Page) {
     (masking, mask)
 }
 
-/// What merging a profile's Masks pages did ([`merge_mask_pages`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaskPagesMerged {
-    /// The profile's name.
     pub profile: String,
-    /// The controls whose own (changed) bindings were carried into the Masks page.
     pub kept: Vec<String>,
 }
 
-/// Format 4 (test notes 2026-10-24 note 24): the Masks panel had two near-identical pages, "Masking" (no mask
-/// selected) and "Mask" (a mask selected), and a change made on one didn't show on the other. They become one
-/// "Masks" page shown whenever the Masks panel is open (Brush keeps its own). Per control, a binding the user
-/// changed on "Mask" is kept, else one changed on "Masking", else the Masks page's own. A page of the user's own
-/// mapped there instead stays in charge ("Mask"'s first). `None` when the profile had nothing to merge.
 pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
     let first = |p: &Profile, k: &str| p.contexts.get(k).and_then(|l| l.first()).cloned();
     let masking = first(p, "masking");
@@ -165,7 +123,6 @@ pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
         return None;
     }
     let (old_masking, old_mask) = old_mask_pages();
-    // a page of the user's own (not one of the built-in mask pages)
     let own = |name: &Option<String>| name.as_deref().is_some_and(|n| n != old_masking.name && n != old_mask.name && n != MASKS);
     let mut kept = Vec::new();
     let chosen = if own(&mask) {
@@ -173,7 +130,6 @@ pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
     } else if own(&masking) {
         masking.clone()
     } else {
-        // merge the two built-in pages, as the user left them, into Masks
         let mut merged = p.page(MASKS).cloned().unwrap_or_else(|| Page { auto: true, ..masks_page() });
         let pm = masking.as_deref().filter(|n| *n == old_masking.name).and_then(|n| p.page(n)).cloned();
         let pk = mask.as_deref().filter(|n| *n == old_mask.name).and_then(|n| p.page(n)).cloned();
@@ -209,7 +165,6 @@ pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
     if let Some(name) = chosen {
         p.contexts.insert("masking".into(), vec![name]);
     }
-    // the old built-in pages go when nothing shows them any more
     for old in [&old_masking.name, &old_mask.name] {
         let used = p.contexts.values().any(|l| l.contains(old));
         if !used {
@@ -220,13 +175,10 @@ pub fn merge_mask_pages(p: &mut Profile) -> Option<MaskPagesMerged> {
     Some(MaskPagesMerged { profile: p.name.clone(), kept })
 }
 
-/// Pages that follow the app's tools, shared by every built-in profile, with the contexts they
-/// show in.
 pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
     let both: &[PageGroup] = &[];
     vec![
         (
-            // TactileBridge's Crop context: crop orientation, zoom, overlays; the dial straightens
             Page::new(
                 "Crop",
                 both,
@@ -247,14 +199,10 @@ pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
             &["crop"],
         ),
         (
-            // the Masks panel: one page (test notes 2026-10-24 note 24). With a mask selected its values adjust that
-            // mask; with none selected they set what the next mask is made with (as the panel's sliders do)
             masks_page(),
             &["masking"],
         ),
         (
-            // TactileBridge's Draw Mask context: mask actions on the keys, brush size and feather
-            // on the dials
             Page::new(
                 "Brush",
                 both,
@@ -262,7 +210,6 @@ pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
                     ("key.1", cmd("mask.invert")),
                     ("key.2", cmd("brush.erase")),
                     ("key.3", cmdp("tool.brush", json!({"new": true}))),
-                    // size and feather on keys too: one hand changes them while the other paints
                     ("key.4", val("ui.brushSize")),
                     ("key.5", val("ui.brushFeather")),
                     ("key.6", cmd("mask.visible")),
@@ -276,7 +223,6 @@ pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
             &["masking.mask.brush"],
         ),
         (
-            // TactileBridge's Draw Healing Mask context
             Page::new(
                 "Remove",
                 both,
@@ -297,7 +243,6 @@ pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
             &["remove"],
         ),
         (
-            // TactileBridge's Import / Export / Process dialog contexts
             Page::new(
                 "Dialog",
                 &[PageGroup::Keys],
@@ -310,9 +255,6 @@ pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
             ),
             &["dialog"],
         ),
-        // the Edit panel's sections on the dials (TactileBridge's Direct Color Editor context put
-        // colour on the dials): ready to map to `develop.<section>` in Settings > Controls; not
-        // mapped by default, so the profile's own dial pages stay in charge while editing
         (lc_dials("Light", "light.exposure", "light.contrast"), &[]),
         (lc_dials("Color", "wb.temp", "wb.tint"), &[]),
         (lc_dials("Effects", "effects.clarity", "effects.texture"), &[]),
@@ -321,8 +263,6 @@ pub fn tool_pages() -> Vec<(Page, &'static [&'static str])> {
     ]
 }
 
-/// The Actions Ring's slots in every built-in profile: undo, redo, pick, reject, previous and
-/// next photo, before / after and fit (nothing that deletes or resets).
 pub fn ring() -> Vec<(String, Binding)> {
     [
         cmd("edit.undo"),
@@ -351,7 +291,6 @@ fn finish(mut p: Profile) -> Profile {
         for c in contexts {
             p.contexts.entry((*c).to_string()).or_default().push(page.name.clone());
         }
-        // a profile's own page of the same name (Fashion's "Color" dial page) serves instead
         if p.page(&page.name).is_none() {
             p.pages.push(Page { auto: true, ..page });
         }
@@ -360,8 +299,6 @@ fn finish(mut p: Profile) -> Profile {
     p
 }
 
-/// The built-in profiles, in TactileBridge's order: the shipped layouts
-/// (`data/default-profiles.json`), or [`tactilebridge_profiles`] if that file can't be read.
 pub fn profiles() -> Vec<Profile> {
     match serde_json::from_str::<Vec<Profile>>(DEFAULT_PROFILES) {
         Ok(mut ps) if !ps.is_empty() => {
@@ -374,7 +311,6 @@ pub fn profiles() -> Vec<Profile> {
     }
 }
 
-/// TactileBridge's original layouts, built in code (see the module docs).
 pub fn tactilebridge_profiles() -> Vec<Profile> {
     let mut out = Vec::new();
 
@@ -412,7 +348,6 @@ pub fn tactilebridge_profiles() -> Vec<Profile> {
         ],
     ));
     d.pages.push(dials("Dial Page", "Exposure", "Contrast"));
-    // TactileBridge's Actions Ring variant turned white balance
     d.pages.push(dials("White Balance", "Kelvin", "Tint"));
     pads(&mut d, ["CopyAdjustments", "ApplyAdjustments", "Redo"]);
     out.push(finish(d));
@@ -572,7 +507,6 @@ pub fn tactilebridge_profiles() -> Vec<Profile> {
     out
 }
 
-/// A fine-steps modifier on a key, for profiles the user builds (offered by the editor).
 pub fn fine_modifier() -> Binding {
     Binding::Modifier { modifier: Modifier::Fine }
 }
@@ -588,7 +522,6 @@ pub(crate) mod tests {
         assert_eq!(names, ["Default", "Wedding", "Portrait", "Fashion", "Landscape", "Real Estate"]);
         for p in &ps {
             for page in p.pages.iter().filter(|pg| pg.groups == [PageGroup::Keys] && !pg.auto) {
-                // Wedding's Edit page had a key for the author's own preset: left out
                 let want = if (p.name.as_str(), page.name.as_str()) == ("Wedding", "Edit") { 8 } else { 9 };
                 assert_eq!(page.bindings.len(), want, "{} / {}: every key is mapped", p.name, page.name);
             }
@@ -609,12 +542,10 @@ pub(crate) mod tests {
             clone.sanitize();
             assert_eq!(&clone, p, "built-ins are already clean");
         }
-        // Real Estate's Keystone keys became Upright
         let re = &ps[5];
         assert_eq!(re.page("Correct").unwrap().bindings["key.3"], Binding::command("tool.guidedUpright"));
     }
 
-    /// A profile as format 3 had it: the "Masking" and "Mask" pages for the Masks panel.
     pub(crate) fn format_3(name: &str) -> Profile {
         let mut p = profiles().into_iter().find(|p| p.name == name).unwrap();
         p.pages.retain(|pg| pg.name != MASKS);
@@ -627,14 +558,11 @@ pub(crate) mod tests {
         p
     }
 
-    /// Decision 2026-10-25 (item 14): key 7 of the built-in Masks page shows / hides the mask overlay (it was Temp);
-    /// a profile saved with Temp there keeps it.
     #[test]
     fn masks_page_key_7_is_the_overlay_and_a_saved_layout_keeps_its_own() {
         assert_eq!(masks_page().bindings.get("key.7"), Some(&cmd("view.maskOverlay")));
         let p = profiles().into_iter().next().expect("a built-in profile");
         assert_eq!(p.page(MASKS).and_then(|pg| pg.bindings.get("key.7")), Some(&cmd("view.maskOverlay")));
-        // a settings file saved with Temp on key 7 loads as saved
         let mut saved = crate::settings::SurfaceSettings::default();
         for p in &mut saved.profiles {
             if let Some(pg) = p.pages.iter_mut().find(|pg| pg.name == MASKS) {
@@ -646,8 +574,6 @@ pub(crate) mod tests {
         assert_eq!(back.page(MASKS).and_then(|pg| pg.bindings.get("key.7")), Some(&val("mask.temp")));
     }
 
-    /// Test notes 2026-10-24 note 24: one Masks page for the Masks panel (Brush keeps its own); the old pair is
-    /// merged, the user's own changes on either kept ("Mask"'s first).
     #[test]
     fn the_masks_panel_has_one_page_and_old_pairs_merge_keeping_the_users_changes() {
         for p in profiles() {
@@ -656,7 +582,6 @@ pub(crate) mod tests {
             assert!(p.page("Masking").is_none() && p.page("Mask").is_none(), "{}", p.name);
             assert_eq!(p.contexts.get("masking.mask.brush"), Some(&vec!["Brush".to_string()]));
         }
-        // the photographer's case: the dial and the roller changed on "Masking", "Mask" left alone
         let mut p = format_3("Wedding");
         let pg = p.pages.iter_mut().find(|pg| pg.name == "Masking").unwrap();
         pg.bindings.insert("dial".into(), Binding::value("mask.temp"));
@@ -671,19 +596,16 @@ pub(crate) mod tests {
         assert_eq!(p.contexts.get("masking"), Some(&vec![MASKS.to_string()]));
         assert!(!p.contexts.contains_key("masking.mask") && !p.contexts.contains_key("masking.mask.gradient"));
         assert!(p.page("Masking").is_none() && p.page("Mask").is_none(), "the old pages go");
-        // both changed: "Mask"'s wins for the same control
         let mut p = format_3("Default");
         for (page, b) in [("Masking", "mask.temp"), ("Mask", "mask.tint")] {
             p.pages.iter_mut().find(|pg| pg.name == page).unwrap().bindings.insert("dial".into(), Binding::value(b));
         }
         merge_mask_pages(&mut p).unwrap();
         assert_eq!(p.page(MASKS).unwrap().bindings.get("dial"), Some(&Binding::value("mask.tint")));
-        // nothing changed: the Masks page as built in; and once merged, nothing more to do
         let mut p = format_3("Portrait");
         assert_eq!(merge_mask_pages(&mut p).unwrap().kept, Vec::<String>::new());
         assert_eq!(p.page(MASKS).unwrap().bindings, masks_page().bindings);
         assert_eq!(merge_mask_pages(&mut p), None);
-        // a page of the user's own for a selected mask stays in charge
         let mut p = format_3("Landscape");
         p.pages.push(Page::new("My Mask", &[], [("dial", Binding::value("mask.clarity"))]));
         p.contexts.insert("masking.mask".into(), vec!["My Mask".into()]);

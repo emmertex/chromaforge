@@ -3,22 +3,22 @@
 
 Usage: dcraw_adobe_coeff.py DCRAW_C [--list-makes] > crates/camdb/data/cameras/dcraw.toml
 
-dcraw.c (Dave Coffin, 1997-2018) says "No license is required to download and use dcraw.c" and that only its
-Foveon functions are RESTRICTED; "All other code remains free for all uses". `adobe_coeff` is not one of them. Its
-rows are XYZ (D65) -> camera matrices x 10000; most were read from Adobe DNG Converter, the rows marked DJC were
-measured by Dave Coffin. Only 3 x 3 matrices are taken (four-colour rows and level-only rows are skipped), and only
-the matrices: the black / maximum levels are dcraw's own decoders' and stay out. dcraw matches by name prefix; the
-database matches exact models, so generic prefixes ("Sony NEX") simply match nothing.
+dcraw.c (Coffin, 1997-2018): "No license is required to download and use dcraw.c"; only its Foveon
+functions are RESTRICTED, "All other code remains free for all uses" — `adobe_coeff` is not one.
+Rows: XYZ (D65) -> camera matrices x 10000; mostly read from Adobe DNG Converter, DJC-marked rows
+measured by Coffin. Only 3 x 3 matrices taken (four-colour and level-only rows skipped); black /
+maximum levels stay out (dcraw's own decoders'). dcraw matches by name prefix, the database by
+exact model, so generic prefixes ("Sony NEX") match nothing.
 
-Maintainer decision 2026-10-26: ship this table as a lower-priority camdb source (`dcraw`), below measured data and
-the spectral-sensitivity matrices, used only when nothing better exists.
+Maintainer decision 2026-10-26: ship as lower-priority camdb source (`dcraw`), below measured data
+and the spectral matrices, used only when nothing better exists.
 """
 import hashlib
 import re
 import sys
 
 TWO_WORD_MAKES = ("Phase One", "Konica Minolta")
-# Exif makes that differ from dcraw's brand word: (dcraw brand, Exif make, model prefix to add)
+# Exif makes differing from dcraw's brand word: (dcraw brand, Exif make, model prefix to add)
 EXTRA_MAKES = {
     "Pentax": [("RICOH IMAGING COMPANY, LTD.", "PENTAX ")],
     "Minolta": [("KONICA MINOLTA", "")],

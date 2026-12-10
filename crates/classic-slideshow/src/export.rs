@@ -1,15 +1,9 @@
-//! Export a slideshow as a JPEG sequence: one composed slide per photo (plus the intro and ending
-//! screens when they are on), named `<name>-001.jpg` … in show order; or as one PDF, `<name>.pdf`,
-//! with a page per slide (the same JPEG frames embedded through `lcc-pdf`, page size = the slide
-//! at 96 px per inch). Rendering goes through the engine's export renderer, encoding through
-//! `lcc_engine::export` (the one encoder of the app).
-//!
-//! Or as a movie, `<name>.mp4` (H.264 + AAC) or `<name>.mov` (ProRes 422 + PCM): one pass of the
-//! show at the chosen frame rate, with the timing, transitions, pan and zoom of playback and the
-//! music (mixed with its volume and balance) as the sound track, encoded by `lcc-video-export`
-//! (the encoder of clip and timelapse export; native builds only).
-//!
-//! Sources: own design (frames sampled from [`Plan::frame_at`], the playback timeline).
+//! Export a slideshow: a JPEG sequence (`<name>-001.jpg` … in show order) or one PDF
+//! (`<name>.pdf`, page per slide at 96 px per inch, frames embedded via `lcc-pdf`); or a movie,
+//! `<name>.mp4` (H.264 + AAC) / `<name>.mov` (ProRes 422 + PCM) — one pass of the show with
+//! playback timing, transitions, pan/zoom and mixed music, via `lcc-video-export` (native only).
+//! Rendering goes through the engine's export renderer; encoding through `lcc_engine::export`.
+//! Sources: own design (frames sampled from [`Plan::frame_at`]).
 
 use std::path::{Path, PathBuf};
 
@@ -24,10 +18,9 @@ use crate::settings::Settings;
 use crate::timeline::{Plan, Segment};
 use crate::tokens::SlideInfo;
 
-/// Most photos one export takes.
 pub const MAX_PHOTOS: usize = 5000;
 
-/// Decode a backdrop image file (any format the app reads), fitted within 4096 px.
+/// Decode a backdrop image (any format the app reads), fitted within 4096 px.
 pub fn load_background(path: &str) -> Result<Rgba8, String> {
     if path.trim().is_empty() {
         return Err("no backdrop image".into());
@@ -40,16 +33,15 @@ pub fn load_background(path: &str) -> Result<Rgba8, String> {
     lcc_codecs::decode_thumbnail(&bytes, 4096).map(|t| t.image).map_err(|e| format!("{path}: not a usable image: {e}"))
 }
 
-/// The render size a photo needs in a `w × h` slide: its drawn rectangle (larger when filling).
+/// Render size a photo needs in a `w × h` slide: its drawn rectangle (larger when filling).
 pub fn render_box(w: usize, h: usize, pw: u32, ph: u32, s: &Settings) -> (usize, usize) {
     let g = geometry(w, h, pw as usize, ph as usize, s);
     let zoom = if s.playback.pan_zoom { 1.0 + 0.3 * s.playback.pan_zoom_amount } else { 1.0 };
-    // the photo's orientation may swap its sides: ask for a square box of the long edge
+    // orientation may swap sides → a square box of the long edge
     let side = (g.photo.w().max(g.photo.h()) * zoom).ceil().clamp(16.0, MAX_EDGE as f32) as usize;
     (side, side)
 }
 
-/// One slide to render.
 struct Item {
     info: SlideInfo,
     job: RenderJob,
@@ -71,11 +63,10 @@ pub struct Prepared {
     pdf: bool,
     /// A movie instead of a JPEG sequence.
     video: Option<VideoSpec>,
-    /// Seconds each segment holds and fades (movies).
+    /// Hold/fade seconds per segment (movies).
     timing: (f64, f64),
 }
 
-/// Movie container and codecs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoFormat {
     /// H.264 + AAC in MP4.
@@ -101,15 +92,14 @@ impl VideoFormat {
     }
 }
 
-/// A movie export's settings.
 #[derive(Clone, Debug)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 struct VideoSpec {
     format: VideoFormat,
     fps: u32,
-    /// The mixed music (interleaved stereo), when the show has music.
+    /// Mixed music (interleaved stereo), when the show has music.
     music: Option<crate::music::Audio>,
-    /// Why the music was left out, if it was.
+    /// Why the music was left out.
     warning: Option<String>,
 }
 
@@ -141,7 +131,7 @@ pub fn prepare(
         return Err(format!("slide size must be 16…{MAX_EDGE} px a side"));
     }
     let settings = settings.clone().sanitized();
-    // the sequence has no timing, but the order (random or not) and the title screens apply
+    // no timing, but the order and the title screens apply
     let mut ordered = settings.clone();
     ordered.music.fit_to_music = false;
     let plan = Plan::new(ids.len(), &ordered, 0x5eed, None);
@@ -171,11 +161,10 @@ pub fn prepare(
     })
 }
 
-/// Most seconds a slideshow movie runs.
 pub const MAX_VIDEO_SECONDS: f64 = 3.0 * 60.0 * 60.0;
 
-/// Decode and join the show's music tracks (all at the first one's rate), mixed with volume and
-/// balance. `Err` names why there is no music track.
+/// Decode and join the show's tracks (all at the first one's rate), mixed with volume and balance;
+/// `Err` names why there is no music track.
 pub fn mixed_music(s: &Settings) -> Result<Option<crate::music::Audio>, String> {
     let m = &s.music;
     if !m.enabled || m.tracks.is_empty() {
@@ -195,9 +184,8 @@ pub fn mixed_music(s: &Settings) -> Result<Option<crate::music::Audio>, String> 
     Ok(Some(all))
 }
 
-/// [`prepare`] for a movie, `<dir>/<name>.mp4|.mov`, of one pass of the show at `fps` (the size
-/// is rounded down to even). The music is decoded here; music that can't be read leaves the movie
-/// silent, and [`Prepared::warning`] says why.
+/// [`prepare`] for a movie of one pass at `fps` (size rounded down to even). Music is decoded
+/// here; music that can't be read leaves the movie silent, and [`Prepared::warning`] says why.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_video(
     session: &mut Session,
@@ -235,7 +223,7 @@ pub fn prepare_video(
     Ok(p)
 }
 
-/// A composed slide as encoded R'G'B' 0..=1 (the movie writer's input).
+/// A composed slide as R'G'B' 0..=1 (the movie writer's input).
 #[cfg(not(target_arch = "wasm32"))]
 fn to_rgb32f(img: &Rgba8) -> lcc_raster::Rgb32f {
     lcc_raster::Rgb32f::from_fn(img.width, img.height, |x, y| {
@@ -244,7 +232,7 @@ fn to_rgb32f(img: &Rgba8) -> lcc_raster::Rgb32f {
     })
 }
 
-/// [`prepare`] for a PDF: one page per frame, written as `<dir>/<name>.pdf`.
+/// [`prepare`] for a PDF: one page per frame, `<dir>/<name>.pdf`.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_pdf(
     session: &mut Session,
@@ -290,7 +278,7 @@ impl Prepared {
         self.video.as_ref().map_or(0, |v| (self.plan().duration() * f64::from(v.fps)).ceil().max(1.0) as u64)
     }
 
-    /// Write the movie: every frame sampled from the show's timeline, the music muxed in.
+    /// Write the movie: frames sampled from the show's timeline, music muxed in.
     #[cfg(not(target_arch = "wasm32"))]
     fn run_video(mut self, spec: VideoSpec, progress: &mut dyn FnMut(usize, &str) -> bool) -> Result<Vec<String>, String> {
         use lcc_video_export::{ClipFormat, SequenceWriter, encode_pcm_track};
@@ -305,7 +293,7 @@ impl Prepared {
         let never = std::sync::atomic::AtomicBool::new(false);
         let audio = match &spec.music {
             Some(m) if m.rate > 0 && !m.samples.is_empty() => {
-                // the music, cut or padded with silence to the movie's length
+                // cut or pad the music with silence to the movie's length
                 let n = ((secs * f64::from(m.rate)).round() as usize).saturating_mul(2);
                 let mut pcm = m.samples.clone();
                 pcm.resize(n, 0.0);
@@ -319,7 +307,7 @@ impl Prepared {
         let items = std::mem::take(&mut self.items);
         let infos: Vec<SlideInfo> = items.iter().map(|x| x.info.clone()).collect();
         let mut jobs: Vec<Option<RenderJob>> = items.into_iter().map(|x| Some(x.job)).collect();
-        // rendered photos of the segments on screen, and composed stills while nothing moves
+        // rendered photos of the on-screen segments; composed stills while nothing moves
         let mut rendered: Vec<(usize, Rgba8)> = Vec::new();
         let mut still: Vec<(usize, Rgba8)> = Vec::new();
         let moving = self.settings.playback.pan_zoom;
@@ -390,9 +378,6 @@ impl Prepared {
         Err("slideshow video export is not available in the web build".into())
     }
 
-    /// Render, compose and write every frame; `progress(done, label)` returning false cancels,
-    /// and removes the frames this run already wrote: a stopped export leaves no partial set.
-    /// Returns the written paths.
     pub fn run(mut self, progress: &mut dyn FnMut(usize, &str) -> bool) -> Result<Vec<String>, String> {
         if let Some(spec) = self.video.take() {
             return self.run_video(spec, progress);
@@ -497,7 +482,6 @@ mod tests {
         assert!(files[0].ends_with("Show-001.jpg"));
         let _ = std::fs::remove_dir_all(dir);
 
-        // bad requests are errors
         let s = Settings::default();
         let dir = std::env::temp_dir();
         assert!(prepare(&mut session, &[], &s, 320, 180, 85, &dir, "x", "").is_err(), "no photos");
@@ -560,7 +544,6 @@ mod tests {
             assert_eq!(r.frame_times().len(), 25);
             assert_eq!(lcc_video::AudioReader::open(std::path::Path::new(&files[0])).is_ok(), music, "{ext}");
         }
-        // unreadable music: a silent movie and a warning
         let mut bad = s.clone();
         bad.music.tracks = vec![dir.join("missing.flac").display().to_string()];
         let p = prepare_video(&mut session, &ids, &bad, 160, 90, 70, 10, VideoFormat::H264, &dir, "Silent", "").unwrap();
