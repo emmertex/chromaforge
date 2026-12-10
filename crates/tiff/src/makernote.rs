@@ -104,6 +104,13 @@ pub fn parse_makernote(data: &[u8], offset: u64, len: u64, order: ByteOrder, mak
         return Some(m);
     }
     let _ = make;
+    // A plain note is a directory only when its entry table lies within the note's own bytes: a note of another layout (a
+    // Pixel's "HDRP" data) read as one has a count of thousands and a table that runs past the note into the image data,
+    // judged from bytes a partly loaded file does not hold.
+    let count = u64::from(order.read_u16(note, 0)?);
+    if count.checked_mul(12)?.checked_add(2)? > note.len() as u64 {
+        return None;
+    }
     try_parse(MakerNoteKind::Plain, offset, 0, order)
 }
 
@@ -194,6 +201,19 @@ mod tests {
         let m = parse_makernote(&bytes, off, len, order, "Canon").unwrap();
         assert_eq!(m.kind, MakerNoteKind::Plain);
         assert_eq!(m.ifd.u64s(2).unwrap(), vec![9, 0]);
+    }
+
+    /// A plain note whose entry table runs past the note's own bytes is no directory (a Pixel's "HDRP" data read as one): its
+    /// entries past the note would come from the bytes after it, which a partly loaded file may not hold. The same table cut
+    /// to fit is read.
+    #[test]
+    fn a_plain_note_whose_table_runs_past_it_is_no_directory() {
+        let order = ByteOrder::Little;
+        let (bytes, off, len) = with_note(order, tiny_ifd(order, 0));
+        assert!(parse_makernote(&bytes, off, len, order, "Canon").is_some(), "the premise: the whole table is a directory");
+        // the note cut after its first entry: the second lies past it
+        assert!(parse_makernote(&bytes, off, 2 + 12, order, "Canon").is_none());
+        assert!(parse_makernote(&bytes, off, 2 + 2 * 12, order, "Canon").is_some(), "both entries within the note");
     }
 
     /// A maker note's value budget is fixed, not computed from the length of the buffer it sits in:
