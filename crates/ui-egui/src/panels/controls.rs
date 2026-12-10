@@ -744,6 +744,11 @@ fn midi_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, max_h: f32) {
         app.surface.runtime.settings_mut().midi.enabled = on;
         app.surface.changed();
     }
+    let mut pickup = app.surface.settings().midi.pickup;
+    if check(ui, "surface.midiPickup", &mut pickup, "Faders take over at the photo's value") {
+        let _ = crate::surface_midi::pickup_command(app, &json!({"on": pickup}));
+    }
+    hint(ui, t, "A fader or knob with ends changes the value once it reaches it, so the edit carries on from where the photo is.");
     // the ports: a known controller is used by itself, any other one when ticked here
     let ports = app.surface.midi.ports.found();
     if ports.is_empty() {
