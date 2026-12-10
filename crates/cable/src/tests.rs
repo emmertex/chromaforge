@@ -119,6 +119,52 @@ fn a_stroke_beside_a_cable_snaps_to_it_and_a_stroke_over_nothing_does_not() {
 }
 
 #[test]
+fn the_bars_of_a_grille_are_not_cables_but_a_cord_on_its_own_is() {
+    let mut luma = sky(13, 0.006);
+    // a window grille: eight upright bars side by side
+    for k in 0..8 {
+        let x = 400.0 + k as f32 * 9.0;
+        draw(&mut luma, &[(x, 80.0), (x, 230.0)], 1.2, 0.2);
+    }
+    // a cord hanging by itself, the same length as a bar
+    let cord: Vec<(f32, f32)> = (0..=150).map(|y| (150.0 + 12.0 * (y as f32 / 150.0 * 3.0).sin(), 80.0 + y as f32)).collect();
+    draw(&mut luma, &cord, 1.2, 0.2);
+    let found = detect(W, H, &luma, &Params::default());
+    assert!(found.iter().any(|c| mean_distance(&c.points, &cord) < 2.0), "the cord was missed");
+    // the outermost bars have neighbours on one side only; every bar inside the grille stays
+    for c in &found {
+        let inner = c.points.iter().filter(|p| (413.0..450.0).contains(&p.0)).count();
+        assert!(inner * 2 < c.points.len(), "a bar of the grille was taken for a cable: {:?}", c.points.first());
+    }
+}
+
+#[test]
+fn a_stroke_along_one_edge_of_a_thick_cable_removes_all_of_it() {
+    let clean = sky(17, 0.006);
+    let mut luma = clean.clone();
+    let truth = catenary();
+    draw(&mut luma, &truth, 3.5, 0.25);
+    let stroke: Vec<(f32, f32)> = truth
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| (100.0..500.0).contains(&p.0))
+        .map(|(i, p)| (p.0, p.1 + if i % 2 == 0 { 7.0 } else { 1.0 }))
+        .collect();
+    let c = snap(W, H, &luma, &stroke, 14.0).expect("snapped");
+    assert!(mean_distance(&c.points, &truth) < 1.2, "off centre by {}", mean_distance(&c.points, &truth));
+    let rgb: Vec<f32> = luma.iter().flat_map(|v| [*v, *v, *v]).collect();
+    let hole = hole_mask(W, H, std::slice::from_ref(&c), 2.5);
+    let out = fill(W, H, &rgb, &hole, 1);
+    // along the brushed stretch no dark trace of the cable is left
+    for q in resample(&truth, 1.0).iter().filter(|p| (120.0..480.0).contains(&p.0)) {
+        for dy in -4..=4 {
+            let i = (q.1 as isize + dy) as usize * W + q.0 as usize;
+            assert!(clean[i] - out[i * 3] < 0.06, "a trace at {:?}: {} under {}", q, out[i * 3], clean[i]);
+        }
+    }
+}
+
+#[test]
 fn the_filled_line_is_gone_and_keeps_the_skys_noise() {
     let clean = sky(21, 0.01);
     let mut luma = clean.clone();

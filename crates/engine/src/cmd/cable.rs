@@ -38,9 +38,11 @@ fn luma_render(s: &mut Session, id: PhotoId) -> Result<(usize, usize, Vec<f32>, 
 /// A Cable spot whose dabs follow `cable` (render pixels), spaced a little under one radius.
 fn spot_of(cable: &lcc_cable::Cable, w: usize, h: usize, to_norm: &lcc_geom::Affine) -> Option<Spot> {
     let long = w.max(h) as f32;
-    // the fill hole is the dabs' discs: the line's half width plus a margin for its soft edge
-    let radius = (cable.half_width * 1.25 + 1.5).max(1.5);
-    let step = (radius * 0.8).max(1.0);
+    // the fill hole is the dabs' discs: the line's half width plus a margin for its soft edge (the render grows it a
+    // little more, as it does every filled area)
+    let radius = (cable.half_width * 1.25 + 2.0).max(2.0);
+    // dabs close enough that the edge between two of them stays straight
+    let step = (radius * 0.5).max(1.0);
     let line = lcc_cable::resample(&cable.points, step);
     let points: Vec<Point> =
         line.iter().take(lcc_develop::MAX_SPOT_POINTS).map(|q| to_norm.apply(Point::new(f64::from(q.0), f64::from(q.1)))).collect();
@@ -51,7 +53,8 @@ fn spot_of(cable: &lcc_cable::Cable, w: usize, h: usize, to_norm: &lcc_geom::Aff
         mode: SpotMode::Cable,
         points,
         size: f64::from(radius / long),
-        feather: 20.0,
+        // a solid edge: a feathered one lets the cable's own edge show through
+        feather: 0.0,
         opacity: 100.0,
         source_offset: None,
         auto: None,

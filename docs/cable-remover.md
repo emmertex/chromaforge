@@ -11,12 +11,16 @@ editable selection, and rebuilds the line from the photo's own surroundings with
   scales (σ 0.9, 1.6, 2.8) finds thin bright or dark lines of any colour. Non-maximum suppression across the line,
   hysteresis against a noise level measured on the photo, and a longest-path trace (branches and loops are traced
   again after removing the first path) give one polyline per cable, refined onto the crest of the ridge. Texture,
-  grass and plain sky give nothing: a candidate has to be long, smooth and thin.
+  grass and plain sky give nothing: a candidate has to be long, smooth and thin. A shorter line (under 30 % of the long
+  edge) with two or more lines of the same shade running beside it is part of something rigid (window bars, a railing,
+  blinds) and is left alone.
 - **Snapping** (`snap.rs`): a brushed stroke near a cable becomes the least-cost path through the ridge response in a
-  corridor around the stroke. A stroke that is not along a line stays as drawn.
+  corridor around the stroke, then moved to the middle of the cable and given its measured width, as detection does.
+  A stroke that is not along a line stays as drawn.
 - **Fill** (`fill.rs`): the hole is the cable's dabs. The tone comes from a membrane (a smooth interpolation of the
   edge pixels, in a square-root domain); the grain comes from donor patches 5–24 px away whose low-pass tone is closest,
-  so sky noise or bokeh texture continues over the line. Pixels outside the hole never change.
+  so sky noise or bokeh texture continues over the line. Pixels outside the hole never change. A stroke may stop partway along a
+  cable: the fill solves a little way past each end, so the part left standing does not bleed into the part removed.
 - **Spots**: every cable is a `Cable` spot (dabs along the line, thin radius, no source). It moves, resizes, deletes and
   undoes like any other spot; the pipeline applies it on the CPU in `crates/pipeline/src/spots.rs` (`fill_cable`).
   Old catalogs load unchanged; the mode is stored as `"cable"`.

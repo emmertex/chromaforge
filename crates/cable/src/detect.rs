@@ -360,6 +360,10 @@ fn trace_component(r: &Ridges, comp: &[usize], w: usize, min_len: f32, p: &Param
                 continue;
             }
             let half_width = measured_half_width(r, &pts, hw).unwrap_or(hw);
+            // window bars, railings, blinds: a short line with others running beside it is part of something rigid
+            if len < r.w.max(r.h) as f32 * ROW_MAX_LEN && in_a_row(r, &pts, half_width) {
+                continue;
+            }
             let points = extend_ends(&pts, half_width * 1.5, r.w, r.h);
             out.push(Cable { points, half_width, strength });
         }
@@ -394,7 +398,7 @@ impl Ridges {
 
 /// Move each point to the crest of the ridge across the path (the hop path cuts corners by a pixel or two on a bend),
 /// then smooth the offsets so the line stays a line.
-fn refine(r: &Ridges, pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+pub(crate) fn refine(r: &Ridges, pts: &[(f32, f32)]) -> Vec<(f32, f32)> {
     let n = pts.len();
     if n < 3 {
         return pts.to_vec();
@@ -558,6 +562,64 @@ fn line_runs(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> Vec<std::ops::R
     merged
 }
 
+/// Lines shorter than this part of the long edge are checked by [`in_a_row`]; overhead wires that run side by side
+/// are longer.
+const ROW_MAX_LEN: f32 = 0.3;
+
+/// `true` when two or more other lines of the same kind run parallel and close beside most of `pts`: the bars of a window grille or a
+/// railing, the slats of a blind, the seams of decking. A cable hangs or lies by itself (or with one neighbour).
+fn in_a_row(r: &Ridges, pts: &[(f32, f32)], half_width: f32) -> bool {
+    let n = pts.len();
+    if n < 8 {
+        return false;
+    }
+    let near = half_width * 2.0 + 3.0;
+    let far = (r.w.max(r.h) as f32 * 0.022).max(near + 12.0);
+    let at = |q: (f32, f32)| r.sample(q.0 - 0.5, q.1 - 0.5);
+    let own = pts.iter().map(|q| at(*q)).sum::<f32>() / n as f32;
+    let floor = (own * 0.45).max(0.012);
+    let (mut samples, mut crowded) = (0usize, 0usize);
+    for i in (4..n - 4).step_by(3) {
+        let (Some(&a), Some(&p), Some(&b)) = (pts.get(i - 4), pts.get(i), pts.get(i + 4)) else { continue };
+        let (tx, ty) = (b.0 - a.0, b.1 - a.1);
+        let l = (tx * tx + ty * ty).sqrt();
+        if l < 1e-3 {
+            continue;
+        }
+        let (nx, ny) = (-ty / l, tx / l);
+        let mut beside = 0usize;
+        // how much a line at offset `o` across stands out from the level 3 px either side of it (sign: dark or bright)
+        let pol = |o: f32| {
+            let g = |d: f32| r.luma_at(p.0 + nx * d, p.1 + ny * d);
+            g(o) - 0.5 * (g(o + 3.0) + g(o - 3.0))
+        };
+        for sign in [1.0f32, -1.0] {
+            let mut off = near;
+            while off <= far {
+                let q = |o: f32| (p.0 + sign * nx * o, p.1 + sign * ny * o);
+                let s = at(q(off));
+                let c = q(off);
+                let parallel = c.0 >= 0.0
+                    && c.1 >= 0.0
+                    && (c.0 as usize) < r.w
+                    && r.across.get(c.1 as usize * r.w + c.0 as usize).is_some_and(|(ax, ay)| (ax * nx + ay * ny).abs() > 0.9);
+                if parallel && s >= floor && s >= at(q(off - 1.0)) && s > at(q(off + 1.0)) {
+                    // only a neighbour of the same kind counts: dark beside dark, bright beside bright, about as strong
+                    // (the two sides of a doorway or a wall edge beside a cable are not)
+                    let (a, b) = (pol(0.0), pol(sign * off));
+                    beside += usize::from(a * b > 0.0 && b.abs() > 0.5 * a.abs());
+                    off += 4.0;
+                } else {
+                    off += 1.0;
+                }
+            }
+        }
+        samples += 1;
+        crowded += usize::from(beside >= 2);
+    }
+    samples >= 4 && crowded * 2 > samples
+}
+
 /// `pts` continued past both ends by `by` pixels along the end tangent (the ridge fades before a line ends).
 fn extend_ends(pts: &[(f32, f32)], by: f32, w: usize, h: usize) -> Vec<(f32, f32)> {
     let n = pts.len();
@@ -589,7 +651,7 @@ fn extend_ends(pts: &[(f32, f32)], by: f32, w: usize, h: usize) -> Vec<(f32, f32
 
 /// The half width of the line along `pts`, measured: how far from the centre the level has fallen to half way between
 /// the line and the level beside it (median over the path). `guess` is the scale's estimate, which sets where "beside" is.
-fn measured_half_width(r: &Ridges, pts: &[(f32, f32)], guess: f32) -> Option<f32> {
+pub(crate) fn measured_half_width(r: &Ridges, pts: &[(f32, f32)], guess: f32) -> Option<f32> {
     let n = pts.len();
     if n < 3 {
         return None;
@@ -637,7 +699,7 @@ fn measured_half_width(r: &Ridges, pts: &[(f32, f32)], guess: f32) -> Option<f32
 
 /// Move each point to the middle of the line across it: half way between the two places where the level has fallen to
 /// half way between the line and the level beside it. (The ridge of a thick, textured cable wanders inside it.)
-fn recentre(r: &Ridges, pts: &[(f32, f32)], guess: f32) -> Vec<(f32, f32)> {
+pub(crate) fn recentre(r: &Ridges, pts: &[(f32, f32)], guess: f32) -> Vec<(f32, f32)> {
     let n = pts.len();
     if n < 5 {
         return pts.to_vec();

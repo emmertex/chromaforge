@@ -593,16 +593,35 @@ fn fill_box(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], exclude: &[bo
     }
 }
 
-/// A cable spot's fill: the thin hole the stroke covers rebuilt smooth across the line with the grain of its sides
+/// A cable spot's fill: the thin `hole` rebuilt smooth across the line with the grain of its sides
 /// (`lcc_cable::fill`). `src` comes out holding the whole box (the pixels outside the hole as they were).
-fn fill_cable(src: &mut [[f32; 3]], tgt: &[[f32; 3]], alpha: &[f32], bw: usize, bh: usize, seed: u64) {
-    let hole: Vec<bool> = alpha.iter().map(|a| in_hole(*a)).collect();
+fn fill_cable(src: &mut [[f32; 3]], tgt: &[[f32; 3]], hole: &[bool], bw: usize, bh: usize, seed: u64) {
     let flat: Vec<f32> = tgt.iter().flatten().copied().collect();
-    let out = lcc_cable::fill(bw, bh, &flat, &hole, seed);
+    let out = lcc_cable::fill(bw, bh, &flat, hole, seed);
     let (pixels, _) = out.as_chunks::<3>();
     for (d, v) in src.iter_mut().zip(pixels) {
         *d = *v;
     }
+}
+
+/// Dabs carrying a cable's stroke on past both its ends, the way it was going, for three radii. A stroke often stops
+/// partway along a cable, and a fill that read the cable just past it as surroundings smeared its colour back into the
+/// end. These only widen what the fill solves: the stroke's alpha still decides which pixels of the photo change.
+fn past_the_ends(pts: &[(f32, f32)], reach: f32) -> Vec<(f32, f32)> {
+    let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return Vec::new() };
+    // the direction at an end is measured from the nearest dab two radii back along the stroke
+    let far = |end: (f32, f32), q: &(f32, f32)| (q.0 - end.0).hypot(q.1 - end.1) >= 2.0 * reach;
+    let ends = [(first, pts.iter().find(|q| far(first, q))), (last, pts.iter().rev().find(|q| far(last, q)))];
+    ends.into_iter()
+        .filter_map(|(end, back)| back.map(|b| (end, (end.0 - b.0, end.1 - b.1))))
+        .flat_map(|(end, (dx, dy))| {
+            let len = dx.hypot(dy);
+            (1..=6u8).map(move |k| {
+                let t = f32::from(k) * 0.5 * reach / len;
+                (end.0 + dx * t, end.1 + dy * t)
+            })
+        })
+        .collect()
 }
 
 /// How far Fill and Generate grow the painted area by themselves (to take in an object's soft
@@ -826,7 +845,9 @@ pub fn apply_skipping(img: &mut Rgb32f, spots: &[Spot], frame: &Frame, ppl: f64,
                     #[cfg(test)]
                     FILLS_SOLVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((key, seed));
                     if spot.mode == SpotMode::Cable {
-                        fill_cable(&mut src, &tgt, &alpha, bw, bh, seed);
+                        let past = nearest_point_distance(&past_the_ends(&pts, reach), bx0, by0, bw, bh, reach);
+                        let hole: Vec<bool> = alpha.iter().zip(&past).map(|(a, d)| in_hole(*a) || *d <= reach).collect();
+                        fill_cable(&mut src, &tgt, &hole, bw, bh, seed);
                     } else {
                         fill_box(&mut src, &tgt, &alpha, &exclude, bw, bh, seed);
                     }
@@ -1889,5 +1910,30 @@ mod tests {
         let mean = row(&img, 60);
         let var = (30..130).map(|x| (img.data[60 * w + x][0] - mean).powi(2)).sum::<f32>() / 100.0;
         assert!(var > 1e-6, "the rebuilt line keeps grain");
+    }
+
+    #[test]
+    fn a_stroke_that_stops_partway_along_a_cable_leaves_no_smear_at_its_end() {
+        let (w, h) = (160usize, 120usize);
+        // a dark line across the whole width of a bright, plain background
+        let original = Rgb32f::from_fn(w, h, |_, y| if (59..=61).contains(&y) { [0.05; 3] } else { [0.6; 3] });
+        let mut img = original.clone();
+        let frame = Frame::new(w, h, &DevelopSettings::default(), true);
+        let spot = Spot {
+            mode: SpotMode::Cable,
+            points: (20..=80).step_by(2).map(|x| Point::new((x as f64 + 0.5) / w as f64, 60.5 / h as f64)).collect(),
+            size: 3.5 / w as f64,
+            feather: 0.0,
+            opacity: 100.0,
+            source_offset: None,
+            generated: None,
+            auto: None,
+        };
+        apply(&mut img, &[spot], &frame, frame.px_per_long(w));
+        for x in 25..=80 {
+            assert!(img.data[60 * w + x][0] > 0.55, "the line still shows at x {x}: {}", img.data[60 * w + x][0]);
+        }
+        // past the stroke the line is as it was
+        assert_eq!(img.data[60 * w + 100], original.data[60 * w + 100]);
     }
 }

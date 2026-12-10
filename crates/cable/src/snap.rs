@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
-use crate::detect::{Ridges, ridge_response};
+use crate::detect::{Ridges, measured_half_width, recentre, refine, ridge_response};
 use crate::{Cable, dist, resample, size_ok};
 
 struct Node(f32, usize);
@@ -27,7 +27,12 @@ impl Ord for Node {
     }
 }
 
-/// The cable under `stroke` (pixel coordinates in the luma buffer), looking at most `radius` pixels from the stroke.
+/// How much further than the stroke's `radius` the path may go: a quick stroke strays here and there, and a path held
+/// to the radius there runs beside the cable and leaves a sliver of it. Staying near the stroke still costs less.
+const STRAY: f32 = 1.75;
+
+/// The cable under `stroke` (pixel coordinates in the luma buffer), looking about `radius` pixels from the stroke
+/// (up to [`STRAY`] times that where the cable leads).
 /// `None` when the stroke does not lie along a line (the caller keeps the stroke as drawn).
 pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32) -> Option<Cable> {
     if !size_ok(w, h, luma.len()) || stroke.len() < 2 || !radius.is_finite() || radius < 1.0 {
@@ -37,7 +42,8 @@ pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32
         return None;
     }
     // work on the box around the stroke only
-    let pad = radius.ceil() + 8.0;
+    let wide = radius * STRAY;
+    let pad = wide.ceil() + 8.0;
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for p in stroke {
         x0 = x0.min(p.0);
@@ -59,20 +65,20 @@ pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32
     }
     let r: Ridges = ridge_response(bw, bh, &crop)?;
     let local: Vec<(f32, f32)> = stroke.iter().map(|p| (p.0 - bx0 as f32, p.1 - by0 as f32)).collect();
-    // the corridor: pixels within `radius` of the stroke
+    // the corridor: pixels within `wide` of the stroke
     let dense = resample(&local, 1.0);
     let mut dist_to = vec![f32::MAX; bw * bh];
-    let reach = radius.ceil() as isize;
+    let (reach, corridor) = (radius.ceil() as isize, wide.ceil() as isize);
     for p in &dense {
         let (cx, cy) = (p.0.floor() as isize, p.1.floor() as isize);
-        for dy in -reach..=reach {
-            for dx in -reach..=reach {
+        for dy in -corridor..=corridor {
+            for dx in -corridor..=corridor {
                 let (x, y) = (cx + dx, cy + dy);
                 if x < 0 || y < 0 || x >= bw as isize || y >= bh as isize {
                     continue;
                 }
                 let d = dist((x as f32 + 0.5, y as f32 + 0.5), *p);
-                if d <= radius
+                if d <= wide
                     && let Some(v) = dist_to.get_mut(y as usize * bw + x as usize)
                 {
                     *v = v.min(d);
@@ -167,7 +173,7 @@ pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32
     if mean < 0.3 * m || mean < 0.004 {
         return None;
     }
-    let pts: Vec<(f32, f32)> = path.iter().map(|&i| ((i % bw) as f32 + 0.5 + bx0 as f32, (i / bw) as f32 + 0.5 + by0 as f32)).collect();
+    let pts: Vec<(f32, f32)> = path.iter().map(|&i| ((i % bw) as f32 + 0.5, (i / bw) as f32 + 0.5)).collect();
     let mut sc = [0u32; 3];
     for &i in &path {
         if let Some(c) = r.scale.get(i).and_then(|s| sc.get_mut(*s as usize)) {
@@ -176,7 +182,16 @@ pub fn snap(w: usize, h: usize, luma: &[f32], stroke: &[(f32, f32)], radius: f32
     }
     let k = (0..3).max_by_key(|k| sc[*k]).unwrap_or(0);
     let sigma = crate::detect::SIGMAS.get(k).copied().unwrap_or(1.6);
-    Some(Cable { points: resample(&smooth(&pts), 2.0), half_width: (sigma * 1.75).max(1.0), strength: mean })
+    let guess = (sigma * 1.75).max(1.0);
+    // the least-cost path can run along one edge of a thick cable: move it to the middle and measure the width
+    // there, so the fill covers both edges
+    let mut line = refine(&r, &resample(&smooth(&pts), 2.0));
+    for _ in 0..3 {
+        line = recentre(&r, &line, guess);
+    }
+    let half_width = measured_half_width(&r, &line, guess).unwrap_or(guess);
+    let points = line.iter().map(|q| (q.0 + bx0 as f32, q.1 + by0 as f32)).collect();
+    Some(Cable { points, half_width, strength: mean })
 }
 
 fn smooth(p: &[(f32, f32)]) -> Vec<(f32, f32)> {
