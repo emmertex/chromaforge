@@ -136,6 +136,24 @@ let photo = batch.child("denoise", "AI Denoise"); // the photo in progress, unde
   first reasons, cancelled. The desktop app says it once ("AI Denoise: 198 done, 2 failed: IMG_2.CR3: why"), unless
   the job reports itself (`reports_itself()`: an export's own message).
 
+## Per-photo analyses queue behind one row (`analysis_pool`)
+
+An import or a preset asks for one analysis per photo (Smooth Skin's skin finder, Retouch's teeth finder). These do
+**not** start a thread and a row each: `Session::segment_skin_later` / `segment_parts_later` submit to
+`crates/engine/src/analysis_pool.rs`, a pool of at most two workers per analysis with **one** activity row
+("Finding skin · 120 of 748", not cancellable: it writes nothing, the UI thread applies what it finds). The photo on
+screen jumps the queue; the workers and the row go when the queue is empty. A new per-photo analysis that can be
+asked for hundreds of photos at once uses a `Pool`, not `std::thread::spawn` + `activity.start`.
+
+## Stop all
+
+The activity stack ends with **Stop all** (`activity.cancel {all: true}`, `Session::stop_background`): it forgets the
+import finish (in memory and in `import-finishing.json`, so a restart does not take it up again), drops every queued
+analysis at once, pauses the scans that keep their queue (faces, search indexing; Resume picks them up) and asks every
+other cancellable row to stop. It only sets flags and empties queues, so the window never waits for the work. A row
+that can't be stopped says why (`Cancel::MustFinish` / `Cancel::Drop`) and has no ✕. A finish also counts as stopped when
+the user presses ✕ on one of its rows (the previews', the AI masks', the skin queue's).
+
 ## Who goes first
 
 The machine's time follows one ranked order (`crates/engine/src/sched.rs`):
