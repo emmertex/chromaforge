@@ -3907,7 +3907,7 @@ fn crop_overlay(app: &mut LccApp, ui: &mut egui::Ui, resp: &egui::Response, map:
                 let orig = ui.input(|i| i.pointer.press_origin()).map(|q0| to_straight(map.norm(q0), angle, frame)).unwrap_or(n);
                 // moving: the photo follows the pointer under the box, so the box moves the other way
                 // over the photo
-                let (orig, n) = if handle == 8 { (n, orig) } else { (orig, n) };
+                let (orig, n) = if is_move_handle(usize::from(handle)) { (n, orig) } else { (orig, n) };
                 // Shift keeps the current proportions for this drag only; the Lock toggle is untouched.
                 let keep_ratio = ui.input(|i| i.modifiers.shift);
                 let _ = app.run(
@@ -3981,6 +3981,17 @@ fn crop_zone(pts: &[Pos2], q: Pos2, inside: bool) -> Option<usize> {
 mod crop_zone_tests {
     use super::*;
 
+    /// The move handle is the one the geometry numbers `Move` (what `crop_zone` reports for the inside
+    /// of the box); no other number, in or out of range, is it.
+    #[test]
+    fn the_move_handle_is_the_geometrys_own() {
+        let pts = [pos2(0.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(0.0, 100.0)];
+        assert_eq!(crop_zone(&pts, pos2(100.0, 50.0), true).map(is_move_handle), Some(true));
+        for i in (0..8).chain([9, 255, 256, 1 << 20]) {
+            assert!(!is_move_handle(i), "{i}");
+        }
+    }
+
     #[test]
     fn edges_grab_along_their_whole_length_and_hostile_points_never_panic() {
         let pts = [pos2(0.0, 0.0), pos2(200.0, 0.0), pos2(200.0, 100.0), pos2(0.0, 100.0)];
@@ -3995,6 +4006,12 @@ mod crop_zone_tests {
         assert_eq!(crop_zone(&[pos2(0.0, 0.0); 4], pos2(50.0, 50.0), true), Some(8), "a box of no size");
         assert_eq!(crop_zone(&[], pos2(1.0, 1.0), false), None);
     }
+}
+
+/// Whether the overlay's handle number `i` is the crop's move handle: named by the geometry's own numbering
+/// (`CropHandle::from_index`), not by a literal that would drift from it.
+fn is_move_handle(i: usize) -> bool {
+    u8::try_from(i).ok().and_then(lcc_geom::CropHandle::from_index) == Some(lcc_geom::CropHandle::Move)
 }
 
 /// The crop handles' names for screen readers, in `crop.drag`'s numbering: 0..3 corners, 4..7
@@ -4020,7 +4037,7 @@ fn crop_keys(app: &mut LccApp, ui: &mut egui::Ui, map: &CanvasMap, handles: &[Po
     let pct = |v: f64| if v.is_finite() { (v * 100.0).round() as i64 } else { 0 };
     let value = format!("left {}%, top {}%, right {}%, bottom {}%", pct(r.x0), pct(r.y0), pct(r.x1), pct(r.y1));
     for (i, name) in CROP_HANDLE_NAMES.iter().enumerate() {
-        let Some(at) = handles.get(i).copied().or_else(|| (i == 8).then_some(centre)) else { continue };
+        let Some(at) = handles.get(i).copied().or_else(|| is_move_handle(i).then_some(centre)) else { continue };
         let keys = crate::canvas_keys::handle(ui, &format!("crop:{i}"), crate::i18n::tr(name), value.clone(), at);
         if keys.activated {
             let _ = app.run("tool.done", json!({}));

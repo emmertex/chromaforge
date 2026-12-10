@@ -3881,6 +3881,7 @@ pub fn run_ui_command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Va
                 if failed > 0 {
                     msg += &crate::i18n::tr_format!(", {failed} file{} not readable", if failed == 1 { "" } else { "s" }, failed = failed);
                 }
+                msg += &curve_import_note(v);
                 app.toast(&ctx, msg);
             }
             return Some(r);
@@ -4447,6 +4448,39 @@ pub(crate) fn unplaceable_note(skipped: &Value) -> String {
         return String::new();
     }
     crate::i18n::tr_format!("; {unplaceable} with a time the zone can't place", unplaceable = unplaceable)
+}
+
+/// What `curve.importPresets` left out of a file, for the end of its toast: the first preset it dropped and why (the
+/// reply lists every one, with the reason as engine text, which is not translated), then `…` when there are more.
+/// Empty when nothing was left out, so the count a toast gives is never the whole story for a file with a bad preset.
+fn curve_import_note(reply: &Value) -> String {
+    let dropped = reply["dropped"].as_array().map_or(&[][..], Vec::as_slice);
+    let Some(first) = dropped.first() else { return String::new() };
+    let (name, reason) = (first["name"].as_str().unwrap_or_default(), first["reason"].as_str().unwrap_or_default());
+    let more = if dropped.len() > 1 { " …" } else { "" };
+    if name.is_empty() { format!(". {reason}{more}") } else { format!(". {name}: {reason}{more}") }
+}
+
+#[cfg(test)]
+mod curve_import_note_tests {
+    use super::*;
+
+    /// One preset of a file that can't be used is named in the toast with its reason; a clean import adds nothing; more
+    /// than one is marked, and a reply without the key (an older engine) adds nothing.
+    #[test]
+    fn the_curve_import_toast_says_what_was_left_out() {
+        assert_eq!(curve_import_note(&json!({"dropped": []})), "");
+        assert_eq!(curve_import_note(&json!({})), "");
+        let one = json!({"dropped": [{"file": "a", "index": 1, "name": "Bad", "kind": "linear", "reason": "every channel is linear"}]});
+        let note = curve_import_note(&one);
+        assert!(note.contains("Bad") && note.contains("every channel is linear") && !note.contains('…'), "{note}");
+        let two = json!({"dropped": [
+            {"name": "", "reason": "5 more presets than the limit of 500"},
+            {"name": "Bad", "reason": "no name"},
+        ]});
+        let note = curve_import_note(&two);
+        assert!(note.contains("5 more presets") && note.contains('…') && !note.contains("no name"), "{note}");
+    }
 }
 
 #[cfg(test)]

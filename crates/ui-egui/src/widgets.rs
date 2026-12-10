@@ -345,8 +345,7 @@ pub fn typed_value(spec: &ControlSpec, text: &str) -> Option<f64> {
     // a unit typed after the number: "%", "K", "°" (an angle)
     let t = t.trim_end_matches(|c: char| c == '%' || c == 'K' || c == 'k' || c == '°' || c.is_whitespace());
     let v: f64 = t.parse().ok().filter(|v: &f64| v.is_finite())?;
-    let step = spec.step.max(1e-9);
-    Some(((v / step).round() * step).clamp(spec.min, spec.max))
+    Some(spec.snap(v))
 }
 
 /// A slider's value as shown next to its label.
@@ -574,8 +573,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             let gain = if fine == 1.0 && crate::theme::slider_control(ui.ctx()).on_number() { drag_gain(dx) } else { 1.0 };
             pos = (pos + f64::from(dx * gain / track_rect.width()) * fine).clamp(0.0, 1.0);
         }
-        let step = spec.step.max(1e-9);
-        let nv = ((spec.value_at(pos) / step).round() * step).clamp(spec.min, spec.max);
+        let nv = spec.snap(spec.value_at(pos));
         if (nv - value).abs() > 1e-12 {
             out.value = Some(nv);
             v = nv;
@@ -665,7 +663,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 // slow drag adds up instead of rounding back to the same step every frame
                 let fine_id = id.with("fine-pos");
                 let dx = ui.input(|i| i.pointer.delta().x);
-                let kept = ui.data(|m| m.get_temp::<f64>(fine_id)).filter(|&p| ((spec.value_at(p) / step).round() * step - value).abs() < step / 2.0);
+                let kept = ui.data(|m| m.get_temp::<f64>(fine_id)).filter(|&p| (spec.snap(spec.value_at(p)) - value).abs() < step / 2.0);
                 let pos = (kept.unwrap_or_else(|| spec.position(value)) + f64::from(dx / track_rect.width()) * 0.1).clamp(0.0, 1.0);
                 ui.data_mut(|m| {
                     m.insert_temp(fine_id, pos);
@@ -701,7 +699,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
                 let grab = ui.data(|m| m.get_temp::<f32>(grab_id)).unwrap_or(0.0);
                 spec.value_at(at(p.x, grab))
             };
-            let nv = ((nv / step).round() * step).clamp(spec.min, spec.max);
+            let nv = spec.snap(nv);
             if (nv - value).abs() > 1e-12 {
                 out.value = Some(nv);
                 v = nv;
@@ -713,8 +711,7 @@ fn slider_laid_out(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, l
             // history step of its own before the reset
             && !on_thumb(p)
         {
-            let step = spec.step.max(1e-9);
-            let nv = ((from_x(p.x) / step).round() * step).clamp(spec.min, spec.max);
+            let nv = spec.snap(from_x(p.x));
             out.value = Some(nv);
             v = nv;
             out.drag_started = true;
@@ -932,8 +929,7 @@ fn pill_slider(ui: &mut Ui, spec: &ControlSpec, value: f64, enabled: bool, label
             out.more = true;
         }
     }
-    let step = spec.step.max(1e-9);
-    let snap = |v: f64| ((v / step).round() * step).clamp(spec.min, spec.max);
+    let snap = |v: f64| spec.snap(v);
     let mut v = value;
     // typing a value: (text, frames since it opened)
     let typing_id = id.with("typing");
@@ -1326,7 +1322,7 @@ fn wheel_nudges(remainder: &mut f32, delta: f32) -> f64 {
 pub fn nudged(spec: &ControlSpec, value: f64, steps: f64) -> f64 {
     let step = spec.step.max(1e-9);
     let unit = if spec.id == "wb.temp" { 50.0 } else { (((spec.max - spec.min) / 200.0 / step).round().max(1.0)) * step };
-    (((value + unit * steps) / step).round() * step).clamp(spec.min, spec.max)
+    spec.snap(value + unit * steps)
 }
 
 /// Collapsible section header ("› Light"). Returns the response (click toggles). In the Compact
@@ -2049,6 +2045,41 @@ mod tests {
         assert_eq!(typed_value(temp, "5600 K"), Some(5600.0));
         for bad in ["", "abc", "1.2.3", "NaN", "inf", "--1"] {
             assert_eq!(typed_value(contrast, bad), None, "{bad:?}");
+        }
+    }
+
+    /// A typed value and a keyboard nudge land where [`ControlSpec::snap`] puts the same number, for every
+    /// control and for values inside, at the ends of and far outside its range (one snap rule: a slider
+    /// path that re-inlined its own rounding would show here). The one deliberate difference: a typed
+    /// number that is not finite is refused (`None`, the slider keeps its value), where `snap` gives
+    /// the default; a nudge from a value that is not a number gives the default, as `snap` does (on its steps).
+    #[test]
+    fn typed_values_and_nudges_land_where_snap_does() {
+        for spec in lcc_develop::controls::CONTROLS {
+            let span = spec.max - spec.min;
+            let probes = [
+                spec.min - 1e6,
+                spec.min - span,
+                spec.min,
+                spec.min + 0.499 * spec.step,
+                spec.min + 0.5 * spec.step,
+                spec.min + 0.501 * spec.step,
+                spec.default,
+                spec.min + span / 3.0,
+                spec.max - 0.5 * spec.step,
+                spec.max,
+                spec.max + span,
+                spec.max + 1e6,
+                1e300,
+                -1e300,
+            ];
+            for v in probes {
+                assert_eq!(typed_value(spec, &format!("{v}")), Some(spec.snap(v)), "{} typed {v}", spec.id);
+                assert_eq!(nudged(spec, v, 0.0), spec.snap(v), "{} nudged {v}", spec.id);
+            }
+            assert_eq!(typed_value(spec, "NaN"), None, "{}", spec.id);
+            // (the default as `snap` puts it on the steps: a step like 0.01 leaves one ulp of float noise)
+            assert_eq!(nudged(spec, f64::NAN, 1.0), spec.snap(spec.default), "{}", spec.id);
         }
     }
 }

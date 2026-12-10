@@ -998,8 +998,15 @@ impl Journal {
         // A crash here leaves old records in the log; they are skipped by seq on load.
         // (A log that is empty already is left as it is: replacing it with another empty file gives it a new inode and
         // modification time, which a backup copies again.)
-        if !self.log_is_empty() {
-            self.store.write_atomic(LOG, b"").map_err(io)?;
+        if !self.log_is_empty()
+            && let Err(e) = self.store.write_atomic(LOG, b"")
+        {
+            // Emptied, but its folder entry may not survive a power cut: then the old log, whose records
+            // are all `<= seq`, comes back and is skipped on load. So the reset still counts; say so.
+            if !crate::store::published_not_durable(&e) {
+                return Err(io(e));
+            }
+            log::warn!("catalog: the log was emptied, but its folder could not be made durable: {e}");
         }
         timing.reset_ms = ms_since(t2);
         timing.total_ms = ms_since(t0);
@@ -1163,6 +1170,16 @@ impl Journal {
         let t1 = web_time::Instant::now();
         self.snapshot_seq = p.seq;
         if let Err(e) = self.store.write_atomic(LOG, &p.tail) {
+            if crate::store::published_not_durable(&e) {
+                // The trimmed log is in place but its folder entry may not survive a power cut, and it holds
+                // records (a failed write's) that the old log does not: they stay unacknowledged, so the
+                // counters describe the file as it is now and the error is still reported.
+                self.log_records = p.tail_records;
+                self.log_bytes = p.tail.len() as u64;
+                self.retry_at_records = self.log_records + self.policy.max_records;
+                log::error!("catalog: the trimmed log is written, but its folder could not be made durable: {e}");
+                return Err(io(e));
+            }
             // the log stays whole (stale records are skipped on load); compact again later
             self.retry_at_records = self.log_records + self.policy.max_records;
             log::error!("catalog: can't trim the log after a snapshot: {e}");
@@ -1388,5 +1405,41 @@ mod tests_resync {
         // a retry is still recognised past `last`: the fragment logs nothing valid, but the CRC
         // matches, so the double `Some` is only reached with `last >= 4`
         assert_eq!(resync(&line, 100).map(|(at, (seq, _))| (at, seq)), Some((fragment, 5)));
+    }
+}
+
+#[cfg(test)]
+mod tests_not_durable {
+    use super::*;
+    use crate::safe_file::fail_dir_syncs;
+    use crate::store::FsStore;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("lcc-journal-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A reset of the log whose folder cannot be synced still counts: the snapshot holds every record, and the old
+    /// log that a power cut could bring back is skipped on load. The journal's counters then describe an empty log.
+    #[test]
+    fn a_log_reset_whose_folder_cannot_be_synced_still_resets_the_journal() {
+        let dir = temp_dir("reset");
+        let (mut journal, catalog, _) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        journal.append(&[Op::Batch { ops: vec![] }]).unwrap();
+        journal.flush().unwrap();
+        assert!(!journal.log_is_empty());
+        {
+            let _fault = fail_dir_syncs();
+            journal.snapshot(&catalog).expect("the snapshot and the reset took effect");
+        }
+        assert!(journal.log_is_empty(), "the log was emptied");
+        assert_eq!(std::fs::read(dir.join(LOG)).unwrap(), b"");
+        // the folder reloads to the same catalog
+        drop(journal);
+        let (_, reloaded, report) = Journal::open(Box::new(FsStore::open(&dir).unwrap())).unwrap();
+        assert_eq!(reloaded.photos().count(), catalog.photos().count());
+        let _ = report;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -524,6 +524,36 @@ pub(super) fn on_photo(d: &mut lcc_develop::DevelopSettings) {
     d.optics.ca_blue = 0.0;
 }
 
+/// The stored examples of remembered object `name` that this build can read. Examples that don't
+/// read (another version's, hand-edited) are left in the file, not used; when none read, the error
+/// says so rather than that the object has no examples. → the examples and how many stored ones were left out.
+#[cfg(feature = "sam")]
+fn readable_examples(stored: Vec<serde_json::Value>, name: &str) -> Result<(Vec<lcc_segment::concept::Example>, usize), String> {
+    let total = stored.len();
+    let mut unreadable = 0usize;
+    let mut examples: Vec<lcc_segment::concept::Example> = Vec::with_capacity(total);
+    for e in stored {
+        match serde_json::from_value(e) {
+            Ok(x) => examples.push(x),
+            Err(err) => {
+                unreadable += 1;
+                log::warn!("a stored example of “{name}” can't be read: {err}");
+            }
+        }
+    }
+    if examples.is_empty() {
+        return Err(if total == 0 {
+            format!("“{name}” has no examples yet: teach it on a photo first")
+        } else {
+            format!("“{name}” has {total} stored example(s), but none can be read by this version: teach it again on a photo")
+        });
+    }
+    if unreadable > 0 {
+        log::warn!("“{name}”: {unreadable} of {total} stored examples are unreadable and left out");
+    }
+    Ok((examples, unreadable))
+}
+
 impl Session {
     /// The key and settings of photo `id` as the model sees it: its look without masks, uncropped, on the photo
     /// ([`on_photo`]).
@@ -710,16 +740,16 @@ impl Session {
     /// picked (editable like any). In background mode → `None` (applied by
     /// [`Session::segment_poll`]); otherwise the command's result.
     pub fn concept_find(&mut self, id: PhotoId, name: &str, mask: Option<u32>, op: &str) -> Result<Option<serde_json::Value>, String> {
-        let examples: Vec<serde_json::Value> =
-            self.concept_store().get(name).map(|c| c.examples.clone()).ok_or_else(|| format!("no remembered object called “{name}”"))?;
+        // the stored name (its own case and spacing) and examples, from the one read that checked the file
+        let (name, examples): (String, Vec<serde_json::Value>) = self
+            .concept_store_checked()?
+            .get(name)
+            .map(|c| (c.name.clone(), c.examples.clone()))
+            .ok_or_else(|| format!("no remembered object called “{name}”"))?;
         self.segmenter.require_sam2().map_err(|e| e.to_string())?;
         #[cfg(feature = "sam")]
         {
-            let examples: Vec<lcc_segment::concept::Example> = examples.into_iter().filter_map(|e| serde_json::from_value(e).ok()).collect();
-            if examples.is_empty() {
-                return Err(format!("“{name}” has no examples yet: teach it on a photo first"));
-            }
-            let name = self.concept_store().get(name).map(|c| c.name.clone()).unwrap_or_else(|| name.to_string());
+            let (examples, unreadable) = readable_examples(examples, &name)?;
             let kind = worker::Kind::Find { examples };
             let tag = Tag::Concept { photo: id, mask, op: op.to_string(), name: name.clone() };
             if self.segmenter.background {
@@ -728,11 +758,18 @@ impl Session {
             }
             let o = self.segment_wait_outcome(id, kind, tag)?;
             let seg = o.result?.ok_or_else(|| format!("“{name}” wasn't found on this photo"))?;
-            self.add_found_concept(id, mask, op, &name, seg, o.extra.as_ref()).map(Some)
+            let mut found = self.add_found_concept(id, mask, op, &name, seg, o.extra.as_ref())?;
+            // a partial loss is told to the caller, not only logged: the object was matched from fewer examples
+            if unreadable > 0
+                && let Some(map) = found.as_object_mut()
+            {
+                map.insert("unreadableExamples".into(), serde_json::json!(unreadable));
+            }
+            Ok(Some(found))
         }
         #[cfg(not(feature = "sam"))]
         {
-            let _ = (id, examples, mask, op);
+            let _ = (id, name, examples, mask, op);
             Err("remembered objects need the AI models, which this build doesn't have".into())
         }
     }
@@ -741,12 +778,18 @@ impl Session {
     #[cfg(feature = "sam")]
     fn concept_examples(&mut self, name: &str) -> Result<Vec<lcc_segment::concept::Example>, String> {
         let examples: Vec<serde_json::Value> =
-            self.concept_store().get(name).map(|c| c.examples.clone()).ok_or_else(|| format!("no remembered object called “{name}”"))?;
-        let examples: Vec<lcc_segment::concept::Example> = examples.into_iter().filter_map(|e| serde_json::from_value(e).ok()).collect();
-        if examples.is_empty() {
-            return Err(format!("“{name}” has no examples yet: teach it on a photo first"));
+            self.concept_store_checked()?.get(name).map(|c| c.examples.clone()).ok_or_else(|| format!("no remembered object called “{name}”"))?;
+        readable_examples(examples, name).map(|(examples, _)| examples)
+    }
+
+    /// What `concepts.find` can know before it touches anything: the remembered object `name` exists, its file reads
+    /// and the model it needs is there. The same checks [`Session::concept_find`] makes, so the command can make
+    /// them before it moves the selection to the photo.
+    pub fn concept_find_ready(&mut self, name: &str) -> Result<(), String> {
+        if self.concept_store_checked()?.get(name).is_none() {
+            return Err(format!("no remembered object called “{name}”"));
         }
-        Ok(examples)
+        self.segmenter.require_sam2().map(|_| ()).map_err(|e| e.to_string())
     }
 
     /// Remembered object `name` on photo `id` (a `MaskShape::Concept` recipe), waiting for SAM 2.1;
@@ -780,7 +823,10 @@ impl Session {
         if self.active() != Some(id) {
             return Err(format!("The photo changed before “{name}” was found; try again."));
         }
-        let seeds = extra.and_then(|e| e.get("seeds")).cloned().unwrap_or_else(|| serde_json::json!([]));
+        let seeds = extra
+            .and_then(|e| e.get("seeds"))
+            .cloned()
+            .ok_or_else(|| format!("“{name}” was found, but the AI worker gave no clicks to select it with"))?;
         let seg = serde_json::to_value(seg).map_err(|e| e.to_string())?;
         let mut p = serde_json::json!({"kind": "object", "points": seeds, "seg": seg, "name": name});
         let r = match mask {
@@ -1606,5 +1652,27 @@ mod tests {
         assert!(detail_region(&seg_box(50, 2, 2, 48, 48), 1.0).is_none());
         let damaged = SegMask { side: 50, data: "?".into(), rect: None };
         assert!(detail_region(&damaged, 1.0).is_none());
+    }
+}
+
+#[cfg(all(test, feature = "sam"))]
+mod readable_examples_tests {
+    use super::readable_examples;
+
+    /// Stored examples this build can't read are not "no examples yet": the error names the real cause.
+    #[test]
+    fn unreadable_stored_examples_are_not_reported_as_none_taught() {
+        let none = readable_examples(Vec::new(), "Dress").unwrap_err();
+        assert!(none.contains("no examples yet"), "{none}");
+        let unreadable = readable_examples(vec![serde_json::Value::Null, serde_json::json!({"x": 1})], "Dress").unwrap_err();
+        assert!(unreadable.contains("2 stored example") && unreadable.contains("none can be read"), "{unreadable}");
+    }
+
+    /// With some unreadable the rest are used and the count of the others is returned, for the caller to tell.
+    #[test]
+    fn a_partial_loss_is_counted() {
+        let good = serde_json::to_value(lcc_segment::concept::Example::default()).unwrap();
+        let (examples, unreadable) = readable_examples(vec![good.clone(), serde_json::Value::Null, good], "Dress").unwrap();
+        assert_eq!((examples.len(), unreadable), (2, 1));
     }
 }

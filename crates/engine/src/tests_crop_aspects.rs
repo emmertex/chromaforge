@@ -6,6 +6,50 @@ use std::path::PathBuf;
 use serde_json::{Value, json};
 
 use crate::Session;
+use crate::cmd::crop_aspects::{CropAspects, CustomAspect, DropReason, MAX_CUSTOM_ASPECTS, MAX_NAME_CHARS};
+
+/// A prefs.json store that can be told to fail its writes (everything else is in memory): the stand-in for a full
+/// disk. Shared with the curve-preset tests, which hold the same contract.
+#[derive(Clone, Default)]
+pub(crate) struct FailingPrefs {
+    files: lcc_catalog::MemStore,
+    pub(crate) fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl lcc_catalog::Store for FailingPrefs {
+    fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+        self.files.read(name)
+    }
+    fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::Relaxed) && name == "prefs.json" {
+            return Err(std::io::Error::other("disk full"));
+        }
+        self.files.write_atomic(name, data)
+    }
+    fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
+        self.files.append(name, data)
+    }
+    fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
+        self.files.truncate(name, len)
+    }
+    fn describe(&self) -> String {
+        "failing".into()
+    }
+}
+
+/// A session over a library whose prefs.json store is a [`FailingPrefs`] (`demo`: with the demo photos).
+pub(crate) fn session_with_failing_prefs(demo: bool) -> (Session, FailingPrefs) {
+    let files = FailingPrefs::default();
+    let mut s = Session::new();
+    let stores = crate::library::LibraryStores {
+        dir: "failing".into(),
+        catalog: Box::new(lcc_catalog::MemStore::new()),
+        files: Box::new(files.clone()),
+        on_disk: false,
+    };
+    s.open_library_in(stores, demo).unwrap();
+    (s, files)
+}
 
 fn temp_dir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("lc-crop-aspects-{tag}-{}", std::process::id()));
@@ -67,8 +111,10 @@ fn bad_tiny_and_rounded_ratios_names_and_hidden_flags_are_refused_and_change_not
             crate::cmd::crop_aspects::CustomAspect { name: "Small".into(), aspect: [0.005, 0.005] },
         ],
         hidden: Vec::new(),
+        ..Default::default()
     }
-    .sanitized();
+    .sanitize()
+    .0;
     assert_eq!(loaded.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Small"]);
 
     // CodeRabbit on #3762: a ratio that is over 20:1 once rounded to hundredths is refused (what `crop.aspect` stores
@@ -114,8 +160,8 @@ fn saved_ratios_move_and_delete() {
     }
     s.execute("crop.moveAspect", &json!({"name": "banner", "to": 0})).unwrap();
     assert_eq!(custom_names(&s), ["Banner", "A4", "Print"]);
-    // past the end: last
-    s.execute("crop.moveAspect", &json!({"name": "Banner", "to": 99})).unwrap();
+    // the last position is the highest `to`; the ratio ends up there
+    s.execute("crop.moveAspect", &json!({"name": "Banner", "to": 2})).unwrap();
     assert_eq!(custom_names(&s), ["A4", "Print", "Banner"]);
     s.execute("crop.moveAspect", &json!({"name": "Print", "to": 0})).unwrap();
     assert_eq!(custom_names(&s), ["Print", "A4", "Banner"]);
@@ -213,46 +259,18 @@ fn a_hand_edited_prefs_file_loads_only_valid_ratios() {
     assert_eq!(names, ["Pano", "Story"]);
     assert_eq!(read.hidden, ["4x5"]);
     let not_lists: crate::cmd::crop_aspects::CropAspects = serde_json::from_value(json!({"custom": 3, "hidden": "4x5"})).unwrap();
-    assert_eq!(not_lists, Default::default());
+    assert!(not_lists.custom.is_empty() && not_lists.hidden.is_empty());
+    // ... but not silently: both are reported when the list is sanitized (the next save would overwrite them)
+    let (_, dropped) = not_lists.sanitize();
+    assert_eq!(dropped.iter().map(|d| (d.list, d.reason)).collect::<Vec<_>>(), [("custom", DropReason::NotAList), ("hidden", DropReason::NotAList)]);
 }
 
 /// A change to the saved ratios that prefs.json can't take isn't kept in the session either: the
 /// command fails and the menu still lists what is on disk.
 #[test]
 fn a_ratio_change_that_cant_be_saved_is_not_kept() {
-    use lcc_catalog::{MemStore, Store};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    #[derive(Clone, Default)]
-    struct Failing {
-        files: MemStore,
-        fail: Arc<AtomicBool>,
-    }
-    impl Store for Failing {
-        fn read(&mut self, name: &str) -> std::io::Result<Option<Vec<u8>>> {
-            self.files.read(name)
-        }
-        fn write_atomic(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-            if self.fail.load(Ordering::Relaxed) && name == "prefs.json" {
-                return Err(std::io::Error::other("disk full"));
-            }
-            self.files.write_atomic(name, data)
-        }
-        fn append(&mut self, name: &str, data: &[u8]) -> std::io::Result<()> {
-            self.files.append(name, data)
-        }
-        fn truncate(&mut self, name: &str, len: u64) -> std::io::Result<()> {
-            self.files.truncate(name, len)
-        }
-        fn describe(&self) -> String {
-            "failing".into()
-        }
-    }
-    let files = Failing::default();
-    let mut s = Session::new();
-    let stores =
-        crate::library::LibraryStores { dir: "failing".into(), catalog: Box::new(MemStore::new()), files: Box::new(files.clone()), on_disk: false };
-    s.open_library_in(stores, false).unwrap();
+    use std::sync::atomic::Ordering;
+    let (mut s, files) = session_with_failing_prefs(false);
     s.execute("crop.saveAspect", &json!({"name": "Pano", "aspect": [3, 1]})).unwrap();
     s.execute("crop.saveAspect", &json!({"name": "Story", "aspect": [9, 16]})).unwrap();
     let kept = s.crop_aspects.clone();
@@ -270,4 +288,287 @@ fn a_ratio_change_that_cant_be_saved_is_not_kept() {
     files.fail.store(false, Ordering::Relaxed);
     s.execute("crop.deleteAspect", &json!({"name": "Pano"})).unwrap();
     assert_eq!(s.crop_aspects.custom.len(), 1);
+}
+
+fn save_err(s: &mut Session, name: &str, aspect: Value) -> String {
+    s.execute("crop.saveAspect", &json!({"name": name, "aspect": aspect})).unwrap_err().to_string()
+}
+
+/// The name length limit counts characters, not bytes, and is `>`: 64 is fine, 65 is not (the same check keeps or
+/// drops a hand-edited entry on load). A name with a control character is refused: it would be drawn into the menu.
+#[test]
+fn a_name_may_be_64_characters_not_65_and_holds_no_control_characters() {
+    let mut s = Session::with_demo();
+    for name in ["a".repeat(MAX_NAME_CHARS), "é".repeat(MAX_NAME_CHARS), "日".repeat(MAX_NAME_CHARS)] {
+        s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).unwrap();
+        assert!(s.crop_aspects.custom.iter().any(|a| a.name == name), "{} characters are accepted", name.chars().count());
+    }
+    for name in ["a".repeat(MAX_NAME_CHARS + 1), "é".repeat(MAX_NAME_CHARS + 1)] {
+        let e = save_err(&mut s, &name, json!([3, 2]));
+        assert!(e.contains("longer than 64"), "{e}");
+    }
+    assert_eq!(s.crop_aspects.custom.len(), 3);
+    for name in ["two\nlines", "tab\there", "bell\u{7}", "nul\u{0}x"] {
+        let e = save_err(&mut s, name, json!([3, 2]));
+        assert!(e.contains("control characters"), "{name:?}: {e}");
+    }
+    // the same limits on load, each left-out entry with its reason
+    let long = CustomAspect { name: "a".repeat(MAX_NAME_CHARS + 1), aspect: [3.0, 2.0] };
+    let ok = CustomAspect { name: "a".repeat(MAX_NAME_CHARS), aspect: [3.0, 2.0] };
+    let ctrl = CustomAspect { name: "x\ny".into(), aspect: [3.0, 2.0] };
+    let (kept, dropped) = CropAspects { custom: vec![long, ok, ctrl], ..Default::default() }.sanitize();
+    assert_eq!(kept.custom.len(), 1);
+    assert_eq!(dropped.iter().map(|d| d.reason).collect::<Vec<_>>(), [DropReason::NameTooLong, DropReason::NameHasControlCharacters]);
+}
+
+/// `crop.saveAspect`'s `aspect` as text: `W x H`, `W X H` or `W:H`, spaces around the numbers allowed; a text that is
+/// not two numbers, or two numbers `crop.aspect` would refuse (NaN and infinity parse as numbers), is refused; so is an
+/// array that is not two numbers.
+#[test]
+fn an_aspect_given_as_text_is_read_and_checked_like_one_given_as_numbers() {
+    let mut s = Session::with_demo();
+    for (text, want) in [
+        ("1080x1350", [1080.0, 1350.0]),
+        ("4:5", [4.0, 5.0]),
+        ("4X5", [4.0, 5.0]),
+        (" 4 x 5 ", [4.0, 5.0]),
+        ("8.5x11", [8.5, 11.0]),
+        ("2.39:1", [2.39, 1.0]),
+    ] {
+        s.execute("crop.saveAspect", &json!({"name": "T", "aspect": text})).unwrap();
+        assert_eq!(s.crop_aspects.custom.last().map(|a| a.aspect), Some(want), "{text:?}");
+    }
+    let before = s.crop_aspects.clone();
+    for text in ["4x5x6", "NaNxNaN", "infx1", "1xinf", "-4x5", "0x5", "4x0", "100x1", "1x100", "4", "", "x", "4x", "x5", "wide", "4;5", "4 5"] {
+        let e = save_err(&mut s, "T", json!(text));
+        assert!(e.contains("crop.saveAspect"), "{text:?}: {e}");
+    }
+    // the ratio rule's own message comes through, not a second copy of it
+    assert!(save_err(&mut s, "T", json!("100x1")).contains("between 1:20 and 20:1"));
+    assert!(save_err(&mut s, "T", json!("0.001x0.001")).contains("out of range"));
+    for aspect in [json!([3, 2, 1]), json!([]), json!(["a", 2]), json!([3, null]), json!(5), json!(null), json!({"w": 3, "h": 2}), json!(true)] {
+        let e = save_err(&mut s, "T", aspect.clone());
+        assert!(e.contains("use [w, h]"), "{aspect}: {e}");
+    }
+    assert_eq!(s.crop_aspects, before);
+}
+
+/// What is saved is what `crop.aspect` applies: the pair rounded to hundredths (`4.004:5` is `4:5`), so the menu
+/// lists the ratio that comes out.
+#[test]
+fn a_saved_ratio_is_the_rounded_pair_crop_aspect_applies() {
+    let mut s = Session::with_demo();
+    s.execute("crop.saveAspect", &json!({"name": "Close", "aspect": [4.004, 5.0]})).unwrap();
+    s.execute("crop.saveAspect", &json!({"name": "Text", "aspect": "4.004:5"})).unwrap();
+    s.execute("crop.saveAspect", &json!({"name": "Round up", "aspect": [4.006, 5.0]})).unwrap();
+    assert_eq!(s.crop_aspects.custom[0].aspect, [4.0, 5.0]);
+    assert_eq!(s.crop_aspects.custom[1].aspect, [4.0, 5.0]);
+    assert_eq!(s.crop_aspects.custom[2].aspect, [4.01, 5.0]);
+    for a in s.crop_aspects.custom.clone() {
+        s.execute("crop.aspect", &json!({"aspect": a.aspect})).unwrap();
+        let id = s.active().unwrap();
+        let (w, h) = s.develop_of(id).unwrap().crop.aspect.unwrap();
+        // the crop may come out turned, but it is the stored pair, in hundredths
+        let (x, y) = (f64::from(w.max(h)) / 100.0, f64::from(w.min(h)) / 100.0);
+        assert_eq!((x, y), (a.aspect[0].max(a.aspect[1]), a.aspect[0].min(a.aspect[1])), "{}", a.name);
+    }
+}
+
+/// `crop.moveAspect`: `to` is the final position. Out of range, negative, fractional and non-numbers are refused with
+/// a message that names `to`; moving a ratio where it already is writes nothing (and so can't fail on a full disk).
+#[test]
+fn move_aspect_takes_a_position_in_range_and_a_no_op_writes_nothing() {
+    let mut s = Session::with_demo();
+    for name in ["A", "B", "C", "D"] {
+        s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).unwrap();
+    }
+    // down to the middle, up to the middle, to the last position
+    s.execute("crop.moveAspect", &json!({"name": "A", "to": 2})).unwrap();
+    assert_eq!(custom_names(&s), ["B", "C", "A", "D"]);
+    s.execute("crop.moveAspect", &json!({"name": "D", "to": 1})).unwrap();
+    assert_eq!(custom_names(&s), ["B", "D", "C", "A"]);
+    s.execute("crop.moveAspect", &json!({"name": "B", "to": 3})).unwrap();
+    assert_eq!(custom_names(&s), ["D", "C", "A", "B"]);
+    s.execute("crop.moveAspect", &json!({"name": "B", "to": 2.0})).unwrap();
+    assert_eq!(custom_names(&s), ["D", "C", "B", "A"], "2.0 is a whole number");
+    let before = s.crop_aspects.clone();
+    let e = s.execute("crop.moveAspect", &json!({"name": "A", "to": 4})).unwrap_err().to_string();
+    assert!(e.contains("`to` is 4") && e.contains("last position is 3"), "{e}");
+    assert!(s.execute("crop.moveAspect", &json!({"name": "A", "to": u64::MAX})).is_err());
+    for to in [json!(-1), json!(0.9), json!("1"), json!(true), json!([1]), json!(1e30)] {
+        let e = s.execute("crop.moveAspect", &json!({"name": "A", "to": to})).unwrap_err().to_string();
+        assert!(e.contains("`to` must be a non-negative integer"), "{to}: {e}");
+    }
+    for p in [json!({"name": "A"}), json!({"name": "A", "to": null})] {
+        let e = s.execute("crop.moveAspect", &p).unwrap_err().to_string();
+        assert!(e.contains("missing number `to`"), "{p}: {e}");
+    }
+    assert_eq!(s.crop_aspects, before, "refused moves change nothing");
+
+    let (mut s, files) = session_with_failing_prefs(false);
+    for name in ["A", "B"] {
+        s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).unwrap();
+    }
+    files.fail.store(true, std::sync::atomic::Ordering::Relaxed);
+    s.execute("crop.moveAspect", &json!({"name": "a", "to": 0})).unwrap();
+    assert!(s.execute("crop.moveAspect", &json!({"name": "a", "to": 1})).is_err(), "a real move needs the write");
+}
+
+/// Names are one name when they differ only in case, by Unicode rules (`É` / `é`), and a saved name can't be the label
+/// or the key of a built-in ratio however it is cased. Keys of built-ins are exact: they are `crop.aspect` values.
+#[test]
+fn names_fold_case_by_unicode_and_built_in_keys_are_exact() {
+    let mut s = Session::with_demo();
+    s.execute("crop.saveAspect", &json!({"name": "École", "aspect": [3, 2]})).unwrap();
+    s.execute("crop.saveAspect", &json!({"name": "école", "aspect": [4, 3]})).unwrap();
+    assert_eq!(custom_names(&s), ["école"], "É and é are one name: the second replaces the first");
+    assert_eq!(s.crop_aspects.custom[0].aspect, [4.0, 3.0]);
+    s.execute("crop.moveAspect", &json!({"name": "ÉCOLE", "to": 0})).unwrap();
+    s.execute("crop.deleteAspect", &json!({"name": "ÉCOLE"})).unwrap();
+    assert!(s.crop_aspects.custom.is_empty());
+    for builtin in ["16 × 9", "16 × 9".to_uppercase().as_str(), "4x5", "4X5", "8.5X11", "4 × 5 / 8 × 10", "FREE", "ORIGINAL", "1X1"] {
+        let e = save_err(&mut s, builtin, json!([3, 2]));
+        assert!(e.contains("built-in"), "{builtin}: {e}");
+    }
+    // a key to hide is the exact crop.aspect value
+    assert!(s.execute("crop.hideAspect", &json!({"aspect": "4X5"})).is_err());
+    s.execute("crop.hideAspect", &json!({"aspect": "4x5"})).unwrap();
+    // ... and on load a hand-edited "4X5" is left out, with its reason
+    let (kept, dropped) = CropAspects { hidden: vec!["4X5".into(), "4x3".into(), "4x3".into(), "free".into()], ..Default::default() }.sanitize();
+    assert_eq!(kept.hidden, ["4x3"]);
+    assert_eq!(
+        dropped.iter().map(|d| (d.what.as_str(), d.reason)).collect::<Vec<_>>(),
+        [("4X5", DropReason::NotHideable), ("4x3", DropReason::DuplicateKey), ("free", DropReason::NotHideable)]
+    );
+}
+
+/// What a hand-edited or newer prefs.json holds that this build doesn't keep is handed back with a reason, each entry
+/// once, in file order: nothing leaves the menu without being counted.
+#[test]
+fn every_entry_left_out_on_load_comes_back_with_its_reason() {
+    let read: CropAspects = serde_json::from_value(json!({
+        "custom": [
+            {"name": "Keep", "aspect": [3, 2]},
+            "not an object",
+            {"name": "Broken", "aspect": "3x1"},
+            {"name": "keep", "aspect": [5, 4]},
+            {"name": "", "aspect": [5, 4]},
+            {"name": "Flat", "aspect": [0, 4]},
+            {"name": "Free", "aspect": [1, 1]},
+            {"name": "Fine", "aspect": [5, 4]}
+        ],
+        "hidden": ["4x3", 7, "bogus"]
+    }))
+    .unwrap();
+    let (kept, dropped) = read.sanitize();
+    assert_eq!(kept.custom.iter().map(|a| a.name.as_str()).collect::<Vec<_>>(), ["Keep", "Fine"]);
+    assert_eq!(kept.hidden, ["4x3"]);
+    assert!(kept.unread.is_empty(), "handed over once, not kept");
+    let got: Vec<(&str, DropReason)> = dropped.iter().map(|d| (d.list, d.reason)).collect();
+    assert_eq!(
+        got,
+        [
+            ("custom", DropReason::NotReadable),
+            ("custom", DropReason::NotReadable),
+            ("hidden", DropReason::NotReadable),
+            ("custom", DropReason::DuplicateName),
+            ("custom", DropReason::EmptyName),
+            ("custom", DropReason::InvalidRatio),
+            ("custom", DropReason::BuiltinName),
+            ("hidden", DropReason::NotHideable),
+        ]
+    );
+    assert!(dropped.iter().all(|d| !d.reason.describe().is_empty()));
+    // a cropAspects that is no object at all doesn't fail the preferences it sits in
+    for v in [json!("4x5"), json!(3), json!([1, 2]), json!(true)] {
+        let read: CropAspects = serde_json::from_value(v.clone()).unwrap();
+        let (kept, dropped) = read.sanitize();
+        assert_eq!(kept, CropAspects::default(), "{v}");
+        assert_eq!(dropped.iter().map(|d| (d.list, d.reason)).collect::<Vec<_>>(), [("cropAspects", DropReason::NotAnObject)], "{v}");
+    }
+    let (kept, dropped) = serde_json::from_value::<CropAspects>(json!(null)).unwrap().sanitize();
+    assert!(kept == CropAspects::default() && dropped.is_empty());
+}
+
+/// There is a limit to the saved ratios: a new name past it is refused (replacing one still works), and a prefs.json
+/// with more keeps the first and reports the rest.
+#[test]
+fn saved_ratios_are_capped_and_the_overflow_is_reported() {
+    let mut s = Session::with_demo();
+    s.crop_aspects.custom = (0..MAX_CUSTOM_ASPECTS).map(|i| CustomAspect { name: format!("R{i}"), aspect: [3.0, 2.0] }).collect();
+    let e = save_err(&mut s, "One more", json!([3, 2]));
+    assert!(e.contains("at most 500"), "{e}");
+    s.execute("crop.saveAspect", &json!({"name": "r7", "aspect": [5, 4]})).unwrap();
+    assert_eq!(s.crop_aspects.custom.len(), MAX_CUSTOM_ASPECTS);
+    assert_eq!(s.crop_aspects.custom[7].aspect, [5.0, 4.0]);
+    s.execute("crop.deleteAspect", &json!({"name": "R0"})).unwrap();
+    s.execute("crop.saveAspect", &json!({"name": "One more", "aspect": [3, 2]})).unwrap();
+
+    let many: Vec<CustomAspect> = (0..=MAX_CUSTOM_ASPECTS).map(|i| CustomAspect { name: format!("R{i}"), aspect: [3.0, 2.0] }).collect();
+    let (kept, dropped) = CropAspects { custom: many, ..Default::default() }.sanitize();
+    assert_eq!(kept.custom.len(), MAX_CUSTOM_ASPECTS);
+    assert_eq!(dropped.len(), 1);
+    assert_eq!((dropped[0].what.as_str(), dropped[0].reason), ("R500", DropReason::TooMany));
+}
+
+/// A list read from prefs.json holds what the commands could have saved: a ratio is the pair `crop.aspect` applies
+/// (hundredths, as `crop.saveAspect` stores it), not whatever the file said.
+#[test]
+fn a_ratio_loaded_from_prefs_is_the_rounded_pair_the_command_would_have_saved() {
+    let mut s = Session::with_demo();
+    s.execute("crop.saveAspect", &json!({"name": "Saved", "aspect": [4.004, 5.0]})).unwrap();
+    s.execute("crop.saveAspect", &json!({"name": "Up", "aspect": [4.006, 5.0]})).unwrap();
+    let loaded = CropAspects {
+        custom: vec![
+            CustomAspect { name: "Saved".into(), aspect: [4.004, 5.0] },
+            CustomAspect { name: "Up".into(), aspect: [4.006, 5.0] },
+            CustomAspect { name: "Exact".into(), aspect: [3.0, 2.0] },
+        ],
+        ..Default::default()
+    };
+    let (kept, dropped) = loaded.sanitize();
+    assert!(dropped.is_empty(), "{dropped:?}");
+    assert_eq!(kept.custom[..2], s.crop_aspects.custom[..], "load and command agree on the stored pair");
+    assert_eq!(kept.custom[2].aspect, [3.0, 2.0], "an exact pair is untouched");
+    assert_eq!(kept.clone().sanitize().0, kept, "rounding is idempotent");
+}
+
+/// Crop ratios and point-curve presets are two lists with one rule for a name: the same name (Unicode case folding,
+/// after trimming), the same refusals (blank, control characters), the same answer for a name that is not text.
+#[test]
+fn crop_ratios_and_curve_presets_share_one_name_rule() {
+    use crate::cmd::{name_fault, same_name};
+    let pairs =
+        [("Éclat", "éclat", true), ("É", "é", true), ("Look", "LOOK", true), ("ß", "ss", false), ("a", "b", false), ("Look", "Look 2", false)];
+    for (a, b, same) in pairs {
+        assert_eq!(same_name(a, b), same, "{a} / {b}");
+        let mut s = Session::with_demo();
+        s.execute("develop.curve", &json!({"channel": "red", "points": [[0.0, 0.1], [1.0, 0.9]]})).unwrap();
+        for name in [a, b] {
+            s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).unwrap();
+            s.execute("curve.savePreset", &json!({"name": name})).unwrap();
+        }
+        let (ratios, presets) = (s.crop_aspects.custom.len(), s.curve_presets.len());
+        assert_eq!((ratios, presets), if same { (1, 1) } else { (2, 2) }, "{a} / {b}: both lists agree");
+    }
+    // the same refusals, the same wording for a name that is not text
+    let mut s = Session::with_demo();
+    s.execute("develop.curve", &json!({"channel": "red", "points": [[0.0, 0.1], [1.0, 0.9]]})).unwrap();
+    for name in [json!("a\nb"), json!("a\tb"), json!("a\u{7f}b"), json!(""), json!("  "), json!(null)] {
+        let ratio = s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).is_err();
+        let preset = s.execute("curve.savePreset", &json!({"name": name})).is_err();
+        assert!(ratio && preset, "{name}: ratio refused {ratio}, preset refused {preset}");
+    }
+    for name in [json!(5), json!(true), json!(["a"])] {
+        let a = s.execute("crop.saveAspect", &json!({"name": name, "aspect": [3, 2]})).unwrap_err().to_string();
+        let b = s.execute("curve.savePreset", &json!({"name": name})).unwrap_err().to_string();
+        assert!(a.contains("`name` must be text") && b.contains("`name` must be text"), "{name}: {a} / {b}");
+    }
+    assert!(s.crop_aspects.custom.is_empty() && s.curve_presets.is_empty());
+    // the rule itself: a length limit counts characters and is per list; a blank name and a control character are faults
+    assert_eq!(name_fault(&"é".repeat(64), 64), None);
+    assert!(name_fault(&"é".repeat(65), 64).is_some());
+    assert!(name_fault("", 64).is_some() && name_fault("a\nb", 64).is_some());
+    // one cap for every named list
+    assert_eq!(MAX_CUSTOM_ASPECTS, crate::cmd::curves::MAX_USER_PRESETS);
 }

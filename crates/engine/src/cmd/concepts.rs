@@ -5,33 +5,41 @@
 //!
 //! Ported from OneSlips' fork (own design there).
 
-use lcc_catalog::PhotoId;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, cmd, str_param};
-use crate::{Result, Session};
+use super::curves::mask_param;
+use super::{CommandSpec, always, bad, cmd};
+use crate::Result;
 
-fn always(_: &Session) -> std::result::Result<(), String> {
-    Ok(())
-}
-
+/// The name in `key`: a string, trimmed, 1..=[`crate::concepts_store::MAX_NAME`] characters.
 fn name_param(p: &Value, key: &str, c: &str) -> Result<String> {
-    let n = str_param(p, key).map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(c, format!("missing `{key}`")))?;
-    if n.chars().count() > 120 {
-        return Err(bad(c, format!("`{key}` is too long")));
+    let n = match p.get(key) {
+        None | Some(Value::Null) => return Err(bad(c, format!("missing `{key}`"))),
+        Some(Value::String(n)) => n,
+        Some(v) => return Err(bad(c, format!("`{key}` must be text, got {v}"))),
+    };
+    match crate::concepts_store::clean_name(n) {
+        Ok(n) => Ok(n.to_string()),
+        Err(_) if n.trim().is_empty() => Err(bad(c, format!("missing `{key}`"))),
+        Err(_) => Err(bad(c, format!("`{key}` is too long (at most {} characters)", crate::concepts_store::MAX_NAME))),
     }
-    Ok(n.to_string())
 }
 
-fn photo_param(s: &Session, p: &Value, c: &str) -> Result<PhotoId> {
-    p.get("id").and_then(Value::as_u64).map(PhotoId).or_else(|| s.active()).ok_or_else(|| bad(c, "no photo"))
+/// `op`: add (the default), subtract or intersect; anything else, a non-string too, is an error.
+fn op_param<'a>(p: &'a Value, c: &str) -> Result<&'a str> {
+    match p.get("op") {
+        None | Some(Value::Null) => Ok("add"),
+        Some(Value::String(op)) if matches!(op.as_str(), "add" | "subtract" | "intersect") => Ok(op),
+        Some(v) => Err(bad(c, format!("unknown op {v} (add|subtract|intersect)"))),
+    }
 }
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(query "concepts.list", "Remembered Objects", [], None, "→ {concepts: [{name, examples, photos}]}", always, |s, _| {
-            let list: Vec<Value> =
-                s.concept_store().concepts.iter().map(|c| json!({"name": c.name, "examples": c.examples.len(), "photos": c.photos})).collect();
+            // a file that can't be read is an error, not an empty list
+            let store = s.concept_store_checked().map_err(|e| bad("concepts.list", e))?;
+            let list: Vec<Value> = store.concepts.iter().map(|c| json!({"name": c.name, "examples": c.examples.len(), "photos": c.photos})).collect();
             Ok(json!({"concepts": list}))
         }),
         cmd!(
@@ -44,14 +52,9 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "concepts.teach";
                 let name = name_param(p, "name", c)?;
-                let id = photo_param(s, p, c)?;
+                let id = s.photo_or_active(p, c)?;
                 let d = s.develop_of(id).ok_or_else(|| bad(c, "no such photo"))?;
-                let mid = p
-                    .get("mask")
-                    .and_then(Value::as_u64)
-                    .and_then(|m| u32::try_from(m).ok())
-                    .or(s.active_mask)
-                    .ok_or_else(|| bad(c, "select the mask to learn from (give `mask`)"))?;
+                let mid = mask_param(p, c)?.or(s.active_mask).ok_or_else(|| bad(c, "select the mask to learn from (give `mask`)"))?;
                 let mask = d.masks.iter().find(|m| m.id == mid).cloned().ok_or_else(|| bad(c, format!("no mask {mid}")))?;
                 if mask.components.is_empty() {
                     return Err(bad(c, "the mask selects nothing"));
@@ -72,14 +75,18 @@ pub fn specs() -> Vec<CommandSpec> {
             |s, p| {
                 let c = "concepts.find";
                 let name = name_param(p, "name", c)?;
-                let id = photo_param(s, p, c)?;
+                // what can be checked up front is, before the selection moves: the parameters, the photo, the object
+                // (its name and its file) and the model. What the finding itself runs into after that (the object
+                // isn't on the photo, a worker error) is the run's own and leaves the selection on the photo.
+                let id = s.photo_or_active(p, c)?;
+                let mask = mask_param(p, c)?;
+                let op = op_param(p, c)?;
+                if s.catalog.photo(id).is_none() {
+                    return Err(bad(c, "no such photo"));
+                }
+                s.concept_find_ready(&name).map_err(|e| bad(c, e))?;
                 if s.active() != Some(id) {
                     s.execute("library.select", &json!({"ids": [id.0]}))?;
-                }
-                let mask = p.get("mask").and_then(Value::as_u64).and_then(|m| u32::try_from(m).ok());
-                let op = str_param(p, "op").unwrap_or("add");
-                if !matches!(op, "add" | "subtract" | "intersect") {
-                    return Err(bad(c, format!("unknown op `{op}` (add|subtract|intersect)")));
                 }
                 match s.concept_find(id, &name, mask, op).map_err(|e| bad(c, e))? {
                     Some(r) => Ok(r),

@@ -141,6 +141,37 @@ impl State {
     fn end_sweep(&mut self) {
         self.sweep = VecDeque::new();
     }
+
+    /// Forget every answer kept (the probe was replaced, or another library was opened: what was found
+    /// gone belongs to the old one). What is asked or swept is left to the worker.
+    fn forget_answers(&mut self) {
+        self.known.clear();
+        self.there.clear();
+        self.gone.clear();
+        self.gone_generation += 1;
+    }
+
+    /// The worker could not start (or died): the next question starts one again. Everything it was to
+    /// check is dropped, so the same path asked about again is queued afresh, not taken for one the
+    /// worker already has.
+    fn worker_lost(&mut self) {
+        self.worker = false;
+        self.queue.clear();
+        self.queued.clear();
+        self.end_sweep();
+    }
+}
+
+/// Frees the worker's place if its thread unwinds (a panicking waker or probe that got past the guards
+/// around them), so a later question starts another.
+struct WorkerGuard(Arc<Mutex<State>>);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            lock(&self.0).worker_lost();
+        }
+    }
 }
 
 /// File availability, synchronous or cached + background-checked. Cloning shares the cache.
@@ -167,11 +198,7 @@ impl Availability {
     /// Replace the existence check (tests: a slow or counting probe). Forgets cached answers.
     pub fn set_probe(&mut self, probe: ExistsProbe) {
         self.probe = probe;
-        let mut st = lock(&self.state);
-        st.known.clear();
-        st.there.clear();
-        st.gone.clear();
-        st.gone_generation += 1;
+        lock(&self.state).forget_answers();
     }
 
     /// Answer from the cache and check on a worker thread from now on; `wake` runs when an
@@ -265,6 +292,8 @@ impl Availability {
     pub fn restart_sweeps(&self) -> u64 {
         let mut st = lock(&self.state);
         st.end_sweep();
+        // (what the old library's files were found to be is not what the next one's are)
+        st.forget_answers();
         st.sweep_epoch += 1;
         st.sweep_epoch
     }
@@ -303,7 +332,9 @@ impl Availability {
 
     fn spawn_worker(&self, wake: Waker) {
         let (state, probe) = (self.state.clone(), self.probe.clone());
+        let guard_state = state.clone();
         let started = std::thread::Builder::new().name("lc-availability".into()).spawn(move || {
+            let _guard = WorkerGuard(guard_state);
             loop {
                 // what was asked first; a sweep's next file when nothing is (unless it is asked
                 // about too, or was checked a moment ago)
@@ -339,7 +370,15 @@ impl Availability {
                         },
                     }
                 };
-                let ok = probe(&path);
+                // A probe that panics (only an injected one can) finds nothing out: the question is dropped, so
+                // it is asked again, and the worker goes on.
+                // (`guard::catch` logs what the panic said)
+                let Ok(ok) = crate::guard::catch("availability: the check of a file", || probe(&path)) else {
+                    if asked {
+                        lock(&state).queued.remove(&path);
+                    }
+                    continue;
+                };
                 let wakes = {
                     let mut st = lock(&state);
                     if asked {
@@ -355,15 +394,14 @@ impl Availability {
                     (asked && changed) || gone_changed
                 };
                 if wakes {
-                    wake();
+                    // (a panic is logged, with its message, by `guard::catch`; the worker goes on)
+                    let _ = crate::guard::catch("availability: the wake-up", || wake());
                 }
             }
         });
         if started.is_err() {
-            // try again on the next question; a sweep nobody works on would refuse every new one
-            let mut st = lock(&self.state);
-            st.worker = false;
-            st.end_sweep();
+            // try again on the next question, which is queued afresh; a sweep nobody works on would refuse every new one
+            lock(&self.state).worker_lost();
         }
     }
 }
@@ -880,5 +918,183 @@ mod tests {
         }
         wait_idle(&a);
         assert!(a.is_offline("moved"), "found gone: not forgotten with the answers found there");
+    }
+
+    /// A probe that counts its calls (and, while `gate` is shut, holds every one: a sleeping share).
+    fn counting(gate: &Arc<std::sync::atomic::AtomicBool>) -> (Availability, Arc<AtomicUsize>) {
+        let mut a = Availability::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (c, g) = (calls.clone(), gate.clone());
+        a.set_probe(Arc::new(move |_| {
+            c.fetch_add(1, Ordering::SeqCst);
+            let t = std::time::Instant::now();
+            while !g.load(Ordering::SeqCst) && t.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            true
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        (a, calls)
+    }
+
+    /// The UI asks every frame: against a blocked probe the same path is queued and checked once, and a fresh answer is
+    /// not checked again however often it is asked about.
+    #[test]
+    fn asking_again_neither_queues_a_path_twice_nor_rechecks_a_fresh_answer() {
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (a, calls) = counting(&gate);
+        for _ in 0..200 {
+            assert_eq!(a.exists("slow"), None);
+        }
+        assert!(a.pending() <= 1, "one queue entry at most for one path, {} queued", a.pending());
+        gate.store(true, Ordering::SeqCst);
+        wait_until("the answer", || a.exists("slow") == Some(true));
+        wait_idle(&a);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "checked once for all those questions");
+        // answered and fresh: asking is free
+        for _ in 0..200 {
+            assert_eq!(a.exists("slow"), Some(true));
+        }
+        assert_eq!(a.pending(), 0, "a fresh answer is not queued again");
+        wait_idle(&a);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "and not checked again");
+        // an old one is checked again, once, however often it is asked about meanwhile
+        age(&a, "slow", RECHECK + Duration::from_secs(1));
+        gate.store(false, Ordering::SeqCst);
+        for _ in 0..200 {
+            assert_eq!(a.exists("slow"), Some(true), "the old answer is used while it is checked again");
+        }
+        assert!(a.pending() <= 1);
+        gate.store(true, Ordering::SeqCst);
+        wait_idle(&a);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_sweep_does_nothing_in_synchronous_mode_and_an_empty_one_or_a_repeated_path_is_harmless() {
+        let mut sync = Availability::default();
+        sync.set_probe(Arc::new(|_| false));
+        assert!(!sync.sweep(vec!["a".into()]), "no worker in synchronous mode");
+        assert_eq!((sync.sweeping(), sync.gone_len()), (0, 0));
+        let (a, log, _) = logged();
+        assert!(a.sweep(Vec::new()));
+        wait_idle(&a);
+        assert!(held(&log).is_empty());
+        assert!(a.sweep(vec!["gone x".into(), "gone x".into(), "gone x".into()]));
+        wait_idle(&a);
+        assert_eq!(*held(&log), ["gone x"], "a path listed twice is checked once");
+        assert_eq!(a.gone_len(), 1);
+    }
+
+    /// What was found gone belongs to the library that was open: another library, or another probe, starts with none
+    /// of it (the Missing Photos count is made of it), and what [`Availability::is_offline`] says changed.
+    #[test]
+    fn replacing_the_probe_or_restarting_the_sweeps_forgets_what_was_found_gone() {
+        for restart in [false, true] {
+            let (mut a, _, _) = logged();
+            assert!(a.sweep(vec!["gone 1".into(), "here".into()]));
+            wait_until("the sweep", || a.sweeping() == 0 && a.pending() == 0 && a.gone_len() == 1);
+            wait_idle(&a);
+            let gen_before = a.gone_generation();
+            assert_eq!(a.exists("gone 1"), Some(false));
+            if restart {
+                a.restart_sweeps();
+            } else {
+                a.set_probe(Arc::new(|_| true));
+            }
+            assert_eq!(a.gone_len(), 0, "restart: {restart}");
+            assert!(!a.is_gone("gone 1") && !a.is_offline("gone 1") && remembered(&a) == 0, "restart: {restart}");
+            assert!(a.gone_generation() > gen_before, "what is_offline says changed (restart: {restart})");
+        }
+    }
+
+    /// A worker that could not start (or died) leaves nothing behind that stops the next question from starting one:
+    /// the path that was waiting is asked afresh, not taken for one the worker has.
+    #[test]
+    fn after_a_lost_worker_the_same_path_asked_again_is_checked() {
+        let (a, _, _) = logged();
+        {
+            let mut st = lock(&a.state);
+            st.worker = true;
+            st.queued.insert("p".into());
+            st.queue.push_back("p".into());
+            st.sweep = VecDeque::from(["q".to_string()]);
+            st.worker_lost();
+            assert!(!st.worker && st.queue.is_empty() && st.queued.is_empty() && st.sweep.is_empty());
+        }
+        assert_eq!(a.exists("p"), None);
+        wait_until("the answer", || a.exists("p") == Some(true));
+    }
+
+    /// A probe that panics finds nothing out: the worker is not left claiming to run, and the question is asked again.
+    #[test]
+    fn a_probe_that_panics_does_not_stop_the_worker_for_good() {
+        let mut a = Availability::default();
+        let panicked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let p = panicked.clone();
+        a.set_probe(Arc::new(move |path| {
+            if path == "boom" && !p.swap(true, Ordering::SeqCst) {
+                panic!("the probe broke");
+            }
+            true
+        }));
+        a.run_in_background(Arc::new(|| {}));
+        assert_eq!(a.exists("boom"), None);
+        wait_until("the panic", || panicked.load(Ordering::SeqCst));
+        wait_idle(&a);
+        assert_eq!(a.pending(), 0);
+        assert_eq!(a.exists("boom"), None, "asked again, not taken for one the worker has");
+        wait_until("the answer", || a.exists("boom") == Some(true));
+        assert_eq!(a.exists("other"), None);
+        wait_until("another path", || a.exists("other") == Some(true));
+    }
+
+    /// A wake-up that panics (the frontend's repaint request) is caught like a probe's panic: the answer it announced is
+    /// kept, and the worker goes on to answer the next question.
+    #[test]
+    fn a_wake_up_that_panics_does_not_stop_the_worker() {
+        let mut a = Availability::default();
+        let woke = Arc::new(AtomicUsize::new(0));
+        let w = woke.clone();
+        a.set_probe(Arc::new(|_| true));
+        a.run_in_background(Arc::new(move || {
+            if w.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("the wake-up broke");
+            }
+        }));
+        assert_eq!(a.exists("first"), None);
+        wait_until("the first wake-up", || woke.load(Ordering::SeqCst) >= 1);
+        wait_until("the first answer", || a.exists("first") == Some(true));
+        assert_eq!(a.exists("second"), None);
+        wait_until("the second answer", || a.exists("second") == Some(true));
+    }
+
+    /// A thread that unwinds with the worker's guard alive (outside the probe and the wake-up, which are caught) frees
+    /// the worker's place and drops what it was to check; a thread that ends normally leaves both alone.
+    #[test]
+    fn a_worker_that_unwinds_frees_its_place_but_one_that_returns_does_not() {
+        let state: Arc<Mutex<State>> = Arc::default();
+        {
+            let mut st = lock(&state);
+            st.worker = true;
+            st.queued.insert("p".into());
+            st.queue.push_back("p".into());
+        }
+        let s = state.clone();
+        std::thread::spawn(move || {
+            let _guard = WorkerGuard(s);
+        })
+        .join()
+        .expect("a normal end");
+        assert!(lock(&state).worker && !lock(&state).queue.is_empty(), "a normal end leaves the worker's state to its own code");
+        let s = state.clone();
+        let joined = std::thread::spawn(move || {
+            let _guard = WorkerGuard(s);
+            panic!("outside the guards");
+        })
+        .join();
+        assert!(joined.is_err());
+        let st = lock(&state);
+        assert!(!st.worker && st.queue.is_empty() && st.queued.is_empty(), "the next question can start another worker");
     }
 }

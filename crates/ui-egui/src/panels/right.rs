@@ -1617,7 +1617,7 @@ pub(crate) fn versions_body(app: &mut LccApp, ui: &mut egui::Ui, id: PhotoId) {
                     crate::panels::dialogs::prompt(app, "Rename Version", "Version name", &v.name, "version.rename", json!({"index": i}), "name");
                 }
                 if ui.button(crate::i18n::tr("Set as Before")).clicked() {
-                    let _ = app.run("beforeAfter.setBefore", json!({"source": "version", "name": v.name}));
+                    let _ = app.run("beforeAfter.setBefore", set_before_version_params(i));
                 }
                 ui.separator();
                 if ui.button(crate::i18n::tr("Delete")).clicked() {
@@ -1785,6 +1785,11 @@ fn history_row_ui(ui: &mut egui::Ui, t: &Tokens, text: &str, icon: Icon, row: Hi
     (r, resp)
 }
 
+/// "Set as Before" on version `i`: by its position, which is unique (version names are not).
+fn set_before_version_params(i: usize) -> serde_json::Value {
+    json!({"source": "version", "index": i})
+}
+
 /// The context menu of History step `i` (labelled `label`).
 fn step_menu(app: &mut LccApp, resp: &egui::Response, label: &str, i: usize) {
     crate::widgets::context_menu(resp, |ui| {
@@ -1815,6 +1820,24 @@ pub(crate) fn cmd_icon(app: &LccApp, ui: &mut egui::Ui, id: &str, icon: Icon, la
 
 #[cfg(test)]
 mod tests {
+    /// "Set as Before" picks the version that was clicked even when another has the same name.
+    #[test]
+    fn set_as_before_addresses_the_clicked_version_by_index() {
+        let mut s = lcc_engine::Session::with_demo();
+        s.execute("develop.set", &serde_json::json!({"values": {"light.exposure": 1.0}})).unwrap();
+        s.execute("version.create", &serde_json::json!({"name": "Snap"})).unwrap();
+        s.execute("develop.set", &serde_json::json!({"values": {"light.exposure": -1.0}})).unwrap();
+        s.execute("version.create", &serde_json::json!({"name": "Snap"})).unwrap();
+        let exposure = |s: &lcc_engine::Session| {
+            let p = s.catalog.photo(s.active().unwrap()).unwrap();
+            s.before_settings(p).light.exposure
+        };
+        for (i, expect) in [(1, -1.0), (0, 1.0)] {
+            s.execute("beforeAfter.setBefore", &super::set_before_version_params(i)).unwrap();
+            assert_eq!(exposure(&s), expect, "version {i}");
+        }
+    }
+
     // Feature: the History panel greys out the steps after the cursor
     #[test]
     fn history_rows_after_the_cursor_are_greyed() {

@@ -12,20 +12,27 @@ use crate::date_picker::{DatePicker, PickedDate};
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// A sensible starting value for `field` / `op`.
-pub fn default_value(field: &str, op: &str) -> Value {
-    match (field_kind(field), op) {
+/// A sensible starting value for `field` / `op`; `today` is the session's clock ([`Env::today`]),
+/// which a new date rule starts at.
+pub fn default_value(field: &str, op: &str, today: &str) -> Value {
+    default_for_kind(field_kind(field), field, op, today)
+}
+
+/// [`default_value`] for a field already known to be of `kind` (a field just picked: its kind is
+/// read once, for the operators and for the value alike).
+fn default_for_kind(kind: Option<Kind>, field: &str, op: &str, today: &str) -> Value {
+    match (kind, op) {
         (_, op) if !takes_value(op) => Value::Null,
         (Some(Kind::Date), "inLast" | "notInLast") => json!({"n": 30, "unit": "days"}),
-        // this year (the catalog's clock): a date that means something, not an empty one that
+        // this year (the session's clock): a date that means something, not an empty one that
         // matches nothing ("is") or every date ("between")
         (Some(Kind::Date), "between") => {
-            let year = this_year();
+            let year = this_year(today);
             json!([format!("{year}-01"), format!("{year}-12")])
         }
-        (Some(Kind::Date), _) => json!(this_year()),
-        (Some(Kind::Number), "between") if field == "shutterSpeed" => json!(["1/1000", "1/125"]),
-        (Some(Kind::Number), _) if field == "shutterSpeed" => json!("1/250"),
+        (Some(Kind::Date), _) => json!(this_year(today)),
+        (Some(Kind::Number), "between") if field == SHUTTER_FIELD => json!(["1/1000", "1/125"]),
+        (Some(Kind::Number), _) if field == SHUTTER_FIELD => json!("1/250"),
         (Some(Kind::Number), "between") => json!([0, 0]),
         (Some(Kind::Number), _) => json!(if field == "rating" { 3 } else { 0 }),
         (Some(Kind::Choice(c)), _) => json!(c.first().map_or("", |c| c.0)),
@@ -36,9 +43,12 @@ pub fn default_value(field: &str, op: &str) -> Value {
     }
 }
 
-/// The current year, `2026`.
-fn this_year() -> String {
-    lcc_catalog::rules::now().get(..4).unwrap_or("2026").to_string()
+/// The current year (`2026`) of the session's clock `today` (`YYYY-MM-DD…`); a clock that isn't
+/// readable as one (the default [`Env`] has none) falls back to the catalog's, which is the computer's
+/// unless a pass set it.
+fn this_year(today: &str) -> String {
+    let year = |s: &str| s.get(..4).filter(|y| y.bytes().all(|b| b.is_ascii_digit())).map(str::to_string);
+    year(today).or_else(|| year(&lcc_catalog::rules::now())).unwrap_or_default()
 }
 
 /// A new rule (Rating ≥ 3).
@@ -74,28 +84,99 @@ fn text_value(ui: &mut egui::Ui, v: &mut Value, width: f32, hint: &str, salt: &s
     }
 }
 
+/// How a Number field is edited: the range the spinner drags in, its speed, and whether the value
+/// is a whole number (written as an integer, shown with no decimals).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct NumberSpec {
+    lo: f64,
+    hi: f64,
+    speed: f64,
+    whole: bool,
+}
+
+const fn spec(lo: f64, hi: f64, speed: f64, whole: bool) -> NumberSpec {
+    NumberSpec { lo, hi, speed, whole }
+}
+
+/// What the generic editor is for: the Number fields with no natural range or step of their own
+/// (a duration, a size in MB, a focal length, megapixels) and the plug-in number fields.
+const GENERIC_NUMBER: NumberSpec = spec(0.0, 100_000.0, 0.5, false);
+
+/// The one Number field written in camera notation (1/250), not with a spinner.
+const SHUTTER_FIELD: &str = "shutterSpeed";
+
+/// Per-field range, speed and integrality, from what the catalog stores for the field (`Analysis`,
+/// `CullReport`, `QualityScan` in `lcc_catalog::model`). Every Number field of
+/// `lcc_catalog::rules::FIELDS` is here, each with a spec of its own or an explicit
+/// [`GENERIC_NUMBER`], or is [`SHUTTER_FIELD`] (a test checks), so a new field is a decision, not a
+/// silent default; only plug-in number fields fall back to the generic one. A cross-crate home for this (range and
+/// integral on `Kind::Number` in `catalog/src/rules.rs`) is recorded as a deferred decision.
+const NUMBER_SPECS: &[(&str, NumberSpec)] = &[
+    ("rating", spec(0.0, 5.0, 0.05, true)),
+    // no natural range or step
+    ("duration", GENERIC_NUMBER),
+    ("fileSize", GENERIC_NUMBER),
+    ("focalLength", GENERIC_NUMBER),
+    ("megapixels", GENERIC_NUMBER),
+    ("megapixelsUncropped", GENERIC_NUMBER),
+    ("iso", spec(0.0, 409_600.0, 10.0, true)),
+    ("aperture", spec(0.0, 64.0, 0.05, false)),
+    ("exposureBias", spec(-20.0, 20.0, 0.05, false)),
+    ("keywordCount", spec(0.0, 1000.0, 0.05, true)),
+    ("personCount", spec(0.0, 1000.0, 0.05, true)),
+    ("faceCount", spec(0.0, 1000.0, 0.05, true)),
+    ("longEdge", spec(0.0, 100_000.0, 10.0, true)),
+    ("shortEdge", spec(0.0, 100_000.0, 10.0, true)),
+    ("longEdgeUncropped", spec(0.0, 100_000.0, 10.0, true)),
+    ("shortEdgeUncropped", spec(0.0, 100_000.0, 10.0, true)),
+    ("width", spec(0.0, 100_000.0, 10.0, true)),
+    ("height", spec(0.0, 100_000.0, 10.0, true)),
+    ("widthUncropped", spec(0.0, 100_000.0, 10.0, true)),
+    ("heightUncropped", spec(0.0, 100_000.0, 10.0, true)),
+    ("bitsPerChannel", spec(0.0, 64.0, 1.0, true)),
+    ("captureMonth", spec(1.0, 12.0, 0.1, true)),
+    ("captureDay", spec(1.0, 31.0, 0.1, true)),
+    ("processVersion", spec(0.0, 100.0, 0.1, true)),
+    // assisted culling: focus 0..100, the clipped share and eyes-open 0..1, aesthetic 1..10,
+    // the cull score 0..1, suggested stars 1..5
+    ("sharpness", spec(0.0, 100.0, 0.5, false)),
+    ("clipped", spec(0.0, 1.0, 0.01, false)),
+    ("eyesOpen", spec(0.0, 1.0, 0.01, false)),
+    ("aesthetic", spec(1.0, 10.0, 0.05, false)),
+    ("cullScore", spec(0.0, 1.0, 0.01, false)),
+    ("suggestedStars", spec(1.0, 5.0, 0.05, true)),
+    // the cull report's scores and the quality scan's, all 0..100
+    ("subjectFocus", spec(0.0, 100.0, 0.5, false)),
+    ("eyeFocus", spec(0.0, 100.0, 0.5, false)),
+    ("misfireScore", spec(0.0, 100.0, 0.5, false)),
+    ("underexposedScore", spec(0.0, 100.0, 0.5, false)),
+    ("overexposedScore", spec(0.0, 100.0, 0.5, false)),
+    ("documentScore", spec(0.0, 100.0, 0.5, false)),
+    ("qualityScore", spec(0.0, 100.0, 0.5, false)),
+    ("qualitySharpness", spec(0.0, 100.0, 0.5, false)),
+    ("qualityNoise", spec(0.0, 100.0, 0.5, false)),
+    ("qualityExposure", spec(0.0, 100.0, 0.5, false)),
+    ("qualityCompression", spec(0.0, 100.0, 0.5, false)),
+];
+
+fn number_spec(field: &str) -> NumberSpec {
+    NUMBER_SPECS.iter().find(|(f, _)| *f == field).map_or(GENERIC_NUMBER, |(_, s)| *s)
+}
+
+/// The value a spinner's number is stored as: an integer for a whole-number field (never `4000.5`).
+fn number_to_value(n: f64, whole: bool) -> Value {
+    if whole { json!(n.round() as i64) } else { json!(n) }
+}
+
 fn number_value(ui: &mut egui::Ui, v: &mut Value, field: &str) {
     let mut n = v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0);
-    let (lo, hi, speed) = match field {
-        "rating" => (0.0, 5.0, 0.05),
-        "iso" => (0.0, 409_600.0, 10.0),
-        "aperture" => (0.0, 64.0, 0.05),
-        "exposureBias" => (-20.0, 20.0, 0.05),
-        "keywordCount" | "personCount" => (0.0, 1000.0, 0.05),
-        "longEdge" | "shortEdge" | "longEdgeUncropped" | "shortEdgeUncropped" => (0.0, 100_000.0, 10.0),
-        "bitsPerChannel" => (0.0, 64.0, 1.0),
-        _ => (0.0, 100_000.0, 0.5),
-    };
-    let whole = matches!(
-        field,
-        "rating" | "iso" | "keywordCount" | "personCount" | "longEdge" | "shortEdge" | "longEdgeUncropped" | "shortEdgeUncropped" | "bitsPerChannel"
-    );
+    let NumberSpec { lo, hi, speed, whole } = number_spec(field);
     // the range limits dragging; a stored value outside it (a rating of 9 from an agent) is shown
     // as it is, marked by the check, not quietly clamped to something that matches
     let dv = egui::DragValue::new(&mut n).range(lo..=hi).clamp_existing_to_range(false).speed(speed);
     let dv = if whole { dv.fixed_decimals(0) } else { dv.max_decimals(2) };
     if ui.add(dv).changed() {
-        *v = if whole { json!(n.round() as i64) } else { json!(n) };
+        *v = number_to_value(n, whole);
     }
 }
 
@@ -172,10 +253,15 @@ fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &
         (Some(k), "between") => {
             // a value that isn't a pair is shown as the default pair but kept until one is edited,
             // so the check can mark it
-            let mut pair = v.as_array().filter(|a| a.len() == 2).cloned().map_or_else(|| default_value(field, op), Value::Array);
+            // (a field whose default isn't a pair, a Text one an agent wrote "between" for, gets two
+            // empty text values, which the check marks)
+            let mut pair = v.as_array().filter(|a| a.len() == 2).cloned().map_or_else(|| default_value(field, op, &env.today), Value::Array);
+            if pair.as_array().is_none_or(|a| a.len() != 2) {
+                pair = json!(["", ""]);
+            }
             let before = pair.clone();
             let Some([lo, hi]) = pair.as_array_mut().map(Vec::as_mut_slice) else { return };
-            if field == "shutterSpeed" {
+            if field == SHUTTER_FIELD {
                 text_value(ui, lo, 60.0, "1/1000", &format!("{salt}-a"));
                 ui.label(crate::i18n::tr("and"));
                 text_value(ui, hi, 60.0, "1/125", &format!("{salt}-b"));
@@ -202,7 +288,7 @@ fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &
             }
         }
         // camera notation: 1/250, 0.5, 2"
-        (Some(Kind::Number), _) if field == "shutterSpeed" => text_value(ui, v, 70.0, "1/250", salt),
+        (Some(Kind::Number), _) if field == SHUTTER_FIELD => text_value(ui, v, 70.0, "1/250", salt),
         (Some(Kind::Number), _) => number_value(ui, v, field),
         (Some(Kind::Choice(c)), _) => {
             let cur = v.as_str().unwrap_or("").to_string();
@@ -237,7 +323,7 @@ fn value_editor(ui: &mut egui::Ui, field: &str, op: &str, v: &mut Value, salt: &
 
 /// The field menu of one rule: the top-level fields, then one submenu per field group. Picking a
 /// field keeps the operator when the new field has it, else takes the field's first operator.
-fn field_menu(ui: &mut egui::Ui, salt: &str, field: &mut String, op: &mut String, value: &mut Value) {
+fn field_menu(ui: &mut egui::Ui, salt: &str, field: &mut String, op: &mut String, value: &mut Value, today: &str) {
     // G19: plug-in metadata fields (`plugin:<id>/<key>`), by their plug-in's and field's names
     #[cfg(not(target_arch = "wasm32"))]
     let plugin_fields = lcc_engine::cmd::plugins::rule_fields();
@@ -295,27 +381,29 @@ fn field_menu(ui: &mut egui::Ui, salt: &str, field: &mut String, op: &mut String
         pick
     });
     register(ui.ctx(), format!("ruleField:{salt}"), r.response.rect);
-    if let Some(id) = plugin_pick {
-        if *field != id {
-            *field = id;
-            let ops = ops_for(Kind::Text);
-            if !ops.iter().any(|o| o.0 == op.as_str()) {
-                *op = ops.first().map_or("is", |o| o.0).to_string();
-            }
-            *value = default_value(field, op);
-        }
-        return;
-    }
-    let Some(Some(id)) = r.inner else { return };
+    // one path for a core field and a plug-in's: the kind is `field_kind`'s either way (a plug-in's
+    // number field is a Number, its others Text)
+    let picked = match (plugin_pick, r.inner) {
+        (Some(id), _) => id,
+        (None, Some(Some(id))) => id.to_string(),
+        _ => return,
+    };
+    retarget(field, op, value, &picked, field_kind(&picked).unwrap_or(Kind::Text), today);
+}
+
+/// A rule's field becomes `id` (of kind `kind`): the operator stays when the new field has it, else
+/// it is the field's first operator, and the value starts at the new default. The same field again
+/// changes nothing.
+fn retarget(field: &mut String, op: &mut String, value: &mut Value, id: &str, kind: Kind, today: &str) {
     if field == id {
         return;
     }
     *field = id.to_string();
-    let ops = ops_for(field_kind(id).unwrap_or(Kind::Text));
+    let ops = ops_for(kind);
     if !ops.iter().any(|o| o.0 == op.as_str()) {
         *op = ops.first().map_or("is", |o| o.0).to_string();
     }
-    *value = default_value(field, op);
+    *value = default_for_kind(Some(kind), field, op, today);
 }
 
 /// How wide `ui.small_button(text)` is: its text and the button's padding.
@@ -333,14 +421,12 @@ fn problem_note(ui: &mut egui::Ui, problem: Option<&Problem>, salt: &str) {
     register(ui.ctx(), format!("ruleProblem:{salt}"), r.rect);
 }
 
-/// The row whose move handle is focused and the arrow key pressed on it, kept for the top of the editor to apply.
-const MOVE_KEY: &str = "rule-move-key";
 /// Where the moved row landed: its handle takes the keyboard focus on the next frame.
 const MOVE_FOCUS: &str = "rule-move-focus";
 
 /// A row's move handle: focus it (Tab or a click) and ↑ ↓ move the row, ← takes it out of its group,
-/// → into the group next to it (`super::rules_move`). Records the key for [`apply_move`].
-fn move_handle(ui: &mut egui::Ui, salt: &str, here: &[usize]) {
+/// → into the group next to it (`super::rules_move`). Records the key in `pending` for [`finish_frame`].
+fn move_handle(ui: &mut egui::Ui, salt: &str, here: &[usize], pending: &mut Pending) {
     use super::rules_move::Dir;
     let ctx = ui.ctx().clone();
     let handle = ui.small_button("↕").on_hover_text(crate::i18n::tr("Move this row: ↑ ↓ reorder, ← out of the group, → into the group next to it"));
@@ -364,7 +450,7 @@ fn move_handle(ui: &mut egui::Ui, salt: &str, here: &[usize]) {
                 .map(|(_, d)| d)
         });
         if let Some(dir) = dir {
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new(MOVE_KEY), (here.to_vec(), dir)));
+            pending.moved = Some((here.to_vec(), dir));
         }
     }
 }
@@ -372,17 +458,77 @@ fn move_handle(ui: &mut egui::Ui, salt: &str, here: &[usize]) {
 /// Apply the move recorded this frame to the whole rule set; a refused or pointless one changes nothing.
 /// Returns where the row landed.
 pub fn apply_move(rs: &mut RuleSet, from: &[usize], dir: super::rules_move::Dir) -> Option<Vec<usize>> {
-    use super::rules_move::{Verdict, judge, key_dest, move_node};
+    use super::rules_move::{key_dest, move_node};
     let dest = key_dest(rs, from, dir)?;
-    if judge(rs, from, &dest) != Verdict::Moves {
+    // (`move_node` judges the move itself: a refused or pointless one is `None`)
+    move_node(rs, from, &dest)
+}
+
+/// What one frame of the editor asks of the whole rule set, besides the edits each list applies to
+/// itself as it is drawn.
+#[derive(Default)]
+struct Pending {
+    /// The arrow key pressed on a row's move handle, and that row's path.
+    moved: Option<(Vec<usize>, super::rules_move::Dir)>,
+    /// A list was reshaped this frame (a row removed or added): every path and index recorded
+    /// earlier in the frame names rows as they were before, so none is applied any more.
+    reshaped: bool,
+}
+
+/// Whether a list at `depth` (the top list is 0) may hold a group: the mover's limit
+/// ([`MAX_GROUP_DEPTH`](super::rules_move::MAX_GROUP_DEPTH)), which is what refuses a deeper one.
+fn group_allowed(depth: usize) -> bool {
+    depth < super::rules_move::MAX_GROUP_DEPTH
+}
+
+/// A new rule for the "+" of a row in a list at `depth`: a group when `alt` is held and a group may
+/// go there, else a rule.
+fn new_row(depth: usize, alt: bool) -> Rule {
+    if alt && group_allowed(depth) { Rule::Group { group: RuleSet { mode: Match::Any, rules: vec![new_rule()] } } } else { new_rule() }
+}
+
+/// Apply the row removal or insertion a list recorded while it was drawn; at most one, the removal
+/// first, and an index that no longer names a row (a removal past the end) changes nothing. Whether
+/// the list was reshaped.
+fn apply_list_edits(rs: &mut RuleSet, remove: Option<usize>, insert: Option<(usize, Rule)>) -> bool {
+    if let Some(i) = remove
+        && i < rs.rules.len()
+    {
+        rs.rules.remove(i);
+        return true;
+    }
+    if let Some((i, r)) = insert {
+        rs.rules.insert(i.min(rs.rules.len()), r);
+        return true;
+    }
+    false
+}
+
+/// The end of a frame at the top list: the arrow-key move recorded in it applies unless the frame
+/// also reshaped a list (a click on a row's "−" or "+" in the same frame), whose indices the move's
+/// path would then read wrongly; it is dropped, and the key pressed again. Returns where the row landed.
+fn finish_frame(rs: &mut RuleSet, pending: Pending) -> Option<Vec<usize>> {
+    let (from, dir) = pending.moved?;
+    if pending.reshaped {
         return None;
     }
-    move_node(rs, from, &dest)
+    apply_move(rs, &from, dir)
 }
 
 /// Edit `rs` in place; `salt` keeps widget ids apart between groups, `path` is where `rs` sits
 /// (empty at the top) so each row finds its own problem in `env`.
 pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path: &[usize], env: &Env) {
+    let mut pending = Pending::default();
+    edit_list(ui, rs, salt, depth, path, env, &mut pending);
+    if depth == 0
+        && let Some(at) = finish_frame(rs, pending)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(MOVE_FOCUS), at));
+        ui.ctx().request_repaint();
+    }
+}
+
+fn edit_list(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path: &[usize], env: &Env, pending: &mut Pending) {
     let t = Tokens::get(ui.ctx());
     ui.horizontal(|ui| {
         ui.label(RichText::new(crate::i18n::tr("Match")).color(t.text_label));
@@ -399,19 +545,19 @@ pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path:
             Rule::Group { group } => {
                 egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        move_handle(ui, &rsalt, &here);
+                        move_handle(ui, &rsalt, &here, pending);
                         if ui.small_button("−").on_hover_text(crate::i18n::tr("Remove this group")).clicked() {
                             remove = Some(i);
                         }
-                        ui.vertical(|ui| edit(ui, group, &rsalt, depth + 1, &here, env));
+                        ui.vertical(|ui| edit_list(ui, group, &rsalt, depth + 1, &here, env, pending));
                     });
                     problem_note(ui, problem, &rsalt);
                 });
             }
             Rule::Field { field, op, value } => {
                 ui.horizontal(|ui| {
-                    move_handle(ui, &rsalt, &here);
-                    field_menu(ui, &rsalt, field, op, value);
+                    move_handle(ui, &rsalt, &here, pending);
+                    field_menu(ui, &rsalt, field, op, value, &env.today);
                     let kind = field_kind(field).unwrap_or(Kind::Text);
                     let op_label = ops_for(kind).iter().find(|o| o.0 == op.as_str()).map_or(op.as_str(), |o| o.1).to_string();
                     crate::widgets::combo_box(format!("{rsalt}-op")).width(110.0).selected_text(crate::i18n::tr(&op_label)).show_ui(ui, |ui| {
@@ -420,7 +566,7 @@ pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path:
                                 let was_special = matches!(op.as_str(), "between" | "inLast" | "notInLast") || !takes_value(op);
                                 *op = id.to_string();
                                 if was_special || matches!(*id, "between" | "inLast" | "notInLast") || !takes_value(id) {
-                                    *value = default_value(field, op);
+                                    *value = default_value(field, op, &env.today);
                                 }
                             }
                         }
@@ -439,43 +585,29 @@ pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path:
                     let add = ui.small_button("+").on_hover_text(crate::i18n::tr("Add a rule (⌥-click: a group)"));
                     register(ui.ctx(), format!("button:ruleAdd-{rsalt}"), add.rect);
                     if add.clicked() {
-                        let group = ui.input(|i| i.modifiers.alt) && depth < 3;
-                        insert = Some((
-                            i + 1,
-                            if group { Rule::Group { group: RuleSet { mode: Match::Any, rules: vec![new_rule()] } } } else { new_rule() },
-                        ));
+                        insert = Some((i + 1, new_row(depth, ui.input(|i| i.modifiers.alt))));
                     }
                 });
                 problem_note(ui, problem, &rsalt);
             }
         }
     }
-    if depth == 0
-        && let Some((from, dir)) = ui.ctx().data_mut(|d| {
-            let key = d.get_temp::<(Vec<usize>, super::rules_move::Dir)>(egui::Id::new(MOVE_KEY));
-            d.remove::<(Vec<usize>, super::rules_move::Dir)>(egui::Id::new(MOVE_KEY));
-            key
-        })
-        && let Some(at) = apply_move(rs, &from, dir)
-    {
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new(MOVE_FOCUS), at));
-        ui.ctx().request_repaint();
-    }
-    if let Some(i) = remove {
-        rs.rules.remove(i);
-    }
-    if let Some((i, r)) = insert {
-        rs.rules.insert(i.min(rs.rules.len()), r);
-    }
+    pending.reshaped |= apply_list_edits(rs, remove, insert);
     if rs.rules.is_empty() || depth == 0 {
         ui.horizontal(|ui| {
             let add = ui.small_button(crate::i18n::tr("+ Rule"));
             register(ui.ctx(), format!("button:ruleAddEnd-{salt}"), add.rect);
             if add.clicked() {
                 rs.rules.push(new_rule());
+                pending.reshaped = true;
             }
-            if depth < 3 && ui.small_button(crate::i18n::tr("+ Group")).clicked() {
-                rs.rules.push(Rule::Group { group: RuleSet { mode: Match::Any, rules: vec![new_rule()] } });
+            if group_allowed(depth) {
+                let add = ui.small_button(crate::i18n::tr("+ Group"));
+                register(ui.ctx(), format!("button:ruleAddGroupEnd-{salt}"), add.rect);
+                if add.clicked() {
+                    rs.rules.push(new_row(depth, true));
+                    pending.reshaped = true;
+                }
             }
         });
     }
@@ -483,9 +615,12 @@ pub fn edit(ui: &mut egui::Ui, rs: &mut RuleSet, salt: &str, depth: usize, path:
 
 #[cfg(test)]
 mod tests {
+    use super::super::rules_move::{Dir, MAX_GROUP_DEPTH};
     use super::*;
     use lcc_catalog::rules::FIELDS;
     use lcc_catalog::{Catalog, Photo, PhotoId, Source};
+
+    const TODAY: &str = "2026-10-09T12:00:00";
 
     /// Every field × operator starts with a known operator and a value of the right shape: none for
     /// the empty tests, a pair for "between", one of the choices, a number for number fields (a
@@ -498,7 +633,7 @@ mod tests {
             for (op, _) in ops_for(*kind) {
                 let rs = RuleSet {
                     mode: Match::All,
-                    rules: vec![Rule::Field { field: field.to_string(), op: op.to_string(), value: default_value(field, op) }],
+                    rules: vec![Rule::Field { field: field.to_string(), op: op.to_string(), value: default_value(field, op, TODAY) }],
                 };
                 // only a text rule (nothing to look for yet) and Album (no album picked yet) wait for
                 // input; every other default is a rule that means something
@@ -506,7 +641,7 @@ mod tests {
                 let waits = matches!(kind, Kind::Text | Kind::Keywords) || *field == "album";
                 assert!(problems.is_empty() || waits && takes_value(op), "{field} {op}: {problems:?}");
                 let _ = rs.matches(&p, &cat);
-                let v = default_value(field, op);
+                let v = default_value(field, op, TODAY);
                 let one = |v: &Value| match kind {
                     Kind::Choice(c) => v.as_str().is_some_and(|s| c.iter().any(|c| c.0 == s)),
                     Kind::Number if *field == "shutterSpeed" => v.as_str().and_then(lcc_catalog::parse_shutter_seconds).is_some(),
@@ -524,11 +659,269 @@ mod tests {
             }
         }
         // a new date rule starts at this year, not at "" (and a between doesn't match every date)
-        lcc_catalog::rules::set_now(Some("2026-10-09T12:00:00".into()));
-        assert_eq!(default_value("captureDate", "is"), json!("2026"));
-        assert_eq!(default_value("captureDate", "between"), json!(["2026-01", "2026-12"]));
+        assert_eq!(default_value("captureDate", "is", TODAY), json!("2026"));
+        assert_eq!(default_value("captureDate", "between", TODAY), json!(["2026-01", "2026-12"]));
+        assert_eq!(default_value("shutterSpeed", "gte", TODAY), json!("1/250"));
+        assert_eq!(default_value("shutterSpeed", "between", TODAY), json!(["1/1000", "1/125"]));
+        // the values a new rule starts at, not just their shape
+        assert_eq!(default_value("rating", "gte", TODAY), json!(3));
+        assert_eq!(default_value("rating", "between", TODAY), json!([0, 0]));
+        assert_eq!(default_value("iso", "gte", TODAY), json!(0));
+    }
+
+    /// A new date rule starts at the year of the session clock the editor was given (`Env::today`),
+    /// not the computer's and not a hard-coded one; with no session clock it is the catalog's.
+    #[test]
+    fn the_year_a_new_date_rule_starts_at_is_the_session_clocks() {
+        lcc_catalog::rules::set_now(Some("2031-03-04T00:00:00".into()));
+        assert_eq!(default_value("captureDate", "is", "2044-01-01T00:00:00"), json!("2044"), "the session's clock wins over the catalog's");
+        assert_eq!(default_value("captureDate", "is", ""), json!("2031"), "no session clock: the catalog's");
+        assert_eq!(default_value("captureDate", "is", "20"), json!("2031"), "too short to hold a year");
+        assert_eq!(default_value("captureDate", "is", "abcd-01"), json!("2031"), "not a year");
+        assert_eq!(default_value("captureDate", "between", "2044-05-05"), json!(["2044-01", "2044-12"]));
         lcc_catalog::rules::set_now(None);
-        assert_eq!(default_value("shutterSpeed", "gte"), json!("1/250"));
-        assert_eq!(default_value("shutterSpeed", "between"), json!(["1/1000", "1/125"]));
+    }
+
+    /// Every Number field of the catalog has an editor decision: a spec in [`NUMBER_SPECS`] (an
+    /// explicit [`GENERIC_NUMBER`] where no range is intended) or camera notation. A field added to
+    /// `FIELDS` without one fails here instead of silently getting 0..100000 with decimals; an entry
+    /// for a field that is gone, or that is not a Number, fails too.
+    #[test]
+    fn every_number_field_has_an_editor_spec() {
+        let numbers: Vec<&str> = FIELDS.iter().filter(|f| f.2 == Kind::Number).map(|f| f.0).collect();
+        // (every spec below is one of these fields, so the enumeration found at least as many as the table holds)
+        assert!(!numbers.is_empty() && numbers.len() >= NUMBER_SPECS.len(), "the enumeration found only {} Number fields", numbers.len());
+        for f in &numbers {
+            let listed = NUMBER_SPECS.iter().filter(|(n, _)| n == f).count();
+            if *f == SHUTTER_FIELD {
+                assert_eq!(listed, 0, "{f} is written in camera notation, not with a spinner");
+            } else {
+                assert_eq!(listed, 1, "Number field {f} needs exactly one entry in NUMBER_SPECS (GENERIC_NUMBER if no range is intended)");
+            }
+        }
+        for (name, s) in NUMBER_SPECS {
+            assert!(numbers.contains(name), "NUMBER_SPECS lists {name}, which is not a Number field of the catalog");
+            assert!(s.lo < s.hi && s.speed > 0.0, "{name}: {s:?}");
+        }
+        // a plug-in number field (not in the table) edits as the generic one
+        assert_eq!(number_spec("plugin:com.ex/rank"), GENERIC_NUMBER);
+    }
+
+    /// The fields #94 found wrong: whole-number fields are whole (written as integers, never 4000.5)
+    /// and the scores' ranges are their own, not 0..100000.
+    #[test]
+    fn whole_number_fields_are_whole_and_scores_have_their_own_range() {
+        for f in
+            ["width", "height", "widthUncropped", "heightUncropped", "faceCount", "captureMonth", "captureDay", "processVersion", "rating", "iso"]
+        {
+            assert!(number_spec(f).whole, "{f} holds whole numbers");
+        }
+        for f in ["aperture", "exposureBias", "duration", "fileSize", "focalLength", "sharpness", "clipped", "cullScore"] {
+            assert!(!number_spec(f).whole, "{f} is fractional");
+        }
+        // (properties of the ranges, not the table's own numbers: none of these is the generic 0..100000 any more, a whole
+        // field has whole bounds, and a calendar or star field offers no value its calendar or stars can't have)
+        for f in ["rating", "iso", "aperture", "exposureBias", "captureMonth", "captureDay", "cullScore"] {
+            assert_ne!(number_spec(f), GENERIC_NUMBER, "{f} has a range of its own");
+        }
+        for f in ["width", "height", "faceCount", "captureMonth", "captureDay", "processVersion", "rating", "iso"] {
+            let s = number_spec(f);
+            assert!(s.lo.fract() == 0.0 && s.hi.fract() == 0.0, "{f}: a whole field's bounds are whole: {s:?}");
+        }
+        let (rating, month, day, score, bias) =
+            (number_spec("rating"), number_spec("captureMonth"), number_spec("captureDay"), number_spec("cullScore"), number_spec("exposureBias"));
+        assert!(rating.lo >= 0.0 && rating.hi <= 5.0, "stars run 0..5 at most: {rating:?}");
+        assert!(month.lo >= 1.0 && month.hi <= 12.0 && day.lo >= 1.0 && day.hi <= 31.0, "{month:?} {day:?}");
+        assert!(score.lo >= 0.0 && score.hi <= 1.0, "a score is a fraction: {score:?}");
+        assert!(bias.lo < 0.0 && bias.hi > 0.0, "an exposure bias goes both ways: {bias:?}");
+        assert!(number_spec("cullScore").speed < 0.5, "a 0..1 score doesn't drag in steps of 0.5");
+        assert_eq!(number_to_value(4000.4, true), json!(4000));
+        assert!(number_to_value(4000.4, true).is_i64(), "a whole field is stored as an integer");
+        assert_eq!(number_to_value(0.25, false), json!(0.25));
+    }
+
+    /// One frame of `f` in a bare egui context; the automation ids it registered.
+    fn frame(mut f: impl FnMut(&mut egui::Ui)) -> Vec<String> {
+        let ctx = egui::Context::default();
+        crate::theme::install_fonts(&ctx);
+        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| f(ui));
+        out.textures_delta.clear();
+        ctx.data(|d| d.get_temp::<crate::widgets::Registry>(egui::Id::new("lc-registry")))
+            .map(|r| r.0.into_iter().map(|(id, _)| id).collect())
+            .unwrap_or_default()
+    }
+
+    /// A value stored outside the field's range (a rating of 9 from an agent), a "0 days", and an
+    /// "in the last" of 20,000 are drawn as they are: drawing alone writes nothing back.
+    #[test]
+    fn drawing_never_rewrites_a_stored_value() {
+        let mut rating = json!(9);
+        let mut iso = json!(1_000_000);
+        let mut width = json!(4000.5);
+        let mut last = json!({"n": 0, "unit": "days"});
+        let mut big = json!({"n": 20_000, "unit": "Weeks"});
+        let env = Env::default();
+        frame(|ui| {
+            number_value(ui, &mut rating, "rating");
+            number_value(ui, &mut iso, "iso");
+            number_value(ui, &mut width, "width");
+            value_editor(ui, "captureDate", "inLast", &mut last, "a", &env);
+            value_editor(ui, "captureDate", "inLast", &mut big, "b", &env);
+        });
+        assert_eq!(rating, json!(9));
+        assert_eq!(iso, json!(1_000_000));
+        assert_eq!(width, json!(4000.5));
+        assert_eq!(last, json!({"n": 0, "unit": "days"}), "0 days is not turned into 1");
+        assert_eq!(big, json!({"n": 20_000, "unit": "Weeks"}), "20,000 is not turned into the spinner's 10,000");
+    }
+
+    /// "between" on a field whose default isn't a pair (an agent wrote it for a Text field, or a
+    /// stored value isn't a pair) still shows two value editors, and drawing keeps what was stored.
+    #[test]
+    fn between_on_a_field_without_a_pair_default_shows_two_values() {
+        let env = Env::default();
+        for (field, stored) in [("title", json!("x")), ("title", json!(["only one"])), ("flag", json!(null)), ("virtualCopy", json!(true))] {
+            let mut v = stored.clone();
+            let ids = frame(|ui| value_editor(ui, field, "between", &mut v, "t", &env));
+            assert!(ids.iter().any(|i| i == "field:t-a") && ids.iter().any(|i| i == "field:t-b"), "{field} {stored}: shows {ids:?}");
+            assert_eq!(v, stored, "{field}: drawing keeps the stored value until it is edited");
+        }
+    }
+
+    /// Picking a field that is a Number (a plug-in's numeric field, which `field_kind` reports as
+    /// one) from a text rule takes the Number operators: "contains" is not one, so the operator
+    /// becomes the first Number one and the value a number, not a text operator on a number field.
+    #[test]
+    fn picking_a_number_field_from_a_text_rule_takes_number_operators() {
+        let (mut field, mut op, mut value) = ("title".to_string(), "contains".to_string(), json!("abc"));
+        retarget(&mut field, &mut op, &mut value, "plugin:com.ex.num/rank", Kind::Number, TODAY);
+        assert_eq!(field, "plugin:com.ex.num/rank");
+        assert!(ops_for(Kind::Number).iter().any(|o| o.0 == op), "{op} is a Number operator");
+        assert_eq!(op, "is");
+        assert!(value.is_number(), "{value}");
+        // an operator both kinds have is kept
+        let (mut field, mut op, mut value) = ("title".to_string(), "is".to_string(), json!("abc"));
+        retarget(&mut field, &mut op, &mut value, "iso", Kind::Number, TODAY);
+        assert_eq!((op.as_str(), field.as_str()), ("is", "iso"));
+        // the same field again changes nothing
+        let mut op = "gte".to_string();
+        let mut value = json!(7);
+        let mut field = "iso".to_string();
+        retarget(&mut field, &mut op, &mut value, "iso", Kind::Number, TODAY);
+        assert_eq!((op.as_str(), value), ("gte", json!(7)));
+        // and a plug-in field that is not a Number stays a Text one
+        let (mut field, mut op, mut value) = ("iso".to_string(), "gte".to_string(), json!(100));
+        retarget(&mut field, &mut op, &mut value, "plugin:com.ex.txt/note", Kind::Text, TODAY);
+        assert_eq!(op, "contains");
+        assert_eq!(value, json!(""));
+    }
+
+    fn rules(n: usize) -> RuleSet {
+        RuleSet {
+            mode: Match::All,
+            rules: (0..n as i64).map(|v| Rule::Field { field: "rating".into(), op: "gte".into(), value: json!(v) }).collect(),
+        }
+    }
+
+    fn values(rs: &RuleSet) -> Vec<i64> {
+        rs.rules
+            .iter()
+            .map(|r| match r {
+                Rule::Field { value, .. } => value.as_i64().unwrap_or(-1),
+                Rule::Group { .. } => -9,
+            })
+            .collect()
+    }
+
+    /// A removal or insertion index that no longer names a row (the list shrank since it was
+    /// recorded) never panics and never removes another row; one structural edit per list.
+    #[test]
+    fn a_stale_remove_or_insert_index_changes_nothing_and_never_panics() {
+        for len in 0..3 {
+            for i in [len, len + 1, 7, usize::MAX] {
+                let mut rs = rules(len);
+                let before = rs.clone();
+                assert!(!apply_list_edits(&mut rs, Some(i), None), "len {len}, remove {i}");
+                assert_eq!(rs, before, "len {len}, remove {i}");
+            }
+        }
+        // the last valid index is removed, the first one past it is not
+        let mut rs = rules(3);
+        assert!(apply_list_edits(&mut rs, Some(2), None));
+        assert_eq!(values(&rs), vec![0, 1]);
+        // an insert past the end lands at the end
+        let mut rs = rules(2);
+        assert!(apply_list_edits(&mut rs, None, Some((usize::MAX, new_rule()))));
+        assert_eq!(rs.rules.len(), 3);
+        // a removal and an insertion in one frame: only the removal applies
+        let mut rs = rules(3);
+        assert!(apply_list_edits(&mut rs, Some(0), Some((1, new_rule()))));
+        assert_eq!(values(&rs), vec![1, 2]);
+        // an out-of-range removal does not stop the insertion beside it
+        let mut rs = rules(1);
+        assert!(apply_list_edits(&mut rs, Some(5), Some((1, new_rule()))));
+        assert_eq!(rs.rules.len(), 2);
+    }
+
+    /// The arrow-key move and a removal in one frame: the move is dropped (its path was read before
+    /// the list changed), whatever the path, and nothing panics.
+    #[test]
+    fn a_move_in_a_frame_that_reshaped_a_list_is_dropped() {
+        let mut rs = rules(3);
+        let moved = finish_frame(&mut rs, Pending { moved: Some((vec![0], Dir::Down)), reshaped: false });
+        assert_eq!(moved, Some(vec![1]), "the row is now second");
+        assert_eq!(values(&rs), vec![1, 0, 2]);
+        let mut rs = rules(3);
+        assert_eq!(finish_frame(&mut rs, Pending { moved: Some((vec![0], Dir::Down)), reshaped: true }), None);
+        assert_eq!(values(&rs), vec![0, 1, 2]);
+        assert_eq!(finish_frame(&mut rs, Pending { moved: None, reshaped: false }), None);
+        // hostile paths: no panic, no change
+        for from in [vec![], vec![9], vec![0, 0], vec![usize::MAX], vec![0, usize::MAX, 3]] {
+            for dir in [Dir::Up, Dir::Down, Dir::In, Dir::Out] {
+                let mut rs = rules(3);
+                let before = rs.clone();
+                assert_eq!(finish_frame(&mut rs, Pending { moved: Some((from.clone(), dir)), reshaped: false }), None, "{from:?} {dir:?}");
+                assert_eq!(rs, before);
+            }
+        }
+    }
+
+    /// A group is offered where the mover accepts one: in a list at depth `MAX_GROUP_DEPTH - 1`, the
+    /// "+ Group" button and an ⌥-click on "+" make one; at `MAX_GROUP_DEPTH` neither does (the editor
+    /// and the mover share the one constant).
+    #[test]
+    fn a_group_is_offered_only_below_the_depth_the_mover_allows() {
+        for depth in 0..=MAX_GROUP_DEPTH + 1 {
+            let offered = depth < MAX_GROUP_DEPTH;
+            assert_eq!(group_allowed(depth), offered, "depth {depth}");
+            assert!(matches!(new_row(depth, true), Rule::Group { .. }) == offered, "⌥-click at depth {depth}");
+            assert!(matches!(new_row(depth, false), Rule::Field { .. }), "a plain click at depth {depth}");
+            // drawn: an empty list at that depth has "+ Rule" always and "+ Group" only when offered
+            let env = Env::default();
+            let ids = frame(|ui| {
+                let mut rs = RuleSet::default();
+                edit(ui, &mut rs, "g", depth, &[], &env);
+            });
+            assert!(ids.iter().any(|i| i == "button:ruleAddEnd-g"), "depth {depth}: {ids:?}");
+            assert_eq!(ids.iter().any(|i| i == "button:ruleAddGroupEnd-g"), offered, "depth {depth}: {ids:?}");
+        }
+        // and the mover agrees list by list: a group (one list tall) dropped at the end of a list at
+        // `depth` is accepted exactly where the editor offers one
+        use super::super::rules_move::{Refusal, Verdict, judge};
+        fn nest(levels: usize) -> Rule {
+            if levels == 0 { new_rule() } else { Rule::Group { group: RuleSet { mode: Match::Any, rules: vec![nest(levels - 1)] } } }
+        }
+        for depth in 0..=MAX_GROUP_DEPTH + 1 {
+            // [group to move, chain of `depth` groups whose innermost list (at `depth`) holds one rule]
+            let rs = RuleSet { mode: Match::All, rules: vec![nest(1), nest(depth)] };
+            let dest: Vec<usize> = if depth == 0 { vec![2] } else { [1].into_iter().chain(std::iter::repeat_n(0, depth - 1)).chain([1]).collect() };
+            let verdict = judge(&rs, &[0], &dest);
+            if group_allowed(depth) {
+                assert_eq!(verdict, Verdict::Moves, "depth {depth}");
+            } else {
+                assert_eq!(verdict, Verdict::Refused(Refusal::TooDeep), "depth {depth}");
+            }
+        }
     }
 }

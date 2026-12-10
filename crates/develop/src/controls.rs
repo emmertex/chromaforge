@@ -140,6 +140,19 @@ impl ControlSpec {
     pub fn clamp(&self, v: f64) -> f64 {
         crate::clamp_finite(v, self.min, self.max, self.default)
     }
+    /// `v` on the control's own steps and inside its range: the one rule every writer of a control's
+    /// value follows (the sliders' drag, wheel, keys and typed values, the histogram drag, MIDI), so a
+    /// value lands on the same step whichever way it was entered. Rounded to the nearest step (a tie
+    /// rounds away from zero), then clamped. A value that is not a number gives the default, as
+    /// [`ControlSpec::clamp`] does; one past either end gives that end (the clamp comes first, so a
+    /// huge value cannot overflow the rounding). A step that is zero, negative or not a number counts
+    /// as `1e-9`, so the division is always defined. Every control's ends are on its steps (a test
+    /// pins it), so the clamp after the rounding only absorbs float noise at an end.
+    pub fn snap(&self, v: f64) -> f64 {
+        let step = self.step.max(1e-9);
+        let on_steps = (self.clamp(v) / step).round() * step;
+        self.clamp(on_steps)
+    }
     pub fn format(&self, v: f64) -> String {
         let s = format!("{:.*}", self.decimals as usize, v);
         if v > 0.0 && self.min < 0.0 { format!("+{s}") } else { s }
@@ -818,5 +831,83 @@ mod tests {
         // a Kelvin range that doesn't contain the centre falls back to linear rather than dividing by zero
         let narrow = ControlSpec { min: 7000.0, max: 9000.0, ..*temp };
         assert_eq!((narrow.position(8000.0), narrow.value_at(0.5)), (0.5, 8000.0));
+    }
+    /// `snap` rounds to the control's steps, clamps to its range, and is defined for every `f64`:
+    /// at, just below and just above a tie and each end; NaN and infinities; a step of zero, a
+    /// negative step and a NaN step.
+    #[test]
+    fn snap_puts_a_value_on_the_steps_inside_the_range() {
+        let blacks = find("light.blacks").unwrap();
+        assert_eq!((blacks.step, blacks.min, blacks.max), (1.0, -100.0, 100.0));
+        // the tie: just below rounds down, at it and just above round up (away from zero)
+        assert_eq!(blacks.snap(20.499999), 20.0);
+        assert_eq!(blacks.snap(20.5), 21.0);
+        assert_eq!(blacks.snap(20.500001), 21.0);
+        assert_eq!(blacks.snap(-20.5), -21.0, "a tie rounds away from zero on the negative side too");
+        // the ends: at, just inside, just outside, far outside
+        assert_eq!(blacks.snap(100.0), 100.0);
+        assert_eq!(blacks.snap(99.6), 100.0);
+        assert_eq!(blacks.snap(100.4), 100.0);
+        assert_eq!(blacks.snap(1e300), 100.0, "a huge value cannot overflow the rounding");
+        assert_eq!(blacks.snap(-1e300), -100.0);
+        assert_eq!(blacks.snap(f64::INFINITY), blacks.default, "infinity is not a number the user typed: the default");
+        assert_eq!(blacks.snap(f64::NEG_INFINITY), blacks.default);
+        assert_eq!(blacks.snap(f64::NAN), blacks.default);
+        // a fractional step keeps its decimals
+        let exposure = find("light.exposure").unwrap();
+        assert!((exposure.snap(0.454) - 0.45).abs() < 1e-12);
+        assert!((exposure.snap(0.456) - 0.46).abs() < 1e-12);
+        // a step that is not usable counts as 1e-9: defined, finite, inside the range
+        for step in [0.0, -1.0, f64::NAN] {
+            let odd = ControlSpec { step, ..*blacks };
+            for v in [-1e9, -3.7, 0.0, 12.34, 1e9] {
+                let s = odd.snap(v);
+                assert!(s.is_finite() && (odd.min..=odd.max).contains(&s), "step {step}, {v} → {s}");
+            }
+            assert!((odd.snap(12.34) - 12.34).abs() < 1e-6, "step {step}: a value stays itself");
+        }
+        // negative zero comes out as zero
+        assert!(blacks.snap(-0.2).is_sign_positive());
+    }
+    /// The first clamp is what keeps a huge value from overflowing the rounding: with the `1e-9` floor
+    /// step, `1e300 / 1e-9` is infinite, which the final clamp alone would turn into the default
+    /// (not the end). Every step below the floor counts as the floor, so those behave alike.
+    #[test]
+    fn snap_clamps_before_it_rounds_so_a_huge_value_reaches_the_end_not_the_default() {
+        let exposure = find("light.exposure").unwrap();
+        assert_ne!(exposure.default, exposure.max);
+        for step in [0.0, -3.0, f64::NAN, 1e-9, 1e-12, f64::MIN_POSITIVE] {
+            let tiny = ControlSpec { step, ..*exposure };
+            assert_eq!(tiny.snap(1e300), exposure.max, "step {step}");
+            assert_eq!(tiny.snap(-1e300), exposure.min, "step {step}");
+            assert_eq!(tiny.snap(f64::MAX), exposure.max, "step {step}");
+            assert_eq!(tiny.snap(f64::MIN), exposure.min, "step {step}");
+        }
+        // a step between 0 and the floor is the floor: the same answers as 1e-9, and the value stays itself
+        let floor = ControlSpec { step: 1e-9, ..*exposure };
+        let below = ControlSpec { step: 1e-12, ..*exposure };
+        for v in [-4.999999999, -0.3333333333, 0.0, 1.2345678901, 4.999999999] {
+            assert_eq!(below.snap(v), floor.snap(v), "{v}");
+            assert!((floor.snap(v) - v).abs() < 1e-8, "{v}");
+        }
+    }
+    /// Every control's steps are usable and its two ends and its default are on them, so the first
+    /// clamp, the rounding and the last clamp of [`ControlSpec::snap`] never disagree about an end: a
+    /// range whose end is not a multiple of its step would make "round, then clamp" (what the sliders
+    /// used to do inline) and `snap` differ for a value near that end.
+    #[test]
+    fn every_controls_ends_and_default_are_on_its_steps() {
+        for spec in CONTROLS {
+            assert!(spec.step.is_finite() && spec.step >= 1e-9, "{}: step {}", spec.id, spec.step);
+            for (what, v) in [("min", spec.min), ("max", spec.max), ("default", spec.default)] {
+                assert!(
+                    (spec.snap(v) - v).abs() <= 1e-9 * v.abs().max(1.0),
+                    "{} {what} {v} is not on its step {}: snaps to {}",
+                    spec.id,
+                    spec.step,
+                    spec.snap(v)
+                );
+            }
+        }
     }
 }

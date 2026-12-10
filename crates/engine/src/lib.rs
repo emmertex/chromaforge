@@ -1365,18 +1365,26 @@ impl Session {
         true
     }
 
-    /// A background save of `presets.json` failed since the last call (its reason, once).
-    pub(crate) fn presets_save_failed(&self) -> Option<String> {
-        self.presets_saver.as_ref().and_then(presets_save::Saver::take_error)
+    /// What became of the background saves of `presets.json` since the last call (once): a failure
+    /// with its reason, or the newest save landing ([`presets_save::Saver::take_outcome`]).
+    pub(crate) fn presets_save_outcome(&self) -> Option<presets_save::Outcome> {
+        self.presets_saver.as_ref().and_then(presets_save::Saver::take_outcome)
     }
 
-    /// Wait (bounded) for a background `presets.json` save in progress.
-    pub(crate) fn flush_presets(&self) {
-        if let Some(s) = &self.presets_saver
-            && !s.flush(std::time::Duration::from_secs(20))
-        {
+    /// [`Session::presets_save_outcome`] would report something (cheap).
+    pub(crate) fn presets_save_outcome_ready(&self) -> bool {
+        self.presets_saver.as_ref().is_some_and(presets_save::Saver::outcome_ready)
+    }
+
+    /// Wait (bounded) for a background `presets.json` save in progress. Whether none is running
+    /// any more (always true without a saver).
+    pub(crate) fn flush_presets(&self) -> bool {
+        let Some(s) = &self.presets_saver else { return true };
+        let done = s.flush(presets_save::flush_wait());
+        if !done {
             log::warn!("presets: the background save is taking long; not waiting for it");
         }
+        done
     }
 
     pub fn commands(&self) -> Vec<CommandInfo> {
