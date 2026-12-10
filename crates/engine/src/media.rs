@@ -1581,6 +1581,7 @@ impl RenderJob {
     /// the photo's settings keep ([`Session::model_input_job`]). The graphics card's demosaic and render differ
     /// from the processor's by a level here and there, and which of the two makes a picture depends on how busy
     /// the card is, so each import of a photo found its faces slightly differently (issue #1938).
+    #[cfg(any(feature = "sam", test))]
     pub(crate) fn run_for_edits(mut self) -> RenderResult {
         lcc_gpu::on_cpu(|| {
             // (not the shared decode: another job may be making that one on the graphics card)
