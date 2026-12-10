@@ -86,8 +86,16 @@ fn partial_reads_describe_raws_as_whole_files_do() {
                 if loaded.total() * 4 > file.len() as u64 {
                     eprintln!("{name}: read {:.0} %", loaded.total() as f64 * 100.0 / file.len() as f64);
                 }
+                // (past the embedded preview, which a header plan reads whole: a Sigma fp L DNG's is a 28 MB JPEG)
+                let preview_len = preview.as_ref().map_or(0, |p| p.len() as u64);
                 if matches!(format.as_str(), "Cr3" | "Dng") && file.len() > 8 << 20 {
-                    assert!(loaded.total() * 4 < file.len() as u64, "{name}: read {} of {} bytes", loaded.total(), file.len());
+                    let past_preview = loaded.total().saturating_sub(preview_len);
+                    assert!(
+                        past_preview * 4 < file.len() as u64,
+                        "{name}: read {} of {} bytes ({preview_len} of them its preview)",
+                        loaded.total(),
+                        file.len()
+                    );
                 }
                 true
             }
