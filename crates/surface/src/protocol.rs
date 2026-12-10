@@ -1,39 +1,25 @@
-//! The surface protocol's pairing: a client asks, the user approves in Settings ▸ Controls after
-//! checking the code both sides show, and the client gets a token it presents from then on.
-//! Only a SHA-256 of each token is stored (`control-surfaces.json` → `paired`).
-//!
-//! Message shapes and the method list are in `docs/control-surfaces.md`.
-
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::settings::{PairedClient, SurfaceSettings};
 
-/// The protocol version this the app speaks.
 pub const PROTOCOL: u32 = 1;
-/// A pairing request not answered within this time is dropped (ms).
 pub const REQUEST_TTL_MS: f64 = 10.0 * 60.0 * 1000.0;
-/// At most this many requests wait at once (one per client).
 pub const MAX_PENDING: usize = 4;
-/// Client ids and names are cut to this many characters.
 pub const MAX_NAME: usize = 64;
 
-/// Where a pairing request stands.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum PairState {
-    /// Waiting for the user; `code` is shown on both sides.
     Pending {
         code: String,
     },
-    /// Approved: the client keeps `token` (given out once).
     Approved {
         token: String,
     },
     Denied,
 }
 
-/// A request waiting in Settings ▸ Controls.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairRequest {
@@ -47,7 +33,6 @@ pub struct PairRequest {
     state: PairState,
 }
 
-/// Pending pairing requests (in memory; they don't survive a restart).
 #[derive(Clone, Debug, Default)]
 pub struct Pairing {
     requests: Vec<PairRequest>,
@@ -55,22 +40,18 @@ pub struct Pairing {
     counter: u64,
 }
 
-/// Lowercase hex.
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// SHA-256 of a token, hex.
 pub fn token_hash(token: &str) -> String {
     hex(&Sha256::digest(token.as_bytes()))
 }
 
-/// Compare without stopping at the first difference.
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// The paired client a token belongs to.
 pub fn verify<'a>(settings: &'a SurfaceSettings, token: &str) -> Option<&'a PairedClient> {
     if token.is_empty() || token.len() > 256 {
         return None;
@@ -85,13 +66,11 @@ pub fn verify<'a>(settings: &'a SurfaceSettings, token: &str) -> Option<&'a Pair
     found
 }
 
-/// `s` cut to `MAX_NAME` characters, control characters removed.
 pub fn clean(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(MAX_NAME).collect::<String>().trim().to_string()
 }
 
 impl Pairing {
-    /// `seed`: unpredictable bytes from the host (codes and tokens are derived from it).
     pub fn new(seed: &[u8]) -> Pairing {
         Pairing { requests: Vec::new(), seed: seed.to_vec(), counter: 0 }
     }
@@ -105,17 +84,14 @@ impl Pairing {
         h.finalize().into()
     }
 
-    /// Requests waiting for the user.
     pub fn waiting(&self) -> impl Iterator<Item = &PairRequest> {
         self.requests.iter().filter(|r| matches!(r.state, PairState::Pending { .. }))
     }
 
-    /// Drop requests older than [`REQUEST_TTL_MS`].
     pub fn expire(&mut self, now_ms: u64) {
         self.requests.retain(|r| (now_ms.saturating_sub(r.created_ms) as f64) < REQUEST_TTL_MS);
     }
 
-    /// A client asks to pair (`surface.pair {client, name}`): its open request, or a new one.
     pub fn ask(&mut self, client: &str, name: &str, now_ms: u64) -> Result<PairRequest, String> {
         self.expire(now_ms);
         let client = clean(client);
@@ -137,7 +113,6 @@ impl Pairing {
         Ok(req)
     }
 
-    /// Where request `id` stands (`surface.pair {request}`); an approved token is handed out once.
     pub fn poll(&mut self, id: &str, now_ms: u64) -> Option<PairState> {
         self.expire(now_ms);
         let i = self.requests.iter().position(|r| r.request == id)?;
@@ -148,7 +123,6 @@ impl Pairing {
         Some(state)
     }
 
-    /// The user approved request `id`: a token for the client, its hash saved in `settings`.
     pub fn approve(&mut self, id: &str, settings: &mut SurfaceSettings, now_s: u64) -> Result<String, String> {
         let i =
             self.requests.iter().position(|r| r.request == id && matches!(r.state, PairState::Pending { .. })).ok_or("no such pairing request")?;
@@ -167,16 +141,11 @@ impl Pairing {
         Ok(token)
     }
 
-    /// Trust a local client without asking (a plugin the app installed or found installed for
-    /// this user): a new token, its hash saved in `settings` (any earlier token of the client
-    /// stops working). The host hands the token to the plugin through a file only this user can
-    /// read; the port stays loopback-only and the token stays required.
     pub fn trust(&mut self, client: &str, name: &str, settings: &mut SurfaceSettings, now_s: u64) -> String {
         let client = clean(client);
         let token = hex(&self.random(b"trust"));
         settings.paired.retain(|c| c.client != client);
         settings.paired.push(PairedClient { client: client.clone(), name: clean(name), token_sha256: token_hash(&token), approved_at: now_s });
-        // a request the client may have left waiting is answered by the token instead
         self.requests.retain(|r| r.client != client);
         token
     }
@@ -227,12 +196,10 @@ mod tests {
         assert_eq!(verify(&s, &token).map(|c| c.client.as_str()), Some("logi-plugin"));
         assert!(verify(&s, "wrong").is_none());
         assert!(verify(&s, "").is_none());
-        // re-pairing the same client replaces its token
         let r2 = p.ask("logi-plugin", "", 5).unwrap();
         let t2 = p.approve(&r2.request, &mut s, 101).unwrap();
         assert_eq!(s.paired.len(), 1);
         assert!(verify(&s, &token).is_none() && verify(&s, &t2).is_some());
-        // the settings file keeps it
         let back = SurfaceSettings::from_json(&s.to_json()).unwrap();
         assert!(verify(&back, &t2).is_some());
     }

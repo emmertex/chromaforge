@@ -247,7 +247,6 @@ enum Phase {
 pub struct Playback {
     settings: PlaybackSettings,
     photos: Vec<PhotoId>,
-    /// This pass's order (indices into `photos`).
     order: Vec<usize>,
     /// Index into `order` of the photo up now (the last one while the ending is up).
     pos: usize,
@@ -261,7 +260,6 @@ pub struct Playback {
     started: f64,
     /// The slide fading out (until the transition ends).
     from: Option<Item>,
-    /// Paused at this time.
     paused_at: Option<f64>,
     ended: bool,
     /// The next slide was due but not ready at the last tick.
@@ -277,7 +275,6 @@ fn splitmix(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Fisher–Yates shuffle of `v` with `seed`.
 fn shuffle(v: &mut [usize], seed: u64) {
     let mut st = seed;
     for i in (1..v.len()).rev() {
@@ -405,7 +402,6 @@ impl Playback {
         }
     }
 
-    /// The title screen up now, if one is.
     pub fn title(&self) -> Option<Title> {
         self.current().title()
     }
@@ -443,7 +439,6 @@ impl Playback {
         self.settings.fade_duration.min(self.duration(item))
     }
 
-    /// When the next slide is due.
     pub fn due(&self) -> f64 {
         self.started + self.duration(self.current())
     }

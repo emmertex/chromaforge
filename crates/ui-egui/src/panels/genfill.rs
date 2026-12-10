@@ -1,11 +1,3 @@
-//! Generative fill in the UI (`docs/generative-fill.md`): the Remove panel's Generative section
-//! (the services set up, prompt, variations, the estimate, Generate, the variation picker,
-//! warnings and a failed generation with Retry), the short consent dialog before a service is
-//! first used, Settings → Generative Fill (a card per service, your own API keys, consent), and
-//! the spinner on the photo while a spot is generating.
-//!
-//! Nothing is sent until Generate is clicked, and never to a provider whose terms the user has
-//! not accepted in the consent dialog, which shows the crop that will be uploaded.
 
 use crate::json_ext::JsonExt as _;
 use egui::RichText;
@@ -15,32 +7,22 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
 
-/// Remove panel choices that are not develop settings (the remembered ones are in
-/// [`crate::state::UiState`]: `genfill_provider`, `genfill_variations`).
 #[derive(Clone, Default)]
 pub struct GenfillUi {
     pub prompt: String,
-    /// What Generate would send for (photo, spot, provider, variations, stroke), from `genfill.plan`.
     pub plan: Option<(u64, Value)>,
-    /// The API key being typed in Settings, per provider (never shown back: a password field).
     pub key_input: std::collections::BTreeMap<String, String>,
-    /// The consent dialog's preview of the crop: (dialog key, texture, size).
     pub preview: Option<(u64, egui::TextureHandle, [usize; 2])>,
-    /// `genfill.providers`, and when it was read ([`providers`]).
     pub providers: Option<(std::time::Instant, Vec<Value>)>,
-    /// `genfill.results` of a photo, when it was read and for what ([`not_on_photo`]).
     pub results: Option<(std::time::Instant, u64, Vec<Value>)>,
 }
 
-// (no derived Debug: a key being typed must never end up in a debug dump)
 impl std::fmt::Debug for GenfillUi {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GenfillUi").field("prompt", &self.prompt).finish_non_exhaustive()
     }
 }
 
-/// The providers and their key and consent status. Reading them reads the keys and consent files,
-/// so the panel (drawn every frame, at the pointer's rate while painting) keeps them for a second.
 fn providers(app: &mut LccApp) -> Vec<Value> {
     if let Some((at, list)) = &app.ui.genfill.providers
         && at.elapsed() < std::time::Duration::from_secs(1)
@@ -53,13 +35,10 @@ fn providers(app: &mut LccApp) -> Vec<Value> {
     list
 }
 
-/// Whether the Remove tool is in Generative mode (Tools ▸ Remove Options ▸ Use Generative AI is ticked).
 pub fn generative_on(app: &LccApp) -> bool {
     app.ui.right == crate::state::RightPanel::Remove && app.ui.tool == "generate"
 }
 
-/// `remove.useGenerative {on?}`: switch the Remove tool between Generative and Remove (no `on` toggles). Turning it on
-/// opens the Remove panel; with no service set up it opens Settings ▸ Generative Fill instead and changes nothing else.
 pub fn use_generative(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("remove.useGenerative: no photo".into());
@@ -81,13 +60,10 @@ pub fn use_generative(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"on": on, "setup": false}))
 }
 
-/// Whether Tools ▸ Remove Options ▸ Detect Objects is ticked.
 pub fn detect_objects_on(app: &LccApp) -> bool {
     app.ui.remove_detect_objects
 }
 
-/// `remove.detectObjects {on?}`: Remove ▸ Detect Objects (no `on` toggles). While it is on, a Remove stroke is a prompt
-/// for the object segmenter (SAM) rather than the area to remove; it opens the Remove panel on the Remove tool.
 pub fn detect_objects(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     if app.session.active().is_none() {
         return Err("remove.detectObjects: no photo".into());
@@ -109,11 +85,8 @@ pub fn detect_objects(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"on": on}))
 }
 
-/// The generated fills in the library for `photo` that no spot keeps (each one paid for). Reading them lists a
-/// folder, so the panel keeps the answer for a couple of seconds.
 fn not_on_photo(app: &mut LccApp, photo: lcc_catalog::PhotoId) -> Vec<Value> {
     let fresh = |at: &std::time::Instant| at.elapsed() < std::time::Duration::from_secs(2);
-    // read again at once when the photo or its spots' fills change
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -135,7 +108,6 @@ fn not_on_photo(app: &mut LccApp, photo: lcc_catalog::PhotoId) -> Vec<Value> {
     list.into_iter().filter(|r| r["spot"].is_null()).collect()
 }
 
-/// "5 min ago", "3 h ago", "2 days ago" for a time in seconds since 1970.
 fn ago(made: u64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let s = now.saturating_sub(made);
@@ -147,8 +119,6 @@ fn ago(made: u64) -> String {
     }
 }
 
-/// Fills generated for this photo that are not on it any more (their spot was deleted, or they were made before
-/// spots kept every generation): each one can be put back. Paid results are never thrown away.
 fn earlier_fills(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let Some(photo) = app.session.active() else { return };
     let list = not_on_photo(app, photo);
@@ -181,18 +151,15 @@ fn earlier_fills(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// The provider's short name ("OpenAI" of "OpenAI (GPT Image)").
 fn short_name(p: &Value) -> String {
     let name = p["name"].as_str().unwrap_or_default();
     name.split(" (").next().unwrap_or(name).to_string()
 }
 
-/// The provider to use: the one last chosen while it has a key, else the first with a key.
 fn current(app: &LccApp, configured: &[Value]) -> Option<Value> {
     configured.iter().find(|p| p["id"] == app.ui.genfill_provider.as_str()).or_else(|| configured.first()).cloned()
 }
 
-/// The last generation's error, if it failed (cancelling is not a failure).
 fn last_error(app: &LccApp) -> Option<String> {
     match &app.session.genfill.last {
         Some(Err(e)) if e != "cancelled" => Some(e.clone()),
@@ -204,12 +171,10 @@ fn percent(v: &Value) -> String {
     format!("{:.0}", v.as_f64().unwrap_or(1.0) * 100.0)
 }
 
-/// The Generative section of the Remove panel, for spot `index` (selected) or the next one painted.
 pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, lcc_develop::Spot)>) {
     let t = Tokens::get(ui.ctx());
     let configured: Vec<Value> = providers(app).into_iter().filter(|p| p["configured"] == true).collect();
     ui.label(RichText::new(crate::i18n::tr("Generative Fill")).font(t.semibold(12.5)).color(t.text));
-    // only services with a key show here; Settings → Generative Fill sets them up
     let Some(current) = current(app, &configured) else {
         ui.label(
             RichText::new(crate::i18n::tr(
@@ -247,7 +212,6 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
     if r.committed() {
         app.ui.genfill.plan = None;
     }
-    // each variation is a paid result: 1 unless the user asks for more (remembered)
     let usd_each = current.field("usdPerImage").as_f64().unwrap_or(0.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(crate::i18n::tr("Variations")).color(t.text_label));
@@ -273,7 +237,6 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         return;
     };
     let Some(photo) = app.session.active() else { return };
-    // the estimate, refreshed when what it depends on changes
     let n = app.ui.genfill_variations.clamp(1, 4);
     let key = {
         use std::hash::{Hash, Hasher};
@@ -293,7 +256,6 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         app.ui.genfill.plan = Some((key, p));
     }
     let plan = app.ui.genfill.plan.as_ref().map(|(_, p)| p.clone()).unwrap_or_default();
-    // an area too large for one request can't be generated (it is never sent in pieces)
     let refused = plan.field("error").as_str().map(str::to_string);
     if let Some(e) = &refused {
         let r = ui.add(egui::Label::new(RichText::new(crate::i18n::tr(e)).size(11.0).color(t.caution)).wrap());
@@ -329,7 +291,6 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
         if running {
             let st = app.session.execute("genfill.status", &json!({})).unwrap_or_default();
             ui.spinner();
-            // "n of m" only for several requests (tiles, variations)
             let total = st.field("total").as_u64().unwrap_or(0);
             let text = if total > 1 {
                 crate::i18n::tr_format!("Generating… {} of {}", st.field("done"), total)
@@ -358,9 +319,7 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
                 .color(t.text_dim),
         );
     }
-    // the variations of a generated spot, and what to know about it
     if let Some(g) = &sp.generated {
-        // every result of every generation (Generate Again keeps the earlier, paid ones)
         let (results, result) = g.results();
         if results > 1 {
             ui.horizontal(|ui| {
@@ -408,8 +367,6 @@ pub fn remove_section(app: &mut LccApp, ui: &mut egui::Ui, spot: Option<(usize, 
     earlier_fills(app, ui, &t);
 }
 
-/// A failed generation: what went wrong, Retry (for spot `retry`) and Dismiss. It stays until
-/// dismissed or the next generation, so a failure is never missed.
 fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: Option<(usize, &Value)>) {
     let Some(e) = last_error(app) else { return };
     egui::Frame::new().stroke(egui::Stroke::new(1.0, t.caution)).corner_radius(4.0).inner_margin(6.0).show(ui, |ui| {
@@ -430,8 +387,6 @@ fn error_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, retry: Option<(usi
     });
 }
 
-/// Generate: straight away when the provider is set up and agreed to; else the consent dialog
-/// (which shows what is sent) or a pointer to Settings for the key.
 fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Value) {
     let pid = provider["id"].as_str().unwrap_or("openai").to_string();
     if provider["configured"] != true {
@@ -452,16 +407,12 @@ fn generate(app: &mut LccApp, ctx: &egui::Context, index: usize, provider: &Valu
     start(app, ctx, &pid, index, &prompt, variations);
 }
 
-/// Send the generation (consent and key are in place). A refusal before anything is sent (no
-/// key, one already running) shows like a failed generation, with Retry.
 pub fn start(app: &mut LccApp, ctx: &egui::Context, provider: &str, index: usize, prompt: &str, variations: u32) {
     if let Err(e) = send(app, provider, index, prompt, variations) {
         app.toast_error(ctx, crate::i18n::tr_format!("Generative Fill failed: {e}", e = e));
     }
 }
 
-/// [`start`] without the toast (the consent dialog's Generate): the error is also kept for the
-/// Remove panel's Retry.
 pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, variations: u32) -> Result<Value, String> {
     app.session.genfill.last = None;
     app.run("spot.generate", json!({"index": index, "provider": provider, "prompt": prompt, "variations": variations})).map_err(|e| {
@@ -471,8 +422,6 @@ pub fn send(app: &mut LccApp, provider: &str, index: usize, prompt: &str, variat
     })
 }
 
-/// The consent dialog's body, short and calm: the crop that is sent, its size and the cost. The
-/// service's data policy and provenance marks are behind Details.
 pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: usize, prompt: &str, variations: u32) {
     let t = Tokens::get(ui.ctx());
     let list = providers(app);
@@ -482,13 +431,11 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
         .session
         .execute("genfill.plan", &json!({"index": index, "provider": provider, "variations": variations, "prompt": prompt}))
         .unwrap_or_else(|e| json!({"error": e.to_string()}));
-    // the crop as it will be sent (from the preview-size picture: the real one has full resolution)
     let key = (index as u64) << 32 ^ provider.len() as u64 ^ app.session.active().map_or(0, |i| i.0.rotate_left(7));
     if app.ui.genfill.preview.as_ref().is_none_or(|(k, ..)| *k != key)
         && let Some(id) = app.session.active()
         && let Ok((w, h, rgb, mask)) = app.session.genfill_preview_by_id(id, index, provider)
     {
-        // the area to fill lightly tinted, so it is clear what the service is asked to change
         let rgba: Vec<u8> = rgb
             .as_chunks::<3>()
             .0
@@ -526,7 +473,6 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
                 .color(t.text_label),
         );
     }
-    // a warning only when it matters
     if plan.field("soft") == true {
         ui.label(
             RichText::new(crate::i18n::tr_format!(
@@ -538,7 +484,6 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
             .color(t.caution),
         );
     }
-    // a service that may train on what it gets: said up front, not only in Details
     if p.field("policy").field("trainsByDefault") == true
         && let Some(c) = p.field("caveat").as_str().filter(|c| !c.is_empty())
     {
@@ -577,7 +522,6 @@ pub fn consent_body(app: &mut LccApp, ui: &mut egui::Ui, provider: &str, index: 
     });
 }
 
-/// What a service is good and less good at, in plain words, for its card in Settings (by id).
 fn strengths(id: &str) -> (&'static str, &'static str) {
     match id {
         "openai" => (
@@ -600,7 +544,6 @@ fn strengths(id: &str) -> (&'static str, &'static str) {
     }
 }
 
-/// A service's card: what it is good at, its weak spots, size, price, training and marks.
 fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
     let (good, weak) = strengths(p["id"].as_str().unwrap_or_default());
     let row = |ui: &mut egui::Ui, label: &str, text: String| {
@@ -644,7 +587,6 @@ fn provider_card(ui: &mut egui::Ui, t: &Tokens, p: &Value) {
     }
 }
 
-/// Settings → Generative Fill: a card per service, your own API keys and consent.
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading_help(ui, t, "Generative Fill", "genfill");
     super::settings::hint(
@@ -693,7 +635,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
                         Err(e) => app.toast_error(ui.ctx(), e),
                     }
                 }
-                // the typed key is not kept in the UI
                 app.ui.genfill.key_input.remove(&id);
             }
             if p.field("keySource") == "settings"
@@ -725,8 +666,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// Crop ▸ Fill Edges ▸ Generative (issue #861): fill the crop's area past the photo with the service last chosen that
-/// has a key; with none set up, or its terms not accepted yet, Settings → Generative Fill says how.
 pub fn fill_edges(app: &mut LccApp, ctx: &egui::Context) {
     let list = providers(app);
     let configured: Vec<Value> = list.into_iter().filter(|p| p.field("configured") == true).collect();
@@ -751,7 +690,6 @@ pub fn fill_edges(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Apply a finished background generation and say how it went (every frame; cheap when idle).
 pub fn frame(app: &mut LccApp, ctx: &egui::Context) {
     if app.session.edge_fill.running() {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -781,16 +719,12 @@ pub fn frame(app: &mut LccApp, ctx: &egui::Context) {
             app.toast(ctx, msg);
             ctx.request_repaint();
         }
-        // (the Remove panel keeps the error, with Retry, until it is dismissed)
         Some(Err(e)) if e == "cancelled" => app.toast(ctx, crate::i18n::tr("Generative Fill cancelled")),
         Some(Err(e)) => app.toast_error(ctx, crate::i18n::tr_format!("Generative Fill failed: {e}", e = e)),
         None => {}
     }
 }
 
-/// On the photo while a spot is generating: a spinner and "Generating…" over the area, so it is
-/// clear the result is on its way (the photo shows through until it arrives; the outline is the
-/// Remove tool's own). `screen` maps normalized photo coordinates to the screen.
 pub fn canvas(
     app: &LccApp,
     ui: &egui::Ui,
@@ -806,7 +740,6 @@ pub fn canvas(
     let pts: Vec<egui::Pos2> = sp.points.iter().map(|p| screen(*p)).collect();
     let Some(first) = pts.first() else { return };
     let c = pts.iter().fold(egui::Rect::from_min_max(*first, *first), |r, p| r.union(egui::Rect::from_min_max(*p, *p))).center();
-    // a turning arc on a dark disc
     let rad = 14.0;
     let turn = ui.input(|i| i.time) as f32 * 4.0;
     let arc: Vec<egui::Pos2> = (0..=24)

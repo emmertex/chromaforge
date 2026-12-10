@@ -526,7 +526,6 @@ pub(crate) mod tests {
         let note = |at: u32| {
             // The plain IFD: entry count, one or two 12-byte entries and the next-IFD pointer, then the
             // out-of-line values (CameraSettings, then the lens name when present).
-            // pointer, then the out-of-line values (CameraSettings, then the lens name when present).
             let settings_at = at + 2 + 12 * (1 + lens.is_some() as u32) + 4;
             let name_at = settings_at + 60;
             let mut v = Vec::new();

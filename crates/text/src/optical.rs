@@ -1,52 +1,30 @@
-//! Optical kerning (Photoshop's Character panel › Kerning › Optical): pair spacing computed from
-//! the glyph outlines instead of the font's kerning table.
-//!
-//! Every glyph gets a horizontal *profile*: at [`SAMPLES`] heights across the em, the distance
-//! from the start of its advance to its leftmost ink and from its rightmost ink to the end of its
-//! advance (em units, size independent, cached per face and glyph). For a pair, the gap at each
-//! height is the right distance of the first glyph plus the left distance of the second. Two
-//! features describe a pair: its closest approach and the mean white space beyond it (capped,
-//! so open counters and overhangs count only so far). The kerning is a linear function of how
-//! those differ from the font's own "oo" pair, plus a size term (Photoshop spaces small type
-//! looser). The coefficients were fitted (least squares) to Photoshop 2026's optical kerning of
-//! 94 pairs in each of Arial, Georgia, Times New Roman and Verdana at 100 pt, and the size term to
-//! 12/24/48 pt; the residual is about 8/1000 em RMS for the sans and Georgia, 17 for Times (see
-//! the tests). Clean-room: only Photoshop's output positions were observed.
-
 use std::collections::HashMap;
 
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::{GlyphId, MetadataProvider};
 
-/// Number of sampled heights per glyph.
 pub const SAMPLES: usize = 48;
-/// Sampled band, em units above the baseline.
 const Y_LO: f32 = -0.25;
 const Y_HI: f32 = 1.0;
 
-/// Left/right side distances at each sampled height (em); `None` where the glyph has no ink.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     pub left: [Option<f32>; SAMPLES],
     pub right: [Option<f32>; SAMPLES],
-    /// Advance width (em).
     pub advance: f32,
 }
 
 impl Profile {
-    /// Whether the glyph has any ink (spaces don't).
     pub fn is_empty(&self) -> bool {
         self.left.iter().all(Option::is_none)
     }
 }
 
-/// Height of sample `i` (em).
 pub fn sample_y(i: usize) -> f32 {
     Y_LO + (Y_HI - Y_LO) * (i as f32 + 0.5) / SAMPLES as f32
 }
 
-/// Line segments of a flattened outline (font units).
 #[derive(Default)]
 struct Flatten {
     segs: Vec<[f32; 4]>,
@@ -94,7 +72,6 @@ impl OutlinePen for Flatten {
     }
 }
 
-/// Computes the profile of glyph `gid` (`None` if the font or glyph can't be read).
 pub fn profile(font: &skrifa::FontRef<'_>, coords: &[NormalizedCoord], gid: u32) -> Option<Profile> {
     let loc = LocationRef::new(coords);
     let upem = f32::from(font.metrics(Size::unscaled(), loc).units_per_em);
@@ -125,23 +102,15 @@ pub fn profile(font: &skrifa::FontRef<'_>, coords: &[NormalizedCoord], gid: u32)
     Some(Profile { left, right, advance })
 }
 
-/// Band of heights used for pair gaps (em above the baseline).
 const BAND: (f32, f32) = (-0.1, 1.0);
-/// How far (em) beyond the closest approach a gap still counts as white space.
 const DEPTH: f32 = 0.04;
-/// Closest approaches above this (em) stop opening the pair further.
 const NEAR: f32 = 0.1;
-/// Fitted coefficients (see the module docs): intercept, closest approach, white space beyond
-/// it, saturated closest approach.
 const C0: f32 = -0.0033;
 const C_MIN: f32 = 0.5384;
 const C_EXCESS: f32 = 0.5526;
 const C_NEAR: f32 = -0.1612;
-/// Optical kerning never moves a pair further than this (1/1000 em).
 const LIMIT: f32 = 400.0;
 
-/// Shape features of a pair: closest approach and mean white space beyond it (capped at
-/// [`DEPTH`]), em. `None` when the glyphs share no inked height inside the band.
 pub fn pair_features(l: &Profile, r: &Profile) -> Option<(f32, f32)> {
     let mut gaps = [0.0f32; SAMPLES];
     let mut n = 0;
@@ -161,9 +130,6 @@ pub fn pair_features(l: &Profile, r: &Profile) -> Option<(f32, f32)> {
     Some((min, excess))
 }
 
-/// Photoshop's optical kerning is looser at small sizes: pairs open by about
-/// 11 × ln(95 / size) thousandths of an em below 95 pt (measured at 12, 24, 48, 96 and 100 pt;
-/// flat below 15 pt here, where the measurements level off).
 pub fn size_adjust(size_pt: f32) -> f32 {
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return 0.0;
@@ -171,16 +137,12 @@ pub fn size_adjust(size_pt: f32) -> f32 {
     11.0 * (95.0 / size_pt.clamp(15.0, 95.0)).ln()
 }
 
-/// Optical kerning (1/1000 em) of a pair with features `f`, for a font whose "oo" pair has
-/// features `reference`, at 95 pt and above (see [`size_adjust`]).
 pub fn kern_from_features(f: (f32, f32), reference: (f32, f32)) -> f32 {
     let k = C0 + C_MIN * (reference.0 - f.0) + C_EXCESS * (reference.1 - f.1) + C_NEAR * (reference.0.min(NEAR) - f.0.min(NEAR));
     let k = k * 1000.0;
     if k.is_finite() { k.clamp(-LIMIT, LIMIT) } else { 0.0 }
 }
 
-/// Per-font cache of glyph profiles and reference features. Keyed by the caller's font id
-/// (parley's blob id plus face index) and variation coordinates.
 #[derive(Default)]
 pub struct Cache {
     profiles: HashMap<(u64, u32), Option<Profile>>,
@@ -188,7 +150,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    /// Entries kept before the cache is cleared (bounds memory with many fonts).
     const MAX_PROFILES: usize = 50_000;
 
     fn font_key(font_id: u64, index: u32, coords: &[NormalizedCoord]) -> u64 {
@@ -208,7 +169,6 @@ impl Cache {
         self.profiles.entry((fk, gid)).or_insert_with(|| profile(font, coords, gid)).clone()
     }
 
-    /// Features of the font's "oo" pair (its own idea of round-to-round spacing).
     fn reference(&mut self, fk: u64, font: &skrifa::FontRef<'_>, coords: &[NormalizedCoord]) -> Option<(f32, f32)> {
         if let Some(r) = self.reference.get(&fk) {
             return *r;
@@ -222,8 +182,6 @@ impl Cache {
         r
     }
 
-    /// Optical kerning of glyphs `left`, `right` of one face in 1/1000 em, or `None` when it
-    /// doesn't apply (spaces, glyphs that share no inked height, unreadable fonts).
     pub fn pair(&mut self, font_id: u64, data: &[u8], index: u32, coords: &[NormalizedCoord], left: u32, right: u32) -> Option<f32> {
         let font = skrifa::FontRef::from_index(data, index).ok()?;
         let fk = Self::font_key(font_id, index, coords);
@@ -238,9 +196,6 @@ impl Cache {
 mod tests {
     use super::*;
 
-    /// Text set in Photoshop 2026 at 100 pt with Kerning › Optical; `PHOTOSHOP` holds the
-    /// kerning Photoshop applied after each character (1/1000 em: optical positions minus the
-    /// unkerned ones, read from the saved PSDs).
     const SAMPLE: &str = "HHOOHnnoonvAVTAToTyLTWaYoPAFAVaxyrnilHIOHnHoxoxcdbpkkwwAAVVff1471LYTeKOnHeHaHsHtHgHzHkHxHvHwrst";
     #[rustfmt::skip]
     const PHOTOSHOP: [(&str, &str, &[i32]); 4] = [
@@ -250,8 +205,6 @@ mod tests {
         ("Verdana", "/System/Library/Fonts/Supplemental/Verdana.ttf", &[-33, -26, -21, -27, -35, -35, -27, -20, -28, -52, -66, -82, 33, -93, -93, -120, -120, -121, -32, -102, 16, -67, -103, -104, -26, -72, -20, -70, -82, -59, -27, 4, -30, -12, -37, -37, -35, -47, -56, -27, -35, -33, -26, -53, -53, -53, -57, -16, -37, -28, -30, -19, 0, -10, -49, 26, -82, 26, -20, 17, -38, -98, -87, -69, -72, -102, 38, -120, -22, -78, -24, -33, -28, -20, -33, -33, -23, -22, -29, -27, -28, -35, -41, -37, -37, -19, -32, -32, -32, -32, -38, -37, 5, -15]),
     ];
 
-    /// The fitted model against Photoshop's optical kerning (macOS system fonts; skipped where
-    /// they aren't installed). Reports the error per font; fails if it regresses.
     #[test]
     fn optical_matches_photoshop() {
         let chars: Vec<char> = SAMPLE.chars().collect();
@@ -266,7 +219,6 @@ mod tests {
                 let ours = cache.pair(1, &data, 0, &[], g(w[0]), g(w[1])).unwrap_or(0.0);
                 let theirs = ps[i] as f32;
                 fs += f64::from((ours - theirs).powi(2));
-                // Direction agreement on clear cases.
                 if theirs < -40.0 && ours > 0.0 {
                     fneg += 1;
                 }
@@ -277,7 +229,6 @@ mod tests {
             let rms = (fs / ps.len() as f64).sqrt();
             eprintln!("{name}: rms {rms:.1}/1000 em over {} pairs", ps.len());
             assert!(rms < 20.0, "{name}: rms {rms}");
-            // Times' serif stems (kH, kk) are opened by Photoshop and tightened slightly here.
             assert!(fneg + fpos <= 2, "{name}: {} pairs kerned the wrong way", fneg + fpos);
             sum += fs;
             n += ps.len();

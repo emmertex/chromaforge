@@ -1,7 +1,3 @@
-// Generated from assets/surface-icons (the TactileBridge icon pack). Keep sorted by name.
-// Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT.
-
-/// (name, SVG) of every icon, sorted by name.
 pub(crate) static ICONS: &[(&str, &str)] = &[
     ("add-color-readout", include_str!("../../../assets/surface-icons/add-color-readout.svg")),
     ("aperture-down", include_str!("../../../assets/surface-icons/aperture-down.svg")),

@@ -71,7 +71,6 @@ pub struct TitleScreen {
     /// The screen's background colour.
     pub color: [u8; 3],
     pub content: TitleContent,
-    /// The text drawn with [`TitleContent::Text`].
     pub text: String,
     /// Draw the plate or text in [`Self::text_color`] (off: in the identity plate's colour).
     /// An image plate keeps its own colours.

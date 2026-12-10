@@ -1,14 +1,6 @@
-//! Point prompts (SAM 3's interactive "tracker" head, SAM 2 style): a prompt encoder for
-//! positive/negative clicks and a two-way-transformer mask decoder over the image features.
-//!
-//! The same module serves SAM 2 (`Sam2PromptEncoder` + `Sam2MaskDecoder`, which SAM 3's tracker
-//! reuses unchanged): only the input side and the embedding grid differ
-//! ([`Tracker::with_geometry`]).
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
-//! the Python/PyTorch SAM 3 and SAM 2 code of Hugging Face Transformers (`models/sam3_tracker/modeling_sam3_tracker.py`,
+
 //! `models/sam2/modeling_sam2.py`), Copyright The HuggingFace
-//! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
 use candle_core::{DType, Device, IndexOp, Module, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, ConvTranspose2d, ConvTranspose2dConfig, LayerNorm, VarBuilder};
@@ -19,20 +11,18 @@ use crate::{Result, nn::to_vec};
 
 const HIDDEN: usize = 256;
 const MASK_TOKENS: usize = 4;
-/// Low-resolution mask side of SAM 3 (4 × the 72 grid).
+
 pub const LOW_RES: usize = 288;
 
-/// The image features the decoder needs, computed once per image.
 pub struct Features {
-    /// Level 2 (72 × 72, 256 channels).
+
     pub image: Tensor,
-    /// `conv_s0`(level 0): `[1, 32, 288, 288]`.
+
     pub s0: Tensor,
-    /// `conv_s1`(level 1): `[1, 64, 144, 144]`.
+
     pub s1: Tensor,
 }
 
-/// One click: position normalized to the image (0..1), and whether it includes or excludes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Click {
     pub x: f32,
@@ -40,17 +30,14 @@ pub struct Click {
     pub positive: bool,
 }
 
-/// A predicted mask: low-resolution logits (4 × the grid per side) over the (squared) model
-/// input, and its quality.
 pub struct Prediction {
     pub logits: Vec<f32>,
     pub iou: f32,
     pub object_score: f32,
 }
 
-/// Random-Fourier positional encoding of points normalized to 0..1 (`Sam3TrackerPositionalEmbedding`).
 struct Fourier {
-    pe: Vec<f32>, // [2, 128]
+    pe: Vec<f32>,
 }
 
 impl Fourier {
@@ -79,7 +66,6 @@ struct TwoWayBlock {
     skip_first_pe: bool,
 }
 
-/// `Sam3TrackerAttention` on `[1, L, C]` (the point batch of one is folded away).
 fn attn(a: &Attention, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Tensor> {
     a.forward(q, k, v, None)
 }
@@ -102,19 +88,17 @@ impl TwoWayBlock {
     }
 }
 
-/// All four decoder outputs for one prompt: mask 0 is the single-mask output, 1..3 the
-/// alternatives.
 pub struct Decoded {
-    /// `[4, side, side]` logits.
+
     pub masks: Tensor,
-    /// Predicted IoU of each mask.
+
     pub iou: Vec<f32>,
     pub object_score: f32,
 }
 
 pub struct Tracker {
     device: Device,
-    /// Side of the square model input (click coordinates are scaled to it).
+
     image: usize,
     point_pe: Fourier,
     image_pe: Tensor,
@@ -140,13 +124,11 @@ fn read_vec(vb: &VarBuilder, shape: (usize, usize), name: &str) -> Result<Vec<f3
 }
 
 impl Tracker {
-    /// `vb` at `tracker_model` (SAM 3: 1008 input, 72 × 72 grid).
+
     pub fn new(vb: VarBuilder) -> Result<Self> {
         Self::with_geometry(vb, IMAGE, GRID)
     }
 
-    /// `vb` at the module holding `prompt_encoder`, `mask_decoder` and `shared_image_embedding`;
-    /// `image`: side of the model input; `grid`: side of the image-embedding grid (SAM 2: 1024, 64).
     pub fn with_geometry(vb: VarBuilder, image: usize, grid: usize) -> Result<Self> {
         if image == 0 || grid == 0 || grid > 1024 {
             return Err(crate::Error::Model(format!("mask decoder geometry {image} / {grid}")));
@@ -155,7 +137,7 @@ impl Tracker {
         let pe = vb.pp("prompt_encoder");
         let md = vb.pp("mask_decoder");
         let image_fourier = Fourier { pe: read_vec(&vb, (2, HIDDEN / 2), "shared_image_embedding.positional_embedding")? };
-        // image-wide positional embedding: pixel centres of the grid (72 × 72 for SAM 3)
+
         let n = grid;
         let mut grid_pe = Vec::with_capacity(n * n * HIDDEN);
         for r in 0..n {
@@ -215,20 +197,15 @@ impl Tracker {
         })
     }
 
-    /// The decoder's image features from the tracker neck's levels (288, 144, 72 per side).
     pub fn features(&self, levels: &[Tensor]) -> Result<Features> {
         let [l0, l1, l2, ..] = levels else { return Err(crate::Error::Model("tracker needs three feature levels".into())) };
         Ok(Features { image: l2.clone(), s0: self.conv_s0.forward(l0)?, s1: self.conv_s1.forward(l1)? })
     }
 
-    /// Sparse prompt embeddings `[1, n + 1, 256]` (a padding point closes the list).
     pub fn embed_clicks(&self, clicks: &[Click]) -> Result<Tensor> {
         self.embed_prompt(clicks, None)
     }
 
-    /// Sparse prompt embeddings of `clicks` and an optional box (x0, y0, x1, y1, normalized):
-    /// SAM 2 gives a box as two points labelled 2 (top left) and 3 (bottom right) ahead of the
-    /// clicks (`Sam2ImagePredictor._predict`); a padding point closes the list.
     pub fn embed_prompt(&self, clicks: &[Click], rect: Option<[f32; 4]>) -> Result<Tensor> {
         let point_embed = to_vec(&self.point_embed)?;
         let not_a_point = to_vec(&self.not_a_point)?;
@@ -236,7 +213,7 @@ impl Tracker {
         let points: Vec<(f32, f32, usize)> = corners.into_iter().chain(clicks.iter().map(|c| (c.x, c.y, usize::from(c.positive)))).collect();
         let mut rows = Vec::with_capacity((points.len() + 1) * HIDDEN);
         for (x, y, label) in &points {
-            // the reference shifts pixel coordinates (in the square input) by half a pixel
+
             let side = self.image as f32;
             let (x, y) = ((x * side + 0.5) / side, (y * side + 0.5) / side);
             let e = self.point_pe.encode(x, y);
@@ -246,13 +223,10 @@ impl Tracker {
         Ok(Tensor::from_vec(rows, (1, points.len() + 1, HIDDEN), &self.device)?)
     }
 
-    /// Predict masks for `clicks`. `multimask`: the three alternatives (best by predicted IoU is
-    /// returned), else the single-mask output with SAM 2's stability fallback.
     pub fn predict(&self, f: &Features, clicks: &[Click], multimask: bool) -> Result<Prediction> {
         self.predict_prompt(f, clicks, None, multimask)
     }
 
-    /// [`Self::predict`] with an optional box prompt (x0, y0, x1, y1, normalized).
     pub fn predict_prompt(&self, f: &Features, clicks: &[Click], rect: Option<[f32; 4]>, multimask: bool) -> Result<Prediction> {
         let Decoded { masks, iou, object_score } = self.decode_prompt(f, clicks, rect)?;
         let pick = |i: usize| -> Result<Prediction> {
@@ -262,7 +236,7 @@ impl Tracker {
         if multimask {
             return pick(best_multi());
         }
-        // single-mask output unless it is unstable (area changes > 2 % when the threshold moves ±0.05)
+
         let single = masks.i(0)?;
         let inter = single.gt(0.05)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
         let union = single.gt(-0.05)?.to_dtype(DType::F32)?.sum_all()?.to_scalar::<f32>()?;
@@ -270,18 +244,16 @@ impl Tracker {
         if stability >= 0.98 { pick(0) } else { pick(best_multi()) }
     }
 
-    /// Run the decoder for `clicks`: all four masks with their predicted IoU and the object score.
     pub fn decode(&self, f: &Features, clicks: &[Click]) -> Result<Decoded> {
         self.decode_prompt(f, clicks, None)
     }
 
-    /// [`Self::decode`] with an optional box prompt (x0, y0, x1, y1, normalized).
     pub fn decode_prompt(&self, f: &Features, clicks: &[Click], rect: Option<[f32; 4]>) -> Result<Decoded> {
         let sparse = self.embed_prompt(clicks, rect)?;
-        let tokens = Tensor::cat(&[self.output_tokens.unsqueeze(0)?, sparse], 1)?; // [1, T, 256]
-        let image = f.image.broadcast_add(&self.no_mask)?; // dense prompt: "no mask"
+        let tokens = Tensor::cat(&[self.output_tokens.unsqueeze(0)?, sparse], 1)?;
+        let image = f.image.broadcast_add(&self.no_mask)?;
         let (b, c, h, w) = image.dims4()?;
-        let keys = image.flatten_from(2)?.transpose(1, 2)?.contiguous()?; // [1, HW, 256]
+        let keys = image.flatten_from(2)?.transpose(1, 2)?.contiguous()?;
         let (mut q, mut k) = (tokens.clone(), keys);
         for blk in &self.blocks {
             (q, k) = blk.forward(&q, &k, &tokens, &self.image_pe)?;
@@ -293,12 +265,12 @@ impl Tracker {
         let image = k.transpose(1, 2)?.reshape((b, c, h, w))?;
         let up = (self.up1.forward(&image)? + &f.s1)?;
         let up = ln_channels(&up, &self.up_ln)?.gelu_erf()?;
-        let up = (self.up2.forward(&up)? + &f.s0)?.gelu_erf()?; // [1, 32, 288, 288]
+        let up = (self.up2.forward(&up)? + &f.s0)?.gelu_erf()?;
         let (_, uc, uh, uw) = up.dims4()?;
         let hyper = (0..MASK_TOKENS)
             .map(|i| self.hyper.get(i).map_or(Err(crate::Error::Model("hypernetwork".into())), |m| m.forward(&q.i((.., 2 + i, ..))?)))
             .collect::<Result<Vec<_>>>()?;
-        let hyper = Tensor::stack(&hyper, 1)?; // [1, 4, 32]
+        let hyper = Tensor::stack(&hyper, 1)?;
         let masks = hyper.matmul(&up.reshape((b, uc, uh * uw))?)?.reshape((b, MASK_TOKENS, uh, uw))?;
         let iou = to_vec(&self.iou_head.forward(&iou_token)?)?;
         let object_score = to_vec(&self.obj_head.forward(&q.i((.., 0, ..))?)?)?.first().copied().unwrap_or(0.0);
@@ -310,8 +282,6 @@ impl Tracker {
 mod tests {
     use super::*;
 
-    /// SAM 2's box prompt: two corner points (labels 2 and 3) ahead of the clicks and the padding
-    /// point; without a box, the clicks alone. The corners carry their own label embeddings.
     #[test]
     fn a_box_prompt_is_two_labelled_corners_ahead_of_the_clicks() {
         let map = candle_nn::VarMap::new();
@@ -322,7 +292,7 @@ mod tests {
         let boxed = t.embed_prompt(&clicks, Some([0.1, 0.2, 0.6, 0.9])).unwrap();
         assert_eq!(boxed.dims(), &[1, 5, HIDDEN]);
         assert_eq!(t.embed_prompt(&[], Some([0.1, 0.2, 0.6, 0.9])).unwrap().dims(), &[1, 3, HIDDEN]);
-        // the clicks follow the corners unchanged
+
         let plain = to_vec(&t.embed_clicks(&clicks).unwrap()).unwrap();
         let rows = to_vec(&boxed).unwrap();
         assert_eq!(&rows[2 * HIDDEN..], &plain[..]);

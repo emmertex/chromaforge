@@ -1,19 +1,5 @@
-//! The plug-in marketplace: the index the app fetches ([`read_index`]), what it lists
-//! ([`Entry`]), and what the app remembers about it between runs ([`Store`]).
-//!
-//! The index is one JSON file, rebuilt by the marketplace's own repository from each plug-in's
-//! newest release, and fetched as it is now: no version is pinned here. It isn't signed, so
-//! nothing in it is trusted beyond what it shows. What installs is the downloaded file, which must
-//! match the entry's SHA-256, be the plug-in and version the entry names, and pass every check a
-//! hand install passes (the sandbox's module checks, `requires`, the pinned author key).
-//!
-//! ```json
-//! {"format": 1, "generated": "2026-11-23T04:17:09Z", "plugins": [
-//!   {"id": "org.example.geotag", "name": "Geotag", "version": "1.3.0", "kind": "plugin",
-//!    "tier": "vetted", "summary": "Tags photos from a GPX track", "platforms": ["macos", "linux"],
-//!    "url": "https://github.com/example/geotag/releases/download/v1.3.0/geotag.wasm",
-//!    "sha256": "<64 hex digits>", "size": 231700, "permissions": ["catalog", "network"]}]}
-//! ```
+//! Plug-in marketplace index (`read_index`), entries (`Entry`), and local cache (`Store`).
+//! Unsigned index (advisory only); downloaded `.wasm` is verified against sha256, manifest, `requires`, and pinned signer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -25,15 +11,10 @@ use crate::about::{hidden, link_field};
 use crate::manifest::{MAX_REQUIRES, parse_version, valid_id, version_order};
 use crate::permissions::Group;
 
-/// The index format this version reads.
 pub const FORMAT: u64 = 1;
-/// Largest index the host reads.
 pub const MAX_INDEX_BYTES: u64 = 8 * 1024 * 1024;
-/// Most entries read from an index; the rest are counted, not listed.
 pub const MAX_ENTRIES: usize = 4096;
-/// How long a fetched index stands before the automatic update pass fetches it again.
 pub const REFRESH_INTERVAL_SECS: i64 = 24 * 60 * 60;
-/// The platforms an entry may name, in the order they are shown.
 pub const PLATFORMS: &[&str] = &["macos", "windows", "linux", "android", "web"];
 
 const MAX_NAME_CHARS: usize = 100;

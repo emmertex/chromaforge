@@ -1,10 +1,9 @@
-//! Text tokens for slide overlays: `{Filename}`, `{Title}`, `{Caption}`, `{Rating}`, `{Date}`,
-//! `{Camera}`, `{Lens}`, `{ISO}`, `{Exposure}`, `{Aperture}`, `{Focal}`, `{Creator}`, `{Copyright}`,
-//! `{Location}`, `{Sequence}`, `{Total}`. Unknown tokens stay as written so a typo is visible.
+//! Slide-overlay text tokens: `{Filename}`, `{Title}`, … (see [`TOKENS`]). Unknown tokens stay as
+//! written so a typo is visible.
 
 use lcc_catalog::Photo;
 
-/// The per-photo values the tokens read.
+/// Per-photo values the tokens read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SlideInfo {
     pub filename: String,
@@ -77,7 +76,7 @@ impl SlideInfo {
     }
 }
 
-/// The token names, for the UI's token menu.
+/// Token names, for the UI's token menu.
 pub const TOKENS: &[&str] = &[
     "Filename",
     "Title",
@@ -97,7 +96,8 @@ pub const TOKENS: &[&str] = &[
     "Total",
 ];
 
-/// Fill the `{Token}`s of `template` from `info`. Separators around empty values are left as written.
+/// Fill the `{Token}`s of `template` from `info`; unknown tokens pass through, and text around
+/// empty values is left as written.
 pub fn expand(template: &str, info: &SlideInfo) -> String {
     let mut out = String::with_capacity(template.len());
     let mut rest = template;

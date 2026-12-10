@@ -1,12 +1,3 @@
-//! Immich in the app (IMM-CONNECT, IMM-LINK, IMM-IMPORT, IMM-EXTLIB): Settings → Connections,
-//! the "in Immich" grid badge, Info's "Open in Immich" link, the Import dialog's Immich source, and the
-//! per-frame `remote.pump` that takes in background work (SHA-1 back-fill, link passes, imports,
-//! downloading a link-only photo's original when it is opened in Develop).
-//!
-//! Everything goes through the engine's `immich.*` commands except the slow listing and thumbnail
-//! calls of the Immich import source, which run on worker threads with a client from
-//! [`lcc_engine::Session::immich_client`]. The API key typed into the form lives in memory until
-//! Connect hands it to the secret store; it is never shown again, logged or saved in settings.
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -20,7 +11,6 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::{register, text_button};
 
-/// `tr(template)` with each `{}` filled in turn (`tr_format!` only knows catalogued formats).
 macro_rules! trf {
     ($t:literal $(, $a:expr)* $(,)?) => {
         fill(crate::i18n::tr($t), &[$(&$a as &dyn std::fmt::Display),*])
@@ -48,14 +38,12 @@ fn take<T>(slot: &Slot<T>) -> Option<T> {
     slot.lock().unwrap_or_else(PoisonError::into_inner).take()
 }
 
-/// A decoded thumbnail, or why not.
 enum Thumb {
     Loading,
     Ready(egui::TextureHandle),
     Failed,
 }
 
-/// UI state of the Immich surfaces.
 #[derive(Default)]
 pub struct ImmichUi {
     pub(crate) url: String,
@@ -82,58 +70,33 @@ pub struct ImmichUi {
     fetch_tried: HashSet<u64>,
     last_pump: f64,
     last: Value,
-    /// Waiting for a background `immich.connect` (its result arrives in `immich.status`).
     awaiting_connect: bool,
-    /// The key file's passphrase as typed (cleared once handed to `credentials.unlock`), and its
-    /// confirmation when the file is new.
     passphrase: String,
     passphrase2: String,
-    /// The last `credentials.status`, refreshed every few frames (it is cheap).
     cred: Value,
     cred_at: f64,
-    /// Accounts whose Sync section is open, and each one's last `immich.syncStatus` +
-    /// `immich.syncConflicts` (refreshed on open, after an action, and while a sync runs).
     sync_open: BTreeSet<String>,
     sync_view: HashMap<String, (Value, Value, f64)>,
-    /// Accounts whose XMP-sidecar section is open (IMM-SIDECARS).
     sidecars_open: BTreeSet<String>,
-    /// Push the whole XMP for managed assets through a temporary asset (opt-in: `PUT /assets/copy`).
     full_sidecars: bool,
-    /// Accounts whose Locked folders section is open, and each one's last `immich.authStatus`
-    /// (fetched when the section opens and again after an unlock: the state only changes when a
-    /// session is unlocked here or elsewhere, or when the server's elevation ends).
     locked_open: BTreeSet<String>,
     locked_view: HashMap<String, Value>,
-    /// The unlock dialog: the account it is open for, the secret as typed (cleared once sent or
-    /// cancelled; never stored) and the refusal to show.
     unlock_for: Option<String>,
     unlock_secret: String,
     unlock_error: Option<String>,
-    /// The filter bar's Immich smart search: the query, a search in flight (account, results),
-    /// and the last message.
     smart_query: String,
     smart_pending: Option<(String, Slot<Result<Vec<String>, String>>)>,
     smart_note: Option<String>,
-    /// Server calls this screen made with `background: true` whose answers are still out (their
-    /// `immich.answer` keys, `<command>:<account>`): the window never waits for a server.
     asked: Vec<String>,
-    /// Accounts whose path-mapping rows are filled from the next `immich.libraries` answer.
     maps_reload: HashSet<String>,
-    /// A destructive action of an account card, waiting for the user's yes.
     confirm: Option<Confirm>,
-    /// Link-only photos whose original failed to download and was reported; forgotten (with
-    /// `fetch_tried`) once the user moves on, so opening the photo again tries again.
     fetch_failed: HashSet<u64>,
 }
 
-/// Something that removes or deletes, asked about before it is done. Shown inline in the account
-/// card (the Settings screen is the modal layer while it is open).
 struct Confirm {
     account: String,
-    /// Where the question shows: `card` (under the card's buttons) or `sync` (the Sync section).
     place: &'static str,
     text: String,
-    /// The confirm button's label: the label of the button that asked.
     button: &'static str,
     command: &'static str,
     params: Value,
@@ -141,34 +104,24 @@ struct Confirm {
 
 #[cfg(test)]
 impl ImmichUi {
-    /// Fill both passphrase fields (tests: typing into a password field).
     pub(crate) fn type_passphrase(&mut self, p: &str) {
         self.passphrase = p.into();
         self.passphrase2 = p.into();
     }
 
-    /// Type into the unlock dialog's secret field (tests).
     pub(crate) fn type_unlock_secret(&mut self, s: &str) {
         self.unlock_secret = s.into();
     }
 
-    /// A cached locked-folder status (`immich.authStatus`'s result; tests use the one account).
     pub(crate) fn locked_status(&self) -> Value {
         self.locked_view.values().next().cloned().unwrap_or_default()
     }
 
-    /// The unlock dialog's secret field is empty (tests).
     pub(crate) fn unlock_secret_is_empty(&self) -> bool {
         self.unlock_secret.is_empty()
     }
 }
 
-// ------------------------------------------------------------------------------------- pump
-
-/// Every frame (cheaply): take in finished background work, keep the window repainting while
-/// something runs, and start downloading the original of a link-only photo opened in Develop.
-/// RT.C1/C2: the Edit In version waiting for the re-save question (photo id, "replace" picked,
-/// "remember my choice" ticked).
 #[derive(Clone, Debug, Default)]
 struct ResaveAsk {
     photo: u64,
@@ -180,20 +133,15 @@ thread_local! {
     static RESAVE: std::cell::RefCell<Vec<ResaveAsk>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The Edited Version Saved Again question is up ([`crate::keyboard::modal_open`]).
 pub(crate) fn resave_asked() -> bool {
     RESAVE.with_borrow(|q| !q.is_empty())
 }
 
-/// The question for a photo, as a second save of its edited version asks it.
 #[cfg(test)]
 pub(crate) fn ask_resave(photo: u64) {
     RESAVE.with_borrow_mut(|q| q.push(ResaveAsk { photo, ..Default::default() }));
 }
 
-/// After the external editor saved Edit In versions (`ids` reloaded): versions of Immich-linked
-/// photos go to Immich (`immich.uploadVersion`); a version already there asks Keep both / Replace
-/// unless the user chose to be remembered.
 pub(crate) fn after_edit_saved(app: &mut LccApp, ctx: &egui::Context, ids: &[u64]) {
     for id in ids {
         match app.session.execute("immich.uploadVersion", &json!({"id": id})) {
@@ -209,7 +157,6 @@ pub(crate) fn after_edit_saved(app: &mut LccApp, ctx: &egui::Context, ids: &[u64
     }
 }
 
-/// The re-save question and the finished uploads' toasts (every frame).
 fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
     if let Ok(v) = app.session.execute("immich.versionResults", &json!({})) {
         for r in v.field("results").as_array().into_iter().flatten() {
@@ -226,7 +173,6 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
         }
     }
     let Some(mut ask) = RESAVE.with_borrow(|q| q.first().cloned()) else { return };
-    // (Esc is its ✕: nothing is uploaded)
     let (mut go, mut open) = (false, !crate::dialog_frame::esc_closes(app.ui.dialog.is_some(), app.text_focus, ctx));
     let shown = egui::Window::new(crate::i18n::tr("Edited Version Saved Again"))
         .id(egui::Id::new("immich-resave"))
@@ -248,7 +194,6 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
                 go = crate::button::Button::new("Upload").kind(crate::button::Kind::Primary).widget("button:immichResaveUpload").show(ui).clicked();
             });
         });
-    // a modal: nothing behind it takes the pointer either (`keyboard::modal_open`)
     if let Some(w) = &shown {
         ctx.memory_mut(|m| m.set_modal_layer(w.response.layer_id));
     }
@@ -273,8 +218,6 @@ fn versions_ui(app: &mut LccApp, ctx: &egui::Context) {
     });
 }
 
-/// Make a server call on a worker (the command's `background: true`); its answer comes in
-/// through [`answers_ui`]. A call that could not even start answers at once, the same way.
 fn ask_bg(app: &mut LccApp, ctx: &egui::Context, command: &str, account: &str, mut params: Value) {
     let key = format!("{command}:{account}");
     *params.field_mut("account") = json!(account);
@@ -290,7 +233,6 @@ fn ask_bg(app: &mut LccApp, ctx: &egui::Context, command: &str, account: &str, m
     }
 }
 
-/// Take in the answers of the background calls this screen made, every frame while one is out.
 fn answers_ui(app: &mut LccApp, ctx: &egui::Context) {
     if app.immich.asked.is_empty() {
         return;
@@ -299,7 +241,6 @@ fn answers_ui(app: &mut LccApp, ctx: &egui::Context) {
         match app.session.execute("immich.answer", &json!({"key": key})) {
             Ok(v) if v.field("done") == true => answer_in(app, ctx, &key, v.field("result").clone()),
             Ok(v) if v.field("running") == true => app.immich.asked.push(key),
-            // (neither running nor answered: nothing left to wait for)
             Ok(_) => answer_in(app, ctx, &key, json!({"ok": false, "error": {"message": "Immich"}})),
             Err(e) => answer_in(app, ctx, &key, json!({"ok": false, "error": {"message": e.to_string()}})),
         }
@@ -309,8 +250,6 @@ fn answers_ui(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// An Immich error for the user: the catalog's words for a cause the app knows (an API key can't
-/// open locked folders), else the engine's message.
 fn error_text(e: &Value) -> String {
     if e["kind"] == "sessionRequired" {
         return crate::i18n::tr(
@@ -321,10 +260,7 @@ fn error_text(e: &Value) -> String {
     e["message"].as_str().unwrap_or("Immich").to_string()
 }
 
-/// One background call's answer: into the section that asked, or a toast. A failure is always
-/// shown: in its section where there is one, else as a toast.
 fn answer_in(app: &mut LccApp, ctx: &egui::Context, key: &str, r: Value) {
-    // (`<command>:<account>`; the account id has colons of its own, the command none)
     let Some((command, account)) = key.split_once(':') else { return };
     let failed = r.field("ok") == false;
     let message = error_text(r.field("error"));
@@ -351,7 +287,6 @@ fn answer_in(app: &mut LccApp, ctx: &egui::Context, key: &str, r: Value) {
                 ctx,
                 crate::i18n::tr("Unlocked: locked-folder photos are now visible to link, import and sync until Immich locks the session again."),
             );
-            // the section's status line is stale now
             app.immich.locked_view.remove(account);
             if app.immich.unlock_for.as_deref() == Some(account) {
                 app.immich.unlock_for = None;
@@ -367,7 +302,6 @@ fn answer_in(app: &mut LccApp, ctx: &egui::Context, key: &str, r: Value) {
     }
 }
 
-/// Show a command's failure (`{ok: false, error}`, or an error) as a toast → whether it worked.
 fn report(app: &mut LccApp, ctx: &egui::Context, r: Result<Value, String>) -> bool {
     match r {
         Ok(r) if r.field("ok") == false => {
@@ -382,8 +316,6 @@ fn report(app: &mut LccApp, ctx: &egui::Context, r: Result<Value, String>) -> bo
     }
 }
 
-/// The question of a pending [`Confirm`] of this account and place, with its button and Cancel.
-/// → true when the action was carried out.
 fn confirm_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &str, place: &str) -> bool {
     let Some((text, button)) = app.immich.confirm.as_ref().filter(|c| c.account == id && c.place == place).map(|c| (c.text.clone(), c.button)) else {
         return false;
@@ -405,7 +337,6 @@ fn confirm_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &s
     if go && let Some(c) = app.immich.confirm.take() {
         match app.run(c.command, c.params) {
             Ok(r) if r.field("ok") == false => app.toast_error(ui.ctx(), r.field("error").field("message").as_str().unwrap_or("Immich")),
-            // (a deletion the server refused comes back in `failed`)
             Ok(r) => {
                 if let Some(m) = r.field("failed").as_array().and_then(|f| f.first()).and_then(|f| f.field("error").field("message").as_str()) {
                     app.toast_error(ui.ctx(), m);
@@ -441,14 +372,12 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
         || v.field("unlocking") == true
         || v.field("checking").as_array().is_some_and(|a| !a.is_empty())
         || v.field("sidecars").field("active") == true;
-    // an import that just finished: say so
     if app.immich.last.field("import").field("active") == true && v.field("import").field("active") == false {
         let n = v.field("import").field("imported").as_u64().unwrap_or(0);
         let skipped = v.field("import").field("skipped").as_u64().unwrap_or(0);
         let failed = v.field("import").field("failed").as_array().map(Vec::len).unwrap_or(0);
         app.toast(ctx, trf!("Imported {} from Immich ({} already in the catalog, {} failed)", n, skipped, failed));
     }
-    // a sidecar run that just finished: say what it did
     if app.immich.last.field("sidecars").field("active") == true && v.field("sidecars").field("active") == false {
         let last = &v.field("sidecars").field("last");
         let n = |k: &str| last.field(k).as_u64().unwrap_or(0);
@@ -458,7 +387,6 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
             app.toast(ctx, trf!("Pushed {} XMP sidecars ({} written beside the originals, {} skipped)", n("pushed"), n("written"), n("skipped")));
         }
     }
-    // an original that could not be downloaded: say why (once per try)
     for e in v.field("fetchErrors").as_array().into_iter().flatten() {
         if let Some(id) = e["id"].as_u64()
             && app.immich.fetch_tried.contains(&id)
@@ -467,7 +395,6 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
             app.toast_error(ctx, trf!("Could not download the original from Immich: {}", e["error"].as_str().unwrap_or_default()));
         }
     }
-    // …and once the user has moved on from that photo, forget the try: opening it again tries again
     let active = app.session.active().map(|i| i.0);
     let im = &mut app.immich;
     let tried = &mut im.fetch_tried;
@@ -482,9 +409,6 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
     if busy {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
-    // Develop on a link-only photo: fetch its original (once per photo; again after a failure
-    // when the photo is opened again)
-    // (the Modern layout's Develop has no Edit panel: being in Develop is enough there)
     let developing = app.ui.view == crate::state::ViewMode::Detail
         && (app.ui.right.is_edit_tool() || (crate::modern::on(app) && app.ui.module != crate::module::ModuleId::Library));
     if developing
@@ -507,17 +431,12 @@ pub fn pump(app: &mut LccApp, ctx: &egui::Context) {
                 true
             }
         };
-        // (a download that could not even start is tried again when the photo is opened again)
         if failed {
             app.immich.fetch_failed.insert(id.0);
         }
     }
 }
 
-// ----------------------------------------------------------------------------- Info panel
-
-/// "Immich" rows in Info: the link state and an Open in Immich link per account; Confirm for a
-/// probable link.
 pub fn metadata_rows(app: &mut LccApp, ui: &mut egui::Ui, id: lcc_catalog::PhotoId) {
     if app.session.catalog.remote_links().link_state(id, lcc_immich::link::SERVICE) == "none" {
         return;
@@ -555,8 +474,6 @@ fn open_url(app: &mut LccApp, url: &str) {
     }
 }
 
-// --------------------------------------------------------------------- Settings → Connections
-
 fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     if crate::dialog_frame::in_form(ui) {
         return crate::dialog_frame::form_row(ui, label, add);
@@ -571,15 +488,11 @@ fn row<R>(ui: &mut egui::Ui, t: &Tokens, label: &str, add: impl FnOnce(&mut egui
     .inner
 }
 
-/// Indents a row's content to the control column of the rows above it.
 fn control_indent(ui: &mut egui::Ui) {
     let indent = if crate::dialog_frame::in_form(ui) { crate::dialog_frame::control_indent(ui) } else { 124.0 };
     ui.add_space(indent.max(0.0));
 }
 
-/// Test the form's server on a worker thread (`immich.test` in a session of its own), or connect
-/// in the background (`immich.connect {background}`: the probe runs on a worker, `remote.pump`
-/// stores the key; the result shows up in `immich.status`).
 fn start_test(app: &mut LccApp, connect: bool) {
     if connect {
         let params = json!({"url": app.immich.url, "apiKey": app.immich.key, "pinned": app.immich.pinned, "background": true});
@@ -604,7 +517,6 @@ fn start_test(app: &mut LccApp, connect: bool) {
 }
 
 pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
-    // a finished test
     if let Some((_, slot)) = &app.immich.pending
         && let Some(v) = take(slot)
     {
@@ -617,7 +529,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     key_storage(app, ui, t);
     super::settings::heading_help(ui, t, "Immich servers", "connections");
     let st = app.session.execute("immich.status", &json!({})).unwrap_or_default();
-    // a background connect that finished
     if app.immich.awaiting_connect && st.field("connecting") == false {
         app.immich.awaiting_connect = false;
         let r = st.field("connected").clone();
@@ -695,7 +606,6 @@ pub fn settings_tab(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// `credentials.status`, refreshed at most twice a second.
 fn cred_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
     let now = ctx.input(|i| i.time);
     if app.immich.cred.is_null() || now - app.immich.cred_at > 0.5 || app.immich.cred.field("unlocking") == true {
@@ -705,8 +615,6 @@ fn cred_status(app: &mut LccApp, ctx: &egui::Context) -> Value {
     app.immich.cred.clone()
 }
 
-/// Settings → Connections → Key storage: where API keys are kept (the system keychain or an
-/// encrypted file), and the passphrase prompt that unlocks the file once per session.
 fn key_storage(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     super::settings::heading(ui, t, "Key storage");
     let st = cred_status(app, ui.ctx());
@@ -766,7 +674,6 @@ fn key_storage(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
 }
 
-/// The passphrase prompt of the encrypted key file (create it when there is none yet).
 pub(crate) fn unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, st: &Value) {
     let exists = st.field("file").field("exists") == true;
     let frame = egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.caution.gamma_multiply(0.5))).corner_radius(6.0).inner_margin(8);
@@ -852,7 +759,6 @@ fn result_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, r: &Value) {
     if e["kind"] == "untrustedCertificate"
         && let Some(fp) = e["fingerprint"].as_str()
     {
-        // trust on first use: show the fingerprint and let the user accept it
         egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.caution.gamma_multiply(0.5))).corner_radius(6.0).inner_margin(8).show(ui, |ui| {
             ui.label(RichText::new(crate::i18n::tr("Unknown certificate")).font(t.semibold(12.5)).color(t.text));
             ui.label(RichText::new(crate::i18n::tr("The server uses a certificate no authority vouches for (common for home servers). Trust it only if this SHA-256 fingerprint matches your server's certificate:")).size(11.5).color(t.text_label));
@@ -873,15 +779,12 @@ fn result_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, r: &Value) {
     }
 }
 
-/// The key's permissions, short: only what the app needs and the key lacks (or one line saying
-/// nothing is missing); the full list sits behind a collapsed "Show permissions".
 fn permissions(ui: &mut egui::Ui, t: &Tokens, i: usize, a: &Value) {
     missing_permissions(ui, t, i, a);
     ui.horizontal_wrapped(|ui| permissions_inline(ui, t, i, a));
     all_permissions(ui, t, i, a);
 }
 
-/// What the key lacks, one caution line per feature.
 fn missing_permissions(ui: &mut egui::Ui, t: &Tokens, i: usize, a: &Value) {
     for m in a["missingPermissions"].as_array().into_iter().flatten() {
         let perms: Vec<&str> = m["permissions"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -898,7 +801,6 @@ fn perms_open_id(i: usize) -> egui::Id {
     egui::Id::new(("immich-perms", i))
 }
 
-/// Inside a row: "Key has all needed permissions." and the Show / Hide permissions toggle.
 fn permissions_inline(ui: &mut egui::Ui, t: &Tokens, i: usize, a: &Value) {
     if a["permissions"].as_array().is_none() {
         ui.label(RichText::new(crate::i18n::tr("The key may not read its own permissions.")).size(11.0).color(t.text_dim));
@@ -918,7 +820,6 @@ fn permissions_inline(ui: &mut egui::Ui, t: &Tokens, i: usize, a: &Value) {
     }
 }
 
-/// The key's whole permission list, when opened.
 fn all_permissions(ui: &mut egui::Ui, t: &Tokens, i: usize, a: &Value) {
     let Some(all) = a["permissions"].as_array() else { return };
     if ui.data(|d| d.get_temp::<bool>(perms_open_id(i))).unwrap_or(false) {
@@ -933,7 +834,6 @@ fn account_card(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &V
     let r = egui::Frame::NONE.fill(t.inset).corner_radius(6.0).inner_margin(egui::Margin::symmetric(8, 6)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
-        // url · version · user on one line
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(a["url"].as_str().unwrap_or_default()).font(t.semibold(12.5)).color(t.text));
             ui.label(RichText::new(trf!("Immich {}", a["version"].as_str().unwrap_or("?"))).color(t.text_dim));
@@ -947,7 +847,6 @@ fn account_card(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &V
             register(ui.ctx(), format!("label:immichInsecure-{i}"), l.rect);
         }
         missing_permissions(ui, t, i, a);
-        // the server check, the link count and the key's permissions on one line
         let link = &a["link"];
         let status = if link["active"] == true {
             trf!("Linking… {} assets checked", link["seen"].as_u64().unwrap_or(0))
@@ -977,8 +876,6 @@ fn account_card(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &V
         if let Some(e) = link["error"].as_str() {
             ui.label(RichText::new(e).color(t.caution));
         }
-        // the everyday buttons; the rest behind More (wraps: on a narrow window the buttons take
-        // two rows instead of running off the edge)
         let more_id = egui::Id::new(("immichMore", i));
         let any_open = app.immich.libraries.contains_key(&id) || app.immich.sidecars_open.contains(&id) || app.immich.locked_open.contains(&id);
         let mut more = any_open || ui.data(|d| d.get_temp::<bool>(more_id).unwrap_or(false));
@@ -1032,7 +929,6 @@ fn account_card(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &V
                     let _ = app.session.execute("immich.status", &json!({"check": true, "background": true}));
                 }
                 if text_button(ui, &format!("immichLibraries-{i}"), crate::i18n::tr("External Libraries…"), false).clicked() {
-                    // the section opens now and fills in when the server has answered
                     app.immich.maps_reload.insert(id.clone());
                     app.immich.libraries.entry(id.clone()).or_insert_with(|| json!({"loading": true}));
                     ask_bg(app, ui.ctx(), "immich.libraries", &id, json!({}));
@@ -1050,7 +946,6 @@ fn account_card(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &V
                     if locked_open {
                         app.immich.locked_open.remove(&id);
                     } else {
-                        // (a fresh status every time the section opens)
                         app.immich.locked_open.insert(id.clone());
                         app.immich.locked_view.remove(&id);
                     }
@@ -1089,8 +984,6 @@ fn account_card(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &V
     ui.add_space(4.0);
 }
 
-/// The account in device sync: its albums as collections (each device picks what it keeps of
-/// each in Settings ▸ Sync).
 fn collections_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &str, a: &Value) {
     let mut on = a["collections"] == true;
     let c = ui.checkbox(&mut on, crate::i18n::tr("Sync Immich albums"));
@@ -1124,8 +1017,6 @@ fn collections_rows(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, i
     ));
 }
 
-/// IMM-SIDECARS: push the catalog's metadata to Immich (whole sidecars for external-library
-/// folders, the supported fields for managed assets) and pull the sidecars Immich stores back.
 fn sidecar_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &str) {
     ui.separator();
     let state = app.immich.last.field("sidecars").clone();
@@ -1194,13 +1085,8 @@ fn sidecar_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id
     }
 }
 
-/// Immich's locked folders: this session's elevation state and the *Unlock…* dialog. While the
-/// session is locked the server leaves locked-folder assets out of its listings, so link, import
-/// and sync never see them; unlocked, they are listed like any other asset until the server
-/// locks the session again.
 fn locked_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &str) {
     ui.separator();
-    // the status is asked for on a worker; the section shows "checking" until it is here
     if !app.immich.locked_view.contains_key(id) && !app.immich.asked.contains(&format!("immich.authStatus:{id}")) {
         ask_bg(app, ui.ctx(), "immich.authStatus", id, json!({}));
     }
@@ -1239,9 +1125,6 @@ fn locked_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id:
     }
 }
 
-/// The unlock box: the Immich account's PIN or password, sent once (`immich.unlockSession`,
-/// never journaled) and forgotten. A PIN is 4–6 digits, everything else goes as the password.
-/// Inline in the section (the Settings screen is the modal layer while it is open).
 fn locked_unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &str) {
     let (mut go, mut submit, mut close) = (false, false, false);
     let frame = egui::Frame::NONE.stroke(egui::Stroke::new(1.0, t.caution.gamma_multiply(0.5))).corner_radius(6.0).inner_margin(8);
@@ -1286,14 +1169,11 @@ fn locked_unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, 
         }
     });
     register(ui.ctx(), format!("immichUnlockBox-{i}"), r.response.rect);
-    // one unlock at a time; the server answers on a worker ([`answer_in`] closes the box, or
-    // shows the refusal in it)
     let pending = app.immich.asked.contains(&format!("immich.unlockSession:{id}"));
     if pending {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
     if (go || submit) && !pending {
-        // the typed secret is gone from the field at once, whatever the server says
         let secret = std::mem::take(&mut app.immich.unlock_secret);
         app.immich.unlock_error = None;
         ask_bg(app, ui.ctx(), "immich.unlockSession", id, json!({"secret": secret}));
@@ -1305,8 +1185,6 @@ fn locked_unlock_box(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, 
     }
 }
 
-/// The external-library helper: libraries, the path mapping table, which catalog folders are
-/// covered, and Write XMP.
 fn extlib(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
     let Some(v) = app.immich.libraries.get(id).cloned() else { return };
     ui.separator();
@@ -1374,7 +1252,6 @@ fn extlib(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
                 .collect();
             let r = app.run("immich.setPathMaps", json!({"account": id, "pathMaps": maps}));
             if report(app, ui.ctx(), r) {
-                // which folders the libraries cover now (the list stays up meanwhile)
                 ask_bg(app, ui.ctx(), "immich.libraries", id, json!({}));
             }
         }
@@ -1382,7 +1259,6 @@ fn extlib(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
             .on_hover_text(crate::i18n::tr("Immich reads ratings, descriptions and keywords from the sidecars on its next library scan"))
             .clicked()
         {
-            // (a finished run says what it did: the pump's toast)
             match app.session.execute("immich.pushSidecars", &json!({"account": id, "externalOnly": true, "background": true})) {
                 Ok(r) if r.field("started") == true => app.toast(ui.ctx(), crate::i18n::tr("Pushing XMP sidecars to Immich…")),
                 Ok(r) if r.field("ok") == false => app.toast_error(ui.ctx(), r.field("error").field("message").as_str().unwrap_or("Immich")),
@@ -1410,9 +1286,6 @@ fn extlib(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, id: &str) {
     });
 }
 
-// ---------------------------------------------------------------------- Import from Immich
-
-/// UI commands: `file.importImmich` opens the Import dialog on its Immich source.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     match id {
         "immich.connections" => Some(app.run("app.settings", json!({"tab": "connections"}))),
@@ -1424,14 +1297,12 @@ pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String
     }
 }
 
-/// Open the Import dialog with Immich as its source.
 fn open_import(app: &mut LccApp, account: Option<String>) {
     let opts = crate::import::ImportDialog { immich: true, ..Default::default() };
     app.ui.dialog = Some(crate::state::Dialog::Import { opts: Box::new(opts) });
     open_source(app, account);
 }
 
-/// Switch the Import dialog's Immich source to `account` (else the first one) and list its timeline.
 pub fn open_source(app: &mut LccApp, account: Option<String>) {
     let accounts: Vec<String> = app.session.immich_accounts().map(|a| a.immich.iter().map(|x| x.id.clone()).collect()).unwrap_or_default();
     let ui = &mut app.immich;
@@ -1451,7 +1322,6 @@ pub fn open_source(app: &mut LccApp, account: Option<String>) {
     set_source(app, "timeline", None);
 }
 
-/// How many Immich assets are selected (the dialog's Import button counts them).
 pub fn selected_count(app: &LccApp) -> usize {
     app.immich.selected.len()
 }
@@ -1469,7 +1339,6 @@ fn set_source(app: &mut LccApp, source: &str, target: Option<(String, String)>) 
     list(app);
 }
 
-/// List the current source's next page on a worker thread.
 fn list(app: &mut LccApp) {
     let Some(account) = app.immich.account.clone() else { return };
     let (src, id) = match (&app.immich.target, app.immich.source.as_str()) {
@@ -1479,7 +1348,6 @@ fn list(app: &mut LccApp) {
     let slot: Slot<Value> = Arc::new(Mutex::new(None));
     app.immich.listing = Some(slot.clone());
     let params = json!({"account": account, "source": src, "id": id, "page": app.immich.page, "size": 120});
-    // the client (with the key) is made here, the request runs on the worker
     let client = app.session.immich_client(&account);
     let catalog_sums: HashSet<String> = app.session.catalog.photos().filter_map(|p| p.sha1.clone()).collect();
     let linked: HashSet<String> =
@@ -1493,7 +1361,6 @@ fn list(app: &mut LccApp) {
     });
 }
 
-/// The worker half of `immich.browse` (the engine command needs the session).
 fn browse(c: &lcc_immich::Client, p: &Value, sums: &HashSet<String>, linked: &HashSet<String>) -> Value {
     use lcc_immich::types::MetadataSearch;
     let fail = |e: lcc_immich::ImmichError| json!({"ok": false, "error": {"message": e.to_string(), "retryable": e.retryable()}});
@@ -1542,7 +1409,6 @@ fn browse(c: &lcc_immich::Client, p: &Value, sums: &HashSet<String>, linked: &Ha
     }
 }
 
-/// Load thumbnails for `ids` on one worker thread (decoded to small images there).
 fn load_thumbs(app: &mut LccApp, ids: Vec<String>) {
     let Some(account) = app.immich.account.clone() else { return };
     let Ok((_, client)) = app.session.immich_client(&account) else { return };
@@ -1562,7 +1428,6 @@ fn load_thumbs(app: &mut LccApp, ids: Vec<String>) {
     });
 }
 
-/// Take in finished listings and decoded thumbnails.
 fn poll(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(slot) = app.immich.listing.clone()
         && let Some(v) = take(&slot)
@@ -1596,7 +1461,6 @@ fn poll(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Start importing the selected assets (the Import dialog's Import button).
 pub fn start_import(app: &mut LccApp) -> Result<Value, String> {
     if app.immich.selected.is_empty() {
         return Err(crate::i18n::tr("Select photos to import").to_string());
@@ -1622,8 +1486,6 @@ pub fn start_import(app: &mut LccApp) -> Result<Value, String> {
     Ok(r)
 }
 
-/// The Import dialog's Immich source: accounts, timeline / favourites / albums / people as
-/// thumbnails loaded from the server, Copy or Link only.
 pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
     poll(app, ui.ctx());
     let t = Tokens::get(ui.ctx());
@@ -1631,7 +1493,6 @@ pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
     if st.field("needsPassphrase") == true {
         unlock_box(app, ui, &t, &st);
         if app.immich.list_error.is_some() && st.field("unlocking") != true {
-            // once unlocked, list again
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
         }
         return;
@@ -1655,7 +1516,6 @@ pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
             && st.field("active").is_string()
             && app.immich.list_error.as_deref().is_some_and(|e| e.contains("passphrase")))
     {
-        // first open, or the key store was just unlocked: list
         open_source(app, None);
     }
     if accounts.len() > 1 {
@@ -1670,7 +1530,6 @@ pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
             }
         });
     }
-    // sources
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         for (src, label) in [("timeline", "Timeline"), ("favorites", "Favourites"), ("albums", "Albums"), ("people", "People")] {
@@ -1737,7 +1596,6 @@ pub fn import_source(app: &mut LccApp, ui: &mut egui::Ui) {
             }
         },
     );
-    // options
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         ui.label(RichText::new(crate::i18n::tr("Transfer")).color(t.text_label));
@@ -1822,7 +1680,6 @@ fn asset_cell(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, a: &Val
     }
 }
 
-/// The fields of IMM-SYNC, as `immich.setSync` names them, with their labels.
 const SYNC_FIELDS: &[(&str, &str)] = &[
     ("rating", "Star rating ↔ rating"),
     ("favorite", "Pick ↔ favourite"),
@@ -1839,8 +1696,6 @@ fn label_of(list: &[(&str, &'static str)], v: &str) -> &'static str {
     list.iter().find(|(k, _)| *k == v).map(|(_, l)| *l).unwrap_or("?")
 }
 
-/// What Preview Changes found (the last dry run): one summary line, then a line per photo saying
-/// which fields would go which way. In the Sync section, where the button is.
 fn preview_list(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, pv: &Value) {
     if !pv.is_object() {
         return;
@@ -1883,8 +1738,6 @@ fn preview_list(app: &LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, pv: &Valu
     });
 }
 
-/// Settings → Connections → an account → Sync…: status and activity, per-field rules, the
-/// schedule, Sync Conflicts (both values, keep one) and the deletion queue.
 fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &str) {
     let now = ui.input(|x| x.time);
     let stale = match app.immich.sync_view.get(id) {
@@ -1903,7 +1756,6 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
     }
     let mut changed = false;
     ui.separator();
-    // heading and the one status line (the latest run only)
     let last = &st.field("last");
     let latest = st.field("log").as_array().and_then(|l| l.first()).cloned().unwrap_or(Value::Null);
     let line = if running {
@@ -1937,7 +1789,6 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         if text_button(ui, &format!("immichSyncDry-{i}"), crate::i18n::tr("Preview Changes"), false).clicked() {
-            // a dry run on a worker; its changes are listed below when it is back
             let r = app.session.execute("immich.sync", &json!({"account": id, "dryRun": true, "background": true})).map_err(|e| e.to_string());
             report(app, ui.ctx(), r);
             changed = true;
@@ -1950,7 +1801,6 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
         }
     });
     preview_list(app, ui, t, i, st.field("preview"));
-    // rules
     let cfg = &st.field("config");
     let mut patch = serde_json::Map::new();
     egui::Grid::new(("immich-sync-rules", i)).num_columns(3).spacing([8.0, 2.0]).show(ui, |ui| {
@@ -2010,7 +1860,6 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
         let _ = app.run("immich.setSync", json!({"account": id, "config": Value::Object(cfg_patch)}));
         changed = true;
     }
-    // conflicts
     let conflicts = cf.field("conflicts").as_array().cloned().unwrap_or_default();
     if !conflicts.is_empty() {
         ui.label(RichText::new(trf!("Sync conflicts ({})", conflicts.len())).font(t.semibold(12.0)).color(t.caution));
@@ -2041,7 +1890,6 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
             }
         });
     }
-    // deletions
     let dels = st.field("deletions").as_array().cloned().unwrap_or_default();
     if !dels.is_empty() {
         ui.label(RichText::new(trf!("Deleted on one side ({})", dels.len())).font(t.semibold(12.0)).color(t.caution));
@@ -2077,9 +1925,6 @@ fn sync_section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, i: usize, id: &
     }
 }
 
-/// The filter bar's "Immich smart search" box (IMM-SEARCH): a natural-language query sent to the
-/// connected server on a worker; the linked photos it finds become the grid's temporary collection
-/// (`filter.only`, cleared with the filter bar's other filters). Shown only with one account.
 pub fn smart_search_box(app: &mut LccApp, ui: &mut egui::Ui) {
     let account = match app.session.immich_accounts().map(|a| a.immich.iter().map(|x| x.id.clone()).collect::<Vec<_>>()) {
         Ok(v) if v.len() == 1 => v.into_iter().next().unwrap_or_default(),

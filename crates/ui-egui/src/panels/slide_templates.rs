@@ -1,13 +1,3 @@
-//! Settings ▸ Slideshow ▸ Templates: the Template Browser (Lightroom Classic's, at the top of the
-//! Slideshow tab until the Slideshow module view exists). Built-in templates (our own designs) and
-//! the user's (files in `<settings>/slideshow-templates`), and "Previous settings" once one has been
-//! applied (library preferences have no undo).
-//!
-//! Clicking a template applies it (`slideshow.templates.apply`); hovering one shows it on the
-//! selected photo in the live preview beside it ([`hovered`], read by
-//! [`super::slide_layout::preview`]) without changing anything. Right-click a user template to
-//! update it with the current settings, rename, export or delete it; a built-in to export it.
-//! Every action goes through a `slideshow.templates.*` command.
 
 use crate::json_ext::JsonExt as _;
 use egui::{RichText, Sense, Stroke, vec2};
@@ -20,14 +10,12 @@ use crate::text_field::TextField;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// The user templates list is at most this tall (it scrolls past it).
 const USER_LIST_H: f32 = 180.0;
 
 fn hovered_key() -> egui::Id {
     egui::Id::new("settingsSlideshowTemplateHovered")
 }
 
-/// The template the pointer is over in the browser (its id), which the preview shows.
 pub fn hovered(ctx: &egui::Context) -> Option<String> {
     ctx.data(|d| d.get_temp::<Option<String>>(hovered_key())).flatten()
 }
@@ -36,7 +24,6 @@ fn set_hovered(ctx: &egui::Context, id: Option<String>) {
     ctx.data_mut(|d| d.insert_temp(hovered_key(), id));
 }
 
-/// What a row is doing: being renamed (with the text so far), or waiting for a delete to be confirmed.
 #[derive(Clone, Debug, PartialEq)]
 enum Pending {
     Rename(String, String),
@@ -55,12 +42,10 @@ fn set_pending(ctx: &egui::Context, p: Option<Pending>) {
     ctx.data_mut(|d| d.insert_temp(pending_key(), p));
 }
 
-/// The name shown for a template: a built-in's in the interface language.
 fn shown_name(t: &Template) -> String {
     if t.builtin || t.id == PREVIOUS { crate::i18n::tr(&t.name).to_string() } else { t.name.clone() }
 }
 
-/// Is `look` what the settings are now (prepare previews aside: templates don't set it)?
 fn is_current(look: &SlideLook, now: &SlideLook) -> bool {
     look.layout == now.layout && look.overlays == now.overlays && look.titles == now.titles && {
         let mut p = look.playback.clone();
@@ -69,7 +54,6 @@ fn is_current(look: &SlideLook, now: &SlideLook) -> bool {
     }
 }
 
-/// Run a template command; tell the user how it went.
 fn act(app: &mut LccApp, ctx: &egui::Context, cmd: &str, p: serde_json::Value, done: impl FnOnce(&serde_json::Value) -> String) {
     match app.run(cmd, p) {
         Ok(r) => {
@@ -91,7 +75,6 @@ fn apply(app: &mut LccApp, ctx: &egui::Context, id: &str, name: &str) {
     act(app, ctx, "slideshow.templates.apply", json!({"id": id}), |_| crate::i18n::tr_format!("Applied {name}", name = name));
 }
 
-/// One template row (`template:{id}`): click applies, hover previews, right-click for its menu.
 fn template_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, tpl: &Template, current: bool, hovered: &mut Option<String>) {
     let ctx = ui.ctx().clone();
     let name = shown_name(tpl);
@@ -149,7 +132,6 @@ fn template_row(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens, tpl: &Template,
     crate::widgets::context_menu(&resp, |ui| menu(app, ui, tpl, &name));
 }
 
-/// A menu entry registered as `button:{id}`.
 fn item(ui: &mut egui::Ui, id: &str, label: &str, enabled: bool) -> bool {
     let r = ui.add_enabled(enabled, egui::Button::new(crate::i18n::tr(label)));
     register(ui.ctx(), format!("button:{id}"), r.rect);
@@ -192,13 +174,11 @@ fn menu(app: &mut LccApp, ui: &mut egui::Ui, tpl: &Template, name: &str) {
     }
 }
 
-/// A group heading inside the browser.
 fn group(ui: &mut egui::Ui, t: &Tokens, text: &str) {
     ui.add_space(2.0);
     ui.label(RichText::new(crate::i18n::tr(text)).size(11.0).color(t.text_dim));
 }
 
-/// The Templates section.
 pub fn section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     let ctx = ui.ctx().clone();
     heading(ui, t, "Templates");
@@ -226,7 +206,6 @@ pub fn section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
     }
     set_hovered(&ctx, over);
 
-    // save the current settings as a new template
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         let mem = egui::Id::new("settingsSlideshowTemplateNewName");
@@ -264,7 +243,6 @@ pub fn section(app: &mut LccApp, ui: &mut egui::Ui, t: &Tokens) {
             "Click a template to apply it; point at one to preview it on the selected photo. Right-click your own to update, rename, export or delete it.",
         );
     }
-    // files that couldn't be read
     for p in listing.problems.iter().take(4) {
         ui.label(RichText::new(crate::i18n::tr_format!("Skipped {problem}", problem = p)).size(11.0).color(t.caution));
     }

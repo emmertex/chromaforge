@@ -1,5 +1,3 @@
-//! Backslash (\) shows / hides the Filter Bar in the library grids, as in Lightroom Classic's Library
-//! module; in Detail it keeps showing the original (Develop's Before / After key).
 use egui::{Key, Modifiers};
 use lcc_catalog::{Flag, Op, Photo, PhotoId, Source};
 use serde_json::json;
@@ -24,7 +22,6 @@ fn app() -> lcc_engine::Result<LccApp> {
     s.execute("library.sort", &json!({"key": "fileName", "ascending": true}))?;
     s.execute("library.select", &json!({"ids": [1]}))?;
     let mut app = LccApp::new(s, crate::Services { png: None, ..Default::default() });
-    // these tests start with the bar hidden (it starts shown, as Lightroom Classic's Library Filter bar)
     app.ui.filter_bar = false;
     Ok(app)
 }
@@ -56,7 +53,6 @@ fn backslash_toggles_the_filter_bar_in_the_grids() {
         assert!(!app.ui.filter_bar);
         frame(&mut app, &ctx, Some(Key::Backslash), None);
         assert!(app.ui.filter_bar, "{view:?}: \\ shows the Filter Bar");
-        // the grid's \ is not Show Original: nothing is left switched on for Detail
         assert_eq!(app.ui.before_after, BeforeAfter::Off, "{view:?}");
         frame(&mut app, &ctx, Some(Key::Backslash), None);
         assert!(!app.ui.filter_bar, "{view:?}: \\ hides it again");
@@ -76,7 +72,6 @@ fn backslash_in_detail_still_shows_the_original() {
     assert_eq!(app.ui.view, ViewMode::Detail);
 }
 
-/// F covers the grid with the photo alone: \ there is Show Original (latched), not the hidden Filter Bar.
 #[test]
 fn backslash_in_the_full_screen_preview_shows_the_original() {
     for view in [ViewMode::PhotoGrid, ViewMode::SquareGrid] {
@@ -97,8 +92,6 @@ fn saved_keymap_wins_over_the_grid_backslash() {
     let mut app = app().unwrap();
     app.ui.view = ViewMode::PhotoGrid;
     let ctx = egui::Context::default();
-    // Show Original moved to F2: F2 keeps that meaning in the grid, and \ stays the Library's
-    // Filter Bar key (a Library module key in this fork, as in Lightroom Classic)
     super::assign(&mut app.ui.settings.keymap, "view.showOriginal", Some("F2")).unwrap();
     frame(&mut app, &ctx, Some(Key::F2), None);
     assert!(!app.ui.filter_bar, "a remapped Show Original key is not the Filter Bar key");
@@ -106,7 +99,6 @@ fn saved_keymap_wins_over_the_grid_backslash() {
     frame(&mut app, &ctx, Some(Key::Backslash), None);
     assert!(app.ui.filter_bar);
     app.ui.filter_bar = false;
-    // \ given to another command runs that command
     super::reset(&mut app.ui.settings.keymap, "view.showOriginal").unwrap();
     super::assign(&mut app.ui.settings.keymap, "photo.pick", Some("\\")).unwrap();
     frame(&mut app, &ctx, Some(Key::Backslash), None);

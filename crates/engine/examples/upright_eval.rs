@@ -1,14 +1,5 @@
-//! Upright on real photos (a developer tool, not part of the app): imports each photo of a manifest into an
-//! in-memory library, applies its lens settings, runs Upright the way the app does and writes one JSON line per
-//! photo (the transform each mode finds and why a mode found nothing). With `--planes DIR` it also saves the
-//! analysis plane of each photo at 2048 px (`<key>.lum`: u32 width, u32 height, f32 samples, little endian), so
-//! the detector can be tuned on them without decoding raws again (`lcc-pipeline` example
-//! `upright_planes`).
-//!
-//! `cargo run --release -p lcc-engine --example upright_eval -- <manifest.json> <out.jsonl> [--planes DIR]`
-//!
-//! The manifest is a JSON array of `{key, local, optics?, orientation?}` (`local`: a copy of the photo; nothing
-//! is written next to it). Ground truth and scoring live outside the repository.
+//! Evaluates Upright modes on a manifest of real photos, writing per-photo JSONL.
+//! Usage: `cargo run --release -p lcc-engine --example upright_eval -- <manifest.json> <out.jsonl> [--planes DIR]`
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::io::Write;

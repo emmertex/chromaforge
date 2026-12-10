@@ -46,7 +46,6 @@ struct Item {
     /// The preview's render, as an uncompressed 8-bit sRGB TIFF ([`preview_jpeg`] turns it and
     /// makes the JPEG); `None` for a photo that is not a DNG on disk (`skipped`).
     export: Option<PreparedExport>,
-    /// What the preview JPEG is encoded with.
     jpeg: ExportOptions,
     /// The photo's XMP as the app writes it (merged with the packet in the file when it runs); `None` when skipped.
     xmp: Option<crate::sidecar::SavePacket>,
@@ -73,7 +72,6 @@ pub struct Done {
     pub bytes: u64,
     /// The preview's size as stored: before the file's orientation turns it.
     pub preview: (u32, u32),
-    /// Previews of this app's that were replaced.
     pub replaced: usize,
     /// The content hash of the file now on disk ([`lcc_preview::hash_bytes`], as import computes it).
     pub content_hash: String,

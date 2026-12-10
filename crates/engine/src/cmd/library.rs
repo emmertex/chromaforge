@@ -8,9 +8,7 @@ use serde_json::{Value, json};
 use super::{CommandSpec, always, bad, bool_or, cmd, has_active, has_library_selection, has_selection, ok, str_param};
 use crate::{CustomOrderSource, LibrarySource, Result, Selection, Session};
 
-/// The selection after photos left the view (deleted, or rated, flagged or labelled out of it).
-/// Its callers end an open edit (a slider drag) before their own change, as moving to the next
-/// photo does, so it is its own undo step and comes first.
+/// Update selection after photos leave the view; callers end open edits first so this is its own undo step.
 fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     let at = before.iter().position(|id| Some(*id) == s.selection.active);
     let remaining: std::collections::HashSet<_> = s.visible_cloned().into_iter().collect();
@@ -25,15 +23,12 @@ fn select_after_deletion(s: &mut Session, before: &[PhotoId]) {
     }
 }
 
-/// The auto-import folder's visible files with their sizes (the file-system half of
-/// `library.autoImportScan`; the app lists on a worker thread and passes `listing`).
+/// FS half of `library.autoImportScan` (called on worker thread).
 pub fn list_auto_import_folder(folder: &str) -> std::result::Result<Vec<(String, u64)>, String> {
     AutoImportScope { folder: folder.to_string(), subfolders: false, skip: None }.list()
 }
 
-/// What one Auto Import listing looks at: the watched folder, whether its subfolders count, and
-/// a folder never entered (the library's own, so copies that arrive there aren't imported twice).
-/// `Send`: the app lists on a worker thread.
+/// Auto-import listing config (`Send` for worker thread); skips `library_dir` to avoid re-importing copies.
 #[derive(Clone, Debug)]
 pub struct AutoImportScope {
     pub folder: String,
@@ -42,10 +37,7 @@ pub struct AutoImportScope {
 }
 
 impl AutoImportScope {
-    /// The visible files with their sizes. Without subfolders: the folder's own files, whatever
-    /// their type. With: also those of its subfolders that are a supported photo type, found by a
-    /// bounded walk (depth and entry limits, hidden entries and the library folder skipped, a
-    /// folder link followed at most once so loops end, an unreadable subfolder skipped).
+    /// Bounded walk: skips hidden entries and library dir, follows folder links once, skips unreadable subfolders.
     pub fn list(&self) -> std::result::Result<Vec<(String, u64)>, String> {
         if !self.subfolders {
             return list_top_level(&self.folder);
@@ -92,7 +84,6 @@ fn list_top_level(folder: &str) -> std::result::Result<Vec<(String, u64)>, Strin
         .collect())
 }
 
-/// `library.import`'s params, checked (no file-system calls).
 pub struct ImportRequest {
     pub paths: Vec<String>,
     pub opts: crate::import::ImportOptions,
@@ -100,8 +91,7 @@ pub struct ImportRequest {
     pub album_name: Option<String>,
 }
 
-/// Parse and check `library.import`'s params (the app's import task runs the import itself, on a
-/// worker thread, with the same options).
+/// Parse/validate `library.import` params (shared with worker-thread import task).
 pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
     let paths = strs(p, "paths");
     let mode = match str_param(p, "mode").unwrap_or("add") {
@@ -185,8 +175,7 @@ pub fn import_params(s: &Session, p: &Value) -> Result<ImportRequest> {
 pub const BROWSED_NO_DELETE: &str =
     "browsed photos are not in the library, so there is nothing to delete: their files are never touched (reject them, or forget the folder)";
 
-/// `ids` without the browsed (Local, not imported) photos: deleting never touches those (a mixed
-/// selection keeps going with the library's photos); refused when nothing else is left.
+/// Filter out browsed (Local, non-imported) photos; errors if none remain.
 fn not_browsed(s: &Session, ids: Vec<PhotoId>, c: &str) -> Result<Vec<PhotoId>> {
     let n = ids.len();
     let kept: Vec<PhotoId> = ids.into_iter().filter(|id| !s.catalog.photo(*id).is_some_and(|p| p.local)).collect();
@@ -196,9 +185,7 @@ fn not_browsed(s: &Session, ids: Vec<PhotoId>, c: &str) -> Result<Vec<PhotoId>> 
     Ok(kept)
 }
 
-/// After a batch of an import was committed: the album (a new one named `album_name` when there
-/// is no `album` and something was imported) gets the photos. Returns the report as JSON (with
-/// `album`).
+/// Post-import commit: assigns album (creating `album_name` if needed), updates selection, queues previews/links, runs `afterImport` hooks.
 #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
 pub fn import_batch_done(
     s: &mut Session,
@@ -268,7 +255,6 @@ fn album_param(p: &Value, key: &str, c: &str) -> Result<AlbumId> {
     p.get(key).and_then(Value::as_u64).map(AlbumId).ok_or_else(|| bad(c, format!("missing album `{key}`")))
 }
 
-/// An optional album id: absent or `null` is `None`, anything but a number is an error.
 fn opt_album_param(p: &Value, key: &str, c: &str) -> Result<Option<AlbumId>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -280,7 +266,6 @@ fn strs(p: &Value, key: &str) -> Vec<String> {
     p.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
 }
 
-/// The regular album the library shows, if any (the one Custom Order sorts).
 fn shown_album(s: &Session) -> Option<AlbumId> {
     match s.custom_order_source() {
         Some(CustomOrderSource::Album(a)) => Some(a),

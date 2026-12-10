@@ -1,12 +1,4 @@
-//! Sound through a PulseAudio server (PulseAudio itself or PipeWire's `pipewire-pulse`, the
-//! usual sound server on Linux and the BSDs), spoken over its native protocol by the pure-Rust
-//! `pulseaudio` crate: no C library, so this path is on in every build for those systems.
-//!
-//! The server pulls samples (it asks for a number of bytes, the callback writes them as f32 LE);
-//! the buffer target is kept short so the [`AudioClock`], which counts frames handed over, runs
-//! at most [`TARGET_MS`] ahead of what is heard.
-//!
-//! Sources: own design over the `pulseaudio` crate's public API (MIT).
+//! Pure-Rust PulseAudio/PipeWire-Pulse output; [`AudioClock`] leads heard audio by at most [`TARGET_MS`].
 
 use std::ffi::CString;
 
@@ -14,13 +6,12 @@ use pulseaudio::{AsPlaybackSource, Client, PlaybackStream, protocol};
 
 use crate::{AudioClock, Fill};
 
-/// Target length of the server-side buffer, in milliseconds.
+/// Server buffer target (ms).
 pub const TARGET_MS: u32 = 60;
 
-/// Bytes per sample (f32).
 const SAMPLE_BYTES: usize = 4;
 
-/// Most samples converted per request (a hostile or odd server can't make us allocate more).
+/// Cap per-request sample allocation.
 const MAX_REQUEST_SAMPLES: usize = 1 << 20;
 
 fn client() -> Result<Client, String> {
@@ -28,26 +19,23 @@ fn client() -> Result<Client, String> {
     Client::from_env(name).map_err(|e| format!("audio output: {e}"))
 }
 
-/// The server's sample rate, when a server is reachable.
 pub fn default_rate() -> Option<u32> {
     let c = client().ok()?;
     futures::executor::block_on(c.server_info()).ok().map(|i| i.sample_spec.sample_rate).filter(|r| *r > 0)
 }
 
-/// A playing stream; dropping it deletes the stream on the server.
+/// Active stream; deleted on drop.
 pub struct PulseOut {
     _stream: PlaybackStream,
     _client: Client,
 }
 
-/// Convert `fill`'s samples for a request of `buf.len()` bytes; returns the bytes written
-/// (whole frames only). Never 0 for a request of at least one frame, which the server would
-/// read as the end of the stream.
+/// Writes whole frames; never returns 0 for >=1 frame (0 = EOS).
 fn serve(buf: &mut [u8], channels: usize, scratch: &mut Vec<f32>, fill: &mut Fill, clock: &AudioClock) -> usize {
     let frame = SAMPLE_BYTES * channels.max(1);
     let frames = (buf.len() / frame).min(MAX_REQUEST_SAMPLES / channels.max(1));
     if frames == 0 {
-        // smaller than a frame (never asked by a real server): silence, never "end of stream"
+        // <1 frame: silence, avoid EOS.
         buf.fill(0);
         return buf.len();
     }
@@ -62,7 +50,6 @@ fn serve(buf: &mut [u8], channels: usize, scratch: &mut Vec<f32>, fill: &mut Fil
     frames * frame
 }
 
-/// Start a stream of interleaved f32 at `rate` Hz, mono or stereo, on the default sink.
 pub fn start(rate: u32, channels: u16, mut fill: Fill, clock: AudioClock) -> Result<PulseOut, String> {
     let channel_map = match channels {
         1 => protocol::ChannelMap::mono(),
@@ -108,14 +95,11 @@ mod tests {
         assert_eq!(&buf[0..4], &0.5f32.to_le_bytes());
         assert_eq!(&buf[4..8], &1.0f32.to_le_bytes());
         assert_eq!(&buf[8..12], &0.0f32.to_le_bytes());
-        // a request smaller than a frame is silence, not the end of the stream
         let mut tiny = [1u8; 3];
         assert_eq!(serve(&mut tiny, 2, &mut scratch, &mut fill, &clock), 3);
         assert_eq!(tiny, [0; 3]);
     }
 
-    /// Against the session's server when there is one (silence for a moment): the server pulls
-    /// samples and the clock moves. Skips without a server (CI).
     #[test]
     fn plays_silence_on_a_running_server() {
         let Some(rate) = default_rate() else {

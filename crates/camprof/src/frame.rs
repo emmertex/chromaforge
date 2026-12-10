@@ -1,23 +1,15 @@
-//! The picture a chart is found and measured on: camera-native RGB at half the sensor's
-//! resolution (one value per 2 × 2 colour-filter unit), black removed, 1.0 the white level, not
-//! white balanced and not clipped.
-//!
-//! The engine never reads a raw file itself: the caller (the app's raw decoders) builds the
-//! frame, so every format the app opens can be profiled.
+//! Half-res camera-native linear RGB (1 sample per 2×2 CFA cell): black-subtracted, white = 1.0, un-WB'd, unclipped.
 
 use crate::linalg::Vec3;
 
-/// The largest frame accepted, in pixels (a 400 MP sensor at half resolution is 100 MP).
+/// Max frame pixel count (half-res 400 MP sensor = 100 MP).
 pub const MAX_PIXELS: usize = 120_000_000;
 
-/// Why a frame could not be built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameError {
-    /// Width or height is zero.
     Empty,
-    /// The sample count does not match the size.
     Size { expected: usize, got: usize },
-    /// Larger than [`MAX_PIXELS`].
+    /// Exceeds [`MAX_PIXELS`].
     TooLarge,
 }
 
@@ -33,18 +25,15 @@ impl core::fmt::Display for FrameError {
 
 impl std::error::Error for FrameError {}
 
-/// Camera-native linear RGB, row by row from the top left.
+/// Row-major top-left-origin camera-native linear RGB.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RawFrame {
-    /// Pixels across.
     pub width: usize,
-    /// Pixels down.
     pub height: usize,
     data: Vec<[f32; 3]>,
 }
 
 impl RawFrame {
-    /// A frame from `width × height` camera RGB values.
     pub fn from_rgb(width: usize, height: usize, data: Vec<[f32; 3]>) -> Result<Self, FrameError> {
         if width == 0 || height == 0 {
             return Err(FrameError::Empty);
@@ -59,12 +48,11 @@ impl RawFrame {
         Ok(Self { width, height, data })
     }
 
-    /// The pixels, row by row.
     pub fn pixels(&self) -> &[[f32; 3]] {
         &self.data
     }
 
-    /// The pixel at `(x, y)`; black outside the frame.
+    /// Pixel at `(x, y)`; `[0; 3]` if out of bounds.
     pub fn at(&self, x: usize, y: usize) -> Vec3 {
         if x >= self.width {
             return Vec3::default();
@@ -73,9 +61,8 @@ impl RawFrame {
         Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))
     }
 
-    /// Camera RGB averaged over `factor` × `factor` blocks within `window` (`x0, y0, x1, y1`,
-    /// clamped to the frame). Returns the blocks in reading order and how many there are across
-    /// and down.
+    /// Averages `factor × factor` blocks (`factor.max(1)`) in clamped `window` `[x0, y0, x1, y1]`;
+    /// returns `(blocks_row_major, across, down)`.
     pub fn block_means(&self, factor: usize, window: [usize; 4]) -> (Vec<Vec3>, usize, usize) {
         let factor = factor.max(1);
         let x0 = window[0].min(self.width);
@@ -103,7 +90,7 @@ impl RawFrame {
         (out, across, down)
     }
 
-    /// The frame averaged down to `width × height`, for looking at (camera colours).
+    /// Box-downsamples to `width × height` in camera RGB.
     pub fn preview(&self, width: usize, height: usize) -> Vec<Vec3> {
         let (pw, ph) = (self.width, self.height);
         let count = width.saturating_mul(height);
@@ -133,8 +120,7 @@ impl RawFrame {
     }
 }
 
-/// A frame from a full-resolution RGGB mosaic (`width × height` samples, `white` the white
-/// level), for tests that paint charts at sensor resolution.
+/// Packs full-res RGGB `u16` mosaic (`width × height`, `white` level) into half-res `RawFrame`.
 #[cfg(test)]
 pub(crate) fn rggb_test_frame(width: usize, height: usize, samples: &[u16], white: f32) -> RawFrame {
     let (hw, hh) = (width / 2, height / 2);

@@ -1,79 +1,40 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/align.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Finding a chart's exact position and orientation.
-//!
-//! [`crate::detect`] gives a first guess at where a chart is. That is enough to
-//! be useful but not enough to measure from: a grid that is off by a third of a
-//! patch samples the gaps between patches, and the resulting profile is wrong in
-//! a way that looks plausible.
-//!
-//! This module refines the guess by minimising something objective. A grid that
-//! lines up with a chart puts the centre of every sampling rectangle on a patch,
-//! so the signal inside each rectangle is nearly uniform. A grid that is offset
-//! straddles the boundaries and the spread jumps. Total spread over the patches
-//! is therefore a direct measure of placement, needs no colour information, and
-//! works for any chart shape.
-//!
-//! Orientation is a separate problem: a square-ish grid scores equally well at
-//! 0 and 2 quarter turns because the geometry is symmetric, so the placement
-//! search cannot choose between them. Orientation is instead decided by which
-//! one produces the better profile, which is the question that actually matters.
+//! Refine chart placement by minimising within-patch spread; resolve 180-deg ambiguity via matrix fit error.
 
 use crate::frame::RawFrame;
 use crate::profile::{self, FitOptions};
 use crate::reference::{self, Chart, ChartCorners, ChartMeasurement};
 
-/// A chart's position and orientation in a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
-    /// Corners of the patch grid, in the frame's own pixel coordinates.
+    /// Patch-grid corners in half-resolution frame pixels.
     pub corners: ChartCorners,
-    /// Quarter turns clockwise the chart lies turned in the frame.
+    /// Clockwise quarter turns (0..4).
     pub quarter_turns: u8,
-    /// Mean spread within the sampling rectangles. Lower is better; a well
-    /// aligned grid on a clean photograph is under about 0.05.
+    /// Mean within-patch relative spread (`< ~0.05` on aligned clean frames).
     pub variation: f64,
 }
 
-/// Mean relative spread of the signal inside each sampling rectangle.
-///
-/// This is the quantity alignment minimises. It is normalised by each patch's
-/// own mean, so a dark patch and a bright one contribute comparably, and it does
-/// not depend on which patch is which.
+/// Mean within-patch relative spread; `INFINITY` if any patch is non-finite/empty.
 pub fn mean_variation(measurement: &ChartMeasurement) -> f64 {
     let finite: Vec<f64> = measurement.variation.iter().copied().filter(|v| v.is_finite()).collect();
     if finite.is_empty() {
         return f64::INFINITY;
     }
-    // An empty sampling rectangle is a failure, not a good score.
     if finite.len() != measurement.variation.len() {
         return f64::INFINITY;
     }
     finite.iter().sum::<f64>() / finite.len() as f64
 }
 
-/// How well a candidate rectangle looks like a chart.
-///
-/// Alignment alone is not enough to identify a chart, and the reason is worth
-/// stating because it is not obvious: a grid placed on a blank surface has
-/// *perfectly* even interiors, so minimising spread alone drives the search to
-/// the flattest region of the frame. That is the opposite of what is wanted, and
-/// it is what an earlier version of this function did — it reported a variation
-/// of zero and then fitted a profile at 26 DE.
-///
-/// A chart is even *within* its patches and different *between* them. The score
-/// is therefore the within-patch spread divided by how much the patches differ
-/// from each other, which is small only for a grid that is both aligned and on
-/// something with patch-to-patch contrast. A blank surface has a near-zero
-/// denominator and scores badly; a grid straddling boundaries has a large
-/// numerator and scores badly; a grid on a chart scores well.
+/// Within-patch spread / inter-patch luma CV (floored at 0.02 so flat regions score poorly).
 fn shape_score(measurement: &ChartMeasurement) -> f64 {
     let spread = mean_variation(measurement);
     if !spread.is_finite() {
         return f64::INFINITY;
     }
-    // How much the patch means differ, relative to their own level.
     let levels: Vec<f64> =
         measurement.camera_rgb.iter().map(|v| 0.2126 * v.v[0] + 0.7152 * v.v[1] + 0.0722 * v.v[2]).filter(|v| v.is_finite()).collect();
     if levels.len() < 2 {
@@ -84,24 +45,11 @@ fn shape_score(measurement: &ChartMeasurement) -> f64 {
         return f64::INFINITY;
     }
     let contrast = (levels.iter().map(|l| (l - mean).powi(2)).sum::<f64>() / levels.len() as f64).sqrt() / mean;
-    // A chart's patches differ by tens of percent; a blank surface by almost
-    // nothing. The floor keeps a near-flat candidate from dividing by zero and
-    // looking perfect.
     spread / contrast.max(0.02)
 }
 
-/// Refine a starting guess at a chart's position.
-///
-/// The grid is parameterised by its centre and its width, with the height fixed
-/// by the chart's own aspect ratio. Letting all four edges move independently
-/// lets the search shrink the grid until it covers fewer rows, which is
-/// internally consistent and completely wrong.
-///
-/// Returns `None` when the starting guess is too far out for the local search to
-/// recover, which is reported rather than papered over.
+/// Refine `start` corners (half-res px) via centre/width search at fixed aspect ratio; `None` if `width < 8` or outside frame.
 pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fraction: f64) -> Option<Placement> {
-    // The pins' shape says whether the chart lies upright or on its side, and
-    // with it which grid shape the frame is sampled on.
     let candidates = start.plausible_turns(chart);
     let (columns, rows) = (chart.layout.columns.max(1) as f64, chart.layout.rows as f64);
     let aspect = if candidates[0] % 2 == 1 { columns / rows.max(1.0) } else { rows / columns };
@@ -123,10 +71,7 @@ pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fract
         return None;
     }
 
-    // The frame's half-resolution extent, which is where the patches have to
-    // lie. A candidate that leaves it is rejected: without this the refinement
-    // walks off the edge, and a grid hanging outside the frame has evenly
-    // sampled nothing, which scores deceptively well.
+    // Reject out-of-frame candidates (sampling nothing yields 0 spread).
     let extent = [frame.width as f64, frame.height as f64];
     let inside = |corners: &ChartCorners| {
         corners.is_usable() && corners.points().iter().all(|p| p[0] >= 0.0 && p[1] >= 0.0 && p[0] <= extent[0] && p[1] <= extent[1])
@@ -137,9 +82,6 @@ pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fract
         ChartCorners::from_rect(centre[0] - width / 2.0, centre[1] - height / 2.0, width, height)
     };
 
-    // The search only needs a relative comparison, so try the two orientations
-    // the geometry cannot distinguish and keep whichever is more even. Which one
-    // is *correct* is decided later by the profile fit.
     let mut turns = candidates[0];
     let mut best = f64::INFINITY;
     let mut best_corners = rect(centre, width);
@@ -165,7 +107,6 @@ pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fract
     let mut stalled = 0;
     for _ in 0..60 {
         let mut improved = false;
-        // Move the centre.
         for (dx, dy) in [(-step, 0.0), (step, 0.0), (0.0, -step), (0.0, step), (step, step), (-step, -step)] {
             let candidate_centre = [centre[0] + dx, centre[1] + dy];
             let corners = rect(candidate_centre, width);
@@ -181,7 +122,6 @@ pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fract
                 improved = true;
             }
         }
-        // Resize about the centre.
         for factor in [1.0 - scale_step, 1.0 + scale_step] {
             let candidate_width = width * factor;
             if candidate_width < 8.0 {
@@ -215,25 +155,14 @@ pub fn align(frame: &RawFrame, chart: &Chart, start: &ChartCorners, sample_fract
     Some(Placement { corners: best_corners, quarter_turns: turns, variation: best })
 }
 
-/// The outcome of trying every orientation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrientedPlacement {
-    /// The placement chosen.
     pub placement: Placement,
-    /// Mean correction-table error for each of the four orientations, in order.
+    /// Mean matrix CIEDE2000 for quarter-turns `0..4`.
     pub errors: [Option<f64>; 4],
 }
 
-/// Choose the orientation by fitting a profile for each one.
-///
-/// The pins' shape fixes whether the chart lies upright or on its side, which
-/// leaves a half turn the geometry cannot decide: a grid and its half turn
-/// sample exactly the same rectangles. Reading the chart the wrong way round
-/// scrambles patch order, which does not change how even the sampling
-/// rectangles are but does wreck the fit — so the fit is what decides.
-///
-/// The matrix error is used rather than the correction table's, because a table
-/// can absorb part of a scrambled assignment and so blur the distinction.
+/// Pick orientation with lowest `matrix_mean_de` (LUTs can mask scrambled patches).
 pub fn resolve_orientation(frame: &RawFrame, chart: &Chart, placement: &Placement, options: &FitOptions, sample_fraction: f64) -> OrientedPlacement {
     let candidates = placement.corners.plausible_turns(chart);
 
@@ -261,36 +190,8 @@ pub fn resolve_orientation(frame: &RawFrame, chart: &Chart, placement: &Placemen
     OrientedPlacement { placement: Placement { quarter_turns: best_turns, ..*placement }, errors }
 }
 
-/// Find a chart, refine its position and decide its orientation.
-///
-/// # Limits
-///
-/// The refinement is local, so this only succeeds when the initial search lands
-/// on the right chart. On a frame holding more than one target — a ColorChecker
-/// Passport holds two — the initial search can settle on the wrong one, and the
-/// refinement then converges on that target instead of the intended chart.
-///
-/// # What was tried, and why it did not work
-///
-/// The quantity used to judge a placement is how evenly the sampling rectangles
-/// sit inside patches. Swept over positions at a fixed size on a real photograph
-/// whose correct placement is known, it has **no usable peak**: the correct
-/// placement scores 0.062 while the best any other position reaches is 0.356, and
-/// the values between are close to noise. Making the search global therefore did
-/// not help; the correct placement needed size and position searched together.
-///
-/// Two traps in the criterion were found and are fixed. A grid on a blank surface
-/// has perfectly even interiors, so evenness alone drives the search to the
-/// flattest region of the frame — the shape score below divides by how much the
-/// patches differ, which a blank surface cannot satisfy. And a grid may not leave
-/// the frame; one that does samples nothing and scores deceptively well.
-///
-/// Until a criterion with a usable peak is found, the intended route is the one
-/// the original application used: the user places the pins and this refines them.
+/// Locate chart, refine placement, and resolve orientation; local edge fallback may pick wrong target when multiple charts exist.
 pub fn locate(frame: &RawFrame, chart: &Chart, options: &FitOptions, sample_fraction: f64) -> Option<OrientedPlacement> {
-    // A chart with reference colours is found by them, orientation included;
-    // see `detect::find_by_pattern`. The search below is for grids it cannot
-    // recognise that way.
     if let Some(found) = crate::detect::find_by_pattern(frame, chart) {
         let measurement = reference::measure_rotated(frame, chart, &found.corners, sample_fraction, found.quarter_turns);
         return Some(OrientedPlacement {
@@ -299,12 +200,10 @@ pub fn locate(frame: &RawFrame, chart: &Chart, options: &FitOptions, sample_frac
         });
     }
     if crate::detect::find_by_pattern_possible(chart) {
-        // The chart could have been recognised and was not there.
         return None;
     }
     let guess = crate::detect::detect_in_frame(frame, chart)?;
-    // The detector works in preview pixels; the rest of the engine works on the
-    // half-resolution grid.
+    // Detector returns 700px preview coords; convert to half-res frame coords.
     let half_width = frame.width as f64;
     let preview_width = 700.0;
     let scale = half_width / preview_width;
@@ -323,17 +222,8 @@ mod tests {
     use super::*;
     use crate::linalg::Vec3;
 
-    /// A frame with a chart painted into it: each patch gets its own flat level,
-    /// so a correctly placed grid has zero variation inside every rectangle.
-    ///
-    /// `corners` is in the **half-resolution grid**, which is the system
-    /// [`reference::measure_rotated`] works in. The frame is sized from the
-    /// corners with a margin, and the painted rectangle is doubled on the way
-    /// into the samples, because the samples live at the full sensor size. Doing
-    /// it that way keeps a fixture from silently painting outside its own frame,
-    /// which shows up as an empty sampling rectangle rather than as an error.
+    /// Synthetic chart frame; `corners` in half-res px.
     fn painted_frame(corners: &ChartCorners, chart: &Chart) -> RawFrame {
-        // Half-grid extent, with a margin, then doubled for the sample buffer.
         let max_x = corners.points().iter().map(|p| p[0]).fold(0.0f64, f64::max);
         let max_y = corners.points().iter().map(|p| p[1]).fold(0.0f64, f64::max);
         let half_width = (max_x + 40.0).ceil() as usize;
@@ -348,8 +238,6 @@ mod tests {
         let layout = chart.layout;
         for index in 0..layout.patches() {
             let centre = corners.patch_centre(layout, index);
-            // Leave the gaps between patches at the background level so a grid
-            // that is offset picks up the transition.
             let extent = corners.patch_extent(layout, 0.86);
             let level = 1200 + (index as u16 * 97) % 14000;
             let x0 = ((centre[0] - extent[0]) * 2.0).max(0.0) as usize;
@@ -379,7 +267,6 @@ mod tests {
         let truth = ChartCorners::from_rect(60.0, 40.0, 240.0, 160.0);
         let frame = painted_frame(&truth, chart);
         let aligned = mean_variation(&reference::measure_rotated(&frame, chart, &truth, 0.6, 0));
-        // Half a patch along in each direction.
         let shifted_corners = ChartCorners::from_rect(60.0 + 20.0, 40.0 + 13.3, 240.0, 160.0);
         let shifted = mean_variation(&reference::measure_rotated(&frame, chart, &shifted_corners, 0.6, 0));
         assert!(shifted > aligned * 3.0, "shifted {shifted} should be much worse than aligned {aligned}");
@@ -390,12 +277,9 @@ mod tests {
         let chart = &reference::COLORCHECKER_CLASSIC;
         let truth = ChartCorners::from_rect(60.0, 40.0, 240.0, 160.0);
         let frame = painted_frame(&truth, chart);
-        // Start a fifth of a patch out in each direction, which is the kind of
-        // error the initial detector makes.
         let start = ChartCorners::from_rect(74.0, 50.0, 240.0, 160.0);
         let found = align(&frame, chart, &start, 0.6).expect("alignment should succeed");
         assert!(found.variation < 0.05, "alignment left variation at {}", found.variation);
-        // The corners should be close to the truth.
         for (a, b) in found.corners.points().iter().zip(truth.points().iter()) {
             let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
             assert!(d < 12.0, "corner {a:?} is {d:.1} from the truth {b:?}");
@@ -426,14 +310,11 @@ mod tests {
 
     #[test]
     fn the_painted_frame_is_not_uniform() {
-        // Guards the test fixture itself: if painting failed, every alignment
-        // test above would pass for the wrong reason.
         let chart = &reference::COLORCHECKER_CLASSIC;
         let truth = ChartCorners::from_rect(60.0, 40.0, 240.0, 160.0);
         let frame = painted_frame(&truth, chart);
         let levels: std::collections::HashSet<u32> = frame.pixels().iter().map(|p| p[0].to_bits()).collect();
         assert!(levels.len() > 20, "only {} levels painted", levels.len());
-        // And the painted frame has real colour variation between patches.
         let measurement = reference::measure_rotated(&frame, chart, &truth, 0.6, 0);
         let first = measurement.camera_rgb[0];
         let others: Vec<Vec3> = measurement.camera_rgb[1..].to_vec();

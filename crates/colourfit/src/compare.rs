@@ -1,10 +1,4 @@
-//! Compare two renders of the same photo: register them, then report the CIEDE2000 colour difference overall, by
-//! tone band and by hue sector, the signed lightness / chroma / hue bias, and optionally a false-colour ΔE00 map.
-//!
-//! The renders can come from any editor (the app, Lightroom, Capture One, darktable, a camera JPEG): each file is
-//! decoded through its own colour space (embedded ICC, else the format's default) to XYZ D50, so the numbers measure
-//! what a person would see, not file values.
-//!
+//! Compare two renders of one photo: register, then report CIEDE2000 (overall, tone, hue, signed bias) and optional ΔE00 map.
 //! Sources: own design; CIEDE2000 (Sharma, Wu, Dalal 2005); registration in [`crate::dataset`].
 use crate::dataset::grid::{Grid, bilinear, fit_long, reduce_rgb};
 use crate::dataset::register;
@@ -260,8 +254,7 @@ pub fn compare_bytes(reference: (&str, &[u8]), test: (&str, &[u8]), opts: &Compa
     })
 }
 
-/// The ΔE00 map as 8-bit sRGB: black (0) → blue (1) → green (2) → yellow (5) → red (10 and above); grey where
-/// not compared.
+/// ΔE00 map as 8-bit sRGB: black (0) -> blue (1) -> green (2) -> yellow (5) -> red (≥10); grey = excluded.
 pub fn map_rgb8(report: &CompareReport) -> Vec<u8> {
     const STOPS: [(f32, [f32; 3]); 5] =
         [(0.0, [0.0, 0.0, 0.0]), (1.0, [0.1, 0.2, 0.9]), (2.0, [0.1, 0.8, 0.2]), (5.0, [1.0, 0.9, 0.1]), (10.0, [0.95, 0.1, 0.1])];

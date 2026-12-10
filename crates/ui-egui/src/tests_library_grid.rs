@@ -1,6 +1,3 @@
-//! The Library's Grid as Lightroom Classic's (fork-owned): one grid without date sections, the Library Filter bar
-//! above it, and \ toggling that bar in the Grid (and Show Original elsewhere, as in Lightroom Classic).
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -61,8 +58,6 @@ fn the_grid_is_lightroom_classics_filter_bar_histogram_filmstrip_toolbar_and_bac
     backslash_toggles_the_filter_bar_in_the_grid_and_show_original_elsewhere(&mut h);
 }
 
-/// The Library's right column starts with the Histogram, as Lightroom Classic's: the active photo's, above Quick
-/// Develop.
 fn the_library_right_column_starts_with_the_histogram(h: &mut Headless) {
     let top = |id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| r.top());
     let (histogram, quick) = (top("histogram"), top("classicPanel:quickDevelop"));
@@ -70,13 +65,12 @@ fn the_library_right_column_starts_with_the_histogram(h: &mut Headless) {
     assert!(histogram < quick, "Histogram first");
 }
 
-/// The filmstrip runs under the Grid too, as in Lightroom Classic, and / hides it there as elsewhere.
 fn the_filmstrip_runs_under_the_grid(h: &mut Headless) {
     let bottom = |h: &Headless, id: &str| h.app.widgets.iter().find(|(w, _)| w == id).map(|(_, r)| *r);
     let film = bottom(h, "filmstrip").expect("the filmstrip under the Grid");
     let grid = bottom(h, "gridArea").expect("the grid");
     assert!(grid.bottom() <= film.top() + 0.5, "the grid ends above it: {grid:?} {film:?}");
-    // the Grid and the strip ask for different sizes of the same thumbnails: once settled, no frame builds new jobs
+
     let jobs = h.app.renderer.thumb_jobs_built;
     for _ in 0..10 {
         h.step();
@@ -88,8 +82,6 @@ fn the_filmstrip_runs_under_the_grid(h: &mut Headless) {
     assert!(bottom(h, "filmstrip").is_none());
 }
 
-/// The Grid's toolbar has Lightroom Classic's items: Painter, Sort by name, colour labels next to the rating and
-/// flags, rotate, previous / next and the impromptu slideshow, each doing what its command does.
 fn the_grid_toolbar_has_lightroom_classics_items(h: &mut Headless) {
     for id in [
         "icon:painter",
@@ -109,11 +101,11 @@ fn the_grid_toolbar_has_lightroom_classics_items(h: &mut Headless) {
     }
     let active = |h: &Headless| h.app.session.active().expect("a photo");
     let first = active(h);
-    // (the toolbar acts on the selection, as in Lightroom Classic: the photo clicked)
+
     let r = h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [first.0]}}), T);
     assert_eq!(r["ok"], true, "{r}");
     h.settle(SETTLE);
-    // a label the photo doesn't have (a click on its own label takes it off)
+
     let had = h.app.session.catalog.photo(first).and_then(|p| p.label);
     let (key, want) =
         if had == Some(lcc_catalog::ColorLabel::Green) { ("blue", lcc_catalog::ColorLabel::Blue) } else { ("green", lcc_catalog::ColorLabel::Green) };
@@ -137,8 +129,6 @@ fn the_grid_toolbar_has_lightroom_classics_items(h: &mut Headless) {
     assert_ne!(active(h), first, "the next photo");
 }
 
-/// Copy Edit Settings is Develop's toolbar button, not the Grid's (Lightroom Classic); Library copies from the Photo
-/// menu.
 fn copy_edit_settings_is_in_develops_toolbar_not_librarys(h: &mut Headless) {
     assert!(!has(h, "button:copySettings") && !has(h, "icon:copyGear"), "not in the Grid");
     let r = h.request("ui.set", json!({"view": "detail"}), T);

@@ -1,10 +1,5 @@
-//! Text prompts (SAM 3's concept detector): the prompt's CLIP features fused into the image
-//! features by a DETR encoder, 200 object queries refined by a DETR decoder (with box
-//! relative-position bias and a presence token), per-query masks from a pixel decoder.
-//!
 //! Modified work (Apache License 2.0, §4(b)): ported by the project contributors in 2026 from
 //! the Python/PyTorch SAM 3 code of Hugging Face Transformers (`models/sam3/modeling_sam3.py`), Copyright The HuggingFace
-//! Team and Meta Platforms, Inc.; translated to Rust on candle and restructured. See NOTICE.
 
 use candle_core::{D, Device, IndexOp, Module, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, LayerNorm, Linear, VarBuilder};
@@ -21,30 +16,27 @@ const HEADS: usize = 8;
 const QUERIES: usize = 200;
 const LAYERS: usize = 6;
 
-/// Detector image features, computed once per image.
 pub struct Features {
-    /// Levels 0..=2 (288, 144, 72 per side).
+
     levels: Vec<Tensor>,
-    /// Level 2 flattened `[1, 5184, 256]` and its sine position encoding.
+
     flat: Tensor,
     pos: Tensor,
     side: usize,
 }
 
-/// Everything the detector predicts for one prompt.
 pub struct Output {
-    /// Per-query mask logits `[200, 288, 288]` flattened.
+
     pub masks: Tensor,
-    /// Per-query logits (before the presence score).
+
     pub logits: Vec<f32>,
-    /// Whether the concept is in the image at all (logit).
+
     pub presence: f32,
-    /// Boxes (x0, y0, x1, y1), normalized.
+
     pub boxes: Vec<[f32; 4]>,
-    /// The text features `[1, 32, 256]` (tests).
+
     pub text: Tensor,
-    /// Semantic logits `[288, 288]` flattened: everything the prompt names, one mask without
-    /// boundaries between instances.
+
     pub semantic: Vec<f32>,
 }
 
@@ -85,12 +77,12 @@ pub struct Detector {
     ref_point_head: DecoderMlp,
     rpb_x: DecoderMlp,
     rpb_y: DecoderMlp,
-    // dot-product scoring
+
     score_text_mlp: DecoderMlp,
     score_text_ln: LayerNorm,
     score_text_proj: Linear,
     score_query_proj: Linear,
-    // mask decoder
+
     prompt_attn: Attention,
     prompt_ln: LayerNorm,
     pixel_convs: Vec<Conv2d>,
@@ -101,7 +93,7 @@ pub struct Detector {
 }
 
 impl Detector {
-    /// `vb` at `detector_model`.
+
     pub fn new(vb: VarBuilder) -> Result<Self> {
         let e = vb.pp("detr_encoder");
         let mut encoder = Vec::with_capacity(LAYERS);
@@ -166,7 +158,6 @@ impl Detector {
         })
     }
 
-    /// The detector's feature pyramid for the backbone output `[1, 1024, 72, 72]`.
     pub fn features(&self, backbone: &Tensor) -> Result<Features> {
         let levels = self.neck.forward(backbone, 3)?;
         let last = levels.last().ok_or_else(|| Error::Model("detector neck".into()))?;
@@ -176,9 +167,8 @@ impl Detector {
         Ok(Features { levels, flat, pos, side })
     }
 
-    /// Box relative-position bias `[1, heads, 1 + 200, side²]` for reference boxes (cx, cy, w, h).
     fn rpb(&self, boxes: &Tensor, side: usize) -> Result<Tensor> {
-        let xyxy = cxcywh_to_xyxy(boxes)?.squeeze(0)?; // [200, 4]
+        let xyxy = cxcywh_to_xyxy(boxes)?.squeeze(0)?;
         let coords = Tensor::arange(0u32, side as u32, &self.device)?.to_dtype(candle_core::DType::F32)?.affine(1.0 / side as f64, 0.0)?;
         let coords = coords.reshape((1, side, 1))?;
         let log_scale = |d: Tensor| -> Result<Tensor> {
@@ -186,20 +176,19 @@ impl Detector {
             Ok(d.sign()?.mul(&((d.abs()? + 1.0)?.log()? / (8f64.ln()))?)?)
         };
         let pick = |a: usize, b: usize| -> Result<Tensor> { Ok(Tensor::cat(&[xyxy.narrow(1, a, 1)?, xyxy.narrow(1, b, 1)?], 1)?.unsqueeze(1)?) };
-        let dy = log_scale(coords.broadcast_sub(&pick(1, 3)?)?)?; // [200, side, 2]
+        let dy = log_scale(coords.broadcast_sub(&pick(1, 3)?)?)?;
         let dx = log_scale(coords.broadcast_sub(&pick(0, 2)?)?)?;
-        let ey = self.rpb_y.forward(&dy)?; // [200, side, heads]
+        let ey = self.rpb_y.forward(&dy)?;
         let ex = self.rpb_x.forward(&dx)?;
         if self.device.is_cpu() {
             return cpu::box_bias(&ey, &ex);
         }
-        let m = ey.unsqueeze(2)?.broadcast_add(&ex.unsqueeze(1)?)?; // [200, side, side, heads]
-        let m = m.reshape((QUERIES, side * side, HEADS))?.permute((2, 0, 1))?; // [heads, 200, side²]
-        let m = m.pad_with_zeros(1, 1, 0)?; // the presence token attends everywhere
+        let m = ey.unsqueeze(2)?.broadcast_add(&ex.unsqueeze(1)?)?;
+        let m = m.reshape((QUERIES, side * side, HEADS))?.permute((2, 0, 1))?;
+        let m = m.pad_with_zeros(1, 1, 0)?;
         Ok(m.unsqueeze(0)?.contiguous()?)
     }
 
-    /// Sine embedding of boxes (cx, cy, w, h) `[1, 200, 512]` (y, x, w, h features).
     fn box_sine(&self, boxes: &Tensor) -> Result<Tensor> {
         let feats = HIDDEN / 2;
         let dim_t: Vec<f32> = (0..feats).map(|i| 10000f64.powf(2.0 * (i / 2) as f64 / feats as f64) as f32).collect();
@@ -213,12 +202,10 @@ impl Detector {
         Ok(Tensor::cat(&[one(1)?, one(0)?, one(2)?, one(3)?], D::Minus1)?)
     }
 
-    /// Run the detector for one tokenized prompt.
     pub fn predict(&self, f: &Features, ids: &[u32], valid: &[bool]) -> Result<Output> {
-        let text = self.text_proj.forward(&self.text.forward(ids, valid)?)?; // [1, 32, 256]
+        let text = self.text_proj.forward(&self.text.forward(ids, valid)?)?;
         let text_bias = padding_bias(valid, &self.device)?;
 
-        // DETR encoder: image tokens attend to themselves and to the prompt
         let mut x = f.flat.clone();
         for l in &self.encoder {
             let h = l.ln1.forward(&x)?;
@@ -231,7 +218,6 @@ impl Detector {
         }
         let memory = x;
 
-        // DETR decoder: presence token + 200 queries with iterative box refinement
         let mut boxes = candle_nn::ops::sigmoid(&self.reference_points)?;
         let mut h = Tensor::cat(&[self.presence_token.clone(), self.query_embed.clone()], 1)?;
         let key_pos = (&memory + &f.pos)?;
@@ -255,17 +241,15 @@ impl Detector {
         }
         let (Some(queries), Some(presence)) = (queries, presence) else { return Err(Error::Model("decoder has no layers".into())) };
 
-        // dot-product scoring against the mean of the (refined) prompt tokens
         let t = self.score_text_ln.forward(&(self.score_text_mlp.forward(&text)? + &text)?)?;
         let w: Vec<f32> = valid.iter().map(|v| if *v { 1.0 } else { 0.0 }).collect();
         let count = w.iter().sum::<f32>().max(1.0);
         let w = Tensor::from_vec(w, (1, valid.len(), 1), &self.device)?;
-        let pooled = (t.broadcast_mul(&w)?.sum(1)? / f64::from(count))?; // [1, 256]
-        let pt = self.score_text_proj.forward(&pooled)?; // [1, 256]
-        let pq = self.score_query_proj.forward(&queries)?; // [1, 200, 256]
+        let pooled = (t.broadcast_mul(&w)?.sum(1)? / f64::from(count))?;
+        let pt = self.score_text_proj.forward(&pooled)?;
+        let pq = self.score_query_proj.forward(&queries)?;
         let logits = (pq.matmul(&pt.unsqueeze(2)?)? / (HIDDEN as f64).sqrt())?.clamp(-12f32, 12f32)?;
 
-        // masks: the encoder memory attends to the prompt, then a pixel decoder up to 288²
         let mem = (&memory + self.prompt_attn.forward(&self.prompt_ln.forward(&memory)?, &text, &text, Some(&text_bias))?)?;
         let [l0, l1, _] = &f.levels[..] else { return Err(Error::Model("detector levels".into())) };
         let mut prev = mem.transpose(1, 2)?.reshape((1, HIDDEN, f.side, f.side))?;
@@ -277,7 +261,7 @@ impl Detector {
             };
             prev = norm.forward(&conv.forward(&prev)?)?;
         }
-        let inst = self.instance_proj.forward(&prev)?; // [1, 256, 288, 288]
+        let inst = self.instance_proj.forward(&prev)?;
         let semantic = to_vec(&self.semantic_proj.forward(&prev)?)?;
         let (_, c, mh, mw) = inst.dims4()?;
         let mut e = queries.clone();
@@ -301,15 +285,8 @@ impl Detector {
     }
 }
 
-/// How far below 0 the strongest instance may be where it still takes its share of the semantic mask.
 const NEAR: f32 = 4.0;
 
-/// Gives each of `instances` its share of `semantic` (everything the prompt names, one mask): where an
-/// instance is the strongest and near (above −[`NEAR`]), the semantic logits replace its own (it keeps
-/// its own where it is surer of itself). An instance's own logits stay close to 0 even well inside it
-/// (a person comes out about 90 % selected) and both fade where two instances touch, which leaves a gap
-/// between them; the semantic mask is surer inside and runs on across that boundary. Cells far from
-/// every instance keep their logits, so things no instance found don't join one.
 pub fn share(instances: &mut [Vec<f32>], semantic: &[f32]) {
     let n = semantic.len();
     if instances.is_empty() || instances.iter().any(|l| l.len() != n) {
@@ -324,9 +301,6 @@ pub fn share(instances: &mut [Vec<f32>], semantic: &[f32]) {
     }
 }
 
-/// The instances of `out` scoring above `threshold` (sigmoid(logit) × sigmoid(presence)),
-/// merged into one mask: each its share of the semantic mask ([`share`]), then the per-pixel
-/// maximum of their probabilities, as logits.
 pub fn merge(out: &Output, threshold: f32) -> Option<Prediction> {
     let s = |x: f32| 1.0 / (1.0 + (-x).exp());
     let presence = s(out.presence);
@@ -342,12 +316,9 @@ pub fn merge(out: &Output, threshold: f32) -> Option<Prediction> {
 mod tests {
     use super::*;
 
-    /// Two people side by side on a row of cells, each only weakly sure of themself and both fading where
-    /// they touch; the semantic mask is sure of both and runs across. Each takes the semantic logits where
-    /// it is the strongest instance, a third region nobody is near keeps its own.
     #[test]
     fn instances_share_the_semantic_mask() {
-        // cells: a (0..3), the seam (3), b (4..7), floor beside b (7), someone neither found (8), background
+
         let a = vec![2.0, 2.5, 1.0, -0.5, -3.0, -5.0, -6.0, -3.5, -9.0, -9.0];
         let b = vec![-6.0, -5.0, -3.0, -1.0, 1.0, 2.5, 2.0, -3.0, -9.0, -9.0];
         let mut inst = vec![a, b];
@@ -358,21 +329,19 @@ mod tests {
         assert_eq!(inst[0][4..7], [-3.0, -5.0, -6.0], "a stays out of b");
         assert_eq!(inst[1][7], -7.0, "the floor near b is surely background");
         assert_eq!([inst[0][8], inst[1][8]], [-9.0, -9.0], "someone neither instance is near joins neither");
-        // an instance surer than the semantic mask keeps its own logits
+
         let mut sure = vec![vec![9.0, 1.0]];
         share(&mut sure, &[5.0, 5.0]);
         assert_eq!(sure[0], [9.0, 5.0]);
-        // mismatched sizes (no semantic mask) leave the instances alone
+
         let mut none = vec![vec![1.0, 2.0]];
         share(&mut none, &[]);
         assert_eq!(none[0], [1.0, 2.0]);
     }
 
-    /// Describe: the instances above the threshold, each with its share of the semantic mask, merged;
-    /// a query below the threshold adds nothing, and nothing found is `None`.
     #[test]
     fn describe_merges_the_shares_of_what_it_found() {
-        // two instances, weak inside and both fading where they touch (cell 2); a third query scores low
+
         let masks = [[2.0f32, 1.0, -0.5, -3.0, -6.0], [-6.0, -3.0, -1.0, 1.0, 2.0], [-9.0, -9.0, -9.0, -9.0, 3.0]];
         let output = |logits: [f32; 3], semantic: &[f32]| Output {
             masks: Tensor::from_vec(masks.concat(), (3, 1, 5), &Device::Cpu).unwrap(),
@@ -385,7 +354,7 @@ mod tests {
         let semantic = [5.0, 6.0, 4.0, 6.0, 5.0];
         let merged = merge(&output([4.0, 4.0, -6.0], &semantic), 0.5).unwrap();
         assert_eq!(merged.logits, semantic, "sure inside both and across where they touch");
-        // without a semantic mask: the per-pixel maximum of the instances, as before
+
         let plain = merge(&output([4.0, 4.0, -6.0], &[]), 0.5).unwrap();
         assert_eq!(plain.logits, [2.0, 1.0, -0.5, 1.0, 2.0]);
         assert!(merge(&output([-6.0; 3], &semantic), 0.5).is_none(), "nothing found");

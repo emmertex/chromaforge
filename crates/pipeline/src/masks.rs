@@ -1,10 +1,6 @@
-//! Mask evaluation: each mask becomes an alpha plane at output resolution.
-//!
-//! Shapes are defined in normalized oriented-image coordinates; sizes are in "long-edge units".
-//! Components combine with Add (max), Subtract (a·(1−c)) and Intersect (a·c).
-//!
-//! AI shapes (Sky, Subject, Background, People) use the segmentation [`Mattes`] the source carries
-//! (DNG semantic masks, e.g. iPhone ProRAW's) when it has a matching one, else a heuristic.
+//! Mask evaluation: outputs alpha plane at output resolution.
+//! Shapes use normalized oriented-image coords; sizes in long-edge units.
+//! Ops: Add (`max`), Subtract (`a*(1-c)`), Intersect (`a*c`). AI shapes use embedded [`Mattes`] if present, else heuristic.
 
 use lcc_color::spline::Lut1;
 use lcc_develop::{BrushStroke, LocalAdjustments, Mask, MaskOp, MaskShape, SegMask};
@@ -14,11 +10,9 @@ use lcc_raster::{Image, Plane, Rgb32f};
 use crate::for_rows;
 use crate::geometry::Frame;
 
-/// What an embedded segmentation matte selects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MatteKind {
     Sky,
-    /// A whole person (all people in the photo).
     Person,
     Skin,
     Hair,
@@ -27,7 +21,7 @@ pub enum MatteKind {
 }
 
 impl MatteKind {
-    /// A stable code for serialization (e.g. a smart preview's stored mattes); never renumber.
+    /// Stable serialization code; never renumber.
     pub fn code(self) -> u8 {
         match self {
             MatteKind::Sky => 0,
@@ -39,7 +33,6 @@ impl MatteKind {
         }
     }
 
-    /// [`MatteKind::code`]'s inverse (`None` for a code this build doesn't know).
     pub fn from_code(code: u8) -> Option<Self> {
         match code {
             0 => Some(MatteKind::Sky),

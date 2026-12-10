@@ -1,16 +1,15 @@
-//! Writes ONNX models (`.onnx` protobuf bytes) from Rust, so a model whose weights we already hold in another form
-//! (CLIP's `.safetensors`) can run through ONNX Runtime without a second download or a Python export step.
+//! Writes ONNX models (`.onnx` protobuf bytes) from Rust, so a model whose weights we hold in another form (CLIP's
+//! `.safetensors`) runs through ONNX Runtime without a second download or a Python export step.
 //!
 //! Only what our exports need: float32 and int64 initializers, nodes with int, ints and float attributes, and float32
 //! graph inputs and outputs whose dimensions are fixed or named. Field numbers are those of ONNX's `onnx.proto`
-//! (Apache-2.0; the message layout is read as a reference, nothing is copied). Pure safe Rust, no `ort`: it builds in
-//! every target, the web included, and its output can be checked by any ONNX reader.
+//! (Apache-2.0; the message layout is read as a reference, nothing is copied). Pure safe Rust, no `ort`: builds in
+//! every target including the web, and its output can be checked by any ONNX reader.
 
 /// ONNX `TensorProto.DataType` values used here.
 const FLOAT: u64 = 1;
 const INT64: u64 = 7;
 
-/// A node attribute.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Attr {
     Int(&'static str, i64),
@@ -18,7 +17,7 @@ pub enum Attr {
     Float(&'static str, f32),
 }
 
-/// A graph input or output dimension: a fixed size or a name that ONNX Runtime fills in at run time.
+/// A graph input or output dimension: a fixed size, or a name ONNX Runtime fills in at run time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dim {
     Fixed(u64),
@@ -79,12 +78,12 @@ fn value_info(name: &str, dims: &[Dim]) -> Vec<u8> {
     vi
 }
 
-/// An ONNX graph under construction. Names given by [`Graph::node`] are unique (`t0`, `t1`, …); initializer and
-/// input names are the caller's and must not start with `t` followed by a digit.
+/// An ONNX graph under construction. [`Graph::node`] names outputs uniquely (`t0`, `t1`, …); initializer and input
+/// names are the caller's and must not start with `t` followed by a digit.
 #[derive(Debug, Default)]
 pub struct Graph {
-    /// Each encoded `NodeProto`, `TensorProto`, input and output `ValueInfoProto`, kept apart so the model is
-    /// assembled in one buffer at the end (an initializer's bytes are copied once more, not once per nesting level).
+    /// Encoded `NodeProto`s, `TensorProto`s, input and output `ValueInfoProto`s, kept apart so the model is assembled
+    /// into one buffer at the end (an initializer's bytes are copied once more, not once per nesting level).
     nodes: Vec<Vec<u8>>,
     initializers: Vec<Vec<u8>>,
     inputs: Vec<Vec<u8>>,
@@ -114,7 +113,7 @@ impl Graph {
         t
     }
 
-    /// A float32 constant `name` of shape `dims` (row-major `data`). An error when `data` doesn't fill `dims`.
+    /// A float32 constant `name` of shape `dims` (row-major `data`); an error when `data` doesn't fill `dims`.
     pub fn init_f32(&mut self, name: &str, dims: &[usize], data: &[f32]) -> Result<String, String> {
         let n = dims.iter().try_fold(1usize, |a, d| a.checked_mul(*d)).ok_or("initializer shape overflows")?;
         if n != data.len() {
@@ -129,7 +128,7 @@ impl Graph {
         Ok(name.to_string())
     }
 
-    /// An int64 constant `name` of shape `dims` (a shape for `Reshape`, indices for `Gather`; `dims` empty: a scalar).
+    /// An int64 constant `name` of shape `dims` (a shape for `Reshape`, indices for `Gather`; empty `dims`: a scalar).
     pub fn init_i64(&mut self, name: &str, dims: &[usize], data: &[i64]) -> Result<String, String> {
         let n = dims.iter().try_fold(1usize, |a, d| a.checked_mul(*d)).ok_or("initializer shape overflows")?;
         if n != data.len() {

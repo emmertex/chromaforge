@@ -297,21 +297,6 @@ pub fn try_demosaic_with(n: &Normalized, method: Method, opts: Options) -> Resul
     })
 }
 
-/// A non-Bayer mosaic (Fujifilm X-Trans, …) rebuilt as an RGGB mosaic of the same size, so that tools
-/// written around Bayer geometry can read a sensor they were not written for: the AI denoiser, whose
-/// model contract is four RGGB planes. The mosaic is interpolated as `xtrans::directional` ([`Method::Ppg`]) would and one channel is
-/// kept per site, the one RGGB wants there, without building the full RGB picture in between. The quality X-Trans path
-/// ([`Method::Ahd`]'s `xtrans_ri`) is not used here.
-///
-/// Provenance: cherry-picked from the upstream project's #1828 (its commits 8da2f0088 and 19c4c6d76, by Paolo Rizzo,
-/// the upstream project being MIT OR Apache-2.0) and adapted by hand (this project's `xtrans::directional`
-/// stands in for upstream's interpolator). See `NOTICE`, "Upstream attribution".
-///
-/// Where the sensor already carries that colour at that site the interpolation returns the sample
-/// itself, so those sites keep their original value and their original noise, while the rest are
-/// interpolated and so already a little smoother. Anything reading the result sees noise that varies
-/// from site to site, and the interpolation's own errors: this is an approximation of the sensor, not
-/// the sensor.
 ///
 /// `None` when the mosaic is not one this can rebuild: already demosaiced data (`cpp != 1`), no CFA, a
 /// CFA that is already Bayer (read that one as it is), a pattern whose size does not match its colours

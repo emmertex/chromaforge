@@ -275,7 +275,6 @@ macro_rules! overlay {
 }
 
 impl Metadata {
-    /// Fill every empty field of `self` from `other`.
     /// The place names that make a location ([`Self::has_location`], [`Self::clear_location`]).
     fn place_names(&self) -> [&Option<String>; 5] {
         [&self.sublocation, &self.city, &self.state, &self.country, &self.country_code]
@@ -752,7 +751,6 @@ mod tests {
         ] {
             assert_eq!(format_exposure_time(t).as_deref(), Some(want), "{t}");
         }
-        // extremes format without panicking
         assert!(format_exposure_time(f64::MIN_POSITIVE).is_some() && format_exposure_time(f64::MAX).is_some());
         for t in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             assert_eq!(format_exposure_time(t), None, "{t}");
@@ -794,7 +792,6 @@ mod tests {
         ];
         for (field, mut m) in cases {
             assert!(m.has_location(), "{field} is a location");
-            // written to XMP, it is a location property there too
             let xmp = parse_xmp(&write_xmp(&m, None)).unwrap();
             assert!(xmp.states(is_location_property), "{field}: {:?}", xmp.properties);
             m.title = Some("kept".into());
@@ -882,7 +879,6 @@ mod tests {
             let did = upright_regions(&mut regions, drawn_on, o, stored);
             (did, regions[0].rect)
         };
-        // drawn on the 6000 × 4000 photo as stored: every quarter turn and its mirror image land elsewhere
         for (o, want) in [
             (Orientation::Rotate90, TURNED_6),
             (Orientation::Rotate270, [0.325, 0.7, 0.475, 0.8]),
@@ -920,7 +916,6 @@ mod tests {
                 j.extend(u16::try_from(payload.len() + 2).unwrap().to_be_bytes());
                 j.extend(payload);
             };
-            // orientation 6, 6000 × 4000 as stored
             seg([b"Exif\0\0".as_slice(), &crate::exif::tests::sample_exif(lcc_tiff::ByteOrder::Little)].concat());
             seg([b"http://ns.adobe.com/xap/1.0/\0".as_slice(), packet.as_bytes()].concat());
             j.extend([0xff, 0xd9]);

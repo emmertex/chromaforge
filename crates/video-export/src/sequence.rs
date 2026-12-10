@@ -1,9 +1,7 @@
-//! Encode a sequence of frames the caller makes (a timelapse of stills) as a silent movie.
-//!
-//! Same encoders and muxer as [`crate::export_clip`]; the frames come from the caller instead of
-//! a decoded clip. The file is written to `<out>.partial` and renamed by [`SequenceWriter::finish`];
-//! dropping the writer unfinished (an error, a cancel) removes the partial file. The writer holds a
-//! lock on its partial file: one left by a crash is reused, one another export is writing is not.
+//! Encode caller-made frames (e.g. a timelapse of stills), with or without audio; same encoders
+//! and muxer as [`crate::export_clip`]. Written to `<out>.partial`, renamed by
+//! [`SequenceWriter::finish`]; dropping the writer unfinished removes the partial file. The writer
+//! locks its partial file: one left by a crash is reused, one another export is writing is not.
 //!
 //! Sources: own design over FilmCraft's public crate APIs.
 
@@ -16,12 +14,11 @@ use lcc_raster::Rgb32f;
 
 use crate::native::{ClipFormat, ClipReport, ExportClipError, MAX_FRAMES, MAX_SIDE, Result, VideoOut, enc, io, partial_path, ycbcr_with};
 
-/// Most partial files tried for one output (`<out>.partial`, `<out>.2.partial`, …).
+/// Partial files tried for one output (`<out>.partial`, `<out>.2.partial`, …).
 const PARTIAL_SLOTS: u32 = 16;
 
-/// Open and lock a partial file for `out`: `<out>.partial` unless another writer holds it (then
-/// `<out>.2.partial` and on), truncating a stale one a crashed export left. The lock lasts as long
-/// as the file is open.
+/// Open and lock a partial file for `out`: `<out>.partial`, or `<out>.N.partial` when another
+/// writer holds it, truncating a stale one. The lock lasts as long as the file is open.
 fn open_partial(out: &Path) -> Result<(PathBuf, File)> {
     let first = partial_path(out)?;
     for n in 1..=PARTIAL_SLOTS {
@@ -32,12 +29,12 @@ fn open_partial(out: &Path) -> Result<(PathBuf, File)> {
             name.push(format!(".{n}.partial"));
             out.with_file_name(name)
         };
-        // (no truncate on open: the file may be another writer's until the lock says otherwise)
+        // no truncate on open: the file may be another writer's until the lock says otherwise
         let file = File::options().read(true).write(true).create(true).truncate(false).open(&path).map_err(io)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => continue,
-            // a file system without locks: take the file as before
+            // filesystem without locks: take the file as before
             Err(std::fs::TryLockError::Error(e)) if e.kind() == std::io::ErrorKind::Unsupported => {}
             Err(std::fs::TryLockError::Error(e)) => return Err(io(e)),
         }
@@ -52,7 +49,7 @@ pub struct SequenceWriter {
     mux: Option<Mp4Writer<BufWriter<File>>>,
     video: VideoOut,
     track: usize,
-    /// The audio track and its packets, written when the movie is finished.
+    /// Audio track and packets, written when the movie is finished.
     audio: Option<(usize, crate::EncodedAudioTrack)>,
     partial: PathBuf,
     out: PathBuf,
@@ -64,14 +61,10 @@ pub struct SequenceWriter {
 }
 
 impl SequenceWriter {
-    /// A writer for `width × height` frames (even, 16..=[`MAX_SIDE`]) at `fps_num / fps_den`
-    /// frames per second (0.1..=240). `quality` 1–100 as in [`crate::ClipExportOptions`].
     pub fn create(out: &Path, format: ClipFormat, quality: u8, width: u32, height: u32, fps_num: u32, fps_den: u32) -> Result<Self> {
         Self::create_with_audio(out, format, quality, width, height, fps_num, fps_den, None)
     }
 
-    /// [`Self::create`] with an encoded audio track (from [`crate::encode_pcm_track`] for the same
-    /// `format`), muxed beside the frames.
     #[allow(clippy::too_many_arguments)]
     pub fn create_with_audio(
         out: &Path,
@@ -115,13 +108,12 @@ impl SequenceWriter {
         Ok(Self { mux: Some(mux), video, track, audio, partial, out: out.to_path_buf(), frames: 0, width, height, fps_num, fps_den })
     }
 
-    /// Frames written so far.
     pub fn frames(&self) -> u64 {
         self.frames as u64
     }
 
-    /// Append one frame of **encoded** R'G'B' values (0..=1, e.g. an sRGB render divided by 255),
-    /// stored as BT.709 video without a transfer change. Its size must be the writer's.
+    /// Append one frame of encoded R'G'B' values (0..=1, e.g. an sRGB render / 255), stored as
+    /// BT.709 video without a transfer change. Size must be the writer's.
     pub fn push_encoded(&mut self, frame: &Rgb32f) -> Result<()> {
         self.push_inner(frame, false)
     }
@@ -147,13 +139,11 @@ impl SequenceWriter {
         Ok(())
     }
 
-    /// Flush the encoder, finish the file and move it to its place.
     pub fn finish(mut self) -> Result<ClipReport> {
         if self.frames == 0 {
             return Err(ExportClipError::BadOptions("no frames".into()));
         }
-        // Don't take mux yet; keep it in self.mux so Drop removes the partial
-        // file if any write fails.
+        // keep mux in self.mux so Drop removes the partial file if any write fails
         for p in self.video.flush() {
             let mux = self.mux.as_mut().ok_or(ExportClipError::Internal)?;
             mux.write_sample(self.track, WriteSample { data: &p.data, duration: self.fps_den, composition_offset: p.cto, is_sync: p.key })
@@ -166,8 +156,8 @@ impl SequenceWriter {
                 mux.write_sample(tr, WriteSample { data: &p.data, duration: p.duration, composition_offset: 0, is_sync: true }).map_err(enc)?;
             }
         }
-        // All writes succeeded; now finalize and take the mux. Past this point Drop no longer sees the
-        // mux, so a failure here (finish, flush, sync, rename) removes the partial file itself.
+        // writes succeeded; finalize and take the mux — past here Drop no longer sees it, so a
+        // failure (finish, flush, sync, rename) removes the partial file itself
         let finished = (|| {
             let mux = self.mux.take().ok_or(ExportClipError::Internal)?;
             let mut out = mux.finish().map_err(enc)?;
@@ -195,7 +185,7 @@ impl SequenceWriter {
 
 impl Drop for SequenceWriter {
     fn drop(&mut self) {
-        // unfinished (error, cancel): never leave a truncated movie behind
+        // unfinished (error, cancel): never leave a truncated movie
         if self.mux.take().is_some() {
             let _ = std::fs::remove_file(&self.partial);
         }
@@ -291,10 +281,8 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("t.mp4");
         let w = SequenceWriter::create(&out, ClipFormat::H264Mp4, 80, 32, 16, 24, 1).unwrap();
-        // Don't push any frames
         let result = w.finish();
         assert!(result.is_err(), "expected error on no frames");
-        // The partial file should be removed (not left behind)
         let partial = dir.join("t.mp4.partial");
         assert!(!partial.exists(), "partial file should be removed on finish() error");
         assert!(!out.exists(), "output file should not exist on error");

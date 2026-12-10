@@ -25,7 +25,6 @@ use crate::sensor_maps::{self, DustCheck, DustSeen, Half, Refusal, Shot};
 
 /// Detections less sure than this are not added.
 pub const MIN_CONFIDENCE: f32 = 0.55;
-/// The long edge the photo is analysed at.
 pub const EDGE: usize = 1600;
 
 /// Where a photo sits on its sensor, and what it is.

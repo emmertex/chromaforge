@@ -260,7 +260,6 @@ pub(crate) fn sony(ifd: &Ifd, order: ByteOrder, orientation: Orientation) -> Opt
     FocusPoint { rect: orientation.map_norm_rect(sensor), mode: name(mode, focus_mode_name), area, tracking }.sanitized()
 }
 
-/// A minimal little-endian TIFF laid out as an α1 ARW's metadata is (IFD0 with Make `SONY` and Model `ILCE-1` →
 /// A minimal Canon CR2-like file (little-endian TIFF, Make `Canon`, a header-less maker note) whose AFInfo2
 /// record holds one valid point, in focus: a 200-pixel frame 1500 right of and 1000 above the centre of a
 /// 6000 × 4000 AF image (so its centre is at (0.75, 0.25)), followed by `samples` filler bytes. For tests of
@@ -717,7 +716,6 @@ mod tests {
             assert_eq!(r.bytes_read, asked);
             r
         };
-        // a raw: the metadata, then 8 MB of "samples"
         let mut file = sony_file("SONY", "ILCE-1", 8, &alpha1_entries());
         let meta_len = file.len();
         file.extend((0..8_000_000u32).map(|i| (i * 31 % 251) as u8));
@@ -735,7 +733,6 @@ mod tests {
         let r = read(&far);
         assert_eq!(r.focus, whole);
         assert!(r.bytes_read < 64 * 1024, "{}", r.bytes_read);
-        // a JPEG: the Exif segment after another segment
         let exif = sony_file("SONY", "ILCE-1", 6, &alpha1_entries());
         let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0, 16];
         jpeg.extend_from_slice(b"JFIF\0\x01\x01\0\0\x01\0\x01\0\0");

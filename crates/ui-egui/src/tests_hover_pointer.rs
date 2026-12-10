@@ -1,5 +1,3 @@
-//! Icon buttons answer the pointer: the pointing hand while enabled, the arrow otherwise.
-
 use std::time::Duration;
 
 use serde_json::json;

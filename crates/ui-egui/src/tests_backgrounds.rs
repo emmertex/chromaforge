@@ -1,6 +1,3 @@
-//! Loupe and filmstrip background shades (issue #1295): a neutral grey round the photo and behind
-//! the filmstrip, whatever the theme, set by command, menu or Settings, and kept with the settings.
-
 use std::time::Duration;
 
 use egui::Color32;
@@ -15,7 +12,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// The filled rectangles painted this frame, with their areas.
 fn fills(h: &Headless) -> Vec<(egui::Rect, Color32)> {
     h.view
         .painted_shapes()
@@ -53,7 +49,6 @@ fn a_medium_grey_loupe_and_dark_grey_filmstrip_are_painted_and_saved() {
     assert!(fills(&h).iter().any(|(r, f)| *f == dark && r.contains_rect(cell)), "the strip behind the cells is dark grey");
     assert!(fills(&h).iter().any(|(r, f)| *f == dark && *r == cell), "an unselected cell takes the strip's shade");
 
-    // Window ▸ Appearance shows the choices, the current one checked
     let menu = serde_json::to_value(crate::menubar::expanded(&h.app, "Appearance").unwrap()).unwrap();
     let text = menu.to_string();
     assert!(text.contains("Loupe Background") && text.contains("Filmstrip Background"), "{text}");
@@ -74,7 +69,6 @@ fn a_medium_grey_loupe_and_dark_grey_filmstrip_are_painted_and_saved() {
     checked_shades(&menu, "view.filmstripBackground", &mut on);
     assert_eq!(on, ["darkGray"], "{text}");
 
-    // saved with the settings and read back
     let saved = serde_json::to_value(&h.app.ui.settings).unwrap();
     let back: AppSettings = serde_json::from_value(saved).unwrap();
     assert_eq!((back.loupe_background, back.filmstrip_background), (CanvasShade::MediumGray, CanvasShade::DarkGray));
@@ -83,7 +77,7 @@ fn a_medium_grey_loupe_and_dark_grey_filmstrip_are_painted_and_saved() {
 #[test]
 fn background_commands_cycle_refuse_bad_shades_and_old_settings_load() {
     let mut a = LccApp::new(lcc_engine::Session::new(), Services { png: None, ..Default::default() });
-    // omitted: the next shade, all the way round
+
     let mut seen = vec![a.ui.settings.loupe_background];
     for _ in 0..CanvasShade::ALL.len() {
         a.run("view.loupeBackground", json!({})).unwrap();
@@ -99,7 +93,7 @@ fn background_commands_cycle_refuse_bad_shades_and_old_settings_load() {
         assert!(a.run("view.filmstripBackground", p.clone()).is_err(), "{p}");
     }
     assert_eq!(a.ui.settings.filmstrip_background, CanvasShade::White, "a refused shade changes nothing");
-    // settings written before the option (and an unknown shade) never fail to load
+
     let mut old = serde_json::to_value(AppSettings::default()).unwrap();
     let obj = old.as_object_mut().unwrap();
     obj.remove("loupeBackground");

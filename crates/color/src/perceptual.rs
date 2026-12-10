@@ -1,4 +1,4 @@
-//! Perceptual colour models: OkLab / OkLCh (Björn Ottosson, 2020), HSL and HSV.
+//! OkLab / OkLCh (Björn Ottosson, 2020), HSL, HSV.
 
 use std::sync::OnceLock;
 
@@ -28,7 +28,7 @@ fn mats() -> &'static OkMats {
         let to_lms = XYZ_TO_LMS.mul(&REC2020.to_xyz());
         OkMats {
             to_lms: to_lms.to_f32(),
-            // constant, invertible matrices (round trips tested below): the identity fallback can't happen
+            // Constant invertible matrices; fallback unreachable.
             from_lms: to_lms.inverse().unwrap_or(Mat3::IDENTITY).to_f32(),
             to_lab: LMS_TO_LAB.to_f32(),
             from_lab: LMS_TO_LAB.inverse().unwrap_or(Mat3::IDENTITY).to_f32(),
@@ -45,14 +45,12 @@ fn mul(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     ]
 }
 
-/// The f32 matrices [`oklab_from_2020`] and [`oklab_to_2020`] use (row-major): Rec.2020 → LMS,
-/// LMS → Rec.2020, cube-rooted LMS → Lab, Lab → cube-rooted LMS. GPU kernels embed these.
+/// `[to_lms, from_lms, to_lab, from_lab]` (row-major f32) for GPU kernels.
 pub fn oklab_matrices() -> [[[f32; 3]; 3]; 4] {
     let m = mats();
     [m.to_lms, m.from_lms, m.to_lab, m.from_lab]
 }
 
-/// Linear Rec.2020 → OkLab `[L, a, b]`.
 #[inline]
 pub fn oklab_from_2020(rgb: [f32; 3]) -> [f32; 3] {
     let m = mats();
@@ -60,7 +58,6 @@ pub fn oklab_from_2020(rgb: [f32; 3]) -> [f32; 3] {
     mul(&m.to_lab, lms)
 }
 
-/// OkLab → linear Rec.2020.
 #[inline]
 pub fn oklab_to_2020(lab: [f32; 3]) -> [f32; 3] {
     let m = mats();
@@ -68,7 +65,7 @@ pub fn oklab_to_2020(lab: [f32; 3]) -> [f32; 3] {
     mul(&m.from_lms, lms)
 }
 
-/// OkLab → OkLCh (hue in radians, −π..π).
+/// Hue in radians (−π..π).
 #[inline]
 pub fn lab_to_lch(lab: [f32; 3]) -> [f32; 3] {
     [lab[0], lab[1].hypot(lab[2]), lab[2].atan2(lab[1])]
@@ -80,7 +77,7 @@ pub fn lch_to_lab(lch: [f32; 3]) -> [f32; 3] {
     [lch[0], lch[1] * c, lch[1] * s]
 }
 
-/// RGB (0..1) → HSV (h in degrees 0..360, s, v 0..1).
+/// RGB (0..1) → HSV (h deg 0..360, s, v 0..1).
 pub fn rgb_to_hsv(c: [f32; 3]) -> [f32; 3] {
     let max = c[0].max(c[1]).max(c[2]);
     let min = c[0].min(c[1]).min(c[2]);
@@ -105,7 +102,7 @@ pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [f32; 3] {
     [r + m, g + m, b + m]
 }
 
-/// RGB (0..1) → HSL (h degrees, s, l).
+/// RGB (0..1) → HSL (h deg 0..360, s, l 0..1).
 pub fn rgb_to_hsl(c: [f32; 3]) -> [f32; 3] {
     let max = c[0].max(c[1]).max(c[2]);
     let min = c[0].min(c[1]).min(c[2]);
@@ -133,7 +130,7 @@ fn hue_of(c: [f32; 3], max: f32, d: f32) -> f32 {
         (c[0] - c[1]) / d + 4.0
     };
     let deg = h * 60.0;
-    // rem_euclid can round up to exactly 6.0 in f32; keep the range [0, 360).
+    // rem_euclid can round up to 6.0 in f32; keep [0, 360).
     if deg >= 360.0 { 0.0 } else { deg }
 }
 

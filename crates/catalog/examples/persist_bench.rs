@@ -1,15 +1,5 @@
-//! Catalog persistence costs on large synthetic catalogs (issue #37): log append, compaction
-//! (snapshot serialise / write+fsync / log reset), synchronous and on the background worker, load,
-//! and a catalog clone.
-//!
-//! ```text
-//! cargo run --release -p lcc-catalog --example persist_bench -- <dir> [photos…]
-//! ```
-//!
-//! `<dir>` is a scratch directory (wiped per size). Default sizes: 1000 10000 85000. 90 % of the
-//! photos are Local browse records, the rest library photos with a few edits and history steps.
-//! Peak memory: run under `/usr/bin/time -l` (macOS) / `-v` (Linux) with one size;
-//! `PERSIST_BENCH_NO_LOAD=1` skips the final load, so the peak is building + compacting.
+//! Catalog persistence benchmark (#37): `cargo run --release -p lcc-catalog --example persist_bench -- <dir> [photos…]`.
+//! Set `PERSIST_BENCH_NO_LOAD=1` to skip final reload.
 
 use std::sync::Arc;
 use std::time::Instant;

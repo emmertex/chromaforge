@@ -1,6 +1,3 @@
-//! File ▸ More Exports ▸ Export Camera Profile (.dcp)… and Export Look as LUT (.cube)…: offered for the active photo
-//! (the profile only for a raw), and with a path they write files that read back.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -47,13 +44,12 @@ fn the_active_raw_exports_its_camera_profile_and_look() {
     assert!(h.app.ui.toast().is_some_and(|t| t.text.contains("camera profile")), "{:?}", h.app.ui.toasts);
     h.app.run("file.exportLookLut", json!({"path": cube.to_string_lossy()})).unwrap();
     assert!(lcc_pipeline::lut::Lut3d::parse_cube(&std::fs::read_to_string(&cube).unwrap()).is_ok());
-    // a failed export says why and leaves the original alone
+
     assert!(h.app.run("file.exportCameraProfile", json!({"path": path.to_string_lossy()})).is_err());
     assert!(lcc_raw::decode(&std::fs::read(&path).unwrap()).is_ok());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A rendered photo has a look but no camera colour.
 #[test]
 fn a_rendered_photo_offers_only_the_look() {
     let mut h = Headless::new(LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() }), [1200.0, 800.0], 1.0);

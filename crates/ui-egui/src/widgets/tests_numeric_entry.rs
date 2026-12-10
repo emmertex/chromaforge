@@ -1,4 +1,3 @@
-//! Real egui pointer and keyboard frames on the production slider readout.
 use super::{SliderOut, slider, take_registry};
 use crate::headless::HeadlessView;
 use egui::{Event, Key, Modifiers, PointerButton, Rect, vec2};
@@ -69,7 +68,6 @@ fn opening_release_honors_return_and_escape_immediately() {
 
 #[test]
 fn dragging_away_from_readout_does_not_capture_keyboard() {
-    // straight down: no sideways travel, so the press neither types nor scrubs
     let mut h = Harness::new();
     let inside = h.rect.center();
     let outside = egui::pos2(inside.x, 80.0);
@@ -84,8 +82,6 @@ fn dragging_away_from_readout_does_not_capture_keyboard() {
 
 #[test]
 fn typing_after_a_released_click_still_edits() {
-    // Issue #1362: a normal click (press, a few frames held, release) must leave the field
-    // editing, so the value can be typed without holding the button down.
     let mut h = Harness::new();
     let pos = h.rect.center();
     let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -103,8 +99,6 @@ fn typing_after_a_released_click_still_edits() {
 
 #[test]
 fn a_long_click_keeps_the_field_open() {
-    // Issue #59: a press held past egui's click time (here a second and a half) used to close
-    // the field on release; it stays open for typing.
     let mut h = Harness::new();
     let pos = h.rect.center();
     let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -121,12 +115,9 @@ fn a_long_click_keeps_the_field_open() {
 }
 
 impl Harness {
-    /// The track's width: a scrub moves the value as far as dragging the thumb would.
     fn track_width(&self) -> f32 {
         self.track.width()
     }
-    /// Press on the value, move sideways by `dx` in `steps` frames (Shift held when `shift`) and release;
-    /// the outputs of every frame.
     fn scrub(&mut self, dx: f32, steps: usize, shift: bool) -> Vec<SliderOut> {
         let modifiers = if shift { Modifiers::SHIFT } else { Modifiers::NONE };
         let start = self.rect.center();
@@ -145,12 +136,9 @@ impl Harness {
 #[test]
 fn dragging_the_value_sideways_scrubs_it_like_the_thumb() {
     let mut h = Harness::new();
-    // one to one, as the thumb moves (Settings ▸ Interface ▸ Slider control: Absolute; the default
-    // accelerates scrubbing the value)
     crate::theme::set_slider_control(&h.view.ctx, crate::theme::SliderControl::Absolute);
     let width = f64::from(h.track_width());
     assert!(width > 100.0, "the slider has a track ({width})");
-    // a fifth of the track: a fifth of the range (Exposure −5..+5 → +2 EV)
     let outs = h.scrub((width / 5.0) as f32, 10, false);
     assert!((h.value - 2.71).abs() < 0.015, "scrubbed to {}", h.value);
     assert_eq!(outs.iter().filter(|o| o.drag_started).count(), 1, "one interaction begins");
@@ -164,10 +152,8 @@ fn dragging_the_value_sideways_scrubs_it_like_the_thumb() {
 fn scrubbing_back_and_with_shift() {
     let mut h = Harness::new();
     let width = h.track_width();
-    // left lowers the value; on the control's steps and inside its range
     h.scrub(-width, 8, false);
     assert_eq!(h.value, -5.0, "clamped at the minimum");
-    // Shift moves a tenth as far
     let mut h = Harness::new();
     h.scrub(width / 5.0, 10, true);
     assert!((h.value - 0.91).abs() < 0.015, "fine scrub to {}", h.value);
@@ -176,7 +162,6 @@ fn scrubbing_back_and_with_shift() {
 
 #[test]
 fn a_press_that_barely_moves_still_types() {
-    // a hand's jitter under the scrub distance is a click: the value can be typed
     let mut h = Harness::new();
     let pos = h.rect.center();
     let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
@@ -231,7 +216,6 @@ fn leaving_a_slider_disarms_wheel_edits_until_it_is_selected_again() {
     let before_arrow = h.value;
     h.key(Key::ArrowUp);
     assert!(h.value > before_arrow, "leaving must preserve keyboard arrows");
-    // Sideways scrolling remains independent of vertical wheel selection (#1465).
     let before_sideways = h.value;
     h.frame(vec![
         Event::PointerMoved(inside),
@@ -313,7 +297,6 @@ fn leaving_and_returning_within_one_frame_still_disarms_the_wheel() {
         phase: egui::TouchPhase::Move,
         modifiers: Modifiers::NONE,
     };
-    // a slow frame merges the moves out of the row and back (or out of the window and back)
     for away in [Event::PointerMoved(egui::pos2(5.0, 80.0)), Event::PointerGone] {
         let mut h = Harness::new();
         let inside = h.track.center();

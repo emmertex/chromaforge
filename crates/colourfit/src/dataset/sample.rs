@@ -1,6 +1,3 @@
-//! Colour-pair sampling on registered grids: masks (clipped, near black, borders, busy texture), bin balance over
-//! lightness × chroma × hue, and the per-photo cap.
-//!
 //! Sources: own design; CIE 1976 L*a*b* (CIE 15:2004).
 use super::grid::{Grid, bilinear};
 use super::register::Transform;
@@ -52,8 +49,7 @@ fn cov(vals: &[f32]) -> f32 {
     var.sqrt() / m
 }
 
-/// Sample pairs. `cam` / `cam_max` are ours at the registration grid (camera RGB, and per-cell max channel);
-/// `xyz` is the export at the same pixel size; `t` maps ours to the export. Sampling cells are 2 × 2 grid pixels.
+/// Sample pairs from 2×2 cells. `cam`/`cam_max`: camera RGB & per-cell max; `xyz`: export at same pixel size; `t`: ours -> export.
 pub fn sample(cam: &Grid<[f32; 3]>, cam_max: &Grid<f32>, xyz: &Grid<[f32; 3]>, t: &Transform, per_photo: usize) -> Vec<Sample> {
     let (pw, ph) = (cam.w / 2, cam.h / 2);
     let (bx, by) = ((pw as f32 * BORDER).ceil() as usize, (ph as f32 * BORDER).ceil() as usize);

@@ -1,7 +1,3 @@
-//! Headless tests of a click on the grid's empty space: below the last row, or in the gap
-//! beside a photo. It clears the selection and the active photo, with or without a modifier; a click
-//! on a photo or a date header keeps its own behaviour; a press that becomes a drag clears nothing.
-
 use std::time::Duration;
 
 use egui::{Pos2, Rect, pos2};
@@ -23,7 +19,6 @@ fn rect(h: &Headless, id: &str) -> Option<Rect> {
     h.app.widgets.iter().rev().find(|(w, _)| w == id).map(|(_, r)| *r)
 }
 
-/// The demo library in the grid, with nothing selected yet.
 fn library() -> Headless {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1200.0, 1400.0], 1.0);
@@ -31,17 +26,16 @@ fn library() -> Headless {
     exec(&mut h, "library.select", json!({"ids": [first]}));
     exec(&mut h, "module.library", json!({}));
     exec(&mut h, "view.photoGrid", json!({}));
-    // by capture day, so that the grid draws its date headers
+
     exec(&mut h, "library.sort", json!({"key": "captureDate", "group": "day"}));
     assert!(rect(&h, "grid:scroll").is_some(), "the grid is on screen");
     h
 }
 
-/// A spot in the grid's visible part that no photo or date header covers: a gap between the photos.
 fn empty_spot(h: &Headless) -> Pos2 {
     let grid = rect(h, "grid:scroll").expect("the grid");
     let taken: Vec<Rect> = h.app.widgets.iter().filter(|(w, _)| w.starts_with("thumb:") || w.starts_with("group:")).map(|(_, r)| *r).collect();
-    // below the pinned date header at the top
+
     let mut y = grid.top() + 60.0;
     while y < grid.bottom() - 2.0 {
         let mut x = grid.left() + 2.0;
@@ -91,7 +85,7 @@ fn a_click_on_a_photo_still_selects_that_photo_alone() {
     let mut h = library();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     select(&mut h, &ids[..2], ids[0]);
-    // a photo that isn't selected, clear of the pinned date header at the top of the grid
+
     let grid = rect(&h, "grid:scroll").expect("the grid");
     let (cell, id) = h
         .app
@@ -112,19 +106,17 @@ fn a_click_on_a_date_header_keeps_its_behaviour() {
     select(&mut h, &ids[..1], ids[0]);
     let header = h.app.widgets.iter().find(|(w, _)| w.starts_with("group:")).map(|(w, r)| (w.clone(), *r)).expect("a date header on screen");
     click(&mut h, header.1.center(), json!({}));
-    // the first date group is the first photo of the list (its only photo here): the click selects it
+
     let selected: Vec<u64> = h.app.session.selection.ids.iter().map(|p| p.0).collect();
     assert_eq!(selected, [ids[0]], "a click on the date header ({}) selects its group", header.0);
 }
 
-/// Below the last row, in the strip the content adds under the photos: the scroll area's background
-/// takes the click there too, and clears the selection.
 #[test]
 fn a_click_below_the_last_row_clears_the_selection() {
     let mut h = library();
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(3).map(|p| p.0).collect();
     select(&mut h, &ids[..2], ids[0]);
-    // scroll to the bottom of the shoot, a notch at a time, with the pointer over the grid
+
     let over = rect(&h, "grid:scroll").expect("the grid").center();
     let r = h.request("ui.move", json!({"x": over.x, "y": over.y}), T);
     assert_eq!(r["ok"], true, "{r}");

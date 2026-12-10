@@ -1,7 +1,3 @@
-//! Fuzz target `tiff` (`cargo xtask fuzz tiff`): mutated classic and BigTIFF files in both byte orders,
-//! and corpus TIFF-based files, through parsing, every IFD and the image layout. A short run in
-//! `cargo test`; time-boxed long runs under `LCC_FUZZ_SECS` (see `lcc-fuzzkit`).
-
 use lcc_tiff::{ByteOrder, IfdBuilder, ParseOptions, Tiff, TiffWriter, Value, tags};
 
 fn seed(order: ByteOrder, big: bool) -> Vec<u8> {

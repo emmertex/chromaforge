@@ -1,5 +1,4 @@
-//! The kept whole-catalog sort orders (`query::SortCache`) give exactly what a fresh sort gives,
-//! whatever ops ran in between.
+//! `query::SortCache` matches fresh sorts across all ops.
 
 use std::sync::Arc;
 
@@ -18,7 +17,7 @@ fn photo(c: &mut Catalog, i: u64) -> Photo {
         10,
         &format!("2026-0{}-01T00:00:00", 1 + i % 3),
     );
-    // many equal capture times: the tie-breaks matter
+    // shared capture times + None to exercise tie-breakers
     p.captured = if i.is_multiple_of(11) { None } else { Some(format!("20{:02}-01-01T00:00:00", 10 + i % 5)) };
     p.rating = (i % 6) as u8;
     p.file_size = (i * 31) % 1000;
@@ -61,7 +60,7 @@ fn check(c: &Catalog, what: &str) {
 #[test]
 fn kept_orders_match_a_fresh_sort_across_ops() {
     let mut c = Catalog::new();
-    // (above `CACHE_SORT_FROM`, where orders start being kept)
+    // > CACHE_SORT_FROM to activate sort cache
     for i in 0..2400 {
         let p = photo(&mut c, i);
         c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
@@ -114,7 +113,6 @@ fn kept_orders_match_a_fresh_sort_across_ops() {
     let p = photo(&mut c, 9999);
     c.apply(Op::AddPhoto { photo: Box::new(p) }).unwrap();
     check(&c, "added");
-    // a clone starts without kept orders and agrees too
     check(&c.clone(), "clone");
 }
 

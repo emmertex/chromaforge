@@ -93,7 +93,6 @@ const ABANDONED: u8 = 2;
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BatchSummary {
-    /// The batch row's id.
     pub id: u64,
     /// Increases with every summary: a frontend shows the ones above the last `seq` it saw.
     pub seq: u64,
@@ -112,8 +111,6 @@ pub struct BatchSummary {
     pub reported: bool,
 }
 
-/// How a task can be cancelled. Give a task a flag wherever its work has a step to stop at; one that can't be
-/// cancelled says why, as [`Cancel::MustFinish`] or [`Cancel::Drop`] (`docs/background-tasks.md` → Cancel).
 pub enum Cancel {
     /// Not at all (no ✕), and cutting it off loses or breaks something: another program or the OS is doing the work
     /// (Photos importing), or a write that has to complete (moving files with the catalog). Quit names it, says it
@@ -165,9 +162,7 @@ impl Unit {
 pub struct Controls {
     /// The job is paused: the row offers resume.
     pub paused: bool,
-    /// The command that pauses the job (`faces.pause`).
     pub pause: &'static str,
-    /// The command that resumes it (`faces.resume`).
     pub resume: &'static str,
     /// The Settings tab with its options (`app.settings {tab}`).
     pub settings_tab: &'static str,
@@ -297,7 +292,6 @@ struct Entry {
     names: Mutex<Vec<(&'static str, String)>>,
     /// [`TaskGuard::warn_on_stop`], as written (names not in).
     stop_warning: Mutex<Option<String>>,
-    /// [`TaskGuard::set_controls`].
     controls: Mutex<Option<Controls>>,
     /// The strongest [`StopReason`] asked so far (0: none asked through the registry).
     reason: AtomicU8,
@@ -474,7 +468,6 @@ impl Entry {
         }
     }
 
-    /// The label with the names in.
     fn label(&self) -> String {
         fill(&self.label, &lock(&self.names))
     }

@@ -1,5 +1,3 @@
-//! Headless tests of input and zoom animation in the two-view Before / After layouts.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -12,7 +10,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// Click at a screen position with real egui pointer events (as `ui.pointer` sends them).
 fn click_at(h: &mut Headless, pos: egui::Pos2) {
     h.app.synthetic.push(egui::Event::PointerMoved(pos));
     h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
@@ -20,9 +17,6 @@ fn click_at(h: &mut Headless, pos: egui::Pos2) {
     h.settle(SETTLE);
 }
 
-/// The white-balance selector picks the same point of the photo whichever view of a side-by-side
-/// or top/bottom Before / After layout is clicked, at Fit and zoomed in. Clicks on the Before
-/// view used to be mapped through the After view's rectangle, so they sampled the photo's edge.
 #[test]
 fn wb_selector_picks_the_same_point_in_the_before_view() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -31,7 +25,7 @@ fn wb_selector_picks_the_same_point_in_the_before_view() {
     h.request("engine.execute", json!({"command": "library.select", "params": {"ids": [id.0], "active": id.0}}), T);
     h.app.ui.view = ViewMode::Detail;
     let wb = |h: &Headless| h.app.session.catalog.photo(id).map(|p| (p.develop.wb.temp, p.develop.wb.tint));
-    // lay the view out and arm the selector; returns the After view's image rect and the canvas
+
     let arm = |h: &mut Headless, mode: BeforeAfter, zoom: Zoom| {
         h.request("engine.execute", json!({"command": "develop.reset"}), T);
         h.app.ui.before_after = mode;
@@ -44,8 +38,7 @@ fn wb_selector_picks_the_same_point_in_the_before_view() {
         (h.app.image_rect.expect("After view on screen"), h.app.canvas_rect.expect("canvas"))
     };
     for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom] {
-        // the Before view is the After view moved by one pane: measured at Fit, where both are
-        // centred in their panes and so mirror each other about the canvas centre
+
         let (img, canvas) = arm(&mut h, mode, Zoom::Fit);
         let shift = match mode {
             BeforeAfter::SideBySide => egui::vec2(img.left() + img.right() - 2.0 * canvas.center().x, 0.0),
@@ -57,8 +50,7 @@ fn wb_selector_picks_the_same_point_in_the_before_view() {
             let mut picked = Vec::new();
             for before_view in [false, true] {
                 let (img, canvas) = arm(&mut h, mode, zoom);
-                // the middle of the After pane (on the photo at Fit and zoomed in), or the same
-                // point of the photo in the Before view
+
                 let after = canvas.center() + shift / 2.0;
                 assert!(img.contains(after), "{mode:?} {zoom:?}: {after:?} on the photo {img:?}");
                 click_at(&mut h, if before_view { after - shift } else { after });
@@ -71,10 +63,6 @@ fn wb_selector_picks_the_same_point_in_the_before_view() {
     }
 }
 
-/// A click at Fit zooms in on the point clicked whichever view of a side-by-side or top/bottom
-/// Before / After layout it lands in: both views then show the same part of the photo. A click
-/// on the Before view used to be measured against the After view's rectangle, so it zoomed in on
-/// the photo's edge (#1742).
 #[test]
 fn a_click_in_the_before_view_zooms_in_on_the_point_clicked() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -95,7 +83,7 @@ fn a_click_in_the_before_view_zooms_in_on_the_point_clicked() {
             _ => egui::vec2(0.0, img.top() + img.bottom() - 2.0 * canvas.center().y),
         };
         assert!(shift.length() > 100.0, "{mode:?}: two views, {shift:?} apart");
-        // off the middle of the photo, so that a zoom on another point shows
+
         let after = img.center() + egui::vec2(img.width() * 0.3, img.height() * -0.25);
         let mut pans = Vec::new();
         for before_view in [false, true] {
@@ -110,7 +98,6 @@ fn a_click_in_the_before_view_zooms_in_on_the_point_clicked() {
     }
 }
 
-/// A texture mesh in its pane, excluding the Navigator's copy of the Main texture.
 fn pane_mesh(h: &Headless, slot: Slot, pane: egui::Rect) -> egui::Rect {
     let tex = &h.app.renderer.textures[&slot];
     let meshes: Vec<_> = h
@@ -133,8 +120,6 @@ fn assert_rect(actual: egui::Rect, expected: egui::Rect) {
     );
 }
 
-/// Start with both textures ready, then hold replacement renders so worker timing cannot hide
-/// a frame of the transition or replace a cached tile under the assertions.
 fn animation_view(mode: BeforeAfter, zoom: Zoom) -> (Headless, [egui::Rect; 2], std::rc::Rc<std::cell::Cell<bool>>) {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
     let mut h = Headless::new(app, [1400.0, 900.0], 1.0);
@@ -185,7 +170,7 @@ fn check_click_animation(mode: BeforeAfter) {
     let photo = h.app.session.catalog.photo(id).expect("photo");
     let native = [photo.width as usize, photo.height as usize];
     let aspect = native[0] as f32 / native[1] as f32;
-    // Exercise clicks in both panes, including their return to Fit, without settling the motion.
+
     for before_click in [false, true] {
         for zoom_in in [true, false] {
             let pos = if zoom_in { fit.center() + egui::vec2(fit.width() * 0.3, fit.height() * -0.25) } else { after.center() };
@@ -215,7 +200,7 @@ fn check_click_animation(mode: BeforeAfter) {
             assert!(intermediate > 0, "{mode:?}: inspected intermediate animation frames");
             assert!(!h.app.ui.zoom_anim, "animation finished");
             assert_rect(h.app.image_rect.expect("settled image"), target);
-            // Texture resolution must not change the final photo bounds either.
+
             assert_rect(pane_mesh(&h, Slot::Main, after), target);
             assert_eq!(keys.len(), 1, "both panes request stable final-size renders throughout the animation: {keys:?}");
         }
@@ -249,9 +234,6 @@ fn mean_around(shot: &egui::ColorImage, at: egui::Pos2) -> [f32; 3] {
     sum.map(|s| s / n)
 }
 
-/// Zoomed in to compare a detail, every Before / After view still shows the edited photo on its
-/// After side. A wipe drew its line through the middle of the photo, which zoomed in is mostly off
-/// screen: the whole view was the Before, the original photo (#1351).
 #[test]
 fn zoomed_in_the_after_side_shows_the_edits() {
     let app = LccApp::new(lcc_engine::Session::with_demo(), Services { png: None, ..Default::default() });
@@ -263,7 +245,7 @@ fn zoomed_in_the_after_side_shows_the_edits() {
     let shot = |h: &mut Headless, mode: BeforeAfter, zoom: Zoom| {
         h.app.ui.before_after = mode;
         h.app.ui.zoom = zoom;
-        // (far enough from the middle of the photo that, zoomed in, it is off screen)
+
         h.app.ui.pan = (0.25, 0.75);
         h.settle(SETTLE);
         h.paint()
@@ -275,7 +257,7 @@ fn zoomed_in_the_after_side_shows_the_edits() {
         for mode in [BeforeAfter::SideBySide, BeforeAfter::TopBottom, BeforeAfter::Split, BeforeAfter::SplitTopBottom] {
             let s = shot(&mut h, mode, zoom);
             let canvas = h.app.canvas_rect.expect("canvas");
-            // the middle of the After pane, or of the After side of the line
+
             let (after, before) = match mode {
                 BeforeAfter::SideBySide | BeforeAfter::Split => {
                     (c + egui::vec2(canvas.width() / 4.0, 0.0), c - egui::vec2(canvas.width() / 4.0, 0.0))
@@ -284,22 +266,18 @@ fn zoomed_in_the_after_side_shows_the_edits() {
             };
             let (a, b) = (mean_around(&s, after), mean_around(&s, before));
             if matches!(mode, BeforeAfter::Split | BeforeAfter::SplitTopBottom) {
-                // a wipe shows the loupe's own pixels on each side of the line
+
                 let (e, o) = (mean_around(&edited, after), mean_around(&original, before));
                 assert!((luma(a) - luma(e)).abs() < 6.0, "{mode:?} {zoom:?}: the After side {a:?} is the edited photo {e:?}");
                 assert!((luma(b) - luma(o)).abs() < 6.0, "{mode:?} {zoom:?}: the Before side {b:?} is the original {o:?}");
             } else {
-                // two views of the same point of the photo: the After one is the brighter
+
                 assert!(luma(a) > luma(b) + 30.0, "{mode:?} {zoom:?}: the After {a:?} is the edited photo, brighter than the Before {b:?}");
             }
         }
     }
 }
 
-/// Show Original (`\`) is not one of the Before / After layouts, so the bottom bar's
-/// Before/After (Y) button stays dark for it; clicking the button then lays out Before and After
-/// side by side, as it does from the plain view. It used to light up for `\` too, so the same
-/// lit button stood for two different views (#1497).
 #[test]
 fn show_original_does_not_light_the_before_after_button() {
     assert!(!BeforeAfter::Off.is_layout());
@@ -323,10 +301,6 @@ fn show_original_does_not_light_the_before_after_button() {
     assert_eq!(h.app.ui.before_after, BeforeAfter::Off, "a second click closes it");
 }
 
-/// Upstream #2248: until the Before render of a photo arrives, its preview and thumbnail (which show
-/// the current, edited settings) don't stand in for it, so switching photos with Before on no longer
-/// flashes the edits first. They still stand in for the After view, and for Before when the photo's
-/// settings are its before settings.
 #[test]
 fn an_edited_photo_shows_no_edited_stand_in_for_before() {
     use crate::panels::detail::stand_in_shows;

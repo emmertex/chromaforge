@@ -1,9 +1,3 @@
-//! The filmstrip's own filter (issue #1296), at the right of its source line as in Lightroom Classic:
-//! "Filter", then the flags (picked, unflagged, rejected; several can be on), the rating operator and five stars, then the
-//! five colour labels. Every control narrows what the strip (and the grid) show through `library.filter`,
-//! the same command as the Library filter bar; nothing here rates or flags a photo (the toolbar does).
-//! Widget ids: `filmfilter:pick|none|reject`, `filmfilter:ratingOp`, `filmfilter:star{1..5}`,
-//! `filmfilter:label-<colour>`.
 
 use egui::{Align2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use lcc_catalog::{ColorLabel, Flag, RatingOp};
@@ -18,16 +12,13 @@ const CELL: f32 = 15.0;
 const STEP: f32 = 17.0;
 const GROUP_GAP: f32 = 10.0;
 
-/// The flags in Lightroom Classic's filmstrip order, with their `library.filter` value and tooltip.
 pub(crate) const FLAGS: [(&str, Flag, &str); 3] =
     [("pick", Flag::Pick, "Picked"), ("none", Flag::None, "Unflagged"), ("reject", Flag::Reject, "Rejected")];
 
-/// The width the controls (without the caption) take.
 fn controls_width() -> f32 {
     STEP * (3.0 + 1.0 + 5.0 + 5.0) + GROUP_GAP * 2.0
 }
 
-/// The next rating comparison when the operator is clicked: ≥ → = → ≤ → ≥.
 pub(crate) fn next_op(op: RatingOp) -> &'static str {
     match op {
         RatingOp::AtLeast => "exactly",
@@ -36,24 +27,19 @@ pub(crate) fn next_op(op: RatingOp) -> &'static str {
     }
 }
 
-/// The rating a click on star `n` (1–5) asks for: that rating, or none when it is already the one set.
 pub(crate) fn star_click(current: u8, n: u8) -> u8 {
     if current == n { 0 } else { n.min(5) }
 }
 
-/// The flag filter after a click on `flag`: it joins the set, or leaves it when it was on; ids in strip order.
 pub(crate) fn flag_click(on: &[Flag], flag: Flag) -> Vec<&'static str> {
     FLAGS.iter().filter(|(_, f, _)| if *f == flag { !on.contains(f) } else { on.contains(f) }).map(|(id, _, _)| *id).collect()
 }
 
-/// Draws the filter at the right of `head`; returns the x where it begins (the source line keeps left of
-/// it), or `head.right()` when the strip is too narrow to carry it.
 pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, head: Rect, t: &Tokens) -> f32 {
     let font = t.font(11.0);
     let caption = crate::i18n::tr("Filter");
     let caption_w = ui.painter().layout_no_wrap(caption.to_string(), font.clone(), t.text_dim).size().x;
     let width = caption_w + 8.0 + controls_width();
-    // only while the source line keeps room for its count
     if head.height() < CELL || head.width() < width + 260.0 {
         return head.right();
     }
@@ -77,7 +63,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, head: Rect, t: &Tokens) -> f
         }
         (r, resp.on_hover_text(crate::i18n::tr(tip)))
     };
-    // flags: several can be on (any of them matches), like the colour labels (#1317)
     let flags_on: Vec<Flag> = f.flags_shown().unwrap_or_default();
     for (id, flag, tip) in FLAGS {
         let on = flags_on.contains(&flag);
@@ -101,7 +86,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, head: Rect, t: &Tokens) -> f
         x += STEP;
     }
     x += GROUP_GAP;
-    // rating: the comparison, then the stars
     let (op_text, op_tip) = match f.rating_op {
         RatingOp::AtLeast => ("≥", "≥  at least"),
         RatingOp::Exactly => ("=", "=  exactly"),
@@ -135,7 +119,6 @@ pub(crate) fn show(app: &mut LccApp, ui: &egui::Ui, head: Rect, t: &Tokens) -> f
         x += STEP;
     }
     x += GROUP_GAP;
-    // colour labels: several can be on (any of them matches), as in the filter bar
     let chosen: Vec<ColorLabel> = f.labels_shown().unwrap_or_default();
     for l in ColorLabel::ALL {
         let on = chosen.contains(&l);

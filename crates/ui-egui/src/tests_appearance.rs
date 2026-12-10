@@ -1,5 +1,3 @@
-//! Appearance Mode: Auto (follow the system), Dark or Light, each with its own saved theme.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -15,7 +13,6 @@ fn app() -> LccApp {
     LccApp::new(lcc_engine::Session::new(), Services { png: None, ..Default::default() })
 }
 
-/// One frame of logic on `ctx`: where the theme is applied.
 fn frame(app: &mut LccApp, ctx: &egui::Context) {
     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.logic(ui.ctx()));
     output.textures_delta.clear();
@@ -29,20 +26,17 @@ fn new_users_keep_the_dark_look_and_old_settings_load_unchanged() {
         (AppearanceMode::Dark, DarkTheme::Charcoal, LightTheme::Silver, UiFontSize::Small)
     );
     assert_eq!(s.theme(Some(egui::Theme::Light)), ThemeKind::Charcoal, "Auto is opt-in");
-    // a ui.json saved before appearance modes existed
+
     let old: UiState = serde_json::from_str(r#"{"settings": {"gridBadges": "always", "startupView": "detail"}}"#).unwrap();
     assert_eq!(old.settings.appearance_mode, AppearanceMode::Dark);
     assert_eq!(old.settings.dark_theme, DarkTheme::Charcoal);
     assert_eq!(old.settings.light_theme, LightTheme::Silver);
     assert_eq!(old.settings.ui_font_size, UiFontSize::Small);
     assert_eq!(old.settings.startup_view, crate::state::StartupView::Detail);
-    // and the Charcoal tokens are the ones the app always had
+
     assert_eq!(crate::theme::Tokens::for_kind(ThemeKind::Charcoal).chrome, crate::theme::Tokens::default().chrome);
 }
 
-/// Delete asks first by default (#1239). Earlier versions saved `"confirmDelete": false` for
-/// everyone who never opened Settings, so that key is not read any more: those installs ask too.
-/// A choice made from now on survives a restart.
 #[test]
 fn delete_asks_first_by_default_also_for_settings_saved_by_earlier_versions() {
     let old: UiState = serde_json::from_str(r#"{"settings": {"confirmDelete": false}}"#).unwrap();
@@ -119,13 +113,13 @@ fn the_button_cycles_auto_light_dark_without_losing_theme_choices() {
         };
         assert_eq!(crate::panels::topbar::appearance_icon(mode).0, icon);
     }
-    // a light theme from the menu fixes Light
+
     a.run("view.theme", json!({"theme": "silver"})).unwrap();
     assert_eq!(
         (a.ui.settings.appearance_mode, a.ui.settings.light_theme, a.ui.settings.dark_theme),
         (AppearanceMode::Light, LightTheme::Silver, DarkTheme::Midnight)
     );
-    // bad parameters are errors, never a panic, and change nothing
+
     for p in [json!({}), json!({"theme": 4}), json!({"theme": "neon"})] {
         assert!(a.run("view.theme", p.clone()).is_err(), "{p}");
     }
@@ -153,11 +147,11 @@ fn auto_follows_the_system_and_falls_back_to_dark() {
     frame(&mut a, &ctx);
     assert_eq!(crate::theme::current(&ctx), Some(ThemeKind::Charcoal));
     assert_eq!(ctx.theme(), egui::Theme::Dark);
-    // no answer from the host or from egui: dark
+
     *system.lock().unwrap() = None;
     frame(&mut a, &ctx);
     assert_eq!(crate::theme::current(&ctx), Some(ThemeKind::Charcoal));
-    // without a host service, egui's report is used
+
     let mut plain = app();
     plain.ui.settings.appearance_mode = AppearanceMode::Auto;
     let ctx = egui::Context::default();
@@ -182,7 +176,7 @@ fn the_top_bar_button_and_settings_cards_drive_the_mode() {
     h.step();
     assert_eq!(h.app.ui.settings.appearance_mode, AppearanceMode::Light);
     assert_eq!(crate::theme::current(&h.view.ctx), Some(ThemeKind::Silver));
-    // Settings ▸ Interface: the mode buttons and the theme radios
+
     h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "interface".into() });
     h.step();
     h.step();
@@ -217,14 +211,14 @@ fn the_top_bar_button_and_settings_cards_drive_the_mode() {
 
 #[test]
 fn interface_settings_fit_small_windows_and_stack_theme_choices() {
-    // Desktop windows have a 900×560 minimum; also stress a smaller headless viewport.
+
     for size in [[900.0, 560.0], [640.0, 480.0]] {
         let mut h = Headless::new(app(), size, 1.0);
         h.app.ui.dialog = Some(crate::state::Dialog::Settings { tab: "interface".into() });
         for _ in 0..4 {
             h.step();
         }
-        // Settings fills the window; its rows' column lies inside it
+
         let window = h.app.widgets.iter().find(|(id, _)| id == "settings:rows").unwrap().1;
         assert!(window.right() <= size[0] && window.bottom() <= size[1], "{size:?}: {window:?}");
         let silver = h.app.widgets.iter().find(|(id, _)| id == "radio:theme-silver").unwrap().1;

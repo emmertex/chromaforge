@@ -1,7 +1,3 @@
-//! Headless tests of Space held over a tool on the photo (issue #1895): the view's hand pans and
-//! click-zooms while the tool (Remove, a mask brush) gets neither, a quick tap still toggles
-//! the zoom, and a held key's auto-repeat never toggles it again.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -16,7 +12,7 @@ fn detail(panel: Option<&str>) -> Headless {
     let services = Services { png: None, ..Default::default() };
     let mut app = LccApp::new(lcc_engine::Session::with_demo(), services);
     app.ui.settings.gpu = false;
-    // Space and click zoom go straight to the ratio, not to the camera's focus point
+
     app.ui.settings.zoom_to_focus = false;
     let mut h = Headless::new(app, [1200.0, 800.0], 1.0);
     let r = h.request("ui.set", json!({"view": "detail", "right": "edit"}), T);
@@ -41,15 +37,12 @@ fn pointer(h: &mut Headless, events: serde_json::Value) {
     h.step();
 }
 
-/// A point `dx`, `dy` (screen points) from the middle of the canvas, in the normalized image
-/// coordinates `ui.pointer` takes: zoomed in, the photo's own middle can be off screen.
 fn at(h: &Headless, dx: f32, dy: f32) -> (f32, f32) {
     let (img, canvas) = (h.app.image_rect.unwrap(), h.app.canvas_rect.unwrap());
     let q = canvas.center() + egui::vec2(dx, dy);
     ((q.x - img.left()) / img.width(), (q.y - img.top()) / img.height())
 }
 
-/// A drag of 120 × 40 points across the middle of the canvas.
 fn drag(h: &mut Headless) {
     let p: Vec<(f32, f32)> = [(0.0, 0.0), (20.0, 5.0), (60.0, 20.0), (120.0, 40.0)].iter().map(|&(x, y)| at(h, x, y)).collect();
     pointer(
@@ -87,21 +80,20 @@ fn hand_shown(h: &Headless) -> bool {
 
 #[test]
 fn a_held_space_toggles_the_zoom_once_however_long_it_repeats() {
-    // no tool: the press toggles at once, as before; the key's auto-repeat used to flip it back
-    // and forth for as long as it was held
+
     let mut h = detail(None);
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
     space(&mut h, "down");
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0));
     assert!(h.app.space_hand.is_none(), "no tool: no hand");
-    // further presses of a key that is down are the system's auto-repeat
+
     for _ in 0..3 {
         space(&mut h, "down");
     }
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0), "a repeat toggled the zoom");
     space(&mut h, "up");
     assert_eq!(h.app.ui.zoom, Zoom::Percent(100.0), "the release toggled the zoom");
-    // the next press is a new one
+
     space(&mut h, "press");
     assert_eq!(h.app.ui.zoom, Zoom::Fit);
 }
@@ -123,12 +115,12 @@ fn space_held_over_the_healing_brush_pans_and_paints_no_spot() {
     assert_eq!(develop(&h).spots.len(), spots, "the drag painted a spot");
     assert_ne!(h.app.ui.pan, pan, "the drag did not pan");
     assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0));
-    // letting go after a drag is not a tap: the zoom stays
+
     space(&mut h, "up");
     assert!(h.app.space_hand.is_none());
     assert!(!hand_shown(&h));
     assert_eq!(h.app.ui.zoom, Zoom::Percent(200.0), "the release toggled the zoom");
-    // the tool has its pointer back: the same drag paints a spot and leaves the view alone
+
     let pan = h.app.ui.pan;
     drag(&mut h);
     assert_eq!(develop(&h).spots.len(), spots + 1, "the brush did not paint after the release");
@@ -146,7 +138,7 @@ fn space_held_click_zooms_to_the_point_clicked_and_back() {
     assert_eq!(h.app.ui.zoom, Zoom::Percent(h.app.ui.click_zoom as f32));
     let (u, v) = h.app.ui.pan;
     assert!((u - 0.25).abs() < 0.02 && (v - 0.3).abs() < 0.02, "zoomed to {:?}, not the point clicked", h.app.ui.pan);
-    // zoomed in, a click goes back to Fit
+
     for _ in 0..30 {
         h.step();
     }
@@ -171,13 +163,13 @@ fn a_tap_over_a_tool_toggles_on_release_and_a_long_hold_does_not() {
     space(&mut h, "down");
     space(&mut h, "up");
     assert_eq!(h.app.ui.zoom, Zoom::Fit, "a quick press and release did not toggle back");
-    // held a while with no click, then let go: changed one's mind, nothing happens
+
     space(&mut h, "down");
     let steps = (crate::space_hand::TAP * 60.0).ceil() as usize + 10;
     for _ in 0..steps {
         h.step();
     }
-    // the key's auto-repeat in the meantime keeps the hand
+
     space(&mut h, "down");
     assert!(h.app.space_hand.is_some(), "a repeat ended the hand");
     space(&mut h, "up");

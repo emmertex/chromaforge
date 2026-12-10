@@ -1,9 +1,3 @@
-//! Control surfaces in the app: the [`lcc_surface`] engine wired to the session, the
-//! `surface.*` control-channel methods (pairing, subscribe, input, layout, icons), the pushes to
-//! subscribed surfaces and the `surface.*` UI commands. The protocol is documented in
-//! `docs/control-surfaces.md`; the editor is Settings ▸ Controls (`panels::controls`); the
-//! on-screen readout is `panels::surface_osd`.
-//!
 //! Portions © RAD Films - Roman Alurkoff (from TactileBridge), MIT.
 
 use std::collections::BTreeMap;
@@ -21,8 +15,6 @@ use crate::LccApp;
 use crate::control::{ControlRequest, Outcome};
 use crate::state::{BeforeAfter, RightPanel, ViewMode, Zoom};
 
-/// Where a connection's pushed events go, and whether it is still open (the transport clears
-/// `open` when the peer goes away).
 #[derive(Clone)]
 pub struct EventSink {
     pub tx: Sender<Value>,
@@ -35,9 +27,8 @@ impl EventSink {
     }
 }
 
-/// Load and save `control-surfaces.json` (the desktop host stores it in the settings folder).
 pub trait SurfaceStore {
-    /// The saved text, `None` when there is none yet.
+
     fn load(&self) -> Result<Option<String>, String>;
     fn save(&self, text: &str) -> Result<(), String>;
 }
@@ -48,95 +39,82 @@ struct Subscriber {
     device: &'static ls::DeviceDef,
     sink: EventSink,
     last: Option<Value>,
-    /// Values the surface shows outside its layout (actions from its own app, `surface.watch`).
+
     watch: Vec<String>,
 }
 
-/// The most values one surface may watch.
 pub const MAX_WATCH: usize = 128;
 
-/// The editor's selection (Settings ▸ Controls).
 #[derive(Clone, Debug, Default)]
 pub struct EditorState {
-    /// The page being edited (`None` = the profile's base bindings).
+
     pub page: Option<String>,
-    /// The control being edited.
+
     pub control: Option<String>,
-    /// The value whose tuning is shown.
+
     pub tuning_target: String,
-    /// Filter text for the value and command lists.
+
     pub filter: String,
-    /// A message from the last import / export.
+
     pub message: Option<String>,
-    /// The JSON of the selected command binding's parameters, as typed.
+
     pub params_text: String,
-    /// Name typed for a new profile or page.
+
     pub new_name: String,
-    /// The surface shown (`keypad`, `dialpad`, `ring`…; empty: the first).
+
     pub device: String,
-    /// The part of the page shown (`layout`, `pages`, `feel`, `readout`, `setup`; empty: layout).
+
     pub section: String,
-    /// Touch to find switched off (it is on by default: while Settings ▸ Controls is open, a
-    /// control touched on the device is selected in the editor and does nothing to the photo).
+
     pub touch_find_off: bool,
-    /// Touch to find is listening, and when Settings ▸ Controls was last drawn (egui time, s):
-    /// it stops by itself once the page is gone.
+
     pub touch_find: Option<f64>,
 }
 
-/// How long after Settings ▸ Controls was last drawn Touch to find stops listening (s).
 const TOUCH_FIND_GRACE: f64 = 0.4;
 
 pub struct SurfaceHost {
     pub runtime: ls::Runtime,
     pub pairing: ls::protocol::Pairing,
-    /// Connection → the paired client it authenticated as.
+
     authed: BTreeMap<u64, String>,
     subscribers: Vec<Subscriber>,
     last_photo: Option<PhotoId>,
-    /// The photo a gesture's undo step was opened on, and its label.
+
     gesture: Option<(PhotoId, String)>,
-    /// Settings changed and not yet saved, since (egui time, s).
+
     dirty_since: Option<f64>,
     loaded: bool,
-    /// Why the settings file couldn't be read (shown in Settings ▸ Controls; the file is kept).
+
     pub load_error: Option<String>,
-    /// Why saving failed last.
+
     pub save_error: Option<String>,
     pub editor: EditorState,
-    /// The last TactileBridge import, for the report in Settings ▸ Controls.
+
     pub last_report: Option<ls::tactilebridge::Report>,
-    /// Points → physical pixels last frame (zoom percent of a fitted photo).
+
     pixels_per_point: f32,
-    /// egui time of the last tick (s).
+
     now: f64,
-    /// The port the surface listener runs on.
+
     pub listening: Option<u16>,
-    /// Why it couldn't start, and when to try again (egui time, s).
+
     pub listen_error: Option<String>,
     listen_retry_at: f64,
-    /// The surface plugin's install state (Settings ▸ Controls).
+
     pub plugin: crate::surface_plugin::PluginState,
-    /// The change the overlay reports (`panels::surface_osd`), and the last report taken.
+
     pub action: Option<crate::panels::surface_osd::ActionShown>,
     pub osd_seq: u64,
-    /// The overlay was kept off the photo in the last frame: an on-photo tool is in use (note 15).
+
     pub osd_held: bool,
-    /// When the pill on screen first appeared (app clock, s), kept while it updates in place, so its place in the stack
-    /// (`crate::stack`) doesn't change with every update. `None` while no pill shows.
     pub pill_since: Option<f64>,
-    /// The pill's position setting and how far from its edge it was drawn last, kept while it shows (a different
-    /// position setting forgets it): a message that leaves doesn't let it jump
-    /// back to the edge, and while the position setting stays the same it only moves inward, until it fades.
     pub pill_d: Option<(ls::settings::OsdPosition, f32)>,
-    /// What loading the settings changed, to say once as a toast (information, not a problem: test notes
-    /// 2026-10-25 note 1).
     pub info: Option<String>,
     /// MIDI controllers (`surface_midi`): the port thread's link and the decoder.
     pub midi: crate::surface_midi::MidiHost,
 }
 
-/// Load the control-surface settings (they hold the overlay's too) if nothing has yet.
 pub fn ensure_loaded(app: &mut LccApp) {
     if !app.surface.loaded {
         app.surface.loaded = true;
@@ -176,10 +154,6 @@ impl Default for SurfaceHost {
     }
 }
 
-/// Unpredictable bytes for pairing codes and tokens (std's per-process random hash keys, the
-/// time and, natively, the process id; no extra dependency). `std::process::id` panics on
-/// wasm32 ("no pids on this platform"), and this runs when the app is built, so the browser app
-/// leaves it out (issue #1459: the web build stopped at start-up).
 fn seed() -> Vec<u8> {
     use std::hash::{BuildHasher, Hasher};
     let mut out = Vec::new();
@@ -199,30 +173,23 @@ impl SurfaceHost {
         self.runtime.settings()
     }
 
-    /// A dial (or another surface control) is adjusting the photo right now: its gesture's undo step is open. The
-    /// canvas hides overlays and tool graphics meanwhile (OneSlips 0c58de7ad).
     pub fn adjusting(&self) -> bool {
         self.gesture.is_some()
     }
 
-    /// The app clock at the last frame (egui time, s).
     pub fn now(&self) -> f64 {
         self.now
     }
 
-    /// Settings were changed (editor, keys): apply and save soon.
     pub fn changed(&mut self) {
         self.runtime.settings_changed();
         self.dirty_since.get_or_insert(self.now);
     }
 
-    /// Surfaces subscribed right now: (client, device name).
     pub fn connected(&self) -> Vec<(String, &'static str)> {
         self.subscribers.iter().filter(|s| s.sink.is_open()).map(|s| (s.client.clone(), s.device.name)).collect()
     }
 
-    /// Forget a paired client (Settings ▸ Controls): its token stops working, its connections
-    /// are told and dropped.
     pub fn unpair(&mut self, client: &str) {
         self.runtime.settings_mut().paired.retain(|c| c.client != client);
         let gone: Vec<u64> = self.authed.iter().filter(|(_, c)| *c == client).map(|(k, _)| *k).collect();
@@ -237,9 +204,6 @@ impl SurfaceHost {
     }
 }
 
-// ------------------------------------------------------------------------------------- values
-
-/// Current value of a target (no active photo, no selected mask: none).
 pub fn value(app: &LccApp, target: &str) -> Option<f64> {
     let spec = ls::targets::target_spec(target)?;
     match spec.kind {
@@ -249,13 +213,13 @@ pub fn value(app: &LccApp, target: &str) -> Option<f64> {
         }
         TargetKind::Mask => {
             let field = ls::targets::mask_field(target)?;
-            // no mask selected: no value (the dial does nothing until a mask is selected)
+
             let id = app.session.active_mask?;
             let adjust = app.session.develop_of(app.session.active()?)?.masks.iter().find(|m| m.id == id)?.adjust;
             serde_json::to_value(adjust).ok()?.get(field)?.as_f64()
         }
         TargetKind::Ui => Some(match target {
-            // the set in use: the eraser's while erasing; Size is the on-screen 1–100 size
+
             "ui.brushSize" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).size),
             "ui.brushFeather" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).feather),
             "ui.brushFlow" => f64::from(app.ui.brush_set(app.ui.brush_erasing()).flow),
@@ -268,7 +232,6 @@ pub fn value(app: &LccApp, target: &str) -> Option<f64> {
     }
 }
 
-/// The loupe's zoom in percent (a fitted photo: what fitting gives).
 fn zoom_percent(app: &LccApp) -> f64 {
     match app.ui.zoom {
         Zoom::Percent(p) if p.is_finite() => f64::from(p),
@@ -311,13 +274,10 @@ fn set_ui_value(app: &mut LccApp, target: &str, v: f64) {
     }
 }
 
-// ------------------------------------------------------------------------------------- effects
-
 fn label_of(target: &str) -> String {
     ls::targets::target_spec(target).map_or_else(|| target.to_string(), |s| s.label.to_string())
 }
 
-/// Is the session's open interaction the one our gesture opened?
 fn ours(app: &LccApp) -> bool {
     match (&app.surface.gesture, &app.session.interaction) {
         (Some((photo, label)), Some(i)) => i.photo == *photo && i.label == *label,
@@ -332,9 +292,7 @@ fn begin(app: &mut LccApp, target: &str) {
     }
     let Some(photo) = app.session.active() else { return };
     let label = label_of(target);
-    // Several photos edited at once (Apply to Selected, or the app's Auto Sync): the app's own
-    // live multi-photo edit, every selected photo moving with each tick from its own value (white
-    // balance on its own scale), all in the gesture's one undo step
+
     let ids: Vec<u64> = if spec.kind == TargetKind::Develop
         && (app.surface.settings().apply_to_selected || app.session.auto_sync)
         && app.session.selection.ids.len() > 1
@@ -351,7 +309,7 @@ fn begin(app: &mut LccApp, target: &str) {
 
 fn end(app: &mut LccApp, _apply_to_selected: bool) {
     if ours(app) {
-        // the other selected photos were edited along live (see begin): the end commits them all
+
         let _ = app.run("develop.endInteraction", json!({}));
     }
     app.surface.gesture = None;
@@ -363,7 +321,7 @@ fn adjust(app: &mut LccApp, target: &str, delta: f64) {
         return;
     }
     if spec.kind != TargetKind::Ui && !ours(app) {
-        // something else took over the edit (a mouse drag, a photo change): a new undo step
+
         begin(app, target);
     }
     match spec.kind {
@@ -407,7 +365,6 @@ fn reset(app: &mut LccApp, target: &str) {
     }
 }
 
-/// Run the engine's effects.
 pub fn run_effects(app: &mut LccApp, effects: Vec<Effect>) {
     for e in effects {
         match e {
@@ -431,12 +388,8 @@ pub fn run_effects(app: &mut LccApp, effects: Vec<Effect>) {
     }
 }
 
-// ------------------------------------------------------------------------------------- context
-
-/// The context key of what the app shows.
 pub fn context_key(app: &LccApp) -> String {
-    // Dialogs get their own page only when the user asked for it; Settings ▸ Controls never: the
-    // keys show the page being edited there.
+
     let controls_open = matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "controls");
     let dialog = if controls_open || !app.surface.settings().dialog_pages {
         None
@@ -468,7 +421,6 @@ pub fn context_key(app: &LccApp) -> String {
     })
 }
 
-/// A command's own label from the registry (UI commands, then engine commands), translated.
 pub fn registry_label(app: &LccApp, command: &str) -> Option<String> {
     crate::menus::ui_commands()
         .find(|c| c.0 == command)
@@ -477,33 +429,26 @@ pub fn registry_label(app: &LccApp, command: &str) -> Option<String> {
         .map(|l| crate::i18n::tr(&l).to_string())
 }
 
-/// A key that applies a preset (`preset.apply {id}`; client note 21) is labelled with the preset's
-/// name, found by its id, so a rename or a move to another group shows at once.
 pub fn preset_key_label(app: &LccApp, b: &Binding) -> Option<String> {
     let Binding::Command { command, params } = b else { return None };
     let id = params.get("id").and_then(serde_json::Value::as_str).filter(|_| command == "preset.apply")?;
     Some(preset_label(app, id))
 }
 
-/// The name of preset `id` (its id when no preset has it: deleted, or from another library).
 pub fn preset_label(app: &LccApp, id: &str) -> String {
     app.session.presets.iter().find(|p| p.id == id).map_or_else(|| id.to_string(), |p| p.name.clone())
 }
 
-/// A preset key's icon: the preset icon, with an "AI" mark when the preset has AI masks (as in the
-/// Presets panel); `None` for other bindings.
 pub fn preset_key_icon(app: &LccApp, b: &Binding) -> Option<&'static str> {
     let Binding::Command { command, params } = b else { return None };
     if command != "preset.apply" {
         return None;
     }
-    // (the "AI" mark of OneSlips' fork needs its preset AI-mask flag, which this app has not got)
+
     let _ = (app, params);
     let name = "preset-apply";
     ls::icons::svg(name).map(|_| name)
 }
-
-// ------------------------------------------------------------------------------------- layout
 
 struct AppHost<'a>(&'a LccApp);
 
@@ -522,7 +467,7 @@ impl Host for AppHost<'_> {
                 if short != *command {
                     return crate::i18n::tr(&short).to_string();
                 }
-                // the registry's own label
+
                 let label = crate::menus::ui_commands()
                     .find(|c| c.0 == command)
                     .map(|c| c.1.to_string())
@@ -554,7 +499,7 @@ impl Host for AppHost<'_> {
             "panel.remove" => app.ui.right == RightPanel::Remove,
             "panel.masking" => app.ui.right == RightPanel::Masking,
             "panel.edit" => app.ui.right == RightPanel::Edit,
-            // New Brush and Add / Subtract are one-shot: never lit; the plain brush is a mode
+
             "tool.brush" if params.get("new").is_some() || params.get("op").is_some() => return None,
             "tool.brush" => app.ui.tool == "brush",
             "tool.linear" => app.ui.tool == "linear",
@@ -576,15 +521,10 @@ impl Host for AppHost<'_> {
     }
 }
 
-/// The layout of a device as the app shows it now.
 pub fn layout(app: &LccApp, device: &'static ls::DeviceDef) -> ls::layout::DeviceLayout {
     ls::layout::build(&app.surface.runtime, device, &AppHost(app))
 }
 
-// ------------------------------------------------------------------------------------- frames
-
-/// Once per frame: load settings, follow the app's context, flush dial movement, end idle
-/// gestures, push layouts to subscribed surfaces, save settings.
 pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     let now = ctx.input(|i| i.time);
     app.surface.now = now;
@@ -597,14 +537,14 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     if let Some(text) = app.surface.info.take() {
         app.toast(ctx, text);
     }
-    // Touch to find ends with the page that started it: the console acts on photos again
+
     let controls_open = matches!(&app.ui.dialog, Some(crate::state::Dialog::Settings { tab }) if tab == "controls");
     if app.surface.editor.touch_find.is_some_and(|at| !controls_open || now - at > TOUCH_FIND_GRACE) {
         app.surface.editor.touch_find = None;
         app.surface.runtime.cancel_learn();
     }
     let now_ms = now * 1000.0;
-    // the photo changed under a gesture: end it (its ticks belonged to the other photo)
+
     let photo = app.session.active();
     if photo != app.surface.last_photo {
         app.surface.last_photo = photo;
@@ -612,7 +552,7 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
         run_effects(app, ends);
         app.surface.gesture = None;
     }
-    // the editor closed: the page it showed the device goes, the page for what the app shows comes back (note 24)
+
     if !controls_open {
         app.surface.runtime.end_preview();
     }
@@ -639,14 +579,13 @@ pub fn tick(app: &mut LccApp, ctx: &egui::Context) {
     }
 }
 
-/// Keep the surface listener running on the configured port while surfaces are enabled.
 fn listener(app: &mut LccApp, now: f64) {
     let want = app.surface.settings().enabled.then_some(app.surface.settings().port);
     if want == app.surface.listening || now < app.surface.listen_retry_at {
         return;
     }
     let Some(start) = app.services.surface_listener.as_mut() else { return };
-    // stop the old one first (a new port, or switched off)
+
     if app.surface.listening.is_some() {
         let _ = start(None);
         app.surface.listening = None;
@@ -672,12 +611,11 @@ fn load(app: &mut LccApp) {
     match store.load() {
         Ok(Some(text)) => match ls::SurfaceSettings::from_json(&text) {
             Ok(s) => {
-                // an older file's two Masks pages became one (note 24): say so once, and save the new form
+
                 let merged = s.merged_mask_pages.clone();
                 app.surface.runtime.replace_settings(s);
                 if !merged.is_empty() {
-                    // information, not a problem with the file: a toast, never the problem window (test notes
-                    // 2026-10-25 note 1)
+
                     app.surface.info = Some(crate::i18n::tr("Console: Masking and Mask are now one Masks page").to_string());
                     app.surface.changed();
                 }
@@ -695,11 +633,10 @@ fn load(app: &mut LccApp) {
             app.surface.load_error = Some(e);
         }
     }
-    // the Logi plugin installed: on, and trusted, before the listener starts
+
     crate::surface_plugin::auto_setup(app);
 }
 
-/// Save the settings now (Settings ▸ Controls, keys that change settings).
 pub fn save(app: &mut LccApp) {
     let Some(store) = app.services.surface_store.as_ref() else { return };
     let text = app.surface.settings().to_json();
@@ -715,8 +652,6 @@ pub fn save(app: &mut LccApp) {
     }
 }
 
-/// Send each subscriber its layout when it changed (held back while a value is still catching
-/// up with the dial: echo suppression).
 fn push(app: &mut LccApp, _now_ms: f64) {
     app.surface.subscribers.retain(|s| s.sink.is_open());
     if app.surface.subscribers.is_empty() {
@@ -756,7 +691,6 @@ fn push(app: &mut LccApp, _now_ms: f64) {
     }
 }
 
-/// `{target: {"value": "+0.35", "position": 0.53}}` for watched values that have one now.
 fn watched_values(app: &LccApp, watch: &[String]) -> Value {
     let show = app.surface.settings().look.show_values;
     let mut m = serde_json::Map::new();
@@ -769,7 +703,6 @@ fn watched_values(app: &LccApp, watch: &[String]) -> Value {
     Value::Object(m)
 }
 
-/// `surface.catalog`: every action, with labels and categories in the app's language.
 pub fn catalog(app: &LccApp) -> Value {
     let host = AppHost(app);
     let all = ls::catalog::entries();
@@ -794,8 +727,6 @@ pub fn catalog(app: &LccApp) -> Value {
     json!({"groups": groups.iter().map(|g| host.tr(g)).collect::<Vec<_>>(), "entries": entries})
 }
 
-// ------------------------------------------------------------------------------------- protocol
-
 fn ok(v: Value) -> Outcome {
     Outcome::Done(json!({"ok": true, "result": v}))
 }
@@ -803,10 +734,8 @@ fn err(e: impl std::fmt::Display) -> Outcome {
     Outcome::Done(json!({"ok": false, "error": e.to_string()}))
 }
 
-/// The most events one `surface.input` may carry.
 pub const MAX_EVENTS: usize = 256;
 
-/// One `surface.input` event: a control of the device, or an action from the surface's own app.
 enum Ev {
     Input(ls::Input),
     Act(Binding, Option<i32>),
@@ -886,17 +815,14 @@ fn hello(app: &mut LccApp, req: &ControlRequest) -> Outcome {
     }))
 }
 
-/// The key of the message that says `client` asks to pair.
 fn pairing_key(client: &str) -> String {
     format!("pairing:{client}")
 }
 
-/// Take down the message of each pairing request that is no longer waiting (answered or expired).
 #[cfg(not(target_arch = "wasm32"))]
 fn clear_answered_pairings(app: &mut LccApp) {
     let waiting: Vec<String> = app.surface.pairing.waiting().map(|q| pairing_key(&q.client)).collect();
-    // a message the person dismissed has none showing, but its key must be freed too, or the client's next request
-    // would stay hidden
+
     let showing = app.ui.toasts.iter().filter_map(|t| t.key.clone());
     let answered: Vec<String> =
         showing.chain(app.ui.toasts_dismissed.iter().cloned()).filter(|k| k.starts_with("pairing:") && !waiting.contains(k)).collect();
@@ -924,7 +850,7 @@ fn pair(app: &mut LccApp, req: &ControlRequest) -> Outcome {
     let name = p.get("name").and_then(Value::as_str).unwrap_or(client);
     match app.surface.pairing.ask(client, name, now) {
         Ok(r) => {
-            // stays until the request is answered or runs out (`clear_answered_pairings`)
+
             let text = crate::i18n::tr_format!("{name} asks to control {app}: see Settings, Controls", name = r.name.clone());
             app.ui.show_toast(crate::Toast::sticky(pairing_key(client), text));
             ok(json!({"status": "pending", "request": r.request, "code": r.code}))
@@ -933,7 +859,6 @@ fn pair(app: &mut LccApp, req: &ControlRequest) -> Outcome {
     }
 }
 
-/// Handle `surface.*` control methods; `None` for other methods.
 pub fn handle(app: &mut LccApp, req: &ControlRequest) -> Option<Outcome> {
     let m = req.method.as_str();
     if !m.starts_with("surface.") {
@@ -994,7 +919,7 @@ pub fn handle(app: &mut LccApp, req: &ControlRequest) -> Option<Outcome> {
                     match app.surface.subscribers.iter_mut().find(|s| s.conn == req.conn) {
                         Some(s) => {
                             s.watch = targets;
-                            // the next frame pushes the values
+
                             s.last = None;
                             ok(Value::Null)
                         }
@@ -1032,9 +957,6 @@ pub fn handle(app: &mut LccApp, req: &ControlRequest) -> Option<Outcome> {
     })
 }
 
-// ------------------------------------------------------------------------------------- commands
-
-/// `surface.*` UI commands (`engine.execute`); `None` for other ids.
 pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if !app.surface.loaded {
         app.surface.loaded = true;
@@ -1097,7 +1019,7 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
         "surface.import" => import(app, p),
         "surface.export" => export(app, p),
         "surface.forget" => match p.get("client").and_then(Value::as_str) {
-            // what Forget does in Settings > Controls: the client's token stops working
+
             Some(c) if app.surface.settings().paired.iter().any(|x| x.client == c) => {
                 let c = c.to_string();
                 app.surface.unpair(&c);
@@ -1107,7 +1029,7 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
             None => Err("surface.forget: give `client`".into()),
         },
         "surface.settings" => match p.get("settings") {
-            // replace the whole settings file content (agents, tests); keeps pairings
+
             Some(v) => match ls::SurfaceSettings::from_json(&v.to_string()) {
                 Ok(mut s) => {
                     s.paired = app.surface.settings().paired.clone();
@@ -1120,7 +1042,7 @@ pub fn command(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, St
             None => Ok(serde_json::to_value(app.surface.settings()).unwrap_or_default()),
         },
         "surface.input" => match parse_events(p) {
-            // the same input a surface sends, from a command (agents, tests, the editor's preview)
+
             Ok(events) => {
                 for e in events {
                     run_event(app, e, now_ms);
@@ -1155,8 +1077,6 @@ fn step_mask(app: &mut LccApp, step: i64) -> Result<Value, String> {
     Ok(json!({"id": next}))
 }
 
-/// `surface.state`: profile, context, pages, focus, toggles, connected surfaces, waiting pairing
-/// requests.
 pub fn state(app: &LccApp) -> Value {
     let r = &app.surface.runtime;
     json!({
@@ -1183,7 +1103,6 @@ pub fn state(app: &LccApp) -> Value {
     })
 }
 
-/// The largest file `surface.import` reads.
 const MAX_IMPORT: u64 = 16 * 1024 * 1024;
 
 fn read_file(path: &str) -> Result<Vec<u8>, String> {
@@ -1202,7 +1121,6 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-/// TactileBridge's settings file on this computer, if there is one.
 pub fn tactilebridge_settings_path() -> Option<std::path::PathBuf> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1216,9 +1134,6 @@ pub fn tactilebridge_settings_path() -> Option<std::path::PathBuf> {
     }
 }
 
-/// Loupedeck's profiles for the Loupedeck+ made for the photo editor whose actions the app
-/// maps (Loupedeck keeps them under `@_lightroom`), as its software keeps them on this computer:
-/// (the profile's name, its `ProfileInfo.json`), newest first. Read only.
 pub fn loupedeck_profiles() -> Vec<(String, std::path::PathBuf)> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1248,7 +1163,7 @@ pub fn loupedeck_profiles() -> Vec<(String, std::path::PathBuf)> {
                 }
             }
         }
-        // the one changed last (the user's own) first
+
         out.sort_by(|a, b| b.0.cmp(&a.0));
         out.into_iter().map(|(_, n, f)| (n, f)).collect()
     }
@@ -1258,15 +1173,12 @@ pub fn loupedeck_profiles() -> Vec<(String, std::path::PathBuf)> {
     }
 }
 
-/// Is this file a Loupedeck+ profile (its `ProfileInfo.json`, or an `.lp5` holding one)?
 fn is_loupedeck(bytes: &[u8]) -> bool {
     let json = if bytes.starts_with(b"PK") { ls::zip::read_member(bytes, "ProfileInfo.json").unwrap_or_default() } else { bytes.to_vec() };
     let text = String::from_utf8_lossy(json.get(..json.len().min(8192)).unwrap_or_default());
     text.contains("\"Loupedeck15\"") || text.contains("\"Loupedeck10\"")
 }
 
-/// A Loupedeck+ profile's layout into every the app profile (the console has no pages: its
-/// controls hold on every page and in every profile), replacing an earlier import.
 fn import_loupedeck(app: &mut LccApp, s: &mut ls::SurfaceSettings, bytes: &[u8]) -> Result<Value, String> {
     let presets: Vec<(String, String)> = app.session.presets.iter().map(|p| (p.name.to_lowercase(), p.id.clone())).collect();
     let find = |name: &str| {
@@ -1282,9 +1194,6 @@ fn import_loupedeck(app: &mut LccApp, s: &mut ls::SurfaceSettings, bytes: &[u8])
     Ok(json!({"profile": s.profile, "device": ls::devices::LOUPEDECK_PLUS.id, "loupedeck": imported.name, "report": imported.report}))
 }
 
-/// `surface.import {path}`: a TactileBridge `settings.json`, a Logi profile (`.lp5`), a
-/// Loupedeck+ profile (its `ProfileInfo.json` or an exported `.lp5`) or a the app layout file
-/// (`.lcsurface`, a profile as JSON).
 fn import(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let path = p.get("path").and_then(Value::as_str).ok_or("surface.import: give `path`")?;
     let bytes = read_file(path)?;
@@ -1330,7 +1239,6 @@ fn unique_profile_name(s: &ls::SurfaceSettings, base: &str) -> String {
     name
 }
 
-/// `surface.export {path, profile?}`: write a profile as a the app layout file.
 fn export(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     let path = p.get("path").and_then(Value::as_str).ok_or("surface.export: give `path`")?;
     let name = p.get("profile").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| app.surface.settings().profile.clone());

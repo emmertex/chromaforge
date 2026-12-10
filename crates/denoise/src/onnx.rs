@@ -1,12 +1,7 @@
-//! Reading an `.onnx` file into a [`Net`] with bounded, pure-Rust protobuf decoding.
-//!
-//! Only what the denoise U-Nets are made of is understood: `Conv` (3 × 3 "same" or 1 × 1, stride 1, no groups, no
-//! dilation) optionally followed by `LeakyRelu`, `Relu` or `Sigmoid`, `ConvTranspose` (2 × 2, stride 2) likewise, `MaxPool` (2 × 2, stride 2),
-//! a two-input `Concat` on the channels that feeds a convolution, and a final `DepthToSpace` (2, `CRD`). For the
-//! compact Real-ESRGAN upscaler also `PRelu` (a slope per channel), `DepthToSpace` by 4, `Resize` (nearest, by 2 or 4,
-//! `asymmetric` with `floor`, which repeats every pixel), `Add` of two tensors and `Clip` by constant bounds; weights,
-//! slopes, scales and bounds may be initialisers or `Constant` nodes. Any other operator or attribute is
-//! [`NetError::Unsupported`], which is reported to the user by both runners.
+//! Bounded pure-Rust `.onnx` -> [`Net`] decoder.
+//! Supported: `Conv` (1x1 or 3x3 same, stride 1, no groups/dilation) + optional `LeakyRelu`/`Relu`/`Sigmoid`,
+//! `ConvTranspose` (2x2 stride 2), `MaxPool` (2x2 stride 2), `Concat` (channel), `DepthToSpace` (CRD), `PRelu`,
+//! `Resize` (nearest, asymmetric+floor), `Add`, `Clip`. Weights/bounds may be initializers or `Constant` nodes.
 
 use std::collections::HashMap;
 use std::path::Path;

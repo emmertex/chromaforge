@@ -1,4 +1,4 @@
-//! `cargo xtask stats`: tests and lines of Rust per crate.
+//! `cargo xtask stats`: tests and Rust LOC per crate.
 
 use std::path::Path;
 
@@ -36,9 +36,7 @@ fn walk(dir: &Path, c: &mut Counts) {
     }
 }
 
-/// `#[test]` attributes and `proptest!` blocks (each block may hold many
-/// property tests, and macro-generated tests are only counted once — use
-/// `--exact` for harness-accurate numbers).
+/// Counts `#[test]` and `proptest!` blocks (macro-generated tests count once; use `--exact` for accuracy).
 fn count_tests(src: &str) -> (usize, usize) {
     let mut tests = 0;
     let mut props = 0;

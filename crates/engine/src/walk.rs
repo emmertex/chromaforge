@@ -39,7 +39,6 @@ pub struct Walked {
     pub files: Vec<PathBuf>,
     /// The walk stopped at a [`Limits`] bound: there may be more files.
     pub truncated: bool,
-    /// Directory entries looked at.
     pub entries: usize,
     /// Folders whose contents couldn't be listed (permissions, a folder that vanished or went
     /// offline): the walk skipped them and carried on. Only a refused listing counts, not an

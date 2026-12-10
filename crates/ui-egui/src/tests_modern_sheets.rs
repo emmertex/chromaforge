@@ -1,8 +1,3 @@
-//! Headless tests of the Modern layout's Settings screen and Export sheet (`crate::modern_sheets`):
-//! Settings shows the desktop's own rows (one settings state, two presentations) and fits a
-//! folding phone's two screens, the Layout row switches layouts both ways and is saved with the UI
-//! state, and the Export sheet exports in the background, then hands the files to the host.
-
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,7 +10,6 @@ use crate::{LccApp, Services};
 const T: Duration = Duration::from_secs(20);
 const SETTLE: Duration = Duration::from_secs(120);
 
-/// A folding phone's cover screen and its inner screen, in points.
 const COVER: [f32; 2] = [412.0, 960.0];
 const INNER: [f32; 2] = [832.0, 750.0];
 
@@ -44,7 +38,6 @@ fn touch(size: [f32; 2]) -> Headless {
     h
 }
 
-/// The width of the Settings rail's General item: icons only (narrow) or with names (the list).
 fn rail_w(h: &Headless) -> f32 {
     h.app.widgets.iter().rev().find(|(w, _)| w == "settings:section:general").map_or(0.0, |(_, r)| r.width())
 }
@@ -53,15 +46,15 @@ fn rail_w(h: &Headless) -> f32 {
 fn settings_on_a_phone_is_a_section_with_an_icon_rail_and_back_shows_the_list() {
     let mut h = touch(COVER);
     assert_eq!(exec(&mut h, "app.settings", json!({}))["ok"], true);
-    // a section open beside the icons of the others
+
     assert!(rail_w(&h) > 0.0 && rail_w(&h) < 80.0, "icons only: {}", rail_w(&h));
     assert!(has(&h, "settings:section:folders") && has(&h, "settings:back"));
     assert!(has(&h, "button:settingsLayout-0") && has(&h, "button:settingsLayout-2"), "the Layout row");
-    // the same setting Classic changes
+
     crate::settings_screen::reveal(&mut h, "button:settingsStartup-1");
     assert_eq!(click(&mut h, "button:settingsStartup-1")["ok"], true);
     assert_eq!(h.app.ui.settings.startup_view, crate::state::StartupView::Grid, "one settings state for both layouts");
-    // Back: the list of sections (names); a pick opens one; Back again from the list closes
+
     click(&mut h, "settings:back");
     assert!(matches!(h.app.ui.dialog, Some(Dialog::Settings { .. })), "Back from a section keeps Settings open");
     assert!(rail_w(&h) > 200.0, "the list: {}", rail_w(&h));
@@ -80,7 +73,7 @@ fn settings_fits_both_screens_of_a_folding_phone() {
         for (tab, _) in crate::panels::settings::TABS {
             exec(&mut h, "app.settings", json!({"tab": tab}));
             assert!(matches!(&h.app.ui.dialog, Some(Dialog::Settings { tab: t }) if t == tab), "{size:?} {tab}");
-            // every row's control starts on screen (wide ones scroll or wrap inside the page)
+
             let off: Vec<String> = h
                 .app
                 .widgets
@@ -89,7 +82,7 @@ fn settings_fits_both_screens_of_a_folding_phone() {
                 .map(|(w, r)| format!("{w} {r:?}"))
                 .collect();
             assert!(off.is_empty(), "{size:?} {tab}: off screen: {off:?}");
-            // a way out: ‹ (on a narrow screen twice: the list, then closed)
+
             for _ in 0..2 {
                 if h.app.ui.dialog.is_some() {
                     assert!(has(&h, "settings:back"), "{size:?} {tab}: a way out");
@@ -107,11 +100,11 @@ fn the_layout_row_switches_both_ways_and_is_saved() {
     exec(&mut h, "app.settings", json!({"tab": "general"}));
     assert_eq!(click(&mut h, "button:settingsLayout-0")["ok"], true);
     assert!(!h.app.ui.modern.enabled, "Classic chosen");
-    // saved with the UI state (ui.json), so it holds after a restart
+
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back: crate::state::UiState = serde_json::from_str(&saved).unwrap();
     assert!(!back.modern.enabled);
-    // Classic shows the same Settings, with the same row: the way back
+
     h.settle(SETTLE);
     assert!(has(&h, "settings:section:general"), "Settings in Classic");
     assert_eq!(click(&mut h, "button:settingsLayout-2")["ok"], true);
@@ -122,21 +115,20 @@ fn the_layout_row_switches_both_ways_and_is_saved() {
 
 #[test]
 fn a_ui_json_saved_with_the_touch_layout_opens_in_modern() {
-    // ui.json written before the touch layout became Modern keeps it on
+
     let mut v = serde_json::to_value(crate::state::UiState::default()).unwrap();
     let obj = v.as_object_mut().unwrap();
     obj.remove("modern");
     obj.insert("touch".into(), json!({"enabled": true, "histogram": "off"}));
     let back: crate::state::UiState = serde_json::from_value(v).unwrap();
     assert!(back.modern.enabled);
-    // the touch layout's histogram was off by default: Modern's shows
+
     assert_eq!(back.modern.histogram, crate::modern::HistogramPlace::Small);
 }
 
 type Written = Arc<Mutex<Vec<(String, usize)>>>;
 type Handed = Arc<Mutex<Vec<(Vec<String>, bool)>>>;
 
-/// The demo library with a writer that keeps what it is given and a stand-in gallery.
 fn with_gallery(size: [f32; 2]) -> (Headless, Written, Handed) {
     let mut h = touch(size);
     let written: Written = Arc::default();
@@ -164,7 +156,7 @@ fn the_export_sheet_exports_in_the_background_then_saves_to_pictures() {
     exec(&mut h, "module.develop", json!({}));
     exec(&mut h, "view.detail", json!({}));
     exec(&mut h, "modern.chrome", json!({"on": true}));
-    // Shortcuts ▸ Export, with the host's gallery: the sheet
+
     exec(&mut h, "modern.menu", json!({"on": true}));
     assert_eq!(click(&mut h, "modern:shortcut:export")["ok"], true);
     assert!(h.app.modern_sheets.export.is_some(), "Shortcuts ▸ Export opens the sheet");
@@ -212,7 +204,7 @@ fn back_leaves_settings_and_the_export_sheet_and_bad_export_requests_are_errors(
         assert_eq!(r["ok"], true, "{r}");
         r["result"]["closed"].clone()
     };
-    // Settings on a phone: a section, then the list of sections, then closed
+
     exec(&mut h, "app.settings", json!({}));
     assert!(rail_w(&h) < 80.0, "a section with the icon rail");
     assert_eq!(back(&mut h), "settingsList");
@@ -221,7 +213,6 @@ fn back_leaves_settings_and_the_export_sheet_and_bad_export_requests_are_errors(
     back(&mut h);
     assert!(h.app.ui.dialog.is_none(), "Back on the list closes Settings");
 
-    // the Export sheet closes, and Back goes no further (still the Library)
     exec(&mut h, "view.photoGrid", json!({}));
     let ids: Vec<u64> = h.app.session.visible_cloned().iter().take(1).map(|p| p.0).collect();
     exec(&mut h, "library.select", json!({"ids": ids}));
@@ -232,7 +223,6 @@ fn back_leaves_settings_and_the_export_sheet_and_bad_export_requests_are_errors(
     assert!(!has(&h, "modern:export:go"));
     assert_eq!(h.app.ui.module, crate::module::ModuleId::Library);
 
-    // bad export requests are errors, not panics
     exec(&mut h, "library.select", json!({"ids": []}));
     for params in [
         json!({"format": "bmp"}),

@@ -1,40 +1,23 @@
-//! The values a dial can move.
-//!
-//! - develop sliders by their control id (`light.exposure`, `mixer.red.hue`, `pointColor.0.hueShift`
-//!   …: [`lcc_develop::controls`]);
-//! - the selected mask's sliders, `mask.<field>` (`mask.exposure`, `mask.amount`, …), as the
-//!   `mask.adjust` command names them;
-//! - brush, Remove and view values the UI keeps (`ui.brushSize`, `ui.removeSize`, `ui.zoom`, …),
-//!   with the ids and display scales the panels already use.
-
 use lcc_develop::controls;
 use serde::Serialize;
 
-/// Who owns the value, and so how the host changes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum TargetKind {
-    /// A develop slider of the active photo (`develop.adjust`; undoable, Auto Sync applies).
     Develop,
-    /// A slider of the selected mask (`mask.adjust`; undoable).
     Mask,
-    /// A tool or view value of the interface (not part of the photo's edit; no undo step).
     Ui,
 }
 
-/// Range, default, step and display precision of a target, like a develop control spec.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct TargetSpec {
     pub id: String,
-    /// English label (the UI translates it).
     pub label: &'static str,
-    /// The panel it belongs to (English), for the editor's list.
     pub group: &'static str,
     pub kind: TargetKind,
     pub min: f64,
     pub max: f64,
     pub default: f64,
-    /// Value units per dial tick at speed 1 without acceleration.
     pub step: f64,
     pub decimals: u8,
 }
@@ -44,11 +27,9 @@ impl TargetSpec {
         if v.is_finite() { v.clamp(self.min, self.max) } else { self.default }
     }
 
-    /// The value as the panels print it (`+0.35`, `5600`, `-12`).
     pub fn format(&self, v: f64) -> String {
         let v = if v.is_finite() { v } else { self.default };
         let s = format!("{:.*}", self.decimals as usize, v);
-        // "-0" / "-0.00" read as zero
         let s = if s.starts_with('-') && s.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') {
             s.trim_start_matches('-').to_string()
         } else {
@@ -57,7 +38,6 @@ impl TargetSpec {
         if v > 0.0 && self.min < 0.0 && s.chars().any(|c| c.is_ascii_digit() && c != '0') { format!("+{s}") } else { s }
     }
 
-    /// Where `v` sits between the ends, 0…1 (for the OSD bar and device rings).
     pub fn position(&self, v: f64) -> f64 {
         if let Some(spec) = controls::find(&self.id) {
             return spec.position(v);
@@ -70,8 +50,6 @@ impl TargetSpec {
         if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
     }
 
-    /// The value at `p` (0…1) of the range, the inverse of [`TargetSpec::position`], snapped to
-    /// the value's display precision (a fader or absolute knob sets it).
     pub fn value_at(&self, p: f64) -> f64 {
         let p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
         let v = match controls::find(&self.id) {
@@ -81,9 +59,6 @@ impl TargetSpec {
         let scale = 10f64.powi(i32::from(self.decimals.min(6)));
         self.clamp((v * scale).round() / scale)
     }
-
-    /// The largest change one flush may make: the whole range (a runaway delta never overshoots
-    /// by more than a slider's travel).
     pub fn max_delta(&self) -> f64 {
         let span = self.max - self.min;
         if span.is_finite() && span > 0.0 { span } else { 0.0 }
@@ -105,7 +80,6 @@ const fn st(id: &'static str, label: &'static str, group: &'static str, min: f64
     Static { id, label, group, min, max, default, step, decimals }
 }
 
-/// The selected mask's sliders (ranges as `mask.adjust` clamps them).
 const MASK: &[Static] = &[
     st("mask.temp", "Temp", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
     st("mask.tint", "Tint", "Mask", -100.0, 100.0, 0.0, 1.0, 0),
@@ -127,7 +101,6 @@ const MASK: &[Static] = &[
     st("mask.amount", "Amount", "Mask", 0.0, 200.0, 100.0, 1.0, 0),
 ];
 
-/// Tool and view values (ids and display scales as the Masking and Remove panels show them).
 const UI: &[Static] = &[
     st("ui.brushSize", "Brush Size", "Brush", 1.0, 100.0, 16.0, 1.0, 0),
     st("ui.brushFeather", "Brush Feather", "Brush", 0.0, 100.0, 50.0, 1.0, 0),
@@ -152,7 +125,6 @@ fn from_static(s: &Static, kind: TargetKind) -> TargetSpec {
     }
 }
 
-/// The spec of a target id, or `None` for an id nothing knows.
 pub fn target_spec(id: &str) -> Option<TargetSpec> {
     if let Some(s) = MASK.iter().find(|s| s.id == id) {
         return Some(from_static(s, TargetKind::Mask));
@@ -174,8 +146,6 @@ pub fn target_spec(id: &str) -> Option<TargetSpec> {
     })
 }
 
-/// Every target the editor offers: the develop sliders in panel order, then the mask, brush,
-/// Remove and view values.
 pub fn all_targets() -> Vec<TargetSpec> {
     let mut v: Vec<TargetSpec> = controls::CONTROLS.iter().filter_map(|c| target_spec(c.id)).collect();
     v.extend(MASK.iter().map(|s| from_static(s, TargetKind::Mask)));
@@ -183,7 +153,6 @@ pub fn all_targets() -> Vec<TargetSpec> {
     v
 }
 
-/// The mask field `mask.adjust` takes for a `mask.<field>` target.
 pub fn mask_field(id: &str) -> Option<&str> {
     let f = id.strip_prefix("mask.")?;
     MASK.iter().any(|s| s.id == id).then_some(f)

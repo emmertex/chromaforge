@@ -1,5 +1,4 @@
-//! Tone Equalizer settings: neutral settings keep their JSON and hash, hostile values come back in range,
-//! controls address every band, and copy/paste and the section's eye reset it.
+//! Tone Equalizer: neutral JSON/hash, hostile values clamped in range, a control per band, copy/paste and the eye.
 
 use super::*;
 use crate::presets::{SettingsGroup, SettingsPick, apply_partial};

@@ -317,7 +317,6 @@ mod tests {
         session.workflow = lcc_engine::cmd::actions::Workflow::in_dir(Some(dir.join("settings")));
         let desktop = std::sync::Arc::new(lcc_engine::desktop::Recorder::default());
         session.desktop = desktop.clone();
-        // the user's own preset, from the dialog or the command line
         session.execute("editIn.savePreset", &json!({"name": "Mine", "app": "/opt/ed"})).unwrap();
         let mut h = Headless::new(session);
         h.call("engine.execute", json!({"command": "library.import", "params": {"paths": [dir.join("a.png").to_string_lossy()]}})).unwrap();
@@ -335,7 +334,6 @@ mod tests {
         assert!(desktop.requests().is_empty(), "nothing started: {:?}", desktop.requests());
         assert_eq!(files(), before, "no copy written");
         assert_eq!(std::fs::read(dir.join("settings/editors.json")).unwrap(), presets, "presets unchanged");
-        // the saved preset opens its program
         h.call("engine.execute", json!({"command": "photo.editIn", "params": {"preset": "Mine", "launch": true}})).unwrap();
         let calls = desktop.requests();
         assert!(
@@ -401,7 +399,6 @@ mod tests {
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))
             .unwrap();
         assert_eq!(r["files"].as_array().map(Vec::len), Some(3), "{r}");
-        // one photo selected: that one
         h.call("engine.execute", json!({"command": "library.select", "params": {"ids": [ids[0]]}})).unwrap();
         let r = h
             .call("engine.execute", json!({"command": "app.export", "params": {"dir": dir.to_string_lossy(), "longEdge": 64, "format": "png"}}))

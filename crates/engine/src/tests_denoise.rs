@@ -814,7 +814,6 @@ fn settings_are_checked_saved_and_a_paused_pump_starts_nothing() {
     // …and cancelling forgets it
     assert_eq!(x.s.execute("denoise.cancel", &json!({})).unwrap()["cancelled"], 1);
     assert_eq!(x.s.denoise_photo_state(id), PhotoState::Idle);
-    // when the pace allows, it is made
     x.s.execute("denoise.queue", &json!({"scope": "withAmount"})).unwrap();
     assert!(x.s.denoise_busy(), "queued with a model: the headless runs wait for it");
     pump_until_ready(&mut x.s, 1);
@@ -1332,7 +1331,6 @@ fn denoise_response_v6_is_mostly_clean_at_half_and_monotone() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------
 // finished pictures (JPEG, PNG, TIFF …): a model of their own (adapted from upstream #3279)
 
 /// A stand-in model for finished pictures: every value halved, at the same size.

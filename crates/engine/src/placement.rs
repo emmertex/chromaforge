@@ -37,7 +37,6 @@ pub struct Look {
     /// Everything but the basic sliders below, the crop and the geometry: profile, treatment,
     /// curves, colour grading, effects, masks, Smooth Skin…
     pub family: u64,
-    /// Exposure, contrast, highlights, shadows, whites, blacks.
     pub light: [f32; 6],
     /// White balance (mode as a number, temperature, tint).
     pub wb: [f32; 3],
@@ -84,7 +83,6 @@ impl Look {
     }
 }
 
-/// FNV-1a of `bytes` into `h`.
 fn fnv(mut h: u64, bytes: &[u8]) -> u64 {
     for b in bytes {
         h ^= u64::from(*b);

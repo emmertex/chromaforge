@@ -79,7 +79,6 @@ pub struct ExportSettings {
     pub quality: u8,
     /// Video frames per second.
     pub fps: u32,
-    /// Video container: "mp4" or "webm".
     pub container: String,
     /// PDF: ask the viewer to open in full screen.
     pub full_screen: bool,
@@ -434,7 +433,6 @@ impl Prepared {
         self.slides.is_empty()
     }
 
-    /// Seconds the slideshow lasts.
     pub fn seconds(&self) -> f64 {
         self.slides.iter().map(|x| x.duration).sum()
     }

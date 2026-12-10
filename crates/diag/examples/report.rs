@@ -1,6 +1,6 @@
-//! `cargo run -p lcc-diag --example report -- [diag dir]`: print the report of every process that left files there.
-//! Without an argument: `<PREFIX>_DIAG_DIR`, else `diag/` in the default settings folder (portable installs and
-//! `<PREFIX>_CONFIG_DIR` need the folder given).
+//! `cargo run -p lcc-diag --example report -- [diag dir]`: report every process that left files there.
+//! No argument: `<PREFIX>_DIAG_DIR`, else `diag/` in the default settings folder (portable installs and
+//! `<PREFIX>_CONFIG_DIR` must pass the folder).
 use std::io::Write as _;
 
 fn main() -> std::process::ExitCode {
@@ -13,7 +13,7 @@ fn main() -> std::process::ExitCode {
         eprintln!("usage: report <diag dir>");
         return std::process::ExitCode::FAILURE;
     };
-    // a closed stdout (`report | head`) ends the report quietly instead of panicking
+    // Closed stdout (`report | head`) ends quietly instead of panicking.
     let _ = std::io::stdout().write_all(lcc_diag::report(&dir).as_bytes());
     std::process::ExitCode::SUCCESS
 }

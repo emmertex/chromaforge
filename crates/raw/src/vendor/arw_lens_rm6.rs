@@ -113,9 +113,9 @@ const FIT_ERROR_PX_AT_1440: f64 = 0.25;
 /// matches the camera JPEG as well as the exact table (p95 0.22–0.73 px against 0.23–0.68 px, 10 mm aside).
 const APSC_FIT_ERROR_PX_AT_1440: f64 = 0.5;
 
-/// A file's lens tables: the first `count` values of each (CA: red, blue); `None` when absent or malformed.
-/// `vignetting` and `flags` are parsed for the tests and the docs only: don't build an opcode from them (the camera
-/// applies no vignetting correction to its JPEGs, and the flags don't decide anything).
+/// A file's lens tables: the first `count` values of each (CA: red, blue); `None` when absent or
+/// malformed. `vignetting`/`flags` are for tests and docs only — never an opcode (the camera
+/// applies no vignetting correction; the flags decide nothing).
 #[derive(Debug)]
 // vignetting and the flags never become an opcode
 #[cfg_attr(not(test), allow(dead_code))]
@@ -148,11 +148,10 @@ pub(crate) fn read_tables(raw: &Ifd) -> LensTables {
     }
 }
 
-/// The knot spacing (px) of a verified body: a full-frame body's full-frame default-crop half diagonal / 15 (fixed on
-/// the sensor, so in its APS-C crop mode too); an APS-C body's default-crop `crop` half diagonal / (`knots` − 1). Both
-/// put the last knot at the corner of the crop the table was written for (the ILCE-7RM6's APS-C mode, 11 knots, gives
-/// 392 px that way, which fits its files as well as the sensor-fixed 400 px). `None` for an unverified body, or an
-/// APS-C body with fewer than two knots or a crop that isn't 3:2 (the only shape measured; empty crops included).
+/// Knot spacing (px): FF body = default-crop half diagonal / 15 (sensor-fixed, so APS-C crop mode
+/// too); APS-C body = its `crop` half diagonal / (`knots` − 1) — the last knot at the crop corner
+/// (the 7RM6's APS-C 11 knots give 392 px, fitting as well as the sensor-fixed 400). `None` for an
+/// unverified body, < 2 knots, or a non-3:2 crop (the only measured shape).
 fn knot_spacing(model: &str, knots: usize, crop: Rect) -> Option<f64> {
     let model = model.trim();
     if let Some(&(_, (w, h))) = FULL_FRAME_CROP.iter().find(|(m, _)| *m == model) {
@@ -204,13 +203,10 @@ fn fill_zoom(source: &dyn Fn(f64) -> f64, x: f64, y: f64) -> Option<f64> {
     Some(0.5 * (lo + hi))
 }
 
-/// The distortion and CA tables as a `WarpRectilinear` relative to the active area `active` (centred on the default
-/// crop `crop`, as the camera corrects), with knots `knot_spacing` px apart: planes R, G, B with `lateral_ca`, or G
-/// alone (applied to all three) without it, or when the CA table is absent, implausible or a colour plane's fit
-/// fails. `None` when the distortion table is absent or
-/// all zero (CA alone is not applied: it is relative to green), the zoom or the G fit fails. A fit fails when it is
-/// worse than 0.25 px at a 1440 px long edge at one of the fit samples within the crop (a padded active area, as in
-/// lossless files, reaches radii that are never shown).
+/// The distortion (+ CA) tables as a `WarpRectilinear` (R,G,B with `lateral_ca`; G alone otherwise).
+/// `None` when distortion is absent or all zero (CA alone is never applied: it is relative to
+/// green), the zoom or the G fit fails, or a colour plane's fit fails (> 0.25 px at a 1440 px long
+/// edge at a fit sample within the crop; padded active areas reach radii never shown).
 pub(crate) fn warp_opcode(t: &LensTables, knot_spacing: f64, active: Rect, crop: Rect, lateral_ca: bool) -> Option<Opcode> {
     gated_warp_opcode(t, knot_spacing, DISTORTION_UNIT, active, crop, lateral_ca, FIT_ERROR_PX_AT_1440)
 }

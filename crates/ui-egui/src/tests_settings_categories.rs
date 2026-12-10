@@ -1,9 +1,3 @@
-//! Settings ▸ General ▸ Settings Categories: the Settings window of the Classic and Compact
-//! layouts lists its categories down its left side or along its top, by default Left in Classic
-//! and Top in Compact; Modern has no choice (its full-window sheet always lists them on the left).
-//! Settings ▸ Interface shows only the slider settings that apply to the layout drawn, and What's
-//! New is wide enough to read.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -43,12 +37,11 @@ fn has(h: &Headless, id: &str) -> bool {
 fn settings(h: &mut Headless, params: serde_json::Value) {
     let r = h.request("engine.execute", json!({"command": "app.settings", "params": params}), T);
     assert_eq!(r["ok"], true, "{r}");
-    // (the first request switches the widget list on; a new window sizes itself on its first frames)
+
     h.request("ui.widgets", json!({}), T);
     steps(h, 6);
 }
 
-/// Opens Settings on `tab` in `layout` on a desktop-sized window.
 fn open(layout: Layout, tab: &str, prepare: impl FnOnce(&mut LccApp)) -> Headless {
     let mut app = app(layout);
     prepare(&mut app);
@@ -57,7 +50,6 @@ fn open(layout: Layout, tab: &str, prepare: impl FnOnce(&mut LccApp)) -> Headles
     h
 }
 
-/// The categories are listed down the left (the list's buttons are `settings:section:{id}`).
 fn listed_left(h: &Headless) -> bool {
     has(h, "settings:section:general") && has(h, "settings:section:interface")
 }
@@ -78,7 +70,7 @@ fn categories_follow_each_layout_s_default() {
 fn the_choice_moves_the_categories_and_each_layout_keeps_its_own() {
     let mut h = open(Layout::Classic, "general", |_| {});
     assert!(listed_left(&h));
-    // Top
+
     let r = h.request("ui.clickWidget", json!({"id": "button:settingsCategories-1"}), T);
     assert_eq!(r["ok"], true, "{r}");
     steps(&mut h, 6);
@@ -86,16 +78,16 @@ fn the_choice_moves_the_categories_and_each_layout_keeps_its_own() {
     assert!(!listed_left(&h), "the tabs moved to the top");
     assert!(matches!(&h.app.ui.dialog, Some(Dialog::Settings { tab }) if tab == "general"), "on the same category");
     assert_eq!(h.app.ui.settings.settings_categories_compact, None, "Compact keeps its own");
-    // and back to Left
+
     let r = h.request("ui.clickWidget", json!({"id": "button:settingsCategories-0"}), T);
     assert_eq!(r["ok"], true, "{r}");
     steps(&mut h, 6);
     assert!(listed_left(&h), "the list is back");
-    // saved with the UI state (ui.json)
+
     let saved = serde_json::to_string(&h.app.ui).unwrap();
     let back: crate::state::UiState = serde_json::from_str(&saved).unwrap();
     assert_eq!(back.settings.settings_categories_classic, Some(SettingsCategories::Left));
-    // Compact chosen Left lists them down the left too
+
     let compact = open(Layout::Compact, "general", |a| a.ui.settings.settings_categories_compact = Some(SettingsCategories::Left));
     assert!(listed_left(&compact), "Compact with Left");
 }
@@ -110,7 +102,7 @@ fn a_category_picked_in_the_list_opens_and_ctrl_tab_steps() {
     h.request("ui.key", json!({"key": "Tab", "ctrl": true, "cmd": !cfg!(target_os = "macos")}), T);
     steps(&mut h, 4);
     assert!(matches!(&h.app.ui.dialog, Some(Dialog::Settings { tab }) if tab != "display"), "Ctrl+Tab moves on");
-    // Esc closes it, as the tabbed window
+
     h.request("ui.key", json!({"key": "Escape"}), T);
     steps(&mut h, 4);
     assert!(h.app.ui.dialog.is_none());
@@ -133,7 +125,6 @@ fn settings_opens_at_a_page() {
     assert_ne!(r["ok"], true, "an unknown page is refused: {r}");
 }
 
-/// The slider rows Settings ▸ Interface shows: (Sliders, Slider text, Slider control).
 fn slider_rows(layout: Layout, chosen: SliderLayout) -> (bool, bool, bool) {
     let h = open(layout, "interface", |a| a.ui.settings.slider_layout = chosen);
     (has(&h, "button:settingsSliderLayout-0"), has(&h, "button:settingsSliderText-0"), has(&h, "button:settingsSliderControl-0"))
@@ -141,13 +132,13 @@ fn slider_rows(layout: Layout, chosen: SliderLayout) -> (bool, bool, bool) {
 
 #[test]
 fn only_the_slider_settings_that_apply_show() {
-    // Classic: the slider layout is chosen here; acceleration needs a thumb, which a pill has not
+
     assert_eq!(slider_rows(Layout::Classic, SliderLayout::OneRow), (true, true, true));
     assert_eq!(slider_rows(Layout::Classic, SliderLayout::TwoRows), (true, true, true));
     assert_eq!(slider_rows(Layout::Classic, SliderLayout::Pill), (true, true, false));
-    // Compact always draws one dense row: no layout choice, acceleration applies
+
     assert_eq!(slider_rows(Layout::Compact, SliderLayout::Pill), (false, true, true));
-    // Modern always draws pills: neither
+
     assert_eq!(slider_rows(Layout::Modern, SliderLayout::OneRow), (false, true, false));
 }
 
@@ -173,7 +164,7 @@ fn whats_new_is_three_dialogs_wide_unless_the_window_is_narrower() {
         let w = whats_new_width(hostile);
         assert!(w.is_finite() && w > 0.0, "{hostile}: {w}");
     }
-    // in the app: the dialog is drawn that wide, and inside the window
+
     for size in [[1800.0, 1000.0], [900.0, 800.0]] {
         let mut h = Headless::new(app(Layout::Classic), size, 1.0);
         h.request("ui.widgets", json!({}), T);

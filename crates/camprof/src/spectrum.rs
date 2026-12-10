@@ -1,23 +1,15 @@
 // Ported from RADcamProfiles (github.com/OneSlips/RADcamProfiles, commit dd8003f, crates/engine/src/spectrum.rs),
 // Copyright (c) 2026 RAD Films - Roman Alurkoff, MIT; relicensed MIT OR Apache-2.0 by its author.
 // Modified by the porting contributors (2026): no panics on bad input, the app's frame type.
-//! Sampled spectra and the integration helpers built on top of them.
-//!
-//! A spectrum is a strictly increasing list of wavelengths in nanometres, each
-//! carrying an amplitude. Interpolation between samples is linear; the
-//! integration routine uses the trapezoid rule, which is what the rest of the
-//! pipeline assumes when it converts spectra to tristimulus values.
+//! Sampled spectra: strictly increasing wavelengths (nm), linear interpolation, trapezoid integration.
 
-/// A sampled spectrum: strictly increasing bands with amplitudes.
+/// Invariant: `bands` finite and strictly increasing; `bands.len() == amps.len()`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Spectrum {
     bands: Vec<f64>,
     amps: Vec<f64>,
 }
 
-/// Interpolate the amplitude at `f` between two neighbouring samples.
-///
-/// `f` must lie within `[f1, f2]`.
 #[inline]
 fn midpoint_e(f1: f64, mid_f: f64, f2: f64, e1: f64, e2: f64) -> f64 {
     if mid_f == f1 {
@@ -32,27 +24,21 @@ fn midpoint_e(f1: f64, mid_f: f64, f2: f64, e1: f64, e2: f64) -> f64 {
     e1 + a2 * (b / a)
 }
 
-/// Area of the trapezoid between two samples.
 #[inline]
 fn traparea(f1: f64, f2: f64, e1: f64, e2: f64) -> f64 {
     if e2 > e1 { (e2 - e1) * (f2 - f1) * 0.5 + e1 * (f2 - f1) } else { (e1 - e2) * (f2 - f1) * 0.5 + e2 * (f2 - f1) }
 }
 
 impl Spectrum {
-    /// Build a spectrum from equally spaced amplitudes.
-    ///
-    /// The band list runs from `start` to `end` inclusive in steps of
-    /// `spacing`; `amps` must hold exactly that many entries.
+    /// Uniform grid from `start` with `spacing` (`> 0`, finite; else `1.0`); `end` is ignored.
     pub fn from_uniform(amps: &[f64], start: f64, end: f64, spacing: f64) -> Self {
-        // (only ever called with the built-in tables; a mismatch keeps the amplitudes, spaced from `start`)
         let spacing = if spacing.is_finite() && spacing > 0.0 { spacing } else { 1.0 };
         let _ = end;
         let bands = (0..amps.len()).map(|i| start + i as f64 * spacing).collect();
         Self { bands, amps: amps.to_vec() }
     }
 
-    /// Build from explicit band and amplitude lists. Pairs past the shorter list, and bands that
-    /// don't increase, are dropped (every interpolation needs strictly increasing bands).
+    /// Build from `(bands, amps)`, truncating to shorter slice and dropping non-finite/non-increasing bands.
     pub fn from_pairs(bands: &[f64], amps: &[f64]) -> Self {
         let mut out = Self { bands: Vec::with_capacity(bands.len()), amps: Vec::with_capacity(amps.len()) };
         for (&b, &a) in bands.iter().zip(amps) {
@@ -64,61 +50,52 @@ impl Spectrum {
         out
     }
 
-    /// Number of samples.
     #[inline]
     pub fn len(&self) -> usize {
         self.bands.len()
     }
 
-    /// True when the spectrum has no samples. Never true for a valid spectrum;
-    /// provided for API completeness.
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.bands.is_empty()
     }
 
-    /// First wavelength.
     #[inline]
     pub fn start(&self) -> f64 {
         self.bands.first().copied().unwrap_or(0.0)
     }
 
-    /// Last wavelength.
     #[inline]
     pub fn end(&self) -> f64 {
         self.bands.last().copied().unwrap_or(0.0)
     }
 
-    /// Wavelength list.
     #[inline]
     pub fn bands(&self) -> &[f64] {
         &self.bands
     }
 
-    /// Amplitude list.
     #[inline]
     pub fn amplitudes(&self) -> &[f64] {
         &self.amps
     }
 
-    /// Amplitude at sample `idx`.
+    /// Returns `0.0` if `idx >= self.len()`.
     #[inline]
     pub fn at_index(&self, idx: usize) -> f64 {
         self.amps.get(idx).copied().unwrap_or(0.0)
     }
 
-    /// Mutable amplitude at sample `idx`.
+    /// Panics if `idx >= self.len()`.
     #[inline]
     pub fn at_index_mut(&mut self, idx: usize) -> &mut f64 {
         &mut self.amps[idx]
     }
 
-    /// Largest amplitude.
     pub fn max(&self) -> f64 {
         self.amps.iter().copied().fold(f64::NEG_INFINITY, f64::max)
     }
 
-    /// Index of the sample nearest to `f`, for diagnostics.
     pub fn nearest_index(&self, f: f64) -> usize {
         match self.bands.binary_search_by(|b| b.total_cmp(&f)) {
             Ok(i) => i,
@@ -126,10 +103,7 @@ impl Spectrum {
         }
     }
 
-    /// Interpolate the amplitude at an arbitrary wavelength.
-    ///
-    /// Returns zero outside the sampled range, matching how the engine treats
-    /// values beyond the measured bands.
+    /// Linearly interpolate amplitude at `f` (nm); returns `0.0` outside `[start, end]`.
     pub fn at(&self, f: f64) -> f64 {
         if f > self.end() {
             return 0.0;
@@ -144,14 +118,13 @@ impl Spectrum {
         }
     }
 
-    /// Scale every amplitude in place.
     pub fn scale(&mut self, k: f64) {
         for a in &mut self.amps {
             *a *= k;
         }
     }
 
-    /// Reciprocal of every amplitude; non-finite results become zero.
+    /// Element-wise `1.0 / amp`; non-finite results become `0.0`.
     pub fn reciprocal(&self) -> Self {
         Self {
             bands: self.bands.clone(),
@@ -166,12 +139,7 @@ impl Spectrum {
         }
     }
 
-    /// Integrate over `[start, end]`; negative bounds mean "use the full range".
-    ///
-    /// Partial intervals are handled by interpolating the amplitude linearly,
-    /// so integrating a constant spectrum over a sub-range returns exactly its
-    /// area, and a bound placed between samples contributes the correct
-    /// fraction of that interval.
+    /// Trapezoid integral over `[start, end]` (negative bound = spectrum endpoint); `0.0` if disjoint/empty.
     pub fn integrate(&self, start: f64, end: f64) -> f64 {
         let n = self.bands.len();
         let start = if start < 0.0 { self.bands[0] } else { start };
@@ -180,9 +148,6 @@ impl Spectrum {
             return 0.0;
         }
 
-        // Accumulate interval by interval, carrying the amplitude at the
-        // running lower bound so that a bound falling between samples
-        // contributes exactly its fraction of the interval.
         let mut sum = 0.0;
         let mut lower_f = start;
         let mut lower_e = self.at(start);
@@ -202,17 +167,16 @@ impl Spectrum {
         sum
     }
 
-    /// Integrate the product of two spectra over `[start, end]`.
     pub fn multiply_and_integrate(&self, other: &Self, start: f64, end: f64) -> f64 {
         self.multiplied(other).integrate(start, end)
     }
 
-    /// Sample-wise product, re-sampled onto the union of both band lists.
+    /// Sample-wise product on union of overlapping bands.
     pub fn multiplied(&self, other: &Self) -> Self {
         self.combine(other, |a, b| a * b)
     }
 
-    /// Sample-wise sum, re-sampled onto the union of both band lists.
+    /// Sample-wise sum on union of overlapping bands.
     pub fn added(&self, other: &Self) -> Self {
         self.combine(other, |a, b| a + b)
     }
@@ -229,8 +193,6 @@ impl Spectrum {
                 i += 1;
                 j += 1;
             } else if a.bands[i] > b.bands[j] {
-                // `b` has a band inside the current interval of `a`; the
-                // leading sample of the shorter list is dropped.
                 if i == 0 {
                     j += 1;
                 } else {
@@ -241,7 +203,6 @@ impl Spectrum {
                     j += 1;
                 }
             } else {
-                // `a` has a band inside the current interval of `b`.
                 if j == 0 {
                     i += 1;
                 } else {
@@ -261,11 +222,7 @@ impl Spectrum {
         Self { bands, amps }
     }
 
-    /// Flatten the low end: samples below 380 nm are zeroed and the section
-    /// below `lim` is ramped up linearly to the value at `lim`.
-    ///
-    /// Some measurement devices report unreliable data below 400 nm; this
-    /// mirrors the engine's pragmatic correction.
+    /// Zero below `380.0` nm and ramp linearly from `380.0` to `lim` (nm).
     pub fn with_guessed_lows(&self, lim: f64) -> Self {
         let mut s = self.clone();
         let lim_a = s.at(lim);
@@ -283,12 +240,11 @@ impl Spectrum {
         s
     }
 
-    /// True when both spectra share identical bands and amplitudes.
     pub fn same_as(&self, other: &Self) -> bool {
         self.bands == other.bands && self.amps == other.amps
     }
 
-    /// Render as whitespace separated `wavelength amplitude` lines.
+    /// Format as `"{band:.1} {amp:.precision$}\n"` lines.
     pub fn to_columns(&self, precision: usize) -> String {
         use core::fmt::Write as _;
         let mut out = String::with_capacity(self.len() * 24);
@@ -330,7 +286,6 @@ mod tests {
 
     #[test]
     fn integration_of_constant_spectrum_is_area() {
-        // 11 samples from 400 to 500 nm, all at 2.0 => area 200.
         let s = flat(11, 2.0);
         let area = s.integrate(-1.0, -1.0);
         assert!((area - 200.0).abs() < 1.0e-9, "{area}");
@@ -339,22 +294,16 @@ mod tests {
     #[test]
     fn integration_over_sub_range_is_exact_for_constant() {
         let s = flat(11, 1.0);
-        // Sub-range bounds that fall on sample points take the plain
-        // trapezoid path.
         let area = s.integrate(450.0, 480.0);
         assert!((area - 30.0).abs() < 1.0e-9, "{area}");
-        // A bound inside the first interval takes the partial-trapezoid path.
         let partial = s.integrate(425.0, 480.0);
         assert!((partial - 55.0).abs() < 1.0e-9, "{partial}");
     }
 
     #[test]
     fn integration_of_ramp_matches_trapezoid_rule() {
-        // Amplitudes 0..10 over 400..500.
         let amps: Vec<f64> = (0..11).map(|i| i as f64).collect();
         let s = Spectrum::from_uniform(&amps, 400.0, 500.0, 10.0);
-        // Trapezoid over 10 intervals of width 10 with unit rise: 10*10*0.5 + 0*10 per pair
-        // sum = 10 * (10 * (0+1)/2 ... ) -> 10 intervals, mean height 5 => 500
         assert!((s.integrate(-1.0, -1.0) - 500.0).abs() < 1.0e-9);
     }
 
@@ -389,14 +338,12 @@ mod tests {
         let g = s.with_guessed_lows(420.0);
         assert_eq!(g.at(350.0), 0.0);
         assert_eq!(g.at(370.0), 0.0);
-        // Halfway between 380 and 420 the ramp is at half of the value at 420.
         assert!((g.at(400.0) - 0.5).abs() < 1.0e-12);
         assert!((g.at(440.0) - 1.0).abs() < 1.0e-12);
     }
 
     #[test]
     fn non_increasing_bands_are_dropped_not_a_panic() {
-        // (panicked before: the constructor asserted)
         let s = Spectrum::from_pairs(&[400.0, 400.0, 390.0, f64::NAN, 410.0], &[1.0, 2.0, 3.0, 4.0]);
         assert_eq!(s.bands(), &[400.0]);
         assert_eq!(s.at(400.0), 1.0);
@@ -410,7 +357,6 @@ mod tests {
         let fine = Spectrum::from_pairs(&[400.0, 450.0, 500.0], &[1.0, 1.0, 1.0]);
         let product = coarse.multiplied(&fine);
         assert_eq!(product.bands(), &[400.0, 450.0, 500.0]);
-        // At 450 nm the coarse curve interpolates to half its range.
         assert!((product.at(450.0) - 5.0).abs() < 1.0e-12, "{product:?}");
     }
 

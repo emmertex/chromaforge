@@ -1,15 +1,13 @@
-//! Bring-your-own-key generative fill providers (`docs/generative-fill.md`, provider research in
-//! the PR notes): what each one takes and returns, how much it costs, what it does with the
-//! upload, and a client for each over [`lcc_fetch::http`] (pure-Rust TLS).
+//! Bring-your-own-key generative fill providers (`docs/generative-fill.md`): each provider's
+//! request/response shapes, costs, upload policies, and a client over [`lcc_fetch::http`]
+//! (pure-Rust TLS).
 //!
-//! Nothing here runs by itself: the engine calls [`generate`] only after the user clicked
-//! Generate and accepted the provider's terms in the consent dialog. Requests carry only the
-//! context crop and its mask. The API key goes in the provider's own header and nowhere else:
-//! it is never logged, and every error message passes through [`redact`].
-//!
-//! For tests (and to try the flow without an account) `<PREFIX>_GENFILL_MOCK` names a local mock
-//! server ([`mock`]); only loopback addresses are accepted there, so a key can't be sent elsewhere
-//! by mistake.
+//! Nothing runs unattended: the engine calls [`generate`] only after the user clicked Generate and
+//! accepted the provider's terms in the consent dialog. Requests carry only the context crop and
+//! its mask. The key goes in the provider's own header and nowhere else: never logged, every error
+//! passes [`redact`].
+//! `<PREFIX>_GENFILL_MOCK` points at a local mock ([`mock`]) for tests/account-free trials; only
+//! loopback addresses are accepted, so a key can't be sent elsewhere by mistake.
 
 pub mod keys;
 pub mod mock;
@@ -36,17 +34,17 @@ pub enum Provider {
 /// What a provider does with an upload, in plain words for the consent dialog.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
-    /// One or two sentences: retention, training, opt-outs.
+    /// 1–2 sentences: retention, training, opt-outs.
     pub summary: &'static str,
     /// The provider's own page to read.
     pub url: &'static str,
-    /// Whether uploads may be used to train models unless the user opts out in their account.
+    /// Uploads may train models unless the user opts out in their account.
     pub trains_by_default: bool,
     /// When this summary was checked against the provider's pages.
     pub checked: &'static str,
-    /// What the provider puts in its results to mark them as AI-made (provenance metadata,
-    /// invisible watermarks), as far as it says. The app keeps only the pixels it fills, so
-    /// metadata such as C2PA does not reach the photo or its exports; a watermark in the pixels may.
+    /// What the provider puts in results marking them AI-made (provenance metadata, invisible
+    /// watermarks), as far as it says. The app keeps only the filled pixels, so metadata (C2PA)
+    /// never reaches the photo or exports; a watermark in the pixels may.
     pub provenance: &'static str,
 }
 
@@ -55,21 +53,21 @@ pub struct Policy {
 pub struct Info {
     pub id: &'static str,
     pub name: &'static str,
-    /// The model used for Fill (with a prompt) and for Remove (no prompt).
+    /// Models for Fill (with prompt) and Remove (no prompt).
     pub fill_model: &'static str,
     pub remove_model: &'static str,
     /// Largest crop side sent at native resolution.
     pub max_side: u32,
-    /// Sizes the provider accepts, if only some (the crop is cut to one of these aspects).
+    /// Accepted sizes if only some (crop is cut to one of these aspects).
     pub sizes: &'static [(u32, u32)],
-    /// Most results one request returns (more variations are more requests).
+    /// Results per request (more variations = more requests).
     pub per_request: u32,
-    /// Approximate price of one result, US dollars (the dialog says "about").
+    /// Approx. price per result, USD (dialog says "about").
     pub usd_per_image: f64,
     /// Where the user creates a key.
     pub key_url: &'static str,
     pub policy: Policy,
-    /// Something the user should know before using it (shown in the dialog).
+    /// Shown in the dialog before use.
     pub caveat: &'static str,
 }
 
@@ -98,7 +96,7 @@ impl Provider {
         }
     }
 
-    /// Host names a provider's follow-up URLs (polling, results) may point at.
+    /// Hosts a provider's follow-up URLs (polling, results) may point at.
     fn trusted_host(self, host: &str) -> bool {
         let under = |d: &str| host == d || host.ends_with(&format!(".{d}"));
         match self {
@@ -190,28 +188,28 @@ const FAL: Info = Info {
     caveat: "FLUX models are under Black Forest Labs' terms: not for photos of children.",
 };
 
-/// The default provider (privacy terms, a real mask, one synchronous call).
+/// Default provider (privacy terms, real mask, one synchronous call).
 pub const DEFAULT: Provider = Provider::OpenAi;
 
-/// The prompt used to remove (when the user gives none) with providers that always want one.
+/// Remove prompt used when the user gives none and the provider always wants one.
 pub const REMOVE_PROMPT: &str = "Remove whatever is in the masked area and fill it with the background that would be behind it, matching the surrounding scene, light, grain and perspective exactly. Do not add any new object or person.";
 
-/// One generation request: an RGB crop, its mask (255 = fill), the prompt, how many results.
+/// One generation request: RGB crop, mask (255 = fill), prompt, result count.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub width: usize,
     pub height: usize,
     /// Interleaved 8-bit RGB (`width × height × 3`).
     pub rgb: Vec<u8>,
-    /// `width × height`, 255 = generate, 0 = keep.
+    /// `width × height`; 255 = generate, 0 = keep.
     pub mask: Vec<u8>,
-    /// Empty = remove (the provider's erase model where it has one).
+    /// Empty = remove (provider's erase model where it has one).
     pub prompt: String,
     pub variations: u32,
     pub seed: u64,
 }
 
-/// One result: interleaved 8-bit RGB of any size (the caller fits it to the crop).
+/// One result: interleaved 8-bit RGB, any size (caller fits it to the crop).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
     pub width: usize,
@@ -224,13 +222,13 @@ pub struct Image {
 pub enum GenError {
     NoKey,
     Cancelled,
-    /// The key was refused (401/403).
+    /// Key refused (401/403).
     Unauthorized(String),
     /// Out of credits / payment needed (402).
     Payment(String),
     /// Too many requests (429).
     RateLimited(String),
-    /// The provider refused the content (moderation).
+    /// Provider refused the content (moderation).
     Refused(String),
     /// Network, timeouts, TLS.
     Network(String),
@@ -255,8 +253,8 @@ impl std::fmt::Display for GenError {
 
 impl std::error::Error for GenError {}
 
-/// `text` with every occurrence of `secret` (and of its first 12 characters, for truncated echoes)
-/// replaced by `•••`. Keys shorter than 6 characters are not searched for (they'd match words).
+/// `text` with every `secret` (and its first 12 chars, for truncated echoes) → `•••`. Keys < 6
+/// chars are not searched for (they'd match words).
 pub fn redact(text: &str, secret: &str) -> String {
     let secret = secret.trim();
     if secret.chars().count() < 6 {
@@ -283,7 +281,7 @@ impl Endpoint {
         Endpoint { base: p.base().to_string(), mock: false }
     }
 
-    /// A mock server on this machine; anything but `http://127.0.0.1`, `[::1]` or `localhost` is refused.
+    /// Loopback mock server; anything but `http://127.0.0.1`, `[::1]` or `localhost` is refused.
     pub fn mock(base: &str) -> Result<Endpoint, String> {
         let u = Url::parse(base).map_err(|e| e.to_string())?;
         if !matches!(u.host.as_str(), "127.0.0.1" | "::1" | "localhost") {
@@ -322,19 +320,18 @@ impl Endpoint {
 /// Timeouts and cancellation for one generation.
 pub struct Control<'a> {
     pub cancel: &'a AtomicBool,
-    /// Longest wait for the next bytes (image models can think for a minute or two).
+    /// Longest wait for the next bytes (models can think a minute or two).
     pub stall: Duration,
     /// Longest whole generation (polling included).
     pub deadline: Duration,
-    /// Requests the provider already accepted (and bills), kept across a failure so that trying again fetches their
-    /// results instead of paying for new ones. `None`: not kept.
+    /// Requests the provider already accepted (and bills), kept across failures so a retry fetches
+    /// their results instead of paying for new ones. `None`: not kept.
     pub accepted: Option<&'a Accepted>,
 }
 
-/// Generations a provider accepted whose results are still to be fetched: `(provider, slot, addresses)`, the slot
-/// being the request's place in the generation (a variation), the addresses where its result is asked for
-/// (`{"polling"}` for Black Forest Labs, `{"status", "response"}` for fal). Providers that answer with the image
-/// itself (OpenAI, Stability) have none.
+/// Accepted generations awaiting their results: `(provider, slot, addresses)`; slot = the request's
+/// place in the generation (a variation); addresses are where to fetch the result (`{"polling"}`
+/// BFL, `{"status", "response"}` fal). Synchronous providers (OpenAI, Stability) have none.
 #[derive(Debug, Default)]
 pub struct Accepted(Mutex<Vec<(Provider, u32, Value)>>);
 
@@ -349,7 +346,7 @@ impl Accepted {
         l.push((p, slot, v));
     }
 
-    /// How many accepted generations wait for their results.
+    /// Accepted generations awaiting results.
     pub fn len(&self) -> usize {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
@@ -390,13 +387,13 @@ fn net(e: HttpError, tries: u32) -> GenError {
     }
 }
 
-/// Tries of a request that reads (`GET`): a broken connection is followed by a new one.
+/// Tries for read requests (`GET`): a broken connection is followed by a new one.
 const READ_TRIES: u32 = 3;
 
-/// Send one request and read the whole reply: `(status, body)`. Each try is a new connection (none is ever
-/// reused). A failed read (`GET`: polling, a result) is tried again up to [`READ_TRIES`] times; a request that
-/// starts a paid generation (`POST`) once more only when it certainly never reached the provider (the connection
-/// broke while it was being sent, or the provider's TLS layer refused it), so it is never paid for twice.
+/// Send one request, read the whole reply: `(status, body)`; each try a new connection (never
+/// reused). Failed GETs retry up to [`READ_TRIES`] times; a POST retrying a paid generation only
+/// when it certainly never reached the provider (broke while sending, or the provider's TLS layer
+/// refused it), so it is never paid for twice.
 fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>, ctl: &Control) -> Result<(u16, Vec<u8>), GenError> {
     let limits = ctl.limits();
     let mut tries = 0u32;
@@ -417,7 +414,7 @@ fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>
             return Err(net(e, tries));
         }
         log::warn!("generative fill: {method} {} failed ({e}); trying again on a new connection", url.display());
-        // a moment before the next try, cancellable
+        // backoff before the next try, cancellable
         let until = Instant::now() + Duration::from_millis(400 * u64::from(tries));
         while Instant::now() < until {
             if ctl.cancel.load(Ordering::Relaxed) {
@@ -428,7 +425,7 @@ fn call(method: &str, url: &Url, headers: &[(&str, String)], body: Option<&[u8]>
     }
 }
 
-/// A provider's error body in a sentence (its `message`/`error`/`detail`, else the start of the body).
+/// A provider's error body in a sentence (`message`/`error`/`detail`, else the body's start).
 fn error_text(body: &[u8]) -> String {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let pick = |v: &Value| -> Option<String> {
@@ -485,17 +482,17 @@ fn decode_b64_png(s: &str) -> Result<Image, GenError> {
     decode_png(&bytes)
 }
 
-/// Images of a request, as the provider wants them: (image PNG, mask PNG).
+/// The request's images as the provider wants them: (image PNG, mask PNG).
 fn pngs(p: Provider, r: &Request) -> Result<(Vec<u8>, Vec<u8>), GenError> {
     let bad = |e: String| GenError::Provider(format!("could not encode the crop: {e}"));
     let image = png_encode(r.width, r.height, 3, &r.rgb).map_err(bad)?;
     let mask = match p {
-        // OpenAI: an RGBA PNG whose transparent pixels are the ones to edit
+        // OpenAI: RGBA PNG, transparent pixels = the ones to edit
         Provider::OpenAi => {
             let rgba: Vec<u8> = r.mask.iter().flat_map(|m| if *m >= 128 { [0, 0, 0, 0] } else { [0, 0, 0, 255] }).collect();
             png_encode(r.width, r.height, 4, &rgba).map_err(bad)?
         }
-        // the others: white = edit
+        // others: white = edit
         _ => {
             let grey: Vec<u8> = r.mask.iter().map(|m| if *m >= 128 { 255 } else { 0 }).collect();
             png_encode(r.width, r.height, 1, &grey).map_err(bad)?
@@ -515,7 +512,7 @@ fn openai_size(w: usize, h: usize) -> &'static str {
     }
 }
 
-/// Run one generation (see the module docs); results come back in the provider's sizes.
+/// Run one generation (module docs); results come back in the provider's sizes.
 pub fn generate(p: Provider, key: &str, at: &Endpoint, r: &Request, ctl: &Control) -> Result<Vec<Image>, GenError> {
     let key = key.trim();
     if key.is_empty() {
@@ -558,7 +555,7 @@ fn openai(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control) -> Resul
         .file("mask", "mask.png", "image/png", &mask);
     let (ct, body) = m.finish();
     let mut out = Vec::new();
-    // more than one request when asked for more than one request gives
+    // one request returns up to per_request images; loop until n
     while out.len() < n as usize {
         if ctl.cancel.load(Ordering::Relaxed) {
             return Err(GenError::Cancelled);
@@ -650,7 +647,7 @@ fn poll(
     }
 }
 
-/// Download a result image (no key: these are pre-signed links), or read a data URI.
+/// Download a result image (no key: pre-signed links), or read a data URI.
 fn fetch_image(p: Provider, at: &Endpoint, url: &str, ctl: &Control) -> Result<Image, GenError> {
     if let Some(bytes) = data_uri_bytes(url) {
         return decode_png(&bytes);
@@ -677,7 +674,7 @@ fn bfl(key: &str, at: &Endpoint, r: &Request, i: u32, ctl: &Control, started: In
         )
     };
     let headers = [("x-key", key.to_string()), ("Content-Type", "application/json".to_string()), ("Accept", "application/json".to_string())];
-    // a generation the provider already accepted is not sent (and paid for) again: its result is fetched
+    // reuse an accepted generation instead of paying twice
     let polling = match ctl.accepted(Provider::Bfl, i).and_then(|v| v.get("polling").and_then(Value::as_str).map(str::to_string)) {
         Some(p) => p,
         None => {
@@ -715,7 +712,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
     let one = |slot: u32, model: &str, body: Value| -> Result<Vec<Image>, GenError> {
         let addresses =
             |v: &Value| -> Option<(String, String)> { Some((v.get("status")?.as_str()?.to_string(), v.get("response")?.as_str()?.to_string())) };
-        // a generation the provider already accepted is not sent (and paid for) again: its result is fetched
+        // reuse an accepted generation instead of paying twice
         let (status_url, response_url) = match ctl.accepted(Provider::Fal, slot).as_ref().and_then(addresses) {
             Some(a) => a,
             None => {
@@ -777,7 +774,7 @@ fn fal(key: &str, at: &Endpoint, r: &Request, n: u32, ctl: &Control, started: In
     }
 }
 
-/// Requests a generation of `variations` results takes with `p` (for the cost estimate).
+/// Requests a generation of `variations` results takes with `p` (cost estimate).
 pub fn requests_for(p: Provider, variations: u32, remove: bool) -> u32 {
     let n = variations.clamp(1, 8);
     match p {

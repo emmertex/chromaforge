@@ -1,4 +1,4 @@
-//! Transfer functions (OETF/EOTF) and fast 8-bit display encoding.
+//! Transfer functions (OETF/EOTF) and 8-bit sRGB LUTs.
 
 use std::sync::OnceLock;
 
@@ -26,13 +26,13 @@ const PQ_C1: f64 = 3424.0 / 4096.0;
 const PQ_C2: f64 = 2413.0 / 4096.0 * 32.0;
 const PQ_C3: f64 = 2392.0 / 4096.0 * 32.0;
 
-/// SMPTE ST 2084 inverse EOTF: absolute luminance / 10000 cd/m² → code value 0..1.
+/// SMPTE ST 2084 inverse EOTF: luminance / 10000 cd/m² → 0..1.
 pub fn pq_encode(y: f64) -> f64 {
     let y = y.clamp(0.0, 1.0).powf(PQ_M1);
     ((PQ_C1 + PQ_C2 * y) / (1.0 + PQ_C3 * y)).powf(PQ_M2)
 }
 
-/// SMPTE ST 2084 EOTF: code value → luminance / 10000 cd/m².
+/// SMPTE ST 2084 EOTF: 0..1 → luminance / 10000 cd/m².
 pub fn pq_decode(e: f64) -> f64 {
     let p = e.clamp(0.0, 1.0).powf(1.0 / PQ_M2);
     ((p - PQ_C1).max(0.0) / (PQ_C2 - PQ_C3 * p)).powf(1.0 / PQ_M1)
@@ -42,7 +42,7 @@ const HLG_A: f64 = 0.178_832_77;
 const HLG_B: f64 = 0.284_668_92;
 const HLG_C: f64 = 0.559_910_73;
 
-/// ITU-R BT.2100 HLG OETF (scene linear 0..1 → signal).
+/// ITU-R BT.2100 HLG OETF (0..1 → signal).
 pub fn hlg_encode(e: f64) -> f64 {
     let e = e.max(0.0);
     if e <= 1.0 / 12.0 { (3.0 * e).sqrt() } else { HLG_A * (12.0 * e - HLG_B).ln() + HLG_C }
@@ -61,7 +61,7 @@ fn enc_lut() -> &'static [u8] {
     LUT.get_or_init(|| {
         (0..ENC_N)
             .map(|i| {
-                // index = sqrt-spaced domain for precision in the shadows
+                // sqrt-spaced domain for shadow precision.
                 let t = i as f32 / (ENC_N - 1) as f32;
                 let lin = t * t;
                 (linear_to_srgb(lin) * 255.0 + 0.5) as u8
@@ -70,7 +70,7 @@ fn enc_lut() -> &'static [u8] {
     })
 }
 
-/// Fast linear (0..1, clamped) → sRGB 8-bit using a sqrt-domain LUT (max error ≤ 1 code value).
+/// Linear (0..1, clamped) → sRGB 8-bit; max error ≤ 1 code value.
 #[inline]
 pub fn encode_srgb8(v: f32) -> u8 {
     let v = v.clamp(0.0, 1.0);
@@ -83,7 +83,6 @@ fn dec_lut() -> &'static [f32; 256] {
     LUT.get_or_init(|| std::array::from_fn(|i| srgb_to_linear(i as f32 / 255.0)))
 }
 
-/// sRGB 8-bit → linear.
 #[inline]
 pub fn decode_srgb8(v: u8) -> f32 {
     dec_lut()[v as usize]

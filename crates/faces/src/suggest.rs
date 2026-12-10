@@ -1,5 +1,4 @@
-//! What to do with a model file the user drops in: recognise it by hash, or look at its shape and propose a
-//! manifest the user confirms, or say plainly why it cannot be used yet.
+//! Proposes a `ModelManifest` (or `Unsupported` reason) for a dropped-in `.onnx` file by hash or shape.
 
 use crate::manifest::{Commercial, InputSpec, Licence, ModelManifest, OutputSpec, Role, Thresholds};
 use crate::onnx::{Dim, OnnxInfo, TensorInfo};

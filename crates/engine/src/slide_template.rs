@@ -27,7 +27,6 @@ use crate::slide_overlay::OverlaySettings;
 use crate::slide_title::TitleSettings;
 use crate::slideshow::PlaybackSettings;
 
-/// The `format` of a template document.
 pub const FORMAT: &str = crate::legacy::SLIDESHOW_TEMPLATE_FORMAT;
 /// The newest document version this build reads (and the one it writes).
 pub const VERSION: u64 = 1;
@@ -168,7 +167,6 @@ impl Template {
     }
 }
 
-/// A template document for `look`.
 pub fn doc(name: &str, description: &str, look: &SlideLook) -> Value {
     let mut m = Map::new();
     m.insert("format".into(), json!(FORMAT));
@@ -551,7 +549,6 @@ impl Session {
         self.slide_template(&format!("{USER}{stem}"))
     }
 
-    /// A user template (not a built-in).
     fn user_template(&mut self, id: &str) -> Result<(Arc<Template>, PathBuf), String> {
         if id.starts_with(BUILTIN) {
             return Err(format!("`{id}` is a built-in template and can't be changed (save the settings as a template of your own)"));

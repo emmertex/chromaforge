@@ -2454,7 +2454,6 @@ fn masks_get_automatic_names_until_renamed() {
     }
 }
 
-// ---- upstream #3148 (issue #3056): Paste Selected Settings pastes groups the copy left out; a pasted crop is
 // refitted to the target's shape as Sync and Auto Sync refit it (`sync_same::synced_crop`)
 
 /// Two demo photos of the same shape and one of the other (landscape / portrait).

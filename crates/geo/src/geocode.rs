@@ -1,14 +1,4 @@
-//! Reverse geocoding: a position → Sublocation / City / State / Country / ISO country code.
-//! Opt-in, two providers:
-//!
-//! - **Offline GeoNames** ([`GeoNames`]): the `cities15000` dump (CC-BY 4.0, attribution:
-//!   "GeoNames, geonames.org") with `admin1CodesASCII.txt` (state names) and `countryInfo.txt`
-//!   (country names), downloaded on request into the settings folder ([`download_geonames`]); then
-//!   every lookup is local. Nearest populated place within [`OFFLINE_MAX_KM`].
-//! - **Online, Nominatim-compatible** ([`Nominatim`]): one request per photo position, at most
-//!   one per second (the public server's usage policy), only when the caller passes consent.
-//!
-//! Nothing ever leaves the machine without [`Consent::Granted`].
+//! Opt-in reverse geocoding: offline GeoNames (`cities15000`, CC-BY 4.0) or online Nominatim (1 req/s, requires `Consent::Granted`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -18,32 +8,26 @@ use serde::Serialize;
 use crate::GeoError;
 use crate::mercator::{LatLon, distance_m};
 
-/// Offline lookups farther than this from any place find nothing.
 pub const OFFLINE_MAX_KM: f64 = 50.0;
-/// The files [`download_geonames`] fetches.
 pub const GEONAMES_FILES: [&str; 3] = ["cities15000.txt", "admin1CodesASCII.txt", "countryInfo.txt"];
 pub const GEONAMES_BASE: &str = "https://download.geonames.org/export/dump/";
 pub const GEONAMES_ATTRIBUTION: &str = "Place names: GeoNames (geonames.org), CC-BY 4.0";
 pub const NOMINATIM_DEFAULT: &str = "https://nominatim.openstreetmap.org/reverse";
 pub const NOMINATIM_ATTRIBUTION: &str = "Place names: © OpenStreetMap contributors (Nominatim)";
-/// Places kept from a dataset (cities15000 has ~33 000; cities500 ~200 000).
 const MAX_PLACES: usize = 2_000_000;
 
-/// The user's answer to "may the app send photo positions to a server?".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Consent {
     Granted,
     Denied,
 }
 
-/// What a lookup fills in (empty strings: unknown).
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Place {
     pub sublocation: String,
     pub city: String,
     pub state: String,
     pub country: String,
-    /// ISO 3166-1 alpha-2, upper case.
     pub iso: String,
 }
 
@@ -55,7 +39,6 @@ struct City {
     admin1: String,
 }
 
-/// An offline GeoNames index: cities bucketed by 1° cells.
 #[derive(Clone, Debug, Default)]
 pub struct GeoNames {
     cities: Vec<City>,
@@ -69,8 +52,6 @@ fn cell(p: LatLon) -> (i32, i32) {
 }
 
 impl GeoNames {
-    /// From the dump's text: `cities` (tab-separated, the `cities*.txt` layout), optional
-    /// `admin1CodesASCII.txt` and `countryInfo.txt`. Bad lines are skipped.
     pub fn parse(cities: &str, admin1: Option<&str>, countries: Option<&str>) -> GeoNames {
         let mut g = GeoNames::default();
         for line in cities.lines() {
@@ -101,7 +82,6 @@ impl GeoNames {
         g
     }
 
-    /// Load from a folder holding [`GEONAMES_FILES`].
     pub fn load(dir: &Path) -> Result<GeoNames, GeoError> {
         let read = |n: &str| std::fs::read_to_string(dir.join(n));
         let cities = read(GEONAMES_FILES[0]).map_err(|e| GeoError::Io(format!("the offline place names aren't downloaded ({e})")))?;
@@ -116,7 +96,6 @@ impl GeoNames {
         self.cities.is_empty()
     }
 
-    /// The nearest place within [`OFFLINE_MAX_KM`].
     pub fn reverse(&self, p: LatLon) -> Option<Place> {
         if !p.is_valid() {
             return None;
@@ -213,7 +192,6 @@ mod online {
         client: Client,
         pub endpoint: String,
         pub interval: Duration,
-        /// `Accept-Language` (e.g. "en").
         pub language: String,
         last: Mutex<Option<Instant>>,
     }

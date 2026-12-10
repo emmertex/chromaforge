@@ -30,8 +30,6 @@
 use lcc_raw::{RawData, RawError, RawFormat, RawImage, decode, probe, probe_info};
 use proptest::prelude::*;
 
-// --- reference entropy coders (mirrors of the decoder's documented bitstream grammar) ---
-
 /// MELCODE run-index table (crx.rs `RUN_EXPONENT`).
 const RUN_EXPONENT: [u8; 32] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
@@ -248,8 +246,6 @@ fn encode_qp_map(values: &[i32], width: usize, height: usize) -> Vec<u8> {
     bits.into_bytes()
 }
 
-// --- exact algebraic inverse of the crate's 5/3 synthesis (the forward transform under test) ---
-
 #[derive(Clone)]
 struct Band {
     width: usize,
@@ -372,8 +368,6 @@ fn quant_step(value: u8) -> i32 {
     let scale = [40i32, 45, 51, 57, 64, 72][usize::from(value % 6)];
     (scale << (value / 6)) / 64
 }
-
-// --- synthetic CR3 container and CRX sample assembly ---
 
 fn box_bytes(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
@@ -527,8 +521,6 @@ fn v200_sample(tile: &[Vec<Vec<u8>>; 4], gains: [u32; 10], bases: [u32; 10], qp:
     }
     (header_size, data)
 }
-
-// --- fixture builders ---
 
 /// A synthetic CRX stream plus its container, with the expected sensor samples when exact decoding is asserted.
 struct Fixture {
@@ -883,8 +875,6 @@ fn constant_bands_sample(ll3: i32, mid_band: Option<(usize, i32)>, quant: u8) ->
     sample
 }
 
-// --- adversarial entropy frames (property 3) ---
-
 /// A well-formed frame of the given kind (0: lossless 8×6, 1: C-RAW 16×16, 2: 0x200 with an adaptive
 /// QP map, 3: the same 0x200 frame with the QP map itself replaced) in which one plane's entropy streams
 /// (kinds 0 to 2) or the QP map stream (kind 3) are replaced by the adversarial payload. The marker
@@ -924,8 +914,6 @@ fn adversarial_frame(kind: usize, payload: &[u8], slot: usize) -> Vec<u8> {
     let coding = cmp1(version, width, height, width, height, levels, header_size as u32);
     wrap(&coding, width, height, &sample, None)
 }
-
-// --- exhaustive coverage of the verified quantization bands (property 2) ---
 
 #[test]
 fn every_uniform_quant_value_dequantizes_within_the_bit_depth() {
@@ -976,8 +964,6 @@ fn every_qp_value_in_the_supported_band_dequantizes_within_the_bit_depth() {
     }
 }
 
-// --- determinism (property 5) ---
-
 #[test]
 fn decoding_is_deterministic_across_repeated_and_parallel_invocations() {
     let craw = craw_roundtrip_file((24, 16, 2), 4, 7, &lcg_values(7, MAX_PLANE_VALUES));
@@ -994,8 +980,6 @@ fn decoding_is_deterministic_across_repeated_and_parallel_invocations() {
         assert!(hashes.iter().all(|&hash| hash == expected_hash), "parallel decodes must agree with the serial hash");
     }
 }
-
-// --- QP map shapes: odd heights, large jumps, over-long prefixes (properties 3 and 6) ---
 
 /// An odd QP-map height (16×12 sensor, 1×3 map) decodes, and with step 1 (base 1, no gain) the flat LL3
 /// coefficient comes through exactly.

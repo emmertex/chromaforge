@@ -1,8 +1,3 @@
-//! Progress bars, spinners and busy buttons: the fraction is always a sane number, a bar is
-//! announced as progress with its percentage and reachable by its id, a busy button is announced
-//! busy, ignores clicks and keeps its width, and a thumbnail's placeholder stands apart from what
-//! it sits on in every theme.
-
 use egui::{Pos2, Rect, pos2, vec2};
 
 use crate::button::{Button, contrast};
@@ -10,7 +5,6 @@ use crate::icons::Icon;
 use crate::progress::{Progress, clamp_fraction, fraction_of};
 use crate::theme::{ThemeKind, Tokens};
 
-/// What a screen reader gets for one node.
 #[derive(Debug, Clone, PartialEq)]
 struct Node {
     role: String,
@@ -19,9 +13,6 @@ struct Node {
     value: Option<f64>,
 }
 
-/// Run three frames of `draw` (pointer `events` in the second); return the nodes of the last
-/// frame with an accessibility tree, the automation ids registered in the last frame, and what
-/// `draw` returned.
 fn frames<T: Default>(events: Vec<egui::Event>, mut draw: impl FnMut(&mut egui::Ui) -> T) -> (Vec<Node>, Vec<(String, Rect)>, T) {
     let ctx = egui::Context::default();
     crate::theme::install_fonts(&ctx);
@@ -63,7 +54,7 @@ fn the_fraction_is_always_between_nothing_and_all() {
     assert_eq!(Progress::new(Some(f32::NAN)).fraction(), Some(0.0));
     assert_eq!(Progress::new(Some(2.0)).fraction(), Some(1.0));
     assert_eq!(Progress::new(None).fraction(), None);
-    // an unknown total is an indeterminate bar, not an empty one
+
     assert_eq!(fraction_of(0, 0), None);
     assert_eq!(fraction_of(5, 0), None);
     assert_eq!(fraction_of(0, 10), Some(0.0));
@@ -80,7 +71,7 @@ fn a_bar_is_progress_with_a_value_and_reachable_by_its_id() {
     assert_eq!(bar.label, "Making the denoised picture… 42%");
     assert_eq!(bar.value, Some(42.0));
     assert!(ids.iter().any(|(id, r)| id == "denoise:progress" && r.width() > 0.0), "{ids:?}");
-    // an indeterminate bar says progress without a value, and is drawn
+
     let (nodes, ids, width) = frames(Vec::new(), |ui| Progress::new(None).label("Starting…").widget("p:x").show(ui).rect.width());
     let bar = nodes.iter().find(|n| n.role == "ProgressIndicator").unwrap_or_else(|| panic!("{nodes:?}"));
     assert_eq!(bar.value, None);
@@ -172,8 +163,7 @@ fn the_thumbnail_placeholder_stands_apart_in_every_theme() {
         let t = Tokens::for_kind(kind);
         for (name, behind) in [("grid", t.grid_bg), ("cell", t.cell), ("selected cell", t.cell_selected), ("canvas", t.canvas)] {
             let c = contrast(t.skeleton, behind);
-            // the light themes' surfaces are close together, so the placeholder has to be set
-            // further off them to read at all
+
             let floor = if matches!(kind, ThemeKind::Silver | ThemeKind::Paper) { 1.15 } else { 1.1 };
             assert!(c >= floor, "{kind:?}: the placeholder on the {name} is {c:.2}:1");
         }
@@ -195,7 +185,7 @@ fn a_failed_filmstrip_thumbnail_is_announced_with_its_reason() {
     };
     assert_eq!(spoken(false).as_deref(), Some("IMG_0001.jpg"));
     assert_eq!(spoken(true).as_deref(), Some("IMG_0001.jpg, This photo can't be opened"));
-    // without a file name there is no leading comma
+
     assert_eq!(crate::panels::detail::film_spoken("", true), "This photo can't be opened");
     assert_eq!(crate::panels::detail::film_spoken("", false), "");
 }
@@ -215,7 +205,7 @@ fn the_sam_bar_keeps_its_name_and_height_while_the_size_is_unknown() {
 
 #[test]
 fn the_denoise_and_sam_bar_texts_and_their_accessible_values_agree() {
-    // the number drawn on the bar is the one announced, and exact decimals stay exact
+
     for (done, total, says) in
         [(3, 7, 42.0), (53, 100, 53.0), (59, 100, 59.0), (29, 100, 29.0), (99, 100, 99.0), (100, 100, 100.0), (999, 1000, 99.0)]
     {

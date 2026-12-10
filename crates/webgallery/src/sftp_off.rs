@@ -1,4 +1,4 @@
-//! The SFTP API in a build without the `sftp` feature: every connection is refused with a reason.
+//! The SFTP API without the `sftp` feature: every connection is refused with a reason.
 
 use std::io::{Read, Write};
 
@@ -7,18 +7,16 @@ pub use crate::settings::Server;
 /// Why every call fails here.
 pub const OFF: &str = "SFTP is not part of this build";
 
-/// How to authenticate.
 #[derive(Clone)]
 pub enum Auth {
     Password(String),
-    /// A private key's text (OpenSSH / PEM) and its passphrase.
+    /// Private key text (OpenSSH / PEM) and its passphrase.
     Key {
         pem: String,
         passphrase: Option<String>,
     },
 }
 
-/// What an upload did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Uploaded {
     pub files: usize,

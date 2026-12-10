@@ -53,7 +53,6 @@ pub enum Lookup {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Read {
     pub placed: Option<SourcePlacement>,
-    /// Bytes read from the file.
     pub read: u64,
     /// The file's length.
     pub total: u64,

@@ -1,10 +1,4 @@
-//! `brand.toml` for xtask: a small reader (the same TOML subset `crates/brand/build.rs` accepts), `{{key}}`
-//! template rendering, and the two brand commands:
-//!
-//! - `cargo xtask brand check`: no product name (current or legacy) in any source file outside the allowlist;
-//!   Markdown files may use the current names (display name, binary, CLI and env prefix);
-//! - `cargo xtask brand test`: build the CLI with the throw-away brand `xtask/test-brand.toml` and check that its
-//!   help, UI snapshot, MCP `serverInfo` and config/log folders use that brand only.
+//! `brand.toml` reader, `{{key}}` template rendering, and `cargo xtask brand check|test`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

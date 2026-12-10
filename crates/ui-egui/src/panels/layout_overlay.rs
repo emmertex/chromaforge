@@ -1,13 +1,3 @@
-//! View ▸ Loupe Overlay ▸ Layout Image, as in Lightroom Classic: a graphic with transparency (a
-//! magazine cover's masthead and cover lines, a web banner's safe areas, a print layout's
-//! margins) drawn over the photo in the loupe, so a shot can be judged against the page it is made
-//! for. The graphic is fitted inside the photo and centred, and follows zoom and pan with it.
-//! `opacity` fades it; `matte` darkens the photo outside its box, where the page would crop it.
-//!
-//! The file is read and decoded off the UI thread, once per path and Choose Layout Image… (an
-//! offline drive never holds up a frame); until it arrives nothing is drawn, and a file that can't
-//! be read says so at the canvas' bottom left. Graphics larger than [`MAX_SIDE`] are scaled down
-//! once, premultiplied so transparent edges stay clean.
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -18,30 +8,23 @@ use crate::LccApp;
 use crate::theme::Tokens;
 use crate::widgets::register;
 
-/// The longest side a layout image keeps (a screen never shows more of it).
 pub const MAX_SIDE: usize = 4096;
 
-/// The decoded graphic once the worker is done, or why it couldn't be read.
 type Loaded = Arc<Mutex<Option<Result<Rgba8, String>>>>;
 
-/// What the loupe keeps between frames (in egui's temporary memory).
 #[derive(Clone)]
 struct Cache {
-    /// The (path, revision) the file was read for.
     file: (String, u32),
     loaded: Loaded,
-    /// The texture made from the graphic, and the display profile it was made for.
     tex: Option<(Option<u64>, egui::TextureHandle)>,
 }
 
-/// The rectangle a `size` (pixels) graphic takes fitted inside `photo` and centred on it.
 pub fn fit(photo: Rect, size: [usize; 2]) -> Rect {
     let (w, h) = (size[0].max(1) as f32, size[1].max(1) as f32);
     let scale = (photo.width() / w).min(photo.height() / h).max(0.0);
     Rect::from_center_size(photo.center(), vec2(w * scale, h * scale))
 }
 
-/// The parts of `photo` outside `inner` (the matte): up to four strips.
 pub fn outside(photo: Rect, inner: Rect) -> Vec<Rect> {
     let inner = inner.intersect(photo);
     let strips = [
@@ -53,8 +36,6 @@ pub fn outside(photo: Rect, inner: Rect) -> Vec<Rect> {
     strips.into_iter().filter(|r| r.width() > 0.0 && r.height() > 0.0).collect()
 }
 
-/// `img` with its longest side at most `max` pixels (scaled premultiplied, so transparent edges
-/// keep their colour); an empty graphic is an error.
 pub fn fit_within(img: Rgba8, max: usize) -> Result<Rgba8, String> {
     let (w, h) = (img.width, img.height);
     if w == 0 || h == 0 {
@@ -80,8 +61,6 @@ pub fn fit_within(img: Rgba8, max: usize) -> Result<Rgba8, String> {
     }))
 }
 
-/// Reads and decodes `path` on a worker thread (in place on the web, which has no threads and no
-/// files to read: the error says so).
 fn start(ctx: &egui::Context, path: &str) -> Loaded {
     let loaded: Loaded = Default::default();
     let max = match ctx.input(|i| i.max_texture_side) {
@@ -103,8 +82,6 @@ fn start(ctx: &egui::Context, path: &str) -> Loaded {
     loaded
 }
 
-/// Draws the layout image (when shown) over `photo`, the photo's rectangle on screen; `p` clips it
-/// to the canvas.
 pub fn draw(app: &LccApp, p: &egui::Painter, photo: Rect) {
     let li = &app.ui.layout_image;
     let path = li.path.trim();
@@ -121,12 +98,10 @@ pub fn draw(app: &LccApp, p: &egui::Painter, photo: Rect) {
     let display_id = app.renderer.display_id();
     if cache.tex.as_ref().is_none_or(|(d, _)| *d != display_id) {
         let made = match cache.loaded.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
-            // still reading: the worker repaints when it is done
             None => None,
             Some(Err(e)) => Some(Err(e.clone())),
             Some(Ok(img)) => {
                 let mut img = img.clone();
-                // shown through the monitor profile like every other preview
                 if let Some(d) = app.renderer.display()
                     && let Err(e) = d.profile.from_srgb(&mut img)
                 {
@@ -158,7 +133,6 @@ pub fn draw(app: &LccApp, p: &egui::Painter, photo: Rect) {
     ctx.data_mut(|d| d.insert_temp(id, cache));
 }
 
-/// Why the layout image isn't shown, at the canvas' bottom left.
 fn note(p: &egui::Painter, why: &str) {
     let t = Tokens::get(p.ctx());
     let canvas = p.clip_rect();
@@ -183,14 +157,11 @@ mod tests {
     #[test]
     fn a_graphic_fits_inside_the_photo_centred() {
         let photo = Rect::from_min_size(pos2(100.0, 50.0), vec2(600.0, 400.0));
-        // a portrait cover over a landscape photo: as tall as the photo, centred across
         let r = fit(photo, [800, 1000]);
         assert!((r.height() - 400.0).abs() < 1e-3 && (r.width() - 320.0).abs() < 1e-3, "{r:?}");
         assert!((r.center().x - photo.center().x).abs() < 1e-3 && (r.center().y - photo.center().y).abs() < 1e-3);
-        // the same shape fills it
         let same = fit(photo, [1200, 800]);
         assert!((same.width() - 600.0).abs() < 1e-3 && (same.height() - 400.0).abs() < 1e-3);
-        // a zero-size graphic never divides by zero
         assert!(fit(photo, [0, 0]).width().is_finite());
     }
 
@@ -203,19 +174,16 @@ mod tests {
         let area: f32 = strips.iter().map(|s| s.area()).sum();
         assert!((area - (photo.area() - r.area())).abs() < 1e-2);
         assert!(strips.iter().all(|s| s.intersect(r).area() < 1e-3));
-        // a graphic of the photo's own shape leaves nothing to darken
         assert!(outside(photo, fit(photo, [3, 2])).is_empty());
     }
 
     #[test]
     fn large_graphics_are_scaled_down_keeping_shape_and_transparency() {
-        // a transparent graphic with an opaque red bar across the middle
         let img = Rgba8::from_fn(5000, 2500, |_, y| if (1000..1500).contains(&y) { [255, 0, 0, 255] } else { [0, 0, 0, 0] });
         let out = fit_within(img, 1000).unwrap();
         assert_eq!((out.width, out.height), (1000, 500));
         assert_eq!(out.get(500, 250), [255, 0, 0, 255]);
         assert_eq!(out.get(500, 20)[3], 0);
-        // small graphics are kept as they are, empty ones are refused
         let small = Rgba8::from_fn(10, 4, |x, _| [x as u8, 0, 0, 255]);
         assert_eq!(fit_within(small.clone(), 1000).unwrap().data, small.data);
         assert!(fit_within(Rgba8::new(0, 0), 1000).is_err());

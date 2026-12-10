@@ -1,9 +1,3 @@
-//! The library filter bar above the grid: rating (≥ / = / ≤), flags, colour labels, kind,
-//! edited state and camera / lens / keyword pickers (several values each, any of which matches) — every
-//! control drives `library.filter`.
-//! "Save as Smart Collection…" keeps the current view as a live album; "Clear" resets the filter.
-//! The Metadata columns under it (issue #218, `view.filterColumns`) list each field's values among the photos in
-//! view with counts (`library.facets`); a click narrows the view (`library.facetPick`) and the columns cascade.
 
 use crate::json_ext::JsonExt as _;
 use crate::popup_typeahead::PopupItems;
@@ -17,23 +11,19 @@ use crate::theme::Tokens;
 use crate::widgets::register;
 
 pub const HEIGHT: f32 = 40.0;
-/// Bar width (points) below which the controls take two rows.
 const WIDE: f32 = 1300.0;
 
-/// Colour-label swatches (UI colours, our own choice).
 pub use crate::theme::label_color;
 
 fn filter(app: &mut LccApp, patch: Value) {
     let _ = app.run("library.filter", patch);
 }
 
-/// A small label before a group of controls.
 fn caption(ui: &mut egui::Ui, text: &str) {
     let t = Tokens::get(ui.ctx());
     ui.label(egui::RichText::new(crate::i18n::tr(text)).font(t.font(12.0)).color(t.text_dim));
 }
 
-/// A square toggle with an icon or a colour swatch.
 fn toggle(ui: &mut egui::Ui, id: &str, on: bool, tip: &str, draw: impl FnOnce(&egui::Painter, Rect, Color32)) -> egui::Response {
     let t = Tokens::get(ui.ctx());
     let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
@@ -60,9 +50,6 @@ fn toggle(ui: &mut egui::Ui, id: &str, on: bool, tip: &str, draw: impl FnOnce(&e
     resp.on_hover_text(crate::i18n::tr(tip))
 }
 
-/// A dropdown showing `current`; `items` lists its (label, filter patch, selected) rows. It runs only while the
-/// dropdown is open: a metadata picker lists every camera, lens or keyword of the library, and building those rows
-/// on every frame made scrolling the grid under the bar stutter in a large library (issue #538).
 fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: bool, items: impl FnOnce(&mut LccApp) -> Vec<(String, Value, bool)>) {
     let t = Tokens::get(ui.ctx());
     let r = crate::widgets::dropdown(
@@ -77,16 +64,12 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
     }
     let mut chosen = None;
     let searchable = matches!(id, "camera" | "lens" | "keyword");
-    // the metadata pickers take several values (issue #213): a click toggles one and the list stays open
     let multi = searchable || id == "kind";
-    // the search text of this picker alone; `None` until the dropdown opens, cleared when it closes
     let key = egui::Id::new(("filterSearch", id));
     let close = if multi { egui::PopupCloseBehavior::CloseOnClickOutside } else { egui::PopupCloseBehavior::CloseOnClick };
-    // a stable id: the button's own comes from its place, which moves when the chips row appears after a pick
     let opened = egui::Popup::menu(&r).id(egui::Id::new(("filterPicker", id))).close_behavior(close).show(|ui| {
         let mut query = String::new();
         if multi {
-            // a pick toggles the value and the list stays open, with the mouse or Enter
             crate::popup_typeahead::stays_open(ui);
         }
         if searchable {
@@ -99,8 +82,6 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
                 .width(220.0)
                 .begin_edit(just_opened)
                 .show(ui);
-            // the click that opened the dropdown can take the focus away on its release: while
-            // nothing else has it, the box takes it back so typing goes straight in
             if !field.response.has_focus() && ui.memory(|m| m.focused().is_none()) {
                 field.response.request_focus();
             }
@@ -111,10 +92,6 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
         let items = items(app);
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             for (n, (label, patch, sel)) in items.iter().enumerate() {
-                // the "Any …" row (a patch that only clears: nulls and empty lists) always stays, and so does the
-                // column's operator toggle (a patch with an `…Op` key)
-                // (its operator, if any, back to OR; a row that only sets the operator is not it)
-                // a `library.facetPick` that replaces with no values ("All types") is one too
                 let pick_clears = patch.get("facetPick").is_some_and(|p| {
                     p.get("mode").is_some_and(|m| m == "replace") && p.get("values").and_then(Value::as_array).is_some_and(Vec::is_empty)
                 });
@@ -131,7 +108,6 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
                 register(ui.ctx(), format!("filterItem:{id}:{n}"), resp.rect);
                 if resp.clicked() {
                     chosen = Some(patch.clone());
-                    // "Any …" clears the choice: nothing more to pick
                     if multi && any {
                         ui.close();
                     }
@@ -143,7 +119,6 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
         ui.data_mut(|d| d.remove::<String>(key));
     }
     if let Some(p) = chosen {
-        // a row that is a `library.facetPick` call (the Type menu) rather than a filter patch
         match p.get("facetPick") {
             Some(args) => {
                 let _ = app.run("library.facetPick", args.clone());
@@ -153,8 +128,6 @@ fn picker(app: &mut LccApp, ui: &mut egui::Ui, id: &str, current: &str, active: 
     }
 }
 
-/// The Type choice as `library.facetPick` lists it: `image`, `raw`, `video`, `hdr`… (the single `kind` or `merged`
-/// set elsewhere, or the list of a `kind` pick).
 fn chosen_types(f: &lcc_catalog::Filter) -> Vec<String> {
     let mut out: Vec<String> = f.kind.map(|k| lcc_catalog::facets::kind_name(k).to_string()).into_iter().chain(f.merged.clone()).collect();
     for v in f.facets.iter().filter(|p| p.field == "kind").flat_map(|p| p.values.iter()) {
@@ -165,8 +138,6 @@ fn chosen_types(f: &lcc_catalog::Filter) -> Vec<String> {
     out
 }
 
-/// The values a metadata picker has chosen: its multi-select list, and the single value (set from elsewhere)
-/// first when the list doesn't hold it.
 fn chosen_values(single: Option<&str>, list: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for v in single.into_iter().chain(list.iter().map(String::as_str)) {
@@ -177,8 +148,6 @@ fn chosen_values(single: Option<&str>, list: &[String]) -> Vec<String> {
     out
 }
 
-/// The view's culling counts ([`lcc_engine::Session::tally`]), kept until the catalog, the source or the filter
-/// changes (a slider drag or a frame with nothing new reuses them).
 fn tally(app: &LccApp, ctx: &egui::Context) -> lcc_catalog::Tally {
     let key = format!("{}|{:?}|{}", app.session.catalog.revision, app.session.source, serde_json::to_string(&app.session.filter).unwrap_or_default());
     let id = egui::Id::new("filter-tally");
@@ -192,8 +161,6 @@ fn tally(app: &LccApp, ctx: &egui::Context) -> lcc_catalog::Tally {
     t
 }
 
-/// Whether any photo in the catalog carries a quality score (issue #1313), kept until the catalog
-/// changes: the scanner's picker appears once a scan has scored something.
 fn quality_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
     let revision = app.session.catalog.revision;
     let id = egui::Id::new("filter-quality-scanned");
@@ -207,8 +174,6 @@ fn quality_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
     yes
 }
 
-/// Whether any photo in the catalog carries an Assisted Culling report (issue #1996), cached per
-/// catalog revision so the cull pickers appear only once culling data exists.
 fn cull_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
     let revision = app.session.catalog.revision;
     let id = egui::Id::new("filter-cull-scanned");
@@ -221,8 +186,6 @@ fn cull_scanned(app: &LccApp, ctx: &egui::Context) -> bool {
     ctx.data_mut(|d| d.insert_temp(id, (revision, yes)));
     yes
 }
-
-/// A live count after a flag or label toggle, small and dim.
 fn count(ui: &mut egui::Ui, id: &str, n: usize) {
     let t = Tokens::get(ui.ctx());
     let r = ui.add(egui::Label::new(egui::RichText::new(super::grid::group_digits(n)).font(t.font(10.5)).color(t.text_dim)).selectable(false));
@@ -233,10 +196,8 @@ fn count(ui: &mut egui::Ui, id: &str, n: usize) {
 pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     let ui = &mut *outer;
     let t = Tokens::get(ui.ctx());
-    // one row when there is room, else the metadata pickers and actions go to a second row
     let two_rows = ui.available_width() < WIDE;
     let rows_height = if two_rows { 2.0 * HEIGHT - 8.0 } else { HEIGHT };
-    // the Metadata columns (issue #218) go under the rows
     let extra = if app.ui.filter_columns.is_empty() { 0.0 } else { COLUMNS_HEIGHT };
     let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), rows_height + extra), Sense::hover());
     let columns_area = (extra > 0.0).then(|| Rect::from_min_max(bar.min + vec2(16.0, rows_height), bar.max - vec2(16.0, 8.0)));
@@ -254,10 +215,7 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     let mut row2 = row(ui, 1.0);
     let ui = &mut row1;
 
-    // live counts: the view's photos by mark, without the marks' own filter (worked out when the catalog,
-    // source or filter changes)
     let tally = tally(app, ui.ctx());
-    // rating: operator + stars
     caption(ui, "Rating");
     let op_label = match f.rating_op {
         RatingOp::AtLeast => "≥",
@@ -271,13 +229,11 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             .collect()
     });
     if let Some(r) = crate::rating::Rating::new("filter", f.rating).automation_ids("filter:star").show(ui) {
-        // the stars take over from a Rating column choice of several ratings
         let others: Vec<&lcc_catalog::FacetPick> = f.facets.iter().filter(|p| p.field != "rating").collect();
         filter(app, json!({"rating": r, "facets": others}));
     }
     ui.add_space(14.0);
 
-    // flags: a click chooses one (again to clear it), ⌘/Ctrl-click adds or removes it, as in the Flag column
     caption(ui, "Flag");
     let lit = f.flags_shown().unwrap_or_default();
     for (id, icon, flag, tip) in [
@@ -307,9 +263,7 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     }
     ui.add_space(14.0);
 
-    // colour labels
     caption(ui, "Label");
-    // several labels can be on at once (any of them matches); lit are those `label` and `labels` both let through
     let chosen: Vec<ColorLabel> = f.labels_shown().unwrap_or_default();
     for l in ColorLabel::ALL {
         let on = chosen.contains(&l);
@@ -331,7 +285,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             filter(app, json!({"label": Value::Null, "labels": names}));
         }
     }
-    // photos without a label: the hollow swatch; ANDs with the colours above
     let none_on = f.labels_none;
     let resp = toggle(ui, "label-none", none_on, "Photos without a colour label", |p, r, c| {
         p.circle_stroke(r.center(), 5.5, Stroke::new(1.5, c));
@@ -342,7 +295,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     }
     ui.add_space(14.0);
 
-    // kind + edited: the Type menu takes several values, as the Camera menu does: a click toggles one, any of them matches
     const TYPES: [(&str, &str); 7] = [
         ("Photos", "image"),
         ("Raw", "raw"),
@@ -398,7 +350,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         #[cfg(not(target_arch = "wasm32"))]
         super::connections::smart_search_box(app, ui);
     }
-    // Vignetting Calibration references: only while the catalog holds a map (or the filter is set)
     if f.vignetting_reference.is_some() || app.session.catalog.vignetting_maps().next().is_some() {
         let options = [
             ("Vignetting reference: any photo", Value::Null),
@@ -412,9 +363,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         });
     }
 
-    // The Image Quality Scanner's verdict (issue #1313): any, accepted, to review (pending),
-    // rejected, or the photos no scan has scored. Shown once a scan has scored something (or the
-    // filter is set), so a catalog no scan reached is not cluttered with a choice of nothing.
     if f.quality.is_some() || f.quality_min.is_some() || f.quality_max.is_some() || quality_scanned(app, ui.ctx()) {
         let options = [
             ("Quality: any photo", Value::Null),
@@ -428,9 +376,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         picker(app, ui, "quality", current, want.is_some(), |_| {
             options.iter().map(|(l, v)| (l.to_string(), json!({"quality": v.clone()}), want == v.as_str())).collect()
         });
-        // the score's floor: a slider in place of its button, and the button to clear it (the
-        // slider is drawn only while a floor is set, so the bar stays as wide as the verdict
-        // picker needs; a ceiling set elsewhere — a rule, another window — is left as it is)
         if f.quality_min.is_some() {
             let mut min = f.quality_min.unwrap_or(0.0);
             let r =
@@ -445,7 +390,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
                 filter(app, json!({"qualityMin": Value::Null}));
             }
         } else {
-            // (the label is translated in the button)
             let floor = crate::widgets::text_button(ui, "qualityMinSet", "Quality score at least", false);
             register(ui.ctx(), "button:qualityMinSet", floor.rect);
             if floor.clicked() {
@@ -454,7 +398,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         }
     }
 
-    // Assisted Culling badge and criteria/reject-category pickers (issue #1996).
     if f.cull_badge.is_some() || f.cull_reason.is_some() || cull_scanned(app, ui.ctx()) {
         let badge_options = [
             ("Cull: any photo", Value::Null),
@@ -469,7 +412,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         picker(app, ui, "cullBadge", cur_b, want_b.is_some(), |_| {
             badge_options.iter().map(|(l, v)| (l.to_string(), json!({"cullBadge": v.clone()}), want_b == v.as_str())).collect()
         });
-
         let reason_options = [
             ("Cull issue: any", Value::Null),
             ("Cull issue: soft subject", json!("softSubject")),
@@ -489,11 +431,7 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             reason_options.iter().map(|(l, v)| (l.to_string(), json!({"cullReason": v.clone()}), want_r == v.as_str())).collect()
         });
     }
-
-    // metadata pickers
     let ui: &mut egui::Ui = if two_rows { &mut row2 } else { &mut row1 };
-    // several values of one picker show any of them (issue #213); a value set elsewhere (the Keyword List
-    // in the sidebar sets one keyword) counts as chosen, and the first toggle here moves it into the list
     for (id, key, list_key, all_label, current, list) in [
         ("camera", "camera", "cameras", "Camera", f.camera.as_deref(), f.cameras.as_slice()),
         ("lens", "lens", "lenses", "Lens", f.lens.as_deref(), f.lenses.as_slice()),
@@ -508,15 +446,12 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         let shown = if shown.chars().count() > 22 { format!("{}…", shown.chars().take(21).collect::<String>()) } else { shown };
         let active = !chosen.is_empty();
         let items = move |app: &mut LccApp| {
-            // the library's values, asked for only while the menu is open: listing them again after a metadata change
-            // goes through every photo
             let values = app.caches.filter_values(&app.session.catalog);
             let all = match id {
                 "camera" => &values.cameras,
                 "lens" => &values.lenses,
                 _ => &values.keywords,
             };
-            // a photo has one camera, so only lenses and keywords combine with AND (issue #683)
             let op_key = format!("{key}Op");
             let op = match id {
                 "camera" => None,
@@ -524,7 +459,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
                 _ => Some(f.keyword_op),
             };
             let is_on = |v: &str| chosen.iter().any(|c| c.eq_ignore_ascii_case(v));
-            // "Any …" clears the values and puts the operator back to OR, so the next pick doesn't start in AND
             let mut clear = json!({key: Value::Null, list_key: []});
             if op.is_some()
                 && let Some(o) = clear.as_object_mut()
@@ -538,7 +472,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
                     if on { chosen.iter().filter(|c| !c.eq_ignore_ascii_case(v)).collect() } else { chosen.iter().chain([v]).collect() };
                 (v.clone(), json!({key: Value::Null, list_key: next}), on)
             }));
-            // the boolean operator (issue #683): OR matches photos with any chosen value, AND only those with all
             if let Some(op) = op {
                 items.push((crate::i18n::tr("Match any (OR)").to_string(), json!({op_key.clone(): "any"}), op == lcc_catalog::MatchOp::Any));
                 items.push((crate::i18n::tr("Match all (AND)").to_string(), json!({op_key: "all"}), op == lcc_catalog::MatchOp::All));
@@ -548,7 +481,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         picker(app, ui, id, &shown, active, items);
     }
 
-    // faces picker: detected face boxes, named or not (`faces` in `library.filter`)
     const FACE_OPTIONS: &[(&str, &str)] =
         &[("No faces", "0"), ("1 face", "1"), ("2 faces", "2"), ("1+ faces", "1+"), ("3+ faces", "3+"), ("5+ faces", "5+"), ("10+ faces", "10+")];
     let current_faces = f.faces.as_deref();
@@ -566,7 +498,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     };
     picker(app, ui, "faces", &shown_faces, f.faces.is_some(), move |_| face_items);
 
-    // the Metadata columns' switch (issue #218)
     let on = !app.ui.filter_columns.is_empty();
     let resp = toggle(ui, "columns", on, "Metadata columns: click a value to narrow the view", |p, r, c| {
         let w = r.width() / 3.0;
@@ -580,7 +511,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         let _ = app.run("view.filterColumns", json!({"show": !on}));
     }
 
-    // save / clear
     ui.add_space(14.0);
     let filtering = app.session.filter != Default::default();
     let save = ui.add_enabled(filtering, egui::Button::new(egui::RichText::new(crate::i18n::tr("Save as Smart Collection…")).font(t.font(12.5))));
@@ -594,7 +524,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
         app.ui.search.clear();
         let _ = app.run("library.clearFilter", json!({}));
     }
-    // filter presets: apply one, save the current filter, delete
     let presets = crate::widgets::dropdown(ui, "filterPresets", crate::i18n::tr("Presets"), t.font(12.5), t.text);
     register(ui.ctx(), "button:filterPresets", presets.rect);
     egui::Popup::menu(&presets).show(|ui| {
@@ -618,7 +547,6 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
             crate::panels::dialogs::prompt(app, "Save Filter Preset", "Preset name", "", "filter.savePreset", json!({}), "name");
         }
     });
-    // the Metadata columns, under the rows
     if !app.ui.filter_columns.is_empty()
         && let Some(area) = columns_area
     {
@@ -626,9 +554,7 @@ pub fn show(app: &mut LccApp, outer: &mut egui::Ui) {
     }
 }
 
-/// The Metadata columns' height (points), under the filter bar's rows: a column's field, its search box and its values.
 pub const COLUMNS_HEIGHT: f32 = 198.0;
-/// The fields a Metadata column can list (`library.facetPick`'s fields), with their headers.
 pub const COLUMN_FIELDS: [(&str, &str); 26] = [
     ("year", "Date"),
     ("camera", "Camera"),
@@ -657,20 +583,11 @@ pub const COLUMN_FIELDS: [(&str, &str); 26] = [
     ("preset", "Develop Preset"),
     ("ai", "AI Tools"),
 ];
-/// The columns first shown, as Lightroom Classic's Metadata filter starts.
 const DEFAULT_COLUMNS: [&str; 4] = ["year", "camera", "lens", "label"];
-/// The narrowest a column gets: past that many columns, the columns scroll sideways instead (issue #1112).
 const MIN_COLUMN_WIDTH: f32 = 140.0;
 
-/// The filter bar's commands (`menus_fork`).
 pub const COMMANDS: &[crate::menus::UiCommand] = &[("view.filterColumns", "Metadata Filter Columns", None, "")];
 
-/// `view.filterColumns {show?: bool, column?: index, field?: name, count?: n, toggle?: name, add?: name | true,
-/// remove?: index, move?: index, to?: index}` → `{columns}`: shows or hides the filter bar's Metadata columns (no
-/// argument toggles), sets the field one column lists, or the number of columns (up to one per field, issue #1112);
-/// `toggle` adds the field's column (the columns appear if hidden) or removes it (the last one hides them all); `add`
-/// appends a column (the field named, or the first not shown yet); `remove` takes a column out; `move` puts a column
-/// at `to`, shifting the ones between.
 pub fn run(app: &mut LccApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id != "view.filterColumns" {
         return None;
@@ -740,11 +657,9 @@ fn filter_columns(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         return Err(format!("{C}: column and field go together"));
     }
     let shown = !app.ui.filter_columns.is_empty();
-    // nothing but a toggle: show ⇄ hide
     let show = show.unwrap_or(field.is_some() || count.is_some() || !shown);
     if !show {
         app.ui.filter_columns.clear();
-        // the columns' search boxes go with them
         app.ui.filter_column_search.clear();
         return Ok(json!({"columns": []}));
     }
@@ -764,13 +679,11 @@ fn filter_columns(app: &mut LccApp, p: &Value) -> Result<Value, String> {
         let Some(slot) = app.ui.filter_columns.get_mut(c) else {
             return Err(format!("{C}: there are {n} columns"));
         };
-        // another field lists other values: the column's search starts empty
         if let Some(search) = app.ui.filter_column_search.get_mut(c) {
             search.clear();
         }
         *slot = f.to_string();
     }
-    // the columns live in the filter bar, over the grid
     app.ui.filter_bar = true;
     if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
         app.ui.view = crate::state::ViewMode::PhotoGrid;
@@ -778,12 +691,10 @@ fn filter_columns(app: &mut LccApp, p: &Value) -> Result<Value, String> {
     Ok(json!({"columns": app.ui.filter_columns}))
 }
 
-/// Most columns: one per field a column can list.
 fn max_columns() -> usize {
     COLUMN_FIELDS.len()
 }
 
-/// Puts the grid in view, where the columns are, with the filter bar shown.
 fn show_columns(app: &mut LccApp) {
     app.ui.filter_bar = true;
     if !matches!(app.ui.view, crate::state::ViewMode::PhotoGrid | crate::state::ViewMode::SquareGrid) {
@@ -791,8 +702,6 @@ fn show_columns(app: &mut LccApp) {
     }
 }
 
-/// `view.filterColumns`'s `add`, `remove` and `move` (issue #1112): `None` when the call has none of them. Each
-/// column's search box goes with it.
 fn edit_columns(app: &mut LccApp, p: &Value) -> Result<Option<Value>, String> {
     const C: &str = "view.filterColumns";
     let given = |key: &str| p.get(key).filter(|v| !v.is_null());
@@ -848,7 +757,6 @@ fn edit_columns(app: &mut LccApp, p: &Value) -> Result<Option<Value>, String> {
     Ok(None)
 }
 
-/// `library.facets` for the columns, computed again only when the library, the source or the filter changed.
 fn facets(app: &mut LccApp, ctx: &egui::Context, fields: &[String]) -> std::sync::Arc<Value> {
     let key = format!(
         "{}|{:?}|{}|{}",
@@ -868,7 +776,6 @@ fn facets(app: &mut LccApp, ctx: &egui::Context, fields: &[String]) -> std::sync
     v
 }
 
-/// How a column shows a value `library.facets` lists.
 fn value_label(field: &str, value: &str) -> String {
     let tr = |s: &str| crate::i18n::tr(s).to_string();
     match (field, value) {
@@ -884,8 +791,6 @@ fn value_label(field: &str, value: &str) -> String {
     }
 }
 
-/// The rows of a Metadata column, each `(value, count, label)`, in the order shown: numeric fields by value (as
-/// `library.facets` lists them), every other field ascending by the label as shown, case aside, as Lightroom does.
 fn column_rows<'a>(field: &str, values: &'a [Value]) -> Vec<(&'a str, u64, String)> {
     let mut rows: Vec<_> = values
         .iter()
@@ -898,9 +803,6 @@ fn column_rows<'a>(field: &str, values: &'a [Value]) -> Vec<(&'a str, u64, Strin
     rows
 }
 
-/// The `library.facetPick` a click on `value` in a Metadata column asks for, as Lightroom Classic reads the click: a plain
-/// click chooses that value alone, ⌘/Ctrl-click adds it to the choice or takes it off, and ⇧-click chooses the run from
-/// the last clicked value (else the first chosen one, else the top row) to it in `order`, the rows as listed.
 fn pick_args(ui: &egui::Ui, col: usize, field: &str, value: &str, order: &[&str], chosen: &[&str]) -> Value {
     let m = ui.input(|i| i.modifiers);
     let anchor_id = egui::Id::new(("filterAnchor", col, field));
@@ -915,21 +817,17 @@ fn pick_args(ui: &egui::Ui, col: usize, field: &str, value: &str, order: &[&str]
         }
     }
     ui.ctx().data_mut(|d| d.insert_temp(anchor_id, value.to_string()));
-    // A plain click on the one chosen value clears it, as it always has.
     if !m.command && matches!(chosen, [only] if only.eq_ignore_ascii_case(value)) {
         return json!({"field": field, "mode": "replace", "values": []});
     }
     json!({"field": field, "mode": if m.command { "toggle" } else { "replace" }, "values": [value]})
 }
 
-/// Whether what a Metadata column's search box holds lets `text` (a value as the column shows it) through.
-/// An empty box lets everything through; case is ignored.
 fn matches(query: &str, text: &str) -> bool {
     let needle = query.trim().to_lowercase();
     needle.is_empty() || text.to_lowercase().contains(&needle)
 }
 
-/// One row of a Metadata column: the value, its count at the right. Returns whether it was clicked.
 fn value_row(ui: &mut egui::Ui, widget: String, text: String, count: u64, on: bool, clickable: bool) -> bool {
     let t = Tokens::get(ui.ctx());
     let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 18.0), if clickable { Sense::click() } else { Sense::hover() });
@@ -964,7 +862,6 @@ enum DateRowOutcome {
     Toggle,
 }
 
-/// One row of the Date Metadata column (year, month, or day) with an optional disclosure chevron.
 #[allow(clippy::too_many_arguments)]
 fn date_tree_row(
     ui: &mut egui::Ui,
@@ -1024,14 +921,11 @@ fn date_matches(query: &str, key: &str, label: &str) -> bool {
     matches(query, label) || matches(query, key)
 }
 
-/// Renders the Year → Month → Day hierarchy in the Date Metadata column.
-/// Returns `(rows_shown, total_tree_rows, picked_value)`.
 fn date_column_rows(ui: &mut egui::Ui, col: usize, tree: &[Value], query: &str, chosen: &[&str]) -> (usize, usize, Option<Value>) {
     let searching = !query.trim().is_empty();
     let mut shown = 0usize;
     let mut row_idx = 1usize;
     let mut picked: Option<Value> = None;
-    // a ⇧-click runs over sibling rows only: the years, the months of one year, the days of one month
     let sibling = |rows: &[Value], key: &str| -> Vec<String> { rows.iter().filter_map(|r| r[key].as_str().map(str::to_string)).collect() };
     let years = sibling(tree, "year");
     let years: Vec<&str> = years.iter().map(String::as_str).collect();
@@ -1123,8 +1017,6 @@ fn date_column_rows(ui: &mut egui::Ui, col: usize, tree: &[Value], query: &str, 
     (shown, row_idx - 1, picked)
 }
 
-/// The Metadata columns (issue #218): each lists one field's values among the photos in view with how many photos
-/// have each; a click narrows the view (`library.facetPick`), and the columns after it count only what is left.
 fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     let t = Tokens::get(ui.ctx());
     let f = app.session.filter.clone();
@@ -1132,12 +1024,10 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     let n = fields.len().max(1);
     let facets = facets(app, ui.ctx(), &fields);
     let gap = 8.0;
-    // as wide as the bar allows, but never narrower than MIN_COLUMN_WIDTH: more columns than fit scroll sideways
     let w = ((area.width() - gap * (n as f32 - 1.0)) / n as f32).max(MIN_COLUMN_WIDTH);
     let total = w * n as f32 + gap * (n as f32 - 1.0);
     let scrolls = total > area.width() + 0.5;
     register(ui.ctx(), "filterColumns", area);
-    // one search box per column, kept from frame to frame (a search survives the faceted counts changing with it)
     app.ui.filter_column_search.resize(fields.len(), String::new());
     let mut picked: Option<Value> = None;
     let mut op_pick: Option<(String, Value)> = None;
@@ -1145,7 +1035,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
     let mut edit: Option<Value> = None;
     let mut host = ui.new_child(egui::UiBuilder::new().max_rect(area));
     egui::ScrollArea::horizontal().id_salt("filterColumnsScroll").auto_shrink([false, false]).show(&mut host, |ui| {
-        // the scroll bar takes the bottom of the area when the columns scroll
         let height = if scrolls { area.height() - 12.0 } else { area.height() };
         let (strip, _) = ui.allocate_exact_size(vec2(total, height), Sense::hover());
         for (i, field) in fields.iter().enumerate() {
@@ -1164,7 +1053,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                         retitle = Some((i, k));
                     }
                 }
-                // add, move and remove columns (issue #1112)
                 ui.separator();
                 let last = fields.len().saturating_sub(1);
                 let items: [(&str, &str, bool, Value); 4] = [
@@ -1182,8 +1070,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                 }
             });
             c.separator();
-            // the sticky search box: it stays at the top while the values below scroll, and narrows them as it is
-            // typed (issue #218); an emptied box shows every value again
             let mut query = app.ui.filter_column_search.get(i).cloned().unwrap_or_default();
             crate::text_field::TextField::singleline(&format!("field:filterColumnSearch:{i}"), &mut query)
                 .hint(crate::i18n::tr("Search…"))
@@ -1194,9 +1080,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
             if let Some(slot) = app.ui.filter_column_search.get_mut(i) {
                 *slot = query.clone();
             }
-            // the column's boolean operator for the multi-value fields (issue #683): any chosen value matches (OR) or
-            // all of them must (AND); a photo has one camera, and the single-value fields (label, flag, rating, kind,
-            // year) have nothing to combine
             let has_op = matches!(field.as_str(), "lens" | "keyword" | "person");
             if has_op {
                 let op_key = format!("{field}Op");
@@ -1228,7 +1111,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
             let all = format!("{} ({})", crate::i18n::tr("All"), data["distinct"].as_u64().unwrap_or(0));
             if value_row(&mut c, format!("filterValue:{i}:0"), all, data["photos"].as_u64().unwrap_or(0), chosen.is_empty() && !none_on, true) {
                 picked = Some(json!({"field": field, "value": null}));
-                // clearing the column also puts its operator back to OR, so the next pick doesn't start in AND
                 if has_op {
                     op_pick = Some((format!("{field}Op"), json!("any")));
                 }
@@ -1244,8 +1126,6 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                     }
                     (shown, count + 1)
                 } else {
-                    // the search box lets through only the rows whose text holds what is typed; a row keeps its place in
-                    // the full list, so clicking one picks the same value whatever is typed
                     let mut shown = 0;
                     let rows: Vec<_> = column_rows(field, values).into_iter().filter(|r| matches(&query, &r.2)).collect();
                     let unknown_slot = rows.len() + 1;
@@ -1263,12 +1143,10 @@ fn columns(app: &mut LccApp, ui: &mut egui::Ui, area: Rect) {
                     ui.add(egui::Label::new(egui::RichText::new(crate::i18n::tr("No matches")).font(t.font(12.0)).color(t.text_dim)));
                 }
                 let none = data["none"].as_u64().unwrap_or(0);
-                // photos without a value (no keyword, no capture date, no title…) can be picked too (issue #777)
                 if (none > 0 || none_on)
                     && value_row(ui, format!("filterValue:{i}:{unknown_slot}"), crate::i18n::tr("Unknown").to_string(), none, none_on, true)
                 {
                     let mode = if ui.input(|i| i.modifiers.command) { "toggle" } else { "replace" };
-                    // a plain click on "Unknown" when it is the whole choice clears it
                     let only = none_on && chosen.is_empty();
                     picked = Some(json!({"field": field, "mode": mode, "values": [], "none": !(only && mode == "replace")}));
                 }
@@ -1300,7 +1178,6 @@ mod column_order_tests {
 
     #[test]
     fn text_columns_list_ascending_by_the_label_shown_whatever_the_counts() {
-        // `library.facets` lists by count, most first: Unflagged, Rejected, Picked
         assert_eq!(labels("flag", &[("none", 50), ("reject", 10), ("pick", 3)]), ["Picked", "Rejected", "Unflagged"]);
         assert_eq!(labels("kind", &[("image", 9), ("video", 5), ("raw", 1)]), ["Photos", "Raw", "Videos"]);
         assert_eq!(labels("camera", &[("canon", 9), ("Nikon", 5), ("Fuji", 1)]), ["canon", "Fuji", "Nikon"], "case aside");

@@ -1,4 +1,3 @@
-//! Real app command dispatch using egui input, without rendering an image or linking a facade.
 use egui::{Key, Modifiers};
 use lcc_catalog::{Flag, Op, Photo, PhotoId, Source};
 use serde_json::json;
@@ -23,7 +22,6 @@ fn app() -> lcc_engine::Result<LccApp> {
     }
     s.execute("library.sort", &json!({"key": "fileName", "ascending": true}))?;
     s.execute("library.select", &json!({"ids": [1, 2, 3], "active": 2}))?;
-    // a fresh history: these tests look at the steps of the keys, not at the selecting above
     s.undo.clear();
     Ok(LccApp::new(s, crate::Services { png: None, ..Default::default() }))
 }
@@ -84,7 +82,6 @@ fn detail_masking_and_remove_keep_bracket_brush_sizing() {
         app.ui.view = ViewMode::Detail;
         app.ui.right = panel;
         let ctx = egui::Context::default();
-        // (the Masking brush's Size is a screen size, 1..100; the Remove tool's a photo fraction)
         app.ui.brush_size = 50.0;
         app.ui.remove_size = 0.05;
         let size = |app: &LccApp| if panel == RightPanel::Remove { app.ui.remove_size / 0.05 } else { app.ui.brush_size / 50.0 };
@@ -98,8 +95,6 @@ fn detail_masking_and_remove_keep_bracket_brush_sizing() {
     }
 }
 
-/// Option (Alt) is the Masking brush's subtract-while-painting modifier: `[` / `]` (size) and
-/// ⇧`[` / ⇧`]` (feather) keep adjusting the brush while it is held (issue #1179).
 #[test]
 fn alt_brackets_resize_and_refeather_while_masking() {
     // (the Edit panel: with Lens Blur's brush in hand, which shares the Masking brush's Size)
@@ -129,7 +124,6 @@ fn alt_brackets_resize_and_refeather_while_masking() {
     }
 }
 
-/// Grids keep their rating keys exact: Alt+] rates (its remap), it does not resize anything.
 #[test]
 fn grid_brackets_stay_ratings_with_alt_held() {
     let mut app = app().unwrap();
@@ -166,7 +160,6 @@ fn saved_keymap_remapping_unbinding_and_reassignment_win() {
     frame(&mut app, &ctx, Some(Key::OpenBracket), None);
     assert_eq!(app.session.catalog.photo(PhotoId(2)).unwrap().flag, Flag::Pick);
     assert_eq!(ratings(&app).unwrap(), [0, 2, 5]);
-    // Also honor an existing saved override that did not explicitly disable the default.
     super::reset(&mut app.ui.settings.keymap, "brush.larger").unwrap();
     app.ui.settings.keymap.insert("photo.reject".into(), "]".into());
     frame(&mut app, &ctx, Some(Key::CloseBracket), None);
@@ -233,8 +226,6 @@ fn brackets_yield_to_text_focus_and_shortcut_recording() {
     assert!(app.session.undo.is_empty());
 }
 
-/// Lightroom's brush A / B: each preset keeps its own size, feather, flow and density; switching
-/// saves the brush in use and restores the other one, and a bad slot is an error, not a panic.
 #[test]
 fn brush_presets_a_and_b_remember_their_settings() -> lcc_engine::Result<()> {
     let mut app = app()?;
@@ -245,7 +236,6 @@ fn brush_presets_a_and_b_remember_their_settings() -> lcc_engine::Result<()> {
     assert_eq!(app.ui.brush_slot, 1);
     assert_ne!(app.ui.brush_size, 10.0);
     app.ui.brush_density = 40.0;
-    // no slot: toggle back to A, which still has its settings
     app.run("brush.preset", json!({})).unwrap();
     assert_eq!((app.ui.brush_slot, app.ui.brush_size, app.ui.brush_feather, app.ui.brush_flow, app.ui.brush_density), (0, 10.0, 10.0, 30.0, 70.0));
     app.run("brush.preset", json!({"slot": "B"})).unwrap();

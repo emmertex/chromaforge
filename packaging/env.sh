@@ -1,28 +1,9 @@
 # shellcheck shell=bash
-# Shared setup for the packaging scripts. Source it: `. "$(dirname "$0")/../env.sh"`.
-#
-# Exports:
-#   ROOT                    workspace root
-#   VERSION                 [workspace.package] version from Cargo.toml (override: PACKAGE_VERSION)
-#   DIST                    output directory for release artifacts (default: $ROOT/dist/release)
-#   BUILD_SHA               git commit of the build
-#   BUILD_DATE              UTC build date, YYYY-MM-DD
-#   CARGO_TARGET_DIR        cargo's target dir (default: $ROOT/target)
-#   PACKAGE_PROFILE         cargo profile the desktop packages build with (default: dist, the release
-#                           profile with thin LTO and one codegen unit; `release` for a quicker local build)
-#   BRAND_<KEY>             every string in brand.toml's [product], [identity] and [stable], upper-cased:
-#                           BRAND_DISPLAY_NAME, BRAND_BINARY, BRAND_CLI_BINARY, BRAND_APP_ID, BRAND_ENV_PREFIX, …
-#                           ($BRAND_FILE, relative to ROOT, picks another brand file)
-#
-# Functions: brand_render IN OUT (fill a *.in template's {{key}} placeholders), stage_binaries DIR OUT
-# (copy the neutral `app` binary to its brand name, with the CLI a link to it), warn, copy_docs, sha256,
-# cp_clone (cp, with -c where clone_probe found it works), clone_probe DST SRC... (tests cp -c up front).
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export ROOT
 
-# The version lives in exactly one place: `[workspace.package] version` in the root Cargo.toml.
-# (`cargo xtask version` prints the same thing; awk avoids compiling xtask here.)
+# awk avoids compiling xtask
 workspace_version() {
   awk '
     /^\[/ { in_pkg = ($0 == "[workspace.package]") ; next }
@@ -50,9 +31,7 @@ export BUILD_DATE="${BUILD_DATE:-$(date -u +%Y-%m-%d)}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 export PACKAGE_PROFILE="${PACKAGE_PROFILE:-dist}"
 
-# ---- brand.toml ---------------------------------------------------------------------------------
-# The product name lives only in brand.toml (see crates/brand). This reads the same subset of TOML:
-# `key = "string"` lines under [product], [identity] and [stable] become BRAND_<KEY>.
+# brand.toml [product]/[identity]/[stable] -> BRAND_<KEY>
 BRAND_FILE_PATH="$ROOT/${BRAND_FILE:-brand.toml}"
 case "${BRAND_FILE:-}" in /*) BRAND_FILE_PATH="$BRAND_FILE" ;; esac
 [ -f "$BRAND_FILE_PATH" ] || { echo "error: brand file $BRAND_FILE_PATH not found" >&2; exit 1; }
@@ -86,11 +65,9 @@ for required in DISPLAY_NAME BINARY CLI_BINARY APP_ID ENV_PREFIX VENDOR HOMEPAGE
   [ -n "$v" ] || { echo "error: $BRAND_FILE_PATH has no $(printf '%s' "$required" | tr '[:upper:]' '[:lower:]')" >&2; exit 1; }
 done
 
-# Escape a value for the right-hand side of a sed s||| expression.
 sed_escape() { printf '%s' "$1" | sed -e 's/[\\|&]/\\&/g'; }
 
-# Render a *.in template: every {{key}} from brand.toml, plus {{version}}, {{short_version}},
-# {{date}} and {{build_sha}}. An unknown {{key}} left over is an error.
+# Render *.in template; fails if any {{key}} remains.
 brand_render() {
   local in="$1" out="$2" args=() key val
   while IFS="$(printf '\t')" read -r key val; do
@@ -111,9 +88,7 @@ EOF_RENDER
   fi
 }
 
-# Copy the neutral cargo binary (app) from DIR to OUT under its brand name, and the CLI beside it as
-# a relative link to it: started under the CLI's name, the app's executable is the CLI
-# (docs/packaging.md → One program for the app and the CLI).
+# CLI is a symlink to app binary; argv[0] selects mode (docs/packaging.md).
 stage_binaries() {
   local dir="$1" out="$2"
   mkdir -p "$out"
@@ -121,21 +96,13 @@ stage_binaries() {
   ln -s "$BRAND_BINARY" "$out/$BRAND_CLI_BINARY"
 }
 
-# Emit a GitHub Actions warning (plain stderr outside Actions).
 warn() {
   if [[ -n "${GITHUB_ACTIONS:-}" ]]; then echo "::warning::$*"; else echo "warning: $*" >&2; fi
   return 0
 }
 
-# Copies that a package keeps and the source stays: `cp -c` (an APFS clone) where clone_probe found it works,
-# plain cp elsewhere. CP_CLONE is empty until clone_probe runs.
 CP_CLONE=()
 cp_clone() { cp ${CP_CLONE[@]+"${CP_CLONE[@]}"} "$@"; }
-
-# Test up front whether `cp -c` clones every source into DST_DIR's volume: macOS only, and every source
-# must clone (APFS, one volume). cp -c fails outright where it can't clone, with no fallback, so a
-# successful test copy is the answer. Sets CP_CLONE to (-c), or leaves it empty.
-# Usage: clone_probe DST_DIR SRC...
 clone_probe() {
   local dst="$1" probe src
   shift
@@ -153,9 +120,6 @@ clone_probe() {
   rm -f "$probe"
   CP_CLONE=(-c)
 }
-
-# Copy licence and readme files that exist into a package directory (plus the craft-fonts licences
-# when building with CRAFT_FONTS_DIR).
 copy_docs() {
   local dest="$1" f
   for f in README.md LICENSE LICENSE-MIT LICENSE-APACHE COPYRIGHT NOTICE; do
@@ -165,8 +129,6 @@ copy_docs() {
   return 0
 }
 
-# Builds made with CRAFT_FONTS_DIR (storytold/craft-fonts, an optional build input) embed its fonts;
-# their OFL licences go with the package as OFL-<family-dir>.txt. Nothing to do without it.
 copy_font_licences() {
   local dest="$1" lic family
   [[ -n "${CRAFT_FONTS_DIR:-}" ]] || return 0
@@ -177,15 +139,12 @@ copy_font_licences() {
   done
 }
 
-# Portable SHA-256 of a file (prints just the hash).
 sha256() {
   local file="$1"
   if command -v sha256sum >/dev/null; then sha256sum "$file" | cut -d' ' -f1; else shasum -a 256 "$file" | cut -d' ' -f1; fi
   return $?
 }
 
-# Copy the app icons (assets/app-icon/hicolor/<size>/apps/*) into DEST/hicolor/<size>/apps/, named
-# after the brand's app id, as the desktop entry and AppStream metadata expect.
 install_icons() {
   local dest="$1" f size
   for f in "$ROOT"/assets/app-icon/hicolor/*/apps/*; do

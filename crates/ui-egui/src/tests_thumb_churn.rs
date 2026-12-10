@@ -1,6 +1,3 @@
-//! Two views of the same photos asking for different thumbnail sizes (the Slideshow and Print modules' filmstrip and
-//! their own pictures) must not render them again on every frame: a larger thumbnail serves a smaller request.
-
 use std::time::Duration;
 
 use serde_json::json;
@@ -15,7 +12,7 @@ fn jobs_while_idle(view: serde_json::Value) -> usize {
     let mut h = Headless::new(app, [1600.0, 1000.0], 1.0);
     let r = h.request("ui.set", view, T);
     assert_eq!(r["ok"], true, "{r}");
-    // long enough for every thumbnail to be asked for once
+
     for _ in 0..40 {
         h.step();
     }
@@ -38,7 +35,6 @@ fn the_develop_filmstrip_beside_the_navigator_settles() {
     assert_eq!(jobs, 0, "thumbnails rendered again on every frame");
 }
 
-/// The Slideshow and Print modules' filmstrip and their own pictures ask for different sizes of the same photos.
 #[test]
 fn the_slideshow_and_print_modules_settle() {
     for module in ["slideshow", "print"] {

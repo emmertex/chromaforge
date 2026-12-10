@@ -58,7 +58,6 @@ fn fs_exists(path: &str) -> bool {
 /// What the last check of a file found, and how the file stands in [`State::there`].
 #[derive(Clone, Copy)]
 struct Kept {
-    /// Whether the file was there.
     there: bool,
     /// When it was checked.
     at: std::time::Instant,
@@ -292,7 +291,6 @@ impl Availability {
         lock(&self.state).sweep.len()
     }
 
-    /// Start the worker, unless it runs.
     fn start(&self, mut st: MutexGuard<'_, State>, wake: &Waker) {
         if !st.worker {
             st.worker = true;

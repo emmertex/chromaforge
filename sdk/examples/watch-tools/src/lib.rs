@@ -1,27 +1,4 @@
-//! Example plug-in: background work. Build: `cargo build --release --target
-//! wasm32-unknown-unknown`, then install `target/wasm32-unknown-unknown/release/watch_tools.wasm`
-//! from the Plug-in Manager. Needs the `fsFiles`, `folderSettings`, `watch` and `timers` hosts.
-//!
-//! Its manifest names no folder: the user picks an inbox and a report folder on its Settings tab.
-//! Background work starts only from one of its commands; after that it keeps going (and resumes
-//! when the app starts) until **Stop Watching** or **Stop** in the Plug-in Manager ends it.
-//!
-//! - **Settings**: *Inbox folder* (a `folder` setting, read), *Report folder* (a `folder` setting
-//!   with `write`), *File patterns* (comma-separated, `*` and `?`, case ignored), *Look in
-//!   subfolders* and *Report every (minutes)*.
-//! - **Watch Inbox** (menu command): watches the inbox for new files matching the patterns
-//!   (`background::watch`). Each `{"hook": "watch"}` call gets the files that came in and kept their
-//!   size (`req.watched_files()`, lent for reading); it reads each file's first bytes
-//!   (`host::read`) to tell a raw from a JPEG or HEIF, and adds a line per file to
-//!   `inbox-pending.tsv` in the report folder (or, with none chosen, logs it).
-//! - **Start Inbox Report** (menu command): a timer (`background::timer`) that, every few minutes,
-//!   folds the pending lines into `inbox-report.txt` ("Report 3: 4 files, 96.1 MB (raw 3, jpeg 1)"
-//!   and each file) and clears them; a turn with nothing new only logs so.
-//! - **Stop Watching** (menu command): stops both (`background::stop_watch`, `stop_timer`).
-//! - **Background Status** (menu command): what runs (`background::list`).
-//!
-//! A hook's work must end within the call's time limit; a watch that hands over a great many large
-//! files would queue them for a job handler instead (`job::spawn`, see `convert-tools`).
+//! Example: watch-tools.
 
 use lcc_plugin_sdk::serde_json::{Value, json};
 use lcc_plugin_sdk::{Request, WatchedFile, background, export_plugin, host};
@@ -47,10 +24,8 @@ const MANIFEST: &str = r#"{
   ]
 }"#;
 
-/// The watch's and the timer's names (the plug-in's own ids for them).
 const WATCH: &str = "inbox";
 const TIMER: &str = "report";
-/// Where the watch hook notes new files, and the report the timer folds them into.
 const PENDING: &str = "inbox-pending.tsv";
 const REPORT: &str = "inbox-report.txt";
 
@@ -66,13 +41,11 @@ fn handle(req: &Request) -> Result<Value, String> {
     }
 }
 
-/// `folder/name`, with the separator the folder already uses.
 fn join(folder: &str, name: &str) -> String {
     let sep = if folder.contains('\\') && !folder.contains('/') { '\\' } else { '/' };
     format!("{}{sep}{name}", folder.trim_end_matches(['/', '\\']))
 }
 
-/// The patterns setting as a list: comma-separated, blanks dropped.
 fn patterns() -> Vec<String> {
     let text = host::setting("patterns");
     text.as_str().unwrap_or_default().split(',').map(str::trim).filter(|p| !p.is_empty()).map(str::to_string).collect()
@@ -125,8 +98,6 @@ fn status() -> Result<Value, String> {
     Ok(json!({"message": message, "background": list}))
 }
 
-/// What a file is, from its first bytes: `raw` (TIFF-based or Canon CR3), `jpeg`, `heif` or
-/// `other`.
 fn kind(head: &[u8]) -> &'static str {
     let brand = head.get(4..12);
     match head {
@@ -138,7 +109,6 @@ fn kind(head: &[u8]) -> &'static str {
     }
 }
 
-/// `{"hook": "watch"}`: notes each new file, with its kind, for the next report.
 fn new_files(req: &Request) -> Result<Value, String> {
     if req.watch_id() != WATCH {
         return Ok(json!({}));
@@ -146,7 +116,6 @@ fn new_files(req: &Request) -> Result<Value, String> {
     let files: Vec<WatchedFile> = req.watched_files();
     let mut lines = String::new();
     for f in &files {
-        // the file is lent to this call for reading: its first bytes say what it is
         let k = host::read(&f.path, 0, 16).map_or("unreadable", |c| kind(&c.data));
         lines.push_str(&format!("{k}\t{}\t{}\n", f.size, f.path.replace(['\t', '\n'], " ")));
     }
@@ -163,7 +132,6 @@ fn new_files(req: &Request) -> Result<Value, String> {
     Ok(json!({"noted": files.len()}))
 }
 
-/// `{"hook": "timer"}`: folds the pending lines into the report and clears them.
 fn report(req: &Request) -> Result<Value, String> {
     if req.timer_id() != TIMER {
         return Ok(json!({}));

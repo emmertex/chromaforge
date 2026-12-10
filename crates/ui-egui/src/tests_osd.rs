@@ -1,9 +1,4 @@
-//! The on-screen overlay for every change (`panels::surface_osd`, `change_report`).
-//!
-//! As a photographer sees it: whatever I change, with a key, the mouse, a menu, a slider or the
-//! console, a short note in the window says what changed ("Exposure +0.33", "Picked", "3 stars"
-//! on 12 photos, "Profile X applied to 350 photos"). Dragging a slider updates the same note.
-//! Settings can make it show only what the console does, or nothing; its look is mine to set.
+//! Surface OSD (`panels::surface_osd`, `change_report`) tests.
 
 use std::time::Duration;
 
@@ -48,9 +43,6 @@ fn open(h: &mut Headless, n: usize) -> Vec<u64> {
     ids
 }
 
-/// One session of changes: a slider shows its name and value, a drag updates the one note with its
-/// running value, ratings, flags, labels and undo name the change and count the photos, Auto Sync
-/// counts every photo reached, and queries and background work never show.
 #[test]
 fn changes_show_one_note_naming_the_change_its_value_and_the_photos() {
     let mut h = demo();
@@ -63,7 +55,6 @@ fn changes_show_one_note_naming_the_change_its_value_and_the_photos() {
     assert!(s["icon"].is_string(), "the console's icon for Exposure: {s}");
     assert!(widget(&h, "osd:surface").is_some(), "drawn in the window");
 
-    // a drag: live, one note, the running value
     run(&mut h, "develop.beginInteraction", json!({"label": "Exposure"}));
     let mut seqs = Vec::new();
     for i in 1..=5 {
@@ -77,14 +68,12 @@ fn changes_show_one_note_naming_the_change_its_value_and_the_photos() {
     run(&mut h, "develop.endInteraction", json!({}));
     assert_eq!(shown(&mut h)["value"], "+1.00");
 
-    // queries and a selection change report nothing
     let before = h.app.session.last_change.as_ref().map(|c| c.seq);
     run(&mut h, "library.info", json!({}));
     run(&mut h, "library.select", json!({"ids": []}));
     assert_eq!(h.app.session.last_change.as_ref().map(|c| c.seq), before, "nothing changed: no report");
     assert!(lcc_engine::change_report::is_background("faces.pump"));
 
-    // ratings, flags, labels and undo name the change and count the photos
     let ids = open(&mut h, 3);
     run(&mut h, "photo.rate", json!({"rating": 3, "ids": ids}));
     let s = shown(&mut h);
@@ -101,7 +90,6 @@ fn changes_show_one_note_naming_the_change_its_value_and_the_photos() {
     let s = shown(&mut h);
     assert!(s["title"].as_str().is_some_and(|t| t.starts_with("Undo")), "{s}");
 
-    // Auto Sync counts every photo the change reached
     open(&mut h, 4);
     h.app.session.auto_sync = true;
     run(&mut h, "develop.set", json!({"control": "light.contrast", "value": 12}));
@@ -109,8 +97,6 @@ fn changes_show_one_note_naming_the_change_its_value_and_the_photos() {
     assert_eq!((s["title"].as_str(), s["caption"].as_str()), (Some("Contrast"), Some("on 4 photos")), "{s}");
 }
 
-/// The overlay's settings are commands (hostile values refused or clamped), and it draws inside
-/// the canvas at every size and position.
 #[test]
 fn settings_are_checked_and_the_overlay_draws_at_every_size_and_position() {
     let mut h = demo();

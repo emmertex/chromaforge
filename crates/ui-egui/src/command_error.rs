@@ -1,7 +1,3 @@
-//! A refused or failed command as the UI handles it (#1046): the message for people, and what kind of
-//! error it is for code that decides on it. Decide on [`CommandError::kind`], never on the message:
-//! messages get reworded and will be translated.
-
 use lcc_engine::{EngineError, ErrorKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,7 +12,6 @@ impl std::fmt::Display for CommandError {
     }
 }
 
-/// An error the UI raised itself (its own commands, dialogs): [`ErrorKind::Other`].
 impl From<String> for CommandError {
     fn from(message: String) -> Self {
         Self { message, kind: ErrorKind::Other }

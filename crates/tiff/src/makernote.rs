@@ -1,51 +1,31 @@
-//! Maker-note IFD helpers.
-//!
-//! Most vendors store their maker note (Exif tag 37500) as a TIFF IFD, but each uses its own header,
-//! byte order and *offset base* (what stored value offsets are relative to). The header layouts here
 //! follow the public descriptions in the ExifTool tag documentation (`MakerNotes` table) and the
 //! vendors' own published notes; no third-party code was consulted.
 
 use crate::{ByteOrder, Ifd, ParseOptions, parse_ifd_at};
 use serde::{Deserialize, Serialize};
 
-/// Maker-note dialects we know how to locate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MakerNoteKind {
-    /// Plain IFD at the start of the note, offsets relative to the enclosing TIFF header (Canon, many others).
     Plain,
-    /// `Nikon\0` + version + embedded TIFF header at +10; offsets relative to that header.
     NikonV3,
-    /// `Nikon\0\x01\0`: IFD at +8, offsets relative to the enclosing TIFF header.
     NikonV1,
-    /// `SONY DSC `/`SONY CAM `/`SONY MOBILE` etc.: 12-byte header, offsets relative to the TIFF header.
     Sony,
-    /// `FUJIFILM` + LE u32 IFD offset; little-endian, offsets relative to the note start.
     Fujifilm,
-    /// `OLYMPUS\0` + byte order + version: IFD at +12, offsets relative to the note start.
     OlympusNew,
-    /// `OLYMP\0` / `EPSON\0` etc.: IFD at +8, offsets relative to the TIFF header.
     OlympusOld,
-    /// `Panasonic\0\0\0`: IFD at +12, offsets relative to the TIFF header.
     Panasonic,
-    /// `AOC\0` + byte order: IFD at +6, offsets relative to the TIFF header.
     PentaxAoc,
-    /// `PENTAX \0` + byte order: IFD at +10, offsets relative to the note start.
     Pentax,
 }
 
-/// A parsed maker-note IFD.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MakerNote {
     pub kind: MakerNoteKind,
     pub order: ByteOrder,
-    /// Absolute offset that stored value offsets are relative to.
     pub base: u64,
     pub ifd: Ifd,
 }
 
-/// Locate and parse the maker note stored at absolute `offset` (length `len`) inside `data`, the buffer whose
-/// start is the enclosing TIFF header. `order` is the enclosing stream's byte order. `make` (the Exif Make) is
-/// used only as a hint for header-less notes. Returns `None` for unknown or unparsable notes.
 pub fn parse_makernote(data: &[u8], offset: u64, len: u64, order: ByteOrder, make: &str) -> Option<MakerNote> {
     let start = usize::try_from(offset).ok()?;
     let end = start.checked_add(usize::try_from(len).ok()?)?.min(data.len());
@@ -55,10 +35,6 @@ pub fn parse_makernote(data: &[u8], offset: u64, len: u64, order: ByteOrder, mak
         Some(b"MM") => Some(ByteOrder::Big),
         _ => None,
     };
-    // A fixed value budget: a maker note is at most tens of kilobytes of values in any honest file, and
-    // computing the budget from the buffer's length multiplies the file length (a hostile entry in a
-    // sparse header-read buffer, where the buffer holds the file's logical size but only a few
-    // kilobytes are loaded, would decode allocations no actual data backs).
     let opts = ParseOptions { max_ifds: 64, max_depth: 3, value_budget: Some(1 << 20), ..Default::default() };
     let try_parse = |kind: MakerNoteKind, ifd_at: u64, base: u64, ord: ByteOrder| -> Option<MakerNote> {
         let (ifd, _) = parse_ifd_at(data, ifd_at, ord, base, false, &opts).ok()?;
@@ -112,7 +88,6 @@ mod tests {
     use super::*;
     use crate::{IfdBuilder, TiffWriter, Value, tags};
 
-    /// Build a TIFF whose Exif IFD carries `note` as the maker note, return (bytes, note offset, len).
     fn with_note(order: ByteOrder, note: Vec<u8>) -> (Vec<u8>, u64, u64) {
         let mut exif = IfdBuilder::new();
         exif.set(tags::MAKER_NOTE, Value::Undefined(note));
@@ -126,7 +101,6 @@ mod tests {
         (bytes, off, len)
     }
 
-    /// An IFD with one SHORT entry (tag 1, value 7) and one out-of-line LONG[2] entry at `rel` (relative to base).
     fn tiny_ifd(order: ByteOrder, rel_values: u32) -> Vec<u8> {
         let mut v = Vec::new();
         order.put_u16(&mut v, 2);
@@ -151,7 +125,6 @@ mod tests {
             note.extend_from_slice(if order == ByteOrder::Little { b"II" } else { b"MM" });
             order.put_u16(&mut note, 42);
             order.put_u32(&mut note, 8);
-            // IFD at +8 (relative to embedded header), values after IFD: 8 + 2 + 24 + 4 = 38
             note.extend(tiny_ifd(order, 38));
             order.put_u32(&mut note, 111);
             order.put_u32(&mut note, 222);
@@ -168,11 +141,9 @@ mod tests {
     fn fujifilm_offsets_relative_to_note() {
         let mut note = b"FUJIFILM".to_vec();
         ByteOrder::Little.put_u32(&mut note, 12);
-        // IFD at 12 (relative to note), values at 12 + 30 = 42
         note.extend(tiny_ifd(ByteOrder::Little, 42));
         ByteOrder::Little.put_u32(&mut note, 5);
         ByteOrder::Little.put_u32(&mut note, 6);
-        // enclosing file is big-endian: Fuji notes are always little-endian
         let (bytes, off, len) = with_note(ByteOrder::Big, note);
         let m = parse_makernote(&bytes, off, len, ByteOrder::Big, "FUJIFILM").unwrap();
         assert_eq!(m.kind, MakerNoteKind::Fujifilm);
@@ -182,8 +153,6 @@ mod tests {
 
     #[test]
     fn plain_canon_style_note() {
-        // Plain IFD whose out-of-line offset is relative to the TIFF header: we need the absolute
-        // position, which we only know after writing. Write once to learn the offset, then patch.
         let order = ByteOrder::Little;
         let mut note = tiny_ifd(order, 0);
         note.extend_from_slice(&[0; 8]);
@@ -196,17 +165,10 @@ mod tests {
         assert_eq!(m.ifd.u64s(2).unwrap(), vec![9, 0]);
     }
 
-    /// A maker note's value budget is fixed, not computed from the length of the buffer it sits in:
-    /// an entry claiming more than the note budget (here 2 MB) is dropped, a fitting one is read. In a
-    /// sparse header read the buffer holds the file's logical size while only kilobytes were loaded,
-    /// so a length-scaled budget would let an unrelated entry decode megabytes of zeros (see the focus
-    /// reader, try_read_exif_with).
     #[test]
     fn a_note_entry_past_the_fixed_value_budget_is_dropped() {
         let order = ByteOrder::Little;
         let mut note = b"SONY DSC \0\0\0".to_vec();
-        // the Sony IFD directly after the 12-byte header, one fitting BYTE entry and a decoy
-        // BYTE[2 MB] entry pointing into the file's own (zero-filled) body
         order.put_u16(&mut note, 2);
         order.put_u16(&mut note, 0x201b);
         order.put_u16(&mut note, 1);

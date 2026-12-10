@@ -1312,7 +1312,6 @@ pub struct RenderJob {
     /// stand in, at once, for the photo with another crop. Set for the photo's own renders; `None`
     /// for others (a variant, a face tile, a hover preview).
     pub placement: Option<crate::placement::Placement>,
-    /// Render for this monitor profile ([`Self::with_display`]).
     pub display: Option<Arc<crate::display::Display>>,
     /// Compose the render into a slideshow slide ([`Self::with_slide`]).
     pub slide: Option<Arc<crate::slide::SlideCompose>>,
@@ -2427,7 +2426,6 @@ pub struct KeptThumb {
     settings_hash: u64,
     bucket: usize,
     version: u64,
-    /// [`sensor_key`].
     sensor: u64,
     salt: u64,
     /// A thumbnail of this look stored at a larger size serves this job, fitted down ([`Self::larger_keys`]): a
@@ -3640,7 +3638,6 @@ pub struct ProbeInfo {
     /// A video clip's stream facts ([`crate::files::probe_video_file`]); `None` for photos and
     /// for clips whose container could not be read.
     pub video: Option<lcc_catalog::VideoMeta>,
-    /// A video clip's duration in seconds.
     pub duration: Option<f64>,
 }
 

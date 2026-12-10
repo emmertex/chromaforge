@@ -221,7 +221,6 @@ pub(crate) struct BeforeStep {
 /// One step a command has just committed ([`Session::committed_step`]), to take back if the command then fails.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct CommittedStep {
-    /// [`Session::commits`] with the step committed.
     commits: u64,
     /// The undo stack's length with the step on top.
     undo_len: usize,
@@ -372,7 +371,6 @@ pub struct Interaction {
 
 /// The photos of the current source, counted ([`Session::source_total`]).
 struct SourceTotal {
-    /// Which source ([`Session::total_key`]).
     key: String,
     tally: lcc_catalog::tally::FilterTally,
     /// The clock's minute the count is of, for a source whose rules read the clock.
@@ -555,7 +553,6 @@ pub struct Session {
     /// Sync with the app on other devices ([`device_sync`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub device_sync: device_sync::State,
-    /// Things to tell the user once ([`Session::take_notices`]).
     notices: Vec<notice::Notice>,
     /// Auto updates: the last check, the download in flight, and the settings ([`update`]).
     #[cfg(not(target_arch = "wasm32"))]
@@ -712,12 +709,10 @@ pub struct Session {
     /// The Print module's current layout, image settings, page, guides and job (`print.*`). Lives
     /// with the session, so the app, CLI, control channel and MCP all see the same print.
     pub print: print::template::PrintSettings,
-    /// Saved print templates (`print.template.*`), persisted in prefs.json.
     pub print_templates: Vec<print::template::PrintTemplate>,
     /// The Template Browser's folders besides [`template_folders::DEFAULT_FOLDER`], sorted by name
     /// (`print.template.folder.*`), persisted in prefs.json.
     pub print_template_folders: Vec<String>,
-    /// Metadata presets (`metadata.*`), persisted in prefs.json.
     pub metadata_presets: Vec<cmd::metadata::MetadataPreset>,
     /// Import presets: named sets of the Import tab's settings (persisted in prefs.json).
     pub import_presets: Vec<cmd::import_tab::ImportPreset>,
@@ -762,9 +757,7 @@ pub struct Session {
     pub(crate) eye_prep: Option<Arc<eye_prep::EyePrep>>,
     /// The last `faces.buildThumbnails` run in the background.
     pub(crate) face_thumbs: Option<Arc<face_thumbs::FaceThumbs>>,
-    /// Look-alike signatures by content key (Find Similar).
     pub signatures: std::collections::HashMap<String, [f32; 64]>,
-    /// Imported `.cube` LUT profiles.
     pub lut_profiles: Vec<cmd::lut_profiles::LutProfile>,
     /// The imported profiles whose table is not registered (so they do nothing when applied), with
     /// why; set when a library or the app store is opened. Not saved: it is recomputed on open.
@@ -814,7 +807,6 @@ pub struct Session {
     pub video: video::VideoState,
     /// Upright analysed on each photo an automatic mode reaches without its own correction ([`upright_jobs`]).
     pub upright_jobs: upright_jobs::UprightJobs,
-    /// The last (or running) slideshow export (`slideshow.export`).
     pub slideshow_export: Option<std::sync::Arc<slideshow_export::ExportRun>>,
     /// Generative fill: keys, consent, the running generation, the patch cache ([`genfill`]).
     pub genfill: genfill::GenfillState,
@@ -854,7 +846,6 @@ pub struct Session {
     pub raw_decoders: std::collections::BTreeMap<String, raw_decoder::Decoder>,
     /// Disk budget of the library's thumbnail cache in MB (0 = default; persisted in prefs.json).
     pub cache_mb: u32,
-    /// Slideshow playback settings (`slideshow.playback`; persisted in prefs.json).
     pub slideshow: slideshow::PlaybackSettings,
     /// Slideshow slide layout: Layout, Options and Backdrop (`slideshow.layout`; persisted in
     /// prefs.json).
@@ -1383,7 +1374,6 @@ impl Session {
         command_specs().iter().map(|c| c.info(self)).collect()
     }
 
-    // ---------------------------------------------------------------- ops, undo
 
     /// Apply an op as one undoable step. A new edit: one that would make a smart album include
     /// itself is refused here, whichever command, task or caller asked ([`Catalog::apply_new`]);
@@ -1910,9 +1900,7 @@ impl Session {
         std::mem::take(&mut self.pending_log)
     }
 
-    // ---------------------------------------------------------------- develop edits
 
-    /// The photo being edited (the active photo).
     pub fn active(&self) -> Option<PhotoId> {
         self.selection.active.filter(|id| self.catalog.photo(*id).is_some())
     }
@@ -2455,7 +2443,6 @@ impl Session {
         Ok(())
     }
 
-    // ---------------------------------------------------------------- library view
 
     /// Shows just `photos` in the grid (none for an empty list), as Find Similar does: a filter put
     /// aside by Enable Filters is forgotten, as for any filter set while it is off.
@@ -3079,7 +3066,6 @@ pub fn bad_ids_entry(a: &[Value]) -> Option<String> {
     a.iter().enumerate().find(|(_, v)| v.as_u64().is_none()).map(|(i, v)| format!("`ids[{i}]` is {v}, not a photo id (whole number)"))
 }
 
-/// Undo steps kept; the oldest go first.
 pub const UNDO_STEPS: usize = 1000;
 
 /// Automatic versions kept per photo.

@@ -1,17 +1,7 @@
-//! The thread that writes the catalog log for [`crate::store::FsStore`] (natively).
-//!
-//! An append hands its bytes over and returns; the thread writes them in order and makes each batch
-//! durable (`fsync`) before the next. The caller (the UI thread, for the app) never waits for the
-//! drive: on Windows a write waits for a sync of the same file in flight, and on a busy disk every
-//! flag or step paid it (OneSlips' test note 2 of 2026-10-25: the window froze 1.4 s).
-//!
-//! What is durable is published as [`crate::store::LogProgress::durable_len`], the length of the log that is
-//! written whole and synced: the journal counts an append as acknowledged only once it lies within
-//! it ([`crate::journal::Journal::durable_seq`]). A write or sync that fails is published as
-//! [`crate::store::LogProgress::failed`]; appends handed over after it are left out until the log is cut back or
-//! replaced, so the file never holds a gap. Cuts, replacements and flushes run after everything
-//! handed over before them; the caller waits for them. Dropping the writer writes and syncs
-//! everything handed over (shutdown flushes).
+//! Dedicated background writer thread for `FsStore` op-log (avoids blocking UI thread on `fsync`).
+//! Batches pending appends per wakeup; publishes `durable_len` / `failed` via `LogProgress`.
+//! On failure, subsequent appends are dropped until `truncate` or `replace` to prevent gaps.
+//! `Drop` flushes and joins.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -22,14 +12,12 @@ use std::time::Duration;
 use crate::safe_file::sync_file;
 use crate::store::LogProgress as Progress;
 
-/// How long a caller waits for the thread at most (a cut, a replace, a flush).
 const WAIT: Duration = Duration::from_secs(120);
 
 enum Msg {
     Append(Vec<u8>),
     Truncate(u64, Sender<io::Result<()>>),
     Replace(Vec<u8>, Sender<io::Result<()>>),
-    /// Reply once everything before is written and synced.
     Flush(Sender<()>),
 }
 
@@ -45,8 +33,7 @@ fn stopped() -> io::Error {
 }
 
 impl LogWriter {
-    /// A writer for `dir/name`, whose first `len` bytes are durable already. `None` when no thread
-    /// can start: the store then writes itself.
+    /// Returns `None` if thread spawn fails (caller falls back to synchronous writes).
     pub(crate) fn start(dir: &Path, name: &str, len: u64) -> Option<LogWriter> {
         let (tx, rx) = channel::<Msg>();
         let progress = Arc::new(Mutex::new(Progress { durable_len: len, failed: None }));
@@ -62,26 +49,22 @@ impl LogWriter {
         self.tx.as_ref().ok_or_else(stopped)?.send(m).map_err(|_| stopped())
     }
 
-    /// Hand `data` over (written and synced right after, in order).
     pub(crate) fn append(&self, data: &[u8]) -> io::Result<()> {
         self.send(Msg::Append(data.to_vec()))
     }
 
-    /// Cut the log to `len` bytes, after everything handed over; waits for it.
     pub(crate) fn truncate(&self, len: u64) -> io::Result<()> {
         let (tx, rx) = channel();
         self.send(Msg::Truncate(len, tx))?;
         rx.recv_timeout(WAIT).map_err(|_| stopped())?
     }
 
-    /// Replace the log with `data` (atomically, durably), after everything handed over; waits.
     pub(crate) fn replace(&self, data: &[u8]) -> io::Result<()> {
         let (tx, rx) = channel();
         self.send(Msg::Replace(data.to_vec(), tx))?;
         rx.recv_timeout(WAIT).map_err(|_| stopped())?
     }
 
-    /// Wait until everything handed over is written and synced (or has failed).
     pub(crate) fn flush(&self) -> io::Result<()> {
         let (tx, rx) = channel();
         self.send(Msg::Flush(tx))?;
@@ -95,7 +78,6 @@ impl LogWriter {
 
 impl Drop for LogWriter {
     fn drop(&mut self) {
-        // the thread works through everything handed over, syncs it, then ends
         drop(self.tx.take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -103,7 +85,6 @@ impl Drop for LogWriter {
     }
 }
 
-/// Logs whose writes fail (tests: a full disk, a dropped share).
 #[cfg(test)]
 pub(crate) static FAIL_WRITES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -116,7 +97,6 @@ fn write_fails(_: &Path) -> bool {
     false
 }
 
-/// Logs whose replacement (the reset after a snapshot) fails (tests: a stalled share).
 #[cfg(test)]
 pub(crate) static FAIL_REPLACES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -135,7 +115,6 @@ struct Paths {
     tmp: PathBuf,
 }
 
-/// The open log and how much of it was written (`written`) and synced (`synced`).
 struct Log {
     file: Option<std::fs::File>,
     written: u64,
@@ -234,7 +213,6 @@ impl Log {
 }
 
 fn sync_dir(dir: &Path) {
-    // makes a new name durable on POSIX, with the plain `fsync` fallback of an SMB share
     crate::safe_file::sync_dir(dir);
 }
 
@@ -244,7 +222,6 @@ fn run(rx: &Receiver<Msg>, progress: &Mutex<Progress>, p: Paths, len: u64) {
         *progress.lock().unwrap_or_else(PoisonError::into_inner) = Progress { durable_len: log.synced, failed: log.failed.clone() };
     };
     while let Ok(first) = rx.recv() {
-        // everything waiting is one batch: one sync for many appends
         let mut batch = vec![first];
         while let Ok(m) = rx.try_recv() {
             batch.push(m);
