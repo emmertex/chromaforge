@@ -131,11 +131,41 @@ pub(crate) struct Hub {
     pub moving: Mutex<HashSet<String>>,
     offers: Mutex<Vec<Offer>>,
     tried: Mutex<HashMap<String, Instant>>,
+    /// Told whenever a job is queued, so the app can run `sync.tick` at once instead of at its next
+    /// timer (the UI wakes its next frame). `None` (headless, CLI): jobs wait for the next tick.
+    waker: Mutex<Option<Waker>>,
+    /// A job was queued since the last tick began.
+    pending: AtomicBool,
 }
 
+/// What the app registers to be told a job is queued ([`Session::set_sync_waker`]). Called from the
+/// exchange threads: it must be cheap and must not call back into the session.
+pub type Waker = Arc<dyn Fn() + Send + Sync>;
+
 impl Hub {
+    fn new(me: String, activity: Activity, waker: Option<Waker>) -> Hub {
+        Hub {
+            me,
+            activity,
+            jobs: Mutex::new(Vec::new()),
+            running: Mutex::new(HashSet::new()),
+            links: Mutex::new(HashMap::new()),
+            moving: Mutex::new(HashSet::new()),
+            offers: Mutex::new(Vec::new()),
+            tried: Mutex::new(HashMap::new()),
+            waker: Mutex::new(waker),
+            pending: AtomicBool::new(false),
+        }
+    }
+
     pub(crate) fn ask(&self, job: Job) {
         lock(&self.jobs).push(job);
+        self.pending.store(true, Ordering::SeqCst);
+        // (called outside the lock: the waker may take time, or ask again)
+        let waker = lock(&self.waker).clone();
+        if let Some(w) = waker {
+            w();
+        }
     }
 }
 
@@ -179,6 +209,9 @@ pub(crate) struct Lib {
     saved_at: Instant,
     /// Counts up whenever what the pills show may have changed.
     pub generation: u64,
+    /// The catalogue's revision and [`Lib::generation`] when `catalog::reconcile` last finished: an
+    /// exchange that brings nothing, with both unchanged, has nothing to reconcile.
+    pub reconciled: Option<(u64, u64)>,
     /// When something last changed here that a device is owed.
     pub changed_at: Option<Instant>,
     /// Each collection's size and a sum of its photo ids when last compared (a cheap "did it change").
@@ -203,6 +236,8 @@ pub struct State {
     /// The activity row while looking for devices, and its cancel flag.
     finding: Option<(TaskGuard, Arc<AtomicBool>)>,
     hub: Option<Arc<Hub>>,
+    /// Told when an exchange queues a job (kept here for a hub started later).
+    waker: Option<Waker>,
     pub(crate) lib: Option<Lib>,
 }
 
@@ -234,22 +269,31 @@ pub fn default_device_name() -> String {
 }
 
 impl State {
+    /// Registers (or with `None` removes) the waker the hub calls when a job is queued.
+    pub fn set_waker(&mut self, waker: Option<Waker>) {
+        if let Some(h) = &self.hub {
+            *lock(&h.waker) = waker.clone();
+        }
+        self.waker = waker;
+    }
+
+    /// The registered waker, if any.
+    pub fn waker(&self) -> Option<Waker> {
+        self.waker.clone()
+    }
+
+    /// Whether an exchange queued a job that no `sync.tick` has answered yet.
+    pub fn jobs_pending(&self) -> bool {
+        self.hub.as_ref().is_some_and(|h| h.pending.load(Ordering::SeqCst))
+    }
+
     /// The service, started if needed (with the hub answering paired devices).
     fn ensure(&mut self, activity: &Activity) -> Result<&Arc<lcc_peer::Service>> {
         if self.service.is_none() {
             let path = self.store_path.clone().ok_or_else(|| EngineError::Other("sync needs a settings folder".into()))?;
             let port = self.port.unwrap_or(lcc_peer::beacon::PORT);
             let svc = Arc::new(lcc_peer::Service::start(path, &default_device_name(), port, self.reach).map_err(other)?);
-            let hub = Arc::new(Hub {
-                me: svc.device_id(),
-                activity: activity.clone(),
-                jobs: Mutex::new(Vec::new()),
-                running: Mutex::new(HashSet::new()),
-                links: Mutex::new(HashMap::new()),
-                moving: Mutex::new(HashSet::new()),
-                offers: Mutex::new(Vec::new()),
-                tried: Mutex::new(HashMap::new()),
-            });
+            let hub = Arc::new(Hub::new(svc.device_id(), activity.clone(), self.waker.clone()));
             let h = hub.clone();
             svc.set_hello_handler(Arc::new(move |peer, ch| wire::answer(&h, peer, ch)));
             self.hub = Some(hub);
@@ -713,6 +757,7 @@ pub(crate) fn ensure_lib(s: &mut Session) {
         dirty: false,
         saved_at: Instant::now(),
         generation: 1,
+        reconciled: None,
         changed_at: None,
         album_sig: HashMap::new(),
         unfiled_at: None,
@@ -934,6 +979,8 @@ pub(crate) fn tick(s: &mut Session) -> Result<Value> {
     }
     #[cfg(not(target_arch = "wasm32"))]
     roll::tick(s);
+    // (cleared before taking, so a job queued meanwhile leaves it set)
+    hub.pending.store(false, Ordering::SeqCst);
     let jobs = std::mem::take(&mut *lock(&hub.jobs));
     let mut handled = 0;
     for job in jobs {

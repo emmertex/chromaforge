@@ -4825,6 +4825,18 @@ mod tests {
         }
     }
 
+    /// The app hands the sync engine a waker that repaints: an exchange thread queuing a job (here,
+    /// the waker called from another thread) asks for a frame, so the next pump ticks at once.
+    #[test]
+    fn a_job_queued_by_an_exchange_thread_asks_for_a_frame() {
+        let mut h = demo([1300.0, 900.0]);
+        h.settle(SETTLE);
+        let waker = h.app.session.device_sync.waker().expect("pump registers the waker");
+        let ctx = h.view.ctx.clone();
+        std::thread::spawn(move || waker()).join().unwrap();
+        assert!(ctx.has_requested_repaint(), "the waker asked for a frame from another thread");
+    }
+
     /// The question about a new collection appears only while one waits for an answer, and the
     /// top bar's cloud counts it.
     #[test]
