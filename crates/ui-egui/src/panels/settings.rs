@@ -2753,6 +2753,8 @@ fn switch_library(app: &mut LccApp, path: &str, demo: bool) -> Result<Value, Str
     // the library being left goes in the list too (also when it was opened at launch)
     let previous_dir = app.session.library.as_ref().filter(|l| l.on_disk).map(|l| l.dir.clone());
     let previous = previous_dir.as_ref().map(|d| d.to_string_lossy().into_owned());
+    // the windows as they are go with the catalog being left (the next one's are applied once it is open)
+    crate::window_config::flush(app);
     app.session.close_library().map_err(|e| e.to_string())?;
     let opened = app.session.open_library(&dir, demo).map(|_| ()).map_err(|e| format!("{path}: {e}"));
     app.lightroom_last = None;

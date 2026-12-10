@@ -168,6 +168,7 @@ pub mod view_state;
 pub mod web_module;
 pub mod web_templates;
 pub mod widgets;
+pub mod window_config;
 pub mod window_place;
 
 #[cfg(test)]
@@ -570,6 +571,8 @@ mod tests_viewperf;
 mod tests_vignetting_calibration_ui;
 #[cfg(test)]
 mod tests_wb_selector;
+#[cfg(test)]
+mod tests_window_config;
 #[cfg(test)]
 mod tests_witchcraft;
 #[cfg(test)]
@@ -1309,6 +1312,10 @@ pub struct LccApp {
     /// Full Screen Preview (F) put the window into full screen itself: leaving the preview takes
     /// the window back out (issue #2: the preview must cover the taskbar). `None` = no preview.
     preview_window: Option<bool>,
+    /// The open catalog's window records, saved with it and applied when it opens.
+    pub catalog_windows: window_config::CatalogWindows,
+    /// The Secondary Display's window between frames.
+    pub(crate) second_host: panels::second::Host,
     /// The GPU preference last applied (`app.gpu`), to apply Settings changes once.
     gpu_applied: Option<bool>,
     /// The GPU device is to be made in the background once the window has drawn
@@ -1652,6 +1659,8 @@ impl LccApp {
             clipping_hover: None,
             window_is_fullscreen: false,
             preview_window: None,
+            catalog_windows: Default::default(),
+            second_host: Default::default(),
             gpu_applied: None,
             gpu_warm_up_pending: false,
             gpu_cards_applied: None,
@@ -2722,6 +2731,7 @@ impl LccApp {
         }
         // painting on the loupe (OneSlips, NOTES-1028 note 29): a brush stroke in progress and a moment after it
         let now = ctx.input(|i| i.time);
+        window_config::tick(self, ctx, now);
         let painting = matches!(self.gesture, Some(panels::detail::Gesture::Brush { .. }));
         if painting {
             self.paint_hold_until = now + panels::detail::PAINT_HOLD_SECS;

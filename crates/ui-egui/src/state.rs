@@ -1415,6 +1415,11 @@ pub struct UiState {
     /// is not one reads as none, and never costs the other settings.
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient")]
     pub window: Option<crate::window_place::WindowPlace>,
+    /// Where the Secondary Display was and how large, to open it like that again (absent until it
+    /// has rested at a size). Read leniently, as `window`. In `ui.json` its record also holds
+    /// whether it was open and what it showed ([`crate::window_config`]).
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::window_place::WindowPlace::lenient_second")]
+    pub second_display: Option<crate::window_place::WindowPlace>,
     /// Shared panel arrangement; absent in legacy settings until their first layout.
     pub docking: Option<crate::docking::Workspace>,
     #[serde(default = "crate::i18n::default_language")]
@@ -3032,6 +3037,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             window: None,
+            second_display: None,
             docking: None,
             eye_focus: false,
             eye_focus_import: true,
